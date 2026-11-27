@@ -1890,11 +1890,8 @@ class HubInstaller:
                 continue
         return total, truncated
 
-    @staticmethod
-    def _plugin_state_posix(plugin_id: str) -> str:
-        if plugin_id == "devicemanager":
-            return "/data/plugin/xiaomi-device-manager/state"
-        return f"/data/backup/plugins/{plugin_id}/state"
+    def _plugin_state_posix(self, plugin_id: str) -> str:
+        return self._resolve_clean_targets(plugin_id, "config")[0]
 
     def _find_plugin_cache_targets(
         self,
@@ -2032,7 +2029,6 @@ class HubInstaller:
     def _build_managed_storage_breakdown(self, manifest: dict[str, Any]) -> dict[str, Any]:
         plugin_id = manifest["id"]
         release_posix = manifest["paths"]["releaseRoot"]
-        state_posix = self._plugin_state_posix(plugin_id)
         icon_posix = f"/data/plugin/www/icon/{manifest['paths']['iconName']}"
         ui_cache_posix = f"/data/plugin/plugin-hub/ui-cache/{plugin_id}"
 
@@ -2041,8 +2037,6 @@ class HubInstaller:
             (ui_cache_posix, self.ui_cache_dir / plugin_id),
             (icon_posix, self._host(icon_posix)),
         ]
-        if plugin_id == "dockerctl":
-            app_specs.append(("/data/plugin/dockerctl/bin", self._host("/data/plugin/dockerctl/bin")))
 
         app_bytes = 0
         truncated = False
@@ -2054,15 +2048,11 @@ class HubInstaller:
             app_bytes += sz
             truncated = truncated or trunc
 
+        clean_all_targets = self._resolve_clean_targets(plugin_id, "all")
         data_specs: list[tuple[str, Path, bool]] = [
-            (state_posix, self._host(state_posix), True),
+            (posix_p, self._host(posix_p), idx == 0)
+            for idx, posix_p in enumerate(clean_all_targets)
         ]
-        if plugin_id in ("motrix", "qbittorrent"):
-            eng_posix = f"/data/plugin/{plugin_id}/engine-config"
-            data_specs.append((eng_posix, self._host(eng_posix), False))
-        if plugin_id == "dockerctl":
-            cmp_posix = "/data/backup/plugins/dockerctl/compose"
-            data_specs.append((cmp_posix, self._host(cmp_posix), False))
 
         cache_targets = self._find_plugin_cache_targets(manifest)
         stale_tmp_paths = frozenset(

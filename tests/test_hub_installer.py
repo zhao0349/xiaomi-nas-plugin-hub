@@ -1025,13 +1025,18 @@ class HubInstallerTest(unittest.TestCase):
                 dk_cmp = nas_root / "data/backup/plugins/dockerctl/compose/demo"
                 dk_cmp.mkdir(parents=True, exist_ok=True)
                 (dk_cmp / "compose.yaml").write_bytes(b"Y" * 300)
+                dk_bin = nas_root / "data/plugin/dockerctl/bin"
+                dk_bin.mkdir(parents=True, exist_ok=True)
+                (dk_bin / "docker-compose").write_bytes(b"B" * 400)
 
                 dk_info = inst.plugin_info("dockerctl")
                 self.assertIsNone(dk_info["storage"]["managedContainer"])
                 self.assertEqual(dk_info["storage"]["cacheBytes"], 1234 + 500 + 200)
                 self.assertNotIn("/data/backup/plugins/dockerctl/state/.active.tmp", dk_info["storage"]["cachePaths"])
                 self.assertIn("/data/backup/plugins/dockerctl/state/transient.tmp", dk_info["storage"]["cachePaths"])
-                self.assertEqual(dk_info["storage"]["dataBytes"], 100 + 150 + 300)
+                self.assertIn("/data/plugin/dockerctl/bin", dk_info["storage"]["dataPaths"])
+                self.assertNotIn("/data/plugin/dockerctl/bin", dk_info["storage"]["appPaths"])
+                self.assertEqual(dk_info["storage"]["dataBytes"], 100 + 150 + 300 + 400)
                 self.assertGreater(dk_info["storage"]["appBytes"], 0)
                 self.assertLess(dk_info["storage"]["totalBytes"], 5_000_000)
 
@@ -1044,6 +1049,7 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual(cleared["plugin"]["storage"]["cacheBytes"], 0)
                 self.assertTrue((dk_state_dir / "settings.json").is_file())
                 self.assertTrue((dk_cmp / "compose.yaml").is_file())
+                self.assertTrue((dk_bin / "docker-compose").is_file())
                 self.assertTrue((inst.ui_cache_dir / "dockerctl/index.html").is_file())
 
                 os.utime(active_tmp, (old_ts, old_ts))
