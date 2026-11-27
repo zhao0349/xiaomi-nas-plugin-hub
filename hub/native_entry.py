@@ -883,9 +883,15 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     if state_dir.is_dir():
         from .installer import HubInstaller
 
+        anchor_file = base / TRUSTED_PUBLIC_KEY_FILE
+        eff_public_key = (
+            anchor_file
+            if not anchor_file.is_symlink() and anchor_file.is_file()
+            else catalog_dst / 'repository-public.pem'
+        )
         HubInstaller(
             catalog_dir=catalog_dst,
-            public_key=catalog_dst / 'repository-public.pem',
+            public_key=eff_public_key,
             user_id=user_id,
             root=root,
             execute_system=False,
@@ -986,6 +992,17 @@ def main() -> None:
         return
     if not args.user_id or not args.catalog:
         parser.error('Installation requires --user-id and --catalog')
+    try:
+        base_dir, resolved_root = _assert_base_path_safe(args.root, action_label='installing Hub native entry')
+        anchor = base_dir / TRUSTED_PUBLIC_KEY_FILE
+        _assert_safe_child_target(anchor, resolved_root, 'Hub trust anchor')
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    if not anchor.is_file():
+        parser.error(
+            f'Pinned trust anchor not found at {anchor}; 首次安装请使用 '
+            '`sh scripts/deploy.sh install --user-id <uid> --catalog <dir> --public-key-sha256 <SHA256>`'
+        )
     install(args.user_id, args.root, args.catalog)
 
 
