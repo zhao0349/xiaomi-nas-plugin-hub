@@ -64,8 +64,8 @@ class CompanionController:
         *,
         data_dir: Path | str | None = None,
         base_path_prefix: str = "/apps/pcbackup",
-        chunk_size_bytes: int = CHUNK_SIZE_BYTES,
-        batch_file_limit: int = BATCH_FILE_LIMIT,
+        chunk_size_bytes: int | None = None,
+        batch_file_limit: int | None = None,
         retry_delays: tuple[float, ...] = (0.5, 1.5, 3.5),
     ) -> None:
         self.paths: CompanionPaths = resolve_companion_paths(data_dir)
@@ -74,6 +74,11 @@ class CompanionController:
         self.secrets_store = SecretsStore(self.paths.secrets_file)
         self.cache_db = CacheDB(self.paths.cache_db)
         self.base_path_prefix = base_path_prefix
+        if chunk_size_bytes is None:
+            env_chunk = os.environ.get("PCBACKUP_COMPANION_CHUNK_BYTES", "").strip()
+            chunk_size_bytes = int(env_chunk) if env_chunk.isdigit() else CHUNK_SIZE_BYTES
+        if batch_file_limit is None:
+            batch_file_limit = BATCH_FILE_LIMIT
         self.chunk_size_bytes = max(4096, int(chunk_size_bytes))
         self.batch_file_limit = max(1, int(batch_file_limit))
         self.retry_delays = retry_delays
@@ -633,20 +638,6 @@ class CompanionController:
             with self._lock:
                 source = self.config_store.resolve_authorized_source(source_id)
                 filter_pats = list(self.config_store.config.filterPatterns)
-        except (TlsPinMismatchError, RedirectDisallowedError) as exc:
-            with self._lock:
-                self._connection_state = "tls_mismatch" if isinstance(exc, TlsPinMismatchError) else "error"
-                self._tls_status = str(exc)
-                self._last_error = str(exc)
-            self.logger.error("Sync aborted due to TLS/redirect security failure: %s", exc)
-            return {"jobId": job_id, "phase": "failed", "error": str(exc)}
-        except NasApiError as exc:
-            with self._lock:
-                if exc.error_code == "DEVICE_REVOKED" or exc.status == 401:
-                    self._connection_state = "revoked"
-                self._last_error = exc.message
-            self.logger.error("Sync failed with NAS error (%s): %s", exc.error_code, exc.message)
-            return {"jobId": job_id, "phase": "failed", "error": exc.message, "errorCode": exc.error_code}
         except LocalPathSecurityError as exc:
             try:
                 client.report_job_state(
