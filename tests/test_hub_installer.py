@@ -1015,7 +1015,12 @@ class HubInstallerTest(unittest.TestCase):
                 dk_state_dir = nas_root / "data/backup/plugins/dockerctl/state"
                 (dk_state_dir / "cache").mkdir(parents=True, exist_ok=True)
                 (dk_state_dir / "cache/probe.bin").write_bytes(b"P" * 500)
-                (dk_state_dir / "transient.tmp").write_bytes(b"T" * 200)
+                active_tmp = dk_state_dir / ".active.tmp"
+                active_tmp.write_bytes(b"A" * 150)
+                stale_tmp = dk_state_dir / "transient.tmp"
+                stale_tmp.write_bytes(b"T" * 200)
+                old_ts = time.time() - 7200
+                os.utime(stale_tmp, (old_ts, old_ts))
                 (dk_state_dir / "settings.json").write_bytes(b"{}" * 50)
                 dk_cmp = nas_root / "data/backup/plugins/dockerctl/compose/demo"
                 dk_cmp.mkdir(parents=True, exist_ok=True)
@@ -1024,16 +1029,45 @@ class HubInstallerTest(unittest.TestCase):
                 dk_info = inst.plugin_info("dockerctl")
                 self.assertIsNone(dk_info["storage"]["managedContainer"])
                 self.assertEqual(dk_info["storage"]["cacheBytes"], 1234 + 500 + 200)
-                self.assertEqual(dk_info["storage"]["dataBytes"], 100 + 300)
+                self.assertNotIn("/data/backup/plugins/dockerctl/state/.active.tmp", dk_info["storage"]["cachePaths"])
+                self.assertIn("/data/backup/plugins/dockerctl/state/transient.tmp", dk_info["storage"]["cachePaths"])
+                self.assertEqual(dk_info["storage"]["dataBytes"], 100 + 150 + 300)
                 self.assertGreater(dk_info["storage"]["appBytes"], 0)
                 self.assertLess(dk_info["storage"]["totalBytes"], 5_000_000)
 
                 cleared = inst.clear_plugin_cache("dockerctl")
                 self.assertEqual((cleared["ok"], cleared["freedBytes"]), (True, 1934))
+                self.assertIn("/data/backup/plugins/dockerctl/state/transient.tmp", cleared["removedPaths"])
+                self.assertNotIn("/data/backup/plugins/dockerctl/state/.active.tmp", cleared["removedPaths"])
+                self.assertTrue(active_tmp.is_file())
+                self.assertFalse(stale_tmp.exists())
                 self.assertEqual(cleared["plugin"]["storage"]["cacheBytes"], 0)
                 self.assertTrue((dk_state_dir / "settings.json").is_file())
                 self.assertTrue((dk_cmp / "compose.yaml").is_file())
                 self.assertTrue((inst.ui_cache_dir / "dockerctl/index.html").is_file())
+
+                os.utime(active_tmp, (old_ts, old_ts))
+                self.assertEqual(inst.plugin_info("dockerctl")["storage"]["cacheBytes"], 150)
+                cleared_aged = inst.clear_plugin_cache("dockerctl")
+                self.assertEqual((cleared_aged["ok"], cleared_aged["freedBytes"]), (True, 150))
+                self.assertIn("/data/backup/plugins/dockerctl/state/.active.tmp", cleared_aged["removedPaths"])
+                self.assertFalse(active_tmp.exists())
+
+                raced_tmp = dk_state_dir / "raced.tmp"
+                raced_tmp.write_bytes(b"R" * 90)
+                os.utime(raced_tmp, (old_ts, old_ts))
+                orig_verify_clean = inst._verify_safe_clean_target
+
+                def _refresh_before_delete(posix_p: str) -> Path:
+                    verified = orig_verify_clean(posix_p)
+                    if posix_p.endswith("/raced.tmp"):
+                        os.utime(verified, None)
+                    return verified
+
+                with patch.object(inst, "_verify_safe_clean_target", side_effect=_refresh_before_delete):
+                    cleared_raced = inst.clear_plugin_cache("dockerctl")
+                self.assertEqual((cleared_raced["ok"], cleared_raced["freedBytes"], cleared_raced["removedPaths"]), (True, 0, []))
+                self.assertTrue(raced_tmp.is_file())
 
                 qb_info = inst.plugin_info("qbittorrent")
                 self.assertTrue(qb_info["storage"]["managedContainer"]["present"])

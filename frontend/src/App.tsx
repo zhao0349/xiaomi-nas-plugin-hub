@@ -1134,8 +1134,8 @@ const HubStoreScreen: React.FC = () => {
                             <strong>缓存</strong>
                             <div className="hg-storage-path">
                               {st.cachePaths.length > 0
-                                ? st.cachePaths.join(', ')
-                                : '当前无冗余运行缓存'}
+                                ? `${st.cachePaths.join(', ')} · 仅清理 1 小时前遗留的 .tmp 临时文件`
+                                : '当前无冗余运行缓存（仅清理 1 小时前遗留的 .tmp 临时文件）'}
                             </div>
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

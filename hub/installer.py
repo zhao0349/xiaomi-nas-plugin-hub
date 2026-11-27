@@ -51,6 +51,7 @@ HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
 HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
 BRIDGE_NAT_STATE_TARGET = "/data/plugin/xiaomi-docker-bridge-nat.json"
 IPTABLES_BIN = "/usr/sbin/iptables"
+STALE_TMP_MIN_AGE_SEC = 3600
 HUB_PACKAGE_DIR = Path(__file__).resolve().parent
 HUB_RESTORE_TEMPLATE_PATH = (
     HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
@@ -1836,11 +1837,12 @@ class HubInstaller:
         *,
         exclude_names: set[str] | frozenset[str] = frozenset(),
         exclude_suffixes: tuple[str, ...] = (),
+        exclude_paths: set[Path] | frozenset[Path] = frozenset(),
         max_entries: int = 8000,
         max_depth: int = 12,
     ) -> tuple[int, bool]:
         """Bounded non-symlink disk size measurement without touching external storage pools."""
-        if path.is_symlink() or not path.exists():
+        if (exclude_paths and path in exclude_paths) or path.is_symlink() or not path.exists():
             return 0, False
         try:
             st = path.lstat()
@@ -1871,6 +1873,8 @@ class HubInstaller:
                             return total, truncated
                         if entry.name in exclude_names:
                             continue
+                        if exclude_paths and Path(entry.path) in exclude_paths:
+                            continue
                         try:
                             if entry.is_symlink():
                                 continue
@@ -1895,12 +1899,15 @@ class HubInstaller:
     def _find_plugin_cache_targets(
         self,
         manifest: dict[str, Any],
+        *,
+        now: float | None = None,
     ) -> list[tuple[str, Path, bool]]:
         """Locate cleanable cache paths strictly inside owned plugin directories."""
         plugin_id = manifest["id"]
         release_posix = manifest["paths"]["releaseRoot"]
         release_root = self._host(release_posix)
         targets: list[tuple[str, Path, bool]] = []
+        stale_cutoff = (time.time() if now is None else now) - STALE_TMP_MIN_AGE_SEC
 
         if not release_root.is_symlink() and release_root.is_dir():
             stack: list[tuple[str, Path, int]] = [(release_posix, release_root, 0)]
@@ -1946,7 +1953,9 @@ class HubInstaller:
                                 and entry.is_file(follow_symlinks=False)
                                 and entry.name.endswith(".tmp")
                             ):
-                                targets.append((f"{state_posix}/{entry.name}", Path(entry.path), False))
+                                st = entry.stat(follow_symlinks=False)
+                                if st.st_mtime <= stale_cutoff:
+                                    targets.append((f"{state_posix}/{entry.name}", Path(entry.path), False))
                         except OSError:
                             continue
             except OSError:
@@ -2055,6 +2064,11 @@ class HubInstaller:
             cmp_posix = "/data/backup/plugins/dockerctl/compose"
             data_specs.append((cmp_posix, self._host(cmp_posix), False))
 
+        cache_targets = self._find_plugin_cache_targets(manifest)
+        stale_tmp_paths = frozenset(
+            host_p for _posix, host_p, is_dir in cache_targets if not is_dir
+        )
+
         data_bytes = 0
         data_paths: list[str] = []
         for posix_p, host_p, exclude_cache in data_specs:
@@ -2063,12 +2077,11 @@ class HubInstaller:
             sz, trunc = self._measure_safe_tree(
                 host_p,
                 exclude_names={"cache"} if exclude_cache else frozenset(),
-                exclude_suffixes=(".tmp",) if exclude_cache else (),
+                exclude_paths=stale_tmp_paths if exclude_cache else frozenset(),
             )
             data_bytes += sz
             truncated = truncated or trunc
 
-        cache_targets = self._find_plugin_cache_targets(manifest)
         cache_bytes = 0
         cache_paths: list[str] = []
         for posix_p, host_p, _is_dir in cache_targets:
@@ -2196,19 +2209,38 @@ class HubInstaller:
                 status_code=400,
             )
         _, manifest = states[package_id]
-        targets = self._find_plugin_cache_targets(manifest)
-        verified_targets: list[tuple[str, Path, bool, int]] = []
-        for posix_p, host_p, is_dir in targets:
+        now = time.time()
+        targets = self._find_plugin_cache_targets(manifest, now=now)
+        verified_targets: list[tuple[str, Path, bool]] = []
+        for posix_p, _host_p, is_dir in targets:
             safe_host = self._verify_safe_clean_target(posix_p)
-            sz, _ = self._measure_safe_tree(safe_host)
-            verified_targets.append((posix_p, safe_host, is_dir, sz))
+            verified_targets.append((posix_p, safe_host, is_dir))
 
         freed = 0
         removed_posix: list[str] = []
-        for posix_p, safe_host, _is_dir, sz in verified_targets:
-            if safe_host.is_symlink() or not safe_host.exists():
+        for posix_p, safe_host, is_dir in verified_targets:
+            try:
+                st = os.lstat(safe_host)
+            except FileNotFoundError:
                 continue
-            _remove_path(safe_host)
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if not is_dir and posix_p.endswith(".tmp"):
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_mtime > time.time() - STALE_TMP_MIN_AGE_SEC:
+                    continue
+                sz = int(st.st_size)
+                try:
+                    safe_host.unlink()
+                except FileNotFoundError:
+                    continue
+            else:
+                sz, _ = self._measure_safe_tree(safe_host)
+                try:
+                    _remove_path(safe_host)
+                except FileNotFoundError:
+                    continue
             freed += sz
             removed_posix.append(posix_p)
 
