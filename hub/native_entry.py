@@ -864,7 +864,20 @@ def install(user_id: str, root: Path, catalog: Path) -> None:
     proj_file = base / 'native-projections.json'
     if proj_file.is_symlink():
         raise RuntimeError(f'Refusing symlink native projections file: {proj_file}')
-    if not proj_file.exists():
+    state_dir = base / 'state'
+    if state_dir.is_symlink():
+        raise RuntimeError(f'Refusing symlink Hub state directory: {state_dir}')
+    if state_dir.is_dir():
+        from .installer import HubInstaller
+
+        HubInstaller(
+            catalog_dir=catalog_dst,
+            public_key=catalog_dst / 'repository-public.pem',
+            user_id=user_id,
+            root=root,
+            execute_system=False,
+        ).sync_native_projections()
+    elif not proj_file.exists():
         atomic_write_json(proj_file, {}, mode=0o644)
     atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'], mode=0o644)
     for name in ('native-api.cgi', 'native-page.cgi'):

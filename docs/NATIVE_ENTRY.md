@@ -45,7 +45,7 @@
 | `/data/plugin/www/icon/pluginhub.icon` 与各投影插件 `<iconName>` | 原生入口 PNG 图标（按 manifest `paths.iconName` 放置并在恢复时自动补齐） |
 | `/etc/cron.d/xiaomi-plugin-hub-restore` 与 `/data/plugin/plugin-hub/boot-restore.sh` | 开机自动恢复入口与脚本 |
 
-> **撤下边界说明**：以下命令**仅用于撤下 Hub 原生入口、`native-projections.json` 投影列表及相关接入资源，不等同于完整卸载本项目或卸载全部业务插件**，也不会清理全部认证材料或删除全部运行数据。当设备仍存在受管插件安装状态记录时，`/etc/systemd/system/xiaomi-plugin-hub-restore.service` 将被保留；完整卸载、数据保留与配置清理遵循独立的生命周期契约（见 [部署与回退计划](DEPLOYMENT.md) 与 [项目路线图](ROADMAP.md)）。
+> **撤下边界说明**：以下命令**仅用于撤下 Hub 原生入口、`native-projections.json` 投影列表及相关接入资源，不等同于完整卸载本项目或卸载全部业务插件**，也不会清理全部认证材料或删除全部运行数据。各受管插件状态文件（`state/<id>.json`）中保存的 `nativeProjected` 固定状态会一并保留；当设备仍存在受管插件安装状态记录时，`/etc/systemd/system/xiaomi-plugin-hub-restore.service` 将被保留，且后续重新执行 `python3 -m hub.native_entry --user-id <uid> --catalog <dir>` 重装 Hub 入口时会自动从既有受管状态重新同步 `native-projections.json`（并补齐缺失图标），无需等待下次开机恢复；完整卸载、数据保留与配置清理遵循独立的生命周期契约（见 [部署与回退计划](DEPLOYMENT.md) 与 [项目路线图](ROADMAP.md)）。
 
 撤下操作仅作用于本项目专属接入资源，不回写或改写任何官方 `.list` 文件：
 

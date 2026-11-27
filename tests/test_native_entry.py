@@ -805,6 +805,66 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertTrue(inst.restore_managed()["ok"])
             self.assertFalse(any("/usr/sbin/iptables" in c.args[0][0] for c in mock_pub.call_args_list))
 
+    def test_reinstall_after_withdraw_rebuilds_native_projections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_root = root / "nas"
+            catalog = root / "catalog"
+            (catalog / "icons").mkdir(parents=True)
+            (catalog / "catalog.json").write_text("{}", encoding="utf-8")
+            (catalog / "repository-public.pem").write_text("dummy", encoding="utf-8")
+            (catalog / "icons" / "devicemanager.png").write_bytes(b"\x89PNG\r\n\x1a\nICON")
+
+            install("u10001", nas_root, catalog)
+            inst = HubInstaller(
+                catalog_dir=catalog,
+                public_key=catalog / "repository-public.pem",
+                user_id="u10001",
+                root=nas_root,
+                execute_system=False,
+            )
+            state_file = inst.state_dir / "devicemanager.json"
+            state_file.write_text(
+                json.dumps({
+                    "managed": True,
+                    "userId": "u10001",
+                    "manifest": {
+                        "schemaVersion": 1, "id": "devicemanager", "name": "Device Manager", "version": "1.0.0",
+                        "pluginId": 9001, "port": 18991, "service": "xiaomi-device-manager.service",
+                        "nginx": "xiaomi-device-manager.conf", "healthPath": "/api/health", "firstPartySocketBridge": True,
+                        "paths": {"releaseRoot": "/data/plugin/xiaomi-device-manager", "uiKey": "devicemanager", "iconName": "devicemanager.icon"},
+                        "registry": {"info": {"name": "Device Manager", "version": "1.0.0"}},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            inst.set_native_projection("devicemanager", enabled=True)
+            proj_path = nas_root / "data/plugin/plugin-hub/native-projections.json"
+            icon_path = nas_root / "data/plugin/www/icon/devicemanager.icon"
+            self.assertIn("xmhub_devicemanager", json.loads(proj_path.read_text(encoding="utf-8")))
+            self.assertTrue(icon_path.is_file())
+
+            withdraw(nas_root)
+            self.assertFalse(proj_path.exists())
+            self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["nativeProjected"])
+            icon_path.unlink()
+
+            install("u10001", nas_root, catalog)
+            rebuilt = json.loads(proj_path.read_text(encoding="utf-8"))
+            self.assertIn("xmhub_devicemanager", rebuilt)
+            self.assertEqual(rebuilt["xmhub_devicemanager"]["icon"], "/icon/devicemanager.icon")
+            self.assertEqual(icon_path.read_bytes(), b"\x89PNG\r\n\x1a\nICON")
+
+            orig_is_symlink = Path.is_symlink
+            with patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda s: True if s == inst.state_dir else orig_is_symlink(s),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Refusing symlink Hub state directory"):
+                    install("u10001", nas_root, catalog)
+
 
 if __name__ == "__main__":
     unittest.main()
