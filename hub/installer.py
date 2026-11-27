@@ -407,6 +407,12 @@ def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
     return manifest.get("firstPartySocketBridge") is True
 
 
+def _is_native_projection_supported(manifest: dict[str, Any]) -> bool:
+    """Return True when a managed plugin manifest supports first-party native entry projection."""
+    plugin_id = str(manifest.get("id") or "")
+    return bool(plugin_projection_key(plugin_id) and _is_first_party_socket_bridge(manifest))
+
+
 VALID_CLEAN_MODES = ("none", "config", "all")
 
 
@@ -1745,12 +1751,10 @@ class HubInstaller:
             raise HubError(f"Refusing symlink native projections file: {self.native_projections_file}")
         projections: dict[str, Any] = {}
         for plugin_id, (state, manifest) in self._load_valid_managed_states().items():
-            if not _is_first_party_socket_bridge(manifest):
+            proj_key = plugin_projection_key(plugin_id)
+            if not _is_native_projection_supported(manifest) or not proj_key:
                 continue
             if state.get("nativeProjected") is not True:
-                continue
-            proj_key = plugin_projection_key(plugin_id)
-            if not proj_key:
                 continue
             self._ensure_plugin_icon_present(manifest)
             projections[proj_key] = build_plugin_projection_descriptor(manifest)
@@ -1762,7 +1766,7 @@ class HubInstaller:
         out: dict[str, dict[str, Any]] = {}
         for plugin_id, (state, manifest) in self._load_valid_managed_states().items():
             proj_key = plugin_projection_key(plugin_id)
-            supported = bool(proj_key and _is_first_party_socket_bridge(manifest))
+            supported = _is_native_projection_supported(manifest)
             projected = bool(supported and state.get("nativeProjected") is True)
             out[plugin_id] = {
                 "id": plugin_id,
@@ -1808,7 +1812,7 @@ class HubInstaller:
                 status_code=404,
             )
         proj_key = plugin_projection_key(package_id)
-        if not proj_key or not _is_first_party_socket_bridge(manifest):
+        if not _is_native_projection_supported(manifest) or not proj_key:
             raise HubError(
                 f"插件 {package_id} 暂不支持独立原生入口投影",
                 code="NATIVE_PROJECTION_UNSUPPORTED",
@@ -2333,9 +2337,7 @@ class HubInstaller:
             proj_available = bool(
                 pkg["managed"]
                 and state_entry is not None
-                and bridge_active
-                and bool(proj_key)
-                and pkg["status"] != "entry_missing"
+                and _is_native_projection_supported(state_entry[1])
             )
             proj_enabled = bool(proj_available and state_entry is not None and state_entry[0].get("nativeProjected") is True)
             raw_inst_at = state_entry[0].get("installedAt") if state_entry else None

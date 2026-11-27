@@ -1092,6 +1092,29 @@ class HubInstallerTest(unittest.TestCase):
                     inst.set_native_projection("webdav", enabled=True)
                 self.assertEqual(ctx_proj.exception.code, "PLUGIN_NOT_INSTALLED")
 
+            with self.subTest("entry_missing_projection_consistency"):
+                self.assertFalse(inst.community_only)
+                inst.registry.remove_plugin("dockerctl")
+                dk_em = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+                self.assertEqual(dk_em["status"], "entry_missing")
+                self.assertIsNone(dk_em["entryUrl"])
+                self.assertTrue(dk_em["nativeProjectionAvailable"])
+                self.assertTrue(inst.list_native_projections()["dockerctl"]["supported"])
+
+                res_em = inst.set_native_projection("dockerctl", enabled=True)
+                self.assertEqual((res_em["ok"], res_em["nativeProjected"], res_em["nativeProjectionKey"]), (True, True, "xmhub_dockerctl"))
+                dk_em_after = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+                self.assertEqual(
+                    (dk_em_after["status"], dk_em_after["entryUrl"], dk_em_after["nativeProjectionAvailable"], dk_em_after["nativeProjected"], dk_em_after["nativeProjectionKey"]),
+                    ("entry_missing", None, True, True, "xmhub_dockerctl"),
+                )
+                dk_info_em = inst.plugin_info("dockerctl")
+                self.assertEqual(
+                    (dk_info_em["status"], dk_info_em["nativeProjectionAvailable"], dk_info_em["nativeProjected"], dk_info_em["nativeProjectionKey"]),
+                    ("entry_missing", True, True, "xmhub_dockerctl"),
+                )
+                self.assertIn("xmhub_dockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()
