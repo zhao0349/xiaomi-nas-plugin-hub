@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from hub import native_entry
 from hub.installer import HubInstaller
 from hub.native_entry import page_request
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
+from hub.services import pcbackup_service
 from hub.services.cloudsync_service import _collect_local_regular_files
 from hub.services.pcbackup_service import (
     PcBackupBackend,
@@ -1107,6 +1109,12 @@ class PcBackupBackendTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_companion_route_allowlist_parity_with_native_entry(self) -> None:
+        self.assertEqual(
+            native_entry.PCBACKUP_COMPANION_ALLOWED_ROUTES,
+            pcbackup_service.PCBACKUP_COMPANION_ALLOWED_ROUTES,
+        )
 
 
 if __name__ == "__main__":

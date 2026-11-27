@@ -429,7 +429,7 @@ class CompanionAppWindow:
             hint = (
                 "请从小米 NAS Hub Web 重新生成一次性配对串完成绑定。"
                 if conn == "revoked"
-                else "出于防中间人安全策略，伴侣端已阻断后续请求且未发送令牌；若你在 NAS 上主动更换了局域网证书，请重新配对。"
+                else "出于防中间人安全策略，伴侣端已阻断后续请求且未发送令牌；若你在 NAS 上主动更换了局域网证书，请在 Hub Web 中吊销旧设备并重新生成配对串完成绑定。"
             )
             self.alert_var.set(f"{detail}\n{hint}")
             if not self.alert_frame.winfo_ismapped():
