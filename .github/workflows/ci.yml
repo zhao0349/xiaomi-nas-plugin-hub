@@ -195,7 +195,8 @@ jobs:
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install -r companion/pcbackup/requirements-build.txt
 
       - name: Run companion unit and live TLS E2E tests on Windows
-        run: & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
+        run: |
+          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
 
       - name: Build and sign Windows x64 PyInstaller --onedir portable ZIP (CI ephemeral test key)
         run: |
