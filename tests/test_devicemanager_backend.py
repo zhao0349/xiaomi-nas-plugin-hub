@@ -409,7 +409,12 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     observed = json.load(r)
                     self.assertTrue(observed["ok"])
                     self.assertIsInstance(observed["sampledAtMs"], int)
-                    self.assertEqual(observed["ups"], backend.ups.snapshot())
+                    first_sample = observed["ups"]
+                    later_sample = backend.ups.snapshot()
+                    first_age = first_sample.pop("sampleAgeMs")
+                    later_age = later_sample.pop("sampleAgeMs")
+                    self.assertEqual(first_sample, later_sample)
+                    self.assertGreaterEqual(later_age, first_age)
 
                 with open_url(Request(f"{base}/api/live", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r:
                     self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
