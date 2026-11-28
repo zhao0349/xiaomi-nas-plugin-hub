@@ -135,7 +135,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       if (!ctx) {
         return false;
       }
-      const request = ++statusRequest.current;
+      // A background task read must never supersede a manual refresh or a mutation readback.
+      const request = opts?.tasksOnly ? statusRequest.current : ++statusRequest.current;
       if (!opts?.tasksOnly) setLoadingStatus(true);
       try {
         const res = await workbenchApiGet<{
