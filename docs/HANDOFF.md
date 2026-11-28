@@ -45,7 +45,7 @@
 
 下载器的公开任务在引擎报错时返回 `status="error"`、`category="stopped"`、`downloadSpeedText="0 B/s"`，`errorMessage` 与 `etaText` 同为“下载引擎异常”或“文件缺失”。正常状态的 `errorMessage` 为空字符串。重试与删除分别向 `POST /api/tasks/action` 发送 `{taskId,action:"resume"}` 和 `{taskId,action:"delete"}`。
 
-WebDAV 用 `POST /api/connections` 提交 `{id?,name,url,username,password}`。编辑带原 ID，响应为 `{ok:true,connection:{id,name,url,username,hasPassword}}`。存在已存密码时，同来源（协议、主机、有效端口）且同用户名允许留空保留；来源或用户名变更时留空返回 400 `CREDENTIALS_REENTRY_REQUIRED`。原 ID 不存在返回 404 `CONNECTION_NOT_FOUND`。
+WebDAV 用 `POST /api/connections` 提交 `{id?,name,url,username,password}`。编辑带原 ID，响应为 `{ok:true,connection:{id,name,url,username,hasPassword}}`。同来源（协议、主机、有效端口）且同用户名时，留空保留原密码。跨来源时，只要原连接有密码或本次用户名非空，就须重输密码；同来源改用户名且原连接有密码时也须重输。应填而留空返回 400 `CREDENTIALS_REENTRY_REQUIRED`，原 ID 不存在返回 404 `CONNECTION_NOT_FOUND`。
 
 ## 3. 下一步行动
 
