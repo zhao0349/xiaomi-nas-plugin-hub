@@ -308,7 +308,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         }
         const dirs = Array.isArray(res.data.directories) ? res.data.directories : [];
         setNasDirectories(dirs);
-        setNasTargetPath((prev) => (prev.trim() ? prev : (dirs[0] ?? '')));
         setActionError(null);
         if (opts?.clearNotice !== false) {
           setNotice(null);

@@ -128,6 +128,7 @@ jobs:
           test -s "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem"
           test -x "${NAS_ROOT}/data/plugin/plugin-hub/current/scripts/deploy.sh"
 
+          cd "${NAS_ROOT}/data/plugin/plugin-hub/current"
           for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
             python3 -m hub.cli \
               --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
@@ -175,6 +176,20 @@ jobs:
             --no-system \
             diagnostics --output "${WORK_DIR}/diagnostics.json"
           python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 1; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert len(d["plugins"]["packages"]) == 8' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
+
+          # Only the test client is staged from source. Both NAS services run from the repaired installation.
+          cd "${WORK_DIR}"
+          mkdir -p client-src "${NAS_ROOT}/nas/pool0"
+          cp -R "${GITHUB_WORKSPACE}/companion" client-src/
+          cp client-src/companion/pcbackup/cli_entry.py client-src/__main__.py
+          python3 -m zipapp client-src -o companion.pyz
+          # Supply firmware mount points without changing the runner's /run or starting host units.
+          sudo unshare --mount --propagation private sh -eu -c '
+            mount -t tmpfs -o "uid=$SUDO_UID,gid=$SUDO_GID,mode=0755" tmpfs /run
+            mount -t tmpfs -o "uid=$SUDO_UID,gid=$SUDO_GID,mode=0755" tmpfs "$1/nas/pool0"
+            exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+              "$2" -B "$3" --nas-root "$1" --companion "$PWD/companion.pyz"
+          ' sh "${NAS_ROOT}" "$(command -v python3)" "${GITHUB_WORKSPACE}/scripts/e2e_installed_pcbackup.py"
 
   windows-companion-e2e:
     name: Windows Companion PyInstaller Build & .exe E2E

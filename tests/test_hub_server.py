@@ -668,7 +668,7 @@ class HubServerTest(unittest.TestCase):
                         st_r, doc_r, _ = json_request(urllib.request.urlopen, f"{base}{read_ep}", headers={**mtls, sess_hdr: sess})
                         self.assertEqual((st_r, doc_r["ok"]), (200, True))
                         self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess})[0], 403)
-                        self.assertIn(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess, "X-CSRF-Token": csrf})[0], (200, 400))
+                        self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess, "X-CSRF-Token": csrf})[0], 400, pid)
                 finally:
                     for _, s, _, _, _ in servers:
                         s.shutdown(); s.server_close()
@@ -698,7 +698,17 @@ class HubServerTest(unittest.TestCase):
                                         l_html = r_app.read().decode("utf-8")
                                         c_cookie = f"{hub_cookie}; {r_app.headers['Set-Cookie'].split(';', 1)[0]}"
                                         c_csrf = re.search(r'name="csrf-token" content="([^"]+)"', l_html).group(1)  # type: ignore[union-attr]
-                                    self.assertIn(json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}{app}/api/{writes[pid]}", {}, headers={"Cookie": c_cookie, "X-CSRF-Token": c_csrf})[0], (200, 400))
+                                    api = f"http://127.0.0.1:{mport}{app}/api"
+                                    headers = {"Cookie": c_cookie, "X-CSRF-Token": c_csrf}
+                                    self.assertEqual(json_request(urllib.request.urlopen, f"{api}/{writes[pid]}", {}, headers=headers)[0], 400, pid)
+                                    if pid == "webdav":
+                                        status, before, _ = json_request(urllib.request.urlopen, f"{api}/status", headers=headers)
+                                        self.assertEqual(status, 200)
+                                        enabled = not before["settings"]["httpsEnabled"]
+                                        status, changed, _ = json_request(urllib.request.urlopen, f"{api}/settings", {"httpsEnabled": enabled}, headers=headers)
+                                        self.assertEqual((status, changed["settings"]["httpsEnabled"]), (200, enabled))
+                                        status, after, _ = json_request(urllib.request.urlopen, f"{api}/status", headers=headers)
+                                        self.assertEqual((status, after["settings"]["httpsEnabled"]), (200, enabled))
                                     self.assertEqual(page_request({"USER": "u10001", "REQUEST_URI": f"{app}/api/{writes[pid]}", "REQUEST_METHOD": "POST", "HTTP_COOKIE": c_cookie, "HTTP_X_CSRF_TOKEN": c_csrf, "CONTENT_LENGTH": "2"}, io.BytesIO(b"{}"), access, inst.state_dir, nas_root=inst.root)[0], 401)
                         finally:
                             market.shutdown()

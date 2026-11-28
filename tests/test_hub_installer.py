@@ -681,10 +681,14 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual(hub_cli.main([*base_argv, "uninstall", "dockerctl", "--clean-all"]), 0)
             self.assertEqual(json.loads(buf.getvalue())["cleanMode"], "all")
 
-    def test_clean_mode_http_api_confirm_gate(self) -> None:
+    def test_clean_mode_http_api_confirm_gate_and_engine_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             http_root = Path(tmp) / "http-nas"
-            srv = HubWebServer(("127.0.0.1", 0), installer=HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=http_root, execute_system=False), admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
+            installer = HubInstaller(
+                self._full_catalog_dir, self._full_pub_key, "u10001", root=http_root, execute_system=False,
+                engine_container_checker=lambda pid: (pid == "qbittorrent", "The managed qBittorrent container exists"),
+            )
+            srv = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 base_url = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -708,6 +712,12 @@ class HubInstallerTest(unittest.TestCase):
                 st, b, _ = json_request(open_fn, f"{base_url}/api/uninstall", {"id": "dockerctl", "cleanMode": "all", "confirmClean": True}, headers=hdrs)
                 self.assertEqual((st, b["ok"], b["cleanMode"]), (200, True, "all"))
                 self.assertFalse((http_root / "data/plugin/dockerctl/bin").exists())
+
+                installer.install("qbittorrent")
+                for action in ("install", "uninstall"):
+                    with self.subTest(action=action):
+                        st, b, _ = json_request(open_fn, f"{base_url}/api/{action}", {"id": "qbittorrent", "cleanMode": "config", "confirmClean": True}, headers=hdrs)
+                        self.assertEqual((st, b.get("errorCode")), (409, "ENGINE_CONTAINER_EXISTS"))
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -896,33 +906,6 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertIn(["systemctl", "restart", "motrix-web-proxy.service"], install_cmds)
                 self.assertEqual(mx_state.read_text(encoding="utf-8"), '{"ok":true}')
                 self.assertEqual(mx_conf.read_text(encoding="utf-8"), "rpc-secret=x\n")
-
-            with self.subTest("http_api_returns_409_engine_container_exists"):
-                http_root = work / "http-dl-nas"
-                container_present[0] = True
-                dl_inst = HubInstaller(
-                    self._full_catalog_dir,
-                    self._full_pub_key,
-                    "u10001",
-                    root=http_root,
-                    execute_system=False,
-                    engine_container_checker=lambda pid: (True, f"容器 xiaomi-hub-{pid} 仍存在"),
-                )
-                dl_inst.install("qbittorrent")
-                srv = HubWebServer(("127.0.0.1", 0), installer=dl_inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
-                try:
-                    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
-                    opener = http.cookiejar.CookieJar()
-                    open_fn = __import__("urllib.request").request.build_opener(__import__("urllib.request").request.HTTPCookieProcessor(opener)).open
-                    _, auth, _ = json_request(open_fn, f"{base_url}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
-                    hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
-                    for ep in ("/api/uninstall", "/api/install"):
-                        st, b, _ = json_request(open_fn, f"{base_url}{ep}", {"id": "qbittorrent", "cleanMode": "config", "confirmClean": True}, headers=hdrs)
-                        self.assertEqual((st, b.get("errorCode")), (409, "ENGINE_CONTAINER_EXISTS"))
-                finally:
-                    srv.shutdown()
-                    srv.server_close()
 
     def test_native_projection_lifecycle_plugin_info_storage_and_clear_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

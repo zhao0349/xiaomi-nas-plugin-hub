@@ -48,6 +48,7 @@
    - 对宿主级模式允许的数据池外普通宿主机路径，**严禁代用户自动 `mkdir`**，且审计器会将其统一改写为长语法对象并强制锁定 `bind.create_host_path: false`（同时拒绝显式配置 `bind.create_host_path: true`），防止容器引擎在数据池外自动建目录。
 3. **保护原厂数据池权限结构**：自动创建的常规绑定目录锚定于 `/nas/pool0/<owner>/data` 既有属主、属组与权限结构。数据池内的绑定挂载也遵守显式的 `bind.create_host_path: false`。会传播挂载事件或更改宿主文件 SELinux 标签的选项须由机主确认。
 4. **CLI 执行与环境变量隔离**：调用 Docker / Compose CLI 全程采用参数数组执行（禁止 shell 拼接），并剥离宿主机与服务进程中的敏感环境变量与 `DOCKER_CLI_PLUGINS_EXTRA_DIRS`。
+5. **机主直接管理卷与网络**：已认证的机主可创建普通命名卷和 bridge 网络。建卷只接受名称；建网可指定 IPv4 子网、该子网中的网关及 `internal`。服务仅调用 Docker CLI，不执行宿主防火墙或 NAT 命令。删除操作按目标检查运行中和已停止的容器；被占用的资源不能删除，`miot_central` 使用的卷与网络在两种模式下均受保护。Docker 内置网络、Swarm ingress / `docker_gwbridge` 和 NAS 的 `miot_internal` 也受保护。普通用户创建的 `internal` 网络仍按实际占用判断。卸载和两档清理均保留用户卷与网络。
 
 ### 2.2 普通编排模式的容器隔离基线（当前已实现）
 

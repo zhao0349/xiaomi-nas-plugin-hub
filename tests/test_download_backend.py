@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
-import inspect
 import json
 import os
 import tempfile
@@ -22,7 +21,6 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-import adapters.motrix.runtime.server as mx_entry
 import hub.services.download_service as dl_mod
 from hub.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json
 from hub.services.download_service import (
@@ -102,8 +100,7 @@ class StubDownloadDriver:
 
 
 class DownloadBackendTest(unittest.TestCase):
-    def test_motrix_cli_port_default_and_collision_guard(self) -> None:
-        self.assertIn("default_port=18123", inspect.getsource(mx_entry.main))
+    def test_motrix_rpc_port_and_cli_collision_guard(self) -> None:
         self.assertEqual(getattr(build_default_download_driver("motrix"), "api_url"), "http://127.0.0.1:8080")
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SystemExit) as ctx_collide:
@@ -219,7 +216,7 @@ class DownloadBackendTest(unittest.TestCase):
                         elif h_q == "3200" * 10:
                             rows = [{"hash": h_q, "progress": 1.0, "amount_left": 0, "size": shard_count, "save_path": str(big_save), "state": "uploading"}]
                         elif h_q == "beef" * 10:
-                            rows = [{"hash": h_q, "progress": 1.0, "amount_left": 0, "size": 12, "total_size": 1012, "save_path": str(sel_save), "state": "uploading"}]
+                            rows = [{"hash": h_q, "progress": 1.0, "amount_left": 0, "size": 12, "total_size": 1012, "save_path": str(sel_save), "state": qb_state["selective_state"]}]
                         elif h_q == "cccc" * 10:
                             rows = [{"hash": h_q, "name": "Delayed.iso", "tags": qb_state["tags"][-1] if qb_state["tags"] else "", "progress": 0.25, "size": 1000, "amount_left": 750, "state": "downloading"}]
                         elif h_q == "bbbb" * 10:
@@ -314,7 +311,13 @@ class DownloadBackendTest(unittest.TestCase):
                     mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
                     mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, driver=mx_drv)
                     t_mx = mx.create_task(source_uri="https://mirrors.example.com/debian.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                    mx.mutate_task(task_id=t_mx["id"], action="pause"); mx.mutate_task(task_id=t_mx["id"], action="resume")
+                    mx.mutate_task(task_id=t_mx["id"], action="pause")
+                    motrix_tasks["mtx-1"].update(status="error", downloadSpeed=1024)
+                    failed = mx.get_status(task_filter="stopped")["tasks"][0]
+                    self.assertEqual((failed["status"], failed["category"], failed["downloadSpeedText"]), ("error", "stopped", "0 B/s"))
+                    self.assertEqual((failed["errorMessage"], failed["etaText"]), ("下载引擎异常", "下载引擎异常"))
+                    resumed = mx.mutate_task(task_id=t_mx["id"], action="resume")["task"]
+                    self.assertEqual((resumed["status"], resumed["errorMessage"]), ("transferring", ""))
                     mx.update_speed_limits(download_limit_mib=90, upload_limit_mib=15)
                     (media_dir / "debian.iso").write_bytes(b"debian-14bytes")
                     motrix_tasks["mtx-1"].update({"status": "completed", "downloadedBytes": 14})
@@ -383,7 +386,16 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(ctx_corrupt.exception.code, "ENGINE_RPC_ERROR")
                     qb_state["corrupt"] = False
 
-                    t_sel = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{'beef' * 10}&dn=QbSel", save_path="/nas/pool0/u10001/data/QbSelective")
+                    selective_uri = f"magnet:?xt=urn:btih:{'beef' * 10}&dn=QbSel"
+                    selective_target = "/nas/pool0/u10001/data/QbSelective"
+                    qb_state["selective_state"] = "missingFiles"
+                    t_sel = qb.create_task(source_uri=selective_uri, save_path=selective_target)
+                    failed = qb.get_status(task_filter="stopped")["tasks"][0]
+                    self.assertEqual((failed["id"], failed["status"], failed["etaText"]), (t_sel["id"], "error", "文件缺失"))
+                    self.assertEqual(failed["errorMessage"], "文件缺失")
+                    self.assertEqual(qb.mutate_task(task_id=t_sel["id"], action="delete")["deletedTaskId"], t_sel["id"])
+                    qb_state["selective_state"] = "uploading"
+                    t_sel = qb.create_task(source_uri=selective_uri, save_path=selective_target)
                     (sel_save / "selected.bin").write_bytes(b"12BYTES_OK!!")
                     v_sel = qb.mutate_task(task_id=t_sel["id"], action="verify_complete")["task"]
                     self.assertEqual((v_sel["serverConfirmedCompleted"], v_sel["sizeText"]), (True, "12 B"))

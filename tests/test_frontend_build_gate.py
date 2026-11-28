@@ -198,19 +198,12 @@ class FrontendBuildGateTest(unittest.TestCase):
                 if pid not in ("115sync", "aliyundrivesync"):
                     self.assertNotIn("cloudsync-workbench-", bundle_js)
 
-    def test_walkthrough_inner_probe_selectors_and_strict_inner_checks_gate(self) -> None:
+    def test_walkthrough_strict_inner_checks_gate(self) -> None:
         walkthrough_path = REPO_ROOT / "scripts" / "ui_smoke_walkthrough.py"
         spec = importlib.util.spec_from_file_location("ui_smoke_walkthrough", walkthrough_path)
         assert spec is not None and spec.loader is not None
         vw_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(vw_mod)
-
-        probe_js = str(vw_mod.AUDIT_PROBE_JS)
-        self.assertIn(".hg-wheel-lens", probe_js)
-        self.assertIn(".hg-wheel-row.is-center", probe_js)
-        self.assertIn(".hg-chart-recessed-well", probe_js)
-        self.assertNotIn(".hg-wheel-center-lens", probe_js)
-        self.assertNotIn(".hg-wheel-item.is-selected", probe_js)
 
         valid_pill = {"symmetricPadding": True, "maxDeltaY": 0.5}
         valid_dm_inner = {

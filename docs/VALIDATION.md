@@ -64,7 +64,7 @@
 | 注册与原生入口 | 保留未知和官方条目；ID 冲突明确失败；涉及并发时验证共享写入协调；独立原生入口变更须在 RP05 实机核验                                          |
 | 生命周期       | 安装、升级、卸载；默认保留配置与用户数据；显式 `--clean-config` / `--clean-all`（含卸载交互与失败回滚恢复、符号链接拒绝）且始终保留用户业务数据；已卸载插件不被恢复服务重新装回 |
 | 安全与权限     | 认证、CSRF、路径/资源边界与高影响操作确认回归；涉及读写数据池的服务权限变更，须核对 RP05 原厂属主权限与 SMB/小米 App 兼容性                  |
-| PC 备份        | 小目录首次、增量、部分提交与中断继续；服务端（`tests/test_pcbackup_backend.py`）、伴侣单元/TLS E2E（`tests/test_pcbackup_companion.py`）、`verify_pcbackup_companion.py` 与 Windows CI 独立 `.exe` 同步/断点续传/MITM 零泄露/联接点/SQLite 损坏自愈实测（`scripts/e2e_pcbackup_windows_exe.py`）；严格区分开发机/CI 等效发行验证、面向普通用户的正式签名分发与 RP05/Windows 实机桌面验收，未交付正式分发通道前不得宣称普通用户全端完整闭环 |
+| PC 备份 | Linux 锁定上游签名包安装与 repair 后，运行 `scripts/e2e_installed_pcbackup.py`：浏览器登录已安装 Hub，打开 PC 工作台，显式选择两个独立目录创建任务，伴侣实际同步文件；逐字节核验、刷新见完成、默认卸载后保留备份。该场景使用隔离挂载点、真实 Unix Socket 与 LAN TLS，以及独立 Linux 测试客户端。Windows 另用 `scripts/e2e_pcbackup_windows_exe.py` 验证签名便携包、断点续传、证书固定、联接点与 SQLite 恢复。保留服务端/伴侣对增量、部分提交和中断继续的保护；正式签名分发、RP05 与 Windows 桌面人工验收分别记录。 |
 | 下载           | 单个真实任务、暂停继续、正确落盘；不以接口 200 代替下载成功                                                                                  |
 | WebDAV / 云盘  | 测试目录上传下载、权限及既定覆盖规则；在具备真实授权账户/外部服务端条件时实机验收，否则明确标记待验证                                        |
 | 界面与前端     | `npm run typecheck && npm run test:unit && npm run build` 与 `tests/test_frontend_build_gate.py`；实际目标客户端主要流程，涉及适配时检查窄屏；核验核心用户交互路径真实接通与后端真实状态表达（加载/空态/运行中/成功/失败/不可用等实际存在的状态），不以构建通过、静态假数据或截图代替前后端联调 |

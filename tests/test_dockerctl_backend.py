@@ -87,6 +87,124 @@ def _http_post_json(url: str, payload: dict[str, Any], hdrs: dict[str, str]) -> 
 
 
 class DockerCtlBackendTest(unittest.TestCase):
+    def test_storage_topology_http_lifecycle_and_container_ownership(self) -> None:
+        core_volume = "7" * 64
+        volumes = {name: {"Name": name, "Driver": "local", "Scope": "local", "Mountpoint": "/vol/" + name,
+                          "CreatedAt": "2026-01-01T00:00:00Z", "Labels": {"app": "demo,a=b"}}
+                   for name in (core_volume, "media")}
+        networks = {str(i) * 64: {"Id": str(i) * 64, "Name": name, "Driver": "bridge", "Scope": "local"}
+                    for i, name in enumerate(("bridge", "core-net", "media-net", "miot_internal"), start=1)}
+        rows = [
+            {"ID": "a" * 64, "Names": "/core-alias,/miot_central", "State": "running"},
+            {"ID": "b" * 64, "Names": "player", "State": "exited"},
+        ]
+        calls: list[list[str]] = []
+
+        def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+            args = argv[1:]
+            calls.append(args)
+            if args[0] == "ps":
+                return 0, "\n".join(map(json.dumps, rows)), ""
+            if args[:2] == ["container", "inspect"]:
+                detail = [
+                    {"id": rows[0]["ID"], "mounts": [{"Type": "volume", "Name": core_volume}],
+                     "networks": {"core-net": {"NetworkID": "2" * 64}}},
+                    {"id": rows[1]["ID"], "mounts": [{"Type": "volume", "Name": "media"}],
+                     "networks": {"media-net": {"NetworkID": ""}}},
+                ]
+                return 0, "\n".join(map(json.dumps, detail)), ""
+            if args[0] not in ("volume", "network"):
+                return 0, "", ""
+            objects = volumes if args[0] == "volume" else networks
+            if args[1] == "ls":
+                refs = [v["Name"] for v in objects.values()] if "--format" in args else list(objects)
+                return 0, "\n".join(refs), ""
+            if args[1] == "inspect":
+                return 0, json.dumps([objects[ref] for ref in args[3:]]), ""
+            if args[1] == "create":
+                if args[0] == "volume":
+                    objects[args[-1]] = {"Name": args[-1], "Driver": "local"}
+                    return 0, args[-1], ""
+                nid = "e" * 64
+                objects[nid] = {"Name": args[-1], "Id": nid, "Driver": "bridge", "Internal": "--internal" in args,
+                                "IPAM": {"Config": [{"Subnet": args[args.index("--subnet") + 1],
+                                                     "Gateway": args[args.index("--gateway") + 1]}]}}
+                return 0, nid, ""
+            self.assertEqual(args[1:3], ["rm", "--"])
+            del objects[args[-1]]
+            return 0, args[-1], ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose", pool_mount=root, cmd_runner=runner)
+            ui = root / "ui"
+            ui.mkdir()
+            (ui / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+            with DockerCtlHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui, trusted_proxy=True) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    tokens = _bootstrap_http_tokens(server.server_port)
+                    base = tokens["base"]
+                    headers = {"X-Dockerctl-Session": tokens["sess"], "X-CSRF-Token": tokens["csrf"]}
+
+                    def get(path: str) -> dict[str, Any]:
+                        with _NO_PROXY_OPEN(urllib.request.Request(base + "/api/" + path, headers=headers), timeout=5) as resp:
+                            return json.load(resp)
+
+                    def post(path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                        return _http_post_json(base + "/api/" + path, body, headers)
+
+                    overview = get("overview")
+                    self.assertEqual(sum(cmd[0] == "ps" for cmd in calls), 1)
+                    self.assertEqual(overview["volumes"], get("volumes")["volumes"])
+                    self.assertEqual(overview["networks"], get("networks")["networks"])
+                    self.assertEqual(overview["volumes"][0], {
+                        "name": core_volume, "driver": "local", "scope": "local", "mountpoint": "/vol/" + core_volume,
+                        "createdAt": "2026-01-01T00:00:00Z", "labels": {"app": "demo,a=b"}, "inUse": True,
+                        "protected": True, "protectedReason": "原厂容器 miot_central 使用此卷", "containers": ["core-alias"],
+                    })
+                    no_csrf, _ = _http_post_json(base + "/api/volumes/create", {"name": "scratch"},
+                                                  {"X-Dockerctl-Session": headers["X-Dockerctl-Session"]})
+                    self.assertEqual(no_csrf, 403)
+                    for path, body, expected in (
+                        ("volumes/create", {"name": "media"}, (409, "VOLUME_ALREADY_EXISTS")),
+                        ("volumes/create", {"name": "--opt"}, (400, "INVALID_VOLUME_NAME")),
+                        ("volumes/create", {"name": "foo", "opt": "bind"}, (400, "UNEXPECTED_FIELDS")),
+                        ("volumes/remove", {"name": core_volume}, (403, "PROTECTED_VOLUME")),
+                        ("volumes/remove", {"name": "media"}, (409, "VOLUME_IN_USE")),
+                        ("networks/create", {"name": "media-net"}, (409, "NETWORK_ALREADY_EXISTS")),
+                        ("networks/create", {"name": "host"}, (400, "INVALID_NETWORK_NAME")),
+                        ("networks/create", {"name": "app", "driver": "macvlan"}, (400, "UNSUPPORTED_NETWORK_DRIVER")),
+                        ("networks/create", {"name": "app", "subnet": "::/64"}, (400, "INVALID_NETWORK_SUBNET")),
+                        ("networks/create", {"name": "app", "subnet": "10.0.0.0/24", "gateway": "10.0.2.1"}, (400, "INVALID_NETWORK_GATEWAY")),
+                        ("networks/remove", {"name": "bridge"}, (403, "PROTECTED_NETWORK")),
+                        ("networks/remove", {"id": "2" * 64}, (403, "PROTECTED_NETWORK")),
+                        ("networks/remove", {"name": "miot_internal"}, (403, "PROTECTED_NETWORK")),
+                        ("networks/remove", {"name": "media-net"}, (409, "NETWORK_IN_USE")),
+                    ):
+                        with self.subTest(path=path, body=body):
+                            status, error = post(path, body)
+                            self.assertEqual((status, error["errorCode"]), expected)
+                            if status == 409 and expected[1].endswith("_IN_USE"):
+                                self.assertIn("player", error["error"])
+                    self.assertFalse(any(cmd[1:2] in (["rm"], ["create"]) for cmd in calls))
+
+                    status, created = post("volumes/create", {"name": "scratch"})
+                    self.assertEqual((status, created["volume"]["inUse"]), (200, False))
+                    self.assertIn(["volume", "create", "--", "scratch"], calls)
+                    self.assertIn(created["volume"], get("volumes")["volumes"])
+                    self.assertEqual(post("volumes/remove", {"name": "scratch"}), (200, {"ok": True, "removed": "scratch", "volumes": overview["volumes"]}))
+                    status, created = post("networks/create", {"name": "scratch", "subnet": "10.9.0.0/24", "gateway": "10.9.0.1", "internal": True})
+                    net = created["network"]
+                    self.assertEqual((status, net["gateway"], net["subnet"], net["internal"], net["protected"]),
+                                     (200, "10.9.0.1", "10.9.0.0/24", True, False))
+                    self.assertIn(net, get("networks")["networks"])
+                    self.assertIn(["network", "create", "--driver", "bridge", "--subnet", "10.9.0.0/24",
+                                   "--gateway", "10.9.0.1", "--internal", "--", "scratch"], calls)
+                    self.assertEqual(post("networks/remove", {"id": net["id"]}), (200, {"ok": True, "removed": net["id"], "networks": overview["networks"]}))
+                finally:
+                    server.shutdown()
+
     def test_miot_central_protection_restart_confirmation_and_http_actions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -726,6 +844,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             (pool_mount / "u10001" / "data").mkdir(parents=True)
             cmp_entered, cmp_release = threading.Event(), threading.Event()
             pull_entered, pull_release = threading.Event(), threading.Event()
+            pull_workers: list[threading.Thread] = []
             cmp_mode, pull_mode = ["slow_fail"], ["slow_ok"]
 
             def op_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
@@ -737,6 +856,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "", ""
                 if len(argv) > 1 and argv[1] == "pull":
                     if pull_mode[0] == "slow_ok":
+                        pull_workers.append(threading.current_thread())
                         pull_entered.set(); pull_release.wait(timeout=5.0)
                     return 0, "", ""
                 if len(argv) > 1 and argv[1] == "images":
@@ -781,6 +901,8 @@ class DockerCtlBackendTest(unittest.TestCase):
                         dk_op.pull_image(image_ref="jellyfin/jellyfin:10.9.11")
                     self.assertEqual(ctx_pull.exception.code, "PULL_IN_PROGRESS")
                     pull_release.set()
+                    pull_workers[0].join(timeout=5)
+                    self.assertFalse(pull_workers[0].is_alive())
 
                     dk_op.http_long_op_wait_sec = 5.0
                     cmp_mode[0] = "fast"

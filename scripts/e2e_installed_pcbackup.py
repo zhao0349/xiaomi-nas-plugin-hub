@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Exercise the signed Linux installation via Chromium and a separate companion CLI.
+
+The caller supplies a repaired synthetic NAS root, a mounted test pool and a
+private /run for the production Unix sockets. systemd is replaced by explicit
+process supervision. The Linux CLI is a protocol client, not a Windows package.
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
+
+from chromium_cdp import CDPClient, find_chromium_binary
+
+
+@contextmanager
+def running(command, cwd, **kwargs):
+    child = subprocess.Popen(command, cwd=cwd, **kwargs)
+    try:
+        yield child
+    finally:
+        child.terminate()
+        try:
+            child.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def wait_for(check, description):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(0.1)
+    raise AssertionError(f"Timed out waiting for {description}")
+
+
+def run(root: Path, companion: Path, work: Path):
+    hub = root / "data/plugin/plugin-hub"
+    plugin = root / "data/plugin/pcbackup"
+    pool = root / "nas/pool0"
+    if root == Path("/") or not os.path.ismount(pool):
+        raise ValueError("Pass the synthetic installation root with its mounted test pool")
+    nas_data = pool / "u10001/data"
+    logical_root = "/nas/pool0/u10001/data"
+    sources = ("Photos", "Documents")
+    for name in sources:
+        (nas_data / name).mkdir(parents=True)
+        (work / name).mkdir()
+    original = bytes(range(256)) * 7
+    (work / sources[0] / "sample.bin").write_bytes(original)
+    saved = nas_data / sources[0] / "sample.bin"
+
+    # -I excludes the source working directory, PYTHONPATH and user site-packages.
+    installed_module = [
+        sys.executable, "-IB", "-c",
+        "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+        "runpy.run_module(sys.argv.pop(1),run_name='__main__',alter_sys=True)",
+        str(hub / "current"),
+    ]
+    hub_args = ["--root", str(root), "--user-id", "u10001", "--catalog-dir", str(hub / "catalog"),
+                "--public-key", str(hub / "trusted-repository-public.pem")]
+    def cli(*args):
+        result = subprocess.run([sys.executable, "-IB", str(companion), "--data-dir", str(work / "client"),
+                                 *args, "--json"], cwd=work, check=True, stdout=subprocess.PIPE, timeout=30)
+        return json.loads(result.stdout)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    origin = f"https://127.0.0.1:{port}"
+    profile = work / "chrome"
+    gid = str(os.getgid())
+    with ExitStack() as stack:
+        pc_process = stack.enter_context(running([
+            sys.executable, "-IB", str(plugin / "current/server.py"), "--port", "0",
+            "--state-dir", str(root / "data/backup/plugins/pcbackup/state"), "--pool-mount", str(pool),
+            "--ui-dir", str(plugin / "current/ui"), "--socket-group", gid,
+            "--native-access-file", str(plugin / "native-access.json"),
+            "--proxy-token-file", str(plugin / "gateway-proxy-token"),
+        ], work))
+        hub_process = stack.enter_context(running([
+            *installed_module, "hub.server", *hub_args, "--port", "0", "--socket-group", gid,
+            "--admin-token-file", str(hub / "admin-token"), "--native-access-file", str(hub / "native-access.json"),
+            "--proxy-token-file", str(hub / "gateway-proxy-token"),
+            "--lan-tls-host", "127.0.0.1", "--lan-tls-port", str(port),
+        ], work))
+        def ready():
+            if pc_process.poll() is not None or hub_process.poll() is not None:
+                raise RuntimeError("An installed runtime exited before its listener was ready")
+            if not Path("/run/xiaomi-pcbackup/http.sock").is_socket():
+                return False
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    return True
+            except ConnectionRefusedError:
+                return False
+        wait_for(ready, "installed PC Unix socket and Hub LAN listener")
+
+        stack.enter_context(running([
+            find_chromium_binary(), "--headless=new", "--remote-debugging-port=0",
+            f"--user-data-dir={profile}", "--no-sandbox", "--no-first-run", "--no-proxy-server",
+            "--disable-dev-shm-usage", "--disable-background-networking", "--ignore-certificate-errors", "about:blank",
+        ], work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        debug_port = profile / "DevToolsActivePort"
+        wait_for(lambda: debug_port.is_file() and debug_port.stat().st_size, "Chrome DevTools")
+        debugger = debug_port.read_text().splitlines()[0]
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            f"http://127.0.0.1:{debugger}/json/list", timeout=5
+        ) as response:
+            tab = next(t for t in json.load(response) if t["type"] == "page")
+        browser = stack.enter_context(closing(CDPClient(tab["webSocketDebuggerUrl"])))
+        def expect(js):
+            return wait_for(lambda: browser.eval_js(js), js)
+
+        def element(selector):
+            return f"document.querySelector({json.dumps(selector)})"
+
+        def click(selector):
+            e = element(selector)
+            expect(f"{e} && !{e}.disabled")
+            browser.eval_js(f"{e}.click()")
+
+        def fill(selector, text):
+            e = element(selector)
+            expect(f"Boolean({e})")
+            browser.eval_js(f"{e}.focus(); {e}.select()")
+            browser.call("Input.insertText", {"text": text})
+
+        card = '[data-plugin-id="pcbackup"]'
+        browser.call("Page.navigate", {"url": origin})
+        fill("#lan-user-id", "u10001")
+        fill("#lan-admin-token", (hub / "admin-token").read_text().strip())
+        click(".hg-lan-auth-card [type=submit]")
+        click(card + " .hg-btn-open-main")
+        click("#pcbackup-open-pairing-btn")
+        fill("#pcbackup-pairing-nas-url", origin)
+        click('[data-testid="pcbackup-generate-pairing-btn"]')
+        bundle = expect("document.querySelector('#pcbackup-pairing-bundle-text')?.value")
+        bundle_file = work / "pairing"
+        bundle_file.write_text(bundle)
+        cli("pair", "--bundle-file", str(bundle_file), "--device-name", "Linux E2E")
+        source_ids = [cli("authorize-dir", "--path", str(work / name), "--label", name)["source"]["sourceId"]
+                      for name in sources]
+        cli("status", "--refresh")
+        browser.call("Page.reload", {"ignoreCache": True})
+        expect("document.querySelector('#pcbackup-source-select')?.options.length === 2")
+        target = element("#pcbackup-nas-target-input")
+        create = element('[data-testid="pcbackup-create-job-btn"]')
+        assert browser.eval_js(f"{target}.value === '' && {create}.disabled"), "A NAS target must be chosen explicitly"
+
+        job_ids = []
+        for index, name in enumerate(sources):
+            source = element("#pcbackup-source-select")
+            browser.eval_js(f"{source}.value = {json.dumps(source_ids[index])}; "
+                            f"{source}.dispatchEvent(new Event('change', {{bubbles:true}}))")
+            click("#pcbackup-choose-nas-btn")
+            if index:
+                click('[data-testid="folder-browser-up-btn"]')
+            path = f"{logical_root}/{name}"
+            click(f'[data-testid="folder-item-{path}"]')
+            click('[data-testid="folder-browser-confirm"]')
+            expect(f"{target}.value === {json.dumps(path)}")
+            click('[data-testid="pcbackup-create-job-btn"]')
+            jobs = "Array.from(document.querySelectorAll('[data-testid^=pcbackup-trigger-]'))"
+            expect(f"{jobs}.length === {index + 1}")
+            ids = browser.eval_js(f"{jobs}.map(e => e.dataset.testid.slice('pcbackup-trigger-'.length))")
+            job_ids.append(next(j for j in ids if j not in job_ids))
+        click(f'[data-testid="pcbackup-trigger-{job_ids[0]}"]')
+        cli("sync", "--job-id", job_ids[0], "--once")
+        assert saved.read_bytes() == original, "NAS bytes differ from the local source"
+        browser.call("Page.reload", {"ignoreCache": True})
+        status = element(f'[data-testid="pcbackup-job-status-{job_ids[0]}"]')
+        expect(f"{status}?.textContent.trim() === '已完成'")
+        expect(f"{jobs}.length === 2")
+        print("Installed PC Backup: two browser-selected targets, verified file bytes, completed after reload")
+
+        # The isolated installer manages files and registry; no host systemd is involved.
+        pc_process.terminate()
+        pc_process.wait(timeout=8)
+        subprocess.run([*installed_module, "hub.cli", *hub_args, "--no-system", "uninstall", "pcbackup"],
+                       cwd=work, check=True, stdout=subprocess.DEVNULL, timeout=30)
+        browser.call("Page.navigate", {"url": origin})
+        expect(f"Boolean({element(card + ' .hg-btn-full')})")
+        assert saved.read_bytes() == original, "Default uninstall must preserve the user's backup"
+        print("Default uninstall: catalog offers installation again and user bytes are unchanged")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--nas-root", type=Path, required=True)
+    parser.add_argument("--companion", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="pcbackup-installed-") as tmp:
+        run(args.nas_root.resolve(), args.companion.resolve(), Path(tmp))
