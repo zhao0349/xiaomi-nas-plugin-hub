@@ -30,6 +30,7 @@ import {
   DeviceManagerApp,
   resolveDeviceManagerBasePath,
   resolveMetaToken,
+  selectUpsReading,
   type LiveSnapshotPayload,
 } from '../DeviceManagerApp.tsx';
 
@@ -118,8 +119,8 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     const upsBar = deriveProgressBarModel({ kind: 'ups-countdown', elapsedSec: 78, shutdownAfterSec: 300 });
     assert.equal(upsBar.tone, 'danger-countdown');
     assert.equal(upsBar.fillPercent, 26);
-    assert.equal(upsBar.valueLabel, '插件倒计时剩余 03 分 42 秒');
-    assert.equal(upsBar.captionLabel, '已等待 01 分 18 秒 / 阈值 05 分 00 秒');
+    assert.equal(upsBar.valueLabel, '距插件关机复核 03 分 42 秒');
+    assert.match(upsBar.captionLabel ?? '', /01 分 18 秒.*05 分 00 秒.*复核供电和策略.*才请求系统关机/);
   });
 
   it('derives UPS panel cases (normal, Case A/B active & pending/C, and partial/unknown UCI)', () => {
@@ -138,15 +139,17 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     assert.equal(caseA.supplyText, 'UPS 电池供电');
     assert.equal(caseA.healthText, '正常');
     assert.equal(caseA.devicePowerText, '存储休眠保护模式');
+    assert.match(caseA.headline, /原厂存储已进入休眠保护/);
     assert.match(caseA.description, /原厂存储保护独立生效/);
 
     const caseBActive = deriveUpsPanelModel({
-      available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
+      available: true, state: 'UPS', health: 'HEALTH', devicePower: 'sleep', policyEnabled: true, shutdownAfterSec: 300,
       timer: { active: true, elapsedSec: 60, remainingSec: 215, startedAt: 1700000000 },
     });
     assert.equal(caseBActive.caseKind, 'case_b_ups_countdown');
     assert.equal(caseBActive.tone, 'danger');
-    assert.equal(caseBActive.countdownBar?.valueLabel, '插件倒计时剩余 03 分 35 秒');
+    assert.match(caseBActive.headline, /原厂存储已进入休眠保护/);
+    assert.equal(caseBActive.countdownBar?.valueLabel, '距插件关机复核 03 分 35 秒');
     assert.match(caseBActive.policyOffNotice, /关闭开关会清除插件倒计时/);
 
     const caseBPending = deriveUpsPanelModel({
@@ -162,6 +165,11 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     assert.equal(caseC.tone, 'danger');
     assert.match(caseC.description, /当前仍为适配器供电/);
     assert.equal(caseC.healthText, '异常');
+
+    const restored = deriveUpsPanelModel({ available: true, state: 'ADAPTER', health: 'HEALTH', devicePower: 'sleep', policyEnabled: true, shutdownAfterSec: 300 });
+    assert.match(restored.headline, /市电适配器供电.*仍处于休眠保护/);
+    assert.equal(restored.promotedToTop, true);
+    assert.equal(restored.countdownBar, null);
 
     // Partial / unknown UCI states must never fabricate green normal_adapter or ADAPTER claim
     const missState = deriveUpsPanelModel({ available: true, state: null, health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 });
@@ -553,6 +561,15 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
   });
 
   it('observes UPS changes on the authenticated page while the regular live request fails', async () => {
+    const lastUps = { available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
+      sampledAtMs: 12000, sampleAgeMs: 3500 };
+    const live = { ok: true, sampledAtMs: 19000, ups: lastUps };
+    assert.equal(selectUpsReading(live, null, false, null).stale, true);
+    const restored = { sampledAtMs: 18000, ups: { ...lastUps, state: 'ADAPTER', sampledAtMs: 18000, sampleAgeMs: 0 } };
+    assert.deepEqual(selectUpsReading(live, restored, true, 12000), {
+      ups: restored.ups, sampledAtMs: 18000, sampleAgeMs: 0, stale: false,
+    });
+    assert.equal(selectUpsReading(live, restored, false, 18000).stale, true);
     assert.equal(monitorSampleUrl('https://nas.example:18443'), 'https://nas.example:18443/api/ups-monitor/sample');
     for (const origin of ['http://nas.example', 'https://owner:pw@nas.example', 'https://nas.example/login?x=1']) {
       assert.throws(() => monitorSampleUrl(origin));

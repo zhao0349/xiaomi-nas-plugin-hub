@@ -264,7 +264,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(observed["sampledAtMs"], int(clock.wall() * 1000))
             clock.advance(180.0)
             # Waiting without a new hardware tick must not manufacture a current countdown.
-            self.assertEqual(ups.watch("UPS", timeout_sec=0), observed)
+            cached = {**battery, "sampleAgeMs": 180_000}
+            self.assertEqual(ups.watch("UPS", timeout_sec=0), {**observed, "ups": cached})
+            self.assertEqual(ups.snapshot(), cached)
+            self.assertEqual((cached["sampledAtMs"], cached["timer"]["remainingSec"]), (observed["sampledAtMs"], 300))
             ups2 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
             self.assertEqual(ups2.tick()["timer"]["remainingSec"], 120)
 

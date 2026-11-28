@@ -125,6 +125,7 @@ class WalkthroughUps:
     def snapshot(self) -> dict[str, Any]:
         active = self.on_battery and self.policy_enabled
         return {
+            "sampledAtMs": int(time.time() * 1000), "sampleAgeMs": 0,
             "available": True, "state": "UPS" if self.on_battery else "ADAPTER", "health": "HEALTH",
             "connected": True, "devicePower": "sleep" if self.on_battery else "wake",
             "policyEnabled": self.policy_enabled, "shutdownAfterSec": 300,
@@ -135,7 +136,8 @@ class WalkthroughUps:
     def watch(self, mode: str | None) -> dict[str, Any]:
         if mode == self.snapshot()["state"]:
             time.sleep(1)
-        return {"ok": True, "sampledAtMs": int(time.time() * 1000), "ups": self.snapshot()}
+        ups = self.snapshot()
+        return {"ok": True, "sampledAtMs": ups["sampledAtMs"], "ups": ups}
 
     def set_policy(self, enabled: bool, **_kw: Any) -> dict[str, Any]:
         self.policy_enabled = enabled

@@ -145,6 +145,22 @@ interface UpsObservation {
   ups: UpsSnapshot;
 }
 
+const UPS_SAMPLE_TTL_MS = 3500;
+
+export function selectUpsReading(
+  live: LiveSnapshotPayload | null, observation: UpsObservation | null, liveFailed: boolean, expiredThrough: number | null,
+) {
+  // The host sampler can keep running after the independent UPS sampler stops.
+  const liveAt = live?.ups?.sampledAtMs;
+  const fromWatch = observation && (liveAt == null || observation.sampledAtMs >= liveAt);
+  const ups = fromWatch ? observation.ups : live?.ups;
+  const sampledAtMs = fromWatch ? observation.sampledAtMs : liveAt;
+  const sampleAgeMs = ups?.sampleAgeMs ?? 0;
+  const stale = Boolean(liveFailed && !fromWatch) || sampleAgeMs >= UPS_SAMPLE_TTL_MS ||
+    (sampledAtMs != null && expiredThrough != null && sampledAtMs <= expiredThrough);
+  return { ups, sampledAtMs, sampleAgeMs, stale };
+}
+
 export interface DeviceManagerMountContext {
   basePath?: string;
   session?: string;
@@ -579,7 +595,7 @@ export function createDeviceManagerRuntimeController(
       'live',
       'api/live',
       liveTimeoutMs,
-      '实时采样请求失败',
+      '整机指标采样请求失败',
       (body) => env.onLiveUpdate(() => body),
       options,
     );
@@ -951,17 +967,18 @@ export const DeviceManagerWorkbench: React.FC<{
     [upsMutating],
   );
 
-  const useWatchSample = observedUps && (!live?.ups || observedUps.sampledAtMs >= (live.sampledAtMs ?? 0));
-  const upsSample = useWatchSample ? observedUps.ups : live?.ups;
-  const upsSampleAt = useWatchSample ? observedUps.sampledAtMs : live?.sampledAtMs;
-  const upsTime = useWatchSample ? formatWallClockTime(observedUps.sampledAtMs, true) : live?.updatedAt;
+  const { ups: upsSample, sampledAtMs: upsSampleAt, sampleAgeMs, stale: upsStale } =
+    selectUpsReading(live, observedUps, Boolean(liveError), expiredUpsSample);
+  const upsTime = upsSampleAt != null ? formatWallClockTime(upsSampleAt, true) : undefined;
   useEffect(() => {
-    if (!upsSampleAt) return;
-    // The ordinary live poll runs every 2 seconds and the battery watch samples every second.
-    const timeout = window.setTimeout(() => setExpiredUpsSample(upsSampleAt), 3500);
+    if (upsSampleAt == null) return;
+    // Repeated delivery of this exact sample cannot restart its freshness window.
+    const timeout = window.setTimeout(
+      () => setExpiredUpsSample((previous) => Math.max(previous ?? 0, upsSampleAt)),
+      Math.max(0, UPS_SAMPLE_TTL_MS - sampleAgeMs),
+    );
     return () => window.clearTimeout(timeout);
   }, [upsSampleAt]);
-  const upsStale = Boolean(liveError && !useWatchSample) || (upsSampleAt != null && expiredUpsSample === upsSampleAt);
   const upsModel = deriveUpsPanelModel(upsSample, upsStale, upsTime);
 
   const driveModels = useMemo(
@@ -1274,7 +1291,7 @@ export const DeviceManagerWorkbench: React.FC<{
       <main className="hg-main hg-dm-main">
         {(liveError || detailsError) && (
           <div id="channelErrorBanner" className="hg-modal-danger-box" role="alert">
-            <span>{liveError || detailsError}</span>
+            <span>{liveError || detailsError}{liveError && upsSample?.available && !upsStale ? ' · UPS 仍在更新' : ''}</span>
           </div>
         )}
         <section
@@ -1289,8 +1306,8 @@ export const DeviceManagerWorkbench: React.FC<{
           <span className="hg-status-chip">已运行：{formatUptimeZh(live?.uptimeSec)}</span>
           <span id="updatedAtBadge" className="hg-status-chip hg-dm-freshness-tag">
             {liveError
-              ? `数据非实时 · ${live?.updatedAt ? `上次更新于 ${live.updatedAt}` : '等待重新连接'}`
-              : live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
+              ? `整机指标暂停更新 · ${live?.updatedAt ? `上次更新于 ${live.updatedAt}` : '等待重新连接'}`
+              : live?.updatedAt ? `整机指标更新于 ${live.updatedAt}` : '正在同步整机指标…'}
           </span>
         </section>
         {/* Dynamic Top-Promotion: Render UPS Panel ABOVE overview grid when on battery or UNHEALTH */}

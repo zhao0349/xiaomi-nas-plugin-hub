@@ -410,9 +410,9 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
     kind: 'ups-countdown',
     fillPercent,
     tone: 'danger-countdown',
-    valueLabel: `插件倒计时剩余 ${formatDurationMmSs(remaining)}`,
+    valueLabel: `距插件关机复核 ${formatDurationMmSs(remaining)}`,
     statusLabel: '设备管家关机策略',
-    captionLabel: `已等待 ${formatDurationMmSs(elapsed)} / 阈值 ${formatDurationMmSs(threshold)}`,
+    captionLabel: `已计时 ${formatDurationMmSs(elapsed)} / ${formatDurationMmSs(threshold)}。到时复核供电和策略，仍满足条件才请求系统关机。`,
   };
 }
 
@@ -425,6 +425,8 @@ export interface UpsTimerSnapshot {
 }
 
 export interface UpsSnapshot {
+  sampledAtMs?: number | null;
+  sampleAgeMs?: number | null;
   available: boolean;
   state: string | null;
   health: string | null;
@@ -440,6 +442,7 @@ export type UpsCaseKind =
   | 'last_sample'
   | 'disconnected'
   | 'normal_adapter'
+  | 'adapter_storage_sleep'
   | 'unconfirmed_state'
   | 'case_a_ups_no_policy'
   | 'case_b_ups_pending_timer'
@@ -470,7 +473,7 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
       caseKind: 'unavailable', promotedToTop: false, tone: 'neutral',
       badgeLabel: liveUnavailable ? '数据非实时' : '等待实时采样',
       headline: liveUnavailable ? '实时采样中断，等待重新连接' : '等待设备管家上报 UPS 状态',
-      description: '尚无当前供电和外接 UPS 状态，页面将自动重试。',
+      description: liveUnavailable ? '采样已中断，当前供电及主机是否已关机均无法确认。页面将自动重试。' : '等待服务端确认供电来源、外接 UPS 和关机策略。',
       supplyText: '未知', connectionText: '未知', healthText: '未知', devicePowerText: '未知',
       policyText: '未知', policyOffNotice: '取得服务端策略后可查看或更改设置。',
       toggleDisabled: true, toggleChecked: null, countdownBar: null,
@@ -480,6 +483,8 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
   const health = ups?.health?.trim().toUpperCase();
   const onBattery = state === 'UPS';
   const onAdapter = state === 'ADAPTER';
+  const storageSleeping = ups.devicePower === 'sleep';
+  const batteryHeadline = storageSleeping ? 'UPS 电池供电，原厂存储已进入休眠保护' : 'NAS 正由 UPS 电池供电';
   // Older snapshots only contain the firmware's raw supply state.
   const connected = ups?.connected === undefined
     ? (onBattery || onAdapter ? true : state === 'DISABLE' ? false : null)
@@ -512,11 +517,11 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
   if (liveUnavailable) {
     const remaining = onBattery && policyEnabled && ups.timer?.active ? ups.timer.remainingSec : null;
     return {
-      ...common, caseKind: 'last_sample', promotedToTop: onBattery || unhealthy, tone: 'warn',
+      ...common, caseKind: 'last_sample', promotedToTop: onBattery || unhealthy || storageSleeping, tone: 'warn',
       badgeLabel: '数据非实时', headline: sampledAt ? `最后一次采样 · ${sampledAt}` : '最后一次采样',
       description: remaining != null
-        ? `上次采样时，关机倒计时剩余 ${remaining} 秒。正在重连，当前剩余时间待确认。`
-        : '正在重连，下列状态来自上次成功采样。',
+        ? `上次采样时，距插件关机复核剩余 ${remaining} 秒。采样已中断，当前供电及主机是否已关机均无法确认。`
+        : '下列状态来自上次成功采样。采样已中断，当前供电及主机是否已关机均无法确认。',
       policyText: `上次${common.policyText}`, policyOffNotice: '连接恢复后可更改策略。',
       toggleDisabled: true,
     };
@@ -539,24 +544,31 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
     if (!policyEnabled) {
       return {
         ...common, caseKind: 'case_a_ups_no_policy', promotedToTop: true, tone: unhealthy ? 'danger' : 'warn',
-        badgeLabel: 'UPS 电池供电中', headline: 'NAS 正由 UPS 电池供电',
+        badgeLabel: 'UPS 电池供电中', headline: batteryHeadline,
         description: '设备管家关机策略未开启。原厂存储保护独立生效。',
       };
     }
     if (!ups.timer?.active) {
       return {
         ...common, caseKind: 'case_b_ups_pending_timer', promotedToTop: true, tone: unhealthy ? 'danger' : 'warn',
-        badgeLabel: 'UPS 电池供电中', headline: 'NAS 正由 UPS 电池供电',
+        badgeLabel: 'UPS 电池供电中', headline: batteryHeadline,
         description: '设备管家关机策略已开启，等待服务端确认倒计时。',
       };
     }
     return {
       ...common, caseKind: 'case_b_ups_countdown', promotedToTop: true, tone: 'danger',
-      badgeLabel: '插件倒计时运行中', headline: 'NAS 正由 UPS 电池供电',
+      badgeLabel: '插件关机复核倒计时', headline: batteryHeadline,
       description: '设备管家已开始计时。恢复适配器供电会清除插件倒计时。',
       countdownBar: deriveProgressBarModel({
         kind: 'ups-countdown', elapsedSec: ups.timer.elapsedSec, remainingSec: ups.timer.remainingSec, shutdownAfterSec,
       }),
+    };
+  }
+  if (onAdapter && storageSleeping) {
+    return {
+      ...common, caseKind: 'adapter_storage_sleep', promotedToTop: true, tone: unhealthy ? 'danger' : 'warn',
+      badgeLabel: '原厂存储休眠保护', headline: '市电适配器供电，原厂存储仍处于休眠保护',
+      description: unhealthy ? '固件同时报告外接 UPS 健康异常。' : '等待固件上报存储唤醒。',
     };
   }
   if (unhealthy) {

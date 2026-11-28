@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.9"
+PLUGIN_VERSION = "1.0.0-hub.10"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -947,7 +947,7 @@ class UpsMonitor:
                 "bootId": self._boot_id,
             }
         else:
-            elapsed = max(0, int(now_bt - self._started_boottime))
+            elapsed = max(0, int(self._sample_boottime - self._started_boottime))
             timer = {
                 "active": True,
                 "elapsedSec": elapsed,
@@ -956,6 +956,8 @@ class UpsMonitor:
                 "bootId": self._boot_id,
             }
         return {
+            "sampledAtMs": self._sampled_at_ms,
+            "sampleAgeMs": max(0, int((now_bt - self._sample_boottime) * 1000)) if self._sampled_at_ms is not None else None,
             "available": available,
             "state": self._last_state,
             "health": self._last_health,
@@ -993,7 +995,7 @@ class UpsMonitor:
             self._sample_ready.wait_for(ready, timeout=timeout_sec)
             return {
                 "ok": True, "sampledAtMs": self._sampled_at_ms,
-                "ups": self._format_snapshot_locked(self._sample_boottime),
+                "ups": self._format_snapshot_locked(self.clock()),
             }
 
 
