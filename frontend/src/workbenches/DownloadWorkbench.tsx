@@ -21,12 +21,14 @@ import {
 import {
   DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
+  DOWNLOAD_TASK_POLL_INTERVAL_MS,
   EMPTY_NAS_DIRECTORIES,
   type DownloadManagedEngineSnapshot,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
   formatWorkbenchMutationFeedback,
+  hasActiveDownloadTasks,
   inferDownloadTaskName,
   normalizeDownloadEngineStatusPayload,
   resolveDownloadTaskCardModel,
@@ -147,6 +149,25 @@ const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
     savePath: '/nas/pool0/u10001/data/Documents',
     peersText: '种子 0 · 用户 0',
   },
+  {
+    id: 'qb-task-5',
+    name: 'ArchLinux-2026.11.01-aarch64-rootfs.tar.gz',
+    sourceUri:
+      'https://mirrors.xiaomi.example.com/archlinux/ArchLinux-2026.11.01-aarch64-rootfs.tar.gz',
+    sizeText: '780 MiB',
+    downloadedSizeText: '132 MiB',
+    downloadSpeedText: '0 B/s',
+    uploadSpeedText: '0 B/s',
+    etaText: '文件缺失',
+    errorMessage: '文件缺失',
+    percent: 17,
+    serverConfirmedCompleted: false,
+    status: 'error',
+    category: 'stopped',
+    engineStatus: 'missingfiles',
+    savePath: '/nas/pool0/u10001/data/Documents',
+    peersText: '',
+  },
 ];
 
 const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
@@ -218,6 +239,24 @@ const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
     savePath: '/nas/pool0/u10001/data/MediaLibrary',
     peersText: '保留断点会话',
   },
+  {
+    id: 'mx-task-5',
+    name: 'Fedora-42-Server-aarch64-dvd.iso',
+    sourceUri: 'https://mirrors.xiaomi.example.com/fedora/Fedora-42-Server-aarch64-dvd.iso',
+    sizeText: '2.40 GiB',
+    downloadedSizeText: '590 MiB',
+    downloadSpeedText: '0 B/s',
+    uploadSpeedText: '0 B/s',
+    etaText: '下载引擎异常',
+    errorMessage: '下载引擎异常',
+    percent: 24,
+    serverConfirmedCompleted: false,
+    status: 'error',
+    category: 'stopped',
+    engineStatus: 'error',
+    savePath: '/nas/pool0/u10001/data/Documents',
+    peersText: '',
+  },
 ];
 
 export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
@@ -253,6 +292,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+  const mutationBusyRef = useRef<boolean>(false);
+  mutationBusyRef.current = mutationBusy;
   const [engineSnapshot, setEngineSnapshot] = useState<DownloadManagedEngineSnapshot | null>(null);
   const [engineImageInput, setEngineImageInput] = useState<string>(() =>
     isQb
@@ -491,6 +532,126 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       }
     };
   }, [executionMode, fetchLiveStatus, hasActiveOperations, isQb, providerId]);
+
+  const hasActiveTasks = executionMode === 'live' && hasActiveDownloadTasks(tasks);
+
+  // Lightweight background polling while live tasks are actively transferring/confirming/queued
+  useEffect(() => {
+    if (!hasActiveTasks || executionMode !== 'live' || typeof window === 'undefined') {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    let activeController: AbortController | null = null;
+    let inFlight = false;
+
+    const clearScheduled = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearScheduled();
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      timerId = window.setTimeout(() => {
+        void pollTasksOnce();
+      }, DOWNLOAD_TASK_POLL_INTERVAL_MS);
+    };
+
+    const pollTasksOnce = async () => {
+      clearScheduled();
+      if (cancelled || inFlight || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      if (mutationBusyRef.current) {
+        scheduleNext();
+        return;
+      }
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
+      let shouldContinue = true;
+      try {
+        const res = await workbenchApiGet<LiveDownloadStatusPayload>(
+          ctx,
+          '/api/status?filter=all',
+          { timeoutMs: 8000, signal: controller.signal },
+        );
+        if (cancelled || controller.signal.aborted) {
+          return;
+        }
+        if (res.ok && res.data && res.data.ok === true) {
+          const payload = res.data;
+          const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+          setTasks(nextTasks);
+          setPoolReady(Boolean(payload.poolReady));
+          setLiveLoaded(true);
+          if (!mutationBusyRef.current && payload.speedLimits) {
+            if (typeof payload.speedLimits.downloadLimitMib === 'number') {
+              setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+            }
+            if (typeof payload.speedLimits.uploadLimitMib === 'number') {
+              setUploadLimitMib(payload.speedLimits.uploadLimitMib);
+            }
+          }
+          if (Array.isArray(payload.operations)) {
+            const nextOps = normalizeOperationList(payload.operations);
+            for (const op of nextOps) {
+              if (isOperationActive(op)) {
+                sessionOpIdsRef.current.add(op.operationId);
+              }
+            }
+            setOperations(nextOps);
+          }
+          shouldContinue = hasActiveDownloadTasks(nextTasks);
+        }
+      } finally {
+        inFlight = false;
+        if (activeController === controller) {
+          activeController = null;
+        }
+        if (!cancelled && shouldContinue) {
+          scheduleNext();
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined') {
+        return;
+      }
+      if (document.hidden) {
+        clearScheduled();
+        activeController?.abort();
+        return;
+      }
+      void pollTasksOnce();
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      scheduleNext();
+    }
+
+    return () => {
+      cancelled = true;
+      clearScheduled();
+      activeController?.abort();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [executionMode, hasActiveTasks, providerId]);
 
   const activeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
@@ -828,8 +989,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     if (!target) {
       return;
     }
-    const actionName = target.category === 'stopped' ? 'resume' : 'pause';
-    const actionText = target.category === 'stopped' ? '继续任务' : '暂停任务';
+    const actionName =
+      target.status === 'error' || target.category === 'stopped' ? 'resume' : 'pause';
+    const actionText =
+      target.status === 'error'
+        ? '重试任务'
+        : target.category === 'stopped'
+          ? '继续任务'
+          : '暂停任务';
     if (executionMode === 'live') {
       const ctx = resolveWorkbenchRuntimeContext(providerId);
       if (!ctx) {
@@ -865,11 +1032,12 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         if (item.id !== taskId) {
           return item;
         }
-        if (item.category === 'stopped') {
+        if (item.status === 'error' || item.category === 'stopped') {
           return {
             ...item,
             category: 'downloading',
             status: 'transferring',
+            errorMessage: '',
             downloadSpeedText: '24.6 MiB/s',
             etaText: '已恢复传输',
           };
@@ -1396,6 +1564,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                       <span data-testid={`download-task-size-${task.id}`}>
                         {model.sizeProgressText}
                       </span>
+                      {model.errorReason ? (
+                        <>
+                          <span>·</span>
+                          <span
+                            className="hg-dl-error-reason"
+                            data-testid={`download-task-error-${task.id}`}
+                          >
+                            {model.errorReason}
+                          </span>
+                        </>
+                      ) : null}
                       {model.activityText ? (
                         <>
                           <span>·</span>
@@ -1447,7 +1626,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                       >
                         复制下载链接
                       </button>
-                      {!task.serverConfirmedCompleted ? (
+                      {model.primaryToggleLabel ? (
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
@@ -1455,7 +1634,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                           onClick={() => void handleTogglePauseResume(task.id)}
                           data-testid={`download-toggle-pause-${task.id}`}
                         >
-                          {task.category === 'stopped' ? '继续' : '暂停'}
+                          {model.primaryToggleLabel}
                         </button>
                       ) : null}
                       <button
@@ -1537,7 +1716,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       >
         <div>
           <label className="hg-field-label" htmlFor="download-url-input">
-            下载链接（支持 magnet:? / HTTP / HTTPS / 种子特征码）
+            下载链接（支持 magnet:? 磁力链接或 HTTP / HTTPS 链接）
           </label>
           <input
             id="download-url-input"
@@ -1545,8 +1724,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             className="hg-input hg-tabular-nums"
             placeholder={
               isQb
-                ? '输入 magnet:? 磁力链接或 HTTP/HTTPS 种子链接'
-                : '输入 HTTP / HTTPS / FTP / magnet:? 下载链接'
+                ? '输入 magnet:? 磁力链接或 HTTP / HTTPS 种子链接'
+                : '输入 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
             }
             value={magnetOrUrl}
             onChange={(e) => setMagnetOrUrl(e.target.value)}

@@ -4309,3 +4309,119 @@ html {
   -webkit-user-select: text;
   user-select: text;
 }
+
+/* ============================================================================
+ * Stage 3 Part 2: Field Hints, Download Error Reason & Docker Topology Cards
+ * ============================================================================ */
+
+.hg-field-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.hg-field-hint.is-warn {
+  color: var(--status-warn-text);
+  font-weight: 600;
+}
+
+.hg-dl-error-reason {
+  color: var(--status-danger-text);
+  font-weight: 600;
+}
+
+.hg-docker-topology-card {
+  gap: 12px;
+}
+
+.hg-docker-topology-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hg-docker-topology-head .hg-dm-panel-title-wrap {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.hg-docker-topology-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hg-docker-topology-item {
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-glass-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hg-docker-topology-item.is-system {
+  border-color: rgba(22, 100, 255, 0.28);
+}
+
+.hg-docker-topology-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hg-docker-topology-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.hg-docker-topology-name {
+  max-width: 100%;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-docker-topology-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hg-docker-topology-path {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-docker-topology-note {
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+
+.hg-docker-topology-note.is-protected {
+  color: var(--status-system-text);
+  font-weight: 600;
+}

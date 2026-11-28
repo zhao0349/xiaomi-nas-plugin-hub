@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { OperationProgressCard } from '../components/OperationProgressCard';
@@ -22,18 +23,25 @@ import {
 import {
   DOCKER_IMAGE_SORT_OPTIONS,
   DOCKER_RESTART_POLICY_OPTIONS,
+  buildDockerNetworkRemovePayload,
   type DockerContainerItem,
   type DockerImageItem,
   type DockerImageSortOrder,
+  type DockerNetworkItem,
   type DockerRestartPolicy,
+  type DockerVolumeItem,
   formatWorkbenchMutationFeedback,
   isProtectedDockerContainer,
   normalizeDockerComposeEnginePayload,
   normalizeDockerHostPrivilegePayload,
+  normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
+  normalizeDockerVolumesPayload,
   parseHostPrivilegeConfirmPayload,
   resolveDockerContainersEmptyState,
   sortDockerImages,
+  validateDockerNetworkCreateInput,
+  validateDockerVolumeCreateName,
   type DockerComposeDigestTrustSource,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
@@ -46,6 +54,8 @@ import {
 export interface DockerLiveSnapshotSeed {
   containers: DockerContainerItem[];
   images?: DockerImageItem[];
+  volumes?: DockerVolumeItem[];
+  networks?: DockerNetworkItem[];
   composeStacks?: DockerComposeStackItem[];
   unconfirmedComposeDeployments?: DockerUnconfirmedComposeDeploymentItem[];
   composeEngine?: DockerComposeEngineStatus | null;
@@ -141,6 +151,87 @@ const SEED_IMAGES: DockerImageItem[] = [
   },
 ];
 
+const SEED_VOLUMES: DockerVolumeItem[] = [
+  {
+    name: 'miot_data',
+    driver: 'local',
+    mountpoint: '/var/lib/docker/volumes/miot_data/_data',
+    scope: 'local',
+    createdAt: '2026-10-01T08:00:00Z',
+    labels: {},
+    inUse: true,
+    containers: ['miot_central'],
+    protected: true,
+    protectedReason: '原厂容器 miot_central 使用此卷',
+  },
+  {
+    name: 'jellyfin_config',
+    driver: 'local',
+    mountpoint: '/var/lib/docker/volumes/jellyfin_config/_data',
+    scope: 'local',
+    createdAt: '2026-10-18T12:30:00Z',
+    labels: {},
+    inUse: true,
+    containers: ['jellyfin-hw'],
+    protected: false,
+    protectedReason: '',
+  },
+  {
+    name: 'immich_pgdata',
+    driver: 'local',
+    mountpoint: '/var/lib/docker/volumes/immich_pgdata/_data',
+    scope: 'local',
+    createdAt: '2026-10-20T09:15:00Z',
+    labels: {},
+    inUse: false,
+    containers: [],
+    protected: false,
+    protectedReason: '',
+  },
+];
+
+const SEED_NETWORKS: DockerNetworkItem[] = [
+  {
+    id: 'a'.repeat(64),
+    name: 'bridge',
+    driver: 'bridge',
+    scope: 'local',
+    subnet: '172.17.0.0/16',
+    gateway: '172.17.0.1',
+    internal: false,
+    containers: ['jellyfin-hw'],
+    inUse: true,
+    protected: true,
+    protectedReason: 'Docker 或 NAS 系统网络',
+  },
+  {
+    id: 'b'.repeat(64),
+    name: 'miot_internal',
+    driver: 'bridge',
+    scope: 'local',
+    subnet: '172.18.0.0/24',
+    gateway: '172.18.0.1',
+    internal: true,
+    containers: ['miot_central'],
+    inUse: true,
+    protected: true,
+    protectedReason: 'Docker 或 NAS 系统网络',
+  },
+  {
+    id: 'c'.repeat(64),
+    name: 'media_net',
+    driver: 'bridge',
+    scope: 'local',
+    subnet: '172.28.0.0/16',
+    gateway: '172.28.0.1',
+    internal: false,
+    containers: [],
+    inUse: false,
+    protected: false,
+    protectedReason: '',
+  },
+];
+
 const DEFAULT_COMPOSE_YAML = `name: media-stack
 services:
   jellyfin:
@@ -175,6 +266,33 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     return initialLiveSnapshot?.images ?? [];
   });
+  const [volumes, setVolumes] = useState<DockerVolumeItem[]>(() => {
+    if (executionMode === 'demo') {
+      return SEED_VOLUMES;
+    }
+    return initialLiveSnapshot?.volumes ?? [];
+  });
+  const [networks, setNetworks] = useState<DockerNetworkItem[]>(() => {
+    if (executionMode === 'demo') {
+      return SEED_NETWORKS;
+    }
+    return initialLiveSnapshot?.networks ?? [];
+  });
+  const [createVolumeModalOpen, setCreateVolumeModalOpen] = useState(false);
+  const [newVolumeName, setNewVolumeName] = useState('');
+  const [volumeModalError, setVolumeModalError] = useState<string | null>(null);
+  const [createNetworkModalOpen, setCreateNetworkModalOpen] = useState(false);
+  const [newNetworkName, setNewNetworkName] = useState('');
+  const [newNetworkSubnet, setNewNetworkSubnet] = useState('');
+  const [newNetworkGateway, setNewNetworkGateway] = useState('');
+  const [newNetworkInternal, setNewNetworkInternal] = useState(false);
+  const [networkModalError, setNetworkModalError] = useState<string | null>(null);
+  const [removeTopologyTarget, setRemoveTopologyTarget] = useState<
+    | { kind: 'volume'; volume: DockerVolumeItem }
+    | { kind: 'network'; network: DockerNetworkItem }
+    | null
+  >(null);
+  const [removeTopologyError, setRemoveTopologyError] = useState<string | null>(null);
   const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(() => {
     if (executionMode === 'demo') {
       return [
@@ -261,6 +379,27 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         ? SEED_IMAGES
         : (initialLiveSnapshot?.images ?? []),
     );
+    setVolumes(
+      executionMode === 'demo'
+        ? SEED_VOLUMES
+        : (initialLiveSnapshot?.volumes ?? []),
+    );
+    setNetworks(
+      executionMode === 'demo'
+        ? SEED_NETWORKS
+        : (initialLiveSnapshot?.networks ?? []),
+    );
+    setCreateVolumeModalOpen(false);
+    setNewVolumeName('');
+    setVolumeModalError(null);
+    setCreateNetworkModalOpen(false);
+    setNewNetworkName('');
+    setNewNetworkSubnet('');
+    setNewNetworkGateway('');
+    setNewNetworkInternal(false);
+    setNetworkModalError(null);
+    setRemoveTopologyTarget(null);
+    setRemoveTopologyError(null);
     setComposeStacks(
       executionMode === 'demo'
         ? [
@@ -336,6 +475,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setLiveSnapshotLoaded(true);
         setContainers(normalized.containers);
         setImages(normalized.images);
+        setVolumes(normalized.volumes);
+        setNetworks(normalized.networks);
         setComposeStacks(normalized.composeStacks);
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
         setComposeEngine(normalized.composeEngine);
@@ -1280,7 +1421,316 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setComposeEngine(normalizeDockerComposeEnginePayload(res.data.composeEngine));
       }
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
-      setStatusNotice('已卸载受管 Compose 引擎（所有 Compose 编排栈与 YAML 定义均已保留）');
+      setStatusNotice(`已卸载受管 Compose 引擎（所有 Compose 编排栈与 YAML 定义均已保留）`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleOpenCreateVolumeModal = () => {
+    setNewVolumeName('');
+    setVolumeModalError(null);
+    setCreateVolumeModalOpen(true);
+  };
+
+  const handleCloseCreateVolumeModal = () => {
+    if (mutationBusy) {
+      return;
+    }
+    setCreateVolumeModalOpen(false);
+    setVolumeModalError(null);
+  };
+
+  const handleCreateVolume = async () => {
+    const validationError = validateDockerVolumeCreateName(newVolumeName);
+    if (validationError) {
+      setVolumeModalError(validationError);
+      return;
+    }
+    const trimmedName = newVolumeName.trim();
+    if (executionMode !== 'live') {
+      if (volumes.some((v) => v.name === trimmedName)) {
+        setVolumeModalError('同名存储卷已存在');
+        return;
+      }
+      const created: DockerVolumeItem = {
+        name: trimmedName,
+        driver: 'local',
+        mountpoint: `/var/lib/docker/volumes/${trimmedName}/_data`,
+        scope: 'local',
+        createdAt: new Date().toISOString(),
+        labels: {},
+        inUse: false,
+        containers: [],
+        protected: false,
+        protectedReason: '',
+      };
+      setVolumes((prev) => [...prev, created]);
+      setCreateVolumeModalOpen(false);
+      setNewVolumeName('');
+      setVolumeModalError(null);
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          executionMode,
+          `新建存储卷 ${trimmedName}`,
+          `已创建持久化存储卷：${trimmedName}`,
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setVolumeModalError(
+        formatWorkbenchMutationFeedback('live', `新建存储卷 ${trimmedName}`, '').message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    setVolumeModalError(null);
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        volume?: unknown;
+        volumes?: unknown[];
+      }>(ctx, '/api/volumes/create', { name: trimmedName });
+      if (!res.ok || !res.data) {
+        setVolumeModalError(res.error || '新建存储卷失败');
+        if (res.errorCode === 'VOLUME_ALREADY_EXISTS') {
+          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        }
+        return;
+      }
+      if (Array.isArray(res.data.volumes)) {
+        setVolumes(normalizeDockerVolumesPayload(res.data.volumes));
+      } else {
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      }
+      setCreateVolumeModalOpen(false);
+      setNewVolumeName('');
+      setVolumeModalError(null);
+      setStatusNotice(`已新建持久化存储卷：${trimmedName}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleOpenCreateNetworkModal = () => {
+    setNewNetworkName('');
+    setNewNetworkSubnet('');
+    setNewNetworkGateway('');
+    setNewNetworkInternal(false);
+    setNetworkModalError(null);
+    setCreateNetworkModalOpen(true);
+  };
+
+  const handleCloseCreateNetworkModal = () => {
+    if (mutationBusy) {
+      return;
+    }
+    setCreateNetworkModalOpen(false);
+    setNetworkModalError(null);
+  };
+
+  const handleCreateNetwork = async () => {
+    const validationError = validateDockerNetworkCreateInput({
+      name: newNetworkName,
+      subnet: newNetworkSubnet,
+      gateway: newNetworkGateway,
+    });
+    if (validationError) {
+      setNetworkModalError(validationError);
+      return;
+    }
+    const trimmedName = newNetworkName.trim();
+    const trimmedSubnet = newNetworkSubnet.trim();
+    const trimmedGateway = newNetworkGateway.trim();
+    if (executionMode !== 'live') {
+      if (networks.some((n) => n.name === trimmedName)) {
+        setNetworkModalError('同名网络已存在');
+        return;
+      }
+      const created: DockerNetworkItem = {
+        id: Date.now().toString(16).padStart(64, '0').slice(-64),
+        name: trimmedName,
+        driver: 'bridge',
+        scope: 'local',
+        subnet: trimmedSubnet || '172.29.0.0/16',
+        gateway: trimmedGateway || (trimmedSubnet ? '' : '172.29.0.1'),
+        internal: newNetworkInternal,
+        containers: [],
+        inUse: false,
+        protected: false,
+        protectedReason: '',
+      };
+      setNetworks((prev) => [...prev, created]);
+      setCreateNetworkModalOpen(false);
+      setNewNetworkName('');
+      setNewNetworkSubnet('');
+      setNewNetworkGateway('');
+      setNewNetworkInternal(false);
+      setNetworkModalError(null);
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          executionMode,
+          `新建 Docker 网络 ${trimmedName}`,
+          `已创建 Docker bridge 网络：${trimmedName}`,
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setNetworkModalError(
+        formatWorkbenchMutationFeedback('live', `新建 Docker 网络 ${trimmedName}`, '').message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    setNetworkModalError(null);
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        network?: unknown;
+        networks?: unknown[];
+      }>(ctx, '/api/networks/create', {
+        name: trimmedName,
+        driver: 'bridge',
+        subnet: trimmedSubnet,
+        gateway: trimmedGateway,
+        internal: newNetworkInternal,
+      });
+      if (!res.ok || !res.data) {
+        setNetworkModalError(res.error || '新建网络失败');
+        if (res.errorCode === 'NETWORK_ALREADY_EXISTS') {
+          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        }
+        return;
+      }
+      if (Array.isArray(res.data.networks)) {
+        setNetworks(normalizeDockerNetworksPayload(res.data.networks));
+      } else {
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      }
+      setCreateNetworkModalOpen(false);
+      setNewNetworkName('');
+      setNewNetworkSubnet('');
+      setNewNetworkGateway('');
+      setNewNetworkInternal(false);
+      setNetworkModalError(null);
+      setStatusNotice(`已新建 Docker bridge 网络：${trimmedName}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleOpenRemoveTopologyModal = (
+    target:
+      | { kind: 'volume'; volume: DockerVolumeItem }
+      | { kind: 'network'; network: DockerNetworkItem },
+  ) => {
+    setRemoveTopologyError(null);
+    setRemoveTopologyTarget(target);
+  };
+
+  const handleCloseRemoveTopologyModal = () => {
+    if (mutationBusy) {
+      return;
+    }
+    setRemoveTopologyTarget(null);
+    setRemoveTopologyError(null);
+  };
+
+  const handleConfirmRemoveTopology = async () => {
+    const target = removeTopologyTarget;
+    if (!target) {
+      return;
+    }
+    const isVolume = target.kind === 'volume';
+    const item = isVolume ? target.volume : target.network;
+    if (item.protected) {
+      setRemoveTopologyError(item.protectedReason || '受保护资源禁止删除');
+      return;
+    }
+    if (item.inUse) {
+      setRemoveTopologyError(
+        item.containers.length > 0
+          ? `仍有容器占用此资源：${item.containers.join('、')}`
+          : '该资源仍被容器占用，请先停止并移除关联容器后再删除',
+      );
+      return;
+    }
+
+    if (executionMode !== 'live') {
+      if (isVolume) {
+        setVolumes((prev) => prev.filter((v) => v.name !== target.volume.name));
+      } else {
+        setNetworks((prev) =>
+          prev.filter((n) => (n.id ? n.id !== target.network.id : n.name !== target.network.name)),
+        );
+      }
+      setRemoveTopologyTarget(null);
+      setRemoveTopologyError(null);
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          executionMode,
+          `删除${isVolume ? '存储卷' : '网络'} ${item.name}`,
+          `已移除${isVolume ? '存储卷' : '网络'}：${item.name}`,
+        ).message,
+      );
+      return;
+    }
+
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setRemoveTopologyError(
+        formatWorkbenchMutationFeedback(
+          'live',
+          `删除${isVolume ? '存储卷' : '网络'} ${item.name}`,
+          '',
+        ).message,
+      );
+      return;
+    }
+    setMutationBusy(true);
+    setRemoveTopologyError(null);
+    try {
+      const endpoint = isVolume ? '/api/volumes/remove' : '/api/networks/remove';
+      const payload = isVolume
+        ? { name: target.volume.name }
+        : buildDockerNetworkRemovePayload(target.network);
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        removed?: string;
+        volumes?: unknown[];
+        networks?: unknown[];
+      }>(ctx, endpoint, payload);
+      if (!res.ok || !res.data) {
+        if (res.status === 403 || res.status === 404 || res.status === 409) {
+          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        }
+        if (res.status === 404) {
+          setRemoveTopologyTarget(null);
+          setRemoveTopologyError(null);
+          setStatusNotice(res.error || '目标资源已不存在，清单已刷新');
+          return;
+        }
+        setRemoveTopologyError(res.error || `删除${isVolume ? '存储卷' : '网络'}失败`);
+        return;
+      }
+      if (isVolume) {
+        if (Array.isArray(res.data.volumes)) {
+          setVolumes(normalizeDockerVolumesPayload(res.data.volumes));
+        } else {
+          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        }
+      } else if (Array.isArray(res.data.networks)) {
+        setNetworks(normalizeDockerNetworksPayload(res.data.networks));
+      } else {
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      }
+      setRemoveTopologyTarget(null);
+      setRemoveTopologyError(null);
+      setStatusNotice(`已删除${isVolume ? '存储卷' : '网络'}：${item.name}`);
     } finally {
       setMutationBusy(false);
     }
@@ -1336,11 +1786,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-compose-val">
-            {executionMode === 'demo'
-              ? '2 栈 · 3 网络'
-              : liveSnapshotLoaded
-                ? `${composeStacks.length} 栈${unconfirmedComposeDeployments.length > 0 ? ` · ${unconfirmedComposeDeployments.length} 待确认` : ''}`
-                : '未获取'}
+            {executionMode === 'demo' || liveSnapshotLoaded
+              ? `${composeStacks.length} 栈 · ${networks.length} 网络${
+                  unconfirmedComposeDeployments.length > 0
+                    ? ` · ${unconfirmedComposeDeployments.length} 待确认`
+                    : ''
+                }`
+              : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
             {executionMode === 'demo'
@@ -2145,35 +2597,248 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
         {/* Tab 4: Volumes & Networks */}
         {activeTab === 'volumes' ? (
-          executionMode === 'live' ? (
-            <div className="hg-modal-info-box" data-testid="docker-volumes-live-empty-state">
-              尚未获取到真实 Docker 存储卷与网络拓扑快照（真实设备模式下不展示任何演示存储卷或虚拟网络数据）。
-            </div>
-          ) : (
           <div className="hg-wb-grid-2" data-testid="docker-volumes-view">
-            <div className="hg-dm-drive-card">
-              <div className="hg-dm-drive-head">
-                <span className="hg-dm-drive-model">持久化存储卷 (Volumes)</span>
-                <span className="hg-dm-status-pill hg-pill-ok">2 个活跃</span>
+            {/* Persistent Volumes Card */}
+            <div className="hg-dm-drive-card hg-docker-topology-card" data-testid="docker-volumes-card">
+              <div className="hg-docker-topology-head">
+                <div className="hg-dm-panel-title-wrap">
+                  <span className="hg-dm-section-icon">
+                    <HyperGlassIcon name="volume-disk" size={17} />
+                  </span>
+                  <span className="hg-dm-drive-model">持久化存储卷</span>
+                  <span
+                    className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
+                    data-testid="docker-volumes-count"
+                  >
+                    {volumes.length} 个
+                  </span>
+                </div>
+                <button
+                  id="docker-open-create-volume-btn"
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-primary"
+                  disabled={mutationBusy || (executionMode === 'live' && !liveSnapshotLoaded)}
+                  onClick={handleOpenCreateVolumeModal}
+                  data-testid="docker-open-create-volume-btn"
+                >
+                  <HyperGlassIcon name="plus" size={14} />
+                  <span>新建存储卷</span>
+                </button>
               </div>
-              <div className="hg-dm-docker-meta hg-tabular-nums">
-                <div>jellyfin_config · /var/lib/docker/volumes/jellyfin_config · 1.2 GB</div>
-                <div>immich_pgdata · /var/lib/docker/volumes/immich_pgdata · 4.8 GB</div>
-              </div>
+
+              {volumes.length === 0 ? (
+                executionMode === 'live' && !liveSnapshotLoaded ? (
+                  <div className="hg-modal-info-box" data-testid="docker-volumes-live-empty-state">
+                    尚未获取到真实 Docker 存储卷快照（Docker 守护进程不可用或未加载）。
+                  </div>
+                ) : (
+                  <div className="hg-modal-info-box" data-testid="docker-volumes-empty-state">
+                    当前暂无持久化存储卷（0 个），可点击右上角「新建存储卷」创建。
+                  </div>
+                )
+              ) : (
+                <div className="hg-docker-topology-list" data-testid="docker-volumes-list">
+                  {volumes.map((vol) => {
+                    const deleteBlocked = vol.protected || vol.inUse;
+                    const deleteTitle = vol.protected
+                      ? vol.protectedReason || '受保护存储卷禁止删除'
+                      : vol.inUse
+                        ? `仍有容器挂载此卷（含已停止容器）：${vol.containers.join('、')}`
+                        : `删除存储卷 ${vol.name}`;
+                    return (
+                      <div
+                        key={vol.name}
+                        className={`hg-docker-topology-item ${vol.protected ? 'is-system' : ''}`}
+                        data-testid={`docker-volume-row-${vol.name}`}
+                      >
+                        <div className="hg-docker-topology-item-head">
+                          <div className="hg-docker-topology-title-group">
+                            <span className="hg-docker-topology-name" title={vol.name}>
+                              {vol.name}
+                            </span>
+                            <span className="hg-dm-status-pill hg-pill-neutral">{vol.driver}</span>
+                            <span
+                              className={`hg-dm-status-pill hg-tabular-nums ${
+                                vol.inUse ? 'hg-pill-ok' : 'hg-pill-standby'
+                              }`}
+                            >
+                              {vol.inUse ? `使用中 (${vol.containers.length})` : '未占用'}
+                            </span>
+                            {vol.protected ? (
+                              <span
+                                className="hg-dm-status-pill hg-pill-system"
+                                title={vol.protectedReason || '受保护存储卷'}
+                              >
+                                受保护
+                              </span>
+                            ) : null}
+                          </div>
+                          <button
+                            id={`docker-remove-volume-btn-${vol.name}`}
+                            type="button"
+                            className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                            disabled={mutationBusy || deleteBlocked}
+                            title={deleteTitle}
+                            onClick={() =>
+                              handleOpenRemoveTopologyModal({ kind: 'volume', volume: vol })
+                            }
+                            data-testid={`docker-volume-remove-${vol.name}`}
+                          >
+                            删除
+                          </button>
+                        </div>
+
+                        <div className="hg-docker-topology-meta hg-tabular-nums">
+                          <span
+                            className="hg-docker-topology-path"
+                            title={vol.mountpoint || '未报告挂载点路径'}
+                          >
+                            挂载点：{vol.mountpoint || '--'}
+                          </span>
+                          {vol.containers.length > 0 ? (
+                            <span
+                              className="hg-docker-topology-note"
+                              title={vol.containers.join('、')}
+                            >
+                              关联容器（含已停止）：{vol.containers.join('、')}
+                            </span>
+                          ) : null}
+                          {vol.protected && vol.protectedReason ? (
+                            <span className="hg-docker-topology-note is-protected">
+                              {vol.protectedReason}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-            <div className="hg-dm-drive-card">
-              <div className="hg-dm-drive-head">
-                <span className="hg-dm-drive-model">虚拟网络拓扑 (Networks)</span>
-                <span className="hg-dm-status-pill hg-pill-system">3 个网络</span>
+
+            {/* Docker Networks Card */}
+            <div className="hg-dm-drive-card hg-docker-topology-card" data-testid="docker-networks-card">
+              <div className="hg-docker-topology-head">
+                <div className="hg-dm-panel-title-wrap">
+                  <span className="hg-dm-section-icon">
+                    <HyperGlassIcon name="network-virtual" size={17} />
+                  </span>
+                  <span className="hg-dm-drive-model">Docker 网络</span>
+                  <span
+                    className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
+                    data-testid="docker-networks-count"
+                  >
+                    {networks.length} 个
+                  </span>
+                </div>
+                <button
+                  id="docker-open-create-network-btn"
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-primary"
+                  disabled={mutationBusy || (executionMode === 'live' && !liveSnapshotLoaded)}
+                  onClick={handleOpenCreateNetworkModal}
+                  data-testid="docker-open-create-network-btn"
+                >
+                  <HyperGlassIcon name="plus" size={14} />
+                  <span>新建网络</span>
+                </button>
               </div>
-              <div className="hg-dm-docker-meta hg-tabular-nums">
-                <div>bridge (172.17.0.0/16) · 默认桥接</div>
-                <div>miot_internal (172.18.0.0/24) · 系统隔离网络</div>
-                <div>media_macvlan (192.168.31.0/24) · 局域网直通</div>
-              </div>
+
+              {networks.length === 0 ? (
+                executionMode === 'live' && !liveSnapshotLoaded ? (
+                  <div className="hg-modal-info-box" data-testid="docker-networks-live-empty-state">
+                    尚未获取到真实 Docker 网络拓扑快照（Docker 守护进程不可用或未加载）。
+                  </div>
+                ) : (
+                  <div className="hg-modal-info-box" data-testid="docker-networks-empty-state">
+                    当前暂无 Docker 网络（0 个），可点击右上角「新建网络」创建。
+                  </div>
+                )
+              ) : (
+                <div className="hg-docker-topology-list" data-testid="docker-networks-list">
+                  {networks.map((net) => {
+                    const deleteBlocked = net.protected || net.inUse;
+                    const deleteTitle = net.protected
+                      ? net.protectedReason || '系统或受保护网络禁止删除'
+                      : net.inUse
+                        ? `仍有容器连接此网络（含已停止容器）：${net.containers.join('、')}`
+                        : `删除网络 ${net.name}`;
+                    const shortNetId = net.id ? net.id.slice(0, 12) : '--';
+                    return (
+                      <div
+                        key={net.id || net.name}
+                        className={`hg-docker-topology-item ${net.protected ? 'is-system' : ''}`}
+                        data-testid={`docker-network-row-${net.name}`}
+                      >
+                        <div className="hg-docker-topology-item-head">
+                          <div className="hg-docker-topology-title-group">
+                            <span className="hg-docker-topology-name" title={net.name}>
+                              {net.name}
+                            </span>
+                            <span className="hg-dm-status-pill hg-pill-neutral">{net.driver}</span>
+                            {net.internal ? (
+                              <span className="hg-dm-status-pill hg-pill-warn">仅内部</span>
+                            ) : null}
+                            <span
+                              className={`hg-dm-status-pill hg-tabular-nums ${
+                                net.inUse ? 'hg-pill-ok' : 'hg-pill-standby'
+                              }`}
+                            >
+                              {net.inUse ? `已连接 (${net.containers.length})` : '未占用'}
+                            </span>
+                            {net.protected ? (
+                              <span
+                                className="hg-dm-status-pill hg-pill-system"
+                                title={net.protectedReason || '系统或受保护网络'}
+                              >
+                                受保护
+                              </span>
+                            ) : null}
+                          </div>
+                          <button
+                            id={`docker-remove-network-btn-${net.name}-${shortNetId}`}
+                            type="button"
+                            className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                            disabled={mutationBusy || deleteBlocked}
+                            title={deleteTitle}
+                            onClick={() =>
+                              handleOpenRemoveTopologyModal({ kind: 'network', network: net })
+                            }
+                            data-testid={`docker-network-remove-${net.name}`}
+                          >
+                            删除
+                          </button>
+                        </div>
+
+                        <div className="hg-docker-topology-meta hg-tabular-nums">
+                          <span>
+                            子网：{net.subnet || '自动分配'}
+                            {net.gateway ? ` · 网关：${net.gateway}` : ''}
+                          </span>
+                          <span className="hg-docker-topology-path" title={net.id || net.name}>
+                            网络 ID：{shortNetId}
+                          </span>
+                          {net.containers.length > 0 ? (
+                            <span
+                              className="hg-docker-topology-note"
+                              title={net.containers.join('、')}
+                            >
+                              关联容器（含已停止）：{net.containers.join('、')}
+                            </span>
+                          ) : null}
+                          {net.protected && net.protectedReason ? (
+                            <span className="hg-docker-topology-note is-protected">
+                              {net.protectedReason}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
-          )
         ) : null}
       </section>
 
@@ -2308,6 +2973,338 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </div>
           </>
         ) : null}
+      </HyperGlassModal>
+
+      {/* 3-Zone Create Docker Volume Modal */}
+      <HyperGlassModal
+        isOpen={createVolumeModalOpen}
+        modalId="docker-create-volume-modal"
+        title="新建持久化存储卷"
+        subtitle="创建一个新的本地命名 Docker 存储卷，供容器挂载或 Compose 编排复用"
+        triggerElementId="docker-open-create-volume-btn"
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-create-volume-modal"
+        dialogTestId="docker-create-volume-dialog"
+        closeAriaLabel="关闭新建存储卷弹窗"
+        onClose={handleCloseCreateVolumeModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={mutationBusy}
+              onClick={onRequestClose}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={mutationBusy || !newVolumeName.trim()}
+              onClick={() => void handleCreateVolume()}
+              data-testid="docker-create-volume-submit-btn"
+            >
+              {mutationBusy ? '正在创建…' : '确认创建'}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          {volumeModalError ? (
+            <div
+              className="hg-modal-danger-box"
+              role="alert"
+              data-testid="docker-create-volume-error"
+            >
+              {volumeModalError}
+            </div>
+          ) : null}
+          <div>
+            <label className="hg-field-label" htmlFor="docker-create-volume-name-input">
+              存储卷名称
+            </label>
+            <input
+              id="docker-create-volume-name-input"
+              type="text"
+              className="hg-input hg-tabular-nums"
+              placeholder="例如：media_cache_vol"
+              value={newVolumeName}
+              disabled={mutationBusy}
+              onChange={(e) => {
+                setNewVolumeName(e.target.value);
+                if (volumeModalError) {
+                  setVolumeModalError(null);
+                }
+              }}
+              data-testid="docker-create-volume-name-input"
+            />
+            <div className="hg-field-hint">
+              须以字母或数字开头，仅允许字母、数字、下划线（_）、点（.）或短横线（-），最长 128 个字符。
+            </div>
+          </div>
+        </div>
+      </HyperGlassModal>
+
+      {/* 3-Zone Create Docker Network Modal */}
+      <HyperGlassModal
+        isOpen={createNetworkModalOpen}
+        modalId="docker-create-network-modal"
+        title="新建 Docker 网络"
+        subtitle="创建隔离的 bridge 桥接网络，可按需配置自定义 IPv4 CIDR 子网、网关与内部隔离模式"
+        triggerElementId="docker-open-create-network-btn"
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-create-network-modal"
+        dialogTestId="docker-create-network-dialog"
+        closeAriaLabel="关闭新建网络弹窗"
+        onClose={handleCloseCreateNetworkModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={mutationBusy}
+              onClick={onRequestClose}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={mutationBusy || !newNetworkName.trim()}
+              onClick={() => void handleCreateNetwork()}
+              data-testid="docker-create-network-submit-btn"
+            >
+              {mutationBusy ? '正在创建…' : '确认创建'}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          {networkModalError ? (
+            <div
+              className="hg-modal-danger-box"
+              role="alert"
+              data-testid="docker-create-network-error"
+            >
+              {networkModalError}
+            </div>
+          ) : null}
+          <div>
+            <label className="hg-field-label" htmlFor="docker-create-network-name-input">
+              网络名称
+            </label>
+            <input
+              id="docker-create-network-name-input"
+              type="text"
+              className="hg-input hg-tabular-nums"
+              placeholder="例如：media_bridge"
+              value={newNetworkName}
+              disabled={mutationBusy}
+              onChange={(e) => {
+                setNewNetworkName(e.target.value);
+                if (networkModalError) {
+                  setNetworkModalError(null);
+                }
+              }}
+              data-testid="docker-create-network-name-input"
+            />
+            <div className="hg-field-hint">
+              须以字母或数字开头，仅允许字母、数字、下划线、点或短横线，不可使用系统保留名称（bridge / host / none / docker_gwbridge / miot_internal）。
+            </div>
+          </div>
+          <div>
+            <label className="hg-field-label" htmlFor="docker-create-network-driver-input">
+              网络驱动（固定 bridge）
+            </label>
+            <input
+              id="docker-create-network-driver-input"
+              type="text"
+              className="hg-input"
+              value="bridge"
+              readOnly
+              data-testid="docker-create-network-driver-input"
+            />
+          </div>
+          <div>
+            <label className="hg-field-label" htmlFor="docker-create-network-subnet-input">
+              IPv4 子网 CIDR（可选）
+            </label>
+            <input
+              id="docker-create-network-subnet-input"
+              type="text"
+              className="hg-input hg-tabular-nums"
+              placeholder="留空由 Docker 自动分配（如 172.28.0.0/16）"
+              value={newNetworkSubnet}
+              disabled={mutationBusy}
+              onChange={(e) => {
+                setNewNetworkSubnet(e.target.value);
+                if (networkModalError) {
+                  setNetworkModalError(null);
+                }
+              }}
+              data-testid="docker-create-network-subnet-input"
+            />
+          </div>
+          <div>
+            <label className="hg-field-label" htmlFor="docker-create-network-gateway-input">
+              IPv4 网关（可选，须先填写包含它的子网）
+            </label>
+            <input
+              id="docker-create-network-gateway-input"
+              type="text"
+              className="hg-input hg-tabular-nums"
+              placeholder="例如：172.28.0.1"
+              value={newNetworkGateway}
+              disabled={mutationBusy}
+              onChange={(e) => {
+                setNewNetworkGateway(e.target.value);
+                if (networkModalError) {
+                  setNetworkModalError(null);
+                }
+              }}
+              data-testid="docker-create-network-gateway-input"
+            />
+            <div
+              className={`hg-field-hint${
+                newNetworkGateway.trim() && !newNetworkSubnet.trim() ? ' is-warn' : ''
+              }`}
+            >
+              {newNetworkGateway.trim() && !newNetworkSubnet.trim()
+                ? '填写网关时必须同时填写包含它的 IPv4 CIDR 子网。'
+                : '仅在已填写子网网段时可指定该网段内的默认网关地址。'}
+            </div>
+          </div>
+          <HyperGlassCheckbox
+            id="docker-create-network-internal-checkbox"
+            checked={newNetworkInternal}
+            disabled={mutationBusy}
+            onChange={setNewNetworkInternal}
+            label="仅内部网络（不对外路由，对应 Docker internal=true）"
+            testId="docker-create-network-internal-checkbox"
+          />
+        </div>
+      </HyperGlassModal>
+
+      {/* 3-Zone Remove Docker Volume / Network Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={removeTopologyTarget !== null}
+        modalId="docker-remove-topology-modal"
+        title={
+          removeTopologyTarget
+            ? `确认删除 Docker ${
+                removeTopologyTarget.kind === 'volume' ? '存储卷' : '网络'
+              }「${
+                removeTopologyTarget.kind === 'volume'
+                  ? removeTopologyTarget.volume.name
+                  : removeTopologyTarget.network.name
+              }」`
+            : '确认删除 Docker 资源'
+        }
+        subtitle="删除操作将从 Docker 守护进程移除对应配置，请先核对目标详情与占用状态"
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-remove-topology-modal"
+        dialogTestId="docker-remove-topology-dialog"
+        closeAriaLabel="关闭删除确认弹窗"
+        onClose={handleCloseRemoveTopologyModal}
+        footer={({ onRequestClose }) => {
+          const item = removeTopologyTarget
+            ? removeTopologyTarget.kind === 'volume'
+              ? removeTopologyTarget.volume
+              : removeTopologyTarget.network
+            : null;
+          const blocked = Boolean(item && (item.protected || item.inUse));
+          return (
+            <>
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={mutationBusy}
+                onClick={onRequestClose}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-danger"
+                disabled={mutationBusy || blocked}
+                onClick={() => void handleConfirmRemoveTopology()}
+                data-testid="docker-remove-topology-confirm-btn"
+              >
+                {mutationBusy ? '正在删除…' : '确认删除'}
+              </button>
+            </>
+          );
+        }}
+      >
+        {removeTopologyTarget ? (() => {
+          const isVol = removeTopologyTarget.kind === 'volume';
+          const item = isVol ? removeTopologyTarget.volume : removeTopologyTarget.network;
+          return (
+            <div className="hg-workbench-stack" style={{ gap: 12 }}>
+              <div className="hg-modal-danger-box" role="alert">
+                {isVol
+                  ? '删除存储卷后，该命名卷内尚未迁出的文件将随卷一同从 Docker 存储中移除，操作不可撤销。'
+                  : '删除 Docker 网络后，依赖此网络名称或自定义子网的编排配置将无法继续使用该网络。'}
+              </div>
+
+              <div className="hg-modal-info-box hg-tabular-nums">
+                <div>
+                  <strong>目标名称：</strong>
+                  <span>{item.name}</span>
+                </div>
+                <div style={{ marginTop: 4 }}>
+                  <strong>资源类型：</strong>
+                  <span>{isVol ? `持久化存储卷 (${item.driver})` : `Docker 网络 (${item.driver})`}</span>
+                </div>
+                {isVol ? (
+                  <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                    <strong>挂载路径：</strong>
+                    <span>{removeTopologyTarget.volume.mountpoint || '--'}</span>
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                      <strong>网络 ID：</strong>
+                      <span>{removeTopologyTarget.network.id || '--'}</span>
+                    </div>
+                    <div style={{ marginTop: 4 }}>
+                      <strong>子网 / 网关：</strong>
+                      <span>
+                        {removeTopologyTarget.network.subnet || '自动分配'}
+                        {removeTopologyTarget.network.gateway
+                          ? ` · 网关 ${removeTopologyTarget.network.gateway}`
+                          : ''}
+                        {removeTopologyTarget.network.internal ? ' · 仅内部网络' : ''}
+                      </span>
+                    </div>
+                  </>
+                )}
+                <div style={{ marginTop: 4 }}>
+                  <strong>占用容器（含已停止）：</strong>
+                  <span>
+                    {item.containers.length > 0 ? item.containers.join('、') : '无关联容器（0 个）'}
+                  </span>
+                </div>
+                {item.protected ? (
+                  <div style={{ marginTop: 4 }}>
+                    <strong>系统保护原因：</strong>
+                    <span>{item.protectedReason || '受保护系统资源，禁止删除'}</span>
+                  </div>
+                ) : null}
+              </div>
+
+              {removeTopologyError ? (
+                <div
+                  className="hg-modal-danger-box"
+                  role="alert"
+                  data-testid="docker-remove-topology-error"
+                >
+                  {removeTopologyError}
+                </div>
+              ) : null}
+            </div>
+          );
+        })() : null}
       </HyperGlassModal>
     </div>
   );
