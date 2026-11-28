@@ -410,8 +410,8 @@ export function deriveProgressBarModel(spec: ProgressBarSpec): ProgressBarModel 
     kind: 'ups-countdown',
     fillPercent,
     tone: 'danger-countdown',
-    valueLabel: `预计 ${formatDurationMmSs(remaining)} 后安全关机`,
-    statusLabel: '断电关机倒计时',
+    valueLabel: `插件倒计时剩余 ${formatDurationMmSs(remaining)}`,
+    statusLabel: '设备管家关机策略',
     captionLabel: `已等待 ${formatDurationMmSs(elapsed)} / 阈值 ${formatDurationMmSs(threshold)}`,
   };
 }
@@ -428,6 +428,8 @@ export interface UpsSnapshot {
   available: boolean;
   state: string | null;
   health: string | null;
+  connected?: boolean | null;
+  devicePower?: string | null;
   policyEnabled: boolean;
   shutdownAfterSec: number;
   timer?: UpsTimerSnapshot;
@@ -435,6 +437,7 @@ export interface UpsSnapshot {
 
 export type UpsCaseKind =
   | 'unavailable'
+  | 'disconnected'
   | 'normal_adapter'
   | 'unconfirmed_state'
   | 'case_a_ups_no_policy'
@@ -451,6 +454,8 @@ export interface UpsPanelModel {
   description: string;
   policyOffNotice: string;
   supplyText: string;
+  connectionText: string;
+  devicePowerText: string;
   healthText: string;
   policyText: string;
   countdownBar: ProgressBarModel | null;
@@ -458,208 +463,96 @@ export interface UpsPanelModel {
   toggleChecked: boolean;
 }
 
-/**
- * UPS 3-Dimension Orthogonal State Decoupling & Dynamic Top-Promotion (UI_UX_DESIGN.md §7.2):
- * Decouples supply `state` (ADAPTER | UPS), hardware `health` (HEALTH | UNHEALTH),
- * and user `policyEnabled` (true | false), and strictly requires `timer.active === true`
- * before rendering an active shutdown countdown bar.
- */
 export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPanelModel {
-  const policyOffNotice =
-    '关闭后将立即清除当前关机倒计时；后续再次断电也不会自动关机，直到重新开启保护。';
+  const state = ups?.state?.trim().toUpperCase();
+  const health = ups?.health?.trim().toUpperCase();
+  const onBattery = state === 'UPS';
+  const onAdapter = state === 'ADAPTER';
+  // Older snapshots only contain the firmware's raw supply state.
+  const connected = ups?.connected === undefined
+    ? (onBattery || onAdapter ? true : state === 'DISABLE' ? false : null)
+    : ups.connected;
+  const policyEnabled = Boolean(ups?.policyEnabled);
+  const shutdownAfterSec = ups?.shutdownAfterSec || 300;
+  const devicePowerText = ups?.devicePower === 'sleep' ? '存储休眠保护模式'
+    : ups?.devicePower === 'wake' ? '唤醒模式' : '未知';
+  const supplyText = onBattery ? 'UPS 电池供电' : onAdapter ? '市电适配器供电'
+    : state && state !== 'DISABLE' ? `未知 (${state})` : '未知';
+  const unhealthy = connected !== false && health === 'UNHEALTH';
+  // The firmware can initialize HEALTH even while it has no UPS connection.
+  let healthText = '未知';
+  if (connected === false) healthText = '不适用';
+  else if (unhealthy) healthText = '异常';
+  else if (connected === true && health === 'HEALTH') healthText = '正常';
+  else if (health && health !== 'HEALTH') healthText = `未知 (${health})`;
 
-  if (!ups || !ups.available) {
-    return {
-      caseKind: 'unavailable',
-      promotedToTop: false,
-      tone: 'neutral',
-      badgeLabel: '未检测到 UPS',
-      headline: '未检测到 UPS 电源模块（system.ups）',
-      description: '当前设备未连接或未上报 UCI system.ups 状态节点，自动断电保护处于待机状态。',
-      policyOffNotice,
-      supplyText: '未知',
-      healthText: '未知',
-      policyText: ups?.policyEnabled ? '已开启' : '未开启',
-      countdownBar: null,
-      toggleDisabled: true,
-      toggleChecked: Boolean(ups?.policyEnabled),
-    };
-  }
-
-  const stateUpper = (ups.state || '').trim().toUpperCase();
-  const healthUpper = (ups.health || '').trim().toUpperCase();
-  const isOnBattery = stateUpper === 'UPS';
-  const isOnAdapter = stateUpper === 'ADAPTER';
-  const isHealthy = healthUpper === 'HEALTH';
-  const isUnhealthy = healthUpper === 'UNHEALTH';
-  const policyEnabled = Boolean(ups.policyEnabled);
-  const shutdownAfterSec =
-    ups.shutdownAfterSec && ups.shutdownAfterSec > 0 ? ups.shutdownAfterSec : 300;
-  const timerActive = Boolean(ups.timer?.active);
-  const rawElapsedSec = Math.max(0, Math.floor(Number(ups.timer?.elapsedSec ?? 0)));
-  const hasServerRemaining =
-    ups.timer?.remainingSec !== null &&
-    ups.timer?.remainingSec !== undefined &&
-    !Number.isNaN(Number(ups.timer.remainingSec));
-  const remainingSec = hasServerRemaining
-    ? Math.max(0, Math.floor(Number(ups.timer!.remainingSec)))
-    : Math.max(0, shutdownAfterSec - rawElapsedSec);
-  const elapsedSec = hasServerRemaining
-    ? Math.max(rawElapsedSec, Math.max(0, shutdownAfterSec - remainingSec))
-    : rawElapsedSec;
-
-  const supplyText = isOnBattery
-    ? 'UPS 电池供电 (UPS)'
-    : isOnAdapter
-      ? '市电适配器 (ADAPTER)'
-      : stateUpper
-        ? `未知 (${stateUpper})`
-        : '未知';
-
-  const healthText = isUnhealthy
-    ? '异常 (UNHEALTH)'
-    : isHealthy
-      ? '正常 (HEALTH)'
-      : healthUpper
-        ? `未知 (${healthUpper})`
-        : '未知';
-
-  const policyText = policyEnabled
-    ? `已开启（${shutdownAfterSec} 秒安全关机）`
-    : '未开启（仅监控不关机）';
-
-  // Case B (Active Countdown): Battery power + Policy enabled + Backend timer.active confirmed
-  if (isOnBattery && policyEnabled && timerActive) {
-    const countdownBar = deriveProgressBarModel({
-      kind: 'ups-countdown',
-      elapsedSec,
-      shutdownAfterSec,
-      remainingSec,
-    });
-    const healthSuffix = isUnhealthy ? ' · 检测到电池健康异常 (UNHEALTH)' : '';
-    return {
-      caseKind: 'case_b_ups_countdown',
-      promotedToTop: true,
-      tone: 'danger',
-      badgeLabel: '断电倒计时运行中',
-      headline: `市电已中断（UPS 电池供电中） · 预计 ${formatDurationMmSs(remainingSec)} 后安全关机${healthSuffix}`,
-      description: `已连续使用 UPS 电池供电 ${elapsedSec} 秒，达到 ${shutdownAfterSec} 秒阈值后将二次核验 UCI 状态并执行系统安全关机。`,
-      policyOffNotice,
-      supplyText,
-      healthText,
-      policyText,
-      countdownBar,
-      toggleDisabled: false,
-      toggleChecked: true,
-    };
-  }
-
-  // Case B (Pending Timer Confirmation): Battery power + Policy enabled, but backend timer.active is false
-  // (e.g., immediately after POST /api/ups/policy returns snapshot() before the next UpsMonitor.tick())
-  if (isOnBattery && policyEnabled && !timerActive) {
-    const healthSuffix = isUnhealthy ? ' · 检测到电池健康异常 (UNHEALTH)' : '';
-    return {
-      caseKind: 'case_b_ups_pending_timer',
-      promotedToTop: true,
-      tone: isUnhealthy ? 'danger' : 'warn',
-      badgeLabel: '等待后端启动计时',
-      headline: `市电已中断（UPS 电池供电中） · 自动关机保护已开启（等待后端确认计时）${healthSuffix}`,
-      description: `自动关机保护策略已开启，正在等待后端 UPS 守护进程下一轮采样确认并启动 ${shutdownAfterSec} 秒安全关机计时（未确认前不显示倒计时进度条）。`,
-      policyOffNotice,
-      supplyText,
-      healthText,
-      policyText,
-      countdownBar: null,
-      toggleDisabled: false,
-      toggleChecked: true,
-    };
-  }
-
-  // Case A: Battery power + Policy disabled -> Warn (or Danger if also UNHEALTH), top-promoted, no fake countdown
-  if (isOnBattery && !policyEnabled) {
-    const tone = isUnhealthy ? 'danger' : 'warn';
-    const healthNote = isUnhealthy ? '（同时检测到 UPS 硬件健康异常 UNHEALTH）' : '';
-    return {
-      caseKind: 'case_a_ups_no_policy',
-      promotedToTop: true,
-      tone,
-      badgeLabel: 'UPS 电池供电中',
-      headline: `市电已中断（UPS 电池供电中） · 自动关机保护未开启${healthNote}`,
-      description:
-        '当前仅监控供电状态，不会触发自动关机；开启右侧自动关机保护开关后，将由后端确认并按连续电池供电 300 秒阈值启动安全关机保护。',
-      policyOffNotice,
-      supplyText,
-      healthText,
-      policyText,
-      countdownBar: null,
-      toggleDisabled: false,
-      toggleChecked: false,
-    };
-  }
-
-  // Case C: Hardware UNHEALTH while not on UPS battery -> Danger alert, top-promoted
-  // Only assert AC adapter power when `state === 'ADAPTER'` is explicitly confirmed.
-  if (isUnhealthy) {
-    const headline = isOnAdapter
-      ? '检测到 UPS 电源健康异常 (UNHEALTH) · 当前仍为适配器供电'
-      : '检测到 UPS 电源健康异常 (UNHEALTH) · 当前供电来源未确认';
-    const description = isOnAdapter
-      ? '当前由市电适配器正常供电，未触发自动关机倒计时；请检查 UPS 电池健康状态、老化告警或数据通信连接。'
-      : '固件报告 UPS 硬件健康异常（UNHEALTH），且当前供电来源（system.ups.state）未确认，未进入关机倒计时；请检查 UPS 通信与连接状态。';
-    return {
-      caseKind: 'case_c_adapter_unhealth',
-      promotedToTop: true,
-      tone: 'danger',
-      badgeLabel: 'UPS 硬件健康告警',
-      headline,
-      description,
-      policyOffNotice,
-      supplyText,
-      healthText,
-      policyText,
-      countdownBar: null,
-      toggleDisabled: false,
-      toggleChecked: policyEnabled,
-    };
-  }
-
-  // Normal state: Strictly requires confirmed `state === 'ADAPTER'` AND `health === 'HEALTH'`
-  if (isOnAdapter && isHealthy) {
-    return {
-      caseKind: 'normal_adapter',
-      promotedToTop: false,
-      tone: 'ok',
-      badgeLabel: '市电供电正常',
-      headline: '当前供电：适配器（市电） · 电源健康：正常',
-      description: policyEnabled
-        ? `自动关机保护已就绪：当市电中断且连续由 UPS 电池供电满 ${shutdownAfterSec} 秒时，系统将自动安全关机。`
-        : '当前已关闭自动关机保护：市电中断时仅显示供电告警，不会自动执行关机。',
-      policyOffNotice,
-      supplyText,
-      healthText,
-      policyText,
-      countdownBar: null,
-      toggleDisabled: false,
-      toggleChecked: policyEnabled,
-    };
-  }
-
-  // Partial or unrecognized UCI state/health: Do not fabricate green "市电供电正常"
-  return {
-    caseKind: 'unconfirmed_state',
-    promotedToTop: false,
-    tone: 'warn',
-    badgeLabel: 'UPS 状态未完整确认',
-    headline: 'UPS 状态未完整确认 · 暂无法判定市电供电与健康状态正常',
-    description:
-      '固件 UCI 仅返回部分或未识别的 system.ups 状态字段，未同时满足 ADAPTER 与 HEALTH 确认条件；请核对 UPS 数据连接。',
-    policyOffNotice,
+  const common = {
     supplyText,
+    connectionText: connected === true ? '已连接' : connected === false ? '未连接' : '未知',
     healthText,
-    policyText,
-    countdownBar: null,
-    toggleDisabled: false,
+    devicePowerText,
+    policyText: policyEnabled ? '已开启' : '未开启',
+    policyOffNotice: `开启后，设备管家检测到连续电池供电 ${shutdownAfterSec} 秒会复核并请求关机。关闭开关会清除插件倒计时。原厂固件可提前暂停数据池和磁盘。`,
+    toggleDisabled: !ups?.available,
     toggleChecked: policyEnabled,
+    countdownBar: null,
+  };
+  if (!ups?.available) {
+    return {
+      ...common, caseKind: 'unavailable', promotedToTop: false, tone: 'neutral',
+      badgeLabel: 'UPS 状态不可用', headline: '尚未取得 UPS 状态',
+      description: '等待固件上报供电和连接状态。',
+    };
+  }
+  if (connected === false) {
+    return {
+      ...common, caseKind: 'disconnected', promotedToTop: false, tone: 'neutral',
+      badgeLabel: '外接 UPS 未连接', headline: '固件报告外接 UPS 未连接',
+      description: '当前无法从 UPS 确认 NAS 的供电来源。',
+    };
+  }
+  if (onBattery) {
+    if (!policyEnabled) {
+      return {
+        ...common, caseKind: 'case_a_ups_no_policy', promotedToTop: true, tone: unhealthy ? 'danger' : 'warn',
+        badgeLabel: 'UPS 电池供电中', headline: 'NAS 正由 UPS 电池供电',
+        description: '设备管家关机策略未开启。原厂存储保护独立生效。',
+      };
+    }
+    if (!ups.timer?.active) {
+      return {
+        ...common, caseKind: 'case_b_ups_pending_timer', promotedToTop: true, tone: unhealthy ? 'danger' : 'warn',
+        badgeLabel: 'UPS 电池供电中', headline: 'NAS 正由 UPS 电池供电',
+        description: '设备管家关机策略已开启，等待服务端确认倒计时。',
+      };
+    }
+    return {
+      ...common, caseKind: 'case_b_ups_countdown', promotedToTop: true, tone: 'danger',
+      badgeLabel: '插件倒计时运行中', headline: 'NAS 正由 UPS 电池供电',
+      description: '设备管家已开始计时。恢复适配器供电会清除插件倒计时。',
+      countdownBar: deriveProgressBarModel({
+        kind: 'ups-countdown', elapsedSec: ups.timer.elapsedSec, remainingSec: ups.timer.remainingSec, shutdownAfterSec,
+      }),
+    };
+  }
+  if (unhealthy) {
+    return {
+      ...common, caseKind: 'case_c_adapter_unhealth', promotedToTop: true, tone: 'danger',
+      badgeLabel: 'UPS 健康告警', headline: '固件报告外接 UPS 健康异常',
+      description: onAdapter ? 'NAS 当前仍为适配器供电，请检查外接 UPS。' : 'NAS 当前供电来源未确认，请检查外接 UPS。',
+    };
+  }
+  if (onAdapter && connected && health === 'HEALTH') {
+    return {
+      ...common, caseKind: 'normal_adapter', promotedToTop: false, tone: 'ok',
+      badgeLabel: '适配器供电', headline: 'NAS 正由市电适配器供电',
+      description: '外接 UPS 已连接，固件报告其健康状态正常。',
+    };
+  }
+  return {
+    ...common, caseKind: 'unconfirmed_state', promotedToTop: false, tone: 'warn',
+    badgeLabel: 'UPS 状态未完整确认', headline: onAdapter ? 'NAS 正由市电适配器供电' : 'NAS 供电来源未知',
+    description: '固件仅上报了部分可识别的 UPS 状态。',
   };
 }
 

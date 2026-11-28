@@ -217,17 +217,16 @@ class DeviceManagerBackendTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
             clock = FakeClock(boottime=100.0, walltime=1700000000.0)
-            uci_state: dict[str, str | None] = {"state": "UPS", "health": "HEALTH"}
+            uci_values: dict[str, str | None] = {
+                "system.ups.state": "UPS", "system.ups.health": "HEALTH", "system.device.power": "sleep"
+            }
             current_boot = ["boot-1"]
             shutdown_calls: list[float] = []
             fail_shutdown = [False]
 
             def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
-                if cmd[:3] == ["uci", "-q", "get"] and cmd[3] == "system.ups.state":
-                    v = uci_state["state"]
-                    return (0, f"{v}\n", "") if v is not None else (1, "", "not found")
-                if cmd[:3] == ["uci", "-q", "get"] and cmd[3] == "system.ups.health":
-                    v = uci_state["health"]
+                if cmd[:3] == ["uci", "-q", "get"]:
+                    v = uci_values.get(cmd[3])
                     return (0, f"{v}\n", "") if v is not None else (1, "", "not found")
                 return (1, "", "")
 
@@ -254,14 +253,22 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertTrue(ups.snapshot()["policyEnabled"])
 
             # Same-boot restart preserves remaining timer; ADAPTER/None resets; boot_id change resets
-            self.assertTrue(ups.tick()["timer"]["active"])
+            battery = ups.tick()
+            self.assertTrue(battery["timer"]["active"])
+            self.assertIs(battery["connected"], True)
+            self.assertEqual(battery["devicePower"], "sleep")
             clock.advance(180.0)
             ups2 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
             self.assertEqual(ups2.tick()["timer"]["remainingSec"], 120)
 
-            uci_state["state"] = "ADAPTER"
-            self.assertFalse(ups2.tick()["timer"]["active"])
-            uci_state["state"] = "UPS"
+            uci_values["system.device.power"] = "wake"
+            for state, connected in (("ADAPTER", True), ("DISABLE", False), (None, None)):
+                uci_values["system.ups.state"] = state
+                sample = ups2.tick()
+                self.assertEqual((sample["state"], sample["health"], sample["connected"], sample["devicePower"]),
+                                 (state, "HEALTH", connected, "wake"))
+                self.assertFalse(sample["timer"]["active"])
+            uci_values["system.ups.state"] = "UPS"
             ups2.tick()
             current_boot[0] = "boot-2"
             clock.boottime = 50.0

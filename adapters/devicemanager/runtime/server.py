@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.6"
+PLUGIN_VERSION = "1.0.0-hub.7"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -726,6 +726,7 @@ class UpsMonitor:
         self._last_shutdown_attempt: float | None = None
         self._last_state: str | None = None
         self._last_health: str | None = None
+        self._device_power: str | None = None
         self._uci_probed = False
         self._client_seqs: dict[str, int] = {}
         self._load_timer()
@@ -815,12 +816,15 @@ class UpsMonitor:
         self._last_shutdown_attempt = None
         self._unlink_timer_file()
 
-    def read_uci_ups(self) -> tuple[str | None, str | None]:
-        rc_state, out_state, _ = self.cmd_runner(["uci", "-q", "get", "system.ups.state"], 2.0)
-        rc_health, out_health, _ = self.cmd_runner(["uci", "-q", "get", "system.ups.health"], 2.0)
-        state = out_state.strip().upper() if rc_state == 0 and out_state.strip() else None
-        health = out_health.strip().upper() if rc_health == 0 and out_health.strip() else None
-        return state, health
+    def read_uci_ups(self) -> tuple[str | None, str | None, str | None]:
+        def read(key: str) -> str:
+            rc, out, _ = self.cmd_runner(["uci", "-q", "get", key], 2.0)
+            return out.strip() if rc == 0 else ""
+
+        state = read("system.ups.state").upper()
+        health = read("system.ups.health").upper()
+        device_power = read("system.device.power").lower()
+        return state or None, health or None, device_power if device_power in ("wake", "sleep") else None
 
     def set_policy(
         self,
@@ -864,7 +868,7 @@ class UpsMonitor:
 
     def tick(self) -> dict[str, Any]:
         with self._tick_lock:
-            state, health = self.read_uci_ups()
+            state, health, device_power = self.read_uci_ups()
             now_bt = self.clock()
             should_shutdown = False
 
@@ -872,6 +876,7 @@ class UpsMonitor:
                 self._uci_probed = True
                 self._last_state = state
                 self._last_health = health
+                self._device_power = device_power
                 if not self._policy_enabled or state != "UPS":
                     if self._started_boottime is not None:
                         self._reset_timer_locked()
@@ -892,13 +897,14 @@ class UpsMonitor:
                 snap = self._format_snapshot_locked(now_bt)
 
             if should_shutdown:
-                confirm_state, confirm_health = self.read_uci_ups()
+                confirm_state, confirm_health, confirm_power = self.read_uci_ups()
                 confirm_bt = self.clock()
                 do_exec = False
                 with self._lock:
                     self._uci_probed = True
                     self._last_state = confirm_state
                     self._last_health = confirm_health
+                    self._device_power = confirm_power
                     if not self._policy_enabled or confirm_state != "UPS":
                         self._reset_timer_locked()
                         return self._format_snapshot_locked(confirm_bt)
@@ -922,6 +928,8 @@ class UpsMonitor:
 
     def _format_snapshot_locked(self, now_bt: float) -> dict[str, Any]:
         available = bool(self._last_state or self._last_health)
+        # The firmware may initialize HEALTH even with no UPS connected.
+        connected = {"ADAPTER": True, "UPS": True, "DISABLE": False}.get(self._last_state or "")
         if self._started_boottime is None or not self._policy_enabled or self._last_state != "UPS":
             timer = {
                 "active": False,
@@ -943,6 +951,8 @@ class UpsMonitor:
             "available": available,
             "state": self._last_state,
             "health": self._last_health,
+            "connected": connected,
+            "devicePower": self._device_power,
             "policyEnabled": self._policy_enabled,
             "shutdownAfterSec": self.shutdown_after_sec,
             "timer": timer,
@@ -952,13 +962,14 @@ class UpsMonitor:
         with self._lock:
             need_probe = not self._uci_probed and self._last_state is None and self._last_health is None
         if need_probe:
-            state, health = self.read_uci_ups()
+            state, health, device_power = self.read_uci_ups()
             with self._lock:
                 if not self._uci_probed:
                     self._uci_probed = True
                     if self._last_state is None and self._last_health is None:
                         self._last_state = state
                         self._last_health = health
+                        self._device_power = device_power
         with self._lock:
             return self._format_snapshot_locked(self.clock())
 

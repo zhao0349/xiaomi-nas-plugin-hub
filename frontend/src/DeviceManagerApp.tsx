@@ -641,8 +641,8 @@ export function createDeviceManagerRuntimeController(
       setPolicySync('idle');
       env.onToast(
         nextEnabled
-          ? '已开启 UPS 断电 5 分钟自动安全关机保护'
-          : '已关闭 UPS 自动关机保护（已清除倒计时）',
+          ? '已开启设备管家电池供电关机策略'
+          : '已关闭设备管家关机策略，插件倒计时已清除',
       );
       void fetchLive({ force: true });
     } catch (err) {
@@ -1038,7 +1038,7 @@ export const DeviceManagerWorkbench: React.FC<{
             <HyperGlassIcon name="ups-power" size={18} />
           </span>
           <div>
-            <h2 className="hg-dm-panel-title">UPS 断电保护（连续 5 分钟自动安全关机）</h2>
+            <h2 className="hg-dm-panel-title">NAS 供电与 UPS 保护</h2>
           </div>
         </div>
         <span
@@ -1058,19 +1058,19 @@ export const DeviceManagerWorkbench: React.FC<{
             {upsModel.description}
           </div>
 
-          {/* 3-Dimension Orthogonal Telemetry Chips */}
+          <div id="upsDevicePower" className="hg-ups-desc">NAS 工作模式 · {upsModel.devicePowerText}</div>
           <div className="hg-ups-dimensions">
             <div className="hg-ups-dim-item">
-              <span className="hg-ups-dim-label">供电状态</span>
+              <span className="hg-ups-dim-label">NAS 供电来源</span>
               <strong className="hg-ups-dim-val tabular-nums">{upsModel.supplyText}</strong>
             </div>
             <div className="hg-ups-dim-item">
-              <span className="hg-ups-dim-label">电源健康</span>
-              <strong className="hg-ups-dim-val tabular-nums">{upsModel.healthText}</strong>
+              <span className="hg-ups-dim-label">外接 UPS 连接</span>
+              <strong className="hg-ups-dim-val tabular-nums">{upsModel.connectionText}</strong>
             </div>
             <div className="hg-ups-dim-item">
-              <span className="hg-ups-dim-label">关机策略</span>
-              <strong className="hg-ups-dim-val tabular-nums">{upsModel.policyText}</strong>
+              <span className="hg-ups-dim-label">外接 UPS 健康</span>
+              <strong className="hg-ups-dim-val tabular-nums">{upsModel.healthText}</strong>
             </div>
           </div>
         </div>
@@ -1080,7 +1080,7 @@ export const DeviceManagerWorkbench: React.FC<{
           <label className="hg-ups-switch-label" htmlFor="upsPolicyToggle">
             <div className="hg-ups-switch-copy">
               <span className="hg-ups-switch-title">
-                自动关机保护（连续电池供电 300 秒关机）
+                设备管家关机策略 · {upsModel.policyText}
               </span>
               <span className="hg-ups-switch-note">
                 {upsPolicySyncState === 'submitting'
@@ -1125,7 +1125,7 @@ export const DeviceManagerWorkbench: React.FC<{
         <div className="hg-ups-countdown-box">
           <ProgressBar
             model={upsModel.countdownBar}
-            ariaLabel="UPS 安全关机倒计时进度"
+            ariaLabel="设备管家关机倒计时进度"
             showHeader
           />
         </div>

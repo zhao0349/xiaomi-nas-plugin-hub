@@ -117,7 +117,7 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     const upsBar = deriveProgressBarModel({ kind: 'ups-countdown', elapsedSec: 78, shutdownAfterSec: 300 });
     assert.equal(upsBar.tone, 'danger-countdown');
     assert.equal(upsBar.fillPercent, 26);
-    assert.equal(upsBar.valueLabel, '预计 03 分 42 秒 后安全关机');
+    assert.equal(upsBar.valueLabel, '插件倒计时剩余 03 分 42 秒');
     assert.equal(upsBar.captionLabel, '已等待 01 分 18 秒 / 阈值 05 分 00 秒');
   });
 
@@ -126,12 +126,18 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     assert.equal(normal.caseKind, 'normal_adapter');
     assert.equal(normal.promotedToTop, false);
     assert.equal(normal.countdownBar, null);
+    assert.equal(normal.connectionText, '已连接');
+    assert.equal(normal.healthText, '正常');
+    assert.equal(normal.devicePowerText, '未知');
 
-    const caseA = deriveUpsPanelModel({ available: true, state: 'UPS', health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 });
+    const caseA = deriveUpsPanelModel({ available: true, state: 'UPS', connected: true, health: 'HEALTH', devicePower: 'sleep', policyEnabled: false, shutdownAfterSec: 300 });
     assert.equal(caseA.caseKind, 'case_a_ups_no_policy');
     assert.equal(caseA.promotedToTop, true);
     assert.equal(caseA.tone, 'warn');
-    assert.match(caseA.headline, /自动关机保护未开启/);
+    assert.equal(caseA.supplyText, 'UPS 电池供电');
+    assert.equal(caseA.healthText, '正常');
+    assert.equal(caseA.devicePowerText, '存储休眠保护模式');
+    assert.match(caseA.description, /原厂存储保护独立生效/);
 
     const caseBActive = deriveUpsPanelModel({
       available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
@@ -139,8 +145,8 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     });
     assert.equal(caseBActive.caseKind, 'case_b_ups_countdown');
     assert.equal(caseBActive.tone, 'danger');
-    assert.equal(caseBActive.countdownBar?.valueLabel, '预计 03 分 35 秒 后安全关机');
-    assert.match(caseBActive.policyOffNotice, /关闭后将立即清除当前关机倒计时/);
+    assert.equal(caseBActive.countdownBar?.valueLabel, '插件倒计时剩余 03 分 35 秒');
+    assert.match(caseBActive.policyOffNotice, /关闭开关会清除插件倒计时/);
 
     const caseBPending = deriveUpsPanelModel({
       available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
@@ -148,23 +154,33 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     });
     assert.equal(caseBPending.caseKind, 'case_b_ups_pending_timer');
     assert.equal(caseBPending.countdownBar, null);
-    assert.match(caseBPending.headline, /等待后端确认计时/);
+    assert.match(caseBPending.description, /等待服务端确认倒计时/);
 
     const caseC = deriveUpsPanelModel({ available: true, state: 'ADAPTER', health: 'UNHEALTH', policyEnabled: true, shutdownAfterSec: 300 });
     assert.equal(caseC.caseKind, 'case_c_adapter_unhealth');
     assert.equal(caseC.tone, 'danger');
-    assert.match(caseC.headline, /当前仍为适配器供电/);
+    assert.match(caseC.description, /当前仍为适配器供电/);
+    assert.equal(caseC.healthText, '异常');
 
     // Partial / unknown UCI states must never fabricate green normal_adapter or ADAPTER claim
     const missState = deriveUpsPanelModel({ available: true, state: null, health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 });
     assert.equal(missState.caseKind, 'unconfirmed_state');
     assert.equal(missState.supplyText, '未知');
+    assert.equal(missState.healthText, '未知');
+    assert.equal(missState.connectionText, '未知');
+    const disconnected = deriveUpsPanelModel({ available: true, state: 'DISABLE', health: 'HEALTH', connected: false, devicePower: 'wake', policyEnabled: true, shutdownAfterSec: 300 });
+    assert.equal(disconnected.caseKind, 'disconnected');
+    assert.equal(disconnected.connectionText, '未连接');
+    assert.equal(disconnected.healthText, '不适用');
+    assert.equal(disconnected.supplyText, '未知');
+    assert.equal(disconnected.devicePowerText, '唤醒模式');
+    assert.equal(disconnected.countdownBar, null);
     const missHealth = deriveUpsPanelModel({ available: true, state: 'ADAPTER', health: null, policyEnabled: true, shutdownAfterSec: 300 });
     assert.equal(missHealth.caseKind, 'unconfirmed_state');
     assert.equal(missHealth.healthText, '未知');
     const missStateUnhealth = deriveUpsPanelModel({ available: true, state: null, health: 'UNHEALTH', policyEnabled: true, shutdownAfterSec: 300 });
     assert.equal(missStateUnhealth.caseKind, 'case_c_adapter_unhealth');
-    assert.match(missStateUnhealth.headline, /当前供电来源未确认/);
+    assert.match(missStateUnhealth.description, /当前供电来源未确认/);
     const unk = deriveUpsPanelModel({ available: true, state: 'BYPASS_MODE', health: 'DEGRADED', policyEnabled: false, shutdownAfterSec: 300 });
     assert.equal(unk.supplyText, '未知 (BYPASS_MODE)');
     assert.equal(unk.healthText, '未知 (DEGRADED)');
@@ -524,7 +540,7 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
           cpu: { percent: Number.NaN, cores: 4 },
           memory: { available: true, percent: Number.POSITIVE_INFINITY, usedBytes: 1024, totalBytes: 2048 },
           storage: { percent: Number.NaN, usedBytes: 1024, freeBytes: 3072, totalBytes: 4096 },
-          ups: { available: true, state: null, health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 },
+          ups: { available: true, state: null, health: 'HEALTH', connected: null, devicePower: 'wake', policyEnabled: false, shutdownAfterSec: 300 },
           sensors: { temperatures: [{ id: 't0', label: 'Core 0', celsius: 42 }, { id: 't1', label: 'acpi', celsius: 52 }], fans: [{ id: 'f1', label: 'Fan', rpm: 1200 }], summary: { maxCelsius: null, avgCelsius: null } },
         },
         initialDetails: null,
@@ -532,6 +548,10 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     }));
     assert.match(htmlLoading, /正在读取物理磁盘 SMART 状态…/);
     assert.match(htmlLoading, /UPS 状态未完整确认/);
+    assert.match(htmlLoading, /NAS 供电来源<\/span><strong[^>]*>未知/);
+    assert.match(htmlLoading, /外接 UPS 连接<\/span><strong[^>]*>未知/);
+    assert.match(htmlLoading, /外接 UPS 健康<\/span><strong[^>]*>未知/);
+    assert.match(htmlLoading, /NAS 工作模式 · 唤醒模式/);
     assert.match(htmlLoading, /52\.0°C/);
     assert.match(htmlLoading, /47\.0°C/);
     assert.doesNotMatch(htmlLoading, /NaN|Infinity/);
