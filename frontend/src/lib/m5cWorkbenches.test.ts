@@ -20,6 +20,7 @@ import {
 } from './workbenchClient';
 import {
   buildDefaultLanHttpsNasUrl,
+  buildDockerNetworkRemovePayload,
   cancelMobilePickerDraft,
   canSaveWebdavTask,
   computeWebdavRouteSummary,
@@ -31,6 +32,7 @@ import {
   DOCKER_RESTART_POLICY_OPTIONS,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
+  extractWebdavUrlOrigin,
   filterDownloadTasks,
   formatRemainingPairingSeconds,
   formatWorkbenchMutationFeedback,
@@ -39,6 +41,7 @@ import {
   getCloudLogoutModalPresentation,
   getSelectableDevices,
   getSelectableSourcesForDevice,
+  hasActiveDownloadTasks,
   inferDownloadTaskName,
   isExplicitDemoSearch,
   isProtectedDockerContainer,
@@ -46,7 +49,9 @@ import {
   mergeDirectoryOptions,
   normalizeDockerComposeEnginePayload,
   normalizeDockerHostPrivilegePayload,
+  normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
+  normalizeDockerVolumesPayload,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
@@ -65,6 +70,7 @@ import {
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   resolveVerifyAppIdSuccess,
+  resolveWebdavEditPasswordPolicy,
   safeDecodeUriComponent,
   SEED_WEBDAV_CONNECTIONS,
   setCloudLogoutWipeOption,
@@ -75,6 +81,8 @@ import {
   startVerifyAppId,
   stepWheelIndex,
   updateMobilePickerDraft,
+  validateDockerNetworkCreateInput,
+  validateDockerVolumeCreateName,
   WEBDAV_SCHEDULE_OPTIONS,
 } from './m5cWorkbenches.ts';
 
@@ -120,6 +128,56 @@ test('WebDAV route form, boundary spaces, and live SSR empty state without seed 
   assert.ok(webdavLiveHtml.includes('data-testid="webdav-live-empty-state"'));
   assert.ok(webdavLiveHtml.includes('未读取 · 待连接'));
   assert.ok(!webdavLiveHtml.includes('家庭相册夜间同步'));
+
+  assert.equal(extractWebdavUrlOrigin('https://DAV.Example.COM:443/dav'), 'https://dav.example.com:443');
+  assert.equal(extractWebdavUrlOrigin('http://192.168.1.20/webdav'), 'http://192.168.1.20:80');
+  assert.equal(extractWebdavUrlOrigin('ftp://192.168.1.20/webdav'), null);
+
+  const origWithSecret = { url: 'https://dav.home.example.com/dav', username: 'alice', hasPassword: true };
+  const keepPolicy = resolveWebdavEditPasswordPolicy(origWithSecret, {
+    url: 'https://dav.home.example.com:443/next-path',
+    username: 'alice',
+  });
+  assert.equal(keepPolicy.originChanged, false);
+  assert.equal(keepPolicy.requiresPasswordReentry, false);
+  assert.equal(keepPolicy.canKeepExistingPassword, true);
+
+  assert.equal(
+    resolveWebdavEditPasswordPolicy(origWithSecret, {
+      url: 'https://dav.other.example.com/dav',
+      username: 'alice',
+    }).requiresPasswordReentry,
+    true,
+  );
+  assert.equal(
+    resolveWebdavEditPasswordPolicy(origWithSecret, {
+      url: 'https://dav.home.example.com/dav',
+      username: 'bob',
+    }).requiresPasswordReentry,
+    true,
+  );
+  const origNoSecret = { url: 'http://192.168.1.50/dav', username: '', hasPassword: false };
+  assert.equal(
+    resolveWebdavEditPasswordPolicy(origNoSecret, {
+      url: 'http://192.168.1.51/dav',
+      username: 'bob',
+    }).requiresPasswordReentry,
+    true,
+  );
+  assert.equal(
+    resolveWebdavEditPasswordPolicy(origNoSecret, {
+      url: 'http://192.168.1.51/dav',
+      username: '',
+    }).requiresPasswordReentry,
+    false,
+  );
+  assert.equal(
+    resolveWebdavEditPasswordPolicy(origNoSecret, {
+      url: 'http://192.168.1.50/dav',
+      username: 'bob',
+    }).requiresPasswordReentry,
+    false,
+  );
 });
 
 test('Docker workbench protected aliases, Compose trust normalization, non-finite clamp, and live/demo SSR', () => {
@@ -219,6 +277,27 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
     { basePath: '/plugin/10001/pluginhub/apps/dockerctl', url: '/plugin/10001/pluginhub/apps/dockerctl/api/overview', headers: { Accept: 'application/json', 'X-Dockerctl-Session': 'dk-s' } },
   );
   assert.equal(resolveDockerctlOverviewRequestTarget('/', '__COMMUNITY_BASE_PATH__', 'dk-s'), null);
+
+  const topoOverview = normalizeDockerOverviewPayload({
+    containers: [],
+    volumes: [{ name: 'miot_data', driver: 'local', mountpoint: '/var/lib/docker/volumes/miot_data/_data', containers: ['miot_central'], protected: true, protectedReason: '原厂容器 miot_central 使用此卷' }],
+    networks: [{ id: 'a'.repeat(64), name: 'media_net', driver: 'bridge', subnet: '172.28.0.0/16', gateway: '172.28.0.1', internal: true, containers: [], inUse: false, protected: false, protectedReason: '' }],
+  });
+  assert.equal(topoOverview?.volumes.length, 1);
+  assert.equal(topoOverview?.volumes[0].inUse, true);
+  assert.equal(topoOverview?.networks.length, 1);
+  assert.equal(topoOverview?.networks[0].internal, true);
+  assert.equal(normalizeDockerVolumesPayload(null).length, 0);
+  assert.equal(normalizeDockerNetworksPayload([{ name: 'fallback_net' }])[0].name, 'fallback_net');
+  assert.deepEqual(buildDockerNetworkRemovePayload({ id: 'A'.repeat(64), name: 'dup' }), { id: 'a'.repeat(64) });
+  assert.deepEqual(buildDockerNetworkRemovePayload({ id: 'short', name: 'media_net' }), { name: 'media_net' });
+  assert.equal(validateDockerVolumeCreateName('ok_vol-1.0'), null);
+  assert.notEqual(validateDockerVolumeCreateName('-bad'), null);
+  assert.equal(validateDockerNetworkCreateInput({ name: 'media_net', subnet: '172.28.0.0/16', gateway: '172.28.0.1' }), null);
+  assert.notEqual(validateDockerNetworkCreateInput({ name: 'miot_internal', subnet: '', gateway: '' }), null);
+  assert.notEqual(validateDockerNetworkCreateInput({ name: 'media_net', subnet: '', gateway: '172.28.0.1' }), null);
+  assert.notEqual(validateDockerNetworkCreateInput({ name: 'media_net', subnet: '172.28.0.1/16', gateway: '' }), null);
+  assert.notEqual(validateDockerNetworkCreateInput({ name: 'media_net', subnet: '172.28.0.0/24', gateway: '172.29.0.1' }), null);
 });
 
 test('Download task filter, fault-tolerant name parser, and SSR live isolation', () => {
@@ -384,6 +463,44 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
     'motrix',
   );
   assert.equal(verifiedLegacy.activityText, '已完成落盘校验');
+  assert.equal(verifiedLegacy.primaryToggleLabel, null);
+
+  const errorModel = resolveDownloadTaskCardModel(
+    {
+      id: 'd7',
+      name: 'Missing.iso',
+      sourceUri: 'https://example.org/Missing.iso',
+      sizeText: '1.0 GiB',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '文件缺失',
+      errorMessage: '文件缺失',
+      percent: 42,
+      serverConfirmedCompleted: false,
+      status: 'error',
+      category: 'stopped',
+      savePath: '/nas/pool0/u10001/data',
+      peersText: '',
+    },
+    'qbittorrent',
+  );
+  assert.equal(errorModel.statusLabel, '异常');
+  assert.equal(errorModel.statusTone, 'danger');
+  assert.equal(errorModel.percentTone, 'danger');
+  assert.equal(errorModel.errorReason, '文件缺失');
+  assert.equal(errorModel.activityText, '');
+  assert.equal(errorModel.primaryToggleAction, 'resume');
+  assert.equal(errorModel.primaryToggleLabel, '重试');
+  assert.equal(unresolvedModel.primaryToggleAction, 'resume');
+  assert.equal(unresolvedModel.primaryToggleLabel, '继续');
+  assert.equal(downloadingModel.primaryToggleAction, 'pause');
+  assert.equal(downloadingModel.primaryToggleLabel, '暂停');
+
+  assert.equal(hasActiveDownloadTasks([{ status: 'transferring' }]), true);
+  assert.equal(hasActiveDownloadTasks([{ status: 'confirming' }]), true);
+  assert.equal(hasActiveDownloadTasks([{ status: 'queued' }]), true);
+  assert.equal(hasActiveDownloadTasks([{ status: 'paused' }, { status: 'error' }, { status: 'completed' }]), false);
+  assert.equal(hasActiveDownloadTasks([]), false);
 });
 
 test('CloudSync App ID verify, live isolation, dual-level logout recovery, and exception routing', () => {

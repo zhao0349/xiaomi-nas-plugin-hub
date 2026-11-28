@@ -163,16 +163,19 @@ class MockDeviceMonitorBackend:
 class WalkthroughDownloadDriver:
     def __init__(self) -> None:
         self._seq, self._by_gid = 0, {}
+        self.downloaded_bytes = 420_000_000
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
-        self._seq += 1; gid = f"walk-gid-{self._seq}"; self._by_gid[gid] = (host_save_dir, task_name); return gid
+        self._seq += 1; gid = f"walk-gid-{self._seq}"; self._by_gid[gid] = (host_save_dir, task_name, uri); return gid
 
     def apply_action(self, _g: str, _a: str) -> None: return None
     def apply_speed_limits(self, _d: int, _u: int) -> None: return None
 
     def query_task_completion(self, gid: str) -> dict[str, Any]:
-        d, name = self._by_gid[gid]
-        return {"status": "downloading", "downloadedBytes": 420_000_000, "totalBytes": 1_280_000_000, "downloadSpeedBytes": 28_500_000, "uploadSpeedBytes": 1_800_000, "engineCompleted": False, "files": [{"path": str(d / name), "size": 420_000_000}]}
+        d, name, uri = self._by_gid[gid]
+        if "missing-check" in uri:
+            return {"status": "missingfiles", "downloadedBytes": 128_000_000, "totalBytes": 512_000_000, "downloadSpeed": 0, "uploadSpeed": 0, "engineCompleted": False, "files": [{"path": str(d / name), "size": 128_000_000}]}
+        return {"status": "downloading", "downloadedBytes": self.downloaded_bytes, "totalBytes": 1_280_000_000, "downloadSpeed": 28_500_000, "uploadSpeed": 1_800_000, "engineCompleted": False, "files": [{"path": str(d / name), "size": self.downloaded_bytes}]}
 
 
 class WalkthroughCloudGateway:
@@ -445,15 +448,78 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         dm_srv = dm_mod.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=dm_b, ui_dir=REPO_ROOT / "adapters" / "devicemanager" / "ui", **kw_proxy)
 
         finish_pull = threading.Event()
+        cache_attached = threading.Event()
+        dk_lock = threading.Lock()
+        dk_volumes: dict[str, dict[str, Any]] = {
+            "miot_data": {"Name": "miot_data", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/miot_data/_data", "Scope": "local", "CreatedAt": "2026-10-01T08:00:00Z", "Labels": {}},
+            "jellyfin_config": {"Name": "jellyfin_config", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/jellyfin_config/_data", "Scope": "local", "CreatedAt": "2026-10-18T12:30:00Z", "Labels": {}},
+            "unused_cache": {"Name": "unused_cache", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/unused_cache/_data", "Scope": "local", "CreatedAt": "2026-10-22T09:00:00Z", "Labels": {}},
+        }
+        bridge_nid = "a" * 64
+        miot_nid = "b" * 64
+        media_nid = "c" * 64
+        dk_networks: dict[str, dict[str, Any]] = {
+            bridge_nid: {"Id": bridge_nid, "Name": "bridge", "Driver": "bridge", "Scope": "local", "Internal": False, "Ingress": False, "IPAM": {"Config": [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]}, "Containers": {}},
+            miot_nid: {"Id": miot_nid, "Name": "miot_internal", "Driver": "bridge", "Scope": "local", "Internal": True, "Ingress": False, "IPAM": {"Config": [{"Subnet": "172.18.0.0/24", "Gateway": "172.18.0.1"}]}, "Containers": {}},
+            media_nid: {"Id": media_nid, "Name": "media_net", "Driver": "bridge", "Scope": "local", "Internal": False, "Ingress": False, "IPAM": {"Config": [{"Subnet": "172.28.0.0/16", "Gateway": "172.28.0.1"}]}, "Containers": {}},
+        }
+        dk_net_seq = [3]
 
         def fake_dk(argv: list[str], _t: float) -> tuple[int, str, str]:
             v = argv[1] if len(argv) > 1 else ""
+            sub = argv[2] if len(argv) > 2 else ""
             if v == "ps":
                 return 0, json.dumps({"ID": "99aa", "Names": "miot_central", "Image": "mi:2.4", "State": "running", "Status": "Up", "Ports": "host"}) + "\n" + json.dumps({"ID": "1122", "Names": "jellyfin-hw", "Image": "jellyfin:10", "State": "running", "Status": "Up", "Ports": "8096"}) + "\n", ""
             if v == "stats":
                 return 0, json.dumps({"Name": "miot_central", "CPUPerc": "0.8%", "MemUsage": "84MiB / 3.7GiB"}) + "\n", ""
             if v == "inspect":
                 return 0, "99aa|always\n1122|unless-stopped\n", ""
+            if v == "container" and sub == "inspect":
+                mounts = [{"Type": "volume", "Name": "jellyfin_config"}]
+                if cache_attached.is_set():
+                    mounts.append({"Type": "volume", "Name": "unused_cache"})
+                return 0, "\n".join([
+                    json.dumps({"id": "99aa", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
+                    json.dumps({"id": "1122", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
+                ]) + "\n", ""
+            if v == "volume":
+                with dk_lock:
+                    if sub == "ls":
+                        return 0, ("\n".join(dk_volumes) + "\n") if dk_volumes else "", ""
+                    if sub == "inspect":
+                        refs = argv[argv.index("--") + 1:] if "--" in argv else []
+                        return 0, json.dumps([dk_volumes[r] for r in refs if r in dk_volumes]), ""
+                    if sub == "create":
+                        name = argv[-1]
+                        dk_volumes.setdefault(name, {"Name": name, "Driver": "local", "Mountpoint": f"/var/lib/docker/volumes/{name}/_data", "Scope": "local", "CreatedAt": "2026-11-28T09:00:00Z", "Labels": {}})
+                        return 0, name + "\n", ""
+                    if sub == "rm":
+                        target = argv[-1]
+                        dk_volumes.pop(target, None)
+                        return 0, target + "\n", ""
+            if v == "network":
+                with dk_lock:
+                    if sub == "ls":
+                        if "--no-trunc" in argv:
+                            return 0, ("\n".join(dk_networks) + "\n") if dk_networks else "", ""
+                        return 0, ("\n".join(n["Name"] for n in dk_networks.values()) + "\n") if dk_networks else "", ""
+                    if sub == "inspect":
+                        refs = argv[argv.index("--") + 1:] if "--" in argv else []
+                        return 0, json.dumps([dk_networks[r] for r in refs if r in dk_networks]), ""
+                    if sub == "create":
+                        name = argv[-1]
+                        dk_net_seq[0] += 1
+                        nid = f"{dk_net_seq[0]:064x}"
+                        subnet = argv[argv.index("--subnet") + 1] if "--subnet" in argv else "172.29.0.0/16"
+                        gateway = argv[argv.index("--gateway") + 1] if "--gateway" in argv else ""
+                        dk_networks[nid] = {"Id": nid, "Name": name, "Driver": "bridge", "Scope": "local", "Internal": "--internal" in argv, "Ingress": False, "IPAM": {"Config": [{"Subnet": subnet, "Gateway": gateway}]}, "Containers": {}}
+                        return 0, nid + "\n", ""
+                    if sub == "rm":
+                        target = argv[-1]
+                        rm_id = next((k for k, n in dk_networks.items() if k == target or n["Name"] == target), None)
+                        if rm_id:
+                            dk_networks.pop(rm_id, None)
+                        return 0, target + "\n", ""
             if v == "images":
                 images = [{"ID": "sha256:aa", "Repository": "jellyfin/jellyfin", "Tag": "10", "Size": "1GB", "CreatedAt": "2026-11-05 10:00:00 +0000 UTC"}]
                 if finish_pull.is_set():
@@ -481,8 +547,10 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         wd_c = wd_b.upsert_connection(name="家庭备份盘", url="http://192.168.31.200:5005/dav", username="admin", password="pw")
         wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
         wd_srv = WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
-        qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver())
-        qb_b.create_task(source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+        qb_driver = WalkthroughDownloadDriver()
+        qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=qb_driver)
+        active_task = qb_b.create_task(source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+        qb_b.create_task(source_uri="https://mirrors.example.org/missing-check/ArchLinux-2026.torrent", save_path="/nas/pool0/u10001/data/Documents")
         qb_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb_b, ui_dir=REPO_ROOT / "adapters" / "qbittorrent" / "ui", **kw_proxy)
         mx_b = DownloadBackend(provider_id="motrix", state_dir=root / "mx_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver())
         mx_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx_b, ui_dir=REPO_ROOT / "adapters" / "motrix" / "ui", **kw_proxy)
@@ -693,6 +761,42 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             finish_pull.set()
             wait_u("""Boolean(document.querySelector('[data-testid="docker-image-row-alpine"]'))""")
 
+            cdp.eval_js("""document.querySelector('[data-testid="docker-tab-volumes"]').click()""")
+            wait_u("""Boolean(document.querySelector('[data-testid="docker-volume-row-miot_data"]') && document.querySelector('[data-testid="docker-network-row-miot_internal"]'))""", 6.0)
+            dk_topo_guards_ok = bool(cdp.eval_js("""(()=>{const pm=document.querySelector('[data-testid="docker-volume-remove-miot_data"]');const pn=document.querySelector('[data-testid="docker-network-remove-miot_internal"]');const uv=document.querySelector('[data-testid="docker-volume-remove-unused_cache"]');const un=document.querySelector('[data-testid="docker-network-remove-media_net"]');return Boolean(pm?.disabled && pn?.disabled && uv && !uv.disabled && un && !un.disabled);})()"""))
+            cdp.eval_js("""document.querySelector('[data-testid="docker-open-create-volume-btn"]')?.click()""")
+            wait_u("""Boolean(document.querySelector('[data-testid="docker-create-volume-dialog"]'))""", 5.0)
+            cdp.eval_js("""document.querySelector('[data-testid="docker-create-volume-name-input"]')?.focus()""")
+            cdp.call("Input.insertText", {"text": "smoke_vol"})
+            cdp.eval_js("""document.querySelector('[data-testid="docker-create-volume-submit-btn"]')?.click()""")
+            dk_vol_created_ok = wait_u("""Boolean(document.querySelector('[data-testid="docker-volume-row-smoke_vol"]') && !document.querySelector('[data-testid="docker-create-volume-dialog"]'))""", 6.0)
+            snap("09a_desktop_chromium_docker_volumes_light", "desktop_chromium", full=True)
+            cdp.eval_js("""document.querySelector('[data-testid="docker-volume-remove-smoke_vol"]')?.click()""")
+            wait_u("""Boolean(document.querySelector('[data-testid="docker-remove-topology-dialog"]'))""", 5.0)
+            cdp.eval_js("""document.querySelector('[data-testid="docker-remove-topology-confirm-btn"]')?.click()""")
+            dk_vol_removed_ok = wait_u("""Boolean(!document.querySelector('[data-testid="docker-volume-row-smoke_vol"]') && !document.querySelector('[data-testid="docker-remove-topology-dialog"]'))""", 6.0)
+            cdp.eval_js("document.querySelector('[data-testid=docker-volume-remove-unused_cache]').click()")
+            confirm = "document.querySelector('[data-testid=docker-remove-topology-confirm-btn]')"
+            wait_u(f"{confirm} && !{confirm}.disabled")
+            cache_attached.set()
+            cdp.eval_js(f"{confirm}.click()")
+            wait_u(f"{confirm}?.disabled && {confirm}.textContent === '确认删除' && "
+                   "document.querySelector('[data-testid=docker-remove-topology-dialog] .hg-modal-info-box')?.textContent.includes('jellyfin-hw')")
+            esc()
+            cdp.eval_js("document.getElementById('docker-open-create-network-btn').click()")
+            wait_u("Boolean(document.getElementById('docker-create-network-name-input'))")
+            for field, value in (("name", "smoke_net"), ("subnet", "172.29.8.0/24"), ("gateway", "172.29.8.1")):
+                cdp.eval_js(f"document.getElementById('docker-create-network-{field}-input').focus()")
+                cdp.call("Input.insertText", {"text": value})
+            cdp.eval_js("document.querySelector('[data-testid=docker-create-network-submit-btn]').click()")
+            net_row = "document.querySelector('[data-testid=docker-network-row-smoke_net]')"
+            wait_u(f"{net_row}?.textContent.includes('172.29.8.1')")
+            cdp.eval_js("document.querySelector('[data-testid=docker-network-remove-smoke_net]').click()")
+            wait_u("Boolean(document.querySelector('[data-testid=docker-remove-topology-dialog]'))")
+            cdp.eval_js("document.querySelector('[data-testid=docker-remove-topology-confirm-btn]').click()")
+            net_removed = wait_u(f"!{net_row} && !document.querySelector('[data-testid=docker-remove-topology-dialog]')")
+            docker_volumes_networks_ok = bool(dk_topo_guards_ok and dk_vol_created_ok and dk_vol_removed_ok and net_removed)
+
             nav(app_url("webdav"), "[data-testid='webdav-saved-tasks'] [data-testid^='webdav-task-row-']"); set_theme("light")
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
@@ -715,13 +819,39 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             folder_hierarchy_ok = bool(fb_root_ok)
             snap("10_desktop_chromium_webdav_nested_modal_light", "desktop_chromium"); esc()
             nested_escape = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"))
+            esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid^=\"webdav-edit-conn-\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"webdav-conn-modal\"]'))", 5.0)
+            wd_edit_modal_ok = bool(cdp.eval_js("""(()=>{const dlg=document.querySelector('[data-testid="webdav-conn-modal"]');if(!dlg)return false;const txt=dlg.textContent||'';const hint=dlg.querySelector('[data-testid="webdav-conn-password-hint"]')?.textContent||'';return txt.includes('编辑远程 WebDAV 连接') && txt.includes('0600') && !txt.includes('凭据加密存储') && hint.includes('留空保持当前已保存密码不变');})()"""))
+            cdp.eval_js("""(()=>{const el=document.getElementById('webdav-conn-name-input');if(el){el.focus();el.select();}})()""")
+            cdp.call("Input.insertText", {"text": "家庭备份盘-已编辑"})
+            snap("10a_desktop_chromium_webdav_edit_conn_light", "desktop_chromium")
+            cdp.eval_js("document.querySelector('[data-testid=\"webdav-conn-save-btn\"]')?.click()")
+            wd_edit_saved_ok = wait_u("""Boolean(!document.querySelector('[data-testid="webdav-conn-modal"]') && (document.body.innerText||'').includes('家庭备份盘-已编辑') && document.querySelector('[data-testid^="webdav-task-row-"]'))""", 6.0)
+            webdav_edit_conn_ok = bool(wd_edit_modal_ok and wd_edit_saved_ok)
 
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
+            wait_u("Boolean(document.querySelector('[data-testid^=\"download-task-error-\"]'))", 6.0)
             snap("11_desktop_chromium_download_dark", "desktop_chromium", full=True)
+            dl_error_card_ok = bool(cdp.eval_js("""(()=>{const errEl=document.querySelector('[data-testid^="download-task-error-"]');const card=errEl?.closest('.hg-dl-task-card');if(!errEl||!card)return false;const badge=card.querySelector('.hg-dl-status-badge');const retryBtn=card.querySelector('[data-testid^="download-toggle-pause-"]');const txt=card.textContent||'';const matches=txt.match(/文件缺失/g)||[];return Boolean(badge && badge.textContent?.trim()==='异常' && badge.classList.contains('is-danger') && retryBtn && retryBtn.textContent?.trim()==='重试' && matches.length===1);})()"""))
             no_waiting_rate_copy_ok = bool(cdp.eval_js("!((document.body.innerText||'').includes('等待传输速率'))"))
             dl_dark_btn_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn')];const th=document.querySelector('[data-testid=\"download-status-segmented\"] .hg-sliding-thumb');return Boolean(bs.length>0 && bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';}) && th && th.getBoundingClientRect().width>20);})()"))
             glass_buttons_ok = bool(dk_btn_and_slider_ok and dl_dark_btn_ok)
             spring_slider_ok = bool(hub_slider_ok and dk_slider_moved and wd_slider_moved)
+            cdp.eval_js("document.getElementById('download-open-new-task-btn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"download-url-input\"]'))", 5.0)
+            dl_hints_ok = bool(cdp.eval_js("""(()=>{const lbl=document.querySelector('label[for="download-url-input"]')?.textContent||'';const inp=document.querySelector('[data-testid="download-url-input"]');const ph=inp?.getAttribute('placeholder')||'';return lbl.includes('magnet:?') && lbl.includes('HTTP / HTTPS') && !lbl.includes('FTP') && !lbl.includes('种子特征码') && !ph.includes('FTP');})()"""))
+            draft_url = "https://example.org/pending.torrent"
+            cdp.eval_js("document.getElementById('download-url-input').focus()")
+            cdp.call("Input.insertText", {"text": draft_url})
+            size = f"document.querySelector('[data-testid=download-task-size-{active_task['id']}]').textContent"
+            previous_size = cdp.eval_js(size)
+            qb_driver.downloaded_bytes += 100_000_000
+            wait_u(f"{size} !== {json.dumps(previous_size)}", 10.0)
+            assert cdp.eval_js("document.getElementById('download-url-input').value") == draft_url
+            esc()
+            download_error_state_ok = bool(dl_error_card_ok and dl_hints_ok)
             cdp.eval_js("document.querySelector('[data-testid=\"download-nat-open-modal-btn\"]')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"download-nat-uac-checkbox\"]'))", 5.0)
             download_nat_checkbox_ok = bool(cdp.eval_js("(()=>{const inp=document.querySelector('[data-testid=\"download-nat-uac-checkbox\"]');const box=inp?.closest('label')?.querySelector('.hg-check-box');if(!box)return false;const r=box.getBoundingClientRect();const cs=getComputedStyle(box);return r.width>=16 && r.height>=16 && cs.display!=='none' && cs.visibility!=='hidden';})()"))
@@ -776,6 +906,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "officialMonitorVerified": official_monitor_ok,
                 "semanticCapacityCopyVerified": bool(normal_storage_copy_ok and high_pressure_copy_ok),
                 "noWaitingRateCopyVerified": no_waiting_rate_copy_ok,
+                "dockerVolumesNetworksVerified": docker_volumes_networks_ok,
+                "webdavEditConnVerified": webdav_edit_conn_ok,
+                "downloadErrorStateVerified": download_error_state_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
                 "innerCheckFailures": validate_expected_inner_checks(captures),
@@ -819,6 +952,9 @@ def main() -> int:
         "officialMonitorVerified": summary["officialMonitorVerified"],
         "semanticCapacityCopyVerified": summary["semanticCapacityCopyVerified"],
         "noWaitingRateCopyVerified": summary["noWaitingRateCopyVerified"],
+        "dockerVolumesNetworksVerified": summary["dockerVolumesNetworksVerified"],
+        "webdavEditConnVerified": summary["webdavEditConnVerified"],
+        "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
         "overflowScreens": ov,
@@ -845,6 +981,9 @@ def main() -> int:
         summary["officialMonitorVerified"],
         summary["semanticCapacityCopyVerified"],
         summary["noWaitingRateCopyVerified"],
+        summary["dockerVolumesNetworksVerified"],
+        summary["webdavEditConnVerified"],
+        summary["downloadErrorStateVerified"],
     )
     if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
         return 1
