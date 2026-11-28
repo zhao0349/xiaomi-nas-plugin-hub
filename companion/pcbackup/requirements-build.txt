@@ -4,7 +4,7 @@ pyinstaller-hooks-contrib==2026.10
 altgraph==0.17.5
 pefile==2024.8.26
 pywin32-ctypes==0.2.3
-packaging==24.2
+packaging==26.4
 pystray==0.19.5
 pillow==13.0.0
 six==1.16.0
