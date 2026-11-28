@@ -422,11 +422,14 @@ export interface UpsTimerSnapshot {
   remainingSec: number | null;
   startedAt: number | null;
   bootId?: string | null;
+  shutdownRequest?: 'pending' | 'accepted' | 'failed' | 'unconfirmed' | null;
+  retryInSec?: number | null;
 }
 
 export interface UpsSnapshot {
   sampledAtMs?: number | null;
   sampleAgeMs?: number | null;
+  requestRevision?: number;
   available: boolean;
   state: string | null;
   health: string | null;
@@ -447,6 +450,7 @@ export type UpsCaseKind =
   | 'case_a_ups_no_policy'
   | 'case_b_ups_pending_timer'
   | 'case_b_ups_countdown'
+  | 'shutdown_request'
   | 'case_c_adapter_unhealth';
 
 export interface UpsPanelModel {
@@ -466,6 +470,13 @@ export interface UpsPanelModel {
   toggleDisabled: boolean;
   toggleChecked: boolean | null;
 }
+
+const shutdownRequestLabels = {
+  pending: '插件正在请求系统关机',
+  accepted: '插件已请求系统关机',
+  failed: '插件关机请求失败',
+  unconfirmed: '插件关机请求结果未确认',
+};
 
 export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUnavailable = false, sampledAt?: string): UpsPanelModel {
   if (!ups) {
@@ -491,6 +502,10 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
     : ups.connected;
   const policyEnabled = Boolean(ups?.policyEnabled);
   const shutdownAfterSec = ups?.shutdownAfterSec || 300;
+  const timer = ups.timer;
+  const request = timer?.shutdownRequest;
+  const reviewDue = timer?.active && (timer.remainingSec ?? (shutdownAfterSec - timer.elapsedSec)) <= 0;
+  const requestLabel = request ? shutdownRequestLabels[request] : reviewDue ? '插件已到关机复核时间，等待请求结果' : null;
   const devicePowerText = ups?.devicePower === 'sleep' ? '存储休眠保护模式'
     : ups?.devicePower === 'wake' ? '唤醒模式' : '未知';
   const supplyText = onBattery ? 'UPS 电池供电' : onAdapter ? '市电适配器供电'
@@ -516,14 +531,24 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
   };
   if (liveUnavailable) {
     const remaining = onBattery && policyEnabled && ups.timer?.active ? ups.timer.remainingSec : null;
+    let lastReading = '下列状态来自上次成功采样。';
+    if (requestLabel) lastReading = `上次采样时，${requestLabel}。`;
+    else if (remaining != null) lastReading = `上次采样时，距插件关机复核剩余 ${remaining} 秒。`;
     return {
-      ...common, caseKind: 'last_sample', promotedToTop: onBattery || unhealthy || storageSleeping, tone: 'warn',
+      ...common, caseKind: 'last_sample', promotedToTop: onBattery || unhealthy || storageSleeping || request === 'accepted', tone: 'warn',
       badgeLabel: '数据非实时', headline: sampledAt ? `最后一次采样 · ${sampledAt}` : '最后一次采样',
-      description: remaining != null
-        ? `上次采样时，距插件关机复核剩余 ${remaining} 秒。采样已中断，当前供电及主机是否已关机均无法确认。`
-        : '下列状态来自上次成功采样。采样已中断，当前供电及主机是否已关机均无法确认。',
+      description: `${lastReading}采样已中断，当前供电及主机是否已关机均无法确认。`,
       policyText: `上次${common.policyText}`, policyOffNotice: '连接恢复后可更改策略。',
       toggleDisabled: true,
+    };
+  }
+  // A confirmed request remains known even while firmware supply readings are unavailable.
+  if (request === 'accepted') {
+    return {
+      ...common, caseKind: 'shutdown_request', promotedToTop: true, tone: 'danger',
+      badgeLabel: '插件关机请求', headline: shutdownRequestLabels.accepted,
+      description: onBattery ? batteryHeadline + '。' : onAdapter ? 'NAS 正由市电适配器供电。' : '当前供电来源未知。',
+      policyOffNotice: '系统已接受本次关机请求。恢复市电或关闭插件策略都不会撤销这次请求。',
     };
   }
   if (!ups?.available) {
@@ -546,6 +571,17 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
         ...common, caseKind: 'case_a_ups_no_policy', promotedToTop: true, tone: unhealthy ? 'danger' : 'warn',
         badgeLabel: 'UPS 电池供电中', headline: batteryHeadline,
         description: '设备管家关机策略未开启。原厂存储保护独立生效。',
+      };
+    }
+    if (requestLabel) {
+      const retryIn = timer?.retryInSec;
+      let description = batteryHeadline + '。';
+      if ((request === 'failed' || request === 'unconfirmed') && retryIn != null) {
+        description += retryIn > 0 ? `若仍满足关机条件，${retryIn} 秒后可重试。` : '已到重试时间，等待插件复核供电和策略。';
+      }
+      return {
+        ...common, caseKind: 'shutdown_request', promotedToTop: true, tone: 'danger',
+        badgeLabel: '插件关机请求', headline: requestLabel, description,
       };
     }
     if (!ups.timer?.active) {

@@ -160,6 +160,46 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     assert.equal(caseBPending.countdownBar, null);
     assert.match(caseBPending.description, /等待服务端确认倒计时/);
 
+    const outage = { available: true, state: 'UPS', health: 'HEALTH', devicePower: 'sleep', policyEnabled: true, shutdownAfterSec: 300 };
+    const due = { active: true, elapsedSec: 300, remainingSec: 0, startedAt: 1700000000 };
+    const reviewing = deriveUpsPanelModel({ ...outage, timer: due });
+    assert.equal(reviewing.countdownBar, null);
+    assert.match(reviewing.headline, /等待请求结果/);
+    for (const [shutdownRequest, label] of [
+      ['pending', '插件正在请求系统关机'], ['accepted', '插件已请求系统关机'],
+      ['failed', '插件关机请求失败'], ['unconfirmed', '插件关机请求结果未确认'],
+    ] as const) {
+      const retryInSec = shutdownRequest === 'failed' || shutdownRequest === 'unconfirmed' ? 24 : null;
+      const timer = { ...due, active: false, remainingSec: null, shutdownRequest, retryInSec };
+      const result = deriveUpsPanelModel({ ...outage, timer });
+      assert.equal(result.headline, label);
+      assert.equal(result.countdownBar, null);
+      assert.match(result.description, /原厂存储已进入休眠保护/);
+      assert.equal(result.description.includes('24 秒后可重试'), retryInSec === 24);
+      if (shutdownRequest === 'accepted') assert.match(result.policyOffNotice, /不会撤销这次请求/);
+
+      const stale = deriveUpsPanelModel({ ...outage, timer }, true, '18:51:00');
+      assert.equal(stale.countdownBar, null);
+      assert.ok(stale.description.includes(`上次采样时，${label}`));
+      assert.match(stale.description, /主机是否已关机均无法确认/);
+      assert.doesNotMatch(stale.description, /可重试/);
+    }
+    for (const firmware of [
+      { available: true, state: null, devicePower: 'sleep', health: 'HEALTH' },
+      { available: false, state: null, devicePower: null, health: null },
+    ]) {
+      const unknownSupply = { ...outage, ...firmware, timer: { ...due, active: false, remainingSec: null, shutdownRequest: 'accepted' as const } };
+      const result = deriveUpsPanelModel(unknownSupply);
+      assert.equal(result.headline, '插件已请求系统关机');
+      assert.equal(result.supplyText, '未知');
+      assert.match(result.description, /供电来源.*未知/);
+      assert.equal(result.countdownBar, null);
+      assert.equal(result.devicePowerText, firmware.devicePower === 'sleep' ? '存储休眠保护模式' : '未知');
+      const lost = deriveUpsPanelModel(unknownSupply, true);
+      assert.equal(lost.promotedToTop, true);
+      assert.match(lost.description, /上次采样时，插件已请求系统关机/);
+    }
+
     const caseC = deriveUpsPanelModel({ available: true, state: 'ADAPTER', health: 'UNHEALTH', policyEnabled: true, shutdownAfterSec: 300 });
     assert.equal(caseC.caseKind, 'case_c_adapter_unhealth');
     assert.equal(caseC.tone, 'danger');
@@ -570,6 +610,13 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
       ups: restored.ups, sampledAtMs: 18000, sampleAgeMs: 0, stale: false,
     });
     assert.equal(selectUpsReading(live, restored, false, 18000).stale, true);
+    const pending = { ...lastUps, requestRevision: 1, sampleAgeMs: 0 };
+    const accepted = { ...pending, requestRevision: 2 };
+    const oldWatch = { sampledAtMs: 12000, ups: pending };
+    const newWatch = { sampledAtMs: 12000, ups: accepted };
+    assert.equal(selectUpsReading({ ups: accepted }, oldWatch, false, null).ups, accepted);
+    assert.equal(selectUpsReading({ ups: pending }, newWatch, false, null).ups, accepted);
+    assert.equal(selectUpsReading({ ups: pending }, newWatch, false, 12000).stale, true);
     assert.equal(monitorSampleUrl('https://nas.example:18443'), 'https://nas.example:18443/api/ups-monitor/sample');
     for (const origin of ['http://nas.example', 'https://owner:pw@nas.example', 'https://nas.example/login?x=1']) {
       assert.throws(() => monitorSampleUrl(origin));
