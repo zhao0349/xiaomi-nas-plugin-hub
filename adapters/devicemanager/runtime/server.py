@@ -48,13 +48,14 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.10"
+PLUGIN_VERSION = "1.0.0-hub.11"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
 DEFAULT_SOCKET_GROUP = "www-data"
 UPS_SHUTDOWN_AFTER_SEC = 300
 UPS_RETRY_THROTTLE_SEC = 30
+COMMAND_TIMEOUT_RC = 124
 UPS_SUPPLY_MODES = ("ADAPTER", "UPS", "DISABLE")
 UPS_TICKET_TTL_SECONDS = 15 * 60
 PHYSICAL_DISK_RE = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+)$")
@@ -159,6 +160,8 @@ def _default_cmd_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str,
             check=False,
         )
         return completed.returncode, completed.stdout or "", completed.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        return COMMAND_TIMEOUT_RC, "", str(exc)
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, "", str(exc)
 
@@ -727,6 +730,8 @@ class UpsMonitor:
         self._started_boottime: float | None = None
         self._started_at: int | None = None
         self._last_shutdown_attempt: float | None = None
+        self._shutdown_request: str | None = None
+        self._request_revision = 0
         self._last_state: str | None = None
         self._last_health: str | None = None
         self._device_power: str | None = None
@@ -737,6 +742,9 @@ class UpsMonitor:
 
     def _default_poweroff(self) -> None:
         rc, _out, err = self.cmd_runner(["systemctl", "poweroff"], 10.0)
+        if rc == COMMAND_TIMEOUT_RC or rc < 0:
+            # The caller timed out or was killed. The manager may already have queued the request.
+            raise subprocess.SubprocessError(f"systemctl poweroff result unavailable ({rc})")
         if rc != 0:
             raise RuntimeError(f"systemctl poweroff failed ({rc}): {err.strip()}")
 
@@ -792,6 +800,16 @@ class UpsMonitor:
                 return
             self._started_boottime = started_bt
             self._started_at = started_at
+            request = saved.get("shutdown_request")
+            attempt = saved.get("last_shutdown_attempt")
+            if (
+                request in ("pending", "failed", "unconfirmed", "accepted")
+                and type(attempt) in (int, float)
+                and started_bt <= attempt <= now_bt
+            ):
+                self._last_shutdown_attempt = attempt
+                # The old process cannot report the result of an in-flight command after restart.
+                self._shutdown_request = "unconfirmed" if request == "pending" else request
         except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError):
             self._unlink_timer_file()
 
@@ -803,6 +821,8 @@ class UpsMonitor:
                     "boot_id": self._boot_id,
                     "started_boottime": self._started_boottime,
                     "started_at": self._started_at,
+                    "shutdown_request": self._shutdown_request,
+                    "last_shutdown_attempt": self._last_shutdown_attempt,
                 },
             )
         except OSError:
@@ -815,9 +835,13 @@ class UpsMonitor:
             pass
 
     def _reset_timer_locked(self) -> None:
+        if self._started_boottime is not None:
+            self._request_revision += 1
+            self._sample_ready.notify_all()
         self._started_boottime = None
         self._started_at = None
         self._last_shutdown_attempt = None
+        self._shutdown_request = None
         self._unlink_timer_file()
 
     def read_uci_ups(self) -> tuple[str | None, str | None, str | None]:
@@ -838,6 +862,14 @@ class UpsMonitor:
         self._device_power = device_power
         self._sample_boottime = sampled_bt
         self._sampled_at_ms = int(self.wall_clock() * 1000)
+        if self._started_boottime is not None and (not self._policy_enabled or state != "UPS"):
+            # An unreadable supply cannot undo an already accepted request.
+            preserve_accepted = (
+                self._policy_enabled and self._shutdown_request == "accepted"
+                and state not in UPS_SUPPLY_MODES
+            )
+            if not preserve_accepted:
+                self._reset_timer_locked()
         self._sample_ready.notify_all()
 
     def set_policy(
@@ -880,17 +912,28 @@ class UpsMonitor:
         snap["applied"] = not stale
         return snap
 
+    def _attempt_due_locked(self, now_bt: float) -> bool:
+        return (
+            self._started_boottime is not None
+            and now_bt - self._started_boottime >= self.shutdown_after_sec
+            and self._shutdown_request != "accepted"
+            and (self._last_shutdown_attempt is None or now_bt - self._last_shutdown_attempt >= self.retry_throttle_sec)
+        )
+
+    def _set_shutdown_request_locked(self, state: str) -> None:
+        self._shutdown_request = state
+        self._request_revision += 1
+        self._save_timer()
+        self._sample_ready.notify_all()
+
     def tick(self) -> dict[str, Any]:
         with self._tick_lock:
             state, health, device_power = self.read_uci_ups()
             now_bt = self.clock()
-            should_shutdown = False
 
             with self._lock:
                 self._record_sample_locked(state, health, device_power, now_bt)
                 if not self._policy_enabled or state != "UPS":
-                    if self._started_boottime is not None:
-                        self._reset_timer_locked()
                     return self._format_snapshot_locked(now_bt)
 
                 if self._started_boottime is None:
@@ -898,41 +941,35 @@ class UpsMonitor:
                     self._started_at = int(self.wall_clock())
                     self._save_timer()
 
-                elapsed = max(0.0, now_bt - self._started_boottime)
-                if elapsed >= self.shutdown_after_sec and (
-                    self._last_shutdown_attempt is None
-                    or (now_bt - self._last_shutdown_attempt) >= self.retry_throttle_sec
-                ):
-                    should_shutdown = True
+                if not self._attempt_due_locked(now_bt):
+                    return self._format_snapshot_locked(now_bt)
 
-                snap = self._format_snapshot_locked(now_bt)
+            confirm_state, confirm_health, confirm_power = self.read_uci_ups()
+            confirm_bt = self.clock()
+            with self._lock:
+                self._record_sample_locked(confirm_state, confirm_health, confirm_power, confirm_bt)
+                if not self._policy_enabled or confirm_state != "UPS":
+                    return self._format_snapshot_locked(confirm_bt)
+                if not self._attempt_due_locked(confirm_bt):
+                    return self._format_snapshot_locked(confirm_bt)
+                self._last_shutdown_attempt = confirm_bt
+                self._set_shutdown_request_locked("pending")
+                attempt_revision = self._request_revision
 
-            if should_shutdown:
-                confirm_state, confirm_health, confirm_power = self.read_uci_ups()
-                confirm_bt = self.clock()
-                do_exec = False
-                with self._lock:
-                    self._record_sample_locked(confirm_state, confirm_health, confirm_power, confirm_bt)
-                    if not self._policy_enabled or confirm_state != "UPS":
-                        self._reset_timer_locked()
-                        return self._format_snapshot_locked(confirm_bt)
-                    if (
-                        self._started_boottime is not None
-                        and max(0.0, confirm_bt - self._started_boottime) >= self.shutdown_after_sec
-                        and (
-                            self._last_shutdown_attempt is None
-                            or (confirm_bt - self._last_shutdown_attempt) >= self.retry_throttle_sec
-                        )
-                    ):
-                        self._last_shutdown_attempt = confirm_bt
-                        do_exec = True
-                    snap = self._format_snapshot_locked(confirm_bt)
-                if do_exec:
-                    try:
-                        self.shutdown_executor()
-                    except Exception:
-                        pass
-            return snap
+            try:
+                self.shutdown_executor()
+                result = "accepted"
+            except (subprocess.TimeoutExpired, TimeoutError):
+                result = "unconfirmed"
+            except (RuntimeError, OSError, subprocess.CalledProcessError):
+                result = "failed"
+            except Exception:
+                result = "unconfirmed"
+            with self._lock:
+                # A policy change while systemctl was running may have retired this event.
+                if self._request_revision == attempt_revision:
+                    self._set_shutdown_request_locked(result)
+                return self._format_snapshot_locked(self.clock())
 
     def _format_snapshot_locked(self, now_bt: float) -> dict[str, Any]:
         available = bool(self._last_state or self._last_health)
@@ -949,13 +986,19 @@ class UpsMonitor:
         else:
             elapsed = max(0, int(self._sample_boottime - self._started_boottime))
             timer = {
-                "active": True,
+                "active": self._shutdown_request is None,
                 "elapsedSec": elapsed,
-                "remainingSec": max(0, self.shutdown_after_sec - elapsed),
+                "remainingSec": max(0, self.shutdown_after_sec - elapsed) if self._shutdown_request is None else None,
                 "startedAt": self._started_at,
                 "bootId": self._boot_id,
             }
+        timer["shutdownRequest"] = self._shutdown_request
+        timer["retryInSec"] = None
+        if self._shutdown_request in ("failed", "unconfirmed") and self._last_shutdown_attempt is not None:
+            since_attempt = self._sample_boottime - self._last_shutdown_attempt
+            timer["retryInSec"] = max(0, math.ceil(self.retry_throttle_sec - since_attempt))
         return {
+            "requestRevision": self._request_revision,
             "sampledAtMs": self._sampled_at_ms,
             "sampleAgeMs": max(0, int((now_bt - self._sample_boottime) * 1000)) if self._sampled_at_ms is not None else None,
             "available": available,
@@ -983,14 +1026,18 @@ class UpsMonitor:
             return self._format_snapshot_locked(self.clock())
 
     def watch(self, previous_mode: str | None, timeout_sec: float = 15.0) -> dict[str, Any]:
-        """Return a confirmed UPS sample on supply change or the next battery tick."""
+        """Return on supply change, a battery sample, or a shutdown request result."""
         self._ensure_first_sample()
         with self._sample_ready:
             initial_bt = self._sample_boottime
+            initial_revision = self._request_revision
 
             def ready() -> bool:
                 mode = self._last_state if self._last_state in UPS_SUPPLY_MODES else "UNKNOWN"
-                return mode != previous_mode or (mode == "UPS" and self._sample_boottime != initial_bt)
+                return (
+                    mode != previous_mode or self._request_revision != initial_revision
+                    or (mode == "UPS" and self._sample_boottime != initial_bt)
+                )
 
             self._sample_ready.wait_for(ready, timeout=timeout_sec)
             return {

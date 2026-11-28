@@ -255,6 +255,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             # Same-boot restart preserves remaining timer; ADAPTER/None resets; boot_id change resets
             battery = ups.tick()
             self.assertTrue(battery["timer"]["active"])
+            self.assertIsNone(battery["timer"]["shutdownRequest"])
             self.assertIs(battery["connected"], True)
             self.assertEqual(battery["devicePower"], "sleep")
             # A request carrying the pre-outage mode gets the battery observation
@@ -294,15 +295,94 @@ class DeviceManagerBackendTest(unittest.TestCase):
             # Continuous 300s shutdown + 30s retry throttle on shutdown failure
             fail_shutdown[0] = True
             clock.advance(300.0)
-            ups3.tick()
+            failed = ups3.tick()["timer"]
+            self.assertEqual((failed["shutdownRequest"], failed["retryInSec"]), ("failed", 30))
+            self.assertIsNone(failed["remainingSec"])
+            self.assertFalse(failed["active"])
             self.assertEqual(len(shutdown_calls), 1)
             clock.advance(15.0)
-            ups3.tick()
+            self.assertEqual(ups3.tick()["timer"]["retryInSec"], 15)
             self.assertEqual(len(shutdown_calls), 1)
             fail_shutdown[0] = False
             clock.advance(15.0)
-            ups3.tick()
+            accepted = ups3.tick()["timer"]
+            self.assertEqual((accepted["shutdownRequest"], accepted["retryInSec"]), ("accepted", None))
             self.assertEqual(len(shutdown_calls), 2)
+
+            resumed = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall,
+                                    boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
+            clock.advance(300.0)
+            uci_values["system.ups.state"] = None
+            resumed.tick()
+            uci_values["system.ups.state"] = "UPS"
+            self.assertEqual(resumed.tick()["timer"]["shutdownRequest"], "accepted")
+            self.assertEqual(len(shutdown_calls), 2)
+            uci_values["system.ups.state"] = "ADAPTER"
+            self.assertIsNone(resumed.tick()["timer"]["shutdownRequest"])
+            uci_values["system.ups.state"] = "UPS"
+            self.assertEqual(resumed.tick()["timer"]["remainingSec"], 300)
+
+    def test_ups_pending_and_unconfirmed_results_share_the_confirmed_supply_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock(boottime=100.0)
+            entered = threading.Event()
+            release = threading.Event()
+
+            def run_command(cmd, timeout):
+                if cmd[0] == "uci":
+                    return (0, "UPS" if cmd[3] == "system.ups.state" else "HEALTH", "")
+                self.assertEqual(cmd, ["systemctl", "poweroff"])
+                entered.set()
+                release.wait(3)
+                return dm._default_cmd_runner(cmd, timeout)
+
+            args = dict(state_dir=Path(tmp), cmd_runner=run_command, clock=clock, wall_clock=clock.wall,
+                        boot_id_reader=lambda: "test-boot")
+            ups = dm.UpsMonitor(**args)
+            ups.set_policy(True)
+            ups.tick()
+            clock.advance(300.0)
+            with patch.object(dm.subprocess, "run", side_effect=subprocess.TimeoutExpired("poweroff", 10)):
+                runner = threading.Thread(target=ups.tick)
+                runner.start()
+                try:
+                    self.assertTrue(entered.wait(2))
+                    pending = ups.snapshot()
+                    self.assertEqual(pending["timer"]["shutdownRequest"], "pending")
+                    self.assertFalse(pending["timer"]["active"])
+                    self.assertIsNone(pending["timer"]["remainingSec"])
+                    restarted = dm.UpsMonitor(**args)
+                    self.assertEqual(restarted.tick()["timer"]["shutdownRequest"], "unconfirmed")
+
+                    # The command can finish between UCI reads. A waiting watch must see
+                    # that result without making the underlying supply sample any younger.
+                    original_wait = ups._sample_ready.wait_for
+
+                    def release_when_watching(predicate, timeout=None):
+                        release.set()
+                        return original_wait(predicate, timeout)
+
+                    clock.advance(2.0)
+                    with patch.object(ups._sample_ready, "wait_for", side_effect=release_when_watching):
+                        updated = ups.watch("UPS", timeout_sec=2)["ups"]
+                finally:
+                    release.set()
+                    runner.join(3)
+            self.assertEqual(updated["timer"]["shutdownRequest"], "unconfirmed")
+            self.assertEqual(updated["timer"]["retryInSec"], 30)
+            self.assertEqual(updated["sampledAtMs"], pending["sampledAtMs"])
+            self.assertEqual(updated["sampleAgeMs"], 2000)
+            self.assertGreater(updated["requestRevision"], pending["requestRevision"])
+            self.assertEqual(ups.tick()["timer"]["retryInSec"], 28)
+            self.assertIsNone(ups.set_policy(False)["timer"]["shutdownRequest"])
+            # A response from the prior policy cannot reattach after the owner turns it off.
+            ups.set_policy(True)
+            ups.tick()
+            clock.advance(300)
+            ups.shutdown_executor = lambda: ups.set_policy(False)
+            cancelled = ups.tick()
+            self.assertFalse(cancelled["policyEnabled"])
+            self.assertIsNone(cancelled["timer"]["shutdownRequest"])
 
     def test_ups_secondary_confirmation_aborts_shutdown_when_adapter_restored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

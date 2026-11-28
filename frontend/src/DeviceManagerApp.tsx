@@ -147,12 +147,19 @@ interface UpsObservation {
 
 const UPS_SAMPLE_TTL_MS = 3500;
 
+function preferUpsObservation(next: UpsObservation, other: UpsSnapshot | undefined, otherAt = other?.sampledAtMs) {
+  if (otherAt == null) return true;
+  if (next.sampledAtMs !== otherAt) return next.sampledAtMs > otherAt;
+  // A shutdown request can finish in between firmware samples.
+  return (next.ups.requestRevision ?? 0) >= (other?.requestRevision ?? 0);
+}
+
 export function selectUpsReading(
   live: LiveSnapshotPayload | null, observation: UpsObservation | null, liveFailed: boolean, expiredThrough: number | null,
 ) {
   // The host sampler can keep running after the independent UPS sampler stops.
   const liveAt = live?.ups?.sampledAtMs;
-  const fromWatch = observation && (liveAt == null || observation.sampledAtMs >= liveAt);
+  const fromWatch = observation && preferUpsObservation(observation, live?.ups);
   const ups = fromWatch ? observation.ups : live?.ups;
   const sampledAtMs = fromWatch ? observation.sampledAtMs : liveAt;
   const sampleAgeMs = ups?.sampleAgeMs ?? 0;
@@ -853,7 +860,7 @@ export const DeviceManagerWorkbench: React.FC<{
   const [observedUps, setObservedUps] = useState<UpsObservation | null>(null);
   const [expiredUpsSample, setExpiredUpsSample] = useState<number | null>(null);
   const acceptUpsReading = useCallback((next: UpsObservation | null) => {
-    setObservedUps((prev) => !next || !prev || next.sampledAtMs >= prev.sampledAtMs ? next : prev);
+    setObservedUps((prev) => !next || !prev || preferUpsObservation(next, prev.ups, prev.sampledAtMs) ? next : prev);
   }, []);
   const [activeMetric, setActiveMetric] = useState<HistoryMetricKey>('cpuPercent');
   const [refreshing, setRefreshing] = useState<boolean>(false);
