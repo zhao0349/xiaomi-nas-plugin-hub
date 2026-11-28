@@ -8,4 +8,4 @@ packaging==24.2
 pystray==0.19.5
 pillow==13.0.0
 six==1.16.0
-setuptools==84.1.0
+setuptools==84.2.1
