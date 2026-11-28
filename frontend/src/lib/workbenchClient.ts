@@ -183,7 +183,7 @@ export function resolveWorkbenchRuntimeContext(
     if (cleanPath) {
       const pidEsc = escapeRegExp(pluginId);
       const routeRe = new RegExp(
-        `^(\\/plugin\\/[^/]+\\/pluginhub\\/apps\\/${pidEsc}|\\/plugin\\/[^/]+\\/xmhub_${pidEsc}|\\/plugin\\/[^/]+\\/${pidEsc}|\\/apps\\/${pidEsc}|\\/${pidEsc})(?:\\/|$)`,
+        `^(\\/plugin\\/[^/]+\\/pluginhub\\/apps\\/${pidEsc}|\\/plugin\\/[^/]+\\/xmhub${pidEsc}|\\/plugin\\/[^/]+\\/${pidEsc}|\\/apps\\/${pidEsc}|\\/${pidEsc})(?:\\/|$)`,
         'i',
       );
       const match = cleanPath.match(routeRe);

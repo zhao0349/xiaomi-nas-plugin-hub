@@ -736,7 +736,7 @@ class HubServerTest(unittest.TestCase):
 
                 self.assertEqual(json_request(opener, f"{base}/api/native-projection", {"id": "dockerctl", "enabled": True}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
                 st_p, b_p, _ = json_request(opener, f"{base}/api/native-projection", {"id": "dockerctl", "enabled": True}, headers=hdrs)
-                self.assertEqual((st_p, b_p["nativeProjected"], b_p["nativeProjectionKey"]), (200, True, "xmhub_dockerctl"))
+                self.assertEqual((st_p, b_p["nativeProjected"], b_p["nativeProjectionKey"]), (200, True, "xmhubdockerctl"))
 
                 st_c, b_c, _ = json_request(opener, f"{base}/api/plugin/clear-cache", {"id": "dockerctl"}, headers=hdrs)
                 self.assertEqual((st_c, b_c["freedBytes"], b_c["plugin"]["storage"]["cacheBytes"]), (200, 256, 0))

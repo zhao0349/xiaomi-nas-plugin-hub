@@ -2,23 +2,32 @@
 
 本文件定义仓库的测试维护纪律、按变更验证范围与证据记录要求。若与 `AGENTS.md` 冲突，以 `AGENTS.md` 为准。
 
-## 当前验证基线（截至 PR #32）
+## 当前验证基线
 
-> 以下实机结论仅适用于 PR #32 代码基线；随着 P0 安全瘦身与认证改动落地，受影响的认证与核心路径须重新验证并原地更新本节。
+离线与 CI 覆盖 Python 单元及集成测试、前端类型检查和构建、四环境无头浏览器走查、签名目录与隐私扫描，以及 Windows 便携包的独立 EXE 验证。可复核入口为 `python -X utf8 -m unittest discover -s tests -v`、`scripts/ui_smoke_walkthrough.py --strict`、`scripts/verify_release.py` 和 `scripts/e2e_pcbackup_windows_exe.py`。
 
-- **离线 / Windows CI 自动化验证**：已完成全仓 Python 单元测试与集成测试（`python -X utf8 -m unittest discover -s tests -v`）、PC 备份伴侣跨平台单元与实时 TLS E2E（`tests/test_pcbackup_companion.py`）、GitHub Actions `windows-latest` `PyInstaller --onedir + ZIP` 打包验真与独立 `.exe` E2E（`scripts/e2e_pcbackup_windows_exe.py`）、前端类型检查/单测/构建门禁（`npm run typecheck && npm run test:unit && npm run build`、`tests/test_frontend_build_gate.py`）、4 环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）及发布完整性与隐私扫描（`scripts/verify_release.py`）。
-- **RP05 局部实机验证**（固件 `1.0.9.464`，洁净签名包）：
-  - 8 款第一方插件签名包部署、统一 Hub 原生入口及官方 5 应用条目零漂移；独立 LAN HTTPS 面板（`:18443`）与认证/CSRF 边界。（注：早期单入口基线曾验证通过手机移动网络打开统一 Hub 入口，但这不代表新版 8 款插件已完成远程访问验收。）
-  - 设备管家实机采样、`standbyProtected` 休眠保护与 `app_proxy` UPS 策略往返。
-  - `dockerctl` 官方系统容器保护拦截、在线安装受管 Compose 及真实 `compose up`/清理。
-  - 下载引擎：受管容器部署、可选 `docker0` NAT 启停、全流程 `/nas/pool0/<owner>/data` 原厂 `1770 nassys:<owner>` 权限不变性；Motrix 已完成真实 HTTPS 下载与 Type B 落盘确认；qBittorrent 已验证引擎部署、状态读取、限速及启停控制。
-  - `pcbackup` 目标目录内隐藏点目录暂存与同 inode O(1) `os.replace` 晋升、二次增量跳过与 `.del` 墓碑保护（注：仅验证了 NAS 侧接收与落盘接口，尚未涵盖完整 PC 客户端扫描与上传用户闭环）。
-  - WebDAV、115 与阿里云盘已验证服务状态接口及存储池接入。
-  - 真实 `systemctl reboot` 后通过 `cron @reboot` 与恢复服务自动拉起全部 9 服务、`:18443` 与可选 NAT 重放；卸载不误删用户数据池且不复活。
-- **尚待实机/外部条件验证**：
-  - 第一方插件独立原生入口兼容性（P1 前置）。
-  - Windows 桌面端新版内联路径、手机端与 P2P/蜂窝远端访问完整手工走查；SMB 客户端视角下隐藏点目录（`.xiaomi-pcbackup-staging`）的默认可见性。
-  - 更多 Docker Compose 与下载协议/传输场景；WebDAV 外部真实服务端双向同步、115 与阿里云盘真实开放平台账号授权与同步链路；PC 备份完整跨端链路；以及固件 OTA 升级兼容。
+### RP05 固件 `1.0.9.464`，2026-11-28
+
+下表记录实际安装的签名发行基线 [`4a0a2ee`](https://github.com/zhao0349/xiaomi-nas-plugin-hub/commit/4a0a2ee65fa6c8478853ea05be5ad17ba4ca0465) 与官方 Windows 客户端 `1.0.9.212`。该基线的联合验收仍有业务阻断。
+
+| 实机对象 | 操作与观察 |
+| --- | --- |
+| 部署、Hub、共存 | 签名目录和公钥指纹核验后安装八款插件，`repair` 和一次重启后九项服务均 active，`:18443` 可重新登录，五项原厂记录和信任锚与部署前一致。实际打开八个工作台，两种日志选项的诊断导出均与预览一致且低于 512 KiB。 |
+| 原生入口 | 手机投影图标可打开，由机主实测。Windows 上统一 Hub 可打开。旧独立投影键使原厂市场详情缺失；已登录桌面新增固定时还可能只更新图标列表，开窗列表里没有对应 ID。经原厂应用市场打开一次社区 Hub 后，同一桌面的 PC 备份独立图标可进入已连接的工作台。详见[原生入口机制](NATIVE_ENTRY.md)。 |
+| 设备管家、Docker | 设备采样、两盘 SMART、24 小时图和 UPS 策略往返正常。Docker 的测试卷及网络可创建与删除，系统资源有保护。测试 Alpine 镜像拉取成功，退出重进可查状态，宿主权限可申请、批准及撤销。 |
+| Motrix、qBittorrent | 临时授权 docker0 出网后，Motrix 网页可建单、暂停、恢复并自动显示完成，65,536 字节与源相同。qBittorrent 5.2.3 实际完成相同大小的合法测试下载，但工作台两次报 `502 ENGINE_RPC_ERROR`，未记录引擎已接收的任务。测试引擎和任务已清理，NAT 与宿主授权均已撤销。 |
+| WebDAV、双云 | 在有鉴权的测试 WebDAV 服务端，原位改名和改密码保留了原任务，上传下载内容一致。下载产生 `0600 root:root`，机主 SMB 打开报 `EACCES`，同目录对照文件可读。后台任务完成后页面可能停在「同步中」，手动刷新才看到完成。115 和阿里云盘仅验证状态读取及非法 App ID 报错。 |
+| PC 备份、Windows 伴侣 | 正式网页生成配对串，CI 验签便携包通过 TLS 指纹配对。两个独立目标的首次同步、二次零传输、单文件增量及 8 MiB 中断续传均校验通过。含中文和空格的目录及文件名保留原样，Windows 现有盘符与 UNC 均逐字节读回。GUI、关闭到托盘和再次启动唤回原窗口均通过。 |
+
+数据池的机主目录为 `1770 nassys:<机主组>`。本轮 Motrix 与 qBittorrent 测试文件分别为 `0644`、`0660`，均属 `nassys:<机主组>`。PC 备份文件为 `0644 root:root`，已通过机主 SMB 读回。九项服务的主进程均以 root 运行。
+
+**修复版的验证边界。** 新投影键在 RP05 原厂 HTTP 控制器的合成请求中通过八款插件 × 三种桌面设备类型的详情检查。修复版签名包的 Windows 市场和桌面直开、手机直开、qBittorrent 工作台闭环、WebDAV 文件权限与状态刷新待实机复验。
+
+**其他待测项。** 真实 115 / 阿里云盘账号业务、外部 WebDAV 提供商、休眠盘防唤醒、SMB 对备份隐藏暂存目录的可见性、带 Internet 来源标记的 SmartScreen 首次启动、手机蜂窝网络业务和固件 OTA。伴侣的长期签名分发另行验收。
+
+### 历史实机证据
+
+PR #32 的局部结果仅适用于当时发行包，包括 LAN 认证与 CSRF、设备管家的 `standbyProtected` 保护、受管 Compose 启动与清理、qBittorrent 引擎限速及启停、备份暂存同 inode 晋升和墓碑保护，以及授权重启时的可选 NAT 重放和已卸载插件保持卸载。更早的手机移动网络实测覆盖统一 Hub 入口。当前发布须按受影响的环境与业务路径单独验证。
 
 ## 功能完成分级与交付门槛
 

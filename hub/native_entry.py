@@ -158,7 +158,8 @@ MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
     'aliyundrivesync': '/data/plugin/aliyundrive-sync',
 }
 
-NATIVE_PROJECTION_PREFIX = 'xmhub_'
+# RP05's plugin_control HTTP handler accepts only alphanumeric plugin keys.
+NATIVE_PROJECTION_PREFIX = 'xmhub'
 NATIVE_PROJECTION_FILE = Path(BASE / 'native-projections.json')
 MANAGED_APP_PROJECTION_KEYS: dict[str, str] = {
     app_id: f'{NATIVE_PROJECTION_PREFIX}{app_id}' for app_id in MANAGED_APP_BRIDGES

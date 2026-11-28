@@ -31,7 +31,7 @@ if type(descriptor) == 'table' then
 end
 if type(raw_projections) == 'table' then
     for key, entry in pairs(raw_projections) do
-        if type(key) == 'string' and key:match('^xmhub_[a-z0-9-]+$') and type(entry) == 'table' and type(entry.info) == 'table' and entry.info.plugin == key then
+        if type(key) == 'string' and key:match('^xmhub[a-z0-9]+$') and type(entry) == 'table' and type(entry.info) == 'table' and entry.info.plugin == key then
             managed_entries[key] = entry
         end
     end

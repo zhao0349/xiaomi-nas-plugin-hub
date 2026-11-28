@@ -1168,6 +1168,28 @@ class QbittorrentWebApiDriver:
         resolved = self._resolve_tag_to_hash(corr_tag)
         return resolved if resolved else engine_gid
 
+    def _check_add_response(self, body: bytes) -> None:
+        legacy_reply = body.strip().lower()
+        if legacy_reply == b"ok.":
+            return
+        if legacy_reply != b"fails.":
+            # qBittorrent 5.2 reports accepted and asynchronous additions separately.
+            result = self._parse_json_response(body)
+            if isinstance(result, dict) and (
+                _safe_int(result.get("success_count")) > 0 or _safe_int(result.get("pending_count")) > 0
+            ):
+                return
+            if not isinstance(result, dict) or _safe_int(result.get("failure_count")) <= 0:
+                # Keep the submission tag available for reconciliation after an ambiguous reply.
+                raise SecurityBoundaryError(
+                    "ENGINE_RPC_ERROR", "qBittorrent 引擎未确认添加结果", int(HTTPStatus.BAD_GATEWAY)
+                )
+        err = SecurityBoundaryError(
+            "ENGINE_RPC_ERROR", "qBittorrent 引擎拒绝添加该下载链接", int(HTTPStatus.BAD_GATEWAY)
+        )
+        setattr(err, "add_rejected", True)
+        raise err
+
     def add_uri(
         self,
         uri: str,
@@ -1195,15 +1217,7 @@ class QbittorrentWebApiDriver:
             },
             mark_add_rejected=True,
         )
-        txt = body.decode("utf-8", errors="replace").strip().lower()
-        if "fail" in txt:
-            rej_exc = SecurityBoundaryError(
-                "ENGINE_RPC_ERROR",
-                "qBittorrent 引擎拒绝添加该下载链接",
-                int(HTTPStatus.BAD_GATEWAY),
-            )
-            setattr(rej_exc, "add_rejected", True)
-            raise rej_exc
+        self._check_add_response(body)
         if btih is not None:
             return btih
 
@@ -1214,7 +1228,7 @@ class QbittorrentWebApiDriver:
             if attempt + 1 < self.poll_attempts and self.poll_interval_sec > 0:
                 time.sleep(self.poll_interval_sec)
 
-        # Engine accepted the HTTP .torrent URL ("Ok."), keep correlation tag for deferred binding
+        # The engine accepted the URL, but the torrent may not have arrived yet.
         return f"{PENDING_TAG_PREFIX}{corr_tag}"
 
     def apply_action(self, engine_gid: str, action: str) -> None:

@@ -655,19 +655,19 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.equal(winCtx?.basePath, '/plugin/u10001/115sync');
   const prevWin = (globalThis as { window?: unknown }).window;
   (globalThis as { window?: unknown }).window = {
-    location: { pathname: '/C:/plugin/10001/xmhub_dockerctl/index.html', protocol: 'file:' },
+    location: { pathname: '/C:/plugin/10001/xmhubdockerctl/index.html', protocol: 'file:' },
     __MICRO_APP_ENVIRONMENT__: true,
-    __MICRO_APP_PUBLIC_PATH__: 'https://192.168.31.10:443/plugin/10001/xmhub_dockerctl/',
+    __MICRO_APP_PUBLIC_PATH__: 'https://192.168.31.10:443/plugin/10001/xmhubdockerctl/',
   };
   try {
     const projCtx = resolveWorkbenchRuntimeContext(
       'dockerctl',
       makeDoc({ 'plugin-base-path': '__COMMUNITY_BASE_PATH__', 'plugin-market-path': '/plugin/10001/pluginhub/', 'csrf-token': 'c2', 'session-token': 's2' }),
-      { pathname: '/C:/plugin/10001/xmhub_dockerctl/index.html' },
+      { pathname: '/C:/plugin/10001/xmhubdockerctl/index.html' },
     );
-    assert.equal(projCtx?.basePath, '/plugin/10001/xmhub_dockerctl');
+    assert.equal(projCtx?.basePath, '/plugin/10001/xmhubdockerctl');
     assert.equal(projCtx?.marketPath, '/plugin/10001/pluginhub/');
-    assert.equal(projCtx?.assetBase, 'https://192.168.31.10/plugin/10001/xmhub_dockerctl/');
+    assert.equal(projCtx?.assetBase, 'https://192.168.31.10/plugin/10001/xmhubdockerctl/');
     const { WorkbenchShell } = await import('../workbenches/WorkbenchShell');
     const deskDirectHtml = renderToStaticMarkup(
       React.createElement(WorkbenchShell, {
@@ -678,7 +678,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     );
     assert.ok(!deskDirectHtml.includes('data-testid="m5c-return-market-btn"'));
     (globalThis as { window?: unknown }).window = {
-      location: { pathname: '/plugin/10001/xmhub_dockerctl/index.html', protocol: 'https:' },
+      location: { pathname: '/plugin/10001/xmhubdockerctl/index.html', protocol: 'https:' },
     };
     const mobileDirectHtml = renderToStaticMarkup(
       React.createElement(WorkbenchShell, {

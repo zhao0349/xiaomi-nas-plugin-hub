@@ -185,6 +185,7 @@ class DownloadBackendTest(unittest.TestCase):
 
             motrix_calls: list[tuple[str, str, list[Any]]] = []
             motrix_tasks: dict[str, dict[str, Any]] = {}
+            qb_actions: list[tuple[str, str]] = []
             mx_mode = [""]
             qb_state: dict[str, Any] = {"tags": [], "tag_to_hash": {}, "polls": 0, "delayed": False, "corrupt": False, "fail_add": "", "login_responses": [(200, b"Ok.")]}
             shard_count = 320
@@ -260,11 +261,19 @@ class DownloadBackendTest(unittest.TestCase):
                             qb_state["tags"].append((form.get("tags") or [""])[0])
                             if qb_state["fail_add"] == "http400":
                                 return self._send(400, b"", "text/plain")
+                            if qb_state["fail_add"] == "conflict":
+                                return self._send(409, b"", "text/plain")
                             if qb_state["fail_add"] == "fails":
                                 return self._send(200, b"Fails.", "text/plain")
                             if qb_state["fail_add"] == "timeout":
                                 time.sleep(0.45); return
+                            if "add_result" in qb_state:
+                                status, result = qb_state["add_result"]
+                                return self._send(status, json.dumps(result).encode("utf-8"))
                             return self._send(200, b"Ok.", "text/plain")
+                        if raw_p in ("/api/v2/torrents/stop", "/api/v2/torrents/start"):
+                            form = urllib.parse.parse_qs(raw_body.decode("utf-8"))
+                            qb_actions.append((raw_p.rsplit("/", 1)[1], form["hashes"][0]))
                         return self._send(200, b"Ok.", "text/plain")
                     if self.headers.get("Authorization") != "Bearer mx-op-tok":
                         return self._send(401, json.dumps({"error": "unauthorized"}).encode("utf-8"))
@@ -369,14 +378,24 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(qb._state["tasks"][0]["engineGid"], "bbbb" * 10)
 
                     qb_drv.poll_attempts = 1
+                    qb_state["add_result"] = (202, {
+                        "success_count": 0, "failure_count": 0, "pending_count": 1, "added_torrent_ids": [],
+                    })
                     t_delay = qb.create_task(source_uri="https://releases.example.com/Debian.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
                     self.assertTrue(qb._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
                     qb_state["delayed"] = True
                     delayed_tasks = qb.get_status()["tasks"]
                     self.assertEqual((delayed_tasks[0]["id"], delayed_tasks[0]["percent"], qb._state["tasks"][0]["engineGid"]), (t_delay["id"], 25, "cccc" * 10))
                     self.assertEqual(delayed_tasks[0]["etaText"], "")
+                    qb.mutate_task(task_id=t_delay["id"], action="pause")
+                    qb.mutate_task(task_id=t_delay["id"], action="resume")
+                    self.assertEqual(qb_actions, [("stop", "cccc" * 10), ("start", "cccc" * 10)])
 
+                    qb_state["add_result"] = (200, {
+                        "success_count": 1, "failure_count": 0, "pending_count": 0, "added_torrent_ids": ["3200" * 10],
+                    })
                     t_qbig = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{'3200' * 10}&dn=QbBig", save_path="/nas/pool0/u10001/data/BigManifest")
+                    del qb_state["add_result"]
                     for i in range(shard_count):
                         (big_save / f"shards/part-{i:05d}.bin").write_bytes(b"x")
                     self.assertTrue(qb.mutate_task(task_id=t_qbig["id"], action="verify_complete")["task"]["serverConfirmedCompleted"])
@@ -400,7 +419,7 @@ class DownloadBackendTest(unittest.TestCase):
                     v_sel = qb.mutate_task(task_id=t_sel["id"], action="verify_complete")["task"]
                     self.assertEqual((v_sel["serverConfirmedCompleted"], v_sel["sizeText"]), (True, "12 B"))
 
-                    for bad_m, exp_code in (("http400", "ENGINE_RPC_ERROR"), ("fails", "ENGINE_RPC_ERROR")):
+                    for bad_m, exp_code in (("http400", "ENGINE_RPC_ERROR"), ("conflict", "ENGINE_RPC_ERROR"), ("fails", "ENGINE_RPC_ERROR")):
                         qb_state["fail_add"] = bad_m
                         before_cp = len(qb._state["cancelledPending"])
                         with self.assertRaises(SecurityBoundaryError) as ctx_rej:

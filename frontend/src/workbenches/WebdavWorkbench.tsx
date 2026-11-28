@@ -127,7 +127,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   );
 
   const fetchLiveStatus = useCallback(
-    async (opts?: { signal?: AbortSignal; clearNotice?: boolean }) => {
+    async (opts?: { signal?: AbortSignal; clearNotice?: boolean; tasksOnly?: boolean }) => {
       if (executionMode !== 'live' || typeof window === 'undefined') {
         return false;
       }
@@ -136,7 +136,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         return false;
       }
       const request = ++statusRequest.current;
-      setLoadingStatus(true);
+      if (!opts?.tasksOnly) setLoadingStatus(true);
       try {
         const res = await workbenchApiGet<{
           ok?: boolean;
@@ -150,9 +150,11 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           return false;
         }
         if (!res.ok || !res.data) {
-          setNotice(res.error || '读取 WebDAV 服务端状态失败');
+          if (!opts?.tasksOnly) setNotice(res.error || '读取 WebDAV 服务端状态失败');
           return false;
         }
+        setSavedTasks(Array.isArray(res.data.tasks) ? res.data.tasks : []);
+        if (opts?.tasksOnly) return true;
         setSettingsLoaded(true);
         setPoolReady(Boolean(res.data.poolReady));
         if (res.data.settings) {
@@ -163,7 +165,6 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           ? res.data.connections.map(readConnection)
           : [];
         setLiveConnections(mappedConns);
-        setSavedTasks(Array.isArray(res.data.tasks) ? res.data.tasks : []);
         const nextNasDirs = Array.isArray(res.data.nasDirectories) ? res.data.nasDirectories : [];
         setNasDirectories(nextNasDirs);
         setFormState((prev) => {
@@ -185,7 +186,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         }
         return true;
       } finally {
-        if (!opts?.signal?.aborted && request === statusRequest.current) {
+        if (!opts?.tasksOnly && !opts?.signal?.aborted && request === statusRequest.current) {
           setLoadingStatus(false);
         }
       }
@@ -230,6 +231,23 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       controller.abort();
     };
   }, [executionMode, fetchLiveStatus]);
+
+  const hasRunningTask = savedTasks.some((task) => task.status === 'running');
+  useEffect(() => {
+    if (executionMode !== 'live' || !hasRunningTask || loadingStatus || mutationBusy) return;
+    const controller = new AbortController();
+    const poll = async () => {
+      if (!document.hidden) {
+        await fetchLiveStatus({ signal: controller.signal, tasksOnly: true });
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, 2500);
+    };
+    let timer = window.setTimeout(poll, 2500);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [executionMode, fetchLiveStatus, hasRunningTask, loadingStatus, mutationBusy]);
 
   const handleToggleHttps = async (nextValue: boolean) => {
     if (executionMode !== 'live') {

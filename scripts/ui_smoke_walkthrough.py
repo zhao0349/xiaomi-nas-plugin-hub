@@ -543,7 +543,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         )
         pcb_b.create_job(device_id=exch_doc["deviceId"], source_id="src-studio", nas_target_path="/nas/pool0/u10001/data/WorkArchive", schedule="6h")
         pcb_srv = PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", lan_tls_cert_sha256="b" * 64, **kw_proxy)
-        wd_b = WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=lambda _b, a, **_k: (0, json.dumps([{"Name": "Backup", "IsDir": True}]), ""))
+        finish_webdav_copy = threading.Event()
+
+        def walkthrough_rclone(_binary, args, **_kwargs):
+            if args[0] == "copy":
+                return (0 if finish_webdav_copy.wait(timeout=15) else 1), "", ""
+            return 0, json.dumps([{"Name": "Backup", "IsDir": True}]), ""
+
+        wd_b = WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=walkthrough_rclone)
         wd_c = wd_b.upsert_connection(name="家庭备份盘", url="http://192.168.31.200:5005/dav", username="admin", password="pw")
         wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
         wd_srv = WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
@@ -830,6 +837,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('[data-testid=\"webdav-conn-save-btn\"]')?.click()")
             wd_edit_saved_ok = wait_u("""Boolean(!document.querySelector('[data-testid="webdav-conn-modal"]') && (document.body.innerText||'').includes('家庭备份盘-已编辑') && document.querySelector('[data-testid^="webdav-task-row-"]'))""", 6.0)
             webdav_edit_conn_ok = bool(wd_edit_modal_ok and wd_edit_saved_ok)
+            cdp.eval_js("""document.querySelector('[data-testid^="webdav-run-task-"]').click()""")
+            wd_running = wait_u("""document.querySelector('[data-testid^="webdav-run-task-"]')?.textContent.includes('同步中')""", 6.0)
+            finish_webdav_copy.set()
+            wd_finished = wait_u("""(() => {
+                const row = document.querySelector('[data-testid^="webdav-task-row-"]');
+                return row?.textContent.includes('刚刚完成') && !row.querySelector('[data-testid^="webdav-delete-task-"]').disabled;
+            })()""", 10.0)
+            webdav_auto_completion_ok = bool(wd_running and wd_finished)
 
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             wait_u("Boolean(document.querySelector('[data-testid^=\"download-task-error-\"]'))", 6.0)
@@ -908,6 +923,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "noWaitingRateCopyVerified": no_waiting_rate_copy_ok,
                 "dockerVolumesNetworksVerified": docker_volumes_networks_ok,
                 "webdavEditConnVerified": webdav_edit_conn_ok,
+                "webdavAutoCompletionVerified": webdav_auto_completion_ok,
                 "downloadErrorStateVerified": download_error_state_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
@@ -954,6 +970,7 @@ def main() -> int:
         "noWaitingRateCopyVerified": summary["noWaitingRateCopyVerified"],
         "dockerVolumesNetworksVerified": summary["dockerVolumesNetworksVerified"],
         "webdavEditConnVerified": summary["webdavEditConnVerified"],
+        "webdavAutoCompletionVerified": summary["webdavAutoCompletionVerified"],
         "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
@@ -983,6 +1000,7 @@ def main() -> int:
         summary["noWaitingRateCopyVerified"],
         summary["dockerVolumesNetworksVerified"],
         summary["webdavEditConnVerified"],
+        summary["webdavAutoCompletionVerified"],
         summary["downloadErrorStateVerified"],
     )
     if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
