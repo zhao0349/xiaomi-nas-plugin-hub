@@ -1143,10 +1143,10 @@ class HubInstallerTest(unittest.TestCase):
             reg_path.write_text(
                 json.dumps(
                     {
-                        "xunlei": {"status": "running", "install": True, "enable": True, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
+                        "xunlei": {"status": "running", "install": True, "enable": False, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
                         "baidupan": {"status": "stopped", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
                         "photo_sync": {"status": "", "install": True, "info": {"id": 1003, "name": "相册助手"}},
-                        "disabled_tool": {"status": "running", "install": True, "enable": False, "info": {"id": 1004, "name": "已停用组件"}},
+                        "disabled_tool": {"status": "disabled", "install": True, "enable": False, "info": {"id": 1004, "name": "已停用组件"}},
                         "opt_false": {"status": "running", "install": False, "info": {"id": 1005, "name": "未装布尔"}},
                         "opt_zero": {"status": "stopped", "install": 0, "info": {"id": 1006, "name": "未装数字"}},
                         "opt_status_uninst": {"status": "uninstalled", "info": {"id": 1007, "name": "已卸载状态"}},
