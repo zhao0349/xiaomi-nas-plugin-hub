@@ -15,6 +15,9 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       startsWith(github.event.workflow_run.head_branch, 'dependabot/pip/companion/pcbackup/') &&
       github.event.workflow_run.pull_requests[0].number != null
+    concurrency:
+      group: merge-windows-dependabot-main
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: write
