@@ -112,6 +112,7 @@ _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 _IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
 NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+SYSTEM_NETWORK_NAMES = frozenset({"bridge", "host", "none", "miot_internal", "docker_gwbridge"})
 CAP_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SENSITIVE_SUBPROCESS_ENV_FRAGMENTS = (
@@ -3851,11 +3852,18 @@ class DockerCtlBackend:
             )
         return cleaned
 
-    def list_containers(self) -> list[dict[str, Any]]:
+    def _container_rows(self) -> list[dict[str, Any]]:
         rc, out, err = self.cmd_runner([self.docker_bin, "ps", "-a", "--no-trunc", "--format", "{{json .}}"], 15.0)
         if rc != 0:
             raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
+        try:
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+        except ValueError as exc:
+            raise SecurityBoundaryError("DAEMON_UNAVAILABLE", "Docker 守护进程返回了无效的容器列表数据", 502) from exc
 
+    def list_containers(self, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        if rows is None:
+            rows = self._container_rows()
         stats_by_name: dict[str, tuple[float, str]] = {}
         try:
             rc_st, out_st, _ = self.cmd_runner(
@@ -3881,17 +3889,7 @@ class DockerCtlBackend:
 
         raw_containers: list[dict[str, Any]] = []
         ids_to_inspect: list[str] = []
-        for line in out.splitlines():
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except ValueError as exc:
-                raise SecurityBoundaryError(
-                    "DAEMON_UNAVAILABLE",
-                    "Docker 守护进程返回了无效的容器列表数据",
-                    int(HTTPStatus.BAD_GATEWAY),
-                ) from exc
+        for item in rows:
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("ID") or "").strip()
@@ -4765,14 +4763,180 @@ class DockerCtlBackend:
         finally:
             self._compose_engine_lock.release()
 
+    def _resource_cli(self, *args: str) -> str:
+        rc, out, err = self.cmd_runner([self.docker_bin, *args], 15.0)
+        if rc == 0:
+            return out
+        kind = args[0]
+        message = err.lower()
+        if kind == "volume" and "volume is in use" in message:
+            raise SecurityBoundaryError("VOLUME_IN_USE", "存储卷仍被容器占用，请刷新占用列表", 409)
+        if kind == "network" and ("active endpoints" in message or "is in use" in message):
+            raise SecurityBoundaryError("NETWORK_IN_USE", "网络仍有连接，请刷新占用列表", 409)
+        if kind == "network" and "already exists" in message:
+            raise SecurityBoundaryError("NETWORK_ALREADY_EXISTS", "同名网络已存在", 409)
+        raise classify_docker_cli_error(err)
+
+    def _inspect_resources(self, kind: str) -> list[dict[str, Any]]:
+        # Inspect networks by full ID: Docker permits multiple networks with the same name.
+        list_args = ["--no-trunc"] if kind == "network" else []
+        refs = self._resource_cli(kind, "ls", "-q", *list_args).splitlines()
+        if not refs:
+            return []
+        out = self._resource_cli(kind, "inspect", "--", *refs)
+        try:
+            rows = json.loads(out)
+            if not isinstance(rows, list) or len(rows) != len(refs):
+                raise ValueError
+            return rows
+        except ValueError as exc:
+            raise SecurityBoundaryError("INVALID_DOCKER_INVENTORY", "Docker 返回的卷或网络清单不完整", 502) from exc
+
+    def list_storage_topology(
+        self, *kinds: str, container_rows: list[dict[str, Any]] | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        inventory = {kind: self._inspect_resources(kind) for kind in kinds}
+        result: dict[str, list[dict[str, Any]]] = {kind + "s": [] for kind in kinds}
+        if not any(inventory.values()):
+            return result
+
+        rows = self._container_rows() if container_rows is None else container_rows
+        containers = {row["ID"]: row for row in rows}
+        # The display columns of 'docker ps' flatten bind paths and named mounts into
+        # a comma-separated string. Inspect only attachments, including stopped containers.
+        volume_users: dict[str, set[str]] = {}
+        network_users: dict[str, set[str]] = {}
+        protected_names: set[str] = set()
+        if containers:
+            fmt = '{"id":{{json .Id}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}}}'
+            raw = self._resource_cli("container", "inspect", "--format", fmt, "--", *containers)
+            try:
+                attachments = {}
+                for line in raw.splitlines():
+                    item = json.loads(line)
+                    attachments[item["id"]] = item
+                for cid, row in containers.items():
+                    item = attachments[cid]
+                    names = _parse_docker_names(row["Names"])
+                    name = names[0] if names else cid
+                    if any(is_protected_container_name(alias) for alias in names):
+                        protected_names.add(name)
+                    for mount in item["mounts"] or []:
+                        if mount["Type"] == "volume":
+                            volume_users.setdefault(mount["Name"], set()).add(name)
+                    for network, endpoint in (item["networks"] or {}).items():
+                        # A stopped container can retain just the network name.
+                        ref = (endpoint or {}).get("NetworkID") or network
+                        network_users.setdefault(ref, set()).add(name)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SecurityBoundaryError("INVALID_DOCKER_INVENTORY", "Docker 返回的容器占用清单不完整", 502) from exc
+
+        for vol in inventory.get("volume", []):
+            name = vol["Name"]
+            users = volume_users.get(name, set())
+            protected = bool(users & protected_names)
+            result["volumes"].append({
+                "name": name, "driver": vol["Driver"], "mountpoint": vol.get("Mountpoint") or "",
+                "scope": vol.get("Scope") or "", "createdAt": vol.get("CreatedAt") or "",
+                "labels": vol.get("Labels") or {}, "inUse": bool(users), "containers": sorted(users),
+                "protected": protected, "protectedReason": "原厂容器 miot_central 使用此卷" if protected else "",
+            })
+        for net in inventory.get("network", []):
+            name, nid = net["Name"], net["Id"]
+            users = network_users.get(nid, set()) | network_users.get(name, set())
+            # Network inspect also lists endpoints which were attached after the ps snapshot.
+            users.update(entry["Name"] for entry in (net.get("Containers") or {}).values() if entry.get("Name"))
+            reason = ""
+            if name in SYSTEM_NETWORK_NAMES or net.get("Ingress"):
+                reason = "Docker 或 NAS 系统网络"
+            elif users & protected_names or any(is_protected_container_name(user) for user in users):
+                reason = "原厂容器 miot_central 连接此网络"
+            ipam = (net.get("IPAM") or {}).get("Config") or []
+            config = next((block for block in ipam if ":" not in (block.get("Subnet") or "")), ipam[0] if ipam else {})
+            result["networks"].append({
+                "id": nid, "name": name, "driver": net["Driver"], "scope": net.get("Scope") or "",
+                "subnet": config.get("Subnet") or "", "gateway": config.get("Gateway") or "",
+                "internal": bool(net.get("Internal")), "containers": sorted(users), "inUse": bool(users),
+                "protected": bool(reason), "protectedReason": reason,
+            })
+        return result
+
+    def create_volume(self, name: str) -> dict[str, Any]:
+        if not NAMED_VOLUME_RE.fullmatch(name):
+            raise SecurityBoundaryError("INVALID_VOLUME_NAME", "存储卷名称格式无效", 400)
+        # Docker volume create is idempotent; serialize our check/create so two hub
+        # requests cannot both report that they created the same volume.
+        with self._lock:
+            if name in self._resource_cli("volume", "ls", "-q").splitlines():
+                raise SecurityBoundaryError("VOLUME_ALREADY_EXISTS", "同名存储卷已存在", 409)
+            self._resource_cli("volume", "create", "--", name)
+            volumes = self.list_storage_topology("volume")["volumes"]
+        return {"ok": True, "volume": next(v for v in volumes if v["name"] == name), "volumes": volumes}
+
+    def create_network(self, name: str, driver: str, subnet: str, gateway: str, internal: bool) -> dict[str, Any]:
+        if not NAMED_VOLUME_RE.fullmatch(name) or name in SYSTEM_NETWORK_NAMES:
+            raise SecurityBoundaryError("INVALID_NETWORK_NAME", "网络名称无效或为系统保留名", 400)
+        if driver != "bridge":
+            raise SecurityBoundaryError("UNSUPPORTED_NETWORK_DRIVER", "仅支持创建 bridge 网络", 400)
+        args = ["network", "create", "--driver", driver]
+        cidr = None
+        if subnet:
+            try:
+                cidr = ipaddress.IPv4Network(subnet)
+                if "/" not in subnet or not subnet.split("/", 1)[1].isdecimal():
+                    raise ValueError
+            except ValueError as exc:
+                raise SecurityBoundaryError("INVALID_NETWORK_SUBNET", "子网必须为有效的 IPv4 CIDR 网段", 400) from exc
+            args.extend(["--subnet", str(cidr)])
+        if gateway:
+            try:
+                address = ipaddress.IPv4Address(gateway)
+                if cidr is None or address not in cidr:
+                    raise ValueError
+            except ValueError as exc:
+                raise SecurityBoundaryError("INVALID_NETWORK_GATEWAY", "网关必须为指定 IPv4 子网内的地址", 400) from exc
+            args.extend(["--gateway", str(address)])
+        if internal:
+            args.append("--internal")
+        with self._lock:
+            if name in self._resource_cli("network", "ls", "--format", "{{.Name}}").splitlines():
+                raise SecurityBoundaryError("NETWORK_ALREADY_EXISTS", "同名网络已存在", 409)
+            nid = self._resource_cli(*args, "--", name).strip()
+            networks = self.list_storage_topology("network")["networks"]
+        return {"ok": True, "network": next(n for n in networks if n["id"] == nid), "networks": networks}
+
+    def remove_resource(self, kind: str, field: str, target: str) -> dict[str, Any]:
+        if field == "id":
+            if not SHA256_HEX_RE.fullmatch(target):
+                raise SecurityBoundaryError("INVALID_NETWORK_ID", "请使用清单中完整的网络 ID", 400)
+        elif not NAMED_VOLUME_RE.fullmatch(target):
+            raise SecurityBoundaryError(f"INVALID_{kind.upper()}_NAME", "资源名称格式无效", 400)
+        key = kind + "s"
+        with self._lock:
+            matches = [item for item in self.list_storage_topology(kind)[key] if item[field] == target]
+            if not matches:
+                raise SecurityBoundaryError(f"{kind.upper()}_NOT_FOUND", "指定的资源不存在", 404)
+            if len(matches) > 1:
+                raise SecurityBoundaryError("AMBIGUOUS_NETWORK_NAME", "存在多个同名网络，请使用网络 ID", 409)
+            item = matches[0]
+            if item["protected"]:
+                raise SecurityBoundaryError(f"PROTECTED_{kind.upper()}", item["protectedReason"], 403)
+            if item["inUse"]:
+                raise SecurityBoundaryError(f"{kind.upper()}_IN_USE", "占用容器：" + "、".join(item["containers"]), 409)
+            self._resource_cli(kind, "rm", "--", item.get("id", target))
+            remaining = self.list_storage_topology(kind)[key]
+        return {"ok": True, "removed": target, key: remaining}
+
     def get_overview(self, image_sort: str = "pulled_desc") -> dict[str, Any]:
-        containers = self.list_containers()
+        rows = self._container_rows()
+        containers = self.list_containers(rows)
         images = self.list_images(sort_order=image_sort, containers_snapshot=containers)
         stacks = self.list_compose_stacks()
         return {
             "ok": True,
             "containers": containers,
             "images": images,
+            **self.list_storage_topology("volume", "network", container_rows=rows),
             "composeStacks": stacks,
             "unconfirmedComposeDeployments": self.list_unconfirmed_compose_deployments(),
             "composeEngine": self.detect_compose_engine(),
@@ -5675,6 +5839,12 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             sort_order = params.get("sort", ["pulled_desc"])[0]
             self._send_json(HTTPStatus.OK, {"ok": True, "images": self.dk_server.backend.list_images(sort_order)})
             return
+        if sub_path in ("/api/volumes", "/api/networks"):
+            if not self._require_auth(mutate=False):
+                return
+            kind = "volume" if sub_path == "/api/volumes" else "network"
+            self._send_json(HTTPStatus.OK, {"ok": True, **self.dk_server.backend.list_storage_topology(kind)})
+            return
         if sub_path == "/api/catalog":
             if not self._require_auth(mutate=False):
                 return
@@ -5752,6 +5922,33 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         return val
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+        if sub_path == "/api/volumes/create":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"name"})
+            self._send_json(HTTPStatus.OK, self.dk_server.backend.create_volume(self._req_str(body, "name")))
+            return
+        if sub_path == "/api/networks/create":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"name", "driver", "subnet", "gateway", "internal"})
+            result = self.dk_server.backend.create_network(
+                name=self._req_str(body, "name"), driver=self._req_str(body, "driver", default="bridge"),
+                subnet=self._req_str(body, "subnet", default=""), gateway=self._req_str(body, "gateway", default=""),
+                internal=self._opt_bool(body, "internal"),
+            )
+            self._send_json(HTTPStatus.OK, result)
+            return
+        if sub_path in ("/api/volumes/remove", "/api/networks/remove"):
+            if not self._require_auth(mutate=True):
+                return
+            kind = "volume" if sub_path == "/api/volumes/remove" else "network"
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"name"} if kind == "volume" else {"name", "id"})
+            if kind == "network" and len(body) != 1:
+                raise SecurityBoundaryError("INVALID_NETWORK_TARGET", "请指定网络名称或完整 ID，两者仅选一项", 400)
+            field = "id" if "id" in body else "name"
+            self._send_json(HTTPStatus.OK, self.dk_server.backend.remove_resource(kind, field, self._req_str(body, field)))
+            return
         if sub_path == "/api/containers/action":
             if not self._require_auth(mutate=True):
                 return

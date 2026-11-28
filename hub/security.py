@@ -653,7 +653,7 @@ class DataPoolSandbox:
         except FileNotFoundError as exc:
             raise SecurityBoundaryError(
                 "SOURCE_DIR_MISSING",
-                f"NAS 源目录不存在或已被改名 ({logical})，请检查并重新选择目录",
+                f"NAS 源目录不存在或已被改名 ({logical})，请恢复原目录，或删除该任务后使用新目录重建",
                 int(HTTPStatus.CONFLICT),
             ) from exc
         except OSError as exc:
@@ -674,7 +674,7 @@ class DataPoolSandbox:
         except OSError as exc:
             raise SecurityBoundaryError(
                 "SOURCE_DIR_UNREADABLE",
-                f"无法读取 NAS 源目录 ({logical})，请检查目录权限或重新选择目录",
+                f"无法读取 NAS 源目录 ({logical})，请检查并恢复读取权限，或删除该任务后使用新目录重建",
                 int(HTTPStatus.CONFLICT),
             ) from exc
         return logical, resolved

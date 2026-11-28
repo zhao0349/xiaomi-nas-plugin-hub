@@ -523,7 +523,7 @@ class PcBackupCompanionTest(unittest.TestCase):
             self.assertTrue(g2.acquire())
             g2.release()
 
-    def test_live_tls_e2e_sync_resume_modification_isolation_revocation_and_cli(self) -> None:
+    def test_live_tls_e2e_sync_resume_modification_isolation_revocation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             with start_live_tls_nas(work) as nas:
@@ -700,19 +700,25 @@ class PcBackupCompanionTest(unittest.TestCase):
                 finally:
                     ctrl.close()
 
-                # CLI subcommands smoke
-                cli_dir = work / "cli-comp"
-                auth_cli_src = work / "cli-src"
-                auth_cli_src.mkdir()
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    self.assertEqual(companion_cli_main(["--data-dir", str(cli_dir), "authorize-dir", "--path", str(auth_cli_src), "--json"]), 0)
-                    self.assertEqual(companion_cli_main(["--data-dir", str(cli_dir), "list-dirs", "--json"]), 0)
-                    self.assertEqual(companion_cli_main(["--data-dir", str(cli_dir), "status", "--json"]), 0)
-                    self.assertEqual(companion_cli_main(["--data-dir", str(cli_dir), "pause", "--job-id", "pc-job-1", "--json"]), 0)
-                    self.assertEqual(companion_cli_main(["--data-dir", str(cli_dir), "resume", "--job-id", "pc-job-1", "--json"]), 0)
-                    self.assertEqual(companion_cli_main(["--data-dir", str(cli_dir), "unpair", "--json"]), 0)
-                self.assertIn(json.dumps(str(auth_cli_src.resolve())), buf.getvalue())
+    def test_cli_local_directory_and_job_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_dir = Path(tmp) / "cli-comp"
+            source = Path(tmp) / "cli-src"
+            source.mkdir()
+
+            def run(*args: str) -> dict[str, Any]:
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(companion_cli_main(["--data-dir", str(cli_dir), *args, "--json"]), 0)
+                return json.loads(output.getvalue())
+
+            run("authorize-dir", "--path", str(source))
+            listed = run("list-dirs")["authorizedSources"]
+            self.assertEqual([item["rootPath"] for item in listed], [str(source.resolve())])
+            run("pause", "--job-id", "pc-job-1")
+            self.assertEqual(run("status")["localPausedJobs"], ["pc-job-1"])
+            run("resume", "--job-id", "pc-job-1")
+            self.assertEqual(run("status")["localPausedJobs"], [])
+            self.assertEqual(run("unpair")["connectionState"], "unpaired")
 
     def test_companion_package_signing_and_verification_gate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

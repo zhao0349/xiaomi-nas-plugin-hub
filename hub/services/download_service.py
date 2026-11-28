@@ -62,6 +62,7 @@ from ..security import (
 
 VALID_DOWNLOAD_PROVIDERS = ("qbittorrent", "motrix")
 VALID_FILTERS = ("all", "downloading", "completed", "stopped")
+ENGINE_TASK_ERRORS = {"error": "下载引擎异常", "missingfiles": "文件缺失"}
 BTIH_RE = re.compile(r"^urn:btih:(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})$")
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_DOWNLOAD_STATE_BYTES = 1024 * 1024
@@ -1324,10 +1325,17 @@ class QbittorrentWebApiDriver:
             if effective_total > 0 and amount_left >= 0
             else int(round(progress * effective_total))
         )
+        engine_status = str(t_info.get("state") or "").strip()
         return {
             "resolvedGid": engine_gid,
-            "engineCompleted": progress >= 1.0 and amount_left == 0 and effective_total > 0 and all_files_done,
-            "status": str(t_info.get("state") or "").strip(),
+            "engineCompleted": (
+                engine_status.lower() not in ENGINE_TASK_ERRORS
+                and progress >= 1.0
+                and amount_left == 0
+                and effective_total > 0
+                and all_files_done
+            ),
+            "status": engine_status,
             "progress": progress,
             "totalBytes": effective_total,
             "downloadedBytes": downloaded_bytes,
@@ -2204,6 +2212,7 @@ class DownloadBackend:
             "downloadSpeedText": task.get("downloadSpeedText", "0 B/s"),
             "uploadSpeedText": task.get("uploadSpeedText", "0 B/s"),
             "etaText": task.get("etaText", "等待连接节点"),
+            "errorMessage": task.get("etaText", "") if task.get("status") == "error" else "",
             "percent": int(task.get("percent", 0)),
             "serverConfirmedCompleted": bool(task.get("serverConfirmedCompleted", False)),
             "status": task.get("status", "queued"),
@@ -2649,11 +2658,15 @@ class DownloadBackend:
                     task["engineStatus"] = eng_status
                     task["downloadSpeedText"] = _format_speed_compact(dl_speed)
                     task["uploadSpeedText"] = _format_speed_compact(ul_speed)
-                    if eng_status:
-                        is_paused = any(k in eng_status for k in ("paused", "stopped", "error", "missingfiles"))
-                    else:
-                        is_paused = task.get("status") == "paused"
-                    if is_paused:
+                    if eng_status in ENGINE_TASK_ERRORS:
+                        task["status"] = "error"
+                        task["category"] = "stopped"
+                        task["downloadSpeedText"] = "0 B/s"
+                        task["etaText"] = ENGINE_TASK_ERRORS[eng_status]
+                    elif (
+                        "paused" in eng_status or "stopped" in eng_status
+                        or (not eng_status and task.get("status") == "paused")
+                    ):
                         task["status"] = "paused"
                         task["category"] = "stopped"
                         task["downloadSpeedText"] = "0 B/s"
