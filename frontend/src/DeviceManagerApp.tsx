@@ -177,7 +177,7 @@ export interface DeviceManagerRuntimeEnv {
   onPageHiddenChange?: (hidden: boolean) => void;
   onMutatingChange?: (mutating: boolean) => void;
   onPolicySyncStateChange?: (state: UpsPolicySyncState) => void;
-  onChannelError?: (message: string | null) => void;
+  onChannelError?: (message: string | null, channel: 'live' | 'details') => void;
 }
 
 export interface DeviceManagerRuntimeController {
@@ -479,8 +479,11 @@ export function createDeviceManagerRuntimeController(
       if (!active || control.expectedAbort) {
         return false;
       }
-      if (!result.ok || !result.body || result.body.ok === false) {
+      if (!result.ok || result.body?.ok === false) {
         throw new Error(result.body?.error || `${defaultErrorPrefix} (${result.status})`);
+      }
+      if (result.body?.ok !== true) {
+        throw new Error(`${defaultErrorPrefix}（HTTP ${result.status}，未收到有效的设备管家采样）`);
       }
       const check = acceptChannelResponse(seqTracker, channel, reqSeq);
       seqTracker = check.nextState;
@@ -488,7 +491,7 @@ export function createDeviceManagerRuntimeController(
         return false;
       }
       onSuccess(result.body);
-      env.onChannelError?.(null);
+      env.onChannelError?.(null, channel);
       if (
         channel === 'live' &&
         (policySyncState === 'unconfirmed' || policySyncState === 'reconciling')
@@ -503,7 +506,7 @@ export function createDeviceManagerRuntimeController(
         shouldReportChannelError(seqTracker, channel, reqSeq)
       ) {
         const msg = err instanceof Error ? err.message : defaultErrorPrefix;
-        env.onChannelError?.(msg);
+        env.onChannelError?.(msg, channel);
         env.onToast(msg);
       }
       return false;
@@ -776,7 +779,8 @@ export const DeviceManagerWorkbench: React.FC<{
     () => context?.initialPolicySyncState ?? 'idle',
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [channelError, setChannelError] = useState<string | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
@@ -845,7 +849,7 @@ export const DeviceManagerWorkbench: React.FC<{
       onPageHiddenChange: setPageHidden,
       onMutatingChange: setUpsMutating,
       onPolicySyncStateChange: setUpsPolicySyncState,
-      onChannelError: setChannelError,
+      onChannelError: (message, channel) => (channel === 'live' ? setLiveError : setDetailsError)(message),
     });
     controllerRef.current = ctrl;
     ctrl.start();
@@ -879,7 +883,7 @@ export const DeviceManagerWorkbench: React.FC<{
     [upsMutating],
   );
 
-  const upsModel = useMemo(() => deriveUpsPanelModel(live?.ups), [live?.ups]);
+  const upsModel = useMemo(() => deriveUpsPanelModel(live?.ups, Boolean(liveError)), [live?.ups, liveError]);
 
   const driveModels = useMemo(
     () => (details?.drives?.items ?? []).map(deriveSmartDriveModel),
@@ -1056,6 +1060,7 @@ export const DeviceManagerWorkbench: React.FC<{
           </div>
           <div id="upsTimerState" className="hg-ups-desc">
             {upsModel.description}
+            {liveError && basePath.startsWith('/plugin/') && '也可从局域网 Hub 打开设备管家查看实时读数。'}
           </div>
 
           <div id="upsDevicePower" className="hg-ups-desc">NAS 工作模式 · {upsModel.devicePowerText}</div>
@@ -1092,7 +1097,7 @@ export const DeviceManagerWorkbench: React.FC<{
                       : upsModel.policyOffNotice}
               </span>
             </div>
-            <span className="hg-ups-switch-control">
+            {upsModel.toggleChecked !== null && <span className="hg-ups-switch-control">
               <input
                 id="upsPolicyToggle"
                 type="checkbox"
@@ -1102,7 +1107,7 @@ export const DeviceManagerWorkbench: React.FC<{
                 onChange={(e) => void handleToggleUpsPolicy(e.target.checked)}
               />
               <span className="hg-ups-slider" aria-hidden="true" />
-            </span>
+            </span>}
           </label>
           {upsPolicySyncState === 'unconfirmed' && (
             <div id="upsSyncUnconfirmedBanner" className="hg-ups-unconfirmed-banner" role="alert">
@@ -1188,9 +1193,9 @@ export const DeviceManagerWorkbench: React.FC<{
       </header>
 
       <main className="hg-main hg-dm-main">
-        {channelError && (
+        {(liveError || detailsError) && (
           <div id="channelErrorBanner" className="hg-modal-danger-box" role="alert">
-            <span>{channelError}</span>
+            <span>{liveError || detailsError}</span>
           </div>
         )}
         <section
@@ -1204,7 +1209,9 @@ export const DeviceManagerWorkbench: React.FC<{
           <span className="hg-status-chip">内核：{live?.kernel || 'Linux'}</span>
           <span className="hg-status-chip">已运行：{formatUptimeZh(live?.uptimeSec)}</span>
           <span id="updatedAtBadge" className="hg-status-chip hg-dm-freshness-tag">
-            {live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
+            {liveError
+              ? `数据非实时 · ${live?.updatedAt ? `上次更新于 ${live.updatedAt}` : '等待重新连接'}`
+              : live?.updatedAt ? `页面更新于 ${live.updatedAt}` : '正在同步实时遥测…'}
           </span>
         </section>
         {/* Dynamic Top-Promotion: Render UPS Panel ABOVE overview grid when on battery or UNHEALTH */}

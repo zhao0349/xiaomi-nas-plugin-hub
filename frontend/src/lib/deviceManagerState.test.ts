@@ -495,19 +495,44 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     c409.stop();
   });
 
-  it('reports channel error on 503 and clears error upon 200 recovery', async () => {
-    const chErrors: Array<string | null> = [];
-    let failCh = true;
+  it('keeps cached samples across 503 and invalid HTTP 200 responses until polling recovers', async () => {
+    const errors = { live: null, details: null } as Record<'live' | 'details', string | null>;
+    const sample = { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300 };
+    let live: LiveSnapshotPayload | null = { ok: true, ups: sample };
+    let detailsUpdates = 0;
+    let mode: 'unavailable' | 'gateway' | 'healthy' = 'unavailable';
     const ec = createDeviceManagerRuntimeController({
       basePath: '/plugin/10001/devicemanager', sessionToken: 's', csrfToken: 'c', setIntervalImpl: () => 1, clearIntervalImpl: () => {},
-      fetchImpl: (async () => failCh ? fakeRes({ ok: false, error: '后端采样暂不可用' }, false, 503) : fakeRes({ ok: true })) as typeof fetch,
-      onLiveUpdate: () => {}, onDetailsUpdate: () => {}, onToast: () => {}, onChannelError: (m) => chErrors.push(m),
+      fetchImpl: (async (url: string) => {
+        if (mode === 'gateway') return fakeRes({ code: 1, message: 'unavailable' });
+        if (mode === 'unavailable' && url.endsWith('/api/live')) return fakeRes({ ok: false, error: '后端采样暂不可用' }, false, 503);
+        return fakeRes({ ok: true, ups: sample });
+      }) as typeof fetch,
+      onLiveUpdate: (updater) => { live = updater(live); }, onDetailsUpdate: () => { detailsUpdates++; },
+      onToast: () => {}, onChannelError: (m, channel) => { errors[channel] = m; },
     });
     assert.equal(await ec.fetchLive({ force: true }), false);
-    assert.equal(chErrors.at(-1), '后端采样暂不可用');
-    failCh = false;
+    await ec.fetchDetails();
+    assert.equal(errors.live, '后端采样暂不可用');
+    const disconnected = deriveUpsPanelModel(sample, Boolean(errors.live));
+    assert.equal(disconnected.supplyText, '未知');
+    assert.equal(disconnected.policyText, '未知');
+    assert.equal(disconnected.toggleChecked, null);
+    assert.equal(disconnected.badgeLabel, '数据非实时');
+    mode = 'gateway';
+    assert.equal(await ec.fetchLive(), false);
+    assert.equal(await ec.fetchDetails(), false);
+    assert.match(errors.live ?? '', /HTTP 200，未收到有效的设备管家采样/);
+    assert.match(errors.details ?? '', /HTTP 200，未收到有效的设备管家采样/);
+    assert.equal(live?.ups, sample);
+    assert.equal(detailsUpdates, 1);
+    mode = 'healthy';
     assert.equal(await ec.fetchLive({ force: true }), true);
-    assert.equal(chErrors.at(-1), null);
+    assert.equal(await ec.fetchDetails(), true);
+    assert.equal(errors.details, null);
+    assert.equal(detailsUpdates, 2);
+    assert.equal(errors.live, null);
+    assert.equal(deriveUpsPanelModel(sample, Boolean(errors.live)).policyText, '已开启');
     ec.stop();
   });
 
@@ -552,6 +577,9 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     assert.match(htmlLoading, /外接 UPS 连接<\/span><strong[^>]*>未知/);
     assert.match(htmlLoading, /外接 UPS 健康<\/span><strong[^>]*>未知/);
     assert.match(htmlLoading, /NAS 工作模式 · 唤醒模式/);
+    const noLive = renderToStaticMarkup(React.createElement(DeviceManagerApp, { context: {} }));
+    assert.match(noLive, /设备管家关机策略 · 未知/);
+    assert.doesNotMatch(noLive, /id="upsPolicyToggle"|市电适配器供电/);
     assert.match(htmlLoading, /52\.0°C/);
     assert.match(htmlLoading, /47\.0°C/);
     assert.doesNotMatch(htmlLoading, /NaN|Infinity/);

@@ -1,7 +1,7 @@
 {
   "id": "devicemanager",
   "name": "设备管家",
-  "version": "1.0.0-hub.7",
+  "version": "1.0.0-hub.8",
   "category": "monitoring",
   "summary": "统一监控 NAS 系统、物理网卡与磁盘吞吐、传感器与风扇、硬盘 SMART、容器资源及 UPS 断电保护",
   "upstreamSource": "local",
@@ -24,7 +24,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/xiaomi-device-manager.icon?v=1.0.0-hub.7",
+    "icon": "/icon/xiaomi-device-manager.icon?v=1.0.0-hub.8",
     "progress": "100",
     "upgrade": false,
     "frontend": {

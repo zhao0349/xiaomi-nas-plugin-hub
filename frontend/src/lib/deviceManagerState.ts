@@ -460,10 +460,21 @@ export interface UpsPanelModel {
   policyText: string;
   countdownBar: ProgressBarModel | null;
   toggleDisabled: boolean;
-  toggleChecked: boolean;
+  toggleChecked: boolean | null;
 }
 
-export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined): UpsPanelModel {
+export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUnavailable = false): UpsPanelModel {
+  if (!ups || liveUnavailable) {
+    return {
+      caseKind: 'unavailable', promotedToTop: false, tone: 'neutral',
+      badgeLabel: liveUnavailable ? '数据非实时' : '等待实时采样',
+      headline: liveUnavailable ? '实时采样中断，等待重新连接' : '等待设备管家上报 UPS 状态',
+      description: '尚无当前供电和外接 UPS 状态，页面将自动重试。',
+      supplyText: '未知', connectionText: '未知', healthText: '未知', devicePowerText: '未知',
+      policyText: '未知', policyOffNotice: '取得服务端策略后可查看或更改设置。',
+      toggleDisabled: true, toggleChecked: null, countdownBar: null,
+    };
+  }
   const state = ups?.state?.trim().toUpperCase();
   const health = ups?.health?.trim().toUpperCase();
   const onBattery = state === 'UPS';
