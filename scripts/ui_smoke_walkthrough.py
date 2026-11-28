@@ -163,6 +163,7 @@ class MockDeviceMonitorBackend:
 class WalkthroughDownloadDriver:
     def __init__(self) -> None:
         self._seq, self._by_gid = 0, {}
+        self.downloaded_bytes = 420_000_000
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
         self._seq += 1; gid = f"walk-gid-{self._seq}"; self._by_gid[gid] = (host_save_dir, task_name, uri); return gid
@@ -174,7 +175,7 @@ class WalkthroughDownloadDriver:
         d, name, uri = self._by_gid[gid]
         if "missing-check" in uri:
             return {"status": "missingfiles", "downloadedBytes": 128_000_000, "totalBytes": 512_000_000, "downloadSpeed": 0, "uploadSpeed": 0, "engineCompleted": False, "files": [{"path": str(d / name), "size": 128_000_000}]}
-        return {"status": "downloading", "downloadedBytes": 420_000_000, "totalBytes": 1_280_000_000, "downloadSpeed": 28_500_000, "uploadSpeed": 1_800_000, "engineCompleted": False, "files": [{"path": str(d / name), "size": 420_000_000}]}
+        return {"status": "downloading", "downloadedBytes": self.downloaded_bytes, "totalBytes": 1_280_000_000, "downloadSpeed": 28_500_000, "uploadSpeed": 1_800_000, "engineCompleted": False, "files": [{"path": str(d / name), "size": self.downloaded_bytes}]}
 
 
 class WalkthroughCloudGateway:
@@ -447,6 +448,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         dm_srv = dm_mod.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=dm_b, ui_dir=REPO_ROOT / "adapters" / "devicemanager" / "ui", **kw_proxy)
 
         finish_pull = threading.Event()
+        cache_attached = threading.Event()
         dk_lock = threading.Lock()
         dk_volumes: dict[str, dict[str, Any]] = {
             "miot_data": {"Name": "miot_data", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/miot_data/_data", "Scope": "local", "CreatedAt": "2026-10-01T08:00:00Z", "Labels": {}},
@@ -473,9 +475,12 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             if v == "inspect":
                 return 0, "99aa|always\n1122|unless-stopped\n", ""
             if v == "container" and sub == "inspect":
+                mounts = [{"Type": "volume", "Name": "jellyfin_config"}]
+                if cache_attached.is_set():
+                    mounts.append({"Type": "volume", "Name": "unused_cache"})
                 return 0, "\n".join([
                     json.dumps({"id": "99aa", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
-                    json.dumps({"id": "1122", "mounts": [{"Type": "volume", "Name": "jellyfin_config"}], "networks": {"bridge": {"NetworkID": bridge_nid}}}),
+                    json.dumps({"id": "1122", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
                 ]) + "\n", ""
             if v == "volume":
                 with dk_lock:
@@ -542,9 +547,10 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         wd_c = wd_b.upsert_connection(name="家庭备份盘", url="http://192.168.31.200:5005/dav", username="admin", password="pw")
         wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
         wd_srv = WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
-        qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver())
-        qb_b.create_task(source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
-        qb_b.create_task(source_uri="https://mirrors.example.org/missing-check/ArchLinux-2026.iso", save_path="/nas/pool0/u10001/data/Documents")
+        qb_driver = WalkthroughDownloadDriver()
+        qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=qb_driver)
+        active_task = qb_b.create_task(source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
+        qb_b.create_task(source_uri="https://mirrors.example.org/missing-check/ArchLinux-2026.torrent", save_path="/nas/pool0/u10001/data/Documents")
         qb_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb_b, ui_dir=REPO_ROOT / "adapters" / "qbittorrent" / "ui", **kw_proxy)
         mx_b = DownloadBackend(provider_id="motrix", state_dir=root / "mx_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver())
         mx_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx_b, ui_dir=REPO_ROOT / "adapters" / "motrix" / "ui", **kw_proxy)
@@ -769,7 +775,27 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_u("""Boolean(document.querySelector('[data-testid="docker-remove-topology-dialog"]'))""", 5.0)
             cdp.eval_js("""document.querySelector('[data-testid="docker-remove-topology-confirm-btn"]')?.click()""")
             dk_vol_removed_ok = wait_u("""Boolean(!document.querySelector('[data-testid="docker-volume-row-smoke_vol"]') && !document.querySelector('[data-testid="docker-remove-topology-dialog"]'))""", 6.0)
-            docker_volumes_networks_ok = bool(dk_topo_guards_ok and dk_vol_created_ok and dk_vol_removed_ok)
+            cdp.eval_js("document.querySelector('[data-testid=docker-volume-remove-unused_cache]').click()")
+            confirm = "document.querySelector('[data-testid=docker-remove-topology-confirm-btn]')"
+            wait_u(f"{confirm} && !{confirm}.disabled")
+            cache_attached.set()
+            cdp.eval_js(f"{confirm}.click()")
+            wait_u(f"{confirm}?.disabled && {confirm}.textContent === '确认删除' && "
+                   "document.querySelector('[data-testid=docker-remove-topology-dialog] .hg-modal-info-box')?.textContent.includes('jellyfin-hw')")
+            esc()
+            cdp.eval_js("document.getElementById('docker-open-create-network-btn').click()")
+            wait_u("Boolean(document.getElementById('docker-create-network-name-input'))")
+            for field, value in (("name", "smoke_net"), ("subnet", "172.29.8.0/24"), ("gateway", "172.29.8.1")):
+                cdp.eval_js(f"document.getElementById('docker-create-network-{field}-input').focus()")
+                cdp.call("Input.insertText", {"text": value})
+            cdp.eval_js("document.querySelector('[data-testid=docker-create-network-submit-btn]').click()")
+            net_row = "document.querySelector('[data-testid=docker-network-row-smoke_net]')"
+            wait_u(f"{net_row}?.textContent.includes('172.29.8.1')")
+            cdp.eval_js("document.querySelector('[data-testid=docker-network-remove-smoke_net]').click()")
+            wait_u("Boolean(document.querySelector('[data-testid=docker-remove-topology-dialog]'))")
+            cdp.eval_js("document.querySelector('[data-testid=docker-remove-topology-confirm-btn]').click()")
+            net_removed = wait_u(f"!{net_row} && !document.querySelector('[data-testid=docker-remove-topology-dialog]')")
+            docker_volumes_networks_ok = bool(dk_topo_guards_ok and dk_vol_created_ok and dk_vol_removed_ok and net_removed)
 
             nav(app_url("webdav"), "[data-testid='webdav-saved-tasks'] [data-testid^='webdav-task-row-']"); set_theme("light")
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
@@ -816,6 +842,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('download-open-new-task-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"download-url-input\"]'))", 5.0)
             dl_hints_ok = bool(cdp.eval_js("""(()=>{const lbl=document.querySelector('label[for="download-url-input"]')?.textContent||'';const inp=document.querySelector('[data-testid="download-url-input"]');const ph=inp?.getAttribute('placeholder')||'';return lbl.includes('magnet:?') && lbl.includes('HTTP / HTTPS') && !lbl.includes('FTP') && !lbl.includes('种子特征码') && !ph.includes('FTP');})()"""))
+            draft_url = "https://example.org/pending.torrent"
+            cdp.eval_js("document.getElementById('download-url-input').focus()")
+            cdp.call("Input.insertText", {"text": draft_url})
+            size = f"document.querySelector('[data-testid=download-task-size-{active_task['id']}]').textContent"
+            previous_size = cdp.eval_js(size)
+            qb_driver.downloaded_bytes += 100_000_000
+            wait_u(f"{size} !== {json.dumps(previous_size)}", 10.0)
+            assert cdp.eval_js("document.getElementById('download-url-input').value") == draft_url
             esc()
             download_error_state_ok = bool(dl_error_card_ok and dl_hints_ok)
             cdp.eval_js("document.querySelector('[data-testid=\"download-nat-open-modal-btn\"]')?.click()")

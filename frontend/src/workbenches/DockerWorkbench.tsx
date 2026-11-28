@@ -340,6 +340,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [refreshingOverview, setRefreshingOverview] = useState<boolean>(false);
+  const topologyRevision = useRef(0);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedOpIds, setDismissedOpIds] = useState<string[]>([]);
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
@@ -448,6 +449,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (!ctx) {
         return false;
       }
+      const revision = ++topologyRevision.current;
       setRefreshingOverview(true);
       try {
         const sort = opts?.sortOrder ?? imageSort;
@@ -459,12 +461,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         if (opts?.signal?.aborted) {
           return false;
         }
+        const currentTopology = revision === topologyRevision.current;
         if (!res.ok || !res.data) {
-          setStatusNotice(
-            res.timedOut
-              ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
-              : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
-          );
+          if (currentTopology) {
+            setStatusNotice(
+              res.timedOut
+                ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
+                : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
+            );
+          }
           return false;
         }
         const normalized = normalizeDockerOverviewPayload(res.data);
@@ -475,8 +480,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setLiveSnapshotLoaded(true);
         setContainers(normalized.containers);
         setImages(normalized.images);
-        setVolumes(normalized.volumes);
-        setNetworks(normalized.networks);
+        if (currentTopology) {
+          setVolumes(normalized.volumes);
+          setNetworks(normalized.networks);
+          setRemoveTopologyTarget((target) => {
+            if (target?.kind === 'volume') {
+              const volume = normalized.volumes.find((v) => v.name === target.volume.name);
+              return volume ? { kind: 'volume', volume } : null;
+            }
+            if (target?.kind === 'network') {
+              const network = normalized.networks.find((n) => target.network.id
+                ? n.id === target.network.id : n.name === target.network.name);
+              return network ? { kind: 'network', network } : null;
+            }
+            return null;
+          });
+        }
         setComposeStacks(normalized.composeStacks);
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
         setComposeEngine(normalized.composeEngine);
@@ -490,7 +509,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           }
           setOperations(nextOps);
         }
-        if (opts?.clearNoticeOnSuccess !== false) {
+        if (currentTopology && opts?.clearNoticeOnSuccess !== false) {
           setStatusNotice(null);
         }
         return true;
@@ -1501,6 +1520,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         return;
       }
       if (Array.isArray(res.data.volumes)) {
+        topologyRevision.current++;
         setVolumes(normalizeDockerVolumesPayload(res.data.volumes));
       } else {
         await fetchLiveOverview({ clearNoticeOnSuccess: false });
@@ -1607,6 +1627,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         return;
       }
       if (Array.isArray(res.data.networks)) {
+        topologyRevision.current++;
         setNetworks(normalizeDockerNetworksPayload(res.data.networks));
       } else {
         await fetchLiveOverview({ clearNoticeOnSuccess: false });
@@ -1717,6 +1738,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setRemoveTopologyError(res.error || `删除${isVolume ? '存储卷' : '网络'}失败`);
         return;
       }
+      topologyRevision.current++;
       if (isVolume) {
         if (Array.isArray(res.data.volumes)) {
           setVolumes(normalizeDockerVolumesPayload(res.data.volumes));
@@ -2610,7 +2632,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
                     data-testid="docker-volumes-count"
                   >
-                    {volumes.length} 个
+                    {executionMode === 'live' && !liveSnapshotLoaded ? '未获取' : `${volumes.length} 个`}
                   </span>
                 </div>
                 <button
@@ -2728,7 +2750,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
                     data-testid="docker-networks-count"
                   >
-                    {networks.length} 个
+                    {executionMode === 'live' && !liveSnapshotLoaded ? '未获取' : `${networks.length} 个`}
                   </span>
                 </div>
                 <button
@@ -2812,7 +2834,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
                         <div className="hg-docker-topology-meta hg-tabular-nums">
                           <span>
-                            子网：{net.subnet || '自动分配'}
+                            子网：{net.subnet || '未报告'}
                             {net.gateway ? ` · 网关：${net.gateway}` : ''}
                           </span>
                           <span className="hg-docker-topology-path" title={net.id || net.name}>
@@ -3189,17 +3211,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       <HyperGlassModal
         isOpen={removeTopologyTarget !== null}
         modalId="docker-remove-topology-modal"
-        title={
-          removeTopologyTarget
-            ? `确认删除 Docker ${
-                removeTopologyTarget.kind === 'volume' ? '存储卷' : '网络'
-              }「${
-                removeTopologyTarget.kind === 'volume'
-                  ? removeTopologyTarget.volume.name
-                  : removeTopologyTarget.network.name
-              }」`
-            : '确认删除 Docker 资源'
-        }
+        title={removeTopologyTarget?.kind === 'volume' ? '确认删除 Docker 存储卷' : '确认删除 Docker 网络'}
         subtitle="删除操作将从 Docker 守护进程移除对应配置，请先核对目标详情与占用状态"
         closeDisabled={mutationBusy}
         backdropTestId="docker-remove-topology-modal"
@@ -3247,7 +3259,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   : '删除 Docker 网络后，依赖此网络名称或自定义子网的编排配置将无法继续使用该网络。'}
               </div>
 
-              <div className="hg-modal-info-box hg-tabular-nums">
+              <div className="hg-modal-info-box hg-tabular-nums" style={{ overflowWrap: 'anywhere' }}>
                 <div>
                   <strong>目标名称：</strong>
                   <span>{item.name}</span>
@@ -3270,7 +3282,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     <div style={{ marginTop: 4 }}>
                       <strong>子网 / 网关：</strong>
                       <span>
-                        {removeTopologyTarget.network.subnet || '自动分配'}
+                        {removeTopologyTarget.network.subnet || '未报告'}
                         {removeTopologyTarget.network.gateway
                           ? ` · 网关 ${removeTopologyTarget.network.gateway}`
                           : ''}

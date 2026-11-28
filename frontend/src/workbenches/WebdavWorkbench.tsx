@@ -55,6 +55,21 @@ interface RawBackendWebdavConnection {
   hasPassword?: boolean;
 }
 
+function readConnection(connection: RawBackendWebdavConnection): WebdavConnection {
+  return {
+    id: String(connection.id),
+    name: String(connection.name),
+    url: String(connection.url),
+    username: String(connection.username ?? ''),
+    hasPassword: Boolean(connection.hasPassword),
+    directories: ['/'],
+  };
+}
+
+function sameDirectoryEndpoint(left: WebdavConnection | null, right: WebdavConnection | null) {
+  return left?.id === right?.id && left?.url === right?.url && left?.username === right?.username;
+}
+
 const SEED_WEBDAV_TASKS: SavedWebdavTask[] = [
   {
     id: 'webdav-task-seed-1',
@@ -90,7 +105,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
-  const remoteConnectionId = useRef<string | undefined>(undefined);
+  const remoteConnection = useRef<WebdavConnection | null>(null);
+  const statusRequest = useRef(0);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
@@ -119,6 +135,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       if (!ctx) {
         return false;
       }
+      const request = ++statusRequest.current;
       setLoadingStatus(true);
       try {
         const res = await workbenchApiGet<{
@@ -129,7 +146,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           tasks?: SavedWebdavTask[];
           nasDirectories?: string[];
         }>(ctx, '/api/status', { signal: opts?.signal });
-        if (opts?.signal?.aborted) {
+        if (opts?.signal?.aborted || request !== statusRequest.current) {
           return false;
         }
         if (!res.ok || !res.data) {
@@ -143,14 +160,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
           setReadOnlyGuest(Boolean(res.data.settings.readOnlyGuest));
         }
         const mappedConns: WebdavConnection[] = Array.isArray(res.data.connections)
-          ? res.data.connections.map((c) => ({
-              id: String(c.id),
-              name: String(c.name),
-              url: String(c.url),
-              username: String(c.username ?? ''),
-              hasPassword: Boolean(c.hasPassword),
-              directories: ['/'],
-            }))
+          ? res.data.connections.map(readConnection)
           : [];
         setLiveConnections(mappedConns);
         setSavedTasks(Array.isArray(res.data.tasks) ? res.data.tasks : []);
@@ -175,7 +185,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         }
         return true;
       } finally {
-        if (!opts?.signal?.aborted) {
+        if (!opts?.signal?.aborted && request === statusRequest.current) {
           setLoadingStatus(false);
         }
       }
@@ -363,12 +373,19 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
   );
 
   useLayoutEffect(() => {
-    remoteConnectionId.current = activeConnection?.id;
+    const previous = remoteConnection.current;
+    remoteConnection.current = activeConnection;
+    if (sameDirectoryEndpoint(previous, activeConnection)) {
+      return;
+    }
+    if (previous) {
+      setFormState((prev) => prev.remotePath ? { ...prev, remotePath: '' } : prev);
+    }
     dirBrowseSeqRef.current += 1;
     setRemoteDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
     setLoadingDirectories(false);
-  }, [activeConnection?.id]);
+  }, [activeConnection]);
 
   const routeSummary = useMemo(
     () => computeWebdavRouteSummary(formState, availableConnections),
@@ -527,8 +544,15 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         }
         return;
       }
-      const savedName = res.data.connection.name;
-      const wasEditing = Boolean(editingConn);
+      const saved = readConnection(res.data.connection);
+      setLiveConnections((prev) =>
+        prev.some((conn) => conn.id === saved.id)
+          ? prev.map((conn) => conn.id === saved.id ? saved : conn)
+          : [...prev, saved],
+      );
+      const savedNotice = editingConn
+        ? `已更新远程 WebDAV 连接：${saved.name}（已保留关联任务）`
+        : `已添加远程 WebDAV 连接：${saved.name}`;
       setConnNameInput('');
       setConnUrlInput('');
       setConnUserInput('');
@@ -536,12 +560,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       setEditingConn(null);
       setConnModalError(null);
       setConnModalOpen(false);
-      await fetchLiveStatus({ clearNotice: false });
-      setNotice(
-        wasEditing
-          ? `已更新远程 WebDAV 连接：${savedName}（关联同步任务保持不变）`
-          : `已添加远程 WebDAV 连接：${savedName}`,
-      );
+      const refreshed = await fetchLiveStatus({ clearNotice: false });
+      setNotice(refreshed ? savedNotice : `${savedNotice}。未能读取最新状态，请刷新重试。`);
     } finally {
       setMutationBusy(false);
     }
@@ -671,7 +691,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       '/api/directories/mkdir',
       payload,
     );
-    if (target === 'remote' && targetConnId !== remoteConnectionId.current) {
+    if (target === 'remote' && !sameDirectoryEndpoint(activeConnection, remoteConnection.current)) {
       return { ok: false, error: '远程连接已切换，请查看当前连接的目录。' };
     }
     if (!res.ok || !res.data?.path) {
@@ -1255,11 +1275,10 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 </div>
                 <div>
                   <label className="hg-field-label" htmlFor="webdav-conn-pass-input">
-                    {editingConn
-                      ? editPasswordPolicy.requiresPasswordReentry
-                        ? '访问密码 / 应用专用口令（需重新输入）'
-                        : '访问密码 / 应用专用口令（留空可保留原密码）'
-                      : '访问密码 / 应用专用口令（可选）'}
+                    访问密码 / 应用专用口令
+                    {editPasswordPolicy.requiresPasswordReentry
+                      ? '（需重新输入）'
+                      : editPasswordPolicy.canKeepExistingPassword ? '（留空可保留原密码）' : '（可选）'}
                   </label>
                   <input
                     id="webdav-conn-pass-input"
