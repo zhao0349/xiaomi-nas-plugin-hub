@@ -434,11 +434,9 @@ export function formatUninstallSuccessToast(
   }
 }
 
-export const WINDOWS_PROJECTION_HINT = 'Windows 桌面图标若打不开，请先从小米「应用市场」打开一次「社区插件市场」。';
-
 export function formatProjectionSuccessToast(pluginName: string, enabled: boolean): string {
   return enabled
-    ? `已固定「${pluginName}」。${WINDOWS_PROJECTION_HINT}`
+    ? `已固定「${pluginName}」`
     : `已取消「${pluginName}」的原生入口固定`;
 }
 

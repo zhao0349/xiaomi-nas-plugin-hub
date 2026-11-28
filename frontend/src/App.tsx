@@ -20,7 +20,6 @@ import {
   filterCatalogPackages,
   formatHubOperationSuccessToast,
   formatProjectionSuccessToast,
-  WINDOWS_PROJECTION_HINT,
   formatInstalledTime,
   formatStorageBytes,
   formatUninstallSuccessToast,
@@ -1636,7 +1635,6 @@ const HubStoreScreen: React.FC = () => {
                           : '未启用'}
                     </strong>
                   </div>
-                  {info.nativeProjected && <p>{WINDOWS_PROJECTION_HINT}</p>}
                   {info.installDir && (
                     <div className="hg-plugin-info-row">
                       <span>安装目录</span>

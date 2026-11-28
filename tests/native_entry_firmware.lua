@@ -20,11 +20,12 @@ local projections = arg[3] and json.parse(assert(io.open(arg[3])):read('*a')) or
     },
 }
 local open = io.open
+local active_projections = {}
 io.open = function(path, mode)
     local value
     if path == '/data/plugin/plugin-hub/native-access.json' then value = access end
     if path == '/data/plugin/plugin-hub/native-entry.json' then value = descriptor end
-    if path == '/data/plugin/plugin-hub/native-projections.json' then value = projections end
+    if path == '/data/plugin/plugin-hub/native-projections.json' then value = active_projections end
     if value then return {read = function() return json.stringify(value) end, close = function() end} end
     return open(path, mode)
 end
@@ -40,12 +41,11 @@ common.waitExec = function(executable, ...)
     end
     return 'exited', 0, '{"code":2100}'
 end
-dofile(arg[1])
-io.open = open
 local plugins = require 'luci.function.NasPluginCenter'
 local controller = require 'luci.module.plugincenter'
-local function desktop_info(key)
-    local body = json.stringify({control = 'info', plugin = key})
+local function request(route, input)
+    nixio.setenv('PATH_INFO', '/plugincenter/' .. route)
+    local body = json.stringify(input)
     local response
     local http = require 'luci.http'
     package.loaded['luci.http'] = {
@@ -58,10 +58,73 @@ local function desktop_info(key)
         prepare_content = function(kind) assert(kind == 'application/json') end,
         write_json = function(result) response = result end,
     }
-    controller.plugin_control()
+    controller[route]()
     package.loaded['luci.http'] = http
     return response
 end
+local function desktop_info(key)
+    return request('plugin_control', {control = 'info', plugin = key})
+end
+local function app_in(list, key)
+    local found
+    for _, app in ipairs(list) do
+        if app.plugin == key then
+            assert(not found, 'duplicate app ' .. key)
+            found = app
+        end
+    end
+    return found
+end
+
+-- Run two CGI loads in this Lua process. Only the synthetic pin state changes.
+local original_wait = common.waitExec
+local original_handlers = {}
+for k, v in pairs(plugins) do original_handlers[k] = v end
+local function load_adapter(pins)
+    common.waitExec = original_wait
+    for k, v in pairs(original_handlers) do plugins[k] = v end
+    active_projections = pins
+    dofile(arg[1])
+end
+local fake_dir = '/test-fixture-user-config'
+local load_json = common.loadJson
+common.loadJson = function(path)
+    if path == fake_dir .. '/app_list' then return {} end
+    return load_json(path)
+end
+package.loaded.uci = {cursor = function()
+    return {get = function(_, _, user) return user == 'u10001' and 'admin' or 'user' end}
+end}
+-- A previously opened, now unpinned app must stay out of history.
+local sqlite = require 'lsqlite3'
+package.loaded.lsqlite3 = {open = function(path)
+    assert(path == fake_dir .. '/.app_history.db')
+    local db = sqlite.open_memory()
+    assert(db:exec('CREATE TABLE app_history(id, open_time); INSERT INTO app_history VALUES(11102, 1)') == sqlite.OK)
+    return db
+end}
+nixio.setenv('USER_CONFIG_DIR', fake_dir)
+nixio.setenv('USER', 'u10001'); nixio.setenv('MIUID', '10001'); nixio.setenv('DEV_TYPE', '2')
+load_adapter({})
+local key = 'xmhubdockerctl'
+local cached_apps = request('get_app_list', {widget_only = false}).data.app
+assert(app_in(cached_apps, 'official') and app_in(cached_apps, 'pluginhub'))
+local unpinned_market = request('plugin_list', {}).data
+for plugin, _ in pairs(projections) do
+    local cached = assert(app_in(cached_apps, plugin), 'desktop cache misses ' .. plugin)
+    assert(cached.installed == false and cached.removable and cached.type == 'plugin')
+    assert(not unpinned_market[plugin])
+end
+assert(not desktop_info(key).data)
+assert(not app_in(request('get_app_list', {widget_only = true}).data.app, key))
+assert(not app_in(request('get_open_history', {}).data.app, key))
+nixio.setenv('DEV_TYPE', '1')
+assert(not app_in(request('get_app_list', {}).data.app, key))
+nixio.setenv('DEV_TYPE', '2'); nixio.setenv('USER', 'u10002'); nixio.setenv('MIUID', '10002')
+assert(not app_in(request('get_app_list', {}).data.app, key))
+
+load_adapter(projections)
+io.open = open
 nixio.setenv('USER', 'u10001'); nixio.setenv('MIUID', '10001'); nixio.setenv('DEV_TYPE', '1')
 local list = plugins.plugin_list(nil, true, nil)
 assert(list.code == 0 and list.data.pluginhub and list.data.xmhubdockerctl and list.data.official)
@@ -96,6 +159,7 @@ for _, dev in ipairs({'2', '3', '4'}) do
         if app.plugin == 'xmhubdockerctl' and not app.removable then desktop_proj = desktop_proj + 1 end
     end
     local market = plugins.plugin_list(false, nil, nil)
+    assert(app_in(request('get_app_list', {widget_only = false}).data.app, key).installed)
     -- The Windows market labels a card from the list, then checks HTTP info before opening it.
     for key, projection in pairs(projections) do
         local info = desktop_info(key)
@@ -103,6 +167,9 @@ for _, dev in ipairs({'2', '3', '4'}) do
         assert(info.data.upgrade == false and info.data.status == 'running')
         assert(info.data.info.id == projection.info.id and info.data.info.plugin == key)
         assert(info.data.frontend.url == market.data[key].frontend.url)
+        local cached = app_in(cached_apps, key)
+        assert(cached.id == info.data.info.id and cached.url == info.data.frontend.url,
+               'the first icon click must resolve against the pre-pin desktop cache for ' .. key)
     end
     if market.data.pluginhub.install then desktop_hub = desktop_hub + 1 end
     if market.data.xmhubdockerctl.install then desktop_proj = desktop_proj + 1 end
@@ -119,4 +186,4 @@ assert(plugins.plugin_control('info', 'xmhubdockerctl').code == 2100)
 before = calls
 plugins.plugin_control('update')
 assert(calls == before + 1)
-print('PASS: firmware lists, detail, app navigation, filters, account isolation, official update delegation')
+print('PASS: firmware lists, pre-pin launch cache, pin visibility, history/widget filters, detail, account isolation and official delegation')

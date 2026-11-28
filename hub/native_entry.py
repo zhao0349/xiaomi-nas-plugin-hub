@@ -974,7 +974,21 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
         shutil.copytree(catalog, catalog_dst, dirs_exist_ok=True)
     _chmod_public_tree(catalog_dst)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)
-    atomic_write_json(base / 'native-entry.json', entry_descriptor(), mode=0o644)
+    # Keep desktop launch metadata for signed packages available before the owner
+    # installs or pins them. The firmware adapter exposes pins separately.
+    catalog_packages = json.loads((catalog_dst / 'catalog.json').read_text(encoding='utf-8')).get('packages', [])
+    entry = entry_descriptor()
+    entry['desktopLaunchers'] = [
+        {
+            'id': MANAGED_APP_PROJECTION_IDS[package['id']],
+            'plugin': MANAGED_APP_PROJECTION_KEYS[package['id']],
+            'name': package['name'],
+            'icon': package['icon'],
+        }
+        for package in catalog_packages
+        if package['id'] in MANAGED_APP_PROJECTION_IDS and package.get('firstPartySocketBridge') is True
+    ]
+    atomic_write_json(base / 'native-entry.json', entry, mode=0o644)
     proj_file = base / 'native-projections.json'
     if proj_file.is_symlink():
         raise RuntimeError(f'Refusing symlink native projections file: {proj_file}')
@@ -999,7 +1013,7 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
         ).sync_native_projections()
     elif not proj_file.exists():
         atomic_write_json(proj_file, {}, mode=0o644)
-    atomic_write_json(runtime / 'hub/web/config', entry_descriptor()['frontend'], mode=0o644)
+    atomic_write_json(runtime / 'hub/web/config', entry['frontend'], mode=0o644)
     for name in ('native-api.cgi', 'native-page.cgi'):
         (runtime / 'adapters/hub-store' / name).chmod(0o755)
     for name, generator in (

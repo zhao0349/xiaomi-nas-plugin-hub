@@ -841,11 +841,16 @@ class NativeEntryTest(unittest.TestCase):
             nas_root = root / "nas"
             catalog = root / "catalog"
             (catalog / "icons").mkdir(parents=True)
-            (catalog / "catalog.json").write_text("{}", encoding="utf-8")
+            package = {"id": "devicemanager", "name": "Device Manager", "icon": "icons/devicemanager.png", "firstPartySocketBridge": True}
+            (catalog / "catalog.json").write_text(json.dumps({"packages": [package]}), encoding="utf-8")
             (catalog / "repository-public.pem").write_text("dummy", encoding="utf-8")
             (catalog / "icons" / "devicemanager.png").write_bytes(b"\x89PNG\r\n\x1a\nICON")
 
             install("u10001", nas_root, catalog)
+            hub_base = nas_root / "data/plugin/plugin-hub"
+            native = json.loads((hub_base / "native-entry.json").read_text(encoding="utf-8"))
+            self.assertEqual([(app["id"], app["plugin"]) for app in native["desktopLaunchers"]], [(11101, "xmhubdevicemanager")])
+            self.assertEqual(json.loads((hub_base / "native-projections.json").read_text(encoding="utf-8")), {})
             inst = HubInstaller(
                 catalog_dir=catalog,
                 public_key=catalog / "repository-public.pem",

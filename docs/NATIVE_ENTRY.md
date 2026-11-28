@@ -22,7 +22,8 @@
 - **网关桥接认证与静态通配路由**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 静态匹配 `pluginhub` 与全部预设 `xmhub<id>` 路径前缀，全部经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走与官方 API 一致的 FCGI `NAS_AUTH_METHOD=3` 认证；固定或取消固定原生入口无需重载 Nginx。
 - **按投影状态校验转发**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）从网关认证后的 `USER` 读取账号（不采信客户端自报账号头），核对白名单后转发；访问 `xmhub<id>` 时先校验对应插件已安装、启用了第一方 Socket 桥接且当前处于 `nativeProjected: true` 状态（未固定或已卸载时直接返回 `404`），`/config` 元数据直接由网关按投影描述符返回，其余静态与 API 请求携带目标插件专属 `gateway-proxy-token` 经独立 Unix Socket 转发至对应后端。
 - **直开分端导航适配**：Windows 桌面客户端原生微应用（`micro-app`）直开时通过 `__MICRO_APP_PUBLIC_PATH__` 解析资源基址，并自动隐藏插件顶栏左上角「返回插件市场」按钮以避免 `_self` 跳转替换桌面宿主窗口；手机 App WebView、局域网面板与 Hub 内嵌模式保留返回市场能力。
-- **Windows 新固定图标可见但点不开时**，从原厂「应用市场」点击「社区插件市场」右侧的「打开」，返回桌面再点插件图标。Windows 客户端 `1.0.9.212` 用 `plugin_list` 展示图标，却要在另一份 `get_app_list` 缓存中找到相同数值 ID 才会开窗。只打开「全部应用」会刷新第一份列表。前述操作会重取第二份列表，旧版 PC 备份图标已由此在同一会话中打开。也可直接使用社区 Hub 卡片的「打开」。
+- **Windows 首次点击**。官方客户端 `1.0.9.212` 用 `plugin_list` 显示固定图标，开窗时按同一个数值 ID 查询先前的 `get_app_list`。Hub 在机主的桌面启动清单中预先提供签名目录里八款第一方插件的 ID、名称、图标和启动地址。尚未固定的条目标为 `installed=false`，市场、桌面和搜索仍只展示实际固定的插件；独立页面和 API 仍在每次请求时检查固定状态。这也适用于从其他设备固定，或客户端登录后才安装的插件。
+- **升级时已经打开的客户端**可能还持有旧清单。正常重新打开客户端，或从原厂「应用市场」打开一次已有插件，即可取得新版清单。此后固定其他插件可直接点击桌面图标。
 - **独立会话隔离**：插件中心与各第一方业务插件均独立签发并校验自身会话与 CSRF 令牌，市场会话不转交给子插件，子插件不共享彼此凭证。
 - **访问白名单文件契约**：保存于 `/data/plugin/plugin-hub/native-access.json`（权限 `0600`，真实账号值不入库）：
   - `user_id` 标识受管入口所有者，`allowed_users` 是现有认证实现所使用的访问白名单。
