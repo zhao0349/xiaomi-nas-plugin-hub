@@ -26,38 +26,44 @@ local descriptor = read_json('/data/plugin/plugin-hub/native-entry.json')
 local raw_projections = read_json('/data/plugin/plugin-hub/native-projections.json')
 
 local managed_entries = {}
+local desktop_launchers
 if type(descriptor) == 'table' then
+    desktop_launchers = descriptor.desktopLaunchers
+    descriptor.desktopLaunchers = nil
     managed_entries['pluginhub'] = descriptor
 end
 if type(raw_projections) == 'table' then
     for key, entry in pairs(raw_projections) do
-        if type(key) == 'string' and key:match('^xmhub_[a-z0-9-]+$') and type(entry) == 'table' and type(entry.info) == 'table' and entry.info.plugin == key then
+        if type(key) == 'string' and key:match('^xmhub[a-z0-9]+$') and type(entry) == 'table' and type(entry.info) == 'table' and entry.info.plugin == key then
             managed_entries[key] = entry
+        end
+    end
+end
+
+local function owner_account()
+    local user = norm_uid(nixio.getenv('USER'))
+    if access and user ~= '' and user == norm_uid(access.user_id) then
+        for _, account in ipairs(access.allowed_users or {}) do
+            if norm_uid(account) == user then return user end
         end
     end
 end
 
 common.waitExec = function(executable, ...)
     local args = {...}
-    local user = nixio.getenv('USER')
-    local norm_user = norm_uid(user)
-    local owner = access and norm_user ~= '' and norm_user == norm_uid(access.user_id) and norm_uid(args[2]) == norm_user
-    local allowed = false
-    for _, account in ipairs(access and access.allowed_users or {}) do
-        if norm_uid(account) == norm_user then allowed = true end
-    end
+    local owner = owner_account() == norm_uid(args[2])
     local command = executable == 'plugincenter' and args[1] == '-u'
     local is_list = command and #args == 3 and args[3] == 'list'
     local is_info = command and #args == 5 and args[3] == '-p' and args[5] == 'info'
     local has_managed = next(managed_entries) ~= nil
-    if owner and allowed and is_info then
+    if owner and is_info then
         local info_entry = managed_entries[args[4]]
         if info_entry then
             return 'exited', 0, json.stringify({code = 0, data = info_entry})
         end
     end
     local status, code, output = original(executable, ...)
-    if owner and allowed and has_managed and is_list and code == 0 then
+    if owner and has_managed and is_list and code == 0 then
         local result = json.parse(output)
         if result and result.code == 0 and type(result.data) == 'table' then
             for key, entry in pairs(managed_entries) do
@@ -71,8 +77,45 @@ common.waitExec = function(executable, ...)
     return status, code, output
 end
 
--- The synthetic entries are withdrawn or unpinned by this project, not firmware uninstall.
+-- Windows caches window metadata on get_app_list but refreshes visible icons
+-- from plugin_list. An unpinned launcher is cached without being displayed.
 local plugins = require 'luci.function.NasPluginCenter'
+local get_app_list = plugins.get_app_list
+plugins.get_app_list = function(request)
+    local result = get_app_list(request)
+    local dev = tonumber(nixio.getenv('DEV_TYPE'))
+    if (dev ~= 2 and dev ~= 3 and dev ~= 4)
+        or nixio.getenv('PATH_INFO') ~= '/plugincenter/get_app_list'
+        or (request and request.widget_only) or not owner_account()
+        or type(desktop_launchers) ~= 'table' then return result end
+    local apps = result and result.data and result.data.app
+    if type(apps) ~= 'table' then return result end
+
+    local seen_ids, seen_keys, plugin_root = {}, {}, nil
+    for _, app in ipairs(apps) do
+        seen_ids[tostring(app.id)] = true
+        if app.plugin then seen_keys[app.plugin] = true end
+        if app.plugin == 'pluginhub' and type(app.url) == 'string' then
+            plugin_root = app.url:match('^(.-/)pluginhub/index%.html#/$')
+        end
+    end
+    -- Respect the firmware's permissions and device filters on the Hub itself.
+    if not plugin_root then return result end
+    for _, launcher in ipairs(desktop_launchers) do
+        if not seen_ids[tostring(launcher.id)] and not seen_keys[launcher.plugin] then
+            local icon = plugin_root .. 'pluginhub/catalog/' .. launcher.icon
+            apps[#apps + 1] = {
+                id = launcher.id, plugin = launcher.plugin, name = launcher.name,
+                type = 'plugin', installed = false, removable = true, widget = {},
+                icon = icon, icon_l = icon,
+                url = plugin_root .. launcher.plugin .. '/index.html#/',
+            }
+        end
+    end
+    return result
+end
+
+-- The synthetic entries are withdrawn or unpinned by this project, not firmware uninstall.
 for _, name in ipairs({'plugin_list', 'plugin_control', '_get_plugin_list'}) do
     local handler = plugins[name]
     plugins[name] = function(...)

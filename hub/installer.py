@@ -2387,12 +2387,8 @@ class HubInstaller:
                 continue
             info = record.get("info") if isinstance(record.get("info"), dict) else {}
             frontend = record.get("frontend") if isinstance(record.get("frontend"), dict) else {}
-            raw_status = str(record.get("status") or "").strip().lower()
-            status_value = raw_status if raw_status else "unknown"
-            is_disabled = "enable" in record and _is_registry_flag_false(record.get("enable"))
-            if is_disabled and status_value == "running":
-                status_value = "disabled"
-            healthy = (status_value == "running") and (not is_disabled)
+            # RP05 reports enable=false for some running official apps.
+            status_value = str(record.get("status") or "").strip().lower() or "unknown"
             raw_ver = info.get("version")
             ver_str = str(raw_ver).strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
             official_apps.append(
@@ -2400,7 +2396,7 @@ class HubInstaller:
                     "id": key,
                     "name": str(info.get("name") or frontend.get("title") or key),
                     "status": status_value,
-                    "healthy": healthy,
+                    "healthy": status_value == "running",
                     "installed": True,
                     "version": ver_str,
                     "pluginId": info.get("id"),

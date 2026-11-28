@@ -280,8 +280,9 @@ class HubInstallerTest(unittest.TestCase):
             shutil.rmtree(out_dir)
 
             build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager", "dockerctl"])
+            self.assertTrue(any((out_dir / "bundles").glob("dockerctl-*.bundle.zip")))
             build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=True, plugin_ids=["devicemanager"])
-            self.assertFalse((out_dir / "bundles/dockerctl-1.0.0-hub.2.bundle.zip").exists())
+            self.assertFalse(any((out_dir / "bundles").glob("dockerctl-*.bundle.zip")))
 
             backup_dir = out_dir.parent / f".{out_dir.name}.catalog-backup"
             real_rename, calls = os.rename, 0
@@ -949,16 +950,21 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual(json.loads(inst.native_projections_file.read_text(encoding="utf-8")), {})
 
                 res_pin = inst.set_native_projection("dockerctl", enabled=True)
-                self.assertEqual((res_pin["nativeProjected"], res_pin["nativeProjectionKey"]), (True, "xmhub_dockerctl"))
+                self.assertEqual((res_pin["nativeProjected"], res_pin["nativeProjectionKey"]), (True, "xmhubdockerctl"))
                 proj_doc = json.loads(inst.native_projections_file.read_text(encoding="utf-8"))
-                self.assertIn("xmhub_dockerctl", proj_doc)
-                self.assertEqual(proj_doc["xmhub_dockerctl"]["icon"], "/icon/dockerctl.icon")
+                self.assertIn("xmhubdockerctl", proj_doc)
+                self.assertEqual(proj_doc["xmhubdockerctl"]["icon"], "/icon/dockerctl.icon")
 
-                # Normal upgrade keeps nativeProjected=True
+                # Upgrade an already pinned installation that still has the old public key.
+                old_descriptor = proj_doc["xmhubdockerctl"]
+                old_descriptor["info"]["plugin"] = "xmhub_dockerctl"
+                inst.native_projections_file.write_text(json.dumps({"xmhub_dockerctl": old_descriptor}), encoding="utf-8")
                 inst.install("dockerctl", clean_mode="none")
                 dk_after_upg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
                 self.assertTrue(dk_after_upg["nativeProjected"])
-                self.assertIn("xmhub_dockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
+                upgraded = json.loads(inst.native_projections_file.read_text(encoding="utf-8"))
+                self.assertEqual(set(upgraded), {"xmhubdockerctl"})
+                self.assertEqual(upgraded["xmhubdockerctl"]["info"]["id"], old_descriptor["info"]["id"])
 
                 # Simulate reboot icon loss and restore_managed regeneration
                 icon_file = nas_root / "data/plugin/www/icon/dockerctl.icon"
@@ -966,7 +972,7 @@ class HubInstallerTest(unittest.TestCase):
                 inst.native_projections_file.write_text("{}", encoding="utf-8")
                 self.assertTrue(inst.restore_managed()["ok"])
                 self.assertTrue(icon_file.is_file())
-                self.assertIn("xmhub_dockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
+                self.assertIn("xmhubdockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
 
                 # CLI projection & info
                 cli_list = io.StringIO()
@@ -1115,18 +1121,18 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertTrue(inst.list_native_projections()["dockerctl"]["supported"])
 
                 res_em = inst.set_native_projection("dockerctl", enabled=True)
-                self.assertEqual((res_em["ok"], res_em["nativeProjected"], res_em["nativeProjectionKey"]), (True, True, "xmhub_dockerctl"))
+                self.assertEqual((res_em["ok"], res_em["nativeProjected"], res_em["nativeProjectionKey"]), (True, True, "xmhubdockerctl"))
                 dk_em_after = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
                 self.assertEqual(
                     (dk_em_after["status"], dk_em_after["entryUrl"], dk_em_after["nativeProjectionAvailable"], dk_em_after["nativeProjected"], dk_em_after["nativeProjectionKey"]),
-                    ("entry_missing", None, True, True, "xmhub_dockerctl"),
+                    ("entry_missing", None, True, True, "xmhubdockerctl"),
                 )
                 dk_info_em = inst.plugin_info("dockerctl")
                 self.assertEqual(
                     (dk_info_em["status"], dk_info_em["nativeProjectionAvailable"], dk_info_em["nativeProjected"], dk_info_em["nativeProjectionKey"]),
-                    ("entry_missing", True, True, "xmhub_dockerctl"),
+                    ("entry_missing", True, True, "xmhubdockerctl"),
                 )
-                self.assertIn("xmhub_dockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
+                self.assertIn("xmhubdockerctl", json.loads(inst.native_projections_file.read_text(encoding="utf-8")))
 
     def test_catalog_status_official_apps_monitoring_and_uninstalled_filtering(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1137,10 +1143,10 @@ class HubInstallerTest(unittest.TestCase):
             reg_path.write_text(
                 json.dumps(
                     {
-                        "xunlei": {"status": "running", "install": True, "enable": True, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
+                        "xunlei": {"status": "running", "install": True, "enable": False, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
                         "baidupan": {"status": "stopped", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
                         "photo_sync": {"status": "", "install": True, "info": {"id": 1003, "name": "相册助手"}},
-                        "disabled_tool": {"status": "running", "install": True, "enable": False, "info": {"id": 1004, "name": "已停用组件"}},
+                        "disabled_tool": {"status": "disabled", "install": True, "enable": False, "info": {"id": 1004, "name": "已停用组件"}},
                         "opt_false": {"status": "running", "install": False, "info": {"id": 1005, "name": "未装布尔"}},
                         "opt_zero": {"status": "stopped", "install": 0, "info": {"id": 1006, "name": "未装数字"}},
                         "opt_status_uninst": {"status": "uninstalled", "info": {"id": 1007, "name": "已卸载状态"}},

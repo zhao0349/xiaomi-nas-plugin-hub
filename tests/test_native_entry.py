@@ -98,8 +98,8 @@ class NativeEntryTest(unittest.TestCase):
             self.assertGreaterEqual(len((base / "gateway-proxy-token").read_text(encoding="utf-8").strip()), 32)
             nginx_conf = (root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").read_text(encoding="utf-8")
             self.assertIn("location = /cgi-bin/luci/plugincenter/plugin_control", nginx_conf)
-            self.assertIn("xmhub_dockerctl", nginx_conf)
-            self.assertIn("xmhub_devicemanager", nginx_conf)
+            self.assertIn("xmhubdockerctl", nginx_conf)
+            self.assertIn("xmhubdevicemanager", nginx_conf)
             self.assertIn('NAS_AUTH_METHOD "3"', nginx_conf)
             self.assertEqual((root / "data/plugin/www/icon/pluginhub.icon").read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
@@ -414,27 +414,27 @@ class NativeEntryTest(unittest.TestCase):
                 _write_bridge_state(state_dir, "dockerctl", socket_bridge=True, native_projected=True)
                 conn.reset_mock()
                 st_unproj, _, _ = page_request(
-                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_webdav/index.html", "REQUEST_METHOD": "GET"},
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhubwebdav/index.html", "REQUEST_METHOD": "GET"},
                     io.BytesIO(), access, state_dir,
                 )
                 self.assertEqual(st_unproj, 404)
                 st_non_owner, _, _ = page_request(
-                    {"USER": "u10002", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/config", "REQUEST_METHOD": "GET"},
+                    {"USER": "u10002", "REQUEST_URI": "/plugin/10001/xmhubdockerctl/config", "REQUEST_METHOD": "GET"},
                     io.BytesIO(), access, state_dir,
                 )
                 self.assertEqual(st_non_owner, 403)
                 st_lan_deny, _, _ = page_request(
-                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/index.html", "REQUEST_METHOD": "GET"},
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhubdockerctl/index.html", "REQUEST_METHOD": "GET"},
                     io.BytesIO(), access, state_dir, lan_market_prefix="/",
                 )
                 self.assertEqual(st_lan_deny, 404)
                 st_redir, hdr_redir, _ = page_request(
-                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl?tab=compose", "REQUEST_METHOD": "GET"},
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhubdockerctl?tab=compose", "REQUEST_METHOD": "GET"},
                     io.BytesIO(), access, state_dir,
                 )
-                self.assertEqual((st_redir, dict(hdr_redir)["Location"]), (302, "/plugin/10001/xmhub_dockerctl/?tab=compose"))
+                self.assertEqual((st_redir, dict(hdr_redir)["Location"]), (302, "/plugin/10001/xmhubdockerctl/?tab=compose"))
                 st_cfg, hdr_cfg, body_cfg = page_request(
-                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/config", "REQUEST_METHOD": "GET"},
+                    {"USER": "u10001", "REQUEST_URI": "/plugin/10001/xmhubdockerctl/config", "REQUEST_METHOD": "GET"},
                     io.BytesIO(), access, state_dir,
                 )
                 self.assertEqual(st_cfg, 200)
@@ -451,7 +451,7 @@ class NativeEntryTest(unittest.TestCase):
                 st_p, hdr_p, body_p = page_request(
                     {
                         "USER": "10001",
-                        "REQUEST_URI": "/plugin/10001/xmhub_dockerctl/index.html",
+                        "REQUEST_URI": "/plugin/10001/xmhubdockerctl/index.html",
                         "HTTP_X_DOCKERCTL_SESSION": "dk-sess",
                         "HTTP_COOKIE": "xiaomi_plugin_hub_session=hub; xiaomi_dockerctl_session=dk",
                     },
@@ -460,15 +460,15 @@ class NativeEntryTest(unittest.TestCase):
                     state_dir,
                 )
                 self.assertEqual(st_p, 200)
-                self.assertEqual(dict(hdr_p)["Set-Cookie"], "dk=tok; Path=/plugin/10001/xmhub_dockerctl/")
-                self.assertIn(b'content="/plugin/10001/xmhub_dockerctl"', body_p)
+                self.assertEqual(dict(hdr_p)["Set-Cookie"], "dk=tok; Path=/plugin/10001/xmhubdockerctl/")
+                self.assertIn(b'content="/plugin/10001/xmhubdockerctl"', body_p)
                 self.assertIn(b'href="/plugin/10001/pluginhub/"', body_p)
                 self.assertEqual(conn.return_value.request.call_args.args[1], "/plugin/u10001/dockerctl/index.html")
                 self.assertEqual(conn.return_value.request.call_args.args[3]["X-Dockerctl-Session"], "dk-sess")
                 self.assertEqual(conn.call_args.kwargs["socket_path"], "/run/xiaomi-dockerctl/http.sock")
 
                 desc = build_plugin_projection_descriptor({"id": "dockerctl", "name": "Docker 控制台", "version": "1.0.0-hub.2", "port": 9302, "paths": {"iconName": "dockerctl.icon"}})
-                self.assertEqual((desc["info"]["plugin"], desc["info"]["id"], desc["icon"]), ("xmhub_dockerctl", 11102, "/icon/dockerctl.icon"))
+                self.assertEqual((desc["info"]["plugin"], desc["info"]["id"], desc["icon"]), ("xmhubdockerctl", 11102, "/icon/dockerctl.icon"))
                 lua_src = (REPO_ROOT / "adapters" / "hub-store" / "native-read.lua").read_text(encoding="utf-8")
                 self.assertIn("native-projections.json", lua_src)
                 self.assertIn("managed_entries", lua_src)
@@ -841,11 +841,16 @@ class NativeEntryTest(unittest.TestCase):
             nas_root = root / "nas"
             catalog = root / "catalog"
             (catalog / "icons").mkdir(parents=True)
-            (catalog / "catalog.json").write_text("{}", encoding="utf-8")
+            package = {"id": "devicemanager", "name": "Device Manager", "icon": "icons/devicemanager.png", "firstPartySocketBridge": True}
+            (catalog / "catalog.json").write_text(json.dumps({"packages": [package]}), encoding="utf-8")
             (catalog / "repository-public.pem").write_text("dummy", encoding="utf-8")
             (catalog / "icons" / "devicemanager.png").write_bytes(b"\x89PNG\r\n\x1a\nICON")
 
             install("u10001", nas_root, catalog)
+            hub_base = nas_root / "data/plugin/plugin-hub"
+            native = json.loads((hub_base / "native-entry.json").read_text(encoding="utf-8"))
+            self.assertEqual([(app["id"], app["plugin"]) for app in native["desktopLaunchers"]], [(11101, "xmhubdevicemanager")])
+            self.assertEqual(json.loads((hub_base / "native-projections.json").read_text(encoding="utf-8")), {})
             inst = HubInstaller(
                 catalog_dir=catalog,
                 public_key=catalog / "repository-public.pem",
@@ -871,7 +876,7 @@ class NativeEntryTest(unittest.TestCase):
             inst.set_native_projection("devicemanager", enabled=True)
             proj_path = nas_root / "data/plugin/plugin-hub/native-projections.json"
             icon_path = nas_root / "data/plugin/www/icon/devicemanager.icon"
-            self.assertIn("xmhub_devicemanager", json.loads(proj_path.read_text(encoding="utf-8")))
+            self.assertIn("xmhubdevicemanager", json.loads(proj_path.read_text(encoding="utf-8")))
             self.assertTrue(icon_path.is_file())
 
             withdraw(nas_root)
@@ -881,8 +886,8 @@ class NativeEntryTest(unittest.TestCase):
 
             install("u10001", nas_root, catalog)
             rebuilt = json.loads(proj_path.read_text(encoding="utf-8"))
-            self.assertIn("xmhub_devicemanager", rebuilt)
-            self.assertEqual(rebuilt["xmhub_devicemanager"]["icon"], "/icon/devicemanager.icon")
+            self.assertIn("xmhubdevicemanager", rebuilt)
+            self.assertEqual(rebuilt["xmhubdevicemanager"]["icon"], "/icon/devicemanager.icon")
             self.assertEqual(icon_path.read_bytes(), b"\x89PNG\r\n\x1a\nICON")
 
             orig_is_symlink = Path.is_symlink

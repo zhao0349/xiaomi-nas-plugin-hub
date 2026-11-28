@@ -1,7 +1,7 @@
 {
   "id": "motrix",
   "name": "Motrix 下载",
-  "version": "0.3.30-hub.2",
+  "version": "0.3.30-hub.3",
   "category": "download",
   "summary": "Motrix Server 下载管理器",
   "upstreamSource": "minas_plugin",

@@ -434,10 +434,19 @@ export function formatUninstallSuccessToast(
   }
 }
 
+export function formatProjectionSuccessToast(pluginName: string, enabled: boolean): string {
+  return enabled
+    ? `已固定「${pluginName}」`
+    : `已取消「${pluginName}」的原生入口固定`;
+}
+
 export function formatHubOperationSuccessToast(
   op: { kind: string; target: string; title: string; detail?: string },
-  opts?: { pluginName?: string; cleanMode?: PluginCleanMode },
+  opts?: { pluginName?: string; cleanMode?: PluginCleanMode; projectionEnabled?: boolean },
 ): string {
+  if (op.kind === 'plugin_projection' && opts?.projectionEnabled !== undefined) {
+    return formatProjectionSuccessToast(opts.pluginName || op.target, opts.projectionEnabled);
+  }
   if (op.kind === 'plugin_uninstall') {
     const name = opts?.pluginName?.trim() || op.target;
     const detail = op.detail ?? '';

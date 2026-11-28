@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   formatOfficialAppStatus,
   partitionOfficialApps,
@@ -13,9 +13,6 @@ export interface OfficialAppsMonitorProps {
 export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }) => {
   const { normalApps, abnormalApps } = useMemo(() => partitionOfficialApps(apps), [apps]);
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const [popoverOffsetPx, setPopoverOffsetPx] = useState(0);
-
-  const anchorRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -71,35 +68,6 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
     };
   }, [popoverOpen]);
 
-  // Clamp popover inside viewport margins so narrow 360px screens never horizontally overflow
-  useLayoutEffect(() => {
-    if (!popoverOpen || typeof window === 'undefined') {
-      setPopoverOffsetPx(0);
-      return;
-    }
-    const anchorEl = anchorRef.current;
-    const popEl = popoverRef.current;
-    if (!anchorEl || !popEl) {
-      return;
-    }
-    const margin = 12;
-    const popRect = popEl.getBoundingClientRect();
-    const anchorRect = anchorEl.getBoundingClientRect();
-    const minLeft = margin;
-    const maxRight = window.innerWidth - margin;
-    const unshiftedLeft = anchorRect.left;
-    const unshiftedRight = unshiftedLeft + popRect.width;
-
-    let shift = 0;
-    if (unshiftedRight > maxRight) {
-      shift = maxRight - unshiftedRight;
-    }
-    if (unshiftedLeft + shift < minLeft) {
-      shift = minLeft - unshiftedLeft;
-    }
-    setPopoverOffsetPx(Math.round(shift));
-  }, [popoverOpen, normalApps.length, abnormalApps.length]);
-
   if (totalInstalled === 0) {
     return null;
   }
@@ -135,7 +103,7 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
         ))}
 
         {normalApps.length > 0 ? (
-          <div className="hg-official-normal-anchor" ref={anchorRef}>
+          <div className="hg-official-normal-anchor" style={{ position: 'static' }}>
             <span
               className="hg-official-normal-pill"
               data-testid="official-apps-normal-pill"
@@ -162,7 +130,8 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
                 ref={popoverRef}
                 className="hg-official-popover"
                 style={{
-                  transform: `translate3d(${popoverOffsetPx}px, 0, 0)`,
+                  // Use the monitor bar as the containing block inside the Xiaomi desktop window.
+                  right: 0, left: 'auto', width: 320, minWidth: 0, maxWidth: '100%', boxSizing: 'border-box',
                 }}
                 role="region"
                 aria-label="正常运行中的官方应用列表"

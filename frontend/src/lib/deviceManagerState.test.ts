@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { monitorSampleUrl } from '../components/UpsMonitorConnection';
 import {
   acceptChannelResponse,
   canStartChannelPoll,
@@ -29,6 +30,7 @@ import {
   DeviceManagerApp,
   resolveDeviceManagerBasePath,
   resolveMetaToken,
+  selectUpsReading,
   type LiveSnapshotPayload,
 } from '../DeviceManagerApp.tsx';
 
@@ -117,8 +119,8 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     const upsBar = deriveProgressBarModel({ kind: 'ups-countdown', elapsedSec: 78, shutdownAfterSec: 300 });
     assert.equal(upsBar.tone, 'danger-countdown');
     assert.equal(upsBar.fillPercent, 26);
-    assert.equal(upsBar.valueLabel, '预计 03 分 42 秒 后安全关机');
-    assert.equal(upsBar.captionLabel, '已等待 01 分 18 秒 / 阈值 05 分 00 秒');
+    assert.equal(upsBar.valueLabel, '距插件关机复核 03 分 42 秒');
+    assert.match(upsBar.captionLabel ?? '', /01 分 18 秒.*05 分 00 秒.*复核供电和策略.*才请求系统关机/);
   });
 
   it('derives UPS panel cases (normal, Case A/B active & pending/C, and partial/unknown UCI)', () => {
@@ -126,21 +128,29 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     assert.equal(normal.caseKind, 'normal_adapter');
     assert.equal(normal.promotedToTop, false);
     assert.equal(normal.countdownBar, null);
+    assert.equal(normal.connectionText, '已连接');
+    assert.equal(normal.healthText, '正常');
+    assert.equal(normal.devicePowerText, '未知');
 
-    const caseA = deriveUpsPanelModel({ available: true, state: 'UPS', health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 });
+    const caseA = deriveUpsPanelModel({ available: true, state: 'UPS', connected: true, health: 'HEALTH', devicePower: 'sleep', policyEnabled: false, shutdownAfterSec: 300 });
     assert.equal(caseA.caseKind, 'case_a_ups_no_policy');
     assert.equal(caseA.promotedToTop, true);
     assert.equal(caseA.tone, 'warn');
-    assert.match(caseA.headline, /自动关机保护未开启/);
+    assert.equal(caseA.supplyText, 'UPS 电池供电');
+    assert.equal(caseA.healthText, '正常');
+    assert.equal(caseA.devicePowerText, '存储休眠保护模式');
+    assert.match(caseA.headline, /原厂存储已进入休眠保护/);
+    assert.match(caseA.description, /原厂存储保护独立生效/);
 
     const caseBActive = deriveUpsPanelModel({
-      available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
+      available: true, state: 'UPS', health: 'HEALTH', devicePower: 'sleep', policyEnabled: true, shutdownAfterSec: 300,
       timer: { active: true, elapsedSec: 60, remainingSec: 215, startedAt: 1700000000 },
     });
     assert.equal(caseBActive.caseKind, 'case_b_ups_countdown');
     assert.equal(caseBActive.tone, 'danger');
-    assert.equal(caseBActive.countdownBar?.valueLabel, '预计 03 分 35 秒 后安全关机');
-    assert.match(caseBActive.policyOffNotice, /关闭后将立即清除当前关机倒计时/);
+    assert.match(caseBActive.headline, /原厂存储已进入休眠保护/);
+    assert.equal(caseBActive.countdownBar?.valueLabel, '距插件关机复核 03 分 35 秒');
+    assert.match(caseBActive.policyOffNotice, /关闭开关会清除插件倒计时/);
 
     const caseBPending = deriveUpsPanelModel({
       available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
@@ -148,23 +158,38 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
     });
     assert.equal(caseBPending.caseKind, 'case_b_ups_pending_timer');
     assert.equal(caseBPending.countdownBar, null);
-    assert.match(caseBPending.headline, /等待后端确认计时/);
+    assert.match(caseBPending.description, /等待服务端确认倒计时/);
 
     const caseC = deriveUpsPanelModel({ available: true, state: 'ADAPTER', health: 'UNHEALTH', policyEnabled: true, shutdownAfterSec: 300 });
     assert.equal(caseC.caseKind, 'case_c_adapter_unhealth');
     assert.equal(caseC.tone, 'danger');
-    assert.match(caseC.headline, /当前仍为适配器供电/);
+    assert.match(caseC.description, /当前仍为适配器供电/);
+    assert.equal(caseC.healthText, '异常');
+
+    const restored = deriveUpsPanelModel({ available: true, state: 'ADAPTER', health: 'HEALTH', devicePower: 'sleep', policyEnabled: true, shutdownAfterSec: 300 });
+    assert.match(restored.headline, /市电适配器供电.*仍处于休眠保护/);
+    assert.equal(restored.promotedToTop, true);
+    assert.equal(restored.countdownBar, null);
 
     // Partial / unknown UCI states must never fabricate green normal_adapter or ADAPTER claim
     const missState = deriveUpsPanelModel({ available: true, state: null, health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 });
     assert.equal(missState.caseKind, 'unconfirmed_state');
     assert.equal(missState.supplyText, '未知');
+    assert.equal(missState.healthText, '未知');
+    assert.equal(missState.connectionText, '未知');
+    const disconnected = deriveUpsPanelModel({ available: true, state: 'DISABLE', health: 'HEALTH', connected: false, devicePower: 'wake', policyEnabled: true, shutdownAfterSec: 300 });
+    assert.equal(disconnected.caseKind, 'disconnected');
+    assert.equal(disconnected.connectionText, '未连接');
+    assert.equal(disconnected.healthText, '不适用');
+    assert.equal(disconnected.supplyText, '未知');
+    assert.equal(disconnected.devicePowerText, '唤醒模式');
+    assert.equal(disconnected.countdownBar, null);
     const missHealth = deriveUpsPanelModel({ available: true, state: 'ADAPTER', health: null, policyEnabled: true, shutdownAfterSec: 300 });
     assert.equal(missHealth.caseKind, 'unconfirmed_state');
     assert.equal(missHealth.healthText, '未知');
     const missStateUnhealth = deriveUpsPanelModel({ available: true, state: null, health: 'UNHEALTH', policyEnabled: true, shutdownAfterSec: 300 });
     assert.equal(missStateUnhealth.caseKind, 'case_c_adapter_unhealth');
-    assert.match(missStateUnhealth.headline, /当前供电来源未确认/);
+    assert.match(missStateUnhealth.description, /当前供电来源未确认/);
     const unk = deriveUpsPanelModel({ available: true, state: 'BYPASS_MODE', health: 'DEGRADED', policyEnabled: false, shutdownAfterSec: 300 });
     assert.equal(unk.supplyText, '未知 (BYPASS_MODE)');
     assert.equal(unk.healthText, '未知 (DEGRADED)');
@@ -479,20 +504,120 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     c409.stop();
   });
 
-  it('reports channel error on 503 and clears error upon 200 recovery', async () => {
-    const chErrors: Array<string | null> = [];
-    let failCh = true;
+  it('keeps cached samples across 503 and invalid HTTP 200 responses until polling recovers', async () => {
+    const errors = { live: null, details: null } as Record<'live' | 'details', string | null>;
+    const sample = { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300 };
+    let live: LiveSnapshotPayload | null = { ok: true, ups: sample };
+    let detailsUpdates = 0;
+    let mode: 'unavailable' | 'gateway' | 'healthy' = 'unavailable';
     const ec = createDeviceManagerRuntimeController({
       basePath: '/plugin/10001/devicemanager', sessionToken: 's', csrfToken: 'c', setIntervalImpl: () => 1, clearIntervalImpl: () => {},
-      fetchImpl: (async () => failCh ? fakeRes({ ok: false, error: '后端采样暂不可用' }, false, 503) : fakeRes({ ok: true })) as typeof fetch,
-      onLiveUpdate: () => {}, onDetailsUpdate: () => {}, onToast: () => {}, onChannelError: (m) => chErrors.push(m),
+      fetchImpl: (async (url: string) => {
+        if (mode === 'gateway') return fakeRes({ code: 1, message: 'unavailable' });
+        if (mode === 'unavailable' && url.endsWith('/api/live')) return fakeRes({ ok: false, error: '后端采样暂不可用' }, false, 503);
+        return fakeRes({ ok: true, ups: sample });
+      }) as typeof fetch,
+      onLiveUpdate: (updater) => { live = updater(live); }, onDetailsUpdate: () => { detailsUpdates++; },
+      onToast: () => {}, onChannelError: (m, channel) => { errors[channel] = m; },
     });
     assert.equal(await ec.fetchLive({ force: true }), false);
-    assert.equal(chErrors.at(-1), '后端采样暂不可用');
-    failCh = false;
+    await ec.fetchDetails();
+    assert.equal(errors.live, '后端采样暂不可用');
+    const disconnected = deriveUpsPanelModel(sample, Boolean(errors.live), '18:14:59');
+    assert.equal(disconnected.supplyText, '市电适配器供电');
+    assert.equal(disconnected.connectionText, '已连接');
+    assert.equal(disconnected.healthText, '正常');
+    assert.equal(disconnected.policyText, '上次已开启');
+    assert.equal(disconnected.toggleDisabled, true);
+    assert.match(disconnected.headline, /最后一次采样.*18:14:59/);
+    assert.equal(disconnected.badgeLabel, '数据非实时');
+    const lastBattery = deriveUpsPanelModel({
+      ...sample, state: 'UPS', devicePower: 'sleep',
+      timer: { active: true, elapsedSec: 79, remainingSec: 221, startedAt: 1000 },
+    }, true);
+    assert.equal(lastBattery.supplyText, 'UPS 电池供电');
+    assert.equal(lastBattery.devicePowerText, '存储休眠保护模式');
+    assert.match(lastBattery.description, /上次采样.*剩余 221 秒/);
+    assert.equal(lastBattery.countdownBar, null);
+    const noSample = deriveUpsPanelModel(null, true);
+    assert.equal(noSample.supplyText, '未知');
+    assert.equal(noSample.policyText, '未知');
+    assert.equal(noSample.toggleChecked, null);
+    mode = 'gateway';
+    assert.equal(await ec.fetchLive(), false);
+    assert.equal(await ec.fetchDetails(), false);
+    assert.match(errors.live ?? '', /HTTP 200，未收到有效的设备管家采样/);
+    assert.match(errors.details ?? '', /HTTP 200，未收到有效的设备管家采样/);
+    assert.equal(live?.ups, sample);
+    assert.equal(detailsUpdates, 1);
+    mode = 'healthy';
     assert.equal(await ec.fetchLive({ force: true }), true);
-    assert.equal(chErrors.at(-1), null);
+    assert.equal(await ec.fetchDetails(), true);
+    assert.equal(errors.details, null);
+    assert.equal(detailsUpdates, 2);
+    assert.equal(errors.live, null);
+    assert.equal(deriveUpsPanelModel(sample, Boolean(errors.live)).policyText, '已开启');
     ec.stop();
+  });
+
+  it('observes UPS changes on the authenticated page while the regular live request fails', async () => {
+    const lastUps = { available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
+      sampledAtMs: 12000, sampleAgeMs: 3500 };
+    const live = { ok: true, sampledAtMs: 19000, ups: lastUps };
+    assert.equal(selectUpsReading(live, null, false, null).stale, true);
+    const restored = { sampledAtMs: 18000, ups: { ...lastUps, state: 'ADAPTER', sampledAtMs: 18000, sampleAgeMs: 0 } };
+    assert.deepEqual(selectUpsReading(live, restored, true, 12000), {
+      ups: restored.ups, sampledAtMs: 18000, sampleAgeMs: 0, stale: false,
+    });
+    assert.equal(selectUpsReading(live, restored, false, 18000).stale, true);
+    assert.equal(monitorSampleUrl('https://nas.example:18443'), 'https://nas.example:18443/api/ups-monitor/sample');
+    for (const origin of ['http://nas.example', 'https://owner:pw@nas.example', 'https://nas.example/login?x=1']) {
+      assert.throws(() => monitorSampleUrl(origin));
+    }
+    const polls: Array<{ url: string; finish: (r: Response) => void; signal: AbortSignal }> = [];
+    const readings: Array<[string | null, number | null | undefined]> = [];
+    const listeners = new Map<string, () => void>();
+    const page = {
+      hidden: false,
+      addEventListener: (type: string, fn: () => void) => listeners.set(type, fn),
+      removeEventListener: (type: string) => listeners.delete(type),
+    };
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager', sessionToken: 'test-session', csrfToken: '',
+      documentLike: page,
+      fetchImpl: (async (url: string, init: RequestInit) => {
+        if (!url.includes('/api/ups/watch')) return fakeRes({ code: 1011 });
+        assert.equal(new Headers(init.headers).get('X-DeviceManager-Session'), 'test-session');
+        assert.equal(init.credentials, 'same-origin');
+        return new Promise<Response>((finish) => polls.push({ url, finish, signal: init.signal! }));
+      }) as typeof fetch,
+      onLiveUpdate: () => assert.fail('The vendor reply is not a device snapshot'),
+      onDetailsUpdate: () => {}, onToast: () => {},
+      onUpsObservation: (s) => { if (s) readings.push([s.ups.state, s.ups.timer?.remainingSec]); },
+    });
+    try {
+      ctrl.start();
+      const samples = [
+        { mode: '', state: 'ADAPTER', remaining: null },
+        { mode: '?mode=ADAPTER', state: 'UPS', remaining: 300 },
+        { mode: '?mode=UPS', state: 'UPS', remaining: 299 },
+        { mode: '?mode=UPS', state: 'ADAPTER', remaining: null },
+      ];
+      for (const [index, sample] of samples.entries()) {
+        assert.equal(polls[index].url, `/plugin/10001/devicemanager/api/ups/watch${sample.mode}`);
+        polls[index].finish(fakeRes({
+          ok: true, sampledAtMs: 1000 * (index + 1),
+          ups: { state: sample.state, policyEnabled: true, timer: { active: sample.remaining !== null, remainingSec: sample.remaining } },
+        }));
+        await new Promise<void>((done) => setImmediate(() => setTimeout(done, 0)));
+      }
+      assert.deepEqual(readings, [['ADAPTER', null], ['UPS', 300], ['UPS', 299], ['ADAPTER', null]]);
+      page.hidden = true;
+      listeners.get('visibilitychange')!();
+      assert.equal(polls.at(-1)!.signal.aborted, true);
+    } finally {
+      ctrl.stop();
+    }
   });
 
   it('isolates ShadowRoot metas and renders loading/empty/partial-UCI/sensor-fallback markup safely', () => {
@@ -524,7 +649,7 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
           cpu: { percent: Number.NaN, cores: 4 },
           memory: { available: true, percent: Number.POSITIVE_INFINITY, usedBytes: 1024, totalBytes: 2048 },
           storage: { percent: Number.NaN, usedBytes: 1024, freeBytes: 3072, totalBytes: 4096 },
-          ups: { available: true, state: null, health: 'HEALTH', policyEnabled: false, shutdownAfterSec: 300 },
+          ups: { available: true, state: null, health: 'HEALTH', connected: null, devicePower: 'wake', policyEnabled: false, shutdownAfterSec: 300 },
           sensors: { temperatures: [{ id: 't0', label: 'Core 0', celsius: 42 }, { id: 't1', label: 'acpi', celsius: 52 }], fans: [{ id: 'f1', label: 'Fan', rpm: 1200 }], summary: { maxCelsius: null, avgCelsius: null } },
         },
         initialDetails: null,
@@ -532,6 +657,13 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     }));
     assert.match(htmlLoading, /正在读取物理磁盘 SMART 状态…/);
     assert.match(htmlLoading, /UPS 状态未完整确认/);
+    assert.match(htmlLoading, /NAS 供电来源<\/span><strong[^>]*>未知/);
+    assert.match(htmlLoading, /外接 UPS 连接<\/span><strong[^>]*>未知/);
+    assert.match(htmlLoading, /外接 UPS 健康<\/span><strong[^>]*>未知/);
+    assert.match(htmlLoading, /NAS 工作模式 · 唤醒模式/);
+    const noLive = renderToStaticMarkup(React.createElement(DeviceManagerApp, { context: {} }));
+    assert.match(noLive, /设备管家关机策略 · 未知/);
+    assert.doesNotMatch(noLive, /id="upsPolicyToggle"|市电适配器供电/);
     assert.match(htmlLoading, /52\.0°C/);
     assert.match(htmlLoading, /47\.0°C/);
     assert.doesNotMatch(htmlLoading, /NaN|Infinity/);

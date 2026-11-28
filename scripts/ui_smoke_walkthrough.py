@@ -117,16 +117,45 @@ def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, str]:
     return HubInstaller(catalog_dir=catalog_dir, public_key=pub_pem, user_id="u10001", root=nas_root, execute_system=False), "ui-smoke-admin-secret-token"
 
 
+class WalkthroughUps:
+    def __init__(self) -> None:
+        self.on_battery = False
+        self.policy_enabled = True
+
+    def snapshot(self) -> dict[str, Any]:
+        active = self.on_battery and self.policy_enabled
+        return {
+            "sampledAtMs": int(time.time() * 1000), "sampleAgeMs": 0,
+            "available": True, "state": "UPS" if self.on_battery else "ADAPTER", "health": "HEALTH",
+            "connected": True, "devicePower": "sleep" if self.on_battery else "wake",
+            "policyEnabled": self.policy_enabled, "shutdownAfterSec": 300,
+            "timer": {"active": active, "elapsedSec": 118 if active else 0, "remainingSec": 182 if active else None,
+                      "startedAt": int(time.time()) - 118 if active else None, "bootId": "rp05-boot-01"},
+        }
+
+    def watch(self, mode: str | None) -> dict[str, Any]:
+        if mode == self.snapshot()["state"]:
+            time.sleep(1)
+        ups = self.snapshot()
+        return {"ok": True, "sampledAtMs": ups["sampledAtMs"], "ups": ups}
+
+    def set_policy(self, enabled: bool, **_kw: Any) -> dict[str, Any]:
+        self.policy_enabled = enabled
+        return {**self.snapshot(), "applied": True}
+
+
 class MockDeviceMonitorBackend:
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, ups_pairing: Any) -> None:
         self.state_dir = state_dir
         state_dir.mkdir(parents=True, exist_ok=True)
-        self.emergency_ups, self.policy_enabled, self.high_pressure = False, True, False
+        self.ups = WalkthroughUps()
+        self.ups_pairing = ups_pairing
+        self.high_pressure = False
         now_ms = int(time.time() * 1000)
         self.points = [{"at": now_ms - (59 - i) * 60_000, "cpuPercent": round(18.0 + (i % 12) * 3.8, 1), "memoryPercent": round(46.5 + (i % 9) * 1.7, 1), "storagePercent": 78.9, "maxTempCelsius": round(47.0 + (i % 8) * 1.4, 1), "networkBps": 16_700_000 + i * 430_000, "diskIoBps": 47_500_000 if i % 5 == 0 else 1_840_000} for i in range(60)]
 
     def get_live_snapshot(self) -> dict[str, Any]:
-        ups = {"available": True, "state": "UPS" if self.emergency_ups else "ADAPTER", "health": "HEALTH", "policyEnabled": self.policy_enabled, "shutdownAfterSec": 300, "timer": {"active": bool(self.emergency_ups and self.policy_enabled), "elapsedSec": 118 if (self.emergency_ups and self.policy_enabled) else 0, "remainingSec": 182 if (self.emergency_ups and self.policy_enabled) else None, "startedAt": "14:26:08" if self.emergency_ups else None, "bootId": "rp05-boot-01"}}
+        ups = self.ups.snapshot()
         cpu_pct = 93.4 if self.high_pressure else 26.4
         mem_pct = 81.2 if self.high_pressure else 47.3
         sto_pct = 92.6 if self.high_pressure else 78.9
@@ -154,11 +183,6 @@ class MockDeviceMonitorBackend:
                 {"id": "7c11dead0034", "name": "qbittorrent-nox", "image": "linuxserver/qbittorrent:4.6.5", "state": "exited", "status": "Exited (0) 5h ago", "ports": "", "system": False, "stats": None},
             ]},
         }
-
-    def set_ups_policy(self, enabled: bool, **_kw: Any) -> dict[str, Any]:
-        self.policy_enabled = bool(enabled)
-        return {"ok": True, "applied": True, "ups": self.get_live_snapshot()["ups"]}
-
 
 class WalkthroughDownloadDriver:
     def __init__(self) -> None:
@@ -444,7 +468,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         kw_proxy = {"user_id": "u10001", "admin_users": {"u10001", "10001"}, "dev": False, "trusted_proxy": True, "proxy_token": proxy_tok, "require_account_header": True}
         hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret=admin_token, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app")
         hub_lan = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret=admin_token, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=False, state_dir=root / "h_lan")
-        dm_b = MockDeviceMonitorBackend(root / "dm_st")
+        dm_b = MockDeviceMonitorBackend(root / "dm_st", dm_mod.UpsMonitorPairing(root / "dm_st"))
         dm_srv = dm_mod.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=dm_b, ui_dir=REPO_ROOT / "adapters" / "devicemanager" / "ui", **kw_proxy)
 
         finish_pull = threading.Event()
@@ -543,7 +567,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         )
         pcb_b.create_job(device_id=exch_doc["deviceId"], source_id="src-studio", nas_target_path="/nas/pool0/u10001/data/WorkArchive", schedule="6h")
         pcb_srv = PcBackupHTTPServer(("127.0.0.1", 0), backend=pcb_b, ui_dir=REPO_ROOT / "adapters" / "pcbackup" / "ui", lan_tls_cert_sha256="b" * 64, **kw_proxy)
-        wd_b = WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=lambda _b, a, **_k: (0, json.dumps([{"Name": "Backup", "IsDir": True}]), ""))
+        finish_webdav_copy = threading.Event()
+
+        def walkthrough_rclone(_binary, args, **_kwargs):
+            if args[0] == "copy":
+                return (0 if finish_webdav_copy.wait(timeout=15) else 1), "", ""
+            return 0, json.dumps([{"Name": "Backup", "IsDir": True}]), ""
+
+        wd_b = WebdavBackend(state_dir=root / "wd_s", pool_mount=pool_mount, owner_id="u10001", rclone_runner=walkthrough_rclone)
         wd_c = wd_b.upsert_connection(name="家庭备份盘", url="http://192.168.31.200:5005/dav", username="admin", password="pw")
         wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
         wd_srv = WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
@@ -681,7 +712,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('hg-uninstall-trigger-dockerctl')?.click()"); time.sleep(0.2)
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()
 
-            dm_b.emergency_ups = False
+            dm_b.ups.on_battery = False
             cdp.eval_js("document.querySelector('.hg-plugin-card[data-plugin-id=\"devicemanager\"] .hg-btn-open-main')?.click()")
             wait_u("Boolean(document.getElementById('managedPluginView')?.shadowRoot?.querySelector('#drivesList')?.textContent.includes('WDC'))")
             set_theme("light")
@@ -695,11 +726,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             popover_dismissed_ok = bool(cdp.eval_js("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-popover'))"))
             chart_popover_ok = bool(popover_shown_ok and popover_dismissed_ok)
 
-            dm_b.emergency_ups = True
+            dm_b.ups.on_battery = True
             cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()"); time.sleep(0.3)
             set_theme("dark")
             snap("04_pc_app_shadow_dm_ups_emergency_dark", "pc_xiaomi_app", full=True)
-            dm_b.emergency_ups = False
+            dm_b.ups.on_battery = False
             dm_b.high_pressure = True
             set_theme("light")
             cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('refreshBtn')?.click()")
@@ -707,7 +738,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             snap("04a_pc_app_shadow_dm_high_usage_light", "pc_xiaomi_app", full=True)
             high_pressure_copy_ok = bool(cdp.eval_js("(()=>{const sr=document.getElementById('managedPluginView')?.shadowRoot;if(!sr)return false;const cpu=sr.querySelector('#cpuBar')?.closest('.hg-dm-metric-card')?.textContent||'';const mem=sr.querySelector('#memBar')?.closest('.hg-dm-metric-card')?.textContent||'';const sto=sr.querySelector('#storageBar')?.closest('.hg-dm-metric-card')?.textContent||'';return cpu.includes('高负载告警') && mem.includes('内存占用偏高') && sto.includes('存储空间告急') && !sto.includes('高负载告警');})()"))
             dm_b.high_pressure = False
-            dm_b.emergency_ups = True
+            dm_b.ups.on_battery = True
             cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.getElementById('returnToMarket')?.click()")
             wait_u("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 5.0)
 
@@ -830,6 +861,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('[data-testid=\"webdav-conn-save-btn\"]')?.click()")
             wd_edit_saved_ok = wait_u("""Boolean(!document.querySelector('[data-testid="webdav-conn-modal"]') && (document.body.innerText||'').includes('家庭备份盘-已编辑') && document.querySelector('[data-testid^="webdav-task-row-"]'))""", 6.0)
             webdav_edit_conn_ok = bool(wd_edit_modal_ok and wd_edit_saved_ok)
+            cdp.eval_js("""document.querySelector('[data-testid^="webdav-run-task-"]').click()""")
+            wd_running = wait_u("""document.querySelector('[data-testid^="webdav-run-task-"]')?.textContent.includes('同步中')""", 6.0)
+            finish_webdav_copy.set()
+            wd_finished = wait_u("""(() => {
+                const row = document.querySelector('[data-testid^="webdav-task-row-"]');
+                return row?.textContent.includes('刚刚完成') && !row.querySelector('[data-testid^="webdav-delete-task-"]').disabled;
+            })()""", 10.0)
+            webdav_auto_completion_ok = bool(wd_running and wd_finished)
 
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             wait_u("Boolean(document.querySelector('[data-testid^=\"download-task-error-\"]'))", 6.0)
@@ -908,6 +947,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "noWaitingRateCopyVerified": no_waiting_rate_copy_ok,
                 "dockerVolumesNetworksVerified": docker_volumes_networks_ok,
                 "webdavEditConnVerified": webdav_edit_conn_ok,
+                "webdavAutoCompletionVerified": webdav_auto_completion_ok,
                 "downloadErrorStateVerified": download_error_state_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
@@ -954,6 +994,7 @@ def main() -> int:
         "noWaitingRateCopyVerified": summary["noWaitingRateCopyVerified"],
         "dockerVolumesNetworksVerified": summary["dockerVolumesNetworksVerified"],
         "webdavEditConnVerified": summary["webdavEditConnVerified"],
+        "webdavAutoCompletionVerified": summary["webdavAutoCompletionVerified"],
         "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
@@ -983,6 +1024,7 @@ def main() -> int:
         summary["noWaitingRateCopyVerified"],
         summary["dockerVolumesNetworksVerified"],
         summary["webdavEditConnVerified"],
+        summary["webdavAutoCompletionVerified"],
         summary["downloadErrorStateVerified"],
     )
     if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):

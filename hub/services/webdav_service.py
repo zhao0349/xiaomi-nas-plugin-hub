@@ -292,6 +292,7 @@ def _default_rclone_runner(
     username: str,
     password: str,
     timeout_sec: float = 60.0,
+    download_data_root: Path | None = None,
     stop_event: threading.Event | None = None,
     active_procs: set[Any] | None = None,
     active_procs_lock: threading.Lock | None = None,
@@ -363,6 +364,9 @@ def _default_rclone_runner(
             "encoding": "utf-8",
             "errors": "replace",
         }
+        if download_data_root is not None and os.name == "posix":
+            # The SMB owner can read new files and traverse new directories via the pool group.
+            popen_kwargs.update(group=download_data_root.stat().st_gid, umask=0o007)
         if active_procs_lock is not None:
             with active_procs_lock:
                 if stop_event is not None and stop_event.is_set():
@@ -1630,6 +1634,8 @@ class WebdavBackend:
                 "timeout_sec": self.stall_timeout_sec,
             }
             if self.rclone_runner is _default_rclone_runner:
+                if direction == "download":
+                    runner_kwargs["download_data_root"] = self.sandbox.data_root
                 runner_kwargs["stop_event"] = self._stop_event
                 runner_kwargs["active_procs"] = self._active_procs
                 runner_kwargs["active_procs_lock"] = self._active_procs_lock

@@ -40,7 +40,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 try:
     import grp
@@ -48,13 +48,15 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.6"
+PLUGIN_VERSION = "1.0.0-hub.10"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
 DEFAULT_SOCKET_GROUP = "www-data"
 UPS_SHUTDOWN_AFTER_SEC = 300
 UPS_RETRY_THROTTLE_SEC = 30
+UPS_SUPPLY_MODES = ("ADAPTER", "UPS", "DISABLE")
+UPS_TICKET_TTL_SECONDS = 15 * 60
 PHYSICAL_DISK_RE = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+)$")
 VIRTUAL_IFACE_PREFIXES = ("lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg")
 
@@ -718,6 +720,7 @@ class UpsMonitor:
         self.retry_throttle_sec = retry_throttle_sec
 
         self._lock = threading.Lock()
+        self._sample_ready = threading.Condition(self._lock)
         self._tick_lock = threading.Lock()
         self._boot_id = self.boot_id_reader()
         self._policy_enabled = self._load_policy()
@@ -726,7 +729,9 @@ class UpsMonitor:
         self._last_shutdown_attempt: float | None = None
         self._last_state: str | None = None
         self._last_health: str | None = None
-        self._uci_probed = False
+        self._device_power: str | None = None
+        self._sampled_at_ms: int | None = None
+        self._sample_boottime = 0.0
         self._client_seqs: dict[str, int] = {}
         self._load_timer()
 
@@ -815,12 +820,25 @@ class UpsMonitor:
         self._last_shutdown_attempt = None
         self._unlink_timer_file()
 
-    def read_uci_ups(self) -> tuple[str | None, str | None]:
-        rc_state, out_state, _ = self.cmd_runner(["uci", "-q", "get", "system.ups.state"], 2.0)
-        rc_health, out_health, _ = self.cmd_runner(["uci", "-q", "get", "system.ups.health"], 2.0)
-        state = out_state.strip().upper() if rc_state == 0 and out_state.strip() else None
-        health = out_health.strip().upper() if rc_health == 0 and out_health.strip() else None
-        return state, health
+    def read_uci_ups(self) -> tuple[str | None, str | None, str | None]:
+        def read(key: str) -> str:
+            rc, out, _ = self.cmd_runner(["uci", "-q", "get", key], 2.0)
+            return out.strip() if rc == 0 else ""
+
+        state = read("system.ups.state").upper()
+        health = read("system.ups.health").upper()
+        device_power = read("system.device.power").lower()
+        return state or None, health or None, device_power if device_power in ("wake", "sleep") else None
+
+    def _record_sample_locked(
+        self, state: str | None, health: str | None, device_power: str | None, sampled_bt: float
+    ) -> None:
+        self._last_state = state
+        self._last_health = health
+        self._device_power = device_power
+        self._sample_boottime = sampled_bt
+        self._sampled_at_ms = int(self.wall_clock() * 1000)
+        self._sample_ready.notify_all()
 
     def set_policy(
         self,
@@ -864,14 +882,12 @@ class UpsMonitor:
 
     def tick(self) -> dict[str, Any]:
         with self._tick_lock:
-            state, health = self.read_uci_ups()
+            state, health, device_power = self.read_uci_ups()
             now_bt = self.clock()
             should_shutdown = False
 
             with self._lock:
-                self._uci_probed = True
-                self._last_state = state
-                self._last_health = health
+                self._record_sample_locked(state, health, device_power, now_bt)
                 if not self._policy_enabled or state != "UPS":
                     if self._started_boottime is not None:
                         self._reset_timer_locked()
@@ -892,13 +908,11 @@ class UpsMonitor:
                 snap = self._format_snapshot_locked(now_bt)
 
             if should_shutdown:
-                confirm_state, confirm_health = self.read_uci_ups()
+                confirm_state, confirm_health, confirm_power = self.read_uci_ups()
                 confirm_bt = self.clock()
                 do_exec = False
                 with self._lock:
-                    self._uci_probed = True
-                    self._last_state = confirm_state
-                    self._last_health = confirm_health
+                    self._record_sample_locked(confirm_state, confirm_health, confirm_power, confirm_bt)
                     if not self._policy_enabled or confirm_state != "UPS":
                         self._reset_timer_locked()
                         return self._format_snapshot_locked(confirm_bt)
@@ -922,6 +936,8 @@ class UpsMonitor:
 
     def _format_snapshot_locked(self, now_bt: float) -> dict[str, Any]:
         available = bool(self._last_state or self._last_health)
+        # The firmware may initialize HEALTH even with no UPS connected.
+        connected = {"ADAPTER": True, "UPS": True, "DISABLE": False}.get(self._last_state or "")
         if self._started_boottime is None or not self._policy_enabled or self._last_state != "UPS":
             timer = {
                 "active": False,
@@ -931,7 +947,7 @@ class UpsMonitor:
                 "bootId": self._boot_id,
             }
         else:
-            elapsed = max(0, int(now_bt - self._started_boottime))
+            elapsed = max(0, int(self._sample_boottime - self._started_boottime))
             timer = {
                 "active": True,
                 "elapsedSec": elapsed,
@@ -940,27 +956,117 @@ class UpsMonitor:
                 "bootId": self._boot_id,
             }
         return {
+            "sampledAtMs": self._sampled_at_ms,
+            "sampleAgeMs": max(0, int((now_bt - self._sample_boottime) * 1000)) if self._sampled_at_ms is not None else None,
             "available": available,
             "state": self._last_state,
             "health": self._last_health,
+            "connected": connected,
+            "devicePower": self._device_power,
             "policyEnabled": self._policy_enabled,
             "shutdownAfterSec": self.shutdown_after_sec,
             "timer": timer,
         }
 
-    def snapshot(self) -> dict[str, Any]:
+    def _ensure_first_sample(self) -> None:
         with self._lock:
-            need_probe = not self._uci_probed and self._last_state is None and self._last_health is None
-        if need_probe:
-            state, health = self.read_uci_ups()
-            with self._lock:
-                if not self._uci_probed:
-                    self._uci_probed = True
-                    if self._last_state is None and self._last_health is None:
-                        self._last_state = state
-                        self._last_health = health
+            if self._sampled_at_ms is not None:
+                return
+        state, health, device_power = self.read_uci_ups()
+        with self._lock:
+            if self._sampled_at_ms is None:
+                self._record_sample_locked(state, health, device_power, self.clock())
+
+    def snapshot(self) -> dict[str, Any]:
+        self._ensure_first_sample()
         with self._lock:
             return self._format_snapshot_locked(self.clock())
+
+    def watch(self, previous_mode: str | None, timeout_sec: float = 15.0) -> dict[str, Any]:
+        """Return a confirmed UPS sample on supply change or the next battery tick."""
+        self._ensure_first_sample()
+        with self._sample_ready:
+            initial_bt = self._sample_boottime
+
+            def ready() -> bool:
+                mode = self._last_state if self._last_state in UPS_SUPPLY_MODES else "UNKNOWN"
+                return mode != previous_mode or (mode == "UPS" and self._sample_boottime != initial_bt)
+
+            self._sample_ready.wait_for(ready, timeout=timeout_sec)
+            return {
+                "ok": True, "sampledAtMs": self._sampled_at_ms,
+                "ups": self._format_snapshot_locked(self.clock()),
+            }
+
+
+class UpsMonitorPairing:
+    """One LAN-owner-approved Windows installation, with read-only, expiring tickets."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.path = state_dir / "ups-monitor-pairing.json"
+
+    @staticmethod
+    def origin_for_host(host: str) -> str:
+        # This exact HTTPS origin will also appear in the plugin's connect-src policy.
+        if not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?", host):
+            raise ValueError("无效的局域网 HTTPS 地址")
+        origin = "https://" + host
+        if urlparse(origin).port == 0:
+            raise ValueError("无效的局域网 HTTPS 端口")
+        return origin
+
+    def _read(self) -> dict[str, str] | None:
+        try:
+            data = json.loads(_read_regular_file_bytes(self.path, max_bytes=2048).decode("utf-8"))
+            if (
+                isinstance(data, dict)
+                and re.fullmatch(r"[a-f0-9]{32}", data["clientId"])
+                and re.fullmatch(r"[a-f0-9]{64}", data["secret"])
+                and isinstance(data["origin"], str)
+                and data["origin"] == self.origin_for_host(urlparse(data["origin"]).netloc)
+            ):
+                return data
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def status(self) -> dict[str, Any]:
+        binding = self._read()
+        if not binding:
+            return {"ok": True, "paired": False}
+        return {"ok": True, "paired": True, "origin": binding["origin"], "clientId": binding["clientId"]}
+
+    def configure(self, body: Any, host: str) -> dict[str, Any]:
+        if body == {"action": "revoke"}:
+            self.path.unlink(missing_ok=True)
+            return {"ok": True, "paired": False}
+        if not isinstance(body, dict) or set(body) != {"action", "clientId"} or body["action"] != "authorize":
+            raise ValueError("无效的 UPS 配对操作")
+        client_id = body["clientId"]
+        if not isinstance(client_id, str) or not re.fullmatch(r"[a-f0-9]{32}", client_id):
+            raise ValueError("无效的 Windows 配对标识")
+        origin = self.origin_for_host(host)
+        _atomic_write_json(self.path, {"origin": origin, "clientId": client_id, "secret": secrets.token_hex(32)})
+        return {"ok": True, "paired": True, "origin": origin, "clientId": client_id}
+
+    @staticmethod
+    def _signature(binding: dict[str, str], expires: int) -> str:
+        return hmac.new(bytes.fromhex(binding["secret"]), f"ups-read:{expires}".encode("ascii"), hashlib.sha256).hexdigest()
+
+    def issue_ticket(self, client_id: str) -> dict[str, Any] | None:
+        binding = self._read()
+        if not binding or client_id != binding["clientId"]:
+            return None
+        expires = int(time.time()) + UPS_TICKET_TTL_SECONDS
+        key = f"{expires}.{self._signature(binding, expires)}"
+        return {"ok": True, "origin": binding["origin"], "key": key, "expiresAt": expires}
+
+    def accepts_ticket(self, key: str) -> bool:
+        match = re.fullmatch(r"([0-9]{1,12})\.([0-9a-f]{64})", key)
+        if not match or int(match[1]) <= time.time():
+            return False
+        binding = self._read()
+        return bool(binding and hmac.compare_digest(match[2], self._signature(binding, int(match[1]))))
 
 
 class DeviceMonitorBackend:
@@ -986,6 +1092,7 @@ class DeviceMonitorBackend:
         max_history_points: int = 1440,
     ) -> None:
         self.state_dir = state_dir
+        self.ups_pairing = UpsMonitorPairing(state_dir)
         self.proc_root = proc_root
         self.sys_root = sys_root
         self.pool_mount = pool_mount
@@ -2113,9 +2220,14 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
+        connect_src = "'self'"
+        if content_type.startswith("text/html") and self._current_channel() == "app_proxy":
+            pairing = self.dm_server.backend.ups_pairing.status()
+            if pairing["paired"]:
+                connect_src += " " + pairing["origin"]
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+            f"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src {connect_src}; base-uri 'none'; form-action 'self'",
         )
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
@@ -2254,6 +2366,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             return None
         return {
             "token": token,
+            "channel": channel,
             "csrf": self._sign(f"csrf:{token}"),
             "expires": expires,
         }
@@ -2582,10 +2695,43 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if sub_path in ("/", "/index.html"):
                 self._serve_index(base_prefix)
                 return
+            if self.path == "/internal/ups-monitor/sample" and self.dm_server.is_unix_socket:
+                keys = self._header_values("X-UPS-Monitor-Key")
+                if len(keys) != 1 or not self.dm_server.backend.ups_pairing.accepts_ticket(keys[0]):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "errorCode": "UPS_TICKET_INVALID"})
+                    return
+                self._send_json(HTTPStatus.OK, self.dm_server.backend.ups.watch(None))
+                return
+            if sub_path in ("/api/ups/pairing", "/api/ups/monitor-ticket"):
+                session = self._require_auth()
+                if not session:
+                    return
+                if sub_path == "/api/ups/pairing" and session["channel"] == "lan_panel":
+                    self._send_json(HTTPStatus.OK, self.dm_server.backend.ups_pairing.status())
+                    return
+                if sub_path == "/api/ups/monitor-ticket" and session["channel"] == "app_proxy":
+                    ids = parse_qs(parsed_raw.query).get("clientId", [])
+                    ticket = self.dm_server.backend.ups_pairing.issue_ticket(ids[0]) if len(ids) == 1 else None
+                    if ticket:
+                        self._send_json(HTTPStatus.OK, ticket)
+                        return
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "UPS_MONITOR_NOT_PAIRED"})
+                    return
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "当前入口不支持此操作"})
+                return
             if sub_path == "/api/live":
                 if not self._require_auth(mutate=False):
                     return
                 self._send_json(HTTPStatus.OK, self.dm_server.backend.get_live_snapshot())
+                return
+            if sub_path == "/api/ups/watch":
+                if not self._require_auth(mutate=False):
+                    return
+                modes = parse_qs(parsed_raw.query, keep_blank_values=True).get("mode", [])
+                if modes and (len(modes) != 1 or modes[0] not in (*UPS_SUPPLY_MODES, "UNKNOWN")):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的供电模式"})
+                    return
+                self._send_json(HTTPStatus.OK, self.dm_server.backend.ups.watch(modes[0] if modes else None))
                 return
             if sub_path == "/api/details":
                 if not self._require_auth(mutate=False):
@@ -2642,12 +2788,16 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             _base_prefix, sub_path = normalize_plugin_route(self.path)
-            if sub_path != "/api/ups/policy":
+            if sub_path not in ("/api/ups/policy", "/api/ups/pairing"):
                 self._drain_small_request_body()
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
             sess = self._require_auth(mutate=True)
             if not sess:
+                return
+            if sub_path == "/api/ups/pairing" and sess["channel"] != "lan_panel":
+                self._drain_small_request_body()
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "请通过局域网管理面板修改配对"})
                 return
             try:
                 if self._header_values("Transfer-Encoding"):
@@ -2672,6 +2822,10 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     body = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, RecursionError) as exc:
                     raise ValueError("Invalid JSON request body") from exc
+                if sub_path == "/api/ups/pairing":
+                    result = self.dm_server.backend.ups_pairing.configure(body, self.headers.get("Host", ""))
+                    self._send_json(HTTPStatus.OK, result)
+                    return
                 if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
                     raise ValueError("Field 'enabled' must be a boolean")
                 unexpected_fields = set(body.keys()) - {"enabled", "clientSeq", "clientId"}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -88,6 +89,37 @@ def _patched_public_dns():
 
 
 class WebdavBackendTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file ownership and permissions")
+    def test_download_worker_creates_group_accessible_files_and_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data = pool / "u10001" / "data"
+            data.mkdir(parents=True)
+            if os.geteuid() == 0:
+                os.chown(data, -1, 65534)
+            worker = root / "copy-worker"
+            worker.write_text(
+                "#!/bin/sh\nset -eu\nfor dest do :; done\n"
+                'mkdir "$dest/album"\nprintf sample > "$dest/album/photo"\n',
+                encoding="utf-8",
+            )
+            worker.chmod(0o755)
+            with contextlib.closing(WebdavBackend(
+                state_dir=root / "state", pool_mount=pool, rclone_bin=str(worker), auto_start_scheduler=False,
+            )) as backend:
+                conn = backend.upsert_connection(name="test", url="https://93.184.216.34/dav")
+                task = backend.create_task(
+                    name="download", direction="download", connection_id=conn["id"],
+                    nas_path="/nas/pool0/u10001/data/Destination", remote_path="/source", schedule="manual",
+                )
+                result = backend._execute_task_sync(task["id"], raise_on_error=True)
+                self.assertTrue(result["task"]["serverConfirmedCompleted"])
+            album = data / "Destination" / "album"
+            photo = album / "photo"
+            self.assertEqual((album.stat().st_gid, album.stat().st_mode & 0o777), (data.stat().st_gid, 0o770))
+            self.assertEqual((photo.stat().st_gid, photo.stat().st_mode & 0o777), (data.stat().st_gid, 0o660))
+
     def test_zero_secret_echo_ssrf_nat64_origin_binding_and_rclone_sync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

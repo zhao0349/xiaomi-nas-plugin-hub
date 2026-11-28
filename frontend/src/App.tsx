@@ -19,6 +19,7 @@ import {
   buildPluginMutationPayload,
   filterCatalogPackages,
   formatHubOperationSuccessToast,
+  formatProjectionSuccessToast,
   formatInstalledTime,
   formatStorageBytes,
   formatUninstallSuccessToast,
@@ -162,9 +163,11 @@ const HubStoreScreen: React.FC = () => {
   const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
   const sessionHubOpIdsRef = useRef<Set<string>>(new Set());
   const prevActiveHubOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
-  const pendingHubOpMetaRef = useRef<Map<string, { pluginName: string; cleanMode?: PluginCleanMode }>>(
-    new Map(),
-  );
+  const pendingHubOpMetaRef = useRef(new Map<string, {
+    pluginName: string;
+    cleanMode?: PluginCleanMode;
+    projectionEnabled?: boolean;
+  }>());
   const catalogPackagesRef = useRef<CatalogPackage[]>(catalog.packages);
   catalogPackagesRef.current = catalog.packages;
 
@@ -648,6 +651,7 @@ const HubStoreScreen: React.FC = () => {
                   formatHubOperationSuccessToast(doneOp, {
                     pluginName: pendingMeta?.pluginName ?? catalogPkgName,
                     cleanMode: pendingMeta?.cleanMode,
+                    projectionEnabled: pendingMeta?.projectionEnabled,
                   }),
                 );
               } else {
@@ -794,7 +798,6 @@ const HubStoreScreen: React.FC = () => {
         const body = (await resp.json().catch(() => null)) as Record<string, unknown> & {
           ok?: boolean;
           accepted?: boolean;
-          nativeProjectionKey?: string | null;
           error?: string;
         } | null;
         if (resp.status === 401) {
@@ -813,16 +816,16 @@ const HubStoreScreen: React.FC = () => {
         if (resp.status === 202 || body.accepted) {
           const acceptedOp = extractActiveOperationFromPayload(body);
           if (acceptedOp) {
+            pendingHubOpMetaRef.current.set(acceptedOp.operationId, {
+              pluginName: pkg.name,
+              projectionEnabled: nextEnabled,
+            });
             recordIncomingHubOperation(acceptedOp);
           }
           showToast(`「${pkg.name}」原生入口更新已转入后台执行`);
           return;
         }
-        showToast(
-          nextEnabled
-            ? `已将「${pkg.name}」固定到小米原生应用列表（${body.nativeProjectionKey || `xmhub_${pkg.id}`}）`
-            : `已取消「${pkg.name}」的原生入口固定`,
-        );
+        showToast(formatProjectionSuccessToast(pkg.name, nextEnabled));
         await fetchCatalog(true);
       } catch (err) {
         showToast(err instanceof Error ? err.message : '更新原生入口状态失败');
@@ -1626,7 +1629,7 @@ const HubStoreScreen: React.FC = () => {
                     <span>原生入口投影</span>
                     <strong>
                       {info.nativeProjected
-                        ? `已固定（${info.nativeProjectionKey || `xmhub_${info.id}`}）`
+                        ? `已固定${info.nativeProjectionKey ? `（${info.nativeProjectionKey}）` : ''}`
                         : info.nativeProjectionAvailable
                           ? '未固定（可通过「···」菜单固定）'
                           : '未启用'}
