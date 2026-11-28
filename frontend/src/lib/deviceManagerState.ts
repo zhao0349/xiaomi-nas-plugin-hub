@@ -437,6 +437,7 @@ export interface UpsSnapshot {
 
 export type UpsCaseKind =
   | 'unavailable'
+  | 'last_sample'
   | 'disconnected'
   | 'normal_adapter'
   | 'unconfirmed_state'
@@ -463,8 +464,8 @@ export interface UpsPanelModel {
   toggleChecked: boolean | null;
 }
 
-export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUnavailable = false): UpsPanelModel {
-  if (!ups || liveUnavailable) {
+export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUnavailable = false, sampledAt?: string): UpsPanelModel {
+  if (!ups) {
     return {
       caseKind: 'unavailable', promotedToTop: false, tone: 'neutral',
       badgeLabel: liveUnavailable ? '数据非实时' : '等待实时采样',
@@ -508,6 +509,18 @@ export function deriveUpsPanelModel(ups: UpsSnapshot | null | undefined, liveUna
     toggleChecked: policyEnabled,
     countdownBar: null,
   };
+  if (liveUnavailable) {
+    const remaining = onBattery && policyEnabled && ups.timer?.active ? ups.timer.remainingSec : null;
+    return {
+      ...common, caseKind: 'last_sample', promotedToTop: onBattery || unhealthy, tone: 'warn',
+      badgeLabel: '数据非实时', headline: sampledAt ? `最后一次采样 · ${sampledAt}` : '最后一次采样',
+      description: remaining != null
+        ? `上次采样时，关机倒计时剩余 ${remaining} 秒。正在重连，当前剩余时间待确认。`
+        : '正在重连，下列状态来自上次成功采样。',
+      policyText: `上次${common.policyText}`, policyOffNotice: '连接恢复后可更改策略。',
+      toggleDisabled: true,
+    };
+  }
   if (!ups?.available) {
     return {
       ...common, caseKind: 'unavailable', promotedToTop: false, tone: 'neutral',

@@ -257,7 +257,14 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertTrue(battery["timer"]["active"])
             self.assertIs(battery["connected"], True)
             self.assertEqual(battery["devicePower"], "sleep")
+            # A request carrying the pre-outage mode gets the battery observation
+            # even if the change fell between two requests.
+            observed = ups.watch("ADAPTER")
+            self.assertEqual(observed["ups"], battery)
+            self.assertEqual(observed["sampledAtMs"], int(clock.wall() * 1000))
             clock.advance(180.0)
+            # Waiting without a new hardware tick must not manufacture a current countdown.
+            self.assertEqual(ups.watch("UPS", timeout_sec=0), observed)
             ups2 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
             self.assertEqual(ups2.tick()["timer"]["remainingSec"], 120)
 
@@ -268,8 +275,14 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 self.assertEqual((sample["state"], sample["health"], sample["connected"], sample["devicePower"]),
                                  (state, "HEALTH", connected, "wake"))
                 self.assertFalse(sample["timer"]["active"])
+            watched = []
+            waiter = threading.Thread(target=lambda: watched.append(ups2.watch("UNKNOWN")), daemon=True)
+            waiter.start()
             uci_values["system.ups.state"] = "UPS"
             ups2.tick()
+            waiter.join(2)
+            self.assertFalse(waiter.is_alive())
+            self.assertEqual(watched[0]["ups"]["timer"]["remainingSec"], 300)
             current_boot[0] = "boot-2"
             clock.boottime = 50.0
             ups3 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
@@ -371,6 +384,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
 
                 for bad_url, bad_hdrs, expected in (
                     (f"{base}/api/live", {}, 401),
+                    (f"{base}/api/ups/watch?mode=ADAPTER", {}, 401),
                     (f"{base}/index.html", {"X-Real-IP": "127.0.0.1"}, 401),
                     (f"{base}/index.html", {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10002.phone"}, 403),
                     (f"{base}/index.html", {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client,OU=guest"}, 403),
@@ -387,6 +401,12 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     self.assertIn("xiaomi_devicemanager_session=", r.headers.get("Set-Cookie", ""))
                 csrf_tok = re.search(r'<meta name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
                 sess_tok = re.search(r'<meta name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+
+                with open_url(Request(f"{base}/api/ups/watch", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r:
+                    observed = json.load(r)
+                    self.assertTrue(observed["ok"])
+                    self.assertIsInstance(observed["sampledAtMs"], int)
+                    self.assertEqual(observed["ups"], backend.ups.snapshot())
 
                 with open_url(Request(f"{base}/api/live", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r:
                     self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])

@@ -13,6 +13,7 @@ import {
   formatBytes,
   formatRateBps,
   formatUptimeZh,
+  formatWallClockTime,
   invalidateChannelInFlight,
   issueChannelRequest,
   shouldReportChannelError,
@@ -26,6 +27,7 @@ import {
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { InteractiveChart } from './components/InteractiveChart';
 import { ProgressBar } from './components/ProgressBar';
+import { UpsMonitorConnection } from './components/UpsMonitorConnection';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
 import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
 import { detectFrontendHostChannel } from './lib/navigation';
@@ -138,6 +140,11 @@ export interface DetailsSnapshotPayload {
 
 export type UpsPolicySyncState = 'idle' | 'submitting' | 'reconciling' | 'unconfirmed';
 
+interface UpsObservation {
+  sampledAtMs: number;
+  ups: UpsSnapshot;
+}
+
 export interface DeviceManagerMountContext {
   basePath?: string;
   session?: string;
@@ -173,6 +180,7 @@ export interface DeviceManagerRuntimeEnv {
     updater: (prev: LiveSnapshotPayload | null) => LiveSnapshotPayload | null,
   ) => void;
   onDetailsUpdate: (details: DetailsSnapshotPayload) => void;
+  onUpsObservation?: (sample: UpsObservation | null) => void;
   onToast: (message: string) => void;
   onPageHiddenChange?: (hidden: boolean) => void;
   onMutatingChange?: (mutating: boolean) => void;
@@ -359,6 +367,10 @@ export function createDeviceManagerRuntimeController(
     details: new Map<number, InFlightRequestControl>(),
   };
   let activePolicyControl: InFlightRequestControl | null = null;
+  let watchRequest: AbortController | null = null;
+  let watchDeadline: unknown = null;
+  let watchRetry: unknown = null;
+  let watchMode = '';
 
   const setPolicySync = (next: UpsPolicySyncState) => {
     if (policySyncState === next) {
@@ -381,6 +393,48 @@ export function createDeviceManagerRuntimeController(
       headers['X-CSRF-Token'] = env.csrfToken;
     }
     return headers;
+  };
+
+  const stopUpsWatch = () => {
+    if (watchDeadline !== null) clearTimeoutFn(watchDeadline);
+    watchDeadline = null;
+    if (watchRetry !== null) clearTimeoutFn(watchRetry);
+    watchRetry = null;
+    watchRequest?.abort();
+    watchRequest = null;
+    watchMode = '';
+  };
+
+  const watchUps = async (): Promise<void> => {
+    if (!active || doc?.hidden || watchRequest || !fetchFn || !env.onUpsObservation) return;
+    const request = new AbortController();
+    watchRequest = request;
+    watchDeadline = setTimeoutFn(() => request.abort(), 19000);
+    let nextPollMs = 2000;
+    try {
+      const path = watchMode ? `api/ups/watch?mode=${watchMode}` : 'api/ups/watch';
+      const response = await fetchFn(buildApiUrl(env.basePath, path, env.assetBase), {
+        credentials: 'same-origin', cache: 'no-store', headers: buildHeaders(), signal: request.signal,
+      });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (request.signal.aborted || data?.ok !== true || !Number.isFinite(data.sampledAtMs) || !data.ups) return;
+      env.onUpsObservation({ ups: data.ups, sampledAtMs: data.sampledAtMs });
+      watchMode = ['ADAPTER', 'UPS', 'DISABLE'].includes(data.ups.state) ? data.ups.state : 'UNKNOWN';
+      nextPollMs = 0; // The next request waits at the service for a change or a fresh battery tick.
+    } catch {
+      // Keep the last confirmed UPS observation while the regular polls and watch reconnect.
+    } finally {
+      if (watchRequest === request) {
+        clearTimeoutFn(watchDeadline);
+        watchDeadline = null;
+        watchRequest = null;
+        watchRetry = setTimeoutFn(() => {
+          watchRetry = null;
+          void watchUps();
+        }, nextPollMs);
+      }
+    }
   };
 
   const abortSingleControl = (control: InFlightRequestControl, expectedAbort: boolean) => {
@@ -638,10 +692,13 @@ export function createDeviceManagerRuntimeController(
       abortChannelInFlight('live', true);
       seqTracker = invalidateChannelInFlight(seqTracker, 'live');
       const updatedUps = result.body.ups;
+      stopUpsWatch();
+      env.onUpsObservation?.(null);
       env.onLiveUpdate((prev) =>
         prev ? { ...prev, ups: updatedUps } : { ok: true, ups: updatedUps },
       );
       setPolicySync('idle');
+      void watchUps();
       env.onToast(
         nextEnabled
           ? '已开启设备管家电池供电关机策略'
@@ -681,7 +738,10 @@ export function createDeviceManagerRuntimeController(
     }
     const hidden = Boolean(doc?.hidden);
     env.onPageHiddenChange?.(hidden);
-    if (!hidden) {
+    if (hidden) {
+      stopUpsWatch();
+    } else {
+      void watchUps();
       void fetchLive();
       void fetchDetails();
     }
@@ -704,6 +764,7 @@ export function createDeviceManagerRuntimeController(
     const hidden = Boolean(doc?.hidden);
     env.onPageHiddenChange?.(hidden);
     if (!hidden) {
+      void watchUps();
       void fetchLive();
       void fetchDetails();
     }
@@ -722,6 +783,7 @@ export function createDeviceManagerRuntimeController(
 
   const stop = () => {
     active = false;
+    stopUpsWatch();
     clearTimers();
     doc?.removeEventListener?.('visibilitychange', onVisibilityChange);
     abortChannelInFlight('live', true);
@@ -772,6 +834,11 @@ export const DeviceManagerWorkbench: React.FC<{
   const [details, setDetails] = useState<DetailsSnapshotPayload | null>(
     () => context?.initialDetails ?? null,
   );
+  const [observedUps, setObservedUps] = useState<UpsObservation | null>(null);
+  const [expiredUpsSample, setExpiredUpsSample] = useState<number | null>(null);
+  const acceptUpsReading = useCallback((next: UpsObservation | null) => {
+    setObservedUps((prev) => !next || !prev || next.sampledAtMs >= prev.sampledAtMs ? next : prev);
+  }, []);
   const [activeMetric, setActiveMetric] = useState<HistoryMetricKey>('cpuPercent');
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [upsMutating, setUpsMutating] = useState<boolean>(false);
@@ -844,6 +911,7 @@ export const DeviceManagerWorkbench: React.FC<{
       csrfToken,
       assetBase: context?.assetBase,
       onLiveUpdate: (updater) => setLive(updater),
+      onUpsObservation: acceptUpsReading,
       onDetailsUpdate: (nextDetails) => setDetails(nextDetails),
       onToast: showToast,
       onPageHiddenChange: setPageHidden,
@@ -859,7 +927,7 @@ export const DeviceManagerWorkbench: React.FC<{
         controllerRef.current = null;
       }
     };
-  }, [basePath, context?.assetBase, csrfToken, sessionToken, showToast]);
+  }, [basePath, context?.assetBase, csrfToken, sessionToken, showToast, acceptUpsReading]);
 
   const handleManualRefresh = useCallback(async () => {
     if (!controllerRef.current) {
@@ -883,7 +951,18 @@ export const DeviceManagerWorkbench: React.FC<{
     [upsMutating],
   );
 
-  const upsModel = useMemo(() => deriveUpsPanelModel(live?.ups, Boolean(liveError)), [live?.ups, liveError]);
+  const useWatchSample = observedUps && (!live?.ups || observedUps.sampledAtMs >= (live.sampledAtMs ?? 0));
+  const upsSample = useWatchSample ? observedUps.ups : live?.ups;
+  const upsSampleAt = useWatchSample ? observedUps.sampledAtMs : live?.sampledAtMs;
+  const upsTime = useWatchSample ? formatWallClockTime(observedUps.sampledAtMs, true) : live?.updatedAt;
+  useEffect(() => {
+    if (!upsSampleAt) return;
+    // The ordinary live poll runs every 2 seconds and the battery watch samples every second.
+    const timeout = window.setTimeout(() => setExpiredUpsSample(upsSampleAt), 3500);
+    return () => window.clearTimeout(timeout);
+  }, [upsSampleAt]);
+  const upsStale = Boolean(liveError && !useWatchSample) || (upsSampleAt != null && expiredUpsSample === upsSampleAt);
+  const upsModel = deriveUpsPanelModel(upsSample, upsStale, upsTime);
 
   const driveModels = useMemo(
     () => (details?.drives?.items ?? []).map(deriveSmartDriveModel),
@@ -1060,7 +1139,7 @@ export const DeviceManagerWorkbench: React.FC<{
           </div>
           <div id="upsTimerState" className="hg-ups-desc">
             {upsModel.description}
-            {liveError && basePath.startsWith('/plugin/') && '也可从局域网 Hub 打开设备管家查看实时读数。'}
+            {upsStale && basePath.startsWith('/plugin/') && '也可从局域网 Hub 打开设备管家查看实时读数。'}
           </div>
 
           <div id="upsDevicePower" className="hg-ups-desc">NAS 工作模式 · {upsModel.devicePowerText}</div>
@@ -1103,7 +1182,7 @@ export const DeviceManagerWorkbench: React.FC<{
                 type="checkbox"
                 className="hg-ups-checkbox"
                 checked={upsModel.toggleChecked}
-                disabled={upsModel.toggleDisabled || upsMutating}
+                disabled={upsModel.toggleDisabled || upsMutating || Boolean(liveError)}
                 onChange={(e) => void handleToggleUpsPolicy(e.target.checked)}
               />
               <span className="hg-ups-slider" aria-hidden="true" />
@@ -1336,6 +1415,12 @@ export const DeviceManagerWorkbench: React.FC<{
 
         {/* Normal State: Render UPS Panel BELOW overview grid when on AC Adapter and HEALTH */}
         {!upsModel.promotedToTop && renderUpsSection('normal')}
+        {(hostChannel === 'desktop_micro_app' || hostChannel === 'lan_browser') && (
+          <UpsMonitorConnection
+            desktop={hostChannel === 'desktop_micro_app'} apiRoot={buildApiUrl(basePath, 'api/ups', context?.assetBase)}
+            sessionToken={sessionToken} csrfToken={csrfToken} hidden={pageHidden} onReading={acceptUpsReading}
+          />
+        )}
 
         {/* 24-Hour Historical Trend Interactive Chart */}
         <section className="hg-dm-panel" aria-label="24 小时历史趋势">

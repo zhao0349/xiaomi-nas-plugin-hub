@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { monitorSampleUrl } from '../components/UpsMonitorConnection';
 import {
   acceptChannelResponse,
   canStartChannelPoll,
@@ -514,11 +515,26 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     assert.equal(await ec.fetchLive({ force: true }), false);
     await ec.fetchDetails();
     assert.equal(errors.live, '后端采样暂不可用');
-    const disconnected = deriveUpsPanelModel(sample, Boolean(errors.live));
-    assert.equal(disconnected.supplyText, '未知');
-    assert.equal(disconnected.policyText, '未知');
-    assert.equal(disconnected.toggleChecked, null);
+    const disconnected = deriveUpsPanelModel(sample, Boolean(errors.live), '18:14:59');
+    assert.equal(disconnected.supplyText, '市电适配器供电');
+    assert.equal(disconnected.connectionText, '已连接');
+    assert.equal(disconnected.healthText, '正常');
+    assert.equal(disconnected.policyText, '上次已开启');
+    assert.equal(disconnected.toggleDisabled, true);
+    assert.match(disconnected.headline, /最后一次采样.*18:14:59/);
     assert.equal(disconnected.badgeLabel, '数据非实时');
+    const lastBattery = deriveUpsPanelModel({
+      ...sample, state: 'UPS', devicePower: 'sleep',
+      timer: { active: true, elapsedSec: 79, remainingSec: 221, startedAt: 1000 },
+    }, true);
+    assert.equal(lastBattery.supplyText, 'UPS 电池供电');
+    assert.equal(lastBattery.devicePowerText, '存储休眠保护模式');
+    assert.match(lastBattery.description, /上次采样.*剩余 221 秒/);
+    assert.equal(lastBattery.countdownBar, null);
+    const noSample = deriveUpsPanelModel(null, true);
+    assert.equal(noSample.supplyText, '未知');
+    assert.equal(noSample.policyText, '未知');
+    assert.equal(noSample.toggleChecked, null);
     mode = 'gateway';
     assert.equal(await ec.fetchLive(), false);
     assert.equal(await ec.fetchDetails(), false);
@@ -534,6 +550,57 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     assert.equal(errors.live, null);
     assert.equal(deriveUpsPanelModel(sample, Boolean(errors.live)).policyText, '已开启');
     ec.stop();
+  });
+
+  it('observes UPS changes on the authenticated page while the regular live request fails', async () => {
+    assert.equal(monitorSampleUrl('https://nas.example:18443'), 'https://nas.example:18443/api/ups-monitor/sample');
+    for (const origin of ['http://nas.example', 'https://owner:pw@nas.example', 'https://nas.example/login?x=1']) {
+      assert.throws(() => monitorSampleUrl(origin));
+    }
+    const polls: Array<{ url: string; finish: (r: Response) => void; signal: AbortSignal }> = [];
+    const readings: Array<[string | null, number | null | undefined]> = [];
+    const listeners = new Map<string, () => void>();
+    const page = {
+      hidden: false,
+      addEventListener: (type: string, fn: () => void) => listeners.set(type, fn),
+      removeEventListener: (type: string) => listeners.delete(type),
+    };
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/plugin/10001/devicemanager', sessionToken: 'test-session', csrfToken: '',
+      documentLike: page,
+      fetchImpl: (async (url: string, init: RequestInit) => {
+        if (!url.includes('/api/ups/watch')) return fakeRes({ code: 1011 });
+        assert.equal(new Headers(init.headers).get('X-DeviceManager-Session'), 'test-session');
+        assert.equal(init.credentials, 'same-origin');
+        return new Promise<Response>((finish) => polls.push({ url, finish, signal: init.signal! }));
+      }) as typeof fetch,
+      onLiveUpdate: () => assert.fail('The vendor reply is not a device snapshot'),
+      onDetailsUpdate: () => {}, onToast: () => {},
+      onUpsObservation: (s) => { if (s) readings.push([s.ups.state, s.ups.timer?.remainingSec]); },
+    });
+    try {
+      ctrl.start();
+      const samples = [
+        { mode: '', state: 'ADAPTER', remaining: null },
+        { mode: '?mode=ADAPTER', state: 'UPS', remaining: 300 },
+        { mode: '?mode=UPS', state: 'UPS', remaining: 299 },
+        { mode: '?mode=UPS', state: 'ADAPTER', remaining: null },
+      ];
+      for (const [index, sample] of samples.entries()) {
+        assert.equal(polls[index].url, `/plugin/10001/devicemanager/api/ups/watch${sample.mode}`);
+        polls[index].finish(fakeRes({
+          ok: true, sampledAtMs: 1000 * (index + 1),
+          ups: { state: sample.state, policyEnabled: true, timer: { active: sample.remaining !== null, remainingSec: sample.remaining } },
+        }));
+        await new Promise<void>((done) => setImmediate(() => setTimeout(done, 0)));
+      }
+      assert.deepEqual(readings, [['ADAPTER', null], ['UPS', 300], ['UPS', 299], ['ADAPTER', null]]);
+      page.hidden = true;
+      listeners.get('visibilitychange')!();
+      assert.equal(polls.at(-1)!.signal.aborted, true);
+    } finally {
+      ctrl.stop();
+    }
   });
 
   it('isolates ShadowRoot metas and renders loading/empty/partial-UCI/sensor-fallback markup safely', () => {

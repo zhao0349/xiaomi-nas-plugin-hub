@@ -31,7 +31,7 @@ from .diagnostics import build_diagnostics_filename, collect_diagnostics
 from .installer import HubError, HubInstaller
 from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
-from .native_entry import MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, page_request
+from .native_entry import MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, UnixConnection, page_request
 from .security import (
     BoundedRevocationStore,
     LanAuthManager,
@@ -58,6 +58,7 @@ HUB_DIR = Path(__file__).resolve().parent
 WEB_DIR = HUB_DIR / "web"
 COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+UPS_MONITOR_SAMPLE_PATH = "/api/ups-monitor/sample"
 
 _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
     {
@@ -1057,6 +1058,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         path_parts = req_path.split("/", 3)
         app_id = path_parts[2] if len(path_parts) > 2 else ""
         subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
+        if app_id == "devicemanager" and subpath == "/api/ups/pairing" and self.hub_server.ssl_context is None:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_HTTPS_REQUIRED"})
+            return
 
         auth_vals = self._header_values("Authorization")
         if len(auth_vals) > 1:
@@ -1189,7 +1193,54 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_ups_monitor_sample(self) -> None:
+        # This separate LAN grant authorizes one read. Never forward browser
+        # credentials, an owner identity, a user-selected URL, or a method.
+        srv = self.hub_server
+        if srv.is_unix_socket or srv.health_only or srv.ssl_context is None or srv.trusted_proxy:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False})
+            return
+        origins = self._header_values("Origin")
+        if origins and origins not in (["null"], ["file://"]):
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "ORIGIN_FORBIDDEN"})
+            return
+        cors = {"Access-Control-Allow-Origin": origins[0], "Vary": "Origin"} if origins else {}
+        if self.command == "OPTIONS":
+            method = self._header_values("Access-Control-Request-Method")
+            requested = self._header_values("Access-Control-Request-Headers")
+            if not cors or method != ["GET"] or [v.strip().lower() for v in requested] != ["x-ups-monitor-key"]:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False})
+                return
+            cors.update({"Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "X-UPS-Monitor-Key",
+                         "Access-Control-Max-Age": "300"})
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                cors["Access-Control-Allow-Private-Network"] = "true"
+            self._send_bytes(HTTPStatus.NO_CONTENT, b"", "application/json", cors)
+            return
+        keys = self._header_values("X-UPS-Monitor-Key")
+        if len(keys) != 1 or not re.fullmatch(r"[0-9]{1,12}\.[0-9a-f]{64}", keys[0]):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "errorCode": "UPS_TICKET_INVALID"}, cors)
+            return
+        upstream = UnixConnection("localhost", timeout=4, socket_path=MANAGED_APP_BRIDGES["devicemanager"][1])
+        try:
+            upstream.request("GET", "/internal/ups-monitor/sample", headers={"X-UPS-Monitor-Key": keys[0]})
+            response = upstream.getresponse()
+            self._send_bytes(response.status, response.read(), "application/json; charset=utf-8", cors)
+        except (OSError, http.client.HTTPException):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "errorCode": "PLUGIN_UNAVAILABLE"}, cors)
+        finally:
+            upstream.close()
+
+    def do_OPTIONS(self) -> None:
+        if self.path == UPS_MONITOR_SAMPLE_PATH:
+            self._serve_ups_monitor_sample()
+        else:
+            self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('OPTIONS')")
+
     def do_GET(self) -> None:
+        if self.path == UPS_MONITOR_SAMPLE_PATH:
+            self._serve_ups_monitor_sample()
+            return
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,

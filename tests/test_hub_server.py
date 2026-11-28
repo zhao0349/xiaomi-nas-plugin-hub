@@ -131,7 +131,10 @@ def _installed_service(installer: HubInstaller, work: Path, pid: str):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         probe_port = reservation.getsockname()[1]
-    cmd[cmd.index("--port") + 1] = str(probe_port)
+    if "--port" in cmd:
+        cmd[cmd.index("--port") + 1] = str(probe_port)
+    else:
+        cmd.extend(["--port", str(probe_port)])
     cmd.extend(["--state-dir", str(work / pid / "state"), "--pool-mount", str(work / "pool")])
     if pid == "dockerctl":
         cmd.extend(["--compose-dir", str(work / pid / "compose")])
@@ -565,6 +568,69 @@ class HubServerTest(unittest.TestCase):
                     conn.close()
             finally:
                 tls_srv.shutdown(); tls_srv.server_close(); primary_srv.server_close()
+
+    @unittest.skipUnless(os.name == "posix", "installed Device Manager uses a Unix socket")
+    def test_paired_windows_ups_read_over_lan_https(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cert, key = work / "lan.pem", work / "lan.key"
+            ensure_lan_tls_certificate(cert, key, extra_sans=["IP:127.0.0.1"])
+            opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))))
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "nas", execute_system=False)
+            inst.install("devicemanager")
+            access = {"user_id": "u10001", "allowed_users": ["u10001"]}
+            inst.hub_root.mkdir(parents=True, exist_ok=True)
+            (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
+            native = "/plugin/u10001/pluginhub/apps/devicemanager/"
+            secret = "test-ups-lan-owner-password"
+            with _installed_service(inst, work, "devicemanager"), HubWebServer(
+                ("127.0.0.1", 0), inst, secret, trusted_proxy=False, ssl_context=create_lan_ssl_context(cert, key)
+            ) as market:
+                threading.Thread(target=market.serve_forever, daemon=True).start()
+                try:
+                    origin = f"https://127.0.0.1:{market.server_port}"
+                    sample = origin + "/api/ups-monitor/sample"
+                    api = origin + "/apps/devicemanager/api/ups/pairing"
+                    _, _, login = json_request(opener.open, origin + "/api/auth/login", {"userId": "u10001", "token": secret})
+                    cookie = login["Set-Cookie"].split(";", 1)[0]
+                    with opener.open(urllib.request.Request(origin + "/apps/devicemanager/index.html", headers={"Cookie": cookie})) as resp:
+                        cookie += "; " + resp.headers["Set-Cookie"].split(";", 1)[0]
+                        csrf = re.search(rb'name="csrf-token" content="([^"]+)"', resp.read())[1].decode()
+                    admin = {"Cookie": cookie, "X-CSRF-Token": csrf, "Origin": origin}
+                    identifier = "ab" * 16
+                    pair = {"action": "authorize", "clientId": identifier}
+                    self.assertFalse(json_request(opener.open, api, headers=admin)[1]["paired"])
+                    self.assertEqual(json_request(opener.open, api, pair, headers={"Cookie": cookie})[0], 403)
+                    self.assertEqual(json_request(opener.open, api, pair, headers=admin)[1]["origin"], origin)
+                    status, html_headers, html = page_request({"USER": "u10001", "REQUEST_URI": native + "index.html"},
+                                                               io.BytesIO(), access, inst.state_dir, nas_root=inst.root)
+                    self.assertEqual(status, 200)
+                    self.assertIn(origin, dict(html_headers)["Content-Security-Policy"])
+                    session = re.search(rb'name="session-token" content="([^"]+)"', html)[1].decode()
+                    def ticket(client_id):
+                        status, _, body = page_request({
+                            "USER": "u10001", "REQUEST_URI": native + "api/ups/monitor-ticket?clientId=" + client_id,
+                            "HTTP_X_DEVICEMANAGER_SESSION": session,
+                        }, io.BytesIO(), access, inst.state_dir, nas_root=inst.root)
+                        return status, json.loads(body)
+                    self.assertEqual(ticket("00" * 16)[0], 403)
+                    granted = ticket(identifier)[1]
+                    host = {"Origin": "null", "X-UPS-Monitor-Key": granted["key"]}
+                    preflight = {"Origin": "null", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-ups-monitor-key"}
+                    status, _, hints = json_request(opener.open, sample, headers=preflight, method="OPTIONS")
+                    self.assertEqual((status, hints.get("Access-Control-Allow-Origin")), (204, "null"))
+                    self.assertNotIn("Access-Control-Allow-Credentials", hints)
+                    self.assertEqual(json_request(opener.open, sample, headers=admin)[0], 403)
+                    status, observation, _ = json_request(opener.open, sample, headers=host)
+                    self.assertEqual((status, set(observation)), (200, {"ok", "sampledAtMs", "ups"}))
+                    self.assertEqual(json_request(opener.open, origin + "/api/catalog", headers=host)[0], 401)
+                    self.assertEqual(json_request(opener.open, api, pair, headers=admin)[0], 200)
+                    self.assertEqual(json_request(opener.open, sample, headers=host)[0], 401)
+                    host["X-UPS-Monitor-Key"] = ticket(identifier)[1]["key"]
+                    self.assertEqual(json_request(opener.open, api, {"action": "revoke"}, headers=admin)[0], 200)
+                    self.assertEqual(json_request(opener.open, sample, headers=host)[0], 401)
+                finally:
+                    market.shutdown()
 
     def test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
