@@ -7,19 +7,28 @@
     <radialGradient id="light" cx=".24" cy="0" r=".94">
       <stop stop-color="white" stop-opacity=".2"/><stop offset=".78" stop-color="white" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="face" x2=".55" y2="1">
-      <stop stop-color="#ffffff"/><stop offset=".55" stop-color="#ffffff"/><stop offset="1" stop-color="#b4d5ff"/>
+    <linearGradient id="roof" x2="1" y2=".6">
+      <stop stop-color="#f7fcff"/><stop offset="1" stop-color="#cee2ff"/>
+    </linearGradient>
+    <linearGradient id="face" x2=".35" y2="1">
+      <stop stop-color="#ffffff"/><stop offset="1" stop-color="#d0e2ff"/>
     </linearGradient>
     <linearGradient id="lower-face" x2=".35" y2="1">
-      <stop stop-color="#deebff"/><stop offset="1" stop-color="#9dbff1"/>
+      <stop stop-color="#c8deff"/><stop offset="1" stop-color="#9ebff1"/>
+    </linearGradient>
+    <linearGradient id="doors" x2=".9" y2="1">
+      <stop stop-color="#94b7ed"/><stop offset="1" stop-color="#668aca"/>
     </linearGradient>
     <g id="container">
-      <path d="m92 7 12-7v23q0 3-3 5l-9 5z" fill="#7e9fd9"/>
-      <rect x="22" y="6" width="71" height="26" rx="2.5"/>
-      <path d="M28 8h59" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
-      <path d="M33 13v12m12-12v12m12-12v12m12-12v12m12-12v12" fill="none" stroke="#7298cb" stroke-width="3" stroke-linecap="round"/>
-      <path d="M25 10h2m60 0h2M25 28h2m60 0h2" fill="none" stroke="#90abd6" stroke-width="2" stroke-linecap="round"/>
-      <path d="m98 10 1-1v13l-1 1" fill="none" stroke="#bad0f2" stroke-width="1.6" stroke-linecap="round"/>
+      <g transform="matrix(1 .25 0 1 22 40)">
+        <rect width="56" height="25"/>
+        <path d="M14 6v13m14-13v13m14-13v13" fill="none" stroke="#6b91c9" stroke-width="3.25" stroke-linecap="round"/>
+      </g>
+      <g transform="matrix(1 -.5 0 1 78 54)">
+        <rect width="28" height="25" fill="url(#doors)"/>
+        <path d="M14 3v19" fill="none" stroke="#6685bf" stroke-width="1.6"/>
+        <path d="M9 15h2m6 0h2" fill="none" stroke="#caddff" stroke-width="2" stroke-linecap="round"/>
+      </g>
     </g>
     <filter id="lift" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="3" stdDeviation="2.4" flood-color="#373896" flood-opacity=".42"/>
@@ -29,8 +38,11 @@
   <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#light)"/>
   <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
   <g filter="url(#lift)">
-    <use href="#container" x="1" y="59" fill="url(#lower-face)"/>
-    <path d="m23 39 10-6q1-1 4-1h68l-12 7z" fill="#dfedff"/>
-    <use href="#container" x="1" y="32" fill="url(#face)"/>
+    <path d="m22 40 28-14 56 14v50l-28 14-56-14z" fill="#859fd6"/>
+    <use href="#container" fill="url(#face)"/>
+    <use href="#container" y="25" fill="url(#lower-face)"/>
+    <path d="m22 40 28-14 56 14-28 14z" fill="url(#roof)"/>
+    <path d="m22 65 56 14 28-14" fill="none" stroke="#5e80bc" stroke-width="2" stroke-linejoin="round"/>
+    <path d="m23.5 41 53 13.25" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round"/>
   </g>
 </svg>

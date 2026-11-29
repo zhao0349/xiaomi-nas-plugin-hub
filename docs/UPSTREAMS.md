@@ -14,7 +14,7 @@
 | PC 备份 | [显示器与备份时钟](../assets/icons/pcbackup.svg) | 本项目原创 |
 | WebDAV 文件桥 | [互传文件夹](../assets/icons/webdav.svg) | 本项目原创 |
 | 115 云备份 | [云端归档托盘](../assets/icons/115sync.svg) | 本项目原创业务图案，服务名称标识备份对象 |
-| 阿里云盘备份 | [文档叠页与上传云](../assets/icons/aliyundrivesync.svg) | 本项目原创业务图案，服务名称标识备份对象 |
+| 阿里云盘备份 | [折角文档与云朵](../assets/icons/aliyundrivesync.svg) | 本项目原创业务图案，服务名称标识备份对象 |
 | qBittorrent | [5.1.4 官方 ICO](https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent.ico) 的 256 像素原始 PNG 帧 | HVS 原作，Atif Afzal 矢量化并修改。官方标注 GPL-2.0-or-later，本包采用 GPLv3，附[署名、许可与可编辑图稿](../adapters/qbittorrent/licenses)。 |
 | Motrix | [1.8.19 官方应用图标](https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/build/256x256.png)，裁去全透明外边后缩放 | Dr_rOot，MIT。包内附[原文与处理说明](../adapters/motrix/licenses)。 |
 
