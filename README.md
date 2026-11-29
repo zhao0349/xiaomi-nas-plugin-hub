@@ -85,7 +85,9 @@
 
 ## 致谢
 
-- 感谢 **lvmaple** 分享 `sysmon`、`dockerctl`、`pcbackup` 和 `motrix`。这些插件帮助我们了解小米 NAS 上的系统监控、容器管理、备份和下载需求，也为插件部署与数据持久化提供了参考。[lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin) · [作者关于许可与致谢的说明](https://github.com/lvmaple/minas_plugin/issues/9#issuecomment-6968387264)
-- 感谢 **nijez** 分享小米 NAS 社区插件市场。我们在设计插件目录、`bundle-v1` 安装包清单和安装流程时，参考了该项目的实现。[nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market)
+本项目在探索小米 NAS 插件体系的过程中，得益于社区先行者的开源实践，谨向以下项目与作者致谢：
 
-早期适配器的打包配置曾引用这两个仓库的部分插件脚本和界面文件。如今，插件市场和八款第一方插件的前后端均由本项目独立实现。当前源码树和发行包均不含从上述仓库复制的原作者源码。WebDAV 随包分发的 rclone 程序，以及 qBittorrent 和 Motrix 的应用图标，均取自各自的官方项目。[发行素材与许可记录](docs/UPSTREAMS.md)
+- **[lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin)**（作者：[lvmaple](https://github.com/lvmaple)）：开源分享了 `sysmon`、`dockerctl`、`pcbackup`、`motrix` 等实用插件，为本项目在系统监控、容器管理、备份下载以及插件部署与持久化设计上提供了重要启发；同时也感谢作者在授权边界与致谢方式上的坦诚沟通。
+- **[nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market)**（作者：[nijez](https://github.com/nijez)）：分享了小米 NAS 社区插件市场的先行探索，为本项目在插件目录结构、`bundle-v1` 清单格式及安装流程设计上提供了宝贵参考。
+
+早期原型阶段曾通过适配器打包配置引用上述仓库的部分脚本与界面文件；随着架构演进，目前的插件市场与八款第一方插件前后端均已在本仓独立实现，当前源码树与发行包不再直接包含上述仓库的源码。随包分发的 `rclone` 程序以及 qBittorrent、Motrix 应用图标均取自各自官方项目，完整素材来源、历史参考记录与许可说明见 [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)。
