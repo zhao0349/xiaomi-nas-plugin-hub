@@ -1,25 +1,44 @@
 # HANDOFF.md — 当前开发交接快照
 
-> **维护约定**：本文档仅描述当前有效状态，按下方 5 个固定章节原地更新。任务完成后须移除过时待办，状态变化后须替换旧结论，禁止在文末追加更新日志、历史阶段记录或重复维护全仓文档导航。完整历史请查阅 Git 提交、PR 与 Issue。
+> **维护规则**：本文件只记录当前有效状态与下一步可执行动作，禁止追加开发流水账或历史清单。任务完成后直接原地更新或删除旧条目；完整历史请查阅 Git 提交与 PR。
 
 ## 1. 当前基线与状态
 
-RP05 固件 `1.0.9.464` 的 Windows 官方客户端已验证市场打开插件、桌面新固定图标首次打开，以及百度网盘与迅雷的运行状态。设备管家在局域网 Hub 配对一次后，可在已打开的官方窗口持续读取 UPS。机主短时断电时，原厂存储先进入保护，Linux 和插件仍在线，窗口继续显示距离插件复核并请求关机的时间。qBittorrent 网页建单、WebDAV 下载权限与完成状态均已通过真机复验。各项对应的签名包及验证范围见[验证基线](VALIDATION.md)。
+- **主干代码基线**（已合入至 PR #60）：
+  - 核心能力：已实现 Hub 底座、原生入口按需投影（`pluginhub` + `xmhub<id>`）、8 款第一方插件、`dockerctl` 宿主级权限模式（`DISABLED → PENDING → ENABLED`）、`devicemanager` UPS 断电监控与 Windows 同窗只读连接、`pcbackup` 独立纯出站 Windows 便携伴侣、`scripts/deploy.sh` 一键部署/修复/两档受控清理与白名单诊断导出。
+  - 最近合入改动（PR #55–#59，已过离线测试与 CI，**待打包部署至 RP05 实机复核**）：自绘 256×256 原创 PNG 图标与独立目录构建（PR #55）、安装阶段设密与面板内重置密码替换旧 Token 登录（PR #56）、`/etc/cron.d/xiaomi-plugin-hub-restore` 增加 `HOME=/` 防止 OTA 后 `@reboot` 跳过（PR #57）、WebDAV 固定版 `rclone` v1.75.0 随包源码/许可声明（PR #58）、下载器新建文件与目录使用机主 UID/GID（PR #59）。
+- **实机验证基线**：
+  - **RP05 `1.0.9.464`（2026-11-28 已验，详情见 [`VALIDATION.md`](VALIDATION.md)）**：旧版签名包部署与重启自动恢复、官方应用状态观测、Windows 市场打开与桌面新固定图标首击、设备管家 SMART / 24h / 短时断电（~23s 进原厂 `sleep`）与 Windows 同窗倒计时、qBittorrent / Motrix 实际下载、WebDAV 上传下载与 SMB 读回、`pcbackup` + CI 测试密钥便携包实机增量同步/断点续传/托盘恢复。
+  - **RP05 `1.0.10.499`（2026-11-29 已确认的平台事实）**：数据池普通目录归机主 UID/GID（实测 `0774`/`0775`）；OTA 首次开机 `/etc/syshotplug/ota/01.sysclean` 会删除 `/home/rootx`，Cronie 1.7.2 未设 `HOME=/` 会因 `chdir(/home/rootx)` 失败跳过 `@reboot`，实机探针及重启确认显式 `HOME=/` 可正常执行 `boot-restore.sh`。
 
 ## 2. 正在推进的任务
 
-- [ ] Windows 伴侣仍待使用机主离线持有的长期 P-256 发行密钥发布正式 GitHub Release，固定公钥指纹并向 NAS 提供已签名的 `companion-release.json`。此前便携包使用 CI 测试密钥。
+- [ ] **Windows 伴侣正式发行（机主操作）**：使用机主离线持有的长期 ECDSA P-256 发行私钥对便携包签名，发布 GitHub Release 并固定公钥指纹，向 NAS 提供正式签名的 `companion-release.json`（此前实测便携包使用的是 CI 临时密钥）。
 
 ## 3. 下一步行动
 
-由机主在 RP05 上安装新版签名包。局域网密码流程待实机复核，包括 SSH 安装设密、浏览器登录、从右上角重置密码及重新登录。随后核对市场入口和八张插件卡片的图标，并在官方 Windows 与手机客户端复查图标显示。手机端还需检查点击固定图标能进入对应工作台，以及取消固定后的显示。
+> **前置门禁**：以下真实 NAS 操作必须事先获得机主明确授权，未经授权严禁连接或变更设备。
+
+1. **构建并部署含 PR #55–#59 的新版签名目录至 RP05**：按 [`DEPLOYMENT.md`](DEPLOYMENT.md) 执行 `scripts/build_catalog.py` 与 `scripts/verify_release.py` 生成新版目录，在授权下升级部署到 RP05。
+2. **复核新合入功能（RP05 + 客户端）**：
+   - 验证局域网面板新装设密、密码登录、右上角「重置密码」及重新登录；
+   - 在 Windows 官方客户端与手机 App 检查新市场/插件卡片图标、手机端固定/取消固定后的原生入口跳转；
+   - 在 `qbittorrent` / `motrix` 工作台执行「重新部署受管容器」，确认新下载文件属主归机主 UID/GID 且 SMB / 小米 App 可正常访问。
 
 ## 4. 阻塞及未验证事项
 
-升级前已打开的 Windows 会话需先正常读取一次新版启动清单。此后固定操作无需再打开原厂市场，图标出现的时机取决于客户端刷新插件列表。P1-C 已取得文件属主和 SMB 读回证据，整服务降权未在实机验证。双云真实账号传输、休眠盘防唤醒及带 Internet 来源标记的 Windows SmartScreen 首次启动仍缺现场条件。
+- **桌面端升级缓存边界**：升级 Hub 前已处于打开状态的 Windows 客户端仍持有旧启动清单，需重启客户端或在当前会话打开一次官方市场内插件后，新固定入口才会命中首击直开。
+- **尚未在实机验证的能力/场景**：
+  - 手机端独立原生入口与固定图标直开/取消固定回归；
+  - PR #55–#59 打包后的真机升级部署，及部署新版后完整真实固件 OTA 升级全流程验收；
+  - 涉及数据池读写的服务整服务非 root 降权实机测试；
+  - 真实 115 / 阿里云盘开放平台账号同步、外部 WebDAV 服务端、机械硬盘休眠防唤醒；
+  - Windows 带 Internet 来源标记（Mark of the Web）的 SmartScreen 首次双击启动、HKCU 开机自启重启恢复、SMB 对 `.tmp`/隐藏暂存目录的可见性。
 
-## 5. 关键证据与当前任务入口
+## 5. 关键检查入口
 
-- [RP05 实机基线及未测范围](VALIDATION.md)
-- [原生投影键与官方 Windows 客户端刷新行为](NATIVE_ENTRY.md)
-- [PC 备份 Windows 伴侣发行与验收](PCBACKUP_COMPANION.md)
+- [`VALIDATION.md`](VALIDATION.md)：RP05 实机基线记录、未验证项与 PR 交付门槛
+- [`DEPLOYMENT.md`](DEPLOYMENT.md)：目录打包、`scripts/deploy.sh` 部署/升级/修复/卸载与排障步骤
+- [`NATIVE_ENTRY.md`](NATIVE_ENTRY.md)：原生投影键名（`xmhub<id>`）、Windows 客户端启动清单与撤下边界
+- [`PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)：Windows 伴侣打包签名与正式发行前未闭环项
+- [`RUNTIME_CONSTRAINTS.md`](RUNTIME_CONSTRAINTS.md)：RP05 固件、目录权限、Cronie/OTA 与客户端壳限制

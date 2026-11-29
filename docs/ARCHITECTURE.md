@@ -1,97 +1,67 @@
-# 架构与决策
+# 架构与边界设计
 
-状态：截至 PR #32（2026-11-23 合并），核心底座与 8 款第一方插件已完成实现，并在 RP05 上完成局部实机验证（洁净签名包部署、统一 Hub 原生入口、独立 LAN HTTPS 面板 `:18443`、Docker Compose 部署与清理、下载引擎部分控制、重启自动恢复）。当前阶段推进重点见 [项目路线图](ROADMAP.md)。
+本文件梳理 Xiaomi NAS Plugin Hub 的整体模块职责、固件共存方式、状态持久化布局以及跨插件遵循的三类目录隔离原则。具体接口细节以对应代码和各插件专项文档为准，阶段安排见 [`ROADMAP.md`](ROADMAP.md)。
 
-## 与官方市场共存及入口架构
+## 1. 与官方市场共存及入口架构
 
-小米客户端承载官方市场、官方应用与本项目插件入口。官方市场继续管理官方应用，本项目仅管理自身拥有的第一方插件资源，不擅自修改或接管原厂应用及其更新机制。
+小米 NAS 自带官方客户端、官方插件市场和部分原厂系统插件（如 `central`、`ipc`、`mediacenter` 等）。本项目的设计前提是**只管好自己的第一方插件，不改写或接管原厂组件及其升级链路**：
 
-- **当前已验证基线**：以 `pluginhub` 作为统一原生市场入口，在读取层保留固件认证并聚合所有者入口，不改写官方用户列表或共享目录缓存，详细实机适配见 [原生入口说明](NATIVE_ENTRY.md)。（注：早期参考市场上游注册键为 `communitystore`、默认数字 ID `11002`、回环端口 `18119`，现行单入口实现以 `hub/native_entry.py` 与 `adapters/hub-store/` 为准。）
-- **后续入口演进（P1）**：先在 RP05 上验证第一方插件独立原生入口与官方应用列表、身份认证、导航及重启恢复的兼容性；确认可行后，复用现有统一固件适配层（`hub/native_entry.py`、`adapters/hub-restore/`）并根据实际需要局部扩展，实现按已安装状态与用户配置按需投影至官方应用列表，同时保留 Hub 内部导航作为可用入口。
+- **读取层无侵入投影（[`NATIVE_ENTRY.md`](NATIVE_ENTRY.md)）**：不往固件用户列表 `<uid>.list` 写非官方条目，也不修改共享目录缓存 `server.list`、系统 Lua 原厂代码或签名公钥；而是通过独立的 Nginx 精确路由配合 FCGI 读取扩展，在接口返回时动态合并 `pluginhub` 入口及机主主动固定的第一方插件（`xmhub<id>`）。
+- **默认入口与按需固定并存**：正常使用路径支持两种方式——统一打开「社区插件市场」（`pluginhub`）或局域网面板（`:18443`），以及将常用第一方插件按需固定到小米客户端首页/应用列表直达，各插件顶栏仍保留返回市场路径（桌面宿主微应用下为避免覆盖宿主窗口会自动隐藏）。
 
-## 复用策略与许可边界
+## 2. 复用边界与独立实现原则
 
-`nijez/xiaomi-nas-plugin-market` 的自编代码许可仍待作者确定。`lvmaple/minas_plugin` 已为四个插件目录内权利人可授权的原创代码、脚本和文档发布非商业许可。具体范围和再分发条件见[上游记录](UPSTREAMS.md)与[来源清单](../upstreams.lock.json)。
+本项目早期设计时参考了 `lvmaple/minas_plugin` 与 `nijez/xiaomi-nas-plugin-market` 两个社区仓库，当前仓内核心底座、安装事务、签名校验、网关代理与 8 款第一方插件前后端均已独立重写实现：
 
-1. **参考仓库与发行素材**：上述两份仓库用于设计参考。发行包使用仓内实现、原创素材及从各组件官方上游直接取得并保留许可声明的素材。
-2. **第一方独立实现与契约兼容**：本项目使用自研代码实现包构建、签名校验、安装事务、带锁注册表合并、开机恢复协调及 8 款第一方插件前后端实现；外部上游仅作功能参考与许可审计留档。
-3. **固定发行目录**：当前仅维护仓内第一方插件的固定版本签名目录与独立发行签名身份；多软件源、第三方插件 SDK 与任意第三方侧载不纳入近期建设范围。
+- 仓库源码树与发行包不包含上述两个参考仓库的原作者源码，历史调查记录与许可审计留档见 [`UPSTREAMS.md`](UPSTREAMS.md) 与 [`upstreams.lock.json`](../upstreams.lock.json)。
+- WebDAV 随包分发的 `rclone` 及 qBittorrent / Motrix 标识图标直接取自对应组件官方项目，随包附带许可和源码说明。
+- 当前只维护仓内第一方插件的签名目录与独立发行公钥身份，不支持任意第三方包侧载或自定义多源订阅。
 
-## 核心契约
+## 3. 核心契约与宿主机布局
 
-| 契约 | 设计要求 |
-| --- | --- |
-| 身份 | 插件字符串键、数字 ID、服务名、端口、代理路径均由 `adapters/<plugin>/spec.json` 声明，部署前与设备核对 |
-| 软件包 | 映射 `runtime`、`ui`、`icon`、`service`、`nginx`、`healthPath`；与实际安装器校验规则共同核对 |
-| 注册 | 同一写入协调机制保护读改写；保留不属于当前插件的条目 |
-| 生命周期 | 安装、升级、卸载、重启恢复仅有唯一明确的管理者 |
-| 数据与目录分离 | **程序安装目录、插件配置目录与用户业务数据目录明确分离**；卸载默认保留配置与状态，用户业务数据始终保留且不落入可被卸载器递归清理的插件目录 |
-| 认证与权限 | 公共入口集中认证，业务插件保留自身授权与业务边界；插件专属高权限能力由对应插件专项规范独立约束 |
-| 更新与完整性 | 固定发行版本可追踪；使用本项目发行私钥签名、固定可信发行公钥验签并校验包完整性 |
+| 维度 | 约束规则 |
+| :--- | :--- |
+| 插件标识 | 字符串键、`pluginId`（数值 ID）、systemd 服务名、内部端口与路由前缀均以 `adapters/<plugin>/spec.json` 为唯一声明源 |
+| 安装包结构 | 包含 `runtime/`、`ui/`、`icon`、`config/<service>`、`config/<nginx>`、`manifest.json`，部署时经 P-256 分离签名、SHA-256 摘要及压缩包体积/路径边界核验 |
+| 持久化发布目录 | 插件程序落盘于持久分区 `/data/plugin/<plugin-dir>/releases/<ver>-<op>`，经 `current` 软链指向当前激活版本，与易失目录 `/home/<user>/plugin/` 解耦 |
+| 独立 Nginx 与服务 | 反代规则写入 `/etc/nginx/conf.d/luci/<nginx>.conf`（仅匹配 `^[a-z0-9-]+\.conf$`），不动原厂 `plugincenter.conf`；服务名满足 `^[a-z0-9-]+\.service$`，默认经本地 Unix Socket 通信，回环 TCP 端口仅保留最小健康检查用途 |
+| 生命周期与信任锚 | 每个插件只有一个明确的生命周期管理者；首次安装必须通过带外指纹/公钥确立可信来源并写入独立信任锚 `/data/plugin/plugin-hub/trusted-repository-public.pem` |
+| 安全底线 | 公共网关统一核对客户端上下文或局域网机主口令，业务插件自行校验内部凭证、CSRF 与业务参数，插件专属高权限由各自专项文档约束 |
 
-## 发布目录、Nginx 与 systemd 适配约束
+> 注：插件服务运行权限兼顾最小权限与 RP05 原厂数据池兼容要求，涉及读写用户数据池时的实机权限边界见 [`RUNTIME_CONSTRAINTS.md`](RUNTIME_CONSTRAINTS.md)。
 
-（注：早期 M0 阶段针对 `sysmon` 的适配方案已随 Issue #7 合并移除并由统一插件 `devicemanager` 取代，详见 [设备管家设计契约](../adapters/devicemanager/DESIGN.md)。以下保留已沉淀的长期平台布局约束：）
+## 4. 状态协调与重启恢复机制
 
-- **持久化发布目录**：受管程序落盘于 `/data/plugin/<plugin-dir>/releases/<ver>-<op>`（`/data` 持久分区）并通过 `current` 软链指向当前生效版本，与易失目录 `/home/<user>/plugin/` 及用户业务数据目录解耦。
-- **独立 Nginx 配置**：写入独立配置文件 `/etc/nginx/conf.d/luci/<nginx>.conf`（匹配 `^[a-z0-9-]+\.conf$`），不直接修改小米固件原厂 `plugincenter.conf`，卸载时仅清理自有配置。
-- **独立 systemd 服务与本地通信**：服务单元命名遵循 `^[a-z0-9-]+\.service$`；8 款第一方业务插件后端默认通过独立本地 Unix Socket 通信，回环 TCP 端口仅保留健康检查等最小用途。权限配置须兼顾最小权限与小米 NAS 原厂文件系统兼容性（见 [运行环境限制](RUNTIME_CONSTRAINTS.md)）。
+### 4.1 共享注册表写入协调（`hub/registry.py`）
+面向仍需读写 `/data/plugin/<user_id>.list` 的检查、兼容或旧部署接管场景，注册表模块采用**跨进程排他锁 + 同目录原子替换**机制（该文件锁用于协调共用同一协议的工具，不假定小米原厂进程使用同一把锁）：
+1. 获取 `/run/lock/minas-plugin-restore.lock`（Windows 离线测试自动退化为同目录锁文件）。
+2. 检查目标数值 ID 与端口是否被已有条目占用；读写时只改动目标键，完整保留官方应用及未知外部条目。
+3. 写临时文件并 `fsync` 后通过 `os.replace` 原子替换 `.list`，最后释放锁。
 
-## 共享注册表写入协调与生命周期交接
+### 4.2 开机与 OTA 后自愈恢复
+NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因此恢复链路同时配备：
+- systemd 恢复单元：`adapters/hub-restore/xiaomi-plugin-hub-restore.service`
+- Cron `@reboot` 入口：`/etc/cron.d/xiaomi-plugin-hub-restore`（显式声明 `HOME=/`，避免 OTA 清理重定向后的 `/home/rootx` 导致 Cronie 报错跳过）
+- 防重入脚本：`/data/plugin/plugin-hub/boot-restore.sh`
 
-### 1. 注册表读改写协调
+开机恢复持锁遍历 `/data/plugin/plugin-hub/state/*.json`：仅对记录为已安装的插件，从其持久目录重新同步易失 UI 目录、静态软链、`native-projections.json` 与对应 systemd 服务；已卸载插件由于已删除受管状态文件，绝不会被错误“复活”。
 
-以下注册表协调机制主要用于历史部署兼容、旧条目清理及仍需直接操作 `.list` 的场景；当前统一 Hub 原生入口不依赖将自身注册到用户 `.list`。
+### 4.3 特殊持久化与伴随组件边界
+- **`pcbackup`**：持久化任务与断点状态固定位于 `/data/backup/plugins/pcbackup/state`（经 `PCBACKUP_DATA` 注入），升级、回退与默认卸载均保留。Windows 伴侣改用出站固定 TLS 指纹直连，不再在本机开监听端口，详情见 [`PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)。
+- **`motrix` 与 `qbittorrent`**：受管下载引擎以独立 Docker 容器（`xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent`）运行，引擎配置位于 `/data/plugin/<id>/engine-config`，任务状态位于 `/data/backup/plugins/<id>/state`。普通卸载插件程序不会销毁容器、配置或已下载文件；若用户主动勾选“清理配置”，安装器在发现受管容器或仍在挂载 `engine-config` 的容器时会明确拦截（`409 ENGINE_CONTAINER_EXISTS`），要求先在工作台卸载对应引擎容器，避免残留失控容器或误删配置。
+- **`devicemanager`**：统一承担系统遥测与 UPS 保护（已整合早期独立监控构想），状态位于 `/data/plugin/xiaomi-device-manager/state/`，详见 [`../adapters/devicemanager/DESIGN.md`](../adapters/devicemanager/DESIGN.md)。
 
-- **背景问题**：不同工具直接改写 `/data/plugin/<user_id>.list` 时，若缺少锁或非原子写入，并发交错会丢失条目或写出半截 JSON。
-- **协调设计**：本项目注册表模块（`hub/registry.py`）统一采用**跨进程排他锁 + 临时文件原子替换**双保险（注：文件锁仅能协调共同遵守同一锁协议的写入者，不假定小米原厂或其他第三方软件也使用该锁）：
-  1. 获取 `/run/lock/minas-plugin-restore.lock`（Windows 离线测试环境自动回退为同目录锁文件排他打开）后再读取 `/data/plugin/<user_id>.list`。
-  2. 校验其他条目未占用相同 `info.id`（数字 ID）或 `info.port`。
-  3. 仅更新或删除目标插件键，完整保留官方应用（如 `baidupan`、`xunlei`）及未知第三方条目。
-  4. 写入同目录临时文件、`fsync` 后 `os.replace` 原子替换目标 `.list`，最后释放锁。
+## 5. 插件独立性与数据目录红线
 
-### 2. 旧部署与外部恢复服务交接
-
-- 若设备曾存在历史旧部署或独立旧恢复服务（如早期 `sysmon-restore.service`、`motrix-restore.service` 及对应 `/data/backup/plugins/<id>/restore.sh`），安装/接管时先停用并禁用旧恢复服务，将旧 unit 与脚本移入受管迁移归档目录（同时保留失败回退凭据）。
-- 卸载受管插件时，确保已接管的旧恢复服务保持禁用，避免重启后将已卸载插件“复活”。
-
-### 3. 市场与受管插件的重启恢复
-
-- **背景问题**：NAS 重启会重置 `/home/u<uid>/plugin/` 并可能重建用户插件列表，需要独立的受管恢复机制保证已安装插件与前端静态入口在重启后保持可用。
-- **恢复设计**：
-  - 当前恢复链路包含 systemd 受管恢复单元（`adapters/hub-restore/xiaomi-plugin-hub-restore.service`），以及经 RP05 实机验证的 `cron @reboot` 恢复入口（`/etc/cron.d/xiaomi-plugin-hub-restore`）；两者共同维持重启后受管插件与入口的恢复能力，恢复过程须避免重复执行造成状态损坏。
-  - 开机恢复在 `/run/lock/minas-plugin-restore.lock` 保护下遍历受管状态目录 `/data/plugin/plugin-hub/state/*.json`：
-    1. 对状态目录中标记为已安装的插件，从其持久发布目录或受管 UI 缓存恢复 `/home/<user>/plugin/<uiKey>/src/ui` 与 `/data/plugin/www/<user>/<uiKey>` 软链。
-    2. 恢复受管入口与对应 systemd 服务运行状态；已卸载插件因已清理受管 state 文件而不会复活。
-  - `/etc/config/plugin` 的 `ports` 表写入在未经真机验证固件副作用前不作为默认修改项。
-
-### 4. `pcbackup` 与 `motrix` 持久化与伴随组件边界
-
-- `pcbackup`：持久化状态目录固定为 `/data/backup/plugins/pcbackup/state`（通过环境变量 `PCBACKUP_DATA` 注入）。若历史上存在旧目录 `/home/u<uid>/plugin/pcbackup/etc` 且目标 `state` 尚不存在，仅在停用旧写进程后执行单向迁移；目标 `state` 已存在时在升级、回退与卸载中绝不覆盖。
-- `motrix`：插件卸载时移除自身程序与代理服务；旧版代理模式可能涉及对 `motrix-server` 容器的协同停止。新版受管下载引擎具有独立的生命周期管理，不将卸载 Motrix 管理插件等同于删除下载引擎或其数据。具体停止、保留与清理行为以实际实现及后续 P2 可控卸载契约为准。
-
-## 界面范围与插件独立性
-
-插件中心使用明确名称，与官方市场区分，提供统一分类、图标规格、导航、版本与常用状态提示。保留各业务独立工作台，不强行将依赖本机桌面环境的目录选择能力迁入不具备客户端桥接的普通网页。系统监控统一由单一插件“设备管家”（`devicemanager`，ID `11001`，端口 `18080`）承载，具体接口契约、采样与 UPS 策略见 [设备管家设计契约](../adapters/devicemanager/DESIGN.md)。
-
-各个第一方插件在界面、路由、打包与运行态上严格相互独立、互不包含、互不依赖：
-- 当前导航基线为 **小米官方插件市场 / 局域网面板 → 本项目插件市场 → 各独立插件**，各插件仅提供统一的「返回插件市场」入口，不放置跨插件切换栏；P1 在完成 RP05 兼容验证后支持按需直接投影至官方应用列表。
-- 业务插件之间不存在运行期互调或隐式依赖，支持任意子集独立安装与运行。
-
-## 安全共识与数据目录边界
-
-全仓单机主威胁模型、入口认证与业务授权分层、本地网络收敛、输入不可信与高影响操作确认契约、最小权限与原厂兼容原则，以及明确废弃的旧安全机制清单，统一遵循 [全仓安全共识](SECURITY_ARCHITECTURE.md)。单个插件特有的高权限机制（如 `dockerctl` 的宿主级授权边界）由对应插件专项规范独立约束，不上升为全仓强制架构。
+- **业务零互调**：8 款插件支持任意子集单独安装与卸载，前端仅提供「返回插件市场」而不设跨插件跳转或公共调度引擎，后端彼此无运行期调用依赖。
+- **全仓安全共识**：单机主模型、认证、CSRF 与高影响二次确认要求统一见 [`SECURITY_ARCHITECTURE.md`](SECURITY_ARCHITECTURE.md)；`dockerctl` 等高权限模型单独记录在自身专项规范中。
 
 ### 三类目录分离原则
+为确保升级、回退、恢复和卸载永远不伤及个人文件，全仓严格区分三类目录：
+1. **程序安装目录**：插件可执行文件、前端静态资源与服务模板（`/data/plugin/<plugin-dir>/releases/` 与 `current`），随升级替换或卸载移除。
+2. **插件配置与状态目录**：配置、凭据、缓存与任务元数据（`/data/plugin/xiaomi-device-manager/state/` 或 `/data/backup/plugins/<id>/state/`），默认在卸载时保留，仅在用户确认 `--clean-config` / `--clean-all` 时按白名单前缀安全清理。
+3. **用户业务数据目录**：网盘同步文件、下载结果、PC 备份副本等用户个人文件，**禁止放在可被卸载器清理的插件目录内**，任何卸载或清理操作都绝不触碰。
 
-为确保升级、回退与卸载过程不误伤用户文件，全仓坚持三类目录明确分离：
-1. **程序安装目录**：存放插件可执行程序、前端静态闭包、服务模板与版本软链（如 `/data/plugin/<plugin-dir>/releases/` 与 `current`），默认随卸载移除。
-2. **插件配置与状态目录**：存放插件专属配置、账户凭据、缓存、任务元数据与运行状态（如 `/data/plugin/<plugin-dir>/state/`、`/data/backup/plugins/<plugin>/`），默认保留，仅在机主明确选择并确认后按插件定义清理。
-3. **用户业务数据目录**：存放网盘同步文件、下载文件、PC 备份数据及用户主动创建的业务文件，绝不混放在可被卸载器递归删除的插件程序目录中，任何卸载或配置清理操作均不得删除。
-
-### 小米 NAS 存储池真实目录结构与数据边界
-
-在小米 NAS 宿主机上，机主外挂数据池根目录为 `/nas/pool0/<owner>`，内部包含两类顶层区域：
-
-1. **常规用户数据目录 `/nas/pool0/<owner>/data`**：机主日常创建、重命名、删除的文件夹均位于此目录下。面向常规文件读写的插件将可选业务目录锚定在 `/nas/pool0/<owner>/data` 内，仅枚举真实存在的目录，不硬编码个人文件夹别名，也不在只读查询时自动创建预设子目录。（经机主明确授权的插件专项高权限能力，按对应插件专项规范确定执行边界。）
-2. **固件动态备份目录 `/nas/pool0/<owner>/bak`**：开启小米 NAS 动态备份后，固件会定期将指定数据复制为两份并以 RAID1 形式保存在两块硬盘上，对应目录为 `/nas/pool0/<owner>/bak`。该目录完全由小米 NAS 固件自行管理，本项目及所有插件禁止枚举、挂载、写入或干预 `/nas/pool0/<owner>/bak`，避免破坏固件 RAID1 副本一致性或造成重复同步。
+### 小米 NAS 数据池边界（`/nas/pool0/<owner>`）
+1. **常规业务区 `/nas/pool0/<owner>/data`**：日常文件夹均在此目录内。插件只在其中读写用户选定的目录，不硬编码个人目录名，也不在只读查询时擅自建目录。
+2. **固件动态备份区 `/nas/pool0/<owner>/bak`**：由小米 NAS 固件维护的双盘 RAID1 副本目录。本项目及所有插件**严禁枚举、挂载、写入或以任何方式干预 `bak`**，防止破坏双盘副本一致性。

@@ -1,56 +1,52 @@
 # 原生入口机制与契约
 
-本文件说明本项目如何在不改写官方用户列表（`<uid>.list`）或共享目录缓存（`server.list`）的前提下，将受管入口投影至小米 NAS 原生客户端，并定义其身份边界、部署资源、原生入口撤下契约与验证要点。相关固件对账限制见 [开发与运行环境限制](RUNTIME_CONSTRAINTS.md)，后续独立原生入口投影演进规划见 [项目路线图](ROADMAP.md)。
+本文件说明本项目如何在不改写小米固件用户插件列表（`<uid>.list`）与共享目录缓存（`server.list`）的前提下，将社区插件市场及机主按需固定的第一方插件安全地投射到小米客户端，并写明网关路由、撤下边界与验收要点。相关固件限制见 [`RUNTIME_CONSTRAINTS.md`](RUNTIME_CONSTRAINTS.md)，整体入口演进见 [`ROADMAP.md`](ROADMAP.md)。
 
-## 1. 固件读取机制与读取层投影
+## 1. 读取层投影机制（零侵入原厂目录）
 
-小米固件 `luci.function.NasPluginCenter` 通过 `plugincenter -u <user> list` 生成市场列表与应用列表，通过 `plugincenter -u <user> -p <plugin> info` 查询详情；固件 CGI 在调用前完成证书或令牌认证并设置 `USER`、`MIUID` 等环境变量。
+小米固件 `luci.function.NasPluginCenter` 依赖底层 `plugincenter -u <user> list` 生成市场与桌面/首页应用清单，用 `-p <plugin> info` 拉取插件详情；请求先由固件 CGI 完成证书或令牌校验，再把通过验证的 `USER`、`MIUID` 环境变量向后传递。
 
-为规避官方目录刷新清理 `.list` 中外部条目的限制，本项目通过独立 Nginx 配置将 `plugin_list`、`plugin_control`、`get_app_list`、`get_open_history` 四个精确地址路由至 [`adapters/hub-store/native-api.cgi`](../adapters/hub-store/native-api.cgi)，复用原厂 LuCI dispatcher 与认证，再由 [`adapters/hub-store/native-read.lua`](../adapters/hub-store/native-read.lua) 在读取层按条件投影受管入口：
+为防止原厂同步云端清单时把未在小米市场登记的条目判定“已下架”并执行 `uninstall_offline`，本项目通过独立 Nginx 配置精确拦截 `plugin_list`、`plugin_control`、`get_app_list`、`get_open_history` 四个请求交由 [`adapters/hub-store/native-api.cgi`](../adapters/hub-store/native-api.cgi)，先复用原厂 LuCI 控制器完成身份认证，再由 [`adapters/hub-store/native-read.lua`](../adapters/hub-store/native-read.lua) 在读取返回前按条件做聚合投影：
 
-- **只读聚合、不改写官方列表**：保留 `plugincenter` 原始结果并仅在受权所有者请求中合并项目入口描述；原有 `system`/`install`/`upgrade` 筛选与客户端 URL 转换仍由固件完成。
-- **元数据与分端分类一致**：`info` 与列表共用同一入口描述，页面入口使用 hash 路由（如 `/index.html#/`）并配套与 `frontend` 一致的 `src/ui/config`；针对桌面端（`DEV_TYPE` 2/3/4）与手机端（`DEV_TYPE` 1）区分列表分类元数据，避免桌面首页拼接 `get_app_list` 与 `plugin_list` 时出现重复入口。
-- **第一方插件按需原生入口投影**：
-  - 除统一市场入口 `pluginhub` 外，`native-read.lua` 同时读取 `/data/plugin/plugin-hub/native-projections.json`（权限 `0644`），将机主显式固定的第一方受管插件按相同 `DEV_TYPE` 规则在读取层投影至官方应用列表；若该文件缺失或损坏，自动降级为仅投影 `pluginhub`，不影响官方 `plugincenter` 输出。
-  - **对外插件键只用 ASCII 字母和数字。** 统一入口为 `pluginhub`，第一方插件使用 `xmhub` 紧接内部 ID，例如 `xmhubpcbackup`。数值 `id` / `sortid` 仍为 `11101–11108`。RP05 固件 `1.0.9.464` 的 HTTP 控制器会在进入投影读取层前检查 `^[A-Za-z0-9]+$`。旧键中的下划线会使详情请求返回 `code=0` 且无 `data`，Windows 原厂市场的「打开」随即误走安装流程。升级发行包时，Hub 从现有固定偏好重建描述和路由。
-  - **默认关闭与生命周期联动**：插件安装时默认不投影原生入口（`nativeProjected: false`），机主可通过 Hub UI（`POST /api/native-projection`）或 CLI（`python3 -m hub.cli projection <list|enable|disable>`）按需固定或取消固定；正常升级保留既有固定状态，卸载或带清理重装（`clean_mode != "none"`）清除投影状态；开机恢复（`restore_managed`）自动补齐缺失的图标文件并重新同步 `native-projections.json`。
-- **权限与生命周期隔离**：非白名单/家人账号沿用官方原始结果；官方目录刷新及官方应用安装、升级、卸载继续委托原厂处理程序；受管市场入口及 `xmhub<id>` 投影入口均不开放固件原生 `plugin_control` 卸载/升级操作，生命周期由本项目独立管理。
-- **零侵入固件核心**：不写入用户 `.list` 或共享 `server.list`，不修改固件原厂 Lua 文件、固件签名公钥或 `/etc/config/plugin`，也不依赖定时重写共享缓存保活。
+- **只读叠加、不写回官方文件**：保留原厂 `plugincenter` 输出的所有官方插件与系统状态（包含 `install`、`upgrade`、`system` 标识），仅在命中已授权机主账户的请求中动态注入本项目入口；官方市场更新及官方应用的启停/安装/卸载仍完全交由原厂链路。
+- **跨端元数据分类一致性**：接口详情（`info`）与列表共享同一份描述符，页面地址采用 hash 路由（`/index.html#/`）并配套对应 `src/ui/config`；针对桌面客户端（`DEV_TYPE` 2/3/4）和手机端（`DEV_TYPE` 1）区分列表分类属性，防止桌面端把 `get_app_list` 与 `plugin_list` 拼到首页时出现两个重复入口。
+- **第一方插件按需原生投影**：
+  - 除统一社区市场入口 `pluginhub` 外，`native-read.lua` 还会读取 `/data/plugin/plugin-hub/native-projections.json`（权限 `0644`），将机主主动固定的第一方插件一并投射到官方应用列表；如果该文件丢失或无法解析，读写层自动降级为仅显示 `pluginhub`，不拖垮官方插件市场。
+  - **对外入口键只使用 ASCII 字母数字（`^[A-Za-z0-9]+$`）**：统一市场键名为 `pluginhub`，第一方业务插件固定为 `xmhub` 拼接内部 ID（例如 `xmhubpcbackup`），数值 `id` 与 `sortid` 为 `11101–11108`。RP05 `1.0.9.464` 的 HTTP 控制器会在进入读取扩展前校验键名正则，旧键中的下划线会导致 `info` 请求虽返回 `code=0` 却无 `data`，致使 Windows 桌面「打开」按钮误跳下载安装；Hub 在升级目录时会自动从现有固定状态重建新规范的描述与路由。
+  - **默认不固定与生命周期同步**：业务插件刚安装时默认关闭原生投影（`nativeProjected: false`），机主可通过 Hub 页面开关（`POST /api/native-projection`）或 CLI（`python3 -m hub.cli projection <list|enable|disable>`）按需固定；常规升级保留用户固定偏好，卸载或选择带配置清理（`clean_mode != "none"`）时同步清理投影状态；开机恢复（`boot-restore.sh`）会自动补全丢失图标并重写 `native-projections.json`。
+- **账号与管理隔离**：非白名单成员或家人账号看到的是原封不动的小米官方列表；受管入口均禁止走固件原生 `plugin_control` 发起卸载或升级，生命周期完全留在 Hub 内管理。
+- **严守固件零侵入边界**：不修改原厂 `/etc/config/plugin`、官方签发公钥或 Lua 源码，不靠后台轮询刷写 `server.list` 保活。
 
-## 2. 页面桥接与访问白名单
+## 2. 页面桥接、桌面首击加载与权限隔离
 
-- **网关桥接认证与静态通配路由**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 静态匹配 `pluginhub` 与全部预设 `xmhub<id>` 路径前缀，全部经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走与官方 API 一致的 FCGI `NAS_AUTH_METHOD=3` 认证；固定或取消固定原生入口无需重载 Nginx。
-- **按投影状态校验转发**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）从网关认证后的 `USER` 读取账号（不采信客户端自报账号头），核对白名单后转发；访问 `xmhub<id>` 时先校验对应插件已安装、启用了第一方 Socket 桥接且当前处于 `nativeProjected: true` 状态（未固定或已卸载时直接返回 `404`），`/config` 元数据直接由网关按投影描述符返回，其余静态与 API 请求携带目标插件专属 `gateway-proxy-token` 经独立 Unix Socket 转发至对应后端。
-- **直开分端导航适配**：Windows 桌面客户端原生微应用（`micro-app`）直开时通过 `__MICRO_APP_PUBLIC_PATH__` 解析资源基址，并自动隐藏插件顶栏左上角「返回插件市场」按钮以避免 `_self` 跳转替换桌面宿主窗口；手机 App WebView、局域网面板与 Hub 内嵌模式保留返回市场能力。
-- **Windows 首次点击**。官方客户端 `1.0.9.212` 用 `plugin_list` 显示固定图标，开窗时按同一个数值 ID 查询先前的 `get_app_list`。Hub 在机主的桌面启动清单中预先提供签名目录里八款第一方插件的 ID、名称、图标和启动地址。尚未固定的条目标为 `installed=false`，市场、桌面和搜索仍只展示实际固定的插件；独立页面和 API 仍在每次请求时检查固定状态。这也适用于从其他设备固定，或客户端登录后才安装的插件。
-- **升级时已经打开的客户端**可能还持有旧清单。下次完整启动会读取新版清单；也可在当前会话从原厂「应用市场」打开一次已有插件。此后固定其他插件可直接点击桌面图标。
-- **独立会话隔离**：插件中心与各第一方业务插件均独立签发并校验自身会话与 CSRF 令牌，市场会话不转交给子插件，子插件不共享彼此凭证。
-- **访问白名单文件契约**：保存于 `/data/plugin/plugin-hub/native-access.json`（权限 `0600`，真实账号值不入库）：
-  - `user_id` 标识受管入口所有者，`allowed_users` 是现有认证实现所使用的访问白名单。
-  - 当前产品仅支持机主访问，默认仅包含所有者，不将扩充白名单视为受支持的多用户功能；原生入口投影与实际访问授权是两个独立的判断过程（若变更该文件，须重启市场服务使后端重新加载）。
+- **通配路由与 FCGI 认证**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 为 `pluginhub` 与全部预设 `xmhub<id>` 静态匹配前缀配置代理，请求经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走固件统一的 FCGI `NAS_AUTH_METHOD=3` 鉴权；因此机主固定或取消固定入口无需重载 Nginx。
+- **按投影状态实时放行**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）只信网关校验后的 `USER` 变量（忽略任何客户端自报账号头），核查通过后再决定转发：访问 `xmhub<id>` 时额外要求插件已安装且 `nativeProjected: true`，否则直接返回 `404`；`/config` 请求由网关直接按描述符响应，其余资源与 API 请求附带对应插件 `gateway-proxy-token` 经独立 Unix Socket 转发到业务后端。
+- **客户端分端导航适应**：Windows 桌面客户端原生微应用（`micro-app`）通过 `__MICRO_APP_PUBLIC_PATH__` 解析静态资源基址，同时隐藏各插件顶栏左上角「返回插件市场」按钮以避免 `_self` 跳转顶掉宿主框架；手机端 WebView、局域网面板与 Hub 内嵌跳转保持返回市场按钮可用。
+- **Windows 桌面端首击直开机制**：官方客户端 `1.0.9.212` 使用 `plugin_list` 渲染已固定图标，真正点击开窗时却用同一个数值 ID 去查询登录时拉取的 `get_app_list`。为此，Hub 会在机主的桌面启动清单中预先列齐签名目录里 8 款第一方插件的 `id`、名称、图标和启动地址：未固定条目在启动清单里标为 `installed=false`，所以在桌面、市场和搜索里依然不可见；一旦机主从其他页面或终端点下固定，桌面上立刻出现图标并支持首次直接打开（独立页面与 API 访问仍在每次请求时核对实际固定状态）。
+- **升级后桌面旧会话的刷新限制**：升级前就已经一直开着的桌面客户端仍保留着旧启动清单，需要完整重开一次客户端或在当前会话里从官方「应用市场」进过任意插件以触发清单更新，之后新固定的插件才可支持首击直接打开。
+- **多插件独立会话**：社区插件市场与 8 款业务插件各自签发并校验独立会话 Cookie 与 CSRF 令牌，互不透传、互不共享。
+- **访问白名单（`/data/plugin/plugin-hub/native-access.json`，权限 `0600`）**：包含机主 `user_id` 与允许名单 `allowed_users`（仅限单机主，不作多用户授权工具推广）；注意原厂展示层投影与后台服务访问控制各自独立校验，改动白名单后须重启 `xiaomi-plugin-hub.service` 生效。
 
-## 3. 部署资源与原生入口撤下契约
+## 3. 部署资源清单与撤下边界
 
-Hub 原生入口的首次部署、升级与修复统一且仅通过 `sh scripts/deploy.sh install|upgrade|repair` 执行（由 [`hub/deploy.py`](../hub/deploy.py) 在互斥锁保护下完成带外信任锚核验与目录签名/摘要校验后，内部调用 [`hub/native_entry.py`](../hub/native_entry.py) 执行部署，支持 `--root` 隔离目录验证）；`python3 -m hub.native_entry` CLI 仅保留用于 `--withdraw` 撤下入口，所有未传入 `--withdraw` 的 CLI 调用均会被拒绝（不再提供独立 CLI 安装路径）。启动服务与重载 Nginx 前须先通过配置校验。
+Hub 原生入口与恢复组件的部署、升级及修复统一由 `sh scripts/deploy.sh install|upgrade|repair` 调度（内部持 `/run/lock/xiaomi-plugin-hub-deploy.lock` 锁并校验带外信任锚后调用 [`hub/native_entry.py`](../hub/native_entry.py)，测试时可用 `--root` 隔离目录）；`python3 -m hub.native_entry` 命令现在只保留 `--withdraw`（可选 `--clean-security` / `--remove-trust-anchor`）供撤下入口使用，未传 `--withdraw` 的 CLI 调用一概拒绝。
 
-| 资源路径 | 用途 |
-| --- | --- |
-| `/data/plugin/plugin-hub/current/` | 本项目运行代码、Web 页面与 CGI 脚本 |
-| `/data/plugin/plugin-hub/catalog/` | 经验签的公开签名目录（不含签名私钥） |
-| `/data/plugin/plugin-hub/trusted-repository-public.pem` | 独立固定的仓库签名公钥信任锚（`0644`） |
-| `/data/plugin/plugin-hub/native-entry.json` | 统一 Hub 原生入口元数据描述（`0644`） |
-| `/data/plugin/plugin-hub/native-projections.json` | 当前已固定的第一方插件投影元数据集合（`0644`，按需同步） |
-| `/data/plugin/plugin-hub/native-access.json` | 账号访问白名单（`0600`） |
-| `/data/plugin/plugin-hub/gateway-proxy-token` 及运行期认证材料 | 网关代理共享令牌与会话签名材料（`0600`） |
-| `/etc/systemd/system/xiaomi-plugin-hub.service` | 市场后端 systemd 服务单元 |
-| `/etc/systemd/system/xiaomi-plugin-hub-restore.service` | 受管插件开机恢复 systemd 服务单元（仍存在受管插件状态时，撤下入口将予以保留） |
-| `/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` | 四个精确 API 路由及 `pluginhub`/`xmhub<id>` 原生页面反代配置 |
-| `/data/plugin/www/icon/pluginhub.icon` 与各投影插件 `<iconName>` | 原生入口 PNG 图标（按 manifest `paths.iconName` 放置并在恢复时自动补齐） |
-| `/etc/cron.d/xiaomi-plugin-hub-restore` 与 `/data/plugin/plugin-hub/boot-restore.sh` | 开机自动恢复入口与脚本 |
+| 宿主机路径 | 用途说明 |
+| :--- | :--- |
+| `/data/plugin/plugin-hub/current/` | Hub 运行时代码、前端网页与网关脚本 |
+| `/data/plugin/plugin-hub/catalog/` | 经验签保存的公开签名目录（不含私钥） |
+| `/data/plugin/plugin-hub/trusted-repository-public.pem` | 带外确立的发行仓库签名公钥信任锚（`0644`） |
+| `/data/plugin/plugin-hub/native-entry.json` | Hub 入口（`pluginhub`）元数据（`0644`） |
+| `/data/plugin/plugin-hub/native-projections.json` | 当前固定的一方插件投影集合（`0644`） |
+| `/data/plugin/plugin-hub/native-access.json` | 机主访问白名单（`0600`） |
+| `/data/plugin/plugin-hub/gateway-proxy-token` 及运行期认证文件 | 网关代理凭据、会话签名密钥与密码哈希（`0600`） |
+| `/etc/systemd/system/xiaomi-plugin-hub.service` | 社区市场后端服务 unit |
+| `/etc/systemd/system/xiaomi-plugin-hub-restore.service` | 受管插件开机恢复 unit（设备仍有受管插件状态时撤下入口保留该项） |
+| `/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` | 四个精确 API 与 `pluginhub` / `xmhub<id>` 反代配置 |
+| `/data/plugin/www/icon/pluginhub.icon` 与 `<iconName>` | 原生入口 PNG 图标（开机恢复时按需补齐） |
+| `/etc/cron.d/xiaomi-plugin-hub-restore` 与 `/data/plugin/plugin-hub/boot-restore.sh` | 开机自动恢复定时入口（含 `HOME=/`）与防重入恢复脚本 |
 
-> **撤下边界说明**：以下命令**仅用于撤下 Hub 原生入口、`native-projections.json` 投影列表及相关接入资源，不等同于完整卸载本项目或卸载全部业务插件**，也不会清理全部认证材料或删除全部运行数据。各受管插件状态文件（`state/<id>.json`）中保存的 `nativeProjected` 固定状态会一并保留；当设备仍存在受管插件安装状态记录时，会保留 `xiaomi-plugin-hub-restore.service`、对应的开机 cron 条目及 `boot-restore.sh`，以便重启后恢复这些插件，且后续通过 `sh scripts/deploy.sh install|upgrade|repair` 重装 Hub 入口时（内部调用 `native_entry.install()`）会自动从既有受管状态重新同步 `native-projections.json`（并补齐缺失图标），无需等待下次开机恢复；完整卸载、数据保留与配置清理遵循独立的生命周期契约（见 [部署与回退计划](DEPLOYMENT.md) 与 [项目路线图](ROADMAP.md)）。
-
-撤下操作仅作用于本项目专属接入资源，不回写或改写任何官方 `.list` 文件：
+> **撤下边界**：执行下面命令**只撤销 Hub 原生入口及关联反代，不会卸载已装业务插件、清除账号密码或删除用户数据**。若设备上仍保留着受管插件安装记录，`xiaomi-plugin-hub-restore.service`、对应 cron 与 `boot-restore.sh` 也会保留以便重启恢复这些插件（各插件 `state/<id>.json` 的固定状态 `nativeProjected` 同样保留，日后通过 `scripts/deploy.sh` 重装 Hub 时会自动重新生成投影清单并补齐图标）。若要彻底卸载并清理受管插件，请使用 [`DEPLOYMENT.md`](DEPLOYMENT.md) 中的 `uninstall` 流程。
 
 ```sh
 systemctl disable --now xiaomi-plugin-hub.service
@@ -60,9 +56,9 @@ systemctl daemon-reload
 nginx -t && systemctl reload nginx
 ```
 
-## 4. 关键验证方法
+## 4. 关键验证要求
 
-变更原生入口读取扩展、Nginx 路由或桥接逻辑时，按以下要点验证：
+修改读取层 Lua 扩展、Nginx 规则或网关代理逻辑时，须结合离线回归与实机场景核验：
 
-- [原生网关测试](../tests/test_native_entry.py) 覆盖固定状态、路由、账号隔离和未固定时的 `404`。[固件 Lua 测试](../tests/native_entry_firmware.lua) 在原厂 HTTP 控制器上调用 `plugin_control(info)`，核对 Windows 市场消费的 `data.install`、`data.info.id` 和入口 URL，并检查桌面两份列表拼接时每个入口只出现一次。
-- 正式发行后，在已登录的 Windows 客户端新增固定，分别从原厂市场的「打开」和桌面独立图标进入。查看实际工作台及业务状态，核对升级前已固定的插件和取消固定后的结果，并由机主在手机端复核直开。既有原厂条目、网关认证及家人账号隔离仍按原契约核验。已执行的环境与版本见[验证基线](VALIDATION.md)。
+- **离线测试**：运行 [`tests/test_native_entry.py`](../tests/test_native_entry.py) 校验投影开关、通配路由鉴权、`allowed_users` 隔离与未固定返回 `404`；运行 [`tests/native_entry_firmware.lua`](../tests/native_entry_firmware.lua) 在仿真固件环境中验证 `plugin_control(info)`、`plugin_list` 与 `get_app_list` 的拼接去重与桌面客户端消费字段。
+- **实机回归**：部署更新后，在已登录的小米 Windows 客户端上新固定一款插件，分别验证从「官方市场 → 打开」与从「桌面新固定图标首击进入」均直达工作台；同时核对升级前已固定插件与取消固定后的行为，并由机主在手机 App 端补充回归直开与官方应用/家人账号隔离状态（历史已实机验证项见 [`VALIDATION.md`](VALIDATION.md)）。

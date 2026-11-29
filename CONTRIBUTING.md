@@ -1,7 +1,53 @@
-# 贡献说明
+# 贡献指南
 
-开发前阅读 [AGENTS.md](AGENTS.md)、[docs/VALIDATION.md](docs/VALIDATION.md) 和 [docs/HANDOFF.md](docs/HANDOFF.md)。每个 PR 聚焦一个阶段或插件适配，说明具体行为与验证结果。保留上游来源和授权信息，不将作者个人数据、设备地址、令牌、密钥或 NAS 备份加入提交。
+欢迎提 Issue 反馈兼容问题或使用故障，也欢迎直接提 PR 修 Bug、完善文档或改进已有插件。本项目目前仍处于正式公开发布前的开发阶段，暂未确定对外的整体开源许可证，仅围绕仓内现有 8 款第一方插件和底座做维护。
 
-功能类 PR 须按 [docs/VALIDATION.md](docs/VALIDATION.md) 附带交付声明、如实标注完成级别（不将离线或模拟结果冒充完整交付或真机验收），并遵守测试维护纪律；涉及 UI 时说明测试的客户端，涉及状态迁移时说明升级和回退边界。
+## 本地开发环境
 
-本项目当前为私有规划仓库，尚未选定项目许可；复制或再分发上游组件前先完成相应许可核实。
+- **后端与构建脚本**：Python 3.12+ 与 `openssl`；运行目录打包或图标校验前需安装 `Pillow`（`python -m pip install Pillow`）。
+- **前端开发**：Node.js 22（与根目录 `.nvmrc` 一致）与 npm。
+- **Windows 伴侣端（仅修改 `companion/pcbackup/` 时需要）**：安装 `companion/pcbackup/requirements-build.txt` 中的打包依赖。
+- **Shell 建议**：在 Windows 开发机上优先使用 PowerShell 7（`pwsh`）。
+
+## 常用开发与检查命令
+
+提交前请按改动范围跑通对应的本地检查：
+
+```bash
+# 后端单元与集成测试
+python -X utf8 -m unittest discover -s tests -v
+
+# 前端依赖、类型检查、单元测试与构建产物检查
+npm ci
+npm run typecheck
+npm run test:unit
+npm run build
+```
+
+需要验证目录打包和发布签名链路时，可在本地生成测试目录并运行发布扫描：
+
+```bash
+# --allow-missing-rclone 仅用于离线开发校验，正式构建请去掉该参数以打包并校验官方 rclone
+python -X utf8 scripts/build_catalog.py --allow-missing-rclone --signing-key /tmp/dev-key.pem --create-key --output /tmp/dev-catalog
+python -X utf8 scripts/verify_release.py --catalog-dir /tmp/dev-catalog
+```
+
+如果本次只改动文档或纯文案，运行 `git diff --check` 并确认修改到的相对链接与锚点有效即可，无需补充无意义的程序测试。
+
+## 开发边界与代码规范
+
+- **改动尽量聚焦**：单个 PR 聚焦一个明确的问题或单一插件，不要顺手夹带无关重构或大面积目录搬迁。
+- **不碰原厂组件与用户数据**：不要修改、接管或替换小米官方应用市场与原厂应用，也不要触碰 `/nas/pool0/*/bak`；插件程序文件、配置状态与用户数据目录严格分离。
+- **严守隐私与凭据边界**：绝对不要把真实 NAS 的 IP、SN、机主账号 ID、私钥、密码、Token、原始日志或本地备份写进代码、测试、文档、提交记录或截图里。
+- **第三方依赖与素材合规**：复用或打包任何上游程序、脚本、图标或静态资源前，务必核清许可证与再分发条件，保留原始版权声明，并同步更新 [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md) 与 `upstreams.lock.json`。
+- **按需查阅专项文档**：修改核心生命周期、固件兼容逻辑或涉及验收口径时，可以按需查阅 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md) 与 [`docs/VALIDATION.md`](docs/VALIDATION.md)。
+
+## 提交 Pull Request
+
+- 请按 [`.github/pull_request_template.md`](.github/pull_request_template.md) 写清楚本次改了什么、解决了什么问题，以及实际运行过的命令与输出结论。
+- 功能类或缺陷修复类 PR 需在文末按 [`docs/VALIDATION.md`](docs/VALIDATION.md) 如实填写四项交付声明（纯文档或文案修改仅填适用项）；请严格区分离线单测/Mock 结果与真机实测结果，不要把离线通过写成“真机已验”。
+- 改动前端或交互逻辑时，注明实际测试过的客户端环境（局域网浏览器 / Windows 小米桌面端 / 手机端 WebView）；涉及配置格式、状态文件或目录布局变化时，说明升级迁移与回退影响。
+
+## 使用 AI 辅助开发
+
+如果你使用 Coding Agent 协助改代码，请让智能体直接遵循仓库根目录的 [`AGENTS.md`](AGENTS.md)（当前有效状态快照见 [`docs/HANDOFF.md`](docs/HANDOFF.md)）；人类开发者按本页说明参与即可，无需专门阅读智能体规范。
