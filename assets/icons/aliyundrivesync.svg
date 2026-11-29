@@ -13,10 +13,10 @@
     </radialGradient>
     <linearGradient id="cloud" gradientUnits="userSpaceOnUse" x1="60" y1="66" x2="90" y2="106">
       <stop stop-color="#ffffff"/><stop offset=".46" stop-color="#fffdfb"/>
-      <stop offset=".8" stop-color="#e1d8e0"/><stop offset="1" stop-color="#ac9eaf"/>
+      <stop offset=".8" stop-color="#f4d2c9"/><stop offset="1" stop-color="#d28c87"/>
     </linearGradient>
     <filter id="cloud-shadow" x="-18%" y="-22%" width="140%" height="155%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="1" dy="2.2" stdDeviation="1.6" flood-color="#865b63" flood-opacity=".5"/>
+      <feDropShadow dx="1" dy="2.2" stdDeviation="1.6" flood-color="#a75e5b" flood-opacity=".5"/>
     </filter>
     <filter id="lift" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="3" stdDeviation="2.4" flood-color="#b66773" flood-opacity=".42"/>
