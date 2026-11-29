@@ -732,6 +732,28 @@ class DownloadBackendTest(unittest.TestCase):
                     salt_b64, dk_b64 = pb_line[len("@ByteArray("):-1].split(":", 1)
                     self.assertEqual(base64.b64encode(hashlib.pbkdf2_hmac("sha512", creds_doc["password"].encode("utf-8"), base64.b64decode(salt_b64), 100000, dklen=64)).decode("ascii"), dk_b64)
 
+                with self.subTest("preserve_container_when_redeploy_cannot_prepare_config"):
+                    cname = "xiaomi-hub-qbittorrent"
+                    creds_file = qb_state / "qbittorrent-webui-credentials.json"
+                    original_creds = creds_file.read_bytes()
+                    creds_file.write_bytes(b"{")
+                    with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10003, 10001)):
+                        for was_running in (True, False):
+                            containers[cname]["State"]["Running"] = was_running
+                            cmd_log.clear()
+                            with self.assertRaises(SecurityBoundaryError) as failed:
+                                qb.deploy_managed_engine()
+                            self.assertEqual(failed.exception.code, "CORRUPTED_STATE_JSON")
+                            changes = [c[1] for c in cmd_log if c[1] in ("stop", "rm", "run", "start")]
+                            self.assertEqual(changes, ["stop", "start"] if was_running else [])
+                            self.assertEqual(containers[cname]["State"]["Running"], was_running)
+                        creds_file.write_bytes(original_creds)
+                        containers[cname]["State"]["Running"] = True
+                        cmd_log.clear()
+                        self.assertTrue(qb.deploy_managed_engine()["ok"])
+                        changes = [c[1] for c in cmd_log if c[1] in ("stop", "rm", "run", "start")]
+                        self.assertEqual(changes, ["stop", "rm", "run"])
+
                 with self.subTest("unknown_owner_fail_closed_and_unmanaged_container_protected"):
                     for b_inst in (qb, mx):
                         with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=None):
