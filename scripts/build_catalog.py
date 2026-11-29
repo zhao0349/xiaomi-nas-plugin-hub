@@ -21,8 +21,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
 from hub.signing import (
-    ensure_signing_key,
     pack_deterministic_zip,
+    prepare_signing_key,
     sha256_digest,
     sign_detached,
     validate_rel_posix_path,
@@ -302,7 +302,7 @@ def build_catalog(
     try:
         os.chmod(staging_dir, 0o755)
         staged_pub_key = staging_dir / "repository-public.pem"
-        fingerprint = ensure_signing_key(signing_key_resolved, staged_pub_key, create=create_key)
+        fingerprint, key_created = prepare_signing_key(signing_key_resolved, staged_pub_key, create=create_key)
         (staging_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
 
         packages: list[dict[str, Any]] = []
@@ -358,7 +358,10 @@ def build_catalog(
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
-    return {"catalog": catalog, "fingerprint": fingerprint, "publicKey": str(output_dir / "repository-public.pem")}
+    return {
+        "catalog": catalog, "fingerprint": fingerprint, "publicKey": str(output_dir / "repository-public.pem"),
+        "keyCreated": key_created,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,7 +403,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.plugins is not None
         else None
     )
-    key_action = "reused" if signing_key.is_file() else "created"
     info = build_catalog(
         output_dir=args.output,
         signing_key=signing_key,
@@ -409,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_missing_rclone=args.allow_missing_rclone,
         plugin_ids=plugin_ids,
     )
+    key_action = "created" if info["keyCreated"] else "reused"
     print(
         f"Built {len(info['catalog']['packages'])} package(s) into {args.output}; "
         f"signing-key={signing_key.resolve()} ({key_action}) public-key sha256={info['fingerprint']}"

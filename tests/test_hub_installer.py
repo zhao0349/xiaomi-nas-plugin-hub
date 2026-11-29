@@ -17,6 +17,7 @@ import time
 import unittest
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -284,6 +285,30 @@ class HubInstallerTest(unittest.TestCase):
                 for summary, action in ((first, "created"), (second, "reused")):
                     self.assertIn(f"signing-key={key.resolve()} ({action})", summary.getvalue())
                     self.assertIn(f"public-key sha256={fingerprint}", summary.getvalue())
+
+    def test_concurrent_first_builds_share_one_signing_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key = work / "keys" / "signing.pem"
+            first_generation = threading.Barrier(2, timeout=15)
+            real_run = subprocess.run
+
+            def run(cmd, *args, **kwargs):
+                if cmd[1] == "ecparam":
+                    first_generation.wait()
+                return real_run(cmd, *args, **kwargs)
+
+            def build(output: str) -> dict[str, Any]:
+                return build_catalog(work / output, key, create_key=True, plugin_ids=["devicemanager"])
+
+            with patch("hub.signing.subprocess.run", side_effect=run), ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(build, ("catalog-a", "catalog-b")))
+
+            persisted_fp = ensure_signing_key(key, work / "public.pem")
+            self.assertCountEqual([result["keyCreated"] for result in results], [True, False])
+            for result in results:
+                self.assertEqual(public_key_der_sha256(Path(result["publicKey"])), persisted_fp)
+                self.assertEqual(result["fingerprint"], persisted_fp)
 
     def test_build_catalog_atomic_swap_and_interrupted_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
