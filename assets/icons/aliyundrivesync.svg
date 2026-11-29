@@ -11,13 +11,13 @@
       <stop stop-color="#fffaf1"/><stop offset=".4" stop-color="#fff1e3"/>
       <stop offset=".73" stop-color="#e5b6a6"/><stop offset="1" stop-color="#c48c87"/>
     </radialGradient>
-    <linearGradient id="cloud" gradientUnits="userSpaceOnUse" x1="60" y1="66" x2="90" y2="106">
-      <stop stop-color="#ffffff"/><stop offset=".46" stop-color="#fffdfb"/>
-      <stop offset=".8" stop-color="#f4d2c9"/><stop offset="1" stop-color="#d28c87"/>
+    <linearGradient id="cloud" x2=".68" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".52" stop-color="#fff5ef"/>
+      <stop offset="1" stop-color="#f1d2c6"/>
     </linearGradient>
-    <filter id="cloud-shadow" x="-18%" y="-22%" width="140%" height="155%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="1" dy="2.2" stdDeviation="1.6" flood-color="#a75e5b" flood-opacity=".5"/>
-    </filter>
+    <linearGradient id="cloud-edge" x2=".68" y2="1">
+      <stop stop-color="#eac6b8"/><stop offset="1" stop-color="#ac7065"/>
+    </linearGradient>
     <filter id="lift" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="3" stdDeviation="2.4" flood-color="#b66773" flood-opacity=".42"/>
     </filter>
@@ -29,7 +29,10 @@
     <path d="M30 31q0-7 7-7h31l17 17v48q0 7-7 7H37q-7 0-7-7z" fill="url(#paper)"/>
     <path d="M68 24v12q0 5 5 5h12z" fill="#db9a96"/>
     <path d="M41 48h24m-24 10h16" fill="none" stroke="#cb8b87" stroke-width="3.5" stroke-linecap="round"/>
-    <path d="M60 101a12 12 0 0 1 0-24c2-9 9-15 18-15 10 0 17 6 19 15a12 12 0 0 1 0 24z"
-          fill="url(#cloud)" filter="url(#cloud-shadow)"/>
+    <g transform="translate(26 42) scale(.83)">
+      <path d="M44 71c-11 0-18-7-18-16 0-10 7-16 16-17 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 8-5 14-14 14z" fill="url(#cloud-edge)" transform="translate(0 1.5)"/>
+      <path d="M44 68c-11 0-18-7-18-16 0-9 7-16 16-16 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 7-5 13-14 13z" fill="url(#cloud)"/>
+      <path d="M48 36q6-12 18-10" fill="none" stroke="#fff" stroke-opacity=".8" stroke-width="2.8" stroke-linecap="round"/>
+    </g>
   </g>
 </svg>
