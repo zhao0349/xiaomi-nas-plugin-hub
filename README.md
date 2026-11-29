@@ -1,87 +1,123 @@
 # Xiaomi NAS Plugin Hub
 
-面向已获取 root 权限的小米 NAS，提供一套稳定、独立、支持一键部署的第一方插件中心与运行环境，兼顾开发者长期真机自用与极简运维。
+面向已获取 `root` 权限的小米 NAS，提供一套可离线签名分发、支持一键部署与开机自愈的第一方插件中心。它与小米原厂应用市场和官方应用和平共存，不修改官方固件的原生应用流程。
 
-> **声明与当前状态**：本项目为社区非官方工具，与小米及所参考的上游仓库无官方隶属或背书关系。项目目前处于正式公开发布前的私有开发阶段，优先保证开发者本人真机日常稳定可用，再完善面向普通用户的打包分发与维护体验；当前只维护仓内这 8 款第一方插件，暂不做第三方插件生态或任意侧载。
+> 说明：本项目为社区非官方工具，与小米无官方隶属关系。当前仅维护仓内这 8 款第一方插件，暂不提供第三方插件生态或任意侧载。
 
-## 当前进展与验证基线
+## 功能与内置插件
 
-截至目前（主干已合入至 PR #59），Hub 底座、8 款第一方插件、原生入口按需投影、PC 备份 Windows 便携伴侣、`deploy.sh` 部署与两档受控清理、白名单诊断导出及局域网口令登录均已完成编码与自动化回归。按实机与离线状态严格区分如下：
+部署完成后，你可以通过局域网浏览器访问插件中心面板，也可以直接在小米官方客户端里打开「社区插件市场」入口；NAS 重启或固件 OTA 更新后，内置的自愈任务会自动恢复服务和插件界面映射。
 
-- **RP05 真机已验（固件 `1.0.9.464`，2026-11-28）**：8 款插件签名部署、开机/重启自动恢复、`:18443` 面板登录与诊断导出；Windows 官方市场直开、新固定桌面图标首击打开及官方应用（百度网盘/迅雷）状态观测；设备管家 SMART / 24h 曲线 / 短时断电计时及 Windows 同窗只读监测；`dockerctl` 卷网管理与宿主级授权申请/撤销；Motrix 与 qBittorrent 实际下载；WebDAV 实际上传下载与 SMB 读回；PC 备份搭配 CI 测试密钥便携包完成增量同步与断点续传。另在固件 `1.0.10.499` 上核实了数据池目录属主规律与 OTA 后 Cronie `HOME=/` 启动行为（详见 [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)）。
-- **最近合入但尚未重新打正式包上机核对的改动（PR #55–#59，已过本地单测与 CI）**：自绘 256×256 PNG 图标与独立目录构建、安装期设密与面板重置密码（取代旧 Token 登录）、`/etc/cron.d/xiaomi-plugin-hub-restore` 增加 `HOME=/`、WebDAV `rclone` 随包合规声明、以及下载器新文件匹配机主 UID/GID。
-- **待实机与发布前补齐事项**：用新版签名目录升级部署至 RP05 并复核上述新特性、手机端固定图标直开与取消固定回归、机主使用长期 P-256 私钥正式签发 Windows 伴侣并验证 SmartScreen 首次启动、真实 115/阿里云盘账户与外部 WebDAV 服务端联调、硬盘休眠防唤醒验证以及整套新版包的端到端 OTA 升级验收。
+仓库内置 8 款第一方插件，各自的数据、配置与后端进程彼此独立：
 
-详细阶段安排见 [`docs/ROADMAP.md`](docs/ROADMAP.md)，当前接手状态见 [`docs/HANDOFF.md`](docs/HANDOFF.md)。
+| 插件 | 主要功能 | 插件 ID |
+| :--- | :--- | :--- |
+| 设备管家 | 系统实时遥测、硬盘 SMART 状态与休眠防唤醒保护、UPS 供电与自动关机策略、Windows 同窗监测 | `devicemanager` |
+| Docker 控制台 | 容器、镜像、Compose 编排、卷与网络管理，以及按需申请的分级宿主授权 | `dockerctl` |
+| qBittorrent | 受管下载容器部署与 BT/磁力下载管理 | `qbittorrent` |
+| Motrix | Motrix 下载管理与网关代理适配 | `motrix` |
+| 115 网盘同步 | 115 网盘文件同步任务管理 | `115sync` |
+| 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` |
+| WebDAV 传输 | 基于官方 `rclone` 的 WebDAV 远程文件传输与备份 | `webdav` |
+| PC 增量备份 | 搭配独立 Windows 绿色便携伴侣，纯出站单向增量备份本机文件夹到 NAS（见[伴侣指南](docs/PCBACKUP_COMPANION.md)） | `pcbackup` |
 
-## 包含的组件与第一方插件
+## 使用前提与共存边界
 
-### 核心底座
-- **`hub-store`**（`adapters/hub-store/`）：社区插件市场界面与原生网关接入（Nginx/FCGI/Lua 与 systemd 服务）。
-- **`hub-restore`**（`adapters/hub-restore/`）：NAS 重启及固件 OTA 后的开机自愈脚本、cron 任务与恢复服务。
+- **设备环境**：已开启 `root` SSH 权限的小米 NAS（目前主要基于 ARM64 架构的 RP05 开发与验证），系统需具备原生的 `python3`（3.10+）、`systemd` 与 `nginx`。
+- **容器插件要求**：如需使用 `dockerctl`、`qbittorrent` 或 `motrix`，NAS 需已开启 Docker 服务。
+- **原厂共存与数据安全**：不改动或接管小米官方应用市场与原厂应用；程序文件、插件配置和 `/nas/pool0` 用户数据分目录存放，绝不触碰 `/nas/pool0/*/bak`。
 
-### 第一方业务插件（共 8 款）
-各插件在 UI、配置、数据与运行状态上彼此独立，后端默认通过独立 Unix Socket 接入网关：
+## 下载、安装与首次设置
 
-| 插件目录 | 功能定位 |
-| :--- | :--- |
-| `adapters/devicemanager/` | 设备管家（系统遥测、硬盘 SMART 休眠保护、UPS 供电与关机策略、Windows 同窗监测） |
-| `adapters/dockerctl/` | Docker 控制台（容器、镜像、Compose 编排、卷与网络管理及分级宿主授权） |
-| `adapters/qbittorrent/` | qBittorrent 下载管理（内置受管容器管理与状态筛选） |
-| `adapters/motrix/` | Motrix 下载管理与代理适配 |
-| `adapters/115sync/` | 115 网盘同步 |
-| `adapters/aliyundrivesync/` | 阿里云盘同步 |
-| `adapters/webdav/` | WebDAV 远程文件传输与备份 |
-| `adapters/pcbackup/` | PC 增量备份服务端及独立 Windows 便携伴侣适配 |
+### 1. 获取签名安装包与公钥指纹
 
-## 仓库结构与模块职责
+- **方式 A：直接下载正式 Release（公开发布后推荐）**
+  从 GitHub Releases 页面下载发行压缩包与对应的签名 `catalog` 目录，并记下发布页公布的 64 位公钥 SHA-256 指纹。
+- **方式 B：从源码本地构建签名目录（公开发布前或自建使用）**
+  在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）：
+
+  ```bash
+  python -m pip install Pillow
+  python -X utf8 scripts/build_catalog.py --signing-key /path/to/signing-key.pem --create-key --output artifacts/catalog
+  python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
+  ```
+
+  > 提示：`--create-key` 会在指定路径尚无私钥时自动创建一对 P-256 签名密钥；构建完成后终端会打印 `public-key sha256=...`，同一指纹也会保存在 `artifacts/catalog/repository-public.sha256`。如果构建机无法联网下载官方 `rclone`，可额外传 `--rclone-bin <path>` 指定预先核对过 SHA-256 的 Linux ARM64 `rclone` 可执行文件。
+
+### 2. 上传到 NAS 并执行预检
+
+将发行包（或仓库里的 `hub/`、`scripts/deploy.sh`、`adapters/hub-store/`、`adapters/hub-restore/`）连同签名好的 `catalog` 目录传到 NAS 临时目录（例如 `/tmp/xmhub-deploy`）。
+
+通过 `root` SSH 登录 NAS，先查一下自己的机主账号 ID（`/data/plugin/` 下形如 `u10001.list` 的文件名，传入 `u10001` 或 `10001` 均可），再运行只读预检确认路径、磁盘空间和系统工具无异常：
+
+```sh
+ls /data/plugin/u*.list
+cd /tmp/xmhub-deploy
+sh scripts/deploy.sh preflight --user-id u10001
+```
+
+### 3. 首次安装并设置局域网管理密码
+
+先加 `--dry-run` 预演一遍，确认无误再去掉 `--dry-run` 正式安装（将 `<64位公钥指纹>` 替换为第一步拿到的公钥 SHA-256，也可以用 `--trusted-public-key <PEM路径>` 替代）：
+
+```sh
+sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog --public-key-sha256 <64位公钥指纹> --dry-run
+sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog --public-key-sha256 <64位公钥指纹>
+```
+
+安装过程中终端会隐藏提示连续输入两次至少 12 个字符的局域网管理密码（无人值守脚本可通过 `--lan-password-stdin` 从标准输入读取），同时将这次校验通过的发行公钥固定为本机信任锚（`/data/plugin/plugin-hub/trusted-repository-public.pem`），用于后续升级和开机恢复验签。安装完成后即可删除 `/tmp/xmhub-deploy`。
+
+### 4. 首次登录、装插件与日常入口
+
+- **局域网浏览器访问**：打开 `https://<NAS-IP>:18443`（首次出现自签名证书警告时确认 IP 正确后放行），输入机主账号 ID（如 `u10001`）和刚才设定的管理密码登录。
+- **小米官方客户端直开**：打开小米智能存储桌面端或手机 App，进入应用列表点击「社区插件市场」，沿用客户端已有登录态无需再输局域网密码。
+- **安装与固定插件**：在插件卡片上点击「安装」；装好后点卡片右上角 `···` 菜单，可选择「固定到原生入口」，把常用插件直接投影到小米客户端桌面或首页。
+- **修改密码与 PC 备份配对**：登录后可随时通过页面右上角菜单「重置密码」更换管理密码；使用「PC 增量备份」时，先在插件工作台点击「生成配对串」，再粘贴到 Windows 便携伴侣端即可连接（详见 [`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)）。
+
+## 升级、修复、卸载与排障
+
+安装后维护脚本常驻在 `/data/plugin/plugin-hub/current/scripts/deploy.sh`，常用运维操作如下：
+
+- **日常升级**（保留所有已装插件、配置、管理密码与本机信任锚）：
+  ```sh
+  sh scripts/deploy.sh upgrade --user-id u10001 --catalog /path/to/new-catalog
+  ```
+- **开机自愈或意外损坏修复**（重建入口映射、服务与缺失的运行文件）：
+  ```sh
+  sh /data/plugin/plugin-hub/current/scripts/deploy.sh repair --user-id u10001
+  ```
+- **卸载与数据保留**：
+  - 卸载单个插件（网页面板或 CLI 均可）：默认只移除程序与服务，保留配置和用户数据；如需连带清理插件自身状态或受管引擎配置，可在确认弹窗勾选对应清理选项（对应 `--clean-config` / `--clean-all`）。**任何清理挡位都不会删除 `/nas/pool0` 用户文件、用户现有的 Docker 容器/镜像/卷/网络及小米原厂组件**。
+  - 卸载 Hub 本体：先执行预演再按需附加 `--uninstall-plugins`、`--clean-security` 或 `--remove-trust-anchor`（默认保留已装插件与配置）：
+    ```sh
+    sh /data/plugin/plugin-hub/current/scripts/deploy.sh uninstall --user-id u10001 --dry-run
+    ```
+- **导出只读诊断信息**：可在网页端右上角菜单点击「导出诊断信息」（按字段白名单生成，默认不包含日志，先预览确认无敏感内容再保存，绝不自动上传），或在 SSH 执行 `python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json`。
+
+完整命令行参数、公钥轮换（`--rotate-trust-anchor`）与失败回退说明见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#部署前检查)。
+
+## 参与贡献
+
+欢迎反馈问题或提交 PR 一起完善插件功能和真机适配。开发环境要求、本地测试与构建命令以及 PR 提交说明见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+
+## 仓库结构与文档索引
 
 ```text
 .
-├── hub/                # Hub 核心底座：安装器、签名校验、部署维护、注册表、网关与服务后端
-│   ├── services/       # 第一方业务插件后端核心实现
-│   └── web/            # 插件市场前端构建产物与图标等静态资源
+├── hub/                # Hub 核心底座：安装器、签名校验、部署维护、网关与各插件服务端
 ├── adapters/           # 核心适配（hub-store / hub-restore）及 8 款插件打包配置（spec/service/conf/ui）
-├── assets/             # 原创矢量图标设计源（SVG）及导出输入
-├── frontend/           # React + TypeScript + Vite 前端源码（市场与各插件独立工作台）
-├── companion/          # 独立桌面客户端源码（companion/pcbackup/ Windows 增量备份伴侣，纯出站连接）
-├── scripts/            # 目录打包（build_catalog.py）、伴侣打包验签、发布扫描（verify_release.py）与 UI 走查
-├── tests/              # Python 单元/集成测试与前端构建一致性门禁
-├── docs/               # 现行设计规范、平台约束、部署手册与交接快照
-└── upstreams.lock.json # 第三方分发组件版本、校验和及历史参考仓库记录
+├── frontend/           # React + TypeScript + Vite 前端源码（插件市场与各插件工作台）
+├── companion/          # 独立桌面伴侣客户端源码（companion/pcbackup/ Windows 增量备份伴侣）
+├── assets/             # 原创矢量图标源（SVG）
+├── scripts/            # 目录打包、伴侣端构建验签、发布扫描与 UI 走查脚本
+├── tests/              # Python 单元/集成测试与构建校验门禁
+├── docs/               # 部署手册、架构安全规范、固件约束与交付标准
+└── upstreams.lock.json # 第三方随包组件版本、校验和与来源记录
 ```
 
-## 文档导航
-
-> **按需阅读**：首次接触仓库可从本节定位对应文档；日常处理具体任务时只需读取直接相关的部分，实际行为以当前代码为准。AI 协作开发以 [`AGENTS.md`](AGENTS.md) 为最高准则。
-
-### 1. 总纲与规划
-- [`AGENTS.md`](AGENTS.md)（入口：[`agent.md`](agent.md)）：Coding Agent 全局行为总纲、红线边界与协作纪律。
-- [`docs/ROADMAP.md`](docs/ROADMAP.md)：P0–P3 阶段目标、进展对齐与暂不建设范围。
-- [`docs/HANDOFF.md`](docs/HANDOFF.md)：当前最新开发状态快照与下一步待办。
-
-### 2. 核心架构与通用规范
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：模块职责、共存架构、生命周期交接与三类目录分离原则。
-- [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)：全仓单机主安全模型、认证授权与高影响操作确认底线。
-- [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)：RP05 硬件/固件实机边界、目录属主规律及客户端微前端坑点库。
-- [`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)：小米客户端原生入口读取层投影、`xmhub<id>` 键规与撤下方式。
-- [`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md) / [`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)：React/TS/Vite 前端工程结构、HyperGlass 视觉语言与全端交互规范。
-- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) / [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)：目录构建、一键部署/修复/卸载、及随包素材来源与许可。
-- [`docs/VALIDATION.md`](docs/VALIDATION.md)：交付分级定义、测试维护纪律与 RP05 实机基线。
-
-### 3. 插件专项文档
-- [`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)：设备管家采样策略、UPS 行为与 Windows 同窗监测契约。
-- [`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)：Docker 控制台双模式授权、`miot_central` 保护与 Compose 摘要信任。
-- [`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)：Windows 增量备份伴侣通信模型、便携包验签与使用排查。
-
-### 4. 历史资料说明
-早期阶段的原始验收报告与审计文档已从现行 `docs/` 清理，关键硬件结论已整合至 [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（内附固定提交链接以备追溯）；历史归档不构成现行开发规范。
-
-## 部署、开发与贡献
-
-- **快速上手**：首次在 NAS 的 root SSH 终端执行 `install` 并设定局域网管理密码，之后通过同局域网浏览器访问 `https://<NAS-IP>:18443` 即可登录管理插件（登录后可从右上角菜单进入「重置密码」），具体命令与信任锚固定方式见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#部署前检查)。
-- **可控卸载**：默认卸载仅移除插件程序、服务与入口，保留插件配置及 `/nas/pool0` 用户数据；如需连带清理插件自身状态或受管组件，可通过 `hub.cli --clean-config` / `--clean-all` 或网页端卸载确认弹窗显式选择（详见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）。
-- **开发与校验**：本地测试、发布校验与 PR 交付声明要求见 [`docs/VALIDATION.md`](docs/VALIDATION.md) 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)；Windows 开发环境优先使用 PowerShell 7（`pwsh`）。
+- **部署与使用参考**：[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)（完整部署/升级/回退手册）、[`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)（PC 备份伴侣安全与排查）、[`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)（随包依赖与素材来源许可）
+- **架构与开发文档**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（RP05 固件边界与已知坑点）、[`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)（小米原生入口投影机制）、[`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)、[`docs/VALIDATION.md`](docs/VALIDATION.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)、[`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)、[`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)
+- **维护交接与智能体规范**：[`docs/HANDOFF.md`](docs/HANDOFF.md)（当前有效状态快照）、[`AGENTS.md`](AGENTS.md)（Coding Agent 行为总纲）
 
 ## 致谢
 
