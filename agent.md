@@ -1,3 +1,7 @@
 # 智能体入口
 
-请先阅读并遵循 [AGENTS.md](AGENTS.md)，然后从 [docs/HANDOFF.md](docs/HANDOFF.md) 开始工作。所有开发约定以 AGENTS.md 为准。
+请按以下顺序开始工作：
+
+1. 阅读并严格遵循 [`AGENTS.md`](AGENTS.md)（全仓最高优先级约束，高于其他所有文档）。
+2. 查看 [`docs/HANDOFF.md`](docs/HANDOFF.md)，确认当前代码基线、实机验证状态、待办事项与未验证边界。
+3. 需要定位源码模块或领域文档时，按需查阅 [`README.md`](README.md)；具体行为以当前源码为准。
