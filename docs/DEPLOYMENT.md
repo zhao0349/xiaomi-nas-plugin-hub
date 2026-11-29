@@ -22,6 +22,8 @@
    python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
    ```
    离线构建正式包时，通过 `--rclone-bin <path>` 指定已取得的固定版本 Linux ARM64 可执行文件。构建脚本校验其 SHA-256 后写入 WebDAV 包。离线测试或 CI 可使用 `--allow-missing-rclone` 跳过该文件，此时生成的 WebDAV 包仅供测试。
+
+   发布含 rclone 的 WebDAV 包时，在二进制下载入口旁一并提供[随包的源码获取与重链说明](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[固定版本的依赖源码清单](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt)和[源码及嵌入数据的声明](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)。这些文件也随包安装在 WebDAV 程序目录的 `licenses/` 下。实际分发方须持续保证接收者可免费取得对应版本的应用和库源码。若第三方下载位置失效，须提供可用镜像并更新下载入口旁的说明。
 2. **各插件升级与回退数据保留契约**（具体版本号以各 `adapters/<plugin>/spec.json` 与生成的 `catalog.json` 为准）：
    - `devicemanager`（统一监控与设备管家）：卸载时清理 `/data/plugin/xiaomi-device-manager/releases/` 下的受管程序版本及 `current` 软链，同时移除本项目专属的服务和入口资源；完整保留持久化状态目录 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`）。UPS 断电自动关机策略默认关闭，须由用户在插件内显式开启。
    - `dockerctl`：持久化运行状态位于 `/data/backup/plugins/dockerctl/state`，Compose 定义位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin`。新服务启动后若回退，先确认新服务已停止再恢复旧版本程序，默认保留上述目录且绝不自动清除 Docker 容器、镜像、卷与网络。
