@@ -84,6 +84,7 @@ HUB_BOOT_SCRIPT_TEMPLATE_PATH = (
     HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / "boot-restore.sh"
 )
 DEFAULT_HUB_BOOT_CRON_TEMPLATE = """SHELL=/bin/sh
+HOME=/
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 @reboot root /data/plugin/plugin-hub/boot-restore.sh
 """
