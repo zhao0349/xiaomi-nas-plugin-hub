@@ -29,20 +29,20 @@
 
 ## 下载、安装与首次设置
 
-### 1. 获取签名安装包与公钥指纹
+### 1. 获取签名安装包
 
 - **方式 A：直接下载正式 Release（公开发布后推荐）**
-  从 GitHub Releases 页面下载发行压缩包与对应的签名 `catalog` 目录，并记下发布页公布的 64 位公钥 SHA-256 指纹。
+  正式 Release 的安装器内置官方公钥指纹后，从 GitHub Releases 页面下载该版本的发行包与签名 `catalog` 目录即可。当前开发版尚未内置官方指纹。
 - **方式 B：从源码本地构建签名目录（公开发布前或自建使用）**
   在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）：
 
   ```bash
   python -m pip install Pillow
-  python -X utf8 scripts/build_catalog.py --signing-key /path/to/signing-key.pem --create-key --output artifacts/catalog
+  python -X utf8 scripts/build_catalog.py --output artifacts/catalog
   python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
   ```
 
-  > 提示：`--create-key` 会在指定路径尚无私钥时自动创建一对 P-256 签名密钥；构建完成后终端会打印 `public-key sha256=...`，同一指纹也会保存在 `artifacts/catalog/repository-public.sha256`。如果构建机无法联网下载官方 `rclone`，可额外传 `--rclone-bin <path>` 指定预先核对过 SHA-256 的 Linux ARM64 `rclone` 可执行文件。
+  默认首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建开发私钥，后续构建复用同一把钥匙。终端会打印公钥指纹 `public-key sha256=...`，也可在 `artifacts/catalog/repository-public.sha256` 查看。如果构建机无法联网下载官方 `rclone`，可加 `--rclone-bin <path>` 指定已核对 SHA-256 的 Linux ARM64 可执行文件。
 
 ### 2. 上传到 NAS 并执行预检
 
@@ -58,12 +58,17 @@ sh scripts/deploy.sh preflight --user-id u10001
 
 ### 3. 首次安装并设置局域网管理密码
 
-先加 `--dry-run` 预演一遍，确认无误再去掉 `--dry-run` 正式安装（将 `<64位公钥指纹>` 替换为第一步拿到的公钥 SHA-256，也可以用 `--trusted-public-key <PEM路径>` 替代）：
+按安装包来源选择下面的一条命令。预演时在命令末尾加 `--dry-run`，确认后执行原命令。
 
 ```sh
-sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog --public-key-sha256 <64位公钥指纹> --dry-run
-sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog --public-key-sha256 <64位公钥指纹>
+# 正式 Release 已内置官方公钥指纹时
+sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog
+
+# 从自己构建并上传的目录安装，显式采信其中的 repository-public.pem
+sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog --trust-catalog-key
 ```
+
+如需独立核对发行方身份，可使用 `--public-key-sha256 <64位十六进制指纹>` 或 `--trusted-public-key <目录外可信PEM路径>` 指定从可信渠道取得的 DER SHA-256 指纹或公钥。这两种选项均与 `--trust-catalog-key` 互斥。
 
 安装过程中终端会隐藏提示连续输入两次至少 12 个字符的局域网管理密码（无人值守脚本可通过 `--lan-password-stdin` 从标准输入读取），同时将这次校验通过的发行公钥固定为本机信任锚（`/data/plugin/plugin-hub/trusted-repository-public.pem`），用于后续升级和开机恢复验签。安装完成后即可删除 `/tmp/xmhub-deploy`。
 

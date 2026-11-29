@@ -28,9 +28,11 @@ npm run build
 
 ```bash
 # --allow-missing-rclone 仅用于离线开发校验，正式构建请去掉该参数以打包并校验官方 rclone
-python -X utf8 scripts/build_catalog.py --allow-missing-rclone --signing-key /tmp/dev-key.pem --create-key --output /tmp/dev-catalog
+python -X utf8 scripts/build_catalog.py --allow-missing-rclone --output /tmp/dev-catalog
 python -X utf8 scripts/verify_release.py --catalog-dir /tmp/dev-catalog
 ```
+
+省略 `--signing-key` 且未设置 `XMHUB_SIGNING_KEY` 时，首次构建自动创建本机开发私钥，后续复用。隔离测试或 CI 可用 `--signing-key <临时私钥路径> --create-key` 在仓库与输出目录之外创建独立密钥。
 
 如果本次只改动文档或纯文案，运行 `git diff --check` 并确认修改到的相对链接与锚点有效即可，无需补充无意义的程序测试。
 
