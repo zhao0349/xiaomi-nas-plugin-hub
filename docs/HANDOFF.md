@@ -4,7 +4,7 @@
 
 ## 1. 当前基线与状态
 
-- **主干代码基线**（已合入至 PR #59；PR #60 `codex/readme-upstream-thanks` 待合并）：
+- **主干代码基线**（已合入至 PR #60）：
   - 核心能力：已实现 Hub 底座、原生入口按需投影（`pluginhub` + `xmhub<id>`）、8 款第一方插件、`dockerctl` 宿主级权限模式（`DISABLED → PENDING → ENABLED`）、`devicemanager` UPS 断电监控与 Windows 同窗只读连接、`pcbackup` 独立纯出站 Windows 便携伴侣、`scripts/deploy.sh` 一键部署/修复/两档受控清理与白名单诊断导出。
   - 最近合入改动（PR #55–#59，已过离线测试与 CI，**待打包部署至 RP05 实机复核**）：自绘 256×256 原创 PNG 图标与独立目录构建（PR #55）、安装阶段设密与面板内重置密码替换旧 Token 登录（PR #56）、`/etc/cron.d/xiaomi-plugin-hub-restore` 增加 `HOME=/` 防止 OTA 后 `@reboot` 跳过（PR #57）、WebDAV 固定版 `rclone` v1.75.0 随包源码/许可声明（PR #58）、下载器新建文件与目录使用机主 UID/GID（PR #59）。
 - **实机验证基线**：
@@ -13,7 +13,6 @@
 
 ## 2. 正在推进的任务
 
-- [ ] **PR #60 审阅与合入**：`README.md` 致谢 `lvmaple/minas_plugin` 与 `nijez/xiaomi-nas-plugin-market`（当前 PR #60 待合并）。
 - [ ] **Windows 伴侣正式发行（机主操作）**：使用机主离线持有的长期 ECDSA P-256 发行私钥对便携包签名，发布 GitHub Release 并固定公钥指纹，向 NAS 提供正式签名的 `companion-release.json`（此前实测便携包使用的是 CI 临时密钥）。
 
 ## 3. 下一步行动
