@@ -82,3 +82,12 @@
 - 当前卸载行为以现有安装器及 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) 为准；更完整的可控卸载、可选配置清理与资源归属能力规划在 [`docs/ROADMAP.md`](docs/ROADMAP.md) P2 阶段落地，并始终遵循用户数据保留原则。
 - 本地前后端开发、测试运行与发布校验流程见 [`docs/VALIDATION.md`](docs/VALIDATION.md) 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 - Windows 本地开发环境默认优先使用 PowerShell 7（`pwsh`）。
+
+## 致谢
+
+本项目在探索小米 NAS 插件体系的过程中，得益于社区先行者的开源实践，谨向以下项目与作者致谢：
+
+- **[lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin)**（作者：[lvmaple](https://github.com/lvmaple)）：开源分享了 `sysmon`、`dockerctl`、`pcbackup`、`motrix` 等实用插件，为本项目在系统监控、容器管理、备份下载以及插件部署与持久化设计上提供了重要启发；同时也感谢作者在授权边界与致谢方式上的坦诚沟通。
+- **[nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market)**（作者：[nijez](https://github.com/nijez)）：分享了小米 NAS 社区插件市场的先行探索，为本项目在插件目录结构、`bundle-v1` 清单格式及安装流程设计上提供了宝贵参考。
+
+早期原型阶段曾通过适配器打包配置引用上述仓库的部分脚本与界面文件；随着架构演进，目前的插件市场与八款第一方插件前后端均已在本仓独立实现，当前源码树与发行包不再直接包含上述仓库的源码。随包分发的 `rclone` 程序以及 qBittorrent、Motrix 应用图标均取自各自官方项目，完整素材来源、历史参考记录与许可说明见 [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)。
