@@ -34,8 +34,8 @@
       <path d="M44 68c-11 0-18-7-18-16 0-9 7-16 16-16 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 7-5 13-14 13z" fill="url(#cloud)"/>
       <path d="M48 36q6-12 18-10" fill="none" stroke="#fff" stroke-opacity=".8" stroke-width="2.8" stroke-linecap="round"/>
       <g fill="none" stroke="#9b5651" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M58.5 59V32.5 M50.5 41l8-8.5 6 8.5"/>
-        <path d="M69.5 29v33 M63.5 55l6 7 8-7"/>
+        <path id="upload-arrow" d="M58.5 62V29 M50.5 37l8-8 6 8"/>
+        <use href="#upload-arrow" transform="rotate(180 64 45.5)"/>
       </g>
     </g>
   </g>
