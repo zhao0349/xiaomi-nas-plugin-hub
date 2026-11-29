@@ -22,9 +22,9 @@
   <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
   <g filter="url(#lift)">
     <path d="M27 47q0-6 6-6h14q3 0 6 4l4 4h12q5 0 5 5v28H28z" fill="#9675ba"/>
-    <path d="M25 45q0-5 5-5h15q3 0 6 4l5 4h12q5 0 5 5v26H25z" fill="#d5b9ee"/>
+    <path d="M25 45q0-5 5-5h15q3 0 6 4l5 4h12q5 0 5 5v26H27l-2-7z" fill="#d5b9ee"/>
     <path d="M22 55q0-4 5-4h42q4 0 3 5l-4 22q-1 5-6 5H31q-5 0-6-5z" fill="url(#face)"/>
-    <path d="M61 72q0-5 5-5h11q4 0 7 4l4 3h12q4 0 4 5v19H62z" fill="#e8b290"/>
+    <path d="M61 72q0-5 5-5h11q4 0 7 4l4 3h12q4 0 4 5v8l-3 11H62z" fill="#e8b290"/>
     <path d="M58 80q0-4 4-4h41q4 0 3 5l-3 16q-1 5-6 5H66q-5 0-6-5z" fill="#ffe1b6"/>
     <path d="M74 43h8q11 0 11 11v5m-6-5 6 6 6-6" fill="none" stroke="#f2e1ff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M52 94h-9q-8 0-8-7" fill="none" stroke="#d9c1ed" stroke-width="4.5" stroke-linecap="round"/>
