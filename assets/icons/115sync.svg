@@ -21,10 +21,10 @@
   <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#light)"/>
   <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
   <g filter="url(#lift)">
-    <path d="M44 71c-11 0-18-7-18-16 0-10 7-16 16-17 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 8-5 14-14 14z" fill="url(#edge)" transform="translate(0 3)"/>
+    <path d="M44 71c-11 0-18-7-18-16 0-10 7-16 16-17 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 8-5 14-14 14z" fill="url(#edge)"/>
     <path d="M44 68c-11 0-18-7-18-16 0-9 7-16 16-16 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 7-5 13-14 13z" fill="url(#face)"/>
     <path d="M48 36q6-12 18-10" fill="none" stroke="#fff" stroke-opacity=".8" stroke-width="2.8" stroke-linecap="round"/>
     <path d="M32 81q0-4 4-4h15l5 7h15l5-7h15q4 0 4 4l-2 12q-1 6-7 6H41q-6 0-7-6z" fill="#b2deed"/>
-    <path d="M63 52v22m-9-9 9 9 9-9" fill="none" stroke="#387fa3" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M64 35v20m-10-10 10 10 10-10" fill="none" stroke="#306c90" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 </svg>

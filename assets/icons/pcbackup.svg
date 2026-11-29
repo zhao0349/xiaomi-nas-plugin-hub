@@ -28,7 +28,12 @@
     <path d="M26 68c13 0 19-15 32-15 11 0 13 10 23 10 7 0 12-4 17-10v18q0 5-5 5H31q-5 0-5-5z" fill="#55b2ac"/>
     <path d="M26 74c13 1 27-11 37-10 12 1 19 9 35 1v6q0 5-5 5H31q-4 0-5-2z" fill="#8cd3bd"/>
     <rect x="56" y="79" width="10" height="2.5" rx="1.25" fill="#83bcb8"/>
-    <circle cx="89" cy="84" r="20" fill="#156873"/><circle cx="89" cy="82" r="19" fill="#eaffde"/>
-    <path d="M79 79a11 11 0 1 1 0 8m-3-13 2 7 7-2m4-4v8l5 3" fill="none" stroke="#298d79" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="90" cy="84" r="22" fill="#156873"/>
+    <circle cx="90" cy="82" r="22" fill="#eaffde"/>
+    <g fill="none" stroke="#207967" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M79.4 92.6A15 15 0 1 0 75.5 78.2"/>
+      <path d="m71.5 73.5 3.6 6.8 7-3.5"/>
+      <path d="M91 75.5v7l4.8 3"/>
+    </g>
   </g>
 </svg>
