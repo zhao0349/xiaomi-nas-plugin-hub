@@ -33,9 +33,9 @@
       <path d="M44 71c-11 0-18-7-18-16 0-10 7-16 16-17 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 8-5 14-14 14z" fill="url(#cloud-edge)" transform="translate(0 1.5)"/>
       <path d="M44 68c-11 0-18-7-18-16 0-9 7-16 16-16 3-9 11-15 21-15 13 0 21 9 23 19 9 0 15 7 15 15 0 7-5 13-14 13z" fill="url(#cloud)"/>
       <path d="M48 36q6-12 18-10" fill="none" stroke="#fff" stroke-opacity=".8" stroke-width="2.8" stroke-linecap="round"/>
-      <g transform="translate(64 50.35) scale(1 .84)" fill="none" stroke="#9b5651" stroke-width="2.95" stroke-linecap="round" stroke-linejoin="round">
-        <path id="upload-arrow" d="M-4.25 9.7V-9.7 M-10.4 -3.7L-4.25 -9.7 .3 -3.7"/>
-        <use href="#upload-arrow" transform="rotate(180)"/>
+      <g fill="none" stroke="#9b5651" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round">
+        <path id="upload-arrow" d="M55 58.5v-24 M47.5 42.5l7.5-8 7.5 8"/>
+        <use href="#upload-arrow" transform="rotate(180 64 46.5)"/>
       </g>
     </g>
   </g>
