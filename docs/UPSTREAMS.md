@@ -27,33 +27,36 @@ python scripts/export_icons.py
 
 ## WebDAV 随包组件
 
-WebDAV 使用 [rclone v1.75.0 官方 Linux ARM64 压缩包](https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip)。构建时验证压缩包和包内可执行文件的 SHA-256，具体固定值见 [WebDAV 包定义](../adapters/webdav/spec.json)。使用本地二进制时验证同一文件摘要。随包保留 [rclone 的许可与归属声明](../adapters/webdav/licenses)。
+WebDAV 使用 rclone v1.75.0 官方 Linux ARM64 可执行文件。在线构建校验官方压缩包及包内二进制的 SHA-256，离线构建校验同一二进制摘要。[官方下载](https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip) · [WebDAV 包定义](../adapters/webdav/spec.json)
+
+该二进制的 Go 1.26.5 构建信息列出 244 个依赖模块。随包清单逐项记录模块版本、源码下载地址、Go 校验和与许可原文。Go 运行时和标准库、嵌入的 rclone-web v1.1.11、个别源文件及数据表另有归属声明。更新二进制时，按新文件的 `go version -m`、目标平台编译输入及嵌入素材重新核对清单。[模块清单](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) · [随包声明](../adapters/webdav/licenses)
+
+rclone 自身使用 MIT 许可。此构建静态链接了 LGPLv3 的 `cloudsoda/sddl`，并包含 MPL 2.0 组件。接收者可获取固定版本源码、修改该库并重新链接 rclone，也可让 WebDAV 使用重建后的程序。[源码获取、重链与使用说明](../adapters/webdav/licenses/RCLONE-NOTICE.txt)
 
 ## 历史参考仓库
 
-以下两份仓库仅用于追溯 2026-11-06 的调查。构建、测试、CI 和发行物均已脱离这两份仓库。
+本项目保留两份参考仓库的调查提交，以便复核早期设计依据。当前构建、测试和 CI 均使用仓内适配器，两份参考仓库均未向当前发行包提供素材。
 
-| 上游 | 锁定提交 | 提交日期 | 仓库级许可 | 再分发状态 | 用途 |
-| --- | --- | --- | --- | --- | --- |
-| [lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin) | `3f53223f5325742cc48876ffd1f786c066e5603d` | 2026-10-26 | 未声明（无根 `LICENSE`） | 阻塞直接复制/再分发 | `sysmon`、`dockerctl`、`pcbackup`、`motrix` 业务、持久化与部署参考 |
-| [nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market) | `8cce2f1340ab07221072abad272beee5e0f9c715` | 2026-09-04 | 未声明（作者声明待定） | 阻塞直接复制/再分发 | 社区市场、`bundle-v1` 清单与安装事务参考 |
+| 上游 | 2026-11-06 调查所用提交 | 提交日期 | 当时的许可记录 | 参考内容 |
+| --- | --- | --- | --- | --- |
+| `lvmaple/minas_plugin` | [`3f53223f5325742cc48876ffd1f786c066e5603d`](https://github.com/lvmaple/minas_plugin/tree/3f53223f5325742cc48876ffd1f786c066e5603d) | 2026-10-26 | 无根 `LICENSE`，Motrix 第三方素材另附声明 | 四款插件的业务、持久化与部署 |
+| `nijez/xiaomi-nas-plugin-market` | [`8cce2f1340ab07221072abad272beee5e0f9c715`](https://github.com/nijez/xiaomi-nas-plugin-market/tree/8cce2f1340ab07221072abad272beee5e0f9c715) | 2026-09-04 | 作者尚未确定自编代码的统一开源许可 | 社区市场、`bundle-v1` 清单与安装事务 |
 
-## 许可证与再分发核实结论（2026-11-06 调查）
+## 参考仓库的许可（2026-11-29 核对）
 
 ### 1. `nijez/xiaomi-nas-plugin-market`
 
-- 仓库根目录及 `projects/xiaomi-community-app-store`、`xiaomi-115-sync-plugin`、`xiaomi-aliyundrive-sync-plugin`、`xiaomi-device-manager-prototype` 均无开源许可证文件；GitHub API 返回 `license: null`。
-- 上游 `THIRD_PARTY_NOTICES.md` 明确写明：“本项目自编代码的统一开源许可证尚待作者确定；公开提供源码不表示第三方商标、素材或依赖被重新授权。第三方组件始终遵循其原有许可。”
+- 上游默认分支仍为调查表中的提交。作者尚未确定自编代码的统一开源许可，第三方商标、素材和依赖各自适用其权利人的条款。[作者声明](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/THIRD_PARTY_NOTICES.md#L9)
 - 仓库内附带的第三方组件各自保有上游许可：
   - `projects/xiaomi-webdav-plugin/licenses/` 与 `vendor/*.dist-info/`：`rclone`（MIT，构建时从官方地址下载并核对 SHA-256）、`WsgiDAV`（MIT）、`Cheroot`（BSD-3-Clause）、`Jinja2`（BSD-3-Clause）等及 Radix Icons（MIT）。
   - `projects/xiaomi-qbittorrent-plugin/licenses/`：qBittorrent 图标与文档（GPLv3 / COPYING），Radix Icons（MIT）；容器镜像运行时拉取。
-- **结论**：在获得上游作者明确开源许可或授权前，**不得将 `xiaomi-nas-plugin-market` 的自编代码、前端资源、图标或预构建包复制到本仓库或作为本仓库发行物再分发**。
+- 复制或再分发该仓库作者的代码、界面或包含这些内容的预构建包，仍需取得作者许可。
 
 ### 2. `lvmaple/minas_plugin`
 
-- 仓库根目录、`deploy-plugins.py`、`xiaomi-nas-plugin-sysmon`、`xiaomi-nas-plugin-dockerctl`、`xiaomi-nas-plugin-pcbackup`、`xiaomi-nas-root-tool-1.0.9.462` 均无 `LICENSE` 文件；GitHub API 返回 `license: null`。
-- 仅 `xiaomi-nas-plugin-motrix/licenses/` 含 Motrix 上游前端资产的 MIT 许可证（`Copyright 2018-present Dr_rOot`）及 `THIRD_PARTY_NOTICES.md`；NAS 插件包装与部署脚本未单独声明开源许可。
-- **结论**：在获得上游作者明确许可前，**不得将 `minas_plugin` 的插件源码、脚本或图标直接复制到本仓库或随仓库分发**。
+- 2026-11-18，上游发布《minas_plugin 非商业许可 1.0》，适用于 `xiaomi-nas-plugin-sysmon/`、`xiaomi-nas-plugin-pcbackup/`、`xiaomi-nas-plugin-dockerctl/` 和 `xiaomi-nas-plugin-motrix/` 四个目录中权利人有权授权的原创插件代码、脚本和文档。[许可原文](https://github.com/lvmaple/minas_plugin/blob/f36ed18973a6c81f060554901e3499b211ecbfe2/LICENSE)
+- 许可允许非商业使用、复制、修改及再分发，包括将原版或修改版纳入非商业插件合集。分发时须附原版权声明、许可全文及适用的第三方声明，授权不得超过原许可范围。许可不要求提供对应源码或公开独立开发的管理器源码。商业使用须事先取得相应权利人的书面授权，免费提供软件本身无法确定用途是否属于非商业。
+- 根目录部署脚本和上述四个目录以外的文件均在授权范围外。上游代码、第三方素材、商标、字体及权属未确认的素材按各自条款处理，包括 sysmon 仪表盘图标、Docker 标志及含该标志的插件图标、Motrix 上游前端与构建产物。本项目随包的 Motrix 图标直接取自 Motrix 官方版本，其来源与 MIT 声明见上文。
 
 ## 历史调查：上游关键代码与契约基线（2026-11-06）
 

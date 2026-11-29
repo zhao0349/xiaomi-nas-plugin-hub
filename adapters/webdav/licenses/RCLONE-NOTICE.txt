@@ -1,9 +1,54 @@
-The WebDAV plugin distributes the unmodified Linux ARM64 executable from rclone v1.75.0.
-Official release: https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip
-Archive checksums: https://downloads.rclone.org/v1.75.0/SHA256SUMS
-Source tree: https://github.com/rclone/rclone/tree/9ee9d0a0cafd5e5fe3b271d2280b090ab6e64048
+WebDAV File Bridge ships the unmodified rclone v1.75.0 Linux ARM64 executable.
+These notices apply to both commercial and noncommercial redistribution.
 
-The following license files are copied from that revision:
-  COPYING.rclone     rclone, MIT (COPYING)
-  LICENSE.cjnaz      bisync, MIT (cmd/bisync/LICENSE.cjnaz)
-  LICENSE.anacrolix  DLNA, BSD-3-Clause (cmd/serve/dlna/LICENSE.anacrolix)
+Official binary archive
+  https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip
+Upstream checksums
+  https://downloads.rclone.org/v1.75.0/SHA256SUMS
+rclone source and upstream build scripts at the recorded revision
+  https://codeload.github.com/rclone/rclone/zip/9ee9d0a0cafd5e5fe3b271d2280b090ab6e64048
+
+Notices shipped alongside this file
+
+  COPYING.rclone          rclone's MIT license (upstream COPYING)
+  LICENSE.cjnaz           bisync (upstream cmd/bisync/LICENSE.cjnaz)
+  LICENSE.anacrolix       DLNA (upstream cmd/serve/dlna/LICENSE.anacrolix)
+  RCLONE-DEPENDENCIES.txt Go module versions, source archives and license notices,
+                          including the complete LGPLv3 text for cloudsoda/sddl
+  RCLONE-SOURCE-NOTICES.txt Notices from source files and embedded data, including
+                            the MPL-covered Public Suffix List and its source
+  GO-NOTICES.txt          Go runtime and standard-library notices
+  RCLONE-GUI-NOTICES.txt  License notices for the embedded rclone-web v1.1.11
+  COPYING.GPLv3           GNU General Public License, version 3
+
+Corresponding source and relinking
+
+This executable statically links github.com/cloudsoda/sddl at revision
+926454e91efc. Its README describes an MIT license and points to LICENSE.
+The LICENSE file at that revision contains the GNU Lesser General Public
+License v3. We distribute the library and its use in rclone under LGPLv3.
+Recipients may modify the library, relink it with rclone and reverse engineer
+the executable to debug those modifications.
+
+Download the application source from the rclone archive above. Its go.mod and
+go.sum pin the build dependencies. RCLONE-DEPENDENCIES.txt gives direct source
+archive URLs for the linked modules, including those covered by MPL 2.0. These
+sources are available free of charge. The pinned sddl source is at
+  https://proxy.golang.org/github.com/cloudsoda/sddl/@v/v0.0.0-20250224235906-926454e91efc.zip
+
+To relink, extract the rclone and sddl source archives into separate directories
+and edit the extracted sddl module as desired. From the rclone source directory,
+using Go 1.26.5 and a POSIX shell, run the following commands. Replace the
+example path with the directory containing the modified sddl go.mod.
+
+  go mod edit -replace=github.com/cloudsoda/sddl=/absolute/path/to/modified/sddl
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 go build \
+    -mod=readonly -trimpath -tags cmount -buildvcs=false \
+    -ldflags '-s -X github.com/rclone/rclone/fs.Version=v1.75.0' -o rclone .
+
+Go toolchain downloads
+  https://go.dev/dl/#go1.26.5
+
+To use the rebuilt executable, place it at an executable path on the NAS and
+set RCLONE_BIN to its absolute path in the xiaomi-webdav.service environment.
+The service reads this setting at startup.

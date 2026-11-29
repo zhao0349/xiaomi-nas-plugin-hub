@@ -22,7 +22,12 @@
       "distribution": "https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip",
       "binaryPin": "adapters/webdav/spec.json#rcloneBinary",
       "license": "MIT",
-      "notices": "adapters/webdav/licenses"
+      "licenseScope": "rclone project; linked modules and embedded assets retain the terms in the bundled notices",
+      "notices": "adapters/webdav/licenses",
+      "moduleInventory": "adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt",
+      "goToolchain": "go1.26.5",
+      "embeddedGUI": "rclone-web v1.1.11",
+      "sourceAndRelinking": "adapters/webdav/licenses/RCLONE-NOTICE.txt"
     }
   },
   "historicalSurveyDate": "2026-11-06",
@@ -32,14 +37,29 @@
       "commit": "3f53223f5325742cc48876ffd1f786c066e5603d",
       "license": "none-declared",
       "redistribution": "blocked",
-      "notes": "No repository or plugin license; only the Motrix third-party assets carry their own MIT/third-party notices."
+      "notes": "At the historical survey commit there was no license for the author's own plugin code. Motrix third-party assets carried their own notices.",
+      "licenseUpdate": {
+        "published": "2026-11-18",
+        "commit": "f36ed18973a6c81f060554901e3499b211ecbfe2",
+        "license": "minas_plugin 非商业许可 1.0",
+        "source": "https://github.com/lvmaple/minas_plugin/blob/f36ed18973a6c81f060554901e3499b211ecbfe2/LICENSE",
+        "directories": [
+          "xiaomi-nas-plugin-sysmon/",
+          "xiaomi-nas-plugin-pcbackup/",
+          "xiaomi-nas-plugin-dockerctl/",
+          "xiaomi-nas-plugin-motrix/"
+        ],
+        "scope": "Original plugin code, scripts and documentation the rights holders may license in the listed directories. Excludes all other directories, upstream code, third-party assets, trademarks, fonts and assets of uncertain ownership.",
+        "redistribution": "Noncommercial use, copying, modification and redistribution are permitted. Retain original copyright notices, the complete license and applicable third-party notices. No broader rights may be granted. Commercial use requires prior written permission."
+      }
     },
     "plugin_market": {
       "repository": "https://github.com/nijez/xiaomi-nas-plugin-market.git",
       "commit": "8cce2f1340ab07221072abad272beee5e0f9c715",
       "license": "none-declared",
       "redistribution": "blocked",
-      "notes": "THIRD_PARTY_NOTICES.md states the license for the author's own code is not yet chosen."
+      "notes": "THIRD_PARTY_NOTICES.md states the license for the author's own code is not yet chosen.",
+      "source": "https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/THIRD_PARTY_NOTICES.md#L9"
     }
   }
 }
