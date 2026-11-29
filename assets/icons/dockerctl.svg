@@ -19,14 +19,19 @@
     <linearGradient id="doors" x2=".9" y2="1">
       <stop stop-color="#94b7ed"/><stop offset="1" stop-color="#668aca"/>
     </linearGradient>
-    <g id="container">
+    <clipPath id="shell">
+      <path d="M22 44.5q0-3.7 3.3-5.4l20.9-10.5q3.7-1.9 8.1-.8l47.5 11.9q4.2 1 4.2 5v15.8q0 3.8-3.5 5.6L82 76.4q-3.7 1.9-8 .8L26.3 65.3Q22 64.2 22 60.5z"/>
+    </clipPath>
+    <g id="container" clip-path="url(#shell)">
+      <rect x="21" y="25" width="86" height="55" fill="url(#doors)"/>
+      <path d="M20 25h88v15l-25.5 13q-3.8 2-8 .9L27 42q-3.4-.9-5 2z" fill="url(#roof)"/>
       <g transform="matrix(1 .25 0 1 22 40)">
-        <rect width="56" height="25"/>
+        <rect width="56" height="25" rx="4.7"/>
+        <path d="M1 17.8V20q0 3.9 4.2 3.9h45.6q4.1 0 4.1-4" fill="none" stroke="#678fc7" stroke-opacity=".45" stroke-width="1.3" stroke-linecap="round"/>
         <path d="M14 6v13m14-13v13m14-13v13" fill="none" stroke="#6b91c9" stroke-width="3.25" stroke-linecap="round"/>
       </g>
       <g transform="matrix(1 -.5 0 1 78 54)">
-        <rect width="28" height="25" fill="url(#doors)"/>
-        <path d="M14 3v19" fill="none" stroke="#6685bf" stroke-width="1.6"/>
+        <path d="M14 3v18" fill="none" stroke="#6685bf" stroke-width="1.6" stroke-linecap="round"/>
         <path d="M9 15h2m6 0h2" fill="none" stroke="#caddff" stroke-width="2" stroke-linecap="round"/>
       </g>
     </g>
@@ -38,11 +43,7 @@
   <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#light)"/>
   <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
   <g filter="url(#lift)">
-    <path d="m22 40 28-14 56 14v50l-28 14-56-14z" fill="#859fd6"/>
-    <use href="#container" fill="url(#face)"/>
     <use href="#container" y="25" fill="url(#lower-face)"/>
-    <path d="m22 40 28-14 56 14-28 14z" fill="url(#roof)"/>
-    <path d="m22 65 56 14 28-14" fill="none" stroke="#5e80bc" stroke-width="2" stroke-linejoin="round"/>
-    <path d="m23.5 41 53 13.25" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round"/>
+    <use href="#container" fill="url(#face)"/>
   </g>
 </svg>
