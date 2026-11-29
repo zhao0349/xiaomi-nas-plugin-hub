@@ -198,17 +198,17 @@ def start_live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
 
         bridge_patch = mock.patch("hub.native_entry.UnixConnection", side_effect=_tcp_bridge_factory)
 
-    admin_secret = "hub-admin-secret-2026-long-enough"
+    password = "companion-test-owner-password"
     hub_srv = HubWebServer(
         ("127.0.0.1", 0),
         installer=inst,
-        admin_secret=admin_secret,
         dev=False,
         trusted_proxy=False,
         cgi_proxy_token="hub-cgi-secret-token-2026",
         ssl_context=ssl_ctx,
         lan_tls_cert_path=cert_path,
     )
+    hub_srv.lan_auth.reset_password(password)
 
     with bridge_patch:
         threading.Thread(target=pcb_srv.serve_forever, daemon=True).start()
@@ -226,7 +226,7 @@ def start_live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
             def admin_login() -> dict[str, Any]:
                 login_req = urllib.request.Request(
                     f"{hub_base}/api/auth/login",
-                    data=json.dumps({"userId": "u10001", "token": admin_secret}).encode("utf-8"),
+                    data=json.dumps({"userId": "u10001", "password": password}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )

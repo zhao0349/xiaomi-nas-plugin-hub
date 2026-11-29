@@ -46,7 +46,6 @@ from .security import (
     load_or_create_plugin_secret,
     normalize_admin_users,
     prepare_unix_socket_path as _prepare_unix_socket_path,
-    read_regular_file_bytes,
     read_stream_with_deadline,
     reject_overloaded_http_request,
     resolve_socket_gid,
@@ -366,7 +365,7 @@ class HubWebServer(ThreadingHTTPServer):
         self,
         address: tuple[str, int] | str | Path,
         installer: HubInstaller,
-        admin_secret: str,
+        *,
         dev: bool = False,
         base_path: str = "/",
         admin_users: set[str] | None = None,
@@ -424,7 +423,7 @@ class HubWebServer(ThreadingHTTPServer):
         elif health_only:
             self.login_limiter = LoginRateLimiter(trusted_sources_file=None)
             self.secret_key = b""
-            self.lan_auth = LanAuthManager(auth_file=None, bootstrap_secret="")
+            self.lan_auth = LanAuthManager(auth_file=None)
             self.revocation_store = BoundedRevocationStore(max_entries=0, backing_file=None)
             self.operation_coordinator = HubOperationCoordinator(state_file=None)
         else:
@@ -433,13 +432,10 @@ class HubWebServer(ThreadingHTTPServer):
                 if effective_state_dir
                 else None,
             )
-            key_material: str | bytes = (
-                session_signing_key if session_signing_key is not None else admin_secret
-            )
+            key_material = session_signing_key if session_signing_key is not None else secrets.token_bytes(32)
             self.secret_key = derive_domain_key(key_material, "hub-session-hmac")
             self.lan_auth = LanAuthManager(
                 auth_file=(effective_state_dir / "lan-auth.json") if effective_state_dir else None,
-                bootstrap_secret=admin_secret,
             )
             self.revocation_store = BoundedRevocationStore(
                 max_entries=1024,
@@ -570,7 +566,7 @@ class HubUnixWebServer(HubWebServer):
         self,
         socket_path: str | Path,
         installer: HubInstaller,
-        admin_secret: str,
+        *,
         dev: bool = False,
         base_path: str = "/",
         admin_users: set[str] | None = None,
@@ -586,7 +582,6 @@ class HubUnixWebServer(HubWebServer):
         super().__init__(
             Path(socket_path),
             installer=installer,
-            admin_secret=admin_secret,
             dev=dev,
             base_path=base_path,
             admin_users=admin_users,
@@ -660,11 +655,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return "dev"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
-    def _issue_session(self, channel: str | None = None) -> tuple[str, str]:
+    def _issue_session(self, channel: str | None = None, *, epoch: int | None = None) -> tuple[str, str]:
         expires = int(time.time()) + SESSION_TTL_SECONDS
         effective_channel = self._current_entrypoint_channel() if channel is None else channel
         # Hub tokens include a 5th session_epoch payload part so password/revocation rotation invalidates prior sessions across all channels.
-        session_epoch = self.hub_server.lan_auth.session_epoch
+        session_epoch = self.hub_server.lan_auth.session_epoch if epoch is None else epoch
         body = (
             f"{expires}.{self.hub_server.user_id}.{effective_channel}.{session_epoch}.{secrets.token_urlsafe(24)}"
         )
@@ -717,6 +712,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             provided.encode("utf-8"),
             str(expected).encode("utf-8"),
         )
+
+    def _is_lan_panel(self) -> bool:
+        srv = self.hub_server
+        return not (srv.dev or srv.is_unix_socket or srv.trusted_proxy or srv.health_only)
 
     def _is_trusted_proxy(self) -> bool:
         if not self.hub_server.trusted_proxy:
@@ -773,13 +772,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         elif channel == "app_proxy":
             if not (self._is_trusted_proxy() and not self._has_conflicting_client_identity()):
                 return None
-        elif channel == "lan_direct":
-            if self._has_conflicting_client_identity():
+        elif channel in ("lan_direct", "lan_setup"):
+            if not self._is_lan_panel() or self._has_conflicting_client_identity():
                 return None
         else:
             return None
-        corrupted, current_epoch = self.hub_server.lan_auth.session_guard_snapshot()
-        if corrupted:
+        needs_password, current_epoch = self.hub_server.lan_auth.session_guard_snapshot()
+        if channel in ("lan_direct", "lan_setup") and needs_password != (channel == "lan_setup"):
             return None
         if token_epoch != current_epoch:
             return None
@@ -788,6 +787,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "csrf": self._sign_text(f"csrf:{token}"),
             "expires": expires,
             "channel": channel,
+            "epoch": token_epoch,
         }
 
     def _has_mtls_attempt_headers(self) -> bool:
@@ -888,6 +888,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _require_auth(
         self,
         mutate: bool = False,
+        allow_password_setup: bool = False,
     ) -> dict[str, Any] | None:
         srv = getattr(self, "server", None)
         if getattr(srv, "health_only", False):
@@ -914,6 +915,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.UNAUTHORIZED,
                 {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
             )
+            return None
+        if sess.get("channel") == "lan_setup" and not allow_password_setup:
+            if mutate:
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "PASSWORD_RESET_REQUIRED", "error": "请先设置管理密码"})
             return None
         if mutate:
             if not self._check_same_origin_headers():
@@ -959,27 +965,43 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "当前账号无插件中心管理权限"},
             )
             return
+        if self._is_lan_panel():
+            try:
+                self.hub_server.lan_auth.refresh_from_disk()
+            except SecurityBoundaryError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                return
         sess = self._verify_session()
         new_token: str | None = None
-        if sess is None and self._is_trusted_client():
-            new_token, csrf = self._issue_session()
-            sess = {"token": new_token, "csrf": csrf}
+        if sess is None:
+            if self._is_trusted_client():
+                new_token, csrf = self._issue_session()
+            elif self._is_lan_panel():
+                needs_password, epoch = self.hub_server.lan_auth.session_guard_snapshot()
+                if needs_password:
+                    new_token, csrf = self._issue_session("lan_setup", epoch=epoch)
+            if new_token:
+                sess = {"token": new_token, "csrf": csrf}
         csrf_val = str(sess["csrf"]) if sess is not None else ""
         sess_val = str(sess["token"]) if sess is not None else ""
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         html = html.replace("__CSRF_TOKEN__", csrf_val).replace("__SESSION_TOKEN__", sess_val)
         headers: dict[str, str] = {}
         if new_token:
-            secure_flag = "" if self.hub_server.dev else "; Secure"
-            cookie_path = (
-                "/"
-                if self.hub_server.dev
-                else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
-            )
-            headers["Set-Cookie"] = (
-                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
-            )
+            headers["Set-Cookie"] = self._session_cookie(new_token, base_prefix)
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+
+    def _session_cookie(self, token: str, base_prefix: str) -> str:
+        secure = "" if self.hub_server.dev else "; Secure"
+        return f"{COOKIE_NAME}={token}; Path={self._cookie_path_for(base_prefix)}; HttpOnly; SameSite=Strict{secure}; Max-Age={SESSION_TTL_SECONDS}"
+
+    def _send_lan_session(self, base_prefix: str, epoch: int) -> None:
+        session, csrf = self._issue_session(channel="dev" if self.hub_server.dev else "lan_direct", epoch=epoch)
+        self._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "userId": self.hub_server.user_id, "sessionToken": session, "csrfToken": csrf},
+            {"Set-Cookie": self._session_cookie(session, base_prefix)},
+        )
 
     def _cookie_path_for(self, base_prefix: str) -> str:
         return (
@@ -1548,7 +1570,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源登录请求"},
                 )
                 return
-            if self._has_conflicting_client_identity():
+            if (not self._is_lan_panel() and not self.hub_server.dev) or self._has_conflicting_client_identity():
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -1558,12 +1580,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_strict_json_dict(
                     max_bytes=4096,
-                    allowed_keys={"userId", "token"},
+                    allowed_keys={"userId", "password"},
                 )
                 user_id_raw = self._require_str_field(body, "userId")
-                token_raw = self._require_str_field(body, "token")
+                password = self._require_str_field(body, "password") or ""
                 user_id = (user_id_raw or "").strip()
-                provided_token = token_raw or ""
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "登录请求格式无效"})
                 return
@@ -1615,30 +1636,20 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     settled = True
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"})
                     return
-                auth_ok, err_code = self.hub_server.lan_auth.authenticate_login(provided_token)
+                login_epoch = self.hub_server.lan_auth.session_epoch
+                auth_ok, err_code = self.hub_server.lan_auth.authenticate_login(password)
                 if not auth_ok:
                     if err_code == "INVALID_CREDENTIALS":
                         self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
                     else:
                         self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
                     settled = True
-                    if err_code in ("AUTH_CONFIG_CORRUPTED", "AUTH_PERSIST_FAILED"):
-                        self._send_json(
-                            HTTPStatus.SERVICE_UNAVAILABLE,
-                            {
-                                "ok": False,
-                                "errorCode": err_code,
-                                "error": (
-                                    "认证安全配置文件已损坏，系统已拒绝降级登录；请通过宿主机恢复或重置 lan-auth.json"
-                                    if err_code == "AUTH_CONFIG_CORRUPTED"
-                                    else "认证安全状态持久化失败，请检查宿主机存储空间后重试"
-                                ),
-                            },
-                        )
+                    if err_code == "PASSWORD_RESET_REQUIRED":
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": err_code, "error": "请刷新页面并设置管理密码"})
                         return
                     self._send_json(
                         HTTPStatus.UNAUTHORIZED,
-                        {"ok": False, "errorCode": err_code, "error": "管理口令校验未通过"},
+                        {"ok": False, "errorCode": err_code, "error": "管理密码不正确"},
                     )
                     return
                 self.hub_server.login_limiter.record_success(
@@ -1651,24 +1662,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if not settled and res_id:
                     self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
                 self.hub_server.login_concurrency_guard.release()
-            new_token, csrf = self._issue_session(
-                channel="dev" if self.hub_server.dev else "lan_direct",
-            )
-            secure_flag = "" if self.hub_server.dev else "; Secure"
-            cookie_path = self._cookie_path_for(base_prefix)
-            cookie_hdr = (
-                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
-            )
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "userId": self.hub_server.user_id,
-                    "sessionToken": new_token,
-                    "csrfToken": csrf,
-                },
-                {"Set-Cookie": cookie_hdr},
-            )
+            self._send_lan_session(base_prefix, login_epoch)
             return
         if req_path == "/api/auth/logout":
             sess = self._require_auth(mutate=True)
@@ -1696,101 +1690,29 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True}, {"Set-Cookie": cookie_hdr})
             return
         if req_path == "/api/auth/password":
-            sess = self._require_auth(mutate=True)
+            sess = self._require_auth(mutate=True, allow_password_setup=True)
             if not sess:
                 return
+            if not self._is_lan_panel() or sess["channel"] not in ("lan_direct", "lan_setup"):
+                self._drain_small_request_body()
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "请从局域网面板重置管理密码"})
+                return
             try:
-                body = self._read_strict_json_dict(
-                    allowed_keys={"currentToken", "newPassword"}
-                )
-                cur_tok = self._require_str_field(body, "currentToken") or ""
-                new_pw = self._require_str_field(body, "newPassword") or ""
+                body = self._read_strict_json_dict(allowed_keys={"newPassword", "confirmPassword"})
+                new_password = self._require_str_field(body, "newPassword")
+                confirmation = self._require_str_field(body, "confirmPassword")
+                if new_password != confirmation:
+                    raise HubError("两次输入的新密码不一致")
+                if sess["channel"] == "lan_setup":
+                    self.hub_server.lan_auth.refresh_from_disk()
+                epoch = self.hub_server.lan_auth.reset_password(new_password, expected_epoch=sess["epoch"])
             except HubError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
-            client_bucket = self._effective_client_ip()
-            src_fp = self._source_fingerprint()
-            if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
-                self._send_json(
-                    HTTPStatus.TOO_MANY_REQUESTS,
-                    {
-                        "ok": False,
-                        "errorCode": "LOGIN_RATE_LIMITED",
-                        "rateLimitScope": "concurrency",
-                        "retryAfterSec": 1,
-                        "error": "安全验证并发请求过多，请稍后重试",
-                    },
-                )
+            except SecurityBoundaryError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
                 return
-            res_id = 0
-            settled = False
-            try:
-                allowed, retry_after, res_id, limit_scope = self.hub_server.login_limiter.try_acquire_scoped(
-                    client_bucket,
-                    source_fingerprint=src_fp,
-                )
-                if not allowed:
-                    settled = True
-                    err_msg = (
-                        f"全局登录防爆破保护冷却中，请等待 {retry_after} 秒后重试，或直接从小米智能存储 App 进入插件中心"
-                        if limit_scope == "global"
-                        else f"安全验证尝试过于频繁，请等待 {retry_after} 秒后重试"
-                    )
-                    self._send_json(
-                        HTTPStatus.TOO_MANY_REQUESTS,
-                        {
-                            "ok": False,
-                            "errorCode": "LOGIN_RATE_LIMITED",
-                            "rateLimitScope": limit_scope,
-                            "retryAfterSec": retry_after,
-                            "error": err_msg,
-                        },
-                    )
-                    return
-
-                def _send_lan_rotated_response(payload: dict[str, Any]) -> None:
-                    extra_headers: dict[str, str] | None = None
-                    active_channel = sess.get("channel")
-                    if active_channel in ("lan_direct", "dev", "app_proxy"):
-                        new_token, new_csrf = self._issue_session(channel=str(active_channel))
-                        secure_flag = "" if self.hub_server.dev else "; Secure"
-                        cookie_path = self._cookie_path_for(base_prefix)
-                        extra_headers = {
-                            "Set-Cookie": (
-                                f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
-                            )
-                        }
-                        payload = {**payload, "sessionToken": new_token, "csrfToken": new_csrf}
-                    self._send_json(HTTPStatus.OK, payload, extra_headers)
-
-                try:
-                    self.hub_server.lan_auth.set_custom_password(
-                        current_secret=cur_tok,
-                        new_password=new_pw,
-                    )
-                    self.hub_server.login_limiter.record_success(
-                        client_bucket,
-                        res_id,
-                        source_fingerprint=src_fp,
-                    )
-                    settled = True
-                    _send_lan_rotated_response(
-                        {"ok": True, **self.hub_server.lan_auth.public_status()},
-                    )
-                except SecurityBoundaryError as exc:
-                    if exc.code == "INVALID_CREDENTIALS":
-                        self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
-                    else:
-                        self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
-                    settled = True
-                    self._send_json(
-                        exc.status,
-                        {"ok": False, "errorCode": exc.code, "error": exc.message},
-                    )
-            finally:
-                if not settled and res_id:
-                    self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
-                self.hub_server.login_concurrency_guard.release()
+            self._send_lan_session(base_prefix, epoch)
             return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache"):
             self._drain_small_request_body()
@@ -1956,11 +1878,6 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("NAS_ROOT", "").strip() or "/"))
-    parser.add_argument(
-        "--admin-token-file",
-        type=Path,
-        default=Path(os.environ.get("ADMIN_TOKEN_FILE", "").strip() or "/data/plugin/plugin-hub/admin-token"),
-    )
     parser.add_argument("--dev", action="store_true", help="Run in local read-only preview mode")
     _raw_native_access = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
     parser.add_argument(
@@ -2052,16 +1969,7 @@ def main(argv: list[str] | None = None) -> int:
         root=args.root,
         execute_system=not args.dev,
     )
-    session_signing_key: bytes | None = None
-    if args.dev:
-        secret = "dev-preview-secret-do-not-use-in-production"
-    else:
-        secret = read_regular_file_bytes(args.admin_token_file, max_bytes=4096).decode("utf-8").strip()
-        if len(secret) < 20:
-            raise SystemExit("Admin token file is too short")
-        session_signing_key = load_or_create_plugin_secret(
-            args.admin_token_file.parent / "session-signing.key"
-        )
+    session_signing_key = None if args.dev else load_or_create_plugin_secret(installer.hub_root / "session-signing.key")
 
     with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
         if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
@@ -2076,7 +1984,7 @@ def main(argv: list[str] | None = None) -> int:
                 lan_tls_cert_path: Path | None = None
                 lan_ssl_ctx: ssl.SSLContext | None = None
                 if not args.disable_lan_tls and int(args.lan_tls_port) > 0:
-                    tls_dir = args.admin_token_file.parent / "tls"
+                    tls_dir = installer.hub_root / "tls"
                     cert_path = args.lan_tls_cert if args.lan_tls_cert is not None else (tls_dir / "lan-cert.pem")
                     key_path = args.lan_tls_key if args.lan_tls_key is not None else (tls_dir / "lan-key.pem")
                     try:
@@ -2093,7 +2001,6 @@ def main(argv: list[str] | None = None) -> int:
                 unix_srv = HubUnixWebServer(
                     args.unix_socket,
                     installer=installer,
-                    admin_secret=secret,
                     dev=False,
                     proxy_token=None,
                     cgi_proxy_token=proxy_token,
@@ -2107,7 +2014,6 @@ def main(argv: list[str] | None = None) -> int:
                 health_srv = HubWebServer(
                     (args.host, args.port),
                     installer=installer,
-                    admin_secret=secret,
                     dev=False,
                     trusted_proxy=False,
                     health_only=True,
@@ -2126,7 +2032,6 @@ def main(argv: list[str] | None = None) -> int:
                         lan_tls_srv = HubWebServer(
                             (args.lan_tls_host, int(args.lan_tls_port)),
                             installer=installer,
-                            admin_secret=secret,
                             dev=False,
                             admin_users=admin_users,
                             trusted_proxy=False,
@@ -2197,7 +2102,6 @@ def main(argv: list[str] | None = None) -> int:
             srv = HubWebServer(
                 (args.host, args.port),
                 installer=installer,
-                admin_secret=secret,
                 dev=args.dev,
                 admin_users=admin_users,
                 trusted_proxy=bool(args.dev),

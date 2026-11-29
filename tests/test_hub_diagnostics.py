@@ -59,6 +59,7 @@ class HubDiagnosticsTest(unittest.TestCase):
             catalog_dir=self._cat_dir,
             root=root,
             public_key_sha256=self._fp,
+            initial_password_reader=lambda: "test-password-for-diag-api",
         )
         hub_base = root / "data/plugin/plugin-hub"
         anchor = hub_base / "trusted-repository-public.pem"
@@ -72,14 +73,12 @@ class HubDiagnosticsTest(unittest.TestCase):
         inst.install("dockerctl")
 
         secrets_planted = {
-            "admin_token": "SENTINEL_ADMIN_TOKEN_9876543210",
             "proxy_token": "SENTINEL_GATEWAY_PROXY_TOKEN_ABCDEF",
             "session_key": "SENTINEL_SESSION_SIGNING_MATERIAL",
             "lan_hash": "SENTINEL_LAN_PASSWORD_HASH_XYZ",
             "plugin_cookie": "SENTINEL_115_COOKIE_SECRET",
             "pool_file": "private-tax-2026-statement.pdf",
         }
-        (hub_base / "admin-token").write_text(secrets_planted["admin_token"], encoding="utf-8")
         (hub_base / "gateway-proxy-token").write_text(secrets_planted["proxy_token"], encoding="utf-8")
         (hub_base / "session-signing.key").write_text(secrets_planted["session_key"], encoding="utf-8")
         if plant_corrupt_lan_auth:
@@ -328,7 +327,6 @@ class HubDiagnosticsTest(unittest.TestCase):
             srv = HubWebServer(
                 ("127.0.0.1", 0),
                 installer=inst,
-                admin_secret="test-secret-for-diag-api-12345",
                 dev=False,
                 trusted_proxy=False,
             )
@@ -343,7 +341,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                 st_login, auth, _ = json_request(
                     opener,
                     f"{base}/api/auth/login",
-                    {"userId": "u10001", "token": "test-secret-for-diag-api-12345"},
+                    {"userId": "u10001", "password": "test-password-for-diag-api"},
                 )
                 self.assertEqual(st_login, 200)
                 headers = {"X-Hub-Session": auth["sessionToken"]}

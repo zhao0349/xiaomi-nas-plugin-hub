@@ -274,6 +274,16 @@ class HubDeployTest(unittest.TestCase):
                 self.assertFalse(dry["executeSystem"])
                 self.assertEqual(_snapshot_tree(root), {})
 
+                with self.assertRaises(deploy_mod.DeployError) as missing_password:
+                    deploy_mod.deploy_install(
+                        user_id="u10001", catalog_dir=self._cat_v1, root=root, public_key_sha256=self._fp_v1,
+                    )
+                self.assertEqual(missing_password.exception.code, "LAN_PASSWORD_REQUIRED")
+                hub_base = root / deploy_mod.HUB_BASE_POSIX.lstrip("/")
+                self.assertFalse((hub_base / "current").exists())
+                legacy_credential = hub_base / "admin-token"
+                hub_base.mkdir(parents=True, exist_ok=True)
+                legacy_credential.write_text("retired-bootstrap-secret", encoding="ascii")
                 res1 = deploy_mod.deploy_install(
                     user_id="u10001",
                     catalog_dir=self._cat_v1,
@@ -285,12 +295,11 @@ class HubDeployTest(unittest.TestCase):
                 self.assertTrue(res1["ok"])
                 self.assertEqual(res1["trustAnchor"]["action"], "pinned")
                 self.assertFalse(res1["executeSystem"])
-                hub_base = root / deploy_mod.HUB_BASE_POSIX.lstrip("/")
                 auth_file = hub_base / "security/lan-auth.json"
-                bootstrap = (hub_base / "admin-token").read_text(encoding="utf-8")
-                auth = LanAuthManager(auth_file, bootstrap_secret=bootstrap)
+                self.assertFalse(legacy_credential.exists())
+                auth = LanAuthManager(auth_file)
                 self.assertTrue(auth.authenticate_login(password)[0])
-                self.assertFalse(auth.authenticate_login(bootstrap)[0])
+                self.assertFalse(auth.authenticate_login("retired-bootstrap-secret")[0])
                 original_auth = auth_file.read_bytes()
 
                 # Subsequent install reuses pinned anchor automatically & is idempotent
@@ -330,6 +339,7 @@ class HubDeployTest(unittest.TestCase):
                 catalog_dir=self._cat_v1,
                 root=root,
                 trusted_public_key=self._pub_v1,
+                initial_password_reader=lambda: "Initial test password",
             )
             # Install managed plugin + secret + pool0 user file to verify preservation across upgrade
             anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"
@@ -470,6 +480,7 @@ class HubDeployTest(unittest.TestCase):
                 catalog_dir=self._cat_v1,
                 root=root,
                 trusted_public_key=self._pub_v1,
+                initial_password_reader=lambda: "Initial test password",
             )
             anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"
             inst = HubInstaller(
@@ -617,6 +628,7 @@ class HubDeployTest(unittest.TestCase):
                 catalog_dir=self._cat_v1,
                 root=root,
                 public_key_sha256=self._fp_v1,
+                initial_password_reader=lambda: "Initial test password",
             )
 
             anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"

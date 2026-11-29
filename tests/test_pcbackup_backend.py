@@ -812,16 +812,17 @@ class PcBackupBackendTest(unittest.TestCase):
                 require_account_header=True,
                 lan_tls_cert_path=cert_path,
             )
+            password = "backup-test-owner-password"
             hub_srv = HubWebServer(
                 ("127.0.0.1", 0),
                 installer=inst,
-                admin_secret="hub-admin-secret-2026-long-enough",
                 dev=False,
                 trusted_proxy=False,
                 cgi_proxy_token="hub-cgi-secret-token-2026",
                 ssl_context=ssl_ctx,
                 lan_tls_cert_path=cert_path,
             )
+            hub_srv.lan_auth.reset_password(password)
             with (
                 mock.patch.dict("hub.native_entry.MANAGED_APP_BRIDGES", {"pcbackup": ("pcbackup", str(pcb_sock), ("HTTP_X_PCBACKUP_SESSION", "X-Pcbackup-Session"), "xiaomi_pcbackup_session")}),
             ):
@@ -836,7 +837,7 @@ class PcBackupBackendTest(unittest.TestCase):
                     https_open = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=client_ctx)).open
 
                     # Admin logs in over LAN HTTPS, generates pairing bundle, then logs out (session expires/revoked)
-                    login_req = urllib.request.Request(f"{hub_base}/api/auth/login", data=json.dumps({"userId": "u10001", "token": "hub-admin-secret-2026-long-enough"}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                    login_req = urllib.request.Request(f"{hub_base}/api/auth/login", data=json.dumps({"userId": "u10001", "password": password}).encode(), headers={"Content-Type": "application/json"}, method="POST")
                     with https_open(login_req, timeout=5) as rl:
                         admin_sess = json.loads(rl.read().decode("utf-8"))
                     admin_cookie = f"xiaomi_plugin_hub_session={admin_sess['sessionToken']}"

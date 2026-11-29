@@ -22,7 +22,6 @@ Environment=SOCKET_GROUP=www-data
 Environment=NAS_USER_ID=__NAS_USER_ID__
 Environment=CATALOG_DIR=/data/plugin/plugin-hub/catalog
 Environment=PUBLIC_KEY=/data/plugin/plugin-hub/trusted-repository-public.pem
-Environment=ADMIN_TOKEN_FILE=/data/plugin/plugin-hub/admin-token
 Environment=NATIVE_ACCESS_FILE=/data/plugin/plugin-hub/native-access.json
 ExecStart=/usr/bin/python3 -m hub.server --unix-socket /run/xiaomi-plugin-hub/http.sock --socket-group www-data
 Restart=always

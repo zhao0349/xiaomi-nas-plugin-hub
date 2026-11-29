@@ -191,17 +191,17 @@ def _live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
     def _tcp_bridge_factory(host: str, timeout: float = 60, socket_path: str = "") -> http.client.HTTPConnection:
         return http.client.HTTPConnection("127.0.0.1", pcb_port, timeout=timeout)
 
-    admin_secret = "e2e-hub-admin-secret-2026-long"
+    password = "e2e-companion-owner-password"
     hub_srv = HubWebServer(
         ("127.0.0.1", 0),
         installer=inst,
-        admin_secret=admin_secret,
         dev=False,
         trusted_proxy=False,
         cgi_proxy_token="e2e-cgi-proxy-secret-token-2026",
         ssl_context=ssl_ctx,
         lan_tls_cert_path=cert_path,
     )
+    hub_srv.lan_auth.reset_password(password)
 
     with mock.patch("hub.native_entry.UnixConnection", side_effect=_tcp_bridge_factory):
         threading.Thread(target=pcb_srv.serve_forever, daemon=True).start()
@@ -219,7 +219,7 @@ def _live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
             def admin_login() -> dict[str, Any]:
                 req = urllib.request.Request(
                     f"{hub_base}/api/auth/login",
-                    data=json.dumps({"userId": "u10001", "token": admin_secret}).encode("utf-8"),
+                    data=json.dumps({"userId": "u10001", "password": password}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )

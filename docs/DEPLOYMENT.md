@@ -56,9 +56,10 @@
      sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --public-key-sha256 "$KEY_SHA256" --dry-run
      sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --public-key-sha256 "$KEY_SHA256"
      ```
-   - 将上面的三项示例值换成实际机主账号 ID、签名目录和公钥指纹。在 root SSH 交互终端执行正式安装时，按提示输入两次局域网管理口令（至少 12 个字符，输入时隐藏）。预演（`--dry-run`）跳过设密。安装完成后，同一局域网的浏览器打开 `https://<NAS-IP>:18443`，输入机主账号 ID 和刚设置的口令。登录后可在右上角菜单选择「修改局域网管理口令」。
-   - 旧设备如果一直使用安装时生成的初始凭据，可以用新版部署文件和匹配的签名目录，在 root SSH 交互终端重新运行上述 `install` 命令，设置首个口令。已经设置过口令的设备在重复安装、升级和修复时保留原口令。
-   - 自动化首装可在 `install` 命令末尾添加 `--lan-password-stdin`，通过标准输入提供一行口令。已有非交互脚本若省略该选项，会沿用初始凭据的登录方式。
+   - 将上面的三项示例值换成实际机主账号 ID、签名目录和公钥指纹。在 root SSH 交互终端执行正式安装时，按提示输入两次局域网管理密码（至少 12 个字符，输入时隐藏）。预演（`--dry-run`）跳过设密。自动化首装须添加 `--lan-password-stdin`，通过标准输入提供一行密码，缺少密码时安装会报错。已有有效密码的设备重复安装、升级或修复后仍可用原密码登录。
+   - 在同一局域网打开 `https://<NAS-IP>:18443`，输入机主账号 ID 和密码。需要更换密码时，在已登录页面的右上角菜单选择「重置密码」，输入两次新密码后保存。当前页面返回市场，其他局域网会话需要重新登录。
+   - 如果密码记录缺失或损坏，打开局域网面板会直接显示同一张「重置密码」表单。提交两次一致的新密码后，才可进入市场。此时能访问该面板的局域网用户中，首位成功提交者设置的密码会成为机主密码。
+   - 新写入的密码记录带有校验和，可识别文件仍能解析但内容已损坏的情况。旧版没有校验和的记录仍按原格式读取，下次重置时写入校验和。存储暂时无法读取时会报告错误并保留原密码记录。
    - 后续升级、修复、开机恢复及服务后端均默认复用已固定的 `/data/plugin/plugin-hub/trusted-repository-public.pem`，拒绝静默替换或在信任锚异常丢失后自动降级；并发执行通过 `/run/lock/xiaomi-plugin-hub-deploy.lock` 互斥（退出码 `2`）。
 
 3. **升级、修复与显式密钥轮换**：
@@ -97,7 +98,7 @@
   - **第一档（`config` / `--clean-config`）**：清理插件自身状态目录（`devicemanager` 为 `/data/plugin/xiaomi-device-manager/state`，其余插件为 `/data/backup/plugins/<id>/state`；`motrix` 与 `qbittorrent` 额外包含 `/data/plugin/<id>/engine-config`，且执行前及停服后均会检测受管下载引擎容器及 `engine-config` 挂载依赖，容器仍存在时返回 `409 ENGINE_CONTAINER_EXISTS`，检查失败时同样 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED` 拒绝清理）。
   - **第二档（`all` / `--clean-all`，仅 `dockerctl` 额外可见并生效）**：在第一档基础上额外清理 `/data/backup/plugins/dockerctl/compose` 与 `/data/plugin/dockerctl/bin`。
   - **永久隔离红线**：两档清理执行前均逐级校验非符号链接与白名单前缀，**永不删除 `/nas/pool0` 用户数据池、Docker 容器/镜像/存储卷/网络及小米原厂应用资源**。
-- **开发期洁净重装边界（含 Hub 自身安全配置）**：从 PR #32 等开发期旧版洁净重装时，单独卸载业务插件或执行默认 `--withdraw` 并不会清除 `/data/plugin/plugin-hub/security/lan-auth.json` 与 `/data/plugin/plugin-hub/session-signing.key`；若残留包含已废弃 TOTP 字段的旧版 `lan-auth.json`，新版 `LanAuthManager` 将判定配置损坏（`AUTH_CONFIG_CORRUPTED`）并由 `_verify_session()` 同步阻断 LAN `:18443` 与原生 App 入口（401）。经机主明确授权并在宿主机私有位置完成备份后，应先停用 `xiaomi-plugin-hub.service`，再通过 `python3 -m hub.native_entry --withdraw --clean-security`（默认不带该参数仍保留安全配置；清理前会先校验全部安全路径非符号链接，校验失败不会提前撤下入口）一并清理 `/data/plugin/plugin-hub/session-signing.key`（使所有已签发 30 天旧会话全部失效）与 `/data/plugin/plugin-hub/security/` 下的 `lan-auth.json`、`revoked-sessions.json`、`trusted-login-sources.json`、`risk-freeze.json`，同时保留 `/data/plugin/plugin-hub/admin-token` 与 `/data/plugin/plugin-hub/tls/` 证书目录，随后按洁净环境流程重新安装（仓库不恢复旧版配置自动迁移兼容逻辑）。
+- 默认撤下入口会保留局域网密码、会话签名密钥及 HTTPS 证书。如需洁净重装，机主可先备份配置、停止 Hub 服务，再用 `python3 -m hub.native_entry --withdraw --clean-security` 清除密码及会话安全状态。该操作使现有会话失效，保留 TLS 证书。随后重新执行 `install` 并设置密码。
 
 ## 更新维护
 

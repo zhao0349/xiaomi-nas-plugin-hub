@@ -688,13 +688,15 @@ class HubInstallerTest(unittest.TestCase):
                 self._full_catalog_dir, self._full_pub_key, "u10001", root=http_root, execute_system=False,
                 engine_container_checker=lambda pid: (pid == "qbittorrent", "The managed qBittorrent container exists"),
             )
-            srv = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
+            password = "installer-test-password"
+            srv = HubWebServer(("127.0.0.1", 0), installer=installer, dev=False, trusted_proxy=False)
+            srv.lan_auth.reset_password(password)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 base_url = f"http://127.0.0.1:{srv.server_address[1]}"
                 opener = http.cookiejar.CookieJar()
                 open_fn = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(opener)).open
-                _, auth, _ = json_request(open_fn, f"{base_url}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                _, auth, _ = json_request(open_fn, f"{base_url}/api/auth/login", {"userId": "u10001", "password": password})
                 hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
 
                 st, b, _ = json_request(open_fn, f"{base_url}/api/install", {"id": "dockerctl", "cleanMode": "config"}, headers=hdrs)

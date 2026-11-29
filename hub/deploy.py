@@ -822,13 +822,15 @@ def _execute_hub_deploy(
             result_base["preflightSummary"] = locked_preflight["summary"]
 
             initial_password = None
-            if initial_password_reader is not None:
+            if action == "install":
                 auth_path = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/security/lan-auth.json")
-                status = LanAuthManager(auth_path, bootstrap_secret="").public_status()
-                if status.get("corrupted"):
-                    raise DeployError("AUTH_CONFIG_CORRUPTED", status["error"])
                 result_base["lanPassword"] = "preserved"
-                if not status["customPasswordConfigured"]:
+                if not LanAuthManager(auth_path).public_status()["customPasswordConfigured"]:
+                    if initial_password_reader is None:
+                        raise DeployError(
+                            "LAN_PASSWORD_REQUIRED",
+                            "安装需要设置局域网管理密码。请在交互式终端运行，或用 --lan-password-stdin 从标准输入提供密码。",
+                        )
                     initial_password = initial_password_reader()
                     LanAuthManager.validate_new_password(initial_password)
 
@@ -866,14 +868,13 @@ def _execute_hub_deploy(
                     )
                 # A running Hub may have changed the credential while the owner was typing.
                 # Take the rollback copy only after that process has stopped.
-                bootstrap = read_regular_file_bytes(hub_base / "admin-token", max_bytes=4096).decode("utf-8").strip()
-                auth = LanAuthManager(auth_path, bootstrap_secret=bootstrap)
+                auth = LanAuthManager(auth_path)
                 if not auth.public_status()["customPasswordConfigured"]:
                     existed_before["lan_auth"] = auth_path.exists()
                     if existed_before["lan_auth"]:
                         _replace_tree_or_file(auth_path, backup_dir / "lan_auth")
                     tracked_targets["lan_auth"] = auth_path
-                    auth.set_custom_password(current_secret=bootstrap, new_password=initial_password)
+                    auth.reset_password(initial_password)
                     result_base["lanPassword"] = "configured"
             if _post_install_hook is not None:
                 _post_install_hook(resolved_root)
@@ -887,6 +888,8 @@ def _execute_hub_deploy(
                 _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
                 _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
                 _probe_hub_health(resolved_root)
+            # A rollback to the old runtime can still need its credential until this point.
+            (hub_base / "admin-token").unlink(missing_ok=True)
             succeeded = True
         except Exception as exc:
             if backup_ready:
@@ -1226,12 +1229,12 @@ def _read_install_password(*, from_stdin: bool) -> str:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
-            password = getpass.getpass("设置局域网管理口令（至少 12 个字符，输入不回显）：")
-            if password != getpass.getpass("再次输入局域网管理口令："):
-                raise DeployError("PASSWORD_MISMATCH", "两次输入的管理口令不一致，请重新运行安装。")
+            password = getpass.getpass("设置局域网管理密码（至少 12 个字符，输入不回显）：")
+            if password != getpass.getpass("再次输入局域网管理密码："):
+                raise DeployError("PASSWORD_MISMATCH", "两次输入的管理密码不一致，请重新运行安装。")
             return password
     except (EOFError, KeyboardInterrupt, getpass.GetPassWarning) as exc:
-        raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理口令，已取消安装。") from exc
+        raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理密码，已取消安装。") from exc
 
 
 def _print_human(result: dict[str, Any]) -> None:
@@ -1247,7 +1250,7 @@ def _print_human(result: dict[str, Any]) -> None:
     if "catalog" in result:
         print(f"  packages={result['catalog'].get('packageCount')}")
     if "lanPassword" in result:
-        print("  局域网管理口令已设置。" if result["lanPassword"] == "configured" else "  已保留现有局域网管理口令。")
+        print("  局域网管理密码已设置。" if result["lanPassword"] == "configured" else "  已保留现有局域网管理密码。")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1261,7 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 0 if result["ok"] else 1
         elif args.command == "install":
             password_reader = None
-            if args.lan_password_stdin or (not as_json and sys.stdin.isatty()):
+            if args.lan_password_stdin or sys.stdin.isatty():
                 password_reader = lambda: _read_install_password(from_stdin=args.lan_password_stdin)
             result = deploy_install(
                 user_id=args.user_id,

@@ -265,16 +265,16 @@ class HubServerTest(unittest.TestCase):
             boot_secret = "bootstrap-secret-token-long-enough"
             nas_root = Path(tmp) / "nas"
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
-            srv1 = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret=boot_secret, dev=False, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
+            srv1 = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
             try:
-                srv1.lan_auth.set_custom_password(current_secret=boot_secret, new_password="  OwnerPass#2026!  ")
+                srv1.lan_auth.reset_password("  OwnerPass#2026!  ")
                 srv1.revocation_store.revoke("rev-jti-1", 2_000_000_000)
             finally:
                 srv1.server_close()
 
             inst2 = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
             self.assertEqual(inst2.restore_managed()["restored"], [])
-            srv2 = HubWebServer(("127.0.0.1", 0), installer=inst2, admin_secret=boot_secret, dev=False, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
+            srv2 = HubWebServer(("127.0.0.1", 0), installer=inst2, dev=False, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
             try:
                 self.assertFalse(srv2.lan_auth.authenticate_login(boot_secret)[0])
                 self.assertFalse(srv2.lan_auth.authenticate_login("OwnerPass#2026!")[0])
@@ -304,24 +304,69 @@ class HubServerTest(unittest.TestCase):
             finally:
                 srv2.server_close()
 
-    def test_lan_auth_strict_three_key_schema_and_corrupted_fail_closed(self) -> None:
+    def test_invalid_password_record_requires_setup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            clock = FakeClock(boottime=600.0)
-            boot_secret = "bootstrap-secret-token-long-enough"
             auth_f = Path(tmp) / "lan-auth.json"
-            init_mgr = LanAuthManager(auth_f, bootstrap_secret=boot_secret, wall_clock=clock.wall)
-            init_mgr.set_custom_password(current_secret=boot_secret, new_password="  OwnerPass#2026!  ")
-            extra_doc = json.loads(auth_f.read_text(encoding="utf-8"))
-            extra_doc["unexpectedLegacyField"] = True
+            init_mgr = LanAuthManager(auth_f)
+            init_mgr.reset_password("  OwnerPass#2026!  ")
+            record = json.loads(auth_f.read_text(encoding="utf-8"))
+            damaged_hash = ("1" if record["passwordHashHex"][0] == "0" else "0") + record["passwordHashHex"][1:]
             for bad_doc in (
-                json.dumps(extra_doc).encode("utf-8"),
+                json.dumps({**record, "unexpectedLegacyField": True}).encode("utf-8"),
+                json.dumps({**record, "passwordHashHex": damaged_hash}).encode("utf-8"),
                 json.dumps({"passwordHashHex": "aa" * 32, "passwordSaltHex": None}).encode("utf-8"),
                 json.dumps({"sessionEpoch": 0}).encode("utf-8"),
                 b"{truncated",
             ):
                 auth_f.write_bytes(bad_doc)
-                mgr = LanAuthManager(auth_f, bootstrap_secret=boot_secret, wall_clock=clock.wall)
-                self.assertEqual(mgr.authenticate_login("  OwnerPass#2026!  "), (False, "AUTH_CONFIG_CORRUPTED"))
+                mgr = LanAuthManager(auth_f)
+                self.assertEqual(mgr.authenticate_login("  OwnerPass#2026!  "), (False, "PASSWORD_RESET_REQUIRED"))
+            del record["recordSha256"]
+            auth_f.write_text(json.dumps(record), encoding="utf-8")
+            self.assertTrue(LanAuthManager(auth_f).authenticate_login("  OwnerPass#2026!  ")[0])
+            with patch("hub.security.read_regular_file_bytes", side_effect=PermissionError):
+                with self.assertRaises(SecurityBoundaryError) as denied:
+                    LanAuthManager(auth_f)
+                self.assertEqual(denied.exception.code, "AUTH_CONFIG_UNAVAILABLE")
+
+    def test_missing_and_damaged_password_only_allow_lan_setup_until_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp), execute_system=False)
+            with HubWebServer(("127.0.0.1", 0), inst, trusted_proxy=False) as srv:
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                base = f"http://127.0.0.1:{srv.server_port}"
+                password = "first-local-owner-password"
+                previous_headers = {}
+                try:
+                    for source in ("missing", "damaged"):
+                        if source == "damaged":
+                            (inst.security_state_dir / "lan-auth.json").write_bytes(b"{invalid")
+                        with urllib.request.urlopen(base, timeout=5) as response:
+                            html = response.read().decode("utf-8")
+                        setup = {
+                            "X-Hub-Session": re.search(r'name="session-token" content="([^"]+)"', html)[1],
+                            "X-CSRF-Token": re.search(r'name="csrf-token" content="([^"]+)"', html)[1],
+                        }
+                        def call(path, body=None, headers=setup):
+                            return json_request(urllib.request.urlopen, base + path, body, headers=headers)
+
+                        self.assertEqual(call("/api/catalog")[1]["errorCode"], "PASSWORD_RESET_REQUIRED")
+                        self.assertEqual(call("/api/install", {"id": "devicemanager"})[0], 403)
+                        self.assertEqual(call("/apps/pcbackup/api/status")[0], 403)
+                        reset = {"newPassword": password, "confirmPassword": password}
+                        self.assertEqual(call("/api/auth/password", reset, {"X-Hub-Session": setup["X-Hub-Session"]})[0], 403)
+                        self.assertEqual(call("/api/auth/password", {**reset, "confirmPassword": "different"})[0], 400)
+                        with patch("hub.security.atomic_write_private_json", side_effect=OSError("ENOSPC")):
+                            self.assertEqual(call("/api/auth/password", reset)[0], 503)
+                        self.assertEqual(call("/api/catalog")[0], 403)
+                        status, access, _ = call("/api/auth/password", reset)
+                        self.assertEqual(status, 200)
+                        self.assertEqual(call("/api/auth/password", reset)[0], 401)
+                        self.assertEqual(call("/api/catalog", headers=previous_headers)[0], 401)
+                        previous_headers = {"X-Hub-Session": access["sessionToken"], "X-CSRF-Token": access["csrfToken"]}
+                        self.assertEqual(call("/api/catalog", headers=previous_headers)[0], 200)
+                finally:
+                    srv.shutdown()
 
     def test_bounded_revocation_store_overflow_epoch_and_persist_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -338,7 +383,7 @@ class HubServerTest(unittest.TestCase):
     def test_health_only_hub_server_isolates_api_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp) / "nas", execute_system=False)
-            health_hub = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False, health_only=True)
+            health_hub = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, health_only=True)
             threading.Thread(target=health_hub.serve_forever, daemon=True).start()
             try:
                 self.assertEqual(_raw_http_get(health_hub.server_address[1], "/healthz", []), 200)
@@ -387,26 +432,23 @@ class HubServerTest(unittest.TestCase):
                 zt_srv.shutdown()
                 zt_srv.server_close()
 
-    def test_login_rate_limiter_ignores_corrupted_503_and_spoofed_real_ip(self) -> None:
+    def test_login_rate_limiter_ignores_missing_password_and_uses_peer_address(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp) / "nas", execute_system=False)
-            secret = "bootstrap-secret-token-limiter-2026"
-            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret=secret, dev=False, trusted_proxy=False)
+            secret = "rate-limiter-password-2026"
+            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False)
             lan_srv.login_limiter = LoginRateLimiter(max_failures=5, window_sec=60.0, clock=FakeClock(1000.0))
             threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
             try:
                 base = f"http://127.0.0.1:{lan_srv.server_address[1]}"
-                self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "token": secret, "extra": 1})[0], 400)
-                lan_srv.lan_auth._corrupted_reason = "corrupted"
-                try:
-                    for _ in range(6):
-                        self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "token": secret})[0], 503)
-                finally:
-                    lan_srv.lan_auth._corrupted_reason = None
-                self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "token": secret})[0], 200)
+                self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "password": secret, "extra": 1})[0], 400)
+                for _ in range(6):
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "password": secret})[0], 403)
+                lan_srv.lan_auth.reset_password(secret)
+                self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "password": secret})[0], 200)
                 for _ in range(5):
-                    self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "token": "wrong"}, headers={"X-Real-IP": "192.168.31.88"})[0], 401)
-                self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "token": secret}, headers={"X-Real-IP": "10.99.88.77"})[0], 429)
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "password": "wrong"}, headers={"X-Real-IP": "192.168.31.88"})[0], 401)
+                self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "password": secret}, headers={"X-Real-IP": "10.99.88.77"})[0], 429)
             finally:
                 lan_srv.shutdown()
                 lan_srv.server_close()
@@ -457,9 +499,10 @@ class HubServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             nas_root = Path(tmp) / "nas-root"
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
-            secret = "lan-secret-token-999-long"
-            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"}, admin_secret=secret)
-            app_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"}, admin_secret=secret, trusted_proxy=True, cgi_proxy_token="hub-cgi-tok")
+            secret = "owner-password-999-long"
+            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"})
+            lan_srv.lan_auth.reset_password(secret)
+            app_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"}, trusted_proxy=True, cgi_proxy_token="hub-cgi-tok")
             threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
             threading.Thread(target=app_srv.serve_forever, daemon=True).start()
             try:
@@ -467,9 +510,10 @@ class HubServerTest(unittest.TestCase):
                     lbase = f"http://127.0.0.1:{lan_srv.server_address[1]}/plugin/u10001/pluginhub"
                     open_fn = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/catalog")[0], 401)
-                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10002", "token": secret})[0], 403)
-                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret}, headers={"Origin": "file://", "Sec-Fetch-Site": "cross-site"})[0], 403)
-                    st_l, auth, l_hdrs = json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret})
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret})[0], 400)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10002", "password": secret})[0], 403)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "password": secret}, headers={"Origin": "file://", "Sec-Fetch-Site": "cross-site"})[0], 403)
+                    st_l, auth, l_hdrs = json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "password": secret})
                     self.assertEqual(st_l, 200)
                     self.assertIn("; Secure", l_hdrs.get("Set-Cookie", ""))
                     hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
@@ -539,8 +583,9 @@ class HubServerTest(unittest.TestCase):
             ssl_ctx = create_lan_ssl_context(cert_path, key_path)
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "nas", execute_system=False)
             secret = "test-admin-secret-for-lan-https-12345"
-            primary_srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret=secret, dev=False, trusted_proxy=True, proxy_token="proxy-tok")
-            tls_srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret=secret, dev=False, trusted_proxy=False, ssl_context=ssl_ctx, shared_security_from=primary_srv)
+            primary_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=True, proxy_token="proxy-tok")
+            primary_srv.lan_auth.reset_password(secret)
+            tls_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, ssl_context=ssl_ctx, shared_security_from=primary_srv)
             threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
             try:
                 port = tls_srv.server_address[1]
@@ -548,7 +593,7 @@ class HubServerTest(unittest.TestCase):
                 client_ctx.check_hostname = False
                 conn = http.client.HTTPSConnection("127.0.0.1", port, context=client_ctx, timeout=5)
                 try:
-                    conn.request("POST", "/api/auth/login", body=json.dumps({"userId": "u10001", "token": secret}).encode("utf-8"), headers={"Host": f"127.0.0.1:{port}", "Origin": f"https://127.0.0.1:{port}", "Content-Type": "application/json"})
+                    conn.request("POST", "/api/auth/login", body=json.dumps({"userId": "u10001", "password": secret}).encode("utf-8"), headers={"Host": f"127.0.0.1:{port}", "Origin": f"https://127.0.0.1:{port}", "Content-Type": "application/json"})
                     r_login = conn.getresponse()
                     doc = json.loads(r_login.read().decode("utf-8"))
                     self.assertIn("Secure", r_login.getheader("Set-Cookie") or "")
@@ -578,14 +623,15 @@ class HubServerTest(unittest.TestCase):
             native = "/plugin/u10001/pluginhub/apps/devicemanager/"
             secret = "test-ups-lan-owner-password"
             with _installed_service(inst, work, "devicemanager"), HubWebServer(
-                ("127.0.0.1", 0), inst, secret, trusted_proxy=False, ssl_context=create_lan_ssl_context(cert, key)
+                ("127.0.0.1", 0), inst, trusted_proxy=False, ssl_context=create_lan_ssl_context(cert, key)
             ) as market:
+                market.lan_auth.reset_password(secret)
                 threading.Thread(target=market.serve_forever, daemon=True).start()
                 try:
                     origin = f"https://127.0.0.1:{market.server_port}"
                     sample = origin + "/api/ups-monitor/sample"
                     api = origin + "/apps/devicemanager/api/ups/pairing"
-                    _, _, login = json_request(opener.open, origin + "/api/auth/login", {"userId": "u10001", "token": secret})
+                    _, _, login = json_request(opener.open, origin + "/api/auth/login", {"userId": "u10001", "password": secret})
                     cookie = login["Set-Cookie"].split(";", 1)[0]
                     with opener.open(urllib.request.Request(origin + "/apps/devicemanager/index.html", headers={"Cookie": cookie})) as resp:
                         cookie += "; " + resp.headers["Set-Cookie"].split(";", 1)[0]
@@ -657,11 +703,11 @@ class HubServerTest(unittest.TestCase):
                 nas_root = work / "nas-root"
                 inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
                 with self.assertRaises(FileExistsError):
-                    HubUnixWebServer(regular_file, installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length")
+                    HubUnixWebServer(regular_file, installer=inst)
                 target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
                 expected_gid = resolve_socket_gid(target_group)
                 proxy_sock = shared_run / "hub-proxy" / "http.sock"
-                srv = HubUnixWebServer(proxy_sock, installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, socket_group=target_group)
+                srv = HubUnixWebServer(proxy_sock, installer=inst, dev=False, socket_group=target_group)
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 try:
                     self.assertEqual(stat.S_IMODE(proxy_sock.stat().st_mode), 0o660)
@@ -741,11 +787,12 @@ class HubServerTest(unittest.TestCase):
                     access = {"user_id": "u10001", "allowed_users": ["u10001"]}
                     inst.hub_root.mkdir(parents=True, exist_ok=True)
                     (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
-                    with HubWebServer(("127.0.0.1", 0), inst, "test-owner-password") as market:
+                    with HubWebServer(("127.0.0.1", 0), inst) as market:
+                        market.lan_auth.reset_password("test-owner-password")
                         threading.Thread(target=market.serve_forever, daemon=True).start()
                         try:
                             mport = market.server_address[1]
-                            _, _, lhdrs = json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}/api/auth/login", {"userId": "u10001", "token": "test-owner-password"})
+                            _, _, lhdrs = json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}/api/auth/login", {"userId": "u10001", "password": "test-owner-password"})
                             hub_cookie = lhdrs["Set-Cookie"].split(";", 1)[0]
                             for pid, read in reads.items():
                                 inst.install(pid)
@@ -783,12 +830,13 @@ class HubServerTest(unittest.TestCase):
             pc_dir.mkdir(parents=True, exist_ok=True)
             (pc_dir / "c.tmp").write_bytes(b"Z" * 256)
 
-            srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False)
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False)
+            srv.lan_auth.reset_password("test-owner-password")
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
-                _, auth, _ = json_request(opener, f"{base}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                _, auth, _ = json_request(opener, f"{base}/api/auth/login", {"userId": "u10001", "password": "test-owner-password"})
                 hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
 
                 st_i, b_i, _ = json_request(opener, f"{base}/api/plugin/info?id=dockerctl", headers={"X-Hub-Session": auth["sessionToken"]})
@@ -824,12 +872,13 @@ class HubServerTest(unittest.TestCase):
                     release.wait(timeout=5.0)
                 return orig_install(pkg_id, clean_mode=clean_mode)
 
-            srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False, state_dir=work / "hub_state")
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, state_dir=work / "hub_state")
+            srv.lan_auth.reset_password("test-owner-password")
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
-                _, auth, _ = json_request(opener, f"{base}/api/auth/login", {"userId": "u10001", "token": "unit-test-secret-token-with-sufficient-length"})
+                _, auth, _ = json_request(opener, f"{base}/api/auth/login", {"userId": "u10001", "password": "test-owner-password"})
                 get_hdrs = {"X-Hub-Session": auth["sessionToken"]}
                 post_hdrs = {**get_hdrs, "X-CSRF-Token": auth["csrfToken"]}
 
@@ -943,7 +992,7 @@ class HubServerTest(unittest.TestCase):
                 },
                 mode=0o600,
             )
-            srv_rec = HubWebServer(("127.0.0.1", 0), installer=inst, admin_secret="unit-test-secret-token-with-sufficient-length", dev=False, trusted_proxy=False, state_dir=rec_state)
+            srv_rec = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, state_dir=rec_state)
             try:
                 ops_rec = srv_rec.operation_coordinator.list_operations()
                 self.assertEqual(len(ops_rec), 1)
