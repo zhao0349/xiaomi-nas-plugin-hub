@@ -11,9 +11,9 @@
       <stop stop-color="#fffaf1"/><stop offset=".4" stop-color="#fff1e3"/>
       <stop offset=".73" stop-color="#e5b6a6"/><stop offset="1" stop-color="#c48c87"/>
     </radialGradient>
-    <linearGradient id="cloud" gradientUnits="userSpaceOnUse" x1="60" y1="66" x2="84" y2="106">
+    <linearGradient id="cloud" gradientUnits="userSpaceOnUse" x1="60" y1="66" x2="90" y2="106">
       <stop stop-color="#ffffff"/><stop offset=".46" stop-color="#fffdfb"/>
-      <stop offset=".8" stop-color="#eee8eb"/><stop offset="1" stop-color="#d3cbd4"/>
+      <stop offset=".8" stop-color="#e1d8e0"/><stop offset="1" stop-color="#ac9eaf"/>
     </linearGradient>
     <filter id="cloud-shadow" x="-18%" y="-22%" width="140%" height="155%" color-interpolation-filters="sRGB">
       <feDropShadow dx="1" dy="2.2" stdDeviation="1.6" flood-color="#865b63" flood-opacity=".5"/>
