@@ -5,7 +5,9 @@
 ## 1. 当前验证基线
 
 ### 自动化离线与 CI 门禁
-CI（`.github/workflows/ci.yml`）在每次推送与 PR 时运行：Python 单元与集成测试（`python3 -X utf8 -m unittest discover -s tests -v`）、`git diff --check`、Markdown 相对链接检查、前端类型检查与生产构建（`npm run typecheck && npm run test:unit && npm run build` 及 `tests/test_frontend_build_gate.py`）、四环境无头浏览器严格走查（`scripts/ui_smoke_walkthrough.py --strict`）、离线目录签名构建与隐私扫描（`scripts/verify_release.py`）、root/`www-data` Unix Socket 隔离测试、以及 `windows-latest` 下的独立 Windows 伴侣 `.exe` 构建验签与端到端测试（`scripts/e2e_pcbackup_windows_exe.py`）。
+每次推送检查本次推送的差异，PR 检查相对目标分支的完整差异。若改动仅涉及仓库根目录或 `docs/` 下的 Markdown、插件的 `DESIGN.md` / `SECURITY.md`、PR 模板或 `docs/evidence/` 下的 JSON / JSONL 验收记录，CI 只运行差异空白检查、Markdown 相对链接检查和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）。
+
+其余改动运行完整 CI，Linux 和 Windows 作业并行。Linux 运行 Python 单元与集成测试（`python3 -X utf8 -m unittest discover -s tests -v`）、前端类型检查与生产构建（`npm run typecheck && npm run test:unit && npm run build` 及 `tests/test_frontend_build_gate.py`）、四环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）、离线目录签名构建与隐私扫描（`scripts/verify_release.py`）、安装恢复与 root/`www-data` Unix Socket 隔离测试。Windows 构建并验签独立伴侣 `.exe`，随后执行端到端测试（`scripts/e2e_pcbackup_windows_exe.py`）。工作流见 [`ci.yml`](../.github/workflows/ci.yml)。
 
 ### RP05 真机验证基线（固件 `1.0.9.464`，2026-11-28）
 实测使用的 Windows 官方客户端版本为 `1.0.9.212`。Hub `1b7f1ba` 上复测了官方应用状态；`devicemanager` `1.0.0-hub.7` 观测了断电与复电采样，`1.0.0-hub.9` 观测了 Windows 同窗断电倒计时；其余 7 款插件基于 [`4a0a2ee`](https://github.com/zhao0349/xiaomi-nas-plugin-hub/commit/4a0a2ee65fa6c8478853ea05be5ad17ba4ca0465) 构建的签名包实测（部分项目沿用 `33a156b` 同包）：
