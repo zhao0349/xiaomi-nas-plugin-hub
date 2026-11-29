@@ -13,6 +13,9 @@
     <linearGradient id="edge" x2=".6" y2="1">
       <stop stop-color="#dfbe87"/><stop offset="1" stop-color="#99692f"/>
     </linearGradient>
+    <clipPath id="screen">
+      <rect x="26" y="37" width="72" height="39" rx="5"/>
+    </clipPath>
     <filter id="lift" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="3" stdDeviation="2.4" flood-color="#886335" flood-opacity=".42"/>
     </filter>
@@ -21,18 +24,20 @@
   <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#light)"/>
   <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
   <g filter="url(#lift)">
-    <path d="m55 82-3 13-8 2q-2 1-2 4h44q2-4-3-5l-10-2-3-12z" fill="url(#edge)"/>
+    <path d="m55 82-3 13-8 2q-4 0-4 3v1h46q2-4-3-5l-10-2-3-12z" fill="url(#edge)"/>
     <path d="M44 97h37q4 0 5 3H40q0-3 4-3z" fill="#f2dfb9"/>
     <rect x="21" y="32" width="82" height="54" rx="9" fill="url(#face)"/>
-    <rect x="26" y="37" width="72" height="39" rx="5" fill="#654c38"/>
-    <path d="M26 68c13 0 19-15 32-15 11 0 13 10 23 10 7 0 12-4 17-10v18q0 5-5 5H31q-5 0-5-5z" fill="#ba874e"/>
-    <path d="M26 74c13 1 27-11 37-10 12 1 19 9 35 1v6q0 5-5 5H31q-4 0-5-2z" fill="#e1b976"/>
+    <g clip-path="url(#screen)">
+      <rect x="26" y="37" width="72" height="39" fill="#654c38"/>
+      <path d="M26 68c13 0 19-15 32-15 11 0 13 10 23 10 7 0 12-4 17-10v23H26z" fill="#ba874e"/>
+      <path d="M26 74c13 1 27-11 37-10 12 1 19 9 35 1v11H26z" fill="#e1b976"/>
+    </g>
     <rect x="56" y="79" width="10" height="2.5" rx="1.25" fill="#c5a477"/>
     <circle cx="90" cy="84" r="22" fill="#876033"/>
     <circle cx="90" cy="82" r="22" fill="#fff6dc"/>
     <g fill="none" stroke="#825720" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M79.4 92.6A15 15 0 1 0 75.5 78.2"/>
-      <path d="m71.5 73.5 3.6 6.8 7-3.5"/>
+      <path d="m72.3 75 2.8 5.3 7-3.5"/>
       <path d="M91 75.5v7l4.8 3"/>
     </g>
   </g>
