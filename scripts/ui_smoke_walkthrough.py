@@ -48,7 +48,7 @@ def _load_devicemanager_module() -> Any:
     return mod
 
 
-def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, str]:
+def build_walkthrough_fixture(root: Path) -> HubInstaller:
     priv_pem, pub_pem = root / "keys" / "repo-private.pem", root / "keys" / "repo-public.pem"
     ensure_signing_key(priv_pem, pub_pem, create=True)
     catalog_dir = root / "catalog"
@@ -108,7 +108,7 @@ def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, str]:
     for pid, ver in (("devicemanager", "1.0.0-hub.1"), ("dockerctl", "1.0.0-hub.1"), ("pcbackup", "1.6.4-hub.1"), ("qbittorrent", "4.6.6-test.1"), ("webdav", "1.1.0-hub.1")):
         m = json.loads(json.dumps(manifests[pid])); m["version"] = ver
         atomic_write_json(state_dir / f"{pid}.json", {"id": pid, "managed": True, "userId": "u10001", "version": ver, "manifest": m})
-    return HubInstaller(catalog_dir=catalog_dir, public_key=pub_pem, user_id="u10001", root=nas_root, execute_system=False), "ui-smoke-admin-secret-token"
+    return HubInstaller(catalog_dir=catalog_dir, public_key=pub_pem, user_id="u10001", root=nas_root, execute_system=False)
 
 
 class WalkthroughUps:
@@ -453,15 +453,17 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
     dm_mod, chrome_bin = _load_devicemanager_module(), find_chromium_binary()
     with tempfile.TemporaryDirectory(prefix="ui-smoke-") as tmp:
         root = Path(tmp)
-        installer, admin_token = build_walkthrough_fixture(root)
+        installer = build_walkthrough_fixture(root)
         proxy_tok = "ui-smoke-proxy-secret"
         pool_mount = root / "pool"
         for d in ("Photos", "Photos/2026", "MediaLibrary", "WorkArchive", "Documents"):
             (pool_mount / "u10001" / "data" / d).mkdir(parents=True, exist_ok=True)
 
         kw_proxy = {"user_id": "u10001", "admin_users": {"u10001", "10001"}, "dev": False, "trusted_proxy": True, "proxy_token": proxy_tok, "require_account_header": True}
-        hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret=admin_token, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app")
-        hub_lan = HubWebServer(("127.0.0.1", 0), installer=installer, admin_secret=admin_token, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=False, state_dir=root / "h_lan")
+        hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app")
+        hub_lan = HubWebServer(("127.0.0.1", 0), installer=installer, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=False, shared_security_from=hub_app)
+        password = "walkthrough-owner-password"
+        hub_lan.lan_auth.reset_password(password)
         dm_b = MockDeviceMonitorBackend(root / "dm_st", dm_mod.UpsMonitorPairing(root / "dm_st"))
         dm_srv = dm_mod.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=dm_b, ui_dir=REPO_ROOT / "adapters" / "devicemanager" / "ui", **kw_proxy)
 
@@ -775,7 +777,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.documentElement.classList.remove('no-backdrop-blur');")
             cdp.eval_js("(()=>{const u=document.getElementById('lan-user-id');if(u){u.focus();u.select();}})()")
             cdp.call("Input.insertText", {"text": "u10001"})
-            cdp.eval_js("document.getElementById('lan-admin-token')?.focus()"); cdp.call("Input.insertText", {"text": admin_token})
+            cdp.eval_js("document.getElementById('lan-password')?.focus()"); cdp.call("Input.insertText", {"text": password})
             cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
             wait_for_market_icons()

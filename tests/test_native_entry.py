@@ -33,7 +33,7 @@ from hub.native_entry import (
     render_nginx,
     withdraw,
 )
-from hub.security import load_native_access_and_proxy_token, load_or_create_plugin_secret
+from hub.security import LanAuthManager, load_native_access_and_proxy_token, load_or_create_plugin_secret
 from hub.server import HubRequestHandler, HubWebServer
 from scripts.build_catalog import build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
@@ -97,6 +97,7 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(json.loads((base / "native-access.json").read_text(encoding="utf-8")), {"user_id": "u10001", "allowed_users": ["u10001"]})
             self.assertEqual(json.loads((base / "native-projections.json").read_text(encoding="utf-8")), {})
             self.assertGreaterEqual(len((base / "gateway-proxy-token").read_text(encoding="utf-8").strip()), 32)
+            self.assertFalse((base / "admin-token").exists())
             nginx_conf = (root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").read_text(encoding="utf-8")
             self.assertIn("location = /cgi-bin/luci/plugincenter/plugin_control", nginx_conf)
             self.assertIn("xmhubdockerctl", nginx_conf)
@@ -130,8 +131,8 @@ class NativeEntryTest(unittest.TestCase):
             tls_dir.mkdir(parents=True)
             tls_cert = tls_dir / "lan-cert.pem"
             tls_cert.write_text("CERT", encoding="utf-8")
-            admin_tok = hub_base / "admin-token"
-            admin_tok.write_text("admin-bootstrap-token-keep-me", encoding="utf-8")
+            legacy_token = hub_base / "admin-token"
+            legacy_token.write_text("obsolete-lan-credential", encoding="utf-8")
             trust_anchor = hub_base / "trusted-repository-public.pem"
             trust_anchor.write_text("TRUSTED-PEM", encoding="utf-8")
             signing_key_file = hub_base / "session-signing.key"
@@ -152,7 +153,7 @@ class NativeEntryTest(unittest.TestCase):
                 for name in sec_names:
                     self.assertTrue((sec_dir / name).is_file())
                 self.assertTrue(signing_key_file.is_file())
-                self.assertTrue(admin_tok.is_file())
+                self.assertFalse(legacy_token.exists())
                 with self.assertRaises(SystemExit) as cm:
                     with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--clean-security"]):
                         native_entry_main()
@@ -171,7 +172,7 @@ class NativeEntryTest(unittest.TestCase):
                     self.assertTrue((sec_dir / "lan-auth.json").is_file())
                     self.assertTrue(signing_key_file.is_file())
 
-            with self.subTest("opt_in_clean_security_removes_signing_key_and_json_while_keeping_admin_and_tls"):
+            with self.subTest("opt_in_clean_security_removes_signing_key_and_json_while_keeping_tls"):
                 with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--withdraw", "--clean-security"]):
                     native_entry_main()
                 for name in sec_names:
@@ -179,7 +180,6 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertFalse(signing_key_file.exists())
                 self.assertFalse(nginx_conf.exists())
                 self.assertFalse(svc_unit.exists())
-                self.assertEqual(admin_tok.read_text(encoding="utf-8"), "admin-bootstrap-token-keep-me")
                 self.assertEqual(tls_cert.read_text(encoding="utf-8"), "CERT")
                 self.assertTrue(trust_anchor.is_file())
 
@@ -207,13 +207,14 @@ class NativeEntryTest(unittest.TestCase):
                 tls2 = hub2 / "tls"
                 tls2.mkdir(parents=True)
                 (tls2 / "lan-cert.pem").write_text("CERT-2", encoding="utf-8")
-                admin_secret = (hub2 / "admin-token").read_text(encoding="utf-8").strip()
+                auth_file = hub2 / "security/lan-auth.json"
+                password = "Owner login password"
+                LanAuthManager(auth_file).reset_password(password)
                 old_signing_key = load_or_create_plugin_secret(hub2 / "session-signing.key")
 
                 srv1 = HubWebServer(
                     ("127.0.0.1", 0),
                     installer=HubInstaller(cat_dir, pub_key, "u10001", root=reinstall_root, execute_system=False),
-                    admin_secret=admin_secret,
                     dev=False,
                     trusted_proxy=False,
                     session_signing_key=old_signing_key,
@@ -221,8 +222,8 @@ class NativeEntryTest(unittest.TestCase):
                 threading.Thread(target=srv1.serve_forever, daemon=True).start()
                 try:
                     base1 = f"http://127.0.0.1:{srv1.server_address[1]}/plugin/u10001/pluginhub"
-                    _, a_rev, _ = json_request(urllib.request.urlopen, f"{base1}/api/auth/login", {"userId": "u10001", "token": admin_secret})
-                    _, a_act, _ = json_request(urllib.request.urlopen, f"{base1}/api/auth/login", {"userId": "u10001", "token": admin_secret})
+                    _, a_rev, _ = json_request(urllib.request.urlopen, f"{base1}/api/auth/login", {"userId": "u10001", "password": password})
+                    _, a_act, _ = json_request(urllib.request.urlopen, f"{base1}/api/auth/login", {"userId": "u10001", "password": password})
                     self.assertEqual(json_request(urllib.request.urlopen, f"{base1}/api/catalog", headers={"X-Hub-Session": a_act["sessionToken"]})[0], 200)
                     self.assertEqual(json_request(urllib.request.urlopen, f"{base1}/api/auth/logout", {}, headers={"X-Hub-Session": a_rev["sessionToken"], "X-CSRF-Token": a_rev["csrfToken"]})[0], 200)
                 finally:
@@ -232,18 +233,17 @@ class NativeEntryTest(unittest.TestCase):
                 withdraw(reinstall_root, clean_security=True)
                 self.assertFalse((hub2 / "session-signing.key").exists())
                 self.assertFalse((hub2 / "security/revoked-sessions.json").exists())
-                self.assertEqual((hub2 / "admin-token").read_text(encoding="utf-8").strip(), admin_secret)
+                self.assertFalse(auth_file.exists())
                 self.assertEqual((tls2 / "lan-cert.pem").read_text(encoding="utf-8"), "CERT-2")
 
                 install("u10001", reinstall_root, cat_dir)
                 new_signing_key = load_or_create_plugin_secret(hub2 / "session-signing.key")
                 self.assertNotEqual(new_signing_key, old_signing_key)
-                self.assertEqual((hub2 / "admin-token").read_text(encoding="utf-8").strip(), admin_secret)
+                LanAuthManager(auth_file).reset_password(password)
 
                 srv2 = HubWebServer(
                     ("127.0.0.1", 0),
                     installer=HubInstaller(cat_dir, pub_key, "u10001", root=reinstall_root, execute_system=False),
-                    admin_secret=admin_secret,
                     dev=False,
                     trusted_proxy=False,
                     session_signing_key=new_signing_key,
@@ -253,7 +253,7 @@ class NativeEntryTest(unittest.TestCase):
                     base2 = f"http://127.0.0.1:{srv2.server_address[1]}/plugin/u10001/pluginhub"
                     self.assertEqual(json_request(urllib.request.urlopen, f"{base2}/api/catalog", headers={"X-Hub-Session": a_rev["sessionToken"]})[0], 401)
                     self.assertEqual(json_request(urllib.request.urlopen, f"{base2}/api/catalog", headers={"X-Hub-Session": a_act["sessionToken"]})[0], 401)
-                    st_l, a_new, _ = json_request(urllib.request.urlopen, f"{base2}/api/auth/login", {"userId": "u10001", "token": admin_secret})
+                    st_l, a_new, _ = json_request(urllib.request.urlopen, f"{base2}/api/auth/login", {"userId": "u10001", "password": password})
                     self.assertEqual(st_l, 200)
                     self.assertEqual(json_request(urllib.request.urlopen, f"{base2}/api/catalog", headers={"X-Hub-Session": a_new["sessionToken"]})[0], 200)
                 finally:

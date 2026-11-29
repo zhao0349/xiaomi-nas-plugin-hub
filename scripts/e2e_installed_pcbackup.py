@@ -9,6 +9,7 @@ process supervision. The Linux CLI is a protocol client, not a Windows package.
 import argparse
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -45,7 +46,7 @@ def wait_for(check, description):
     raise AssertionError(f"Timed out waiting for {description}")
 
 
-def run(root: Path, companion: Path, work: Path):
+def run(root: Path, companion: Path, work: Path, install_password: str):
     hub = root / "data/plugin/plugin-hub"
     plugin = root / "data/plugin/pcbackup"
     pool = root / "nas/pool0"
@@ -91,7 +92,7 @@ def run(root: Path, companion: Path, work: Path):
         ], work))
         hub_process = stack.enter_context(running([
             *installed_module, "hub.server", *hub_args, "--port", "0", "--socket-group", gid,
-            "--admin-token-file", str(hub / "admin-token"), "--native-access-file", str(hub / "native-access.json"),
+            "--native-access-file", str(hub / "native-access.json"),
             "--proxy-token-file", str(hub / "gateway-proxy-token"),
             "--lan-tls-host", "127.0.0.1", "--lan-tls-port", str(port),
         ], work))
@@ -137,11 +138,51 @@ def run(root: Path, companion: Path, work: Path):
             browser.eval_js(f"{e}.focus(); {e}.select()")
             browser.call("Input.insertText", {"text": text})
 
+        def submit_login(password):
+            fill("#lan-user-id", "u10001")
+            fill("#lan-password", password)
+            click(".hg-lan-auth-card [type=submit]")
+
+        def reset_password(password):
+            fill("#new-lan-password", password)
+            fill("#confirm-lan-password", password)
+            click("#saveLanPasswordBtn")
+            expect("Boolean(document.querySelector('#pluginGrid'))")
+
         card = '[data-plugin-id="pcbackup"]'
         browser.call("Page.navigate", {"url": origin})
-        fill("#lan-user-id", "u10001")
-        fill("#lan-admin-token", (hub / "admin-token").read_text().strip())
-        click(".hg-lan-auth-card [type=submit]")
+        submit_login(install_password)
+        expect("Boolean(document.querySelector('#pluginGrid'))")
+        click("#hubMoreMenuBtn")
+        expect("document.querySelector('#changeLanPasswordBtn')?.textContent.trim() === '重置密码'")
+        click("#changeLanPasswordBtn")
+        new_password = secrets.token_urlsafe(24)
+        fill("#new-lan-password", new_password)
+        fill("#confirm-lan-password", new_password + "-mismatch")
+        click("#saveLanPasswordBtn")
+        expect("document.querySelector('.hg-lan-auth-card [role=alert]')?.textContent.includes('不一致')")
+        reset_password(new_password)
+        click("#hubMoreMenuBtn")
+        click("#lanLogoutBtn")
+        submit_login(install_password)
+        expect("Boolean(document.querySelector('.hg-lan-auth-card [role=alert]'))")
+        submit_login(new_password)
+        expect("Boolean(document.querySelector('#pluginGrid'))")
+        print("Installed Hub: reset password from the market, rejected the old password and signed back in")
+
+        # Exercise first access while the installed service is running, in this synthetic NAS only.
+        auth_file = hub / "security/lan-auth.json"
+        for state in ("missing", "corrupt"):
+            if state == "missing":
+                auth_file.unlink()
+            else:
+                auth_file.write_text("{", encoding="utf-8")
+            browser.call("Page.reload", {"ignoreCache": True})
+            expect("Boolean(document.querySelector('#new-lan-password'))")
+            assert browser.eval_js("!document.querySelector('#lan-user-id, #pluginGrid, #current-lan-password')")
+            reset_password(secrets.token_urlsafe(24))
+            print(f"Installed Hub: forced password setup for {state} credentials and returned to the market")
+
         click(card + " .hg-btn-open-main")
         click("#pcbackup-open-pairing-btn")
         fill("#pcbackup-pairing-nas-url", origin)
@@ -200,6 +241,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nas-root", type=Path, required=True)
     parser.add_argument("--companion", type=Path, required=True)
+    parser.add_argument("--lan-password-file", type=Path, required=True, help="Test password supplied during Hub installation")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pcbackup-installed-") as tmp:
-        run(args.nas_root.resolve(), args.companion.resolve(), Path(tmp))
+        run(args.nas_root.resolve(), args.companion.resolve(), Path(tmp),
+            args.lan_password_file.read_text(encoding="utf-8").removesuffix("\n"))

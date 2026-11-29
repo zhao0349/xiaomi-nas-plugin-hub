@@ -439,7 +439,6 @@ def collect_diagnostics(
         "nativeAccessJson": _is_regular_present(hub_base / "native-access.json"),
         "nativeProjectionsJson": _is_regular_present(proj_file),
         "trustedPublicKey": _is_regular_present(anchor_file),
-        "adminToken": _is_regular_present(hub_base / "admin-token"),
         "gatewayProxyToken": _is_regular_present(hub_base / "gateway-proxy-token"),
         "sessionSigningKey": _is_regular_present(hub_base / native_entry.HUB_SESSION_SIGNING_KEY_FILE),
         "lanAuthJson": _is_regular_present(hub_base / "security/lan-auth.json"),

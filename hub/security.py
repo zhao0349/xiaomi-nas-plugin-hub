@@ -1562,12 +1562,10 @@ class LanAuthManager:
     def __init__(
         self,
         auth_file: Path | None,
-        bootstrap_secret: str,
         wall_clock: Callable[[], float] = time.time,
         pbkdf2_acquire_timeout_sec: float = 3.0,
     ) -> None:
         self.auth_file = auth_file
-        self._bootstrap_verifier = derive_domain_key(bootstrap_secret, "lan-bootstrap-login")
         self.wall_clock = wall_clock
         self.pbkdf2_acquire_timeout_sec = pbkdf2_acquire_timeout_sec
         self._lock = threading.Lock()
@@ -1586,17 +1584,25 @@ class LanAuthManager:
         default_state: dict[str, Any] = {
             "passwordHashHex": None,
             "passwordSaltHex": None,
-            "sessionEpoch": 0,
+            "sessionEpoch": secrets.randbits(120),
         }
-        if self.auth_file is None or (not self.auth_file.exists() and not self.auth_file.is_symlink()):
+        if self.auth_file is None:
             return default_state
 
-        corrupted_msg = (
-            "已存在的认证安全配置文件损坏或格式非法，系统已拒绝回退至初始口令；"
-            "请通过宿主机 root 检查、从备份恢复或显式重置 lan-auth.json"
-        )
+        corrupted_msg = "管理密码记录损坏，请重新设置密码"
         try:
-            loaded = read_private_json(self.auth_file, default=None)
+            raw = read_regular_file_bytes(self.auth_file)
+        except FileNotFoundError:
+            return default_state
+        except SecurityBoundaryError as exc:
+            if exc.code != "FILE_TOO_LARGE":
+                raise
+            self._corrupted_reason = corrupted_msg
+            return default_state
+        except OSError as exc:
+            raise SecurityBoundaryError("AUTH_CONFIG_UNAVAILABLE", "暂时无法读取管理密码记录", 503) from exc
+        try:
+            loaded = json.loads(raw.decode("utf-8"))
             if not isinstance(loaded, dict):
                 raise ValueError("auth config must be a JSON object")
             required_keys = {
@@ -1607,6 +1613,7 @@ class LanAuthManager:
                 "passwordHashHex",
                 "passwordSaltHex",
                 "sessionEpoch",
+                "recordSha256",
             }
             if not required_keys.issubset(loaded.keys()) or not set(loaded.keys()).issubset(allowed_keys):
                 raise ValueError("auth config schema mismatch")
@@ -1618,7 +1625,7 @@ class LanAuthManager:
             if pw_hash is not None:
                 if not isinstance(pw_hash, str) or not isinstance(pw_salt, str):
                     raise ValueError("invalid password hash/salt types")
-                if len(bytes.fromhex(pw_hash)) < 32 or len(bytes.fromhex(pw_salt)) < 16:
+                if len(pw_hash) != 64 or len(bytes.fromhex(pw_hash)) != 32 or len(bytes.fromhex(pw_salt)) < 16:
                     raise ValueError("password hash/salt shorter than minimum")
 
             session_epoch = loaded.get("sessionEpoch", 0)
@@ -1626,13 +1633,20 @@ class LanAuthManager:
                 raise ValueError("invalid sessionEpoch")
 
             merged = dict(default_state)
-            merged["passwordHashHex"] = pw_hash
+            merged["passwordHashHex"] = pw_hash.lower() if pw_hash is not None else None
             merged["passwordSaltHex"] = pw_salt
             merged["sessionEpoch"] = session_epoch
+            if "recordSha256" in loaded and loaded["recordSha256"] != self._record_digest(merged):
+                raise ValueError("password record checksum mismatch")
             return merged
-        except Exception:
+        except (ValueError, RecursionError):
             self._corrupted_reason = corrupted_msg
             return default_state
+
+    @staticmethod
+    def _record_digest(state: dict[str, Any]) -> str:
+        fields = [state["passwordHashHex"], state["passwordSaltHex"], state["sessionEpoch"]]
+        return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii")).hexdigest()
 
     def _persist_locked(self, prev_state: dict[str, Any] | None = None) -> None:
         if self.auth_file is None:
@@ -1642,6 +1656,7 @@ class LanAuthManager:
             "passwordSaltHex": self._state.get("passwordSaltHex"),
             "sessionEpoch": int(self._state.get("sessionEpoch", 0)),
         }
+        to_save["recordSha256"] = self._record_digest(to_save)
         try:
             atomic_write_private_json(self.auth_file, to_save, mode=0o600)
         except (OSError, SecurityBoundaryError) as exc:
@@ -1683,22 +1698,24 @@ class LanAuthManager:
             salt_bytes = bytes.fromhex(pw_salt)
             derived = self._derive_pbkdf2_bounded(candidate, salt_bytes)
             return secrets.compare_digest(derived, pw_hash)
-        cand_verifier = derive_domain_key(candidate, "lan-bootstrap-login")
-        return secrets.compare_digest(cand_verifier, self._bootstrap_verifier)
+        return False
 
-    def _verify_password_locked(self, candidate: str) -> bool:
-        return self._verify_password_material(
-            candidate,
-            self._state.get("passwordHashHex"),
-            self._state.get("passwordSaltHex"),
-        )
+    def refresh_from_disk(self) -> None:
+        """Check for missing or damaged credentials when the owner opens the LAN panel."""
+        if self.auth_file is None:
+            return
+        with self._lock:
+            self._corrupted_reason = None
+            state = self._load_initial_state()
+            if not self._state["passwordHashHex"] and not state["passwordHashHex"]:
+                # All concurrent first visits must see the same setup generation.
+                state["sessionEpoch"] = self._state["sessionEpoch"]
+            self._state = state
 
     def session_guard_snapshot(self) -> tuple[bool, int]:
-        """Return `(corrupted, session_epoch)` atomically for session verification."""
+        """Return (password_setup_required, session_epoch) atomically."""
         with self._lock:
-            if self._corrupted_reason:
-                return True, int(self._state.get("sessionEpoch", 0))
-            return False, int(self._state.get("sessionEpoch", 0))
+            return not self._state["passwordHashHex"], self._state["sessionEpoch"]
 
     @property
     def session_epoch(self) -> int:
@@ -1731,16 +1748,16 @@ class LanAuthManager:
     def authenticate_login(self, candidate_secret: str) -> tuple[bool, str]:
         """Verify primary LAN credential. Returns `(ok, error_code)`."""
         with self._lock:
-            if self._corrupted_reason:
-                return False, "AUTH_CONFIG_CORRUPTED"
+            if not self._state["passwordHashHex"]:
+                return False, "PASSWORD_RESET_REQUIRED"
             pw_hash = self._state.get("passwordHashHex")
             pw_salt = self._state.get("passwordSaltHex")
             snap_epoch = int(self._state.get("sessionEpoch", 0))
         if not self._verify_password_material(candidate_secret, pw_hash, pw_salt):
             return False, "INVALID_CREDENTIALS"
         with self._lock:
-            if self._corrupted_reason:
-                return False, "AUTH_CONFIG_CORRUPTED"
+            if not self._state["passwordHashHex"]:
+                return False, "PASSWORD_RESET_REQUIRED"
             if (
                 self._state.get("passwordHashHex") != pw_hash
                 or self._state.get("passwordSaltHex") != pw_salt
@@ -1749,33 +1766,29 @@ class LanAuthManager:
                 return False, "INVALID_CREDENTIALS"
             return True, ""
 
-    def set_custom_password(
-        self,
-        *,
-        current_secret: str,
-        new_password: str,
-    ) -> None:
+    @staticmethod
+    def validate_new_password(new_password: str) -> None:
         if not isinstance(new_password, str) or len(new_password.strip()) < 12:
             raise SecurityBoundaryError(
                 "WEAK_PASSWORD",
-                "新管理口令长度至少需要 12 个字符",
+                "新密码至少需要 12 个字符",
                 int(HTTPStatus.BAD_REQUEST),
             )
+
+    def reset_password(self, new_password: str, *, expected_epoch: int | None = None) -> int:
+        self.validate_new_password(new_password)
         with self._lock:
-            self._ensure_healthy_locked()
-            if not self._verify_password_locked(current_secret):
-                raise SecurityBoundaryError(
-                    "INVALID_CREDENTIALS",
-                    "当前管理口令验证未通过",
-                    int(HTTPStatus.UNAUTHORIZED),
-                )
+            if expected_epoch is not None and expected_epoch != self._state["sessionEpoch"]:
+                raise SecurityBoundaryError("SESSION_EXPIRED", "会话已过期，请刷新页面", int(HTTPStatus.UNAUTHORIZED))
             salt = secrets.token_bytes(16)
             digest = self._derive_pbkdf2_bounded(new_password, salt)
             prev_state = dict(self._state)
-            self._state["passwordSaltHex"] = salt.hex()
-            self._state["passwordHashHex"] = digest
-            self._state["sessionEpoch"] = int(self._state.get("sessionEpoch", 0)) + 1
+            # Recovery may have lost the original epoch. Never reissue an earlier generation.
+            epoch = self._state["sessionEpoch"] + 1 if self._state["passwordHashHex"] else secrets.randbits(120)
+            self._state.update(passwordSaltHex=salt.hex(), passwordHashHex=digest, sessionEpoch=epoch)
             self._persist_locked(prev_state)
+            self._corrupted_reason = None
+            return epoch
 
 
 # ============================================================================

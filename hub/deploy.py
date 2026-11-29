@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 import json
 import os
 import platform
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -31,7 +33,7 @@ from . import native_entry
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
 from .manifest import validate_manifest, verify_signed_catalog_dir
 from .registry import RegistryError
-from .security import SecurityBoundaryError, read_regular_file_bytes
+from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, find_openssl, public_key_der_sha256
 
 USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")
@@ -697,6 +699,7 @@ def _execute_hub_deploy(
     rotate_trust_anchor: bool = False,
     dry_run: bool = False,
     require_existing_hub: bool = False,
+    initial_password_reader: Callable[[], str] | None = None,
     _post_install_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     uid, _ = _normalize_user_id(user_id)
@@ -818,6 +821,19 @@ def _execute_hub_deploy(
             }
             result_base["preflightSummary"] = locked_preflight["summary"]
 
+            initial_password = None
+            if action == "install":
+                auth_path = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/security/lan-auth.json")
+                result_base["lanPassword"] = "preserved"
+                if not LanAuthManager(auth_path).public_status()["customPasswordConfigured"]:
+                    if initial_password_reader is None:
+                        raise DeployError(
+                            "LAN_PASSWORD_REQUIRED",
+                            "安装需要设置局域网管理密码。请在交互式终端运行，或用 --lan-password-stdin 从标准输入提供密码。",
+                        )
+                    initial_password = initial_password_reader()
+                    LanAuthManager.validate_new_password(initial_password)
+
             tracked_targets = {
                 "anchor": _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX),
                 "catalog": _safe_target(resolved_root, CATALOG_POSIX),
@@ -843,6 +859,23 @@ def _execute_hub_deploy(
             _sync_clean_catalog_dir(staged_catalog, tracked_targets["catalog"])
             native_entry.install(uid, resolved_root, tracked_targets["catalog"])
             _atomic_write_file_bytes(tracked_targets["anchor"], locked_anchor_res["pemBytes"], mode=0o644)
+            if initial_password is not None:
+                if effective_execute_system and existed_before["hub_service"]:
+                    started_system_changes = True
+                    _run_sys(
+                        ["/usr/bin/systemctl", "stop", "xiaomi-plugin-hub.service"],
+                        check_label="stop hub before setting LAN password",
+                    )
+                # A running Hub may have changed the credential while the owner was typing.
+                # Take the rollback copy only after that process has stopped.
+                auth = LanAuthManager(auth_path)
+                if not auth.public_status()["customPasswordConfigured"]:
+                    existed_before["lan_auth"] = auth_path.exists()
+                    if existed_before["lan_auth"]:
+                        _replace_tree_or_file(auth_path, backup_dir / "lan_auth")
+                    tracked_targets["lan_auth"] = auth_path
+                    auth.reset_password(initial_password)
+                    result_base["lanPassword"] = "configured"
             if _post_install_hook is not None:
                 _post_install_hook(resolved_root)
 
@@ -855,6 +888,8 @@ def _execute_hub_deploy(
                 _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
                 _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
                 _probe_hub_health(resolved_root)
+            # A rollback to the old runtime can still need its credential until this point.
+            (hub_base / "admin-token").unlink(missing_ok=True)
             succeeded = True
         except Exception as exc:
             if backup_ready:
@@ -908,6 +943,7 @@ def deploy_install(
     public_key_sha256: str | None = None,
     rotate_trust_anchor: bool = False,
     dry_run: bool = False,
+    initial_password_reader: Callable[[], str] | None = None,
     _post_install_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     return _execute_hub_deploy(
@@ -921,6 +957,7 @@ def deploy_install(
         rotate_trust_anchor=rotate_trust_anchor,
         dry_run=dry_run,
         require_existing_hub=False,
+        initial_password_reader=initial_password_reader,
         _post_install_hook=_post_install_hook,
     )
 
@@ -1161,6 +1198,11 @@ def _build_parser() -> argparse.ArgumentParser:
         cp.add_argument("--trusted-public-key", type=Path, default=None, help="Out-of-band trusted PEM public key")
         cp.add_argument("--public-key-sha256", default=None, help="Out-of-band trusted DER public key SHA-256 hex digest")
         cp.add_argument("--rotate-trust-anchor", action="store_true", help="Explicitly rotate pinned trust anchor")
+        if cmd_name == "install":
+            cp.add_argument(
+                "--lan-password-stdin", action="store_true",
+                help="Read the initial LAN password from one line of stdin for unattended setup",
+            )
         add_common(cp)
 
     rep_p = sub.add_parser("repair", help="Verify installed catalog against pinned anchor and repair Hub/plugins")
@@ -1181,6 +1223,20 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _read_install_password(*, from_stdin: bool) -> str:
+    if from_stdin and not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip("\r\n")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = getpass.getpass("设置局域网管理密码（至少 12 个字符，输入不回显）：")
+            if password != getpass.getpass("再次输入局域网管理密码："):
+                raise DeployError("PASSWORD_MISMATCH", "两次输入的管理密码不一致，请重新运行安装。")
+            return password
+    except (EOFError, KeyboardInterrupt, getpass.GetPassWarning) as exc:
+        raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理密码，已取消安装。") from exc
+
+
 def _print_human(result: dict[str, Any]) -> None:
     if "checks" in result:
         print(f"Preflight ok={result['ok']} root={result['root']}")
@@ -1193,6 +1249,8 @@ def _print_human(result: dict[str, Any]) -> None:
         print(f"  trustAnchor={ta.get('action')} sha256={ta.get('sha256')}")
     if "catalog" in result:
         print(f"  packages={result['catalog'].get('packageCount')}")
+    if "lanPassword" in result:
+        print("  局域网管理密码已设置。" if result["lanPassword"] == "configured" else "  已保留现有局域网管理密码。")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1205,6 +1263,9 @@ def main(argv: list[str] | None = None) -> int:
             result = run_preflight(args.root, user_id=args.user_id)
             exit_code = 0 if result["ok"] else 1
         elif args.command == "install":
+            password_reader = None
+            if args.lan_password_stdin or sys.stdin.isatty():
+                password_reader = lambda: _read_install_password(from_stdin=args.lan_password_stdin)
             result = deploy_install(
                 user_id=args.user_id,
                 catalog_dir=args.catalog,
@@ -1214,6 +1275,7 @@ def main(argv: list[str] | None = None) -> int:
                 public_key_sha256=args.public_key_sha256,
                 rotate_trust_anchor=bool(args.rotate_trust_anchor),
                 dry_run=bool(args.dry_run),
+                initial_password_reader=password_reader,
             )
             exit_code = 0
         elif args.command == "upgrade":

@@ -97,23 +97,23 @@ test('detectRuntimeCapabilities marks clipboard and directoryPicker as insecure_
   assert.equal(caps.directoryPicker, 'insecure_context');
 });
 
-test('buildLanLoginPayload preserves leading/trailing spaces in password token while trimming userId', () => {
+test('buildLanLoginPayload preserves password whitespace while trimming userId', () => {
   assert.deepEqual(
     buildLanLoginPayload(' u10001 ', '  Passphrase#2026!  '),
     {
       userId: 'u10001',
-      token: '  Passphrase#2026!  ',
+      password: '  Passphrase#2026!  ',
     },
   );
   assert.deepEqual(
     buildLanLoginPayload('u10001', ' leading-only-secret'),
     {
       userId: 'u10001',
-      token: ' leading-only-secret',
+      password: ' leading-only-secret',
     },
   );
   assert.equal(buildLanLoginPayload('u10001', '    '), null);
-  assert.equal(buildLanLoginPayload('   ', 'valid-secret-token'), null);
+  assert.equal(buildLanLoginPayload('   ', 'valid-password'), null);
 });
 
 test('resolveLanLogoutOutcome only confirms logout on server 2xx ok=true or 401 expired session', () => {

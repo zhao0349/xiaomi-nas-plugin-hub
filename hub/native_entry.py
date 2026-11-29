@@ -1017,7 +1017,6 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     for name in ('native-api.cgi', 'native-page.cgi'):
         (runtime / 'adapters/hub-store' / name).chmod(0o755)
     for name, generator in (
-        ('admin-token', lambda: secrets.token_urlsafe(48).encode('ascii')),
         ('session-signing.key', lambda: secrets.token_bytes(32)),
         ('gateway-proxy-token', lambda: secrets.token_urlsafe(48).encode('ascii')),
     ):
@@ -1086,7 +1085,7 @@ def main() -> None:
     parser.add_argument(
         '--clean-security',
         action='store_true',
-        help='With --withdraw, remove Hub auth/revocation/legacy risk files and session-signing.key while keeping admin-token and tls/',
+        help='With --withdraw, remove Hub auth/revocation/legacy risk files and session-signing.key while keeping tls/',
     )
     parser.add_argument(
         '--remove-trust-anchor',
@@ -1171,6 +1170,7 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
         '/data/plugin/www/icon/pluginhub.svg',
         '/data/plugin/www/icon/pluginhub.icon',
         str(BASE / 'native-access.json'),
+        str(BASE / 'admin-token'),
         str(BASE / 'native-entry.json'),
         str(BASE / 'native-projections.json'),
     ]

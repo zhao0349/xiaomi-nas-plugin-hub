@@ -31,6 +31,7 @@ import {
 } from './lib/pluginCardState';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
+import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
@@ -132,11 +133,10 @@ const HubStoreScreen: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [requiresLanLogin, setRequiresLanLogin] = useState<boolean>(false);
-  const [lanUserId, setLanUserId] = useState<string>('u10001');
-  const [lanAdminToken, setLanAdminToken] = useState<string>('');
-  const [lanLoginBusy, setLanLoginBusy] = useState<boolean>(false);
-  const [lanLoginError, setLanLoginError] = useState<string | null>(null);
+  const [view, setView] = useState<'checking' | 'market' | LanPasswordView>('checking');
+  const marketVisible = view === 'market';
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -308,7 +308,8 @@ const HubStoreScreen: React.FC = () => {
       setCsrfToken('');
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
-      setRequiresLanLogin(true);
+      setView('login');
+      setAuthError(message ?? null);
       if (message !== undefined) {
         setErrorMessage(message);
       }
@@ -351,6 +352,7 @@ const HubStoreScreen: React.FC = () => {
           catalog?: CatalogPayload;
           operations?: unknown[];
           error?: string;
+          errorCode?: string;
         } | null;
 
         if (reqSeq !== catalogSeqRef.current) {
@@ -358,7 +360,14 @@ const HubStoreScreen: React.FC = () => {
         }
 
         if (resp.status === 401) {
-          clearAuthSession(body?.error || '需要验证管理员身份以访问插件中心');
+          clearAuthSession();
+          return;
+        }
+        if (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED') {
+          setModalState(createModalStackState<HubModalPayload>());
+          setHubMenuOpen(false);
+          setAuthError(null);
+          setView('setup');
           return;
         }
 
@@ -366,7 +375,7 @@ const HubStoreScreen: React.FC = () => {
           throw new Error(body?.error || `无法加载插件目录 (${resp.status})`);
         }
 
-        setRequiresLanLogin(false);
+        setView((current) => current === 'reset' ? current : 'market');
         setCatalog(body.catalog);
         setIsPreview(Boolean(body.preview));
         if (Array.isArray(body.operations)) {
@@ -433,16 +442,33 @@ const HubStoreScreen: React.FC = () => {
     };
   }, [hubMenuOpen]);
 
+  const acceptSession = (newSession: string, newCsrf: string) => {
+    document.querySelector('meta[name="session-token"]')?.setAttribute('content', newSession);
+    document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', newCsrf);
+    try {
+      window.sessionStorage.setItem(getStorageKey('session', hubPrefix), newSession);
+      window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), newCsrf);
+    } catch {
+      // The current page can still use the in-memory session when storage is unavailable.
+    }
+    sessionTokenRef.current = newSession;
+    csrfTokenRef.current = newCsrf;
+    setSessionToken(newSession);
+    setCsrfToken(newCsrf);
+    setView('market');
+  };
+
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const loginPayload = buildLanLoginPayload(lanUserId, lanAdminToken);
+    const fields = new FormData(event.currentTarget);
+    const loginPayload = buildLanLoginPayload(String(fields.get('userId')), String(fields.get('password')));
     if (!loginPayload) {
-      setLanLoginError('请输入 NAS 管理员账号 ID 与管理令牌');
+      setAuthError('请输入 NAS 机主账号 ID 和管理密码');
       return;
     }
 
-    setLanLoginBusy(true);
-    setLanLoginError(null);
+    setAuthBusy(true);
+    setAuthError(null);
     try {
       const resp = await fetch(hubUrl('api/auth/login'), {
         method: 'POST',
@@ -459,8 +485,12 @@ const HubStoreScreen: React.FC = () => {
         error?: string;
       } | null;
 
+      if (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED') {
+        window.location.reload();
+        return;
+      }
       if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
-        let errMsg = body?.error || '登录验证失败，请核对账号白名单与管理令牌';
+        let errMsg = body?.error || '登录失败，请核对机主账号 ID 和管理密码';
         if (
           body?.errorCode === 'LOGIN_RATE_LIMITED' &&
           body?.rateLimitScope === 'global' &&
@@ -471,30 +501,13 @@ const HubStoreScreen: React.FC = () => {
         throw new Error(errMsg);
       }
 
-      document
-        .querySelector('meta[name="session-token"]')
-        ?.setAttribute('content', body.sessionToken);
-      document
-        .querySelector('meta[name="csrf-token"]')
-        ?.setAttribute('content', body.csrfToken);
-      try {
-        window.sessionStorage.setItem(getStorageKey('session', hubPrefix), body.sessionToken);
-        window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), body.csrfToken);
-      } catch {
-        // Ignore storage errors
-      }
-      sessionTokenRef.current = body.sessionToken;
-      csrfTokenRef.current = body.csrfToken;
-      setSessionToken(body.sessionToken);
-      setCsrfToken(body.csrfToken);
-      setLanAdminToken('');
-      setRequiresLanLogin(false);
+      acceptSession(body.sessionToken, body.csrfToken);
       showToast('已通过局域网管理认证');
       await fetchCatalog(false, body.sessionToken);
     } catch (err) {
-      setLanLoginError(err instanceof Error ? err.message : '认证请求失败');
+      setAuthError(err instanceof Error ? err.message : '认证请求失败');
     } finally {
-      setLanLoginBusy(false);
+      setAuthBusy(false);
     }
   };
 
@@ -529,7 +542,7 @@ const HubStoreScreen: React.FC = () => {
         serverError,
       });
       if (outcome.clearLocalSession) {
-        clearAuthSession(outcome.message);
+        clearAuthSession();
       } else {
         setErrorMessage(outcome.message);
       }
@@ -560,6 +573,51 @@ const HubStoreScreen: React.FC = () => {
     [csrfToken, sessionToken],
   );
 
+  const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const newPassword = String(fields.get('newPassword'));
+    const confirmPassword = String(fields.get('confirmPassword'));
+    if (Array.from(newPassword.trim()).length < 12) {
+      setAuthError('新密码至少需要 12 个字符');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthError('两次输入的新密码不一致');
+      return;
+    }
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const resp = await fetch(hubUrl('api/auth/password'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({ newPassword, confirmPassword }),
+      });
+      const body = await resp.json();
+      if ((view === 'setup' && resp.status === 401) ||
+          (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED')) {
+        window.location.reload();
+        return;
+      }
+      if (resp.status === 401) {
+        clearAuthSession('会话已失效，请重新登录');
+        return;
+      }
+      if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
+        throw new Error(body?.error || '重置密码失败');
+      }
+      acceptSession(body.sessionToken, body.csrfToken);
+      showToast('新密码已保存');
+      await fetchCatalog(true, body.sessionToken);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '重置密码失败');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const clearPluginBusy = useCallback((pkgId: string) => {
     setBusyByPluginId((prev) => {
       const next = { ...prev };
@@ -589,10 +647,10 @@ const HubStoreScreen: React.FC = () => {
   }, [hubOperations]);
 
   const hasActiveHubOperations =
-    !isPreview && !requiresLanLogin && hubOperations.some((op) => isOperationActive(op));
+    !isPreview && marketVisible && hubOperations.some((op) => isOperationActive(op));
 
   useEffect(() => {
-    if (!hasActiveHubOperations || isPreview || requiresLanLogin || typeof window === 'undefined') {
+    if (!hasActiveHubOperations || typeof window === 'undefined') {
       return;
     }
     let cancelled = false;
@@ -604,11 +662,12 @@ const HubStoreScreen: React.FC = () => {
         return;
       }
       try {
+        const headers = buildAuthedHeaders(false, false);
         const resp = await fetch(hubUrl('api/operations'), {
           method: 'GET',
           credentials: 'same-origin',
           cache: 'no-store',
-          headers: buildAuthedHeaders(false, false),
+          headers,
           signal: controller.signal,
         });
         const body = (await resp.json().catch(() => null)) as {
@@ -620,7 +679,9 @@ const HubStoreScreen: React.FC = () => {
           return;
         }
         if (resp.status === 401) {
-          clearAuthSession(body?.error || '登录会话已失效，请重新验证管理员身份');
+          if ((headers['X-Hub-Session'] || '') === sessionTokenRef.current) {
+            clearAuthSession(body?.error || '登录会话已失效，请重新验证管理员身份');
+          }
           return;
         }
         if (resp.ok && body?.ok && Array.isArray(body.operations)) {
@@ -697,7 +758,6 @@ const HubStoreScreen: React.FC = () => {
     hasActiveHubOperations,
     hubUrl,
     isPreview,
-    requiresLanLogin,
     showToast,
   ]);
 
@@ -1172,9 +1232,7 @@ const HubStoreScreen: React.FC = () => {
   const topModalEntry = modalState.stack[modalState.stack.length - 1];
   const topModalPayload = topModalEntry?.payload;
   const isModalBusy = Boolean(
-    (topModalPayload &&
-      topModalPayload.kind !== 'diagnostics' &&
-      busyByPluginId[topModalPayload.pkg.id]) ||
+    (topModalPayload && 'pkg' in topModalPayload && busyByPluginId[topModalPayload.pkg.id]) ||
       (topModalPayload?.kind === 'diagnostics' && diagnosticsLoading),
   );
 
@@ -1195,220 +1253,205 @@ const HubStoreScreen: React.FC = () => {
           </div>
 
           {/* Zone 2: Refresh Action + Compact ··· Overflow Menu (ThemeSwitch, Diagnostics, LAN Logout) */}
-          <div className="hg-topbar-actions">
-            <button
-              id="refreshBtn"
-              type="button"
-              className="hg-btn hg-btn-glass hg-btn-refresh"
-              aria-label={refreshing ? '正在刷新状态' : '刷新状态'}
-              disabled={loading || refreshing}
-              onClick={() => void fetchCatalog(true)}
-            >
-              <HyperGlassIcon
-                name={refreshing ? 'spinner' : 'refresh'}
-                size={15}
-                className={refreshing ? 'hg-spin' : ''}
-              />
-              <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新状态'}</span>
-            </button>
-
-            <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef}>
-              <button
-                id="hubMoreMenuBtn"
-                data-testid="hg-hub-more-btn"
-                type="button"
-                className="hg-btn hg-btn-glass hg-btn-topbar-compact"
-                aria-haspopup="menu"
-                aria-expanded={hubMenuOpen}
-                aria-label="更多操作"
-                onClick={() => setHubMenuOpen((prev) => !prev)}
-              >
-                <HyperGlassIcon name="menu-lines" size={18} />
-              </button>
-
-              {hubMenuOpen && (
-                <div
-                  className="hg-topbar-menu-popover"
-                  role="menu"
-                  aria-label="插件中心更多操作"
-                  data-testid="hg-hub-more-menu"
+          {(marketVisible || view === 'login') && (
+            <div className="hg-topbar-actions">
+              {marketVisible && (
+                <button
+                  id="refreshBtn"
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-refresh"
+                  aria-label={refreshing ? '正在刷新状态' : '刷新状态'}
+                  disabled={loading || refreshing}
+                  onClick={() => void fetchCatalog(true)}
                 >
-                  <div className="hg-menu-theme-section">
-                    <div className="hg-menu-section-label">主题切换</div>
-                    <ThemeSwitch className="hg-menu-theme-switch" />
-                  </div>
+                  <HyperGlassIcon
+                    name={refreshing ? 'spinner' : 'refresh'}
+                    size={15}
+                    className={refreshing ? 'hg-spin' : ''}
+                  />
+                  <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新状态'}</span>
+                </button>
+              )}
 
-                  {!requiresLanLogin && (
-                    <>
-                      <div className="hg-card-menu-divider" role="separator" />
+              <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef}>
+                <button
+                  id="hubMoreMenuBtn"
+                  data-testid="hg-hub-more-btn"
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-topbar-compact"
+                  aria-haspopup="menu"
+                  aria-expanded={hubMenuOpen}
+                  aria-label="更多操作"
+                  onClick={() => setHubMenuOpen((prev) => !prev)}
+                >
+                  <HyperGlassIcon name="menu-lines" size={18} />
+                </button>
+
+                {hubMenuOpen && (
+                  <div
+                    className="hg-topbar-menu-popover"
+                    role="menu"
+                    aria-label="插件中心更多操作"
+                    data-testid="hg-hub-more-menu"
+                  >
+                    <div className="hg-menu-theme-section">
+                      <div className="hg-menu-section-label">主题切换</div>
+                      <ThemeSwitch className="hg-menu-theme-switch" />
+                    </div>
+
+                    {marketVisible && (
+                      <>
+                        <div className="hg-card-menu-divider" role="separator" />
+                        <button
+                          id="diagnosticsBtn"
+                          type="button"
+                          role="menuitem"
+                          className="hg-card-menu-item"
+                          onClick={() => {
+                            setHubMenuOpen(false);
+                            handleOpenDiagnostics('hubMoreMenuBtn');
+                          }}
+                        >
+                          <HyperGlassIcon name="diagnostics" size={15} />
+                          <span>导出诊断信息</span>
+                        </button>
+                      </>
+                    )}
+
+                    {marketVisible && capabilities.entryMode === 'lan-direct' && sessionToken && !isPreview && (
                       <button
-                        id="diagnosticsBtn"
+                        id="changeLanPasswordBtn"
                         type="button"
                         role="menuitem"
                         className="hg-card-menu-item"
                         onClick={() => {
                           setHubMenuOpen(false);
-                          handleOpenDiagnostics('hubMoreMenuBtn');
+                          setAuthError(null);
+                          setView('reset');
                         }}
                       >
-                        <HyperGlassIcon name="diagnostics" size={15} />
-                        <span>导出诊断信息</span>
+                        <HyperGlassIcon name="external-lock" size={15} />
+                        <span>重置密码</span>
                       </button>
-                    </>
-                  )}
-
-                  {capabilities.entryMode === 'lan-direct' &&
-                    !requiresLanLogin &&
-                    Boolean(sessionToken) &&
-                    !isPreview && (
-                      <>
-                        <div className="hg-card-menu-divider" role="separator" />
-                        <button
-                          id="lanLogoutBtn"
-                          type="button"
-                          role="menuitem"
-                          className="hg-card-menu-item hg-card-menu-item-danger"
-                          onClick={() => {
-                            setHubMenuOpen(false);
-                            void handleLanLogout();
-                          }}
-                        >
-                          <HyperGlassIcon name="logout" size={15} />
-                          <span>退出登录</span>
-                        </button>
-                      </>
                     )}
-                </div>
-              )}
+
+                    {capabilities.entryMode === 'lan-direct' &&
+                      marketVisible &&
+                      Boolean(sessionToken) &&
+                      !isPreview && (
+                        <>
+                          <div className="hg-card-menu-divider" role="separator" />
+                          <button
+                            id="lanLogoutBtn"
+                            type="button"
+                            role="menuitem"
+                            className="hg-card-menu-item hg-card-menu-item-danger"
+                            onClick={() => {
+                              setHubMenuOpen(false);
+                              void handleLanLogout();
+                            }}
+                          >
+                            <HyperGlassIcon name="logout" size={15} />
+                            <span>退出登录</span>
+                          </button>
+                        </>
+                      )}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </header>
 
       <main className="hg-main">
         {/* Official App Read-Only Status Monitor (§7.1) */}
-        <OfficialAppsMonitor apps={catalog.officialApps} />
+        {marketVisible && (
+          <>
+            <OfficialAppsMonitor apps={catalog.officialApps} />
 
-        <section
-          className="hg-status-strip"
-          aria-label="插件中心运行状态"
-          aria-live="polite"
-          data-testid="hub-status-strip"
-        >
-          <span className="hg-status-chip hg-tabular-nums">
-            已安装 {installedCount} / {catalog.packages.length} 款插件
-          </span>
-          <span className="hg-status-chip">当前通道：{formatHostChannelLabel(hostChannel)}</span>
-          {capabilities.entryMode === 'lan-direct' && !requiresLanLogin ? (
-            <span className="hg-status-chip">已通过管理员会话认证</span>
-          ) : null}
-          {isPreview ? <span className="hg-status-chip">只读预览模式</span> : null}
-        </section>
+            <section
+              className="hg-status-strip"
+              aria-label="插件中心运行状态"
+              aria-live="polite"
+              data-testid="hub-status-strip"
+            >
+              <span className="hg-status-chip hg-tabular-nums">
+                已安装 {installedCount} / {catalog.packages.length} 款插件
+              </span>
+              <span className="hg-status-chip">当前通道：{formatHostChannelLabel(hostChannel)}</span>
+              {capabilities.entryMode === 'lan-direct' ? (
+                <span className="hg-status-chip">已通过管理员会话认证</span>
+              ) : null}
+              {isPreview ? <span className="hg-status-chip">只读预览模式</span> : null}
+            </section>
 
-        {!requiresLanLogin && visibleHubOperations.length > 0 ? (
-          <section
-            className="hg-workbench-stack"
-            style={{ marginBottom: 14 }}
-            aria-label="插件后台操作进度"
-            data-testid="hub-operations-strip"
-          >
-            {visibleHubOperations.map((op) => (
-              <OperationProgressCard
-                key={op.operationId}
-                operation={op}
-                onDismiss={handleDismissHubOperation}
-                testId={`hub-operation-card-${op.target || op.kind}`}
-              />
-            ))}
-          </section>
-        ) : null}
-
-        {/* Direct LAN Authentication Form when accessed without App CGI session */}
-        {requiresLanLogin ? (
-          <section className="hg-lan-auth-card" aria-label="局域网管理员认证">
-            <h2 className="hg-modal-title">局域网直连管理员验证</h2>
-            <p className="hg-plugin-summary">
-              当前通过浏览器直连访问，请验证白名单内的 NAS 管理员账号 ID 与插件中心管理令牌（
-              <code>/data/plugin/plugin-hub/admin-token</code>）。
-            </p>
-            <form onSubmit={(e) => void handleLanLogin(e)} style={{ marginTop: 16 }}>
-              <div style={{ marginBottom: 12 }}>
-                <label htmlFor="lan-user-id" className="hg-field-label">
-                  管理员账号 ID（Owner User ID）
-                </label>
-                <input
-                  id="lan-user-id"
-                  type="text"
-                  className="hg-text-input"
-                  value={lanUserId}
-                  onChange={(e) => setLanUserId(e.target.value)}
-                  placeholder="例如 u10001"
-                  autoComplete="username"
-                />
-              </div>
-              <div style={{ marginBottom: 16 }}>
-                <label htmlFor="lan-admin-token" className="hg-field-label">
-                  插件中心管理令牌（Admin Token）
-                </label>
-                <input
-                  id="lan-admin-token"
-                  type="password"
-                  className="hg-text-input"
-                  value={lanAdminToken}
-                  onChange={(e) => setLanAdminToken(e.target.value)}
-                  placeholder="请输入 admin-token 文件内容"
-                  autoComplete="current-password"
-                />
-              </div>
-              {lanLoginError && (
-                <p style={{ color: 'var(--status-danger-text)', fontSize: 13, marginBottom: 12 }}>
-                  {lanLoginError}
-                </p>
-              )}
-              <button
-                type="submit"
-                className="hg-btn hg-btn-primary hg-btn-full"
-                disabled={lanLoginBusy}
+            {visibleHubOperations.length > 0 ? (
+              <section
+                className="hg-workbench-stack"
+                style={{ marginBottom: 14 }}
+                aria-label="插件后台操作进度"
+                data-testid="hub-operations-strip"
               >
-                {lanLoginBusy ? '正在验证身份…' : '验证并进入插件中心'}
-              </button>
-            </form>
-          </section>
+                {visibleHubOperations.map((op) => (
+                  <OperationProgressCard
+                    key={op.operationId}
+                    operation={op}
+                    onDismiss={handleDismissHubOperation}
+                    testId={`hub-operation-card-${op.target || op.kind}`}
+                  />
+                ))}
+              </section>
+            ) : null}
+          </>
+        )}
+
+        {view === 'login' || view === 'reset' || view === 'setup' ? (
+          <LanPasswordPage
+            key={view}
+            view={view}
+            busy={authBusy}
+            error={authError}
+            onSubmit={view === 'login' ? handleLanLogin : handlePasswordReset}
+            onCancel={() => { setAuthError(null); setView('market'); }}
+          />
         ) : (
           <>
             {/* Filter & Search Toolbar */}
-            <div className="hg-toolbar-row">
-              <SegmentedControl
-                options={categoryOptions}
-                value={activeCategory}
-                onChange={setActiveCategory}
-                ariaLabel="插件分类筛选"
-              />
-
-              <div className="hg-search-wrap">
-                <span className="hg-search-icon" aria-hidden="true">
-                  <HyperGlassIcon name="search" size={16} />
-                </span>
-                <input
-                  type="search"
-                  className="hg-search-input"
-                  aria-label="搜索插件名称、ID、功能或端口"
-                  placeholder="搜索插件名称、ID、功能或端口…"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+            {marketVisible && (
+              <div className="hg-toolbar-row">
+                <SegmentedControl
+                  options={categoryOptions}
+                  value={activeCategory}
+                  onChange={setActiveCategory}
+                  ariaLabel="插件分类筛选"
                 />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    className="hg-search-clear"
-                    aria-label="清除搜索关键词"
-                    onClick={() => setSearchQuery('')}
-                  >
-                    <HyperGlassIcon name="close" size={14} />
-                  </button>
-                )}
+
+                <div className="hg-search-wrap">
+                  <span className="hg-search-icon" aria-hidden="true">
+                    <HyperGlassIcon name="search" size={16} />
+                  </span>
+                  <input
+                    type="search"
+                    className="hg-search-input"
+                    aria-label="搜索插件名称、ID、功能或端口"
+                    placeholder="搜索插件名称、ID、功能或端口…"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      className="hg-search-clear"
+                      aria-label="清除搜索关键词"
+                      onClick={() => setSearchQuery('')}
+                    >
+                      <HyperGlassIcon name="close" size={14} />
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Catalog Content Area */}
             {loading ? (
