@@ -90,14 +90,25 @@ def _patched_public_dns():
 
 class WebdavBackendTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires POSIX file ownership and permissions")
-    def test_download_worker_creates_group_accessible_files_and_directories(self) -> None:
+    def test_download_worker_creates_owner_deletable_files_and_directories(self) -> None:
+        import pwd
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            root.chmod(0o755)
             pool = root / "pool0"
             data = pool / "u10001" / "data"
             data.mkdir(parents=True)
-            if os.geteuid() == 0:
-                os.chown(data, -1, 65534)
+            is_root = os.geteuid() == 0
+            uid, gid = (65534, 65534) if is_root else (os.geteuid(), os.getegid())
+            owner = pwd.struct_passwd(("u10001", "x", uid, gid, "", "/", "/bin/sh"))
+            if is_root:
+                os.chown(pool, -1, 65533)
+                pool.chmod(0o750)
+                os.chown(data.parent, -1, gid)
+                os.chown(data, -1, gid)
+            data.parent.chmod(0o750)
+            data.chmod(0o1770)
             worker = root / "copy-worker"
             worker.write_text(
                 "#!/bin/sh\nset -eu\nfor dest do :; done\n"
@@ -105,9 +116,13 @@ class WebdavBackendTest(unittest.TestCase):
                 encoding="utf-8",
             )
             worker.chmod(0o755)
-            with contextlib.closing(WebdavBackend(
-                state_dir=root / "state", pool_mount=pool, rclone_bin=str(worker), auto_start_scheduler=False,
-            )) as backend:
+            with (
+                mock.patch.object(pwd, "getpwnam", return_value=owner),
+                mock.patch.object(os, "getgrouplist", return_value=[gid, 65533]),
+                contextlib.closing(WebdavBackend(
+                    state_dir=root / "state", pool_mount=pool, rclone_bin=str(worker), auto_start_scheduler=False,
+                )) as backend,
+            ):
                 conn = backend.upsert_connection(name="test", url="https://93.184.216.34/dav")
                 task = backend.create_task(
                     name="download", direction="download", connection_id=conn["id"],
@@ -115,10 +130,17 @@ class WebdavBackendTest(unittest.TestCase):
                 )
                 result = backend._execute_task_sync(task["id"], raise_on_error=True)
                 self.assertTrue(result["task"]["serverConfirmedCompleted"])
-            album = data / "Destination" / "album"
+            destination = data / "Destination"
+            album = destination / "album"
             photo = album / "photo"
-            self.assertEqual((album.stat().st_gid, album.stat().st_mode & 0o777), (data.stat().st_gid, 0o770))
-            self.assertEqual((photo.stat().st_gid, photo.stat().st_mode & 0o777), (data.stat().st_gid, 0o660))
+            for entry, mode in ((album, 0o770), (photo, 0o660)):
+                st = entry.stat()
+                self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o777), (uid, gid, mode))
+            self.assertEqual((destination.stat().st_uid, destination.stat().st_gid), (uid, gid))
+            subprocess.run(
+                ["rm", "-r", str(destination)], check=True, user=uid, group=gid,
+                extra_groups=[gid, 65533] if is_root else None,
+            )
 
     def test_zero_secret_echo_ssrf_nat64_origin_binding_and_rclone_sync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

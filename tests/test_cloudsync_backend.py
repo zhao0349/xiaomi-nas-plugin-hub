@@ -1544,7 +1544,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     bo.create_task(name="Typo", direction="upload", nas_path="/nas/pool0/u10001/data/Typo", cloud_path="/T", schedule="1h")
                 self.assertEqual((ctx_miss.exception.code, (data_root / "Typo").exists()), ("SOURCE_DIR_MISSING", False))
 
-                with mock.patch.object(bo, "_persist_locked", side_effect=OSError("disk full")):
+                with mock.patch.object(bo.sandbox, "data_owner_ids", return_value=(10001, 10001)), mock.patch.object(bo, "_persist_locked", side_effect=OSError("disk full")):
                     with self.assertRaises(OSError):
                         bo.create_task(name="FailDir", direction="download", nas_path="/nas/pool0/u10001/data/RollbackD/Sub", cloud_path="/RD", schedule="manual")
                 self.assertFalse((data_root / "RollbackD").exists())
