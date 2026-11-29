@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -14,6 +15,8 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -136,6 +139,22 @@ def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[
     return issues
 
 
+def _verify_icon(catalog_icon: Path, bundle: Path) -> None:
+    data = catalog_icon.read_bytes()
+    with zipfile.ZipFile(bundle) as archive:
+        if "icon" not in archive.namelist() or archive.read("icon") != data:
+            raise VerificationError(f"Bundled icon missing or different from {catalog_icon.name}: {bundle.name}")
+    try:
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as icon:
+            if icon.width != icon.height:
+                raise VerificationError(f"Catalog icon must be square: {catalog_icon.name}")
+            icon.verify()
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as icon:
+            icon.load()
+    except (OSError, ValueError, SyntaxError) as exc:
+        raise VerificationError(f"Invalid PNG icon: {catalog_icon.name}") from exc
+
+
 def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
     """Read-only integrity check for a signed catalog directory.
 
@@ -230,8 +249,9 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
     for pkg in packages:
         declared_artifacts.add(pkg["bundle"])
         declared_artifacts.add(pkg["signature"])
-        if pkg.get("icon"):
-            declared_artifacts.add(pkg["icon"])
+        if pkg.get("icon") != f"icons/{pkg['id']}.png":
+            raise VerificationError(f"Missing or incorrect catalog icon path for {pkg['id']}")
+        declared_artifacts.add(pkg["icon"])
     undeclared_files = sorted(actual_files - declared_artifacts)
     if undeclared_files:
         raise VerificationError(f"Undeclared artifacts in catalog directory: {undeclared_files}")
@@ -251,6 +271,7 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
         if sha256_digest(bundle_file) != pkg["sha256"]:
             raise VerificationError(f"Catalog sha256 mismatch for bundle {pkg['bundle']}")
         verify_detached(bundle_file, sig_file, pub_key)
+        _verify_icon(catalog_dir / pkg["icon"], bundle_file)
 
     return {
         "catalog_dir": catalog_dir,

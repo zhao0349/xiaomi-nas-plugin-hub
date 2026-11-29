@@ -1,6 +1,37 @@
-# 上游与调查基线
+# 发行素材与历史上游
 
-> **文档范围说明**：本文件记录 **2026-11-06** 对两份参考上游仓库的许可证审计与契约调查事实（锁定提交见根目录 [upstreams.lock.json](../upstreams.lock.json)）。此后本项目已转向**第一方独立原创实现**，当前 8 款插件的实现与 RP05 实机验证状态以 [`README.md`](../README.md) 与 [验证计划](VALIDATION.md) 为准，不得将本文档中的早期上游调查限制误读为本项目当前现状。
+签名包、测试与 CI 从本仓的八个适配器读取资源。WebDAV 正式包另取 rclone 官方发行物。[部署说明](DEPLOYMENT.md) 介绍在线、离线构建命令，[来源记录](../upstreams.lock.json) 保存第三方素材的版本、摘要和历史参考提交。
+
+## 市场与插件图标
+
+九枚图标均为 256 × 256 透明 PNG。市场顶栏与原生入口共用 [icon.png](../hub/web/icon.png)。其余八枚从各自适配器的 `assets/<id>.png` 同时写入签名包的 `icon` 和市场目录的 `icons/<id>.png`。
+
+| 图标 | 设计或来源 | 署名与使用范围 |
+| --- | --- | --- |
+| 插件市场 | [购物袋与插件方块](../assets/icons/hub-store.svg) | 本项目原创 |
+| 设备管家 | [双盘位 NAS](../assets/icons/devicemanager.svg) | 本项目原创 |
+| Docker 管理 | [层叠货柜](../assets/icons/dockerctl.svg) | 本项目原创 |
+| PC 备份 | [显示器与备份时钟](../assets/icons/pcbackup.svg) | 本项目原创 |
+| WebDAV 文件桥 | [互传文件夹](../assets/icons/webdav.svg) | 本项目原创 |
+| 115 云备份 | [云端归档托盘](../assets/icons/115sync.svg) | 本项目原创业务图案，服务名称标识备份对象 |
+| 阿里云盘备份 | [折角文档与云朵](../assets/icons/aliyundrivesync.svg) | 本项目原创业务图案，服务名称标识备份对象 |
+| qBittorrent | [5.1.4 官方 ICO](https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent.ico) 的 256 像素原始 PNG 帧 | HVS 原作，Atif Afzal 矢量化并修改。官方标注 GPL-2.0-or-later，本包采用 GPLv3，附[署名、许可与可编辑图稿](../adapters/qbittorrent/licenses)。 |
+| Motrix | [1.8.19 官方应用图标](https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/build/256x256.png)，裁去全透明外边后缩放 | Dr_rOot，MIT。包内附[原文与处理说明](../adapters/motrix/licenses)。 |
+
+两个官方图标用于标识对应下载引擎；相关商标归各自权利人。重绘原创图标时编辑 [SVG 设计源](../assets/icons)，在开发机执行以下命令即可重新生成七枚 PNG。打包直接读取已入库的 PNG。
+
+```sh
+python -m pip install resvg-py==0.5.0
+python scripts/export_icons.py
+```
+
+## WebDAV 随包组件
+
+WebDAV 使用 [rclone v1.75.0 官方 Linux ARM64 压缩包](https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip)。构建时验证压缩包和包内可执行文件的 SHA-256，具体固定值见 [WebDAV 包定义](../adapters/webdav/spec.json)。使用本地二进制时验证同一文件摘要。随包保留 [rclone 的许可与归属声明](../adapters/webdav/licenses)。
+
+## 历史参考仓库
+
+以下两份仓库仅用于追溯 2026-11-06 的调查。构建、测试、CI 和发行物均已脱离这两份仓库。
 
 | 上游 | 锁定提交 | 提交日期 | 仓库级许可 | 再分发状态 | 用途 |
 | --- | --- | --- | --- | --- | --- |
@@ -23,17 +54,6 @@
 - 仓库根目录、`deploy-plugins.py`、`xiaomi-nas-plugin-sysmon`、`xiaomi-nas-plugin-dockerctl`、`xiaomi-nas-plugin-pcbackup`、`xiaomi-nas-root-tool-1.0.9.462` 均无 `LICENSE` 文件；GitHub API 返回 `license: null`。
 - 仅 `xiaomi-nas-plugin-motrix/licenses/` 含 Motrix 上游前端资产的 MIT 许可证（`Copyright 2018-present Dr_rOot`）及 `THIRD_PARTY_NOTICES.md`；NAS 插件包装与部署脚本未单独声明开源许可。
 - **结论**：在获得上游作者明确许可前，**不得将 `minas_plugin` 的插件源码、脚本或图标直接复制到本仓库或随仓库分发**。
-
-### 3. 本项目遵循的许可边界与发行资产替换策略
-
-遵循 [AGENTS.md](../AGENTS.md) 关于上游许可证与再分发限制的工程底线：
-
-1. **仓库源码独立实现**：[upstreams.lock.json](../upstreams.lock.json) 锁定参考上游 URL、commit SHA 与许可状态；仓内全部 8 款插件前后端代码、配置模板、打包与安装/恢复工具均为本项目独立实现。
-2. **构建产物的第三方资产边界**：当前签名包构建（`scripts/build_catalog.py`）仍可能从锁定上游目录读取部分插件图标、许可证文件及第三方二进制（如 `rclone`）。**仓库源码独立实现不等于发行包不含第三方资产**。公开发布（P3）前须逐项核对授权、署名与再分发条件；无法确认授权的上游原创素材须替换为自主制作或明确获许可的资源。
-3. **插件图标替换决策（公开发布前资源合规任务，不阻塞当前 P0 开发）**：
-   - 除 `115sync` 与 `aliyundrivesync` 外，其余 6 款第一方插件（`devicemanager`、`dockerctl`、`pcbackup`、`motrix`、`webdav`、`qbittorrent`）统一改用本项目自主设计的 SVG 图标作为唯一设计源，并在开发机或 CI 构建阶段导出 PNG 供小米原生客户端使用（不向 NAS 运行时引入额外转换依赖）。
-   - `115sync` 与 `aliyundrivesync` 保留对应网盘服务的官方品牌图标，优先从官方资源获取并遵守适用的品牌使用与再分发条件，避免从无许可证的第三方插件仓库间接复制。
-   - 图标设计源文件与构建产物均由本项目统一管理，不再依赖锁定上游仓库获取图标；各插件安装包继续各自携带对应的 PNG 产物，保持独立安装、升级与卸载架构。
 
 ## 历史调查：上游关键代码与契约基线（2026-11-06）
 

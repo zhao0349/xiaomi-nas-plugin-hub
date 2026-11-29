@@ -17,7 +17,7 @@ import sys
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Mapping
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes
@@ -210,7 +210,7 @@ def build_plugin_projection_descriptor(manifest: Mapping[str, Any]) -> dict[str,
         'install': True,
         'enable': True,
         'upgrade': False,
-        'icon': f'/icon/{icon_name}',
+        'icon': f'/icon/{icon_name}?v={quote(version)}',
         'frontend': {
             'title': name,
             'desc': desc_text[:120],
@@ -387,7 +387,7 @@ def _log_redacted_origin_denial(
 def entry_descriptor() -> dict:
     return {
         'status': 'running', 'install': True, 'enable': True, 'upgrade': False,
-        'icon': '/icon/pluginhub.icon',
+        'icon': '/icon/pluginhub.icon?v=2',
         'frontend': {
             'title': '社区插件市场', 'desc': '管理社区插件', 'type': 'url',
             'permission': ['admin'], 'dev_type': [1, 2, 3, 4],

@@ -61,8 +61,6 @@ from scripts.build_catalog import build_catalog
 from tests._helpers import (
     FakeClock,
     REPO_ROOT,
-    create_fake_market_checkout,
-    create_fake_minas_checkout,
     json_request,
 )
 
@@ -168,16 +166,12 @@ class HubServerTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._shared_tmp = tempfile.TemporaryDirectory()
         base = Path(cls._shared_tmp.name)
-        minas = create_fake_minas_checkout(base)
-        market = create_fake_market_checkout(base)
         cls._full_catalog_dir = base / "catalog"
         build_catalog(
-            minas_dir=minas,
-            market_dir=market,
             output_dir=cls._full_catalog_dir,
             signing_key=base / "keys" / "signing.pem",
             create_key=True,
-            allow_unverified_source=True,
+            allow_missing_rclone=True,
         )
         cls._full_pub_key = cls._full_catalog_dir / "repository-public.pem"
 

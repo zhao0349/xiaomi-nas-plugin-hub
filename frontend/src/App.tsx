@@ -1190,9 +1190,7 @@ const HubStoreScreen: React.FC = () => {
         <div className="hg-topbar-inner">
           {/* Zone 1: Brand Wordmark */}
           <div className="hg-brand-zone">
-            <span className="hg-brand-logo" aria-hidden="true">
-              <HyperGlassIcon name="hub-prism" size={20} />
-            </span>
+            <img className="hg-brand-logo" src={hubUrl('icon.png')} alt="" />
             <h1 className="hg-brand-title">小米 NAS 社区插件中心</h1>
           </div>
 
