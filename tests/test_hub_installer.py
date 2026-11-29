@@ -17,6 +17,7 @@ import time
 import unittest
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -36,11 +37,12 @@ from hub.server import HubWebServer
 from hub.signing import (
     SignatureError,
     ensure_signing_key,
+    public_key_der_sha256,
     sha256_digest,
     validate_rel_posix_path,
     extract_verified_bundle,
 )
-from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle
+from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle, main as build_catalog_cli
 from scripts.verify_release import FORBIDDEN_NAMES, VerificationError, verify_release_catalog
 from tests._helpers import (
     REPO_ROOT,
@@ -264,6 +266,50 @@ class HubInstallerTest(unittest.TestCase):
             with zipfile.ZipFile(rc_cat / pkg_rc["bundle"]) as zf:
                 self.assertEqual((zf.getinfo("runtime/bin/rclone").external_attr >> 16) & 0o777, 0o755)
 
+    def test_catalog_cli_reuses_local_development_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            key = home / ".config" / "xiaomi-nas-plugin-hub" / "signing-key.pem"
+            output = home / "catalog"
+            argv = ["--output", str(output), "--plugins", "devicemanager"]
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, XMHUB_SIGNING_KEY=""):
+                with contextlib.redirect_stdout(io.StringIO()) as first:
+                    self.assertEqual(build_catalog_cli(argv), 0)
+                fingerprint = public_key_der_sha256(output / "repository-public.pem")
+                self.assertTrue(key.is_file())
+                if os.name == "posix":
+                    self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                with contextlib.redirect_stdout(io.StringIO()) as second:
+                    self.assertEqual(build_catalog_cli(argv), 0)
+                self.assertEqual(public_key_der_sha256(output / "repository-public.pem"), fingerprint)
+                for summary, action in ((first, "created"), (second, "reused")):
+                    self.assertIn(f"signing-key={key.resolve()} ({action})", summary.getvalue())
+                    self.assertIn(f"public-key sha256={fingerprint}", summary.getvalue())
+
+    def test_concurrent_first_builds_share_one_signing_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key = work / "keys" / "signing.pem"
+            first_generation = threading.Barrier(2, timeout=15)
+            real_run = subprocess.run
+
+            def run(cmd, *args, **kwargs):
+                if cmd[1] == "ecparam":
+                    first_generation.wait()
+                return real_run(cmd, *args, **kwargs)
+
+            def build(output: str) -> dict[str, Any]:
+                return build_catalog(work / output, key, create_key=True, plugin_ids=["devicemanager"])
+
+            with patch("hub.signing.subprocess.run", side_effect=run), ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(build, ("catalog-a", "catalog-b")))
+
+            persisted_fp = ensure_signing_key(key, work / "public.pem")
+            self.assertCountEqual([result["keyCreated"] for result in results], [True, False])
+            for result in results:
+                self.assertEqual(public_key_der_sha256(Path(result["publicKey"])), persisted_fp)
+                self.assertEqual(result["fingerprint"], persisted_fp)
+
     def test_build_catalog_atomic_swap_and_interrupted_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -272,6 +318,8 @@ class HubInstallerTest(unittest.TestCase):
             (out_dir / "README.txt").write_text("keep me", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Signing private key must reside outside"):
                 build_catalog(output_dir=out_dir, signing_key=out_dir / "k.pem", create_key=True, plugin_ids=["devicemanager"])
+            with self.assertRaisesRegex(RuntimeError, "outside the repository"):
+                build_catalog(output_dir=out_dir, signing_key=REPO_ROOT / "signing-key.pem")
             ext_key = work / "keys" / "ops.pem"
             with self.assertRaisesRegex(RuntimeError, "non-catalog entries"):
                 build_catalog(output_dir=out_dir, signing_key=ext_key, create_key=True, plugin_ids=["devicemanager"])

@@ -29,13 +29,13 @@
 
 ## 3. 部署资源清单与撤下边界
 
-Hub 原生入口与恢复组件的部署、升级及修复统一由 `sh scripts/deploy.sh install|upgrade|repair` 调度（内部持 `/run/lock/xiaomi-plugin-hub-deploy.lock` 锁并校验带外信任锚后调用 [`hub/native_entry.py`](../hub/native_entry.py)，测试时可用 `--root` 隔离目录）；`python3 -m hub.native_entry` 命令现在只保留 `--withdraw`（可选 `--clean-security` / `--remove-trust-anchor`）供撤下入口使用，未传 `--withdraw` 的 CLI 调用一概拒绝。
+Hub 原生入口与恢复组件的部署、升级及修复统一由 `sh scripts/deploy.sh install|upgrade|repair` 调度（内部持 `/run/lock/xiaomi-plugin-hub-deploy.lock` 锁并用选定的信任锚验签后调用 [`hub/native_entry.py`](../hub/native_entry.py)，测试时可用 `--root` 隔离目录）；`python3 -m hub.native_entry` 命令现在只保留 `--withdraw`（可选 `--clean-security` / `--remove-trust-anchor`）供撤下入口使用，未传 `--withdraw` 的 CLI 调用一概拒绝。
 
 | 宿主机路径 | 用途说明 |
 | :--- | :--- |
 | `/data/plugin/plugin-hub/current/` | Hub 运行时代码、前端网页与网关脚本 |
 | `/data/plugin/plugin-hub/catalog/` | 经验签保存的公开签名目录（不含私钥） |
-| `/data/plugin/plugin-hub/trusted-repository-public.pem` | 带外确立的发行仓库签名公钥信任锚（`0644`） |
+| `/data/plugin/plugin-hub/trusted-repository-public.pem` | 首次安装验签后固定的发行公钥（`0644`）。来源可为机主指定的公钥或指纹、显式采信的自建目录公钥，或安装器内置的官方指纹（配置后）。升级与恢复沿用该公钥 |
 | `/data/plugin/plugin-hub/native-entry.json` | Hub 入口（`pluginhub`）元数据（`0644`） |
 | `/data/plugin/plugin-hub/native-projections.json` | 当前固定的一方插件投影集合（`0644`） |
 | `/data/plugin/plugin-hub/native-access.json` | 机主访问白名单（`0600`） |

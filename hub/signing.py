@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
@@ -64,22 +65,32 @@ def public_key_der_sha256(public_key: Path) -> str:
     return hashlib.sha256(res.stdout).hexdigest()
 
 
-def ensure_signing_key(private_key: Path, public_key: Path, create: bool = False) -> str:
+def prepare_signing_key(private_key: Path, public_key: Path, create: bool = False) -> tuple[str, bool]:
+    """Export the persistent key's public fingerprint and report whether this call created it."""
     openssl = find_openssl()
+    created = False
     if not private_key.is_file():
         if not create:
             raise SignatureError(f"Signing key not found: {private_key}")
         private_key.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(private_key)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        try:
-            os.chmod(private_key, 0o600)
-        except OSError:
-            pass
+        with tempfile.TemporaryDirectory(dir=private_key.parent, prefix=".xmhub-key-") as tmp:
+            candidate = Path(tmp) / "private.pem"
+            subprocess.run(
+                [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(candidate)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            candidate.chmod(0o600)
+            try:
+                # Both operations publish the complete key without replacing a concurrent builder's key.
+                if os.name == "nt":
+                    candidate.rename(private_key)
+                else:
+                    os.link(candidate, private_key)
+                created = True
+            except FileExistsError:
+                pass
     public_key.parent.mkdir(parents=True, exist_ok=True)
     pub_res = subprocess.run(
         [openssl, "ec", "-in", str(private_key), "-pubout"],
@@ -87,7 +98,12 @@ def ensure_signing_key(private_key: Path, public_key: Path, create: bool = False
         capture_output=True,
     )
     public_key.write_bytes(pub_res.stdout)
-    return public_key_der_sha256(public_key)
+    return public_key_der_sha256(public_key), created
+
+
+def ensure_signing_key(private_key: Path, public_key: Path, create: bool = False) -> str:
+    fingerprint, _ = prepare_signing_key(private_key, public_key, create=create)
+    return fingerprint
 
 
 def sign_detached(payload: Path, private_key: Path, signature: Path) -> None:

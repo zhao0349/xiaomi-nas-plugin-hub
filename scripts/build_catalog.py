@@ -21,8 +21,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
 from hub.signing import (
-    ensure_signing_key,
     pack_deterministic_zip,
+    prepare_signing_key,
     sha256_digest,
     sign_detached,
     validate_rel_posix_path,
@@ -275,13 +275,10 @@ def build_catalog(
     _recover_interrupted_catalog_swap(output_dir, backup_dir)
     signing_key_resolved = signing_key.resolve()
     for candidate_key in (signing_key_resolved, Path(os.path.abspath(str(signing_key)))):
-        try:
-            candidate_key.relative_to(output_dir)
-        except ValueError:
-            continue
-        raise RuntimeError(
-            f"Signing private key must reside outside output_dir: {signing_key} -> {output_dir}"
-        )
+        if candidate_key.is_relative_to(output_dir):
+            raise RuntimeError(f"Signing private key must reside outside output_dir: {output_dir}")
+        if candidate_key.is_relative_to(REPO_ROOT):
+            raise RuntimeError(f"Signing private key must reside outside the repository: {REPO_ROOT}")
     if output_dir.exists():
         if not output_dir.is_dir():
             raise RuntimeError(f"Output path exists and is not a directory: {output_dir}")
@@ -305,7 +302,7 @@ def build_catalog(
     try:
         os.chmod(staging_dir, 0o755)
         staged_pub_key = staging_dir / "repository-public.pem"
-        fingerprint = ensure_signing_key(signing_key.resolve(), staged_pub_key, create=create_key)
+        fingerprint, key_created = prepare_signing_key(signing_key_resolved, staged_pub_key, create=create_key)
         (staging_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
 
         packages: list[dict[str, Any]] = []
@@ -314,7 +311,7 @@ def build_catalog(
                 build_plugin_bundle(
                     adapter_dir=adapters_root / pid,
                     catalog_dir=staging_dir,
-                    signing_key=signing_key.resolve(),
+                    signing_key=signing_key_resolved,
                     rclone_bin=rclone_bin,
                     allow_missing_rclone=allow_missing_rclone,
                 )
@@ -328,7 +325,7 @@ def build_catalog(
         }
         catalog_path = staging_dir / "catalog.json"
         catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        sign_detached(catalog_path, signing_key.resolve(), staging_dir / "catalog.json.sig")
+        sign_detached(catalog_path, signing_key_resolved, staging_dir / "catalog.json.sig")
         load_verified_catalog(staging_dir, staged_pub_key)
 
         checksum_lines: list[str] = []
@@ -361,12 +358,18 @@ def build_catalog(
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
-    return {"catalog": catalog, "fingerprint": fingerprint, "publicKey": str(output_dir / "repository-public.pem")}
+    return {
+        "catalog": catalog, "fingerprint": fingerprint, "publicKey": str(output_dir / "repository-public.pem"),
+        "keyCreated": key_created,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build signed bundle-v1 catalog for Xiaomi NAS Plugin Hub")
-    parser.add_argument("--signing-key", type=Path, required=True, help="External P-256 private key PEM")
+    parser.add_argument(
+        "--signing-key", type=Path, default=None,
+        help="External P-256 private key PEM (default: XMHUB_SIGNING_KEY or the persistent local development key)",
+    )
     parser.add_argument("--create-key", action="store_true", help="Create signing key if missing")
     parser.add_argument("--output", type=Path, required=True, help="Output catalog directory")
     parser.add_argument(
@@ -386,6 +389,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Omit the WebDAV rclone binary for offline contract testing only",
     )
     args = parser.parse_args(argv)
+    signing_key = args.signing_key
+    create_key = args.create_key
+    if signing_key is None:
+        env_key = os.environ.get("XMHUB_SIGNING_KEY")
+        if env_key:
+            signing_key = Path(env_key)
+        else:
+            signing_key = Path.home() / ".config" / "xiaomi-nas-plugin-hub" / "signing-key.pem"
+            create_key = True
     plugin_ids = (
         [item.strip() for item in args.plugins.split(",") if item.strip()]
         if args.plugins is not None
@@ -393,15 +405,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     info = build_catalog(
         output_dir=args.output,
-        signing_key=args.signing_key,
-        create_key=args.create_key,
+        signing_key=signing_key,
+        create_key=create_key,
         rclone_bin=args.rclone_bin,
         allow_missing_rclone=args.allow_missing_rclone,
         plugin_ids=plugin_ids,
     )
+    key_action = "created" if info["keyCreated"] else "reused"
     print(
         f"Built {len(info['catalog']['packages'])} package(s) into {args.output}; "
-        f"public-key sha256={info['fingerprint']}"
+        f"signing-key={signing_key.resolve()} ({key_action}) public-key sha256={info['fingerprint']}"
     )
     return 0
 

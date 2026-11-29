@@ -9,20 +9,17 @@
 在开发机或构建机生成签名目录与校验清单时，可通过各自脚本 `--help` 查看全部参数；签名私钥必须留在独立安全位置，严禁带入仓库或 NAS 安装包：
 
 ```powershell
-$signingKey = "C:\path\to\signing-key.pem"
-
 # 1. 构建机需安装 Pillow 校验图标尺寸与格式
 python -m pip install Pillow
 
 # 2. 从仓内适配器打包并签名 8 款第一方插件（在线校验并拉取 WebDAV 官方 rclone）
-python -X utf8 scripts/build_catalog.py `
-  --signing-key $signingKey `
-  --output artifacts/catalog
+python -X utf8 scripts/build_catalog.py --output artifacts/catalog
 
 # 3. 校验完整性、分离签名、SHA256SUMS.txt 与隐私边界，生成 verification.json
 python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 ```
 
+- **构建密钥**：优先使用 `--signing-key <path>`，其次使用环境变量 `XMHUB_SIGNING_KEY`。指定的文件必须已存在，除非同时加 `--create-key`。两者均省略时，首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建 P-256 开发私钥，后续构建沿用该密钥。私钥须位于仓库和输出目录之外。构建结果会显示所用私钥路径及公钥的 DER SHA-256 指纹。
 - **离线构建与测试**：如果构建机无法联网拉取 `rclone`，正式构建可通过 `--rclone-bin <path>` 传入预先核对过 SHA-256 的 Linux ARM64 `rclone` 可执行文件；若仅用于离线测试或 CI，可加 `--allow-missing-rclone` 跳过该文件（产出的 WebDAV 包仅供测试，不能作正式分发）。
 - **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制内置在插件的 `bin/rclone`，许可与源码声明文件随包置于插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
 
@@ -30,7 +27,7 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 
 1. 确认操作范围已获机主授权，核对设备型号、固件版本、架构（RP05 为 ARM64/`aarch64`）、SSH、`docker` 与 `/data` 剩余空间。
 2. 只读盘点当前已安装插件、占用端口、Nginx 与 systemd 配置及已有恢复脚本；在本地或私有位置留存配置备份，切勿放入 Git 仓库。
-3. 首次部署须提前从可信渠道核对好本次发行公钥或它的 64 位 SHA-256 指纹。
+3. 确认将安装的目录来自正式 Release 或自己的构建机。若计划独立核对发行方身份，提前通过可信渠道取得发行公钥或其 DER SHA-256 指纹。
 
 ## 一键部署、日常维护与卸载
 
@@ -41,19 +38,26 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 sh scripts/deploy.sh preflight --user-id u10001
 ```
 
-### 2. 首次安装与带外信任锚（Fail-Closed）
-首次 `install` **拒绝盲信目录内置公钥或无来源 TOFU**：必须通过 `--public-key-sha256 <64位指纹>` 或 `--trusted-public-key <可信PEM路径>` 确立发行方身份，校验通过后会把公钥写入 `/data/plugin/plugin-hub/trusted-repository-public.pem`（后续升级、修复、开机恢复全链路复用该信任锚，绝不静默替换）。
+### 2. 首次安装与信任锚
 
-> 注：目前正式公开发行前的自建与测试阶段尚未建立独立第三方引导通道，若由同源仓库同时提供引导脚本与发行包，需清楚两者的控制权同源风险；正式发布时会在 P3 确立独立固定公钥指引。
+设备上尚无信任锚时，`install` 按以下顺序选择验签公钥，完整校验目录后才将公钥固定到 `/data/plugin/plugin-hub/trusted-repository-public.pem`。
+
+1. 指定 `--trusted-public-key <目录外可信PEM路径>` 或 `--public-key-sha256 <64位十六进制指纹>` 时，以机主从可信渠道取得的公钥或指纹为准。
+2. 对自己构建并上传的目录，可显式加 `--trust-catalog-key` 采信其中的 `repository-public.pem`。此开关与前两种参数互斥。
+3. 省略上述参数时，安装器使用内置官方指纹核对目录公钥。指纹不符即以 `TRUST_ANCHOR_FINGERPRINT_MISMATCH` 停止。当前开发版尚未配置官方指纹，省略信任来源会返回 `TRUST_SOURCE_REQUIRED`。
+
+内置指纹来自安装器，请从可信渠道获取部署脚本。若安装器与目录均从同一来源取得，两者的可信度都取决于该来源。
 
 ```sh
 OWNER_ID='u10001'
 CATALOG='/path/to/catalog'
-KEY_SHA256='替换为从可信渠道取得的 64 位公钥 SHA-256 指纹'
 
-# 先 --dry-run 预演，确认无误再实际执行
-sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --public-key-sha256 "$KEY_SHA256" --dry-run
-sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --public-key-sha256 "$KEY_SHA256"
+# 自建目录，先预演，再安装
+sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --trust-catalog-key --dry-run
+sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --trust-catalog-key
+
+# 正式 Release 已内置官方公钥指纹时，使用该版本的安装器与签名目录
+sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 ```
 
 - **局域网管理密码设置**：在交互式 root SSH 终端正式安装时，脚本会隐藏提示输入两次至少 12 个字符的局域网管理密码；自动化无交互安装可通过 `--lan-password-stdin` 从标准输入传入单行密码（`--dry-run` 会跳过此步骤）。如果设备上已有有效密码，后续重复安装、升级或修复都会保留原密码不变。
@@ -67,8 +71,8 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --public
   cd /tmp/xmhub-deploy-new
   sh scripts/deploy.sh upgrade --user-id u10001 --catalog /tmp/xmhub-deploy-new/catalog
   ```
-  如果设备上是从更早期开发版本保留下来的、且尚未建立 `trusted-repository-public.pem` 信任锚的存量安装，直接跑 `upgrade` 会被拒绝并返回 `TRUST_ANCHOR_MISSING`（防止在升级流程中偷偷植入未经核验的公钥）；此时请改用上面的完整 `install` 命令显式传入 `--public-key-sha256` 完成固定（若是从废弃风控版跨越升级，建议先按下方「洁净重装边界」处理）。
-- **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，同时传入 `--rotate-trust-anchor`、新来源参数和新目录；校验或写入中途失败会自动原子回滚回旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。
+  已有信任锚的设备会沿用本机公钥验签，即使新版安装器内置了另一枚官方指纹也可继续升级。同一自建目录重复 `install --trust-catalog-key` 会复用匹配的锚点，公钥变更则返回 `TRUST_ANCHOR_MISMATCH`。旧版安装若缺少信任锚，`upgrade` 会返回 `TRUST_ANCHOR_MISSING`，请按上面的首次安装步骤固定公钥（若是从废弃风控版跨越升级，建议先按下方「洁净重装边界」处理）。
+- **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，传入新目录与 `--rotate-trust-anchor`，并显式指定新公钥、指纹或 `--trust-catalog-key`。新目录通过完整校验后才轮换锚点，写入失败会回滚到旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。
 - **开机或意外损坏后的修复**：用本机已保留的模板重建入口、服务和易失文件（如果连运行时文件都已丢失，直接用完整源码/安装脚本对签名目录再执行一次 `upgrade`）：
   ```sh
   sh /data/plugin/plugin-hub/current/scripts/deploy.sh repair --user-id u10001

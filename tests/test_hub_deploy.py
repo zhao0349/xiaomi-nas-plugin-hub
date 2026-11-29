@@ -194,8 +194,8 @@ class HubDeployTest(unittest.TestCase):
             self.assertIn("if no deployment is currently running", stale_check["summary"])
             self.assertIn("deploy.sh repair", stale_check["summary"])
 
-    def test_bootstrap_requires_out_of_band_trust_and_rejects_tampering(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_bootstrap_requires_trust_source_and_rejects_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", None):
             work = Path(tmp)
             root = work / "nas"
             root.mkdir()
@@ -228,6 +228,13 @@ class HubDeployTest(unittest.TestCase):
                 )
             self.assertEqual(mismatch_pair.exception.code, "TRUST_ANCHOR_FINGERPRINT_MISMATCH")
 
+            for explicit in ({"trusted_public_key": self._pub_v1}, {"public_key_sha256": self._fp_v1}):
+                with self.subTest(explicit=explicit), self.assertRaises(deploy_mod.DeployError) as conflict:
+                    deploy_mod.deploy_install(
+                        user_id="u10001", catalog_dir=self._cat_v1, root=root, trust_catalog_key=True, **explicit,
+                    )
+                self.assertEqual(conflict.exception.code, "CONFLICTING_TRUST_OPTIONS")
+
             # Tamper catalog SHA256SUMS.txt or undeclared file must fail before writing root
             tampered = work / "tampered-cat"
             shutil.copytree(self._cat_v1, tampered)
@@ -241,6 +248,71 @@ class HubDeployTest(unittest.TestCase):
                 )
             self.assertEqual(undecl.exception.code, "CATALOG_VERIFICATION_FAILED")
             self.assertEqual(_snapshot_tree(root), {})
+
+    def test_embedded_fingerprint_authenticates_first_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1,
+        ):
+            root = Path(tmp)
+            with self.assertRaises(deploy_mod.DeployError) as mismatch:
+                deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v2_newkey, root=root)
+            self.assertEqual(mismatch.exception.code, "TRUST_ANCHOR_FINGERPRINT_MISMATCH")
+            self.assertEqual(_snapshot_tree(root), {})
+
+            installed = deploy_mod.deploy_install(
+                user_id="u10001", catalog_dir=self._cat_v1, root=root,
+                initial_password_reader=lambda: "Initial test password",
+            )
+            self.assertEqual(installed["trustAnchor"]["action"], "pinned")
+            anchor = root / deploy_mod.TRUSTED_PUBLIC_KEY_POSIX.lstrip("/")
+            self.assertEqual(anchor.read_bytes(), self._pub_v1.read_bytes())
+
+    def test_self_built_catalog_key_pinning_reuse_and_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            installed = deploy_mod.deploy_install(
+                user_id="u10001", catalog_dir=self._cat_v2_newkey, root=root, trust_catalog_key=True,
+                initial_password_reader=lambda: "Initial test password",
+            )
+            self.assertEqual(installed["trustAnchor"]["action"], "pinned")
+            anchor = root / deploy_mod.TRUSTED_PUBLIC_KEY_POSIX.lstrip("/")
+            self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
+            repeated = deploy_mod.deploy_install(
+                user_id="u10001", catalog_dir=self._cat_v2_newkey, root=root, trust_catalog_key=True,
+            )
+            self.assertEqual(repeated["trustAnchor"]["action"], "reused")
+
+            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
+                upgrade = deploy_mod.deploy_upgrade(user_id="u10001", catalog_dir=self._cat_v2_newkey, root=root)
+                self.assertEqual(upgrade["trustAnchor"]["action"], "reused")
+                self.assertEqual(upgrade["trustAnchor"]["sha256"], self._fp_v2)
+
+            with self.assertRaises(deploy_mod.DeployError) as changed:
+                deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v1, root=root, trust_catalog_key=True)
+            self.assertEqual(changed.exception.code, "TRUST_ANCHOR_MISMATCH")
+
+            tampered = Path(tmp) / "tampered"
+            shutil.copytree(self._cat_v1, tampered)
+            signature = tampered / "catalog.json.sig"
+            checksums = tampered / "SHA256SUMS.txt"
+            old_digest = sha256_digest(signature)
+            shutil.copyfile(self._cat_v2_newkey / signature.name, signature)
+            sums = checksums.read_text(encoding="ascii").replace(old_digest, sha256_digest(signature))
+            checksums.write_text(sums, encoding="ascii")
+            with self.assertRaises(deploy_mod.DeployError) as bad_signature:
+                deploy_mod.deploy_upgrade(
+                    user_id="u10001", catalog_dir=tampered, root=root, trust_catalog_key=True, rotate_trust_anchor=True,
+                )
+            self.assertEqual(bad_signature.exception.code, "CATALOG_VERIFICATION_FAILED")
+            self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
+
+            rotated = deploy_mod.deploy_upgrade(
+                user_id="u10001", catalog_dir=self._cat_v1, root=root, trust_catalog_key=True, rotate_trust_anchor=True,
+            )
+            self.assertEqual(rotated["trustAnchor"]["action"], "rotated")
+            self.assertEqual(rotated["trustAnchor"]["previousSha256"], self._fp_v2)
+            self.assertEqual(anchor.read_bytes(), self._pub_v1.read_bytes())
 
     def test_install_dry_run_idempotency_and_isolated_root_no_host_exec(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -387,8 +459,9 @@ class HubDeployTest(unittest.TestCase):
                 )
             self.assertEqual(key_differs.exception.code, "TRUST_ANCHOR_MISMATCH")
 
-            # Refuses rotation without explicit out-of-band source
-            with self.assertRaises(deploy_mod.DeployError) as rot_no_src:
+            # Rotation requires an explicit trust source
+            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v2), \
+                    self.assertRaises(deploy_mod.DeployError) as rot_no_src:
                 deploy_mod.deploy_upgrade(
                     user_id="u10001",
                     catalog_dir=self._cat_v2_newkey,
@@ -574,18 +647,20 @@ class HubDeployTest(unittest.TestCase):
             if sh_bin:
                 chk = subprocess.run([sh_bin, "-n", str(deploy_sh)], capture_output=True, text=True, check=False)
                 self.assertEqual(chk.returncode, 0, chk.stderr)
-                # Ensure wrapper forwards args cleanly on POSIX or MSYS where python3 exists
-                py3 = shutil.which("python3")
-                if py3:
+                # Git Bash can find a Windows Store alias even when it has no working python3.
+                if os.name != "nt" or subprocess.run([sh_bin, "-c", "python3 --version"], capture_output=True).returncode == 0:
                     proc = subprocess.run(
-                        [sh_bin, str(deploy_sh), "preflight", "--root", str(root), "--json"],
+                        [sh_bin, "scripts/deploy.sh", "install", "--user-id", "u10001", "--catalog", str(self._cat_v1),
+                         "--root", str(root), "--trust-catalog-key", "--dry-run", "--json"],
+                        cwd=REPO_ROOT,
                         capture_output=True,
                         text=True,
                         check=False,
                     )
-                    if proc.returncode == 0:
-                        parsed = json.loads(proc.stdout)
-                        self.assertTrue(parsed["ok"])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    parsed = json.loads(proc.stdout)
+                    self.assertTrue(parsed["ok"])
+                    self.assertEqual(parsed["trustAnchor"]["sha256"], self._fp_v1)
 
     def test_symlink_escape_under_root_is_blocked(self) -> None:
         if os.name == "nt":

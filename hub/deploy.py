@@ -38,6 +38,8 @@ from .signing import SignatureError, find_openssl, public_key_der_sha256
 
 USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+# Set to the long-term P-256 public key's DER SHA-256 fingerprint for the first official release.
+EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256: str | None = None
 
 HUB_BASE_POSIX = "/data/plugin/plugin-hub"
 TRUSTED_PUBLIC_KEY_POSIX = f"{HUB_BASE_POSIX}/{native_entry.TRUSTED_PUBLIC_KEY_FILE}"
@@ -212,15 +214,22 @@ def _normalize_sha256_arg(value: str | None) -> str | None:
     return cleaned
 
 
-def _load_external_public_key_bytes(key_path: Path) -> tuple[bytes, str]:
-    if key_path.is_symlink() or not key_path.is_file():
-        raise DeployError("INVALID_TRUSTED_PUBLIC_KEY", f"Trusted public key is not a regular file: {key_path}")
+def _read_public_key_bytes(key_path: Path) -> tuple[bytes, str]:
+    pem_bytes = read_regular_file_bytes(key_path, max_bytes=64 * 1024)
+    # Fingerprint the same bytes that will be verified and pinned.
+    with tempfile.TemporaryDirectory(prefix="xmhub-key-") as tmp_dir:
+        snapshot = Path(tmp_dir) / "public.pem"
+        snapshot.write_bytes(pem_bytes)
+        return pem_bytes, public_key_der_sha256(snapshot)
+
+
+def _load_catalog_public_key_bytes(catalog_dir: Path) -> tuple[bytes, str]:
     try:
-        pem_bytes = read_regular_file_bytes(key_path, max_bytes=64 * 1024)
-        fp = public_key_der_sha256(key_path)
+        return _read_public_key_bytes(catalog_dir / "repository-public.pem")
+    except FileNotFoundError as exc:
+        raise DeployError("MISSING_CATALOG_PUBLIC_KEY", "Catalog is missing repository-public.pem") from exc
     except (OSError, SecurityBoundaryError, SignatureError) as exc:
-        raise DeployError("INVALID_TRUSTED_PUBLIC_KEY", f"Invalid trusted public key: {exc}") from exc
-    return pem_bytes, fp
+        raise DeployError("INVALID_CATALOG_PUBLIC_KEY", f"Invalid catalog repository-public.pem: {exc}") from exc
 
 
 def _verify_catalog_with_pem_bytes(catalog_dir: Path, pem_bytes: bytes, fingerprint: str) -> dict[str, Any]:
@@ -243,38 +252,53 @@ def resolve_and_verify_trust_anchor(
     catalog_dir: Path,
     trusted_public_key: Path | None = None,
     public_key_sha256: str | None = None,
+    trust_catalog_key: bool = False,
     rotate_trust_anchor: bool = False,
     require_existing: bool = False,
     allow_rotation: bool = False,
 ) -> dict[str, Any]:
-    """Enforce out-of-band trust origin, pinned trust anchor reuse, and explicit rotation."""
+    """Verify the signed catalog with the selected key before pinning, reusing, or rotating it."""
+    if trust_catalog_key and (trusted_public_key is not None or public_key_sha256 is not None):
+        raise DeployError(
+            "CONFLICTING_TRUST_OPTIONS",
+            "--trust-catalog-key cannot be combined with --trusted-public-key or --public-key-sha256",
+        )
     if catalog_dir.is_symlink() or not catalog_dir.is_dir():
         raise DeployError("INVALID_CATALOG", f"Catalog path is not a regular directory: {catalog_dir}")
     resolved_catalog = catalog_dir.resolve()
     if rotate_trust_anchor and not allow_rotation:
         raise DeployError("ROTATION_NOT_ALLOWED", "Trust anchor rotation is not allowed for this operation")
 
+    anchor_path = _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX)
+    anchor_exists = anchor_path.exists()
+    if not anchor_exists and (rotate_trust_anchor or require_existing):
+        raise DeployError("TRUST_ANCHOR_MISSING", f"No trust anchor is pinned at {anchor_path}")
+
+    source = "explicit"
     expected_sha256 = _normalize_sha256_arg(public_key_sha256)
     provided_pem_bytes: bytes | None = None
     provided_fp: str | None = None
     if trusted_public_key is not None:
         if expected_sha256 is None and trusted_public_key.resolve().is_relative_to(resolved_catalog):
             raise DeployError("TRUST_SOURCE_REQUIRED", "Use a trusted key outside the catalog or an independently obtained fingerprint")
-        provided_pem_bytes, provided_fp = _load_external_public_key_bytes(trusted_public_key)
+        try:
+            provided_pem_bytes, provided_fp = _read_public_key_bytes(trusted_public_key)
+        except (OSError, SecurityBoundaryError, SignatureError) as exc:
+            raise DeployError("INVALID_TRUSTED_PUBLIC_KEY", f"Invalid trusted public key: {exc}") from exc
         if expected_sha256 is not None and provided_fp != expected_sha256:
             raise DeployError(
                 "TRUST_ANCHOR_FINGERPRINT_MISMATCH",
                 f"--trusted-public-key fingerprint {provided_fp} does not match --public-key-sha256 {expected_sha256}",
             )
+    elif trust_catalog_key:
+        provided_pem_bytes, provided_fp = _load_catalog_public_key_bytes(resolved_catalog)
+        source = "catalog_key"
 
-    anchor_path = _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX)
-    anchor_exists = anchor_path.exists()
-
+    pinned_fp = None
     if anchor_exists:
         _verify_anchor_permissions(anchor_path, isolated_root=isolated_root)
         try:
-            pinned_fp = public_key_der_sha256(anchor_path)
-            pinned_bytes = read_regular_file_bytes(anchor_path, max_bytes=64 * 1024)
+            pinned_bytes, pinned_fp = _read_public_key_bytes(anchor_path)
         except (OSError, SecurityBoundaryError, SignatureError) as exc:
             raise DeployError(
                 "TRUST_ANCHOR_CORRUPTED",
@@ -291,6 +315,7 @@ def resolve_and_verify_trust_anchor(
             verified = _verify_catalog_with_pem_bytes(resolved_catalog, pinned_bytes, pinned_fp)
             return {
                 "action": "reused",
+                "source": "pinned",
                 "anchorPath": str(anchor_path),
                 "sha256": pinned_fp,
                 "previousSha256": pinned_fp,
@@ -298,83 +323,46 @@ def resolve_and_verify_trust_anchor(
                 "verifiedCatalog": verified,
             }
 
-        # Explicit rotation: must establish new trust origin out-of-band before touching pinned anchor.
         if provided_pem_bytes is None and expected_sha256 is None:
             raise DeployError(
                 "TRUST_SOURCE_REQUIRED",
-                "Rotating the trust anchor requires explicit --trusted-public-key or --public-key-sha256",
+                "Rotating the trust anchor requires --trusted-public-key, --public-key-sha256 or --trust-catalog-key",
             )
-        new_bytes, new_fp = _resolve_candidate_trust_bytes(
-            resolved_catalog, provided_pem_bytes=provided_pem_bytes, provided_fp=provided_fp, expected_sha256=expected_sha256
-        )
-        verified = _verify_catalog_with_pem_bytes(resolved_catalog, new_bytes, new_fp)
-        action = "reused" if new_fp == pinned_fp else "rotated"
-        return {
-            "action": action,
-            "anchorPath": str(anchor_path),
-            "sha256": new_fp,
-            "previousSha256": pinned_fp,
-            "pemBytes": new_bytes,
-            "verifiedCatalog": verified,
-        }
+    elif provided_pem_bytes is None and expected_sha256 is None:
+        if not EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
+            raise DeployError(
+                "TRUST_SOURCE_REQUIRED",
+                "For a self-built catalog use --trust-catalog-key, or supply --trusted-public-key or --public-key-sha256",
+            )
+        expected_sha256 = EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256.lower()
+        source = "embedded_official"
 
-    # Pinned trust anchor does not exist yet
-    if rotate_trust_anchor:
-        raise DeployError(
-            "TRUST_ANCHOR_MISSING",
-            f"Cannot rotate trust anchor because none is pinned at {anchor_path}",
-        )
-    if require_existing:
-        raise DeployError(
-            "TRUST_ANCHOR_MISSING",
-            f"Pinned trust anchor not found at {anchor_path}; refusing silent re-trust",
-        )
-    if provided_pem_bytes is None and expected_sha256 is None:
-        raise DeployError(
-            "TRUST_SOURCE_REQUIRED",
-            "First-time installation requires explicit --trusted-public-key or --public-key-sha256 (self-signed catalog keys are never implicitly trusted)",
-        )
-    new_bytes, new_fp = _resolve_candidate_trust_bytes(
-        resolved_catalog, provided_pem_bytes=provided_pem_bytes, provided_fp=provided_fp, expected_sha256=expected_sha256
-    )
-    verified = _verify_catalog_with_pem_bytes(resolved_catalog, new_bytes, new_fp)
+    if provided_pem_bytes is None:
+        provided_pem_bytes, provided_fp = _load_catalog_public_key_bytes(resolved_catalog)
+        if provided_fp != expected_sha256:
+            if source == "embedded_official":
+                message = (
+                    "Catalog repository-public.pem does not match the embedded official public key fingerprint. "
+                    "For a self-built catalog use --trust-catalog-key, or supply --trusted-public-key or --public-key-sha256."
+                )
+            else:
+                message = f"Catalog repository-public.pem fingerprint {provided_fp} does not match --public-key-sha256 {expected_sha256}"
+            raise DeployError("TRUST_ANCHOR_FINGERPRINT_MISMATCH", message)
+
+    assert provided_fp is not None
+    verified = _verify_catalog_with_pem_bytes(resolved_catalog, provided_pem_bytes, provided_fp)
+    action = "pinned"
+    if anchor_exists:
+        action = "reused" if provided_fp == pinned_fp else "rotated"
     return {
-        "action": "pinned",
+        "action": action,
+        "source": source,
         "anchorPath": str(anchor_path),
-        "sha256": new_fp,
-        "previousSha256": None,
-        "pemBytes": new_bytes,
+        "sha256": provided_fp,
+        "previousSha256": pinned_fp,
+        "pemBytes": provided_pem_bytes,
         "verifiedCatalog": verified,
     }
-
-
-def _resolve_candidate_trust_bytes(
-    resolved_catalog: Path,
-    *,
-    provided_pem_bytes: bytes | None,
-    provided_fp: str | None,
-    expected_sha256: str | None,
-) -> tuple[bytes, str]:
-    if provided_pem_bytes is not None and provided_fp is not None:
-        return provided_pem_bytes, provided_fp
-    assert expected_sha256 is not None
-    catalog_pem = resolved_catalog / "repository-public.pem"
-    if catalog_pem.is_symlink() or not catalog_pem.is_file():
-        raise DeployError(
-            "MISSING_CATALOG_PUBLIC_KEY",
-            f"Catalog missing regular repository-public.pem to match --public-key-sha256 {expected_sha256}",
-        )
-    try:
-        pem_bytes = read_regular_file_bytes(catalog_pem, max_bytes=64 * 1024)
-        actual_fp = public_key_der_sha256(catalog_pem)
-    except (OSError, SecurityBoundaryError, SignatureError) as exc:
-        raise DeployError("INVALID_CATALOG_PUBLIC_KEY", f"Catalog public key unreadable: {exc}") from exc
-    if actual_fp != expected_sha256:
-        raise DeployError(
-            "TRUST_ANCHOR_FINGERPRINT_MISMATCH",
-            f"Catalog repository-public.pem fingerprint {actual_fp} does not match expected --public-key-sha256 {expected_sha256}",
-        )
-    return pem_bytes, actual_fp
 
 
 def _nearest_existing_dir(target: Path) -> Path:
@@ -509,7 +497,12 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
                 {
                     "id": "trust_anchor",
                     "status": "info",
-                    "summary": "Not yet pinned; bootstrap requires explicit --trusted-public-key or --public-key-sha256",
+                    "summary": (
+                        "First install uses the embedded official public key fingerprint by default"
+                        if EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
+                        else "First install requires --trust-catalog-key for a self-built catalog, "
+                        "or --trusted-public-key or --public-key-sha256"
+                    ),
                 }
             )
     except (DeployError, SignatureError) as exc:
@@ -696,6 +689,7 @@ def _execute_hub_deploy(
     execute_system: bool = True,
     trusted_public_key: Path | None = None,
     public_key_sha256: str | None = None,
+    trust_catalog_key: bool = False,
     rotate_trust_anchor: bool = False,
     dry_run: bool = False,
     require_existing_hub: bool = False,
@@ -717,6 +711,7 @@ def _execute_hub_deploy(
         catalog_dir=catalog_dir,
         trusted_public_key=trusted_public_key,
         public_key_sha256=public_key_sha256,
+        trust_catalog_key=trust_catalog_key,
         rotate_trust_anchor=rotate_trust_anchor,
         require_existing=require_existing_hub,
         allow_rotation=True,
@@ -743,6 +738,7 @@ def _execute_hub_deploy(
         "executeSystem": effective_execute_system,
         "trustAnchor": {
             "action": anchor_res["action"],
+            "source": anchor_res["source"],
             "path": anchor_res["anchorPath"],
             "sha256": anchor_res["sha256"],
             "previousSha256": anchor_res["previousSha256"],
@@ -793,6 +789,7 @@ def _execute_hub_deploy(
                 catalog_dir=staged_catalog,
                 trusted_public_key=trusted_public_key,
                 public_key_sha256=public_key_sha256,
+                trust_catalog_key=trust_catalog_key,
                 rotate_trust_anchor=rotate_trust_anchor,
                 require_existing=require_existing_hub,
                 allow_rotation=True,
@@ -811,6 +808,7 @@ def _execute_hub_deploy(
             locked_pkg_ids = [p["id"] for p in locked_catalog["packages"]]
             result_base["trustAnchor"] = {
                 "action": locked_anchor_res["action"],
+                "source": locked_anchor_res["source"],
                 "path": locked_anchor_res["anchorPath"],
                 "sha256": locked_anchor_res["sha256"],
                 "previousSha256": locked_anchor_res["previousSha256"],
@@ -941,6 +939,7 @@ def deploy_install(
     execute_system: bool = True,
     trusted_public_key: Path | None = None,
     public_key_sha256: str | None = None,
+    trust_catalog_key: bool = False,
     rotate_trust_anchor: bool = False,
     dry_run: bool = False,
     initial_password_reader: Callable[[], str] | None = None,
@@ -954,6 +953,7 @@ def deploy_install(
         execute_system=execute_system,
         trusted_public_key=trusted_public_key,
         public_key_sha256=public_key_sha256,
+        trust_catalog_key=trust_catalog_key,
         rotate_trust_anchor=rotate_trust_anchor,
         dry_run=dry_run,
         require_existing_hub=False,
@@ -970,6 +970,7 @@ def deploy_upgrade(
     execute_system: bool = True,
     trusted_public_key: Path | None = None,
     public_key_sha256: str | None = None,
+    trust_catalog_key: bool = False,
     rotate_trust_anchor: bool = False,
     dry_run: bool = False,
     _post_install_hook: Callable[[Path], None] | None = None,
@@ -982,6 +983,7 @@ def deploy_upgrade(
         execute_system=execute_system,
         trusted_public_key=trusted_public_key,
         public_key_sha256=public_key_sha256,
+        trust_catalog_key=trust_catalog_key,
         rotate_trust_anchor=rotate_trust_anchor,
         dry_run=dry_run,
         require_existing_hub=True,
@@ -1197,6 +1199,7 @@ def _build_parser() -> argparse.ArgumentParser:
         cp.add_argument("--catalog", type=Path, required=True, help="Signed catalog directory path")
         cp.add_argument("--trusted-public-key", type=Path, default=None, help="Out-of-band trusted PEM public key")
         cp.add_argument("--public-key-sha256", default=None, help="Out-of-band trusted DER public key SHA-256 hex digest")
+        cp.add_argument("--trust-catalog-key", action="store_true", help="Explicitly trust repository-public.pem from your self-built catalog")
         cp.add_argument("--rotate-trust-anchor", action="store_true", help="Explicitly rotate pinned trust anchor")
         if cmd_name == "install":
             cp.add_argument(
@@ -1246,7 +1249,7 @@ def _print_human(result: dict[str, Any]) -> None:
     print(f"[{result.get('action', 'deploy')}] ok={result.get('ok')} dryRun={result.get('dryRun', False)}")
     if "trustAnchor" in result:
         ta = result["trustAnchor"]
-        print(f"  trustAnchor={ta.get('action')} sha256={ta.get('sha256')}")
+        print(f"  trustAnchor={ta.get('action')} sha256={ta.get('sha256')} source={ta.get('source')}")
     if "catalog" in result:
         print(f"  packages={result['catalog'].get('packageCount')}")
     if "lanPassword" in result:
@@ -1273,6 +1276,7 @@ def main(argv: list[str] | None = None) -> int:
                 execute_system=not args.no_system,
                 trusted_public_key=args.trusted_public_key,
                 public_key_sha256=args.public_key_sha256,
+                trust_catalog_key=args.trust_catalog_key,
                 rotate_trust_anchor=bool(args.rotate_trust_anchor),
                 dry_run=bool(args.dry_run),
                 initial_password_reader=password_reader,
@@ -1286,6 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
                 execute_system=not args.no_system,
                 trusted_public_key=args.trusted_public_key,
                 public_key_sha256=args.public_key_sha256,
+                trust_catalog_key=args.trust_catalog_key,
                 rotate_trust_anchor=bool(args.rotate_trust_anchor),
                 dry_run=bool(args.dry_run),
             )

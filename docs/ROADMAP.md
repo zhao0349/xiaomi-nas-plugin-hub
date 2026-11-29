@@ -43,7 +43,7 @@
 ### P2：一键部署、可控卸载与排障维护（核心工具链已落地，待正式引导分发与上机复核）
 
 - **已实现并过离线/CI 验证**：
-  - **一键部署与带外信任锚**（[`DEPLOYMENT.md`](DEPLOYMENT.md)）：`scripts/deploy.sh` 与 `hub/deploy.py` 支持只读 `preflight`、排他锁、事务回滚与 `/data/plugin/plugin-hub/trusted-repository-public.pem` 固定（`install` 强制带外公钥/指纹，拒绝无来源 TOFU），核心部署与重启恢复已通过 RP05 `1.0.9.464` 测试；已为 `/etc/cron.d/xiaomi-plugin-hub-restore` 补上 `HOME=/` 避免 OTA 后跳过启动。
+  - **一键部署与本机信任锚**（[`DEPLOYMENT.md`](DEPLOYMENT.md)）：`scripts/deploy.sh` 与 `hub/deploy.py` 支持只读 `preflight`、排他锁与事务回滚。首次安装支持带外公钥或指纹、自建目录显式 `--trust-catalog-key`，并预留正式 Release 的内置官方指纹。升级与恢复沿用已固定的公钥。此前的核心部署与重启恢复通过了 RP05 `1.0.9.464` 测试，新增信任来源尚待实机验证。已为 `/etc/cron.d/xiaomi-plugin-hub-restore` 补上 `HOME=/` 避免 OTA 后跳过启动。
   - **局域网口令认证**（PR #56）：安装设密与面板内重置密码取代固定后台 Token 登录（待真机复核）。
   - **可控两档清理与三类目录分离**：默认卸载仅清理程序/服务/入口并保留插件配置；`--clean-config` 清理插件状态与配置，`--clean-all`（仅 `dockerctl`）附加清理编排与二进制；所有档位均严格校验路径、检查下载引擎容器占用（`409 ENGINE_CONTAINER_EXISTS`），**永不删除 `/nas/pool0` 用户数据与用户 Docker 容器/卷/网络**。
   - **白名单诊断导出**（`hub/diagnostics.py`）：前端预览与 `.json` 下载字节一致，严格受 `512 KiB` 上限与字段白名单保护，日志采集默认关闭且仅按需做双阶段脱敏。

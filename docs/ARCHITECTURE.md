@@ -25,7 +25,7 @@
 | 安装包结构 | 包含 `runtime/`、`ui/`、`icon`、`config/<service>`、`config/<nginx>`、`manifest.json`，部署时经 P-256 分离签名、SHA-256 摘要及压缩包体积/路径边界核验 |
 | 持久化发布目录 | 插件程序落盘于持久分区 `/data/plugin/<plugin-dir>/releases/<ver>-<op>`，经 `current` 软链指向当前激活版本，与易失目录 `/home/<user>/plugin/` 解耦 |
 | 独立 Nginx 与服务 | 反代规则写入 `/etc/nginx/conf.d/luci/<nginx>.conf`（仅匹配 `^[a-z0-9-]+\.conf$`），不动原厂 `plugincenter.conf`；服务名满足 `^[a-z0-9-]+\.service$`，默认经本地 Unix Socket 通信，回环 TCP 端口仅保留最小健康检查用途 |
-| 生命周期与信任锚 | 每个插件只有一个明确的生命周期管理者；首次安装必须通过带外指纹/公钥确立可信来源并写入独立信任锚 `/data/plugin/plugin-hub/trusted-repository-public.pem` |
+| 生命周期与信任锚 | 每个插件只有一个明确的生命周期管理者。首次安装按显式公钥或指纹、机主显式采信的自建目录公钥、内置官方指纹（配置后）的顺序确定来源。目录验签通过后固定公钥至 `/data/plugin/plugin-hub/trusted-repository-public.pem`，供升级和恢复复用 |
 | 安全底线 | 公共网关统一核对客户端上下文或局域网机主口令，业务插件自行校验内部凭证、CSRF 与业务参数，插件专属高权限由各自专项文档约束 |
 
 > 注：插件服务运行权限兼顾最小权限与 RP05 原厂数据池兼容要求，涉及读写用户数据池时的实机权限边界见 [`RUNTIME_CONSTRAINTS.md`](RUNTIME_CONSTRAINTS.md)。
