@@ -76,23 +76,28 @@ sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalo
 
 ## 升级、修复、卸载与排障
 
-安装后维护脚本常驻在 `/data/plugin/plugin-hub/current/scripts/deploy.sh`，常用运维操作如下：
-
-- **日常升级**（保留所有已装插件、配置、管理密码与本机信任锚）：
+- **升级 Hub 本体与插件目录**（保留所有已装插件、配置、管理密码与本机信任锚）：
+  升级 Hub 本体时，必须先将同版本的新版部署文件（`hub/`、`adapters/hub-store/`、`adapters/hub-restore/`、`scripts/deploy.sh`）连同对应的 `catalog/` 上传至新的临时目录（如 `/tmp/xmhub-deploy-new`），再从该新版目录执行升级（`deploy.sh` 会复制自身所在目录下的 Hub 运行文件；直接运行已安装的旧维护脚本只传入新 `catalog` 只会更新插件目录，不会更新 Hub 本体代码）：
   ```sh
-  sh scripts/deploy.sh upgrade --user-id u10001 --catalog /path/to/new-catalog
+  cd /tmp/xmhub-deploy-new
+  sh scripts/deploy.sh upgrade --user-id u10001 --catalog /tmp/xmhub-deploy-new/catalog
   ```
-- **开机自愈或意外损坏修复**（重建入口映射、服务与缺失的运行文件）：
-  ```sh
-  sh /data/plugin/plugin-hub/current/scripts/deploy.sh repair --user-id u10001
-  ```
-- **卸载与数据保留**：
-  - 卸载单个插件（网页面板或 CLI 均可）：默认只移除程序与服务，保留配置和用户数据；如需连带清理插件自身状态或受管引擎配置，可在确认弹窗勾选对应清理选项（对应 `--clean-config` / `--clean-all`）。**任何清理挡位都不会删除 `/nas/pool0` 用户文件、用户现有的 Docker 容器/镜像/卷/网络及小米原厂组件**。
-  - 卸载 Hub 本体：先执行预演再按需附加 `--uninstall-plugins`、`--clean-security` 或 `--remove-trust-anchor`（默认保留已装插件与配置）：
+- **日常修复与卸载**（可使用常驻维护脚本 `/data/plugin/plugin-hub/current/scripts/deploy.sh`）：
+  - **开机自愈或意外损坏修复**（重建入口映射、服务与缺失的运行文件）：
     ```sh
-    sh /data/plugin/plugin-hub/current/scripts/deploy.sh uninstall --user-id u10001 --dry-run
+    sh /data/plugin/plugin-hub/current/scripts/deploy.sh repair --user-id u10001
     ```
-- **导出只读诊断信息**：可在网页端右上角菜单点击「导出诊断信息」（按字段白名单生成，默认不包含日志，先预览确认无敏感内容再保存，绝不自动上传），或在 SSH 执行 `python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json`。
+  - **卸载与数据保留**：
+    - 卸载单个插件（网页面板或 CLI 均可）：默认只移除程序与服务，保留配置和用户数据；如需连带清理插件自身状态或受管引擎配置，可在确认弹窗勾选对应清理选项（对应 `--clean-config` / `--clean-all`）。**任何清理档位都不会删除 `/nas/pool0` 用户文件、用户现有的 Docker 容器/镜像/卷/网络及小米原厂组件**。
+    - 卸载 Hub 本体：先执行预演再按需附加 `--uninstall-plugins`、`--clean-security` 或 `--remove-trust-anchor`（默认保留已装插件与配置）：
+      ```sh
+      sh /data/plugin/plugin-hub/current/scripts/deploy.sh uninstall --user-id u10001 --dry-run
+      ```
+- **导出只读诊断信息**：可在网页端右上角菜单点击「导出诊断信息」（按字段白名单生成，默认不包含日志，先预览确认无敏感内容再保存，绝不自动上传），或在 SSH 进入安装目录后执行：
+  ```sh
+  cd /data/plugin/plugin-hub/current
+  python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
+  ```
 
 完整命令行参数、公钥轮换（`--rotate-trust-anchor`）与失败回退说明见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#部署前检查)。
 

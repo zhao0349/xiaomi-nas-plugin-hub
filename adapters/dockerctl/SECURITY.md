@@ -59,5 +59,5 @@
 | 用户自定义的 HTTPS 源（带自填 64 位 SHA-256） | `host_privileged_user_sha256` | 宿主级权限模式 + `confirmHostPrivilege: true` | 仅确保传输与给定摘要一致，无法证明来源可靠 |
 | 用户自定义的 HTTPS 源（留空 SHA-256，实为非官方） | `host_privileged_recorded_sha256` | 宿主级权限模式 + `confirmHostPrivilege: true` + `confirmedSha256` | 先落盘算出实测摘要经 `409` 返回 `actualSha256`；二次带 `confirmedSha256` 重下载完全吻合后方才生效，此前禁止跑 `version` |
 
-- **全链路摘要校验**：无论首次落盘还是每次探测执行（`_verify_managed_compose_binary`），都会实时复核磁盘文件 SHA-256 且绝不在不匹配时偷偷改写元数据；撤销宿主权限后立即拒绝探测与跑任务（`403 COMPOSE_ENGINE_UNTRUSTED`）。系统原生 Compose 插件同样校验 `root` 属主且无组/全局可写权限后以绝对路径直接拉起，绕开插件扫描目录。
+- **全链路摘要校验**：无论首次落盘还是每次探测执行（`_verify_managed_compose_binary`），都会实时复核磁盘文件 SHA-256 且绝不在不匹配时偷偷改写元数据；撤销宿主权限后，对依赖宿主级授权的非官方摘要引擎立即拒绝探测与跑任务（`403 COMPOSE_ENGINE_UNTRUSTED`），匹配官方锁定摘要的受管引擎仍按普通模式正常使用。系统原生 Compose 插件同样校验 `root` 属主且无组/全局可写权限后以绝对路径直接拉起，绕开插件扫描目录。
 - **不动宿主机防火墙/NAT**：即便固件 `dockerd` 以 `"iptables": false` 运行导致默认容器无法联网，`dockerctl` 也绝不擅自写入宿主机 `iptables` / NAT；可选出网 NAT 由独立的显式授权机制控制（详见 [`../../docs/RUNTIME_CONSTRAINTS.md`](../../docs/RUNTIME_CONSTRAINTS.md)）。

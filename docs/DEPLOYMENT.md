@@ -24,7 +24,7 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 ```
 
 - **离线构建与测试**：如果构建机无法联网拉取 `rclone`，正式构建可通过 `--rclone-bin <path>` 传入预先核对过 SHA-256 的 Linux ARM64 `rclone` 可执行文件；若仅用于离线测试或 CI，可加 `--allow-missing-rclone` 跳过该文件（产出的 WebDAV 包仅供测试，不能作正式分发）。
-- **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制也会内置在插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
+- **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制内置在插件的 `bin/rclone`，许可与源码声明文件随包置于插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
 
 ## 部署前检查
 
@@ -62,21 +62,24 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --public
 ### 3. 升级、修复、换钥与受控卸载
 
 - **日常升级**（保留所有已安装插件、配置、状态、原生投影与既有信任锚）：
+  升级 Hub 本体时，须上传同版本的新版部署文件（`hub/`、`adapters/hub-store/`、`adapters/hub-restore/`、`scripts/deploy.sh`）与对应 `catalog/`，并**从新版目录执行**（直接运行已安装的旧 `deploy.sh` 只会更新插件目录，不会更新 Hub 本体运行文件）：
   ```sh
-  sh scripts/deploy.sh upgrade --user-id u10001 --catalog /path/to/new-catalog
+  cd /tmp/xmhub-deploy-new
+  sh scripts/deploy.sh upgrade --user-id u10001 --catalog /tmp/xmhub-deploy-new/catalog
   ```
   如果设备上是从更早期开发版本保留下来的、且尚未建立 `trusted-repository-public.pem` 信任锚的存量安装，直接跑 `upgrade` 会被拒绝并返回 `TRUST_ANCHOR_MISSING`（防止在升级流程中偷偷植入未经核验的公钥）；此时请改用上面的完整 `install` 命令显式传入 `--public-key-sha256` 完成固定（若是从废弃风控版跨越升级，建议先按下方「洁净重装边界」处理）。
 - **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，同时传入 `--rotate-trust-anchor`、新来源参数和新目录；校验或写入中途失败会自动原子回滚回旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。
 - **开机或意外损坏后的修复**：用本机已保留的模板重建入口、服务和易失文件（如果连运行时文件都已丢失，直接用完整源码/安装脚本对签名目录再执行一次 `upgrade`）：
   ```sh
-  sh scripts/deploy.sh repair --user-id u10001
+  sh /data/plugin/plugin-hub/current/scripts/deploy.sh repair --user-id u10001
   ```
 - **撤下与卸载 Hub**：默认 `uninstall` 会移除 Hub 服务与入口配置，保留已安装插件、配置、信任锚、安全凭据及全部 `/nas/pool0` 用户数据；如需连带处理可按需附加 `--uninstall-plugins`、`--clean-security`、`--remove-trust-anchor`：
   ```sh
-  sh scripts/deploy.sh uninstall --user-id u10001 --dry-run
+  sh /data/plugin/plugin-hub/current/scripts/deploy.sh uninstall --user-id u10001 --dry-run
   ```
 - **彻底重装安全状态（仅在需要清空密码/会话密钥时）**：默认 `--withdraw` 保留局域网密码、会话签名密钥与 TLS 证书。若需彻底重置密码与会话签名状态，请先确认备份并停止 Hub 服务，再执行下列命令（仍会保留 TLS 证书），随后重新 `install` 并设密：
   ```sh
+  cd /data/plugin/plugin-hub/current
   python3 -m hub.native_entry --withdraw --clean-security
   ```
 
@@ -85,6 +88,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --public
 用于排障或提交问题单，严格按字段白名单采集宿主摘要、预检结果、信任锚指纹及受管插件状态，**默认不采集日志**，也绝不读取密码、Token、Cookie、私钥、完整环境变量或 `/nas/pool0` 用户文件；仅在显式加 `--include-logs`（CLI）或勾选页面选项时抓取受管 unit 最近 60 分钟警告/错误日志并经双阶段脱敏（无法可靠脱敏的条目直接丢弃），全局输出上限 `512 KiB`：
 
 ```sh
+cd /data/plugin/plugin-hub/current
 python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 ```
 
@@ -97,7 +101,7 @@ python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 | 插件 | 配置/状态及专属组件保留说明 |
 | :--- | :--- |
 | `devicemanager` | 持久状态位于 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`）。UPS 自动关机策略全新安装默认关闭。 |
-| `dockerctl` | 持久状态位于 `/data/backup/plugins/dockerctl/state/`，Compose 编排位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin/`。若新版本异常需要手动回退，务必先停服务再切换版本。默认卸载与一档清理保留上述资产；**绝不自动删除用户的 Docker 容器、镜像、卷与网络**。 |
+| `dockerctl` | 持久状态位于 `/data/backup/plugins/dockerctl/state/`，Compose 编排位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin/`。若新版本异常需要手动回退，务必先停服务再切换版本。默认卸载保留 `state/`、`compose/` 与 `bin/`；第一档 `--clean-config` 删除 `state/`，保留 `compose/` 与 `bin/`；第二档 `--clean-all` 连同删除 `compose/` 与 `bin/`；**任何档位绝不自动删除用户的 Docker 容器、镜像、卷、网络及数据池文件**。 |
 | `pcbackup` | 任务定义与增量断点固定位于 `/data/backup/plugins/pcbackup/state/`，升级、回退与默认卸载全保留。 |
 | `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。从旧文件属主版本升级时，建议先等运行中任务完成，升级插件后在各自下载工作台点一次**「重新部署受管容器」**，之后新建的下载文件与目录才会采用机主 UID/GID（历史文件保持原属主）。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
 | `webdav` / `115sync` / `aliyundrivesync` | 配置与任务状态位于各自持久化根目录（`/data/backup/plugins/<id>/state/` 等），卸载默认保留；重启后由开机恢复任务自动补齐 `/home/<user>/plugin/` 下的界面映射。 |

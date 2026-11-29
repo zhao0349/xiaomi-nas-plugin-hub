@@ -16,7 +16,7 @@
 2. **每设备独立 Bearer 令牌 + 系统级 DPAPI 加密**：
    - 配对成功后，NAS 颁发每设备独立高熵不透明 Bearer 令牌（服务端只持久化 `SHA-256` 哈希，不保存明文；独立于 30 天网页管理员会话，网页退出或过期不影响后台续传）。
    - Windows 本机将令牌经当前用户作用域的 Windows DPAPI（`CryptProtectData`、`dwFlags=0`，不使用机器作用域）加密存入 `secrets.dpapi`，决不落盘 NAS 管理密码或 Cookie。
-   - Hub 网关与 `pcbackup_service.py` 强制限制伴侣令牌仅可访问 `companion/*` 与 `jobs/{session,plan,chunk,commit}` 传输接口，无法触碰其他 Hub 管理路由或吊销控制；每次分片与提交都检查 `job.deviceId` 与实时吊销状态。浏览器跨源请求及 `app_proxy` 通道均不允许混入伴侣 Bearer 鉴权。
+   - Hub 网关与 `pcbackup_service.py` 对伴侣令牌按 **HTTP 方法与精确路径双层白名单**放行（仅限配对换票、心跳、任务拉取、会话/计划/分片/提交与任务状态上报，绝不做前缀通配放行），无法触碰其他 Hub 管理路由或吊销控制；每次分片与提交都检查 `job.deviceId` 与实时吊销状态。浏览器跨源请求及 `app_proxy` 通道均不允许混入伴侣 Bearer 鉴权。
 3. **本机目录独立授权与过滤规则**：
    - 已授权目录清单与稳定 `sourceId` 由 Windows 伴侣自己管，只向 NAS 同步只读目录列表；NAS 网页新建任务时只能从这些 `sourceId` 下拉选取，不允许远端输入任意路径反查 Windows 磁盘。
    - 文件扫描使用 `realpath`、`commonpath` 与 `O_RDONLY | O_NOFOLLOW` 防越权；自动排除系统保护目录（`$RECYCLE.BIN`、`System Volume Information`）及常规临时文件（`*.tmp`、`~$*`、`*.crdownload`、`*.part`、`Thumbs.db`、`desktop.ini`）；默认正常备份 `.gitignore`、`.env.example` 等常规隐藏点文件，明确跳过符号链接、NTFS 联接点（Junction）、云盘脱机占位符与 `.del` 结尾文件并向界面报告跳过明细。
@@ -36,7 +36,7 @@
 ## 4. 便携产物与签名验真
 
 - **产物结构**：通过 `PyInstaller --onedir` 构建为便携目录 `xiaomi-pcbackup-companion-<version>-win-x64.zip`，解压即包含共享 `_internal/` 依赖的双入口——桌面图形端 `xiaomi-pcbackup-companion.exe`（无控制台黑窗、高 DPI 缩放、4 面板视图、系统托盘、`HKCU Run` 可选开机自启）与命令行工具 `xiaomi-pcbackup-cli.exe`（适合脚本或计划任务调用）。
-- **关于 SmartScreen 提示的诚实说明**：`scripts/build_pcbackup_companion.py` 会生成清单与分离签名（`companion-release.json`、`.sig`、`companion-public.pem`、`SHA256SUMS.txt`），使用本项目 ECDSA P-256 密钥验签，清单元数据明确标明 `"authenticodeSigned": false` 与 `"signatureType": "project-p256-detached"`。由于本项目未购买商业受信任 CA 签发的 Windows Authenticode 代码签名证书，从外网下载后首次在 Windows 双击弹出 SmartScreen 提醒属于正常现象——请在运行前先用 `scripts/verify_pcbackup_companion.py` 或 SHA-256 核对签名，确认包体完整无篡改再点击「仍要运行」。
+- **关于 SmartScreen 提示的诚实说明**：`scripts/build_pcbackup_companion.py` 会生成清单与分离签名（`companion-release.json`、`.sig`、`companion-public.pem`、`SHA256SUMS.txt`），使用本项目 ECDSA P-256 密钥验签，清单元数据明确标明 `"authenticodeSigned": false` 与 `"signatureType": "project-p256-detached"`。由于本项目未购买商业受信任 CA 签发的 Windows Authenticode 代码签名证书，从外网下载后首次在 Windows 双击弹出 SmartScreen 提醒属于正常现象——运行前请先从可信发布渠道核对发行公钥的 DER SHA-256 指纹，再使用 `scripts/verify_pcbackup_companion.py --release-dir <目录> --public-key-sha256 <可信指纹>` 验证分离签名与包摘要（仅核对随包 `SHA256SUMS.txt` 无法防范包体与校验文件同时被替换，不能替代发行者验真）；确认验签通过后再决定是否点击「仍要运行」放行。
 
 ## 5. 常见问题排查与当前验收状态
 
