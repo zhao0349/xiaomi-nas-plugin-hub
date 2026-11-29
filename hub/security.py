@@ -34,8 +34,10 @@ from urllib.parse import unquote, urlparse
 
 try:
     import grp
+    import pwd
 except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
 
 
 DEFAULT_CSP = (
@@ -454,6 +456,20 @@ def load_native_access_and_proxy_token(
 # ============================================================================
 
 
+def resolve_data_owner_ids(data_root: Path) -> tuple[int, int] | None:
+    """Resolve the NAS login that owns user files. The sticky data root belongs to nassys."""
+    if pwd is None:
+        return None
+    try:
+        account = pwd.getpwnam(data_root.parent.name)
+        root = data_root.lstat()
+    except (KeyError, OSError):
+        return None
+    if stat.S_ISDIR(root.st_mode) and account.pw_uid > 0 and account.pw_gid == root.st_gid > 0:
+        return account.pw_uid, account.pw_gid
+    return None
+
+
 class DataPoolSandbox:
     """Anchors all user-configurable NAS business directories inside /nas/pool0/<owner>/data.
 
@@ -531,6 +547,16 @@ class DataPoolSandbox:
         except SecurityBoundaryError:
             return False
 
+    def data_owner_ids(self) -> tuple[int, int] | None:
+        owner_ids = resolve_data_owner_ids(self.data_root)
+        if owner_ids is None and self.require_mount and os.name == "posix":
+            raise SecurityBoundaryError(
+                "DATA_POOL_OWNER_UNKNOWN",
+                "无法确认数据目录对应的机主账户与属组",
+                int(HTTPStatus.CONFLICT),
+            )
+        return owner_ids
+
     def _mkdir_segments_below_pool(self, resolved_target: Path) -> None:
         try:
             mount_lst = os.lstat(self._raw_pool_mount)
@@ -566,6 +592,9 @@ class DataPoolSandbox:
             try:
                 lst = os.lstat(curr)
             except FileNotFoundError:
+                owner_ids = None
+                if os.name == "posix" and os.geteuid() == 0 and self.data_root in curr.parents:
+                    owner_ids = self.data_owner_ids()
                 created_here = False
                 try:
                     curr.mkdir(mode=0o755)
@@ -592,30 +621,28 @@ class DataPoolSandbox:
                         "数据池子目录包含符号链接或非常规目录节点",
                     )
                 if created_here:
-                    target_mode = 0o755
-                    if (
-                        curr not in (self.pool_mount, self.owner_root, self.data_root)
-                        and os.name != "nt"
-                        and hasattr(os, "geteuid")
-                        and hasattr(os, "chown")
-                        and os.geteuid() == 0
-                    ):
+                    if owner_ids is not None:
                         try:
-                            dr_lst = os.lstat(self.data_root)
-                            if (
-                                not stat.S_ISLNK(dr_lst.st_mode)
-                                and stat.S_ISDIR(dr_lst.st_mode)
-                                and (dr_lst.st_uid > 0 or dr_lst.st_gid > 0)
-                            ):
-                                os.chown(curr, dr_lst.st_uid, dr_lst.st_gid)
-                                if dr_lst.st_mode & 0o020:
-                                    target_mode = 0o770 if (dr_lst.st_mode & 0o007) == 0 else 0o775
+                            fd = os.open(curr, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                            try:
+                                os.fchmod(fd, 0o770)
+                                os.fchown(fd, *owner_ids)
+                            finally:
+                                os.close(fd)
+                        except OSError as exc:
+                            with contextlib.suppress(OSError):
+                                if os.path.samestat(lst, curr.lstat()):
+                                    curr.rmdir()
+                            raise SecurityBoundaryError(
+                                "DATA_POOL_WRITE_FAILED",
+                                "无法为新目录设置机主权限",
+                                int(HTTPStatus.SERVICE_UNAVAILABLE),
+                            ) from exc
+                    else:
+                        try:
+                            os.chmod(curr, 0o755)
                         except OSError:
                             pass
-                    try:
-                        os.chmod(curr, target_mode)
-                    except OSError:
-                        pass
             except OSError as exc:
                 raise SecurityBoundaryError(
                     "DATA_POOL_WRITE_FAILED",

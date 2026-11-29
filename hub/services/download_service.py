@@ -56,6 +56,7 @@ from ..security import (
     load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
+    resolve_data_owner_ids,
     sigterm_shutdown_context,
 )
 
@@ -4121,22 +4122,19 @@ class DownloadBackend:
         }
 
     @staticmethod
-    def _detect_host_data_owner_ids(host_data_root: Path) -> tuple[int, int] | None:
-        if os.name == "nt":
-            return None
-        try:
-            st = os.lstat(host_data_root)
-        except OSError:
-            return None
-        if st.st_uid > 0 or st.st_gid > 0:
-            return int(st.st_uid), int(st.st_gid)
-        return None
+    def _set_engine_config_owner(cfg_dir: Path, owner_ids: tuple[int, int]) -> None:
+        # The previous engine UID owns private tokens, databases and saved sessions.
+        # Walk only the stopped engine's config mount, never its downloads mount.
+        for _, _, files, dir_fd in os.fwalk(cfg_dir, topdown=False):
+            for name in files:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and (st.st_uid, st.st_gid) != owner_ids:
+                    os.chown(name, *owner_ids, dir_fd=dir_fd, follow_symlinks=False)
+            st = os.fstat(dir_fd)
+            if (st.st_uid, st.st_gid) != owner_ids:
+                os.fchown(dir_fd, *owner_ids)
 
-    def _sync_qbittorrent_managed_credentials(
-        self,
-        cfg_dir: Path,
-        owner_ids: tuple[int, int] | None,
-    ) -> None:
+    def _sync_qbittorrent_managed_credentials(self, cfg_dir: Path) -> None:
         creds_path = (
             self.driver.credentials_file
             if isinstance(self.driver, QbittorrentWebApiDriver) and self.driver.credentials_file is not None
@@ -4179,13 +4177,6 @@ class DownloadBackend:
         )
         updated_ini = _upsert_qbittorrent_ini(existing_ini, password_hash=pw_hash)
         atomic_write_private_bytes(qb_conf, updated_ini.encode("utf-8"), mode=0o600)
-        if owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
-            try:
-                os.chown(cfg_dir, owner_ids[0], owner_ids[1])
-                os.chown(qb_dir, owner_ids[0], owner_ids[1])
-                os.chown(qb_conf, owner_ids[0], owner_ids[1])
-            except OSError:
-                pass
 
     def _build_managed_run_argv(
         self,
@@ -4334,28 +4325,13 @@ class DownloadBackend:
                     "受管下载引擎配置目录不能为符号链接",
                     int(HTTPStatus.BAD_REQUEST),
                 )
-            owner_ids = self._detect_host_data_owner_ids(host_data_root)
-            if (
-                self.provider_id in ("qbittorrent", "motrix")
-                and os.name != "nt"
-                and hasattr(os, "geteuid")
-                and os.geteuid() == 0
-                and (owner_ids is None or owner_ids[0] <= 0 or owner_ids[1] <= 0)
-            ):
+            owner_ids = resolve_data_owner_ids(host_data_root)
+            if os.name == "posix" and owner_ids is None:
                 raise SecurityBoundaryError(
                     "DATA_POOL_OWNER_UNKNOWN",
-                    "无法安全探测宿主机数据目录属主 UID/GID，已拒绝启动下载引擎容器以防止覆盖数据目录权限",
+                    "无法解析机主账户及数据目录属组，请检查数据池后再部署下载引擎",
                     int(HTTPStatus.CONFLICT),
                 )
-            cfg_mode = 0o750 if self.provider_id == "motrix" else 0o755
-            cfg_dir = ensure_private_dir(self.engine_config_dir, mode=cfg_mode)
-            if self.provider_id == "motrix" and owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
-                try:
-                    os.chown(cfg_dir, owner_ids[0], owner_ids[1])
-                except OSError:
-                    pass
-            elif self.provider_id == "qbittorrent":
-                self._sync_qbittorrent_managed_credentials(cfg_dir, owner_ids)
 
             # 3. Refuse touching any pre-existing container lacking ownership labels
             existing = self._inspect_managed_container()
@@ -4432,22 +4408,56 @@ class DownloadBackend:
                 progress_mode="indeterminate",
                 detail=f"正在启动受管容器 {cname}",
             )
-            if existing["exists"] and existing["ownershipVerified"]:
-                rm_rc, _, rm_err = self.cmd_runner([self.docker_bin, "rm", "-f", cname], 30.0)
-                if rm_rc != 0:
-                    raise SecurityBoundaryError(
-                        "ENGINE_DEPLOY_FAILED",
-                        f"清理旧受管容器失败: {(rm_err or '').strip()[:200]}",
-                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
-                    )
-
-            # 6. Start container with least-privilege flags & ownership labels
+            cfg_mode = 0o750 if self.provider_id == "motrix" else 0o755
+            cfg_dir = ensure_private_dir(self.engine_config_dir, mode=cfg_mode)
             run_argv = self._build_managed_run_argv(
                 image_ref=final_image,
                 host_data_root=host_data_root,
                 config_dir=cfg_dir,
                 owner_ids=owner_ids,
             )
+            prior_config_owner = None
+            if existing["running"]:
+                rc, _, err = self.cmd_runner([self.docker_bin, "stop", cname], 30.0)
+                if rc != 0:
+                    raise SecurityBoundaryError(
+                        "ENGINE_DEPLOY_FAILED", f"停止旧受管容器失败: {err.strip()[:200]}",
+                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    )
+            try:
+                if self.provider_id == "qbittorrent":
+                    self._sync_qbittorrent_managed_credentials(cfg_dir)
+                if owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+                    if existing["exists"]:
+                        st = cfg_dir.stat()
+                        prior_config_owner = (st.st_uid, st.st_gid)
+                    self._set_engine_config_owner(cfg_dir, owner_ids)
+                if existing["exists"]:
+                    rc, _, err = self.cmd_runner([self.docker_bin, "rm", cname], 30.0)
+                    if rc != 0:
+                        raise SecurityBoundaryError(
+                            "ENGINE_DEPLOY_FAILED", f"清理旧受管容器失败: {err.strip()[:200]}",
+                            int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                        )
+            except Exception as exc:
+                restore_errors = []
+                if prior_config_owner is not None:
+                    try:
+                        self._set_engine_config_owner(cfg_dir, prior_config_owner)
+                    except OSError as restore_exc:
+                        restore_errors.append(f"恢复旧配置属主失败: {restore_exc}")
+                if existing["running"]:
+                    rc, _, err = self.cmd_runner([self.docker_bin, "start", cname], 30.0)
+                    if rc != 0:
+                        restore_errors.append(f"重新启动旧容器失败: {err.strip()[:200]}")
+                if restore_errors:
+                    raise SecurityBoundaryError(
+                        "ENGINE_DEPLOY_FAILED", f"{exc}。{'。'.join(restore_errors)}",
+                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    ) from exc
+                raise
+
+            # 6. Start container with least-privilege flags & ownership labels
             r_rc, _, r_err = self.cmd_runner(run_argv, 60.0)
             if r_rc != 0:
                 raise SecurityBoundaryError(

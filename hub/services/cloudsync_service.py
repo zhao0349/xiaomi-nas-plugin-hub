@@ -298,6 +298,31 @@ def _open_regular_file_rb(file_path: Path) -> BinaryIO:
         raise
 
 
+def _publish_download(part_path: Path, dest_file: Path, owner_ids: tuple[int, int] | None) -> None:
+    if owner_ids is None:
+        try:
+            os.chmod(part_path, 0o644)
+        except OSError:
+            pass
+        os.replace(part_path, dest_file)
+        return
+
+    with _open_regular_file_rb(part_path) as part:
+        fd = part.fileno()
+        original = os.fstat(fd)
+        os.fchown(fd, *owner_ids)
+        try:
+            os.fchmod(fd, 0o644)
+            os.replace(part_path, dest_file)
+        except OSError:
+            # Keep a failed publication private so the task can resume it.
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.fchown(fd, original.st_uid, original.st_gid)
+            raise
+
+
 class TransferIoGuard:
     """Coordinates local partial-artifact file descriptors and upload-session writes with session epochs.
 
@@ -392,11 +417,7 @@ class TransferIoGuard:
             return False
         if dest_file.is_symlink() or part_path.is_symlink():
             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
-        try:
-            os.chmod(part_path, 0o644)
-        except OSError:
-            pass
-        os.replace(part_path, dest_file)
+        _publish_download(part_path, dest_file, None)
         return True
 
     def read_upload_state(
@@ -6312,6 +6333,7 @@ class CloudSyncBackend:
                         _, host_nas_dir = self.sandbox.require_existing_host_dir(nas_path)
                     else:
                         _, host_nas_dir = self.sandbox.ensure_host_dir(nas_path)
+                        download_owner = self.sandbox.data_owner_ids()
                 finally:
                     dir_io_held = False
                     self._release_io_handle(account_id, task_id)
@@ -6415,8 +6437,8 @@ class CloudSyncBackend:
                             pfh = None
                         else:
                             backend_ref.sandbox.ensure_pool_ready()
-                            backend_ref.sandbox._mkdir_segments_below_pool(save_root)
-                            _prepare_safe_dest_path(save_root, rel_posix, create_dirs=True)
+                            target = _prepare_safe_dest_path(save_root, rel_posix, create_dirs=False)
+                            backend_ref.sandbox._mkdir_segments_below_pool(target.parent)
                             if part_path.is_symlink():
                                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件包含非法符号链接")
                             _record_partial_locked(part_path)
@@ -6487,11 +6509,7 @@ class CloudSyncBackend:
                                 return False
                             if dest_file.is_symlink() or part_path.is_symlink():
                                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
-                            try:
-                                os.chmod(part_path, 0o644)
-                            except OSError:
-                                pass
-                            os.replace(part_path, dest_file)
+                            _publish_download(part_path, dest_file, download_owner)
                             _unrecord_partial_locked(part_path)
                             return True
                     finally:

@@ -417,7 +417,7 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue((t_dir / "node").is_file() and (t_dir / "node.dir.del/c.txt.del").read_bytes() == child_b)
 
     def test_offline_pool_delete_reclaims_staging_and_commit_in_progress_guard(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("hub.security.resolve_data_owner_ids", return_value=(10001, 10001)):
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)

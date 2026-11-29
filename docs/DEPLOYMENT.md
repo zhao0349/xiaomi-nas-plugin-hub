@@ -29,6 +29,7 @@
    - `dockerctl`：持久化运行状态位于 `/data/backup/plugins/dockerctl/state`，Compose 定义位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin`。新服务启动后若回退，先确认新服务已停止再恢复旧版本程序，默认保留上述目录且绝不自动清除 Docker 容器、镜像、卷与网络。
    - `pcbackup`：持久化状态目录位于 `/data/backup/plugins/pcbackup/state`；默认安装、升级、回退与卸载均完整保留该目录中的备份任务与断点记录。
    - `motrix` 与 `qbittorrent`：通过第一方 per-plugin Unix Socket 网关与独立 `0600` `gateway-proxy-token` / `native-access.json` 接入，持久化状态位于 `/data/backup/plugins/<id>/state`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config`。默认卸载不删除任务状态或 `/nas/pool0` 用户下载文件；显式清理第一档配置时会连带清理上述 `state` 与 `engine-config`。若宿主机上仍存在受管下载引擎容器（`xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent`）或仍挂载 `/data/plugin/<id>/engine-config` 的容器，安装器将在清理前置校验与停服后复检阶段返回 `409 ENGINE_CONTAINER_EXISTS` 拒绝执行配置清理；当存在上述引擎产物但 Docker 不可用或检查失败时同样 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`，提示机主先在对应下载插件内卸载受管引擎容器。
+     从使用旧文件属主的版本升级时，先让进行中的下载结束。更新插件后，在各自下载工作台点击「重新部署受管容器」，新下载才会使用机主身份。重建保留引擎配置与会话；历史下载保留原属主。
    - `webdav` / `qbittorrent` / `115sync` / `aliyundrivesync`：程序版本文件仅清理 `current` 与 `releases/`，卸载同时移除本项目专属的服务和入口资源；完整保留各插件 `releaseRoot` 下的持久化配置/数据目录及用户数据池文件，并通过受管开机恢复机制在重启后自动还原已安装插件的易失 UI 目录。
 
 ## 部署前检查

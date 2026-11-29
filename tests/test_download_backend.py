@@ -700,18 +700,30 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual((ctx_sp.exception.code, ctx_sp.exception.status), ("INSUFFICIENT_DATA_SPACE", int(HTTPStatus.INSUFFICIENT_STORAGE)))
                     free_b[0] = 2 * 1024 * 1024 * 1024
 
-                    with mock.patch.object(mx, "_detect_host_data_owner_ids", return_value=(911, 911)):
+                    # The previous engine left private session files in its config mount.
+                    session_dir = mx_cfg / "sessions"
+                    session_dir.mkdir(parents=True)
+                    session = session_dir / "state"
+                    session.write_bytes(b"saved task")
+                    session.chmod(0o600)
+                    with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10002, 10001)) as owner:
                         self.assertTrue(mx.deploy_managed_engine()["ok"])
+                        owner.assert_called_once_with(data_dir)
                     mx_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
-                    for flag in ("--read-only", "127.0.0.1:8080:8080", "no-new-privileges:true", "ALL", f"{MANAGED_CONTAINER_LABEL_KEY}=true", f"{MANAGED_PROVIDER_LABEL_KEY}=motrix", f"{mx_cfg.as_posix()}:/data", "911:911"):
+                    for flag in ("--read-only", "127.0.0.1:8080:8080", "no-new-privileges:true", "ALL", f"{MANAGED_CONTAINER_LABEL_KEY}=true", f"{MANAGED_PROVIDER_LABEL_KEY}=motrix", f"{mx_cfg.as_posix()}:/data", "10002:10001"):
                         self.assertIn(flag, mx_run)
                     self.assertFalse(any("/bak" in tok for tok in mx_run))
+                    self.assertEqual(session.read_bytes(), b"saved task")
+                    if hasattr(os, "geteuid") and os.geteuid() == 0:
+                        for entry in (mx_cfg, session_dir, session):
+                            self.assertEqual((entry.stat().st_uid, entry.stat().st_gid), (10002, 10001))
+                        self.assertEqual(session.stat().st_mode & 0o777, 0o600)
 
                     cmd_log.clear()
-                    with mock.patch.object(qb, "_detect_host_data_owner_ids", return_value=(900, 10001)):
+                    with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10002, 10001)):
                         self.assertTrue(qb.deploy_managed_engine(mirror_prefix="docker.m.daocloud.io")["ok"])
                     qb_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
-                    for flag in ("--cap-drop", "CHOWN", "SETUID", "127.0.0.1:18088:18088", f"{data_dir.as_posix()}:/nas-data", "PUID=900", "PGID=10001", "UMASK=007"):
+                    for flag in ("--cap-drop", "CHOWN", "SETUID", "127.0.0.1:18088:18088", f"{data_dir.resolve().as_posix()}:/nas-data", "PUID=10002", "PGID=10001", "UMASK=007"):
                         self.assertIn(flag, qb_run)
 
                     creds_doc = json.loads((qb_state / "qbittorrent-webui-credentials.json").read_text(encoding="utf-8"))
@@ -720,9 +732,31 @@ class DownloadBackendTest(unittest.TestCase):
                     salt_b64, dk_b64 = pb_line[len("@ByteArray("):-1].split(":", 1)
                     self.assertEqual(base64.b64encode(hashlib.pbkdf2_hmac("sha512", creds_doc["password"].encode("utf-8"), base64.b64decode(salt_b64), 100000, dklen=64)).decode("ascii"), dk_b64)
 
+                with self.subTest("preserve_container_when_redeploy_cannot_prepare_config"):
+                    cname = "xiaomi-hub-qbittorrent"
+                    creds_file = qb_state / "qbittorrent-webui-credentials.json"
+                    original_creds = creds_file.read_bytes()
+                    creds_file.write_bytes(b"{")
+                    with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10003, 10001)):
+                        for was_running in (True, False):
+                            containers[cname]["State"]["Running"] = was_running
+                            cmd_log.clear()
+                            with self.assertRaises(SecurityBoundaryError) as failed:
+                                qb.deploy_managed_engine()
+                            self.assertEqual(failed.exception.code, "CORRUPTED_STATE_JSON")
+                            changes = [c[1] for c in cmd_log if c[1] in ("stop", "rm", "run", "start")]
+                            self.assertEqual(changes, ["stop", "start"] if was_running else [])
+                            self.assertEqual(containers[cname]["State"]["Running"], was_running)
+                        creds_file.write_bytes(original_creds)
+                        containers[cname]["State"]["Running"] = True
+                        cmd_log.clear()
+                        self.assertTrue(qb.deploy_managed_engine()["ok"])
+                        changes = [c[1] for c in cmd_log if c[1] in ("stop", "rm", "run", "start")]
+                        self.assertEqual(changes, ["stop", "rm", "run"])
+
                 with self.subTest("unknown_owner_fail_closed_and_unmanaged_container_protected"):
                     for b_inst in (qb, mx):
-                        with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch("hub.services.download_service.os.geteuid", create=True, return_value=0), mock.patch.object(b_inst, "_detect_host_data_owner_ids", return_value=None):
+                        with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=None):
                             with self.assertRaises(SecurityBoundaryError) as ctx_ow:
                                 b_inst.deploy_managed_engine()
                             self.assertEqual(ctx_ow.exception.code, "DATA_POOL_OWNER_UNKNOWN")
@@ -826,9 +860,10 @@ class DownloadBackendTest(unittest.TestCase):
                     qb._finish_engine_operation_success(op_id, {"ok": True})
                     self.assertEqual(save_spy.call_count, 2)
 
-                st1, b1 = _http_req(f"{base}/api/engine/deploy", post_h, {"image": "lscr.io/linuxserver/qbittorrent:latest", "waitTimeoutSec": 0.05})
+                with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10002, 10001)):
+                    st1, b1 = _http_req(f"{base}/api/engine/deploy", post_h, {"image": "lscr.io/linuxserver/qbittorrent:latest", "waitTimeoutSec": 0.05})
+                    self.assertTrue(pull_entered.wait(timeout=2.0))
                 self.assertEqual((st1, b1["accepted"], b1["operationStatus"]), (202, True, "running"))
-                self.assertTrue(pull_entered.wait(timeout=2.0))
 
                 with mock.patch.object(
                     dl_mod,

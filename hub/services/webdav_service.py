@@ -42,6 +42,7 @@ from ..security import (
     load_native_access_and_proxy_token,
     read_private_json,
     read_regular_file_bytes,
+    resolve_data_owner_ids,
     sigterm_shutdown_context,
 )
 
@@ -365,8 +366,14 @@ def _default_rclone_runner(
             "errors": "replace",
         }
         if download_data_root is not None and os.name == "posix":
-            # The SMB owner can read new files and traverse new directories via the pool group.
-            popen_kwargs.update(group=download_data_root.stat().st_gid, umask=0o007)
+            owner_ids = resolve_data_owner_ids(download_data_root)
+            if owner_ids is None:
+                return 1, "", "Cannot determine the NAS file owner for this download"
+            uid, gid = owner_ids
+            popen_kwargs.update(user=uid, group=gid, umask=0o007)
+            if os.geteuid() == 0:
+                # The owner's supplementary groups grant traversal through /nas/pool0.
+                popen_kwargs["extra_groups"] = os.getgrouplist(download_data_root.parent.name, gid)
         if active_procs_lock is not None:
             with active_procs_lock:
                 if stop_event is not None and stop_event.is_set():
