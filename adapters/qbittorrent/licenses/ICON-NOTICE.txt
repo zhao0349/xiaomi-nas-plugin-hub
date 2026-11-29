@@ -1,0 +1,9 @@
+qBittorrent application icon
+
+The 256 × 256 PNG is the original PNG frame stored in src/icons/qbittorrent.ico in qBittorrent 5.1.4 (release-5.1.4).
+Official file: https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent.ico
+Corresponding editable logo: qbittorrent-tray.svg, copied verbatim from https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent-tray.svg
+
+The upstream AUTHORS credits HVS (original raster proposal) and Atif Afzal (vectorization and modifications) and identifies the logo as GPL-2.0-or-later.
+https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/AUTHORS#L37-L39
+This distribution uses the GNU General Public License, version 3, as permitted by that license. Its full text is in COPYING.GPLv3.

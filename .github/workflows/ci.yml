@@ -25,17 +25,16 @@ jobs:
       - name: Check git whitespace and diff cleanliness
         run: git diff --check HEAD~1..HEAD || git diff --check
 
-      - name: Validate Markdown links and upstreams.lock.json
+      - name: Install build-time PNG verification dependency
+        run: python3 -m pip install Pillow
+
+      - name: Validate Markdown links
         run: |
           python3 - <<'PY'
-          import json, re
+          import re
           from pathlib import Path
 
           root = Path(".")
-          lock = json.loads((root / "upstreams.lock.json").read_text(encoding="utf-8"))
-          assert "minas_plugin" in lock["upstreams"]
-          assert "plugin_market" in lock["upstreams"]
-
           link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
           for md in sorted(root.rglob("*.md")):
               text = md.read_text(encoding="utf-8")
@@ -49,7 +48,7 @@ jobs:
                   resolved = (md.parent / path_part).resolve()
                   if not resolved.exists():
                       raise SystemExit(f"Broken relative link in {md}: {target} -> {resolved}")
-          print("All Markdown links and upstreams.lock.json verified.")
+          print("All Markdown links verified.")
           PY
 
       - name: Run unit tests
@@ -79,27 +78,11 @@ jobs:
       - name: Verify root-to-www-data Unix socket proxy group isolation
         run: sudo "$(which python3)" -X utf8 -m unittest discover -s tests -k unix_socket -v
 
-      - name: Offline Catalog Build & E2E Install/Restore/Uninstall against Locked Upstreams
+      - name: Offline Catalog Build & E2E Install/Restore/Uninstall
         run: |
-          MINAS_COMMIT=$(python3 -c 'import json; print(json.load(open("upstreams.lock.json"))["upstreams"]["minas_plugin"]["commit"])')
-          MARKET_COMMIT=$(python3 -c 'import json; print(json.load(open("upstreams.lock.json"))["upstreams"]["plugin_market"]["commit"])')
-          UPSTREAM_DIR="${RUNNER_TEMP}/minas_plugin"
-          MARKET_DIR="${RUNNER_TEMP}/plugin_market"
-          git init "${UPSTREAM_DIR}"
-          git -C "${UPSTREAM_DIR}" remote add origin https://github.com/lvmaple/minas_plugin.git
-          git -C "${UPSTREAM_DIR}" fetch --depth 1 origin "${MINAS_COMMIT}"
-          git -C "${UPSTREAM_DIR}" checkout FETCH_HEAD
-
-          git init "${MARKET_DIR}"
-          git -C "${MARKET_DIR}" remote add origin https://github.com/nijez/xiaomi-nas-plugin-market.git
-          git -C "${MARKET_DIR}" fetch --depth 1 origin "${MARKET_COMMIT}"
-          git -C "${MARKET_DIR}" checkout FETCH_HEAD
-
           WORK_DIR="${RUNNER_TEMP}/hub-e2e"
           mkdir -p "${WORK_DIR}"
           python3 scripts/build_catalog.py \
-            --minas-dir "${UPSTREAM_DIR}" \
-            --market-dir "${MARKET_DIR}" \
             --allow-missing-rclone \
             --signing-key "${WORK_DIR}/keys/signing.pem" \
             --create-key \
@@ -127,6 +110,7 @@ jobs:
             --json
           test -s "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem"
           test -x "${NAS_ROOT}/data/plugin/plugin-hub/current/scripts/deploy.sh"
+          cmp hub/web/icon.png "${NAS_ROOT}/data/plugin/www/icon/pluginhub.icon"
 
           cd "${NAS_ROOT}/data/plugin/plugin-hub/current"
           for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
@@ -137,6 +121,9 @@ jobs:
               --root "${NAS_ROOT}" \
               --no-system \
               install "${plugin}"
+            icon_name=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["manifest"]["paths"]["iconName"])' \
+              "${NAS_ROOT}/data/plugin/plugin-hub/state/${plugin}.json")
+            cmp "${WORK_DIR}/catalog/icons/${plugin}.png" "${NAS_ROOT}/data/plugin/www/icon/${icon_name}"
           done
 
           for release in xiaomi-device-manager dockerctl pcbackup motrix webdav qbittorrent 115-sync aliyundrive-sync; do

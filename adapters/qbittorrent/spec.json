@@ -1,24 +1,19 @@
 {
   "id": "qbittorrent",
   "name": "qB 下载",
-  "version": "0.1.0-rc3",
+  "version": "0.1.0-rc4",
   "category": "download",
   "summary": "通过已配置的 qBittorrent Web API 管理下载、暂停续传和限速",
-  "upstreamSource": "plugin_market",
-  "upstreamSubdir": "projects/xiaomi-qbittorrent-plugin",
   "pluginId": 11004,
   "port": 18122,
   "releaseRoot": "/data/plugin/qbittorrent",
   "uiKey": "qbittorrent",
-  "iconSource": "web/assets/qb.png",
+  "iconSource": "assets/qbittorrent.png",
   "iconName": "qbittorrent.icon",
-  "payloadSource": "adapter",
   "runtime": {
+    "licenses": "licenses",
     "runtime/server.py": "server.py",
     "ui": "ui"
-  },
-  "upstreamRuntime": {
-    "licenses": "licenses"
   },
   "vendorModules": [
     "hub/security.py",
@@ -33,7 +28,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/qbittorrent.icon?v=0.1.0-rc3",
+    "icon": "/icon/qbittorrent.icon?v=0.1.0-rc4",
     "frontend": {
       "title": "qB 下载",
       "desc": "下载任务管理",

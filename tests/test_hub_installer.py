@@ -36,6 +36,7 @@ from hub.server import HubWebServer
 from hub.signing import (
     SignatureError,
     ensure_signing_key,
+    sha256_digest,
     validate_rel_posix_path,
     extract_verified_bundle,
 )
@@ -44,8 +45,6 @@ from scripts.verify_release import FORBIDDEN_NAMES, VerificationError, verify_re
 from tests._helpers import (
     REPO_ROOT,
     build_sample_catalog,
-    create_fake_market_checkout,
-    create_fake_minas_checkout,
     json_request,
 )
 
@@ -62,8 +61,6 @@ M5C_PLUGIN_IDS = (
 
 class HubInstallerTest(unittest.TestCase):
     _shared_tmp: tempfile.TemporaryDirectory[str]
-    _minas_dir: Path
-    _market_dir: Path
     _full_catalog_dir: Path
     _full_pub_key: Path
     _signing_key: Path
@@ -72,17 +69,13 @@ class HubInstallerTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._shared_tmp = tempfile.TemporaryDirectory()
         base = Path(cls._shared_tmp.name)
-        cls._minas_dir = create_fake_minas_checkout(base)
-        cls._market_dir = create_fake_market_checkout(base)
         cls._signing_key = base / "keys" / "signing.pem"
         cls._full_catalog_dir = base / "full-catalog"
         build_catalog(
-            minas_dir=cls._minas_dir,
-            market_dir=cls._market_dir,
             output_dir=cls._full_catalog_dir,
             signing_key=cls._signing_key,
             create_key=True,
-            allow_unverified_source=True,
+            allow_missing_rclone=True,
         )
         cls._full_pub_key = cls._full_catalog_dir / "repository-public.pem"
 
@@ -249,19 +242,25 @@ class HubInstallerTest(unittest.TestCase):
     def test_webdav_rclone_binary_verification_and_packaging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            market_rclone = create_fake_market_checkout(work / "mkt-rc")
             rc_cat = work / "rc-cat"
             rc_key = work / "keys" / "rc.pem"
             ensure_signing_key(rc_key, rc_cat / "repository-public.pem", create=True)
-            webdav_adapter = REPO_ROOT / "adapters" / "webdav"
-            with self.assertRaisesRegex(RuntimeError, "Missing verified Linux ARM64 rclone binary"):
-                build_plugin_bundle(adapter_dir=webdav_adapter, upstream_root=market_rclone, catalog_dir=rc_cat, signing_key=rc_key, allow_unverified_source=False, allow_missing_rclone=False)
-            rclone_bin = market_rclone / "projects/xiaomi-webdav-plugin/bin/rclone"
-            rclone_bin.parent.mkdir(parents=True, exist_ok=True)
+            webdav_adapter = work / "webdav"
+            shutil.copytree(REPO_ROOT / "adapters" / "webdav", webdav_adapter)
+            bundle_args = dict(adapter_dir=webdav_adapter, catalog_dir=rc_cat, signing_key=rc_key)
+            rclone_bin = work / "rclone"
+            with self.assertRaisesRegex(RuntimeError, "rclone"):
+                build_plugin_bundle(**bundle_args, rclone_bin=rclone_bin)
             rclone_bin.write_bytes(b"\x7fELF" + b"\x00" * 32)
             with self.assertRaisesRegex(RuntimeError, "rclone binary SHA-256 mismatch"):
-                build_plugin_bundle(adapter_dir=webdav_adapter, upstream_root=market_rclone, catalog_dir=rc_cat, signing_key=rc_key, allow_unverified_source=False, allow_missing_rclone=False)
-            pkg_rc = build_plugin_bundle(adapter_dir=webdav_adapter, upstream_root=market_rclone, catalog_dir=rc_cat, signing_key=rc_key, allow_unverified_source=True)
+                build_plugin_bundle(**bundle_args, rclone_bin=rclone_bin, allow_missing_rclone=True)
+
+            # Exercise a matching pin and executable packaging with a test-only adapter.
+            spec_path = webdav_adapter / "spec.json"
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            spec["rcloneBinary"]["sha256"] = sha256_digest(rclone_bin)
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            pkg_rc = build_plugin_bundle(**bundle_args, rclone_bin=rclone_bin)
             with zipfile.ZipFile(rc_cat / pkg_rc["bundle"]) as zf:
                 self.assertEqual((zf.getinfo("runtime/bin/rclone").external_attr >> 16) & 0o777, 0o755)
 
@@ -272,16 +271,16 @@ class HubInstallerTest(unittest.TestCase):
             out_dir.mkdir()
             (out_dir / "README.txt").write_text("keep me", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Signing private key must reside outside"):
-                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=out_dir / "k.pem", create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager"])
+                build_catalog(output_dir=out_dir, signing_key=out_dir / "k.pem", create_key=True, plugin_ids=["devicemanager"])
             ext_key = work / "keys" / "ops.pem"
             with self.assertRaisesRegex(RuntimeError, "non-catalog entries"):
-                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager"])
+                build_catalog(output_dir=out_dir, signing_key=ext_key, create_key=True, plugin_ids=["devicemanager"])
             self.assertEqual((out_dir / "README.txt").read_text(encoding="utf-8"), "keep me")
             shutil.rmtree(out_dir)
 
-            build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager", "dockerctl"])
+            build_catalog(output_dir=out_dir, signing_key=ext_key, create_key=True, plugin_ids=["devicemanager", "dockerctl"])
             self.assertTrue(any((out_dir / "bundles").glob("dockerctl-*.bundle.zip")))
-            build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=True, plugin_ids=["devicemanager"])
+            build_catalog(output_dir=out_dir, signing_key=ext_key, plugin_ids=["devicemanager"])
             self.assertFalse(any((out_dir / "bundles").glob("dockerctl-*.bundle.zip")))
 
             backup_dir = out_dir.parent / f".{out_dir.name}.catalog-backup"
@@ -294,21 +293,21 @@ class HubInstallerTest(unittest.TestCase):
                 real_rename(src, dst)
             with patch("scripts.build_catalog.os.rename", side_effect=_ctrl_c):
                 with self.assertRaises(KeyboardInterrupt):
-                    build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=True, plugin_ids=["devicemanager", "dockerctl"])
+                    build_catalog(output_dir=out_dir, signing_key=ext_key, plugin_ids=["devicemanager", "dockerctl"])
             self.assertFalse(backup_dir.exists())
             verify_release_catalog(out_dir, repo_root=None)
 
-            # SIGKILL orphan recovery before upstream check & ambiguous recovery refusal
+            # SIGKILL orphan recovery precedes checking the next requested plugin.
             real_rename(out_dir, backup_dir)
             out_dir.mkdir()
-            with self.assertRaises(RuntimeError):
-                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=False, plugin_ids=["devicemanager"])
+            with self.assertRaisesRegex(RuntimeError, "Unknown plugin"):
+                build_catalog(output_dir=out_dir, signing_key=ext_key, plugin_ids=["unknown"])
             self.assertFalse(backup_dir.exists())
             real_rename(out_dir, backup_dir)
             out_dir.mkdir()
             (out_dir / "catalog.json").write_text('{"corrupt":true}', encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Ambiguous catalog recovery state"):
-                build_catalog(minas_dir=self._minas_dir, output_dir=out_dir, signing_key=ext_key, allow_unverified_source=True, plugin_ids=["devicemanager"])
+                build_catalog(output_dir=out_dir, signing_key=ext_key, plugin_ids=["devicemanager"])
             self.assertTrue(backup_dir.is_dir())
             verify_release_catalog(backup_dir, repo_root=None)
 
@@ -953,11 +952,12 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual((res_pin["nativeProjected"], res_pin["nativeProjectionKey"]), (True, "xmhubdockerctl"))
                 proj_doc = json.loads(inst.native_projections_file.read_text(encoding="utf-8"))
                 self.assertIn("xmhubdockerctl", proj_doc)
-                self.assertEqual(proj_doc["xmhubdockerctl"]["icon"], "/icon/dockerctl.icon")
+                self.assertEqual(proj_doc["xmhubdockerctl"]["icon"], f"/icon/dockerctl.icon?v={dk_pkg['version']}")
 
                 # Upgrade an already pinned installation that still has the old public key.
                 old_descriptor = proj_doc["xmhubdockerctl"]
                 old_descriptor["info"]["plugin"] = "xmhub_dockerctl"
+                old_descriptor["icon"] = "/icon/dockerctl.icon"
                 inst.native_projections_file.write_text(json.dumps({"xmhub_dockerctl": old_descriptor}), encoding="utf-8")
                 inst.install("dockerctl", clean_mode="none")
                 dk_after_upg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
@@ -965,6 +965,7 @@ class HubInstallerTest(unittest.TestCase):
                 upgraded = json.loads(inst.native_projections_file.read_text(encoding="utf-8"))
                 self.assertEqual(set(upgraded), {"xmhubdockerctl"})
                 self.assertEqual(upgraded["xmhubdockerctl"]["info"]["id"], old_descriptor["info"]["id"])
+                self.assertEqual(upgraded["xmhubdockerctl"]["icon"], f"/icon/dockerctl.icon?v={dk_after_upg['version']}")
 
                 # Simulate reboot icon loss and restore_managed regeneration
                 icon_file = nas_root / "data/plugin/www/icon/dockerctl.icon"

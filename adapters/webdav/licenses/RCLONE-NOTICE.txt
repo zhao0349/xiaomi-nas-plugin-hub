@@ -1,0 +1,9 @@
+The WebDAV plugin distributes the unmodified Linux ARM64 executable from rclone v1.75.0.
+Official release: https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip
+Archive checksums: https://downloads.rclone.org/v1.75.0/SHA256SUMS
+Source tree: https://github.com/rclone/rclone/tree/9ee9d0a0cafd5e5fe3b271d2280b090ab6e64048
+
+The following license files are copied from that revision:
+  COPYING.rclone     rclone, MIT (COPYING)
+  LICENSE.cjnaz      bisync, MIT (cmd/bisync/LICENSE.cjnaz)
+  LICENSE.anacrolix  DLNA, BSD-3-Clause (cmd/serve/dlna/LICENSE.anacrolix)

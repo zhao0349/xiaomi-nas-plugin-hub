@@ -1,18 +1,15 @@
 {
   "id": "dockerctl",
   "name": "Docker 控制台",
-  "version": "1.0.0-hub.3",
+  "version": "1.0.0-hub.4",
   "category": "container",
   "summary": "管理容器与镜像，查看运行日志并部署 Compose 项目",
-  "upstreamSource": "minas_plugin",
-  "upstreamSubdir": "xiaomi-nas-plugin-dockerctl",
   "pluginId": 97,
   "port": 9302,
   "releaseRoot": "/data/plugin/dockerctl",
   "uiKey": "dockerctl",
-  "iconSource": "src/ui/icon.png",
+  "iconSource": "assets/dockerctl.png",
   "iconName": "dockerctl.icon",
-  "payloadSource": "adapter",
   "runtime": {
     "runtime/server.py": "server.py",
     "ui": "ui"
@@ -30,13 +27,13 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/dockerctl.icon?v=1.0.0-hub.3",
+    "icon": "/icon/dockerctl.icon?v=1.0.0-hub.4",
     "progress": "100",
     "upgrade": false,
     "frontend": {
       "title": "Docker 控制台",
       "desc": "管理容器与镜像，查看运行日志并部署 Compose 项目",
-      "icon": "/dockerctl.icon",
+      "icon": "/dockerctl.icon?v=1.0.0-hub.4",
       "type": "url",
       "dev_type": [1, 2, 3, 4],
       "url": [

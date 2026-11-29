@@ -97,132 +97,6 @@ def json_request(
         return code, body, hdrs
 
 
-def create_fake_minas_checkout(base: Path) -> Path:
-    """Create a minimal fake minas_plugin checkout covering dockerctl, pcbackup, and motrix."""
-    minas = base / "minas-fixture"
-
-    dockerctl = minas / "xiaomi-nas-plugin-dockerctl"
-    (dockerctl / "src" / "files").mkdir(parents=True, exist_ok=True)
-    (dockerctl / "src" / "ui").mkdir(parents=True, exist_ok=True)
-    (dockerctl / "scripts").mkdir(parents=True, exist_ok=True)
-    (dockerctl / "src" / "files" / "httpd.py").write_text("#!/usr/bin/env python3\n# dockerctl\n", encoding="utf-8")
-    (dockerctl / "src" / "files" / "server.sh").write_text("#!/bin/sh\necho dockerctl\n", encoding="utf-8")
-    (dockerctl / "scripts" / "skopeo-container").write_text("#!/bin/sh\necho skopeo\n", encoding="utf-8")
-    (dockerctl / "src" / "ui" / "index.html").write_text("<html>dockerctl</html>\n", encoding="utf-8")
-    (dockerctl / "src" / "ui" / "app.js").write_text("console.log('dockerctl');\n", encoding="utf-8")
-    (dockerctl / "src" / "ui" / "style.css").write_text("body{}\n", encoding="utf-8")
-    (dockerctl / "src" / "ui" / "config").write_text("{}\n", encoding="utf-8")
-    (dockerctl / "src" / "ui" / "dockerctl.cgi").write_text("#!/bin/sh\necho cgi\n", encoding="utf-8")
-    (dockerctl / "src" / "ui" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-
-    pcbackup = minas / "xiaomi-nas-plugin-pcbackup"
-    (pcbackup / "src" / "files").mkdir(parents=True, exist_ok=True)
-    (pcbackup / "src" / "ui").mkdir(parents=True, exist_ok=True)
-    (pcbackup / "src" / "files" / "httpd.py").write_text("#!/usr/bin/env python3\n# pcbackup\n", encoding="utf-8")
-    (pcbackup / "src" / "files" / "server.sh").write_text("#!/bin/sh\necho pcbackup\n", encoding="utf-8")
-    (pcbackup / "src" / "ui" / "index.html").write_text("<html>pcbackup</html>\n", encoding="utf-8")
-    (pcbackup / "src" / "ui" / "app.js").write_text("console.log('pcbackup');\n", encoding="utf-8")
-    (pcbackup / "src" / "ui" / "style.css").write_text("body{}\n", encoding="utf-8")
-    (pcbackup / "src" / "ui" / "config").write_text('{"name":"pcbackup"}\n', encoding="utf-8")
-    (pcbackup / "src" / "ui" / "pcbackup.cgi").write_text("#!/bin/sh\necho cgi\n", encoding="utf-8")
-    (pcbackup / "src" / "ui" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-
-    motrix = minas / "xiaomi-nas-plugin-motrix"
-    (motrix / "src" / "files").mkdir(parents=True, exist_ok=True)
-    (motrix / "src" / "ui" / "assets").mkdir(parents=True, exist_ok=True)
-    (motrix / "deploy").mkdir(parents=True, exist_ok=True)
-    (motrix / "scripts").mkdir(parents=True, exist_ok=True)
-    (motrix / "licenses").mkdir(parents=True, exist_ok=True)
-    (motrix / "src" / "files" / "web_proxy.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (motrix / "deploy" / "ensure-egress.sh").write_text("#!/bin/sh\necho egress\n", encoding="utf-8")
-    (motrix / "deploy" / "patch-web-assets.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (motrix / "scripts" / "control").write_text("#!/bin/sh\necho control\n", encoding="utf-8")
-    (motrix / "licenses" / "LICENSE").write_text("MIT\n", encoding="utf-8")
-    (motrix / "src" / "ui" / "index.html").write_text("<html><body>motrix</body></html>\n", encoding="utf-8")
-    (motrix / "src" / "ui" / "assets" / "window-chrome-CZCTzY6z.js").write_text("console.log('motrix');\n", encoding="utf-8")
-    (motrix / "src" / "ui" / "config").write_text('{"title":"Motrix 下载"}\n', encoding="utf-8")
-    (motrix / "src" / "ui" / "motrix.cgi").write_text("#!/bin/sh\necho cgi\n", encoding="utf-8")
-    (motrix / "src" / "ui" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    return minas
-
-
-def create_fake_market_checkout(base: Path) -> Path:
-    """Create a minimal fake xiaomi-nas-plugin-market checkout covering webdav, qbittorrent, 115sync, and aliyundrivesync."""
-    market = base / "market-fixture"
-
-    webdav = market / "projects" / "xiaomi-webdav-plugin"
-    for rel in ("vendor", "scripts", "web/assets", "licenses", "deploy"):
-        (webdav / rel).mkdir(parents=True, exist_ok=True)
-    for fname in ("server.py", "engine.py", "access.py", "multi_dav.py", "compatibility.py"):
-        (webdav / fname).write_text(f"#!/usr/bin/env python3\n# {fname}\n", encoding="utf-8")
-    (webdav / "vendor" / "wsgidav.py").write_text("# vendor\n", encoding="utf-8")
-    (webdav / "vendor-integrity.json").write_text("{}\n", encoding="utf-8")
-    (webdav / "scripts" / "check_after_upgrade.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (webdav / "requirements-dav.txt").write_text("wsgidav==4.3.5\n", encoding="utf-8")
-    (webdav / "web" / "index.html").write_text("<html>webdav</html>\n", encoding="utf-8")
-    (webdav / "web" / "assets" / "webdav.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (webdav / "licenses" / "RCLONE-COPYING").write_text("MIT\n", encoding="utf-8")
-    (webdav / "README.md").write_text("# webdav\n", encoding="utf-8")
-    (webdav / "deploy" / "xiaomi-webdav.service").write_text(
-        "[Unit]\nDescription=Xiaomi WebDAV\n[Service]\nEnvironment=NAS_USER_ID=__NAS_USER_ID__\nExecStart=/usr/bin/python3 /data/plugin/webdav/current/server.py\n",
-        encoding="utf-8",
-    )
-    (webdav / "deploy" / "xiaomi-webdav.nginx.conf").write_text(
-        "location ~ ^/plugin/[^/]+/webdav/(.*)$ {\n    proxy_pass http://127.0.0.1:18120/$1$is_args$args;\n}\n",
-        encoding="utf-8",
-    )
-
-    qb = market / "projects" / "xiaomi-qbittorrent-plugin"
-    for rel in ("web/assets", "licenses", "deploy"):
-        (qb / rel).mkdir(parents=True, exist_ok=True)
-    (qb / "server.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (qb / "engine.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (qb / "web" / "index.html").write_text("<html>qbittorrent</html>\n", encoding="utf-8")
-    (qb / "web" / "assets" / "qb.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (qb / "licenses" / "QBITTORRENT-COPYING").write_text("GPL-2.0\n", encoding="utf-8")
-    (qb / "README.md").write_text("# qb\n", encoding="utf-8")
-    (qb / "deploy" / "xiaomi-qbittorrent.service").write_text(
-        "[Unit]\nDescription=Xiaomi qBittorrent\n[Service]\nEnvironment=NAS_USER_ID=__NAS_USER_ID__\nExecStart=/usr/bin/python3 /data/plugin/qbittorrent/current/server.py\n",
-        encoding="utf-8",
-    )
-    (qb / "deploy" / "xiaomi-qbittorrent.nginx.conf").write_text(
-        "location ~ ^/plugin/[^/]+/qbittorrent/(.*)$ {\n    proxy_pass http://127.0.0.1:18122/$1$is_args$args;\n}\n",
-        encoding="utf-8",
-    )
-
-    sync115 = market / "projects" / "xiaomi-115-sync-plugin"
-    for rel in ("web/assets", "deploy"):
-        (sync115 / rel).mkdir(parents=True, exist_ok=True)
-    (sync115 / "server.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (sync115 / "requirements.txt").write_text("requests>=2.31.0\n", encoding="utf-8")
-    (sync115 / "web" / "index.html").write_text("<html>115sync</html>\n", encoding="utf-8")
-    (sync115 / "web" / "assets" / "115-sync-icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (sync115 / "deploy" / "xiaomi-115-sync.service").write_text(
-        "[Unit]\nDescription=Xiaomi 115 Sync\n[Service]\nExecStart=/usr/bin/python3 /data/plugin/115-sync/current/server.py\n",
-        encoding="utf-8",
-    )
-    (sync115 / "deploy" / "xiaomi-115-sync.nginx.conf").write_text(
-        "location ~ ^/plugin/[^/]+/115sync/(.*)$ {\n    alias /home/__NAS_USER_ID__/plugin/115sync/src/ui/$1;\n}\n",
-        encoding="utf-8",
-    )
-
-    aliyun = market / "projects" / "xiaomi-aliyundrive-sync-plugin"
-    for rel in ("web/assets", "deploy"):
-        (aliyun / rel).mkdir(parents=True, exist_ok=True)
-    (aliyun / "server.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (aliyun / "web" / "index.html").write_text("<html>aliyundrivesync</html>\n", encoding="utf-8")
-    (aliyun / "web" / "assets" / "aliyundrive-icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (aliyun / "deploy" / "xiaomi-aliyundrive-sync.service").write_text(
-        "[Unit]\nDescription=Xiaomi Aliyun Drive Sync\n[Service]\nExecStart=/usr/bin/python3 /data/plugin/aliyundrive-sync/current/server.py\n",
-        encoding="utf-8",
-    )
-    (aliyun / "deploy" / "xiaomi-aliyundrive-sync.nginx.conf").write_text(
-        "location ~ ^/plugin/[^/]+/aliyundrivesync/(.*)$ {\n    alias /home/__NAS_USER_ID__/plugin/aliyundrivesync/src/ui/$1;\n}\n",
-        encoding="utf-8",
-    )
-    return market
-
-
 def build_sample_catalog(
     work_dir: Path,
     plugin_id: str = "demoapp",
@@ -242,7 +116,8 @@ def build_sample_catalog(
     (src_bundle / "config").mkdir(parents=True, exist_ok=True)
     (src_bundle / "runtime" / "server.py").write_text(f"# {plugin_id} {version}\n", encoding="utf-8")
     (src_bundle / "ui" / "index.html").write_text(f"<h1>{plugin_id} {version}</h1>\n", encoding="utf-8")
-    (src_bundle / "icon").write_bytes(b"\x89PNG\r\n\x1a\n")
+    icon_bytes = (REPO_ROOT / "adapters/devicemanager/assets/devicemanager.png").read_bytes()
+    (src_bundle / "icon").write_bytes(icon_bytes)
     service_name = f"xiaomi-{plugin_id}.service"
     nginx_name = f"xiaomi-{plugin_id}.conf"
     (src_bundle / "config" / service_name).write_text("[Service]\nEnvironment=NAS_USER=__NAS_USER_ID__\n", encoding="utf-8")
@@ -271,7 +146,7 @@ def build_sample_catalog(
     sig_file = catalog_dir / sig_rel
     icon_file = catalog_dir / icon_rel
     icon_file.parent.mkdir(parents=True, exist_ok=True)
-    icon_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+    icon_file.write_bytes(icon_bytes)
     pack_deterministic_zip(src_bundle, bundle_file)
     sign_detached(bundle_file, key_path, sig_file)
 

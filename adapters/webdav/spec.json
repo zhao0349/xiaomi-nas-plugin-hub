@@ -1,29 +1,25 @@
 {
   "id": "webdav",
   "name": "WebDAV 文件桥",
-  "version": "0.2.0-rc7",
+  "version": "0.2.0-rc8",
   "category": "files",
   "summary": "管理远程 WebDAV 连接、文件传输和定时备份",
-  "upstreamSource": "plugin_market",
-  "upstreamSubdir": "projects/xiaomi-webdav-plugin",
   "pluginId": 11003,
   "port": 18120,
   "releaseRoot": "/data/plugin/webdav",
   "uiKey": "webdav",
-  "iconSource": "web/assets/webdav.png",
+  "iconSource": "assets/webdav.png",
   "iconName": "webdav-file-bridge.icon",
   "rcloneBinary": {
+    "version": "v1.75.0",
+    "archiveSha256": "d0ad88ba4c8e285b7c9efa591e0ab643280a91741e13c27f3a9c0957ccfa5203",
     "path": "bin/rclone",
     "sha256": "a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a"
   },
-  "payloadSource": "adapter",
   "runtime": {
+    "licenses": "licenses",
     "runtime/server.py": "server.py",
     "ui": "ui"
-  },
-  "upstreamRuntime": {
-    "licenses": "licenses",
-    "bin/rclone": "bin/rclone"
   },
   "vendorModules": [
     "hub/security.py",
@@ -37,7 +33,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/webdav-file-bridge.icon?v=0.2.0-rc7",
+    "icon": "/icon/webdav-file-bridge.icon?v=0.2.0-rc8",
     "frontend": {
       "title": "WebDAV 文件桥",
       "desc": "文件共享与备份",

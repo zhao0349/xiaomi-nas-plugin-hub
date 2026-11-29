@@ -64,7 +64,7 @@
 - [`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)：小米 NAS 固件特性、存储池权限及实机运行时约束。
 - [`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)：小米官方客户端原生入口适配说明。
 - [`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md) / [`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)：前端技术栈、构建规范与界面交互设计。
-- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) / [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)：部署、打包发行、恢复机制与上游依赖说明（锁文件见 [`upstreams.lock.json`](upstreams.lock.json)）。
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) / [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)：八款插件的签名打包、部署与恢复，以及图标和 rclone 的来源与许可。[历史参考仓库与素材记录](upstreams.lock.json)
 - [`docs/VALIDATION.md`](docs/VALIDATION.md)：测试策略、构建门禁与验收方式。
 
 ### 3. 插件专项文档

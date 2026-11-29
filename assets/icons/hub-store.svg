@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <title>Plugin market</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".83" y2="1">
+      <stop stop-color="#78d6e5"/><stop offset=".52" stop-color="#3586cf"/><stop offset="1" stop-color="#4543a2"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".24" cy="0" r=".94">
+      <stop stop-color="white" stop-opacity=".2"/><stop offset=".78" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="face" x2=".55" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".55" stop-color="#ffffff"/><stop offset="1" stop-color="#bedffa"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".6" y2="1">
+      <stop stop-color="#58b0dc"/><stop offset="1" stop-color="#1f467e"/>
+    </linearGradient>
+    <filter id="lift" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.4" flood-color="#1f467e" flood-opacity=".42"/>
+    </filter>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#tile)"/>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#light)"/>
+  <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
+  <g filter="url(#lift)">
+    <path d="M46 51v-9c0-12 7-20 18-20s18 8 18 20v9" fill="none" stroke="#225889" stroke-width="8"/>
+    <path d="M49 48v-7c0-10 6-16 15-16s15 6 15 16v7" fill="none" stroke="#f3feff" stroke-width="5"/>
+    <path d="M31 46q0-4 5-4h55l6 7 4 43q1 11-10 13l-51 1q-10-1-11-10z" fill="url(#edge)"/>
+    <path d="M32 45q0-3 4-3h48q4 0 5 5l4 45q1 8-7 9H38q-9 0-9-9z" fill="url(#face)"/>
+    <path d="M35 43h49" stroke="#fff" stroke-opacity=".82" stroke-linecap="round" stroke-width="2"/>
+    <g transform="translate(60 72)" stroke-linejoin="round">
+      <path d="M0-17 17-8 0 1-17-8z" fill="#41bbda"/>
+      <path d="m-17-6 16 8v17l-14-8q-2-1-2-4z" fill="#288bc3"/>
+      <path d="M17-6 1 2v17l14-8q2-1 2-4z" fill="#4661af"/>
+    </g>
+  </g>
+</svg>

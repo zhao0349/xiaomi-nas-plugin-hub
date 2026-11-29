@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <title>Cloud document backup</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".83" y2="1">
+      <stop stop-color="#ffbd9f"/><stop offset=".52" stop-color="#d77b79"/><stop offset="1" stop-color="#a34c70"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".24" cy="0" r=".94">
+      <stop stop-color="white" stop-opacity=".2"/><stop offset=".78" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="face" x2=".55" y2="1">
+      <stop stop-color="#fffaf3"/><stop offset=".55" stop-color="#fffaf3"/><stop offset="1" stop-color="#ffdbc9"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".6" y2="1">
+      <stop stop-color="#eba8ad"/><stop offset="1" stop-color="#b66773"/>
+    </linearGradient>
+    <filter id="lift" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.4" flood-color="#b66773" flood-opacity=".42"/>
+    </filter>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#tile)"/>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#light)"/>
+  <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
+  <g filter="url(#lift)">
+    <g transform="rotate(-13 57 65)"><rect x="31" y="30" width="49" height="66" rx="7" fill="#bc6575"/><rect x="30" y="27" width="49" height="66" rx="7" fill="#f6c3bb"/></g>
+    <path d="M48 28q0-6 6-6h24l15 15v44q0 7-7 7H54q-6 0-6-6z" fill="url(#face)"/>
+    <path d="M77 22v10q0 6 6 6h10z" fill="#dfa39c"/>
+    <path d="M57 47h24m-24 8h17" stroke="#d09390" stroke-width="3.4" stroke-linecap="round"/>
+    <path d="M55 101c-8 0-13-5-13-12 0-8 6-13 13-13 3-8 10-13 18-13 10 0 17 6 19 14 7 0 13 5 13 12s-5 12-12 12z" fill="url(#edge)"/>
+    <path d="M55 98c-8 0-13-5-13-12 0-8 6-13 13-13 3-8 10-13 18-13 10 0 17 6 19 14 7 0 13 5 13 12s-5 12-12 12z" fill="#fff1df"/>
+    <path d="M74 88V72m-7 7 7-7 7 7" fill="none" stroke="#bb6b73" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -1,7 +1,32 @@
 {
-  "schemaVersion": 1,
-  "verifiedAt": "2026-11-06",
-  "upstreams": {
+  "schemaVersion": 2,
+  "releaseAssets": {
+    "qbittorrentIcon": {
+      "version": "5.1.4",
+      "source": "https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent.ico",
+      "sourceSha256": "c5c6da117b4319f378fc2523b6b6299048db5ec7783097b5629cd61ba516d833",
+      "pngSha256": "55cf4958d0ce42177ce3eeebeeb77a7ef996c1252f90b77f05abaf4d6c8b0929",
+      "license": "GPL-2.0-or-later (distributed under GPL-3.0)",
+      "notice": "adapters/qbittorrent/licenses/ICON-NOTICE.txt"
+    },
+    "motrixIcon": {
+      "version": "1.8.19",
+      "source": "https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/build/256x256.png",
+      "sourceSha256": "009f98d7782f6c75c3a02205006ccc87b7e0c8f8f864d7d14135c65e9304a066",
+      "pngSha256": "fd69fcffb30cb1400572dfaea4f45802405b3bc1169ffb446cc0ea77bf5bcb05",
+      "license": "MIT",
+      "notice": "adapters/motrix/licenses/ICON-NOTICE.txt"
+    },
+    "rclone": {
+      "source": "https://github.com/rclone/rclone/tree/9ee9d0a0cafd5e5fe3b271d2280b090ab6e64048",
+      "distribution": "https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip",
+      "binaryPin": "adapters/webdav/spec.json#rcloneBinary",
+      "license": "MIT",
+      "notices": "adapters/webdav/licenses"
+    }
+  },
+  "historicalSurveyDate": "2026-11-06",
+  "historicalReferences": {
     "minas_plugin": {
       "repository": "https://github.com/lvmaple/minas_plugin.git",
       "commit": "3f53223f5325742cc48876ffd1f786c066e5603d",

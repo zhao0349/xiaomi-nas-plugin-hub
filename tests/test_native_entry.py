@@ -37,7 +37,7 @@ from hub.security import load_native_access_and_proxy_token, load_or_create_plug
 from hub.server import HubRequestHandler, HubWebServer
 from scripts.build_catalog import build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
-from tests._helpers import REPO_ROOT, build_sample_catalog, create_fake_minas_checkout, json_request
+from tests._helpers import REPO_ROOT, build_sample_catalog, json_request
 
 
 def _write_bridge_state(
@@ -91,6 +91,7 @@ class NativeEntryTest(unittest.TestCase):
             runtime = base / "current"
             entry = json.loads((base / "native-entry.json").read_text(encoding="utf-8"))
             self.assertEqual(entry["info"]["plugin"], "pluginhub")
+            self.assertEqual(entry["icon"], "/icon/pluginhub.icon?v=2")
             self.assertEqual(entry["frontend"]["url"][0]["url"], "/index.html#/")
             self.assertEqual(json.loads((runtime / "hub/web/config").read_text(encoding="utf-8")), entry["frontend"])
             self.assertEqual(json.loads((base / "native-access.json").read_text(encoding="utf-8")), {"user_id": "u10001", "allowed_users": ["u10001"]})
@@ -468,7 +469,7 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(conn.call_args.kwargs["socket_path"], "/run/xiaomi-dockerctl/http.sock")
 
                 desc = build_plugin_projection_descriptor({"id": "dockerctl", "name": "Docker 控制台", "version": "1.0.0-hub.2", "port": 9302, "paths": {"iconName": "dockerctl.icon"}})
-                self.assertEqual((desc["info"]["plugin"], desc["info"]["id"], desc["icon"]), ("xmhubdockerctl", 11102, "/icon/dockerctl.icon"))
+                self.assertEqual((desc["info"]["plugin"], desc["info"]["id"], desc["icon"]), ("xmhubdockerctl", 11102, "/icon/dockerctl.icon?v=1.0.0-hub.2"))
                 lua_src = (REPO_ROOT / "adapters" / "hub-store" / "native-read.lua").read_text(encoding="utf-8")
                 self.assertIn("native-projections.json", lua_src)
                 self.assertIn("managed_entries", lua_src)
@@ -656,10 +657,9 @@ class NativeEntryTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            minas = create_fake_minas_checkout(work / "minas")
             cat_dir = work / "catalog"
             signing_key = work / "keys" / "repo.pem"
-            build_catalog(minas_dir=minas, output_dir=cat_dir, signing_key=signing_key, create_key=True, allow_unverified_source=True, plugin_ids=["devicemanager"])
+            build_catalog(output_dir=cat_dir, signing_key=signing_key, create_key=True, plugin_ids=["devicemanager"])
             self.assertTrue(verify_release_catalog(cat_dir, repo_root=None)["ok"])
 
             nas_root = work / "nas-root"
@@ -707,22 +707,12 @@ class NativeEntryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             signing_key = work / "keys" / "repo.pem"
-            adapter_copy = work / "dockerctl-vendored"
+            adapters_v = work / "adapters_v"
+            adapter_copy = adapters_v / "dockerctl"
             shutil.copytree(REPO_ROOT / "adapters" / "dockerctl", adapter_copy)
             spec = json.loads((adapter_copy / "spec.json").read_text(encoding="utf-8"))
-            spec.update({
-                "upstreamSource": "local",
-                "upstreamSubdir": "dockerctl",
-                "runtime": {"runtime/server.py": "server.py", "ui": "ui"},
-                "ui": "ui",
-                "iconSource": "xiaomi-dockerctl.conf",
-                "vendorModules": ["hub/security.py", "hub/operations.py", "hub/services/dockerctl_service.py"],
-            })
-            (adapter_copy / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
-            adapters_v = work / "adapters_v"
-            shutil.copytree(adapter_copy, adapters_v / "dockerctl")
             v_cat = work / "vcat"
-            v_info = build_catalog(minas_dir=work, output_dir=v_cat, signing_key=signing_key, create_key=True, allow_unverified_source=True, adapters_root=adapters_v, plugin_ids=["dockerctl"])
+            v_info = build_catalog(output_dir=v_cat, signing_key=signing_key, create_key=True, adapters_root=adapters_v, plugin_ids=["dockerctl"])
             self.assertTrue(verify_release_catalog(v_cat, repo_root=None)["ok"])
             extract_v = work / "extracted-v"
             with zipfile.ZipFile(v_cat / v_info["catalog"]["packages"][0]["bundle"]) as zf:
@@ -733,7 +723,7 @@ class NativeEntryTest(unittest.TestCase):
             # verify_release blocks missing security.py and plugin-hub/ coupling
             (adapters_v / "dockerctl" / "spec.json").write_text(json.dumps({**spec, "vendorModules": ["hub/services/dockerctl_service.py"]}), encoding="utf-8")
             inc_cat = work / "inc_cat"
-            build_catalog(minas_dir=work, output_dir=inc_cat, signing_key=signing_key, allow_unverified_source=True, adapters_root=adapters_v, plugin_ids=["dockerctl"])
+            build_catalog(output_dir=inc_cat, signing_key=signing_key, adapters_root=adapters_v, plugin_ids=["dockerctl"])
             with self.assertRaisesRegex(VerificationError, "missing runtime/_vendor/hub/security.py"):
                 verify_release_catalog(inc_cat, repo_root=None)
 
@@ -887,7 +877,7 @@ class NativeEntryTest(unittest.TestCase):
             install("u10001", nas_root, catalog)
             rebuilt = json.loads(proj_path.read_text(encoding="utf-8"))
             self.assertIn("xmhubdevicemanager", rebuilt)
-            self.assertEqual(rebuilt["xmhubdevicemanager"]["icon"], "/icon/devicemanager.icon")
+            self.assertEqual(rebuilt["xmhubdevicemanager"]["icon"], "/icon/devicemanager.icon?v=1.0.0")
             self.assertEqual(icon_path.read_bytes(), b"\x89PNG\r\n\x1a\nICON")
 
             orig_is_symlink = Path.is_symlink

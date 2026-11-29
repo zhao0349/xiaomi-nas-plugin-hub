@@ -1,0 +1,9 @@
+Motrix application icon
+
+This icon comes from the 512 × 512 official application image in Motrix v1.8.19.
+We removed 36 fully transparent pixels from each edge and resized the remaining
+440 × 440 image to 256 × 256 using Lanczos resampling.
+https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/build/256x256.png
+
+Copyright 2018-present Dr_rOot. The accompanying LICENSE.Motrix contains the upstream MIT license.
+https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/LICENSE

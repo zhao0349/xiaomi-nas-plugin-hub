@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <title>Container manager</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".83" y2="1">
+      <stop stop-color="#82b6ff"/><stop offset=".52" stop-color="#4264cd"/><stop offset="1" stop-color="#443699"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".24" cy="0" r=".94">
+      <stop stop-color="white" stop-opacity=".2"/><stop offset=".78" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="face" x2=".55" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".55" stop-color="#ffffff"/><stop offset="1" stop-color="#b4d5ff"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".6" y2="1">
+      <stop stop-color="#829ee7"/><stop offset="1" stop-color="#373896"/>
+    </linearGradient>
+    <filter id="lift" x="-25%" y="-25%" width="150%" height="160%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.4" flood-color="#373896" flood-opacity=".42"/>
+    </filter>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#tile)"/>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#light)"/>
+  <path d="M9 22Q16 4 37 4h53q17 0 25 10" fill="none" stroke="white" stroke-opacity=".32" stroke-width="1.4" stroke-linecap="round"/>
+  <g filter="url(#lift)">
+    <g stroke-linejoin="round">
+      <path d="m27 66 27-13 31 8-26 16z" fill="#cbe9ff"/>
+      <path d="m27 66 32 9v28l-29-9q-3-1-3-4z" fill="url(#edge)"/>
+      <path d="m59 75 26-14v26l-26 16z" fill="#83a7e3"/>
+      <path d="m60 76 27-15 18 5-27 16z" fill="#e5f6ff"/>
+      <path d="m60 76 18 5v23l-18-5z" fill="#779fe8"/>
+      <path d="m78 81 27-15v19q0 3-3 5l-24 14z" fill="#abcdf9"/>
+      <path d="m36 45 28-15q3-2 7-1l24 7-30 17z" fill="#f3fbff"/>
+      <path d="m36 45 29 8v26l-26-8q-3-1-3-5z" fill="url(#face)"/>
+      <path d="m65 53 30-17v22q0 3-3 5L65 79z" fill="url(#edge)"/>
+    </g>
+    <g fill="none" stroke-linecap="round" stroke-width="2.5">
+      <path d="M43 52v13m7-11v13m7-11v13" stroke="#769acb"/><path d="M72 55v13m7-17v13m7-17v13" stroke="#d3e9ff"/>
+      <path d="M83 84v11m7-15v11m7-15v11" stroke="#789ed8"/>
+      <path d="m40 45 23 7" stroke="#fff" stroke-opacity=".85"/>
+    </g>
+  </g>
+</svg>

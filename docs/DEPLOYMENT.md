@@ -8,20 +8,20 @@
 
 1. **生成固定版本签名目录与校验清单**（具体参数以当前脚本 `--help` 为准；私钥须事先存在或按脚本支持的方式显式创建）：
    ```powershell
-   $minasDir = "C:\path\to\minas_plugin"
-   $marketDir = "C:\path\to\xiaomi-nas-plugin-market"
    $signingKey = "C:\path\to\signing-key.pem"
 
-   # 生成签名目录与分离签名（如构建需要上游锁定参考目录，参数见脚本说明）
+   # 构建机使用 Pillow 校验 PNG
+   python -m pip install Pillow
+
+   # 从仓内适配器生成八款插件签名包，自动获取并校验 WebDAV 的官方 rclone
    python -X utf8 scripts/build_catalog.py `
-     --minas-dir $minasDir `
-     --market-dir $marketDir `
      --signing-key $signingKey `
      --output artifacts/catalog
 
    # 运行完整性、分离签名、SHA256SUMS.txt 与隐私扫描验证，生成 verification.json
    python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
    ```
+   离线构建正式包时，通过 `--rclone-bin <path>` 指定已取得的固定版本 Linux ARM64 可执行文件。构建脚本校验其 SHA-256 后写入 WebDAV 包。离线测试或 CI 可使用 `--allow-missing-rclone` 跳过该文件，此时生成的 WebDAV 包仅供测试。
 2. **各插件升级与回退数据保留契约**（具体版本号以各 `adapters/<plugin>/spec.json` 与生成的 `catalog.json` 为准）：
    - `devicemanager`（统一监控与设备管家）：卸载时清理 `/data/plugin/xiaomi-device-manager/releases/` 下的受管程序版本及 `current` 软链，同时移除本项目专属的服务和入口资源；完整保留持久化状态目录 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`）。UPS 断电自动关机策略默认关闭，须由用户在插件内显式开启。
    - `dockerctl`：持久化运行状态位于 `/data/backup/plugins/dockerctl/state`，Compose 定义位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin`。新服务启动后若回退，先确认新服务已停止再恢复旧版本程序，默认保留上述目录且绝不自动清除 Docker 容器、镜像、卷与网络。

@@ -36,13 +36,6 @@ from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 
-SVG_ICON_TEMPLATE = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">'
-    '<rect x="4" y="4" width="40" height="40" rx="12" fill="#1664FF" fill-opacity="0.14"/>'
-    '<rect x="12" y="12" width="24" height="24" rx="7" stroke="#1664FF" stroke-width="2.4"/>'
-    '<circle cx="24" cy="24" r="4.5" fill="#0EA5E9"/></svg>'
-)
-
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 
@@ -75,14 +68,15 @@ def build_walkthrough_fixture(root: Path) -> tuple[HubInstaller, str]:
     pkg_entries: list[dict[str, Any]] = []
     manifests: dict[str, dict[str, Any]] = {}
     for pid, name, cat, ver, app_id, port, summary in plugins:
-        icon_rel = f"icons/{pid}.svg"
-        (catalog_dir / icon_rel).write_text(SVG_ICON_TEMPLATE, encoding="utf-8")
+        icon_rel = f"icons/{pid}.png"
+        icon_bytes = (REPO_ROOT / "adapters" / pid / "assets" / f"{pid}.png").read_bytes()
+        (catalog_dir / icon_rel).write_bytes(icon_bytes)
         st = root / "staging" / pid
-        for sub in ("runtime", "ui", "icon", "config"):
+        for sub in ("runtime", "ui", "config"):
             (st / sub).mkdir(parents=True, exist_ok=True)
         (st / "runtime" / "server.py").write_text("# stub\n", encoding="utf-8")
         (st / "ui" / "index.html").write_text("<!doctype html><title>stub</title>", encoding="utf-8")
-        (st / "icon" / f"{pid}.icon").write_text(SVG_ICON_TEMPLATE, encoding="utf-8")
+        (st / "icon").write_bytes(icon_bytes)
         (st / "config" / f"xiaomi-{pid}.service").write_text("[Unit]\nDescription=stub\n", encoding="utf-8")
         (st / "config" / f"xiaomi-{pid}.conf").write_text("# stub\n", encoding="utf-8")
         man = {"schemaVersion": 1, "id": pid, "name": name, "version": ver, "pluginId": app_id, "port": port, "firstPartySocketBridge": True, "paths": {"releaseRoot": f"/data/plugin/xiaomi-{pid}", "uiKey": pid, "iconName": f"{pid}.icon"}, "service": f"xiaomi-{pid}.service", "nginx": f"xiaomi-{pid}.conf", "healthPath": "/healthz", "registry": {"status": "running", "info": {"id": app_id, "name": name, "version": ver}, "frontend": {"title": name, "url": f"/plugin/{{uid}}/{pid}/"}}}
@@ -649,6 +643,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 wait_u(f"document.readyState === 'complete' && Boolean(document.querySelector({json.dumps(sel)}))")
                 time.sleep(0.22)
 
+            def wait_for_market_icons() -> None:
+                wait_u("""(() => {
+                    const hubIcon = document.querySelector('img.hg-brand-logo');
+                    const cards = [...document.querySelectorAll('#pluginGrid [data-plugin-id]')];
+                    return hubIcon?.complete && hubIcon.naturalWidth === 256 && hubIcon.naturalHeight === 256
+                        && cards.length === 8 && cards.every(card => {
+                        const img = card.querySelector('.hg-plugin-icon-img');
+                        return img?.complete && img.naturalWidth > 0 && img.naturalWidth === img.naturalHeight
+                            && new URL(img.src).pathname.endsWith('/icons/' + card.dataset.pluginId + '.png');
+                    });
+                })()""")
+
             def snap(name: str, env_id: str, full: bool = False) -> None:
                 p = output_dir / f"{name}.png"
                 cdp.screenshot(p, full_page=full)
@@ -666,6 +672,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             # ENV 1: PC Xiaomi App (/C:/plugin/... + 20px host font + Shadow DOM)
             set_env(1280, 800, 1.25, False, "light")
             nav(f"http://127.0.0.1:{gw_p}/C:/plugin/10001/pluginhub/index.html", "#pluginGrid")
+            wait_for_market_icons()
             cdp.eval_js("document.documentElement.style.fontSize = '20px';"); set_theme("light")
             desktop_micro_app_scroll_ok = bool(cdp.eval_js("(()=>{const sc=document.querySelector('[data-host-channel=\"desktop_micro_app\"][data-hg-scroll-container=\"true\"]');if(!sc)return false;const ov=getComputedStyle(sc).overflowY;return (ov==='auto'||ov==='scroll') && sc.clientHeight <= window.innerHeight + 2;})()"))
 
@@ -753,6 +760,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             # ENV 2: Mobile Xiaomi App WebView
             set_env(360, 780, 3.0, True, "light")
             nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/index.html", "#pluginGrid"); set_theme("light")
+            wait_for_market_icons()
             snap("06_mobile_app_360_hub_light", "mobile_xiaomi_app", full=True)
 
             set_env(390, 844, 3.0, True, "dark")
@@ -770,6 +778,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('lan-admin-token')?.focus()"); cdp.call("Input.insertText", {"text": admin_token})
             cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
+            wait_for_market_icons()
             topbar_left_before = float(cdp.eval_js("document.querySelector('.hg-topbar-inner')?.getBoundingClientRect().left ?? -1"))
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.12)
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
