@@ -104,6 +104,11 @@ class NativeEntryTest(unittest.TestCase):
             self.assertIn("xmhubdevicemanager", nginx_conf)
             self.assertIn('NAS_AUTH_METHOD "3"', nginx_conf)
             self.assertEqual((root / "data/plugin/www/icon/pluginhub.icon").read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+            cron_raw = (root / "etc/cron.d/xiaomi-plugin-hub-restore").read_bytes()
+            self.assertNotIn(b"\r\n", cron_raw)
+            cron_text = cron_raw.decode("utf-8")
+            self.assertIn("HOME=/\n", cron_text)
+            self.assertIn("@reboot root /data/plugin/plugin-hub/boot-restore.sh", cron_text)
 
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o755)

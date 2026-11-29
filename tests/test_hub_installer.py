@@ -381,6 +381,12 @@ class HubInstallerTest(unittest.TestCase):
             restore_unit = (nas_root / "etc/systemd/system/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")
             for svc in ("nginx.service", "xiaomi-dockerctl.service", "xiaomi-pcbackup.service", "motrix-web-proxy.service", "xiaomi-device-manager.service", "xiaomi-webdav.service", "xiaomi-qbittorrent.service", "xiaomi-115-sync.service", "xiaomi-aliyundrive-sync.service"):
                 self.assertIn(svc, restore_unit)
+            restore_cron = (nas_root / "etc/cron.d/xiaomi-plugin-hub-restore").read_bytes()
+            self.assertNotIn(b"\r\n", restore_cron)
+            self.assertIn(b"HOME=/\n", restore_cron)
+            self.assertIn(b"@reboot root /data/plugin/plugin-hub/boot-restore.sh", restore_cron)
+            self.assertIn("HOME=/\n", installer_mod.DEFAULT_HUB_BOOT_CRON_TEMPLATE)
+            self.assertIn("@reboot root /data/plugin/plugin-hub/boot-restore.sh", installer_mod.DEFAULT_HUB_BOOT_CRON_TEMPLATE)
 
             with self.subTest("hub_installer_preserves_hub_current_on_failure"):
                 hub_current = nas_root / "data/plugin/plugin-hub/current"
