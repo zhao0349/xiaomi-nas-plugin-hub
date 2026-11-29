@@ -58,6 +58,7 @@ import {
 type HubModalPayload =
   | { kind: 'uninstall'; pkg: CatalogPackage }
   | { kind: 'info'; pkg: CatalogPackage }
+  | { kind: 'password' }
   | { kind: 'diagnostics' };
 
 declare global {
@@ -134,9 +135,11 @@ const HubStoreScreen: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [requiresLanLogin, setRequiresLanLogin] = useState<boolean>(false);
   const [lanUserId, setLanUserId] = useState<string>('u10001');
-  const [lanAdminToken, setLanAdminToken] = useState<string>('');
+  const [lanPassword, setLanPassword] = useState<string>('');
   const [lanLoginBusy, setLanLoginBusy] = useState<boolean>(false);
   const [lanLoginError, setLanLoginError] = useState<string | null>(null);
+  const [passwordChangeBusy, setPasswordChangeBusy] = useState(false);
+  const [passwordChangeError, setPasswordChangeError] = useState<string | null>(null);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -433,11 +436,27 @@ const HubStoreScreen: React.FC = () => {
     };
   }, [hubMenuOpen]);
 
+  const acceptSession = (newSession: string, newCsrf: string) => {
+    document.querySelector('meta[name="session-token"]')?.setAttribute('content', newSession);
+    document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', newCsrf);
+    try {
+      window.sessionStorage.setItem(getStorageKey('session', hubPrefix), newSession);
+      window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), newCsrf);
+    } catch {
+      // The current page can still use the in-memory session when storage is unavailable.
+    }
+    sessionTokenRef.current = newSession;
+    csrfTokenRef.current = newCsrf;
+    setSessionToken(newSession);
+    setCsrfToken(newCsrf);
+    setRequiresLanLogin(false);
+  };
+
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const loginPayload = buildLanLoginPayload(lanUserId, lanAdminToken);
+    const loginPayload = buildLanLoginPayload(lanUserId, lanPassword);
     if (!loginPayload) {
-      setLanLoginError('请输入 NAS 管理员账号 ID 与管理令牌');
+      setLanLoginError('请输入 NAS 机主账号 ID 和管理口令');
       return;
     }
 
@@ -460,7 +479,7 @@ const HubStoreScreen: React.FC = () => {
       } | null;
 
       if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
-        let errMsg = body?.error || '登录验证失败，请核对账号白名单与管理令牌';
+        let errMsg = body?.error || '登录失败，请核对机主账号 ID 和管理口令';
         if (
           body?.errorCode === 'LOGIN_RATE_LIMITED' &&
           body?.rateLimitScope === 'global' &&
@@ -471,24 +490,8 @@ const HubStoreScreen: React.FC = () => {
         throw new Error(errMsg);
       }
 
-      document
-        .querySelector('meta[name="session-token"]')
-        ?.setAttribute('content', body.sessionToken);
-      document
-        .querySelector('meta[name="csrf-token"]')
-        ?.setAttribute('content', body.csrfToken);
-      try {
-        window.sessionStorage.setItem(getStorageKey('session', hubPrefix), body.sessionToken);
-        window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), body.csrfToken);
-      } catch {
-        // Ignore storage errors
-      }
-      sessionTokenRef.current = body.sessionToken;
-      csrfTokenRef.current = body.csrfToken;
-      setSessionToken(body.sessionToken);
-      setCsrfToken(body.csrfToken);
-      setLanAdminToken('');
-      setRequiresLanLogin(false);
+      acceptSession(body.sessionToken, body.csrfToken);
+      setLanPassword('');
       showToast('已通过局域网管理认证');
       await fetchCatalog(false, body.sessionToken);
     } catch (err) {
@@ -560,6 +563,42 @@ const HubStoreScreen: React.FC = () => {
     [csrfToken, sessionToken],
   );
 
+  const handlePasswordChange = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const newPassword = fields.get('newPassword');
+    if (newPassword !== fields.get('confirmation')) {
+      setPasswordChangeError('两次输入的新口令不一致');
+      return;
+    }
+    setPasswordChangeBusy(true);
+    setPasswordChangeError(null);
+    try {
+      const resp = await fetch(hubUrl('api/auth/password'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({ currentToken: fields.get('currentPassword'), newPassword }),
+      });
+      const body = await resp.json();
+      if (resp.status === 401 && body?.errorCode !== 'INVALID_CREDENTIALS') {
+        clearAuthSession('会话已失效，请重新登录');
+        return;
+      }
+      if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
+        throw new Error(body?.error || '修改管理口令失败');
+      }
+      acceptSession(body.sessionToken, body.csrfToken);
+      setModalState((prev) => closeModalById(prev, 'hub-password'));
+      showToast('局域网管理口令已修改');
+      await fetchCatalog(true, body.sessionToken);
+    } catch (err) {
+      setPasswordChangeError(err instanceof Error ? err.message : '修改管理口令失败');
+    } finally {
+      setPasswordChangeBusy(false);
+    }
+  };
+
   const clearPluginBusy = useCallback((pkgId: string) => {
     setBusyByPluginId((prev) => {
       const next = { ...prev };
@@ -604,11 +643,12 @@ const HubStoreScreen: React.FC = () => {
         return;
       }
       try {
+        const headers = buildAuthedHeaders(false, false);
         const resp = await fetch(hubUrl('api/operations'), {
           method: 'GET',
           credentials: 'same-origin',
           cache: 'no-store',
-          headers: buildAuthedHeaders(false, false),
+          headers,
           signal: controller.signal,
         });
         const body = (await resp.json().catch(() => null)) as {
@@ -620,7 +660,9 @@ const HubStoreScreen: React.FC = () => {
           return;
         }
         if (resp.status === 401) {
-          clearAuthSession(body?.error || '登录会话已失效，请重新验证管理员身份');
+          if ((headers['X-Hub-Session'] || '') === sessionTokenRef.current) {
+            clearAuthSession(body?.error || '登录会话已失效，请重新验证管理员身份');
+          }
           return;
         }
         if (resp.ok && body?.ok && Array.isArray(body.operations)) {
@@ -1172,9 +1214,8 @@ const HubStoreScreen: React.FC = () => {
   const topModalEntry = modalState.stack[modalState.stack.length - 1];
   const topModalPayload = topModalEntry?.payload;
   const isModalBusy = Boolean(
-    (topModalPayload &&
-      topModalPayload.kind !== 'diagnostics' &&
-      busyByPluginId[topModalPayload.pkg.id]) ||
+    (topModalPayload && 'pkg' in topModalPayload && busyByPluginId[topModalPayload.pkg.id]) ||
+      (topModalPayload?.kind === 'password' && passwordChangeBusy) ||
       (topModalPayload?.kind === 'diagnostics' && diagnosticsLoading),
   );
 
@@ -1257,6 +1298,28 @@ const HubStoreScreen: React.FC = () => {
                     </>
                   )}
 
+                  {!requiresLanLogin && sessionToken && !isPreview && (
+                    <button
+                      id="changeLanPasswordBtn"
+                      type="button"
+                      role="menuitem"
+                      className="hg-card-menu-item"
+                      onClick={() => {
+                        setHubMenuOpen(false);
+                        setPasswordChangeError(null);
+                        setModalState((prev) => pushModal(prev, {
+                          id: 'hub-password',
+                          title: '修改局域网管理口令',
+                          triggerElementId: 'hubMoreMenuBtn',
+                          payload: { kind: 'password' },
+                        }));
+                      }}
+                    >
+                      <HyperGlassIcon name="external-lock" size={15} />
+                      <span>修改局域网管理口令</span>
+                    </button>
+                  )}
+
                   {capabilities.entryMode === 'lan-direct' &&
                     !requiresLanLogin &&
                     Boolean(sessionToken) &&
@@ -1327,14 +1390,11 @@ const HubStoreScreen: React.FC = () => {
         {requiresLanLogin ? (
           <section className="hg-lan-auth-card" aria-label="局域网管理员认证">
             <h2 className="hg-modal-title">局域网直连管理员验证</h2>
-            <p className="hg-plugin-summary">
-              当前通过浏览器直连访问，请验证白名单内的 NAS 管理员账号 ID 与插件中心管理令牌（
-              <code>/data/plugin/plugin-hub/admin-token</code>）。
-            </p>
+            <p className="hg-plugin-summary">使用 NAS 机主账号 ID 和插件中心的管理口令登录。</p>
             <form onSubmit={(e) => void handleLanLogin(e)} style={{ marginTop: 16 }}>
               <div style={{ marginBottom: 12 }}>
                 <label htmlFor="lan-user-id" className="hg-field-label">
-                  管理员账号 ID（Owner User ID）
+                  机主账号 ID
                 </label>
                 <input
                   id="lan-user-id"
@@ -1347,16 +1407,15 @@ const HubStoreScreen: React.FC = () => {
                 />
               </div>
               <div style={{ marginBottom: 16 }}>
-                <label htmlFor="lan-admin-token" className="hg-field-label">
-                  插件中心管理令牌（Admin Token）
+                <label htmlFor="lan-password" className="hg-field-label">
+                  管理口令
                 </label>
                 <input
-                  id="lan-admin-token"
+                  id="lan-password"
                   type="password"
                   className="hg-text-input"
-                  value={lanAdminToken}
-                  onChange={(e) => setLanAdminToken(e.target.value)}
-                  placeholder="请输入 admin-token 文件内容"
+                  value={lanPassword}
+                  onChange={(e) => setLanPassword(e.target.value)}
                   autoComplete="current-password"
                 />
               </div>
@@ -1484,6 +1543,30 @@ const HubStoreScreen: React.FC = () => {
           const payload = entry.payload;
           if (!payload) {
             return null;
+          }
+          if (payload.kind === 'password') {
+            return (
+              <form id="change-lan-password" onSubmit={handlePasswordChange}
+                style={{ display: 'grid', gap: 12 }}
+              >
+                <div>
+                  <label htmlFor="current-lan-password" className="hg-field-label">当前管理口令</label>
+                  <input id="current-lan-password" name="currentPassword" type="password" required
+                    className="hg-text-input" autoComplete="current-password" data-autofocus="true" />
+                </div>
+                <div>
+                  <label htmlFor="new-lan-password" className="hg-field-label">新口令（至少 12 个字符）</label>
+                  <input id="new-lan-password" name="newPassword" type="password" required minLength={12}
+                    className="hg-text-input" autoComplete="new-password" />
+                </div>
+                <div>
+                  <label htmlFor="confirm-lan-password" className="hg-field-label">确认新口令</label>
+                  <input id="confirm-lan-password" name="confirmation" type="password" required
+                    className="hg-text-input" autoComplete="new-password" />
+                </div>
+                {passwordChangeError && <p className="hg-modal-danger-box" role="alert">{passwordChangeError}</p>}
+              </form>
+            );
           }
           if (payload.kind === 'diagnostics') {
             const report = diagnosticsSnapshot?.report;
@@ -1873,6 +1956,20 @@ const HubStoreScreen: React.FC = () => {
           const payload = entry.payload;
           if (!payload) {
             return null;
+          }
+          if (payload.kind === 'password') {
+            return (
+              <>
+                <button type="button" className="hg-btn hg-btn-glass"
+                  disabled={passwordChangeBusy} onClick={onRequestClose}>
+                  取消
+                </button>
+                <button id="saveLanPasswordBtn" type="submit" form="change-lan-password"
+                  className="hg-btn hg-btn-primary" disabled={passwordChangeBusy}>
+                  {passwordChangeBusy ? '正在保存…' : '保存新口令'}
+                </button>
+              </>
+            );
           }
           if (payload.kind === 'diagnostics') {
             return (

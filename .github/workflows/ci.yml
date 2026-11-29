@@ -101,13 +101,14 @@ jobs:
           JSON
 
           PUB_FP=$(tr -d '[:space:]' < "${WORK_DIR}/catalog/repository-public.sha256")
+          (umask 077; openssl rand -hex 24 > "${WORK_DIR}/lan-password")
           sh scripts/deploy.sh preflight --root "${NAS_ROOT}" --json
           sh scripts/deploy.sh install \
             --user-id u10001 \
             --catalog "${WORK_DIR}/catalog" \
             --public-key-sha256 "${PUB_FP}" \
             --root "${NAS_ROOT}" \
-            --json
+            --lan-password-stdin --json < "${WORK_DIR}/lan-password"
           test -s "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem"
           test -x "${NAS_ROOT}/data/plugin/plugin-hub/current/scripts/deploy.sh"
           cmp hub/web/icon.png "${NAS_ROOT}/data/plugin/www/icon/pluginhub.icon"
@@ -175,7 +176,7 @@ jobs:
             mount -t tmpfs -o "uid=$SUDO_UID,gid=$SUDO_GID,mode=0755" tmpfs /run
             mount -t tmpfs -o "uid=$SUDO_UID,gid=$SUDO_GID,mode=0755" tmpfs "$1/nas/pool0"
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
-              "$2" -B "$3" --nas-root "$1" --companion "$PWD/companion.pyz"
+              "$2" -B "$3" --nas-root "$1" --companion "$PWD/companion.pyz" --lan-password-file "$PWD/lan-password"
           ' sh "${NAS_ROOT}" "$(command -v python3)" "${GITHUB_WORKSPACE}/scripts/e2e_installed_pcbackup.py"
 
   windows-companion-e2e:

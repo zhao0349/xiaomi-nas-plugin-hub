@@ -1638,7 +1638,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         return
                     self._send_json(
                         HTTPStatus.UNAUTHORIZED,
-                        {"ok": False, "errorCode": err_code, "error": "管理令牌校验未通过"},
+                        {"ok": False, "errorCode": err_code, "error": "管理口令校验未通过"},
                     )
                     return
                 self.hub_server.login_limiter.record_success(

@@ -1749,18 +1749,22 @@ class LanAuthManager:
                 return False, "INVALID_CREDENTIALS"
             return True, ""
 
-    def set_custom_password(
-        self,
-        *,
-        current_secret: str,
-        new_password: str,
-    ) -> None:
+    @staticmethod
+    def validate_new_password(new_password: str) -> None:
         if not isinstance(new_password, str) or len(new_password.strip()) < 12:
             raise SecurityBoundaryError(
                 "WEAK_PASSWORD",
                 "新管理口令长度至少需要 12 个字符",
                 int(HTTPStatus.BAD_REQUEST),
             )
+
+    def set_custom_password(
+        self,
+        *,
+        current_secret: str,
+        new_password: str,
+    ) -> None:
+        self.validate_new_password(new_password)
         with self._lock:
             self._ensure_healthy_locked()
             if not self._verify_password_locked(current_secret):

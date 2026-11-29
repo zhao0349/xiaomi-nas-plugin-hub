@@ -775,7 +775,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.documentElement.classList.remove('no-backdrop-blur');")
             cdp.eval_js("(()=>{const u=document.getElementById('lan-user-id');if(u){u.focus();u.select();}})()")
             cdp.call("Input.insertText", {"text": "u10001"})
-            cdp.eval_js("document.getElementById('lan-admin-token')?.focus()"); cdp.call("Input.insertText", {"text": admin_token})
+            cdp.eval_js("document.getElementById('lan-password')?.focus()"); cdp.call("Input.insertText", {"text": admin_token})
             cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
             wait_for_market_icons()

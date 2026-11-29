@@ -78,7 +78,7 @@
 
 ## 部署、开发与贡献
 
-- 安装部署与环境要求见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)。
+- 首次安装时，机主在 NAS 的交互式 SSH 终端运行 `install` 并设置局域网管理口令。随后在同一局域网打开 `https://<NAS-IP>:18443`，用机主账号 ID 和刚设置的口令登录，在插件卡片上点「安装插件」。[部署命令与环境要求](docs/DEPLOYMENT.md#部署前检查)
 - 当前卸载行为以现有安装器及 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) 为准；更完整的可控卸载、可选配置清理与资源归属能力规划在 [`docs/ROADMAP.md`](docs/ROADMAP.md) P2 阶段落地，并始终遵循用户数据保留原则。
 - 本地前后端开发、测试运行与发布校验流程见 [`docs/VALIDATION.md`](docs/VALIDATION.md) 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 - Windows 本地开发环境默认优先使用 PowerShell 7（`pwsh`）。

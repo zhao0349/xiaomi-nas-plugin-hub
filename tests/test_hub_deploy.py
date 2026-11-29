@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from hub import deploy as deploy_mod
 from hub.installer import HubInstaller
+from hub.security import LanAuthManager
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 
 
@@ -255,6 +256,10 @@ class HubDeployTest(unittest.TestCase):
                 return real_sub_run(cmd, *args, **kwargs)
 
             with patch("hub.deploy.subprocess.run", side_effect=_guarded_run):
+                def unexpected_prompt() -> str:
+                    self.fail("Dry-run and repeat installation must not ask for a password")
+
+                password = "  owner-installed-password  "
                 dry = deploy_mod.deploy_install(
                     user_id="u10001",
                     catalog_dir=self._cat_v1,
@@ -262,6 +267,7 @@ class HubDeployTest(unittest.TestCase):
                     execute_system=True,  # Must be forced False because root != /
                     public_key_sha256=self._fp_v1,
                     dry_run=True,
+                    initial_password_reader=unexpected_prompt,
                 )
                 self.assertTrue(dry["ok"])
                 self.assertTrue(dry["dryRun"])
@@ -274,10 +280,18 @@ class HubDeployTest(unittest.TestCase):
                     root=root,
                     execute_system=True,
                     public_key_sha256=self._fp_v1,
+                    initial_password_reader=lambda: password,
                 )
                 self.assertTrue(res1["ok"])
                 self.assertEqual(res1["trustAnchor"]["action"], "pinned")
                 self.assertFalse(res1["executeSystem"])
+                hub_base = root / deploy_mod.HUB_BASE_POSIX.lstrip("/")
+                auth_file = hub_base / "security/lan-auth.json"
+                bootstrap = (hub_base / "admin-token").read_text(encoding="utf-8")
+                auth = LanAuthManager(auth_file, bootstrap_secret=bootstrap)
+                self.assertTrue(auth.authenticate_login(password)[0])
+                self.assertFalse(auth.authenticate_login(bootstrap)[0])
+                original_auth = auth_file.read_bytes()
 
                 # Subsequent install reuses pinned anchor automatically & is idempotent
                 with patch.object(deploy_mod.native_entry, "SOURCE", root / deploy_mod.CURRENT_POSIX.lstrip("/")):
@@ -285,8 +299,10 @@ class HubDeployTest(unittest.TestCase):
                         user_id="u10001",
                         catalog_dir=self._cat_v1,
                         root=root,
+                        initial_password_reader=unexpected_prompt,
                     )
                 self.assertEqual(res2["trustAnchor"]["action"], "reused")
+                self.assertEqual(auth_file.read_bytes(), original_auth)
             self.assertFalse(any("systemctl" in " ".join(c) or "nginx" in " ".join(c) for c in observed_cmds))
 
             anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"
