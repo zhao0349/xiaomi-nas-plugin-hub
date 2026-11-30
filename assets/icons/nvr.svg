@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <title>摄像头录像</title>
+  <defs>
+    <linearGradient id="tile" x1=".12" y1="0" x2=".85" y2="1">
+      <stop stop-color="#62d7c4"/><stop offset=".55" stop-color="#30989b"/><stop offset="1" stop-color="#226573"/>
+    </linearGradient>
+    <linearGradient id="shell" x1="0" y1="0" x2=".6" y2="1">
+      <stop stop-color="#fff"/><stop offset=".65" stop-color="#eef9fa"/><stop offset="1" stop-color="#acced4"/>
+    </linearGradient>
+    <radialGradient id="glass" cx=".4" cy=".3" r=".75">
+      <stop stop-color="#77a8b1"/><stop offset=".48" stop-color="#395c70"/><stop offset="1" stop-color="#172c3d"/>
+    </radialGradient>
+    <filter id="shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.2" flood-color="#164954" flood-opacity=".42"/>
+    </filter>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#tile)"/>
+  <g filter="url(#shadow)">
+    <path d="M29 54h70v5c0 21-14 37-35 37S29 80 29 59z" fill="url(#shell)"/>
+    <path d="M40 59h48v3c0 16-10 27-24 27S40 78 40 62z" fill="url(#glass)"/>
+    <circle cx="64" cy="67" r="12.5" fill="#213d4d" stroke="#93b4bc" stroke-width="2"/>
+    <circle cx="64" cy="67" r="7.6" fill="#162e41"/>
+    <circle cx="61.8" cy="64.3" r="2.9" fill="#92d4e6"/>
+    <rect x="23" y="37" width="82" height="23" rx="9" fill="url(#shell)"/>
+    <path d="M25 55q2 5 9 5h60q7 0 9-5" fill="none" stroke="#a1c3ca" stroke-width="2"/>
+    <circle cx="92" cy="48" r="2.6" fill="#45968c"/>
+  </g>
+</svg>

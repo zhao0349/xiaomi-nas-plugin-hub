@@ -31,7 +31,11 @@ from .diagnostics import build_diagnostics_filename, collect_diagnostics
 from .installer import HubError, HubInstaller
 from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
-from .native_entry import MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, UnixConnection, page_request
+from .native_entry import (
+    MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, UnixConnection,
+    _load_bridged_app_runtime, page_request,
+)
+from .nvr_transport import relay as relay_nvr_media, revoke_native_media
 from .security import (
     BoundedRevocationStore,
     LanAuthManager,
@@ -1080,6 +1084,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         path_parts = req_path.split("/", 3)
         app_id = path_parts[2] if len(path_parts) > 2 else ""
         subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
+        if app_id == "nvr" and subpath.startswith("/media/"):
+            self._serve_lan_nvr_media(subpath)
+            return
         if app_id == "devicemanager" and subpath == "/api/ups/pairing" and self.hub_server.ssl_context is None:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_HTTPS_REQUIRED"})
             return
@@ -1214,6 +1221,36 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_lan_nvr_media(self, subpath: str) -> None:
+        self.close_connection = True
+        if self.command not in ("GET", "HEAD"):
+            self.send_error(405)
+            return
+        session = self._verify_session()
+        if not session or session["channel"] != "lan_direct" or self._has_conflicting_client_identity():
+            self.send_error(403)
+            return
+        owner = self.hub_server.user_id
+        installer = self.hub_server.installer
+        _, token, error = _load_bridged_app_runtime(
+            "nvr", owner, installer.state_dir, {}, proxy_token=self.hub_server.cgi_proxy_token,
+            nas_root=installer.root, lan_market_prefix="",
+        )
+        if error or not token:
+            self.send_error(403)
+            return
+        headers = {"X-Xiaomi-Authenticated-User": owner, "X-Xiaomi-LAN-Proxy-Token": token}
+        query = urlparse(self.path).query
+        conn = UnixConnection("localhost", timeout=300, socket_path=MANAGED_APP_BRIDGES["nvr"][1])
+        relay_nvr_media(self, conn, "/apps/nvr" + subpath + (f"?{query}" if query else ""), headers)
+
+    def do_HEAD(self) -> None:
+        base, path, _ = normalize_hub_route(self.path)
+        if path.startswith("/apps/nvr/media/"):
+            self._serve_lan_plugin(base, path)
+        else:
+            self.send_error(501, "Unsupported method ('HEAD')")
 
     def _serve_ups_monitor_sample(self) -> None:
         # This separate LAN grant authorizes one read. Never forward browser
@@ -1676,6 +1713,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"
             )
             try:
+                if sess["channel"] == "app_proxy":
+                    revoke_native_media(self.hub_server.installer.state_dir / "nvr.json")
                 self.hub_server.revocation_store.revoke(
                     str(sess["token"]),
                     int(sess.get("expires", now + SESSION_TTL_SECONDS)),

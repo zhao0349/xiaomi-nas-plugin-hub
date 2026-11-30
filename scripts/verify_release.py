@@ -56,6 +56,9 @@ FORBIDDEN_NAMES = {
     "revoked-sessions.json",
     "trusted-login-sources.json",
     "webdav-secrets.json",
+    "nvr-secrets.json",
+    "mibee-nvr.yaml",
+    "nvr.db",
     "cloudsync-state.json",
 }
 EXCLUDED_DIRS = {
@@ -287,6 +290,8 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
 def verify_release_catalog(
     catalog_dir: Path,
     repo_root: Path | None = REPO_ROOT,
+    *,
+    allow_missing_mibee_nvr: bool = False,
 ) -> dict[str, Any]:
     integrity = verify_catalog_integrity(catalog_dir)
     catalog_dir = integrity["catalog_dir"]
@@ -368,6 +373,14 @@ def verify_release_catalog(
                 for name in required:
                     if not (stage / name).is_file():
                         raise VerificationError(f"First-party runtime missing {name} in {pkg['bundle']}")
+            if pkg_id == "nvr":
+                spec = json.loads((REPO_ROOT / "adapters/nvr/spec.json").read_text(encoding="utf-8"))["mibeeNvrBinary"]
+                binary = stage / "runtime" / spec["path"]
+                if binary.is_file():
+                    if sha256_digest(binary) != spec["sha256"]:
+                        raise VerificationError("MiBee NVR binary SHA-256 mismatch")
+                elif not allow_missing_mibee_nvr:
+                    raise VerificationError("Missing pinned MiBee NVR binary in release bundle")
             _smoke_verify_vendored_runtime(stage, pkg["bundle"], REPO_ROOT)
 
     if issues:
@@ -392,6 +405,7 @@ def verify_release_catalog(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify signed Xiaomi NAS Plugin Hub catalog")
     parser.add_argument("--catalog-dir", type=Path, required=True, help="Built catalog directory")
+    parser.add_argument("--allow-missing-mibee-nvr", action="store_true", help="Accept an offline contract-test bundle without MiBee NVR")
     parser.add_argument(
         "--no-repo-scan",
         action="store_true",
@@ -402,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         report = verify_release_catalog(
             catalog_dir=args.catalog_dir,
             repo_root=None if args.no_repo_scan else REPO_ROOT,
+            allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
         )
     except VerificationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)

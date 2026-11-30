@@ -1,0 +1,15 @@
+MiBee NVR v0.15.0 for Linux ARM64
+Copyright (c) 2026 Mi&Bee Studio
+
+This plugin redistributes the unmodified upstream executable as bin/mibee-nvr.
+The program runs as a separate process. Its license is AGPL-3.0-only with an
+additional linking exception for the upstream pkg/ tree. See LICENSE,
+LICENSE.pkg-linking-exception and NOTICE in this directory.
+
+Official binary
+https://github.com/Mi-Bee-Studio/MiBeeNvr/releases/download/v0.15.0/mibee-nvr-arm64
+SHA-256 7b10e11f1c44803c7709acbe9c78a96e51cc2186d990b96b77fe80869e7013b9
+
+Corresponding source, including build scripts, for this exact executable
+https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf
+https://github.com/Mi-Bee-Studio/MiBeeNvr/archive/5a6ed9679648d7f9655ddfea55693def9175ebaf.tar.gz

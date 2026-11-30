@@ -1,0 +1,653 @@
+"""Owner-scoped MiBeeNvr v0.15.0 supervisor and explicit RTSP camera inputs."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+from datetime import datetime, timezone
+from fractions import Fraction
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import threading
+import time
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+from hub.security import (
+    DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json,
+    ensure_private_dir, read_private_json, resolve_data_owner_identity,
+)
+
+
+ENGINE_HOST = "127.0.0.1"
+ENGINE_PORT = 18125
+FFPROBE = "/usr/bin/ffprobe"
+PROTOCOLS = "pipe,rtsp,rtp,tcp,udp,tls,crypto"
+CODECS = {"h264": "h264", "hevc": "h265"}
+
+
+def _invalid(message):
+    return SecurityBoundaryError("INVALID_INPUT", message, 400)
+
+
+def _text(value, limit):
+    if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise _invalid("字段含有无效字符或超长")
+    return value
+
+
+def _bool(value):
+    if type(value) is not bool:
+        raise _invalid("开关值必须为布尔值")
+    return value
+
+
+def _int(value, minimum, maximum):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise _invalid(f"数值应为 {minimum} 至 {maximum} 范围内的整数")
+    return value
+
+
+def _authority(host, port):
+    host = f"[{host}]" if ":" in host else host
+    return host if port is None else f"{host}:{port}"
+
+
+def _split_rtsp(raw):
+    raw = _text(raw, 4096)
+    try:
+        parsed = urlsplit(raw)
+        if (parsed.scheme not in ("rtsp", "rtsps") or not parsed.hostname
+                or parsed.fragment or "\\" in raw or any(c.isspace() for c in raw)
+                or "%" in parsed.hostname or parsed.port == 0):
+            raise ValueError
+    except ValueError:
+        raise _invalid("请输入有效的 RTSP 或 RTSPS 流地址") from None
+    return parsed
+
+
+def _resolved_host(host, port):
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            addresses = [ipaddress.ip_address(row[4][0]) for row in
+                         socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+        except (OSError, ValueError, UnicodeError):
+            raise _invalid("摄像头主机名解析失败") from None
+    for addr in addresses:
+        ip = getattr(addr, "ipv4_mapped", None) or addr
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or str(ip) == "255.255.255.255":
+            raise SecurityBoundaryError("RTSP_HOST_DENIED", "禁止连接回环、链路本地或非单播地址")
+    if not addresses:
+        raise _invalid("摄像头主机名无可用地址")
+    return str(addresses[0])
+
+
+def _stream_fields(payload, prefix, previous, *, probe=False):
+    key = prefix + "Url"
+    raw = payload.get(key, previous.get("url", ""))
+    if raw == "" and prefix == "sub":
+        return {}
+    parts = _split_rtsp(raw)
+    _resolved_host(parts.hostname, parts.port or 554)
+    authority = _authority(parts.hostname, parts.port)
+    url = urlunsplit((parts.scheme, authority, parts.path, parts.query, ""))
+    prior = urlsplit(previous.get("url", ""))
+    same_host = prior.hostname == parts.hostname and prior.port == parts.port and prior.scheme == parts.scheme
+    keep_key = "keep" + prefix.title() + "Password"
+    keep = _bool(payload.get(keep_key, probe or key not in payload))
+    username = payload.get(prefix + "Username", unquote(parts.username) if parts.username is not None else
+                           previous.get("username", "") if same_host else "")
+    password = payload.get(prefix + "Password", unquote(parts.password) if parts.password is not None else
+                           previous.get("password", "") if same_host and keep else "")
+    if keep and same_host and not password:
+        password = previous.get("password", "")
+    if password and not username:
+        raise _invalid("摄像头密码需要对应的用户名")
+    return {"url": url, "username": _text(username, 256), "password": _text(password, 1024)}
+
+
+def _connect_url(stream, *, userinfo):
+    parts = _split_rtsp(stream["url"])
+    # Use this checked IP at dial time, including after a service restart.
+    authority = _authority(_resolved_host(parts.hostname, parts.port or 554), parts.port)
+    if userinfo and stream["username"]:
+        authority = quote(stream["username"], safe="") + ":" + quote(stream["password"], safe="") + "@" + authority
+    return urlunsplit((parts.scheme, authority, parts.path, parts.query, ""))
+
+
+def _concat_input(stream):
+    url = _connect_url(stream, userinfo=True).replace("'", "'\\''")
+    return f"ffconcat version 1.0\nfile '{url}'\noption rtsp_transport tcp\n".encode()
+
+
+def _probe_result(error=None):
+    return {"available": False, "videoCodec": None, "width": None, "height": None, "fps": None,
+            "audioCodec": None, "audioSampleRate": None, "audioChannels": None, "error": error}
+
+
+def _probe(stream):
+    result = _probe_result()
+    if not stream:
+        return result
+    script = _concat_input(stream)
+    try:
+        response = subprocess.run(
+            [FFPROBE, "-v", "error", "-protocol_whitelist", PROTOCOLS, "-f", "concat", "-safe", "0",
+             "-i", "pipe:0", "-show_streams", "-of", "json"],
+            input=script, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12,
+            shell=False, check=False,
+        )
+        if response.returncode:
+            return _probe_result(f"ffprobe 退出码 {response.returncode}")
+        tracks = json.loads(response.stdout)["streams"]
+        video = next((row for row in tracks if row.get("codec_type") == "video"), {})
+        if not video.get("codec_name") or not video.get("width"):
+            return _probe_result("未探测到可用视频轨道")
+        audio = next((row for row in tracks if row.get("codec_type") == "audio"), {})
+        result.update(available=True, videoCodec=video["codec_name"], width=video["width"],
+                      height=video.get("height"), audioCodec=audio.get("codec_name"),
+                      audioChannels=audio.get("channels"))
+        if audio.get("sample_rate"):
+            result["audioSampleRate"] = int(audio["sample_rate"])
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            with contextlib.suppress(ValueError, ZeroDivisionError):
+                fps = float(Fraction(video.get(key) or "0"))
+                if fps > 0:
+                    result["fps"] = round(fps, 3)
+                    break
+        return result
+    except FileNotFoundError:
+        return _probe_result("未安装 /usr/bin/ffprobe")
+    except subprocess.TimeoutExpired:
+        return _probe_result("RTSP 探测超时")
+    except (OSError, ValueError, KeyError):
+        return _probe_result("无法读取媒体探测信息")
+
+
+def _probe_pair(streams):
+    main = _probe(streams["main"])
+    sub = _probe(streams["sub"])
+    error = main["error"] or sub["error"]
+    if main["available"] and main["videoCodec"] not in CODECS:
+        error = "主流视频编码不支持当前 MP4 录像与回放"
+    return {"probedAt": datetime.now(timezone.utc).isoformat(), "main": main, "sub": sub,
+            "error": error}
+
+
+def _masked(stream):
+    if not stream:
+        return ""
+    parts = urlsplit(stream["url"])
+    # Some cameras embed a secret in a path segment as well as in the query.
+    return urlunsplit((parts.scheme, parts.netloc, "/***", "", ""))
+
+
+class ManagedNvrEngine:
+    def __init__(self, state_dir: Path, sandbox: DataPoolSandbox, binary: Path):
+        self.state_dir = ensure_private_dir(Path(state_dir))
+        # systemd binds exactly this directory at a traversable path in its
+        # private mount namespace. The original backup parents can remain 0700.
+        self.child_state = Path(os.environ.get("NVR_ENGINE_STATE", self.state_dir))
+        self.sandbox = sandbox
+        self.binary = Path(binary)
+        self.lock = threading.RLock()
+        self.config_file = self.state_dir / "plugin-config.json"
+        self.secrets_file = self.state_dir / "nvr-secrets.json"
+        self.yaml_file = self.state_dir / "mibee-nvr.yaml"
+        self.config = read_private_json(self.config_file, {
+            "recordingDir": "", "knownLibraries": [], "retentionDays": 30, "diskThresholdPercent": 85,
+            "desiredRunning": False, "cameras": {},
+        })
+        self.secrets = read_private_json(self.secrets_file)
+        if self.secrets is None:
+            self.secrets = {"key": "mbv_" + secrets.token_hex(24), "password": secrets.token_urlsafe(32),
+                            "streams": {}}
+            atomic_write_private_json(self.secrets_file, self.secrets)
+        self.process = None
+        self.started = 0.0
+        self.cpu_sample = None
+        self.last_error = ""
+        self.failure_detail = ""
+        self.log_reader = None
+        self.next_attempt = 0.0
+        self.retry_delay = 2
+        self.shutdown = threading.Event()
+        self.monitor = None
+
+    def api_headers(self):
+        return {"Authorization": "Bearer " + self.secrets["key"]}
+
+    def api_json(self, path):
+        if not path.startswith("/api/") or "\r" in path or "\n" in path:
+            raise _invalid("无效的引擎 API 路径")
+        conn = http.client.HTTPConnection(ENGINE_HOST, ENGINE_PORT, timeout=3)
+        try:
+            conn.request("GET", path, headers=self.api_headers())
+            response = conn.getresponse()
+            if response.status != 200:
+                raise SecurityBoundaryError("ENGINE_API_FAILED", f"引擎返回 HTTP {response.status}", 502)
+            data = response.read(2 * 1024 * 1024 + 1)
+            if len(data) > 2 * 1024 * 1024:
+                raise ValueError
+            return json.loads(data)
+        except (OSError, http.client.HTTPException, ValueError):
+            raise SecurityBoundaryError("ENGINE_UNAVAILABLE", "无法读取引擎响应", 503) from None
+        finally:
+            conn.close()
+
+    def _row(self, camera_id):
+        if not isinstance(camera_id, str) or camera_id not in self.config["cameras"]:
+            raise SecurityBoundaryError("CAMERA_NOT_FOUND", "找不到指定摄像头", 404)
+        return self.config["cameras"][camera_id]
+
+    def _streams(self, row):
+        return self.secrets["streams"][row["streamRef"]]
+
+    def _public_camera(self, row, live):
+        streams = self._streams(row)
+        result = {key: copy.deepcopy(row[key]) for key in
+                  ("id", "name", "enabled", "recordingEnabled", "audioEnabled", "probed")}
+        for key in ("main", "sub"):
+            result[key + "UrlMasked"] = _masked(streams[key])
+            result["has" + key.title() + "Credentials"] = bool(streams[key].get("username"))
+        result["online"] = live.get("status") == "recording"
+        result["recording"] = result["online"] and live.get("is_recording") is True
+        return result
+
+    def camera(self, camera_id):
+        with self.lock:
+            return self._public_camera(self._row(camera_id), {})
+
+    def rtsp_input(self, camera_id, quality):
+        with self.lock:
+            row = self._row(camera_id)
+            stream = self._streams(row).get(quality)
+            if not row["enabled"] or not stream:
+                raise SecurityBoundaryError("STREAM_UNAVAILABLE", "摄像头或所选码流不可用", 404)
+            return _concat_input(stream)
+
+    def recording_root(self):
+        with self.lock:
+            if not self.config["recordingDir"]:
+                raise SecurityBoundaryError("STORAGE_NOT_CONFIGURED", "请先选择专用录像目录", 409)
+            logical, root = self.sandbox.require_existing_host_dir(self.config["recordingDir"])
+            if logical == self.sandbox.default_logical_root:
+                raise _invalid("不能将机主数据根目录用作录像库")
+            return root
+
+    @property
+    def database_path(self):
+        """v0.15.0 cleanup considers every row in its DB, including absolute paths."""
+        with self.lock:
+            library = self.config["recordingDir"]
+            index = self.config["knownLibraries"].index(library) if library else 0
+            return self.state_dir / (f"nvr-library-{index + 1}.db" if index else "nvr.db")
+
+    def running(self):
+        with self.lock:
+            return self._alive()
+
+    def _alive(self):
+        if self.process is not None:
+            code = self.process.poll()
+            if code is None:
+                if time.monotonic() - self.started > 60:
+                    self.retry_delay = 2
+                return True
+            self.process = None
+            if self.log_reader is not None:
+                self.log_reader.join(timeout=1)
+            reason = f"（{self.failure_detail}）" if self.failure_detail else ""
+            self._backoff(f"MiBeeNvr 意外退出，退出码 {code}{reason}")
+        return False
+
+    def _backoff(self, message):
+        self.last_error = message
+        self.next_attempt = time.monotonic() + self.retry_delay
+        self.retry_delay = min(300, self.retry_delay * 2)
+
+    def _capture_failure(self, pipe):
+        # Upstream messages can contain the entire RTSP URL. Keep only known
+        # failure categories, never log or return the original line.
+        categories = (
+            (b"address already in use", "引擎端口被占用"),
+            (b"permission denied", "引擎访问所需文件或目录时被拒绝"),
+            (b"unable to open database", "无法打开引擎数据库"),
+            (b"no space left", "写入时存储空间不足"),
+            (b"config validation", "上游配置校验失败"),
+        )
+        with pipe:
+            for line in iter(lambda: pipe.readline(4096), b""):
+                if b"level=ERROR" in line:
+                    for marker, message in categories:
+                        if marker in line:
+                            self.failure_detail = message
+                            break
+
+    def _yaml(self, root):
+        cameras = []
+        for row in self.config["cameras"].values():
+            if not row["enabled"] or not row.get("encoding"):
+                continue
+            streams = self._streams(row)
+            cameras.append({
+                "id": row["id"], "name": row["name"], "protocol": "rtsp", "encoding": row["encoding"],
+                "url": _connect_url(streams["main"], userinfo=False),
+                "username": streams["main"]["username"], "password": streams["main"]["password"],
+                "sub_stream_url": _connect_url(streams["sub"], userinfo=True) if streams["sub"] else "",
+                "audio_enabled": row["audioEnabled"], "audio_in_recordings": row["audioEnabled"],
+                "recording_enabled": row["recordingEnabled"], "recording_mode": "continuous",
+            })
+        return {
+            "server": {"listen": f"{ENGINE_HOST}:{ENGINE_PORT}", "rtsp": {"enabled": False},
+                       "discovery": {"mdns": {"enabled": False}, "udp": {"enabled": False}}},
+            "storage": {"root_dir": str(root), "db_path": str(self.child_state / self.database_path.name)},
+            "cleanup": {"retention_days": self.config["retentionDays"],
+                        "disk_threshold_percent": self.config["diskThresholdPercent"]},
+            "merge": {"enabled": False, "rolling_enabled": False},
+            "auth": {"username": "nvr-internal", "password": self.secrets["password"], "local_bypass": False},
+            "api_keys": [{"name": "nvr-internal", "key": self.secrets["key"]}],
+            "ftp": {"enabled": False}, "webdav": {"enabled": False},
+            "update": {"enabled": False, "auto_apply": False}, "hls": {"low_latency": False},
+            "time_sync": {"sntp": {"enabled": False}, "auto": {"enabled": False}},
+            "auto_discover": {"enabled": False}, "camera_onboarding": {"enabled": False},
+            "credential_probe": {"enabled": False}, "p2p": {"enabled": False},
+            "cameras": cameras,
+        }
+
+    def _start(self):
+        if self.shutdown.is_set():
+            raise SecurityBoundaryError("ENGINE_STOPPING", "录像服务正在关闭", 503)
+        if self._alive():
+            return
+        root = self.recording_root()
+        if not self.binary.is_file():
+            raise SecurityBoundaryError("ENGINE_MISSING", "缺少发行包内的 MiBeeNvr 引擎", 503)
+        identity = resolve_data_owner_identity(self.sandbox.data_root)
+        if os.name == "posix" and not identity:
+            raise SecurityBoundaryError("DATA_POOL_OWNER_UNKNOWN", "无法解析机主身份和附加组", 409)
+        if not self.child_state.is_dir() or not self.child_state.samefile(self.state_dir):
+            raise SecurityBoundaryError("ENGINE_STATE_UNAVAILABLE", "引擎私有目录未挂载", 503)
+        # The upstream fallback could otherwise reopen a previous library or a
+        # deleted camera if the newly authorized configuration fails validation.
+        self.yaml_file.with_suffix(".yaml.last-good").unlink(missing_ok=True)
+        # JSON is valid YAML. Using a real encoder preserves credentials as scalar strings.
+        atomic_write_private_json(self.yaml_file, self._yaml(root))
+        kwargs = {}
+        if identity:
+            uid, gid, groups = identity
+            os.chown(self.state_dir, uid, gid, follow_symlinks=False)
+            os.chown(self.yaml_file, uid, gid, follow_symlinks=False)
+            kwargs.update(user=uid, group=gid, extra_groups=groups, umask=0o007)
+        try:
+            self.process = subprocess.Popen(
+                [str(self.binary), "-config", str(self.child_state / self.yaml_file.name)], cwd=self.child_state, shell=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env={"HOME": str(self.child_state), "NVR_DATA_DIR": str(self.child_state), "GOMEMLIMIT": "384MiB",
+                     "PATH": "/usr/bin:/bin", "TZ": os.environ.get("TZ", "Asia/Shanghai")},
+                **kwargs,
+            )
+        except OSError as exc:
+            self.last_error = f"MiBeeNvr 启动失败 (errno {exc.errno})"
+            raise SecurityBoundaryError("ENGINE_START_FAILED", self.last_error, 503) from None
+        self.last_error = ""
+        self.failure_detail = ""
+        self.log_reader = threading.Thread(target=self._capture_failure, args=(self.process.stdout,),
+                                           name="nvr-engine-output", daemon=True)
+        self.log_reader.start()
+        self.cpu_sample = None
+        self.started = time.monotonic()
+
+    def _stop(self):
+        if self._alive():
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+                self.last_error = "引擎未在 20 秒内完成封口，已终止"
+            self.process = None
+            if self.log_reader is not None:
+                self.log_reader.join(timeout=1)
+
+    def restore(self):
+        with self.lock:
+            if self.monitor is None:
+                self.monitor = threading.Thread(target=self._supervise, name="nvr-engine", daemon=True)
+                self.monitor.start()
+
+    def _supervise(self):
+        while not self.shutdown.is_set():
+            with self.lock:
+                if self.config["desiredRunning"] and not self._alive() and time.monotonic() >= self.next_attempt:
+                    try:
+                        self._start()
+                    except SecurityBoundaryError as exc:
+                        self._backoff(exc.message)
+                    except OSError as exc:
+                        self._backoff(f"引擎恢复失败 (errno {exc.errno})")
+            self.shutdown.wait(1)
+
+    def close(self):
+        self.shutdown.set()
+        with self.lock:
+            self._stop()
+        if self.monitor is not None:
+            self.monitor.join()
+
+    def _persist(self, config, *, restart):
+        running = self._alive() and restart
+        if running:
+            self._stop()
+        try:
+            atomic_write_private_json(self.config_file, config)
+            self.config = config
+            if restart and not running:
+                self.yaml_file.unlink(missing_ok=True)
+                self.yaml_file.with_suffix(".yaml.last-good").unlink(missing_ok=True)
+        finally:
+            if running:
+                self._start()
+
+    def configure_storage(self, payload):
+        with self.lock:
+            raw = _text(payload.get("recordingDir"), 4096)
+            logical, root = self.sandbox.require_existing_host_dir(raw)
+            if root == self.sandbox.data_root:
+                raise _invalid("请选择专用子目录")
+            cfg = copy.deepcopy(self.config)
+            cfg["retentionDays"] = _int(payload.get("retentionDays"), 1, 3650)
+            cfg["diskThresholdPercent"] = _int(payload.get("diskThresholdPercent"), 50, 99)
+            if logical not in cfg["knownLibraries"]:
+                if any(logical.startswith(old + "/") or old.startswith(logical + "/") for old in cfg["knownLibraries"]):
+                    raise _invalid("录像库不能互相嵌套")
+                if any(root.iterdir()):
+                    raise SecurityBoundaryError("LIBRARY_NOT_EMPTY", "新录像库须使用专用空目录", 409)
+                cfg["knownLibraries"].append(logical)
+            cfg["recordingDir"] = logical
+            self._persist(cfg, restart=True)
+            return {"storage": self._storage()[0]}
+
+    def action(self, action):
+        with self.lock:
+            if action not in ("start", "stop", "restart"):
+                raise _invalid("无效引擎操作")
+            self.retry_delay = 2
+            if action in ("stop", "restart"):
+                self._stop()
+            if action == "stop":
+                self.last_error = ""
+            if action != "stop":
+                try:
+                    self._start()
+                except SecurityBoundaryError as exc:
+                    self.last_error = exc.message
+                    raise
+            cfg = dict(self.config, desiredRunning=action != "stop")
+            self._persist(cfg, restart=False)
+            return {"engine": self.state()["engine"]}
+
+    def _inputs(self, payload, previous, *, probe=False):
+        return {key: _stream_fields(payload, key, previous.get(key, {}), probe=probe) for key in ("main", "sub")}
+
+    def probe_camera(self, payload):
+        with self.lock:
+            row = self._row(payload["cameraId"]) if payload.get("cameraId") else None
+            previous = self._streams(row) if row else {}
+        streams = self._inputs(payload, previous, probe=True)
+        return {"probed": _probe_pair(streams)}
+
+    def _write_streams(self, streams):
+        atomic_write_private_json(self.secrets_file, dict(self.secrets, streams=streams))
+        self.secrets["streams"] = streams
+
+    def _prune_streams(self):
+        refs = {row["streamRef"] for row in self.config["cameras"].values()}
+        streams = self.secrets["streams"]
+        if refs != streams.keys():
+            self._write_streams({key: streams[key] for key in refs})
+
+    def save_camera(self, payload):
+        with self.lock:
+            old = self._row(payload["id"]) if payload.get("id") else {}
+            previous = self._streams(old) if old else {}
+        name = _text(payload.get("name", old.get("name")), 120).strip()
+        if not name:
+            raise _invalid("请输入摄像头名称")
+        camera_id = old.get("id") or "cam-" + secrets.token_hex(8)
+        row = dict(old, id=camera_id, name=name)
+        for key in ("enabled", "recordingEnabled", "audioEnabled"):
+            row[key] = _bool(payload.get(key, old.get(key, True)))
+        streams = self._inputs(payload, previous)
+        changed = previous != streams
+        if changed:
+            row["probed"] = _probe_pair(streams)
+            main = row["probed"]["main"]
+            row["encoding"] = CODECS.get(main["videoCodec"])
+            if not main["available"] and previous.get("main", {}).get("url") == streams["main"]["url"]:
+                row["encoding"] = old.get("encoding")
+        with self.lock:
+            if old and self._row(camera_id) != old:
+                raise SecurityBoundaryError("CAMERA_CHANGED", "探测期间配置已更改，请重试", 409)
+            if changed:
+                row["streamRef"] = secrets.token_hex(12)
+                self._write_streams({**self.secrets["streams"], row["streamRef"]: streams})
+            cfg = copy.deepcopy(self.config)
+            cfg["cameras"][camera_id] = row
+            self._persist(cfg, restart=True)
+            self._prune_streams()
+            return {"camera": self.camera(camera_id)}
+
+    def reprobe_camera(self, camera_id):
+        with self.lock:
+            old = self._row(camera_id)
+            streams = self._streams(old)
+        probed = _probe_pair(streams)
+        with self.lock:
+            if self._row(camera_id) != old:
+                raise SecurityBoundaryError("CAMERA_CHANGED", "探测期间配置已更改，请重试", 409)
+            row = dict(old, probed=probed)
+            encoding = CODECS.get(row["probed"]["main"]["videoCodec"])
+            if not row["probed"]["main"]["available"]:
+                encoding = row.get("encoding")
+            changed = row.get("encoding") != encoding
+            row["encoding"] = encoding
+            cfg = copy.deepcopy(self.config)
+            cfg["cameras"][camera_id] = row
+            self._persist(cfg, restart=changed)
+            return {"camera": self.camera(camera_id)}
+
+    def toggle_camera(self, payload):
+        with self.lock:
+            row = dict(self._row(payload.get("id")))
+            if not {"recordingEnabled", "audioEnabled"}.intersection(payload):
+                raise _invalid("请选择需要更改的开关")
+            for key in ("recordingEnabled", "audioEnabled"):
+                if key in payload:
+                    row[key] = _bool(payload[key])
+            cfg = copy.deepcopy(self.config)
+            cfg["cameras"][row["id"]] = row
+            self._persist(cfg, restart=True)
+            return {"camera": self.camera(row["id"])}
+
+    def delete_camera(self, payload):
+        with self.lock:
+            row = self._row(payload.get("id"))
+            if payload.get("confirmDelete") is not True:
+                raise _invalid("请确认删除摄像头配置并保留录像")
+            cfg = copy.deepcopy(self.config)
+            del cfg["cameras"][row["id"]]
+            self._persist(cfg, restart=True)
+            self._prune_streams()
+            return {"id": row["id"]}
+
+    def _storage(self):
+        ready = self.sandbox.is_pool_ready() and self.sandbox.data_root.is_dir()
+        space = shutil.disk_usage(self.sandbox.data_root) if ready else None
+        db = self.database_path
+        count, size = (0, 0) if not db.exists() else (None, None)
+        if ready and db.is_file() and self.config["recordingDir"]:
+            try:
+                prefix = str(self.recording_root()) + os.sep
+                with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+                    count, size = conn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM recordings "
+                        "WHERE ended_at IS NOT NULL AND substr(file_path,1,?)=?",
+                        (len(prefix), prefix),
+                    ).fetchone()
+            except (sqlite3.Error, SecurityBoundaryError, OSError):
+                pass
+        return {"recordingDir": self.config["recordingDir"], "poolRoot": self.sandbox.default_logical_root,
+                "poolReady": ready, "poolTotalBytes": space.total if space else None,
+                "poolFreeBytes": space.free if space else None, "recordingsBytes": size,
+                "retentionDays": self.config["retentionDays"], "diskThresholdPercent": self.config["diskThresholdPercent"],
+                "diskThresholdNotice": "录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。"}, count
+
+    def _metrics(self, pid):
+        try:
+            proc = Path("/proc") / str(pid)
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            rss = int(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+            cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+            now = time.monotonic()
+            previous = self.cpu_sample
+            if previous is None or now - previous[0] >= 0.1:
+                percent = round((cpu - previous[1]) * 100 / (now - previous[0]), 1) if previous else None
+                self.cpu_sample = (now, cpu, percent)
+            return rss, self.cpu_sample[2]
+        except (OSError, IndexError, ValueError):
+            return None, None
+
+    def state(self):
+        with self.lock:
+            alive = self._alive()
+            pid = self.process.pid if alive else None
+            rss, cpu = self._metrics(pid) if alive else (None, None)
+            live = {}
+            reachable = False
+            if alive:
+                try:
+                    summary = self.api_json("/api/cameras?view=summary")
+                    live = {cam["id"]: cam for cam in (summary or [])}
+                    reachable = True
+                except SecurityBoundaryError:
+                    pass
+            cameras = [self._public_camera(c, live.get(c["id"], {})) for c in self.config["cameras"].values()]
+            storage, count = self._storage()
+            engine = {"status": ("running" if reachable else "starting") if alive else
+                      ("failed" if self.last_error else "stopped"),
+                      "pid": pid, "uptimeSec": int(time.monotonic() - self.started) if alive else 0,
+                      "version": "v0.15.0", "rssBytes": rss, "cpuPercent": cpu, "lastError": self.last_error,
+                      "poolReady": storage["poolReady"], "storageConfigured": bool(storage["recordingDir"]),
+                      "recordingCount": count, "activeCameraCount": sum(c["online"] for c in cameras)}
+            return {"engine": engine, "storage": storage, "cameras": cameras}
