@@ -126,4 +126,51 @@ test('extractActiveOperationFromPayload and findConflictingOperation support sel
     visibleOps.map((o) => o.operationId),
     ['dk-op-9', 'dk-int-1', 'dk-recent-1'],
   );
+
+  const projActive = normalizeOperationSnapshot({
+    operationId: 'hub-proj-1',
+    kind: 'plugin_projection',
+    target: 'dockerctl',
+    operationStatus: 'running',
+  })!;
+  const projDone = normalizeOperationSnapshot({
+    operationId: 'hub-proj-2',
+    kind: 'plugin_projection',
+    target: 'dockerctl',
+    operationStatus: 'succeeded',
+    finishedAtMs: now - 10_000,
+  })!;
+  const projFailed = normalizeOperationSnapshot({
+    operationId: 'hub-proj-3',
+    kind: 'plugin_projection',
+    target: 'dockerctl',
+    operationStatus: 'failed',
+    finishedAtMs: now - 5_000,
+  })!;
+  const projInterrupted = normalizeOperationSnapshot({
+    operationId: 'hub-proj-4',
+    kind: 'plugin_projection',
+    target: 'dockerctl',
+    operationStatus: 'interrupted',
+  })!;
+  const installOp = normalizeOperationSnapshot({
+    operationId: 'hub-inst-1',
+    kind: 'plugin_install',
+    target: 'webdav',
+    operationStatus: 'running',
+  })!;
+  const uninstallOp = normalizeOperationSnapshot({
+    operationId: 'hub-uninst-1',
+    kind: 'plugin_uninstall',
+    target: 'motrix',
+    operationStatus: 'succeeded',
+    finishedAtMs: now - 8_000,
+  })!;
+  assert.deepEqual(
+    selectVisibleOperations(
+      [projActive, projDone, projFailed, projInterrupted, installOp, uninstallOp],
+      { excludeKinds: ['plugin_projection'], nowMs: now },
+    ).map((o) => o.operationId),
+    ['hub-inst-1', 'hub-uninst-1'],
+  );
 });

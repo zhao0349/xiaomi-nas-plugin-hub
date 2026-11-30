@@ -99,19 +99,32 @@ export const PluginCard: React.FC<PluginCardProps> = ({
     >
       {/* Top section: Icon + Title + Category/Status metadata + Summary */}
       <div className="hg-card-top">
-        <div className="hg-plugin-icon-wrap" aria-hidden="true">
-          {!imgFailed && iconUrl ? (
-            <img
-              src={iconUrl}
-              alt={pkg.name}
-              referrerPolicy="no-referrer"
-              className="hg-plugin-icon-img"
-              onError={() => setImgFailed(true)}
-            />
-          ) : (
-            <div className="hg-plugin-icon-fallback">
-              <HyperGlassIcon name={categoryFallbackIcon(pkg.category)} size={24} />
-            </div>
+        <div className="hg-plugin-icon-col">
+          <div className="hg-plugin-icon-wrap" aria-hidden="true">
+            {!imgFailed && iconUrl ? (
+              <img
+                src={iconUrl}
+                alt={pkg.name}
+                referrerPolicy="no-referrer"
+                className="hg-plugin-icon-img"
+                onError={() => setImgFailed(true)}
+              />
+            ) : (
+              <div className="hg-plugin-icon-fallback">
+                <HyperGlassIcon name={categoryFallbackIcon(pkg.category)} size={24} />
+              </div>
+            )}
+          </div>
+          {pkg.nativeProjected && (
+            <span
+              className="hg-pinned-indicator"
+              data-testid={`hg-pinned-badge-${pkg.id}`}
+              role="img"
+              aria-label="已固定到官方市场"
+              title="已固定到官方市场"
+            >
+              <HyperGlassIcon name="pin" size={13} />
+            </span>
           )}
         </div>
 
@@ -132,11 +145,6 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                 <span aria-hidden="true">·</span>
                 <span className="hg-candidate-text">候选通道</span>
               </>
-            )}
-            {pkg.nativeProjected && (
-              <span className="hg-pinned-pill" data-testid={`hg-pinned-badge-${pkg.id}`}>
-                原生入口已固定
-              </span>
             )}
           </div>
 

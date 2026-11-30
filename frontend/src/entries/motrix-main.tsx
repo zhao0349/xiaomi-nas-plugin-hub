@@ -6,6 +6,7 @@ mountStandaloneWorkbench(
     pluginId: 'motrix',
     label: 'Motrix 下载',
     icon: 'plugin-download',
+    iconFile: 'icon.png',
     port: 18123,
   },
   (executionMode) => (

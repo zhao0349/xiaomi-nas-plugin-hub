@@ -4,7 +4,7 @@
 
 ## 1. 市场与插件图标
 
-插件市场顶栏与 8 款插件共使用 9 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下：
+插件市场顶栏与 8 款插件共使用 9 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
 
 | 图标 | 设计或来源 | 许可与署名说明 |
 | :--- | :--- | :--- |

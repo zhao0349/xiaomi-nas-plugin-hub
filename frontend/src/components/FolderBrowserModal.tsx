@@ -333,7 +333,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         ) : immediateChildren.length === 0 ? (
           <div className="hg-modal-info-box" data-testid="folder-browser-empty-list">
             {executionMode === 'live' && availableDirs.length === 0
-              ? '尚未从服务端读取可用目录列表（真实设备模式下不展示默认演示路径）。'
+              ? '尚未从服务端读取可用目录列表，请点击“刷新”重试。'
               : '当前目录下暂无子文件夹（可直接点击下方“选择当前目录”使用，或在下方新建子目录）。'}
           </div>
         ) : (
