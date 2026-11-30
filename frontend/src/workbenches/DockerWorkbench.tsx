@@ -38,6 +38,7 @@ import {
   type DockerVolumeItem,
   formatWorkbenchMutationFeedback,
   isHostPrivilegeChallengeInvalidatedError,
+  isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
   normalizeDockerComposeEnginePayload,
   normalizeDockerHostPrivilegeChallenge,
@@ -1000,6 +1001,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     hostPrivRevokeModal.expired,
   ]);
 
+  const refreshHostPrivilegeOnConflict = (errorCode: string | null | undefined) => {
+    if (isHostPrivilegeStateConflict(errorCode)) {
+      void fetchLiveOverview({ clearNoticeOnSuccess: false });
+    }
+  };
+
   const handleOpenHostPrivilegeRequestModal = async () => {
     if (executionMode !== 'live') {
       setStatusNotice(
@@ -1044,6 +1051,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     if (!res.ok || !challenge) {
+      refreshHostPrivilegeOnConflict(res.errorCode);
       setHostPrivRequestModal((prev) => ({
         ...prev,
         loading: false,
@@ -1185,6 +1193,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     if (!res.ok || !res.data) {
       const isInv = isHostPrivilegeChallengeInvalidatedError(res.errorCode);
+      refreshHostPrivilegeOnConflict(res.errorCode);
       setHostPrivRequestModal((prev) => ({
         ...prev,
         submitting: false,
@@ -1252,6 +1261,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     if (!res.ok || !challenge) {
+      refreshHostPrivilegeOnConflict(res.errorCode);
       setHostPrivRevokeModal((prev) => ({
         ...prev,
         loading: false,
@@ -1324,6 +1334,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     if (!res.ok || !res.data) {
       const isInv = isHostPrivilegeChallengeInvalidatedError(res.errorCode);
+      refreshHostPrivilegeOnConflict(res.errorCode);
       setHostPrivRevokeModal((prev) => ({
         ...prev,
         submitting: false,
@@ -1371,6 +1382,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {},
       );
       if (!res.ok || !res.data) {
+        refreshHostPrivilegeOnConflict(res.errorCode);
         setStatusNotice(res.error || '取消宿主级权限申请失败');
         return;
       }

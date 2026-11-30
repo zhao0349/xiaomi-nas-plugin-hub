@@ -292,6 +292,9 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
 
   assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_CHALLENGE_INVALID'), true);
   assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_CHALLENGE_EXPIRED'), true);
+  for (const code of ['ALREADY_PENDING', 'ALREADY_ENABLED', 'NOT_ENABLED']) {
+    assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_' + code), true);
+  }
   assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_CONFIRMATION_REQUIRED'), false);
   assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_COUNTDOWN_NOT_ELAPSED'), false);
   assert.equal(computeChallengeRemainingSec(10_000, 12_100), 3);

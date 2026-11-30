@@ -867,12 +867,22 @@ export function buildHostPrivilegeChallengeTriplet(
   };
 }
 
+export function isHostPrivilegeStateConflict(errorCode: string | null | undefined): boolean {
+  return (
+    errorCode === 'HOST_PRIVILEGE_ALREADY_PENDING' ||
+    errorCode === 'HOST_PRIVILEGE_ALREADY_ENABLED' ||
+    errorCode === 'HOST_PRIVILEGE_NOT_ENABLED' ||
+    errorCode === 'HOST_PRIVILEGE_ENABLED_REQUIRES_REVOKE'
+  );
+}
+
 export function isHostPrivilegeChallengeInvalidatedError(
   errorCode: string | null | undefined,
 ): boolean {
   return (
     errorCode === 'HOST_PRIVILEGE_CHALLENGE_INVALID' ||
-    errorCode === 'HOST_PRIVILEGE_CHALLENGE_EXPIRED'
+    errorCode === 'HOST_PRIVILEGE_CHALLENGE_EXPIRED' ||
+    isHostPrivilegeStateConflict(errorCode)
   );
 }
 
