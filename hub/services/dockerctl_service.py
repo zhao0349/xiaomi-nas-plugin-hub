@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from contextlib import contextmanager, nullcontext
 from http import HTTPStatus
 from pathlib import Path
@@ -375,6 +376,7 @@ def classify_docker_cli_error(stderr: str, default_code: str = "DOCKER_COMMAND_F
 
 HOST_PRIVILEGE_STATES = ("DISABLED", "PENDING", "ENABLED")
 HOST_PRIVILEGE_PENDING_TTL_SEC = 600
+HOST_PRIVILEGE_CHALLENGE_TTL_SEC = 300
 HOST_PRIVILEGE_MAX_TTL_HOURS = 8760.0
 HOST_PRIVILEGE_CODE_RE = re.compile(r"^[A-Z0-9]{6,32}$")
 HOST_PRIVILEGE_CLI_PATH = "/data/plugin/dockerctl/current/server.py"
@@ -516,24 +518,21 @@ class HostPrivilegeStore:
         state_dir: Path,
         *,
         wall_clock: Callable[[], float] = time.time,
+        monotonic_clock: Callable[[], float] = time.monotonic,
         euid_getter: Callable[[], int] | None = None,
         cli_path: str = HOST_PRIVILEGE_CLI_PATH,
     ) -> None:
         self.state_dir = Path(os.path.abspath(os.fspath(state_dir)))
         self.state_file = self.state_dir / "host-privilege.json"
         self.wall_clock = wall_clock
-        self._euid_getter = euid_getter
+        self.monotonic_clock = monotonic_clock
+        self._challenge_lock = threading.Lock()
+        self._active_challenge: dict[str, Any] | None = None
+        self._euid_getter = euid_getter if euid_getter is not None else getattr(os, "geteuid", None)
         self.cli_path = cli_path
 
-    def _current_euid(self) -> int:
-        if self._euid_getter is not None:
-            return int(self._euid_getter())
-        if hasattr(os, "geteuid"):
-            return int(os.geteuid())
-        return 0
-
     def _require_root_for_cli(self) -> None:
-        if (self._euid_getter is not None or os.name == "posix") and self._current_euid() != 0:
+        if self._euid_getter is None or self._euid_getter() != 0:
             raise SecurityBoundaryError(
                 "ROOT_REQUIRED",
                 "此操作必须通过 root SSH 执行（需要 UID 0 权限）",
@@ -630,9 +629,9 @@ class HostPrivilegeStore:
         elif raw_state == "ENABLED":
             cand_exp = raw.get("expiresAtMs")
             cand_enabled_at = raw.get("enabledAtMs")
-            cand_via = str(raw.get("enabledVia") or "").strip()
+            cand_via = raw.get("enabledVia")
             exp_ok = "expiresAtMs" in raw and (cand_exp is None or (type(cand_exp) is int and now_ms < cand_exp))
-            if exp_ok and type(cand_enabled_at) is int and cand_via in ("ssh_approve", "ssh_enable"):
+            if exp_ok and type(cand_enabled_at) is int and cand_via == "ssh_approve":
                 state = "ENABLED"
                 enabled_at = cand_enabled_at
                 expires_at = cand_exp if type(cand_exp) is int else None
@@ -654,22 +653,100 @@ class HostPrivilegeStore:
                 if state == "PENDING" and pending_code
                 else f"python3 {self.cli_path} host-privilege approve --code <CODE>"
             ),
-            "sshEnableCommand": f"python3 {self.cli_path} host-privilege enable",
+            "sshRequestCommand": f"python3 {self.cli_path} host-privilege request",
             "sshRevokeCommand": f"python3 {self.cli_path} host-privilege revoke",
         }
 
     def is_enabled(self) -> bool:
         return bool(self.get_status()["enabled"])
 
-    def request_pending(self) -> dict[str, Any]:
+    def _require_transition_state(self, kind: str) -> None:
+        state = self.get_status()["state"]
+        if kind == "request" and state == "ENABLED":
+            raise SecurityBoundaryError("HOST_PRIVILEGE_ALREADY_ENABLED", "宿主级权限模式已开启", 409)
+        if kind == "request" and state == "PENDING":
+            raise SecurityBoundaryError("HOST_PRIVILEGE_ALREADY_PENDING", "已有宿主级权限申请等待批准", 409)
+        if kind == "revoke" and state != "ENABLED":
+            raise SecurityBoundaryError("HOST_PRIVILEGE_NOT_ENABLED", "宿主级权限模式尚未开启", 409)
+
+    def init_challenge(self, kind: str) -> dict[str, Any]:
+        with self._challenge_lock:
+            self._require_transition_state(kind)
+            now_ms = int(self.wall_clock() * 1000)
+            challenge = {
+                "kind": kind,
+                "challengeId": str(uuid.uuid4()),
+                "nonce": secrets.token_hex(32),
+                "issuedAtMs": now_ms,
+                "expiresAtMs": now_ms + HOST_PRIVILEGE_CHALLENGE_TTL_SEC * 1000,
+                "ttlSec": HOST_PRIVILEGE_CHALLENGE_TTL_SEC,
+                "minDelaySec": 3 if kind == "request" else 1,
+            }
+            self._active_challenge = {
+                **challenge, "issuedMonotonicSec": self.monotonic_clock(), "confirmed": False,
+            }
+            return challenge
+
+    def _invalidate_challenge(self) -> SecurityBoundaryError:
+        self._active_challenge = None
+        return SecurityBoundaryError("HOST_PRIVILEGE_CHALLENGE_INVALID", "确认凭证无效，请重新打开弹窗", 409)
+
+    def _match_challenge(
+        self, kind: str, body: dict[str, Any], now: float, *, cancelling: bool,
+    ) -> dict[str, Any] | None:
+        record = self._active_challenge
+        if record is not None and (
+            now - record["issuedMonotonicSec"] >= HOST_PRIVILEGE_CHALLENGE_TTL_SEC
+            or int(self.wall_clock() * 1000) >= record["expiresAtMs"]
+        ):
+            self._active_challenge = None
+            if not cancelling:
+                raise SecurityBoundaryError("HOST_PRIVILEGE_CHALLENGE_EXPIRED", "确认凭证已过期，请重新打开弹窗", 409)
+            record = None
+
+        challenge_id, nonce, issued_at_ms = body.get("challengeId"), body.get("nonce"), body.get("issuedAtMs")
+        if not (
+            isinstance(challenge_id, str) and challenge_id.isascii() and challenge_id.strip()
+            and isinstance(nonce, str) and nonce.isascii() and nonce.strip()
+            and type(issued_at_ms) is int
+        ):
+            raise self._invalidate_challenge()
+        if record is None and cancelling:
+            return None
+        if (
+            record is None or kind != record["kind"] or issued_at_ms != record["issuedAtMs"]
+            or not hmac.compare_digest(challenge_id, record["challengeId"])
+            or not hmac.compare_digest(nonce, record["nonce"])
+        ):
+            raise self._invalidate_challenge()
+        return record
+
+    def respond_to_challenge(self, kind: str, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        with self._challenge_lock:
+            now = self.monotonic_clock()
+            record = self._match_challenge(kind, body, now, cancelling=action == "cancel")
+            if action == "cancel":
+                self._active_challenge = None
+                return {"cancelled": True}
+            assert record is not None
+            if action == "confirm":
+                if body.get("confirmed") is not True:
+                    raise self._invalidate_challenge()
+                record["confirmed"] = True
+                return {"confirmed": True}
+            if kind == "request" and not record["confirmed"]:
+                raise SecurityBoundaryError("HOST_PRIVILEGE_CONFIRMATION_REQUIRED", "请先勾选确认后再申请", 409)
+            if now - record["issuedMonotonicSec"] < record["minDelaySec"]:
+                raise SecurityBoundaryError("HOST_PRIVILEGE_COUNTDOWN_NOT_ELAPSED", "请等待倒计时结束后重试", 409)
+            self._active_challenge = None
+            return {"hostPrivilege": self._apply_transition(kind)}
+
+    def _apply_transition(self, kind: str) -> dict[str, Any]:
         with self._locked_update():
-            cur = self.get_status()
-            if cur["enabled"]:
-                raise SecurityBoundaryError(
-                    "HOST_PRIVILEGE_ALREADY_ENABLED",
-                    "宿主级权限模式当前已开启，无需重复申请",
-                    int(HTTPStatus.CONFLICT),
-                )
+            # An independent SSH process may have changed the state since init.
+            self._require_transition_state(kind)
+            if kind == "revoke":
+                return self._write_disabled()
             now_ms = int(self.wall_clock() * 1000)
             code = secrets.token_hex(4).upper()
             record = {
@@ -684,7 +761,7 @@ class HostPrivilegeStore:
             }
             return self._write_record(record)
 
-    def revoke(self) -> dict[str, Any]:
+    def _write_disabled(self) -> dict[str, Any]:
         now_ms = int(self.wall_clock() * 1000)
         record = {
             "state": "DISABLED",
@@ -696,8 +773,22 @@ class HostPrivilegeStore:
             "enabledVia": None,
             "updatedAtMs": now_ms,
         }
+        return self._write_record(record)
+
+    def cancel_pending(self) -> dict[str, Any]:
         with self._locked_update():
-            return self._write_record(record)
+            status = self.get_status()
+            if status["state"] == "ENABLED":
+                raise SecurityBoundaryError(
+                    "HOST_PRIVILEGE_ENABLED_REQUIRES_REVOKE", "宿主级权限已开启，请使用关闭权限确认弹窗", 409,
+                )
+            if status["state"] == "PENDING":
+                return self._write_disabled()
+            return status
+
+    def request_cli(self) -> dict[str, Any]:
+        self._require_root_for_cli()
+        return self._apply_transition("request")
 
     def approve_cli(self, code: str, *, ttl_hours: float | int | None = None) -> dict[str, Any]:
         self._require_root_for_cli()
@@ -706,7 +797,7 @@ class HostPrivilegeStore:
             if cur["state"] != "PENDING" or not cur["pendingCode"]:
                 raise SecurityBoundaryError(
                     "HOST_PRIVILEGE_NOT_PENDING",
-                    "当前没有未过期的宿主级授权申请（请先在网页端点击申请，或直接使用 enable 命令开启）",
+                    "当前没有有效的宿主级授权申请，请先在网页申请或执行 host-privilege request",
                     int(HTTPStatus.CONFLICT),
                 )
             provided = re.sub(r"[\s-]+", "", str(code or "")).upper()
@@ -714,7 +805,7 @@ class HostPrivilegeStore:
             if not HOST_PRIVILEGE_CODE_RE.fullmatch(provided) or not hmac.compare_digest(actual, provided):
                 raise SecurityBoundaryError(
                     "HOST_PRIVILEGE_CODE_MISMATCH",
-                    "授权验证码不匹配，请核对网页端显示的最新验证码",
+                    "授权验证码不匹配，请核对本次申请的验证码",
                     int(HTTPStatus.FORBIDDEN),
                 )
             now_ms = int(self.wall_clock() * 1000)
@@ -731,26 +822,10 @@ class HostPrivilegeStore:
             }
             return self._write_record(record)
 
-    def enable_cli(self, *, ttl_hours: float | int | None = None) -> dict[str, Any]:
-        self._require_root_for_cli()
-        now_ms = int(self.wall_clock() * 1000)
-        exp_ms = self._normalize_ttl_hours(ttl_hours, now_ms=now_ms)
-        record = {
-            "state": "ENABLED",
-            "pendingCode": "",
-            "pendingCreatedAtMs": None,
-            "pendingExpiresAtMs": None,
-            "enabledAtMs": now_ms,
-            "expiresAtMs": exp_ms,
-            "enabledVia": "ssh_enable",
-            "updatedAtMs": now_ms,
-        }
-        with self._locked_update():
-            return self._write_record(record)
-
     def revoke_cli(self) -> dict[str, Any]:
         self._require_root_for_cli()
-        return self.revoke()
+        with self._locked_update():
+            return self._write_disabled()
 
 
 def _no_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -3444,6 +3519,7 @@ class DockerCtlBackend:
         compose_bin_dir: Path | None = None,
         cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_cmd_runner,
         wall_clock: Callable[[], float] = time.time,
+        monotonic_clock: Callable[[], float] = time.monotonic,
         require_pool_ready: bool = True,
         require_pool_mount: bool = False,
         mount_checker: Callable[[Path], bool] = os.path.ismount,
@@ -3464,6 +3540,7 @@ class DockerCtlBackend:
         self.host_privilege = HostPrivilegeStore(
             self.state_dir,
             wall_clock=wall_clock,
+            monotonic_clock=monotonic_clock,
             euid_getter=host_privilege_euid_getter,
         )
         self.sandbox = DataPoolSandbox(
@@ -3531,12 +3608,6 @@ class DockerCtlBackend:
 
     def is_host_privilege_enabled(self) -> bool:
         return self.host_privilege.is_enabled()
-
-    def request_host_privilege(self) -> dict[str, Any]:
-        return {"ok": True, "hostPrivilege": self.host_privilege.request_pending()}
-
-    def revoke_host_privilege(self) -> dict[str, Any]:
-        return {"ok": True, "hostPrivilege": self.host_privilege.revoke()}
 
     def _get_stack_lock(self, stack_name: str) -> threading.RLock:
         with self._lock:
@@ -6017,18 +6088,37 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
 
-        if sub_path == "/api/host-privilege/request":
+        if sub_path in ("/api/host-privilege/request/init", "/api/host-privilege/revoke/init"):
             if not self._require_auth(mutate=True):
                 return
             self._read_json_object(max_bytes=1024, allowed_keys=set())
-            self._send_json(HTTPStatus.OK, self.dk_server.backend.request_host_privilege())
+            kind = sub_path.split("/")[-2]
+            challenge = self.dk_server.backend.host_privilege.init_challenge(kind)
+            self._send_json(HTTPStatus.OK, {"ok": True, "challenge": challenge})
             return
 
-        if sub_path == "/api/host-privilege/revoke":
+        if sub_path == "/api/host-privilege/pending/cancel":
             if not self._require_auth(mutate=True):
                 return
             self._read_json_object(max_bytes=1024, allowed_keys=set())
-            self._send_json(HTTPStatus.OK, self.dk_server.backend.revoke_host_privilege())
+            status = self.dk_server.backend.host_privilege.cancel_pending()
+            self._send_json(HTTPStatus.OK, {"ok": True, "hostPrivilege": status})
+            return
+
+        if sub_path in (
+            "/api/host-privilege/request", "/api/host-privilege/revoke",
+            "/api/host-privilege/request/confirm", "/api/host-privilege/request/cancel",
+            "/api/host-privilege/revoke/cancel",
+        ):
+            if not self._require_auth(mutate=True):
+                return
+            kind, _, action = sub_path.removeprefix("/api/host-privilege/").partition("/")
+            keys = {"challengeId", "nonce", "issuedAtMs"}
+            if action == "confirm":
+                keys.add("confirmed")
+            body = self._read_json_object(max_bytes=1024, allowed_keys=keys)
+            result = self.dk_server.backend.host_privilege.respond_to_challenge(kind, action or "submit", body)
+            self._send_json(HTTPStatus.OK, {"ok": True, **result})
             return
 
         if sub_path == "/api/compose/up":
@@ -6146,11 +6236,10 @@ def _run_host_privilege_cli(
     )
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status", parents=[state_parent], help="Show live host-privilege status JSON")
+    sub.add_parser("request", parents=[state_parent], help="Request a 10-minute code for SSH approval (root only)")
     p_app = sub.add_parser("approve", parents=[state_parent], help="Approve pending request (root only)")
-    p_app.add_argument("--code", required=True, help="Challenge code displayed in web UI")
+    p_app.add_argument("--code", required=True, help="Code from the pending web or SSH request")
     p_app.add_argument("--ttl-hours", type=float, default=None, help="Optional expiry hours")
-    p_en = sub.add_parser("enable", parents=[state_parent], help="Enable host-privilege directly (root only)")
-    p_en.add_argument("--ttl-hours", type=float, default=None, help="Optional expiry hours")
     sub.add_parser("revoke", parents=[state_parent], help="Revoke host-privilege back to DISABLED (root only)")
 
     args = parser.parse_args(argv)
@@ -6160,10 +6249,10 @@ def _run_host_privilege_cli(
     try:
         if args.action == "status":
             status = store.get_status()
+        elif args.action == "request":
+            status = store.request_cli()
         elif args.action == "approve":
             status = store.approve_cli(args.code, ttl_hours=args.ttl_hours)
-        elif args.action == "enable":
-            status = store.enable_cli(ttl_hours=args.ttl_hours)
         else:
             status = store.revoke_cli()
     except SecurityBoundaryError as exc:

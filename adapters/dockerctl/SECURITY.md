@@ -4,7 +4,7 @@
 
 ## 1. 双模式权限与带外授权契约
 
-因为 `dockerctl` 直接管理宿主机 Docker Daemon，涉及容器与宿主机交互边界，所以插件划分了**普通编排模式**与 **宿主级权限模式**（两者均已完成源码实现、离线/CI 测试；普通编排及宿主级授权流程已通过 RP05 `1.0.9.464` 实机测试，自定义非官方摘要 Compose 引擎执行等边缘路径待真机补验）：
+`dockerctl` 直接管理宿主机 Docker Daemon，默认使用普通编排模式。机主可经 SSH 批准进入宿主级权限模式。RP05 `1.0.9.464` 的实机验证覆盖普通编排及当时的宿主级授权流程。下述新版申请与撤销流程，以及自定义非官方摘要 Compose 引擎的执行路径，仍待实机验证。
 
 | 对比项 | 普通编排模式（默认） | 宿主级权限模式（需机主 SSH 带外开启） |
 | :--- | :--- | :--- |
@@ -20,8 +20,10 @@
 1. **网页常规管理认证**：确认当前是合法登录后的机主管理会话。
 2. **`root SSH` 宿主级授权（`DISABLED → PENDING → ENABLED`）**：
    - 状态持久化于 `/data/backup/plugins/dockerctl/state/host-privilege.json`（私有 `0600`，符号链接、权限越界或损坏 JSON 一律 fail-closed 视为 `DISABLED`），服务端与 CLI 每次实时从磁盘重读，无需重启服务。
-   - **Web 端只能发起申请与撤销**：`POST /api/host-privilege/request` 生成 `600` 秒单次随机挑战码把状态切成 `PENDING`；`POST /api/host-privilege/revoke` 随时一键撤销回 `DISABLED`。HTTP 接口绝不允许直接设成 `ENABLED`。
-   - **`root SSH` CLI 独占提权**：`python3 /data/plugin/dockerctl/current/server.py host-privilege <status|approve|enable|revoke>`（`approve` 与 `enable` 强制检查 `os.geteuid() == 0`；默认保持直到手动撤销或 `--clean-config` 清理 `state/`，也可加 `--ttl-hours <N>` 设置自动过期）。
+   - **网页申请。** 以下接口均在 `/api/host-privilege/` 下，使用已认证的管理会话发送 POST 请求。仅在 `DISABLED` 时，打开申请弹窗才可通过 `request/init` 取得凭证。首次勾选确认框时，网页向 `request/confirm` 提交凭证及 `confirmed: true`。服务端收到确认并用单调时钟独立核实自签发已满 3 秒后，才接受 `request`，转为 `PENDING` 并签发 10 分钟有效的单次批准码。
+   - **SSH 申请与批准。** CLI 入口为 `python3 /data/plugin/dockerctl/current/server.py host-privilege`。机主也可在 root SSH 中运行子命令 `request` 进入 `PENDING`，从返回的 `sshApproveCommand` 取得完整批准命令。无论从哪个入口申请，都须在 10 分钟内以 root 运行 `approve --code <CODE>` 才会进入 `ENABLED`。批准时可用 `--ttl-hours <N>` 设置到期时间，默认持续至撤销或清理授权状态。状态文件中的 `ENABLED` 只认可 `enabledVia: "ssh_approve"`，旧的 `ssh_enable` 记录按 `DISABLED` 处理。可用 `status` 查看状态，或以 root 运行 `revoke` 立即撤销。
+   - **网页取消与撤销。** 等待批准时，`pending/cancel` 可直接取消申请，已是 `DISABLED` 时重复取消也会成功。已是 `ENABLED` 时，该接口返回 `409 HOST_PRIVILEGE_ENABLED_REQUIRES_REVOKE`。此时打开撤销弹窗通过 `revoke/init` 取得凭证，从签发起满 1 秒后方可通过 `revoke` 回到 `DISABLED`。
+   - **弹窗凭证。** 后续请求须原样带回对应操作的 `challengeId`、`nonce` 和整数 `issuedAtMs`。服务端仅在内存中保留一份凭证，有效期为 300 秒。重新签发、服务重启、提交成功或凭证不匹配都会使当前凭证失效。确认或等待时间尚未满足时可沿用同一凭证重试。关闭弹窗时，网页通过 `request/cancel` 或 `revoke/cancel` 作废凭证，持久化授权状态保持原值。
 3. **高影响操作知情确认**：在 `ENABLED` 下提交越过普通边界的 Compose 或非官方 Compose 下载时，服务端先返回 `409 HOST_PRIVILEGE_CONFIRM_REQUIRED` 及按能力分类的真实影响列表（首次 `409` 不得创建任何目录或任务）；仅当请求显式传回 `confirmHostPrivilege: true`，**且在加锁部署前的瞬间实时复核状态仍是 `ENABLED`**，才允许真正执行。
 
 - **带外不可绕过**：网页确认框只防误操作，不能替代 `root SSH` 提权；任何正常管理接口不能自行推进 `PENDING → ENABLED`。
