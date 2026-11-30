@@ -60,6 +60,10 @@ def _authority(host, port):
     return host if port is None else f"{host}:{port}"
 
 
+def _rtsp_port(parts):
+    return parts.port or (322 if parts.scheme == "rtsps" else 554)
+
+
 def _split_rtsp(raw):
     raw = _text(raw, 4096)
     try:
@@ -97,11 +101,12 @@ def _stream_fields(payload, prefix, previous, *, probe=False):
     if raw == "" and prefix == "sub":
         return {}
     parts = _split_rtsp(raw)
-    _resolved_host(parts.hostname, parts.port or 554)
+    _resolved_host(parts.hostname, _rtsp_port(parts))
     authority = _authority(parts.hostname, parts.port)
     url = urlunsplit((parts.scheme, authority, parts.path, parts.query, ""))
     prior = urlsplit(previous.get("url", ""))
-    same_host = prior.hostname == parts.hostname and prior.port == parts.port and prior.scheme == parts.scheme
+    same_host = (prior.scheme == parts.scheme and prior.hostname == parts.hostname
+                 and _rtsp_port(prior) == _rtsp_port(parts))
     keep_key = "keep" + prefix.title() + "Password"
     keep = _bool(payload.get(keep_key, probe or key not in payload))
     username = payload.get(prefix + "Username", unquote(parts.username) if parts.username is not None else
@@ -118,7 +123,8 @@ def _stream_fields(payload, prefix, previous, *, probe=False):
 def _connect_url(stream, *, userinfo):
     parts = _split_rtsp(stream["url"])
     # Use this checked IP at dial time, including after a service restart.
-    authority = _authority(_resolved_host(parts.hostname, parts.port or 554), parts.port)
+    port = _rtsp_port(parts)
+    authority = _authority(_resolved_host(parts.hostname, port), port)
     if userinfo and stream["username"]:
         authority = quote(stream["username"], safe="") + ":" + quote(stream["password"], safe="") + "@" + authority
     return urlunsplit((parts.scheme, authority, parts.path, parts.query, ""))

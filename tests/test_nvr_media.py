@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.nvr_media import CHUNK, NvrMedia, _audio_metadata
@@ -154,6 +155,16 @@ class NvrMediaTests(unittest.TestCase):
         self.assertIn(b'URI="first/init.mp4"', result.wfile.getvalue())
         self.assertIn(b"first/f0-17.m4s", result.wfile.getvalue())
         self.assertNotIn(b"/api/", result.wfile.getvalue())
+
+        self.engine.add("overlap", self.src, start="2026-01-01 00:00:03", end="2026-01-01 00:00:15")
+        timeline = self.media.timeline({"cameraId": "cam", "from": "2026-01-01T00:00:10Z",
+                                        "to": "2026-01-01T00:00:20Z"})
+        selected = urlsplit(timeline["segments"][1]["aacHlsUrl"])
+        result = Response()
+        with patch.object(self.media, "_fetch_playlist", return_value=vod.replace("/first/", "/overlap/")):
+            self.media.serve(result, "/" + selected.path, parse_qs(selected.query))
+        self.assertIn(b"overlap/f0-17.m4s", result.wfile.getvalue())
+        self.assertNotIn(b"first/", result.wfile.getvalue())
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "local FFmpeg required for real audio conversion")
     def test_g711_source_converts_to_real_aac_hls_and_export(self):

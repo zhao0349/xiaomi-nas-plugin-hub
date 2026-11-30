@@ -73,6 +73,7 @@ export default defineConfig({
 
         // Build strictly independent M5c plugin static closures (1 bundle per plugin)
         const m5cPlugins = [
+          "nvr",
           "dockerctl",
           "pcbackup",
           "webdav",

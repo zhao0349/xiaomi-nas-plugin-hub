@@ -632,7 +632,11 @@ class HubServerTest(unittest.TestCase):
                     try:
                         app_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "hub-cgi-tok"}
                         conn.request("GET", "/plugin/10001/pluginhub/index.html", headers=app_hdrs)
-                        ah_html = conn.getresponse().read().decode("utf-8")
+                        ah_resp = conn.getresponse()
+                        ah_csp = ah_resp.getheader("Content-Security-Policy", "")
+                        self.assertIn("media-src 'self' blob:", ah_csp)
+                        self.assertIn("script-src 'self'", ah_csp)
+                        ah_html = ah_resp.read().decode("utf-8")
                         ah_csrf = re.search(r'name="csrf-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
                         ah_sess = re.search(r'name="session-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
                         conn.request("POST", "/plugin/10001/pluginhub/api/auth/logout", body=b"{}", headers={**app_hdrs, "Host": f"127.0.0.1:{ahport}", "Origin": "file://", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Hub-Session": ah_sess, "X-CSRF-Token": ah_csrf})

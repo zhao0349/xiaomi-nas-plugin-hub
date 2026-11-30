@@ -35,6 +35,8 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 ## 3. 摄像头录像引擎 MiBee NVR
 
+录像工作台在浏览器中使用 hls.js 和 mpegts.js 播放视频。随安装包提供的[播放器许可及署名](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt)包含两个播放器及其内嵌依赖的声明。版本与摘要见 [package-lock.json](../package-lock.json)。
+
 摄像头录像插件随包提供 MiBee NVR v0.15.0 官方 Linux ARM64 ELF。对应源码提交为 `5a6ed9679648d7f9655ddfea55693def9175ebaf`。引擎以独立进程运行，程序和上游前端资源保持原样。[对应源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
 
 二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外。运行目录的 `licenses/` 收录原版许可证、例外、上游 NOTICE，以及带官方二进制和对应源码地址的再分发说明。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)

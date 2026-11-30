@@ -1,6 +1,6 @@
-# 摄像头录像插件 API（Phase 1）
+# 摄像头录像插件 API
 
-**WIP / 部分实现。** 当前发行包提供 NVR 服务和静态占位页。正式 React 工作台及 RP05 官方客户端联合验收留待下一阶段。插件仅管理机主添加的 RTSP 摄像机，原厂 `ipc` 应用继续管理米家摄像机。
+插件仅管理机主添加的 RTSP 摄像机。原厂 `ipc` 应用继续管理米家摄像机。工作台和已安装服务的验证范围见文末。
 
 ## 入口与认证
 
@@ -67,7 +67,7 @@
 | GET `live/<cameraId>/flv` | `quality=main\|sub`，HTTP-FLV 持续输出。引擎返回的 `X-Stream-Quality` 可用于显示实际质量 |
 | GET `live/<cameraId>/ws` | WebSocket Upgrade，`quality=main\|sub&audio_only=0\|1`。保留上游帧协议，含 `0x05` 音频配置及 `0x03` 音频数据。实际协商画质见上游首个协商消息 |
 | GET/HEAD `recordings/<recordingId>/file` | `download=0\|1`，准备接口可另返回 `mode=compat_aac`。支持单一 HTTP bytes Range、206、416、Content-Range、Content-Length、Accept-Ranges 和下载文件名 |
-| GET/HEAD `vod/<cameraId>/playlist.m3u8` | `from, to, audio=auto\|aac\|none`。相交片段组成连续 VOD 清单。各段使用实际录像的音轨信息选择兼容处理 |
+| GET/HEAD `vod/<cameraId>/playlist.m3u8` | `recordingId` 选择单段，或以 `from, to` 查询时间范围内的相交片段。`audio=auto\|aac\|none` 按实际录像音轨选择兼容处理 |
 | GET/HEAD `vod/<cameraId>/<recordingId>/<asset>` | 从清单获取初始化文件和分片 URL。资产请求再次检查片段与相机的对应关系 |
 
 媒体 Cookie 名为 `xiaomi_nvr_media_session`，含 `HttpOnly; Secure; SameSite=None; Partitioned`，Path 限于当前媒体前缀。默认 600 秒，服务端验证签名、签发时间、有效期上限 900 秒、会话撤销与投影状态。市场退出、插件退出、取消固定或卸载后，旧授权在对应入口失效。LAN 每次媒体请求仍经过 Hub 登录检查。
@@ -92,4 +92,5 @@
 - 程序位于 `/data/plugin/nvr/current`。状态、私有凭据、受管配置和 SQLite 索引位于 `/data/backup/plugins/nvr/state`。systemd 在服务自己的挂载命名空间中提供可遍历的状态目录入口。引擎以机主 UID、主 GID 和附属组运行，umask 为 0007。程序卸载和配置清理均保留数据池录像及导出的文件。
 - 网关监听专用 Unix socket；`127.0.0.1:18124` 仅探活，引擎内部 API 使用 `127.0.0.1:18125`。官方 v0.15.0 ELF 还注册了独立的 `127.0.0.1:6060` pprof。包内使用官方原件，网关没有映射该诊断端口。GOMEMLIMIT 为 384 MiB，systemd 服务内存上限为 640M。
 - `/usr/bin/ffprobe` 探测各路实际能力。兼容输出通过 `/usr/bin/ffmpeg` 复制视频并处理音频。VOD 缓存位于池内 `.xiaomi-plugin-hub-staging/<owner>/nvr-cache`，容量上限 512 MiB，按最近访问回收。AAC 直播最多并行两路，空闲 30 秒后回收。
-- 开发环境可验证 API、下载路径、实际转封装以及签名包。正式验收仍需在获授权的 RP05 上验证完整 ARM64 插件、磁盘挂载、原厂客户端、LAN HTTPS、停机封口和重启恢复。Phase 0 观察到 TL-IPC43CL 的主、子流编码不同，固件或摄像机设置变更后应以本次探测结果为准。
+- 隔离 Linux 环境已从签名包安装服务并校验包内 ARM64 引擎。用同版本 AMD64 引擎采集合成 H.264/G.711 RTSP 源，验证了录像落盘、日期索引、带媒体授权的直播与回放分片，以及原片和 AAC 兼容下载。浏览器巡检覆盖市场内嵌工作台、摄像机配置和录像库选择。
+- RP05 的 ARM64 引擎、固件磁盘挂载、真实摄像头、小米官方客户端、LAN HTTPS 和整机重启续录仍待联合验收。同一摄像头的主、子流可能使用不同编码，以本次探测结果为准。

@@ -1,0 +1,12 @@
+import { NvrWorkbench } from '../workbenches/NvrWorkbench';
+import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
+
+mountStandaloneWorkbench(
+  {
+    pluginId: 'nvr',
+    label: '摄像头录像',
+    icon: 'camera-video',
+    port: 18124,
+  },
+  (executionMode) => <NvrWorkbench key={`nvr-${executionMode}`} executionMode={executionMode} />,
+);

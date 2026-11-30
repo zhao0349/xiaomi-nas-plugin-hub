@@ -315,7 +315,7 @@ class NvrMedia:
                 gaps.append({"startTime": _iso(cursor), "endTime": _iso(a)})
             cursor = max(cursor, b)
             file_url = f"media/recordings/{rec['id']}/file"
-            query = urlencode({"from": _iso(a), "to": _iso(b), "audio": "aac"})
+            query = urlencode({"recordingId": rec["id"], "audio": "aac"})
             segments.append({"id": rec["id"], "cameraId": camera_id, "startTime": _iso(a), "endTime": _iso(b),
                              "durationSec": rec["duration"], "fileSize": info.st_size,
                              "videoCodec": "hevc" if rec["format"] == "h265" else "h264",
@@ -424,10 +424,14 @@ class NvrMedia:
 
     def _vod_playlist(self, handler, cam, q):
         audio = _param(q, "audio", "auto", {"auto", "aac", "none"})
-        start, end = _date_range(q)
+        if "recordingId" in q:
+            records = (self._record(_param(q, "recordingId"), cam),)
+        else:
+            start, end = _date_range(q)
+            records = self._rows(cam, start, end)
         periods = []
         target = 1
-        for rec in self._rows(cam, start, end):
+        for rec in records:
             try:
                 path, info = self._path(rec)
             except SecurityBoundaryError:

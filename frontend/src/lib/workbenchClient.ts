@@ -1,6 +1,7 @@
 import type { ManagedM5cPluginId } from './m5cWorkbenches';
 
 export const PLUGIN_SESSION_HEADER_MAP: Record<ManagedM5cPluginId, string> = {
+  nvr: 'X-Nvr-Session',
   dockerctl: 'X-Dockerctl-Session',
   pcbackup: 'X-Pcbackup-Session',
   webdav: 'X-Webdav-Session',
@@ -247,6 +248,7 @@ async function requestWorkbenchApi<T>(
     timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: typeof fetch;
+    credentials?: RequestCredentials;
   },
 ): Promise<WorkbenchApiResult<T>> {
   const fetchFn = options?.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
@@ -303,7 +305,7 @@ async function requestWorkbenchApi<T>(
   try {
     const resp = await fetchFn(buildEndpointUrl(ctx.basePath, apiPath, ctx.assetBase), {
       method,
-      credentials: 'same-origin',
+      credentials: options?.credentials ?? 'same-origin',
       cache: 'no-store',
       headers,
       body: method === 'POST' ? JSON.stringify(bodyObj ?? {}) : undefined,
@@ -388,7 +390,12 @@ async function requestWorkbenchApi<T>(
 export function workbenchApiGet<T = Record<string, unknown>>(
   ctx: WorkbenchRuntimeContext,
   apiPath: string,
-  options?: { timeoutMs?: number; signal?: AbortSignal; fetchImpl?: typeof fetch },
+  options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    credentials?: RequestCredentials;
+  },
 ): Promise<WorkbenchApiResult<T>> {
   return requestWorkbenchApi<T>(ctx, 'GET', apiPath, undefined, options);
 }
@@ -397,7 +404,12 @@ export function workbenchApiPost<T = Record<string, unknown>>(
   ctx: WorkbenchRuntimeContext,
   apiPath: string,
   bodyObj?: unknown,
-  options?: { timeoutMs?: number; signal?: AbortSignal; fetchImpl?: typeof fetch },
+  options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    credentials?: RequestCredentials;
+  },
 ): Promise<WorkbenchApiResult<T>> {
   return requestWorkbenchApi<T>(ctx, 'POST', apiPath, bodyObj, options);
 }

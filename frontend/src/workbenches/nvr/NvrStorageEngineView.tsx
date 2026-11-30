@@ -1,0 +1,379 @@
+import React, { useEffect, useState } from 'react';
+import { HyperGlassIcon } from '../../components/HyperGlassIcon';
+import { ProgressBar } from '../../components/ProgressBar';
+import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
+import {
+  formatDurationHms,
+  formatStorageCapacity,
+  type NvrEngineState,
+  type NvrStatePayload,
+  type NvrStorageState,
+} from '../../lib/nvrState';
+import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+
+export interface NvrStorageEngineViewProps {
+  state: NvrStatePayload;
+  executionMode: WorkbenchExecutionMode;
+  runtimeCtx: WorkbenchRuntimeContext | null;
+  selectedRecordingDir: string;
+  onSelectFolderClick: () => void;
+  onStorageSaved: (storage: NvrStorageState) => void;
+  onEngineUpdated: (engine: NvrEngineState) => void;
+  onDemoUpdateState: (updater: (prev: NvrStatePayload) => NvrStatePayload) => void;
+}
+
+export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
+  state,
+  executionMode,
+  runtimeCtx,
+  selectedRecordingDir,
+  onSelectFolderClick,
+  onStorageSaved,
+  onEngineUpdated,
+  onDemoUpdateState,
+}) => {
+  const [retentionDays, setRetentionDays] = useState<string>(() =>
+    String(state.storage.retentionDays || 30),
+  );
+  const [diskThreshold, setDiskThreshold] = useState<string>(() =>
+    String(state.storage.diskThresholdPercent || 85),
+  );
+  const [savingStorage, setSavingStorage] = useState(false);
+  const [engineBusy, setEngineBusy] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    setRetentionDays(String(state.storage.retentionDays || 30));
+    setDiskThreshold(String(state.storage.diskThresholdPercent || 85));
+  }, [state.storage.retentionDays, state.storage.diskThresholdPercent]);
+
+  const poolTotal = state.storage.poolTotalBytes ?? 0;
+  const poolFree = state.storage.poolFreeBytes ?? 0;
+  const poolUsed = Math.max(0, poolTotal - poolFree);
+  const usedPercent =
+    poolTotal > 0 ? Math.max(0, Math.min(100, Math.round((poolUsed / poolTotal) * 100))) : 0;
+
+  const handleSaveStorage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    const dir = selectedRecordingDir.trim();
+    const ret = Number(retentionDays);
+    const thr = Number(diskThreshold);
+    if (!dir) {
+      setFeedback({ tone: 'error', text: '请先选择专用录像目录' });
+      return;
+    }
+    if (!Number.isInteger(ret) || ret < 1 || ret > 3650) {
+      setFeedback({ tone: 'error', text: '保留天数需为 1 至 3650 之间的整数' });
+      return;
+    }
+    if (!Number.isInteger(thr) || thr < 50 || thr > 99) {
+      setFeedback({ tone: 'error', text: '磁盘清理阈值需为 50 至 99 之间的整数' });
+      return;
+    }
+    if (executionMode === 'demo') {
+      onDemoUpdateState((prev) => ({
+        ...prev,
+        storage: {
+          ...prev.storage,
+          recordingDir: dir,
+          retentionDays: ret,
+          diskThresholdPercent: thr,
+        },
+        engine: { ...prev.engine, storageConfigured: true },
+      }));
+      setFeedback({ tone: 'ok', text: '演示沙箱：存储策略已更新' });
+      return;
+    }
+    if (!runtimeCtx) {
+      setFeedback({ tone: 'error', text: '未获取到服务端上下文' });
+      return;
+    }
+    setSavingStorage(true);
+    try {
+      const res = await workbenchApiPost<{ storage?: NvrStorageState }>(
+        runtimeCtx,
+        '/api/storage/config',
+        {
+          recordingDir: dir,
+          retentionDays: ret,
+          diskThresholdPercent: thr,
+        },
+        { timeoutMs: 60_000 },
+      );
+      if (!res.ok || !res.data?.storage) {
+        setFeedback({ tone: 'error', text: res.error || '保存存储设置失败' });
+        return;
+      }
+      onStorageSaved(res.data.storage);
+      setFeedback({ tone: 'ok', text: '录像存储策略已保存，引擎将在需要时自动重载生效' });
+    } finally {
+      setSavingStorage(false);
+    }
+  };
+
+  const handleEngineAction = async (action: 'start' | 'restart' | 'stop') => {
+    setFeedback(null);
+    if (executionMode === 'demo') {
+      onDemoUpdateState((prev) => ({
+        ...prev,
+        cameras: prev.cameras.map((camera) => {
+          const online = action !== 'stop' && camera.enabled;
+          return { ...camera, online, recording: online && camera.recordingEnabled };
+        }),
+        engine: {
+          ...prev.engine,
+          status: action === 'stop' ? 'stopped' : 'running',
+          pid: action === 'stop' ? null : 24810,
+          activeCameraCount: action === 'stop' ? 0 : prev.cameras.filter((c) => c.enabled).length,
+        },
+      }));
+      setFeedback({
+        tone: 'ok',
+        text: `演示沙箱：引擎已${action === 'stop' ? '停止' : action === 'restart' ? '重启' : '启动'}`,
+      });
+      return;
+    }
+    if (!runtimeCtx) {
+      setFeedback({ tone: 'error', text: '未获取到服务端上下文' });
+      return;
+    }
+    setEngineBusy(action);
+    try {
+      const res = await workbenchApiPost<{ engine?: NvrEngineState }>(
+        runtimeCtx,
+        '/api/engine/action',
+        { action },
+        { timeoutMs: 60_000 },
+      );
+      if (!res.ok || !res.data?.engine) {
+        setFeedback({ tone: 'error', text: res.error || '引擎操作失败' });
+        return;
+      }
+      onEngineUpdated(res.data.engine);
+      setFeedback({
+        tone: 'ok',
+        text: `录像引擎已${action === 'stop' ? '停止' : action === 'restart' ? '重启' : '启动'}`,
+      });
+    } finally {
+      setEngineBusy(null);
+    }
+  };
+
+  const engineBadge = (() => {
+    switch (state.engine.status) {
+      case 'running':
+        return { cls: 'hg-pill-ok', label: '运行中' };
+      case 'starting':
+        return { cls: 'hg-pill-warn', label: '启动/恢复中' };
+      case 'failed':
+        return { cls: 'hg-pill-danger', label: '异常' };
+      default:
+        return { cls: 'hg-pill-neutral', label: '已停止' };
+    }
+  })();
+
+  return (
+    <div className="hg-nvr-storage-layout" data-testid="nvr-storage-engine-view">
+      {feedback ? (
+        <div
+          className={`hg-nvr-banner ${feedback.tone === 'error' ? 'is-error' : 'is-ok'}`}
+          role={feedback.tone === 'error' ? 'alert' : 'status'}
+        >
+          {feedback.text}
+        </div>
+      ) : null}
+
+      <div className="hg-wb-grid-2">
+        <form className="hg-dm-panel" onSubmit={(e) => void handleSaveStorage(e)}>
+          <div className="hg-dm-panel-head">
+            <div className="hg-dm-panel-title-wrap">
+              <span className="hg-dm-section-icon">
+                <HyperGlassIcon name="folder" size={18} />
+              </span>
+              <h3 className="hg-dm-panel-title">专用录像存储策略</h3>
+            </div>
+          </div>
+
+          <div className="hg-nvr-form">
+            <div>
+              <label className="hg-field-label" htmlFor="nvr-recording-dir">
+                专用录像库目录
+              </label>
+              <div className="hg-nvr-dir-row">
+                <input
+                  id="nvr-recording-dir"
+                  type="text"
+                  readOnly
+                  className="hg-text-input hg-tabular"
+                  placeholder="尚未选择（须使用专用空目录或已有 NVR 库）"
+                  value={selectedRecordingDir}
+                  data-testid="nvr-storage-dir-input"
+                />
+                <button
+                  id="nvr-browse-storage-dir-btn"
+                  type="button"
+                  className="hg-btn"
+                  onClick={onSelectFolderClick}
+                  data-testid="nvr-browse-storage-dir-btn"
+                >
+                  浏览目录
+                </button>
+              </div>
+              <p className="hg-field-hint">
+                请勿选择已有个人照片/资料的目录；新库需为空目录（可在浏览器弹窗中新建子目录）。
+              </p>
+            </div>
+
+            <div className="hg-wb-grid-2">
+              <div>
+                <label className="hg-field-label" htmlFor="nvr-retention-days">
+                  最长保留天数（1–3650）
+                </label>
+                <input
+                  id="nvr-retention-days"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  className="hg-text-input hg-tabular"
+                  value={retentionDays}
+                  onChange={(e) => setRetentionDays(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="hg-field-label" htmlFor="nvr-disk-threshold">
+                  存储池容量上限（50–99%）
+                </label>
+                <input
+                  id="nvr-disk-threshold"
+                  type="number"
+                  min={50}
+                  max={99}
+                  className="hg-text-input hg-tabular"
+                  value={diskThreshold}
+                  onChange={(e) => setDiskThreshold(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {poolTotal > 0 ? (
+              <div>
+                <p className="hg-field-hint hg-tabular">
+                  存储池可用 {formatStorageCapacity(poolFree)} / {formatStorageCapacity(poolTotal)}（NVR 库{' '}
+                  {formatStorageCapacity(state.storage.recordingsBytes)}）
+                </p>
+                <ProgressBar
+                  ariaLabel="NAS 存储池已用空间"
+                  showHeader
+                  spec={{
+                    kind: 'capacity',
+                    percent: usedPercent,
+                    resourceKind: 'storage',
+                    warnThreshold: Math.min(85, Number(diskThreshold) || 85),
+                    dangerThreshold: Math.max(90, Number(diskThreshold) || 90),
+                  }}
+                />
+              </div>
+            ) : null}
+
+            <p className="hg-field-hint">{state.storage.diskThresholdNotice}</p>
+
+            <div className="hg-nvr-actions-row">
+              <button
+                type="submit"
+                className="hg-btn hg-btn-primary"
+                disabled={savingStorage}
+                data-testid="nvr-save-storage-btn"
+              >
+                {savingStorage ? '保存中…' : '保存存储策略'}
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <section className="hg-dm-panel">
+          <div className="hg-dm-panel-head">
+            <div className="hg-dm-panel-title-wrap">
+              <span className="hg-dm-section-icon">
+                <HyperGlassIcon name="camera-video" size={18} />
+              </span>
+              <h3 className="hg-dm-panel-title">MiBeeNvr 引擎与宿主机能力</h3>
+            </div>
+            <span className={`hg-dm-status-pill ${engineBadge.cls}`} data-testid="nvr-engine-status-pill">
+              {engineBadge.label}
+            </span>
+          </div>
+
+          <dl className="hg-nvr-kv-grid hg-tabular">
+            <div>
+              <dt>引擎版本</dt>
+              <dd>{state.engine.version || '未知'}</dd>
+            </div>
+            <div>
+              <dt>进程 PID</dt>
+              <dd>{state.engine.pid ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>已运行时长</dt>
+              <dd>{state.engine.status === 'running' ? formatDurationHms(state.engine.uptimeSec) : '—'}</dd>
+            </div>
+            <div>
+              <dt>内存 / CPU</dt>
+              <dd>
+                {formatStorageCapacity(state.engine.rssBytes)}
+                {state.engine.cpuPercent !== null ? ` · ${state.engine.cpuPercent.toFixed(1)}%` : ''}
+              </dd>
+            </div>
+            <div>
+              <dt>录像总段数</dt>
+              <dd>{state.engine.recordingCount ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>音频转码（FFmpeg）</dt>
+              <dd>{state.capabilities.hasFfmpeg ? '可用' : '未就绪'}</dd>
+            </div>
+          </dl>
+
+          {state.engine.lastError ? (
+            <div className="hg-nvr-banner is-error">引擎错误：{state.engine.lastError}</div>
+          ) : null}
+
+          <div className="hg-nvr-actions-row">
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={engineBusy !== null || state.engine.status === 'running'}
+              onClick={() => void handleEngineAction('start')}
+              data-testid="nvr-engine-start-btn"
+            >
+              {engineBusy === 'start' ? '启动中…' : '启动引擎'}
+            </button>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={engineBusy !== null || state.engine.status === 'stopped'}
+              onClick={() => void handleEngineAction('restart')}
+              data-testid="nvr-engine-restart-btn"
+            >
+              {engineBusy === 'restart' ? '重启中…' : '重启引擎'}
+            </button>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={engineBusy !== null || state.engine.status === 'stopped'}
+              onClick={() => void handleEngineAction('stop')}
+              data-testid="nvr-engine-stop-btn"
+            >
+              {engineBusy === 'stop' ? '停止中…' : '停止引擎'}
+            </button>
+          </div>
+
+          <div className="hg-nvr-notice-box">
+            <strong>设备管理边界：</strong>
+            <span>{state.capabilities.officialIpcNotice}</span>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+};

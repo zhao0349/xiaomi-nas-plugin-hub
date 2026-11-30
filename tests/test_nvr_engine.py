@@ -102,6 +102,14 @@ class NvrEngineTest(unittest.TestCase):
         self.assertNotIn("camera%pass", self.engine.secrets_file.read_text(encoding="utf-8"))
 
     def test_source_schemes_and_resolved_targets(self):
+        for scheme, default_port in (("rtsp", 554), ("rtsps", 322)):
+            saved = {"url": f"{scheme}://192.168.8.4/old", "username": "owner", "password": "secret"}
+            for port, expected in ((default_port, "secret"), (8554, "")):
+                updated = nvr_engine._stream_fields(
+                    {"mainUrl": f"{scheme}://192.168.8.4:{port}/new", "keepMainPassword": True}, "main", saved)
+                self.assertEqual(updated["password"], expected)
+            self.assertEqual(nvr_engine._connect_url(saved, userinfo=False),
+                             f"{scheme}://192.168.8.4:{default_port}/old")
         for url in ("http://192.168.0.2/", "rtsp://127.6.7.8/video", "rtsp://[::ffff:127.0.0.1]/",
                     "rtsp://[::1]/", "rtsp://0.0.0.0/", "rtsp://169.254.10.3/", "rtsp://host\noption x y"):
             with self.subTest(url=url), self.assertRaises(SecurityBoundaryError):

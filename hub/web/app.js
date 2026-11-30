@@ -277,6 +277,8 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
   const frame = document.createElement('iframe');
   frame.className = 'managed-plugin-frame';
   frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
+  frame.setAttribute('allowfullscreen', 'true');
+  frame.setAttribute('allow', 'fullscreen; autoplay');
   frame.setAttribute('title', titleEl.textContent);
   frame.src = resolveAssetHref(safeEntryUrl, assetBase);
 

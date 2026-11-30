@@ -3,7 +3,7 @@
   "name": "摄像头录像",
   "version": "0.1.0-rc1",
   "category": "media",
-  "summary": "管理 RTSP 摄像头、录像存储与回放（工作台开发中）",
+  "summary": "管理 RTSP 摄像头、录像存储与回放",
   "pluginId": 11005,
   "port": 18124,
   "releaseRoot": "/data/plugin/nvr",

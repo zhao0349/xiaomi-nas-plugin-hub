@@ -623,6 +623,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         payload: bytes,
         content_type: str,
         extra_headers: dict[str, str] | None = None,
+        csp: str | None = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -632,7 +633,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+            csp
+            or "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
         )
         for header_name, header_val in (extra_headers or {}).items():
             self.send_header(header_name, header_val)
@@ -993,7 +995,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         headers: dict[str, str] = {}
         if new_token:
             headers["Set-Cookie"] = self._session_cookie(new_token, base_prefix)
-        self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+        self._send_bytes(
+            HTTPStatus.OK,
+            html.encode("utf-8"),
+            "text/html; charset=utf-8",
+            headers,
+            csp=(
+                "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
+                "style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'"
+            ),
+        )
 
     def _session_cookie(self, token: str, base_prefix: str) -> str:
         secure = "" if self.hub_server.dev else "; Secure"

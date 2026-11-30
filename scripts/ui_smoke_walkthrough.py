@@ -28,10 +28,12 @@ from scripts.chromium_cdp import CDPClient, find_chromium_binary
 from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
 from hub.registry import atomic_write_json
+from hub.security import DataPoolSandbox
 from hub.server import HubWebServer
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
@@ -64,6 +66,7 @@ def build_walkthrough_fixture(root: Path) -> HubInstaller:
         ("webdav", "WebDAV 文件桥接", "files", "1.1.0-hub.1", 11007, 9305, "HTTPS 文件共享与双向定时同步"),
         ("115sync", "115 网盘同步", "backup", "1.2.0-hub.1", 11008, 9306, "App ID 先验后存与按账号隔离同步"),
         ("aliyundrivesync", "阿里云盘同步", "backup", "1.2.0-hub.1", 11009, 9307, "OpenAPI 扫码登录与目录增量同步"),
+        ("nvr", "摄像头录像", "media", "0.1.0-rc1", 11010, 18124, "管理 RTSP 摄像头、录像存储与回放"),
     ]
     pkg_entries: list[dict[str, Any]] = []
     manifests: dict[str, dict[str, Any]] = {}
@@ -104,8 +107,9 @@ def build_walkthrough_fixture(root: Path) -> HubInstaller:
         "pcbackup": {"status": "running", "info": {"id": 11004, "name": "PC 增量备份", "version": "1.6.4-hub.1"}},
         "qbittorrent": {"status": "running", "info": {"id": 11005, "name": "qBittorrent 下载器", "version": "4.6.6-test.1"}},
         "motrix": {"status": "running", "info": {"id": 11006, "name": "Motrix 全能下载", "version": "0.3.30"}},
+        "nvr": {"status": "running", "info": {"id": 11010, "name": "摄像头录像", "version": "0.1.0-rc1"}},
     })
-    for pid, ver in (("devicemanager", "1.0.0-hub.1"), ("dockerctl", "1.0.0-hub.1"), ("pcbackup", "1.6.4-hub.1"), ("qbittorrent", "4.6.6-test.1"), ("webdav", "1.1.0-hub.1")):
+    for pid, ver in (("devicemanager", "1.0.0-hub.1"), ("dockerctl", "1.0.0-hub.1"), ("pcbackup", "1.6.4-hub.1"), ("qbittorrent", "4.6.6-test.1"), ("webdav", "1.1.0-hub.1"), ("nvr", "0.1.0-rc1")):
         m = json.loads(json.dumps(manifests[pid])); m["version"] = ver
         atomic_write_json(state_dir / f"{pid}.json", {"id": pid, "managed": True, "userId": "u10001", "version": ver, "manifest": m})
     return HubInstaller(catalog_dir=catalog_dir, public_key=pub_pem, user_id="u10001", root=nas_root, execute_system=False)
@@ -229,12 +233,18 @@ class AppGatewayHandler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers(); self.wfile.write(b"Not found"); return
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         fwd = {"Host": self.headers.get("Host", "127.0.0.1"), "X-Xiaomi-Proxy-Token": self.server.proxy_token, "X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}  # type: ignore[attr-defined]
-        for h in ("Cookie", "Content-Type", "Accept", "X-CSRF-Token", "X-Hub-Session", "X-DeviceManager-Session", "X-Dockerctl-Session", "X-Pcbackup-Session", "X-Webdav-Session", "X-Qbittorrent-Session", "X-Motrix-Session", "X-115sync-Session", "X-Aliyundrivesync-Session", "Origin", "Sec-Fetch-Site"):
+        for h in ("Cookie", "Content-Type", "Accept", "Range", "X-CSRF-Token", "X-Hub-Session", "X-DeviceManager-Session", "X-Dockerctl-Session", "X-Pcbackup-Session", "X-Webdav-Session", "X-Qbittorrent-Session", "X-Motrix-Session", "X-115sync-Session", "X-Aliyundrivesync-Session", "X-Nvr-Session", "Origin", "Sec-Fetch-Site"):
             if self.headers.get(h):
                 fwd[h] = self.headers[h]
+        req_path = bk + sub + q
+        if m_app and pid == "nvr":
+            fwd["X-Xiaomi-Nvr-Entry"] = "market"
+            fwd["X-Xiaomi-Nvr-Prefix"] = pub
+            if sub.startswith("/media/"):
+                req_path = pub + sub + q
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         try:
-            conn.request(self.command, bk + sub + q, body, fwd)
+            conn.request(self.command, req_path, body, fwd)
             resp = conn.getresponse(); rbody = resp.read()
             if (resp.getheader("Content-Type") or "").lower().startswith("text/html"):
                 rbody = rbody.replace(b"__COMMUNITY_BASE_PATH__", pub.encode("utf-8")).replace(b"__PLUGIN_MARKET_PATH__", b"/plugin/10001/pluginhub/")
@@ -243,12 +253,13 @@ class AppGatewayHandler(BaseHTTPRequestHandler):
                 kl = k.lower()
                 if kl in ("content-length", "transfer-encoding", "server", "date"): continue
                 if kl == "set-cookie":
-                    v = re.sub(r";\s*Secure\b", "", v.replace(f"Path={bk}/", f"Path={pub}/"), flags=re.IGNORECASE)
+                    v = re.sub(r";\s*(?:Secure|SameSite=None|Partitioned)\b", "", v.replace(f"Path={bk}/", f"Path={pub}/"), flags=re.IGNORECASE)
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(rbody))); self.end_headers(); self.wfile.write(rbody)
         finally:
             conn.close()
 
+    def do_HEAD(self) -> None: self._proxy()
     def do_GET(self) -> None: self._proxy()
     def do_POST(self) -> None: self._proxy()
 
@@ -584,9 +595,13 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         gw_115 = WalkthroughCloudGateway("115sync")
         c115_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters" / "115sync" / "ui", **kw_proxy)
         ali_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters" / "aliyundrivesync" / "ui", **kw_proxy)
-        gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port}, proxy_token=proxy_tok)
+        nvr_sandbox = DataPoolSandbox(pool_mount, "u10001", require_ready=True)
+        nvr_engine = ManagedNvrEngine(root / "nvr_s", nvr_sandbox, root / "unused-nvr-bin")
+        nvr_media = NvrMedia(nvr_engine, nvr_sandbox)
+        nvr_srv = NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters" / "nvr" / "ui", **kw_proxy)
+        gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port, "nvr": nvr_srv.server_port}, proxy_token=proxy_tok)
 
-        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, gw_srv]
+        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, nvr_srv, gw_srv]
         for s in servers:
             threading.Thread(target=s.serve_forever, daemon=True).start()
 
@@ -650,7 +665,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     const hubIcon = document.querySelector('img.hg-brand-logo');
                     const cards = [...document.querySelectorAll('#pluginGrid [data-plugin-id]')];
                     return hubIcon?.complete && hubIcon.naturalWidth === 256 && hubIcon.naturalHeight === 256
-                        && cards.length === 8 && cards.every(card => {
+                        && cards.length === 9 && cards.every(card => {
                         const img = card.querySelector('.hg-plugin-icon-img');
                         return img?.complete && img.naturalWidth > 0 && img.naturalWidth === img.naturalHeight
                             && new URL(img.src).pathname.endsWith('/icons/' + card.dataset.pluginId + '.png');
@@ -758,6 +773,12 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             snap("05_pc_app_inline_dockerctl_light", "pc_xiaomi_app")
             cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-return-to-market]')?.click()")
             return_closed = wait_u("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 6.0)
+
+            cdp.eval_js("document.querySelector('.hg-plugin-card[data-plugin-id=\"nvr\"] .hg-btn-open-main')?.click()")
+            nvr_shadow_ok = wait_u("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('iframe.managed-plugin-frame') && document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-testid=\"nvr-workbench\"]'))", 6.0)
+            snap("05a_pc_app_inline_nvr_light", "pc_xiaomi_app")
+            cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-return-to-market]')?.click()")
+            return_closed = bool(return_closed and wait_u("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 6.0))
 
             # ENV 2: Mobile Xiaomi App WebView
             set_env(360, 780, 3.0, True, "light")
@@ -937,6 +958,37 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             pcbackup_wip_banner_ok = bool(pcbackup_wip_banner_ok and pairing_bundle_ok)
             esc()
 
+            nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("dark")
+            wait_u("Boolean(document.querySelector('[data-testid=\"nvr-onboarding-card\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-add-camera-btn\"]')?.click()")
+            nvr_cam_modal_open = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-camera-modal\"]'))", 5.0)
+            snap("15_desktop_chromium_nvr_camera_modal_dark", "desktop_chromium")
+            esc()
+            nvr_cam_modal_closed = wait_u("Boolean(!document.querySelector('[data-testid=\"nvr-camera-modal\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-storage\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"nvr-storage-engine-view\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-browse-storage-dir-btn\"]')?.click()")
+            nvr_folder_open = wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-dialog\"]'))", 5.0)
+            esc()
+            nvr_folder_closed = wait_u("Boolean(!document.querySelector('[data-testid=\"folder-browser-dialog\"]'))", 5.0)
+
+            set_env(390, 844, 3.0, True, "light")
+            nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("light")
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")
+            nvr_playback_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-playback-view\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-cameras\"]')?.click()")
+            nvr_cameras_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-cameras-view\"]'))", 5.0)
+            snap("16_mobile_chromium_nvr_cameras_light", "mobile_chromium", full=True)
+            nvr_workbench_ok = bool(
+                nvr_shadow_ok
+                and nvr_cam_modal_open
+                and nvr_cam_modal_closed
+                and nvr_folder_open
+                and nvr_folder_closed
+                and nvr_playback_ok
+                and nvr_cameras_ok
+            )
+
             summary = {
                 "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "chromeBinary": chrome_bin,
@@ -960,6 +1012,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "webdavEditConnVerified": webdav_edit_conn_ok,
                 "webdavAutoCompletionVerified": webdav_auto_completion_ok,
                 "downloadErrorStateVerified": download_error_state_ok,
+                "nvrWorkbenchVerified": nvr_workbench_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
                 "innerCheckFailures": validate_expected_inner_checks(captures),
@@ -973,6 +1026,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             try: proc.wait(timeout=5)
             except subprocess.TimeoutExpired: proc.kill()
             for s in servers: s.shutdown(); s.server_close()
+            nvr_media.close()
+            nvr_engine.close()
 
 
 def main() -> int:
@@ -1007,6 +1062,7 @@ def main() -> int:
         "webdavEditConnVerified": summary["webdavEditConnVerified"],
         "webdavAutoCompletionVerified": summary["webdavAutoCompletionVerified"],
         "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
+        "nvrWorkbenchVerified": summary["nvrWorkbenchVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
         "overflowScreens": ov,
@@ -1037,6 +1093,7 @@ def main() -> int:
         summary["webdavEditConnVerified"],
         summary["webdavAutoCompletionVerified"],
         summary["downloadErrorStateVerified"],
+        summary["nvrWorkbenchVerified"],
     )
     if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
         return 1
