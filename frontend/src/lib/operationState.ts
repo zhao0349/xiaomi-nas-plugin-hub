@@ -191,6 +191,7 @@ export function selectVisibleOperations(
     dismissedIds?: ReadonlySet<string> | readonly string[];
     sessionOpIds?: ReadonlySet<string>;
     kinds?: readonly string[];
+    excludeKinds?: readonly string[];
     nowMs?: number;
     recentWindowMs?: number;
   },
@@ -201,6 +202,7 @@ export function selectVisibleOperations(
       : new Set(opts?.dismissedIds ?? []);
   const sessionOps = opts?.sessionOpIds;
   const kinds = opts?.kinds;
+  const excludeKinds = opts?.excludeKinds;
   const nowMs = opts?.nowMs ?? Date.now();
   const recentWindowMs = opts?.recentWindowMs ?? RECENT_TERMINAL_OP_WINDOW_MS;
 
@@ -208,6 +210,9 @@ export function selectVisibleOperations(
   const visible: OperationSnapshot[] = [];
   for (const op of operations) {
     if (kinds && !kinds.includes(op.kind)) {
+      continue;
+    }
+    if (excludeKinds && excludeKinds.includes(op.kind)) {
       continue;
     }
     if (isOperationActive(op)) {

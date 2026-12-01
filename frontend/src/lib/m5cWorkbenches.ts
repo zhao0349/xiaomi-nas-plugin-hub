@@ -90,7 +90,7 @@ export function formatWorkbenchMutationFeedback(
   if (mode === 'live') {
     return {
       allowedInFrontend: false,
-      message: `当前处于真实设备模式，「${actionLabel}」需由 NAS 后端服务确认执行；当前后端接口不可达或尚未就绪，已拒绝在前端伪造成功状态。`,
+      message: `无法执行「${actionLabel}」：NAS 后端服务当前不可达或尚未就绪，请稍后重试。`,
     };
   }
   return {
@@ -614,6 +614,12 @@ export type DockerComposeEngineSource =
 
 export type DockerHostPrivilegeState = 'DISABLED' | 'PENDING' | 'ENABLED';
 
+export type DockerHostPrivilegeChallengeKind = 'request' | 'revoke';
+
+export const HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC = 3;
+export const HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC = 1;
+export const HOST_PRIVILEGE_CHALLENGE_TTL_SEC = 300;
+
 export type DockerComposeDigestTrustSource =
   | 'official_trusted'
   | 'host_privileged_user_sha256'
@@ -628,11 +634,27 @@ export interface DockerHostPrivilegeStatus {
   pendingRemainingSec: number;
   enabledAtMs: number | null;
   expiresAtMs: number | null;
-  enabledVia: 'ssh_approve' | 'ssh_enable' | null;
+  enabledVia: 'ssh_approve' | null;
   updatedAtMs: number;
   sshApproveCommand: string;
-  sshEnableCommand: string;
+  sshRequestCommand: string;
   sshRevokeCommand: string;
+}
+
+export interface DockerHostPrivilegeChallenge {
+  kind: DockerHostPrivilegeChallengeKind;
+  challengeId: string;
+  nonce: string;
+  issuedAtMs: number;
+  expiresAtMs: number;
+  ttlSec: number;
+  minDelaySec: number;
+}
+
+export interface DockerHostPrivilegeChallengeTriplet {
+  challengeId: string;
+  nonce: string;
+  issuedAtMs: number;
 }
 
 export interface DockerHostPrivilegeFinding {
@@ -770,24 +792,145 @@ export function normalizeDockerHostPrivilegePayload(
         : 0,
     enabledAtMs: state === 'ENABLED' ? normalizeOptionalFiniteNumber(obj.enabledAtMs) : null,
     expiresAtMs: state === 'ENABLED' ? normalizeOptionalFiniteNumber(obj.expiresAtMs) : null,
-    enabledVia:
-      state === 'ENABLED' && (viaRaw === 'ssh_approve' || viaRaw === 'ssh_enable')
-        ? viaRaw
-        : null,
+    enabledVia: state === 'ENABLED' && viaRaw === 'ssh_approve' ? 'ssh_approve' : null,
     updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
     sshApproveCommand:
       typeof obj.sshApproveCommand === 'string' && obj.sshApproveCommand.trim()
         ? obj.sshApproveCommand
         : 'python3 /data/plugin/dockerctl/current/server.py host-privilege approve --code <CODE>',
-    sshEnableCommand:
-      typeof obj.sshEnableCommand === 'string' && obj.sshEnableCommand.trim()
-        ? obj.sshEnableCommand
-        : 'python3 /data/plugin/dockerctl/current/server.py host-privilege enable',
+    sshRequestCommand:
+      typeof obj.sshRequestCommand === 'string' && obj.sshRequestCommand.trim()
+        ? obj.sshRequestCommand
+        : 'python3 /data/plugin/dockerctl/current/server.py host-privilege request',
     sshRevokeCommand:
       typeof obj.sshRevokeCommand === 'string' && obj.sshRevokeCommand.trim()
         ? obj.sshRevokeCommand
         : 'python3 /data/plugin/dockerctl/current/server.py host-privilege revoke',
   };
+}
+
+export function normalizeDockerHostPrivilegeChallenge(
+  raw: unknown,
+  expectedKind: DockerHostPrivilegeChallengeKind,
+): DockerHostPrivilegeChallenge | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const kindRaw = typeof obj.kind === 'string' ? obj.kind.trim() : '';
+  if (kindRaw !== expectedKind) {
+    return null;
+  }
+  const challengeId = typeof obj.challengeId === 'string' ? obj.challengeId.trim() : '';
+  const nonce = typeof obj.nonce === 'string' ? obj.nonce.trim() : '';
+  const issuedAtMs =
+    typeof obj.issuedAtMs === 'number' && Number.isFinite(obj.issuedAtMs) ? obj.issuedAtMs : null;
+  const expiresAtMs =
+    typeof obj.expiresAtMs === 'number' && Number.isFinite(obj.expiresAtMs) ? obj.expiresAtMs : null;
+  const ttlSec =
+    typeof obj.ttlSec === 'number' && Number.isFinite(obj.ttlSec) ? obj.ttlSec : null;
+  const minDelaySec =
+    typeof obj.minDelaySec === 'number' && Number.isFinite(obj.minDelaySec)
+      ? obj.minDelaySec
+      : null;
+
+  if (
+    !challengeId ||
+    !nonce ||
+    issuedAtMs === null ||
+    expiresAtMs === null ||
+    expiresAtMs < issuedAtMs ||
+    ttlSec === null ||
+    ttlSec <= 0 ||
+    minDelaySec === null ||
+    minDelaySec < 0
+  ) {
+    return null;
+  }
+
+  return {
+    kind: expectedKind,
+    challengeId,
+    nonce,
+    issuedAtMs,
+    expiresAtMs,
+    ttlSec,
+    minDelaySec,
+  };
+}
+
+export function buildHostPrivilegeChallengeTriplet(
+  challenge: DockerHostPrivilegeChallenge,
+): DockerHostPrivilegeChallengeTriplet {
+  return {
+    challengeId: challenge.challengeId,
+    nonce: challenge.nonce,
+    issuedAtMs: challenge.issuedAtMs,
+  };
+}
+
+export function isHostPrivilegeStateConflict(errorCode: string | null | undefined): boolean {
+  return (
+    errorCode === 'HOST_PRIVILEGE_ALREADY_PENDING' ||
+    errorCode === 'HOST_PRIVILEGE_ALREADY_ENABLED' ||
+    errorCode === 'HOST_PRIVILEGE_NOT_ENABLED' ||
+    errorCode === 'HOST_PRIVILEGE_ENABLED_REQUIRES_REVOKE'
+  );
+}
+
+export function isHostPrivilegeChallengeInvalidatedError(
+  errorCode: string | null | undefined,
+): boolean {
+  return (
+    errorCode === 'HOST_PRIVILEGE_CHALLENGE_INVALID' ||
+    errorCode === 'HOST_PRIVILEGE_CHALLENGE_EXPIRED' ||
+    isHostPrivilegeStateConflict(errorCode)
+  );
+}
+
+export function computeChallengeRemainingSec(nowMs: number, targetMs: number): number {
+  if (!Number.isFinite(nowMs) || !Number.isFinite(targetMs) || targetMs <= nowMs) {
+    return 0;
+  }
+  return Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+}
+
+export function canSubmitHostPrivilegeRequest(params: {
+  hasChallenge: boolean;
+  invalidated: boolean;
+  expired: boolean;
+  countdownRemainingSec: number;
+  checkboxChecked: boolean;
+  confirmAcked: boolean;
+  confirmSending: boolean;
+  submitting: boolean;
+}): boolean {
+  return (
+    params.hasChallenge &&
+    !params.invalidated &&
+    !params.expired &&
+    params.countdownRemainingSec === 0 &&
+    params.checkboxChecked &&
+    params.confirmAcked &&
+    !params.confirmSending &&
+    !params.submitting
+  );
+}
+
+export function canSubmitHostPrivilegeRevoke(params: {
+  hasChallenge: boolean;
+  invalidated: boolean;
+  expired: boolean;
+  countdownRemainingSec: number;
+  submitting: boolean;
+}): boolean {
+  return (
+    params.hasChallenge &&
+    !params.invalidated &&
+    !params.expired &&
+    params.countdownRemainingSec === 0 &&
+    !params.submitting
+  );
 }
 
 export function parseHostPrivilegeConfirmPayload(
@@ -1189,8 +1332,7 @@ export function resolveDockerContainersEmptyState(
   return {
     state: 'unverified_snapshot',
     testId: 'docker-live-empty-state',
-    message:
-      '尚未获取到真实 Docker 守护进程容器快照（真实设备模式下不展示任何演示容器或伪运行状态）。',
+    message: '尚未获取到 Docker 守护进程容器快照，请刷新重试或检查 Docker 服务状态。',
   };
 }
 
@@ -2312,7 +2454,7 @@ export function executeCloudLogoutRecoveryAction(
           logoutBusy: false,
           logoutFailure: 'timeout_unknown',
         },
-        notice: `当前处于真实设备模式，${providerMeta.providerName}账号状态查询接口不可达，尚未核实服务端是否已完成退出；已保留当前未知状态与本地任务记录，请勿视为已完成对账。`,
+        notice: `${providerMeta.providerName}账号状态查询接口不可达，尚未核实服务端是否已完成退出；已保留当前状态与本地任务记录，请稍后重试。`,
         outcome: 'reconciliation_unavailable',
       };
     }
@@ -2341,8 +2483,7 @@ export function executeCloudLogoutRecoveryAction(
           logoutBusy: false,
           logoutFailure: 'cleanup_incomplete',
         },
-        notice:
-          '当前处于真实设备模式，后端清理接口尚未确认残留分片清理完成，已保持原账号状态供继续重试。',
+        notice: '后端清理接口尚未确认残留分片清理完成，已保持原账号状态供继续重试。',
         outcome: 'blocked_backend_unconfirmed',
       };
     }
@@ -2365,8 +2506,7 @@ export function executeCloudLogoutRecoveryAction(
         logoutBusy: false,
         logoutFailure: 'pause_failed',
       },
-      notice:
-        '当前处于真实设备模式，后端暂停任务并保存断点接口尚未就绪，账号仍保持已连接状态。',
+      notice: '后端暂停任务并保存断点接口尚未就绪，账号仍保持已连接状态。',
       outcome: 'blocked_backend_unconfirmed',
     };
   }

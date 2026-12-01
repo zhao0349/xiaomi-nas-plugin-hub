@@ -73,6 +73,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             REPO_ROOT / "adapters" / "devicemanager" / "ui" / "assets" / "devicemanager.js",
             REPO_ROOT / "adapters" / "devicemanager" / "ui" / "styles.css",
             REPO_ROOT / "adapters" / "devicemanager" / "ui" / "theme-init.js",
+            REPO_ROOT / "adapters" / "devicemanager" / "ui" / "icon.svg",
         ]
         for pid in M5C_PLUGIN_IDS:
             tracked_bundles.extend(
@@ -80,6 +81,7 @@ class FrontendBuildGateTest(unittest.TestCase):
                     REPO_ROOT / "adapters" / pid / "ui" / "assets" / f"{pid}.js",
                     REPO_ROOT / "adapters" / pid / "ui" / "styles.css",
                     REPO_ROOT / "adapters" / pid / "ui" / "theme-init.js",
+                    REPO_ROOT / "adapters" / pid / "ui" / ("icon.png" if pid == "motrix" else "icon.svg"),
                 ]
             )
         for path in tracked_bundles:
@@ -209,11 +211,21 @@ class FrontendBuildGateTest(unittest.TestCase):
         spec.loader.exec_module(vw_mod)
 
         valid_pill = {"symmetricPadding": True, "maxDeltaY": 0.5}
+        valid_brand_logo = {
+            "isImg": True,
+            "hasSpanLogo": False,
+            "loaded": True,
+            "width": 34.0,
+            "height": 34.0,
+            "centerDeltaY": 0.5,
+            "srcPath": "/plugin/10001/pluginhub/apps/demo/icon.svg",
+        }
         valid_dm_inner = {
             "upsToggle": {"trackWidth": 48.0, "trackHeight": 28.0, "thumbFitsTrack": True},
             "chartWell": {"width": 960, "height": 220, "svgFitsHorizontally": True, "readoutFitsHorizontally": True},
             "statusStripAlignment": {"stripCount": 1, "maxRowCenterDeltaY": 0.0},
             "panelHeadAlignment": {"count": 5, "maxIconTitleDeltaY": 0.5},
+            "brandLogo": valid_brand_logo,
         }
         valid_ups_layout = {
             "countdownBelowBody": True,
@@ -235,12 +247,19 @@ class FrontendBuildGateTest(unittest.TestCase):
             {"name": "03_pc_app_shadow_dm_normal_light", "audit": {"innerChecks": valid_dm_inner}},
             {"name": "04_pc_app_shadow_dm_ups_emergency_dark", "audit": {"innerChecks": {**valid_dm_inner, "upsCountdownLayout": valid_ups_layout}}},
             {"name": "04a_pc_app_shadow_dm_high_usage_light", "audit": {"innerChecks": valid_dm_inner}},
+            {"name": "05_pc_app_inline_dockerctl_light", "audit": {"innerChecks": {"brandLogo": valid_brand_logo}}},
             {
                 "name": "07_mobile_app_390_dm_ups_dark",
                 "audit": {"innerChecks": {**valid_dm_inner, "upsCountdownLayout": {**valid_ups_layout, "desktopViewport": False}}},
             },
-            {"name": "12_desktop_chromium_cloudsync_qr_dark", "audit": {"innerChecks": {"qrFrameBg": "rgb(255, 255, 255)"}}},
+            {"name": "08_desktop_chromium_lan_login_light", "audit": {"innerChecks": {"lanAuthCard": {"width": 440.0}}}},
+            {"name": "08a_desktop_chromium_lan_reset_light", "audit": {"innerChecks": {"lanAuthCard": {"width": 440.0}}}},
+            {"name": "09_desktop_chromium_docker_light", "audit": {"innerChecks": {"brandLogo": valid_brand_logo}}},
+            {"name": "10_desktop_chromium_webdav_nested_modal_light", "audit": {"innerChecks": {"brandLogo": valid_brand_logo}}},
+            {"name": "11_desktop_chromium_download_dark", "audit": {"innerChecks": {"brandLogo": valid_brand_logo}}},
+            {"name": "12_desktop_chromium_cloudsync_qr_dark", "audit": {"innerChecks": {"qrFrameBg": "rgb(255, 255, 255)", "brandLogo": valid_brand_logo}}},
             {"name": "13_mobile_chromium_wheel_picker_light", "audit": {"innerChecks": {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 0.0}}}},
+            {"name": "14_mobile_chromium_pcbackup_guidance_light", "audit": {"innerChecks": {"brandLogo": valid_brand_logo}}},
         ]
         self.assertEqual(vw_mod.validate_expected_inner_checks(valid_captures), [])
 
@@ -258,6 +277,12 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         misaligned = [{"name": "13_mobile_chromium_wheel_picker_light", "audit": {"innerChecks": {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 6.5}}}} if c["name"] == "13_mobile_chromium_wheel_picker_light" else c for c in valid_captures]
         self.assertTrue(any("deltaY" in m for m in vw_mod.validate_expected_inner_checks(misaligned)))
+
+        bad_brand = [{"name": "05_pc_app_inline_dockerctl_light", "audit": {"innerChecks": {"brandLogo": {**valid_brand_logo, "hasSpanLogo": True, "centerDeltaY": 6.0}}}} if c["name"] == "05_pc_app_inline_dockerctl_light" else c for c in valid_captures]
+        self.assertTrue(any("brandLogo" in m for m in vw_mod.validate_expected_inner_checks(bad_brand)))
+
+        bad_auth_width = [{"name": "08a_desktop_chromium_lan_reset_light", "audit": {"innerChecks": {"lanAuthCard": {"width": 250.0}}}} if c["name"] == "08a_desktop_chromium_lan_reset_light" else c for c in valid_captures]
+        self.assertTrue(any("lanAuthCard" in m for m in vw_mod.validate_expected_inner_checks(bad_auth_width)))
 
 
 if __name__ == "__main__":

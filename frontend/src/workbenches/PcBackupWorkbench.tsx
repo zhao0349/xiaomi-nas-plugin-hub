@@ -513,7 +513,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
 
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
-      setActionError('当前处于真实设备模式，但后端接口上下文不可用。');
+      setActionError('后端接口上下文不可用，请刷新页面后重试。');
       return;
     }
     setMutationBusy(true);
@@ -1006,7 +1006,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                 ? poolReady
                   ? '已连接 PC 备份服务端 · 当前暂无备份任务，请先配对电脑并授权本机目录后在上方创建。'
                   : '已连接 PC 备份服务端 · 数据存储池暂未就绪（/nas/pool0），挂载就绪后可创建备份任务。'
-                : '尚未获取到服务端 PC 增量备份任务快照（真实设备模式下不展示模拟任务）。'}
+                : '尚未获取到 PC 增量备份任务列表，请刷新重试。'}
             </div>
           ) : null}
 

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { PluginCard } from '../components/PluginCard.tsx';
 import {
   buildPluginMutationPayload,
   derivePluginCardModel,
@@ -258,4 +261,25 @@ test('partitionOfficialApps hides uninstalled optional apps and separates health
   assert.equal(formatOfficialAppStatus('disabled'), '已停用');
   assert.equal(formatOfficialAppStatus('error'), '运行异常');
   assert.equal(formatOfficialAppStatus(''), '状态未知');
+});
+
+test('PluginCard renders pinned indicator as pin SVG below plugin icon instead of kicker pill', () => {
+  const pinnedHtml = renderToStaticMarkup(
+    React.createElement(PluginCard, {
+      pkg: { ...samplePackages[0], nativeProjected: true, nativeProjectionAvailable: true },
+      iconUrl: './catalog/icons/devicemanager.png',
+      busyAction: null,
+      onInstallOrUpdate: () => undefined,
+      onRequestUninstall: () => undefined,
+      onToggleProjection: () => undefined,
+      onOpenInfo: () => undefined,
+      onOpenPlugin: () => undefined,
+    }),
+  );
+  assert.match(
+    pinnedHtml,
+    /<div class="hg-plugin-icon-col">[\s\S]*data-testid="hg-pinned-badge-devicemanager"[\s\S]*<svg[\s\S]*<\/div><div class="hg-plugin-head-meta">/,
+  );
+  assert.ok(!pinnedHtml.includes('原生入口已固定'));
+  assert.ok(!/<div class="hg-plugin-kicker">[\s\S]*hg-pinned-badge-devicemanager/.test(pinnedHtml));
 });

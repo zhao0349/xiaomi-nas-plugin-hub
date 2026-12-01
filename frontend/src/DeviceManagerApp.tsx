@@ -1267,12 +1267,12 @@ export const DeviceManagerWorkbench: React.FC<{
                 </span>
               </button>
             )}
-            <span className="hg-brand-logo" aria-hidden="true">
-              <HyperGlassIcon name="cpu-chip" size={20} />
-            </span>
-            <div>
-              <h1 className="hg-brand-title">小米 NAS 设备管家</h1>
-            </div>
+            <img
+              className="hg-brand-logo"
+              src={buildApiUrl(basePath, 'icon.svg', context?.assetBase)}
+              alt=""
+            />
+            <h1 className="hg-brand-title">小米 NAS 设备管家</h1>
           </div>
 
           <div className="hg-topbar-actions">

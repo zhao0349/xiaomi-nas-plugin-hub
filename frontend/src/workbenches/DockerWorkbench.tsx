@@ -23,7 +23,13 @@ import {
 import {
   DOCKER_IMAGE_SORT_OPTIONS,
   DOCKER_RESTART_POLICY_OPTIONS,
+  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
+  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   buildDockerNetworkRemovePayload,
+  buildHostPrivilegeChallengeTriplet,
+  canSubmitHostPrivilegeRequest,
+  canSubmitHostPrivilegeRevoke,
+  computeChallengeRemainingSec,
   type DockerContainerItem,
   type DockerImageItem,
   type DockerImageSortOrder,
@@ -31,8 +37,11 @@ import {
   type DockerRestartPolicy,
   type DockerVolumeItem,
   formatWorkbenchMutationFeedback,
+  isHostPrivilegeChallengeInvalidatedError,
+  isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
   normalizeDockerComposeEnginePayload,
+  normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
@@ -45,11 +54,66 @@ import {
   type DockerComposeDigestTrustSource,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
+  type DockerHostPrivilegeChallenge,
   type DockerHostPrivilegeConfirmPayload,
   type DockerHostPrivilegeStatus,
   type DockerUnconfirmedComposeDeploymentItem,
   type WorkbenchExecutionMode,
 } from '../lib/m5cWorkbenches';
+
+interface HostPrivChallengeModalState {
+  open: boolean;
+  loading: boolean;
+  challenge: DockerHostPrivilegeChallenge | null;
+  countdownEndMs: number;
+  expireAtMs: number;
+  countdownRemainingSec: number;
+  expired: boolean;
+  invalidated: boolean;
+  submitting: boolean;
+  error: string | null;
+}
+
+interface HostPrivRequestModalState extends HostPrivChallengeModalState {
+  checkboxChecked: boolean;
+  confirmSending: boolean;
+  confirmAcked: boolean;
+}
+
+interface HostPrivRevokeModalState extends HostPrivChallengeModalState {
+  triggerElementId?: string;
+}
+
+function createClosedChallengeModalBase(): HostPrivChallengeModalState {
+  return {
+    open: false,
+    loading: false,
+    challenge: null,
+    countdownEndMs: 0,
+    expireAtMs: 0,
+    countdownRemainingSec: 0,
+    expired: false,
+    invalidated: false,
+    submitting: false,
+    error: null,
+  };
+}
+
+function createClosedRequestModalState(): HostPrivRequestModalState {
+  return {
+    ...createClosedChallengeModalBase(),
+    checkboxChecked: false,
+    confirmSending: false,
+    confirmAcked: false,
+  };
+}
+
+function createClosedRevokeModalState(): HostPrivRevokeModalState {
+  return {
+    ...createClosedChallengeModalBase(),
+    triggerElementId: undefined,
+  };
+}
 
 export interface DockerLiveSnapshotSeed {
   containers: DockerContainerItem[];
@@ -314,6 +378,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     executionMode === 'demo' ? null : (initialLiveSnapshot?.hostPrivilege ?? null),
   );
   const [hostPrivPanelOpen, setHostPrivPanelOpen] = useState(false);
+  const [hostPrivRequestModal, setHostPrivRequestModal] = useState<HostPrivRequestModalState>(() =>
+    createClosedRequestModalState(),
+  );
+  const [hostPrivRevokeModal, setHostPrivRevokeModal] = useState<HostPrivRevokeModalState>(() =>
+    createClosedRevokeModalState(),
+  );
+  const hpRequestSeqRef = useRef(0);
+  const hpRevokeSeqRef = useRef(0);
+  const requestConfirmSentRef = useRef(false);
   const [hostPrivConfirm, setHostPrivConfirm] = useState<{
     payload: DockerHostPrivilegeConfirmPayload;
     stackName?: string;
@@ -529,18 +602,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     if (typeof window === 'undefined') {
-      setLiveLogsText(
-        '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。',
-      );
+      setLiveLogsText('尚未连接到容器实时日志接口，暂无法读取容器日志。');
       setLiveLogsLoading(false);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setLiveLogsLoading(false);
-      setLiveLogsText(
-        '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。',
-      );
+      setLiveLogsText('尚未连接到容器实时日志接口，暂无法读取容器日志。');
       return;
     }
     const controller = new AbortController();
@@ -558,8 +627,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (!res.ok || !res.data) {
         setLiveLogsText(
           res.timedOut
-            ? '读取容器实时日志超时（真实设备模式下不展示伪造日志）。'
-            : res.error || '读取容器实时日志失败（真实设备模式下不展示伪造日志）。',
+            ? '读取容器实时日志超时，请稍后重试。'
+            : res.error || '读取容器实时日志失败，请稍后重试。',
         );
         return;
       }
@@ -833,13 +902,118 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setStatusNotice(`请手动复制${label}：${cmdText}`);
   };
 
-  const handleRequestHostPrivilege = async () => {
+  // Drive live 3s / 1s confirmation countdown and 300s challenge expiry independently per open dialog
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !hostPrivRequestModal.open ||
+      hostPrivRequestModal.loading ||
+      !hostPrivRequestModal.challenge ||
+      hostPrivRequestModal.invalidated ||
+      hostPrivRequestModal.expired
+    ) {
+      return undefined;
+    }
+    const { countdownEndMs, expireAtMs } = hostPrivRequestModal;
+    const syncTick = () => {
+      const nowMs = Date.now();
+      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
+      const nextExpired = nowMs >= expireAtMs;
+      setHostPrivRequestModal((prev) => {
+        if (!prev.open || prev.invalidated || prev.expired) {
+          return prev;
+        }
+        if (nextExpired) {
+          return {
+            ...prev,
+            expired: true,
+            countdownRemainingSec: 0,
+            error:
+              prev.error ??
+              '本次申请确认已超过 300 秒有效期，请求已自动作废，请关闭弹窗后重新发起申请。',
+          };
+        }
+        if (prev.countdownRemainingSec === nextCountdown) {
+          return prev;
+        }
+        return { ...prev, countdownRemainingSec: nextCountdown };
+      });
+    };
+    syncTick();
+    const timerId = window.setInterval(syncTick, 200);
+    return () => window.clearInterval(timerId);
+  }, [
+    hostPrivRequestModal.open,
+    hostPrivRequestModal.loading,
+    hostPrivRequestModal.challenge,
+    hostPrivRequestModal.countdownEndMs,
+    hostPrivRequestModal.expireAtMs,
+    hostPrivRequestModal.invalidated,
+    hostPrivRequestModal.expired,
+  ]);
+
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !hostPrivRevokeModal.open ||
+      hostPrivRevokeModal.loading ||
+      !hostPrivRevokeModal.challenge ||
+      hostPrivRevokeModal.invalidated ||
+      hostPrivRevokeModal.expired
+    ) {
+      return undefined;
+    }
+    const { countdownEndMs, expireAtMs } = hostPrivRevokeModal;
+    const syncTick = () => {
+      const nowMs = Date.now();
+      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
+      const nextExpired = nowMs >= expireAtMs;
+      setHostPrivRevokeModal((prev) => {
+        if (!prev.open || prev.invalidated || prev.expired) {
+          return prev;
+        }
+        if (nextExpired) {
+          return {
+            ...prev,
+            expired: true,
+            countdownRemainingSec: 0,
+            error:
+              prev.error ??
+              '本次确认已超过 300 秒有效期，操作凭证已作废，请关闭弹窗后重新打开。',
+          };
+        }
+        if (prev.countdownRemainingSec === nextCountdown) {
+          return prev;
+        }
+        return { ...prev, countdownRemainingSec: nextCountdown };
+      });
+    };
+    syncTick();
+    const timerId = window.setInterval(syncTick, 200);
+    return () => window.clearInterval(timerId);
+  }, [
+    hostPrivRevokeModal.open,
+    hostPrivRevokeModal.loading,
+    hostPrivRevokeModal.challenge,
+    hostPrivRevokeModal.countdownEndMs,
+    hostPrivRevokeModal.expireAtMs,
+    hostPrivRevokeModal.invalidated,
+    hostPrivRevokeModal.expired,
+  ]);
+
+  const refreshHostPrivilegeOnConflict = (errorCode: string | null | undefined) => {
+    if (isHostPrivilegeStateConflict(errorCode)) {
+      void fetchLiveOverview({ clearNoticeOnSuccess: false });
+    }
+  };
+
+  const handleOpenHostPrivilegeRequestModal = async () => {
     if (executionMode !== 'live') {
       setStatusNotice(
         formatWorkbenchMutationFeedback(
           executionMode,
           '申请开启宿主级权限模式',
-          '演示模式下不会写入宿主机授权文件；真实设备将生成 10 分钟一次性验证码并提示通过 root SSH 执行 approve 命令。',
+          '演示模式下不会写入宿主机授权文件。',
         ).message,
       );
       return;
@@ -849,36 +1023,206 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(formatWorkbenchMutationFeedback('live', '申请开启宿主级权限模式', '').message);
       return;
     }
-    setMutationBusy(true);
-    try {
-      const res = await workbenchApiPost<{ ok?: boolean; hostPrivilege?: unknown }>(
-        ctx,
-        '/api/host-privilege/request',
-        {},
-      );
-      if (!res.ok || !res.data) {
-        setStatusNotice(res.error || '发起宿主级权限授权申请失败');
-        return;
-      }
-      const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
-      if (nextHp) {
-        setHostPrivilege(nextHp);
-        setHostPrivPanelOpen(true);
-        setStatusNotice(
-          `已生成一次性授权码 ${nextHp.pendingCode}（10 分钟内有效）；请使用 root SSH 执行页面展示的授权命令后点击「刷新状态」。`,
+    const seq = ++hpRequestSeqRef.current;
+    requestConfirmSentRef.current = false;
+    setHostPrivRequestModal({
+      ...createClosedRequestModalState(),
+      open: true,
+      loading: true,
+      countdownRemainingSec: HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
+    });
+    const res = await workbenchApiPost<{ ok?: boolean; challenge?: unknown }>(
+      ctx,
+      '/api/host-privilege/request/init',
+      {},
+    );
+    const challenge =
+      res.ok && res.data
+        ? normalizeDockerHostPrivilegeChallenge(res.data.challenge, 'request')
+        : null;
+    if (hpRequestSeqRef.current !== seq) {
+      if (challenge) {
+        void workbenchApiPost(
+          ctx,
+          '/api/host-privilege/request/cancel',
+          buildHostPrivilegeChallengeTriplet(challenge),
         );
       }
-    } finally {
-      setMutationBusy(false);
+      return;
+    }
+    if (!res.ok || !challenge) {
+      refreshHostPrivilegeOnConflict(res.errorCode);
+      setHostPrivRequestModal((prev) => ({
+        ...prev,
+        loading: false,
+        invalidated: true,
+        countdownRemainingSec: 0,
+        error: res.error || '发起宿主级权限申请失败，请关闭弹窗后重试。',
+      }));
+      return;
+    }
+    const receivedAtMs = Date.now();
+    const delaySec = Math.max(HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC, Math.ceil(challenge.minDelaySec));
+    setHostPrivRequestModal((prev) => ({
+      ...prev,
+      loading: false,
+      challenge,
+      countdownEndMs: receivedAtMs + delaySec * 1000,
+      expireAtMs: receivedAtMs + Math.max(1, challenge.ttlSec) * 1000,
+      countdownRemainingSec: delaySec,
+      expired: false,
+      invalidated: false,
+      error: null,
+    }));
+  };
+
+  const handleCloseHostPrivRequestModal = () => {
+    const closingChallenge = hostPrivRequestModal.challenge;
+    const shouldVoidOnBackend = Boolean(
+      closingChallenge && !hostPrivRequestModal.invalidated && !hostPrivRequestModal.expired,
+    );
+    hpRequestSeqRef.current += 1;
+    requestConfirmSentRef.current = false;
+    setHostPrivRequestModal(createClosedRequestModalState());
+    if (shouldVoidOnBackend && closingChallenge) {
+      const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+      if (ctx) {
+        void workbenchApiPost(
+          ctx,
+          '/api/host-privilege/request/cancel',
+          buildHostPrivilegeChallengeTriplet(closingChallenge),
+        );
+      }
     }
   };
 
-  const handleRevokeHostPrivilege = async () => {
+  const handleHostPrivRequestCheckboxChange = async (nextChecked: boolean) => {
+    if (
+      hostPrivRequestModal.loading ||
+      hostPrivRequestModal.invalidated ||
+      hostPrivRequestModal.expired ||
+      hostPrivRequestModal.submitting
+    ) {
+      return;
+    }
+    setHostPrivRequestModal((prev) => ({
+      ...prev,
+      checkboxChecked: nextChecked,
+      error: null,
+    }));
+    if (!nextChecked || requestConfirmSentRef.current) {
+      return;
+    }
+    const activeChallenge = hostPrivRequestModal.challenge;
+    if (!activeChallenge) {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      return;
+    }
+    requestConfirmSentRef.current = true;
+    const activeSeq = hpRequestSeqRef.current;
+    setHostPrivRequestModal((prev) => ({
+      ...prev,
+      checkboxChecked: true,
+      confirmSending: true,
+      error: null,
+    }));
+    const res = await workbenchApiPost<{ ok?: boolean; confirmed?: boolean }>(
+      ctx,
+      '/api/host-privilege/request/confirm',
+      {
+        ...buildHostPrivilegeChallengeTriplet(activeChallenge),
+        confirmed: true,
+      },
+    );
+    if (hpRequestSeqRef.current !== activeSeq) {
+      return;
+    }
+    if (!res.ok) {
+      const invalidated = isHostPrivilegeChallengeInvalidatedError(res.errorCode);
+      setHostPrivRequestModal((prev) => ({
+        ...prev,
+        confirmSending: false,
+        confirmAcked: false,
+        invalidated: prev.invalidated || invalidated,
+        error:
+          res.error ||
+          '确认知情记录未能同步到服务端，当前申请已无法继续，请关闭弹窗后重新发起申请。',
+      }));
+      return;
+    }
+    setHostPrivRequestModal((prev) => ({
+      ...prev,
+      confirmSending: false,
+      confirmAcked: res.data?.confirmed !== false,
+      error: null,
+    }));
+  };
+
+  const handleSubmitHostPrivilegeRequest = async () => {
+    if (
+      !canSubmitHostPrivilegeRequest({
+        hasChallenge: Boolean(hostPrivRequestModal.challenge),
+        invalidated: hostPrivRequestModal.invalidated,
+        expired: hostPrivRequestModal.expired,
+        countdownRemainingSec: hostPrivRequestModal.countdownRemainingSec,
+        checkboxChecked: hostPrivRequestModal.checkboxChecked,
+        confirmAcked: hostPrivRequestModal.confirmAcked,
+        confirmSending: hostPrivRequestModal.confirmSending,
+        submitting: hostPrivRequestModal.submitting,
+      })
+    ) {
+      return;
+    }
+    const activeChallenge = hostPrivRequestModal.challenge;
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx || !activeChallenge) {
+      return;
+    }
+    const activeSeq = hpRequestSeqRef.current;
+    setHostPrivRequestModal((prev) => ({ ...prev, submitting: true, error: null }));
+    const res = await workbenchApiPost<{ ok?: boolean; hostPrivilege?: unknown }>(
+      ctx,
+      '/api/host-privilege/request',
+      buildHostPrivilegeChallengeTriplet(activeChallenge),
+    );
+    if (hpRequestSeqRef.current !== activeSeq) {
+      return;
+    }
+    if (!res.ok || !res.data) {
+      const isInv = isHostPrivilegeChallengeInvalidatedError(res.errorCode);
+      refreshHostPrivilegeOnConflict(res.errorCode);
+      setHostPrivRequestModal((prev) => ({
+        ...prev,
+        submitting: false,
+        invalidated: prev.invalidated || isInv,
+        error: isInv
+          ? res.error || '本次申请凭证已失效或过期，当前请求已作废，请关闭弹窗后重新发起。'
+          : res.error || '提交宿主级权限开启申请失败，请稍后重试。',
+      }));
+      return;
+    }
+    const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
+    hpRequestSeqRef.current += 1;
+    requestConfirmSentRef.current = false;
+    setHostPrivRequestModal(createClosedRequestModalState());
+    if (nextHp) {
+      setHostPrivilege(nextHp);
+      setHostPrivPanelOpen(true);
+      setStatusNotice(
+        `已提交宿主级权限申请并生成一次性授权码 ${nextHp.pendingCode}（10 分钟内有效）。请在 NAS 的 root SSH 终端执行页面展示的命令，完成后点击「刷新状态」。`,
+      );
+    }
+  };
+
+  const handleOpenHostPrivilegeRevokeModal = async (triggerElementId?: string) => {
     if (executionMode !== 'live') {
       setStatusNotice(
         formatWorkbenchMutationFeedback(
           executionMode,
-          '撤销宿主级权限授权',
+          '关闭宿主级权限模式',
           '演示模式下已模拟恢复普通编排模式。',
         ).message,
       );
@@ -886,29 +1230,167 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', '撤销宿主级权限授权', '').message);
+      setStatusNotice(formatWorkbenchMutationFeedback('live', '关闭宿主级权限模式', '').message);
+      return;
+    }
+    const seq = ++hpRevokeSeqRef.current;
+    setHostPrivRevokeModal({
+      ...createClosedRevokeModalState(),
+      open: true,
+      loading: true,
+      countdownRemainingSec: HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
+      triggerElementId,
+    });
+    const res = await workbenchApiPost<{ ok?: boolean; challenge?: unknown }>(
+      ctx,
+      '/api/host-privilege/revoke/init',
+      {},
+    );
+    const challenge =
+      res.ok && res.data
+        ? normalizeDockerHostPrivilegeChallenge(res.data.challenge, 'revoke')
+        : null;
+    if (hpRevokeSeqRef.current !== seq) {
+      if (challenge) {
+        void workbenchApiPost(
+          ctx,
+          '/api/host-privilege/revoke/cancel',
+          buildHostPrivilegeChallengeTriplet(challenge),
+        );
+      }
+      return;
+    }
+    if (!res.ok || !challenge) {
+      refreshHostPrivilegeOnConflict(res.errorCode);
+      setHostPrivRevokeModal((prev) => ({
+        ...prev,
+        loading: false,
+        invalidated: true,
+        countdownRemainingSec: 0,
+        error: res.error || '初始化关闭确认失败，请关闭弹窗后重试。',
+      }));
+      return;
+    }
+    const receivedAtMs = Date.now();
+    const delaySec = Math.max(HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC, Math.ceil(challenge.minDelaySec));
+    setHostPrivRevokeModal((prev) => ({
+      ...prev,
+      loading: false,
+      challenge,
+      countdownEndMs: receivedAtMs + delaySec * 1000,
+      expireAtMs: receivedAtMs + Math.max(1, challenge.ttlSec) * 1000,
+      countdownRemainingSec: delaySec,
+      expired: false,
+      invalidated: false,
+      error: null,
+    }));
+  };
+
+  const handleCloseHostPrivRevokeModal = () => {
+    const closingChallenge = hostPrivRevokeModal.challenge;
+    const shouldVoidOnBackend = Boolean(
+      closingChallenge && !hostPrivRevokeModal.invalidated && !hostPrivRevokeModal.expired,
+    );
+    hpRevokeSeqRef.current += 1;
+    setHostPrivRevokeModal(createClosedRevokeModalState());
+    if (shouldVoidOnBackend && closingChallenge) {
+      const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+      if (ctx) {
+        void workbenchApiPost(
+          ctx,
+          '/api/host-privilege/revoke/cancel',
+          buildHostPrivilegeChallengeTriplet(closingChallenge),
+        );
+      }
+    }
+  };
+
+  const handleSubmitHostPrivilegeRevoke = async () => {
+    if (
+      !canSubmitHostPrivilegeRevoke({
+        hasChallenge: Boolean(hostPrivRevokeModal.challenge),
+        invalidated: hostPrivRevokeModal.invalidated,
+        expired: hostPrivRevokeModal.expired,
+        countdownRemainingSec: hostPrivRevokeModal.countdownRemainingSec,
+        submitting: hostPrivRevokeModal.submitting,
+      })
+    ) {
+      return;
+    }
+    const activeChallenge = hostPrivRevokeModal.challenge;
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx || !activeChallenge) {
+      return;
+    }
+    const activeSeq = hpRevokeSeqRef.current;
+    setHostPrivRevokeModal((prev) => ({ ...prev, submitting: true, error: null }));
+    const res = await workbenchApiPost<{ ok?: boolean; hostPrivilege?: unknown }>(
+      ctx,
+      '/api/host-privilege/revoke',
+      buildHostPrivilegeChallengeTriplet(activeChallenge),
+    );
+    if (hpRevokeSeqRef.current !== activeSeq) {
+      return;
+    }
+    if (!res.ok || !res.data) {
+      const isInv = isHostPrivilegeChallengeInvalidatedError(res.errorCode);
+      refreshHostPrivilegeOnConflict(res.errorCode);
+      setHostPrivRevokeModal((prev) => ({
+        ...prev,
+        submitting: false,
+        invalidated: prev.invalidated || isInv,
+        error: isInv
+          ? res.error || '本次确认凭证已失效或过期，请关闭弹窗后重新打开再试。'
+          : res.error || '关闭宿主级权限模式失败，请稍后重试。',
+      }));
+      return;
+    }
+    hpRevokeSeqRef.current += 1;
+    setHostPrivRevokeModal(createClosedRevokeModalState());
+    const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
+    if (nextHp) {
+      setHostPrivilege(nextHp);
+    }
+    setHostPrivConfirm(null);
+    await fetchLiveOverview({ clearNoticeOnSuccess: false });
+    setStatusNotice(
+      '已关闭宿主级权限并恢复普通编排模式；后续高权限编排与非官方 Compose 引擎将立即被阻止，正在运行中的容器不受影响。',
+    );
+  };
+
+  const handleCancelPendingHostPrivilege = async () => {
+    if (executionMode !== 'live') {
+      setStatusNotice(
+        formatWorkbenchMutationFeedback(
+          executionMode,
+          '取消宿主级权限申请',
+          '演示模式下已恢复普通编排模式。',
+        ).message,
+      );
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatWorkbenchMutationFeedback('live', '取消宿主级权限申请', '').message);
       return;
     }
     setMutationBusy(true);
     try {
       const res = await workbenchApiPost<{ ok?: boolean; hostPrivilege?: unknown }>(
         ctx,
-        '/api/host-privilege/revoke',
+        '/api/host-privilege/pending/cancel',
         {},
       );
       if (!res.ok || !res.data) {
-        setStatusNotice(res.error || '撤销宿主级权限授权失败');
+        refreshHostPrivilegeOnConflict(res.errorCode);
+        setStatusNotice(res.error || '取消宿主级权限申请失败');
         return;
       }
       const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
       if (nextHp) {
         setHostPrivilege(nextHp);
       }
-      setHostPrivConfirm(null);
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
-      setStatusNotice(
-        '已撤销宿主级权限并恢复普通编排模式；后续高权限编排与非官方 Compose 引擎将立即被阻止（既有运行中容器不会自动停止）。',
-      );
+      setStatusNotice('已取消本次宿主级权限申请，当前维持普通编排模式。');
     } finally {
       setMutationBusy(false);
     }
@@ -1876,7 +2358,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </span>
                 ) : (
                   <span>
-                    {hostPrivilege.enabledVia === 'ssh_approve' ? 'SSH 验证码确认开启' : 'SSH 直接开启'}
+                    已通过 root SSH 批准开启
                     {` · ${formatHostPrivExpiry(hostPrivilege)}`}
                   </span>
                 )}
@@ -1890,7 +2372,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               ) : (
                 <div style={{ fontSize: 12.5 }}>
-                  撤销仅阻止后续高权限部署与非官方 Compose 二进制执行，不会自动停止或销毁已运行容器；受保护路径 /data/docker、/nas/pool0/*/bak 与 miot_central 仍受管理层拦截。
+                  关闭宿主级权限仅阻止后续高权限编排与非官方 Compose 引擎运行，不会自动停止或移除既有容器；/data/docker、/nas/pool0/*/bak 与 miot_central 始终受系统保护。
                 </div>
               )}
             </div>
@@ -1920,7 +2402,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     type="button"
                     className="hg-btn hg-btn-sm"
                     disabled={mutationBusy}
-                    onClick={() => void handleRevokeHostPrivilege()}
+                    onClick={() => void handleCancelPendingHostPrivilege()}
                     data-testid="docker-host-privilege-cancel-btn"
                   >
                     <span>取消申请</span>
@@ -1928,13 +2410,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </>
               ) : (
                 <button
+                  id="docker-host-privilege-revoke-btn"
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-danger"
                   disabled={mutationBusy}
-                  onClick={() => void handleRevokeHostPrivilege()}
+                  onClick={() =>
+                    void handleOpenHostPrivilegeRevokeModal('docker-host-privilege-revoke-btn')
+                  }
                   data-testid="docker-host-privilege-revoke-btn"
                 >
-                  <span>撤销并恢复普通模式</span>
+                  <span>关闭并恢复普通模式</span>
                 </button>
               )}
             </div>
@@ -2177,7 +2662,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <div className="hg-docker-container-col-policy">
                     <AdaptivePicker
                       label="重启策略"
-                      sheetTitle={`设置「${container.name}」重启策略`}
+                      sheetTitle="设置重启策略"
                       variant="dual-line"
                       options={DOCKER_RESTART_POLICY_OPTIONS}
                       value={container.restartPolicy}
@@ -2233,7 +2718,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <div className="hg-dm-docker-list">
               {sortedImages.length === 0 ? (
                 <div className="hg-modal-info-box" data-testid="docker-images-live-empty-state">
-                  尚未获取到真实 Docker 本地镜像快照（真实设备模式下不展示任何演示镜像）。
+                  {executionMode === 'live' && !liveSnapshotLoaded
+                    ? '尚未获取到 Docker 本地镜像列表，请刷新重试。'
+                    : '当前暂无本地 Docker 镜像。'}
                 </div>
               ) : null}
               {sortedImages.map((img) => (
@@ -2291,7 +2778,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <div className="hg-modal-info-box" data-testid="docker-host-privilege-panel">
               <div className="hg-wb-toolbar">
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                  <span style={{ fontWeight: 600 }}>宿主级权限模式 (root SSH 带外授权)</span>
+                  <span style={{ fontWeight: 600 }}>宿主级权限模式（需 root SSH 审批）</span>
                   <span
                     className={`hg-dm-status-pill ${
                       hostPrivilege?.state === 'ENABLED'
@@ -2304,8 +2791,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     {hostPrivilege?.state === 'ENABLED'
                       ? '当前：已开启'
                       : hostPrivilege?.state === 'PENDING'
-                        ? '当前：等待 SSH 确认'
-                        : '当前：普通编排模式（已关闭）'}
+                        ? '当前：等待 SSH 批准'
+                        : '当前：普通编排模式（默认）'}
                   </span>
                 </div>
                 <button
@@ -2314,27 +2801,32 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   onClick={() => setHostPrivPanelOpen((prev) => !prev)}
                   data-testid="docker-host-privilege-panel-toggle"
                 >
-                  <span>{hostPrivPanelOpen ? '收起说明' : '展开权限说明与授权'}</span>
+                  <span>{hostPrivPanelOpen ? '收起说明' : '查看说明与权限管理'}</span>
                 </button>
               </div>
               {hostPrivPanelOpen ? (
                 <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
                   <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-                    开启后将放宽 privileged、宿主机网络/命名空间 (host network/pid/ipc)、设备节点 (devices)、内核能力 (cap_add)、数据池外路径挂载，以及非官方摘要自定义 Compose 二进制的安装与执行；高影响操作仍须二次确认，/data/docker、/nas/pool0/*/bak 与 miot_central 停删红线始终保留。
+                    开启后将允许在 Compose 中使用特权模式（privileged）、宿主机网络与命名空间、硬件设备直通、内核能力（cap_add）、数据池外目录挂载，以及自定义来源的 Compose 引擎。每次高权限部署前仍会弹出二次风险核对；/data/docker、/nas/pool0/*/bak 与 miot_central 系统核心容器始终禁止触碰。
                   </p>
                   <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-                    信任边界：一旦赋予等效宿主机 root 的容器能力（如 Docker Socket 或 privileged），容器进程本身可绕过管理接口；撤销仅恢复普通编排门禁与禁用非官方 Compose，不会自动停止既有容器。
+                    安全提醒：赋予容器特权模式或挂载 Docker Socket 后，容器内进程可具备接近宿主机 root 的控制能力，甚至可能以 root 身份在 NAS 上执行任意命令。关闭该模式只会阻止后续高权限操作与非官方引擎，不会自动停止运行中的容器。
                   </p>
                   <div className="hg-wb-actions">
                     {hostPrivilege?.state === 'ENABLED' ? (
                       <button
+                        id="docker-host-privilege-panel-revoke-btn"
                         type="button"
                         className="hg-btn hg-btn-sm hg-btn-danger"
                         disabled={mutationBusy}
-                        onClick={() => void handleRevokeHostPrivilege()}
+                        onClick={() =>
+                          void handleOpenHostPrivilegeRevokeModal(
+                            'docker-host-privilege-panel-revoke-btn',
+                          )
+                        }
                         data-testid="docker-host-privilege-panel-revoke-btn"
                       >
-                        <span>撤销并恢复普通模式</span>
+                        <span>关闭并恢复普通模式</span>
                       </button>
                     ) : hostPrivilege?.state === 'PENDING' ? (
                       <>
@@ -2355,36 +2847,23 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           type="button"
                           className="hg-btn hg-btn-sm"
                           disabled={mutationBusy}
-                          onClick={() => void handleRevokeHostPrivilege()}
+                          onClick={() => void handleCancelPendingHostPrivilege()}
                         >
                           <span>取消申请</span>
                         </button>
                       </>
                     ) : (
                       <button
+                        id="docker-host-privilege-request-btn"
                         type="button"
                         className="hg-btn hg-btn-sm hg-btn-primary"
                         disabled={mutationBusy}
-                        onClick={() => void handleRequestHostPrivilege()}
+                        onClick={() => void handleOpenHostPrivilegeRequestModal()}
                         data-testid="docker-host-privilege-request-btn"
                       >
-                        <span>申请开启宿主级模式</span>
+                        <span>申请开启宿主级权限</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="hg-btn hg-btn-sm"
-                      disabled={mutationBusy}
-                      onClick={() =>
-                        void handleCopySshCommand(
-                          hostPrivilege?.sshEnableCommand ??
-                            'python3 /data/plugin/dockerctl/current/server.py host-privilege enable',
-                          'root SSH 直接开启命令',
-                        )
-                      }
-                    >
-                      <span>复制 SSH enable 命令</span>
-                    </button>
                   </div>
                 </div>
               ) : null}
@@ -2887,10 +3366,197 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               ? `[2026-11-09 08:15:02] INFO  Starting container ${logContainer.name} (${logContainer.id})\n[2026-11-09 08:15:03] INFO  Listening on ${logContainer.ports}\n[2026-11-09 08:16:10] INFO  Healthcheck passed (restartPolicy=${logContainer.restartPolicy})\n[2026-11-09 08:20:00] INFO  Memory footprint stable at ${logContainer.memoryText}`
               : liveLogsLoading
                 ? '正在读取容器实时日志…'
-                : (liveLogsText ??
-                    '尚未连接到容器实时日志接口，无法读取真实日志（真实设备模式下不展示伪造日志）。')}
+                : (liveLogsText ?? '尚未连接到容器实时日志接口，暂无法读取容器日志。')}
           </pre>
         ) : null}
+      </HyperGlassModal>
+
+      {/* 3-Zone Out-of-Band Host-Privilege Request Modal (3s countdown + mandatory ack checkbox) */}
+      <HyperGlassModal
+        isOpen={hostPrivRequestModal.open}
+        modalId="docker-host-priv-request-modal"
+        title="开启宿主级权限模式"
+        subtitle="提交申请后将生成一次性授权码，还需在 NAS 的 root SSH 终端批准后才会生效"
+        size="wide"
+        triggerElementId="docker-host-privilege-request-btn"
+        closeDisabled={hostPrivRequestModal.submitting}
+        backdropTestId="docker-host-privilege-request-modal"
+        dialogTestId="docker-host-privilege-request-dialog"
+        closeAriaLabel="关闭开启宿主级权限弹窗"
+        onClose={handleCloseHostPrivRequestModal}
+        footer={({ onRequestClose }) => {
+          const canSubmit = canSubmitHostPrivilegeRequest({
+            hasChallenge: Boolean(hostPrivRequestModal.challenge),
+            invalidated: hostPrivRequestModal.invalidated,
+            expired: hostPrivRequestModal.expired,
+            countdownRemainingSec: hostPrivRequestModal.countdownRemainingSec,
+            checkboxChecked: hostPrivRequestModal.checkboxChecked,
+            confirmAcked: hostPrivRequestModal.confirmAcked,
+            confirmSending: hostPrivRequestModal.confirmSending,
+            submitting: hostPrivRequestModal.submitting,
+          });
+          const submitLabel = hostPrivRequestModal.loading
+            ? '正在准备申请…'
+            : hostPrivRequestModal.submitting
+              ? '正在提交申请…'
+              : hostPrivRequestModal.countdownRemainingSec > 0
+                ? `确认申请 (${hostPrivRequestModal.countdownRemainingSec}s)`
+                : '确认申请';
+          return (
+            <>
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={hostPrivRequestModal.submitting}
+                onClick={onRequestClose}
+                data-testid="docker-host-privilege-request-cancel-btn"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-danger"
+                disabled={!canSubmit}
+                onClick={() => void handleSubmitHostPrivilegeRequest()}
+                data-testid="docker-host-privilege-request-submit-btn"
+              >
+                {submitLabel}
+              </button>
+            </>
+          );
+        }}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          <div className="hg-modal-danger-box" role="alert">
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>高风险操作提醒</div>
+            <div>
+              开启宿主级权限模式将放宽常规容器隔离。一旦在后续编排中启用特权模式（privileged）、挂载 Docker Socket 或敏感系统目录，容器内进程将可能获得等同于宿主机 root 的控制能力，
+              <strong>甚至能够以 root 身份在 NAS 上执行任意命令</strong>
+              ，从而绕过管理界面的安全限制。
+            </div>
+          </div>
+
+          <div className="hg-modal-info-box" style={{ lineHeight: 1.6 }}>
+            <div>
+              <strong>开启后会发生什么：</strong>
+              <span>
+                允许部署包含特权模式（privileged）、宿主机网络与命名空间（host / pid / ipc）、设备节点直通、内核能力（cap_add）以及数据池外目录挂载的 Compose 配置，也允许安装并使用非官方自定义来源的 Compose 引擎。
+              </span>
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <strong>仍保留的保护与生效方式：</strong>
+              <span>
+                每次高权限操作执行前仍会再次弹窗核对；/data/docker、/nas/pool0/*/bak 与系统核心容器 miot_central 始终禁止触碰。本次点击确认后仅进入等待批准状态，还需在 10 分钟内通过 root SSH 执行授权命令才会正式开启。
+              </span>
+            </div>
+          </div>
+
+          <div className="hg-modal-info-box">
+            <HyperGlassCheckbox
+              id="docker-host-priv-ack-checkbox"
+              checked={hostPrivRequestModal.checkboxChecked}
+              disabled={
+                hostPrivRequestModal.loading ||
+                hostPrivRequestModal.invalidated ||
+                hostPrivRequestModal.expired ||
+                hostPrivRequestModal.submitting
+              }
+              onChange={(checked) => void handleHostPrivRequestCheckboxChange(checked)}
+              label="我已理解启用后会产生的权限变化，知晓该操作可能带来的风险，并自愿承担由此可能导致的不利后果"
+              testId="docker-host-priv-ack-checkbox"
+            />
+          </div>
+
+          {hostPrivRequestModal.error || hostPrivRequestModal.invalidated || hostPrivRequestModal.expired ? (
+            <div
+              className="hg-modal-danger-box"
+              role="alert"
+              data-testid="docker-host-privilege-request-error"
+            >
+              {hostPrivRequestModal.error ||
+                '本次申请凭证已失效或过期，请关闭弹窗后重新发起申请。'}
+            </div>
+          ) : null}
+        </div>
+      </HyperGlassModal>
+
+      {/* 3-Zone Host-Privilege Revoke Confirmation Modal (1s countdown, no checkbox) */}
+      <HyperGlassModal
+        isOpen={hostPrivRevokeModal.open}
+        modalId="docker-host-priv-revoke-modal"
+        title="关闭宿主级权限模式"
+        subtitle="确认后将立即切回普通编排模式"
+        triggerElementId={hostPrivRevokeModal.triggerElementId}
+        closeDisabled={hostPrivRevokeModal.submitting}
+        backdropTestId="docker-host-privilege-revoke-modal"
+        dialogTestId="docker-host-privilege-revoke-dialog"
+        closeAriaLabel="关闭退出宿主级权限确认弹窗"
+        onClose={handleCloseHostPrivRevokeModal}
+        footer={({ onRequestClose }) => {
+          const canSubmit = canSubmitHostPrivilegeRevoke({
+            hasChallenge: Boolean(hostPrivRevokeModal.challenge),
+            invalidated: hostPrivRevokeModal.invalidated,
+            expired: hostPrivRevokeModal.expired,
+            countdownRemainingSec: hostPrivRevokeModal.countdownRemainingSec,
+            submitting: hostPrivRevokeModal.submitting,
+          });
+          const submitLabel = hostPrivRevokeModal.loading
+            ? '正在准备…'
+            : hostPrivRevokeModal.submitting
+              ? '正在关闭…'
+              : hostPrivRevokeModal.countdownRemainingSec > 0
+                ? `确认关闭 (${hostPrivRevokeModal.countdownRemainingSec}s)`
+                : '确认关闭';
+          return (
+            <>
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={hostPrivRevokeModal.submitting}
+                onClick={onRequestClose}
+                data-testid="docker-host-privilege-revoke-cancel-btn"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-danger"
+                disabled={!canSubmit}
+                onClick={() => void handleSubmitHostPrivilegeRevoke()}
+                data-testid="docker-host-privilege-revoke-submit-btn"
+              >
+                {submitLabel}
+              </button>
+            </>
+          );
+        }}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          <div className="hg-modal-info-box" style={{ lineHeight: 1.6 }}>
+            <div>
+              <strong>关闭宿主级权限模式后：</strong>
+            </div>
+            <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+              <li>立即恢复普通编排隔离规则，后续无法再部署包含特权模式、宿主机网络、设备直通、内核能力或数据池外目录挂载的 Compose 配置；</li>
+              <li>此前通过自定义来源安装的第三方 Compose 引擎将被立即禁止执行（磁盘文件仍会保留，重新开启后可恢复使用），官方可信引擎不受影响；</li>
+              <li>
+                <strong>当前正在运行中的容器不会被自动停止或删除</strong>
+                ；若后续需要再次开启，需重新提交申请并通过 root SSH 批准。
+              </li>
+            </ul>
+          </div>
+
+          {hostPrivRevokeModal.error || hostPrivRevokeModal.invalidated || hostPrivRevokeModal.expired ? (
+            <div
+              className="hg-modal-danger-box"
+              role="alert"
+              data-testid="docker-host-privilege-revoke-error"
+            >
+              {hostPrivRevokeModal.error ||
+                '本次确认凭证已失效或过期，请关闭弹窗后重新打开再试。'}
+            </div>
+          ) : null}
+        </div>
       </HyperGlassModal>
 
       {/* 3-Zone Host-Privilege Risk Confirmation Modal */}

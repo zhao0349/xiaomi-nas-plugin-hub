@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   SLIDER_POSITION_SPRING,
   SLIDER_WIDTH_SPRING,
+  clampSlidingThumbBounds,
   computeVelocityStretch,
   isSpringSettled,
   stepSpring1D,
@@ -62,4 +63,35 @@ test('computeVelocityStretch scales monotonically and caps at maxStretch', () =>
   assert.ok(slow > 1 && medium > slow);
   assert.equal(fast, 1.055);
   assert.equal(computeVelocityStretch(-5000), 1.055);
+});
+
+test('clampSlidingThumbBounds keeps full leftmost-to-rightmost overshoot inside track edges', () => {
+  const minEdge = 2;
+  const maxEdge = 322;
+  const leftX = 4;
+  const rightX = 240;
+  const thumbW = 80;
+  const dt = 1 / 120;
+
+  let xState: SpringState = { position: leftX, velocity: 0 };
+  let wState: SpringState = { position: thumbW, velocity: 0 };
+  for (let i = 0; i < 120; i += 1) {
+    xState = stepSpring1D(xState, rightX, dt, SLIDER_POSITION_SPRING);
+    wState = stepSpring1D(wState, thumbW, dt, SLIDER_WIDTH_SPRING);
+    const stretch = computeVelocityStretch(xState.velocity);
+    const clamped = clampSlidingThumbBounds(xState.position, wState.position, stretch, minEdge, maxEdge);
+    assert.ok(clamped.x >= minEdge, `Left edge overflow: ${clamped.x} < ${minEdge}`);
+    assert.ok(clamped.x + clamped.width <= maxEdge + 1e-9, `Right edge overflow: ${clamped.x + clamped.width} > ${maxEdge}`);
+  }
+
+  xState = { position: rightX, velocity: 0 };
+  wState = { position: thumbW, velocity: 0 };
+  for (let i = 0; i < 120; i += 1) {
+    xState = stepSpring1D(xState, leftX, dt, SLIDER_POSITION_SPRING);
+    wState = stepSpring1D(wState, thumbW, dt, SLIDER_WIDTH_SPRING);
+    const stretch = computeVelocityStretch(xState.velocity);
+    const clamped = clampSlidingThumbBounds(xState.position, wState.position, stretch, minEdge, maxEdge);
+    assert.ok(clamped.x >= minEdge, `Left edge overflow on return: ${clamped.x} < ${minEdge}`);
+    assert.ok(clamped.x + clamped.width <= maxEdge + 1e-9, `Right edge overflow on return: ${clamped.x + clamped.width} > ${maxEdge}`);
+  }
 });

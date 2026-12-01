@@ -10,23 +10,49 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Unit Tests, Link Check & Offline Catalog E2E
+  changes:
+    name: Classify changes and check documentation
     runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          fetch-depth: 0
 
-      - name: Check git whitespace and diff cleanliness
-        run: git diff --check HEAD~1..HEAD || git diff --check
+      - name: Check the change range and classify its paths
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          head=${PR_HEAD:-HEAD}
+          base=$BEFORE
+          if [[ -n "$PR_BASE" ]]; then
+            base=$(git merge-base "$PR_BASE" "$head")
+          elif [[ "$BEFORE" =~ ^0+$ && "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
+            base=$(git merge-base "origin/$DEFAULT_BRANCH" "$head") || base=
+          fi
+          if [[ -z "$base" ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git show --check --format= "$head"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-      - name: Install build-time PNG verification dependency
-        run: python3 -m pip install Pillow
+          git diff --check "$base" "$head"
+          git diff --name-only --no-renames -z "$base" "$head" -- . \
+            ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' \
+            ':(exclude,glob)docs/evidence/**/*.json' ':(exclude,glob)docs/evidence/**/*.jsonl' \
+            ':(exclude,glob)adapters/*/DESIGN.md' ':(exclude,glob)adapters/*/SECURITY.md' \
+            ':(exclude).github/pull_request_template.md' > "$RUNNER_TEMP/non-doc-paths"
+          if [[ -s "$RUNNER_TEMP/non-doc-paths" ]]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Validate Markdown links
         run: |
@@ -51,6 +77,32 @@ jobs:
           print("All Markdown links verified.")
           PY
 
+      - name: Scan documentation changes with the release privacy rules
+        if: steps.scope.outputs.docs_only == 'true'
+        run: python3 scripts/verify_release.py --scan-source-only
+
+  verify:
+    name: Unit Tests, Link Check & Offline Catalog E2E
+    needs: changes
+    # This required check must also report failures of the lightweight checks.
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful change and documentation checks
+        if: needs.changes.result != 'success'
+        run: exit 1
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build-time PNG verification dependency
+        run: python3 -m pip install Pillow
+
       - name: Run unit tests
         run: python3 -X utf8 -m unittest discover -s tests -v
 
@@ -67,7 +119,7 @@ jobs:
             --strict
 
       - name: Upload UI smoke walkthrough & accessibility evidence
-        if: always()
+        if: always() && needs.changes.result == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: ui-smoke-walkthrough-evidence
@@ -181,6 +233,8 @@ jobs:
 
   windows-companion-e2e:
     name: Windows Companion PyInstaller Build & .exe E2E
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository

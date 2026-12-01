@@ -81,3 +81,29 @@ export function computeVelocityStretch(
   const extra = Math.min(Math.max(0, maxStretch), Math.abs(velocityPxPerSec) / 9000);
   return 1 + extra;
 }
+
+/**
+ * Clamps a stretched sliding thumb within [minEdge, maxEdge] so spring overshoot
+ * never expands the container's scrollWidth or triggers a transient horizontal scrollbar.
+ */
+export function clampSlidingThumbBounds(
+  position: number,
+  width: number,
+  stretch: number,
+  minEdge: number,
+  maxEdge: number,
+): { x: number; width: number } {
+  const safeWidth = Math.max(0, width);
+  const safeStretch = Number.isFinite(stretch) && stretch > 0 ? stretch : 1;
+  const center = position + safeWidth / 2;
+  const halfStretched = (safeWidth * safeStretch) / 2;
+  const rawLeft = center - halfStretched;
+  const rawRight = center + halfStretched;
+  if (!Number.isFinite(minEdge) || !Number.isFinite(maxEdge) || maxEdge <= minEdge) {
+    return { x: rawLeft, width: Math.max(0, rawRight - rawLeft) };
+  }
+  const minPillWidth = Math.min(8, maxEdge - minEdge);
+  const clampedLeft = Math.max(minEdge, Math.min(rawLeft, maxEdge - minPillWidth));
+  const clampedRight = Math.min(maxEdge, Math.max(rawRight, clampedLeft + minPillWidth));
+  return { x: clampedLeft, width: Math.max(0, clampedRight - clampedLeft) };
+}

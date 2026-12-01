@@ -5,7 +5,9 @@
 ## 1. 当前验证基线
 
 ### 自动化离线与 CI 门禁
-CI（`.github/workflows/ci.yml`）在每次推送与 PR 时运行：Python 单元与集成测试（`python3 -X utf8 -m unittest discover -s tests -v`）、`git diff --check`、Markdown 相对链接检查、前端类型检查与生产构建（`npm run typecheck && npm run test:unit && npm run build` 及 `tests/test_frontend_build_gate.py`）、四环境无头浏览器严格走查（`scripts/ui_smoke_walkthrough.py --strict`）、离线目录签名构建与隐私扫描（`scripts/verify_release.py`）、root/`www-data` Unix Socket 隔离测试、以及 `windows-latest` 下的独立 Windows 伴侣 `.exe` 构建验签与端到端测试（`scripts/e2e_pcbackup_windows_exe.py`）。
+每次推送检查本次推送的差异，PR 检查相对目标分支的完整差异。若改动仅涉及仓库根目录或 `docs/` 下的 Markdown、插件的 `DESIGN.md` / `SECURITY.md`、PR 模板或 `docs/evidence/` 下的 JSON / JSONL 验收记录，CI 只运行差异空白检查、Markdown 相对链接检查和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）。
+
+其余改动运行完整 CI，Linux 和 Windows 作业并行。Linux 运行 Python 单元与集成测试（`python3 -X utf8 -m unittest discover -s tests -v`）、前端类型检查与生产构建（`npm run typecheck && npm run test:unit && npm run build` 及 `tests/test_frontend_build_gate.py`）、四环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）、离线目录签名构建与隐私扫描（`scripts/verify_release.py`）、安装恢复与 root/`www-data` Unix Socket 隔离测试。Windows 构建并验签独立伴侣 `.exe`，随后执行端到端测试（`scripts/e2e_pcbackup_windows_exe.py`）。工作流见 [`ci.yml`](../.github/workflows/ci.yml)。
 
 ### RP05 真机验证基线（固件 `1.0.9.464`，2026-11-28）
 实测使用的 Windows 官方客户端版本为 `1.0.9.212`。Hub `1b7f1ba` 上复测了官方应用状态；`devicemanager` `1.0.0-hub.7` 观测了断电与复电采样，`1.0.0-hub.9` 观测了 Windows 同窗断电倒计时；其余 7 款插件基于 [`4a0a2ee`](https://github.com/zhao0349/xiaomi-nas-plugin-hub/commit/4a0a2ee65fa6c8478853ea05be5ad17ba4ca0465) 构建的签名包实测（部分项目沿用 `33a156b` 同包）：
@@ -31,7 +33,12 @@ CI（`.github/workflows/ci.yml`）在每次推送与 PR 时运行：Python 单�
 | Hub 部署与局域网密码 | NAS 收到的归档 SHA-256 与发行物一致。部署脚本 9 项预检均通过，已有设备运行 `install` 返回 `trustAnchor.action=reused`。机主完成首次设密，旧令牌移除后使用新密码成功登录。随后运行省略信任参数的 `upgrade` 也返回 `reused`，磁盘上的锚点与密码记录在升级前后逐字节一致。 |
 | 插件更新 | 用已部署的 Hub 逐个更新 8 款已装插件，均通过服务 `is-active` 检查。设备管家更新至 `1.0.0-hub.12`、Docker 管理至 `1.0.0-hub.4`、PC 备份至 `1.7.0-hub.3`。 |
 | 运行文件与原厂共存 | Hub 和 8 个插件共 9 项服务均为 `active`，`nginx -t` 通过。34 个 Hub/部署运行文件、86 个插件运行文件及 8 张落盘插件图标均与发行包一致。部署前后，5 项原厂应用及其他已有注册项的 ID、状态、启用值一致，原生固定列表也一致。 |
-| 诊断与启动配置 | 从已安装的 Hub CLI 导出 6,327 字节诊断，含 8 个包且信任锚与本机一致。实机 cron 模板已落盘，包含 `HOME=/` 和 `@reboot`。本版的整机重启及 OTA 恢复待验。 |
+| 诊断与启动配置 | 从已安装的 Hub CLI 导出 6,327 字节诊断，含 8 个包且信任锚与本机一致。实机 cron 模板包含 `HOME=/` 和 `@reboot`。 |
+| 普通整机重启 | 重启前，机主在 Windows 官方任务中心确认无在办传输或备份。6 个社区工作台无活动任务，PC 备份无活动会话，Docker 和下载引擎维护队列均空闲。qBittorrent 引擎无任务，Motrix 仅有已结束的历史记录。重启后内核启动标识已变化，本次启动日志记录了恢复脚本的启动和成功完成。Hub 和 8 款插件的服务在开机后 47.0–47.2 秒内自动进入运行态，第 55 秒复核 9 项均为 `active/running`，各服务的 `NRestarts` 均为 0，`nginx -t` 通过。 |
+| 重启后的信任与局域网登录 | 信任锚和管理密码记录与重启前逐字节一致，原锚重新验证签名目录成功，旧管理员令牌仍不存在。核验设备 TLS 证书后，用原密码在 `:18443` 面板建立全新会话，认证接口确认已设密码。8 个插件入口均返回包含各自会话的工作台 HTML。 |
+| 重启后的原厂应用 | 5 项原厂应用的安装、启用、运行状态及原生入口投影文件均与重启前一致。Windows 小米智能存储客户端的原厂应用市场列出迅雷、百度网盘及社区市场，均有打开入口。桌面打开迅雷后可见「下载中」「已完成」及「暂无下载任务」。桌面和原厂应用市场均可打开百度网盘，业务页显示网盘文件、任务管理、下载至存储和上传至网盘。 |
+| 重启后的影视及其他原厂入口 | Windows 桌面内置「影视」可打开，页面显示海报墙、全部媒体库、最近观看和电影／电视剧筛选，本次未播放媒体。中枢网关和 IPC 转存在此版本客户端的桌面、全部应用及原厂应用市场均无可见独立入口，两项仅核对了注册状态。 |
+| 重启后的社区插件入口 | Windows 小米智能存储客户端的社区插件市场显示 8 个「打开」入口。Docker 控制台显示 5 个容器中有 4 个运行，并列出实际镜像快照。设备管家显示硬盘、CPU 和 UPS 栏目。两个工作台均可返回市场。 |
 | Windows Chrome 局域网面板 | 临时无痕窗口收到的 TLS 证书与从机主 SSH 连接取回的公开证书一致。通过正式表单登录后，8 个插件的「打开」按钮均可用，浏览器实际加载的 8 张插件图标及 Hub 图标的 SHA-256 均与发行素材一致。点击 Docker 能读出真实运行容器数，返回市场再打开 WebDAV 能看到已同步的偏好设置。 |
 | Windows 小米智能存储客户端 `1.0.9.212` | 从已有登录会话进入社区插件市场，内嵌页显示 8 个插件的「打开」和原厂应用监测区。打开 Docker 控制台读到实际运行容器数，返回后恢复 8 张插件卡片。此端验证了实际页面和跳转，图标逐一比对在 Chrome 中完成。 |
 | 下载与文件属主 | 沿用现有受管容器，从工作台 API 分别给 Motrix 创建 HTTPS 任务、给 qBittorrent 创建带 HTTPS Web Seed 的 BitTorrent 任务。两次均由服务端确认完成，65,536 字节样本逐字节读回一致。新目录权限均为 `0770`，新文件分别为 `0644` 和 `0660`，目录和文件的 UID/GID 均匹配机主。以机主 Unix 身份成功删除样本，测试任务和目录已清理。通过小米客户端删除文件仍待验证。 |
@@ -40,7 +47,7 @@ CI（`.github/workflows/ci.yml`）在每次推送与 PR 时运行：Python 单�
 
 验收结束后，两个下载器、WebDAV、两个云盘和 PC 备份共 6 个工作台的任务/作业队列均与部署前一致。验收暂存文件及本次设密使用的临时密文已清理。
 
-**待测范围**包括局域网面板改密及旧会话失效、手机端本版图标和固定入口回归、真实 115 / 阿里云盘账号同步、外部公网/第三方 WebDAV 服务端、机械硬盘休眠防唤醒、SMB 对隐藏暂存目录的可见性、机主长期 P-256 签发伴侣包配合 SmartScreen 来源标记的 Windows 首次双击体验、不读写数据池组件的整服务降权，以及新版包的整机重启与完整固件 OTA 恢复。
+**待测范围**包括局域网面板改密及旧会话失效、手机端本版图标和固定入口回归、真实 115 / 阿里云盘账号同步、外部公网/第三方 WebDAV 服务端、机械硬盘休眠防唤醒、SMB 对隐藏暂存目录的可见性、机主长期 P-256 签发伴侣包配合 SmartScreen 来源标记的 Windows 首次双击体验、不读写数据池组件的整服务降权，以及完整固件 OTA 升级后的恢复。
 
 ---
 

@@ -16,8 +16,6 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from PIL import Image
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -143,6 +141,8 @@ def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[
 
 
 def _verify_icon(catalog_icon: Path, bundle: Path) -> None:
+    from PIL import Image
+
     data = catalog_icon.read_bytes()
     with zipfile.ZipFile(bundle) as archive:
         if "icon" not in archive.namelist() or archive.read("icon") != data:
@@ -287,6 +287,31 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
     }
 
 
+def _scan_source(repo_root: Path, catalog_dir: Path | None = None) -> tuple[int, list[tuple[str, str]]]:
+    repo_root = repo_root.resolve()
+    issues: list[tuple[str, str]] = []
+    source_files_scanned = 0
+    for item in sorted(repo_root.rglob("*")):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(repo_root)
+        if set(rel.parts) & EXCLUDED_DIRS:
+            continue
+        if catalog_dir is not None and item.is_relative_to(catalog_dir):
+            continue
+        if set(rel.parts) & FORBIDDEN_NAMES:
+            issues.append((rel.as_posix(), "forbidden file name"))
+        issues.extend(_scan_bytes(rel.as_posix(), item.read_bytes()))
+        source_files_scanned += 1
+    return source_files_scanned, issues
+
+
+def _raise_scan_issues(issues: list[tuple[str, str]]) -> None:
+    if issues:
+        formatted = ", ".join(f"{name} ({kind})" for name, kind in issues[:10])
+        raise VerificationError(f"Privacy or artifact scan blocked release: {formatted}")
+
+
 def verify_release_catalog(
     catalog_dir: Path,
     repo_root: Path | None = REPO_ROOT,
@@ -302,22 +327,7 @@ def verify_release_catalog(
     issues: list[tuple[str, str]] = []
     source_files_scanned = 0
     if repo_root is not None:
-        repo_root = repo_root.resolve()
-        for item in sorted(repo_root.rglob("*")):
-            if not item.is_file():
-                continue
-            rel = item.relative_to(repo_root)
-            if set(rel.parts) & EXCLUDED_DIRS:
-                continue
-            try:
-                if item.is_relative_to(catalog_dir):
-                    continue
-            except ValueError:
-                pass
-            if set(rel.parts) & FORBIDDEN_NAMES:
-                issues.append((rel.as_posix(), "forbidden file name"))
-            issues.extend(_scan_bytes(rel.as_posix(), item.read_bytes()))
-            source_files_scanned += 1
+        source_files_scanned, issues = _scan_source(repo_root, catalog_dir)
 
     for rel_name in sorted(recorded_sums.keys()):
         if not rel_name.endswith(".zip"):
@@ -383,9 +393,7 @@ def verify_release_catalog(
                     raise VerificationError("Missing pinned MiBee NVR binary in release bundle")
             _smoke_verify_vendored_runtime(stage, pkg["bundle"], REPO_ROOT)
 
-    if issues:
-        formatted = ", ".join(f"{name} ({kind})" for name, kind in issues[:10])
-        raise VerificationError(f"Privacy or artifact scan blocked release: {formatted}")
+    _raise_scan_issues(issues)
 
     report = {
         "ok": True,
@@ -404,7 +412,9 @@ def verify_release_catalog(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify signed Xiaomi NAS Plugin Hub catalog")
-    parser.add_argument("--catalog-dir", type=Path, required=True, help="Built catalog directory")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--catalog-dir", type=Path, help="Built catalog directory")
+    mode.add_argument("--scan-source-only", action="store_true", help="Run only the repository privacy scan")
     parser.add_argument("--allow-missing-mibee-nvr", action="store_true", help="Accept an offline contract-test bundle without MiBee NVR")
     parser.add_argument(
         "--no-repo-scan",
@@ -412,12 +422,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Only scan the catalog directory (skip repository source scan)",
     )
     args = parser.parse_args(argv)
+    if args.scan_source_only and args.no_repo_scan:
+        parser.error("--no-repo-scan requires --catalog-dir")
     try:
-        report = verify_release_catalog(
-            catalog_dir=args.catalog_dir,
-            repo_root=None if args.no_repo_scan else REPO_ROOT,
-            allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
-        )
+        if args.scan_source_only:
+            count, issues = _scan_source(REPO_ROOT)
+            _raise_scan_issues(issues)
+            report = {"ok": True, "sourceFilesScanned": count, "privacyScanPassed": True}
+        else:
+            report = verify_release_catalog(
+                catalog_dir=args.catalog_dir,
+                repo_root=None if args.no_repo_scan else REPO_ROOT,
+                allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
+            )
     except VerificationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

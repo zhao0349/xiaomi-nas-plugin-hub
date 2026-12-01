@@ -19,6 +19,49 @@ function stripTrailingWhitespace(filePath: string): void {
   fs.writeFileSync(filePath, cleaned, "utf8");
 }
 
+const PLUGIN_BRAND_ICONS: Record<string, string> = {
+  devicemanager: "assets/icons/devicemanager.svg",
+  dockerctl: "assets/icons/dockerctl.svg",
+  pcbackup: "assets/icons/pcbackup.svg",
+  webdav: "assets/icons/webdav.svg",
+  "115sync": "assets/icons/115sync.svg",
+  aliyundrivesync: "assets/icons/aliyundrivesync.svg",
+  nvr: "assets/icons/nvr.svg",
+  qbittorrent: "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
+  motrix: "adapters/motrix/assets/motrix.png",
+};
+
+function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: string): void {
+  const hubCss = path.join(hubOutDir, "styles.css");
+  const pluginCss = path.join(uiOutDir, "styles.css");
+  if (fs.existsSync(hubCss)) {
+    fs.copyFileSync(hubCss, pluginCss);
+    stripTrailingWhitespace(pluginCss);
+  }
+
+  const hubThemeInit = path.join(hubOutDir, "theme-init.js");
+  const pluginThemeInit = path.join(uiOutDir, "theme-init.js");
+  if (fs.existsSync(hubThemeInit)) {
+    fs.copyFileSync(hubThemeInit, pluginThemeInit);
+    stripTrailingWhitespace(pluginThemeInit);
+  }
+
+  const iconRel = PLUGIN_BRAND_ICONS[pluginId];
+  if (!iconRel) {
+    throw new Error(`Missing brand icon mapping for plugin: ${pluginId}`);
+  }
+  const iconSrc = path.resolve(__dirname, iconRel);
+  if (!fs.existsSync(iconSrc)) {
+    throw new Error(`Missing brand icon source for ${pluginId}: ${iconSrc}`);
+  }
+  const ext = path.extname(iconRel).toLowerCase();
+  const iconDst = path.join(uiOutDir, `icon${ext}`);
+  fs.copyFileSync(iconSrc, iconDst);
+  if (ext === ".svg") {
+    stripTrailingWhitespace(iconDst);
+  }
+}
+
 export default defineConfig({
   mode: "production",
   root: path.resolve(__dirname, "frontend"),
@@ -56,20 +99,8 @@ export default defineConfig({
         });
         stripTrailingWhitespace(dmBundlePath);
 
-        // Sync shared HyperGlass stylesheet and zero-FOUC theme-init into Device Manager static closure
-        const hubCss = path.join(hubOutDir, "styles.css");
-        const dmCss = path.join(dmOutDir, "styles.css");
-        if (fs.existsSync(hubCss)) {
-          fs.copyFileSync(hubCss, dmCss);
-          stripTrailingWhitespace(dmCss);
-        }
-
-        const hubThemeInit = path.join(hubOutDir, "theme-init.js");
-        const dmThemeInit = path.join(dmOutDir, "theme-init.js");
-        if (fs.existsSync(hubThemeInit)) {
-          fs.copyFileSync(hubThemeInit, dmThemeInit);
-          stripTrailingWhitespace(dmThemeInit);
-        }
+        // Sync shared HyperGlass stylesheet, theme-init, and brand icon into Device Manager static closure
+        syncPluginStaticAssets(hubOutDir, dmOutDir, "devicemanager");
 
         // Build strictly independent M5c plugin static closures (1 bundle per plugin)
         const m5cPlugins = [
@@ -105,17 +136,7 @@ export default defineConfig({
           });
           stripTrailingWhitespace(bundlePath);
 
-          const pluginCss = path.join(uiOutDir, "styles.css");
-          if (fs.existsSync(hubCss)) {
-            fs.copyFileSync(hubCss, pluginCss);
-            stripTrailingWhitespace(pluginCss);
-          }
-
-          const pluginThemeInit = path.join(uiOutDir, "theme-init.js");
-          if (fs.existsSync(hubThemeInit)) {
-            fs.copyFileSync(hubThemeInit, pluginThemeInit);
-            stripTrailingWhitespace(pluginThemeInit);
-          }
+          syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId);
         }
       },
     },
