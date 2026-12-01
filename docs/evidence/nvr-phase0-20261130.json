@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-30",
+  "provenance": "Owner-provided reports, reviewed for evidence reuse; no Phase 0 probes rerun in this change",
+  "reports": [
+    {"filename": "NVR-PHASE0-A-20261130.txt", "sha256": "e9d34afb40a27db0e444f72920e701d7bb863bf54f07d49c0d7a3c41080c7773", "role": "initial investigation and probe proposal"},
+    {"filename": "NVR-PHASE0-B-20261130.txt", "sha256": "b32a3fc2e816c7828116a7c702dcb4fc5a8f4ac37407e87470b3fa45fd4f96af", "role": "executed hardware/client probes and download follow-ups"},
+    {"filename": "NVR-PHASE0-AB-Gemini-20261130.txt", "sha256": "9cc71418d3861fdae6732da37138c26daae1341e7fb594c6ead98fe6fe0f42ce", "role": "summary, not an independent experiment"}
+  ],
+  "environment": {"hardware": "RP05", "firmware": "1.0.10.499", "engine": "MiBeeNvr v0.15.0", "androidApp": "1.0.10.531", "windowsApp": "1.0.9.503"},
+  "reuse": [
+    {"source": "B section 2", "result": "REUSED-PASS", "scope": "ARM64 single-camera HEVC/PCMA recording, input recovery, normal finalization, owner supplementary groups, selected same-mount renames and SMB/official-file access"},
+    {"source": "B section 2", "result": "REUSED-PASS", "scope": "31.36-second real PCMA to AAC with video copy on RP05", "elapsedSeconds": 1.51, "peakRssKiB": 18944},
+    {"source": "B section 3", "result": "REUSED-PASS", "scope": "Android official App on verified CELLULAR network; synthetic 640x360 video playback/seek and test sound; HLS, Range, FLV and fMP4/PCM WS data"},
+    {"source": "B section 3", "result": "REUSED-PASS", "scope": "Windows micro-app media with actual HTTP(S) base and explicit short-lived Cookie/credentials combination"},
+    {"source": "B section 4 Android follow-up", "result": "REUSED-PASS", "scope": "LAN tablet normal_download with observed growing disk file and matching final SHA-256", "bytes": 1381161334, "mediaSeconds": 7200.177083, "transferSeconds": 14.581},
+    {"source": "B section 4 Windows follow-up", "result": "REUSED-PASS", "scope": "Windows ordinary host download queue, observed growing disk file and matching final SHA-256; LAN/P2P routing not determined", "bytes": 1381190830, "mediaSeconds": 7200.177, "transferSeconds": 54.121}
+  ],
+  "notCoveredByTheseReports": ["current Hub history-query performance", "new human-readable archive implementation", "formal plugin real HEVC/PCMA continuous playback", "formal NVR file-service mapping", "cellular Android file saving", "media session renewal and network transitions", "two-minute recording and recent-history delay", "company network", "confirmed remote Windows routing"]
+}

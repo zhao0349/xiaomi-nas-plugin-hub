@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import calendar
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import http.client
+from itertools import islice
+import json
 import math
 from pathlib import Path
 import re
@@ -14,6 +17,7 @@ import sqlite3
 import stat
 import struct
 from urllib.parse import quote, urlencode
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .. import nvr_transport
 from ..security import SecurityBoundaryError
@@ -28,6 +32,10 @@ CHUNK = 64 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 UTC = timezone.utc
 _RECORD = "SELECT id,camera_id,file_path,format,started_at,ended_at,duration,file_size FROM recordings"
+INDEX_PAGE_SIZE = 100
+MAX_INDEX_PAGE_SIZE = 200
+MAX_TIMELINE_HOURS = 48
+MAX_COVERAGE_INTERVALS = 4096
 
 
 def _denied():
@@ -43,14 +51,14 @@ def _param(query, name, default=None, allowed=None):
     return value
 
 
-def _date_range(q):
+def _date_range(q, tz=None):
     try:
         if "date" in q:
             value = _param(q, "date")
             if not re.fullmatch(r"\d{4}-\d\d-\d\d", value):
                 raise ValueError()
             # The NAS local calendar is used for date/month UI selection.
-            day = datetime.strptime(value, "%Y-%m-%d")
+            day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=tz)
             return day.astimezone(UTC), (day + timedelta(days=1)).astimezone(UTC)
         values = []
         for key in ("from", "to"):
@@ -133,6 +141,8 @@ def _playlist_lines(text, change_uri):
 
 def _manifest_response(handler, lines):
     data = ("\n".join(lines) + "\n").encode("utf-8")
+    if len(data) > MAX_MANIFEST:
+        raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "播放清单超出容量，请选择更短的时间范围", 400)
     handler.send_response(200)
     handler.send_header("Content-Type", "application/vnd.apple.mpegurl")
     handler.send_header("Content-Length", str(len(data)))
@@ -193,11 +203,15 @@ def _stream_file(handler, path, mime, download=False):
 
 class NvrMedia:
     def __init__(self, engine, sandbox):
+        from .nvr_preparations import Preparations
+
         self.engine = engine
         self.sandbox = sandbox
         self.renditions = Renditions(engine, sandbox)
+        self.preparations = Preparations(self)
 
     def close(self):
+        self.preparations.close()
         self.renditions.close()
 
     def invalidate_live(self, camera_id=None):
@@ -219,31 +233,87 @@ class NvrMedia:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _rows(self, camera_id, start, end):
+    def _timezone(self):
+        name = getattr(self.engine, "device_time_zone", None)
+        if name:
+            try:
+                return ZoneInfo(name)
+            except (ValueError, ZoneInfoNotFoundError):
+                # OpenWrt may provide only a POSIX fixed-offset TZ and no
+                # zoneinfo files. These IANA names have no historical/DST
+                # rules; other named zones still require the real database.
+                if name in {"UTC", "Etc/UTC", "Etc/GMT", "Etc/GMT0"}:
+                    return timezone(timedelta(0), name)
+                fixed = re.fullmatch(r"Etc/GMT([+-])(0|[1-9]|1[0-4])", name)
+                if fixed and int(fixed[2]) <= (14 if fixed[1] == "-" else 12):
+                    hours = int(fixed[2]) * (1 if fixed[1] == "-" else -1)
+                    return timezone(timedelta(hours=hours), name)
+                raise SecurityBoundaryError("NVR_INVALID_TIMEZONE", "录像时区设置无效", 503) from None
+        return None
+
+    def _calendar_info(self, reference=None):
+        tz = self._timezone()
+        now = datetime.now(tz).astimezone(tz)
+        local = (reference or now).astimezone(tz)
+        return {"deviceTimeZone": getattr(self.engine, "device_time_zone", None) or getattr(tz, "key", None),
+                "deviceUtcOffsetMinutes": int(local.utcoffset().total_seconds() // 60),
+                "deviceToday": now.date().isoformat()}
+
+    def _directories(self, camera_id):
+        provider = getattr(self.engine, "recording_directories", None)
+        names = provider(camera_id) if provider else [camera_id]
+        # The engine owns the registration; never infer a directory from a
+        # mutable camera display name or accept one supplied by the browser.
+        return tuple(name for name in names if isinstance(name, str) and name not in {"", ".", ".."}
+                     and "/" not in name and "\\" not in name)
+
+    def _index_scope(self, camera_id):
         self._camera(camera_id)
-        self.engine.recording_root()
+        root = self.engine.recording_root()
+        prefixes = [str(root / name) + "/" for name in self._directories(camera_id)]
+        if not prefixes:
+            raise _denied()
+        # These are string predicates over the index, not filesystem probes.
+        # Keep stale rows from a different library/camera out of the results.
+        paths = " OR ".join("substr(file_path,1,?)=?" for _ in prefixes)
+        where = ("camera_id=? AND format IN ('h264','h265') AND ended_at IS NOT NULL"
+                 " AND ended_at > started_at AND file_size > 0"
+                 " AND length(id) BETWEEN 1 AND 96 AND id NOT GLOB '*[^A-Za-z0-9_-]*'"
+                 " AND lower(substr(file_path,-4))='.mp4' AND instr(file_path,'/../')=0"
+                 " AND instr(file_path,'/./')=0 AND (" + paths + ")")
+        params = [camera_id]
+        for prefix in prefixes:
+            params.extend((len(prefix), prefix))
+        return root, where, params
+
+    def _rows(self, camera_id, start, end, *, scope=None):
+        _, where, params = scope if scope is not None else self._index_scope(camera_id)
         if not self.engine.database_path.exists():
             return
+        last = None
         try:
-            with closing(self._db()) as db:
-                # v0.15.0 filters on start and caps VOD at 48 h / 200 rows.
-                # Select true overlaps in the first window and page every
-                # window of the read-only index without dropping tied starts.
-                left = start
-                while left < end:
-                    right = min(end, left + timedelta(hours=48))
-                    where = "ended_at > ?" if left == start else "started_at >= ?"
-                    records = db.execute(
-                        _RECORD + " WHERE camera_id=? AND format IN ('h264','h265') AND ended_at IS NOT NULL"
-                        + f" AND {where} AND started_at < ? ORDER BY started_at,id",
-                        (camera_id, _db_time(left), _db_time(right)))
-                    while batch := records.fetchmany(200):
-                        yield from batch
-                    left = right
+            while True:
+                after = " AND (started_at > ? OR (started_at=? AND id>?))" if last else ""
+                values = [*params, _db_time(start), _db_time(end)]
+                if last:
+                    values.extend((last[0], last[0], last[1]))
+                with closing(self._db()) as db:
+                    batch = db.execute(_RECORD + " WHERE " + where
+                                       + " AND ended_at > ? AND started_at < ?" + after
+                                       + " ORDER BY started_at,id LIMIT ?",
+                                       (*values, MAX_INDEX_PAGE_SIZE)).fetchall()
+                # Never hold a SQLite read cursor/transaction while a consumer
+                # validates files, fetches a playlist or prepares media.
+                if not batch:
+                    return
+                yield from batch
+                last = batch[-1]["started_at"], batch[-1]["id"]
+                if len(batch) < MAX_INDEX_PAGE_SIZE:
+                    return
         except sqlite3.Error:
             raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引尚不可用", 503) from None
 
-    def _record(self, recording_id, camera_id=None):
+    def _record(self, recording_id, camera_id=None, *, root=None):
         if not isinstance(recording_id, str) or not re.fullmatch(ID, recording_id):
             raise _denied()
         try:
@@ -254,18 +324,18 @@ class NvrMedia:
         if rec is None or (camera_id is not None and rec["camera_id"] != camera_id):
             raise _denied()
         self._camera(rec["camera_id"])
-        self._path(rec)
+        self._path(rec, root)
         return rec
 
-    def _path(self, rec):
+    def _path(self, rec, root=None):
         if (not rec["ended_at"] or not rec["file_size"] or rec["format"] not in {"h264", "h265"}
                 or not re.fullmatch(ID, rec["id"])):
             raise _denied()
-        root = self.engine.recording_root()
+        root = root if root is not None else self.engine.recording_root()
         path = Path(rec["file_path"])
         try:
             rel = path.relative_to(root)
-            if (".." in rel.parts or len(rel.parts) < 2 or rel.parts[0] != rec["camera_id"]
+            if (".." in rel.parts or len(rel.parts) < 2 or rel.parts[0] not in self._directories(rec["camera_id"])
                     or path.suffix.lower() != ".mp4"):
                 raise ValueError()
             logical = self.sandbox.default_logical_root + "/" + path.relative_to(self.sandbox.data_root).as_posix()
@@ -282,50 +352,125 @@ class NvrMedia:
         try:
             if not re.fullmatch(r"\d{4}-\d\d", month):
                 raise ValueError()
-            first = datetime.strptime(month, "%Y-%m")
-            after = first + timedelta(days=calendar.monthrange(first.year, first.month)[1])
+            first = datetime.strptime(month, "%Y-%m").replace(tzinfo=self._timezone())
+            count = calendar.monthrange(first.year, first.month)[1]
+            first + timedelta(days=count)
         except (ValueError, OverflowError):
             raise SecurityBoundaryError("NVR_INVALID_RANGE", "month 应为 YYYY-MM", 400) from None
-        start, end = first.astimezone(UTC), after.astimezone(UTC)
-        days = set()
-        for rec in self._rows(cam, start, end):
-            try:
-                self._path(rec)
-            except SecurityBoundaryError:
-                continue
-            day = max(start, _utc(rec["started_at"])).astimezone().date()
-            last = (min(end, _utc(rec["ended_at"])) - timedelta(microseconds=1)).astimezone().date()
-            while day <= last:
-                days.add(day.isoformat())
-                day += timedelta(days=1)
-        return {"cameraId": cam, "month": month, "days": sorted(days)}
+        _, where, params = self._index_scope(cam)
+        values = []
+        for offset in range(count):
+            day = first + timedelta(days=offset)
+            values.extend((day.date().isoformat(), _db_time(day), _db_time(day + timedelta(days=1))))
+        result = {"cameraId": cam, "month": month, "days": [], **self._calendar_info(first)}
+        if not self.engine.database_path.exists():
+            return result
+        try:
+            with closing(self._db()) as db:
+                # At most 31 answers; EXISTS stops on the first matching index
+                # entry, rather than walking every MP4 in the requested month.
+                query = ("WITH calendar(day,a,b) AS (VALUES " + ",".join("(?,?,?)" for _ in range(count))
+                         + ") SELECT day FROM calendar WHERE EXISTS (SELECT 1 FROM recordings WHERE "
+                         + where + " AND ended_at > calendar.a AND started_at < calendar.b) ORDER BY day")
+                result["days"] = [row[0] for row in db.execute(query, (*values, *params))]
+            return result
+        except sqlite3.Error:
+            raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引尚不可用", 503) from None
+
+    @staticmethod
+    def _page_cursor(value, identity):
+        if value is None:
+            return None
+        try:
+            if len(value) > 1024:
+                raise ValueError()
+            data = json.loads(base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True))
+            if (not isinstance(data, list) or len(data) != 3 or data[0] != identity
+                    or not isinstance(data[1], str) or len(data[1]) > 40
+                    or not isinstance(data[2], str) or not re.fullmatch(ID, data[2])):
+                raise ValueError()
+            _utc(data[1])
+            return data[1], data[2]
+        except (ValueError, TypeError, UnicodeError):
+            raise SecurityBoundaryError("NVR_INVALID_QUERY", "分页位置已失效，请刷新录像列表", 400) from None
+
+    @staticmethod
+    def _segment(rec, camera_id):
+        file_url = f"media/recordings/{rec['id']}/file"
+        query = urlencode({"recordingId": rec["id"], "audio": "aac"})
+        return {"id": rec["id"], "cameraId": camera_id,
+                "startTime": _iso(_utc(rec["started_at"])), "endTime": _iso(_utc(rec["ended_at"])),
+                "durationSec": rec["duration"], "fileSize": rec["file_size"],
+                "displayName": Path(rec["file_path"]).name,
+                "videoCodec": "hevc" if rec["format"] == "h265" else "h264",
+                "audioCodec": None, "audioSampleRate": None, "audioChannels": None, "audioKnown": False,
+                "finalized": True, "playUrl": file_url + "?download=0",
+                "aacHlsUrl": f"media/vod/{camera_id}/playlist.m3u8?{query}",
+                "downloadUrl": file_url + "?download=1"}
 
     def timeline(self, q):
         camera_id = _param(q, "cameraId")
-        start, end = _date_range(q)
-        cursor, segments, gaps = start, [], []
-        for rec in self._rows(camera_id, start, end):
-            try:
-                path, info = self._path(rec)
-                audio, rate, channels = _audio_metadata(path, info.st_size, info.st_mtime_ns)
-            except (SecurityBoundaryError, OSError):
-                continue
-            a, b = _utc(rec["started_at"]), _utc(rec["ended_at"])
-            if a > cursor:
-                gaps.append({"startTime": _iso(cursor), "endTime": _iso(a)})
-            cursor = max(cursor, b)
-            file_url = f"media/recordings/{rec['id']}/file"
-            query = urlencode({"recordingId": rec["id"], "audio": "aac"})
-            segments.append({"id": rec["id"], "cameraId": camera_id, "startTime": _iso(a), "endTime": _iso(b),
-                             "durationSec": rec["duration"], "fileSize": info.st_size,
-                             "videoCodec": "hevc" if rec["format"] == "h265" else "h264",
-                             "audioCodec": audio, "audioSampleRate": rate, "audioChannels": channels,
-                             "finalized": True, "playUrl": file_url + "?download=0",
-                             "aacHlsUrl": f"media/vod/{camera_id}/playlist.m3u8?{query}",
-                             "downloadUrl": file_url + "?download=1"})
-        if cursor < end:
-            gaps.append({"startTime": _iso(cursor), "endTime": _iso(end)})
-        return {"cameraId": camera_id, "from": _iso(start), "to": _iso(end), "segments": segments, "gaps": gaps}
+        start, end = _date_range(q, self._timezone())
+        if end - start > timedelta(hours=MAX_TIMELINE_HOURS):
+            raise SecurityBoundaryError("NVR_INVALID_RANGE", "一次时间轴查询最多 48 小时", 400)
+        raw_limit = _param(q, "limit", str(INDEX_PAGE_SIZE))
+        if not re.fullmatch(r"[1-9]\d{0,2}", raw_limit) or int(raw_limit) > MAX_INDEX_PAGE_SIZE:
+            raise SecurityBoundaryError("NVR_INVALID_QUERY", "每页录像数量应为 1–200", 400)
+        limit = int(raw_limit)
+        root, where, params = self._index_scope(camera_id)
+        identity = [camera_id, str(root), _iso(start), _iso(end)]
+        after = self._page_cursor(_param(q, "cursor") if "cursor" in q else None, identity)
+        result = {"cameraId": camera_id, "from": _iso(start), "to": _iso(end), "segments": [],
+                  "coverage": [], "gaps": [], "totalRecordings": 0, "nextCursor": None, "hasMore": False,
+                  **self._calendar_info(start)}
+        a, b = _db_time(start), _db_time(end)
+        if not self.engine.database_path.exists():
+            result["gaps"] = [{"startTime": _iso(start), "endTime": _iso(end)}]
+            return result
+        try:
+            with closing(self._db()) as db:
+                # Merge intervals inside SQLite. A normal day containing 2,880
+                # files is one coverage interval, not 2,880 media inspections.
+                overview = db.execute(
+                    "WITH bounds AS (SELECT max(started_at,?) a,min(ended_at,?) b FROM recordings WHERE "
+                    + where + " AND ended_at > ? AND started_at < ?),"
+                    " running AS (SELECT a,b,max(b) OVER (ORDER BY a,b ROWS BETWEEN UNBOUNDED PRECEDING"
+                    " AND 1 PRECEDING) previous_end FROM bounds),"
+                    " grouped AS (SELECT a,b,sum(CASE WHEN previous_end IS NULL OR a>previous_end THEN 1 ELSE 0 END)"
+                    " OVER (ORDER BY a,b ROWS UNBOUNDED PRECEDING) bucket FROM running)"
+                    " SELECT min(a) a,max(b) b,count(*) n FROM grouped GROUP BY bucket ORDER BY a LIMIT ?",
+                    (a, b, *params, a, b, MAX_COVERAGE_INTERVALS + 1)).fetchall()
+                if len(overview) > MAX_COVERAGE_INTERVALS:
+                    raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "该范围断档过多，请选择更短的时间范围", 400)
+                page_where = " AND (started_at > ? OR (started_at=? AND id>?))" if after else ""
+                page_values = [*params, a, b]
+                if after:
+                    page_values.extend((after[0], after[0], after[1]))
+                records = db.execute(_RECORD + " WHERE " + where + " AND ended_at > ? AND started_at < ?"
+                                     + page_where + " ORDER BY started_at,id LIMIT ?",
+                                     (*page_values, limit + 1)).fetchall()
+            position = start
+            for interval in overview:
+                left, right = _utc(interval["a"]), _utc(interval["b"])
+                if right <= left:
+                    continue
+                if left > position:
+                    result["gaps"].append({"startTime": _iso(position), "endTime": _iso(left)})
+                result["coverage"].append({"startTime": _iso(left), "endTime": _iso(right)})
+                result["totalRecordings"] += interval["n"]
+                position = max(position, right)
+            if position < end:
+                result["gaps"].append({"startTime": _iso(position), "endTime": _iso(end)})
+            result["hasMore"] = len(records) > limit
+            page = records[:limit]
+            result["segments"] = [self._segment(rec, camera_id) for rec in page]
+            if result["hasMore"]:
+                last = page[-1]
+                data = json.dumps([identity, last["started_at"], last["id"]], separators=(",", ":")).encode()
+                result["nextCursor"] = base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+            return result
+        except (sqlite3.Error, ValueError, OverflowError):
+            raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引尚不可用", 503) from None
 
     def prepare_download(self, body):
         if set(body) != {"recordingId", "mode"}:
@@ -334,6 +479,8 @@ class NvrMedia:
         path, info = self._path(rec)
         mode = _param(body, "mode", allowed={"original", "compat_aac"})
         if mode == "compat_aac":
+            if (_utc(rec["ended_at"]) - _utc(rec["started_at"])).total_seconds() > 600:
+                raise SecurityBoundaryError("NVR_INVALID_RANGE", "兼容导出每次最多 10 分钟，请选择较短的时间范围", 400)
             path = self.renditions.export(path, rec["id"], create=True)
             info = path.stat()
         return {"fileServicePath": "/pool0/data/" + path.relative_to(self.sandbox.data_root).as_posix(),
@@ -424,23 +571,33 @@ class NvrMedia:
 
     def _vod_playlist(self, handler, cam, q):
         audio = _param(q, "audio", "auto", {"auto", "aac", "none"})
+        scope = self._index_scope(cam)
+        root = scope[0]
         if "recordingId" in q:
-            records = (self._record(_param(q, "recordingId"), cam),)
+            records = (self._record(_param(q, "recordingId"), cam, root=root),)
         else:
-            start, end = _date_range(q)
-            records = self._rows(cam, start, end)
+            start, end = _date_range(q, self._timezone())
+            if end - start > timedelta(seconds=600):
+                raise SecurityBoundaryError("NVR_INVALID_RANGE", "一次播放最多准备 10 分钟，请缩小范围", 400)
+            records = list(islice(self._rows(cam, start, end, scope=scope), 257))
+        if len(records) > 256 or sum((_utc(rec["ended_at"]) - _utc(rec["started_at"])).total_seconds()
+                                     for rec in records) > 600:
+            raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "录像范围过大，请从时间轴选择较短的播放范围", 400)
         periods = []
         target = 1
+        manifest_size = 256
         for rec in records:
             try:
-                path, info = self._path(rec)
+                path, info = self._path(rec, root)
             except SecurityBoundaryError:
                 continue
             codec, _, _ = _audio_metadata(path, info.st_size, info.st_mtime_ns)
             rid = rec["id"]
             mode = self._vod_mode(audio, codec)
             if mode:
-                text = self._read_manifest(self.renditions.vod(path, mode))
+                directory = self.renditions.vod(path, mode)
+                self.renditions.pin(directory)
+                text = self._read_manifest(directory)
 
                 def rewrite(uri):
                     if not re.fullmatch(r"init\.mp4|seg\d+\.m4s", uri):
@@ -470,6 +627,9 @@ class NvrMedia:
                 if line.startswith(("#EXT-X-MAP:", "#EXTINF:")) or (line and not line.startswith("#")):
                     period.append(line)
             if len(period) > 1:
+                manifest_size += sum(len(line.encode("utf-8")) + 1 for line in period) + 32
+                if manifest_size > MAX_MANIFEST:
+                    raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "播放清单超出容量，请缩小范围", 400)
                 if periods:
                     periods.append("#EXT-X-DISCONTINUITY")
                 periods.extend(period)
@@ -500,11 +660,14 @@ class NvrMedia:
     def serve(self, handler, path, q):
         if handler.command not in ("GET", "HEAD"):
             raise _denied()
+        if match := re.fullmatch(r"/media/prepared/([a-f0-9]{32})/(.+)", path):
+            return self.preparations.serve(handler, *match.groups())
         if match := re.fullmatch(f"/media/live/({ID})/(.+)", path):
             return self._live(handler, *match.groups(), q)
         if match := re.fullmatch(f"/media/recordings/({ID})/file", path):
-            rec = self._record(match[1])
-            source, _ = self._path(rec)
+            root = self.engine.recording_root()
+            rec = self._record(match[1], root=root)
+            source, _ = self._path(rec, root)
             mode = _param(q, "mode", "original", {"original", "compat_aac"})
             download = _param(q, "download", "0", {"0", "1"}) == "1"
             if mode == "compat_aac":
@@ -514,9 +677,11 @@ class NvrMedia:
             return self._vod_playlist(handler, match[1], q)
         if match := re.fullmatch(f"/media/vod/({ID})/({ID})/({HLS_ASSET})", path):
             cam, rid, asset = match.groups()
-            rec = self._record(rid, cam)
+            root = self.engine.recording_root()
+            rec = self._record(rid, cam, root=root)
             if cached := re.fullmatch(VOD_CACHE, asset):
-                directory = self.renditions.vod(self._path(rec)[0], cached[1])
+                directory = self.renditions.vod(self._path(rec, root)[0], cached[1])
+                self.renditions.pin(directory)
                 return _stream_file(handler, directory / cached[2], "video/mp4")
             if re.fullmatch(VOD_NATIVE, asset):
                 return self._relay(handler, f"/api/cameras/{cam}/playback/{rid}/{asset}")

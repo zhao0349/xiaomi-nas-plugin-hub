@@ -1,0 +1,1152 @@
+diff --git a/internal/app/builders_core.go b/internal/app/builders_core.go
+index d805e07..7d8d818 100644
+--- a/internal/app/builders_core.go
++++ b/internal/app/builders_core.go
+@@ -230,6 +230,12 @@ func buildCoreDeps(deps *appDeps) error {
+ 	// Raw-segment durability tier (#760): strict (default) or relaxed
+ 	// (skip proactive fsync on raw segments; merge products always sync).
+ 	store.SetDurability(cfg.Storage.Durability)
++	for _, cam := range cfg.Cameras {
++		if err := store.SetCameraArchive(cam.ID, cam.ArchiveDirectory, cam.ArchiveDirectories); err != nil {
++			db.Close()
++			return fmt.Errorf("camera archive: %w", err)
++		}
++	}
+ 	deps.store = store
+ 
+ 	// Step 3.5: Background storage migrator (idle-time, rate-limited; the
+diff --git a/internal/camera/recorder_builders.go b/internal/camera/recorder_builders.go
+index 80d035e..0a63800 100644
+--- a/internal/camera/recorder_builders.go
++++ b/internal/camera/recorder_builders.go
+@@ -100,6 +100,7 @@ func (cm *CameraManager) buildRTSPRecorder(cam config.CameraConfig, segDur time.
+ 			Username:          cam.Username,
+ 			Password:          cam.Password,
+ 			SegmentDur:        segDur,
++			WallClockSegments: cam.WallClockSegments,
+ 			Prealloc:          preallocParamsFromConfig(cm.cfg),
+ 			DB:                cm.db,
+ 			AudioEnabled:      cam.AudioEnabled,
+@@ -123,6 +124,7 @@ func (cm *CameraManager) buildRTSPRecorder(cam config.CameraConfig, segDur time.
+ 			Username:          cam.Username,
+ 			Password:          cam.Password,
+ 			SegmentDur:        segDur,
++			WallClockSegments: cam.WallClockSegments,
+ 			Prealloc:          preallocParamsFromConfig(cm.cfg),
+ 			DB:                cm.db,
+ 			AudioEnabled:      cam.AudioEnabled,
+diff --git a/internal/config/config_camera.go b/internal/config/config_camera.go
+index 3f2841e..5a0c9ec 100644
+--- a/internal/config/config_camera.go
++++ b/internal/config/config_camera.go
+@@ -158,6 +158,11 @@ type CameraConfig struct {
+ 	// amplifying segment-create/rename/fsync/DB churn on every other camera.
+ 	// Empty = global value.
+ 	SegmentDuration string `yaml:"segment_duration,omitempty" json:"segment_duration,omitempty"`
++	// Hub archive contract: human-readable physical names, registered aliases,
++	// and wall-clock rotation. Empty archive_directory retains upstream layout.
++	ArchiveDirectory   string   `yaml:"archive_directory,omitempty" json:"archive_directory,omitempty"`
++	ArchiveDirectories []string `yaml:"archive_directories,omitempty" json:"archive_directories,omitempty"`
++	WallClockSegments  bool     `yaml:"wall_clock_segments,omitempty" json:"wall_clock_segments,omitempty"`
+ 
+ 	// ThermalReadout points the live-view temperature chip at the device's
+ 	// readout endpoint (dual-spectrum thermal cameras; the SPEC-style
+diff --git a/internal/muxer/hub_duration_test.go b/internal/muxer/hub_duration_test.go
+new file mode 100644
+index 0000000..672e859
+--- /dev/null
++++ b/internal/muxer/hub_duration_test.go
+@@ -0,0 +1,15 @@
++package muxer
++
++import (
++	"github.com/stretchr/testify/require"
++	"testing"
++	"time"
++)
++
++func TestHubVideoDurationDoesNotAddAudioTime(t *testing.T) {
++	m := &MP4Muxer{tracks: []*track{
++		{samples: []sample{{duration: time.Second}, {duration: time.Second}}},
++		{isAudio: true, samples: []sample{{duration: 2 * time.Second}}},
++	}}
++	require.Equal(t, 2*time.Second, m.VideoDuration())
++}
+diff --git a/internal/muxer/mp4mux.go b/internal/muxer/mp4mux.go
+index 429e3d9..3b0d488 100644
+--- a/internal/muxer/mp4mux.go
++++ b/internal/muxer/mp4mux.go
+@@ -378,6 +378,27 @@ func (m *MP4Muxer) Duration() time.Duration {
+ 	return m.totalDuration
+ }
+ 
++// VideoDuration returns the longest video track duration. Audio samples must
++// not be added to the video's time axis when publishing archive timestamps.
++func (m *MP4Muxer) VideoDuration() time.Duration {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	var longest time.Duration
++	for _, track := range m.tracks {
++		if track.isAudio {
++			continue
++		}
++		var duration time.Duration
++		for _, sample := range track.samples {
++			duration += sample.duration
++		}
++		if duration > longest {
++			longest = duration
++		}
++	}
++	return longest
++}
++
+ // Close finalizes the streamed MP4 (#521): flushes the buffered media,
+ // patches the mdat size placeholder, and appends the moov. The only burst I/O
+ // left is the (small) moov — media bytes went out incrementally during the
+diff --git a/internal/recorder/base.go b/internal/recorder/base.go
+index 66aa898..0d54ff1 100644
+--- a/internal/recorder/base.go
++++ b/internal/recorder/base.go
+@@ -57,14 +57,15 @@ import (
+ // recorders. H264Config and H265Config embed BaseConfig to eliminate the
+ // duplication of these fields across the H.264 and H.265 recorder configs.
+ type BaseConfig struct {
+-	CameraID     string
+-	RTSPURL      string
+-	Username     string
+-	Password     string
+-	SegmentDur   time.Duration
+-	RingBufCap   int
+-	DB           RecordingDB
+-	AudioEnabled bool
++	CameraID          string
++	RTSPURL           string
++	Username          string
++	Password          string
++	SegmentDur        time.Duration
++	WallClockSegments bool
++	RingBufCap        int
++	DB                RecordingDB
++	AudioEnabled      bool
+ 	// Prealloc carries the storage.prealloc_* knobs (#757). Zero value =
+ 	// documented defaults (enabled, 10%% headroom, 4MiB floor, 512MiB cap).
+ 	Prealloc PreallocParams
+@@ -353,10 +354,11 @@ type baseRecorder struct {
+ 	audioTrackID int
+ 	// ambientFile is the raw G.711 sidecar handle (nil unless
+ 	// adaptive.ambient_audio+ambient_archive; guarded by mu like muxer).
+-	ambientFile  *os.File
+-	curFinalPath string
+-	curTempPath  string
+-	segStart     time.Time
++	ambientFile   *os.File
++	curFinalPath  string
++	curTempPath   string
++	segStart      time.Time
++	nextSegmentAt time.Time
+ 	// frameCount is Tier-3-owned (writeFrames goroutine is the only writer)
+ 	// but RecordingStats reads it from HTTP goroutines, so it lives behind an
+ 	// atomic instead of the Tier-3 plain fields below (#1001).
+@@ -780,7 +782,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 		// crossed SegmentDur left the new segment waiting for the next IDR
+ 		// and dropped the rest of that GOP — up to a whole GOP of footage
+ 		// lost at every boundary (~1.8s per 30s segment at a 4s GOP).
+-		if b.muxer != nil && b.driver.isIDR(typ) && pkt.at.Sub(b.segStart) >= b.cfg.SegmentDur {
++		if b.muxer != nil && b.driver.isIDR(typ) && !pkt.at.Before(b.nextSegmentAt) {
+ 			b.closeCurrentSegment()
+ 		}
+ 
+@@ -824,7 +826,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 
+ 		// Step 10: Fallback rollover for a stream that sends no IDR for a
+ 		// further SegmentDur past the target, so segment length stays bounded.
+-		if pkt.at.Sub(b.segStart) >= 2*b.cfg.SegmentDur {
++		if !pkt.at.Before(b.nextSegmentAt.Add(b.cfg.SegmentDur)) {
+ 			b.closeCurrentSegment()
+ 		}
+ 	}
+@@ -1008,7 +1010,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
+ // codec-specific video track (and audio track if configured), and stores
+ // the muxer + segment metadata. Returns false on failure.
+ func (b *baseRecorder) createNewSegment(at time.Time) bool {
+-	tempPath, finalPath, err := b.store.CreateSegment(b.cfg.CameraID, string(b.driver.segmentFormat()))
++	var tempPath, finalPath string
++	var err error
++	if store, ok := b.store.(interface {
++		CreateSegmentAt(string, string, time.Time) (string, string, error)
++	}); ok {
++		tempPath, finalPath, err = store.CreateSegmentAt(b.cfg.CameraID, string(b.driver.segmentFormat()), at)
++	} else {
++		tempPath, finalPath, err = b.store.CreateSegment(b.cfg.CameraID, string(b.driver.segmentFormat()))
++	}
+ 	if err != nil {
+ 		b.log.Error("failed to create segment",
+ 			"camera_id", b.cfg.CameraID, "error", err)
+@@ -1052,6 +1062,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
+ 	b.mu.Lock()
+ 	b.muxer = m
+ 	b.segStart = at
++	b.nextSegmentAt = nextSegmentBoundary(at, b.cfg.SegmentDur, b.cfg.WallClockSegments)
+ 	b.audioTrackID = audioTrackID
+ 	b.ambientFile = b.openAmbientSidecar(finalPath)
+ 	b.mu.Unlock()
+@@ -1125,6 +1136,7 @@ func (b *baseRecorder) closeCurrentSegment() {
+ 		TempPath:     b.curTempPath,
+ 		FinalPath:    b.curFinalPath,
+ 		SegStart:     b.segStart,
++		SegEnd:       b.segStart.Add(b.muxer.VideoDuration()),
+ 		FrameCount:   b.frameCount.Load(),
+ 		Format:       b.driver.segmentFormat(),
+ 		LastSegBytes: &b.lastSegBytes,
+diff --git a/internal/recorder/hub_grid.go b/internal/recorder/hub_grid.go
+new file mode 100644
+index 0000000..db3a5d6
+--- /dev/null
++++ b/internal/recorder/hub_grid.go
+@@ -0,0 +1,16 @@
++package recorder
++
++import "time"
++
++func nextSegmentBoundary(start time.Time, duration time.Duration, aligned bool) time.Time {
++	if duration <= 0 {
++		duration = 30 * time.Second
++	}
++	if !aligned {
++		return start.Add(duration)
++	}
++	local := start.Local()
++	midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
++	elapsed := local.Sub(midnight)
++	return midnight.Add((elapsed/duration + 1) * duration)
++}
+diff --git a/internal/recorder/hub_grid_test.go b/internal/recorder/hub_grid_test.go
+new file mode 100644
+index 0000000..7ed4f6c
+--- /dev/null
++++ b/internal/recorder/hub_grid_test.go
+@@ -0,0 +1,48 @@
++package recorder
++
++import (
++	"context"
++	"errors"
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/model"
++	"github.com/stretchr/testify/require"
++	"log/slog"
++	"testing"
++	"time"
++)
++
++func TestHubGridUsesFixedTargetsAfterLateIDRAndReconnect(t *testing.T) {
++	oldLocal := time.Local
++	zone, err := time.LoadLocation("Asia/Shanghai")
++	require.NoError(t, err)
++	time.Local = zone
++	t.Cleanup(func() { time.Local = oldLocal })
++	at := time.Date(2026, 12, 1, 14, 3, 24, 0, zone)
++	require.Equal(t, "14:04:00", nextSegmentBoundary(at, 2*time.Minute, true).Format("15:04:05"))
++	late := time.Date(2026, 12, 1, 14, 4, 1, 480000000, zone)
++	require.Equal(t, "14:06:00", nextSegmentBoundary(late, 2*time.Minute, true).Format("15:04:05"))
++	reconnect := time.Date(2026, 12, 1, 14, 5, 17, 0, zone)
++	require.Equal(t, "14:06:00", nextSegmentBoundary(reconnect, 2*time.Minute, true).Format("15:04:05"))
++	require.Equal(t, at.Add(30*time.Second), nextSegmentBoundary(at, 30*time.Second, false))
++}
++
++type hubEndDB struct {
++	row *model.Recording
++	err error
++}
++
++func (db *hubEndDB) InsertRecordingWithRetry(_ context.Context, row *model.Recording, _ int, _ time.Duration) error {
++	db.row = row
++	return db.err
++}
++
++func TestHubGridDatabaseEndUsesMediaTimeNotSealTime(t *testing.T) {
++	start := time.Date(2026, 12, 1, 14, 4, 1, 480000000, time.UTC)
++	end := start.Add(30 * time.Second)
++	db := &hubEndDB{}
++	insertSegmentRow(slog.Default(), db, "cam-1", "archive.mp4", model.FormatH265, start, 450, 1000, end)
++	require.Equal(t, end, db.row.EndedAt)
++	require.Equal(t, 30.0, db.row.Duration)
++	db.err = errors.New("database unavailable")
++	require.Empty(t, insertSegmentRow(slog.Default(), db, "cam-1", "archive.mp4", model.FormatH265, start, 450, 1000, end),
++		"failed index insertion must not publish a successful recording ID")
++}
+diff --git a/internal/recorder/segment_finalize.go b/internal/recorder/segment_finalize.go
+index 360c573..22ee778 100644
+--- a/internal/recorder/segment_finalize.go
++++ b/internal/recorder/segment_finalize.go
+@@ -63,6 +63,7 @@ type SegmentFinalizeParams struct {
+ 	TempPath   string
+ 	FinalPath  string
+ 	SegStart   time.Time
++	SegEnd     time.Time
+ 	FrameCount int64
+ 	Format     model.Format
+ 
+@@ -124,11 +125,27 @@ func FinalizeSegment(p SegmentFinalizeParams) {
+ 		return
+ 	}
+ 
+-	// Atomic rename: temp → final
++	// The recorder supplies a media end before slow close/fsync. Other upstream
++	// recorder types retain their old fallback until they supply an end.
++	end := p.SegEnd
++	if end.IsZero() || end.Before(p.SegStart) {
++		end = finishStart
++	}
+ 	if p.TempPath != "" && p.FinalPath != "" {
+-		if err := p.Store.CloseSegment(p.TempPath, p.FinalPath); err != nil {
+-			p.Log.Error("failed to close segment",
+-				"camera_id", p.CameraID, "error", err)
++		var err error
++		if store, ok := p.Store.(interface {
++			PublishArchive(string, string, string, time.Time, time.Time) (string, error)
++		}); ok {
++			p.FinalPath, err = store.PublishArchive(p.TempPath, p.FinalPath, p.CameraID, p.SegStart, end)
++		} else {
++			err = p.Store.CloseSegment(p.TempPath, p.FinalPath)
++		}
++		if err != nil {
++			p.Log.Error("failed to close segment", "camera_id", p.CameraID, "error", err)
++			if p.OnCloseError != nil {
++				p.OnCloseError()
++			}
++			return // Never index somebody else's colliding destination.
+ 		}
+ 	}
+ 
+@@ -154,11 +171,11 @@ func FinalizeSegment(p SegmentFinalizeParams) {
+ 	}
+ 	if p.DB != nil && finalExists {
+ 		recordingID = insertSegmentRow(p.Log, p.DB, p.CameraID, p.FinalPath,
+-			p.Format, p.SegStart, int(p.FrameCount), fileSize)
++			p.Format, p.SegStart, int(p.FrameCount), fileSize, end)
+ 	}
+ 
+ 	publishSegmentCompleted(p.Log, p.EventBus, p.CameraID, p.FinalPath,
+-		p.Format, p.SegStart, fileSize, recordingID)
++		p.Format, p.SegStart, fileSize, recordingID, end)
+ 
+ 	// Segment counters/bytes only when the segment carried frames and the
+ 	// final file exists. The wall-time observation (#469: sustained finalize
+@@ -184,16 +201,21 @@ func insertSegmentRow(
+ 	segStart time.Time,
+ 	frameCount int,
+ 	fileSize int64,
++	mediaEnd ...time.Time,
+ ) string {
+ 	now := time.Now()
+-	duration := now.Sub(segStart).Seconds()
++	end := now
++	if len(mediaEnd) > 0 {
++		end = mediaEnd[0]
++	}
++	duration := end.Sub(segStart).Seconds()
+ 	rec := &model.Recording{
+ 		ID:         strconv.FormatInt(now.UnixNano(), 10),
+ 		CameraID:   cameraID,
+ 		FilePath:   finalPath,
+ 		Format:     format,
+ 		StartedAt:  segStart,
+-		EndedAt:    now,
++		EndedAt:    end,
+ 		Duration:   duration,
+ 		FrameCount: frameCount,
+ 		FileSize:   fileSize,
+@@ -201,6 +223,7 @@ func insertSegmentRow(
+ 	if err := db.InsertRecordingWithRetry(context.Background(), rec, dbInsertRetries, dbInsertBackoff); err != nil {
+ 		log.Error("failed to insert recording",
+ 			"camera_id", cameraID, "error", err)
++		return "" // The sealed original remains available to startup recovery.
+ 	}
+ 	return rec.ID
+ }
+@@ -217,6 +240,7 @@ func publishSegmentCompleted(
+ 	segStart time.Time,
+ 	fileSize int64,
+ 	recordingID string,
++	mediaEnd ...time.Time,
+ ) {
+ 	if recordingID == "" {
+ 		return
+@@ -226,13 +250,17 @@ func publishSegmentCompleted(
+ 			"camera_id", cameraID, "recording_id", recordingID)
+ 		return
+ 	}
++	end := time.Now()
++	if len(mediaEnd) > 0 {
++		end = mediaEnd[0]
++	}
+ 	bus.Publish(context.Background(), event.TopicSegmentCompleted, event.SegmentCompleted{
+ 		CameraID:    cameraID,
+ 		FilePath:    filePath,
+ 		Format:      string(format),
+ 		Encoding:    string(format),
+ 		StartedAt:   segStart.Format(time.RFC3339Nano),
+-		EndedAt:     time.Now().Format(time.RFC3339Nano),
++		EndedAt:     end.Format(time.RFC3339Nano),
+ 		FileSize:    fileSize,
+ 		RecordingID: recordingID,
+ 	})
+diff --git a/internal/storage/hub_archive.go b/internal/storage/hub_archive.go
+new file mode 100644
+index 0000000..de85527
+--- /dev/null
++++ b/internal/storage/hub_archive.go
+@@ -0,0 +1,254 @@
++package storage
++
++import (
++	"context"
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"time"
++)
++
++// Human archive names are the user's index; camera IDs remain in the database.
++// The aliases are explicit, so renaming a camera cannot orphan its old folders.
++type cameraArchive struct {
++	directory string
++	aliases   []string
++}
++
++func archiveComponent(s string) bool {
++	return s != "" && s != "." && s != ".." && filepath.Base(s) == s &&
++		!strings.ContainsAny(s, "<>:\"/\\|?*\x00\r\n") && !strings.HasSuffix(s, ".") && !strings.HasSuffix(s, " ")
++}
++
++func (m *Manager) SetCameraArchive(cameraID, directory string, aliases []string) error {
++	if directory == "" {
++		return nil
++	}
++	if !archiveComponent(directory) {
++		return fmt.Errorf("invalid archive directory")
++	}
++	all := []string{cameraID, directory}
++	for _, alias := range aliases {
++		if !archiveComponent(alias) {
++			return fmt.Errorf("invalid archive alias")
++		}
++		all = append(all, alias)
++	}
++	m.rootMu.Lock()
++	defer m.rootMu.Unlock()
++	if m.archives == nil {
++		m.archives = make(map[string]cameraArchive)
++	}
++	// A folder must never be attributed to two cameras.
++	for other, archive := range m.archives {
++		if other == cameraID {
++			continue
++		}
++		for _, a := range all {
++			for _, b := range archive.aliases {
++				if a == b {
++					return fmt.Errorf("archive directory already belongs to another camera")
++				}
++			}
++		}
++	}
++	m.archives[cameraID] = cameraArchive{directory, all}
++	return nil
++}
++
++func (m *Manager) archiveDirectory(cameraID string) string {
++	m.rootMu.RLock()
++	defer m.rootMu.RUnlock()
++	if value, ok := m.archives[cameraID]; ok {
++		return value.directory
++	}
++	return cameraID
++}
++
++func (m *Manager) cameraDirectories(cameraID string) []string {
++	m.rootMu.RLock()
++	defer m.rootMu.RUnlock()
++	if value, ok := m.archives[cameraID]; ok {
++		seen := map[string]bool{}
++		var result []string
++		for _, name := range value.aliases {
++			if !seen[name] {
++				result = append(result, name)
++				seen[name] = true
++			}
++		}
++		return result
++	}
++	return []string{cameraID}
++}
++
++func (m *Manager) cameraForDirectory(directory string) string {
++	m.rootMu.RLock()
++	defer m.rootMu.RUnlock()
++	for id, value := range m.archives {
++		for _, alias := range value.aliases {
++			if alias == directory {
++				return id
++			}
++		}
++	}
++	if strings.HasPrefix(directory, "cam-") {
++		return directory
++	}
++	return ""
++}
++
++func (m *Manager) managedCameraDirectory(directory string) bool {
++	return m.cameraForDirectory(directory) != ""
++}
++
++func archiveFilename(label string, start, end time.Time) string {
++	start, end = start.Local(), end.Local()
++	endLabel := end.Format("15-04-05")
++	if start.Format("2006-01-02") != end.Format("2006-01-02") {
++		endLabel = end.Format("2006-01-02_15-04-05")
++	}
++	if start.Format("-0700") != end.Format("-0700") {
++		endLabel += "UTC" + end.Format("-0700")
++	}
++	return start.Format("2006-01-02_15-04-05") + "至" + endLabel + "_" + label + "_UTC" + start.Format("-0700") + ".mp4"
++}
++
++// PublishArchive performs one same-directory publication after the muxer is
++// closed. A collision adds a readable suffix; it never overwrites an original.
++func (m *Manager) PublishArchive(tempPath, suggested, cameraID string, start, end time.Time) (string, error) {
++	directory := m.archiveDirectory(cameraID)
++	if directory == cameraID {
++		return suggested, m.CloseSegment(tempPath, suggested)
++	}
++	if end.Before(start) {
++		return "", fmt.Errorf("archive media end precedes start")
++	}
++	// The parent selected at the first sample is retained across midnight.
++	label := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(tempPath))))
++	if label != directory {
++		return "", fmt.Errorf("archive parent changed during segment")
++	}
++	base := filepath.Join(filepath.Dir(tempPath), archiveFilename(directory, start, end))
++	published := base
++	err := m.closeSegmentUsing(tempPath, base, false, func(old, _ string) error {
++		for number := 1; number <= 10000; number++ {
++			published = base
++			if number > 1 {
++				published = strings.TrimSuffix(base, ".mp4") + fmt.Sprintf("_%02d.mp4", number)
++			}
++			err := archiveRenameNoReplace(old, published)
++			if errors.Is(err, fs.ErrExist) {
++				continue
++			}
++			return err
++		}
++		return fmt.Errorf("too many archive name collisions")
++	})
++	return published, err
++}
++
++var archiveNamePattern = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})至((?:\d{4}-\d{2}-\d{2}_)?\d{2}-\d{2}-\d{2})(?:UTC([+-]\d{4}))?_(.+)_UTC([+-]\d{4})(?:_\d{2,})?\.mp4$`)
++
++func parseArchiveName(name, cameraID, directory string) (recordingNameInfo, bool) {
++	parts := archiveNamePattern.FindStringSubmatch(name)
++	if parts == nil || parts[5] != directory || cameraID == "" {
++		return recordingNameInfo{}, false
++	}
++	start, err := time.Parse("2006-01-02_15-04-05-0700", parts[1]+"_"+parts[2]+parts[6])
++	if err != nil {
++		return recordingNameInfo{}, false
++	}
++	endText := parts[3]
++	if len(endText) == 8 {
++		endText = parts[1] + "_" + endText
++	}
++	offset := parts[6]
++	if parts[4] != "" {
++		offset = parts[4]
++	}
++	end, err := time.Parse("2006-01-02_15-04-05-0700", endText+offset)
++	if err != nil || end.Before(start) {
++		return recordingNameInfo{}, false
++	}
++	identity := sha256.Sum256([]byte(cameraID + "\x00" + name))
++	return recordingNameInfo{cameraID: cameraID, startedAt: start, endedAt: end,
++		nanoID: fmt.Sprintf("recovered-%x", identity[:12]), fileExt: ".mp4"}, true
++}
++
++type archiveEntry struct {
++	os.DirEntry
++	path string
++}
++
++var archiveBucket = regexp.MustCompile(`^(?:\d{6}|\d{2}|\d{4}-\d{2}-\d{2}|\d{2}时)$`)
++
++// Walk only the known legacy/friendly date bucket depths. Never follow links
++// or arbitrary user directories, and never run this from a browsing request.
++func archiveEntries(ctx context.Context, root string) ([]archiveEntry, error) {
++	var result []archiveEntry
++	var visit func(string, int) error
++	visit = func(dir string, depth int) error {
++		entries, err := os.ReadDir(dir)
++		if err != nil {
++			return err
++		}
++		for _, entry := range entries {
++			if err := ctx.Err(); err != nil {
++				return err
++			}
++			if entry.Type()&os.ModeSymlink != 0 {
++				continue
++			}
++			path := filepath.Join(dir, entry.Name())
++			if entry.IsDir() && archiveBucket.MatchString(entry.Name()) {
++				if depth < 3 {
++					if err := visit(path, depth+1); err != nil {
++						return err
++					}
++				}
++				continue
++			}
++			result = append(result, archiveEntry{entry, path})
++		}
++		return nil
++	}
++	err := visit(root, 0)
++	return result, err
++}
++
++func (m *Manager) listArchivePaths(cameraID string, segments bool) ([]string, error) {
++	var result []string
++	var last error
++	found := false
++	for _, root := range m.Roots() {
++		for _, directory := range m.cameraDirectories(cameraID) {
++			path := filepath.Join(root, directory)
++			var entries []string
++			var err error
++			if segments {
++				entries, err = m.listSegmentsIn(path)
++			} else {
++				entries, err = m.listFilesIn(path)
++			}
++			if err != nil {
++				last = err
++				if errors.Is(err, fs.ErrNotExist) {
++					continue
++				}
++				return nil, err
++			}
++			found = true
++			result = append(result, entries...)
++		}
++	}
++	if !found {
++		return nil, last
++	}
++	return result, nil
++}
+diff --git a/internal/storage/hub_archive_link.go b/internal/storage/hub_archive_link.go
+new file mode 100644
+index 0000000..5f53351
+--- /dev/null
++++ b/internal/storage/hub_archive_link.go
+@@ -0,0 +1,12 @@
++package storage
++
++import "os"
++
++// link creates the destination atomically only when absent. Failure leaves the
++// sealed temporary file intact; never fall back to overwrite or video copying.
++func archiveLinkNoReplace(old, next string) error {
++	if err := os.Link(old, next); err != nil {
++		return err
++	}
++	return os.Remove(old)
++}
+diff --git a/internal/storage/hub_archive_linux.go b/internal/storage/hub_archive_linux.go
+new file mode 100644
+index 0000000..86df6a9
+--- /dev/null
++++ b/internal/storage/hub_archive_linux.go
+@@ -0,0 +1,16 @@
++//go:build linux
++
++package storage
++
++import (
++	"errors"
++	"golang.org/x/sys/unix"
++)
++
++func archiveRenameNoReplace(old, next string) error {
++	err := unix.Renameat2(unix.AT_FDCWD, old, unix.AT_FDCWD, next, unix.RENAME_NOREPLACE)
++	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
++		return archiveLinkNoReplace(old, next)
++	}
++	return err
++}
+diff --git a/internal/storage/hub_archive_other.go b/internal/storage/hub_archive_other.go
+new file mode 100644
+index 0000000..bad1709
+--- /dev/null
++++ b/internal/storage/hub_archive_other.go
+@@ -0,0 +1,5 @@
++//go:build !linux
++
++package storage
++
++func archiveRenameNoReplace(old, next string) error { return archiveLinkNoReplace(old, next) }
+diff --git a/internal/storage/hub_archive_test.go b/internal/storage/hub_archive_test.go
+new file mode 100644
+index 0000000..64854df
+--- /dev/null
++++ b/internal/storage/hub_archive_test.go
+@@ -0,0 +1,128 @@
++package storage
++
++import (
++	"context"
++	"github.com/stretchr/testify/require"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/model"
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/muxer"
++)
++
++func TestHubArchivePublishesHumanNamesWithoutCopyOrOverwrite(t *testing.T) {
++	oldLocal := time.Local
++	zone, err := time.LoadLocation("Asia/Shanghai")
++	require.NoError(t, err)
++	time.Local = zone
++	t.Cleanup(func() { time.Local = oldLocal })
++	root := t.TempDir()
++	store, err := NewManager(root)
++	require.NoError(t, err)
++	require.NoError(t, store.SetCameraArchive("cam-1", "01-门口", nil))
++	start := time.Date(2026, 12, 1, 23, 59, 48, 123000000, zone)
++	end := start.Add(30 * time.Second)
++	publish := func(start time.Time, contents string) string {
++		temp, suggested, err := store.CreateSegmentAt("cam-1", "h264", start)
++		require.NoError(t, err)
++		require.NoError(t, os.WriteFile(temp, []byte(contents), 0o640))
++		before, err := os.Stat(temp)
++		require.NoError(t, err)
++		final, err := store.PublishArchive(temp, suggested, "cam-1", start, end)
++		require.NoError(t, err)
++		after, err := os.Stat(final)
++		require.NoError(t, err)
++		require.True(t, os.SameFile(before, after), "publication must retain the original inode")
++		_, err = os.Stat(temp)
++		require.True(t, os.IsNotExist(err))
++		return final
++	}
++	first := publish(start, "first original")
++	second := publish(start.Add(time.Nanosecond), "second original")
++	require.Equal(t, filepath.Join(root, "01-门口", "2026-12-01", "23时", "2026-12-01_23-59-48至2026-12-02_00-00-18_01-门口_UTC+0800.mp4"), first)
++	require.True(t, strings.HasSuffix(second, "_02.mp4"))
++	data, err := os.ReadFile(first)
++	require.NoError(t, err)
++	require.Equal(t, "first original", string(data))
++	require.NoError(t, store.SetCameraArchive("cam-1", "01-前门", []string{"01-门口"}))
++	files, err := store.ListSegments("cam-1")
++	require.NoError(t, err)
++	require.Len(t, files, 2)
++	db := newTestDB(t)
++	n, err := store.ReconcileOrphanedFiles(context.Background(), db, map[string]bool{"cam-1": true})
++	require.NoError(t, err)
++	require.Equal(t, 2, n)
++	n, err = store.ReconcileOrphanedFiles(context.Background(), db, map[string]bool{"cam-1": true})
++	require.NoError(t, err)
++	require.Zero(t, n)
++	paths, err := db.GetRecordingPathsByCamera(context.Background(), "cam-1")
++	require.NoError(t, err)
++	require.True(t, paths[first])
++	require.True(t, paths[second])
++	info, ok := parseArchiveName(filepath.Base(first), "cam-1", "01-门口")
++	require.True(t, ok)
++	row, err := db.GetRecording(context.Background(), info.nanoID)
++	require.NoError(t, err)
++	require.Equal(t, model.Format("unknown"), row.Format, "unreadable media must not be advertised as H.264")
++	require.Error(t, store.SetCameraArchive("cam-2", "01-门口", nil))
++	require.Error(t, store.SetCameraArchive("cam-2", "../outside", nil))
++}
++
++func TestHubArchiveRecoveryIncludesLegacyBucketsAndIgnoresUnownedTrees(t *testing.T) {
++	root := t.TempDir()
++	store, err := NewManager(root)
++	require.NoError(t, err)
++	require.NoError(t, store.SetCameraArchive("cam-1", "01-门口", nil))
++	old := filepath.Join(root, "cam-1", "202611", "30", "23", "cam-1_20261130_235930_1796054370000000000.mp4")
++	require.NoError(t, os.MkdirAll(filepath.Dir(old), 0o750))
++	require.NoError(t, os.WriteFile(old, []byte("original"), 0o640))
++	other := filepath.Join(root, "Documents", "cam-1_20261130_235930_1796054370000000001.mp4")
++	require.NoError(t, os.MkdirAll(filepath.Dir(other), 0o750))
++	require.NoError(t, os.WriteFile(other, []byte("business"), 0o640))
++	db := newTestDB(t)
++	n, err := store.ReconcileOrphanedFiles(context.Background(), db, map[string]bool{"cam-1": true})
++	require.NoError(t, err)
++	require.Equal(t, 1, n)
++	paths, err := db.GetRecordingPathsByCamera(context.Background(), "cam-1")
++	require.NoError(t, err)
++	require.True(t, paths[old])
++	require.False(t, paths[other])
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	_, err = archiveEntries(ctx, filepath.Join(root, "cam-1"))
++	require.ErrorIs(t, err, context.Canceled)
++}
++
++func TestHubArchiveRecoveryUsesOriginalVideoMetadata(t *testing.T) {
++	store, err := NewManager(t.TempDir())
++	require.NoError(t, err)
++	require.NoError(t, store.SetCameraArchive("cam-1", "01-门口", nil))
++	start := time.Date(2026, 12, 1, 14, 4, 0, 0, time.Local)
++	temp, suggested, err := store.CreateSegmentAt("cam-1", "h265", start)
++	require.NoError(t, err)
++	m := muxer.NewMP4Muxer(temp)
++	vps := []byte{0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5d, 0xac, 0x59}
++	sps := []byte{0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x66, 0x69, 0x24, 0xca, 0xe0, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x80}
++	track, err := m.AddH265Track(vps, sps, []byte{0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89})
++	require.NoError(t, err)
++	for i := 0; i < 3; i++ {
++		require.NoError(t, m.WriteSample(track, []byte{0x27, 0x01, 0xaf, 0x15, 0x6a}, time.Duration(i)*time.Second, time.Second))
++	}
++	require.NoError(t, m.Close())
++	final, err := store.PublishArchive(temp, suggested, "cam-1", start, start.Add(3*time.Second))
++	require.NoError(t, err)
++	db := newTestDB(t)
++	n, err := store.ReconcileOrphanedFiles(context.Background(), db, map[string]bool{"cam-1": true})
++	require.NoError(t, err)
++	require.Equal(t, 1, n)
++	info, ok := parseArchiveName(filepath.Base(final), "cam-1", "01-门口")
++	require.True(t, ok)
++	row, err := db.GetRecording(context.Background(), info.nanoID)
++	require.NoError(t, err)
++	require.Equal(t, model.FormatH265, row.Format)
++	require.Equal(t, 3.0, row.Duration)
++	require.Equal(t, 3, row.FrameCount)
++}
+diff --git a/internal/storage/manager.go b/internal/storage/manager.go
+index 6ef5a58..71fa716 100644
+--- a/internal/storage/manager.go
++++ b/internal/storage/manager.go
+@@ -15,6 +15,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/event"
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/mediaprobe"
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/metrics"
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/model"
+ )
+@@ -28,6 +29,7 @@ type Manager struct {
+ 	rootMu      sync.RWMutex
+ 	rootDir     string
+ 	cameraRoots map[string]string
++	archives    map[string]cameraArchive
+ 	metrics     *metrics.Metrics
+ 
+ 	// Per-segment writer states (#750), keyed by temp path: classification,
+@@ -183,7 +185,7 @@ func (m *Manager) GetRootUsage(root string) (total, free int64, err error) {
+ 
+ // EnsureCameraDir creates the directory for a camera if it doesn't exist.
+ func (m *Manager) EnsureCameraDir(cameraID string) error {
+-	dir := filepath.Join(m.RootFor(cameraID), cameraID)
++	dir := filepath.Join(m.RootFor(cameraID), m.archiveDirectory(cameraID))
+ 	if err := os.MkdirAll(dir, 0o755); err != nil {
+ 		return fmt.Errorf("storage: failed to create camera dir %q: %w", dir, err)
+ 	}
+@@ -195,18 +197,25 @@ func (m *Manager) EnsureCameraDir(cameraID string) error {
+ // For formats "mjpeg" and "timelapse": creates a .tmp directory for writing JPEG frames.
+ // Returns the temp path (for writing) and the suggested final path (for CloseSegment).
+ func (m *Manager) CreateSegment(cameraID string, format string) (tempPath string, finalPath string, err error) {
++	return m.CreateSegmentAt(cameraID, format, time.Now())
++}
++
++// CreateSegmentAt uses the first media sample time, not delayed queue-drain time.
++func (m *Manager) CreateSegmentAt(cameraID string, format string, now time.Time) (tempPath string, finalPath string, err error) {
+ 	if err := m.EnsureCameraDir(cameraID); err != nil {
+ 		m.recordWriteFailure(cameraID)
+ 		return "", "", err
+ 	}
+ 
+-	now := time.Now()
+ 	// Time-bucketed layout: cameraID/YYYYMM/DD/HH/segment.mp4
+ 	// Reduces per-directory file count from thousands (flat layout) to
+ 	// ~120/hour, dramatically improving ext4 readdir/stat performance on
+ 	// slow USB HDD storage. Old flat-layout files coexist until naturally
+ 	// aged out by retention.
+ 	hourDir := filepath.Join(m.RootFor(cameraID), cameraID, now.Format("200601"), now.Format("02"), now.Format("15"))
++	if directory := m.archiveDirectory(cameraID); directory != cameraID {
++		hourDir = filepath.Join(m.RootFor(cameraID), directory, now.Local().Format("2006-01-02"), now.Local().Format("15时"))
++	}
+ 	if err := os.MkdirAll(hourDir, 0o755); err != nil {
+ 		m.recordWriteFailure(cameraID)
+ 		return "", "", fmt.Errorf("storage: failed to create hour bucket dir: %w", err)
+@@ -227,7 +236,7 @@ func (m *Manager) CreateSegment(cameraID string, format string) (tempPath string
+ 		// segment temp mid-write).
+ 		m.registerTempPath(tempPath, cameraID)
+ 		m.registerWriterState(tempPath, cameraID, false)
+-		f, err := os.Create(tempPath)
++		f, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+ 		if err != nil {
+ 			m.recordWriteFailure(cameraID)
+ 			m.unregisterTempPath(tempPath)
+@@ -252,7 +261,7 @@ func (m *Manager) CreateSegment(cameraID string, format string) (tempPath string
+ 		finalPath = filepath.Join(hourDir, fmt.Sprintf("%s_%s_%s.avi", cameraID, ts, uuid))
+ 		m.registerTempPath(tempPath, cameraID)
+ 		m.registerWriterState(tempPath, cameraID, false)
+-		f, err := os.Create(tempPath)
++		f, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+ 		if err != nil {
+ 			m.recordWriteFailure(cameraID)
+ 			m.unregisterTempPath(tempPath)
+@@ -348,6 +357,10 @@ func (m *Manager) DurabilityRelaxed() bool {
+ }
+ 
+ func (m *Manager) closeSegment(tempPath, finalPath string, relaxed bool) error {
++	return m.closeSegmentUsing(tempPath, finalPath, relaxed, os.Rename)
++}
++
++func (m *Manager) closeSegmentUsing(tempPath, finalPath string, relaxed bool, rename func(string, string) error) error {
+ 	st, serr := m.stateFor(tempPath)
+ 	if serr != nil {
+ 		// No state and classification failed (external temp that is already
+@@ -379,7 +392,7 @@ func (m *Manager) closeSegment(tempPath, finalPath string, relaxed bool) error {
+ 		}
+ 
+ 		// Atomic rename of directory
+-		if err := os.Rename(tempPath, finalPath); err != nil {
++		if err := rename(tempPath, finalPath); err != nil {
+ 			m.RecordWriteFailureForPath(tempPath)
+ 			m.unregisterTempPath(tempPath)
+ 			return fmt.Errorf("storage: failed to rename temp dir to final: %w", err)
+@@ -410,7 +423,7 @@ func (m *Manager) closeSegment(tempPath, finalPath string, relaxed bool) error {
+ 		}
+ 
+ 		// Atomic rename
+-		if err := os.Rename(tempPath, finalPath); err != nil {
++		if err := rename(tempPath, finalPath); err != nil {
+ 			m.RecordWriteFailureForPath(tempPath)
+ 			m.unregisterTempPath(tempPath)
+ 			return fmt.Errorf("storage: failed to rename temp file to final: %w", err)
+@@ -492,7 +505,10 @@ func (m *Manager) peekWriterState(tempPath string) *segmentWriter {
+ 
+ // ListFiles lists all recording files (non-.tmp) for a camera.
+ func (m *Manager) ListFiles(cameraID string) ([]string, error) {
+-	cameraDir := filepath.Join(m.currentRoot(), cameraID)
++	return m.listArchivePaths(cameraID, false)
++}
++
++func (m *Manager) listFilesIn(cameraDir string) ([]string, error) {
+ 
+ 	// Return an explicit error for a nonexistent camera directory —
+ 	// filepath.WalkDir would otherwise silently return an empty result.
+@@ -531,7 +547,10 @@ func (m *Manager) ListFiles(cameraID string) ([]string, error) {
+ // Use this (not ListFiles) when you need to count or inspect segments — the
+ // segment directory IS the unit of a recording segment, regardless of format.
+ func (m *Manager) ListSegments(cameraID string) ([]string, error) {
+-	cameraDir := filepath.Join(m.currentRoot(), cameraID)
++	return m.listArchivePaths(cameraID, true)
++}
++
++func (m *Manager) listSegmentsIn(cameraDir string) ([]string, error) {
+ 
+ 	// Return an explicit error for a nonexistent camera directory —
+ 	// filepath.WalkDir would otherwise silently return an empty result.
+@@ -561,7 +580,7 @@ func (m *Manager) ListSegments(cameraID string) ([]string, error) {
+ 		// tree is YYYYMM/DD/HH/<segment>, so segments live exactly three levels
+ 		// below the camera dir. We detect them by the naming pattern rather than
+ 		// by depth so this stays robust to tree-layout changes.
+-		if isSegmentEntry(name) {
++		if isSegmentEntry(name) || archiveNamePattern.MatchString(name) {
+ 			segments = append(segments, path)
+ 			if d.IsDir() {
+ 				return filepath.SkipDir // don't descend into the segment dir
+@@ -654,9 +673,11 @@ func (m *Manager) DeleteCameraDir(cameraID string) error {
+ 	// A camera may have recorded on several roots over its lifetime —
+ 	// remove its directory from every active root.
+ 	for _, root := range m.Roots() {
+-		dir := filepath.Join(root, cameraID)
+-		if err := os.RemoveAll(dir); err != nil {
+-			return fmt.Errorf("storage: failed to remove camera dir %q: %w", dir, err)
++		for _, directory := range m.cameraDirectories(cameraID) {
++			dir := filepath.Join(root, directory)
++			if err := os.RemoveAll(dir); err != nil {
++				return fmt.Errorf("storage: failed to remove camera dir %q: %w", dir, err)
++			}
+ 		}
+ 	}
+ 	return nil
+@@ -724,7 +745,7 @@ func (m *Manager) CleanupTempFiles() error {
+ 			// Only descend into camera directories (prefix "cam-"). Everything else
+ 			// at the root (hls/, recordings/, bin/, certs/, *.db, config files,
+ 			// top-level *.tmp backups, etc.) is out of scope for segment cleanup.
+-			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "cam-") {
++			if !entry.IsDir() || !m.managedCameraDirectory(entry.Name()) {
+ 				continue
+ 			}
+ 			camDir := filepath.Join(root, entry.Name())
+@@ -806,7 +827,11 @@ func (m *Manager) ReconcileOrphanedFiles(ctx context.Context, db *DB, cameraIDs
+ 				continue
+ 			}
+ 			dirName := entry.Name()
+-			if skippedDirs[dirName] || !cameraIDs[dirName] {
++			cameraID := m.cameraForDirectory(dirName)
++			if cameraIDs[dirName] {
++				cameraID = dirName
++			}
++			if skippedDirs[dirName] || !cameraIDs[cameraID] {
+ 				continue
+ 			}
+ 
+@@ -815,7 +840,7 @@ func (m *Manager) ReconcileOrphanedFiles(ctx context.Context, db *DB, cameraIDs
+ 				return totalReconciled, ctx.Err()
+ 			}
+ 
+-			reconciled, err := m.reconcileCameraDir(ctx, db, dirName)
++			reconciled, err := m.reconcileCameraPath(ctx, db, root, dirName, cameraID)
+ 			if err != nil {
+ 				logger.Warn("reconcile: error processing camera dir", "dir", dirName, "error", err)
+ 				continue
+@@ -836,6 +861,7 @@ func (m *Manager) ReconcileOrphanedFiles(ctx context.Context, db *DB, cameraIDs
+ type recordingNameInfo struct {
+ 	cameraID  string
+ 	startedAt time.Time
++	endedAt   time.Time
+ 	nanoID    string
+ 	// fileExt is "" for extension-less MJPEG dirs, ".mp4" or ".avi" for the
+ 	// single-file segment forms.
+@@ -910,19 +936,51 @@ func parseRecordingName(name, cameraIDHint string) (recordingNameInfo, bool) {
+ // Only after both gates does the function call f.Info() (one stat per
+ // surviving entry) and, for MJPEG dirs, the per-frame Walk.
+ func (m *Manager) reconcileCameraDir(ctx context.Context, db *DB, dirName string) (int, error) {
+-	files, err := os.ReadDir(filepath.Join(m.currentRoot(), dirName))
++	return m.reconcileCameraPath(ctx, db, m.currentRoot(), dirName, dirName)
++}
++
++func (m *Manager) reconcileCameraPath(ctx context.Context, db *DB, root, dirName, cameraID string) (int, error) {
++	var files []archiveEntry
++	var err error
++	managedArchive := m.archiveDirectory(cameraID) != cameraID
++	if managedArchive {
++		files, err = archiveEntries(ctx, filepath.Join(root, dirName))
++	} else {
++		// Preserve upstream's flat-only reconciliation outside the opt-in
++		// managed archive. The managed path covers both registered layouts.
++		var entries []os.DirEntry
++		entries, err = os.ReadDir(filepath.Join(root, dirName))
++		for _, entry := range entries {
++			files = append(files, archiveEntry{entry, filepath.Join(root, dirName, entry.Name())})
++		}
++	}
+ 	if err != nil {
+ 		return 0, err
+ 	}
+-
++	// Query once per camera directory before per-file stat/probe. Healthy rows
++	// must not reopen every original during a startup recovery scan.
++	existing, err := db.GetRecordingPathsByCamera(ctx, cameraID)
++	if err != nil {
++		return 0, fmt.Errorf("query existing recordings for %q: %w", dirName, err)
++	}
+ 	var cameraOrphans []model.Recording
+-	for _, f := range files {
++	for _, entry := range files {
++		if err := ctx.Err(); err != nil {
++			return 0, err
++		}
++		f := entry.DirEntry
+ 		name := f.Name()
+ 
+ 		// Phase 1 + 2: cheap name-shape + camera-ID gate, no IO. This is what
+ 		// prevents date-bucket dirs from being walked.
+-		info, ok := parseRecordingName(name, dirName)
++		info, ok := parseRecordingName(name, cameraID)
+ 		if !ok {
++			info, ok = parseArchiveName(name, cameraID, dirName)
++		}
++		if !ok {
++			continue
++		}
++		if existing[entry.path] {
+ 			continue
+ 		}
+ 
+@@ -940,7 +998,7 @@ func (m *Manager) reconcileCameraDir(ctx context.Context, db *DB, dirName string
+ 			// Only legit recording-named dirs reach here, so this Walk is now
+ 			// bounded to actual frame dirs (tens of entries), not date trees.
+ 			format = model.FormatMJPEG
+-			dirPath := filepath.Join(m.currentRoot(), dirName, name)
++			dirPath := entry.path
+ 			filepath.Walk(dirPath, func(path string, walkFI os.FileInfo, walkErr error) error {
+ 				if walkErr != nil || walkFI.IsDir() {
+ 					return nil
+@@ -963,18 +1021,35 @@ func (m *Manager) reconcileCameraDir(ctx context.Context, db *DB, dirName string
+ 				format = model.FormatAVI
+ 			} else {
+ 				format = model.FormatH264
++				if managedArchive {
++					format = model.Format("unknown")
++					// This runs only for missing DB rows, not on history requests
++					// or already-indexed originals. Read MP4 boxes, never decode.
++					if media, err := mediaprobe.ParseSegmentNoProbe(entry.path); err == nil {
++						if media.Codec == "h264" || media.Codec == "h265" {
++							format = model.Format(media.Codec)
++						}
++						if media.TotalDuration > 0 {
++							info.endedAt = info.startedAt.Add(media.TotalDuration)
++						}
++						frameCount = media.SampleCount
++					}
++				}
+ 			}
+ 			totalSize = fi.Size()
+ 		}
+ 
++		if info.endedAt.IsZero() {
++			info.endedAt = info.startedAt
++		}
+ 		cameraOrphans = append(cameraOrphans, model.Recording{
+ 			ID:          info.nanoID,
+-			CameraID:    dirName,
+-			FilePath:    filepath.Join(m.currentRoot(), dirName, name),
++			CameraID:    cameraID,
++			FilePath:    entry.path,
+ 			Format:      format,
+ 			StartedAt:   info.startedAt,
+-			EndedAt:     info.startedAt,
+-			Duration:    0,
++			EndedAt:     info.endedAt,
++			Duration:    info.endedAt.Sub(info.startedAt).Seconds(),
+ 			FileSize:    totalSize,
+ 			FrameCount:  frameCount,
+ 			MergeStatus: model.MergeStatusPending,
+@@ -985,17 +1060,6 @@ func (m *Manager) reconcileCameraDir(ctx context.Context, db *DB, dirName string
+ 		return 0, nil
+ 	}
+ 
+-	// Query which files already exist in DB. Use the per-camera path set rather
+-	// than GetRecordingsByPathSet(IN ?, ?, ...): the per-camera query rides the
+-	// idx_recordings_camera_time index for a bounded range scan of just this
+-	// camera's rows, instead of a full table scan on the unindexed file_path
+-	// column. On a production tree (~15k recordings, ~6 cameras) this cut
+-	// reconcile IO dramatically. We intersect locally against the hashset.
+-	existing, err := db.GetRecordingPathsByCamera(ctx, dirName)
+-	if err != nil {
+-		return 0, fmt.Errorf("query existing recordings for %q: %w", dirName, err)
+-	}
+-
+ 	var toInsert []*model.Recording
+ 	for i := range cameraOrphans {
+ 		if !existing[cameraOrphans[i].FilePath] {

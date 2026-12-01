@@ -404,6 +404,13 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(forwarded["X-Nvr-Session"], "child")
                 self.assertEqual(_sanitize_forwarded_query("cameraId=c&from=1&to=2&month=m&date=d&token=x"),
                                  "cameraId=c&from=1&to=2&month=m&date=d")
+                env.update(REQUEST_METHOD="GET", CONTENT_LENGTH="0", REQUEST_URI=
+                           "/plugin/10001/xmhubnvr/api/recordings/timeline?cameraId=c&date=2026-12-01&limit=100&cursor=next-page&token=secret")
+                self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
+                forwarded_uri = conn.return_value.request.call_args.args[1]
+                self.assertIn("limit=100&cursor=next-page", forwarded_uri)
+                self.assertNotIn("secret", forwarded_uri)
+                self.assertEqual(_sanitize_forwarded_query("limit=100&cursor=next-page", app_id="webdav"), "")
                 nginx = render_nginx("u10001")
                 self.assertLess(nginx.index("proxy_pass http://unix:/run/xiaomi-nvr/http.sock"),
                                 nginx.index("SCRIPT_FILENAME", nginx.index("xmhubdevicemanager")))

@@ -1,0 +1,296 @@
+"""Finite history preparation: real decoded media and shared work ownership."""
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from hub.security import SecurityBoundaryError
+from hub.services.nvr_media import NvrMedia, _audio_metadata
+from tests.test_nvr_media import RecordingIndex, Response
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "real media tools required")
+class NvrPreparationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.engine = RecordingIndex(self.root)
+        self.addCleanup(self.engine.db.close)
+        self.media = NvrMedia(self.engine, self.engine.sandbox)
+        self.addCleanup(self.media.close)
+        self.directory = self.engine.directory / "cam"
+        self.directory.mkdir()
+        self.sources = []
+        self.start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.source_starts = [self.start + timedelta(seconds=2*index) for index in range(2)]
+        for index in range(2):
+            source = self.directory / f"original{index}.mp4"
+            self.make_clip(source, frequency=440 + 220*index)
+            self.sources.append(source)
+            self.engine.add(f"clip{index}", source,
+                            start=(self.start + timedelta(seconds=2*index)).strftime("%Y-%m-%d %H:%M:%S"),
+                            end=(self.start + timedelta(seconds=2*index+2)).strftime("%Y-%m-%d %H:%M:%S"))
+        self.engine.db.execute("UPDATE recordings SET duration=2.0")
+        self.engine.db.commit()
+        self.original_hashes = [hashlib.sha256(source.read_bytes()).digest() for source in self.sources]
+        # Only the upstream sample-table index is simulated. Codec conversion,
+        # concatenation, published files and output decoding below are real.
+        mocked = patch.object(self.media, "_fetch_playlist", side_effect=self.native_playlist)
+        mocked.start()
+        self.addCleanup(mocked.stop)
+
+    def make_clip(self, path, *, frequency=440, width=128):
+        subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"testsrc2=size={width}x96:rate=10", "-f", "lavfi", "-i",
+                        f"sine=frequency={frequency}:sample_rate=8000", "-t", "2", "-c:v", "libx264",
+                        "-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-bf", "0",
+                        "-c:a", "pcm_alaw", "-f", "mov", str(path)], check=True, capture_output=True)
+
+    def native_playlist(self, path):
+        stamp = parse_qs(urlsplit(path).query)["start"][0]
+        index = self.source_starts.index(datetime.fromisoformat(stamp.replace("Z", "+00:00")))
+        prefix = f"/api/cameras/cam/playback/clip{index}/"
+        return (f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                f'#EXTINF:1.000000,\n{prefix}f0-9.m4s\n#EXTINF:1.000000,\n{prefix}f10-19.m4s\n#EXT-X-ENDLIST\n')
+
+    def request(self, offset=.5, end=3.2):
+        return {"cameraId":"cam", "from":(self.start + timedelta(seconds=offset)).isoformat(),
+                "to":(self.start + timedelta(seconds=end)).isoformat()}
+
+    def wait_result(self, ref):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            result = self.media.preparations.status(ref)
+            if result["state"] in ("ready", "failed", "cancelled"):
+                return result
+            time.sleep(.02)
+        self.fail("Preparation did not finish within the bounded test window")
+
+    def assert_real_video_and_sound(self, source, minimum_seconds=3):
+        command = [shutil.which("ffmpeg"), "-v", "error", "-protocol_whitelist", "file,crypto,data",
+                   "-i", str(source)]
+        subprocess.run(command + ["-map", "0:v:0", "-an", "-f", "null", "-"],
+                       check=True, capture_output=True, timeout=15)
+        pcm = subprocess.run(command + ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000",
+                                        "-f", "s16le", "pipe:1"],
+                             check=True, capture_output=True, timeout=15).stdout
+        samples = struct.unpack("<" + "h" * (len(pcm)//2), pcm)
+        self.assertGreater(len(samples), 8000 * minimum_seconds)
+        self.assertGreater(sum(sample*sample for sample in samples)/len(samples), 10000)
+
+    def test_prepared_periods_decode_and_export_covers_two_originals(self):
+        requested = self.request()
+        ref = self.media.preparations.prepare(requested)["jobId"]
+        result = self.wait_result(ref)
+        self.assertEqual(result["state"], "ready", result)
+        self.assertEqual([entry["recordingId"] for entry in result["entries"]], ["clip0", "clip1"])
+        self.assertEqual(result["entries"][0]["mediaStartSec"], 0)
+        self.assertEqual(result["entries"][1]["mediaStartSec"], result["entries"][0]["mediaEndSec"])
+        self.assertEqual(result["actualRange"], {"from":"2026-01-01T00:00:00Z", "to":"2026-01-01T00:00:04Z"})
+        response = Response()
+        self.media.serve(response, f"/media/prepared/{ref}/index.m3u8", {})
+        playlist = response.wfile.getvalue().decode()
+        self.assertEqual(playlist.count("#EXT-X-DISCONTINUITY"), 1)
+        self.assertEqual(playlist.count("#EXT-X-PROGRAM-DATE-TIME"), 2)
+        self.assertIn("#EXT-X-ENDLIST", playlist)
+        job = self.media.preparations.refs[ref]
+
+        def local_uri(uri):
+            path, _ = job.assets[uri]
+            return str(path)
+
+        local = []
+        for line in playlist.splitlines():
+            if line.startswith("#"):
+                line = re.sub(r'URI="([^"]+)"', lambda match: f'URI="{local_uri(match[1])}"', line)
+            elif line:
+                line = local_uri(line)
+            local.append(line)
+        local_manifest = self.root / "playback.m3u8"
+        local_manifest.write_text("\n".join(local) + "\n")
+        for directory in {directory for _, directory in job.assets.values()}:
+            self.assert_real_video_and_sound(directory / "index.m3u8", minimum_seconds=1.5)
+        packets = json.loads(subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_packets",
+                                            "-of", "json", str(local_manifest)],
+                                           check=True, capture_output=True, timeout=15).stdout)["packets"]
+        self.assertGreaterEqual(sum(packet["codec_type"] == "video" for packet in packets), 38)
+        self.assertGreaterEqual(sum(packet["codec_type"] == "audio" for packet in packets), 30)
+        # These assertions prove both resources decode and both periods reach
+        # the assembled playlist. FFmpeg's HLS demuxer does not consistently
+        # honor fMP4 timestamp resets at DISCONTINUITY; stable browser/MSE
+        # playback and second-period sound remain a separate browser gate.
+
+        export_ref = self.media.preparations.prepare(requested, export=True)["jobId"]
+        exported = self.wait_result(export_ref)
+        self.assertEqual(exported["state"], "ready", exported)
+        download = exported["download"]
+        logical_prefix = "/pool0/data/"
+        self.assertTrue(download["fileServicePath"].startswith(logical_prefix))
+        path = self.engine.sandbox.data_root / download["fileServicePath"][len(logical_prefix):]
+        self.assertIn("导出", path.name)
+        self.assertEqual(path.stat().st_size, download["size"])
+        self.assertEqual(_audio_metadata(path, path.stat().st_size, path.stat().st_mtime_ns)[0], "aac")
+        self.assert_real_video_and_sound(path)
+        shared_ref = self.media.preparations.prepare(requested)["jobId"]
+        directories = {directory for _, directory in job.assets.values()}
+        self.media.preparations.cancel(ref)
+        self.assertTrue(all(directory in self.media.renditions.leases for directory in directories))
+        self.media.preparations.cancel(shared_ref)
+        self.assertTrue(all(directory not in self.media.renditions.leases for directory in directories))
+        self.assertEqual([hashlib.sha256(source.read_bytes()).digest() for source in self.sources], self.original_hashes)
+        # A completed export is an independent user file; normal source
+        # retention must not make its download fail afterward.
+        for source in self.sources:
+            source.unlink()
+        response = Response(headers={"Range":"bytes=0-1023"})
+        self.media.serve(response, f"/media/prepared/{export_ref}/export.mp4", {})
+        self.assertEqual(response.status, 206)
+        self.assertEqual(response.wfile.getvalue(), path.read_bytes()[:1024])
+
+    def test_export_rejects_real_codec_parameter_change(self):
+        self.make_clip(self.sources[1], width=160)
+        self.engine.db.execute("UPDATE recordings SET file_size=? WHERE id='clip1'", (self.sources[1].stat().st_size,))
+        self.engine.db.commit()
+        ref = self.media.preparations.prepare(self.request(), export=True)["jobId"]
+        result = self.wait_result(ref)
+        self.assertEqual(result["state"], "failed", result)
+        self.assertEqual(result["error"]["code"], "NVR_EXPORT_CODEC_CHANGE")
+        self.assertNotIn("download", result)
+        self.assertEqual(list((self.engine.directory / "NVR-Exports").glob("*.mp4")), [])
+
+    def test_evicted_ready_cache_is_rebuilt_on_explicit_prepare(self):
+        manager = self.media.preparations
+        first = manager.prepare(self.request())["jobId"]
+        self.assertEqual(self.wait_result(first)["state"], "ready")
+        previous = manager.refs[first]
+        for directory in {directory for _, directory in previous.assets.values()}:
+            shutil.rmtree(directory)
+        second = manager.prepare(self.request())["jobId"]
+        self.assertIsNot(manager.refs[second], previous)
+        self.assertTrue(previous.cancel.is_set())
+        self.assertEqual(self.wait_result(second)["state"], "ready")
+        response = Response()
+        self.media.serve(response, f"/media/prepared/{second}/index.m3u8", {})
+        self.assertEqual(response.status, 200)
+        self.assertTrue(all(path.is_file() for path, _ in manager.refs[second].assets.values()))
+
+    def test_external_output_descriptor_is_bounded_during_conversion(self):
+        work = self.root / "empty-work"
+        work.mkdir()
+        output = self.root / "external.partial"
+        with output.open("w+b") as stream:
+            args = [sys.executable, "-c", "import os,sys,time; os.write(int(sys.argv[1]), b'x'*4096); time.sleep(10)",
+                    str(stream.fileno())]
+            started = time.monotonic()
+            with self.assertRaises(SecurityBoundaryError) as error:
+                self.media.renditions._run(args, work, 1024, 5, (stream.fileno(),), output_fd=stream.fileno())
+            self.assertEqual(error.exception.code, "NVR_CACHE_LIMIT")
+            self.assertGreater(os.fstat(stream.fileno()).st_size, 1024)
+            self.assertLess(time.monotonic() - started, 3)
+
+    def test_clock_overlap_keeps_new_frames_in_the_boundary_keyframe(self):
+        self.source_starts[1] = self.start + timedelta(seconds=1.99)
+        self.engine.db.execute("UPDATE recordings SET started_at=?,ended_at=? WHERE id='clip1'",
+                               (self.source_starts[1].strftime("%Y-%m-%d %H:%M:%S.%f"),
+                                (self.source_starts[1]+timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S.%f")))
+        self.engine.db.commit()
+        ref = self.media.preparations.prepare(self.request())["jobId"]
+        result = self.wait_result(ref)
+        self.assertEqual(result["state"], "ready", result)
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["overlaps"], [{"startTime":"2026-01-01T00:00:01.990000Z", "endTime":"2026-01-01T00:00:02Z"}])
+        self.assertEqual(result["entries"][1]["startTime"], "2026-01-01T00:00:01.990000Z")
+        self.assertEqual(result["entries"][1]["mediaEndSec"] - result["entries"][1]["mediaStartSec"], 2)
+
+    def test_cancelled_viewer_does_not_cancel_shared_work_and_queue_is_bounded(self):
+        started, release = threading.Event(), threading.Event()
+
+        def build(job):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError("Test worker was not released")
+            job.result = {"durationSeconds":1}
+
+        manager = self.media.preparations
+        with patch.object(manager, "_build", side_effect=build) as builder:
+            try:
+                first = manager.prepare(self.request())["jobId"]
+                self.assertTrue(started.wait(2))
+                second = manager.prepare(self.request())["jobId"]
+                self.assertNotEqual(first, second)
+                self.assertIs(manager.refs[first], manager.refs[second])
+                manager.cancel(first)
+                self.assertFalse(manager.refs[second].cancel.is_set())
+                # Superseded seeks must release pending capacity immediately,
+                # even while a different viewer's conversion is still active.
+                for offset in (.51, .52, .53, .54, .55):
+                    stale = manager.prepare(self.request(offset))["jobId"]
+                    manager.cancel(stale)
+                for offset in (.6, .7, .8, .9):
+                    manager.prepare(self.request(offset))
+                with self.assertRaises(SecurityBoundaryError) as error:
+                    manager.prepare(self.request(1.0))
+                self.assertEqual(error.exception.code, "NVR_MEDIA_BUSY")
+                self.assertEqual(builder.call_count, 1)
+                release.set()
+                self.assertEqual(self.wait_result(second)["state"], "ready")
+            finally:
+                release.set()
+                manager.close()
+
+    def test_rendition_cache_hit_does_not_wait_for_unrelated_conversion(self):
+        renditions = self.media.renditions
+        cached = renditions.vod(self.sources[0], "aac", offset=0, duration=1, source_seconds=2)
+        entered, release, hit_done = threading.Event(), threading.Event(), threading.Event()
+        failures = []
+        original_run = renditions._run
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Test conversion was not released")
+            return original_run(*args, **kwargs)
+
+        def other_conversion():
+            try:
+                renditions.vod(self.sources[1], "aac", offset=0, duration=1, source_seconds=2)
+            except BaseException as exc:
+                failures.append(exc)
+
+        def hit():
+            try:
+                self.assertEqual(renditions.vod(self.sources[0], "aac", offset=0, duration=1, source_seconds=2), cached)
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                hit_done.set()
+
+        with patch.object(renditions, "_run", side_effect=blocked):
+            other = threading.Thread(target=other_conversion)
+            reader = threading.Thread(target=hit)
+            try:
+                other.start()
+                self.assertTrue(entered.wait(2))
+                reader.start()
+                self.assertTrue(hit_done.wait(2), "A cached range waited behind an unrelated conversion")
+            finally:
+                release.set()
+                other.join(5)
+                if reader.ident is not None:
+                    reader.join(5)
+        self.assertFalse(other.is_alive())
+        self.assertEqual(failures, [])

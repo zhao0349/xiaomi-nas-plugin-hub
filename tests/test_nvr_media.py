@@ -1,4 +1,5 @@
 import io
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import sqlite3
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfoNotFoundError
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.nvr_media import CHUNK, NvrMedia, _audio_metadata
@@ -38,6 +40,7 @@ class Response:
 class RecordingIndex:
     def __init__(self, work):
         self.state_dir = work
+        self.device_time_zone = "UTC"
         self.sandbox = DataPoolSandbox(work / "pool", "100")
         self.directory = self.sandbox.data_root / "Cameras"
         self.directory.mkdir(parents=True)
@@ -126,17 +129,128 @@ class NvrMediaTests(unittest.TestCase):
         with self.assertRaises(SecurityBoundaryError):
             self.media.serve(Response(), "/media/vod/different/first/init.mp4", {})
 
+    def test_legacy_media_routes_reject_unbounded_conversion_before_preparing(self):
+        self.engine.add("long", self.src, start="2026-01-10 00:00:00", end="2026-01-10 00:20:00")
+        with patch.object(self.media.renditions, "export", side_effect=AssertionError("unbounded export")), \
+             patch.object(self.media.renditions, "vod", side_effect=AssertionError("unbounded playback")), \
+             patch.object(self.media, "_fetch_playlist", side_effect=AssertionError("unbounded manifest")):
+            self.assertEqual(self.media.prepare_download({"recordingId":"long", "mode":"original"})["size"], len(self.data))
+            with self.assertRaises(SecurityBoundaryError) as error:
+                self.media.prepare_download({"recordingId":"long", "mode":"compat_aac"})
+            self.assertEqual(error.exception.code, "NVR_INVALID_RANGE")
+            with self.assertRaises(SecurityBoundaryError):
+                self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", {"recordingId":"long"})
+            with self.assertRaises(SecurityBoundaryError):
+                self.media.serve(Response(), "/media/vod/cam/playlist.m3u8",
+                                 {"from":"2026-01-01T00:00:00Z", "to":"2026-01-02T00:00:00Z"})
+
     def test_index_overlaps_first_window_pages_and_leaves_real_gaps(self):
         for n in range(204):
             self.engine.add(f"tie{n:03}", self.src, start="2026-01-02 22:00:00", end="2026-01-02 22:01:00")
         self.engine.add("later", self.src, start="2026-01-04 00:00:01", end="2026-01-04 00:00:05")
-        timeline = self.media.timeline({"cameraId":"cam", "from":"2026-01-01T00:00:20Z", "to":"2026-01-04T00:00:05Z"})
-        self.assertEqual(len(timeline["segments"]), 206)
+        query = {"cameraId":"cam", "from":"2026-01-01T00:00:20Z", "to":"2026-01-02T23:00:00Z", "limit":"200"}
+        timeline = self.media.timeline(query)
+        self.assertEqual(len(timeline["segments"]), 200)
+        self.assertEqual(timeline["totalRecordings"], 205)
         self.assertEqual(timeline["segments"][0]["id"], "first")
-        self.assertEqual(timeline["segments"][-1]["id"], "later")
+        self.assertTrue(timeline["hasMore"])
+        page = self.media.timeline({**query, "cursor":timeline["nextCursor"]})
+        self.assertEqual([item["id"] for item in page["segments"]], [f"tie{n:03}" for n in range(199, 204)])
+        self.assertFalse(page["hasMore"])
+        self.assertIsNone(page["nextCursor"])
+        self.assertEqual(page["coverage"], timeline["coverage"])
         self.assertEqual(timeline["gaps"], [
             {"startTime":"2026-01-01T00:00:30Z","endTime":"2026-01-02T22:00:00Z"},
-            {"startTime":"2026-01-02T22:01:00Z","endTime":"2026-01-04T00:00:01Z"}])
+            {"startTime":"2026-01-02T22:01:00Z","endTime":"2026-01-02T23:00:00Z"}])
+        with self.assertRaises(SecurityBoundaryError):
+            self.media.timeline({**query,"to":"2026-01-04T00:00:05Z"})
+        with self.assertRaises(SecurityBoundaryError):
+            self.media.timeline({**query,"to":"2026-01-02T23:00:01Z","cursor":timeline["nextCursor"]})
+        rows = list(self.media._rows("cam", datetime(2026,1,1,0,0,20,tzinfo=timezone.utc),
+                                    datetime(2026,1,4,0,0,5,tzinfo=timezone.utc)))
+        self.assertEqual(len(rows), 206)
+        self.assertEqual(rows[-1]["id"], "later")
+
+    def test_full_day_browsing_uses_only_index_with_bounded_details(self):
+        self.engine.db.execute("DELETE FROM recordings")
+        start = datetime(2026, 1, 1)
+        rows = [(f"clip{n:04}", "cam", str(self.src), "h264",
+                 str(start + timedelta(seconds=n*30)), str(start + timedelta(seconds=(n+1)*30)),
+                 30.0, len(self.data)) for n in range(2880)]
+        self.engine.db.executemany("INSERT INTO recordings VALUES(?,?,?,?,?,?,?,?)", rows)
+        self.engine.db.commit()
+        # File presence/codec is intentionally deferred to real playback. Even
+        # an externally removed recording must not turn browsing into a scan.
+        self.src.unlink()
+        with patch.object(self.media, "_path", side_effect=AssertionError("list opened media")), \
+             patch("hub.services.nvr_media._audio_metadata", side_effect=AssertionError("list parsed audio")), \
+             patch.object(self.media.renditions, "vod", side_effect=AssertionError("list prepared media")), \
+             patch.object(self.engine, "recording_root", wraps=self.engine.recording_root) as root:
+            self.assertEqual(self.media.days({"cameraId":"cam", "month":"2026-01"})["days"], ["2026-01-01"])
+            self.assertEqual(root.call_count, 1)
+            root.reset_mock()
+            result = self.media.timeline({"cameraId":"cam", "from":"2026-01-01T00:00:00Z", "to":"2026-01-02T00:00:00Z"})
+            self.assertEqual(root.call_count, 1)
+            self.assertEqual(len(result["segments"]), 100)
+            self.assertEqual(result["totalRecordings"], 2880)
+            self.assertEqual(result["coverage"], [{"startTime":"2026-01-01T00:00:00Z", "endTime":"2026-01-02T00:00:00Z"}])
+            self.assertEqual(result["gaps"], [])
+            self.assertTrue(result["hasMore"])
+            self.assertTrue(all(not row["audioKnown"] and row["audioCodec"] is None for row in result["segments"]))
+        with self.assertRaises(SecurityBoundaryError):
+            self.media.prepare_download({"recordingId":"clip0000", "mode":"original"})
+
+    def test_calendar_and_coverage_follow_device_timezone_and_registered_archive(self):
+        self.engine.device_time_zone = "Asia/Shanghai"
+        archive = self.engine.directory / "01-门口"
+        archive.mkdir()
+        clip = archive / "2026-01-01_23-59-50至2026-01-02_00-00-10_01-门口.mp4"
+        clip.write_bytes(self.data)
+        self.engine.recording_directories = lambda cam: ("cam", "01-门口") if cam == "cam" else ()
+        self.engine.add("midnight", clip, start="2026-01-01 15:59:50", end="2026-01-01 16:00:10")
+        # A stale index path from another library is not exposed in summaries.
+        other = self.engine.sandbox.data_root / "Other" / "cam"
+        other.mkdir(parents=True)
+        foreign = other / "foreign.mp4"
+        foreign.write_bytes(self.data)
+        self.engine.add("foreign", foreign, start="2026-01-03 15:59:50", end="2026-01-03 16:00:10")
+        days = self.media.days({"cameraId":"cam", "month":"2026-01"})
+        self.assertEqual(days["days"], ["2026-01-01", "2026-01-02"])
+        self.assertEqual(days["deviceTimeZone"], "Asia/Shanghai")
+        timeline = self.media.timeline({"cameraId":"cam", "date":"2026-01-02"})
+        self.assertEqual(timeline["from"], "2026-01-01T16:00:00Z")
+        self.assertEqual(timeline["to"], "2026-01-02T16:00:00Z")
+        self.assertEqual(timeline["coverage"], [{"startTime":"2026-01-01T16:00:00Z", "endTime":"2026-01-01T16:00:10Z"}])
+        self.assertEqual(timeline["segments"][0]["id"], "midnight")
+        self.assertEqual(timeline["deviceUtcOffsetMinutes"], 480)
+        self.assertIn("01-门口/", self.media.prepare_download({"recordingId":"midnight", "mode":"original"})["fileServicePath"])
+        with self.assertRaises(SecurityBoundaryError):
+            self.media.prepare_download({"recordingId":"foreign", "mode":"original"})
+
+    def test_fixed_offset_calendar_without_installed_zoneinfo(self):
+        self.engine.db.execute("DELETE FROM recordings")
+        self.engine.add("midnight", self.src, start="2025-12-31 15:59:50", end="2025-12-31 16:00:10")
+        self.engine.device_time_zone = "Etc/GMT-8"
+        with patch("hub.services.nvr_media.ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")):
+            previous = self.media.days({"cameraId":"cam", "month":"2025-12"})
+            following = self.media.days({"cameraId":"cam", "month":"2026-01"})
+            self.assertEqual(previous["days"], ["2025-12-31"])
+            self.assertEqual(following["days"], ["2026-01-01"])
+            self.assertEqual(following["deviceTimeZone"], "Etc/GMT-8")
+            self.assertEqual(following["deviceUtcOffsetMinutes"], 480)
+            timeline = self.media.timeline({"cameraId":"cam", "date":"2026-01-01"})
+            self.assertEqual(timeline["from"], "2025-12-31T16:00:00Z")
+            self.assertEqual(timeline["to"], "2026-01-01T16:00:00Z")
+            self.assertEqual(timeline["coverage"], [{"startTime":"2025-12-31T16:00:00Z", "endTime":"2025-12-31T16:00:10Z"}])
+            for name, offset in (("UTC", 0), ("Etc/GMT+5", -300)):
+                self.engine.device_time_zone = name
+                info = self.media._calendar_info()
+                self.assertEqual(info["deviceTimeZone"], name)
+                self.assertEqual(info["deviceUtcOffsetMinutes"], offset)
+            self.engine.device_time_zone = "America/New_York"
+            with self.assertRaises(SecurityBoundaryError) as failure:
+                self.media.days({"cameraId":"cam", "month":"2026-01"})
+            self.assertEqual(failure.exception.code, "NVR_INVALID_TIMEZONE")
 
     def test_live_and_vod_rewrite_maps_and_assets_to_relative_gateway_paths(self):
         live = "#EXTM3U\n#EXT-X-MAP:URI=\"/api/cameras/cam/stream/sub/init.mp4\"\nseg17.m4s\n"

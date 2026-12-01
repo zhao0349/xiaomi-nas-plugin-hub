@@ -199,6 +199,8 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             result = self.server.media.days(params)
         elif sub_path == "/api/recordings/timeline":
             result = self.server.media.timeline(params)
+        elif match := re.fullmatch(r"/api/recordings/preparations/([a-f0-9]{32})", sub_path):
+            result = self.server.media.preparations.status(match[1])
         else:
             raise SecurityBoundaryError("NOT_FOUND", "接口不存在", 404)
         self._send_json(200, {"ok": True, **result})
@@ -233,6 +235,11 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 "/api/cameras/reprobe": ({"id"}, lambda p: engine.reprobe_camera(p.get("id"))),
                 "/api/cameras/delete": ({"id", "confirmDelete"}, engine.delete_camera),
                 "/api/recordings/prepare-download": ({"recordingId", "mode"}, self.server.media.prepare_download),
+                "/api/recordings/prepare-playback": ({"cameraId", "from", "to"}, self.server.media.preparations.prepare),
+                "/api/recordings/prepare-export": ({"cameraId", "from", "to"},
+                                                     lambda p: self.server.media.preparations.prepare(p, export=True)),
+                "/api/recordings/cancel-preparation": ({"jobId"},
+                                                     lambda p: self.server.media.preparations.cancel(p.get("jobId"))),
             }
             if sub_path not in routes:
                 self._drain_small_request_body()

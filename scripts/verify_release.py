@@ -389,6 +389,22 @@ def verify_release_catalog(
                 if binary.is_file():
                     if sha256_digest(binary) != spec["sha256"]:
                         raise VerificationError("MiBee NVR binary SHA-256 mismatch")
+                    profile = spec["sourceBuild"]
+                    marker = binary.with_name("mibee-nvr.capabilities.json")
+                    try:
+                        capabilities = json.loads(marker.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        raise VerificationError("Missing MiBee NVR build capability record") from None
+                    expected_capabilities = {"humanArchive": 1, "wallClockSegments": 1,
+                                             "version": spec["version"], "sourceCommit": profile["commit"],
+                                             "patchSha256": profile["patchSha256"]}
+                    if capabilities != expected_capabilities:
+                        raise VerificationError("MiBee NVR capability record does not match the pinned build")
+                    bundled_patch = stage / "runtime/licenses/source" / profile["patch"]
+                    if not bundled_patch.is_file() or sha256_digest(bundled_patch) != profile["patchSha256"]:
+                        raise VerificationError("Missing or inconsistent MiBee NVR corresponding source patch")
+                    if not (stage / "runtime/_vendor/hub/services/nvr_preparations.py").is_file():
+                        raise VerificationError("Missing NVR range preparation runtime")
                 elif not allow_missing_mibee_nvr:
                     raise VerificationError("Missing pinned MiBee NVR binary in release bundle")
             _smoke_verify_vendored_runtime(stage, pkg["bundle"], REPO_ROOT)

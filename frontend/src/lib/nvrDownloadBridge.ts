@@ -5,6 +5,7 @@ export type NvrClientPlatform = 'mobile_app_webview' | 'desktop_micro_app' | 'la
 
 export interface NvrDownloadDispatchResult {
   ok: boolean;
+  state: 'called' | 'acknowledged' | 'failed';
   platform: NvrClientPlatform;
   dispatchedVia: 'android_normal_download' | 'windows_micro_app' | 'browser_http' | 'none';
   message: string;
@@ -220,17 +221,17 @@ export async function dispatchNvrPreparedDownload(options: {
     const callHandler = getAndroidCallHandler(rootWin);
     if (callHandler && prepared.fileServicePath) {
       try {
-        const callbackOk = await new Promise<boolean>((resolve) => {
+        const callbackState = await new Promise<'called' | 'acknowledged' | 'failed'>((resolve) => {
           let settled = false;
-          const finish = (ok: boolean) => {
+          const finish = (state: 'called' | 'acknowledged' | 'failed') => {
             if (!settled) {
               settled = true;
-              resolve(ok);
+              resolve(state);
             }
           };
           const timer =
             typeof globalThis.setTimeout === 'function'
-              ? globalThis.setTimeout(() => finish(true), 1200)
+              ? globalThis.setTimeout(() => finish('called'), 1200)
               : null;
           try {
             callHandler(
@@ -246,25 +247,28 @@ export async function dispatchNvrPreparedDownload(options: {
                   'code' in (res as Record<string, unknown>) &&
                   Number((res as Record<string, unknown>).code) !== 0
                 ) {
-                  finish(false);
+                  finish('failed');
                   return;
                 }
-                finish(true);
+                finish('acknowledged');
               },
             );
           } catch {
             if (timer !== null && typeof globalThis.clearTimeout === 'function') {
               globalThis.clearTimeout(timer);
             }
-            finish(false);
+            finish('failed');
           }
         });
-        if (callbackOk) {
+        if (callbackState !== 'failed') {
           return {
             ok: true,
+            state: callbackState,
             platform,
             dispatchedVia: 'android_normal_download',
-            message: '已提交至小米智能存储下载任务，请在系统下载目录（Download/SmartStorage）查看文件',
+            message: callbackState === 'acknowledged'
+              ? '客户端已响应下载请求，请在任务列表确认进度，并在 Download/SmartStorage 查看完成的文件。'
+              : '已调用客户端下载器，尚未收到确认。请先查看客户端下载任务，避免重复提交；页面提示不代表文件已保存。',
             error: null,
             fallbackBrowserUrl: browserDownloadUrl || null,
           };
@@ -274,6 +278,7 @@ export async function dispatchNvrPreparedDownload(options: {
       }
       return {
         ok: false,
+        state: 'failed',
         platform,
         dispatchedVia: 'none',
         message: '手机客户端下载桥接调用失败，可改用浏览器流式下载或检查文件访问权限',
@@ -321,6 +326,7 @@ export async function dispatchNvrPreparedDownload(options: {
             });
             return {
               ok: true,
+              state: 'called',
               platform,
               dispatchedVia: 'windows_micro_app',
               message: '已调用桌面客户端下载器，请在弹出的目录选择器中确认保存位置',
@@ -332,6 +338,7 @@ export async function dispatchNvrPreparedDownload(options: {
       } catch (err) {
         return {
           ok: false,
+          state: 'failed',
           platform,
           dispatchedVia: 'none',
           message: '桌面客户端下载信息获取失败，可改用流式下载链接',
@@ -341,6 +348,7 @@ export async function dispatchNvrPreparedDownload(options: {
       }
       return {
         ok: false,
+        state: 'failed',
         platform,
         dispatchedVia: 'none',
         message: '未从客户端存储接口获取到 webDAV.alias_root，无法唤醒桌面传输队列',
@@ -353,9 +361,10 @@ export async function dispatchNvrPreparedDownload(options: {
   if (browserDownloadUrl && triggerBrowserStreamingDownload(browserDownloadUrl, prepared.filename, rootWin?.document)) {
     return {
       ok: true,
+      state: 'called',
       platform,
       dispatchedVia: 'browser_http',
-      message: `已开始流式下载 ${prepared.filename}`,
+      message: `已请求浏览器下载 ${prepared.filename}，请在浏览器下载列表确认完成。`,
       error: null,
       fallbackBrowserUrl: browserDownloadUrl,
     };
@@ -363,6 +372,7 @@ export async function dispatchNvrPreparedDownload(options: {
 
   return {
     ok: false,
+    state: 'failed',
     platform,
     dispatchedVia: 'none',
     message: '无法触发文件下载，请检查网络连接或重试',

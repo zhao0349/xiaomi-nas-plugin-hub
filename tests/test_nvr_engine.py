@@ -4,8 +4,10 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 from hub import security
@@ -26,6 +28,21 @@ class NvrEngineTest(unittest.TestCase):
         self.binary.touch()
         self.engine = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
         self.storage = {"recordingDir": "/nas/pool0/u01/data/clips", "diskThresholdPercent": 85, "retentionDays": 30}
+
+    def test_openwrt_timezone_and_copied_localtime_preserve_local_offset(self):
+        def read(path, *args, **kwargs):
+            if str(path) == "/etc/TZ":
+                return "CST-8\n"
+            raise FileNotFoundError(path)
+        with patch.dict(os.environ, {}, clear=True), patch.object(Path, "read_text", read), \
+                patch.object(Path, "resolve", return_value=Path("/etc/localtime")):
+            self.assertEqual("Etc/GMT-8", nvr_engine._device_time_zone())
+        local = datetime(2026, 12, 1, tzinfo=timezone(timedelta(hours=8)))
+        with patch.dict(os.environ, {}, clear=True), patch.object(Path, "read_text", side_effect=OSError), \
+                patch.object(Path, "resolve", return_value=Path("/etc/localtime")), \
+                patch.object(nvr_engine, "datetime") as clock:
+            clock.now.return_value.astimezone.return_value = local
+            self.assertEqual("Etc/GMT-8", nvr_engine._device_time_zone())
 
     def test_only_existing_dedicated_mounted_data_child_can_start(self):
         with self.assertRaisesRegex(SecurityBoundaryError, "专用录像目录"):
@@ -119,6 +136,8 @@ class NvrEngineTest(unittest.TestCase):
                 self.engine.probe_camera({"mainUrl": "rtsp://cam.example/main"})
 
     def test_managed_process_private_config_groups_and_shutdown_grace(self):
+        self.binary.with_name("mibee-nvr.capabilities.json").write_text(json.dumps({"humanArchive": 1}))
+        self.engine = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
         self.engine.configure_storage(self.storage)
         child = Mock(pid=7654, stdout=io.BytesIO())
         child.poll.return_value = None
@@ -130,6 +149,7 @@ class NvrEngineTest(unittest.TestCase):
             self.assertEqual([str(self.binary), "-config", str(self.engine.yaml_file)], argv[0])
             self.assertEqual((37666,37666,[37666,901,902],0o007), (kw["user"],kw["group"],kw["extra_groups"],kw["umask"]))
             self.assertEqual("384MiB", kw["env"]["GOMEMLIMIT"])
+            self.assertEqual("1", kw["env"]["NVR_ALLOW_EMPTY_UI"])
             self.assertEqual(self.library, Path(cfg["storage"]["root_dir"]))
             self.assertEqual("127.0.0.1:18125", cfg["server"]["listen"])
             for block in (cfg["ftp"], cfg["webdav"], cfg["server"]["rtsp"], cfg["server"]["discovery"]["mdns"],
@@ -162,3 +182,53 @@ class NvrEngineTest(unittest.TestCase):
             self.assertEqual((37666,37666,[37666,901,902]), security.resolve_data_owner_identity(directory))
             pwd.getpwuid.assert_called_once_with(37666)
             groups.assert_called_once_with("u01",37666)
+
+    def test_slow_state_http_does_not_block_recording_access_and_storage_is_cached(self):
+        self.engine.configure_storage(self.storage)
+        self.engine.process = Mock(pid=99999999)
+        self.engine.process.poll.return_value = None
+        entered, release, root_done = threading.Event(), threading.Event(), threading.Event()
+        def slow(_):
+            entered.set()
+            release.wait(3)
+            return []
+        with patch.object(self.engine, "api_json", side_effect=slow):
+            state_thread = threading.Thread(target=self.engine.state)
+            state_thread.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                def lookup():
+                    self.assertEqual(self.library, self.engine.recording_root())
+                    root_done.set()
+                lookup_thread = threading.Thread(target=lookup)
+                lookup_thread.start()
+                self.assertTrue(root_done.wait(1), "state held the configuration lock across HTTP")
+                lookup_thread.join(1)
+            finally:
+                release.set()
+                state_thread.join(3)
+        self.engine.process = None
+        self.engine._storage_cache = None
+        with patch.object(nvr_engine.shutil, "disk_usage", wraps=nvr_engine.shutil.disk_usage) as usage:
+            self.engine.state()
+            self.engine.state()
+            self.assertEqual(1, usage.call_count)
+
+    def test_archive_channel_rename_history_and_timezone_survive_restart(self):
+        tracks = {"streams": [{"codec_type":"video","codec_name":"h264","width":640,"height":480}]}
+        with patch.object(subprocess,"run",return_value=Mock(returncode=0,stdout=json.dumps(tracks).encode())):
+            first = self.engine.save_camera({"name":"门口/西侧", "mainUrl":"rtsp://192.168.8.4/main"})["camera"]
+            self.assertEqual("01-门口_西侧",first["archiveDirectory"])
+            self.engine.save_camera({"id":first["id"],"name":"前门"})
+            self.assertEqual((first["id"],"01-门口_西侧","01-前门"),self.engine.recording_directories(first["id"]))
+            self.engine.delete_camera({"id":first["id"],"confirmDelete":True})
+            second=self.engine.save_camera({"name":"客厅","mainUrl":"rtsp://192.168.8.5/main"})["camera"]
+            self.assertEqual(2,second["archiveChannel"])
+        self.binary.with_name("mibee-nvr.capabilities.json").write_text(json.dumps({"humanArchive":1}))
+        restarted=nvr_engine.ManagedNvrEngine(self.base/"state",self.sandbox,self.binary)
+        self.assertEqual(self.engine.device_time_zone,restarted.device_time_zone)
+        cfg=restarted._yaml(self.library)
+        self.assertEqual("02-客厅",cfg["cameras"][0]["archive_directory"])
+        self.assertEqual("30s",cfg["cameras"][0]["segment_duration"])
+        self.assertTrue(cfg["cameras"][0]["wall_clock_segments"])
+        self.assertNotIn("archive_directory",self.engine._yaml(self.library)["cameras"][0])

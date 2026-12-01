@@ -35,7 +35,7 @@
 - **方式 A：直接下载正式 Release（公开发布后推荐）**
   正式 Release 的安装器内置官方公钥指纹后，从 GitHub Releases 页面下载该版本的发行包与签名 `catalog` 目录即可。当前开发版尚未内置官方指纹。
 - **方式 B：从源码本地构建签名目录（公开发布前或自建使用）**
-  在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）：
+  在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）。包含 NVR 的默认构建还需要 Git 和精确版本 Go **1.26.2**；也可通过 `--mibee-nvr-bin <path>` 使用按[固定源码构建说明](adapters/nvr/patches/README.md)生成并通过 SHA-256 校验的 Linux ARM64 引擎：
 
   ```bash
   python -m pip install Pillow
@@ -43,7 +43,7 @@
   python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
   ```
 
-  默认首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建开发私钥，后续构建复用同一把钥匙。终端会打印公钥指纹 `public-key sha256=...`，也可在 `artifacts/catalog/repository-public.sha256` 查看。如果构建机无法联网下载官方 `rclone`，可加 `--rclone-bin <path>` 指定已核对 SHA-256 的 Linux ARM64 可执行文件。
+  默认首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建开发私钥，后续构建复用同一把钥匙。终端会打印公钥指纹 `public-key sha256=...`，也可在 `artifacts/catalog/repository-public.sha256` 查看。如果构建机无法联网下载官方 `rclone`，可加 `--rclone-bin <path>` 指定已核对 SHA-256 的 Linux ARM64 可执行文件。NVR 默认编译固定 MiBee 源码与仓内补丁；`NVR_GO_BINARY` 可指定 Go 1.26.2 的路径，官方未修改的 MiBee 发行二进制不符合当前 NVR 包的摘要。
 
 ### 2. 上传到 NAS 并执行预检
 

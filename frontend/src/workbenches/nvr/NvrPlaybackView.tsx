@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { ProgressBar } from '../../components/ProgressBar';
+import { prepareNvrRange } from '../../lib/nvrPreparation';
 import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
 import { dispatchNvrPreparedDownload } from '../../lib/nvrDownloadBridge';
 import {
@@ -14,15 +14,16 @@ import {
   createDemoTimeline,
   extractLocalCalendarDate,
   extractLocalCalendarMonth,
-  findNextSegmentAfter,
-  findSegmentAtDaySeconds,
+  playbackSecondsToWallTime,
+  wallTimeToPlaybackSeconds,
   formatAudioCodecLabel,
   formatClockTime,
   formatDurationHms,
   formatStorageCapacity,
   isG711AudioCodec,
   resolveNvrMediaUrl,
-  resolvePlaybackSegmentSource,
+  recordingLocalTimeToIso,
+  type NvrPreparation,
   type NvrCameraItem,
   type NvrCapabilities,
   type NvrDaysPayload,
@@ -44,9 +45,12 @@ export interface NvrPlaybackViewProps {
   capabilities: NvrCapabilities;
   runtimeCtx: WorkbenchRuntimeContext | null;
   ensureMediaSession: (force?: boolean) => Promise<boolean>;
+  deviceTimeZone?: string | null;
 }
 
 const SPEED_OPTIONS = [0.5, 1, 2, 4] as const;
+const hasVisibleOverlap = (job: NvrPreparation) => job.overlaps?.some((range) =>
+  Date.parse(range.endTime) - Date.parse(range.startTime) >= 1000);
 
 export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
   executionMode,
@@ -54,6 +58,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
   capabilities,
   runtimeCtx,
   ensureMediaSession,
+  deviceTimeZone,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -71,283 +76,330 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
   const [timelineRefresh, setTimelineRefresh] = useState(0);
 
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
-  const [seekOffsetSec, setSeekOffsetSec] = useState<number>(0);
   const [currentDaySec, setCurrentDaySec] = useState<number>(0);
   const [muted, setMuted] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [playbackWindowSec, setPlaybackWindowSec] = useState<60 | 120 | 300>(300);
   const [forceRawMp4, setForceRawMp4] = useState<boolean>(false);
   const [playerStatus, setPlayerStatus] = useState<NvrVideoPlayerStatus>('idle');
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [actionTip, setActionTip] = useState<string | null>(null);
+  const [playbackTarget, setPlaybackTarget] = useState<{
+    cameraId: string; date: string; timeMs: number; segment?: NvrTimelineSegment;
+  } | null>(null);
+  const [playbackSession, setPlaybackSession] = useState<{
+    job: NvrPreparation; initialSeekSec: number; sourceUrl: string; kind: 'hls' | 'mp4';
+  } | null>(null);
+  const [preparingPlayback, setPreparingPlayback] = useState<string | null>(null);
+  const [rangeEnded, setRangeEnded] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const scopeRef = useRef('');
+  const pageRequestRef = useRef<AbortController | null>(null);
+  const dateTouchedRef = useRef(false);
+  const deviceDateAdoptedRef = useRef(false);
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
 
-  // Smart G.711 download modal & progress state
   const [downloadChoiceSeg, setDownloadChoiceSeg] = useState<NvrTimelineSegment | null>(null);
-  const [downloadMode, setDownloadMode] = useState<NvrDownloadMode>('compat_aac');
+  const [downloadMode, setDownloadMode] = useState<NvrDownloadMode>('original');
   const [preparingDownloadId, setPreparingDownloadId] = useState<string | null>(null);
+  const [exportStart, setExportStart] = useState('00:00:00');
+  const [exportEnd, setExportEnd] = useState('00:05:00');
+  const [exportBusy, setExportBusy] = useState(false);
+  const exportRequestRef = useRef<AbortController | null>(null);
   const [downloadNotice, setDownloadNotice] = useState<{
-    tone: 'ok' | 'error';
-    text: string;
-    fallbackUrl?: string | null;
-    filename?: string;
+    tone: 'ok' | 'info' | 'error'; text: string; fallbackUrl?: string | null; filename?: string;
   } | null>(null);
 
   useEffect(() => {
-    if (!cameras.some((c) => c.id === selectedCameraId)) {
-      setSelectedCameraId(cameras[0]?.id ?? '');
-    }
+    if (!cameras.some((c) => c.id === selectedCameraId)) setSelectedCameraId(cameras[0]?.id ?? '');
   }, [cameras, selectedCameraId]);
 
   const activeSegment = useMemo(
-    () => timeline?.segments.find((s) => s.id === activeSegmentId) ?? null,
-    [timeline?.segments, activeSegmentId],
+    () => timeline?.segments.find((item) => item.id === activeSegmentId) ??
+      (playbackTarget?.segment?.id === activeSegmentId ? playbackTarget.segment : null),
+    [timeline?.segments, activeSegmentId, playbackTarget],
   );
+  const clock = (iso: string) => formatClockTime(iso, timeline?.deviceTimeZone || deviceTimeZone);
+  const audioLabel = (segment: NvrTimelineSegment) => segment.audioKnown === false
+    ? '音轨待播放时确认' : formatAudioCodecLabel(segment.audioCodec);
 
-  // Fetch recorded calendar days for month
   useEffect(() => {
-    setRecordedDays([]);
-    if (!selectedCameraId) {
-      return;
-    }
+    if (!selectedCameraId) { setRecordedDays([]); return; }
     if (executionMode === 'demo') {
       const today = extractLocalCalendarDate();
-      const month = extractLocalCalendarMonth(today);
-      if (calendarMonth === month) {
-        const yday = new Date(Date.now() - 86400_000);
-        const list = [today, extractLocalCalendarDate(yday)].filter((d) =>
-          d.startsWith(calendarMonth),
-        );
-        setRecordedDays(Array.from(new Set(list)).sort());
-      } else {
-        setRecordedDays([]);
-      }
+      setRecordedDays(calendarMonth === extractLocalCalendarMonth(today) ? [today] : []);
       return;
     }
     if (!runtimeCtx) return;
-    let cancelled = false;
-    void workbenchApiGet<NvrDaysPayload>(
-      runtimeCtx,
-      `/api/recordings/days?cameraId=${encodeURIComponent(selectedCameraId)}&month=${encodeURIComponent(calendarMonth)}`,
-      { timeoutMs: 10000 },
-    ).then((res) => {
-      if (!cancelled && res.ok && res.data && Array.isArray(res.data.days)) {
-        setRecordedDays(res.data.days);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [executionMode, runtimeCtx, selectedCameraId, calendarMonth]);
-
-  // Fetch timeline for selected calendar day
-  useEffect(() => {
-    setTimeline(null);
-    setActiveSegmentId(null);
-    setSeekOffsetSec(0);
-    setCurrentDaySec(0);
-    setTimelineError(null);
-    setLoadingTimeline(false);
-    setForceRawMp4(false);
-    if (!selectedCameraId || !selectedDate) {
-      return;
-    }
-    const showTimeline = (next: NvrTimelinePayload) => {
-      setTimeline(next);
-      const first = next.segments[0];
-      if (first) {
-        const startOffset = (Date.parse(first.startTime) - Date.parse(next.from)) / 1000;
-        setActiveSegmentId(first.id);
-        setSeekOffsetSec(Math.max(0, -startOffset));
-        setCurrentDaySec(Math.max(0, Math.round(startOffset)));
-      }
-    };
-    if (executionMode === 'demo') {
-      showTimeline(createDemoTimeline(selectedCameraId, selectedDate));
-      return;
-    }
-    if (!runtimeCtx) return;
-
     const request = new AbortController();
-    setLoadingTimeline(true);
-    void workbenchApiGet<NvrTimelinePayload>(
-      runtimeCtx,
-      `/api/recordings/timeline?cameraId=${encodeURIComponent(selectedCameraId)}&date=${encodeURIComponent(selectedDate)}`,
-      { timeoutMs: 12000, signal: request.signal },
-    ).then((res) => {
-      if (request.signal.aborted) return;
-      setLoadingTimeline(false);
-      if (!res.ok || !res.data) {
-        setTimelineError(res.error || '加载当日录像时间轴失败');
-        return;
+    void workbenchApiGet<NvrDaysPayload>(runtimeCtx,
+      `/api/recordings/days?cameraId=${encodeURIComponent(selectedCameraId)}&month=${encodeURIComponent(calendarMonth)}`,
+      { timeoutMs: 10000, signal: request.signal }).then((res) => {
+      if (request.signal.aborted || !res.ok || !res.data) return;
+      setRecordedDays(res.data.days);
+      if (!deviceDateAdoptedRef.current && res.data.deviceToday) {
+        deviceDateAdoptedRef.current = true;
+        if (!dateTouchedRef.current) {
+          setSelectedDate(res.data.deviceToday);
+          setCalendarMonth(extractLocalCalendarMonth(res.data.deviceToday));
+        }
       }
-      showTimeline(res.data);
     });
     return () => request.abort();
+  }, [executionMode, runtimeCtx, selectedCameraId, calendarMonth, timelineRefresh]);
+
+  // Refresh metadata in place. A different camera/day closes playback; a refresh never does.
+  useEffect(() => {
+    const scope = `${selectedCameraId}|${selectedDate}|${runtimeCtx?.basePath || ''}`;
+    if (scopeRef.current !== scope) {
+      scopeRef.current = scope;
+      setTimeline(null);
+      setPlaybackTarget(null);
+      setPlaybackSession(null);
+      setActiveSegmentId(null);
+      setCurrentDaySec(0);
+      setForceRawMp4(false);
+      setPlayerError(null);
+      setActionTip(null);
+      exportRequestRef.current?.abort();
+    }
+    pageRequestRef.current?.abort();
+    pageRequestRef.current = null;
+    setLoadingMore(false);
+    setTimelineError(null);
+    if (!selectedCameraId || !selectedDate) return;
+    if (executionMode === 'demo') {
+      setTimeline(createDemoTimeline(selectedCameraId, selectedDate));
+      return;
+    }
+    if (!runtimeCtx) return;
+    const request = new AbortController();
+    setLoadingTimeline(true);
+    void workbenchApiGet<NvrTimelinePayload>(runtimeCtx,
+      `/api/recordings/timeline?cameraId=${encodeURIComponent(selectedCameraId)}&date=${encodeURIComponent(selectedDate)}&limit=100`,
+      { timeoutMs: 12000, signal: request.signal }).then((res) => {
+      if (request.signal.aborted) return;
+      setLoadingTimeline(false);
+      if (!res.ok || !res.data) { setTimelineError(res.error || '加载当日录像时间轴失败'); return; }
+      setTimeline(res.data);
+    });
+    return () => { request.abort(); pageRequestRef.current?.abort(); };
   }, [executionMode, runtimeCtx, selectedCameraId, selectedDate, timelineRefresh]);
 
-  // Attach playback video when activeSegment changes
+  const loadMore = async () => {
+    if (!runtimeCtx || !timeline?.nextCursor || loadingMore || pageRequestRef.current) return;
+    const request = new AbortController();
+    pageRequestRef.current = request;
+    setLoadingMore(true);
+    const res = await workbenchApiGet<NvrTimelinePayload>(runtimeCtx,
+      `/api/recordings/timeline?cameraId=${encodeURIComponent(selectedCameraId)}&date=${encodeURIComponent(selectedDate)}&limit=100&cursor=${encodeURIComponent(timeline.nextCursor)}`,
+      { timeoutMs: 12000, signal: request.signal });
+    if (pageRequestRef.current === request) pageRequestRef.current = null;
+    if (request.signal.aborted) return;
+    setLoadingMore(false);
+    if (!res.ok || !res.data) { setTimelineError(res.error || '加载更多录像失败'); return; }
+    const next = res.data;
+    setTimeline((previous) => previous && previous.from === next.from && previous.cameraId === next.cameraId
+      ? { ...next, segments: [...previous.segments, ...next.segments.filter((item) => !previous.segments.some((old) => old.id === item.id))] }
+      : previous);
+  };
+
+  // Each explicit selection prepares one finite range. Moving between physical files never enters this effect.
   useEffect(() => {
-    playerHandleRef.current?.destroy();
-    playerHandleRef.current = null;
+    setPlaybackSession(null);
+    setRangeEnded(false);
     setPlayerError(null);
-
-    const videoEl = videoRef.current;
-    if (executionMode !== 'live' || !videoEl || !runtimeCtx || !activeSegment) {
-      setPlayerStatus('idle');
-      return undefined;
+    if (!playbackTarget || playbackTarget.cameraId !== selectedCameraId || playbackTarget.date !== selectedDate ||
+        executionMode !== 'live' || !runtimeCtx) {
+      setPreparingPlayback(null);
+      return;
     }
-
-    const plan = resolvePlaybackSegmentSource(activeSegment, !forceRawMp4);
-    let cancelled = false;
-    let handle: NvrVideoPlayerHandle | null = null;
-
-    void ensureMediaSession(false).then((ok) => {
-      if (cancelled || !videoEl) return;
-      if (!ok) {
-        setPlayerStatus('error');
-        setPlayerError('媒体授权已失效，请重新进入页面或重试。');
-        return;
-      }
-      const sourceUrl = resolveNvrMediaUrl(
-        runtimeCtx,
-        plan.relativeUrl,
-        capabilities.mediaBasePath,
-      );
-      if (!sourceUrl) {
-        setPlayerStatus('error');
-        setPlayerError('无法解析录像媒体路径');
-        return;
-      }
-      handle = attachNvrVideoPlayer({
-        video: videoEl,
-        kind: plan.kind,
-        sourceUrl,
-        isLive: false,
-        muted,
-        playbackRate,
-        initialSeekSec: seekOffsetSec,
-        ensureSession: ensureMediaSession,
-        onStatusChange: (st) => setPlayerStatus(st),
-        onMediaError: (reason) => setPlayerError(reason),
-        onEnded: () => {
-          const next = findNextSegmentAfter(timeline?.segments ?? [], activeSegment.id);
-          if (next) {
-            setForceRawMp4(false);
-            setSeekOffsetSec(0);
-            setActiveSegmentId(next.id);
-          }
-        },
-      });
-      playerHandleRef.current = handle;
-    });
-
-    const onTimeUpdate = () => {
-      if (!activeSegment || !timeline?.from) return;
-      const dayStartMs = Date.parse(timeline.from);
-      const segStartMs = Date.parse(activeSegment.startTime);
-      if (Number.isFinite(dayStartMs) && Number.isFinite(segStartMs)) {
-        const absSec = Math.round((segStartMs - dayStartMs) / 1000 + videoEl.currentTime);
-        setCurrentDaySec(Math.max(0, Math.min(86400, absSec)));
-      }
+    const request = new AbortController();
+    let readyJobId: string | null = null;
+    const releaseReadyJob = () => {
+      if (!readyJobId) return;
+      const jobId = readyJobId;
+      readyJobId = null;
+      void workbenchApiPost(runtimeCtx, '/api/recordings/cancel-preparation', { jobId }, { timeoutMs: 5000 });
     };
-    videoEl.addEventListener('timeupdate', onTimeUpdate);
-
-    return () => {
-      cancelled = true;
-      videoEl.removeEventListener('timeupdate', onTimeUpdate);
-      handle?.destroy();
-      playerHandleRef.current = null;
-    };
-  }, [
-    executionMode,
-    runtimeCtx,
-    activeSegment?.id,
-    forceRawMp4,
-    capabilities.mediaBasePath,
-    ensureMediaSession,
-  ]);
-
-  useEffect(() => {
-    playerHandleRef.current?.setPlaybackRate(playbackRate);
-  }, [playbackRate]);
-
-  useEffect(() => {
-    playerHandleRef.current?.setMuted(muted);
-  }, [muted]);
-
-  const handleSeekDaySeconds = (daySec: number) => {
-    setCurrentDaySec(daySec);
-    if (!timeline?.segments.length) return;
-    const dayStartMs = Date.parse(timeline.from);
-    const hit = findSegmentAtDaySeconds(timeline.segments, dayStartMs, daySec);
-    if (!hit) return;
-    setActionTip(null);
-    if (hit.segment.id === activeSegmentId && videoRef.current && executionMode === 'live') {
+    setPreparingPlayback('正在准备所选录像范围…');
+    const start = playbackTarget.timeMs;
+    const dayEnd = Date.parse(timelineRef.current?.to ?? '');
+    void (async () => {
       try {
-        videoRef.current.currentTime = hit.offsetSec;
-      } catch {
-        setSeekOffsetSec(hit.offsetSec);
+        if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，请重新进入页面或重试。');
+        if (request.signal.aborted) return;
+        if (forceRawMp4 && playbackTarget.segment) {
+          const segment = playbackTarget.segment;
+          const sourceUrl = resolveNvrMediaUrl(runtimeCtx, segment.playUrl, capabilities.mediaBasePath);
+          if (!sourceUrl) throw new Error('无法解析原片媒体路径');
+          setPlaybackSession({ kind: 'mp4', sourceUrl,
+            initialSeekSec: Math.max(0, (start - Date.parse(segment.startTime)) / 1000),
+            job: { jobId: '', state: 'ready', actualRange: { from: segment.startTime, to: segment.endTime },
+              entries: [{ recordingId: segment.id, startTime: segment.startTime, endTime: segment.endTime,
+                mediaStartSec: 0, mediaEndSec: segment.durationSec }] },
+          });
+          return;
+        }
+        const job = await prepareNvrRange(runtimeCtx, 'playback', {
+          cameraId: selectedCameraId, from: new Date(start).toISOString(),
+          to: new Date(Math.min(start + playbackWindowSec * 1000,
+            Number.isFinite(dayEnd) ? dayEnd : start + playbackWindowSec * 1000)).toISOString(),
+        }, request.signal, (next) => setPreparingPlayback(next.state === 'queued' ? '正在等待录像准备…' : '正在准备所选录像范围…'));
+        readyJobId = job.jobId;
+        if (request.signal.aborted) { releaseReadyJob(); return; }
+        const sourceUrl = resolveNvrMediaUrl(runtimeCtx, job.mediaUrl || '', capabilities.mediaBasePath);
+        if (!sourceUrl || !job.entries?.length || !job.actualRange) throw new Error('录像准备结果不完整，请重试');
+        setPlaybackSession({ job, kind: 'hls', sourceUrl,
+          initialSeekSec: wallTimeToPlaybackSeconds(job.entries, start) ?? 0 });
+        setActiveSegmentId(job.entries[0].recordingId);
+        const notices = [];
+        if (job.gaps?.length) notices.push('所选范围含录像空档，播放会跳到下一段已有录像；时间轴保留实际空档。');
+        if (hasVisibleOverlap(job)) notices.push('原片时间戳存在重叠，重叠画面将保留，时间轴可能短暂回退。');
+        if (notices.length) setActionTip(notices.join(' '));
+      } catch (error) {
+        releaseReadyJob();
+        if (!request.signal.aborted) {
+          setPlayerStatus('error');
+          setPlayerError(error instanceof Error ? error.message : '准备回放失败');
+        }
+      } finally {
+        if (!request.signal.aborted) setPreparingPlayback(null);
       }
-    } else {
-      setForceRawMp4(false);
-      setSeekOffsetSec(hit.offsetSec);
-      setActiveSegmentId(hit.segment.id);
+    })();
+    return () => { request.abort(); releaseReadyJob(); };
+  }, [playbackTarget, playbackWindowSec, forceRawMp4, executionMode, runtimeCtx, selectedCameraId, selectedDate, capabilities.mediaBasePath, ensureMediaSession]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !playbackSession || executionMode !== 'live') return;
+    const session = playbackSession;
+    const handle = attachNvrVideoPlayer({
+      video, kind: session.kind, sourceUrl: session.sourceUrl, isLive: false,
+      muted, playbackRate, initialSeekSec: session.initialSeekSec,
+      ensureSession: ensureMediaSession, onStatusChange: setPlayerStatus,
+      onMediaError: (reason) => setPlayerError(reason),
+      onEnded: () => { setRangeEnded(true); setActionTip('所选范围播放结束，可继续下一范围或重新定位。'); },
+    });
+    playerHandleRef.current = handle;
+    const updateTime = () => {
+      const point = playbackSecondsToWallTime(session.job.entries ?? [], video.currentTime);
+      const dayStart = Date.parse(timelineRef.current?.from ?? '');
+      if (!point || !Number.isFinite(dayStart)) return;
+      setCurrentDaySec(Math.max(0, (point.timeMs - dayStart) / 1000));
+      setActiveSegmentId(point.recordingId);
+    };
+    video.addEventListener('timeupdate', updateTime);
+    return () => {
+      video.removeEventListener('timeupdate', updateTime);
+      handle.destroy();
+      if (playerHandleRef.current === handle) playerHandleRef.current = null;
+    };
+  }, [playbackSession, executionMode, ensureMediaSession]);
+
+  useEffect(() => { playerHandleRef.current?.setPlaybackRate(playbackRate); }, [playbackRate]);
+  useEffect(() => { playerHandleRef.current?.setMuted(muted); }, [muted]);
+  useEffect(() => () => { exportRequestRef.current?.abort(); }, []);
+
+  const handleSeekDaySeconds = (daySec: number, selectedSegment?: NvrTimelineSegment) => {
+    if (!timeline) return;
+    const dayStart = Date.parse(timeline.from);
+    const requestedMs = dayStart + daySec * 1000;
+    const covered = (timeline.coverage ?? timeline.segments).find((item) => Date.parse(item.endTime) > requestedMs);
+    if (!covered) { setActionTip('这个位置之后没有已封口录像。'); return; }
+    const targetMs = Math.max(requestedMs, Date.parse(covered.startTime));
+    setCurrentDaySec(Math.max(0, (targetMs - dayStart) / 1000));
+    setActionTip(null);
+    setRangeEnded(false);
+    const actual = playbackSession?.job.actualRange;
+    if (actual && targetMs >= Date.parse(actual.from) && targetMs < Date.parse(actual.to) && videoRef.current) {
+      const offset = wallTimeToPlaybackSeconds(playbackSession.job.entries ?? [], targetMs);
+      if (offset !== null) {
+        try { videoRef.current.currentTime = offset; void videoRef.current.play().catch(() => {}); return; } catch { /* Prepare again if the media element is unavailable. */ }
+      }
     }
+    const segment = selectedSegment ?? timeline.segments.find((item) =>
+      Date.parse(item.startTime) <= targetMs && Date.parse(item.endTime) > targetMs);
+    setActiveSegmentId(segment?.id ?? null);
+    setForceRawMp4(false);
+    setPlaybackTarget({ cameraId: selectedCameraId, date: selectedDate, timeMs: targetMs, segment });
+  };
+
+  const dispatchDownload = async (prepared: NvrPrepareDownloadResponse) => {
+    if (!runtimeCtx) return;
+    const dispatched = await dispatchNvrPreparedDownload({ prepared, ctx: runtimeCtx, capabilities });
+    setDownloadNotice({ tone: dispatched.ok ? 'info' : 'error',
+      text: dispatched.ok ? dispatched.message : dispatched.error || dispatched.message,
+      fallbackUrl: dispatched.fallbackBrowserUrl, filename: prepared.filename });
   };
 
   const executeDownload = async (seg: NvrTimelineSegment, mode: NvrDownloadMode) => {
     setDownloadNotice(null);
     if (executionMode === 'demo') {
-      setDownloadNotice({
-        tone: 'ok',
-        text: `演示沙箱：已模拟准备录像 ${seg.id}（${mode === 'compat_aac' ? '兼容有声版 AAC' : '原始录像'}），真实设备将触发当前端流式下载。`,
-      });
+      setDownloadNotice({ tone: 'info', text: '演示沙箱：真实设备将准备文件并交给当前客户端保存。' });
       return;
     }
-    if (!runtimeCtx) {
-      setDownloadNotice({ tone: 'error', text: '未获取到服务端上下文，无法准备下载' });
-      return;
-    }
+    if (!runtimeCtx || preparingDownloadId !== null) return;
     setPreparingDownloadId(seg.id);
     try {
-      const prep = await workbenchApiPost<NvrPrepareDownloadResponse>(
-        runtimeCtx,
-        '/api/recordings/prepare-download',
-        { recordingId: seg.id, mode },
-        // The gateway waits up to 1830 seconds for an AAC export to finish.
-        { timeoutMs: mode === 'compat_aac' ? 1_840_000 : 120_000 },
-      );
-      if (!prep.ok || !prep.data) {
-        setDownloadNotice({ tone: 'error', text: prep.error || '准备录像下载文件失败' });
-        return;
-      }
-      const okSession = await ensureMediaSession(false);
-      if (!okSession) {
-        setDownloadNotice({ tone: 'error', text: '媒体授权已失效，无法启动流式下载' });
-        return;
-      }
-      const dispatched = await dispatchNvrPreparedDownload({
-        prepared: prep.data,
-        ctx: runtimeCtx,
-        capabilities,
-      });
-      setDownloadNotice({
-        tone: dispatched.ok ? 'ok' : 'error',
-        text: dispatched.ok ? dispatched.message : dispatched.error || dispatched.message,
-        fallbackUrl: dispatched.fallbackBrowserUrl,
-        filename: prep.data.filename,
-      });
-    } finally {
-      setPreparingDownloadId(null);
-    }
+      const prep = await workbenchApiPost<NvrPrepareDownloadResponse>(runtimeCtx, '/api/recordings/prepare-download',
+        { recordingId: seg.id, mode }, { timeoutMs: mode === 'compat_aac' ? 1_840_000 : 120_000 });
+      if (!prep.ok || !prep.data) throw new Error(prep.error || '准备录像下载文件失败');
+      if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，无法启动下载');
+      await dispatchDownload(prep.data);
+    } catch (error) {
+      setDownloadNotice({ tone: 'error', text: error instanceof Error ? error.message : '准备下载失败' });
+    } finally { setPreparingDownloadId(null); }
   };
 
   const handleClickSegmentDownload = (seg: NvrTimelineSegment) => {
-    if (isG711AudioCodec(seg.audioCodec)) {
-      setDownloadMode(capabilities.hasFfmpeg ? 'compat_aac' : 'original');
+    if (seg.audioKnown === false || isG711AudioCodec(seg.audioCodec)) {
+      setDownloadMode('original');
       setDownloadChoiceSeg(seg);
-      return;
+    } else void executeDownload(seg, 'original');
+  };
+
+  const exportRange = async () => {
+    if (executionMode === 'demo') { setDownloadNotice({ tone: 'info', text: '演示沙箱：真实设备会按所选范围准备独立导出文件。' }); return; }
+    if (!runtimeCtx || !timeline || exportBusy) return;
+    const offset = timeline.from.match(/(Z|[+-]\d{2}:\d{2})$/)?.[1] ?? 'Z';
+    const zone = timeline.deviceTimeZone || deviceTimeZone;
+    const fromMs = Date.parse(recordingLocalTimeToIso(selectedDate, exportStart, zone, offset) || '');
+    const toMs = Date.parse(recordingLocalTimeToIso(selectedDate, exportEnd, zone, offset) || '');
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs ||
+        fromMs < Date.parse(timeline.from) || toMs > Date.parse(timeline.to)) {
+      setDownloadNotice({ tone: 'error', text: '请选择当天有效的起止时间，结束时间须晚于开始时间。' }); return;
     }
-    void executeDownload(seg, 'original');
+    if (toMs - fromMs > 600_000) {
+      setDownloadNotice({ tone: 'error', text: '单次范围导出最长 10 分钟，请缩小起止范围。大量原片可直接从录像库复制。' }); return;
+    }
+    const request = new AbortController();
+    exportRequestRef.current?.abort();
+    exportRequestRef.current = request;
+    setExportBusy(true);
+    setDownloadNotice({ tone: 'info', text: '正在准备所选范围的导出文件…' });
+    let readyJobId: string | null = null;
+    let downloadCalled = false;
+    try {
+      const result = await prepareNvrRange(runtimeCtx, 'export', { cameraId: selectedCameraId,
+        from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() }, request.signal);
+      readyJobId = result.jobId;
+      if (request.signal.aborted) return;
+      if (!result.download) throw new Error('导出文件未就绪');
+      if (result.actualRange) {
+        setActionTip(`实际导出 ${clock(result.actualRange.from)} – ${clock(result.actualRange.to)}${result.gaps?.length ? '，包含录像空档，文件不填充空白画面' : ''}${hasVisibleOverlap(result) ? '，原片时间戳有重叠，重叠画面已保留' : ''}。`);
+      }
+      if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，请重试下载');
+      if (!request.signal.aborted) { downloadCalled = true; await dispatchDownload(result.download); }
+    } catch (error) {
+      if (!request.signal.aborted) setDownloadNotice({ tone: 'error', text: error instanceof Error ? error.message : '导出失败' });
+    } finally {
+      if (readyJobId && !downloadCalled) {
+        void workbenchApiPost(runtimeCtx, '/api/recordings/cancel-preparation', { jobId: readyJobId }, { timeoutMs: 5000 });
+      }
+      if (exportRequestRef.current === request) { setExportBusy(false); exportRequestRef.current = null; }
+    }
   };
 
   // Calendar grid computation
@@ -415,7 +467,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
 
       {downloadNotice ? (
         <div
-          className={`hg-nvr-banner ${downloadNotice.tone === 'error' ? 'is-error' : 'is-ok'}`}
+          className={`hg-nvr-banner ${downloadNotice.tone === 'error' ? 'is-error' : downloadNotice.tone === 'ok' ? 'is-ok' : 'is-info'}`}
           role={downloadNotice.tone === 'error' ? 'alert' : 'status'}
         >
           <span>{downloadNotice.text}</span>
@@ -455,7 +507,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                   key={cell.dateStr}
                   type="button"
                   className={`hg-nvr-cal-day hg-tabular ${cell.dateStr === selectedDate ? 'is-selected' : ''} ${recordedSet.has(cell.dateStr) ? 'has-recordings' : ''}`}
-                  onClick={() => setSelectedDate(cell.dateStr)}
+                  onClick={() => { dateTouchedRef.current = true; setSelectedDate(cell.dateStr); }}
                   aria-label={`${cell.dateStr}${recordedSet.has(cell.dateStr) ? '（有录像）' : ''}`}
                 >
                   <span>{cell.dayNum}</span>
@@ -466,7 +518,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
               ),
             )}
           </div>
-          <p className="hg-field-hint">圆点表示当天有录像。日历和时间轴按 NAS 当地日期，片段起止时间按本机时区显示。</p>
+          <p className="hg-field-hint">圆点表示当天有录像。日期和时间按 NAS 时区显示；选择时间后开始回放，刷新不会打断当前播放。</p>
         </aside>
 
         {/* Player & Timeline Column */}
@@ -477,21 +529,21 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                 <strong className="hg-tabular">{selectedDate} 录像回放</strong>
                 {activeSegment ? (
                   <span className="hg-dm-status-pill hg-pill-neutral hg-tabular">
-                    {formatClockTime(activeSegment.startTime)} – {formatClockTime(activeSegment.endTime)} ·{' '}
-                    {formatAudioCodecLabel(activeSegment.audioCodec)}
+                    {clock(activeSegment.startTime)} – {clock(activeSegment.endTime)} ·{' '}
+                    {audioLabel(activeSegment)}
                   </span>
                 ) : null}
               </div>
-              {executionMode === 'live' && activeSegment ? (
+              {executionMode === 'live' && playbackTarget ? (
                 <span className="hg-field-hint">
-                  {playerStatus === 'connecting' ? '正在加载片段…' : playerStatus === 'playing' ? '播放中' : ''}
+                  {preparingPlayback || (playerStatus === 'connecting' ? '正在加载所选范围…' : playerStatus === 'playing' ? '播放中' : '')}
                 </span>
               ) : null}
             </div>
 
             <div className="hg-nvr-stage-box">
               {executionMode === 'live' ? (
-                activeSegment ? (
+                playbackTarget ? (
                   <video
                     ref={videoRef}
                     className="hg-nvr-video"
@@ -502,7 +554,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                 ) : (
                   <div className="hg-nvr-demo-canvas">
                     <HyperGlassIcon name="calendar" size={36} />
-                    <span>{loadingTimeline ? '正在查询录像清单…' : '当日暂无已封口录像片段'}</span>
+                    <span>{loadingTimeline ? '正在查询录像清单…' : timeline?.segments.length ? '选择时间轴或录像，开始回放' : '当日暂无已封口录像'}</span>
                   </div>
                 )
               ) : (
@@ -510,12 +562,12 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                   <HyperGlassIcon name="camera-video" size={40} />
                   <strong>
                     {activeSegment
-                      ? `${selectedDate} ${formatClockTime(activeSegment.startTime)} 录像回放（沙箱）`
-                      : '当日暂无录像'}
+                      ? `${selectedDate} ${clock(activeSegment.startTime)} 录像回放（沙箱）`
+                      : timeline?.segments.length ? '选择录像开始回放（沙箱）' : '当日暂无录像'}
                   </strong>
                   {activeSegment ? (
                     <span>
-                      {activeSegment.videoCodec.toUpperCase()} · {formatAudioCodecLabel(activeSegment.audioCodec)} ·{' '}
+                      {activeSegment.videoCodec.toUpperCase()} · {audioLabel(activeSegment)} ·{' '}
                       {formatStorageCapacity(activeSegment.fileSize)}
                     </span>
                   ) : null}
@@ -528,11 +580,15 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
             {playerError ? (
               <div className="hg-nvr-banner is-error" role="alert">
                 <span>{playerError}</span>
-                {activeSegment && !forceRawMp4 && activeSegment.aacHlsUrl ? (
+                {activeSegment && !forceRawMp4 ? (
                   <button
                     type="button"
                     className="hg-btn hg-btn-sm"
-                    onClick={() => setForceRawMp4(true)}
+                    onClick={() => {
+                      setPlaybackTarget({ cameraId: selectedCameraId, date: selectedDate,
+                        timeMs: Date.parse(activeSegment.startTime), segment: activeSegment });
+                      setForceRawMp4(true);
+                    }}
                   >
                     改用无转码原片播放
                   </button>
@@ -541,6 +597,30 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
             ) : null}
 
             {actionTip ? <div className="hg-nvr-banner is-info">{actionTip}</div> : null}
+            {preparingPlayback ? <div className="hg-nvr-banner is-info" role="status"><HyperGlassIcon name="refresh" size={14} className="hg-spin" /> {preparingPlayback}</div> : null}
+            {playerError && playbackTarget ? <button type="button" className="hg-btn hg-btn-sm" onClick={() => setPlaybackTarget({ ...playbackTarget })}>重试所选范围</button> : null}
+            {rangeEnded && playbackSession?.job.actualRange && timeline ? (
+              <button type="button" className="hg-btn hg-btn-sm" onClick={() => handleSeekDaySeconds((Date.parse(playbackSession.job.actualRange!.to) - Date.parse(timeline.from)) / 1000)}>继续下一范围</button>
+            ) : null}
+
+            <div className="hg-nvr-controls-group">
+              <span className="hg-field-hint">单次回放范围</span>
+              {([60, 120, 300] as const).map((seconds) => (
+                <button key={seconds} type="button" className={`hg-btn hg-btn-sm ${playbackWindowSec === seconds ? 'hg-btn-primary' : ''}`}
+                  onClick={() => {
+                    if (seconds === playbackWindowSec) return;
+                    setPlaybackWindowSec(seconds);
+                    setForceRawMp4(false);
+                    const point = playbackSession && videoRef.current
+                      ? playbackSecondsToWallTime(playbackSession.job.entries ?? [], videoRef.current.currentTime) : null;
+                    if (point) setPlaybackTarget({ cameraId: selectedCameraId, date: selectedDate, timeMs: point.timeMs,
+                      segment: timeline?.segments.find((segment) => segment.id === point.recordingId) });
+                  }}>
+                  {seconds / 60} 分钟
+                </button>
+              ))}
+              <span className="hg-field-hint">准备超出容量时可缩短范围。</span>
+            </div>
 
             <NvrTimelineBar
               dateStr={selectedDate}
@@ -555,7 +635,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
-                  disabled={!activeSegment}
+                  disabled={executionMode === 'live' ? !playbackSession : !activeSegment}
                   onClick={() => setMuted((m) => !m)}
                 >
                   <HyperGlassIcon name={muted ? 'volume-off' : 'volume-on'} size={15} />
@@ -576,7 +656,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
-                  disabled={!activeSegment}
+                  disabled={executionMode === 'live' ? !playbackSession : !activeSegment}
                   onClick={() => {
                     if (executionMode === 'demo') {
                       setActionTip('演示沙箱：已模拟保存当前回放画面截图');
@@ -592,7 +672,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
-                  disabled={!activeSegment}
+                  disabled={executionMode === 'live' ? !playbackSession : !activeSegment}
                   onClick={() => {
                     const el = stageRef.current;
                     if (!el) return;
@@ -612,10 +692,21 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
             </div>
           </div>
 
+          <section className="hg-dm-panel">
+            <h3 className="hg-dm-panel-title">按时间范围导出</h3>
+            <p className="hg-field-hint">{selectedDate} · NAS 当地时间，单次最长 10 分钟。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
+            <div className="hg-nvr-controls-group">
+              <label>开始 <input className="hg-text-input hg-tabular" type="time" step="1" value={exportStart} disabled={exportBusy} onChange={(event) => setExportStart(event.target.value)} /></label>
+              <label>结束 <input className="hg-text-input hg-tabular" type="time" step="1" value={exportEnd} disabled={exportBusy} onChange={(event) => setExportEnd(event.target.value)} /></label>
+              <button type="button" className="hg-btn hg-btn-sm" disabled={!timeline || exportBusy} onClick={() => void exportRange()}>{exportBusy ? '正在准备导出…' : '准备并下载'}</button>
+              {exportBusy ? <button type="button" className="hg-btn hg-btn-sm" onClick={() => { exportRequestRef.current?.abort(); setDownloadNotice({ tone: 'info', text: '已取消等待导出。' }); }}>取消</button> : null}
+            </div>
+          </section>
+
           {/* Segment List */}
           <section className="hg-dm-panel">
             <div className="hg-dm-panel-head">
-              <h3 className="hg-dm-panel-title">当日录像片段清单（{timeline?.segments.length ?? 0} 段）</h3>
+              <h3 className="hg-dm-panel-title">当日原片（已载入 {timeline?.segments.length ?? 0} / {timeline?.totalRecordings ?? timeline?.segments.length ?? 0} 份）</h3>
             </div>
             {!timeline?.segments.length ? (
               <p className="hg-field-hint">当天没有已封口的录像文件。</p>
@@ -630,11 +721,11 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                     >
                       <div className="hg-nvr-segment-meta hg-tabular">
                         <strong>
-                          {formatClockTime(seg.startTime)} – {formatClockTime(seg.endTime)}
+                          {clock(seg.startTime)} – {clock(seg.endTime)}
                         </strong>
                         <span className="hg-field-hint">
-                          时长 {formatDurationHms(seg.durationSec)} · {seg.videoCodec.toUpperCase()} ·{' '}
-                          {formatAudioCodecLabel(seg.audioCodec)} · {formatStorageCapacity(seg.fileSize)}
+                          {seg.displayName ? `${seg.displayName} · ` : ''}时长 {formatDurationHms(seg.durationSec)} · {seg.videoCodec.toUpperCase()} ·{' '}
+                          {audioLabel(seg)} · {formatStorageCapacity(seg.fileSize)}
                         </span>
                       </div>
                       <div className="hg-nvr-controls-group">
@@ -642,9 +733,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
                           type="button"
                           className={`hg-btn hg-btn-sm ${seg.id === activeSegmentId ? 'hg-btn-primary' : ''}`}
                           onClick={() => {
-                            setForceRawMp4(false);
-                            setSeekOffsetSec(0);
-                            setActiveSegmentId(seg.id);
+                            if (timeline) handleSeekDaySeconds(Math.max(0, (Date.parse(seg.startTime) - Date.parse(timeline.from)) / 1000), seg);
                           }}
                         >
                           播放
@@ -666,20 +755,13 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
               </div>
             )}
 
-            {preparingDownloadId ? (
-              <ProgressBar
-                ariaLabel="正在准备下载录像文件"
-                showHeader
-                model={{
-                  kind: 'task',
-                  fillPercent: 60,
-                  tone: 'primary',
-                  valueLabel: '处理中…',
-                  statusLabel: '正在准备下载文件（G.711 转封装 AAC 需等待转码完成，请勿关闭页面）',
-                  captionLabel: null,
-                }}
-              />
+            {timeline?.hasMore ? (
+              <button type="button" className="hg-btn hg-btn-sm" disabled={loadingMore || loadingTimeline} onClick={() => void loadMore()}>
+                {loadingMore ? '加载中…' : '加载更多原片'}
+              </button>
             ) : null}
+            {preparingDownloadId ? <p className="hg-field-hint" role="status">正在准备下载文件；音频兼容处理完成后才会提交下载。</p> : null}
+
           </section>
         </div>
       </div>
@@ -689,7 +771,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
         isOpen={Boolean(downloadChoiceSeg)}
         modalId="nvr-download-choice-modal"
         title="选择录像下载格式"
-        subtitle="该录像采用摄像机原始 G.711 音轨，部分手机相册或桌面播放器不支持直接播放原音"
+        subtitle={downloadChoiceSeg?.audioKnown === false ? "原片音轨尚未解析。可以直接保存原片，也可准备 AAC 兼容版。" : "该录像采用 G.711 音轨，部分播放器不支持直接播放原音。"}
         onClose={() => setDownloadChoiceSeg(null)}
         footer={
           <div className="hg-nvr-modal-footer-right">
@@ -720,10 +802,10 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
             disabled={!capabilities.hasFfmpeg}
             onClick={() => setDownloadMode('compat_aac')}
           >
-            <strong>兼容有声版（转 AAC · 推荐）</strong>
+            <strong>兼容有声版（转 AAC）</strong>
             <span>
               {capabilities.hasFfmpeg
-                ? '保留原画质仅将音轨转为 AAC，确保手机、Windows 播放器正常有声。'
+                ? '保留原画质，仅将音轨转为常用的 AAC 格式；准备完成后再下载。'
                 : '当前宿主机未检测到 FFmpeg，暂无法转码 AAC。'}
             </span>
           </button>

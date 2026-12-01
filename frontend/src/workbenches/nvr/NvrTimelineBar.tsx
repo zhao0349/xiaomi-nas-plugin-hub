@@ -1,7 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   formatClockTime,
-  formatDurationHms,
   type NvrTimelinePayload,
 } from '../../lib/nvrState';
 
@@ -13,8 +12,6 @@ export interface NvrTimelineBarProps {
   onSeekSeconds: (daySeconds: number) => void;
 }
 
-const TOTAL_DAY_SECONDS = 86400;
-
 export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
   dateStr,
   timeline,
@@ -23,18 +20,23 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
   onSeekSeconds,
 }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const pointerIdRef = useRef<number | null>(null);
+  const totalDaySeconds = useMemo(() => {
+    const duration = timeline ? (Date.parse(timeline.to) - Date.parse(timeline.from)) / 1000 : 86400;
+    return Number.isFinite(duration) && duration > 0 ? duration : 86400;
+  }, [timeline?.from, timeline?.to]);
   const [zoom, setZoom] = useState<1 | 2 | 6>(1);
   const [windowStartSec, setWindowStartSec] = useState<number>(0);
   const [hoverSec, setHoverSec] = useState<number | null>(null);
   const [dragging, setDragging] = useState<boolean>(false);
 
-  const windowSpanSec = TOTAL_DAY_SECONDS / zoom;
+  const windowSpanSec = totalDaySeconds / zoom;
   const clampedWindowStart = useMemo(() => {
     if (zoom === 1) {
       return 0;
     }
-    return Math.max(0, Math.min(TOTAL_DAY_SECONDS - windowSpanSec, windowStartSec));
-  }, [zoom, windowSpanSec, windowStartSec]);
+    return Math.max(0, Math.min(totalDaySeconds - windowSpanSec, windowStartSec));
+  }, [zoom, windowSpanSec, windowStartSec, totalDaySeconds]);
   const windowEndSec = clampedWindowStart + windowSpanSec;
 
   const dayStartMs = useMemo(() => {
@@ -51,16 +53,24 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
     return new Date().setHours(0, 0, 0, 0);
   }, [dateStr, timeline?.from]);
 
+  const dayClock = (seconds: number) => {
+    const instant = dayStartMs + seconds * 1000;
+    if (timeline?.deviceTimeZone) return formatClockTime(new Date(instant).toISOString(), timeline.deviceTimeZone);
+    const offset = timeline?.from.match(/([+-])(\d{2}):(\d{2})$/);
+    const offsetMs = offset ? (offset[1] === '+' ? 1 : -1) * (+offset[2] * 60 + +offset[3]) * 60_000 : 0;
+    return formatClockTime(new Date(instant + offsetMs).toISOString());
+  };
+
   const handleZoomChange = (nextZoom: 1 | 2 | 6) => {
     setZoom(nextZoom);
     if (nextZoom === 1) {
       setWindowStartSec(0);
       return;
     }
-    const nextSpan = TOTAL_DAY_SECONDS / nextZoom;
+    const nextSpan = totalDaySeconds / nextZoom;
     const centered = Math.max(
       0,
-      Math.min(TOTAL_DAY_SECONDS - nextSpan, currentDaySec - nextSpan / 2),
+      Math.min(totalDaySeconds - nextSpan, currentDaySec - nextSpan / 2),
     );
     setWindowStartSec(centered);
   };
@@ -68,7 +78,7 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
   const panWindow = (direction: -1 | 1) => {
     const step = windowSpanSec * 0.5 * direction;
     setWindowStartSec((prev) =>
-      Math.max(0, Math.min(TOTAL_DAY_SECONDS - windowSpanSec, prev + step)),
+      Math.max(0, Math.min(totalDaySeconds - windowSpanSec, prev + step)),
     );
   };
 
@@ -90,32 +100,35 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
     if (sec === null) {
       return;
     }
+    if (pointerIdRef.current !== null) return;
+    pointerIdRef.current = e.pointerId;
     setDragging(true);
     setHoverSec(sec);
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    onSeekSeconds(sec);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (pointerIdRef.current !== null && pointerIdRef.current !== e.pointerId) return;
     const sec = pointerEventToDaySeconds(e.clientX);
     if (sec === null) {
       return;
     }
     setHoverSec(sec);
-    if (dragging) {
-      onSeekSeconds(sec);
-    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragging) {
-      setDragging(false);
-      e.currentTarget.releasePointerCapture?.(e.pointerId);
-    }
+    if (pointerIdRef.current !== e.pointerId) return;
+    pointerIdRef.current = null;
+    setDragging(false);
+    const sec = pointerEventToDaySeconds(e.clientX);
+    e.currentTarget.releasePointerCapture?.(e.pointerId);
+    if (sec !== null) onSeekSeconds(sec);
   };
 
   const segmentBars = useMemo(() => {
-    const segs = timeline?.segments ?? [];
+    const segs = timeline?.coverage
+      ? timeline.coverage.map((item, index) => ({ ...item, id: `coverage-${index}` }))
+      : timeline?.segments ?? [];
     const list: Array<{
       id: string;
       leftPct: number;
@@ -143,15 +156,16 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
         leftPct,
         widthPct,
         active: seg.id === activeSegmentId,
-        label: `${formatClockTime(seg.startTime)} - ${formatClockTime(seg.endTime)}`,
+        label: `${formatClockTime(seg.startTime, timeline?.deviceTimeZone)} - ${formatClockTime(seg.endTime, timeline?.deviceTimeZone)}`,
       });
     }
     return list;
-  }, [timeline?.segments, dayStartMs, clampedWindowStart, windowEndSec, windowSpanSec, activeSegmentId]);
+  }, [timeline?.segments, timeline?.coverage, timeline?.deviceTimeZone, dayStartMs, clampedWindowStart, windowEndSec, windowSpanSec, activeSegmentId]);
 
   const playheadPct =
-    currentDaySec >= clampedWindowStart && currentDaySec <= windowEndSec
-      ? ((currentDaySec - clampedWindowStart) / windowSpanSec) * 100
+    (dragging ? hoverSec ?? currentDaySec : currentDaySec) >= clampedWindowStart &&
+      (dragging ? hoverSec ?? currentDaySec : currentDaySec) <= windowEndSec
+      ? (((dragging ? hoverSec ?? currentDaySec : currentDaySec) - clampedWindowStart) / windowSpanSec) * 100
       : null;
 
   const hoverPct =
@@ -165,19 +179,19 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
       const sec = Math.round(clampedWindowStart + (windowSpanSec * i) / 4);
       out.push({
         pct: i * 25,
-        label: formatDurationHms(sec).slice(0, 5),
+        label: sec === totalDaySeconds ? '次日' : dayClock(sec).slice(0, 5),
       });
     }
     return out;
-  }, [clampedWindowStart, windowSpanSec]);
+  }, [clampedWindowStart, windowSpanSec, dayStartMs, timeline?.deviceTimeZone, timeline?.from, totalDaySeconds]);
 
   return (
     <div className="hg-nvr-timeline-wrap" data-testid="nvr-timeline-bar">
       <div className="hg-nvr-timeline-head">
         <div className="hg-nvr-timeline-clock hg-tabular">
-          当前时刻：{formatDurationHms(currentDaySec)}
+          当前时刻：{dayClock(currentDaySec)}
           {hoverSec !== null ? (
-            <span className="hg-nvr-timeline-hover"> · 指针 {formatDurationHms(hoverSec)}</span>
+            <span className="hg-nvr-timeline-hover"> · 指针 {dayClock(hoverSec)}</span>
           ) : null}
         </div>
         <div className="hg-nvr-timeline-zoom-row">
@@ -196,7 +210,7 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
                 type="button"
                 className="hg-btn hg-btn-sm"
                 onClick={() => panWindow(1)}
-                disabled={windowEndSec >= TOTAL_DAY_SECONDS}
+                disabled={windowEndSec >= totalDaySeconds}
                 aria-label="时间轴右移"
               >
                 ▶
@@ -221,22 +235,25 @@ export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
         ref={trackRef}
         role="slider"
         tabIndex={0}
-        aria-label="24 小时录像时间轴"
+        aria-label="当日录像时间轴"
         aria-valuemin={0}
-        aria-valuemax={TOTAL_DAY_SECONDS}
-        aria-valuenow={Math.round(currentDaySec)}
+        aria-valuemax={totalDaySeconds}
+        aria-valuenow={Math.round(dragging ? hoverSec ?? currentDaySec : currentDaySec)}
+        aria-valuetext={dayClock(dragging ? hoverSec ?? currentDaySec : currentDaySec)}
         className="hg-nvr-timeline-track"
+        style={{ touchAction: 'none' }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={() => { pointerIdRef.current = null; setDragging(false); setHoverSec(null); }}
+        onLostPointerCapture={() => { pointerIdRef.current = null; setDragging(false); }}
         onPointerLeave={() => {
-          setHoverSec(null);
-          setDragging(false);
+          if (pointerIdRef.current === null) setHoverSec(null);
         }}
         onKeyDown={(e) => {
           if (e.key === 'ArrowRight') {
             e.preventDefault();
-            onSeekSeconds(Math.min(TOTAL_DAY_SECONDS, currentDaySec + 30));
+            onSeekSeconds(Math.min(totalDaySeconds, currentDaySec + 30));
           } else if (e.key === 'ArrowLeft') {
             e.preventDefault();
             onSeekSeconds(Math.max(0, currentDaySec - 30));

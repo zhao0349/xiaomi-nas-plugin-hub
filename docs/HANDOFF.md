@@ -13,7 +13,7 @@
 
 ## 2. 正在推进的任务
 
-- [ ] **摄像头录像实机验收**：工作台和 RTSP 录像服务已接入。待机主授权后，在 RP05 验证真实摄像头录像、官方客户端回放与下载，以及重启后继续录像。接口和运行前提见 [NVR_API_CONTRACT.md](NVR_API_CONTRACT.md)。
+- [ ] **摄像头录像增量验收**：纯索引历史查询、友好原片归档补丁、有限范围连续回放与准备/导出任务已接入。沿用2026-11-30 Phase 0的ARM64录制、官方蜂窝媒体和宿主下载证据，不重做通用探针。待获准候选环境验证新档案、实际MSE连续声画、正式目录蜂窝保存、续签/网络恢复；默认仍为30秒。云端无可用Chromium且标准下载受阻，未宣称本轮浏览器连续声画通过。具体接续见 [NVR_LOCAL_ACCEPTANCE.md](NVR_LOCAL_ACCEPTANCE.md)，接口见 [NVR_API_CONTRACT.md](NVR_API_CONTRACT.md)。
 - [ ] **Windows 伴侣正式发行（机主操作）**：使用机主离线持有的长期 ECDSA P-256 发行私钥对便携包签名，发布 GitHub Release 并固定公钥指纹，向 NAS 提供正式签名的 `companion-release.json`（此前实测便携包使用的是 CI 临时密钥）。
 
 ## 3. 下一步行动

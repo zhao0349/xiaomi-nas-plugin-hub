@@ -1,0 +1,84 @@
+# Managed MiBee source build
+
+The NVR adapter uses MiBee NVR `v0.15.0-hub.1`, built from the official source
+commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
+The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
+code. The original upstream release binary does not contain these changes and
+cannot satisfy this adapter's binary pin.
+
+Official source:
+
+- <https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf>
+- <https://github.com/Mi-Bee-Studio/MiBeeNvr/archive/5a6ed9679648d7f9655ddfea55693def9175ebaf.tar.gz>
+
+## Reproduce the executable
+
+Install official Go **1.26.2**, Python 3.11 or later, and Git on the development
+machine. Run from this repository, or from a release's `runtime/licenses/source`
+directory, which carries the same patch, build script and pin:
+
+```sh
+python3 scripts/build_nvr_engine.py --go /path/to/go1.26.2/bin/go --output /tmp/mibee-nvr-arm64 --test
+```
+
+The script fetches the exact official commit, verifies the patch hash, applies
+the patch, verifies Go module checksums, runs the six archive regression tests
+on the development host and cross-compiles Linux ARM64. It verifies the result
+against `adapters/nvr/spec.json` before publishing it. It never connects to a NAS.
+`--source-dir /path/to/MiBeeNvr` reuses Git objects while still exporting the
+pristine pinned commit; it does not include local changes from that checkout.
+`--arch amd64` produces a development executable from the same source for media
+integration tests; it is not the ARM64 release artifact and does not use its hash.
+
+The source build deliberately uses MiBee's managed API/recorder process and its
+source-tracked static assets. It does not build the upstream web application;
+the Hub adapter ships its own complete frontend. CGO is disabled. `-trimpath`,
+`-buildvcs=false`, explicit target architecture and the pinned Go version remove
+build-directory and local Git-state differences from the executable.
+The managed supervisor explicitly sets MiBee's `NVR_ALLOW_EMPTY_UI=1` for this
+marked build; without that opt-in, upstream intentionally rejects an empty UI.
+The pinned upstream `internal/app/run.go` already imports `time/tzdata`, and that
+package is in the executable's dependency graph. Go therefore embeds its IANA
+timezone database and can honor the configured NAS timezone even without a
+matching system zoneinfo file. Python's timezone handling is configured separately;
+it does not inherit the database embedded in the Go executable.
+
+Catalog builds invoke this recipe by default. `NVR_GO_BINARY` selects the exact
+Go executable. A hash-verified cached ARM64 artifact may be reused. Alternatively
+`--mibee-nvr-bin /tmp/mibee-nvr-arm64` supplies the already-built pinned result.
+After hash verification, packaging adds `bin/mibee-nvr.capabilities.json` and the
+source reproduction materials. A binary without the capability marker uses the
+old archive format and is never reported as supporting human-readable originals.
+The offline `--allow-missing-mibee-nvr` option remains a contract-test option,
+not a deployable NVR release.
+
+## Changes and boundaries
+
+- New originals use `01-门口/YYYY-MM-DD/HH时/` and names such as
+  `2026-12-01_14-04-01至14-04-30_01-门口_UTC+0800.mp4`.
+  Channel numbers stay stable; renamed camera directories remain registered
+  aliases. Old archives are read in place and are not renamed in bulk.
+- The first video sample selects the date/hour directory. The final timestamp is
+  the start time plus the encoded video track duration; audio time and slow
+  close/fsync time are not added. Cross-day and offset-change names remain
+  unambiguous, and same-second collisions receive `_02`, `_03`, etc.
+- Closed originals are published within the same directory without a second
+  copy. Linux uses `renameat2(RENAME_NOREPLACE)`; its fallback atomically creates
+  a hard link and removes the temporary name. If neither operation is supported,
+  publication fails and never substitutes a copy or overwrites an existing file.
+- Segment targets follow the NAS's local wall clock and cut on the first eligible
+  keyframe. A delayed keyframe or reconnect does not shift all later targets.
+  A connection is never restarted just to align a boundary. The adapter retains
+  **30 seconds** as the default; 2-minute/5-minute settings require later hardware
+  acceptance because MP4 sample metadata and close latency still need measurement.
+- New path aliases work with listing, original-path retention and startup orphan
+  recovery. Recovery traverses known legacy/new date buckets only for opted-in
+  archives, ignores symbolic links and unregistered user trees, and never runs
+  as part of a history browsing request. Missing database rows in managed
+  archives use an in-process MP4 header parser to recover H.264/H.265, duration
+  and sample count. Indexed originals are skipped before stat or media parsing.
+  The patch does not repair incomplete MP4 temporary files after power loss.
+
+The remote regressions establish file lifecycle, collision safety, directory
+mapping and recorder behavior. They do not establish RP05 disk noise, memory
+headroom, long-run recording stability or official mobile-app compatibility.

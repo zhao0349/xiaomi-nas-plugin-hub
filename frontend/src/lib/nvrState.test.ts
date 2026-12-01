@@ -7,6 +7,10 @@ import {
   createDemoNvrState,
   createDemoTimeline,
   findNextSegmentAfter,
+  formatClockTime,
+  recordingLocalTimeToIso,
+  playbackSecondsToWallTime,
+  wallTimeToPlaybackSeconds,
   findSegmentAtDaySeconds,
   resolveLiveStreamPlan,
   resolveNvrMediaUrl,
@@ -28,7 +32,8 @@ import {
   extractWebdavAliasRoot,
   joinAliasRootAndFileServicePath,
 } from './nvrDownloadBridge';
-import { NvrMediaSessionManager } from './nvrPlayer';
+import { NvrMediaSessionManager, attachNvrVideoPlayer } from './nvrPlayer';
+import { prepareNvrRange } from './nvrPreparation';
 
 function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
   const demo = createDemoNvrState().cameras[0];
@@ -357,6 +362,7 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
     win: androidEnv,
   });
   assert.equal(androidRes.ok, true);
+  assert.equal(androidRes.state, 'acknowledged');
   assert.equal(androidRes.dispatchedVia, 'android_normal_download');
   assert.deepEqual(androidCalls, [{ name: 'normal_download', data: { pathList: [prepared.fileServicePath] } }]);
 
@@ -388,6 +394,7 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
       })) as typeof fetch,
   });
   assert.equal(winRes.ok, true);
+  assert.equal(winRes.state, 'called');
   assert.equal(winRes.dispatchedVia, 'windows_micro_app');
   assert.equal((dispatched[0] as { params: { spath: Array<{ sPath: string }> } }).params.spath[0].sPath, '/dav/sata0/pool0/data/CameraRecordings/cam-1/clip.mp4');
 
@@ -463,4 +470,114 @@ test('NvrMediaSessionManager caches, deduplicates, and renews 60s before expiry'
   currentNowMs += 50_000;
   await mgr.ensureSession(ctx);
   assert.equal(calls, 2);
+});
+
+
+test('range playback follows real wall time across physical files and gaps', () => {
+  const entries = [
+    { recordingId: 'first', startTime: '2026-12-01T10:00:00+08:00', endTime: '2026-12-01T10:00:30+08:00', mediaStartSec: 0, mediaEndSec: 30 },
+    { recordingId: 'second', startTime: '2026-12-01T10:00:30+08:00', endTime: '2026-12-01T10:01:00+08:00', mediaStartSec: 30, mediaEndSec: 60 },
+    { recordingId: 'after-gap', startTime: '2026-12-01T10:02:00+08:00', endTime: '2026-12-01T10:02:30+08:00', mediaStartSec: 60, mediaEndSec: 90 },
+  ];
+  assert.deepEqual(playbackSecondsToWallTime(entries, 30), { recordingId: 'second', timeMs: Date.parse(entries[1].startTime) });
+  assert.deepEqual(playbackSecondsToWallTime(entries, 65), { recordingId: 'after-gap', timeMs: Date.parse('2026-12-01T10:02:05+08:00') });
+  assert.equal(wallTimeToPlaybackSeconds(entries, Date.parse('2026-12-01T10:01:20+08:00')), 60);
+  assert.equal(wallTimeToPlaybackSeconds(entries, Date.parse('2026-12-01T10:02:05+08:00')), 65);
+  assert.equal(wallTimeToPlaybackSeconds(entries, Date.parse(entries[2].endTime)), null);
+});
+
+test('recording clocks and exports use the NAS timezone instead of the phone timezone', () => {
+  assert.equal(formatClockTime('2026-12-01T14:04:01+08:00'), '14:04:01');
+  assert.equal(formatClockTime('2026-12-01T06:04:01Z', 'Asia/Shanghai'), '14:04:01');
+  assert.equal(recordingLocalTimeToIso('2026-12-01', '14:04:01', 'Asia/Shanghai'), '2026-12-01T06:04:01.000Z');
+  assert.equal(recordingLocalTimeToIso('2026-12-01', '14:04', null, '+08:00'), '2026-12-01T06:04:00.000Z');
+  assert.equal(recordingLocalTimeToIso('2026-02-30', '10:00', 'Asia/Shanghai'), null);
+  assert.equal(recordingLocalTimeToIso('2026-03-08', '02:30', 'America/New_York'), null);
+});
+
+test('Android callback timeout reports an unconfirmed call without dispatching a second download', async () => {
+  let calls = 0;
+  const result = await dispatchNvrPreparedDownload({
+    prepared: { fileServicePath: '/pool0/data/CameraRecordings/clip.mp4', filename: 'clip.mp4', size: 100,
+      mtime: 1, mimeType: 'video/mp4', browserDownloadUrl: 'media/recordings/clip/file?download=1' },
+    ctx: { basePath: '/apps/nvr' },
+    win: { hs_callHandler() { calls += 1; } },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.state, 'called');
+  assert.equal(result.dispatchedVia, 'android_normal_download');
+  assert.match(result.message, /尚未收到确认/);
+  assert.doesNotMatch(result.message, /下载成功|已提交至/);
+});
+
+test('media sessions cannot carry a stale grant across a changed host or parent session', async () => {
+  const resolvers: Array<(value: { ok: boolean; data: { expiresAt: number; ttlSec: number; mediaBasePath: string }; error: null }) => void> = [];
+  const mgr = new NvrMediaSessionManager({ nowMs: () => 1000,
+    requestSession: async () => new Promise((resolve) => resolvers.push(resolve)),
+  });
+  const ctx = { pluginId: 'nvr' as const, basePath: '/apps/nvr', marketPath: '/', sessionToken: 'old',
+    csrfToken: 'c', sessionHeaderName: 'X-Nvr-Session', assetBase: 'https://first.example/' };
+  const old = mgr.ensureSession(ctx);
+  const next = mgr.ensureSession({ ...ctx, sessionToken: 'new', assetBase: 'https://second.example/' });
+  resolvers[0]({ ok: true, data: { expiresAt: 601, ttlSec: 600, mediaBasePath: '/old/' }, error: null });
+  assert.equal((await old).ok, false);
+  resolvers[1]({ ok: true, data: { expiresAt: 601, ttlSec: 600, mediaBasePath: '/new/' }, error: null });
+  assert.equal((await next).ok, true);
+  assert.equal(mgr.currentSession?.mediaBasePath, '/new/');
+});
+
+test('MP4 metadata reloads do not reset playback position or chosen speed', async () => {
+  class FakeVideo extends EventTarget {
+    currentTime = 0; playbackRate = 1; muted = false; playsInline = false; paused = false; ended = false; src = '';
+    load() {} pause() { this.paused = true; } play() { this.paused = false; return Promise.resolve(); }
+    removeAttribute() { this.src = ''; }
+  }
+  const video = new FakeVideo();
+  const handle = attachNvrVideoPlayer({ video: video as unknown as HTMLVideoElement, kind: 'mp4',
+    sourceUrl: '/file.mp4', isLive: false, muted: false, initialSeekSec: 12, playbackRate: 1,
+    ensureSession: async () => true });
+  video.dispatchEvent(new Event('loadedmetadata'));
+  assert.equal(video.currentTime, 12);
+  handle.setPlaybackRate(2);
+  video.currentTime = 45;
+  video.dispatchEvent(new Event('loadedmetadata'));
+  assert.equal(video.currentTime, 45);
+  assert.equal(video.playbackRate, 2);
+  video.dispatchEvent(new Event('error'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  video.currentTime = 0;
+  video.dispatchEvent(new Event('loadedmetadata'));
+  assert.equal(video.currentTime, 45);
+  assert.equal(video.playbackRate, 2);
+  video.dispatchEvent(new Event('playing'));
+  video.pause();
+  video.dispatchEvent(new Event('error'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(video.paused, true, 'renewing media authorization must not unpause the user');
+  handle.destroy();
+});
+
+test('range preparation releases a cancelled subscription and reports the backend failure message', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  const controller = new AbortController();
+  const ctx = { pluginId: 'nvr' as const, basePath: '/apps/nvr', marketPath: '/', sessionToken: 'fixture',
+    csrfToken: 'fixture', sessionHeaderName: 'X-Nvr-Session' };
+  let failed = false;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    calls.push(url);
+    return new Response(JSON.stringify({ ok: true, jobId: 'owned-subscription',
+      state: failed ? 'failed' : 'queued', error: failed ? { code: 'NVR_RANGE_TOO_LARGE', message: '请选择更短的录像范围' } : null }),
+    { headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const body = { cameraId: 'cam1', from: '2026-12-01T00:00:00Z', to: '2026-12-01T00:05:00Z' };
+    await assert.rejects(prepareNvrRange(ctx, 'playback', body, controller.signal, () => controller.abort()),
+      { name: 'AbortError' });
+    assert.deepEqual(calls, ['/apps/nvr/api/recordings/prepare-playback', '/apps/nvr/api/recordings/cancel-preparation']);
+    failed = true;
+    await assert.rejects(prepareNvrRange(ctx, 'export', body, new AbortController().signal), /请选择更短的录像范围/);
+    assert.equal(calls.filter((path) => path.endsWith('/cancel-preparation')).length, 2);
+  } finally { globalThis.fetch = originalFetch; }
 });

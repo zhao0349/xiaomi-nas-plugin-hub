@@ -1,0 +1,99 @@
+{
+  "date": "2026-12-01",
+  "baseCommit": "951569c8fc328c4fa810205c2fd42bd009742174",
+  "scope": "Cloud implementation verification; no real NAS deployment or modification",
+  "checks": [
+    {
+      "name": "affected Python behavior and native entry",
+      "result": "PASS",
+      "tests": 43,
+      "command": "python3 -m unittest tests.test_nvr_media tests.test_nvr_backend tests.test_nvr_preparations tests.test_nvr_engine tests.test_native_entry tests.test_hub_installer.HubInstallerTest.test_nvr_build_rejects_wrong_engine_even_with_offline_option -q",
+      "observed": "Metadata-only 2880-file day queries, pagination, registered directories, fixed-offset calendar behavior without Python tzdata, auth routes, real per-period video/audio decoding, real multi-source MP4 export and Range bytes, cancellation, queue bounds, cache leases/eviction recovery, external output size limit, source retention independence and native query forwarding"
+    },
+    {
+      "name": "headless source-build process contract",
+      "result": "PASS",
+      "tests": 11,
+      "overlapsPreviousCount": true,
+      "observed": "Engine tests rerun after actual binary startup exposed the required NVR_ALLOW_EMPTY_UI=1 setting; marked managed builds now receive it"
+    },
+    {
+      "name": "complete frontend unit test set",
+      "result": "PASS",
+      "tests": 70,
+      "invocation": "node --import tsx --test, using all 11 test files listed by package.json test:unit",
+      "environmentNote": "The tsx CLI wrapper cannot create its IPC pipe in this environment (EPERM). The Node import-loader invocation executes the same tests without that wrapper. The normal npm wrapper gate is not reported as passed."
+    },
+    {
+      "name": "frontend typecheck and production assets",
+      "result": "PASS",
+      "command": "npm run build",
+      "observed": "TypeScript typecheck and complete independent frontend closures built; updated NVR production asset included in the change"
+    },
+    {
+      "name": "frontend closure isolation and walkthrough contract",
+      "result": "PASS",
+      "tests": 2,
+      "observed": "Existing static closure/CSP and strict inner-check contract tests; not a live browser walkthrough"
+    },
+    {
+      "name": "MiBee affected-package regressions",
+      "result": "PASS",
+      "topLevelTests": 24,
+      "passEventsIncludingSubtests": 26,
+      "newArchiveRegressions": 6,
+      "observed": "Human filenames, cross-day naming, no-overwrite same-inode publication, rename aliases, legacy/new orphan recovery, H.265 metadata recovery, video-only duration, delayed keyframes, reconnect clock grid and database failure behavior"
+    },
+    {
+      "name": "pinned ARM64 build reproducibility",
+      "result": "PASS",
+      "sourceCommit": "5a6ed9679648d7f9655ddfea55693def9175ebaf",
+      "goVersion": "go1.26.2",
+      "patchSha256": "f340364469fd3bb04de7f85b37fbcfc52d1bd5d5c79aa7f1a6b565ed23e35640",
+      "arm64Sha256": "ea5ad5b069d70a82840364a1eb33f88b870732f57a48af9ee07880fadc4e3cc5",
+      "amd64Sha256": "71e9211bbca3bcb47200d61707fdf8eea473c20231a6df151e4927f93165e0bd",
+      "observed": "Fresh export of pinned Git objects plus pinned patch reproduced the ARM64 hash; module verification and six new regressions also passed. Cross-compilation does not establish RP05 execution."
+    },
+    {
+      "name": "actual patched MiBee preparation integration",
+      "result": "PASS",
+      "scope": "Real engine manifests into G711 compatibility preparation/export, plus video-only native VOD control",
+      "binarySha256": "71e9211bbca3bcb47200d61707fdf8eea473c20231a6df151e4927f93165e0bd",
+      "preparedPeriodsDecodedWithSound": 2,
+      "derivedAssetsServed": 4,
+      "derivedBytesServed": 56384,
+      "export": {"bytes": 54834, "decodedVideoAndSound": true, "sha256": "f6b200f3e3bd1e4c81470005572b22465c8097cf9f24f998f293f4562fc3ec0d", "rangeStatus": 206, "rangeBytes": 1024},
+      "nativeVideoOnly": {"periods": 2, "framesPerPeriod": 20, "assetsRelayed": 4},
+      "originalHashesUnchanged": true,
+      "knownLimitation": "FFmpeg-produced audio-containing MP4/MOV fixtures exposed an upstream track-handler parsing limitation: native init returned HTTP 500 / unsupported codec. The G711-to-AAC preparation and export worked; native asset success is limited to the video-only control. Native AAC, all imported containers, MSE continuity and real client playback are not established."
+    },
+    {
+      "name": "signed development NVR catalog",
+      "result": "PASS",
+      "version": "0.1.0-rc2",
+      "observed": "Built with the actual pinned ARM64 engine; verify_release checks signature/checksums, binary hash, matching capability marker, corresponding source patch, preparation runtime, frontend closure and privacy scan. Development signing identity, not a NAS deployment or public release."
+    }
+  ],
+  "blocked": [
+    {
+      "name": "live browser interaction and multi-period HLS/MSE continuity",
+      "result": "BLOCKED",
+      "reason": "No runnable Chromium; the standard Playwright headless-shell download returned HTTP 403. Individual period decoding and combined playlist packet coverage do not prove continuous browser video/audio."
+    },
+    {
+      "name": "complete Python discovery gate",
+      "result": "BLOCKED",
+      "initialRun": {"tests": 194, "failures": 2, "errors": 8},
+      "reason": "Eight failures/errors require AF_UNIX socket creation, rejected with EPERM here. One frontend gate stops at the tsx CLI IPC restriction. One initial incomplete sourceBuild integration error was fixed and its exact installer test passed in the affected suite. Full discovery was not relabeled green."
+    }
+  ],
+  "localOnly": [
+    "New archive publication on RP05 fuse.cfs and normal recording resource/close behavior",
+    "Mechanical-disk history browsing under the owner's actual library and workload",
+    "Real HEVC/PCMA multi-period playback and browser controls through the formal workbench",
+    "Official mobile App cellular media, expiry renewal, background/network recovery",
+    "Formal original/export file-service paths and actual cellular saved-file verification",
+    "Two-minute recording and latest-history delay before changing the 30-second default"
+  ],
+  "reusedEvidence": "nvr-phase0-20261130.json"
+}

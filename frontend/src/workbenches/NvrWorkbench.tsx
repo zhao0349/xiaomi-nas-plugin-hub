@@ -22,6 +22,7 @@ import {
   type NvrWorkbenchTab,
 } from '../lib/nvrState';
 import {
+  type WorkbenchRuntimeContext,
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
   workbenchApiPost,
@@ -111,35 +112,50 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
   const [loadingDirs, setLoadingDirs] = useState<boolean>(false);
   const [dirError, setDirError] = useState<string | null>(null);
 
+  const stateRequestRef = useRef<{ ctx: WorkbenchRuntimeContext; request: AbortController; promise: Promise<void> } | null>(null);
   const fetchState = useCallback(async () => {
     if (executionMode !== 'live' || !runtimeCtx) {
       setLoadingState(false);
       if (executionMode === 'live') setStateError('未获取到 NVR 工作台上下文，请重新打开插件');
       return;
     }
-    const res = await workbenchApiGet<NvrStatePayload>(runtimeCtx, '/api/state', {
-      timeoutMs: 10000,
+    const pending = stateRequestRef.current;
+    if (pending?.ctx === runtimeCtx && !pending.request.signal.aborted) return pending.promise;
+    pending?.request.abort();
+    const request = new AbortController();
+    const promise = (async () => {
+      const res = await workbenchApiGet<NvrStatePayload>(runtimeCtx, '/api/state', {
+        timeoutMs: 10000, signal: request.signal,
+      });
+      if (request.signal.aborted) return;
+      setLoadingState(false);
+      if (!res.ok || !res.data) {
+        setStateError(res.error || '未能加载 NVR 录像状态');
+        return;
+      }
+      setStateError(null);
+      setLiveState(res.data);
+    })().finally(() => {
+      if (stateRequestRef.current?.request === request) stateRequestRef.current = null;
     });
-    setLoadingState(false);
-    if (!res.ok || !res.data) {
-      setStateError(res.error || '未能加载 NVR 录像状态');
-      return;
-    }
-    setStateError(null);
-    setLiveState(res.data);
+    stateRequestRef.current = { ctx: runtimeCtx, request, promise };
+    return promise;
   }, [executionMode, runtimeCtx]);
 
   useEffect(() => {
-    if (executionMode !== 'live') {
-      return undefined;
-    }
-    void fetchState();
-    const timer = setInterval(() => {
-      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-        void fetchState();
-      }
-    }, 8000);
-    return () => clearInterval(timer);
+    if (executionMode !== 'live') return undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') await fetchState();
+      if (!cancelled) timer = setTimeout(() => void poll(), 8000);
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      stateRequestRef.current?.request.abort();
+    };
   }, [executionMode, fetchState]);
 
   useEffect(() => {
@@ -167,13 +183,22 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
     if (executionMode !== 'live' || !runtimeCtx) {
       return undefined;
     }
-    const timer = setInterval(() => {
+    const renew = () => {
       const mgr = sessionMgrRef.current;
-      if (mgr?.currentSession && !mgr.isValidAt()) {
-        void mgr.ensureSession(runtimeCtx, true);
+      if (mgr?.currentSession && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+        void mgr.ensureSession(runtimeCtx, false);
       }
-    }, 30_000);
-    return () => clearInterval(timer);
+    };
+    const timer = setInterval(renew, 30_000);
+    window.addEventListener('online', renew);
+    window.addEventListener('pageshow', renew);
+    document.addEventListener('visibilitychange', renew);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', renew);
+      window.removeEventListener('pageshow', renew);
+      document.removeEventListener('visibilitychange', renew);
+    };
   }, [executionMode, runtimeCtx]);
 
   const handleBrowseDirectories = async (parentPath?: string) => {
@@ -538,6 +563,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           capabilities={state.capabilities}
           runtimeCtx={runtimeCtx}
           ensureMediaSession={ensureMediaSession}
+          deviceTimeZone={state.deviceTimeZone}
         />
       ) : null}
 

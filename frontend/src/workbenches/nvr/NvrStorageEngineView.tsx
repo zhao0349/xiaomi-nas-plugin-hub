@@ -276,6 +276,21 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               </div>
             ) : null}
 
+            <dl className="hg-nvr-kv-grid hg-tabular" data-testid="nvr-archive-status">
+              <div><dt>录像时区</dt><dd>{state.storage.deviceTimeZone || state.deviceTimeZone || '随 NAS 设置'}</dd></div>
+              <div><dt>原片目标时长</dt><dd>{state.storage.segmentSeconds !== undefined ? `${state.storage.segmentSeconds} 秒` : '尚未读取'}</dd></div>
+              <div><dt>原片目录布局</dt><dd>{state.storage.archiveLayoutAvailable ? '相机 / 日期 / 小时，文件名含起止时间' : '当前引擎使用原有目录布局'}</dd></div>
+            </dl>
+            {state.storage.archiveLayoutAvailable ? (
+              <div className="hg-nvr-notice-box">
+                <strong>原片可直接查找和复制：</strong>
+                <span>新录像使用可读名称。摄像头改名只影响后续原片，历史文件保留原名。</span>
+                {state.cameras.filter((camera) => camera.archiveDirectory).map((camera) => (
+                  <span key={camera.id}>{camera.name}：{camera.archiveDirectory}</span>
+                ))}
+              </div>
+            ) : <p className="hg-field-hint">尚未启用人类可读原片布局；现有录像仍可按日期浏览和保存。</p>}
+            <p className="hg-field-hint">原片在封口后进入历史列表，实际切分会受关键帧、停止和重连影响。</p>
             <p className="hg-field-hint">{state.storage.diskThresholdNotice}</p>
 
             <div className="hg-nvr-actions-row">

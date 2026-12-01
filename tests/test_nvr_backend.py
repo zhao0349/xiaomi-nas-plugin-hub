@@ -64,6 +64,58 @@ class NvrGatewayTest(unittest.TestCase):
         self.assertEqual(status, 200, data)
         return json.loads(data), headers
 
+    def test_range_preparations_keep_control_csrf_and_media_cookie_boundaries(self):
+        manager = self.server.media.preparations
+        job_id = "a" * 32
+        body = {"cameraId":"cam", "from":"2026-10-01T01:00:00Z", "to":"2026-10-01T01:02:00Z"}
+        queued = {"jobId":job_id, "state":"queued"}
+        with patch.object(manager, "prepare", return_value=queued) as prepare:
+            missing_csrf = {**self.headers, "X-CSRF-Token":""}
+            for route in ("prepare-playback", "prepare-export"):
+                endpoint = self.control + "/api/recordings/" + route
+                self.assertEqual(self.request("POST", endpoint, missing_csrf, body)[0], 403)
+                prepare.assert_not_called()
+                self.assertEqual(self.request("POST", endpoint, self.headers, {**body,"path":"/etc/passwd"})[0], 400)
+                prepare.assert_not_called()
+            result, _ = self.post("/api/recordings/prepare-playback", body)
+            self.assertEqual(result["jobId"], job_id)
+            prepare.assert_called_once_with(body)
+            prepare.reset_mock()
+            self.post("/api/recordings/prepare-export", body)
+            prepare.assert_called_once_with(body, export=True)
+        status_path = self.control + "/api/recordings/preparations/" + job_id
+        with patch.object(manager, "status", return_value=queued) as status:
+            self.assertIn(self.request("GET", status_path)[0], (401,403))
+            status.assert_not_called()
+            self.assertEqual(self.request("GET", status_path, self.headers)[0], 200)
+            status.assert_called_once_with(job_id)
+        with patch.object(manager, "cancel", return_value={"jobId":job_id,"state":"cancelled"}) as cancel:
+            self.assertEqual(self.request("POST", self.control + "/api/recordings/cancel-preparation",
+                                          missing_csrf, {"jobId":job_id})[0], 403)
+            cancel.assert_not_called()
+            self.post("/api/recordings/cancel-preparation", {"jobId":job_id})
+            cancel.assert_called_once_with(job_id)
+
+        def serve(handler, actual_job, asset):
+            self.assertEqual((actual_job,asset),(job_id,"index.m3u8"))
+            data = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+
+        media_url = self.public + f"/media/prepared/{job_id}/index.m3u8"
+        with patch.object(manager, "serve", side_effect=serve) as served:
+            self.assertEqual(self.request("GET", media_url)[0], 403)
+            self.assertEqual(self.request("GET", media_url, self.headers)[0], 403)
+            served.assert_not_called()
+            _, headers = self.post("/api/media/session", {})
+            cookie = {"Cookie":headers["Set-Cookie"].split(";",1)[0]}
+            self.assertEqual(self.request("GET", media_url, cookie)[:2], (200,b"#EXTM3U\n#EXT-X-ENDLIST\n"))
+            self.post("/api/auth/logout", {})
+            self.assertEqual(self.request("GET", media_url, cookie)[0], 403)
+            self.assertEqual(served.call_count,1)
+
     def test_control_to_range_and_media_grant_lifecycle(self):
         logical = self.sandbox.default_logical_root
         folder, _ = self.post("/api/storage/dirs", {"parent": logical, "name": "NVR"})

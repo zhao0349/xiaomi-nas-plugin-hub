@@ -85,13 +85,14 @@ def _is_valid_gateway_token(token: str) -> bool:
     return len(token) >= 20 and all(0x20 < ord(ch) < 0x7F for ch in token)
 
 
-def _sanitize_forwarded_query(raw_query: str) -> str:
+def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> str:
     if not raw_query:
         return ''
+    allowed = ALLOWED_BRIDGE_QUERY_KEYS | ({'limit', 'cursor'} if app_id == 'nvr' else set())
     safe_pairs = [
         (k, v)
         for k, v in parse_qsl(raw_query, keep_blank_values=True)
-        if k in ALLOWED_BRIDGE_QUERY_KEYS and not _has_control_chars(v)
+        if k in allowed and not _has_control_chars(v)
     ]
     return urlencode(safe_pairs)
 
@@ -736,7 +737,7 @@ def page_request(
         session_header = app_hdr
         cookie_name = app_cookie
     if subpath == '/' and not path.endswith('/'):
-        safe_query = _sanitize_forwarded_query(query)
+        safe_query = _sanitize_forwarded_query(query, app_id=app_id)
         loc = public_prefix + '/' + (f'?{safe_query}' if safe_query else '')
         return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
@@ -856,7 +857,7 @@ def page_request(
             return 400, [('Content-Type', 'application/json')], b'{"ok":false,"errorCode":"INVALID_REQUEST"}'
         forwarded_query = urlencode(options)
     else:
-        forwarded_query = _sanitize_forwarded_query(query)
+        forwarded_query = _sanitize_forwarded_query(query, app_id=app_id)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
     req_body: bytes | None = stream.read(length) if method == 'POST' else None
     if method == 'POST' and (req_body is None or len(req_body) != length):

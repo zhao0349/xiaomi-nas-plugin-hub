@@ -16,7 +16,7 @@
 
 | 方法与路径 | 请求 | 结果 |
 | --- | --- | --- |
-| GET `/api/state` | 无 | `engine, storage, cameras, capabilities` |
+| GET `/api/state` | 无 | `engine, storage, cameras, capabilities, deviceTimeZone` |
 | GET `/api/storage/dirs` | 可选查询 `parent`，首次省略 | `directories: string[]`，供 FolderBrowserModal 浏览 |
 | POST `/api/storage/dirs` | `{parent, name}` | `path, directories`，分别为新目录的逻辑路径和刷新后的父目录列表 |
 | POST `/api/storage/config` | `{recordingDir, retentionDays, diskThresholdPercent}` | `storage` |
@@ -36,8 +36,8 @@
 | 对象 | 字段与单位 |
 | --- | --- |
 | `engine` | `status` 为 `stopped / starting / running / failed`；`pid`、`uptimeSec`、`version`、`rssBytes`、`cpuPercent`、`lastError`、`poolReady`、`storageConfigured`、`recordingCount`、`activeCameraCount`。CPU 以单核为 100%。无进程或无采样时指标可为 null |
-| `storage` | `recordingDir, poolRoot, poolReady, poolTotalBytes, poolFreeBytes, recordingsBytes, retentionDays, diskThresholdPercent, diskThresholdNotice`。路径为机主数据池逻辑路径，容量单位为字节，无法读取时可为 null |
-| `cameras[]` | `id, name, enabled, recordingEnabled, online, recording, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed`。配置开关与引擎观察到的在线、录像状态分别展示 |
+| `storage` | `recordingDir, poolRoot, poolReady, poolTotalBytes, poolFreeBytes, recordingsBytes, retentionDays, diskThresholdPercent, diskThresholdNotice, deviceTimeZone, segmentSeconds, archiveLayoutAvailable, updatedAt`。路径为机主数据池逻辑路径，容量单位为字节；容量/计数缓存 30 秒，无法读取时可为 null |
+| `cameras[]` | `id, name, enabled, recordingEnabled, online, recording, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed, archiveChannel, archiveDirectory, archiveLayoutAvailable`。档案通道编号稳定，历史目录映射不会因摄像头改名丢失 |
 | `probed` | `probedAt, main, sub, error`。每路 StreamProbe 含 `available, videoCodec, width, height, fps, audioCodec, audioSampleRate, audioChannels, error`。采样率单位为 Hz，无音轨或没有测量值时字段可为 null |
 | `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥声明 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔字段，客户端仍需调用各自的文件下载接口 |
 
@@ -47,15 +47,37 @@
 
 | 方法与路径 | 查询或 JSON | 结果 |
 | --- | --- | --- |
-| GET `/api/recordings/days` | `cameraId, month=YYYY-MM` | `{ok,cameraId,month,days:["YYYY-MM-DD", …]}` |
-| GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to` | `{ok,cameraId,from,to,segments:[…],gaps:[{startTime,endTime},…]}` |
+| GET `/api/recordings/days` | `cameraId, month=YYYY-MM` | `cameraId,month,days,deviceToday,deviceTimeZone,deviceUtcOffsetMinutes` |
+| GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认100，最多200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息 |
 | POST `/api/recordings/prepare-download` | `{recordingId,mode:"original"}` 或 `{recordingId,mode:"compat_aac"}` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}` |
+| POST `/api/recordings/prepare-playback` | `{cameraId,from,to}`，RFC3339，最多10分钟 | 准备任务，见下文 |
+| POST `/api/recordings/prepare-export` | `{cameraId,from,to}`，同上 | 准备独立 MP4；不改写原片 |
+| GET `/api/recordings/preparations/<jobId>` | 无 | 当前任务状态及可用结果 |
+| POST `/api/recordings/cancel-preparation` | `{jobId}` | 释放本次调用的订阅；其他观看者仍可继续 |
 
-`date` 和 `month` 按 NAS 当地日历解释。显式 `from`、`to` 使用带时区的 RFC3339，构造查询时使用 `URLSearchParams` 编码时区正号。返回区间左闭右开，包含跨过起点的已封口片段。服务只读查询当前库的 v0.15.0 索引，按至多 48 小时分窗，每批读取 200 条，按起点和 ID 排序。前端无需自行补段或分页拼接。
+`date` 和 `month` 按配置的 NAS 时区解释，前端使用服务返回的真实日期范围。显式 `from`、`to` 使用带时区的 RFC3339，构造查询时使用 `URLSearchParams` 编码时区正号。返回区间左闭右开，包含跨过起点的已封口片段。单次时间轴范围最多48小时；概览覆盖完整查询范围，明细按起点及ID分页。下一页保持同一相机/范围并携带不透明 `nextCursor`，不能把第一页误当全部录像。原生 CGI 同样透传 NVR 的 `limit/cursor`。
 
-每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioSampleRate, audioChannels, finalized, playUrl, aacHlsUrl, downloadUrl`。只返回索引与本地已封口 MP4 匹配的片段。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。按当前客户端基址及工作台前缀解析一次即可。
+每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历和列表只读索引，不逐片检查文件或解析音轨；未知音频为 `audioKnown:false` 及 null，不能解释为无声。外部删除可能使索引短暂陈旧，真正播放/下载时仍检查库根、相机目录、文件身份、符号链接和大小。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。
 
 下载仅接受 `recordingId`。返回的 `fileServicePath` 形如 `/pool0/data/CameraRecordings/<cameraId>/clip.mp4`，`mtime` 为 Unix 整秒。Android 将该路径传入 `normal_download` 的 `pathList`，Windows micro-app 使用客户端提供的 `webDAV.alias_root` 拼接同一逻辑路径。普通浏览器使用 `browserDownloadUrl`。`compat_aac` 生成可供文件服务访问的 MP4，保存在录像库的 `NVR-Exports/`。重启后如需浏览器兼容下载，应重新调用准备接口。
+
+上述单原片接口保持不变；范围导出使用独立的 `prepare-export`。前端下载分派结果使用 `state:called/acknowledged/failed`，这些不是准备接口的任务状态。Android 1.2秒无回调为 `called`，表示“已调用，待客户端确认”，不会自动再次提交下载；收到未报告失败的回调为 `acknowledged`，只证明桥接方已响应，仍不能证明原生任务已创建或文件已完整保存。浏览器和Windows下载器调用也为 `called`。页面提示、桥回调和实际落盘须分别观察。已封口原片直接复制，无需为了友好名称再生成副本。
+
+### 有限范围准备
+
+准备响应含 `jobId,state,requestedRange`。状态为 `queued/running/ready/failed/cancelled`；失败携带 `error:{code,message}`。`ready` 才发布完整可取的媒体资源，并返回 `actualRange,entries,gaps,overlaps,durationSeconds`。每个 entry 有 `recordingId,startTime,endTime,mediaStartSec,mediaEndSec`；`gaps` 和 `overlaps` 均为 `{startTime,endTime}` 数组。关键帧可能扩展选区，录像缺口不填充假画面，时间戳重叠仍保留原有画面。原片ID仅用于高亮/操作，不驱动每片重建播放器。
+
+播放结果另含 `mediaUrl`，是静态 HLS VOD 清单；导出结果另含 `download`，字段与单原片准备一致。导出前实际核对各段编码、轨道与初始化参数，不能无条件把不同编码拼成一个 MP4。请求范围、实际范围、缺口、重叠和可播放时长是独立字段；`durationSeconds` 不是墙钟范围长度。当前界面提供起止选择，显示实际导出范围及空档提示；重叠至少1秒时还提示保留重叠画面，并未单独渲染 `durationSeconds`。
+
+工作台回放提供1、2、5分钟范围选择，默认5分钟，并截于所选日期的结束边界；服务端10分钟上限不表示界面默认准备10分钟。改变长度从当前播放的墙钟位置重新准备，准备超出容量时可显式缩短。范围内seek使用现有播放器，范围外定位才准备新范围。范围结束显示“继续下一范围”，由用户点击继续，不逐原片重载，也不自动无限追加。浏览清单不触发准备；刷新和翻页不替换播放器。回放提示真实空档，至少1秒的重叠提示时间轴可能短暂回退。
+
+一个重任务工作线程，最多4个排队任务；相同源身份和范围共享准备，取消仅释放该调用的引用。排队超过30秒或处理超过180秒会失败，单个 FFmpeg 最多120秒。范围最多256份原片，单次准备预算128MiB，缓存总量512MiB；预算不足时要求缩短范围。命中的缓存不经过 FFmpeg 长锁，活动资源有租约，退出后的无引用资源可被回收。任务不访问20分钟后过期；进程重启后需重新准备。
+
+### 原片档案
+
+带 `humanArchive` 能力标记的受管引擎直接写入 `01-门口/2026-12-01/14时/` 等真实目录；完成文件名包含日期、实际起止时间、通道/名称和UTC偏移。同名追加可读序号，不覆盖旧文件。摄像头改名只改变后续归档，历史路径按映射访问；旧的 cameraId 日期桶仍可读取和恢复。内部ID保留在程序索引，普通用户无需读数据库寻找原片。
+
+默认仍为30秒目标网格，在可用关键帧切段，不能保证边界恰为整秒。两分钟档需要本地验证最新可回看延迟及资源后再放行，界面当前不提供提前启用。完整 MP4 仍需封口后才能回看，直播不替代最近一分钟的历史回看。
 
 ## 流式媒体
 
@@ -69,6 +91,8 @@
 | GET/HEAD `recordings/<recordingId>/file` | `download=0\|1`，准备接口可另返回 `mode=compat_aac`。支持单一 HTTP bytes Range、206、416、Content-Range、Content-Length、Accept-Ranges 和下载文件名 |
 | GET/HEAD `vod/<cameraId>/playlist.m3u8` | `recordingId` 选择单段，或以 `from, to` 查询时间范围内的相交片段。`audio=auto\|aac\|none` 按实际录像音轨选择兼容处理 |
 | GET/HEAD `vod/<cameraId>/<recordingId>/<asset>` | 从清单获取初始化文件和分片 URL。资产请求再次检查片段与相机的对应关系 |
+| GET/HEAD `prepared/<jobId>/index.m3u8` 及清单资产 | 已准备好的有限范围，所有资源均使用相同受管媒体授权；不能将尚未完成的任务状态当媒体返回 |
+| GET/HEAD `prepared/<jobId>/export.mp4` | 已发布的独立导出文件，支持原有 Range 下载；原片正常保留期清理不使已完成导出失效 |
 
 媒体 Cookie 名为 `xiaomi_nvr_media_session`，含 `HttpOnly; Secure; SameSite=None; Partitioned`，Path 限于当前媒体前缀。默认 600 秒，服务端验证签名、签发时间、有效期上限 900 秒、会话撤销与投影状态。市场退出、插件退出、取消固定或卸载后，旧授权在对应入口失效。LAN 每次媒体请求仍经过 Hub 登录检查。
 
@@ -90,7 +114,8 @@
 ## 运行与验收边界
 
 - 程序位于 `/data/plugin/nvr/current`。状态、私有凭据、受管配置和 SQLite 索引位于 `/data/backup/plugins/nvr/state`。systemd 在服务自己的挂载命名空间中提供可遍历的状态目录入口。引擎以机主 UID、主 GID 和附属组运行，umask 为 0007。程序卸载和配置清理均保留数据池录像及导出的文件。
-- 网关监听专用 Unix socket；`127.0.0.1:18124` 仅探活，引擎内部 API 使用 `127.0.0.1:18125`。官方 v0.15.0 ELF 还注册了独立的 `127.0.0.1:6060` pprof。包内使用官方原件，网关没有映射该诊断端口。GOMEMLIMIT 为 384 MiB，systemd 服务内存上限为 640M。
+- 网关监听专用 Unix socket；`127.0.0.1:18124` 仅探活，引擎内部 API 使用 `127.0.0.1:18125`。v0.15.0 还有独立的 `127.0.0.1:6060` pprof，网关不映射该端口。引擎由固定上游源码和随仓库补丁构建；能力标记与二进制一同打包。未带标记的旧二进制不会被宣称支持新档案布局。GOMEMLIMIT 为384MiB，服务内存上限640M。
 - `/usr/bin/ffprobe` 探测各路实际能力。兼容输出通过 `/usr/bin/ffmpeg` 复制视频并处理音频。VOD 缓存位于池内 `.xiaomi-plugin-hub-staging/<owner>/nvr-cache`，容量上限 512 MiB，按最近访问回收。AAC 直播最多并行两路，空闲 30 秒后回收。
-- 隔离 Linux 环境已从签名包安装服务并校验包内 ARM64 引擎。用同版本 AMD64 引擎采集合成 H.264/G.711 RTSP 源，验证了录像落盘、日期索引、带媒体授权的直播与回放分片，以及原片和 AAC 兼容下载。浏览器巡检覆盖市场内嵌工作台、摄像机配置和录像库选择。
-- RP05 的 ARM64 引擎、固件磁盘挂载、真实摄像头、小米官方客户端、LAN HTTPS 和整机重启续录仍待联合验收。同一摄像头的主、子流可能使用不同编码，以本次探测结果为准。
+- 旧版隔离 Linux 签名包安装、同版本 AMD64 合成RTSP及浏览器巡检证据继续保留，但不冒充本轮新行为通过。
+- 用户提供的 Phase 0 B 已覆盖真实RP05 ARM64单路录像、权限/rename、真实PCMA→AAC、官方App蜂窝合成媒体，以及Android局域网/Windows已测会话的大文件实际落盘。范围见 [NVR_LOCAL_ACCEPTANCE.md](NVR_LOCAL_ACCEPTANCE.md) 与证据摘要，无需重建探针。
+- 本轮新档案、纯索引查询、连续有声回放、正式目录映射、媒体续签和蜂窝保存按增量清单验收；云端测试不代表实际RP05/官方客户端已经通过。当前环境没有可运行的Chromium，下载headless-shell被403阻止，新的多原片静态HLS浏览器连续声画和浏览器交互检查均未完成，状态为 `BLOCKED`；逐period解码或单元测试不能替代这些结果。
