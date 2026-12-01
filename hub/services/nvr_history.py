@@ -2,6 +2,8 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
+import hashlib
+import json
 import re
 import secrets
 import sqlite3
@@ -12,6 +14,10 @@ from ..security import SecurityBoundaryError
 from .nvr_media import _RECORD, ID, _date_range, _db_time, _denied, _iso, _param, _utc
 
 
+BULK_TTL = 300
+BULK_DELAY = 3
+
+
 def invalid(message):
     return SecurityBoundaryError("NVR_INVALID_QUERY", message, 400)
 
@@ -20,12 +26,15 @@ class RecordingHistory:
     def __init__(self, media):
         self.media = media
         self.pending = {}
+        self.bulk_pending = {}
         self.lock = threading.Lock()
 
     @contextmanager
-    def _connection(self, *, writable=False):
+    def _connection(self, *, writable=False, tz=None):
         try:
             with closing(self.media._db(writable=writable)) as db:
+                if tz is not None:
+                    db.create_function("local_clock", 1, lambda stamp: _utc(stamp).astimezone(tz).strftime("%H:%M"))
                 yield db
         except sqlite3.Error:
             raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引暂不可用，请刷新后重试", 503) from None
@@ -85,10 +94,29 @@ class RecordingHistory:
                                      " ORDER BY started_at,id LIMIT 1", (*args, value)).fetchone()
         return {"cameraId": cam, "segment": self.media._segment(rec, cam) if rec else None}
 
-    def list(self, query):
+    def _day_scope(self, query):
         cam, date = _param(query, "cameraId"), _param(query, "date")
         tz = self.media._timezone()
         start, end = _date_range({"date": date}, tz)
+        hour = _param(query, "hour") if "hour" in query else None
+        minute = _param(query, "minute") if "minute" in query else None
+        if hour is not None and (not re.fullmatch(r"[0-9]{1,2}", hour) or int(hour) > 23):
+            raise invalid("小时必须在 0 至 23 之间")
+        if minute is not None and (hour is None or not re.fullmatch(r"[0-9]{1,2}", minute) or int(minute) > 59):
+            raise invalid("请先选择小时和有效的分钟")
+        root, where, args = self.media._index_scope(cam)
+        where += " AND started_at>=? AND started_at<?"
+        args.extend((_db_time(start), _db_time(end)))
+        if hour is not None:
+            # Filter by NAS wall time inside this one indexed date. This includes
+            # both occurrences of a repeated hour at a daylight-saving transition.
+            clock = f"{int(hour):02d}" + (f":{int(minute):02d}" if minute is not None else "")
+            where += " AND substr(local_clock(started_at),1,?)=?"
+            args.extend((len(clock), clock))
+        return root, tz, start, end, where, args
+
+    def list(self, query):
+        cam, date = _param(query, "cameraId"), _param(query, "date")
         # Installed Hub bridges already forward seq. Keep the same pagination
         # and wall-time filters when an owner updates just the NVR package.
         if "seq" in query:
@@ -97,29 +125,14 @@ class RecordingHistory:
                 raise invalid("分页筛选参数无效")
             query = {**dict(zip(("page", "pageSize", "hour", "minute"), pieces)), **query}
             query = {k: v for k, v in query.items() if v != ""}
-        hour = _param(query, "hour") if "hour" in query else None
-        minute = _param(query, "minute") if "minute" in query else None
-        if hour is not None and (not re.fullmatch(r"[0-9]{1,2}", hour) or int(hour) > 23):
-            raise invalid("小时必须在 0 到 23 之间")
-        if minute is not None and (hour is None or not re.fullmatch(r"[0-9]{1,2}", minute) or int(minute) > 59):
-            raise invalid("请选择小时及有效分钟")
         page, size = _param(query, "page", "1"), _param(query, "pageSize", "20", {"20", "50", "100"})
         if not re.fullmatch(r"[1-9][0-9]{0,8}", page):
             raise invalid("页码必须是正整数")
         page, size = int(page), int(size)
-        _, where, args = self.media._index_scope(cam)
-        where += " AND started_at>=? AND started_at<?"
-        args.extend((_db_time(start), _db_time(end)))
+        _, tz, start, end, where, args = self._day_scope(query)
         rows, count = [], 0
         if self.media.engine.database_path.exists():
-            with self._connection() as db:
-                if hour is not None:
-                    # Scan only the index slice for this NAS date. Local wall time
-                    # handles a repeated hour or missing minute at DST transitions.
-                    fmt = "%H:%M" if minute is not None else "%H"
-                    db.create_function("local_clock", 1, lambda stamp: _utc(stamp).astimezone(tz).strftime(fmt))
-                    where += " AND local_clock(started_at)=?"
-                    args.append(f"{int(hour):02d}" + (f":{int(minute):02d}" if minute is not None else ""))
+            with self._connection(tz=tz) as db:
                 db.execute("BEGIN")
                 count = db.execute("SELECT count(*) FROM recordings WHERE " + where, args).fetchone()[0]
                 rows = db.execute(_RECORD + " WHERE " + where + " ORDER BY started_at,id LIMIT ? OFFSET ?",
@@ -175,21 +188,136 @@ class RecordingHistory:
             root, row = self._target(db, cam, rid)
             if root != pending[2] or tuple(row) != original:
                 raise SecurityBoundaryError("NVR_RECORDING_CHANGED", "录像已变更，请重新确认", 409)
-            # MiBee's orphan/legacy cleanup protects files by their registered path.
-            # Keep the path as an archived, non-playable marker. Deleting the row
-            # would let a recovery scan resurrect it or deep cleanup unlink it.
-            db.execute("CREATE INDEX IF NOT EXISTS hub_untracked_path ON recordings(camera_id,file_path)"
-                       " WHERE format='hub_untracked'")
-            db.execute("CREATE TRIGGER IF NOT EXISTS hub_ignore_untracked BEFORE INSERT ON recordings"
-                       " WHEN EXISTS(SELECT 1 FROM recordings WHERE format='hub_untracked'"
-                       " AND camera_id=NEW.camera_id AND file_path=NEW.file_path)"
-                       " BEGIN SELECT RAISE(IGNORE); END")
-            # A retention worker may have selected this row immediately before our
-            # transaction. It unlinks files only after its delete batch succeeds.
-            db.execute("CREATE TRIGGER IF NOT EXISTS hub_protect_untracked BEFORE DELETE ON recordings"
-                       " WHEN OLD.format='hub_untracked' BEGIN SELECT RAISE(ABORT,'retained original'); END")
-            db.execute("CREATE TRIGGER IF NOT EXISTS hub_keep_untracked BEFORE UPDATE ON recordings"
-                       " WHEN OLD.format='hub_untracked' BEGIN SELECT RAISE(IGNORE); END")
-            db.execute("UPDATE recordings SET archived=1,format='hub_untracked' WHERE camera_id=? AND file_path=?",
-                       (cam, row["file_path"]))
+            self._protect_originals(db)
+            db.execute("UPDATE recordings SET archived=1,format='hub_untracked' WHERE id=?", (rid,))
         return {"recordingId": rid, "deleted": True}
+
+    @staticmethod
+    def _protect_originals(db):
+        # MiBee's orphan/legacy cleanup protects files by their registered path.
+        # Keep the path as an archived, non-playable marker. Deleting the row
+        # would let a recovery scan resurrect it or deep cleanup unlink it.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='hub_archive_retained_aliases'").fetchone():
+            return
+        # Migrate the previous camera-scoped guards. Different cameras can
+        # have maintenance rows that refer to the same physical original.
+        db.execute("DROP TRIGGER IF EXISTS hub_ignore_untracked")
+        db.execute("DROP TRIGGER IF EXISTS hub_protect_untracked")
+        db.execute("DROP TRIGGER IF EXISTS hub_protect_untracked_path")
+        db.execute("DROP INDEX IF EXISTS hub_untracked_path")
+        db.execute("CREATE INDEX IF NOT EXISTS hub_recording_file_path ON recordings(file_path)")
+        db.execute("CREATE TRIGGER hub_ignore_untracked BEFORE INSERT ON recordings"
+                   " WHEN EXISTS(SELECT 1 FROM recordings WHERE format='hub_untracked' AND file_path=NEW.file_path)"
+                   " BEGIN SELECT RAISE(IGNORE); END")
+        # A retention worker may have selected this row immediately before our
+        # transaction. It unlinks files only after its delete batch succeeds.
+        db.execute("CREATE TRIGGER hub_protect_untracked_path BEFORE DELETE ON recordings"
+                   " WHEN EXISTS(SELECT 1 FROM recordings WHERE format='hub_untracked' AND file_path=OLD.file_path)"
+                   " BEGIN SELECT RAISE(ABORT,'retained original'); END")
+        db.execute("CREATE TRIGGER IF NOT EXISTS hub_keep_untracked BEFORE UPDATE ON recordings"
+                   " WHEN OLD.format='hub_untracked' BEGIN SELECT RAISE(IGNORE); END")
+        # Leave unselected aliases browsable in their original format, while
+        # excluding their physical file from active retention and disk eviction.
+        db.execute("CREATE TRIGGER hub_archive_retained_aliases AFTER UPDATE OF format,archived,file_path ON recordings"
+                   " WHEN (NEW.format='hub_untracked' OR NEW.archived=0) AND EXISTS("
+                   " SELECT 1 FROM recordings WHERE format='hub_untracked' AND file_path=NEW.file_path)"
+                   " BEGIN UPDATE recordings SET archived=1 WHERE file_path=NEW.file_path AND archived=0; END")
+        db.execute("UPDATE recordings SET archived=1 WHERE archived=0 AND file_path IN"
+                   " (SELECT file_path FROM recordings WHERE format='hub_untracked')")
+
+    @staticmethod
+    def _bulk_filter(body):
+        if not isinstance(body.get("cameraId"), str) or not isinstance(body.get("date"), str):
+            raise invalid("需要摄像头和设备当地日期")
+        query = {"cameraId": body["cameraId"], "date": body["date"]}
+        for part in ("hour", "minute"):
+            if part in body:
+                if type(body[part]) is not int:
+                    raise invalid("小时和分钟必须为整数")
+                query[part] = str(body[part])
+        return query
+
+    @staticmethod
+    def _snapshot(db, where, args):
+        # Keep a constant-size token even for a whole day. Stream stable row
+        # identities from one SQLite snapshot instead of sending or retaining IDs.
+        fingerprint = hashlib.sha256()
+        count = 0
+        for row in db.execute(_RECORD + " WHERE " + where + " ORDER BY started_at,id", args):
+            fingerprint.update(json.dumps(tuple(row), separators=(",", ":")).encode())
+            fingerprint.update(b"\n")
+            count += 1
+        return count, fingerprint.digest()
+
+    def bulk_preview(self, body, session=None):
+        query = self._bulk_filter(body)
+        with self.media.engine.lock:
+            root, tz, _, _, where, args = self._day_scope(query)
+            count, fingerprint = 0, None
+            if self.media.engine.database_path.exists():
+                with self._connection(tz=tz) as db:
+                    if session is None:
+                        count = db.execute("SELECT count(*) FROM recordings WHERE " + where, args).fetchone()[0]
+                    else:
+                        count, fingerprint = self._snapshot(db, where, args)
+        if session is None:
+            return {"count": count}
+        now, issued = time.monotonic(), int(time.time() * 1000)
+        with self.lock:
+            self.bulk_pending = {s: p for s, p in self.bulk_pending.items()
+                                 if now - p["started"] < BULK_TTL and issued < p["expiresAtMs"]}
+            self.bulk_pending.pop(session, None)
+            if not count:
+                return {"count": 0, "challenge": None}
+            if len(self.bulk_pending) >= 64:
+                raise SecurityBoundaryError("NVR_CONFIRMATION_BUSY", "待确认的操作过多，请稍后重试", 429)
+            challenge = {"challengeId": secrets.token_hex(16), "nonce": secrets.token_hex(32), "issuedAtMs": issued,
+                         "expiresAtMs": issued + BULK_TTL * 1000, "ttlSec": BULK_TTL, "minDelaySec": BULK_DELAY}
+            self.bulk_pending[session] = {**challenge, "started": now, "confirmed": False, "root": root,
+                                          "filter": query, "snapshot": (count, fingerprint)}
+        return {"count": count, "challenge": challenge}
+
+    def bulk_action(self, action, body, session):
+        with self.lock:
+            p = self.bulk_pending.get(session)
+            if p is None and action == "cancel":
+                return {"cancelled": True}
+            if (not p or type(body.get("issuedAtMs")) is not int or body["issuedAtMs"] != p["issuedAtMs"]
+                    or any(not isinstance(body.get(k), str) or not body[k].isascii()
+                           or not secrets.compare_digest(p[k], body[k]) for k in ("challengeId", "nonce"))):
+                raise SecurityBoundaryError("NVR_CONFIRMATION_INVALID", "批量删除确认无效，请重新预览", 409)
+            now = time.monotonic()
+            if now - p["started"] >= BULK_TTL or int(time.time() * 1000) >= p["expiresAtMs"]:
+                del self.bulk_pending[session]
+                if action != "cancel":
+                    raise SecurityBoundaryError("NVR_CONFIRMATION_EXPIRED", "批量删除确认已过期，请重新预览", 409)
+                return {"cancelled": True}
+            if action == "cancel":
+                del self.bulk_pending[session]
+                return {"cancelled": True}
+            if action == "confirm":
+                if body.get("confirmed") is not True:
+                    del self.bulk_pending[session]
+                    raise SecurityBoundaryError("NVR_CONFIRMATION_INVALID", "请明确勾选保留原片并解除索引", 409)
+                p["confirmed"] = True
+                return {"confirmed": True}
+            if action != "submit" or not p["confirmed"]:
+                raise SecurityBoundaryError("NVR_CONFIRMATION_REQUIRED", "请先勾选确认", 409)
+            if now - p["started"] < BULK_DELAY:
+                raise SecurityBoundaryError("NVR_CONFIRMATION_TOO_EARLY", "请等待三秒倒计时结束", 409)
+            del self.bulk_pending[session]
+
+        changed = SecurityBoundaryError("NVR_RECORDING_CHANGED", "筛选范围内的录像已变化，请重新预览", 409)
+        with self.media.engine.lock:
+            root, tz, _, _, where, args = self._day_scope(p["filter"])
+            if root != p["root"] or not self.media.engine.database_path.exists():
+                raise changed
+            with self._connection(writable=True, tz=tz) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if self._snapshot(db, where, args) != p["snapshot"]:
+                    raise changed
+                self._protect_originals(db)
+                result = db.execute("UPDATE recordings SET archived=1,format='hub_untracked' WHERE " + where, args)
+                if result.rowcount != p["snapshot"][0]:
+                    raise changed
+                return {"count": result.rowcount}

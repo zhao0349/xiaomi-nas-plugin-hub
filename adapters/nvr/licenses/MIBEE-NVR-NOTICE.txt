@@ -1,4 +1,4 @@
-MiBee NVR v0.15.0-hub.2 for Linux ARM64
+MiBee NVR v0.15.0-hub.3 for Linux ARM64
 Copyright (c) 2026 Mi&Bee Studio
 
 This plugin redistributes a modified source build as bin/mibee-nvr.
@@ -15,7 +15,8 @@ https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9
 https://github.com/Mi-Bee-Studio/MiBeeNvr/archive/5a6ed9679648d7f9655ddfea55693def9175ebaf.tar.gz
 
 The Hub changes add human-readable original archive paths, wall-clock segment
-targets, media-duration end timestamps and maintenance of current and earlier archives.
+targets, media-duration end timestamps, retained original indexes and bounded
+playback metadata parsing for current and earlier archives.
 They are licensed under the same AGPL-3.0-only terms as the modified internal/
 files. The build uses official Go 1.26.2, CGO_ENABLED=0 and the pinned go.sum.
 It retains upstream API and recorder code but does not compile the upstream web
@@ -28,4 +29,4 @@ source/adapters/nvr/patches/README.md
 source/adapters/nvr/spec.json
 
 Patched executable SHA-256
-333655579a916d5d3abd0e51402fb2ee1bd823b9747b16234b9854f724e62370
+0d636bf3f7cd8a6ea9ea59357e11d898abb1f05abde9600e2f085dcd2fc3f1ad

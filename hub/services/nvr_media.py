@@ -6,7 +6,6 @@ import base64
 import calendar
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 import http.client
 from itertools import islice
 import json
@@ -15,12 +14,12 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-import struct
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .. import nvr_transport
 from ..security import SecurityBoundaryError
+from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import Renditions, open_regular
 
 
@@ -85,45 +84,16 @@ def _db_time(value):
     return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip(".")
 
 
-def _boxes(f, start, end):
-    while start + 8 <= end:
-        f.seek(start)
-        header = f.read(8)
-        if len(header) < 8:
-            return
-        size, tag = struct.unpack(">I4s", header)
-        skip = 8
-        if size == 1:
-            raw = f.read(8)
-            if len(raw) != 8:
-                return
-            size = int.from_bytes(raw, "big")
-            skip = 16
-        if size == 0:
-            size = end - start
-        if size < skip or size > end - start:
-            return
-        yield tag, start + skip, start + size
-        start += size
-
-
-@lru_cache(maxsize=1024)
-def _audio_metadata(path, size, mtime_ns):
-    """Read only sample descriptions. moov may follow gigabytes of mdat."""
-    codecs = {b"alaw": "pcm_alaw", b"ulaw": "pcm_mulaw", b"mp4a": "aac", b"Opus": "opus",
-              b"ac-3": "ac3", b"ec-3": "eac3", b"fLaC": "flac", b"lpcm": "lpcm"}
-    with open_regular(path) as f:
-        children = [(0, size)]
-        for needed in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"):
-            children = [(a, b) for lo, hi in children for tag, a, b in _boxes(f, lo, hi) if tag == needed]
-        for start, end in children:
-            for tag, body, limit in _boxes(f, start + 8, end):
-                if tag not in codecs or limit - body < 28:
-                    continue
-                f.seek(body + 16)
-                data = f.read(12)
-                return codecs[tag], int.from_bytes(data[8:12], "big") >> 16, int.from_bytes(data[:2], "big")
-    return None, None, None
+def inspect_original(path, expected):
+    """Check the opened recording, then verify its name still points to it."""
+    try:
+        with open_regular(path) as stream:
+            audio = inspect_mp4(stream, expected)
+            if media_identity(path.stat()) != media_identity(expected):
+                raise SecurityBoundaryError("NVR_RECORDING_CHANGED", "录像文件已变更，请刷新后重试", 409)
+            return audio
+    except OSError:
+        raise _denied() from None
 
 
 def _playlist_lines(text, change_uri):
@@ -152,12 +122,14 @@ def _manifest_response(handler, lines):
         handler.wfile.write(data)
 
 
-def _stream_file(handler, path, mime, download=False):
+def _stream_file(handler, path, mime, download=False, *, expected=None):
     try:
         stream = open_regular(path)
     except OSError:
         raise _denied() from None
     with stream as f:
+        if expected is not None:
+            inspect_mp4(f, expected)
         size = f.seek(0, 2)
         start, end = 0, size - 1
         value = handler.headers.get("Range")
@@ -204,6 +176,7 @@ def _stream_file(handler, path, mime, download=False):
 class NvrMedia:
     def __init__(self, engine, sandbox):
         from .nvr_history import RecordingHistory
+        from .nvr_missing_cleanup import MissingRecordingCleanup
         from .nvr_preparations import Preparations
 
         self.engine = engine
@@ -211,8 +184,10 @@ class NvrMedia:
         self.renditions = Renditions(engine, sandbox)
         self.preparations = Preparations(self)
         self.history = RecordingHistory(self)
+        self.missing_cleanup = MissingRecordingCleanup(engine, sandbox)
 
     def close(self):
+        self.missing_cleanup.close()
         self.preparations.close()
         self.renditions.close()
 
@@ -490,8 +465,8 @@ class NvrMedia:
         if mode == "compat_aac":
             if (_utc(rec["ended_at"]) - _utc(rec["started_at"])).total_seconds() > 600:
                 raise SecurityBoundaryError("NVR_INVALID_RANGE", "兼容导出每次最多 10 分钟，请选择较短的时间范围", 400)
-            path = self.renditions.export(path, rec["id"], create=True)
-            info = path.stat()
+            path, info = self.renditions.export(path, rec["id"], create=True, expected=info)
+        inspect_original(path, info)
         return {"fileServicePath": "/pool0/data/" + path.relative_to(self.sandbox.data_root).as_posix(),
                 "filename": path.name, "size": info.st_size, "mtime": int(info.st_mtime),
                 "mimeType": "video/mp4",
@@ -600,11 +575,11 @@ class NvrMedia:
                 path, info = self._path(rec, root)
             except SecurityBoundaryError:
                 continue
-            codec, _, _ = _audio_metadata(path, info.st_size, info.st_mtime_ns)
+            codec, _, _ = inspect_original(path, info)
             rid = rec["id"]
             mode = self._vod_mode(audio, codec)
             if mode:
-                directory = self.renditions.vod(path, mode)
+                directory = self.renditions.vod(path, mode, expected=info)
                 self.renditions.pin(directory)
                 text = self._read_manifest(directory)
 
@@ -676,12 +651,12 @@ class NvrMedia:
         if match := re.fullmatch(f"/media/recordings/({ID})/file", path):
             root = self.engine.recording_root()
             rec = self._record(match[1], root=root)
-            source, _ = self._path(rec, root)
+            source, info = self._path(rec, root)
             mode = _param(q, "mode", "original", {"original", "compat_aac"})
             download = _param(q, "download", "0", {"0", "1"}) == "1"
             if mode == "compat_aac":
-                source = self.renditions.export(source, rec["id"], create=False)
-            return _stream_file(handler, source, "video/mp4", download)
+                source, info = self.renditions.export(source, rec["id"], create=False, expected=info)
+            return _stream_file(handler, source, "video/mp4", download, expected=info)
         if match := re.fullmatch(f"/media/vod/({ID})/playlist\\.m3u8", path):
             self.require_history_engine()
             return self._vod_playlist(handler, match[1], q)
@@ -690,10 +665,12 @@ class NvrMedia:
             cam, rid, asset = match.groups()
             root = self.engine.recording_root()
             rec = self._record(rid, cam, root=root)
+            source, info = self._path(rec, root)
             if cached := re.fullmatch(VOD_CACHE, asset):
-                directory = self.renditions.vod(self._path(rec, root)[0], cached[1])
+                directory = self.renditions.vod(source, cached[1], expected=info)
                 self.renditions.pin(directory)
                 return _stream_file(handler, directory / cached[2], "video/mp4")
             if re.fullmatch(VOD_NATIVE, asset):
+                inspect_original(source, info)
                 return self._relay(handler, f"/api/cameras/{cam}/playback/{rid}/{asset}")
         raise _denied()

@@ -35,6 +35,184 @@ index 80d035e..0a63800 100644
  			Prealloc:          preallocParamsFromConfig(cm.cfg),
  			DB:                cm.db,
  			AudioEnabled:      cam.AudioEnabled,
+diff --git a/internal/cleanup/cleanup.go b/internal/cleanup/cleanup.go
+index 8dfd48f..128c26f 100644
+--- a/internal/cleanup/cleanup.go
++++ b/internal/cleanup/cleanup.go
+@@ -486,6 +486,12 @@ func (cm *CleanupManager) BatchDeleteRecordingsWithFiles(ctx context.Context, re
+ 				"recording_id", rec.ID, "ai_status", "processing")
+ 			continue
+ 		}
++		// Originals taken out of the library may return at the same path.
++		// Only the owner's invalid-record cleanup can release a missing index.
++		if (rec.Format == model.FormatH264 || rec.Format == model.FormatH265) &&
++			strings.EqualFold(filepath.Ext(rec.FilePath), ".mp4") && cm.recordingFileMissing(&rec) {
++			continue
++		}
+ 		toDelete = append(toDelete, rec)
+ 	}
+ 
+diff --git a/internal/cleanup/cleanup_test.go b/internal/cleanup/cleanup_test.go
+index 7c50c0c..bcc0079 100644
+--- a/internal/cleanup/cleanup_test.go
++++ b/internal/cleanup/cleanup_test.go
+@@ -361,10 +361,10 @@ func TestRunOnce_FileMissingFromDisk(t *testing.T) {
+ 	err = cm.RunOnce(ctx)
+ 	require.NoError(t, err)
+ 
+-	// DB record should still be deleted
++	// Missing originals remain indexed until the owner confirms cleanup.
+ 	got, err := env.db.GetRecording(ctx, "no-file")
+ 	require.NoError(t, err)
+-	require.Nil(t, got)
++	require.NotNil(t, got)
+ }
+ 
+ func TestRun_ContextCancellation(t *testing.T) {
+diff --git a/internal/cleanup/disk_threshold.go b/internal/cleanup/disk_threshold.go
+index 263ea8a..94b84a3 100644
+--- a/internal/cleanup/disk_threshold.go
++++ b/internal/cleanup/disk_threshold.go
+@@ -33,12 +33,9 @@ func (cm *CleanupManager) diskThresholdCleanup(ctx context.Context) error {
+ 	// With motion-aware ordering (issue #435) the eviction prefers boring
+ 	// segments: static first, unanalyzed neutral, active last — age still
+ 	// breaks ties, so within one score band behavior matches the legacy path.
+-	fetch := cm.db.ListOldestRecordings
+-	if cm.motionAwareDisk {
+-		fetch = cm.db.ListOldestRecordingsMotionAware
+-	}
++	offset := 0
+ 	for {
+-		batch, err := fetch(ctx, 50)
++		batch, err := cm.db.ListEvictionCandidates(ctx, 50, offset, cm.motionAwareDisk)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -48,9 +45,11 @@ func (cm *CleanupManager) diskThresholdCleanup(ctx context.Context) error {
+ 
+ 		deleted, err := cm.BatchDeleteRecordingsWithFiles(ctx, batch, "disk_threshold")
+ 		if err != nil {
+-			logger.Warn("disk threshold batch delete failed", "error", err)
+-			continue
++			return err
+ 		}
++		// Deleted rows disappear from the ordered query; all others still
++		// occupy a slot. Continue past missing files and busy recordings.
++		offset += len(batch) - len(deleted)
+ 
+ 		for range deleted {
+ 			logger.Info("deleted recording (disk-threshold)")
+diff --git a/internal/cleanup/ghost_records_test.go b/internal/cleanup/ghost_records_test.go
+index 64e7124..7808f15 100644
+--- a/internal/cleanup/ghost_records_test.go
++++ b/internal/cleanup/ghost_records_test.go
+@@ -11,13 +11,8 @@ import (
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+-// Ghost rows: recordings whose merge_status is 'pending' but whose file never
+-// existed on disk (2026-09-08 production incident — the startup temp-cleanup
+-// scan deleted an in-flight segment temp; the DB row was still inserted and
+-// became a permanent 404 entry). staleRecordCleanup deletes such rows once
+-// they are older than the grace window; the grace window protects rows whose
+-// storage root may be temporarily unmounted (per-camera override hiccup).
+-func TestStaleRecordCleanup_DeletesGhostPendingRows(t *testing.T) {
++// Even after the grace window, a missing original may be restored in place.
++func TestStaleRecordCleanup_KeepsMissingVideoOriginals(t *testing.T) {
+ 	ctx := context.Background()
+ 	env := newTestEnv(t)
+ 	defer env.close(t)
+@@ -38,7 +33,7 @@ func TestStaleRecordCleanup_DeletesGhostPendingRows(t *testing.T) {
+ 		}
+ 	}
+ 
+-	insertGhost(t, "ghost-old", 48*time.Hour, false) // missing + old → deleted
++	insertGhost(t, "ghost-old", 48*time.Hour, false) // missing + old → retained
+ 	insertGhost(t, "ghost-fresh", time.Hour, false)  // missing but fresh → kept (grace)
+ 	insertGhost(t, "live-old", 48*time.Hour, true)   // file present → kept
+ 
+@@ -50,7 +45,7 @@ func TestStaleRecordCleanup_DeletesGhostPendingRows(t *testing.T) {
+ 
+ 	ghostOld, err := env.db.GetRecording(ctx, "ghost-old")
+ 	require.NoError(t, err)
+-	require.Nil(t, ghostOld, "old ghost row (file never existed) must be deleted")
++	require.NotNil(t, ghostOld, "a missing original remains indexed until the owner cleans invalid recordings")
+ 
+ 	ghostFresh, err := env.db.GetRecording(ctx, "ghost-fresh")
+ 	require.NoError(t, err)
+diff --git a/internal/cleanup/hub_original_retention_test.go b/internal/cleanup/hub_original_retention_test.go
+new file mode 100644
+index 0000000..f6bdaf3
+--- /dev/null
++++ b/internal/cleanup/hub_original_retention_test.go
+@@ -0,0 +1,67 @@
++package cleanup
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/model"
++	"github.com/stretchr/testify/require"
++)
++
++func TestHubArchiveMovedOriginalsSurviveAutomaticCleanup(t *testing.T) {
++	env := newTestEnv(t)
++	defer env.close(t)
++	ctx := t.Context()
++	cm, err := NewCleanupManager(env.db, env.store, defaultCleanupConfig())
++	require.NoError(t, err)
++	old := time.Now().UTC().AddDate(0, 0, -90)
++	for i := range 51 {
++		id := fmt.Sprintf("moved-%02d", i)
++		name := filepath.Join("cam1", id+".mp4")
++		env.insertTestRecording(t, id, "cam1", name, old, false)
++		path := filepath.Join(env.store.RootDir(), name)
++		require.NoError(t, os.Rename(path, path+".away"))
++	}
++	env.insertTestRecording(t, "expired", "cam1", "cam1/expired.mp4", old, true)
++	cm.staleRecordCleanup(ctx)
++	require.NoError(t, cm.timeBasedCleanup(ctx))
++	require.NoFileExists(t, filepath.Join(env.store.RootDir(), "cam1/expired.mp4"))
++	for _, motion := range []bool{false, true} {
++		cm.motionAwareDisk = motion
++		name := fmt.Sprintf("pressure-%t.mp4", motion)
++		env.insertTestRecording(t, name, "cam1", "cam1/"+name, time.Now(), false)
++		cm.diskThreshold = -1
++		require.NoError(t, cm.diskThresholdCleanup(ctx))
++		require.NoFileExists(t, filepath.Join(env.store.RootDir(), "cam1", name))
++	}
++	var retained int
++	require.NoError(t, env.db.DB().QueryRow("SELECT COUNT(*) FROM recordings WHERE id LIKE 'moved-%'").Scan(&retained))
++	require.Equal(t, 51, retained)
++	path := filepath.Join(env.store.RootDir(), "cam1/moved-00.mp4")
++	require.NoError(t, os.Rename(path+".away", path))
++	original, err := env.db.GetRecording(ctx, "moved-00")
++	require.NoError(t, err)
++	require.NotNil(t, original)
++	require.Equal(t, path, original.FilePath)
++}
++
++// An older Hub could have left a marker before cross-camera path guards
++// were installed. A startup reconciliation must honor that marker directly.
++func TestHubArchiveExistingMarkerBlocksRecovery(t *testing.T) {
++	env := newTestEnv(t)
++	defer env.close(t)
++	ctx := t.Context()
++	env.insertTestRecording(t, "original", "cam1", "cam1/original.mp4", time.Now(), false)
++	record, err := env.db.GetRecording(ctx, "original")
++	require.NoError(t, err)
++	_, err = env.db.DB().Exec("UPDATE recordings SET archived=1,format='hub_untracked' WHERE id='original'")
++	require.NoError(t, err)
++	record.ID, record.CameraID = "orphan", "other-camera"
++	n, err := env.db.InsertOrphanRecordings(ctx, []*model.Recording{record})
++	require.NoError(t, err)
++	require.Zero(t, n)
++	require.FileExists(t, record.FilePath)
++}
 diff --git a/internal/cleanup/orphans.go b/internal/cleanup/orphans.go
 index 16845c4..907763a 100644
 --- a/internal/cleanup/orphans.go
@@ -81,6 +259,73 @@ index 0460e82..36535ad 100644
  
  	_, err = os.Stat(referenced)
  	require.NoError(t, err, "referenced file_path must survive")
+diff --git a/internal/cleanup/repair.go b/internal/cleanup/repair.go
+index 4bee3a6..04fe653 100644
+--- a/internal/cleanup/repair.go
++++ b/internal/cleanup/repair.go
+@@ -126,6 +126,12 @@ func (cm *CleanupManager) repairZeroDurationRecordings(ctx context.Context) {
+ // available. Returns 0 on any error (best-effort, never fatal).
+ func (cm *CleanupManager) probeDuration(ctx context.Context, filePath string) float64 {
+ 	// Fast path: pure-Go probe — works without any external binary.
++	// Managed MP4 originals need only the timing table. Do not read sample
++	// payloads or retry a malformed original through an external decoder.
++	if strings.EqualFold(filepath.Ext(filePath), ".mp4") {
++		d, _ := mediaprobe.FastProbeDuration(filePath)
++		return d
++	}
+ 	if d, err := mediaprobe.ProbeDuration(filePath); err == nil && d > 0 {
+ 		return d
+ 	}
+diff --git a/internal/cleanup/repair_test.go b/internal/cleanup/repair_test.go
+index 5018c71..83fbf7b 100644
+--- a/internal/cleanup/repair_test.go
++++ b/internal/cleanup/repair_test.go
+@@ -37,7 +37,7 @@ func TestProbeDuration_FFprobeFallback(t *testing.T) {
+ 	env := newTestEnv(t)
+ 	defer env.close(t)
+ 
+-	file := filepath.Join(env.dir, "garbage.mp4")
++	file := filepath.Join(env.dir, "garbage.avi")
+ 	writeGarbageMedia(t, file)
+ 
+ 	cfg := defaultCleanupConfig()
+@@ -45,6 +45,9 @@ func TestProbeDuration_FFprobeFallback(t *testing.T) {
+ 	require.NoError(t, err)
+ 	cm.ffprobePath = writeFakeFFprobe(t, "32.4")
+ 
++	mp4 := filepath.Join(env.dir, "invalid.mp4")
++	writeGarbageMedia(t, mp4)
++	require.Zero(t, cm.probeDuration(context.Background(), mp4), "invalid MP4 must not enter an unrestricted fallback")
+ 	d := cm.probeDuration(context.Background(), file)
+ 	require.InDelta(t, 32.4, d, 0.001, "ffprobe fallback should return the stub duration")
+ }
+@@ -53,7 +56,7 @@ func TestProbeDuration_FFprobeParseFailure(t *testing.T) {
+ 	env := newTestEnv(t)
+ 	defer env.close(t)
+ 
+-	file := filepath.Join(env.dir, "garbage.mp4")
++	file := filepath.Join(env.dir, "garbage.avi")
+ 	writeGarbageMedia(t, file)
+ 
+ 	cfg := defaultCleanupConfig()
+@@ -68,7 +71,7 @@ func TestProbeDuration_NoFFprobeConfigured(t *testing.T) {
+ 	env := newTestEnv(t)
+ 	defer env.close(t)
+ 
+-	file := filepath.Join(env.dir, "garbage.mp4")
++	file := filepath.Join(env.dir, "garbage.avi")
+ 	writeGarbageMedia(t, file)
+ 
+ 	cfg := defaultCleanupConfig()
+@@ -101,7 +104,7 @@ func TestRepairZeroDuration_RepairsViaFFprobeFallback(t *testing.T) {
+ 	env := newTestEnv(t)
+ 	defer env.close(t)
+ 
+-	file := filepath.Join(env.dir, "repair.mp4")
++	file := filepath.Join(env.dir, "repair.avi")
+ 	insertZeroDurationRecording(t, env, "repair-me", file, true)
+ 
+ 	cfg := defaultCleanupConfig()
 diff --git a/internal/config/config_camera.go b/internal/config/config_camera.go
 index 3f2841e..5a0c9ec 100644
 --- a/internal/config/config_camera.go
@@ -97,6 +342,237 @@ index 3f2841e..5a0c9ec 100644
  
  	// ThermalReadout points the live-view temperature chip at the device's
  	// readout endpoint (dual-spectrum thermal cameras; the SPEC-style
+diff --git a/internal/mediaprobe/hub_segment_bounds.go b/internal/mediaprobe/hub_segment_bounds.go
+new file mode 100644
+index 0000000..3e1cbbb
+--- /dev/null
++++ b/internal/mediaprobe/hub_segment_bounds.go
+@@ -0,0 +1,143 @@
++package mediaprobe
++
++import (
++	"encoding/binary"
++	"fmt"
++	"io"
++	"os"
++
++	"github.com/abema/go-mp4"
++)
++
++// A 60 fps hour has 216,000 video samples. The managed recorder normally
++// produces 30-second originals. Media bytes are sought over, never counted
++// against the metadata budget.
++const maxTrackSamples = 262144
++const maxMetadataBytes = 16 << 20
++
++func openRecording(path string) (*os.File, error) {
++	info, err := os.Stat(path)
++	if err != nil {
++		return nil, err
++	}
++	if !info.Mode().IsRegular() {
++		return nil, fmt.Errorf("recording is not a regular file")
++	}
++	return os.Open(path)
++}
++
++// Only decode boxes needed for the supported video/audio tracks. In
++// particular, free/skip boxes and arbitrary file payloads must remain seeks.
++func readSegmentBoxes(f *os.File, visit mp4.ReadHandler) ([]interface{}, error) {
++	info, err := f.Stat()
++	if err != nil {
++		return nil, err
++	}
++	fileSize := uint64(info.Size())
++	var boxes, tracks int
++	var metadata uint64
++	readMetadata := func(h *mp4.ReadHandle) (interface{}, error) {
++		b := h.BoxInfo
++		boxes++
++		if boxes > 8192 || len(h.Path) > 16 || b.HeaderSize < 8 || b.Size < b.HeaderSize ||
++			b.Offset > fileSize || b.Size > fileSize-b.Offset {
++			return nil, fmt.Errorf("invalid or excessive MP4 box structure")
++		}
++		kind := b.Type.String()
++		payload := b.Size - b.HeaderSize
++		switch kind {
++		case "mdat":
++			return visit(h)
++		case "trak":
++			tracks++
++			if tracks > 8 {
++				return nil, fmt.Errorf("too many MP4 tracks")
++			}
++			fallthrough
++		case "moov", "mdia", "minf", "stbl", "stsd", "avc1", "avc3", "hvc1", "hev1", "mp4a":
++			if payload > maxMetadataBytes {
++				return nil, fmt.Errorf("MP4 metadata exceeds the supported size")
++			}
++			return visit(h)
++		case "stts", "stsc", "stss", "stco", "co64", "stsz":
++			// Validate before go-mp4 expands a table, including the compact
++			// stsz form whose sample count is independent of the box length.
++			var header [12]byte
++			fixed, width := 8, uint32(4)
++			switch kind {
++			case "stsz":
++				fixed = 12
++			case "stts", "co64":
++				width = 8
++			case "stsc":
++				width = 12
++			}
++			if payload < uint64(fixed) {
++				return nil, fmt.Errorf("short MP4 sample table")
++			}
++			if _, err := f.ReadAt(header[:fixed], int64(b.Offset+b.HeaderSize)); err != nil {
++				return nil, err
++			}
++			count := binary.BigEndian.Uint32(header[fixed-4 : fixed])
++			if kind == "stsz" && binary.BigEndian.Uint32(header[4:8]) != 0 {
++				width = 0
++			}
++			if count > maxTrackSamples || uint64(count)*uint64(width) > payload-uint64(fixed) {
++				return nil, fmt.Errorf("invalid or excessive MP4 sample table")
++			}
++		case "alaw", "ulaw", "Opus", "hdlr", "mdhd", "tkhd", "avcC", "hvcC", "esds":
++			if payload > 64<<10 {
++				return nil, fmt.Errorf("MP4 track metadata exceeds the supported size")
++			}
++		default:
++			return nil, nil
++		}
++		metadata += payload
++		if metadata > maxMetadataBytes {
++			return nil, fmt.Errorf("MP4 metadata exceeds the supported size")
++		}
++		// Keep descriptor lengths inside their own box, even when another
++		// large box physically follows it. These leaf boxes have no children.
++		h.ReadPayload = func() (mp4.IBox, uint64, error) {
++			r := io.NewSectionReader(f, int64(b.Offset+b.HeaderSize), int64(payload))
++			return mp4.UnmarshalAny(r, b.Type, payload, b.Context)
++		}
++		h.Expand = func(...interface{}) ([]interface{}, error) { return nil, nil }
++		return visit(h)
++	}
++	var moovBytes uint64
++	for offset := uint64(0); offset < fileSize; {
++		r := io.NewSectionReader(f, int64(offset), int64(fileSize-offset))
++		b, err := mp4.ReadBoxInfo(r)
++		if err != nil {
++			return nil, err
++		}
++		boxes++
++		if boxes > 8192 || b.Size < b.HeaderSize || b.Size > fileSize-offset {
++			return nil, fmt.Errorf("invalid top-level MP4 box")
++		}
++		switch b.Type.String() {
++		case "mdat":
++			b.Offset = offset
++			_, err = visit(&mp4.ReadHandle{BoxInfo: *b, Path: mp4.BoxPath{b.Type}})
++		case "moov":
++			if b.Size > maxMetadataBytes-moovBytes {
++				return nil, fmt.Errorf("MP4 metadata exceeds the supported size")
++			}
++			moovBytes += b.Size
++			// go-mp4 inspects some box types before its callback. Confine it
++			// to the moov section so it cannot reach media bytes or padding.
++			section := io.NewSectionReader(f, int64(offset), int64(b.Size))
++			_, err = mp4.ReadBoxStructure(section, func(h *mp4.ReadHandle) (interface{}, error) {
++				local := *h
++				local.BoxInfo.Offset += offset
++				return readMetadata(&local)
++			})
++		}
++		if err != nil {
++			return nil, err
++		}
++		offset += b.Size
++	}
++	return nil, nil
++}
+diff --git a/internal/mediaprobe/moov_validate.go b/internal/mediaprobe/moov_validate.go
+index 8791147..b30b740 100644
+--- a/internal/mediaprobe/moov_validate.go
++++ b/internal/mediaprobe/moov_validate.go
+@@ -62,7 +62,7 @@ type validateAccum struct {
+ // fields. Errors on structural unreadability, not on policy violations —
+ // use ValidateMergedMP4 for the verdict.
+ func ProbeVideoTrack(path string) (*VideoTrackInfo, error) {
+-	f, err := os.Open(path)
++	f, err := openRecording(path)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("open: %w", err)
+ 	}
+@@ -94,7 +94,7 @@ func ProbeVideoTrack(path string) (*VideoTrackInfo, error) {
+ // ValidateMergedMP4 returns nil when the file satisfies the invariants a
+ // Chromium-grade demuxer needs; otherwise an error naming the violation.
+ func ValidateMergedMP4(path string) error {
+-	f, err := os.Open(path)
++	f, err := openRecording(path)
+ 	if err != nil {
+ 		return fmt.Errorf("open: %w", err)
+ 	}
+@@ -166,7 +166,7 @@ func walkForValidation(f *os.File, full bool) (*validateAccum, *mdatRange, error
+ 		videoAcc *validateAccum
+ 		mdat     *mdatRange
+ 	)
+-	_, err := mp4.ReadBoxStructure(f, func(h *mp4.ReadHandle) (interface{}, error) {
++	_, err := readSegmentBoxes(f, func(h *mp4.ReadHandle) (interface{}, error) {
+ 		boxType := h.BoxInfo.Type.String()
+ 		if boxType == "mdat" {
+ 			if len(h.Path) == 1 {
+diff --git a/internal/mediaprobe/parser.go b/internal/mediaprobe/parser.go
+index 6743b93..c58debc 100644
+--- a/internal/mediaprobe/parser.go
++++ b/internal/mediaprobe/parser.go
+@@ -99,7 +99,7 @@ func ParseSegmentNoProbe(filePath string) (*SegmentInfo, error) {
+ }
+ 
+ func parseSegment(filePath string, probeKeyframes bool) (*SegmentInfo, error) {
+-	f, err := os.Open(filePath)
++	f, err := openRecording(filePath)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("open: %w", err)
+ 	}
+@@ -129,7 +129,7 @@ func parseSegment(filePath string, probeKeyframes bool) (*SegmentInfo, error) {
+ 		current    *trackAccum
+ 	)
+ 
+-	_, err = mp4.ReadBoxStructure(f, func(h *mp4.ReadHandle) (interface{}, error) {
++	_, err = readSegmentBoxes(f, func(h *mp4.ReadHandle) (interface{}, error) {
+ 		boxType := h.BoxInfo.Type.String()
+ 
+ 		// Skip mdat at any nesting level — it can be very large and must
+@@ -402,7 +402,7 @@ func parseSegment(filePath string, probeKeyframes bool) (*SegmentInfo, error) {
+ // the video track's timescale + stts entries (enough to compute total duration).
+ // Returns the duration in seconds.
+ func ParseSegmentDurationOnly(filePath string) (float64, error) {
+-	f, err := os.Open(filePath)
++	f, err := openRecording(filePath)
+ 	if err != nil {
+ 		return 0, fmt.Errorf("open: %w", err)
+ 	}
+@@ -417,7 +417,7 @@ func ParseSegmentDurationOnly(filePath string) (float64, error) {
+ 	var tracks []*durTrack
+ 	var current *durTrack
+ 
+-	_, err = mp4.ReadBoxStructure(f, func(h *mp4.ReadHandle) (interface{}, error) {
++	_, err = readSegmentBoxes(f, func(h *mp4.ReadHandle) (interface{}, error) {
+ 		boxType := h.BoxInfo.Type.String()
+ 
+ 		// Skip mdat entirely — never load it.
+@@ -581,6 +581,10 @@ func buildSampleEntries(
+ 	for i, entry := range stsc {
+ 		firstChunk := int(entry.FirstChunk)
+ 		samplesPerChunk := int(entry.SamplesPerChunk)
++		if samplesPerChunk == 0 || firstChunk < 1 || firstChunk > len(chunkOffsets) ||
++			(i > 0 && entry.FirstChunk <= stsc[i-1].FirstChunk) {
++			return nil, fmt.Errorf("invalid or unordered sample-to-chunk table")
++		}
+ 
+ 		var lastChunk int
+ 		if i+1 < len(stsc) {
 diff --git a/internal/muxer/hub_duration_test.go b/internal/muxer/hub_duration_test.go
 new file mode 100644
 index 0000000..672e859
@@ -438,6 +914,122 @@ index 360c573..22ee778 100644
  		FileSize:    fileSize,
  		RecordingID: recordingID,
  	})
+diff --git a/internal/storage/db.go b/internal/storage/db.go
+index 69b8948..731e34b 100644
+--- a/internal/storage/db.go
++++ b/internal/storage/db.go
+@@ -558,6 +558,7 @@ func (d *DB) Init(ctx context.Context) error {
+ 		// Recordings: the dominant query patterns
+ 		"CREATE INDEX IF NOT EXISTS idx_recordings_camera_time ON recordings(camera_id, started_at, ended_at, archived)",
+ 		"CREATE INDEX IF NOT EXISTS idx_recordings_time ON recordings(started_at)",
++		"CREATE INDEX IF NOT EXISTS hub_retained_originals ON recordings(file_path) WHERE format='hub_untracked'",
+ 		"CREATE INDEX IF NOT EXISTS idx_recordings_merge_status ON recordings(merge_status)",
+ 		"CREATE INDEX IF NOT EXISTS idx_recordings_archived_time ON recordings(archived, started_at DESC)",
+ 		"CREATE INDEX IF NOT EXISTS idx_recordings_camera_ended ON recordings(camera_id, ended_at DESC)",
+diff --git a/internal/storage/db_recording.go b/internal/storage/db_recording.go
+index a2e62f3..27ade90 100644
+--- a/internal/storage/db_recording.go
++++ b/internal/storage/db_recording.go
+@@ -19,6 +19,10 @@ import (
+ // selectTimelapseMergeColumns / scanTimelapseMerge pattern in db_timelapse_merge.go.)
+ const selectRecordingColumns = `SELECT id, camera_id, file_path, format, started_at, ended_at, duration, file_size, frame_count, merge_status, archived, motion_score, motion_confidence, activity_flags, COALESCE(layer,0) FROM recordings`
+ 
++// A released original is retained on disk even when another camera or
++// archived maintenance row refers to the same absolute path.
++const reclaimablePath = ` AND file_path NOT IN (SELECT file_path FROM recordings WHERE format='hub_untracked' AND file_path IS NOT NULL)`
++
+ // scanRecordingRow scans one row of selectRecordingColumns (14 cols) via the
+ // shared scanner interface (satisfied by *sql.Row and *sql.Rows), then applies
+ // the time/merge_status defaulting. It replaces the per-call-site
+@@ -826,7 +830,11 @@ func (d *DB) InsertOrphanRecordings(ctx context.Context, recordings []*model.Rec
+ 		return 0, ctx.Err()
+ 	}
+ 
+-	q := `INSERT OR IGNORE INTO recordings(id, camera_id, file_path, format, started_at, ended_at, duration, file_size, frame_count, merge_status) VALUES(?,?,?,?,?,?,?,?,?,?);`
++	// On the first startup after a Hub upgrade an old camera-scoped insert
++	// trigger may still be installed. Honor already-released absolute paths
++	// before an orphan scan can re-register them under another camera.
++	q := `INSERT OR IGNORE INTO recordings(id, camera_id, file_path, format, started_at, ended_at, duration, file_size, frame_count, merge_status)
++		SELECT ?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM recordings WHERE format='hub_untracked' AND file_path=?3);`
+ 	totalInserted := 0
+ 
+ 	for i := 0; i < len(recordings); i += orphanBatchSize {
+@@ -968,7 +976,7 @@ func (d *DB) CleanupIncomplete(ctx context.Context) error {
+ // below (#237). cameraID=="" means "all cameras"; archived selects the
+ // archived=0/1 partition. retentionDays is always applied.
+ func (d *DB) listExpiredRecordings(ctx context.Context, cameraID string, archived, retentionDays int) ([]model.Recording, error) {
+-	sqlstr := selectRecordingColumns + ` WHERE ended_at IS NOT NULL AND archived=?`
++	sqlstr := selectRecordingColumns + ` WHERE ended_at IS NOT NULL AND archived=?` + reclaimablePath
+ 	args := []any{archived}
+ 	if cameraID != "" {
+ 		sqlstr += ` AND camera_id=?`
+@@ -1011,24 +1019,7 @@ func (d *DB) ListExpiredArchivedRecordingsByCamera(ctx context.Context, cameraID
+ }
+ 
+ func (d *DB) ListOldestRecordings(ctx context.Context, limit int) ([]model.Recording, error) {
+-	sqlstr := selectRecordingColumns + ` WHERE ended_at IS NOT NULL AND archived=0 ORDER BY ended_at ASC LIMIT ?;`
+-	rows, err := d.readConn().QueryContext(ctx, sqlstr, limit)
+-	if err != nil {
+-		return nil, fmt.Errorf("list oldest recordings: %w", err)
+-	}
+-	defer rows.Close()
+-	var res []model.Recording
+-	for rows.Next() {
+-		r, err := scanRecordingRow(rows)
+-		if err != nil {
+-			return nil, fmt.Errorf("list oldest recordings: %w", err)
+-		}
+-		res = append(res, *r)
+-	}
+-	if err := rows.Err(); err != nil {
+-		return nil, fmt.Errorf("list oldest recordings: %w", err)
+-	}
+-	return res, nil
++	return d.ListEvictionCandidates(ctx, limit, 0, false)
+ }
+ 
+ // ListOldestRecordingsMotionAware is ListOldestRecordings with boring-first
+@@ -1040,10 +1031,19 @@ func (d *DB) ListOldestRecordings(ctx context.Context, limit int) ([]model.Recor
+ // rate-control jitter, not activity, so it must not be protected from
+ // eviction. Rows analyzed before the confidence column (-1) keep full weight.
+ func (d *DB) ListOldestRecordingsMotionAware(ctx context.Context, limit int) ([]model.Recording, error) {
+-	sqlstr := selectRecordingColumns + ` WHERE ended_at IS NOT NULL AND archived=0
+-		ORDER BY (CASE WHEN motion_score < 0 THEN 0.5
+-			ELSE motion_score * (CASE WHEN motion_confidence < 0 THEN 1.0 ELSE motion_confidence END) END) ASC, ended_at ASC LIMIT ?;`
+-	rows, err := d.readConn().QueryContext(ctx, sqlstr, limit)
++	return d.ListEvictionCandidates(ctx, limit, 0, true)
++}
++
++// ListEvictionCandidates pages past unavailable originals left in the index.
++func (d *DB) ListEvictionCandidates(ctx context.Context, limit, offset int, motionAware bool) ([]model.Recording, error) {
++	order := ""
++	if motionAware {
++		order = `(CASE WHEN motion_score < 0 THEN 0.5
++			ELSE motion_score * (CASE WHEN motion_confidence < 0 THEN 1.0 ELSE motion_confidence END) END) ASC, `
++	}
++	sqlstr := selectRecordingColumns + ` WHERE ended_at IS NOT NULL AND archived=0` + reclaimablePath +
++		` ORDER BY ` + order + `ended_at ASC, id ASC LIMIT ? OFFSET ?;`
++	rows, err := d.readConn().QueryContext(ctx, sqlstr, limit, offset)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("list oldest recordings motion-aware: %w", err)
+ 	}
+@@ -1158,6 +1158,7 @@ func (d *DB) ListStalePendingRecordings(ctx context.Context, cutoff time.Time, l
+ 	}
+ 	sqlstr := selectRecordingColumns + ` WHERE ((merge_status = 'pending' AND COALESCE(layer,0)=0) OR merge_status = 'sublayer') AND archived = 0
+ 		AND (ai_status IS NULL OR ai_status = '')
++		AND NOT (format IN ('h264','h265') AND file_path LIKE '%.mp4')
+ 		AND started_at < ? ORDER BY started_at LIMIT ?;`
+ 	rows, err := d.readConn().QueryContext(ctx, sqlstr, timeToDB(cutoff), limit)
+ 	if err != nil {
+@@ -1416,7 +1417,7 @@ func (d *DB) ListDarkRecordings(ctx context.Context, gracePeriod time.Duration)
+ 	// cutoff would sit hours in the future on non-UTC hosts and delete fresh
+ 	// dark segments immediately, voiding the grace period (found by #565 tests).
+ 	cutoff := time.Now().UTC().Add(-gracePeriod).Format("2006-01-02 15:04:05.999999999")
+-	q := selectRecordingColumns + ` WHERE merge_status = 'dark' AND ended_at IS NOT NULL AND ended_at < ? ORDER BY ended_at ASC LIMIT 500;`
++	q := selectRecordingColumns + ` WHERE merge_status = 'dark' AND ended_at IS NOT NULL` + reclaimablePath + ` AND ended_at < ? ORDER BY ended_at ASC LIMIT 500;`
+ 	rows, err := d.readConn().QueryContext(ctx, q, cutoff)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("list dark recordings: %w", err)
 diff --git a/internal/storage/hub_archive.go b/internal/storage/hub_archive.go
 new file mode 100644
 index 0000000..af80952
@@ -1235,3 +1827,292 @@ index 6ef5a58..71fa716 100644
  	var toInsert []*model.Recording
  	for i := range cameraOrphans {
  		if !existing[cameraOrphans[i].FilePath] {
+diff --git a/internal/vod/cache.go b/internal/vod/cache.go
+index e680439..809f8e7 100644
+--- a/internal/vod/cache.go
++++ b/internal/vod/cache.go
+@@ -37,6 +37,7 @@ var logger = slogx.Component("vod")
+ // re-uses the same tables, so the cache is what makes this cheap.
+ type segmentCache struct {
+ 	mu      sync.Mutex
++	samples int // total video and audio sample entries retained in the LRU
+ 	max     int
+ 	ll      *list.List // front = most recently used
+ 	entries map[string]*list.Element
+@@ -45,8 +46,16 @@ type segmentCache struct {
+ }
+ 
+ type cacheItem struct {
+-	rec  model.Recording // snapshot for stat validation
+-	info *merge.SegmentInfo
++	mtimeNs int64
++	rec     model.Recording // snapshot for stat validation
++	info    *merge.SegmentInfo
++}
++
++func (c *segmentCache) remove(el *list.Element) {
++	item := el.Value.(*cacheItem)
++	c.samples -= len(item.info.Samples) + len(item.info.AudioSamples)
++	c.ll.Remove(el)
++	delete(c.entries, item.rec.ID)
+ }
+ 
+ func newSegmentCache(maxEntries int) *segmentCache {
+@@ -68,22 +77,25 @@ func (c *segmentCache) Get(rec model.Recording) (*merge.SegmentInfo, error) {
+ 		return nil, fmt.Errorf("recording %s has no file path", rec.ID)
+ 	}
+ 
++	_, mtimeNs, ok := statFile(rec.FilePath)
++	if !ok {
++		return nil, fmt.Errorf("recording is not a regular file")
++	}
+ 	c.mu.Lock()
+ 	if el, ok := c.entries[rec.ID]; ok {
+ 		item := el.Value.(*cacheItem)
+-		if sameFileState(item.rec, rec) {
++		if sameFileState(item.rec, rec) && item.mtimeNs == mtimeNs {
+ 			c.ll.MoveToFront(el)
+ 			c.mu.Unlock()
+ 			return item.info, nil
+ 		}
+ 		// File changed underneath (rolling merge replaced it) — drop the entry.
+-		c.ll.Remove(el)
+-		delete(c.entries, rec.ID)
++		c.remove(el)
+ 	}
+ 	c.mu.Unlock()
+ 
+ 	v, err, _ := c.sf.Do(rec.ID, func() (any, error) {
+-		return parseAndStore(c, rec)
++		return parseAndStore(c, rec, mtimeNs)
+ 	})
+ 	if err != nil {
+ 		return nil, err
+@@ -91,19 +103,18 @@ func (c *segmentCache) Get(rec model.Recording) (*merge.SegmentInfo, error) {
+ 	return v.(*merge.SegmentInfo), nil
+ }
+ 
+-func parseAndStore(c *segmentCache, rec model.Recording) (*merge.SegmentInfo, error) {
++func parseAndStore(c *segmentCache, rec model.Recording, mtimeNs int64) (*merge.SegmentInfo, error) {
+ 	// Re-check under the key: another goroutine may have stored a fresh entry
+ 	// between our lock release and the singleflight start.
+ 	c.mu.Lock()
+ 	if el, ok := c.entries[rec.ID]; ok {
+ 		item := el.Value.(*cacheItem)
+-		if sameFileState(item.rec, rec) {
++		if sameFileState(item.rec, rec) && item.mtimeNs == mtimeNs {
+ 			c.ll.MoveToFront(el)
+ 			c.mu.Unlock()
+ 			return item.info, nil
+ 		}
+-		c.ll.Remove(el)
+-		delete(c.entries, rec.ID)
++		c.remove(el)
+ 	}
+ 	c.mu.Unlock()
+ 
+@@ -116,22 +127,21 @@ func parseAndStore(c *segmentCache, rec model.Recording) (*merge.SegmentInfo, er
+ 	defer c.mu.Unlock()
+ 	if el, ok := c.entries[rec.ID]; ok { // lost a race with another store
+ 		item := el.Value.(*cacheItem)
+-		if sameFileState(item.rec, rec) {
++		if sameFileState(item.rec, rec) && item.mtimeNs == mtimeNs {
+ 			c.ll.MoveToFront(el)
+ 			return item.info, nil
+ 		}
+-		c.ll.Remove(el)
+-		delete(c.entries, rec.ID)
++		c.remove(el)
+ 	}
+-	el := c.ll.PushFront(&cacheItem{rec: rec, info: info})
++	el := c.ll.PushFront(&cacheItem{rec: rec, info: info, mtimeNs: mtimeNs})
+ 	c.entries[rec.ID] = el
+-	for c.ll.Len() > c.max {
++	c.samples += len(info.Samples) + len(info.AudioSamples)
++	for c.ll.Len() > c.max || c.samples > 512*1024 {
+ 		oldest := c.ll.Back()
+ 		if oldest == nil {
+ 			break
+ 		}
+-		c.ll.Remove(oldest)
+-		delete(c.entries, oldest.Value.(*cacheItem).rec.ID)
++		c.remove(oldest)
+ 	}
+ 	return info, nil
+ }
+diff --git a/internal/vod/fragment.go b/internal/vod/fragment.go
+index 2be1ce4..fc7ff61 100644
+--- a/internal/vod/fragment.go
++++ b/internal/vod/fragment.go
+@@ -67,6 +67,9 @@ func PlanFragments(info *merge.SegmentInfo, targetSec float64, oracle keyframeOr
+ 	start := 0
+ 	var startUnits uint64
+ 	for start < n {
++		if len(frags) == maxPlanFragments {
++			return nil
++		}
+ 		// Accumulate until the target duration is reached, then advance to
+ 		// the next keyframe for the actual cut.
+ 		var acc uint64
+@@ -220,6 +223,9 @@ func BuildFragment(info *merge.SegmentInfo, frag Fragment, sequenceNumber uint32
+ 	var audioBytes int64
+ 	var audioStartUnits uint64
+ 	if includeAudio {
++		if frag.AudioFirst < 0 || frag.AudioEnd > len(info.AudioSamples) {
++			return nil, fmt.Errorf("fragment audio samples out of range")
++		}
+ 		audioRanges = coalesceRanges(info.AudioSamples, frag.AudioFirst, frag.AudioEnd)
+ 		for _, r := range audioRanges {
+ 			audioBytes += r.Size
+diff --git a/internal/vod/hub_plan_limits_test.go b/internal/vod/hub_plan_limits_test.go
+new file mode 100644
+index 0000000..5a02756
+--- /dev/null
++++ b/internal/vod/hub_plan_limits_test.go
+@@ -0,0 +1,29 @@
++package vod
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/model"
++	"github.com/stretchr/testify/require"
++)
++
++func TestHubArchivePlanLimits(t *testing.T) {
++	dir := t.TempDir()
++	m := NewManager()
++	m.maxRecordings = 2
++	for _, id := range []string{"one", "two", "three"} {
++		path := buildTestMP4(t, dir, id+".mp4", 10, 5)
++		require.NoError(t, os.WriteFile(sidecarPath(path), []byte("not a fragment plan"), 0600))
++		frags, _, err := m.Fragments(model.Recording{ID: id, FilePath: path})
++		require.NoError(t, err)
++		require.NotEmpty(t, frags)
++	}
++	require.Len(t, m.plans, 2)
++	require.NotContains(t, m.plans, "one")
++	text := filepath.Join(dir, "ordinary.mp4")
++	require.NoError(t, os.WriteFile(text, []byte("This is an ordinary text file."), 0600))
++	_, _, err := m.Fragments(model.Recording{ID: "ordinary", FilePath: text})
++	require.Error(t, err)
++}
+diff --git a/internal/vod/playlist.go b/internal/vod/playlist.go
+index ba4010a..1cb64a2 100644
+--- a/internal/vod/playlist.go
++++ b/internal/vod/playlist.go
+@@ -35,8 +35,9 @@ type Manager struct {
+ 	targetSec     float64
+ 	maxRecordings int
+ 
+-	planMu sync.Mutex
+-	plans  map[string]*planCacheItem // recording ID → fragment plan
++	planMu    sync.Mutex
++	planOrder []string                  // bounded FIFO for the compact per-recording plans
++	plans     map[string]*planCacheItem // recording ID → fragment plan
+ }
+ 
+ type planCacheItem struct {
+@@ -63,7 +64,7 @@ func NewManager() *Manager {
+ // statFile returns (size, mtime) for plan-cache validation.
+ func statFile(path string) (int64, int64, bool) {
+ 	fi, err := os.Stat(path)
+-	if err != nil {
++	if err != nil || !fi.Mode().IsRegular() {
+ 		return 0, 0, false
+ 	}
+ 	return fi.Size(), fi.ModTime().UnixNano(), true
+@@ -113,7 +114,7 @@ func (m *Manager) Fragments(rec model.Recording) ([]Fragment, uint32, error) {
+ 		defer f.Close()
+ 	}
+ 	frags := PlanFragments(info, m.targetSec, oracle)
+-	if len(frags) == 0 {
++	if len(frags) == 0 || len(frags) > maxPlanFragments {
+ 		return nil, 0, fmt.Errorf("no fragments planned for %s", rec.ID)
+ 	}
+ 	writeSidecar(info.FilePath, frags, info.Timescale)
+@@ -123,6 +124,13 @@ func (m *Manager) Fragments(rec model.Recording) ([]Fragment, uint32, error) {
+ 
+ func (m *Manager) storePlan(id, path string, size, mtimeNs int64, ts uint32, frags []Fragment) {
+ 	m.planMu.Lock()
++	if _, exists := m.plans[id]; !exists {
++		if len(m.planOrder) >= m.maxRecordings {
++			delete(m.plans, m.planOrder[0])
++			m.planOrder = m.planOrder[1:]
++		}
++		m.planOrder = append(m.planOrder, id)
++	}
+ 	m.plans[id] = &planCacheItem{path: path, size: size, mtimeNs: mtimeNs, ts: ts, frags: frags}
+ 	m.planMu.Unlock()
+ }
+diff --git a/internal/vod/sidecar.go b/internal/vod/sidecar.go
+index 38748ea..1f66809 100644
+--- a/internal/vod/sidecar.go
++++ b/internal/vod/sidecar.go
+@@ -2,6 +2,7 @@ package vod
+ 
+ import (
+ 	"encoding/json"
++	"io"
+ 	"os"
+ )
+ 
+@@ -16,8 +17,10 @@ import (
+ // Best-effort: any read/write failure falls back to live computation.
+ 
+ const (
+-	sidecarSuffix  = ".vodidx"
+-	sidecarVersion = 2
++	sidecarSuffix    = ".vodidx"
++	sidecarVersion   = 2
++	maxSidecarBytes  = 256 << 10
++	maxPlanFragments = 2048
+ )
+ 
+ type sidecarData struct {
+@@ -44,7 +47,20 @@ func sidecarPath(mp4Path string) string {
+ // readSidecar returns the persisted fragment plan (+ video timescale) when
+ // the sidecar matches the recording file's identity (size + mtime).
+ func readSidecar(mp4Path string) ([]Fragment, uint32, bool) {
+-	raw, err := os.ReadFile(sidecarPath(mp4Path))
++	path := sidecarPath(mp4Path)
++	fi, err := os.Stat(path)
++	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxSidecarBytes {
++		return nil, 0, false
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, 0, false
++	}
++	defer file.Close()
++	raw, err := io.ReadAll(io.LimitReader(file, maxSidecarBytes+1))
++	if len(raw) > maxSidecarBytes {
++		return nil, 0, false
++	}
+ 	if err != nil {
+ 		return nil, 0, false
+ 	}
+@@ -52,15 +68,19 @@ func readSidecar(mp4Path string) ([]Fragment, uint32, bool) {
+ 	if err := json.Unmarshal(raw, &d); err != nil || d.Version != sidecarVersion || d.Ts == 0 {
+ 		return nil, 0, false
+ 	}
+-	fi, err := os.Stat(mp4Path)
++	fi, err = os.Stat(mp4Path)
+ 	if err != nil || fi.Size() != d.Size || fi.ModTime().UnixNano() != d.ModTimeNs {
+ 		return nil, 0, false // stale — file was re-merged/replaced
+ 	}
+-	if len(d.Frags) == 0 {
++	if len(d.Frags) == 0 || len(d.Frags) > maxPlanFragments {
+ 		return nil, 0, false
+ 	}
+ 	frags := make([]Fragment, len(d.Frags))
+ 	for i, f := range d.Frags {
++		if f.First < 0 || f.End <= f.First || f.DurUnits == 0 || f.AudioFirst < 0 || f.AudioEnd < f.AudioFirst ||
++			(i == 0 && f.First != 0) || (i > 0 && f.First != d.Frags[i-1].End) {
++			return nil, 0, false
++		}
+ 		frags[i] = Fragment{
+ 			First: f.First, End: f.End,
+ 			AudioFirst: f.AudioFirst, AudioEnd: f.AudioEnd,

@@ -195,8 +195,12 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             }
         elif sub_path == "/api/storage/dirs":
             result = {"directories": engine.sandbox.list_directories(params.get("parent", [""])[0])}
+        elif sub_path == "/api/storage/time-zones":
+            result = engine.storage_time_zones()
         elif sub_path == "/api/recordings/days":
             result = self.server.media.days(params)
+        elif sub_path == "/api/recordings/missing-cleanup/status":
+            result = self.server.media.missing_cleanup.status()
         elif sub_path == "/api/recordings/timeline":
             result = self.server.media.timeline(params)
         elif sub_path in ("/api/recordings/bounds", "/api/recordings/coverage", "/api/recordings/locate", "/api/recordings/list"):
@@ -229,9 +233,18 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 raise SecurityBoundaryError("INVALID_REQUEST", "需要父目录和目录名", 400)
             result = {"path": engine.sandbox.create_subdirectory(data["parent"], data["name"]),
                       "directories": engine.sandbox.list_directories(data["parent"])}
+        elif sub_path in ("/api/recordings/bulk-delete/confirm", "/api/recordings/bulk-delete/submit",
+                          "/api/recordings/bulk-delete/cancel"):
+            action = sub_path.rsplit("/", 1)[1]
+            keys = {"challengeId", "nonce", "issuedAtMs"}
+            if action == "confirm":
+                keys.add("confirmed")
+            body = self._read_json_object(allowed_keys=keys, max_bytes=1024)
+            result = self.server.media.history.bulk_action(action, body, session["token"])
         else:
             routes = {
-                "/api/storage/config": ({"recordingDir", "retentionDays", "diskThresholdPercent"}, engine.configure_storage),
+                "/api/storage/config": ({"recordingDir", "retentionDays", "diskThresholdPercent", "segmentSeconds",
+                                        "deviceTimeZone"}, engine.configure_storage),
                 "/api/engine/action": ({"action"}, lambda p: engine.action(p.get("action"))),
                 "/api/cameras/probe": (SOURCE_FIELDS | {"cameraId"}, engine.probe_camera),
                 "/api/cameras/save": (SAVE_FIELDS, engine.save_camera),
@@ -239,6 +252,12 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 "/api/cameras/reprobe": ({"id"}, lambda p: engine.reprobe_camera(p.get("id"))),
                 "/api/cameras/delete": ({"id", "confirmDelete"}, engine.delete_camera),
                 "/api/recordings/prepare-download": ({"recordingId", "mode"}, self.server.media.prepare_download),
+                "/api/recordings/missing-cleanup/start": ({"confirmed"}, self.server.media.missing_cleanup.start),
+                "/api/recordings/missing-cleanup/dismiss": ({"jobId"}, self.server.media.missing_cleanup.dismiss),
+                "/api/recordings/bulk-delete/count": ({"cameraId", "date", "hour", "minute"},
+                    self.server.media.history.bulk_preview),
+                "/api/recordings/bulk-delete/init": ({"cameraId", "date", "hour", "minute"},
+                    lambda p: self.server.media.history.bulk_preview(p, session["token"])),
                 "/api/recordings/delete-request": ({"cameraId", "recordingId"},
                     lambda p: self.server.media.history.request(p, session["token"])),
                 "/api/recordings/delete-confirm": ({"confirmationId"},

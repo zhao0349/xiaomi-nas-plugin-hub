@@ -26,7 +26,9 @@ import time
 from urllib.parse import urlencode
 
 from ..security import SecurityBoundaryError
-from .nvr_renditions import VOD_LIMIT, _open_directory, _size, open_regular
+from .nvr_media_process import limited_command
+from .nvr_mp4 import inspect_mp4, media_identity
+from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, _size, open_regular
 
 MAX_SECONDS = 600
 MAX_RECORDINGS = 256
@@ -302,7 +304,7 @@ class Preparations:
                 self.pending.task_done()
 
     def _build(self, job):
-        from .nvr_media import _utc, _iso, _audio_metadata, VOD_NATIVE
+        from .nvr_media import _utc, _iso, inspect_original, VOD_NATIVE
         media = self.media
         media.history.require_tracked(job.records)
         root = media.engine.recording_root()
@@ -312,6 +314,7 @@ class Preparations:
             if job.cancel.is_set():
                 raise _error('NVR_PREPARATION_CANCELLED', '录像准备已取消')
             path, info = media._path(rec, root)
+            codec, _, _ = inspect_original(path, info)
             source_start, source_end = _utc(rec['started_at']), _utc(rec['ended_at'])
             prefix = f"/api/cameras/{job.camera}/playback/{rec['id']}/"
             stamp = rec['started_at'].replace(' ', 'T') + 'Z'
@@ -341,11 +344,10 @@ class Preparations:
             bytes_planned += int(info.st_size * min(1, span / source_seconds)) * 2 + 1024 * 1024
             if bytes_planned > VOD_LIMIT:
                 raise _error('NVR_CACHE_LIMIT', '关键帧展开后的范围超过准备预算，请缩短时段')
-            codec, _, _ = _audio_metadata(path, info.st_size, info.st_mtime_ns)
             directory = None
             if not job.export and media._vod_mode('auto', codec):
                 directory = media.renditions.vod(path, 'aac', offset=offset, duration=span,
-                    source_seconds=source_seconds, cancel=job.cancel)
+                    source_seconds=source_seconds, cancel=job.cancel, expected=info)
                 with self.lock:
                     job.directories.add(directory)
                     media.renditions.extend_leases(job.directories)
@@ -375,8 +377,8 @@ class Preparations:
                     last_init = init_url
                 periods.extend((f'#EXTINF:{seconds:.6f},', uri_url))
             entries.append(entry)
-            clips.append((path, offset, (actual_end - actual_start).total_seconds()))
-            job.sources.append((rec, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)))
+            clips.append((path, offset, (actual_end - actual_start).total_seconds(), info))
+            job.sources.append((rec, media_identity(info)))
             cursor += span
             previous_end = max(previous_end, actual_end) if previous_end is not None else actual_end
         if not entries:
@@ -425,20 +427,21 @@ class Preparations:
         try:
             with renditions.work_slot(job.cancel):
                 signature = None
-                for index, (source, offset, duration) in enumerate(clips):
+                for index, (source, offset, duration, expected) in enumerate(clips):
                     with open_regular(source) as stream:
+                        inspect_mp4(stream, expected)
                         inherited = (stream.fileno(),)
-                        args = renditions._base() + ['-protocol_whitelist', 'file', '-ss', f'{offset:.6f}',
-                            '-f', 'mov', '-i', f'/proc/self/fd/{stream.fileno()}', '-t', f'{duration:.6f}',
+                        args = renditions._base() + MOV_INPUT_OPTIONS + ['-ss', f'{offset:.6f}',
+                            '-i', f'/proc/self/fd/{stream.fileno()}', '-t', f'{duration:.6f}',
                             '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'copy', '-c:a', 'aac',
                             '-threads:a', '1', '-b:a', '64k', '-f', 'mp4', f'part{index}.mp4']
                         renditions._run(args, work, VOD_LIMIT, 120, inherited, cancel=job.cancel)
-                    probe = subprocess.run(['/usr/bin/ffprobe', '-v', 'error', '-show_streams',
-                        '-show_data_hash', 'sha256', '-of', 'json', str(work / f'part{index}.mp4')],
-                        check=True, capture_output=True, timeout=15)
-                    streams = json.loads(probe.stdout)['streams']
-                    current = [{k: s.get(k) for k in ('codec_name', 'codec_type', 'width', 'height',
-                        'sample_rate', 'channels', 'time_base', 'extradata_hash')} for s in streams]
+                    fields = 'codec_name,codec_type,width,height,sample_rate,channels,time_base,extradata_hash'
+                    command = ['/usr/bin/ffprobe', '-v', 'error', *MOV_INPUT_OPTIONS, '-show_entries',
+                               'stream=' + fields, '-show_data_hash', 'sha256', '-of', 'json', str(work / f'part{index}.mp4')]
+                    probe = subprocess.run(limited_command(command), check=True, stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL, timeout=15)
+                    current = json.loads(probe.stdout)['streams']
                     if signature is not None and current != signature:
                         raise _error('NVR_EXPORT_CODEC_CHANGE', '所选时段的编码或音轨发生变化，请分开导出')
                     signature = current
@@ -477,7 +480,7 @@ class Preparations:
                     raise _error('NVR_EXPORT_CONFLICT', '同名导出过多，请整理导出目录')
                 info = os.fstat(output_fd)
                 job.assets['export.mp4'] = (directory / name, None)
-                job.export_identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+                job.export_identity = media_identity(info)
                 return {'filename': name, 'size': info.st_size, 'mimeType': 'video/mp4',
                         'mtime': int(info.st_mtime), 'fileServicePath': '/pool0/data/' +
                         (directory / name).relative_to(media.sandbox.data_root).as_posix()}
@@ -520,7 +523,7 @@ class Preparations:
             root = self.media.engine.recording_root()
             for rec, identity in sources:
                 _, info = self.media._path(rec, root)
-                if (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) != identity:
+                if media_identity(info) != identity:
                     raise _error('NVR_PLAYLIST_UNAVAILABLE', '录像文件已发生变化，请重新选择时段')
         for directory in directories:
             self.media.renditions.pin(directory)
@@ -528,10 +531,10 @@ class Preparations:
             return _manifest_response(handler, job.playlist.splitlines())
         path, directory = item
         if job.export:
-            self._check_export(job)
-        elif directory is None:
+            return _stream_file(handler, path, 'video/mp4', True, expected=self._check_export(job))
+        if directory is None:
             return self.media._relay(handler, path)
-        return _stream_file(handler, path, 'video/mp4', job.export)
+        return _stream_file(handler, path, 'video/mp4')
 
     def _check_export(self, job):
         path, _ = job.assets['export.mp4']
@@ -542,8 +545,9 @@ class Preparations:
                 info = os.fstat(stream.fileno())
         except OSError:
             raise _error('NVR_EXPORT_MISSING', '导出文件已移动或删除', 404) from None
-        if (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) != job.export_identity:
+        if media_identity(info) != job.export_identity:
             raise _error('NVR_EXPORT_CONFLICT', '导出文件已发生变化')
+        return info
 
     def close(self):
         self.closed.set()

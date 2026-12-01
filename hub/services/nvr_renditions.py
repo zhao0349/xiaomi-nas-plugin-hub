@@ -16,9 +16,13 @@ import threading
 import time
 
 from ..security import SecurityBoundaryError
+from .nvr_media_process import limited_command
+from .nvr_mp4 import inspect_mp4, media_identity
 
 
 FFMPEG = "/usr/bin/ffmpeg"
+MOV_INPUT_OPTIONS = ["-max_alloc", "33554432", "-probesize", "2097152", "-analyzeduration", "2000000",
+                     "-max_streams", "8", "-protocol_whitelist", "file", "-f", "mov"]
 CACHE_LIMIT = 512 * 1024 * 1024
 VOD_LIMIT = 128 * 1024 * 1024
 LIVE_IDLE = 30
@@ -78,13 +82,17 @@ def _stop(proc):
     proc.wait()
 
 
-def _file_identity(path):
-    st = path.stat()
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+def _cached_export(path, identity):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if media_identity(info) == identity:
+        return path, info
 
 
-def _fingerprint(path):
-    return hashlib.sha256(f"{path}:{_file_identity(path)}".encode()).hexdigest()
+def _fingerprint(path, expected):
+    return hashlib.sha256(f"{path}:{media_identity(expected)}".encode()).hexdigest()
 
 
 class Renditions:
@@ -143,7 +151,7 @@ class Renditions:
 
     def _run(self, args, dest, limit, timeout, pass_fds=(), cancel=None, output_fd=None):
         try:
-            proc = subprocess.Popen(args, cwd=dest, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
+            proc = subprocess.Popen(limited_command(args), cwd=dest, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             raise SecurityBoundaryError("FFMPEG_UNAVAILABLE", "无法启动 FFmpeg", 503) from None
@@ -197,10 +205,11 @@ class Renditions:
         finally:
             self.work_gate.release()
 
-    def vod(self, source, audio, *, offset=0, duration=None, source_seconds=None, cancel=None):
+    def vod(self, source, audio, *, offset=0, duration=None, source_seconds=None, cancel=None, expected=None):
         if offset < 0 or (duration is not None and not 0 < duration <= 600):
             raise SecurityBoundaryError("NVR_INVALID_RANGE", "请选择十分钟以内的录像范围", 400)
-        identity = _fingerprint(source)
+        expected = expected or source.stat()
+        identity = _fingerprint(source, expected)
         key = hashlib.sha256(f"{identity}:{offset:.6f}:{duration}:{audio}".encode()).hexdigest()
         cache = self._cache()
         target = cache / f"vod-{key}-{audio}"
@@ -216,7 +225,7 @@ class Renditions:
                     self.pin(target)
                     return target
                 fraction = min(1, duration / source_seconds) if duration and source_seconds else 1
-                needed = int(source.stat().st_size * fraction * 2) + 1024 * 1024
+                needed = int(expected.st_size * fraction * 2) + 1024 * 1024
                 if needed > VOD_LIMIT:
                     raise SecurityBoundaryError("NVR_CACHE_LIMIT", "该范围超过准备预算，请缩短时段", 409)
                 self._reserve(cache, needed)
@@ -224,13 +233,13 @@ class Renditions:
                 self.working.add(tmp)
             try:
                 with open_regular(source) as src:
+                    inspect_mp4(src, expected)
                     use_fd = os.name == "posix"
                     src_name = f"/proc/self/fd/{src.fileno()}" if use_fd else str(source)
                     seek = ["-ss", f"{offset:.6f}"] if offset else []
                     stop = ["-t", f"{duration:.6f}"] if duration else []
                     kwargs = {"cancel": cancel} if cancel is not None else {}
-                    self._run(self._base() + ["-protocol_whitelist", "file"] + seek
-                              + ["-f", "mov", "-i", src_name] + stop + self._hls_args(audio),
+                    self._run(self._base() + MOV_INPUT_OPTIONS + seek + ["-i", src_name] + stop + self._hls_args(audio),
                               tmp, needed, 120, (src.fileno(),) if use_fd else (), **kwargs)
                 if _size(tmp) > needed or not (tmp / "index.m3u8").is_file():
                     raise SecurityBoundaryError("NVR_CACHE_LIMIT", "转换结果不完整或超出容量", 409)
@@ -244,8 +253,9 @@ class Renditions:
                         shutil.rmtree(tmp)
             return target
 
-    def export(self, source, recording_id, *, create):
-        fingerprint = _fingerprint(source)
+    def export(self, source, recording_id, *, create, expected=None):
+        expected = expected or source.stat()
+        fingerprint = _fingerprint(source, expected)
         with self.lock:
             existing = self.exports.get(recording_id)
         if existing and existing[0] == fingerprint:
@@ -253,17 +263,19 @@ class Renditions:
             root = self.engine.recording_root()
             logical = self.sandbox.default_logical_root + '/' + path.relative_to(self.sandbox.data_root).as_posix()
             self.sandbox.normalize_logical_and_host_path(logical)
-            if path.parent == root / 'NVR-Exports' and path.is_file() and _file_identity(path) == existing[2]:
-                return path
+            if path.parent == root / 'NVR-Exports':
+                result = _cached_export(path, existing[2])
+                if result:
+                    return result
         if not create:
             raise SecurityBoundaryError('NVR_EXPORT_MISSING', '请重新准备导出文件', 404)
-        if source.stat().st_size * 2 > VOD_LIMIT:
+        if expected.st_size * 2 > VOD_LIMIT:
             raise SecurityBoundaryError('NVR_CACHE_LIMIT', '请使用时间范围导出较长录像', 409)
         with self.work_slot():
-            return self._export_source(source, recording_id, create=create)
+            return self._export_source(source, recording_id, expected)
 
-    def _export_source(self, source, recording_id, *, create):
-        fingerprint = _fingerprint(source)
+    def _export_source(self, source, recording_id, expected):
+        fingerprint = _fingerprint(source, expected)
         root = self.engine.recording_root()
         rel = (root / "NVR-Exports").relative_to(self.sandbox.data_root).as_posix()
         logical = f"{self.sandbox.default_logical_root}/{rel}"
@@ -272,13 +284,12 @@ class Renditions:
             if existing and existing[0] == fingerprint:
                 path = existing[1]
                 self.sandbox.normalize_logical_and_host_path(f"{logical}/{path.name}")
-                if (path.parent == root / "NVR-Exports" and path.is_file()
-                        and _file_identity(path) == existing[2]):
-                    return path
-            if not create:
-                raise SecurityBoundaryError("NVR_EXPORT_MISSING", "请重新准备导出文件", 404)
+                if path.parent == root / "NVR-Exports":
+                    result = _cached_export(path, existing[2])
+                    if result:
+                        return result
             _, directory = self.sandbox.ensure_host_dir(logical)
-            self.sandbox.assert_pool_space_available(source.stat().st_size * 2)
+            self.sandbox.assert_pool_space_available(expected.st_size * 2)
             # Keep the destination directory and FFmpeg's output descriptor
             # open across conversion. An SMB rename cannot redirect the writer.
             directory_fd = _open_directory(directory) if os.name == "posix" else None
@@ -293,13 +304,14 @@ class Renditions:
                 args = self._base()
                 args[args.index("-n")] = "-y"
                 with open_regular(source) as src:
+                    inspect_mp4(src, expected)
                     if directory_fd is not None:
                         input_name, output_name = f"/proc/self/fd/{src.fileno()}", f"/proc/self/fd/{dest_fd}"
                         inherited = (src.fileno(), dest_fd)
                     else:
                         input_name, output_name = str(source), str(directory / partial_name)
                         inherited = ()
-                    args += ["-protocol_whitelist", "file", "-f", "mov", "-i", input_name, "-map", "0:v:0",
+                    args += MOV_INPUT_OPTIONS + ["-i", input_name, "-map", "0:v:0",
                              "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-threads:a", "1",
                              "-b:a", "64k", "-movflags", "+faststart", "-f", "mp4", output_name]
                     self._run(args, directory, VOD_LIMIT, 120, inherited, output_fd=dest_fd)
@@ -310,8 +322,6 @@ class Renditions:
                     os.fchmod(dest_fd, 0o660)
                     if not os.path.samestat(os.fstat(dest_fd), os.stat(partial_name, dir_fd=directory_fd, follow_symlinks=False)):
                         raise SecurityBoundaryError("NVR_EXPORT_CONFLICT", "导出期间目标发生变化", 409)
-                os.close(dest_fd)
-                dest_fd = None
                 # Source archive names already identify the camera/time; keep
                 # that meaning in derived files instead of exposing IDs.
                 from .nvr_preparations import _publish, _friendly
@@ -328,9 +338,16 @@ class Renditions:
                             continue
                     if target is None:
                         raise SecurityBoundaryError('NVR_EXPORT_CONFLICT', '同名导出过多', 409)
+                    output_info = os.fstat(dest_fd)
                 else:
+                    # Windows requires the writer to release its handle for rename.
+                    output_info = os.fstat(dest_fd)
+                    os.close(dest_fd)
+                    dest_fd = None
                     target = directory / (base + '.mp4')
                     (directory / partial_name).rename(target)
+                if media_identity(target.stat()) != media_identity(output_info):
+                    raise SecurityBoundaryError("NVR_EXPORT_CONFLICT", "导出文件已变更，请重新准备", 409)
             finally:
                 if dest_fd is not None:
                     os.close(dest_fd)
@@ -343,8 +360,8 @@ class Renditions:
                     if directory_fd is not None:
                         os.close(directory_fd)
             with self.lock:
-                self.exports[recording_id] = (fingerprint, target, _file_identity(target))
-            return target
+                self.exports[recording_id] = (fingerprint, target, media_identity(output_info))
+            return target, output_info
 
     def live_dir(self, camera_id, quality, *, start):
         key = (camera_id, quality)

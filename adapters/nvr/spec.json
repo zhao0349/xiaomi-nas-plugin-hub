@@ -1,7 +1,7 @@
 {
   "id": "nvr",
   "name": "摄像头录像",
-  "version": "0.1.0-rc6",
+  "version": "0.1.0-rc7",
   "category": "media",
   "summary": "管理 RTSP 摄像头、录像存储与回放",
   "pluginId": 11005,
@@ -11,15 +11,15 @@
   "iconSource": "assets/nvr.png",
   "iconName": "nvr.icon",
   "mibeeNvrBinary": {
-    "version": "v0.15.0-hub.2",
-    "sha256": "333655579a916d5d3abd0e51402fb2ee1bd823b9747b16234b9854f724e62370",
+    "version": "v0.15.0-hub.3",
+    "sha256": "0d636bf3f7cd8a6ea9ea59357e11d898abb1f05abde9600e2f085dcd2fc3f1ad",
     "path": "bin/mibee-nvr",
     "sourceBuild": {
       "repository": "https://github.com/Mi-Bee-Studio/MiBeeNvr.git",
       "commit": "5a6ed9679648d7f9655ddfea55693def9175ebaf",
       "goVersion": "go1.26.2",
       "patch": "adapters/nvr/patches/human-archive.patch",
-      "patchSha256": "6daabddeefce9c337afc2da1de3f14d0b6fe3041a2ad0e57b7c14104a0c76a88",
+      "patchSha256": "413adab969366cdbc3195b143ff96ffbe2bbdd2d2b3361116d86077d9709626b",
       "builder": "scripts/build_nvr_engine.py",
       "target": "linux/arm64",
       "profile": "managed-api-with-hub-frontend"
@@ -37,7 +37,10 @@
     "hub/services/nvr_engine.py",
     "hub/services/nvr_renditions.py",
     "hub/services/nvr_media.py",
+    "hub/services/nvr_mp4.py",
     "hub/services/nvr_history.py",
+    "hub/services/nvr_missing_cleanup.py",
+    "hub/services/nvr_media_process.py",
     "hub/services/nvr_preparations.py",
     "hub/services/nvr_service.py"
   ],
@@ -49,7 +52,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/nvr.icon?v=0.1.0-rc6",
+    "icon": "/icon/nvr.icon?v=0.1.0-rc7",
     "frontend": {
       "title": "摄像头录像",
       "desc": "RTSP 实时视频与录像",

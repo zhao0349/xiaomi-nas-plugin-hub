@@ -1,6 +1,6 @@
 # Managed MiBee source build
 
-The NVR adapter uses MiBee NVR `v0.15.0-hub.2`, built from the official source
+The NVR adapter uses MiBee NVR `v0.15.0-hub.3`, built from the official source
 commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
 The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
 code. The original upstream release binary does not contain these changes and
@@ -83,6 +83,13 @@ not a deployable NVR release.
   retention and disk-pressure processing. Empty date/hour directories from
   earlier days are pruned. The patch does not repair incomplete MP4 temporary
   files after power loss.
+
+- Missing indexed originals survive automatic housekeeping. Reclamation skips
+  retained paths across cameras and continues with eligible files.
+- Native playback and maintenance accept up to 16 MiB of MP4 movie metadata
+  and 262,144 samples per track. The fragmenter streams media bytes from disk.
+  It accepts fragment-plan sidecars up to 256 KiB and rebuilds an unreadable
+  sidecar from the original.
 
 The remote regressions establish file lifecycle, collision safety, directory
 mapping and recorder behavior. They do not establish RP05 disk noise, memory

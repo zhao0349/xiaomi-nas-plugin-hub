@@ -6,6 +6,7 @@ import contextlib
 import copy
 from datetime import datetime, timezone
 from fractions import Fraction
+from functools import lru_cache
 import http.client
 import ipaddress
 import json
@@ -20,7 +21,7 @@ import subprocess
 import threading
 import time
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from hub.security import (
     DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json,
@@ -37,6 +38,11 @@ CODECS = {"h264": "h264", "hevc": "h265"}
 
 STORAGE_CACHE_SECONDS = 30
 LIVE_CACHE_SECONDS = 2
+
+
+@lru_cache(maxsize=1)
+def _selectable_time_zones():
+    return frozenset((available_timezones() - {"localtime", "posixrules", "Factory"}) | {"UTC"})
 
 
 def _device_time_zone():
@@ -387,7 +393,18 @@ class ManagedNvrEngine:
         with self.lock:
             library = self.config["recordingDir"]
             index = self.config["knownLibraries"].index(library) if library else 0
-            return self.state_dir / (f"nvr-library-{index + 1}.db" if index else "nvr.db")
+            return self._library_database(index)
+
+    def _library_database(self, index):
+        return self.state_dir / (f"nvr-library-{index + 1}.db" if index else "nvr.db")
+
+    def recording_indexes(self):
+        with self.lock:
+            return [(library, self._library_database(index))
+                    for index, library in enumerate(self.config["knownLibraries"])]
+
+    def storage_time_zones(self):
+        return {"timeZones": sorted(_selectable_time_zones() | {self.device_time_zone})}
 
     def running(self):
         with self.lock:
@@ -576,6 +593,13 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             cfg["retentionDays"] = _int(payload.get("retentionDays"), 1, 3650)
             cfg["diskThresholdPercent"] = _int(payload.get("diskThresholdPercent"), 50, 99)
+            if "segmentSeconds" in payload:
+                cfg["segmentSeconds"] = _int(payload["segmentSeconds"], 30, 600)
+            if "deviceTimeZone" in payload:
+                zone = _text(payload["deviceTimeZone"], 100)
+                if not zone or (zone != cfg["deviceTimeZone"] and zone not in _selectable_time_zones()):
+                    raise _invalid("请选择 NAS 支持的时区")
+                cfg["deviceTimeZone"] = zone
             if logical not in cfg["knownLibraries"]:
                 if any(logical.startswith(old + "/") or old.startswith(logical + "/") for old in cfg["knownLibraries"]):
                     raise _invalid("录像库不能互相嵌套")
@@ -583,7 +607,8 @@ class ManagedNvrEngine:
                     raise SecurityBoundaryError("LIBRARY_NOT_EMPTY", "新录像库须使用专用空目录", 409)
                 cfg["knownLibraries"].append(logical)
             cfg["recordingDir"] = logical
-            self._persist(cfg, restart=True)
+            if cfg != self.config:
+                self._persist(cfg, restart=True)
         return {"storage": self._storage()[0]}
 
     def action(self, action):

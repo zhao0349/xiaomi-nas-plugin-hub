@@ -18,7 +18,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from hub.security import SecurityBoundaryError
-from hub.services.nvr_media import NvrMedia, _audio_metadata
+from hub.services.nvr_media import NvrMedia, inspect_original
 from hub.services.nvr_renditions import VOD_IDLE
 from tests.test_nvr_media import RecordingIndex, Response
 
@@ -144,7 +144,7 @@ class NvrPreparationTests(unittest.TestCase):
         path = self.engine.sandbox.data_root / download["fileServicePath"][len(logical_prefix):]
         self.assertIn("导出", path.name)
         self.assertEqual(path.stat().st_size, download["size"])
-        self.assertEqual(_audio_metadata(path, path.stat().st_size, path.stat().st_mtime_ns)[0], "aac")
+        self.assertEqual(inspect_original(path, path.stat())[0], "aac")
         self.assert_real_video_and_sound(path)
         # A renamed export belongs to the user. Repeating the same range
         # must publish a usable file again without touching their copy.
@@ -173,6 +173,18 @@ class NvrPreparationTests(unittest.TestCase):
         self.media.serve(response, f"/media/prepared/{export_ref}/export.mp4", {})
         self.assertEqual(response.status, 206)
         self.assertEqual(response.wfile.getvalue(), path.read_bytes()[:1024])
+
+    def test_invalid_replacement_fails_playback_and_export_before_queueing_native_work(self):
+        original = self.sources[0].read_bytes()
+        self.sources[0].write_bytes(bytes(len(original)))
+        manager = self.media.preparations
+        for export in (False, True):
+            ref = manager.prepare(self.request(), export=export)["jobId"]
+            result = self.wait_result(ref)
+            self.assertEqual((result["state"], result["error"]["code"]), ("failed", "NVR_INVALID_RECORDING"))
+        self.media._fetch_playlist.assert_not_called()
+        self.sources[0].write_bytes(original)
+        self.assertEqual(self.wait_result(manager.prepare(self.request())["jobId"])["state"], "ready")
 
     def test_export_rejects_real_codec_parameter_change(self):
         self.make_clip(self.sources[1], width=160)

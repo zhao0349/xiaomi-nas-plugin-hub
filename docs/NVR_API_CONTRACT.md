@@ -19,7 +19,8 @@
 | GET `/api/state` | 无 | `engine, storage, cameras, capabilities, deviceTimeZone` |
 | GET `/api/storage/dirs` | 可选查询 `parent`，首次省略 | `directories: string[]`，供 FolderBrowserModal 浏览 |
 | POST `/api/storage/dirs` | `{parent, name}` | `path, directories`，分别为新目录的逻辑路径和刷新后的父目录列表 |
-| POST `/api/storage/config` | `{recordingDir, retentionDays, diskThresholdPercent}` | `storage` |
+| GET `/api/storage/time-zones` | 无 | `timeZones: string[]`，NAS 可用的时区名称和当前选项 |
+| POST `/api/storage/config` | `{recordingDir, retentionDays, diskThresholdPercent, segmentSeconds?, deviceTimeZone?}` | `storage`。原片目标时长为 30 至 600 整秒，时区选自上面的列表。省略字段保留已有设置 |
 | POST `/api/engine/action` | `{action}`，取 `start`、`stop` 或 `restart` | `engine`，之后重新查询状态观察进程和摄像机 |
 | POST `/api/cameras/probe` | 主流及可选子流字段，可选 `cameraId` 复用已保存的源 | `probed`，每路有独立结果 |
 | POST `/api/cameras/save` | 新增提供 `name, mainUrl`。编辑提供 `id`。可选源字段及 `enabled, recordingEnabled, audioEnabled, keepMainPassword, keepSubPassword` | `camera` |
@@ -28,6 +29,8 @@
 | POST `/api/cameras/delete` | `{id, confirmDelete:true}` | `id`。移除配置并停录，磁盘上的原片保留。该相机的媒体入口随即失效 |
 | POST `/api/media/session` | `{}` | `expiresAt, ttlSec, mediaBasePath` 及响应头 `Set-Cookie` |
 | POST `/api/auth/logout` | `{}` | `ok`，同时撤销该插件会话派生的媒体授权 |
+
+在「存储与引擎」保存后，正在运行的引擎会重新载入设置，已停止的引擎在下次启动时使用新设置。原片按关键帧封段，实际片长可能偏离目标时长。修改插件时区会改变后续归档的日期与文件名，也会改变回看日历、筛选和导出的时间显示。历史原片保留原来的路径与文件名。
 
 **源与凭据。** 主流字段为 `mainUrl, mainUsername?, mainPassword?`，子流为 `subUrl?, subUsername?, subPassword?`。允许 `rtsp://` 和 `rtsps://`，包括 RFC1918 摄像机。回环、未指定和链路本地地址会被拦截。编辑时省略未变更的 URL，可使用 `keepMainPassword`、`keepSubPassword` 复用对应源凭据。清空 `subUrl` 可移除子流。脱敏 URL 仅供展示。每次变更摄像机画质、音频编码或子流后，可调用重测。
 
@@ -54,6 +57,14 @@
 | GET `/api/recordings/list` | `cameraId,date,page,pageSize`，可选 `hour,minute` | NAS 自然日内按开始时间和 ID 稳定排序，返回 `segments,total,totalPages,page,from,to`。页长为 20、50 或 100，指定分钟时须同时指定小时 |
 | POST `/api/recordings/delete-request` | `{cameraId,recordingId}` | 为该记录申请短时有效的 `confirmationId` |
 | POST `/api/recordings/delete-confirm` | `{confirmationId}` | 一次确认后返回 `{recordingId,deleted:true}`。插件从列表、时间轴和媒体入口排除该文件，并保留原文件 |
+| POST `/api/recordings/bulk-delete/count` | `{cameraId,date,hour?,minute?}` | 只返回匹配的 `count`。日期为 NAS 当地的一个自然日，小时和分钟为整数，指定分钟时必须指定小时 |
+| POST `/api/recordings/bulk-delete/init` | 同上 | 重新统计并固定本次确认的记录集合。返回 `count,challenge`，零条时 `challenge` 为 null |
+| POST `/api/recordings/bulk-delete/confirm` | `{challengeId,nonce,issuedAtMs,confirmed:true}` | 同一工作台会话登记已勾选知情确认 |
+| POST `/api/recordings/bulk-delete/submit` | `{challengeId,nonce,issuedAtMs}` | 确认已登记且已满 3 秒后可提交。服务端在同一事务内重新核对记录集合并解除追踪，返回实际处理的 `count`。集合变化时须重新确认 |
+| POST `/api/recordings/bulk-delete/cancel` | `{challengeId,nonce,issuedAtMs}` | 关闭二级确认时作废凭证。确认有效期为 5 分钟，一次提交只生效一次 |
+| GET `/api/recordings/missing-cleanup/status` | 无 | 获取后台清理任务 `job` 和待确认通知 `notice`。读取保留通知 |
+| POST `/api/recordings/missing-cleanup/start` | `{confirmed:true}` | 启动全库检查并立即返回 `job,notice`。已有任务运行时返回该任务，保留已有通知 |
+| POST `/api/recordings/missing-cleanup/dismiss` | `{jobId}` | 手动清除与编号匹配的通知或已结束任务，返回当前 `job,notice` |
 | GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认100，最多200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息 |
 | POST `/api/recordings/prepare-download` | `{recordingId,mode:"original"}` 或 `{recordingId,mode:"compat_aac"}` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}` |
 | POST `/api/recordings/prepare-playback` | `{cameraId,from,to}`，RFC3339，最多10分钟 | 准备任务，见下文 |
@@ -63,7 +74,7 @@
 
 `date` 和 `month` 按配置的 NAS 时区解释，前端使用服务返回的真实日期范围。显式 `from`、`to` 使用带时区的 RFC3339，构造查询时使用 `URLSearchParams` 编码时区正号。返回区间左闭右开，包含跨过起点的已封口片段。单次时间轴范围最多48小时；概览覆盖完整查询范围，明细按起点及ID分页。下一页保持同一相机和范围，将不透明的 `nextCursor` 作为 `cursor` 或其别名 `seq` 传回。工作台使用 `seq`，可通过既有 Hub 原生入口翻页；该入口使用默认页长 100。新版 Hub 原生入口也透传 `limit` 和 `cursor`。
 
-每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历和列表只读索引，不逐片检查文件或解析音轨；未知音频为 `audioKnown:false` 及 null，不能解释为无声。外部删除可能使索引短暂陈旧，真正播放/下载时仍检查库根、相机目录、文件身份、符号链接和大小。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。
+每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历和列表只读索引，不逐片检查文件或解析音轨；未知音频为 `audioKnown:false` 及 null，不能解释为无声。在文件管理器移走原片后，列表可保留原记录，机主可通过失效记录清理解除追踪。播放及下载时仍检查库根、相机目录、文件身份、符号链接和大小。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。
 
 下载仅接受 `recordingId`。返回的 `fileServicePath` 形如 `/pool0/data/CameraRecordings/<cameraId>/clip.mp4`，`mtime` 为 Unix 整秒。Android 将该路径传入 `normal_download` 的 `pathList`，Windows micro-app 向客户端文件服务 `/cgi-bin/luci/filemgr/get_pool_info` 发送经过认证的 JSON POST 请求（请求体为 `{}`），用返回的 `data.webDAV.alias_root` 拼接同一逻辑路径，再调用宿主下载。普通浏览器使用 `browserDownloadUrl`。`compat_aac` 生成可供文件服务访问的 MP4，保存在录像库的 `NVR-Exports/`。重启后如需浏览器兼容下载，应重新调用准备接口。
 
@@ -81,7 +92,19 @@
 
 录像管理独立提供单份原始 MP4 的播放、下载、范围导出和记录删除。桌面日期筛选支持直接键入，也可展开该字段的全部有效值，日的范围由所选年月决定。窄屏通过滚轮选择。关闭小时筛选也会关闭分钟筛选，按整天查询。原片读取及列表查询可在引擎停止时使用。请求删除后，用户在该行确认才会执行。重新扫描时继续排除该文件，后续由机主通过 NAS 文件管理器处置原片。
 
-一个重任务工作线程，最多4个排队任务；相同源身份和范围共享准备，取消仅释放该调用的引用。排队超过30秒或处理超过180秒会失败，单个 FFmpeg 最多120秒。范围最多256份原片，单次准备预算128MiB，缓存总量512MiB；预算不足时要求缩短范围。命中的缓存不经过 FFmpeg 长锁，活动资源有租约，退出后的无引用资源可被回收。任务不访问20分钟后过期；进程重启后需重新准备。
+「批量删除」中的日期筛选作用于当前摄像机。第一级弹窗按所选日期、小时和分钟显示匹配数量，范围与列表分页无关。点「删除」进入第二级，核对本次数量并勾选确认，倒计时结束后才可提交。批量处理与单条删除一样保留 NAS 上的原始文件。
+
+回放与导出共用一个准备工作线程，最多4个排队任务；相同源身份和范围共享准备，取消仅释放该调用的引用。排队超过30秒或处理超过180秒会失败，单个 FFmpeg 最多120秒。范围最多256份原片，单次准备预算128MiB，缓存总量512MiB；预算不足时要求缩短范围。命中的缓存不经过 FFmpeg 长锁，活动资源有租约，退出后的无引用资源可被回收。任务不访问20分钟后过期；进程重启后需重新准备。
+
+### 全库失效记录清理
+
+「批量删除」第一级中的「删除失效记录」是独立的全库操作。机主确认按钮旁的警告后，服务在后台分批检查所有已登记录像库中已结束、仍受追踪的 H.264/H.265 记录，覆盖所有摄像机和日期。每个索引以开始扫描时的最高行号为上限，新追加的行留待下次检查。检查按索引目录和文件名判断是否存在，同名文件的内容、大小和可播放性不属于判定条件。服务在写入索引前再次核对缺失的文件名，仅归档仍缺失的记录。归档后即使把同名原片放回原处，恢复扫描也会保留该记录的排除标记。
+
+三个接口都返回 `job,notice`。两者可以分别为 `null`。
+
+- `job` 包含 `id,status,scanned,removed`。`scanned` 是本次已检查的索引条目数，`removed` 是本次已成功解除追踪的条目数。任务状态为 `running`、`completed` 或 `failed`。失败时还有可展示的 `error`。存储不可用或服务中断时，已提交批次仍然有效，工作台显示失败原因。
+- 每次完整完成检查都会更新持久化的 `notice:{id,removed,runs}`，包括清除零条的情况。`id` 对应最近一次完成的任务，`removed` 和 `runs` 累计上次手动清除提示以来已完整完成的任务。新任务运行或失败时，以前的成功通知仍可见。切换标签、刷新页面和重新登录均保留提示。
+- 工作台顶部以警示黄色显示完成数量。机主点「清除提示」时传当前 `notice.id`，单独关闭失败提示时传失败任务的 `job.id`。旧编号不会清除更新的通知。
 
 ### 原片档案
 
@@ -90,6 +113,12 @@
 默认仍为30秒目标网格，在可用关键帧切段，不能保证边界恰为整秒。两分钟档需要本地验证最新可回看延迟及资源后再放行，界面当前不提供提前启用。完整 MP4 仍需封口后才能回看，直播不替代最近一分钟的历史回看。
 
 ## 流式媒体
+
+### 存储池原片的读取边界
+
+录像索引保存录制结束时的文件长度，回放前不计算整段录像的 SHA-256。原片播放、原片下载准备、回看和范围导出都检查普通文件、索引长度与 MP4 视频描述。头部检查按偏移跳过媒体数据，每个文件最多读取 64 KiB 结构字段、遍历 2048 个结构块。复用结果时按设备、inode、长度、修改和状态变更时间识别文件；更换文件后重新检查。该检查用于限制读取成本，无法鉴定画面真伪，也无法发现所有媒体内容损坏。
+
+读取历史录像的 FFmpeg 与 FFprobe 运行在独立低优先级进程中。Linux 上每个进程最多使用一个 CPU 核，CPU 时间上限为 60 秒，虚拟地址空间上限为 384 MiB，单个输出文件上限为 128 MiB。输入强制按本地 MOV/MP4 解析，限制可探测字节、分析时长和流数量。超出限制或无法解析时，该次播放准备或导出返回失败，可继续选择其他录像。
 
 下表的路径相对 `mediaBasePath`（已含结尾斜线）。媒体清单中的 URI 相对**该清单**解析。媒体请求通过短期 Cookie，或由 LAN 网关逐次验证的已登录会话授权。后端复核机主、当前安装、入口和摄像机或录像归属，投影还要保持固定。
 

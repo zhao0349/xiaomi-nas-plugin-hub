@@ -1,4 +1,6 @@
+import base64
 import io
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
@@ -7,12 +9,26 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import zlib
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfoNotFoundError
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-from hub.services.nvr_media import CHUNK, NvrMedia, _audio_metadata
+from hub.services.nvr_media import CHUNK, NvrMedia, inspect_original
+from hub.services.nvr_mp4 import inspect_mp4
+
+
+# A single black 16x16 H.264 frame generated with the FFmpeg color filter.
+SAMPLE_MP4 = zlib.decompress(base64.b64decode(
+    b"eNp9UbFKA0EQnTMiQVKkiGiRIoa0ggnRSjGgxRW2ioUId9k9c2Q3d9xuDrUTLPwCaysrsbWTFDbiF4iFiI2QQjvT"
+    b"aJzdJNwlxgw7O7M7b2d25gFAzpHHvis8DjAFyqKWrLBa5H65CABJJ6AUbZYTS6JN0/MzmOv+fD18tK7azy+n+O6T"
+    b"e16IMcbDGoEhSbxrNUCtSIxh1Oi5AhNlCteGDKw6+vuyrmsm/mZTtSfXGVs33VeAAiVSqN4pEzJ60c+r3xq3nLgW"
+    b"OjlORnuvaN2514elGmHBIBK6hMaRu3j2TKtBGFUYw+Zuw0EnE3KdNP7NAunFsiSgTqyNVDNguZ5v5IW0Gfp3QgoS"
+    b"w9woYv8ZhWo6DSZac4BIbSM+x1z7qLRaHkfEQreLexlRmwaB2e4rzB+ivX46aG0pSqbVllwzL/YMmKm13x7zre9O"
+    b"R9fyLeH3f6E0Y8tgMOLLQXYh9fghwmmCsthVdfg+yoOxk34sE91VvRh+GXW9SaSibYVTbZUsxilCWgPL91m83aTL"
+    b"hPwFgEhzew=="
+))
 
 
 class Response:
@@ -63,7 +79,8 @@ class RecordingIndex:
         return True
 
     def add(self, rid, file, *, cam="cam", start="2026-01-01 00:00:00", end="2026-01-01 00:00:30"):
-        self.db.execute("INSERT INTO recordings VALUES(?,?,?,?,?,?,?,?)",
+        self.db.execute("INSERT INTO recordings(id,camera_id,file_path,format,started_at,ended_at,duration,file_size)"
+                        " VALUES(?,?,?,?,?,?,?,?)",
                         (rid, cam, str(file), "h264", start, end, 30.0, file.stat().st_size))
         self.db.commit()
 
@@ -79,7 +96,8 @@ class NvrMediaTests(unittest.TestCase):
         cam_dir = self.engine.directory / "cam"
         cam_dir.mkdir()
         self.src = cam_dir / "录像.mp4"
-        self.data = bytes(range(256)) * 600
+        padding = bytes(range(256)) * 600
+        self.data = SAMPLE_MP4 + (8 + len(padding)).to_bytes(4, "big") + b"free" + padding
         self.src.write_bytes(self.data)
         self.engine.add("first", self.src)
 
@@ -130,6 +148,51 @@ class NvrMediaTests(unittest.TestCase):
             self.media.prepare_download({"recordingId": "first", "mode":"original", "path":str(outside)})
         with self.assertRaises(SecurityBoundaryError):
             self.media.serve(Response(), "/media/vod/different/first/init.mp4", {})
+
+    def test_truncated_original_rejected_before_browser_or_history_reads(self):
+        truncated = self.src.with_name("unfinished-copy.mp4")
+        truncated.write_bytes(SAMPLE_MP4[:-4])
+        self.engine.add("short", truncated)
+        response = Response("GET", {"Range": "bytes=0-20"})
+        with patch.object(self.media, "_fetch_playlist", side_effect=AssertionError("opened upstream")), \
+             patch.object(self.media, "_relay", side_effect=AssertionError("opened upstream")):
+            for operation in (lambda: self.media.prepare_download({"recordingId": "short", "mode": "original"}),
+                              lambda: self.media.serve(response, "/media/recordings/short/file", {}),
+                              lambda: self.media.serve(response, "/media/vod/cam/playlist.m3u8", {"recordingId": "short"}),
+                              lambda: self.media.serve(response, "/media/vod/cam/short/init.mp4", {})):
+                with self.assertRaises(SecurityBoundaryError) as error:
+                    operation()
+                self.assertEqual(error.exception.code, "NVR_INVALID_RECORDING")
+        self.assertEqual(response.sent, {})
+        self.assertFalse(response.writes)
+
+    def test_opened_source_identity_includes_inode_even_with_equal_size_and_mtime(self):
+        info = self.src.stat()
+        replacement = self.src.with_name("copied.mp4")
+        replacement.write_bytes(self.data)
+        os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual(inspect_original(self.src, info), (None, None, None))
+        with patch("hub.services.nvr_media.open_regular", side_effect=lambda *args: replacement.open("rb")):
+            for operation in (lambda: self.media.prepare_download({"recordingId": "first", "mode": "original"}),
+                              lambda: self.media.serve(Response(), "/media/recordings/first/file", {})):
+                with self.assertRaises(SecurityBoundaryError) as error:
+                    operation()
+                self.assertEqual(error.exception.code, "NVR_RECORDING_CHANGED")
+
+    def test_inspection_budgets_cover_all_levels_and_skip_media_payload(self):
+        with self.src.open("rb") as stream:
+            stream.seek(11)
+            for limit in ("MAX_BOXES", "MAX_HEADER_BYTES"):
+                with patch("hub.services.nvr_mp4." + limit, 12), self.assertRaises(SecurityBoundaryError):
+                    inspect_mp4(stream, self.src.stat())
+                self.assertEqual(stream.tell(), 11)
+            with patch.object(stream, "read", wraps=stream.read) as reads:
+                self.assertEqual(inspect_mp4(stream, self.src.stat()), (None, None, None))
+                self.assertLess(sum(call.args[0] for call in reads.call_args_list), 1024)
+                self.assertEqual(stream.tell(), 11)
+                reads.reset_mock()
+                inspect_mp4(stream, self.src.stat())
+                reads.assert_not_called()
 
     def test_legacy_media_routes_reject_unbounded_conversion_before_preparing(self):
         self.engine.add("long", self.src, start="2026-01-10 00:00:00", end="2026-01-10 00:20:00")
@@ -244,6 +307,101 @@ class NvrMediaTests(unittest.TestCase):
                 operation()
         self.assertEqual(self.src.read_bytes(), self.data)
 
+    def test_bulk_release_counts_only_selected_starts_and_preserves_original_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        h, db = self.media.history, self.engine.db
+        second = self.src.with_name("second.mp4")
+        second.write_bytes(b"second original")
+        self.engine.add("second", second, start="2026-01-01 00:00:31", end="2026-01-01 00:01:03")
+        self.engine.add("other-minute", self.src, start="2026-01-01 00:01:04", end="2026-01-01 00:01:34")
+        self.engine.add("other-day", self.src, start="2025-12-31 15:59:59", end="2025-12-31 16:00:29")
+        self.engine.add("other-camera", self.src, cam="other")
+        db.execute("ALTER TABLE recordings ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        db.commit()
+        day = {"cameraId": "cam", "date": "2026-01-01"}
+        picked = {**day, "hour": 8, "minute": 0}
+        with patch.object(self.media, "_timezone", return_value=timezone(timedelta(hours=8))), \
+             patch("hub.services.nvr_history.time.monotonic", return_value=100) as clock:
+            for query, total in ((day, 3), ({**day, "hour": 8}, 3), (picked, 2)):
+                self.assertEqual(h.bulk_preview(query), {"count": total})
+            self.assertFalse(h.bulk_pending)
+            for extra in ({"minute": 0}, {"hour": None}, {"hour": 24}, {"hour": True},
+                          {"hour": 0, "minute": 60}, {"hour": "08"}, {"date": "2026-02-29"}):
+                with self.assertRaises(SecurityBoundaryError):
+                    h.bulk_preview({**day, **extra})
+            prompt = h.bulk_preview(picked, "owner")
+            self.assertEqual(prompt["count"], 2)
+            self.assertEqual((prompt["challenge"]["minDelaySec"], prompt["challenge"]["ttlSec"]), (3, 300))
+            ticket = {k: prompt["challenge"][k] for k in ("challengeId", "nonce", "issuedAtMs")}
+            for action, session in (("confirm", "other"), ("submit", "owner")):
+                with self.assertRaises(SecurityBoundaryError):
+                    h.bulk_action(action, ticket, session)
+            self.assertEqual(h.bulk_action("confirm", {**ticket, "confirmed": True}, "owner"), {"confirmed": True})
+            with self.assertRaises(SecurityBoundaryError) as error:
+                h.bulk_action("submit", ticket, "owner")
+            self.assertEqual(error.exception.code, "NVR_CONFIRMATION_TOO_EARLY")
+            clock.return_value += 3
+
+            def submit():
+                try:
+                    return h.bulk_action("submit", ticket, "owner")["count"]
+                except SecurityBoundaryError as exc:
+                    return exc.code
+            with ThreadPoolExecutor(2) as pool:
+                attempts = [pool.submit(submit) for _ in range(2)]
+                self.assertCountEqual([attempt.result() for attempt in attempts], [2, "NVR_CONFIRMATION_INVALID"])
+            self.assertEqual(h.bulk_preview(picked, "owner"), {"count": 0, "challenge": None})
+            self.assertEqual(h.bulk_preview(day), {"count": 1})
+        self.assertCountEqual([r[0] for r in db.execute("SELECT id FROM recordings WHERE format='h264' AND archived=1")],
+                              ["other-minute", "other-day", "other-camera"])
+        # A second index row can share a retained original. It stays in the
+        # browsing list, but upstream retention cannot claim its physical file.
+        for alias in ("other-minute", "other-camera"):
+            with self.assertRaises(sqlite3.IntegrityError), db:
+                db.execute("DELETE FROM recordings WHERE id=?", (alias,))
+        self.engine.add("reindexed", self.src, cam="other")
+        self.assertIsNone(db.execute("SELECT id FROM recordings WHERE id='reindexed'").fetchone())
+        self.assertEqual((self.src.read_bytes(), second.read_bytes()), (self.data, b"second original"))
+
+    def test_bulk_release_rejects_changed_snapshot_expiry_and_cancelled_confirmation(self):
+        h, db = self.media.history, self.engine.db
+        db.execute("ALTER TABLE recordings ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        db.commit()
+        day = {"cameraId": "cam", "date": "2026-01-01"}
+        def init():
+            challenge = h.bulk_preview(day, "owner")["challenge"]
+            return {k: challenge[k] for k in ("challengeId", "issuedAtMs", "nonce")}
+        with patch("hub.services.nvr_history.time.monotonic", return_value=100) as timer, \
+             patch("hub.services.nvr_history.time.time", return_value=5000) as wall:
+            first = init()
+            h.bulk_action("confirm", {**first, "confirmed": True}, "owner")
+            # Replacing a row leaves the count the same. No replacement or
+            # surviving row may be released on the strength of the old preview.
+            with db:
+                db.execute("UPDATE recordings SET id='replacement' WHERE id='first'")
+            timer.return_value += 3
+            with self.assertRaises(SecurityBoundaryError) as error:
+                h.bulk_action("submit", first, "owner")
+            self.assertEqual(error.exception.code, "NVR_RECORDING_CHANGED")
+            self.assertEqual(h.bulk_preview(day), {"count": 1})
+            for clock in (timer, wall):
+                ticket = init()
+                clock.return_value += 300
+                with self.assertRaises(SecurityBoundaryError) as error:
+                    h.bulk_action("confirm", {**ticket, "confirmed": True}, "owner")
+                self.assertEqual(error.exception.code, "NVR_CONFIRMATION_EXPIRED")
+            ticket = init()
+            self.assertEqual(h.bulk_action("cancel", ticket, "owner"), {"cancelled": True})
+            with self.assertRaises(SecurityBoundaryError):
+                h.bulk_action("submit", ticket, "owner")
+            ticket = init()
+            with self.assertRaises(SecurityBoundaryError):
+                h.bulk_action("confirm", {**ticket, "confirmed": 1}, "owner")
+            with self.assertRaises(SecurityBoundaryError):
+                h.bulk_action("confirm", {**ticket, "confirmed": True}, "owner")
+        self.assertEqual(self.src.read_bytes(), self.data)
+
     def test_full_day_browsing_uses_only_index_with_bounded_details(self):
         self.engine.db.execute("DELETE FROM recordings")
         start = datetime(2026, 1, 1)
@@ -256,7 +414,7 @@ class NvrMediaTests(unittest.TestCase):
         # an externally removed recording must not turn browsing into a scan.
         self.src.unlink()
         with patch.object(self.media, "_path", side_effect=AssertionError("list opened media")), \
-             patch("hub.services.nvr_media._audio_metadata", side_effect=AssertionError("list parsed audio")), \
+             patch("hub.services.nvr_media.inspect_original", side_effect=AssertionError("list parsed audio")), \
              patch.object(self.media.renditions, "vod", side_effect=AssertionError("list prepared media")), \
              patch.object(self.engine, "recording_root", wraps=self.engine.recording_root) as root:
             self.assertEqual(self.media.days({"cameraId":"cam", "month":"2026-01"})["days"], ["2026-01-01"])
@@ -362,7 +520,7 @@ class NvrMediaTests(unittest.TestCase):
                         "-c:v", "libx264", "-c:a", "pcm_alaw", "-f", "mov", str(clip)], check=True)
         self.engine.add("g711", clip, start="2026-01-05 00:00:00", end="2026-01-05 00:00:01")
         source_bytes = clip.read_bytes()
-        self.assertEqual(_audio_metadata(clip, len(source_bytes), clip.stat().st_mtime_ns)[0], "pcm_alaw")
+        self.assertEqual(inspect_original(clip, clip.stat())[0], "pcm_alaw")
         with patch("hub.services.nvr_renditions.FFMPEG", ffmpeg):
             result = Response()
             self.media.serve(result, "/media/vod/cam/playlist.m3u8",
@@ -374,5 +532,14 @@ class NvrMediaTests(unittest.TestCase):
             meta = self.media.prepare_download({"recordingId": "g711", "mode": "compat_aac"})
             self.assertTrue(meta["fileServicePath"].startswith("/pool0/data/Cameras/NVR-Exports/"))
             output = self.engine.sandbox.data_root / meta["fileServicePath"][len("/pool0/data/"):]
-            self.assertEqual(_audio_metadata(output, output.stat().st_size, output.stat().st_mtime_ns)[0], "aac")
+            self.assertEqual(inspect_original(output, output.stat())[0], "aac")
+            download = Response(headers={"Range": "bytes=0-7"})
+            self.media.serve(download, "/media/recordings/g711/file", {"mode": "compat_aac"})
+            self.assertEqual((download.status, download.wfile.getvalue()), (206, output.read_bytes()[:8]))
+            replacement = output.with_name("replacement.mp4")
+            shutil.copy2(output, replacement)
+            os.replace(replacement, output)
+            with self.assertRaises(SecurityBoundaryError) as error:
+                self.media.serve(Response(), "/media/recordings/g711/file", {"mode": "compat_aac"})
+            self.assertEqual(error.exception.code, "NVR_EXPORT_MISSING")
             self.assertEqual(source_bytes, clip.read_bytes())
