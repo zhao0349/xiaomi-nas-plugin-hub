@@ -6,7 +6,7 @@
 
 - **主干代码基线**（PR #62，`e1a4b28`）：
   - 核心能力：已实现 Hub 底座、原生入口按需投影（`pluginhub` + `xmhub<id>`）、8 款第一方插件、`dockerctl` 宿主级权限模式（`DISABLED → PENDING → ENABLED`）、`devicemanager` UPS 断电监控与 Windows 同窗只读连接、`pcbackup` 独立纯出站 Windows 便携伴侣、`scripts/deploy.sh` 一键部署/修复/两档受控清理与白名单诊断导出。
-  - RP05 `1.0.10.499` 已部署此版本的 Hub 和全部 8 款插件，9 项服务均在运行。机主首次设密后已使用新密码登录，后续 Hub 升级复用了原信任锚并保留了密码。Windows Chrome 及小米智能存储客户端均已从市场进入实际工作台。文件、下载及原厂共存结果见 [`VALIDATION.md`](VALIDATION.md)。
+  - RP05 `1.0.10.499` 已部署此版本的 Hub 和全部 8 款插件。普通整机重启后，9 项服务均自动恢复，原信任锚可继续验证签名目录，原管理密码可在局域网面板重新登录。5 项原厂应用的注册状态保留。Windows 小米智能存储客户端可打开原厂应用市场、迅雷、百度网盘和影视，也可从社区插件市场进入 Docker 控制台和设备管家并返回市场。重启、文件、下载及原厂共存结果见 [`VALIDATION.md`](VALIDATION.md)。
 - **实机验证基线**：
   - **RP05 `1.0.9.464`（2026-11-28 已验，详情见 [`VALIDATION.md`](VALIDATION.md)）**：旧版签名包部署与重启自动恢复、官方应用状态观测、Windows 市场打开与桌面新固定图标首击、设备管家 SMART / 24h / 短时断电（~23s 进原厂 `sleep`）与 Windows 同窗倒计时、qBittorrent / Motrix 实际下载、WebDAV 上传下载与 SMB 读回、`pcbackup` + CI 测试密钥便携包实机增量同步/断点续传/托盘恢复。
   - **RP05 `1.0.10.499`（2026-11-29 已确认的平台事实）**：数据池普通目录归机主 UID/GID（实测 `0774`/`0775`）；OTA 首次开机 `/etc/syshotplug/ota/01.sysclean` 会删除 `/home/rootx`，Cronie 1.7.2 未设 `HOME=/` 会因 `chdir(/home/rootx)` 失败跳过 `@reboot`，实机探针及重启确认显式 `HOME=/` 可正常执行 `boot-restore.sh`。
@@ -28,7 +28,7 @@
 - **桌面端升级缓存边界**：升级 Hub 前已处于打开状态的 Windows 客户端仍持有旧启动清单，需重启客户端或在当前会话打开一次官方市场内插件后，新固定入口才会命中首击直开。
 - **尚未在实机验证的能力/场景**：
   - 手机端独立原生入口与固定图标直开/取消固定回归；
-  - 使用当前安装进行普通重启恢复及完整固件 OTA 升级验收；
+  - 使用当前安装验证完整固件 OTA 升级后的自动恢复；
   - 涉及数据池读写的服务整服务非 root 降权实机测试；
   - 真实 115 / 阿里云盘开放平台账号同步、外部 WebDAV 服务端、机械硬盘休眠防唤醒；
   - Windows 带 Internet 来源标记（Mark of the Web）的 SmartScreen 首次双击启动、HKCU 开机自启重启恢复、SMB 对 `.tmp`/隐藏暂存目录的可见性。
