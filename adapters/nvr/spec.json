@@ -1,7 +1,7 @@
 {
   "id": "nvr",
   "name": "摄像头录像",
-  "version": "0.1.0-rc5",
+  "version": "0.1.0-rc6",
   "category": "media",
   "summary": "管理 RTSP 摄像头、录像存储与回放",
   "pluginId": 11005,
@@ -49,7 +49,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/nvr.icon?v=0.1.0-rc5",
+    "icon": "/icon/nvr.icon?v=0.1.0-rc6",
     "frontend": {
       "title": "摄像头录像",
       "desc": "RTSP 实时视频与录像",

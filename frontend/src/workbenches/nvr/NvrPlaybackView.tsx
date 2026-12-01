@@ -48,8 +48,8 @@ function dayStart(date: string, zone: string | null | undefined, offset: number)
 }
 
 function isPanelFullscreen(panel: HTMLElement) {
-  // The outer document exposes the shadow host when an inline panel goes fullscreen.
-  return (panel.getRootNode() as Document | ShadowRoot).fullscreenElement === panel;
+  // The desktop shell virtualizes getRootNode(). The panel still matches the browser's fullscreen state.
+  return panel.matches(':fullscreen');
 }
 
 function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
@@ -66,8 +66,8 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
     const panel = playbackPanel.current;
     if (!panel) return;
     const sync = () => setNativeFullscreen(isPanelFullscreen(panel));
-    panel.ownerDocument.addEventListener('fullscreenchange', sync);
-    return () => panel.ownerDocument.removeEventListener('fullscreenchange', sync);
+    panel.addEventListener('fullscreenchange', sync);
+    return () => panel.removeEventListener('fullscreenchange', sync);
   }, []);
   useEffect(() => {
     if (!windowFullscreen) return;
@@ -83,11 +83,17 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
     if (!panel) return;
     if (windowFullscreen) { setWindowFullscreen(false); return; }
     if (isPanelFullscreen(panel)) {
-      await panel.ownerDocument.exitFullscreen().catch(() => setNativeFullscreen(isPanelFullscreen(panel)));
+      try { await panel.ownerDocument.exitFullscreen(); }
+      catch { /* The browser can leave fullscreen before this click completes. */ }
+      setNativeFullscreen(isPanelFullscreen(panel));
       return;
     }
     if (panel.ownerDocument.fullscreenEnabled && panel.requestFullscreen) {
-      try { await panel.requestFullscreen(); return; }
+      try {
+        await panel.requestFullscreen();
+        setNativeFullscreen(isPanelFullscreen(panel));
+        return;
+      }
       catch { /* Some embedded clients only allow expansion inside the workbench. */ }
     }
     setWindowFullscreen(true);
