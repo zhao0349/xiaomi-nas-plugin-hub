@@ -1,286 +1,293 @@
-import React, { useMemo, useRef, useState } from 'react';
-import {
-  formatClockTime,
-  type NvrTimelinePayload,
-} from '../../lib/nvrState';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { formatClockTime } from '../../lib/nvrState';
+import { axisScale, clamp, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
+import './nvrTimeline.css';
 
 export interface NvrTimelineBarProps {
-  dateStr: string;
-  timeline: NvrTimelinePayload | null;
-  currentDaySec: number;
-  activeSegmentId: string | null;
-  onSeekSeconds: (daySeconds: number) => void;
+  timeMs: number;
+  selectedDate: string;
+  deviceToday: string;
+  deviceTimeZone?: string | null;
+  deviceUtcOffsetMinutes?: number | null;
+  recordedDays: string[];
+  bounds: { firstStart: string | null; lastEnd: string | null } | null;
+  cacheKey: string;
+  loadCoverage: CoverageLoader;
+  onSelectDate: (date: string) => void;
+  onSeek: (unixMs: number) => void;
 }
 
-export const NvrTimelineBar: React.FC<NvrTimelineBarProps> = ({
-  dateStr,
-  timeline,
-  currentDaySec,
-  activeSegmentId,
-  onSeekSeconds,
-}) => {
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const pointerIdRef = useRef<number | null>(null);
-  const totalDaySeconds = useMemo(() => {
-    const duration = timeline ? (Date.parse(timeline.to) - Date.parse(timeline.from)) / 1000 : 86400;
-    return Number.isFinite(duration) && duration > 0 ? duration : 86400;
-  }, [timeline?.from, timeline?.to]);
-  const [zoom, setZoom] = useState<1 | 2 | 6>(1);
-  const [windowStartSec, setWindowStartSec] = useState<number>(0);
-  const [hoverSec, setHoverSec] = useState<number | null>(null);
-  const [dragging, setDragging] = useState<boolean>(false);
-
-  const windowSpanSec = totalDaySeconds / zoom;
-  const clampedWindowStart = useMemo(() => {
-    if (zoom === 1) {
-      return 0;
-    }
-    return Math.max(0, Math.min(totalDaySeconds - windowSpanSec, windowStartSec));
-  }, [zoom, windowSpanSec, windowStartSec, totalDaySeconds]);
-  const windowEndSec = clampedWindowStart + windowSpanSec;
-
-  const dayStartMs = useMemo(() => {
-    if (timeline?.from) {
-      const parsed = Date.parse(timeline.from);
-      if (Number.isFinite(parsed)) {
-        return parsed;
+function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pick<
+  NvrTimelineBarProps, 'selectedDate' | 'deviceToday' | 'recordedDays' | 'onSelectDate'
+>) {
+  const days = useMemo(() => recentDates(deviceToday), [deviceToday]);
+  const recorded = useMemo(() => new Set(recordedDays), [recordedDays]);
+  const rail = useRef<HTMLDivElement>(null);
+  const mouse = useRef<{ id: number; start: number; scroll: number } | null>(null);
+  const dragged = useRef(false);
+  const [edges, setEdges] = useState({ first: false, last: true });
+  const measureEdges = useCallback(() => {
+    const el = rail.current;
+    if (el) setEdges({ first: el.scrollLeft < 1, last: el.scrollLeft + el.clientWidth >= el.scrollWidth - 1 });
+  }, []);
+  useLayoutEffect(() => {
+    const el = rail.current;
+    if (!el) return;
+    const active = el.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (!active) el.scrollLeft = el.scrollWidth;
+    else {
+      const item = active.getBoundingClientRect();
+      const frame = el.getBoundingClientRect();
+      if (item.left < frame.left || item.right > frame.right) {
+        el.scrollLeft += (item.left + item.right - frame.left - frame.right) / 2;
       }
     }
-    const [y, m, d] = dateStr.split('-').map(Number);
-    if (y && m && d) {
-      return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
-    }
-    return new Date().setHours(0, 0, 0, 0);
-  }, [dateStr, timeline?.from]);
+    measureEdges();
+    const observer = new ResizeObserver(measureEdges);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [selectedDate, days, measureEdges]);
 
-  const dayClock = (seconds: number) => {
-    const instant = dayStartMs + seconds * 1000;
-    if (timeline?.deviceTimeZone) return formatClockTime(new Date(instant).toISOString(), timeline.deviceTimeZone);
-    const offset = timeline?.from.match(/([+-])(\d{2}):(\d{2})$/);
-    const offsetMs = offset ? (offset[1] === '+' ? 1 : -1) * (+offset[2] * 60 + +offset[3]) * 60_000 : 0;
-    return formatClockTime(new Date(instant + offsetMs).toISOString());
+  const displayDate = new Date(selectedDate + 'T00:00:00Z');
+  const heading = Number.isFinite(displayDate.getTime())
+    ? `${displayDate.getUTCMonth() + 1}月${displayDate.getUTCDate()}日 周${'日一二三四五六'[displayDate.getUTCDay()]}` : '';
+  const scrollWeek = (direction: number) => {
+    const el = rail.current;
+    if (el) el.scrollBy({ left: direction * el.clientWidth, behavior: 'smooth' });
   };
-
-  const handleZoomChange = (nextZoom: 1 | 2 | 6) => {
-    setZoom(nextZoom);
-    if (nextZoom === 1) {
-      setWindowStartSec(0);
-      return;
-    }
-    const nextSpan = totalDaySeconds / nextZoom;
-    const centered = Math.max(
-      0,
-      Math.min(totalDaySeconds - nextSpan, currentDaySec - nextSpan / 2),
-    );
-    setWindowStartSec(centered);
-  };
-
-  const panWindow = (direction: -1 | 1) => {
-    const step = windowSpanSec * 0.5 * direction;
-    setWindowStartSec((prev) =>
-      Math.max(0, Math.min(totalDaySeconds - windowSpanSec, prev + step)),
-    );
-  };
-
-  const pointerEventToDaySeconds = (clientX: number): number | null => {
-    const el = trackRef.current;
-    if (!el) {
-      return null;
-    }
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) {
-      return null;
-    }
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return Math.round(clampedWindowStart + ratio * windowSpanSec);
-  };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    const sec = pointerEventToDaySeconds(e.clientX);
-    if (sec === null) {
-      return;
-    }
-    if (pointerIdRef.current !== null) return;
-    pointerIdRef.current = e.pointerId;
-    setDragging(true);
-    setHoverSec(sec);
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (pointerIdRef.current !== null && pointerIdRef.current !== e.pointerId) return;
-    const sec = pointerEventToDaySeconds(e.clientX);
-    if (sec === null) {
-      return;
-    }
-    setHoverSec(sec);
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (pointerIdRef.current !== e.pointerId) return;
-    pointerIdRef.current = null;
-    setDragging(false);
-    const sec = pointerEventToDaySeconds(e.clientX);
-    e.currentTarget.releasePointerCapture?.(e.pointerId);
-    if (sec !== null) onSeekSeconds(sec);
-  };
-
-  const segmentBars = useMemo(() => {
-    const segs = timeline?.coverage
-      ? timeline.coverage.map((item, index) => ({ ...item, id: `coverage-${index}` }))
-      : timeline?.segments ?? [];
-    const list: Array<{
-      id: string;
-      leftPct: number;
-      widthPct: number;
-      active: boolean;
-      label: string;
-    }> = [];
-    for (const seg of segs) {
-      const sMs = Date.parse(seg.startTime);
-      const eMs = Date.parse(seg.endTime);
-      if (!Number.isFinite(sMs) || !Number.isFinite(eMs)) {
-        continue;
-      }
-      const sSec = (sMs - dayStartMs) / 1000;
-      const eSec = (eMs - dayStartMs) / 1000;
-      if (eSec < clampedWindowStart || sSec > windowEndSec) {
-        continue;
-      }
-      const visStart = Math.max(clampedWindowStart, sSec);
-      const visEnd = Math.min(windowEndSec, eSec);
-      const leftPct = ((visStart - clampedWindowStart) / windowSpanSec) * 100;
-      const widthPct = Math.max(0.6, ((visEnd - visStart) / windowSpanSec) * 100);
-      list.push({
-        id: seg.id,
-        leftPct,
-        widthPct,
-        active: seg.id === activeSegmentId,
-        label: `${formatClockTime(seg.startTime, timeline?.deviceTimeZone)} - ${formatClockTime(seg.endTime, timeline?.deviceTimeZone)}`,
-      });
-    }
-    return list;
-  }, [timeline?.segments, timeline?.coverage, timeline?.deviceTimeZone, dayStartMs, clampedWindowStart, windowEndSec, windowSpanSec, activeSegmentId]);
-
-  const playheadPct =
-    (dragging ? hoverSec ?? currentDaySec : currentDaySec) >= clampedWindowStart &&
-      (dragging ? hoverSec ?? currentDaySec : currentDaySec) <= windowEndSec
-      ? (((dragging ? hoverSec ?? currentDaySec : currentDaySec) - clampedWindowStart) / windowSpanSec) * 100
-      : null;
-
-  const hoverPct =
-    hoverSec !== null && hoverSec >= clampedWindowStart && hoverSec <= windowEndSec
-      ? ((hoverSec - clampedWindowStart) / windowSpanSec) * 100
-      : null;
-
-  const ticks = useMemo(() => {
-    const out: Array<{ pct: number; label: string }> = [];
-    for (let i = 0; i <= 4; i += 1) {
-      const sec = Math.round(clampedWindowStart + (windowSpanSec * i) / 4);
-      out.push({
-        pct: i * 25,
-        label: sec === totalDaySeconds ? '次日' : dayClock(sec).slice(0, 5),
-      });
-    }
-    return out;
-  }, [clampedWindowStart, windowSpanSec, dayStartMs, timeline?.deviceTimeZone, timeline?.from, totalDaySeconds]);
-
   return (
-    <div className="hg-nvr-timeline-wrap" data-testid="nvr-timeline-bar">
-      <div className="hg-nvr-timeline-head">
-        <div className="hg-nvr-timeline-clock hg-tabular">
-          当前时刻：{dayClock(currentDaySec)}
-          {hoverSec !== null ? (
-            <span className="hg-nvr-timeline-hover"> · 指针 {dayClock(hoverSec)}</span>
-          ) : null}
-        </div>
-        <div className="hg-nvr-timeline-zoom-row">
-          {zoom > 1 ? (
-            <>
-              <button
-                type="button"
-                className="hg-btn hg-btn-sm"
-                onClick={() => panWindow(-1)}
-                disabled={clampedWindowStart <= 0}
-                aria-label="时间轴左移"
-              >
-                ◀
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-sm"
-                onClick={() => panWindow(1)}
-                disabled={windowEndSec >= totalDaySeconds}
-                aria-label="时间轴右移"
-              >
-                ▶
-              </button>
-            </>
-          ) : null}
-          {([1, 2, 6] as const).map((z) => (
-            <button
-              key={z}
-              type="button"
-              className={`hg-btn hg-btn-sm ${zoom === z ? 'hg-btn-primary' : ''}`}
-              onClick={() => handleZoomChange(z)}
-              data-testid={`nvr-timeline-zoom-${z}`}
-            >
-              {z}×
-            </button>
-          ))}
-        </div>
+    <div className="hg-nvr-dates">
+      <div className="hg-nvr-dates-head">
+        <button type="button" aria-label="浏览较早日期" disabled={edges.first} onClick={() => scrollWeek(-1)}>‹</button>
+        <strong>{heading}</strong>
+        <button type="button" aria-label="浏览较晚日期" disabled={edges.last} onClick={() => scrollWeek(1)}>›</button>
       </div>
-
-      <div
-        ref={trackRef}
-        role="slider"
-        tabIndex={0}
-        aria-label="当日录像时间轴"
-        aria-valuemin={0}
-        aria-valuemax={totalDaySeconds}
-        aria-valuenow={Math.round(dragging ? hoverSec ?? currentDaySec : currentDaySec)}
-        aria-valuetext={dayClock(dragging ? hoverSec ?? currentDaySec : currentDaySec)}
-        className="hg-nvr-timeline-track"
-        style={{ touchAction: 'none' }}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={() => { pointerIdRef.current = null; setDragging(false); setHoverSec(null); }}
-        onLostPointerCapture={() => { pointerIdRef.current = null; setDragging(false); }}
-        onPointerLeave={() => {
-          if (pointerIdRef.current === null) setHoverSec(null);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowRight') {
-            e.preventDefault();
-            onSeekSeconds(Math.min(totalDaySeconds, currentDaySec + 30));
-          } else if (e.key === 'ArrowLeft') {
-            e.preventDefault();
-            onSeekSeconds(Math.max(0, currentDaySec - 30));
+      <div ref={rail} role="group" aria-label="最近 30 天" className="hg-nvr-dates-rail" onScroll={measureEdges}
+        onPointerDown={(event) => {
+          dragged.current = false;
+          if (event.pointerType === 'mouse' && event.button === 0) {
+            mouse.current = { id: event.pointerId, start: event.clientX, scroll: event.currentTarget.scrollLeft };
           }
         }}
+        onPointerMove={(event) => {
+          const start = mouse.current;
+          if (!start || event.pointerId !== start.id || event.buttons !== 1) return;
+          const dx = event.clientX - start.start;
+          if (!dragged.current && Math.abs(dx) < 4) return;
+          if (!dragged.current) event.currentTarget.setPointerCapture(event.pointerId);
+          dragged.current = true;
+          event.currentTarget.scrollLeft = start.scroll - dx;
+        }}
+        onPointerUp={() => { mouse.current = null; }}
+        onPointerCancel={() => { mouse.current = null; }}
+        onClickCapture={(event) => {
+          if (dragged.current && event.detail !== 0) { event.preventDefault(); event.stopPropagation(); }
+        }}
       >
-        {segmentBars.map((bar) => (
-          <div
-            key={bar.id}
-            className={`hg-nvr-timeline-seg ${bar.active ? 'is-active' : ''}`}
-            style={{ left: `${bar.leftPct}%`, width: `${bar.widthPct}%` }}
-            title={bar.label}
-          />
-        ))}
-        {hoverPct !== null ? (
-          <div className="hg-nvr-timeline-hover-line" style={{ left: `${hoverPct}%` }} />
-        ) : null}
-        {playheadPct !== null ? (
-          <div className="hg-nvr-timeline-playhead" style={{ left: `${playheadPct}%` }} />
-        ) : null}
-      </div>
-
-      <div className="hg-nvr-timeline-ticks hg-tabular" aria-hidden="true">
-        {ticks.map((t, idx) => (
-          <span key={idx}>{t.label}</span>
+        {days.map(({ date, weekday }) => (
+          <button type="button" key={date} aria-pressed={date === selectedDate} data-date={date}
+            className={recorded.has(date) ? 'has-recordings' : undefined}
+            aria-label={`${date} 周${weekday}${recorded.has(date) ? '，有录像' : '，无录像'}`}
+            onClick={() => onSelectDate(date)}>
+            <span>{weekday}</span><b>{date.slice(-2)}</b>
+          </button>
         ))}
       </div>
     </div>
   );
-};
+}
+
+function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtcOffsetMinutes,
+  recordedDays, bounds, loadCoverage, onSelectDate, onSeek }: NvrTimelineBarProps) {
+  const first = Date.parse(bounds?.firstStart ?? '');
+  const last = Date.parse(bounds?.lastEnd ?? '');
+  const enabled = first < last;
+  const track = useRef<HTMLDivElement>(null);
+  const sample = useRef<HTMLSpanElement>(null);
+  const [measure, setMeasure] = useState({ width: 360, labelWidth: 48 });
+  const [zoom, setZoom] = useState(0);
+  const [draft, setDraft] = useState<number | null>(null);
+  const draftRef = useRef<number | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const seek = useRef(onSeek);
+  seek.current = onSeek;
+  const points = useRef(new Map<number, number>());
+  const gesture = useRef({ x: 0, center: 0, span: 0, distance: 0, zoom: 0, moved: false });
+  const { span, tick } = axisScale(measure.width, measure.labelWidth, zoom);
+  const center = draft ?? timeMs;
+  const from = center - span / 2;
+  const to = center + span / 2;
+  const { ranges, error, loading, retry } = useCoverageWindow(from, to, first, last, loadCoverage);
+
+  useLayoutEffect(() => {
+    const el = track.current;
+    const text = sample.current;
+    if (!el || !text) return;
+    const update = () => setMeasure({ width: Math.max(1, el.clientWidth), labelWidth: Math.max(1, text.getBoundingClientRect().width) });
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const clock = useCallback((ms: number) => {
+    if (!Number.isFinite(ms)) return '--:--:--';
+    const iso = new Date(ms).toISOString();
+    const offset = deviceUtcOffsetMinutes ?? 0;
+    // Preserve the device offset fallback for firmware timezone labels unknown to Intl.
+    const wall = offset ? new Date(ms + offset * 60_000).toISOString().slice(0, -1)
+      + (offset < 0 ? '-' : '+') + String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0')
+      + ':' + String(Math.abs(offset) % 60).padStart(2, '0') : iso;
+    return formatClockTime(wall, deviceTimeZone);
+  }, [deviceTimeZone, deviceUtcOffsetMinutes]);
+  const ticks = useMemo(() => {
+    if (!Number.isFinite(center)) return [];
+    const [hh, mm, ss] = clock(center).split(':').map(Number);
+    const origin = Math.floor(center / 1000) * 1000 - ((hh * 60 + mm) * 60 + ss) * 1000;
+    const start = origin + Math.ceil((from - origin) / tick) * tick;
+    const labels = [];
+    for (let t = start; t <= to; t += tick) {
+      const label = clock(t);
+      labels.push({ ms: t, pct: (t - from) / span * 100, text: tick >= 60_000 ? label.slice(0, 5) : label });
+    }
+    return labels;
+  }, [center, from, to, span, tick, clock]);
+
+  const changeDraft = useCallback((ms: number | null) => {
+    draftRef.current = ms;
+    setDraft(ms);
+  }, []);
+  const confirmAfterRelease = useCallback(() => {
+    window.clearTimeout(timer.current);
+    if (draftRef.current === null) return;
+    timer.current = window.setTimeout(() => {
+      const target = draftRef.current;
+      changeDraft(null);
+      if (target !== null) seek.current(target);
+    }, 2000);
+  }, [changeDraft]);
+  const candidateAt = useCallback((ms: number) => {
+    window.clearTimeout(timer.current);
+    if (enabled) changeDraft(clamp(Math.round(ms / 1000) * 1000, first, last));
+  }, [enabled, first, last, changeDraft]);
+
+  const onWheel = useRef<(event: WheelEvent) => void>(() => undefined);
+  onWheel.current = (event) => {
+    if (!enabled) return;
+    event.preventDefault();
+    const units = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? measure.width : 1;
+    if (!event.ctrlKey && Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+      candidateAt((draftRef.current ?? timeMs) + event.deltaX * units * span / measure.width);
+    } else {
+      setZoom((prev) => clamp(prev - event.deltaY * units * .0015, 0, 1));
+    }
+    confirmAfterRelease();
+  };
+  useEffect(() => {
+    const el = track.current!;
+    const wheel = (event: WheelEvent) => onWheel.current(event);
+    el.addEventListener('wheel', wheel, { passive: false });
+    return () => el.removeEventListener('wheel', wheel);
+  }, []);
+
+  const pinchDistance = () => {
+    const [left, right] = points.current.values();
+    return Math.abs(left - right);
+  };
+  const pointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!enabled || event.button !== 0 || points.current.size >= 2) return;
+    window.clearTimeout(timer.current);
+    points.current.set(event.pointerId, event.clientX);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    if (points.current.size === 1) {
+      gesture.current = { x: event.clientX, center: draftRef.current ?? timeMs, span, distance: 0, zoom, moved: false };
+    } else {
+      gesture.current.distance = Math.max(1, pinchDistance());
+      gesture.current.zoom = zoom;
+    }
+  };
+  const pointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!points.current.has(event.pointerId)) return;
+    points.current.set(event.pointerId, event.clientX);
+    const start = gesture.current;
+    if (points.current.size === 2) {
+      const ratio = Math.max(1, pinchDistance()) / start.distance;
+      const max = axisScale(measure.width, measure.labelWidth, 0).span;
+      const min = axisScale(measure.width, measure.labelWidth, 1).span;
+      setZoom(clamp(start.zoom + Math.log(ratio) / Math.log(max / min), 0, 1));
+      return;
+    }
+    const dx = event.clientX - start.x;
+    if (!start.moved && Math.abs(dx) < 3) return;
+    start.moved = true;
+    candidateAt(start.center - dx * start.span / measure.width);
+  };
+  const release = (event: React.PointerEvent<HTMLDivElement>, cancelled = false) => {
+    if (!points.current.delete(event.pointerId)) return;
+    if (cancelled) {
+      points.current.clear();
+      window.clearTimeout(timer.current);
+      changeDraft(null);
+      return;
+    }
+    if (points.current.size === 1) {
+      // Rebase the remaining finger after a pinch so it can pan without jumping.
+      gesture.current = { x: [...points.current.values()][0], center: draftRef.current ?? timeMs,
+        span, distance: 0, zoom, moved: false };
+    } else confirmAfterRelease();
+  };
+  const selectDate = (date: string) => {
+    window.clearTimeout(timer.current);
+    changeDraft(null);
+    onSelectDate(date);
+  };
+  return (
+    <section className="hg-nvr-axis" data-testid="nvr-timeline-bar">
+      <DateRail {...{ selectedDate, deviceToday, recordedDays }} onSelectDate={selectDate} />
+      <div className="hg-nvr-axis-clocks hg-tabular">
+        <time aria-label="当前时间">{clock(timeMs)}</time>
+        {draft !== null && <time aria-label="目标时间">{clock(draft)}</time>}
+      </div>
+      <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular" tabIndex={enabled ? 0 : -1}
+        aria-label="录像时间轴" aria-disabled={!enabled}
+        aria-valuemin={enabled ? Math.floor(first / 1000) : 0} aria-valuemax={enabled ? Math.ceil(last / 1000) : 0}
+        aria-valuenow={enabled ? Math.round(clamp(center, first, last) / 1000) : 0} aria-valuetext={clock(center)}
+        onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={(e) => release(e)}
+        onPointerCancel={(e) => release(e, true)} onLostPointerCapture={(e) => release(e, true)}
+        onKeyDown={(event) => {
+          if (!enabled) return;
+          const delta = event.shiftKey ? tick : 1000;
+          const target = { ArrowLeft: center - delta, ArrowRight: center + delta,
+            Home: first, End: last }[event.key];
+          if (target === undefined) return;
+          event.preventDefault();
+          candidateAt(target);
+          confirmAfterRelease();
+        }}>
+        <span className="hg-nvr-axis-sample" ref={sample} aria-hidden="true">00:00:00</span>
+        <div className="hg-nvr-axis-band" aria-hidden="true">
+          {ranges.map(([start, end]) => <i key={start} style={{ left: `${(start - from) / span * 100}%`,
+            width: `${(end - start) / span * 100}%` }} />)}
+        </div>
+        {ticks.map(({ ms, pct, text }) => <span key={ms} className="hg-nvr-axis-tick" aria-hidden="true"
+          style={{ left: `${pct}%` }}><span>{text}</span></span>)}
+        <i className="hg-nvr-axis-center" aria-hidden="true" />
+      </div>
+      <div className="hg-nvr-axis-tools">
+        <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
+        <div>
+          <button type="button" aria-label="缩小时间轴" disabled={zoom <= 0 || !enabled}
+            onClick={() => setZoom((value) => clamp(value - .2, 0, 1))}>−</button>
+          <button type="button" aria-label="放大时间轴" disabled={zoom >= 1 || !enabled}
+            onClick={() => setZoom((value) => clamp(value + .2, 0, 1))}>＋</button>
+        </div>
+      </div>
+      {error && <div className="hg-nvr-axis-error" role="status">此范围的录像覆盖未能载入。
+        <button className="hg-btn hg-btn-sm" type="button" onClick={retry}>重试</button></div>}
+    </section>
+  );
+}
+
+export const NvrTimelineBar = (props: NvrTimelineBarProps) => <Timeline key={props.cacheKey} {...props} />;

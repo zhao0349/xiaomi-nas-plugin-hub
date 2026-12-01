@@ -48,6 +48,12 @@
 | 方法与路径 | 查询或 JSON | 结果 |
 | --- | --- | --- |
 | GET `/api/recordings/days` | `cameraId, month=YYYY-MM` | `cameraId,month,days,deviceToday,deviceTimeZone,deviceUtcOffsetMinutes` |
+| GET `/api/recordings/bounds` | `cameraId` | 返回已索引录像的 `firstStart,lastEnd`，无录像时均为 null |
+| GET `/api/recordings/coverage` | `cameraId,from,to` | 返回可跨自然日的着色区间 `coverage[{startTime,endTime}]` |
+| GET `/api/recordings/locate` | `cameraId,at`，旧原生入口使用 `from` | 返回覆盖该时刻或其后首份录像的 `segment`，到末尾时为 null |
+| GET `/api/recordings/list` | `cameraId,date,page,pageSize`，可选 `hour,minute` | NAS 自然日内按开始时间和 ID 稳定排序，返回 `segments,total,totalPages,page,from,to`。页长为 20、50 或 100，指定分钟时须同时指定小时 |
+| POST `/api/recordings/delete-request` | `{cameraId,recordingId}` | 为该记录申请短时有效的 `confirmationId` |
+| POST `/api/recordings/delete-confirm` | `{confirmationId}` | 一次确认后返回 `{recordingId,deleted:true}`。插件从列表、时间轴和媒体入口排除该文件，并保留原文件 |
 | GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认100，最多200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息 |
 | POST `/api/recordings/prepare-download` | `{recordingId,mode:"original"}` 或 `{recordingId,mode:"compat_aac"}` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}` |
 | POST `/api/recordings/prepare-playback` | `{cameraId,from,to}`，RFC3339，最多10分钟 | 准备任务，见下文 |
@@ -69,7 +75,9 @@
 
 播放结果另含 `mediaUrl`，是静态 HLS VOD 清单；导出结果另含 `download`，字段与单原片准备一致。导出前实际核对各段编码、轨道与初始化参数，不能无条件把不同编码拼成一个 MP4。请求范围、实际范围、缺口、重叠和可播放时长是独立字段；`durationSeconds` 不是墙钟范围长度。当前界面提供起止选择，显示实际导出范围及空档提示；重叠至少1秒时还提示保留重叠画面，并未单独渲染 `durationSeconds`。
 
-工作台回放提供1、2、5分钟范围选择，默认5分钟，并截于所选日期的结束边界；服务端10分钟上限不表示界面默认准备10分钟。改变长度从当前播放的墙钟位置重新准备，准备超出容量时可显式缩短。范围内seek使用现有播放器，范围外定位才准备新范围。范围结束显示“继续下一范围”，由用户点击继续，不逐原片重载，也不自动无限追加。浏览清单不触发准备；刷新和翻页不替换播放器。回放提示真实空档，至少1秒的重叠提示时间轴可能短暂回退。
+历史回放要求引擎运行，首次打开保持暂停。播放器根据播放进度和倍速提前准备、缓冲下一个 HLS 范围，跨段后释放旧订阅。拖动时间轴时中心线固定，松手并停止操作 2 秒后按 NAS 时间定位，空档吸附到下一段开头。手动定位、跨日和自动连播均保留播放或暂停状态、倍速和静音设置。日期条可选最近 30 个自然日，点选后定位当日首段。时间轴可跨午夜连续拖动，有效边界为这 30 个自然日内首个可播放时刻和末份录像的结束时刻。更早的录像可在录像管理中按日期查找和播放。
+
+录像管理独立提供单份原始 MP4 的播放、下载、范围导出和记录删除。原片读取及列表查询可在引擎停止时使用。请求删除后，用户在该行确认才会执行。重新扫描时继续排除该文件，后续由机主通过 NAS 文件管理器处置原片。
 
 一个重任务工作线程，最多4个排队任务；相同源身份和范围共享准备，取消仅释放该调用的引用。排队超过30秒或处理超过180秒会失败，单个 FFmpeg 最多120秒。范围最多256份原片，单次准备预算128MiB，缓存总量512MiB；预算不足时要求缩短范围。命中的缓存不经过 FFmpeg 长锁，活动资源有租约，退出后的无引用资源可被回收。任务不访问20分钟后过期；进程重启后需重新准备。
 
@@ -118,4 +126,4 @@
 - `/usr/bin/ffprobe` 探测各路实际能力。兼容输出通过 `/usr/bin/ffmpeg` 复制视频并处理音频。VOD 缓存位于池内 `.xiaomi-plugin-hub-staging/<owner>/nvr-cache`，容量上限 512 MiB，按最近访问回收。AAC 直播最多并行两路，空闲 30 秒后回收。
 - 旧版隔离 Linux 签名包安装、同版本 AMD64 合成RTSP及浏览器巡检证据继续保留，但不冒充本轮新行为通过。
 - 用户提供的 Phase 0 B 已覆盖真实RP05 ARM64单路录像、权限/rename、真实PCMA→AAC、官方App蜂窝合成媒体，以及Android局域网/Windows已测会话的大文件实际落盘。范围见 [NVR_LOCAL_ACCEPTANCE.md](NVR_LOCAL_ACCEPTANCE.md) 与证据摘要，无需重建探针。
-- 本轮新档案、纯索引查询、连续有声回放、正式目录映射、媒体续签和蜂窝保存按增量清单验收；云端测试不代表实际RP05/官方客户端已经通过。当前环境没有可运行的Chromium，下载headless-shell被403阻止，新的多原片静态HLS浏览器连续声画和浏览器交互检查均未完成，状态为 `BLOCKED`；逐period解码或单元测试不能替代这些结果。
+- 连播的浏览器验证使用本机隔离 Chrome 和合成 H.264/AAC 录像，覆盖播放进度触发预取、跨午夜、跨空档、暂停定位及资源释放。真实摄像机的编解码支持、NAS 准备耗时和手机端手势体验仍按实际设备分别验收。

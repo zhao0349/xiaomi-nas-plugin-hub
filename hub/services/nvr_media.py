@@ -203,12 +203,14 @@ def _stream_file(handler, path, mime, download=False):
 
 class NvrMedia:
     def __init__(self, engine, sandbox):
+        from .nvr_history import RecordingHistory
         from .nvr_preparations import Preparations
 
         self.engine = engine
         self.sandbox = sandbox
         self.renditions = Renditions(engine, sandbox)
         self.preparations = Preparations(self)
+        self.history = RecordingHistory(self)
 
     def close(self):
         self.preparations.close()
@@ -216,6 +218,11 @@ class NvrMedia:
 
     def invalidate_live(self, camera_id=None):
         self.renditions.stop_live(camera_id)
+
+    def require_history_engine(self, *, export=False):
+        if not self.engine.running():
+            action = "准备范围导出" if export else "回放历史录像"
+            raise SecurityBoundaryError("STREAM_UNAVAILABLE", f"请先启动录像引擎以{action}", 409)
 
     def _camera(self, camera_id):
         if not re.fullmatch(ID, camera_id):
@@ -225,11 +232,11 @@ class NvrMedia:
         except SecurityBoundaryError:
             raise _denied() from None
 
-    def _db(self):
+    def _db(self, *, writable=False):
         db = self.engine.database_path
         if db.is_symlink():
             raise _denied()
-        conn = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)
+        conn = sqlite3.connect(db.absolute().as_uri() + ("?mode=rw" if writable else "?mode=ro"), uri=True, timeout=3)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -676,8 +683,10 @@ class NvrMedia:
                 source = self.renditions.export(source, rec["id"], create=False)
             return _stream_file(handler, source, "video/mp4", download)
         if match := re.fullmatch(f"/media/vod/({ID})/playlist\\.m3u8", path):
+            self.require_history_engine()
             return self._vod_playlist(handler, match[1], q)
         if match := re.fullmatch(f"/media/vod/({ID})/({ID})/({HLS_ASSET})", path):
+            self.require_history_engine()
             cam, rid, asset = match.groups()
             root = self.engine.recording_root()
             rec = self._record(rid, cam, root=root)

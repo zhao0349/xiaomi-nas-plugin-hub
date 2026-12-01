@@ -162,6 +162,7 @@ class Preparations:
 
     def prepare(self, body, *, export=False):
         from .nvr_media import _date_range, _iso, _utc
+        self.media.require_history_engine(export=export)
         if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ('cameraId', 'from', 'to')):
             raise _error('INVALID_REQUEST', '需要摄像头及带时区的起止时间', 400)
         cam = body['cameraId']
@@ -303,6 +304,7 @@ class Preparations:
     def _build(self, job):
         from .nvr_media import _utc, _iso, _audio_metadata, VOD_NATIVE
         media = self.media
+        media.history.require_tracked(job.records)
         root = media.engine.recording_root()
         periods, entries, clips = [], [], []
         cursor, previous_end, bytes_planned = 0.0, None, 0
@@ -513,6 +515,8 @@ class Preparations:
         # Validate only the selected source for an asset, outside the job lock.
         # An independently published export survives normal source retention.
         if sources:
+            self.media.require_history_engine()
+            self.media.history.require_tracked(rec for rec, _ in sources)
             root = self.media.engine.recording_root()
             for rec, identity in sources:
                 _, info = self.media._path(rec, root)

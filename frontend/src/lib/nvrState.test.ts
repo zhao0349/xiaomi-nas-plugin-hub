@@ -33,7 +33,8 @@ import {
   joinAliasRootAndFileServicePath,
 } from './nvrDownloadBridge';
 import { NvrMediaSessionManager, attachNvrVideoPlayer } from './nvrPlayer';
-import { findNvrOriginalAt, prepareNvrRange } from './nvrPreparation';
+import { prepareNvrRange } from './nvrPreparation';
+import { exclusiveEndMs, loadPlaybackClip, playbackLeadSeconds, recentPlaybackBounds, seekInPlaybackClip } from './nvrContinuousPlayback';
 
 function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
   const demo = createDemoNvrState().cameras[0];
@@ -504,29 +505,63 @@ test('recording clocks and exports use the NAS timezone instead of the phone tim
   assert.equal(recordingLocalTimeToIso('2026-03-08', '02:30', 'America/New_York'), null);
 });
 
-test('raw fallback locates the active original outside the loaded list, including overlaps', async () => {
-  const originalFetch = globalThis.fetch;
+test('continuous HLS skips gaps across midnight and resumes after the sealed fractional boundary', async () => {
+  const previous = globalThis.fetch;
   const ctx = { pluginId: 'nvr' as const, basePath: '/apps/nvr', marketPath: '/', sessionToken: 'fixture',
     csrfToken: 'fixture', sessionHeaderName: 'X-Nvr-Session' };
-  const instant = Date.parse('2026-12-01T15:15:01Z');
-  globalThis.fetch = async (input) => {
+  const requested = Date.parse('2026-12-01T15:59:59Z');
+  const startTime = '2026-12-01T16:00:02.000Z';
+  const endTime = '2026-12-01T16:00:32.000425Z';
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
     const url = new URL(String(input), 'https://nas.example');
-    assert.equal(url.pathname, '/apps/nvr/api/recordings/timeline');
-    assert.equal(url.searchParams.get('cameraId'), 'cam1');
-    assert.equal(Date.parse(url.searchParams.get('from')!), instant);
-    assert.equal(Date.parse(url.searchParams.get('to')!), instant + 1);
-    return new Response(JSON.stringify({ ok: true, segments: [
-      { id: 'previous', playUrl: 'media/recordings/previous/file?download=0' },
-      { id: 'after-first-page', playUrl: 'media/recordings/after-first-page/file?download=0' },
-    ] }));
+    calls.push(url.pathname);
+    if (url.pathname.endsWith('/locate')) {
+      assert.equal(url.searchParams.get('from'), new Date(requested).toISOString());
+      return new Response(JSON.stringify({ok: true, segment: {id: 'next-day', startTime, endTime}}));
+    }
+    assert.equal(url.pathname, '/apps/nvr/api/recordings/prepare-playback');
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.from, startTime);
+    assert.equal(Date.parse(body.to) - Date.parse(body.from), 12000);
+    return new Response(JSON.stringify({ok: true, jobId: 'ready-range', state: 'ready',
+      mediaUrl: 'media/prepared/ready-range/index.m3u8',
+      entries: [
+        {recordingId: 'next-day', startTime, endTime, mediaStartSec: 0, mediaEndSec: 30},
+        {recordingId: 'overlap', startTime: '2026-12-01T16:00:29Z', endTime: '2026-12-01T16:00:31Z',
+          mediaStartSec: 30, mediaEndSec: 32},
+      ]}));
   };
   try {
     const signal = new AbortController().signal;
-    const active = await findNvrOriginalAt(ctx, 'cam1', instant, 'after-first-page', signal);
-    assert.equal(active.playUrl, 'media/recordings/after-first-page/file?download=0');
-    assert.equal((await findNvrOriginalAt(ctx, 'cam1', instant, undefined, signal)).id, 'previous');
-    await assert.rejects(findNvrOriginalAt(ctx, 'cam1', instant, 'removed', signal), /原片已不可用/);
-  } finally { globalThis.fetch = originalFetch; }
+    const clip = await loadPlaybackClip(ctx, 'cam1', undefined, requested, 4, signal);
+    assert.equal(clip?.startMs, Date.parse(startTime));
+    assert.equal(clip?.nextMs, Date.parse(endTime) + 1);
+    assert.equal(clip?.initialSeekSec, 0);
+    assert.deepEqual(seekInPlaybackClip(clip!, Date.parse(startTime) + 3000),
+      { targetMs: Date.parse(startTime) + 3000, offset: 3 });
+    assert.equal(seekInPlaybackClip(clip!, clip!.nextMs), null);
+    assert.equal(exclusiveEndMs(startTime), Date.parse(startTime));
+    assert.equal(playbackLeadSeconds(4), 4 * playbackLeadSeconds(1));
+    // A calendar selection does not cross the selected day's upper boundary.
+    assert.equal(await loadPlaybackClip(ctx, 'cam1', undefined, requested, 1, signal, requested + 1000), null);
+    assert.equal(calls.filter(path => path.endsWith('/prepare-playback')).length, 1);
+  } finally { globalThis.fetch = previous; }
+});
+
+test('the playback axis starts at the first playable moment within 30 NAS calendar days', async () => {
+  const cutoff = Date.parse('2026-11-02T00:00:00+08:00');
+  const midnight = new Date(cutoff).toISOString();
+  const old = '2026-10-01T00:00:00Z', last = '2026-12-01T09:00:00Z';
+  const later = '2026-11-04T09:00:00Z';
+  const unused = () => { throw new Error('locate was unnecessary'); };
+  assert.deepEqual(await recentPlaybackBounds(old, midnight, cutoff, unused), { firstStart: null, lastEnd: null });
+  assert.deepEqual(await recentPlaybackBounds(later, last, cutoff, unused), { firstStart: later, lastEnd: last });
+  assert.deepEqual(await recentPlaybackBounds(old, last, cutoff, async at => {
+    assert.equal(at, cutoff); return { startTime: '2026-11-01T23:59:45+08:00' };
+  }), { firstStart: midnight, lastEnd: last });
+  assert.deepEqual(await recentPlaybackBounds(old, last, cutoff, async () => ({ startTime: later })),
+    { firstStart: later, lastEnd: last });
 });
 
 test('Android callback timeout reports an unconfirmed call without dispatching a second download', async () => {

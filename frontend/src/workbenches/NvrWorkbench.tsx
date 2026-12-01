@@ -30,6 +30,7 @@ import {
 import { NvrCameraModal } from './nvr/NvrCameraModal';
 import { NvrLiveView } from './nvr/NvrLiveView';
 import { NvrPlaybackView } from './nvr/NvrPlaybackView';
+import { NvrRecordingsView } from './nvr/NvrRecordingsView';
 import { NvrStorageEngineView } from './nvr/NvrStorageEngineView';
 
 export interface NvrWorkbenchProps {
@@ -445,6 +446,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           options={[
             { id: 'live', label: '实时监控', testId: 'nvr-tab-live' },
             { id: 'playback', label: '历史回放', testId: 'nvr-tab-playback' },
+            { id: 'recordings', label: '录像管理', testId: 'nvr-tab-recordings' },
             { id: 'cameras', label: '摄像机', count: state.cameras.length, testId: 'nvr-tab-cameras' },
             { id: 'storage', label: '存储与引擎', testId: 'nvr-tab-storage' },
           ]}
@@ -558,6 +560,9 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
       {/* Historical Playback Tab */}
       {activeTab === 'playback' ? (
         <NvrPlaybackView
+          engineStatus={state.engine.status}
+          onOpenStorage={() => setActiveTab('storage')}
+          onOpenRecordings={() => setActiveTab('recordings')}
           executionMode={executionMode}
           cameras={state.cameras}
           capabilities={state.capabilities}
@@ -568,6 +573,12 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
       ) : null}
 
       {/* Cameras Management Tab */}
+      {activeTab === 'recordings' && (
+        <NvrRecordingsView executionMode={executionMode} cameras={state.cameras}
+          capabilities={state.capabilities} runtimeCtx={runtimeCtx} ensureMediaSession={ensureMediaSession}
+          deviceTimeZone={state.deviceTimeZone} />
+      )}
+
       {activeTab === 'cameras' ? (
         <div className="hg-nvr-cameras-root" data-testid="nvr-cameras-view">
           <div className="hg-nvr-notice-box">

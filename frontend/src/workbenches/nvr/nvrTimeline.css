@@ -1,0 +1,185 @@
+.hg-nvr-axis {
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.hg-nvr-dates-head,
+.hg-nvr-axis-clocks,
+.hg-nvr-axis-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.hg-nvr-dates-head {
+  padding: 2px 3px 6px;
+}
+
+.hg-nvr-dates-head strong {
+  font-size: 15px;
+}
+
+.hg-nvr-dates-head button,
+.hg-nvr-axis-tools button {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 50%;
+  background: var(--surface-glass-2-fallback);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 21px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.hg-nvr-axis button:disabled {
+  opacity: .38;
+  cursor: default;
+}
+
+.hg-nvr-dates-rail {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+  user-select: none;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  cursor: grab;
+}
+
+.hg-nvr-dates-rail::-webkit-scrollbar { display: none; }
+
+.hg-nvr-dates-rail button {
+  position: relative;
+  flex: 0 0 calc(100% / 7);
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 1px;
+  height: 54px;
+  padding: 0 0 5px;
+  border: 0;
+  color: var(--text-muted);
+  background: transparent;
+  font: inherit;
+  cursor: inherit;
+  isolation: isolate;
+}
+
+.hg-nvr-dates-rail button span { font-size: 11px; }
+.hg-nvr-dates-rail button b { font-size: 17px; font-variant-numeric: tabular-nums; }
+.hg-nvr-dates-rail .has-recordings { color: var(--text-primary); }
+.hg-nvr-dates-rail .has-recordings::after {
+  content: '';
+  position: absolute;
+  bottom: 5px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+}
+
+.hg-nvr-dates-rail button[aria-pressed=true] { color: var(--accent-primary); }
+.hg-nvr-dates-rail button[aria-pressed=true]::before {
+  content: '';
+  position: absolute;
+  inset: 1px 0;
+  width: min(100%, 47px);
+  margin: auto;
+  border-radius: 22px;
+  background: var(--surface-recessed);
+  z-index: -1;
+}
+
+.hg-nvr-axis-clocks {
+  min-height: 30px;
+  padding: 0 3px;
+  font-weight: 650;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hg-nvr-axis-clocks time:nth-child(2) { color: var(--accent-primary); }
+.hg-nvr-axis-track {
+  position: relative;
+  overflow: hidden;
+  height: 68px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  background: var(--surface-recessed);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+.hg-nvr-axis-track:active,
+.hg-nvr-dates-rail:active { cursor: grabbing; }
+
+.hg-nvr-axis-track[aria-disabled=true] { cursor: default; }
+.hg-nvr-axis-track:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+.hg-nvr-axis-sample { position: absolute; visibility: hidden; white-space: nowrap; }
+.hg-nvr-axis-band {
+  position: absolute;
+  inset: 37px 0 8px;
+  background: var(--border-hairline);
+}
+.hg-nvr-axis-band i {
+  position: absolute;
+  inset-block: 0;
+  min-width: 1px;
+  background: var(--accent-primary);
+  opacity: .72;
+}
+.hg-nvr-axis-tick {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  height: 7px;
+  background: var(--border-control);
+}
+.hg-nvr-axis-tick span {
+  position: absolute;
+  top: 9px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.hg-nvr-axis-center {
+  position: absolute;
+  left: 50%;
+  top: 26px;
+  bottom: 1px;
+  width: 2px;
+  transform: translateX(-50%);
+  background: var(--text-primary);
+  pointer-events: none;
+}
+.hg-nvr-axis-center::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -3px;
+  border-top: 5px solid var(--text-primary);
+  border-inline: 4px solid transparent;
+}
+
+.hg-nvr-axis-tools {
+  padding: 4px 2px 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.hg-nvr-axis-tools span,
+.hg-nvr-axis-tools div { display: flex; align-items: center; gap: 6px; }
+.hg-nvr-axis-tools i {
+  width: 12px;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--accent-primary);
+  opacity: .72;
+}
+.hg-nvr-axis-tools button { width: 30px; height: 30px; font-size: 16px; }
+.hg-nvr-axis-error { color: var(--text-secondary); font-size: 13px; }

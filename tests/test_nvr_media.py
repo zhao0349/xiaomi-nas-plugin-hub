@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -39,6 +40,7 @@ class Response:
 
 class RecordingIndex:
     def __init__(self, work):
+        self.lock = threading.RLock()
         self.state_dir = work
         self.device_time_zone = "UTC"
         self.sandbox = DataPoolSandbox(work / "pool", "100")
@@ -171,6 +173,76 @@ class NvrMediaTests(unittest.TestCase):
                                     datetime(2026,1,4,0,0,5,tzinfo=timezone.utc)))
         self.assertEqual(len(rows), 206)
         self.assertEqual(rows[-1]["id"], "later")
+
+    def test_history_bounds_cross_day_gaps_locate_and_filtered_pages(self):
+        self.engine.device_time_zone = "Asia/Shanghai"
+        self.engine.add("midnight", self.src, start="2026-01-01 15:59:50", end="2026-01-01 16:00:10")
+        self.engine.add("overlap", self.src, start="2026-01-01 16:00:09.5", end="2026-01-01 16:00:30")
+        self.engine.add("next", self.src, start="2026-01-01 16:00:31", end="2026-01-01 16:01:01")
+        for index in range(21):
+            self.engine.add(f"tie{index:02}", self.src, start="2026-01-01 17:30:01", end="2026-01-01 17:30:25")
+        h = self.media.history
+        cam = {"cameraId": "cam"}
+        with patch.object(self.media, "_path", side_effect=AssertionError("opened original while browsing")):
+            bounds = h.bounds(cam)
+            self.assertEqual((bounds["firstStart"], bounds["lastEnd"]), ("2026-01-01T00:00:00Z", "2026-01-01T17:30:25Z"))
+            view = h.coverage({**cam, "from": "2026-01-01T15:59:55Z", "to": "2026-01-01T16:00:45Z"})
+            self.assertEqual(view["coverage"], [
+                {"startTime": "2026-01-01T15:59:55Z", "endTime": "2026-01-01T16:00:30Z"},
+                {"startTime": "2026-01-01T16:00:31Z", "endTime": "2026-01-01T16:00:45Z"}])
+            for key, at, expected in [("at", "16:00:09.6", "overlap"), ("from", "16:00:30", "next"),
+                                      ("at", "16:01:01", "tie00")]:
+                self.assertEqual(h.locate({**cam, key: "2026-01-01T" + at + "Z"})["segment"]["id"], expected)
+            self.assertIsNone(h.locate({**cam, "at": "2026-01-02T00:00:00Z"})["segment"])
+            day = {**cam, "date": "2026-01-02"}
+            whole = h.list(day)
+            self.assertEqual((whole["total"], whole["totalPages"], len(whole["segments"])), (23, 2, 20))
+            self.assertEqual((whole["from"], whole["to"]), ("2026-01-02T00:00:00+08:00", "2026-01-03T00:00:00+08:00"))
+            selected = h.list({**day, "page": "2", "pageSize": "20", "hour": "01", "minute": "30"})
+            self.assertEqual(selected, h.list({**day, "seq": "2,20,01,30"}))
+            self.assertEqual((selected["total"], [r["id"] for r in selected["segments"]]), (21, ["tie20"]))
+            for fields in ({"minute": "2"}, {"hour": "24"}, {"pageSize": "10"}, {"page": "0"}):
+                with self.assertRaises(SecurityBoundaryError):
+                    h.list({**day, **fields})
+
+    def test_forget_requires_single_confirmation_and_preserves_untracked_original(self):
+        # The eight-column browsing fixture predates the upstream archive flag.
+        self.engine.db.execute("ALTER TABLE recordings ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        self.engine.db.commit()
+        h = self.media.history
+        cam = {"cameraId": "cam"}
+        body = {**cam, "recordingId": "first"}
+        with patch.object(self.engine, "running", return_value=False):
+            for export in (False, True):
+                with self.assertRaises(SecurityBoundaryError) as failure:
+                    self.media.preparations.prepare({**cam, "from":"2026-01-01T00:00:00Z", "to":"2026-01-01T00:00:30Z"}, export=export)
+                self.assertEqual(failure.exception.code, "STREAM_UNAVAILABLE")
+            confirmation = {"confirmationId": h.request(body, "session")["confirmationId"]}
+            with self.assertRaises(SecurityBoundaryError):
+                h.confirm(confirmation, "another-session")
+            response = Response()
+            self.media.serve(response, "/media/recordings/first/file", {})
+            self.assertEqual(response.wfile.getvalue(), self.data)
+            record = self.media._record("first")
+            self.assertTrue(h.confirm(confirmation, "session")["deleted"])
+            with self.assertRaises(SecurityBoundaryError):
+                h.confirm(confirmation, "session")
+        # Model the upstream recovery insert and retention database deletion.
+        with self.engine.db:
+            self.engine.db.execute("INSERT INTO recordings SELECT 'rescanned',camera_id,file_path,'h264',started_at,"
+                                   "ended_at,duration,file_size,0 FROM recordings WHERE id='first'")
+            self.engine.db.execute("UPDATE recordings SET format='h264' WHERE id='first'")
+        with self.assertRaises(sqlite3.IntegrityError), self.engine.db:
+            self.engine.db.execute("DELETE FROM recordings WHERE id='first'")
+        restarted = NvrMedia(self.engine, self.engine.sandbox)
+        self.addCleanup(restarted.close)
+        self.assertIsNone(restarted.history.bounds(cam)["firstStart"])
+        self.assertEqual(restarted.history.list({**cam, "date": "2026-01-01"})["total"], 0)
+        for operation in (lambda: restarted.history.require_tracked([record]),
+                          lambda: restarted.prepare_download({"recordingId": "first", "mode": "original"})):
+            with self.assertRaises(SecurityBoundaryError):
+                operation()
+        self.assertEqual(self.src.read_bytes(), self.data)
 
     def test_full_day_browsing_uses_only_index_with_bounded_details(self):
         self.engine.db.execute("DELETE FROM recordings")

@@ -410,6 +410,9 @@ class NativeEntryTest(unittest.TestCase):
                 forwarded_uri = conn.return_value.request.call_args.args[1]
                 self.assertIn("limit=100&cursor=next-page", forwarded_uri)
                 self.assertNotIn("secret", forwarded_uri)
+                fields = "hour=12&minute=05&page=2&pageSize=50&at=now"
+                self.assertEqual(_sanitize_forwarded_query(fields, app_id="nvr"), fields)
+                self.assertEqual(_sanitize_forwarded_query(fields, app_id="webdav"), "")
                 self.assertEqual(_sanitize_forwarded_query("limit=100&cursor=next-page", app_id="webdav"), "")
                 nginx = render_nginx("u10001")
                 self.assertLess(nginx.index("proxy_pass http://unix:/run/xiaomi-nvr/http.sock"),

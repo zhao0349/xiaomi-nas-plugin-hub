@@ -1,4 +1,4 @@
-import type { NvrPreparation, NvrTimelinePayload, NvrTimelineSegment } from './nvrState';
+import type { NvrPreparation } from './nvrState';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from './workbenchClient';
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {
@@ -8,20 +8,6 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, ms);
     signal.addEventListener('abort', abort, { once: true });
   });
-}
-
-/** Resolve an original selected on the full-day timeline, even when its details page isn't loaded. */
-export async function findNvrOriginalAt(
-  ctx: WorkbenchRuntimeContext, cameraId: string, timeMs: number, recordingId: string | undefined, signal: AbortSignal,
-): Promise<NvrTimelineSegment> {
-  const query = new URLSearchParams({ cameraId, from: new Date(timeMs).toISOString(), to: new Date(timeMs + 1).toISOString() });
-  const result = await workbenchApiGet<NvrTimelinePayload>(ctx, `/api/recordings/timeline?${query}`, { signal, timeoutMs: 12000 });
-  if (!result.ok || !result.data) throw new Error(result.error || '查询原片失败');
-  const original = recordingId
-    ? result.data.segments.find((segment) => segment.id === recordingId)
-    : result.data.segments[0];
-  if (!original) throw new Error('该位置的原片已不可用，请刷新时间轴后重试');
-  return original;
 }
 
 /** A preparation is ready only when all resources of its finite range are published. */
@@ -35,8 +21,11 @@ export async function prepareNvrRange(
   let jobId: string | null = null;
   let ready = false;
   try {
+    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    // Once submitted, receive the subscription id even if the view is closed
+    // in the meantime. The finally block can then release that subscription.
     let result = await workbenchApiPost<NvrPreparation>(ctx, `/api/recordings/prepare-${kind}`, body,
-      { signal, timeoutMs: 15000 });
+      { timeoutMs: 15000 });
     jobId = result.data?.jobId ?? null;
     const deadline = Date.now() + 600_000;
     while (!signal.aborted) {

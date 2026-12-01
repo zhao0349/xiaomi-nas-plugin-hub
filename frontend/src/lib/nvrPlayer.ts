@@ -19,6 +19,7 @@ export interface AttachNvrVideoPlayerOptions {
   kind: NvrVideoEngineKind;
   sourceUrl: string;
   isLive: boolean;
+  autoPlay?: boolean;
   muted: boolean;
   playbackRate?: number;
   initialSeekSec?: number;
@@ -32,12 +33,23 @@ export interface AttachNvrVideoPlayerOptions {
 export interface NvrVideoPlayerHandle {
   destroy: () => void;
   jumpToLiveEdge: () => void;
+  seekTo: (seconds: number) => void;
   setPlaybackRate: (rate: number) => void;
   setMuted: (muted: boolean) => void;
 }
 
 type HlsCtor = typeof Hls;
 type MpegtsMod = typeof mpegts;
+
+/** HLS buffers are measured in media seconds; keep a short wall-clock lead at each speed. */
+export function nvrVodBufferPolicy(rate: number) {
+  const speed = Math.max(.5, Math.min(4, rate));
+  return {
+    backBufferLength: 8,
+    maxBufferLength: Math.ceil(12 * speed),
+    maxMaxBufferLength: Math.ceil(20 * speed),
+  };
+}
 
 let cachedHlsCtor: HlsCtor | null = null;
 let cachedMpegtsMod: MpegtsMod | null = null;
@@ -359,9 +371,8 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
             const hls = new HlsCtor({
               enableWorker: false,
               lowLatencyMode: false,
-              backBufferLength: isLive ? 15 : 60,
-              maxBufferLength: isLive ? 12 : 30,
-              maxMaxBufferLength: isLive ? 20 : 60,
+              ...(isLive ? { backBufferLength: 15, maxBufferLength: 12, maxMaxBufferLength: 20 }
+                : { ...nvrVodBufferPolicy(desiredPlaybackRate), startPosition: pendingSeekSec ?? -1 }),
               ...(isLive ? { liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 5 } : {}),
               xhrSetup(xhr) {
                 xhr.withCredentials = true;
@@ -585,7 +596,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
   }
-  void startPlayback();
+  void startPlayback(options.autoPlay ?? true);
 
   return {
     destroy() {
@@ -630,10 +641,16 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
         // Ignore seek error
       }
     },
+    seekTo(seconds: number) {
+      if (destroyed || isLive) return;
+      pendingSeekSec = seconds;
+      if (video.readyState >= 1) applyInitialSeek();
+    },
     setPlaybackRate(rate: number) {
       if (!destroyed && !isLive && Number.isFinite(rate) && rate > 0) {
         desiredPlaybackRate = rate;
         video.playbackRate = rate;
+        if (hlsInstance) Object.assign(hlsInstance.config, nvrVodBufferPolicy(rate));
       }
     },
     setMuted(nextMuted: boolean) {

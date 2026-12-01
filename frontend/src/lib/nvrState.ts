@@ -2,7 +2,7 @@ import type { FrontendHostChannel } from './navigation';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
 
 export type NvrEngineStatus = 'stopped' | 'starting' | 'running' | 'failed';
-export type NvrWorkbenchTab = 'live' | 'playback' | 'cameras' | 'storage';
+export type NvrWorkbenchTab = 'live' | 'playback' | 'recordings' | 'cameras' | 'storage';
 export type NvrLiveAudioMode = 'hls_aac' | 'ws_audio';
 export type NvrLiveTransportMode = 'hls' | 'flv';
 export type NvrQualityMode = 'auto' | 'main' | 'sub';

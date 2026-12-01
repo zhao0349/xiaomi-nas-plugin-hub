@@ -199,6 +199,10 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             result = self.server.media.days(params)
         elif sub_path == "/api/recordings/timeline":
             result = self.server.media.timeline(params)
+        elif sub_path in ("/api/recordings/bounds", "/api/recordings/coverage", "/api/recordings/locate", "/api/recordings/list"):
+            history = self.server.media.history
+            result = {"bounds": history.bounds, "coverage": history.coverage, "locate": history.locate,
+                      "list": history.list}[sub_path.rsplit("/", 1)[1]](params)
         elif match := re.fullmatch(r"/api/recordings/preparations/([a-f0-9]{32})", sub_path):
             result = self.server.media.preparations.status(match[1])
         else:
@@ -235,6 +239,10 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 "/api/cameras/reprobe": ({"id"}, lambda p: engine.reprobe_camera(p.get("id"))),
                 "/api/cameras/delete": ({"id", "confirmDelete"}, engine.delete_camera),
                 "/api/recordings/prepare-download": ({"recordingId", "mode"}, self.server.media.prepare_download),
+                "/api/recordings/delete-request": ({"cameraId", "recordingId"},
+                    lambda p: self.server.media.history.request(p, session["token"])),
+                "/api/recordings/delete-confirm": ({"confirmationId"},
+                    lambda p: self.server.media.history.confirm(p, session["token"])),
                 "/api/recordings/prepare-playback": ({"cameraId", "from", "to"}, self.server.media.preparations.prepare),
                 "/api/recordings/prepare-export": ({"cameraId", "from", "to"},
                                                      lambda p: self.server.media.preparations.prepare(p, export=True)),

@@ -731,7 +731,7 @@ class ManagedNvrEngine:
                     with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
                         count, size = conn.execute(
                             "SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM recordings "
-                            "WHERE ended_at IS NOT NULL AND substr(file_path,1,?)=?",
+                            "WHERE format!='hub_untracked' AND ended_at IS NOT NULL AND substr(file_path,1,?)=?",
                             (len(prefix), prefix),
                         ).fetchone()
                 except (sqlite3.Error, SecurityBoundaryError, OSError):

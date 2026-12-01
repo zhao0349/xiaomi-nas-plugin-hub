@@ -139,6 +139,7 @@ class NvrGatewayTest(unittest.TestCase):
             db.execute("INSERT INTO recordings VALUES(?,?,?,?,?,?,?,?)",
                        ("rec", cam, str(sample), "h264", "2026-10-01 01:00:00", "2026-10-01 01:00:08",
                         8, sample.stat().st_size))
+            db.execute("ALTER TABLE recordings ADD COLUMN archived INTEGER DEFAULT 0")
         download, _ = self.post("/api/recordings/prepare-download", {"recordingId": "rec", "mode": "original"})
         self.assertEqual(download["fileServicePath"], f"/pool0/data/NVR/{cam}/fixture.mp4")
         request_headers = {**self.headers, "X-CSRF-Token": ""}
@@ -177,5 +178,16 @@ class NvrGatewayTest(unittest.TestCase):
         self.installed.unlink()
         self.assertEqual(self.request("GET", url, fresh)[0], 403)
         self.installed.write_text(json.dumps({**self.state, "nvrProjectionEpoch": "next"}))
+        history = self.control + "/api/recordings/"
+        status, body, _ = self.request("GET", history + "bounds?cameraId=" + cam, self.headers)
+        self.assertEqual((status, json.loads(body)["firstStart"]), (200, "2026-10-01T01:00:00Z"))
+        selected = {"cameraId": cam, "recordingId": "rec"}
+        self.assertEqual(self.request("POST", history + "delete-request", request_headers, selected)[0], 403)
+        result, _ = self.post("/api/recordings/delete-request", selected)
+        confirm = {"confirmationId": result["confirmationId"]}
+        self.assertEqual(self.request("POST", history + "delete-confirm", request_headers, confirm)[0], 403)
+        self.assertEqual(self.post("/api/recordings/delete-confirm", confirm)[0]["deleted"], True)
+        self.assertEqual(self.request("POST", history + "delete-confirm", self.headers, confirm)[0], 409)
+        self.assertEqual(sample.read_bytes(), b"playback-fixture")
         self.post("/api/auth/logout", {})
         self.assertEqual(self.request("GET", url, fresh)[0], 403)

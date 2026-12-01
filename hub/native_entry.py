@@ -88,7 +88,8 @@ def _is_valid_gateway_token(token: str) -> bool:
 def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> str:
     if not raw_query:
         return ''
-    allowed = ALLOWED_BRIDGE_QUERY_KEYS | ({'limit', 'cursor'} if app_id == 'nvr' else set())
+    allowed = ALLOWED_BRIDGE_QUERY_KEYS | ({'limit', 'cursor', 'hour', 'minute', 'page', 'pageSize', 'at'}
+                                          if app_id == 'nvr' else set())
     safe_pairs = [
         (k, v)
         for k, v in parse_qsl(raw_query, keep_blank_values=True)
