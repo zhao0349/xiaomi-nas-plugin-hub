@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import { buildSync } from "esbuild";
 import path from "node:path";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 
 process.env.NODE_ENV = "production";
 
@@ -144,6 +145,19 @@ export default defineConfig({
           stripTrailingWhitespace(bundlePath);
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
+          if (pluginId === "nvr") {
+            // Xiaomi's direct desktop entry caches scripts and styles by URL across window closes.
+            const indexPath = path.join(uiOutDir, "index.html");
+            const html = fs.readFileSync(indexPath, "utf8").replace(
+              /((?:href|src)="\.\/)(styles\.css|assets\/nvr\.js)(?:\?v=[a-f0-9]+)?"/g,
+              (_, prefix, asset) => {
+                const bytes = fs.readFileSync(path.join(uiOutDir, asset));
+                const revision = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+                return `${prefix}${asset}?v=${revision}"`;
+              },
+            );
+            fs.writeFileSync(indexPath, html);
+          }
         }
       },
     },

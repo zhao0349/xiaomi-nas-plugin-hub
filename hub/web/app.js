@@ -492,7 +492,8 @@ async function openManagedPlugin(pkg) {
       for (const modEl of moduleScripts) {
         const safeRelAsset = isSafeRelativePluginAsset(modEl.getAttribute('src') || '');
         if (safeRelAsset) {
-          const modPath = `${basePathMeta}/${safeRelAsset}?v=${assetVersion}`;
+          const versionedAsset = safeRelAsset.includes('?') ? safeRelAsset : `${safeRelAsset}?v=${assetVersion}`;
+          const modPath = `${basePathMeta}/${versionedAsset}`;
           const modUrl = assetBase && typeof URL === 'function' ? new URL(modPath, assetBase).href : modPath;
           await loadExternalScript(modUrl, true, '无法加载插件前端模块');
           if (seq !== openPluginSeq) return;
