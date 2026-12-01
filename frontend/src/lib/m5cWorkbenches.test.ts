@@ -5,6 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { resolvePickerPortalTarget } from '../components/AdaptivePicker.tsx';
 import { FolderBrowserModal } from '../components/FolderBrowserModal.tsx';
 import { ThemeProvider } from '../components/ThemeProvider.tsx';
 import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
@@ -19,10 +20,17 @@ import {
   setInlineWorkbenchRuntimeContext,
 } from './workbenchClient';
 import {
+  HOST_PRIVILEGE_CHALLENGE_TTL_SEC,
+  HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
+  HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   buildDefaultLanHttpsNasUrl,
   buildDockerNetworkRemovePayload,
+  buildHostPrivilegeChallengeTriplet,
+  canSubmitHostPrivilegeRequest,
+  canSubmitHostPrivilegeRevoke,
   cancelMobilePickerDraft,
   canSaveWebdavTask,
+  computeChallengeRemainingSec,
   computeWebdavRouteSummary,
   computeWheelViewport,
   confirmMobilePickerDraft,
@@ -44,10 +52,12 @@ import {
   hasActiveDownloadTasks,
   inferDownloadTaskName,
   isExplicitDemoSearch,
+  isHostPrivilegeChallengeInvalidatedError,
   isProtectedDockerContainer,
   isTopTransientModalLayer,
   mergeDirectoryOptions,
   normalizeDockerComposeEnginePayload,
+  normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
@@ -230,11 +240,113 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
     enabled: true,
     enabledVia: 'ssh_approve',
     expiresAtMs: null,
+    sshRequestCommand: 'python3 /data/plugin/dockerctl/current/server.py host-privilege request',
     sshRevokeCommand: 'python3 /data/plugin/dockerctl/current/server.py host-privilege revoke',
+  });
+  const hpLegacyVia = normalizeDockerHostPrivilegePayload({
+    state: 'ENABLED',
+    enabled: true,
+    enabledVia: 'ssh_enable',
   });
   assert.equal(hpDisabled?.state, 'DISABLED');
   assert.equal(hpPending?.pendingCode, 'ABCD1234');
   assert.equal(hpEnabled?.enabled, true);
+  assert.equal(hpEnabled?.enabledVia, 'ssh_approve');
+  assert.equal(hpEnabled?.sshRequestCommand, 'python3 /data/plugin/dockerctl/current/server.py host-privilege request');
+  assert.equal(hpLegacyVia?.enabledVia, null);
+
+  assert.equal(HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC, 3);
+  assert.equal(HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC, 1);
+  assert.equal(HOST_PRIVILEGE_CHALLENGE_TTL_SEC, 300);
+
+  const reqChallenge = normalizeDockerHostPrivilegeChallenge(
+    {
+      kind: 'request',
+      challengeId: '11111111-2222-4333-8444-555555555555',
+      nonce: 'a'.repeat(64),
+      issuedAtMs: 1_700_000_000_000,
+      expiresAtMs: 1_700_000_300_000,
+      ttlSec: 300,
+      minDelaySec: 3,
+    },
+    'request',
+  );
+  assert.ok(reqChallenge !== null);
+  assert.deepEqual(buildHostPrivilegeChallengeTriplet(reqChallenge), {
+    challengeId: '11111111-2222-4333-8444-555555555555',
+    nonce: 'a'.repeat(64),
+    issuedAtMs: 1_700_000_000_000,
+  });
+  assert.equal(
+    normalizeDockerHostPrivilegeChallenge({ ...reqChallenge, kind: 'revoke' }, 'request'),
+    null,
+  );
+  assert.equal(
+    normalizeDockerHostPrivilegeChallenge({ ...reqChallenge, nonce: '' }, 'request'),
+    null,
+  );
+  assert.equal(
+    normalizeDockerHostPrivilegeChallenge({ ...reqChallenge, ttlSec: 0 }, 'request'),
+    null,
+  );
+
+  assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_CHALLENGE_INVALID'), true);
+  assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_CHALLENGE_EXPIRED'), true);
+  for (const code of ['ALREADY_PENDING', 'ALREADY_ENABLED', 'NOT_ENABLED']) {
+    assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_' + code), true);
+  }
+  assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_CONFIRMATION_REQUIRED'), false);
+  assert.equal(isHostPrivilegeChallengeInvalidatedError('HOST_PRIVILEGE_COUNTDOWN_NOT_ELAPSED'), false);
+  assert.equal(computeChallengeRemainingSec(10_000, 12_100), 3);
+  assert.equal(computeChallengeRemainingSec(13_000, 12_100), 0);
+
+  const baseReqGate = {
+    hasChallenge: true,
+    invalidated: false,
+    expired: false,
+    countdownRemainingSec: 0,
+    checkboxChecked: true,
+    confirmAcked: true,
+    confirmSending: false,
+    submitting: false,
+  };
+  assert.equal(canSubmitHostPrivilegeRequest(baseReqGate), true);
+  assert.equal(canSubmitHostPrivilegeRequest({ ...baseReqGate, countdownRemainingSec: 1 }), false);
+  assert.equal(canSubmitHostPrivilegeRequest({ ...baseReqGate, checkboxChecked: false }), false);
+  assert.equal(canSubmitHostPrivilegeRequest({ ...baseReqGate, confirmAcked: false }), false);
+  assert.equal(canSubmitHostPrivilegeRequest({ ...baseReqGate, invalidated: true }), false);
+  assert.equal(canSubmitHostPrivilegeRequest({ ...baseReqGate, expired: true }), false);
+
+  assert.equal(
+    canSubmitHostPrivilegeRevoke({
+      hasChallenge: true,
+      invalidated: false,
+      expired: false,
+      countdownRemainingSec: 0,
+      submitting: false,
+    }),
+    true,
+  );
+  assert.equal(
+    canSubmitHostPrivilegeRevoke({
+      hasChallenge: true,
+      invalidated: false,
+      expired: false,
+      countdownRemainingSec: 1,
+      submitting: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canSubmitHostPrivilegeRevoke({
+      hasChallenge: true,
+      invalidated: true,
+      expired: false,
+      countdownRemainingSec: 0,
+      submitting: false,
+    }),
+    false,
+  );
 
   const parsedConfirm = parseHostPrivilegeConfirmPayload(
     {
@@ -659,6 +771,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     __MICRO_APP_ENVIRONMENT__: true,
     __MICRO_APP_PUBLIC_PATH__: 'https://192.168.31.10:443/plugin/10001/xmhubdockerctl/',
   };
+  const { WorkbenchShell, resolveWorkbenchBrandIconUrl } = await import('../workbenches/WorkbenchShell');
   try {
     const projCtx = resolveWorkbenchRuntimeContext(
       'dockerctl',
@@ -668,7 +781,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     assert.equal(projCtx?.basePath, '/plugin/10001/xmhubdockerctl');
     assert.equal(projCtx?.marketPath, '/plugin/10001/pluginhub/');
     assert.equal(projCtx?.assetBase, 'https://192.168.31.10/plugin/10001/xmhubdockerctl/');
-    const { WorkbenchShell } = await import('../workbenches/WorkbenchShell');
     const deskDirectHtml = renderToStaticMarkup(
       React.createElement(WorkbenchShell, {
         meta: { pluginId: 'dockerctl', label: 'Docker 容器管理', subtitle: '测试', icon: 'docker-box', port: 9302 },
@@ -677,6 +789,10 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
       }),
     );
     assert.ok(!deskDirectHtml.includes('data-testid="m5c-return-market-btn"'));
+    assert.ok(
+      deskDirectHtml.includes('<img class="hg-brand-logo" src="https://192.168.31.10/plugin/10001/xmhubdockerctl/icon.svg"') &&
+        !deskDirectHtml.includes('<span class="hg-brand-logo"'),
+    );
     (globalThis as { window?: unknown }).window = {
       location: { pathname: '/plugin/10001/xmhubdockerctl/index.html', protocol: 'https:' },
     };
@@ -688,6 +804,10 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
       }),
     );
     assert.ok(mobileDirectHtml.includes('data-testid="m5c-return-market-btn"'));
+    assert.ok(
+      mobileDirectHtml.includes('<img class="hg-brand-logo" src="/plugin/10001/xmhubdockerctl/icon.svg"') &&
+        !mobileDirectHtml.includes('<span class="hg-brand-logo"'),
+    );
   } finally {
     if (prevWin === undefined) {
       delete (globalThis as { window?: unknown }).window;
@@ -695,6 +815,8 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
       (globalThis as { window?: unknown }).window = prevWin;
     }
   }
+  assert.equal(resolveWorkbenchBrandIconUrl('motrix'), './icon.png');
+  assert.equal(resolveWorkbenchBrandIconUrl('dockerctl'), './icon.svg');
   assert.equal(resolveWorkbenchRuntimeContext('pcbackup', makeDoc({ 'plugin-base-path': '/apps/../etc' }), { pathname: '/' }), null);
   assert.equal(resolveWorkbenchRuntimeContext('pcbackup', makeDoc({ 'plugin-base-path': '//evil.example/a' }), { pathname: '/' }), null);
   assert.equal(Object.keys(PLUGIN_SESSION_HEADER_MAP).length, 7);
@@ -720,8 +842,97 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   for (const sel of ['.hg-btn-danger', '.hg-modal-danger-box', '.hg-segmented-group', '.hg-checkbox-row', '.hg-stepper-box', '.hg-modal-backdrop']) {
     assert.ok(indexCss.includes(sel));
   }
+  const assertNoDemoComparisonCopy = (html: string, label: string) => {
+    for (const term of ['真实设备模式', '演示', '伪造', '演练']) {
+      assert.ok(!html.includes(term), `${label} live HTML leaked demo-comparison term: ${term}`);
+    }
+  };
+  assertNoDemoComparisonCopy(
+    renderToStaticMarkup(React.createElement(WebdavWorkbench, { executionMode: 'live' })),
+    'WebdavWorkbench',
+  );
+  assertNoDemoComparisonCopy(
+    renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live' })),
+    'DockerWorkbench',
+  );
+  assertNoDemoComparisonCopy(
+    renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'live' })),
+    'DownloadWorkbench',
+  );
+  assertNoDemoComparisonCopy(
+    renderToStaticMarkup(React.createElement(CloudSyncWorkbench, { providerId: '115sync', executionMode: 'live' })),
+    'CloudSyncWorkbench',
+  );
+  assertNoDemoComparisonCopy(
+    renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'live' })),
+    'PcBackupWorkbench',
+  );
+  assertNoDemoComparisonCopy(
+    renderToStaticMarkup(React.createElement(FolderBrowserModal, {
+      modalId: 'empty', title: '选择', storageLabel: 'NAS', directories: [], initialPath: '', executionMode: 'live', onCancel: () => undefined, onConfirm: () => undefined,
+    })),
+    'FolderBrowserModal',
+  );
+
   const backdrop = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(backdrop, /z-index:\s*190;/);
+  const authCardRule = indexCss.match(/\.hg-lan-auth-card\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(authCardRule, /width:\s*100%;/);
+  assert.match(authCardRule, /max-width:\s*440px;/);
+  const brandLogoRule = indexCss.match(/\.hg-brand-logo\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(brandLogoRule, /object-fit:\s*contain;/);
+  const wbActionsRule = indexCss.match(/\.hg-wb-actions\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(wbActionsRule, /max-width:\s*100%;/);
+  assert.match(wbActionsRule, /flex-wrap:\s*wrap;/);
+  assert.doesNotMatch(wbActionsRule, /flex-shrink:\s*0;/);
+
+  const pickerBackdropRule = indexCss.match(/\.hg-picker-sheet-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(pickerBackdropRule, /position:\s*fixed;/);
+  assert.match(pickerBackdropRule, /inset:\s*0;/);
+  assert.match(pickerBackdropRule, /backdrop-filter:/);
+  const pickerTitleRule = indexCss.match(/\.hg-picker-sheet-title\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(pickerTitleRule, /white-space:\s*nowrap;/);
+
+  const fakeShell = {} as Element;
+  const fakeBody = {} as HTMLElement;
+  assert.equal(
+    resolvePickerPortalTarget({
+      closest: (sel: string) => (sel === '.hg-app-shell' ? fakeShell : null),
+      ownerDocument: { body: fakeBody },
+    }),
+    fakeShell,
+  );
+  assert.equal(
+    resolvePickerPortalTarget({
+      closest: () => null,
+      ownerDocument: { body: fakeBody },
+    }),
+    fakeBody,
+  );
+
+  const dockerWorkbenchSrc = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
+    'utf8',
+  );
+  assert.ok(dockerWorkbenchSrc.includes('sheetTitle="设置重启策略"'));
+  assert.ok(!dockerWorkbenchSrc.includes('sheetTitle={`设置「${container.name}」重启策略`}'));
+  for (const endpoint of [
+    '/api/host-privilege/request/init',
+    '/api/host-privilege/request/confirm',
+    '/api/host-privilege/request/cancel',
+    '/api/host-privilege/revoke/init',
+    '/api/host-privilege/revoke/cancel',
+    '/api/host-privilege/pending/cancel',
+  ]) {
+    assert.ok(dockerWorkbenchSrc.includes(endpoint), `DockerWorkbench missing endpoint ${endpoint}`);
+  }
+  assert.ok(
+    dockerWorkbenchSrc.includes(
+      '我已理解启用后会产生的权限变化，知晓该操作可能带来的风险，并自愿承担由此可能导致的不利后果',
+    ),
+  );
+  assert.ok(!dockerWorkbenchSrc.includes('sshEnableCommand'));
+  assert.ok(!dockerWorkbenchSrc.includes('复制 SSH enable 命令'));
 
   const appSrc = fs.readFileSync(path.resolve(curDir, '../App.tsx'), 'utf8');
   const mainSrc = fs.readFileSync(path.resolve(curDir, '../main.tsx'), 'utf8');
@@ -735,6 +946,11 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     const spec = JSON.parse(fs.readFileSync(path.join(adaptersRoot, meta.id, 'spec.json'), 'utf8')) as { port: number };
     assert.equal(meta.port, spec.port);
     const html = renderToStaticMarkup(React.createElement(ThemeProvider, null, React.createElement(M5cWorkbenchHost, { activePluginId: meta.id, initialExecutionMode: 'live', onReturnToMarket: () => undefined })));
+    const expectedIcon = meta.id === 'motrix' ? 'icon.png' : 'icon.svg';
     assert.ok(html.includes('data-testid="m5c-return-market-btn"') && !html.includes('m5c-workbench-switcher'));
+    assert.ok(
+      html.includes(`<img class="hg-brand-logo" src="./${expectedIcon}"`) &&
+        !html.includes('<span class="hg-brand-logo"'),
+    );
   }
 });

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import {
   SLIDER_POSITION_SPRING,
   SLIDER_WIDTH_SPRING,
+  clampSlidingThumbBounds,
   computeVelocityStretch,
   isSpringSettled,
   stepSpring1D,
@@ -66,6 +67,22 @@ export function useSlidingThumb({
     lastFrameMsRef.current = null;
   }, []);
 
+  const getTrackBounds = useCallback((): { minEdge: number; maxEdge: number } | null => {
+    if (itemCount <= 0) {
+      return null;
+    }
+    const firstEl = itemRefs.current[0];
+    const lastEl = itemRefs.current[itemCount - 1];
+    if (!firstEl || !lastEl || firstEl.offsetWidth <= 0 || lastEl.offsetWidth <= 0) {
+      return null;
+    }
+    const pad = Math.max(0, firstEl.offsetLeft);
+    const bleed = Math.min(2, pad);
+    const minEdge = Math.max(0, firstEl.offsetLeft - bleed);
+    const maxEdge = lastEl.offsetLeft + lastEl.offsetWidth + bleed;
+    return maxEdge > minEdge ? { minEdge, maxEdge } : null;
+  }, [itemCount]);
+
   const applyThumbGeometry = useCallback(
     (x: number, width: number, top: number, height: number, stretch = 1) => {
       const thumbEl = thumbRef.current;
@@ -77,10 +94,17 @@ export function useSlidingThumb({
         thumbEl.style.bottom = 'auto';
         thumbEl.style.height = `${height.toFixed(1)}px`;
       }
-      thumbEl.style.width = `${Math.max(0, width).toFixed(2)}px`;
-      thumbEl.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0) scaleX(${stretch.toFixed(4)})`;
+      const bounds = getTrackBounds();
+      if (bounds) {
+        const clamped = clampSlidingThumbBounds(x, width, stretch, bounds.minEdge, bounds.maxEdge);
+        thumbEl.style.width = `${clamped.width.toFixed(2)}px`;
+        thumbEl.style.transform = `translate3d(${clamped.x.toFixed(2)}px, 0, 0)`;
+      } else {
+        thumbEl.style.width = `${Math.max(0, width).toFixed(2)}px`;
+        thumbEl.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0) scaleX(${stretch.toFixed(4)})`;
+      }
     },
-    [],
+    [getTrackBounds],
   );
 
   const snapToActive = useCallback(() => {

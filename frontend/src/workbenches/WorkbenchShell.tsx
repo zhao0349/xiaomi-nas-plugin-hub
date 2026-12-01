@@ -11,6 +11,7 @@ import {
 } from '../lib/m5cWorkbenches';
 import {
   PLUGIN_SESSION_HEADER_MAP,
+  buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
   setInlineWorkbenchRuntimeContext,
 } from '../lib/workbenchClient';
@@ -20,7 +21,20 @@ export interface StandaloneWorkbenchMeta {
   label: string;
   subtitle?: string;
   icon: HyperGlassIconName;
+  iconFile?: string;
   port: number;
+}
+
+export function resolveWorkbenchBrandIconUrl(
+  pluginId: ManagedM5cPluginId,
+  iconFile?: string,
+): string {
+  const file = iconFile ?? (pluginId === 'motrix' ? 'icon.png' : 'icon.svg');
+  const ctx = resolveWorkbenchRuntimeContext(pluginId);
+  if (ctx?.basePath) {
+    return buildEndpointUrl(ctx.basePath, `/${file}`, ctx.assetBase);
+  }
+  return `./${file}`;
 }
 
 export interface M5cInlineMountContext {
@@ -60,6 +74,8 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     typeof onReturn !== 'function' &&
     !isInlineFrame &&
     hostChannel === 'desktop_micro_app';
+
+  const brandIconUrl = resolveWorkbenchBrandIconUrl(meta.pluginId, meta.iconFile);
 
   const handleReturnToMarket = () => {
     if (typeof onReturn === 'function') {
@@ -112,9 +128,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
                   </span>
                 </button>
               ) : null}
-              <span className="hg-brand-logo" aria-hidden="true">
-                <HyperGlassIcon name={meta.icon} size={18} />
-              </span>
+              <img className="hg-brand-logo" src={brandIconUrl} alt="" />
               <h1 className="hg-brand-title" data-testid="m5c-workbench-title">
                 {meta.label}
               </h1>

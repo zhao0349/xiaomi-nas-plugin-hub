@@ -12,6 +12,7 @@ import { DockerWorkbench } from './DockerWorkbench';
 import { DownloadWorkbench } from './DownloadWorkbench';
 import { PcBackupWorkbench } from './PcBackupWorkbench';
 import { WebdavWorkbench } from './WebdavWorkbench';
+import { resolveWorkbenchBrandIconUrl } from './WorkbenchShell';
 
 export interface M5cPluginWorkbenchMeta {
   id: ManagedM5cPluginId;
@@ -125,9 +126,11 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
                 返回<span className="hg-topbar-btn-label">插件市场</span>
               </span>
             </button>
-            <span className="hg-brand-logo" aria-hidden="true">
-              <HyperGlassIcon name={currentMeta.icon} size={18} />
-            </span>
+            <img
+              className="hg-brand-logo"
+              src={resolveWorkbenchBrandIconUrl(currentMeta.id)}
+              alt=""
+            />
             <h1 className="hg-brand-title" data-testid="m5c-workbench-title">
               {currentMeta.label}
             </h1>

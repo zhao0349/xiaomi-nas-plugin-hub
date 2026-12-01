@@ -376,8 +376,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         : [
             {
               value: '',
-              label: '未读取到远程 WebDAV 连接（待连接）',
-              description: '真实设备模式下不填充演示连接节点',
+              label: '暂无远程 WebDAV 连接',
+              description: '请先添加远程 WebDAV 连接节点',
             },
           ],
     [availableConnections],
@@ -931,7 +931,7 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                 ? poolReady
                   ? '已连接 WebDAV 服务端 · 当前暂无已配置的 WebDAV 同步任务。'
                   : '已连接 WebDAV 服务端 · 数据存储池暂未就绪（/nas/pool0）。'
-                : '尚未获取到服务端已保存的 WebDAV 同步任务快照（真实设备模式下不展示模拟任务）。'}
+                : '尚未获取到已保存的 WebDAV 同步任务，请刷新重试。'}
             </div>
           ) : null}
           {savedTasks.map((task) => (
@@ -1071,7 +1071,9 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                     className="hg-modal-info-box"
                     data-testid="webdav-live-no-connections-notice"
                   >
-                    尚未从服务端读取已配置的远程 WebDAV 连接节点（真实设备模式下不展示预设演示连接）。
+                    {settingsLoaded
+                      ? '当前暂无已配置的远程 WebDAV 连接节点，请先在主页面添加远程连接。'
+                      : '尚未获取到已配置的远程 WebDAV 连接节点，请刷新重试。'}
                   </div>
                 ) : null}
                 <AdaptivePicker

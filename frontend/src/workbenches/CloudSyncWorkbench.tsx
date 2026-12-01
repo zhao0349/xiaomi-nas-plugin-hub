@@ -832,7 +832,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             <div className="hg-workbench-stack" style={{ gap: 12 }}>
               <div>
                 <label className="hg-field-label" htmlFor={`appid-input-${providerId}`}>
-                  App ID（当前已保存：<span className="hg-tabular-nums">{state.savedAppId || '未配置（真实设备模式待接入服务端状态）'}</span>）
+                  App ID（当前已保存：<span className="hg-tabular-nums">{state.savedAppId || '未配置'}</span>）
                 </label>
                 <input
                   id={`appid-input-${providerId}`}
@@ -1226,7 +1226,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 display: 'flex',
                 flexWrap: 'wrap',
                 alignItems: 'center',
-                justifyContent: 'space-between',
+                justifyContent: executionMode === 'demo' ? 'space-between' : 'flex-end',
                 gap: 8,
                 paddingTop: 4,
               }}
@@ -1259,11 +1259,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     暂时无法连接
                   </button>
                 </div>
-              ) : (
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  真实设备模式下已隐藏故障注入演练控件
-                </span>
-              )}
+              ) : null}
 
               <button
                 id="cloudsync-open-new-task-btn"

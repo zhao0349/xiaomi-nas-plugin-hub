@@ -18,6 +18,7 @@ import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from http import HTTPStatus
@@ -84,6 +85,18 @@ def _http_post_json(url: str, payload: dict[str, Any], hdrs: dict[str, str]) -> 
             return exc.code, json.loads(exc.read().decode("utf-8"))
         finally:
             exc.close()
+
+
+def _approve_host_privilege(store: HostPrivilegeStore, *, ttl_hours: int | None = None) -> dict[str, Any]:
+    pending = store.request_cli()
+    return store.approve_cli(pending["pendingCode"], ttl_hours=ttl_hours)
+
+
+def _host_privilege_cli(state_dir: Path, *args: str, uid: int = 0) -> tuple[int, dict[str, Any]]:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = run_dockerctl_cli(["host-privilege", "--state-dir", str(state_dir), *args], _euid_getter=lambda: uid)
+    return rc, json.loads((stderr if rc else stdout).getvalue())
 
 
 class DockerCtlBackendTest(unittest.TestCase):
@@ -919,48 +932,94 @@ class DockerCtlBackendTest(unittest.TestCase):
             finally:
                 cmp_release.set(); pull_release.set(); srv.shutdown(); srv.server_close()
 
-    def test_host_privilege_state_machine_cli_http_and_ttl(self) -> None:
+    def test_host_privilege_cli_state_and_ttl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool_mount = root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
-            st_dir = root / "dk-state"
+            st_dir = Path(tmp)
             now_sec = [time.time()]
-
-            dk = DockerCtlBackend(
-                state_dir=st_dir,
-                compose_dir=root / "dk-compose",
-                pool_mount=pool_mount,
-                owner_id="u10001",
-                cmd_runner=lambda _a, _t: (0, "", ""),
-                wall_clock=lambda: now_sec[0],
-                host_privilege_euid_getter=lambda: 0,
-                native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
-            )
-            self.assertEqual((dk.get_host_privilege_status()["state"], dk.is_host_privilege_enabled()), ("DISABLED", False))
-
-            # Corrupted JSON & symlinks must fail closed to DISABLED
+            store = HostPrivilegeStore(st_dir, wall_clock=lambda: now_sec[0], euid_getter=lambda: 0)
             hp_file = st_dir / "host-privilege.json"
             hp_file.write_text("{corrupt-json", encoding="utf-8")
-            self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
-            hp_file.write_text('{"state":"ENABLED","enabledVia":"ssh_enable"}', encoding="utf-8")
-            hp_file.chmod(0o600)
-            self.assertFalse(dk.is_host_privilege_enabled())
+            self.assertEqual(store.get_status()["state"], "DISABLED")
+            atomic_write_private_json(hp_file, {
+                "state": "ENABLED", "enabledVia": "ssh_enable", "enabledAtMs": int(now_sec[0] * 1000), "expiresAtMs": None,
+            })
+            self.assertFalse(store.is_enabled())
             if os.name == "posix":
-                dk.host_privilege.enable_cli()
+                _approve_host_privilege(store)
                 hp_file.chmod(0o644)
-                self.assertFalse(dk.is_host_privilege_enabled())
+                self.assertFalse(store.is_enabled())
             hp_file.unlink()
             try:
-                hp_file.symlink_to(root / "outside.json")
-                can_symlink = True
+                hp_file.symlink_to(st_dir / "outside.json")
             except OSError:
-                can_symlink = False
-            if can_symlink:
-                self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
+                pass
+            else:
+                self.assertEqual(store.get_status()["state"], "DISABLED")
                 hp_file.unlink()
 
-            # HTTP gateway/standalone routes: read, request -> PENDING, revoke -> DISABLED, never enable over HTTP
+            with self.assertRaises(SystemExit) as invalid_action, redirect_stderr(io.StringIO()):
+                run_dockerctl_cli(["host-privilege", "--state-dir", str(st_dir), "enable"], _euid_getter=lambda: 0)
+            self.assertNotEqual(invalid_action.exception.code, 0)
+            rc, denied = _host_privilege_cli(st_dir, "request", uid=1000)
+            self.assertEqual((rc, denied["errorCode"], store.get_status()["state"]), (1, "ROOT_REQUIRED", "DISABLED"))
+
+            rc, result = _host_privilege_cli(st_dir, "request")
+            self.assertEqual(rc, 0)
+            pending = result["hostPrivilege"]
+            code = pending["pendingCode"]
+            self.assertRegex(code, r"^[A-Z0-9]{8}$")
+            self.assertEqual((pending["state"], pending["pendingRemainingSec"]), ("PENDING", 600))
+            self.assertIn(f"host-privilege approve --code {code}", pending["sshApproveCommand"])
+            self.assertIn("host-privilege request", pending["sshRequestCommand"])
+            self.assertNotIn("sshEnableCommand", pending)
+
+            for uid, attempted_code, error in ((1000, code, "ROOT_REQUIRED"), (0, "WRONGCODE", "HOST_PRIVILEGE_CODE_MISMATCH")):
+                rc, denied = _host_privilege_cli(st_dir, "approve", "--code", attempted_code, uid=uid)
+                self.assertEqual((rc, denied["errorCode"]), (1, error))
+            rc, result = _host_privilege_cli(st_dir, "approve", "--code", code.lower())
+            self.assertEqual((rc, result["hostPrivilege"]["state"], result["hostPrivilege"]["enabledVia"]), (0, "ENABLED", "ssh_approve"))
+            rc, denied = _host_privilege_cli(st_dir, "approve", "--code", code)
+            self.assertEqual((rc, denied["errorCode"]), (1, "HOST_PRIVILEGE_NOT_PENDING"))
+            store.revoke_cli()
+
+            pending = store.request_cli()
+            now_sec[0] += HOST_PRIVILEGE_PENDING_TTL_SEC
+            self.assertEqual(store.get_status()["state"], "DISABLED")
+            with self.assertRaises(SecurityBoundaryError) as ctx_exp:
+                store.approve_cli(pending["pendingCode"])
+            self.assertEqual(ctx_exp.exception.code, "HOST_PRIVILEGE_NOT_PENDING")
+            grant = _approve_host_privilege(store, ttl_hours=2)
+            self.assertEqual((grant["state"], grant["enabledVia"]), ("ENABLED", "ssh_approve"))
+            now_sec[0] += 7200
+            self.assertFalse(store.is_enabled())
+
+            pending_code = store.request_cli()["pendingCode"]
+            start_approve = threading.Barrier(2)
+
+            def approve_once(client: HostPrivilegeStore) -> str:
+                start_approve.wait(timeout=5)
+                try:
+                    return client.approve_cli(pending_code)["state"]
+                except SecurityBoundaryError as exc:
+                    return exc.code
+
+            peer = HostPrivilegeStore(st_dir, wall_clock=lambda: now_sec[0], euid_getter=lambda: 0)
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                outcomes = list(workers.map(approve_once, (store, peer)))
+            self.assertCountEqual(outcomes, ["ENABLED", "HOST_PRIVILEGE_NOT_PENDING"])
+
+    def test_host_privilege_http_challenge_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_dir = root / "dk-state"
+            now_sec = [time.time()]
+            monotonic_sec = [0.0]
+            dk = DockerCtlBackend(
+                state_dir=st_dir, compose_dir=root / "dk-compose", pool_mount=root, owner_id="u10001",
+                cmd_runner=lambda _a, _t: (0, "", ""), wall_clock=lambda: now_sec[0],
+                monotonic_clock=lambda: monotonic_sec[0], host_privilege_euid_getter=lambda: 0,
+                native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
+            )
             ui_dir = root / "dk-ui"
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -971,89 +1030,118 @@ class DockerCtlBackendTest(unittest.TestCase):
                 get_h = {"X-Dockerctl-Session": toks["sess"]}
                 post_h = {**get_h, "X-CSRF-Token": toks["csrf"]}
 
-                with _NO_PROXY_OPEN(urllib.request.Request(f"{toks['base']}/api/host-privilege", headers=get_h), timeout=5) as r_get:
-                    self.assertEqual(json.loads(r_get.read().decode("utf-8"))["hostPrivilege"]["state"], "DISABLED")
-                for forbidden_ep in ("approve", "enable"):
-                    st_bad, _ = _http_post_json(f"{toks['base']}/api/host-privilege/{forbidden_ep}", {}, post_h)
-                    self.assertEqual(st_bad, 404)
+                base = f"{toks['base']}/api/host-privilege"
+                with _NO_PROXY_OPEN(urllib.request.Request(base, headers=get_h), timeout=5) as resp:
+                    self.assertEqual(json.load(resp)["hostPrivilege"]["state"], "DISABLED")
 
-                st_req, req_doc = _http_post_json(f"{toks['base']}/api/host-privilege/request", {}, post_h)
-                self.assertEqual((st_req, req_doc["hostPrivilege"]["state"]), (200, "PENDING"))
-                code = req_doc["hostPrivilege"]["pendingCode"]
-                self.assertRegex(code, r"^[A-Z0-9]{8}$")
-                self.assertIn(f"host-privilege approve --code {code}", req_doc["hostPrivilege"]["sshApproveCommand"])
+                def post(path: str, body: dict[str, Any], status: int = 200) -> dict[str, Any]:
+                    actual, result = _http_post_json(f"{base}/{path}", body, post_h)
+                    self.assertEqual(actual, status, (path, result))
+                    return result
 
-                # Non-root CLI MUST fail with ROOT_REQUIRED
-                out_buf, err_buf = io.StringIO(), io.StringIO()
-                with redirect_stdout(out_buf), redirect_stderr(err_buf):
-                    rc_nonroot = run_dockerctl_cli(
-                        ["host-privilege", "--state-dir", str(st_dir), "approve", "--code", code],
-                        _euid_getter=lambda: 1000,
-                    )
-                self.assertEqual((rc_nonroot, json.loads(err_buf.getvalue())["errorCode"]), (1, "ROOT_REQUIRED"))
+                def conflict(path: str, body: dict[str, Any], error: str) -> None:
+                    self.assertEqual(post(path, body, 409)["errorCode"], "HOST_PRIVILEGE_" + error)
 
-                # Wrong code rejected
-                out_buf, err_buf = io.StringIO(), io.StringIO()
-                with redirect_stdout(out_buf), redirect_stderr(err_buf):
-                    rc_wrong = run_dockerctl_cli(
-                        ["host-privilege", "approve", "--state-dir", str(st_dir), "--code", "WRONGCODE"],
-                        _euid_getter=lambda: 0,
-                    )
-                self.assertEqual((rc_wrong, json.loads(err_buf.getvalue())["errorCode"]), (1, "HOST_PRIVILEGE_CODE_MISMATCH"))
+                def init(kind: str) -> dict[str, Any]:
+                    challenge = post(kind + "/init", {})["challenge"]
+                    issued = int(now_sec[0] * 1000)
+                    self.assertEqual(challenge["kind"], kind)
+                    self.assertEqual((challenge["issuedAtMs"], challenge["expiresAtMs"]), (issued, issued + 300_000))
+                    self.assertEqual((challenge["ttlSec"], challenge["minDelaySec"]), (300, 3 if kind == "request" else 1))
+                    self.assertEqual(uuid.UUID(challenge["challengeId"]).version, 4)
+                    self.assertRegex(challenge["nonce"], r"^[0-9a-f]{64}$")
+                    return {field: challenge[field] for field in ("challengeId", "nonce", "issuedAtMs")}
 
-                # Out-of-band root CLI approve takes immediate effect in already-running HTTP backend without restart
-                out_buf, err_buf = io.StringIO(), io.StringIO()
-                with redirect_stdout(out_buf), redirect_stderr(err_buf):
-                    rc_ok = run_dockerctl_cli(
-                        ["host-privilege", "approve", "--state-dir", str(st_dir), "--code", code.lower()],
-                        _euid_getter=lambda: 0,
-                    )
-                self.assertEqual(rc_ok, 0)
-                with _NO_PROXY_OPEN(urllib.request.Request(f"{toks['base']}/api/overview", headers=get_h), timeout=5) as r_ov:
-                    ov = json.loads(r_ov.read().decode("utf-8"))
-                self.assertEqual((ov["hostPrivilege"]["state"], ov["hostPrivilege"]["enabled"], ov["hostPrivilege"]["pendingCode"]), ("ENABLED", True, ""))
+                for path in ("approve", "enable"):
+                    post(path, {}, 404)
+                self.assertEqual(_http_post_json(base + "/request/init", {}, get_h)[0], 403)
+                post("request/init", {"unexpected": 1}, 400)
+                conflict("request", {}, "CHALLENGE_INVALID")
+                conflict("revoke/init", {}, "NOT_ENABLED")
 
-                # Request while already ENABLED returns 409 without losing ENABLED state; code is single-use
-                self.assertEqual(_http_post_json(f"{toks['base']}/api/host-privilege/request", {}, post_h)[0], 409)
-                out_buf, err_buf = io.StringIO(), io.StringIO()
-                with redirect_stdout(out_buf), redirect_stderr(err_buf):
-                    rc_reuse = run_dockerctl_cli(["host-privilege", "--state-dir", str(st_dir), "approve", "--code", code], _euid_getter=lambda: 0)
-                self.assertEqual((rc_reuse, json.loads(err_buf.getvalue())["errorCode"]), (1, "HOST_PRIVILEGE_NOT_PENDING"))
+                ticket = init("request")
+                monotonic_sec[0] += 3
+                conflict("request", ticket, "CONFIRMATION_REQUIRED")
+                self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
+                for _ in range(2):
+                    self.assertEqual(post("request/confirm", {**ticket, "confirmed": True}), {"ok": True, "confirmed": True})
+                self.assertEqual(post("request", ticket)["hostPrivilege"]["state"], "PENDING")
+                conflict("request", ticket, "CHALLENGE_INVALID")
+                conflict("request/init", {}, "ALREADY_PENDING")
+                conflict("revoke/init", {}, "NOT_ENABLED")
+                for _ in range(2):
+                    self.assertEqual(post("pending/cancel", {})["hostPrivilege"]["state"], "DISABLED")
 
-                # HTTP revoke transitions immediately ENABLED -> DISABLED
-                st_rev, rev_doc = _http_post_json(f"{toks['base']}/api/host-privilege/revoke", {}, post_h)
-                self.assertEqual((st_rev, rev_doc["hostPrivilege"]["state"], dk.is_host_privilege_enabled()), (200, "DISABLED", False))
+                for path, field, value in (
+                    ("request", "challengeId", "other-id"), ("request", "issuedAtMs", False),
+                    ("request/confirm", "nonce", None), ("request/confirm", "confirmed", False),
+                    ("request/confirm", "confirmed", 1), ("request", "issuedAtMs", str(int(now_sec[0] * 1000))),
+                    ("request", "issuedAtMs", float(int(now_sec[0] * 1000))),
+                ):
+                    with self.subTest(path=path, field=field, value=value):
+                        ticket = init("request")
+                        body = {**ticket, "confirmed": True} if path == "request/confirm" else ticket
+                        conflict(path, {**body, field: value}, "CHALLENGE_INVALID")
+                        conflict("request/confirm", {**ticket, "confirmed": True}, "CHALLENGE_INVALID")
+
+                for expired_clock, path in ((monotonic_sec, "request/confirm"), (now_sec, "request")):
+                    ticket = init("request")
+                    expired_clock[0] += 300
+                    body = {**ticket, "confirmed": True} if path == "request/confirm" else ticket
+                    conflict(path, body, "CHALLENGE_EXPIRED")
+                    conflict("request", ticket, "CHALLENGE_INVALID")
+
+                expired = init("request")
+                monotonic_sec[0] += 300
+                self.assertEqual(post("request/cancel", expired), {"ok": True, "cancelled": True})
+
+                old, current = init("request"), init("request")
+                self.assertNotEqual(old["challengeId"], current["challengeId"])
+                self.assertNotEqual(old["nonce"], current["nonce"])
+                conflict("request/cancel", old, "CHALLENGE_INVALID")
+                conflict("request", current, "CHALLENGE_INVALID")
+                ticket = init("request")
+                for _ in range(2):
+                    self.assertEqual(post("request/cancel", ticket), {"ok": True, "cancelled": True})
+                conflict("request", ticket, "CHALLENGE_INVALID")
+
+                ticket = init("request")
+                post("request/confirm", {**ticket, "confirmed": True})
+                monotonic_sec[0] += 2.5
+                conflict("request", ticket, "COUNTDOWN_NOT_ELAPSED")
+                self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
+                monotonic_sec[0] += 0.5
+                pending = post("request", ticket)["hostPrivilege"]
+                self.assertEqual((pending["state"], pending["pendingRemainingSec"]), ("PENDING", 600))
+                self.assertIn("host-privilege approve --code " + pending["pendingCode"], pending["sshApproveCommand"])
+                rc, _ = _host_privilege_cli(st_dir, "approve", "--code", pending["pendingCode"])
+                self.assertEqual(rc, 0)
+                with _NO_PROXY_OPEN(urllib.request.Request(f"{toks['base']}/api/overview", headers=get_h), timeout=5) as resp:
+                    status = json.load(resp)["hostPrivilege"]
+                self.assertEqual((status["state"], status["enabled"], status["pendingCode"]), ("ENABLED", True, ""))
+
+                conflict("request/init", {}, "ALREADY_ENABLED")
+                conflict("pending/cancel", {}, "ENABLED_REQUIRES_REVOKE")
+                conflict("revoke", {}, "CHALLENGE_INVALID")
+                ticket = init("revoke")
+                conflict("request/confirm", {**ticket, "confirmed": True}, "CHALLENGE_INVALID")
+                conflict("revoke", ticket, "CHALLENGE_INVALID")
+                ticket = init("revoke")
+                conflict("revoke", {**ticket, "nonce": "wrong"}, "CHALLENGE_INVALID")
+                conflict("revoke", ticket, "CHALLENGE_INVALID")
+                ticket = init("revoke")
+                self.assertEqual(post("revoke/cancel", ticket), {"ok": True, "cancelled": True})
+                conflict("revoke", ticket, "CHALLENGE_INVALID")
+                ticket = init("revoke")
+                monotonic_sec[0] += 0.5
+                conflict("revoke", ticket, "COUNTDOWN_NOT_ELAPSED")
+                self.assertTrue(dk.is_host_privilege_enabled())
+                monotonic_sec[0] += 0.5
+                self.assertEqual(post("revoke", ticket)["hostPrivilege"]["state"], "DISABLED")
+                conflict("revoke", ticket, "CHALLENGE_INVALID")
             finally:
                 srv.shutdown()
                 srv.server_close()
-
-            # Challenge TTL expiry & CLI direct enable --ttl-hours expiry
-            pend = dk.request_host_privilege()["hostPrivilege"]
-            now_sec[0] += HOST_PRIVILEGE_PENDING_TTL_SEC + 1
-            self.assertEqual(dk.get_host_privilege_status()["state"], "DISABLED")
-            store = HostPrivilegeStore(st_dir, wall_clock=lambda: now_sec[0], euid_getter=lambda: 0)
-            with self.assertRaises(SecurityBoundaryError) as ctx_exp:
-                store.approve_cli(pend["pendingCode"])
-            self.assertEqual(ctx_exp.exception.code, "HOST_PRIVILEGE_NOT_PENDING")
-
-            en_ttl = store.enable_cli(ttl_hours=2)
-            self.assertEqual((en_ttl["state"], en_ttl["enabledVia"]), ("ENABLED", "ssh_enable"))
-            now_sec[0] += 7201
-            self.assertEqual((dk.get_host_privilege_status()["state"], dk.is_host_privilege_enabled()), ("DISABLED", False))
-
-            pending_code = store.request_pending()["pendingCode"]
-            start_approve = threading.Barrier(2)
-
-            def approve_once(client: HostPrivilegeStore) -> str:
-                start_approve.wait(timeout=5)
-                try:
-                    return client.approve_cli(pending_code)["state"]
-                except SecurityBoundaryError as exc:
-                    return exc.code
-
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                outcomes = list(workers.map(approve_once, (store, dk.host_privilege)))
-            self.assertCountEqual(outcomes, ["ENABLED", "HOST_PRIVILEGE_NOT_PENDING"])
 
     def test_unified_compose_auditor_host_privilege_and_permanent_red_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1133,7 +1221,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertEqual(ctx_dis.exception.status, 403)
                 self.assertFalse((cmp_dir / "host-app").exists())
 
-                dk.host_privilege.enable_cli()
+                _approve_host_privilege(dk.host_privilege)
                 # Normal Compose under ENABLED deploys with ZERO extra confirmation
                 normal_yaml = "name: plain-ok\nservices:\n  web:\n    image: nginx:1.27\n    volumes:\n      - /nas/pool0/u10001/data/plain:/usr/share/nginx/html:ro\n"
                 st_norm, norm_res = dk.start_compose_deploy_operation(stack_name="plain-ok", yaml_text=normal_yaml)
@@ -1363,7 +1451,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertIn("包含受保护路径 /nas/pool0/*/bak", joined_hb)
 
             with self.subTest("queued_host_privilege_deploy_aborts_if_revoked_before_execution"):
-                dk.host_privilege.enable_cli()
                 queued_yaml = "name: queued-priv\nservices:\n  app:\n    image: alpine:3.20\n    privileged: true\n"
                 recorded_cmds.clear()
                 # Hold stack lock while queuing async operation, revoke BEFORE worker enters lock
@@ -1375,7 +1462,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                         wait_timeout_sec=0.0,
                     )
                     self.assertEqual((st_q, q_acc["operationStatus"]), (202, "running"))
-                    dk.revoke_host_privilege()
+                    dk.host_privilege.revoke_cli()
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
                     op_view = dk.get_operation(q_acc["operationId"])
@@ -1456,7 +1543,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256=cust_sha)
             self.assertEqual((ctx_d2.exception.code, dl_calls[0], smoke_calls), ("COMPOSE_UNTRUSTED_DIGEST", 0, []))
 
-            dk.host_privilege.enable_cli()
+            _approve_host_privilege(dk.host_privilege)
             with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_c2:
                 dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256=cust_sha)
             self.assertEqual((ctx_c2.exception.extra["digestTrustSource"], dl_calls[0], smoke_calls), ("host_privileged_user_sha256", 0, []))
@@ -1466,13 +1553,13 @@ class DockerCtlBackendTest(unittest.TestCase):
             dk.uninstall_compose_engine()
 
             # Tier 3: omitted sha256 with non-official binary -> DISABLED=400 without smoke; ENABLED unconfirmed=409 without smoke (+async poll); confirmed=OK
-            dk.revoke_host_privilege()
+            dk.host_privilege.revoke_cli()
             smoke_calls.clear()
             with self.assertRaises(SecurityBoundaryError) as ctx_d3:
                 dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="")
             self.assertEqual((ctx_d3.exception.code, smoke_calls), ("COMPOSE_SHA256_MISMATCH", []))
 
-            dk.host_privilege.enable_cli()
+            _approve_host_privilege(dk.host_privilege)
             with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_c3:
                 dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="")
             self.assertEqual(
@@ -1536,7 +1623,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             # A normal stack still requires a live grant when its selected engine is non-official.
             def revoke_during_probe(argv: list[str], timeout: float) -> tuple[int, str, str]:
                 if argv[1:] == ["version"]:
-                    dk.revoke_host_privilege()
+                    dk.host_privilege.revoke_cli()
                 return runner(argv, timeout)
 
             with mock.patch.object(dk, "cmd_runner", side_effect=revoke_during_probe):
@@ -1558,7 +1645,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertEqual((ctx_block.exception.code, deploy_cmds), ("COMPOSE_ENGINE_UNTRUSTED", []))
 
             # Re-enabling restores non-official binary execution, but tampering on disk is rejected without updating metadata
-            dk.host_privilege.enable_cli()
+            _approve_host_privilege(dk.host_privilege)
             self.assertTrue(dk.deploy_compose_stack(stack_name="restored-ok", yaml_text=normal_yaml)["ok"])
             (bin_dir / "docker-compose").write_bytes(b"#!/bin/sh\necho pwned\n")
             meta_before = dk.compose_meta_file.read_text(encoding="utf-8")

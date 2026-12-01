@@ -374,10 +374,68 @@ AUDIT_PROBE_JS = r"""
       const desktopViewport = window.innerWidth > 960;
       innerChecks.upsCountdownLayout = { countdownBelowBody: br.top >= byr.bottom - 1, countdownFullWidth: Math.abs(br.width - byr.width) <= 2, controlNotStretched: !desktopViewport || (cr.height <= sr.height + 4 && br.top >= cr.bottom - 1), desktopViewport };
     }
+    const bz = root.querySelector('.hg-brand-zone');
+    if (bz && isBoxRendered(bz)) {
+      const img = bz.querySelector('img.hg-brand-logo');
+      const span = bz.querySelector('span.hg-brand-logo');
+      const title = bz.querySelector('.hg-brand-title');
+      const ir = img && isBoxRendered(img) ? img.getBoundingClientRect() : null;
+      const tr = title && isBoxRendered(title) ? title.getBoundingClientRect() : null;
+      let srcPath = '';
+      if (img && img.src) {
+        try { srcPath = new URL(img.src, window.location.href).pathname; } catch { srcPath = img.getAttribute('src') || ''; }
+      }
+      innerChecks.brandLogo = {
+        isImg: Boolean(img),
+        hasSpanLogo: Boolean(span),
+        loaded: Boolean(img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0),
+        width: ir ? Number(ir.width.toFixed(2)) : 0,
+        height: ir ? Number(ir.height.toFixed(2)) : 0,
+        centerDeltaY: ir && tr ? Number(Math.abs((ir.top + ir.height / 2) - (tr.top + tr.height / 2)).toFixed(2)) : 999,
+        srcPath,
+      };
+    }
+    const authCard = root.querySelector('.hg-lan-auth-card');
+    if (authCard && isBoxRendered(authCard)) {
+      const ar = authCard.getBoundingClientRect();
+      innerChecks.lanAuthCard = { width: Number(ar.width.toFixed(2)) };
+    }
   }
   return { htmlLang: document.documentElement.lang, innerWidth: window.innerWidth, scrollWidth: document.documentElement.scrollWidth, horizontalOverflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth), unlabeledControls, clippedButtons, contrastWarnings, innerChecks };
 })()
 """
+
+
+PLUGIN_BRAND_SCREENS = (
+    "03_pc_app_shadow_dm_normal_light",
+    "05_pc_app_inline_dockerctl_light",
+    "07_mobile_app_390_dm_ups_dark",
+    "09_desktop_chromium_docker_light",
+    "10_desktop_chromium_webdav_nested_modal_light",
+    "11_desktop_chromium_download_dark",
+    "12_desktop_chromium_cloudsync_qr_dark",
+    "14_mobile_chromium_pcbackup_guidance_light",
+)
+
+
+def _brand_logo_error(label: str, logo: Any, expected_suffix: str = "/icon.svg") -> str | None:
+    if not isinstance(logo, dict):
+        return f"{label}: missing brandLogo probe"
+    if not logo.get("isImg") or logo.get("hasSpanLogo") or not logo.get("loaded"):
+        return f"{label}: invalid brandLogo image state ({logo})"
+    w, h, dy = logo.get("width"), logo.get("height"), logo.get("centerDeltaY")
+    src_path = str(logo.get("srcPath") or "")
+    if (
+        not isinstance(w, (int, float))
+        or not isinstance(h, (int, float))
+        or not isinstance(dy, (int, float))
+        or float(w) < 27.0
+        or abs(float(w) - float(h)) > 1.0
+        or float(dy) > 2.5
+        or not src_path.endswith(expected_suffix)
+    ):
+        return f"{label}: invalid brandLogo geometry/src ({logo})"
+    return None
 
 
 def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
@@ -445,6 +503,20 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
                 failures.append(f"13_mobile_chromium_wheel_picker_light: invalid wheel geometry ({w})")
             elif not isinstance(dy, (int, float)) or float(dy) > 2.0:
                 failures.append(f"13_mobile_chromium_wheel_picker_light: wheel deltaY {dy!r} > 2.0px ({w})")
+
+    for plugin_screen in PLUGIN_BRAND_SCREENS:
+        if (pi := get_inner(plugin_screen)) is None:
+            continue
+        if (logo_err := _brand_logo_error(plugin_screen, pi.get("brandLogo"), "/icon.svg")) is not None:
+            failures.append(logo_err)
+
+    for auth_screen in ("08_desktop_chromium_lan_login_light", "08a_desktop_chromium_lan_reset_light"):
+        if (ai := get_inner(auth_screen)) is None:
+            continue
+        card = ai.get("lanAuthCard")
+        cw_val = card.get("width") if isinstance(card, dict) else None
+        if not isinstance(cw_val, (int, float)) or abs(float(cw_val) - 440.0) > 1.0:
+            failures.append(f"{auth_screen}: invalid lanAuthCard ({card})")
     return failures
 
 
@@ -657,6 +729,15 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     });
                 })()""")
 
+            def wait_for_brand_logo(in_shadow: bool = False, expected_suffix: str = "/icon.svg") -> None:
+                root_expr = "document.getElementById('managedPluginView')?.shadowRoot" if in_shadow else "document"
+                wait_u(f"""(() => {{
+                    const r = {root_expr};
+                    const img = r?.querySelector('img.hg-brand-logo');
+                    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return false;
+                    return new URL(img.src, window.location.href).pathname.endsWith({json.dumps(expected_suffix)});
+                }})()""")
+
             def snap(name: str, env_id: str, full: bool = False) -> None:
                 p = output_dir / f"{name}.png"
                 cdp.screenshot(p, full_page=full)
@@ -686,12 +767,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             official_popover_closed = bool(official_popover_ok and cdp.eval_js("!document.querySelector('[data-testid=\"official-apps-normal-popover\"]')"))
             hub_menu_btn_geometry_ok = bool(cdp.eval_js("(()=>{const btn=document.getElementById('hubMoreMenuBtn');const svg=btn?.querySelector('svg');if(!btn||!svg)return false;const br=btn.getBoundingClientRect(),sr=svg.getBoundingClientRect();return br.width>=34 && br.height>=34 && sr.width>=16 && sr.height>=16 && svg.querySelectorAll('line').length===3;})()"))
 
-            # Verify Hub category segmented sliding thumb moves on tab switch, then restore 'all'
-            hub_slider_before = cdp.eval_js("(()=>{const th=document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb');const tabs=[...document.querySelectorAll('.hg-toolbar-row .hg-segmented [role=\"tab\"]')];if(!th||tabs.length<2)return null;const t0=th.getBoundingClientRect().left;tabs[1].click();return {w:th.getBoundingClientRect().width,t0};})()")
+            # Verify Hub category segmented sliding thumb moves across full range without overflow, then restore 'all'
+            hub_slider_before = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const tabs=[...(seg?.querySelectorAll('[role=\"tab\"]')||[])];if(!seg||!th||tabs.length<2)return null;const t0=th.getBoundingClientRect().left;window.__hgSliderMaxOverflow=0;window.__hgSliderTracking=true;const probe=()=>{if(!window.__hgSliderTracking)return;window.__hgSliderMaxOverflow=Math.max(window.__hgSliderMaxOverflow,seg.scrollWidth-seg.clientWidth);requestAnimationFrame(probe);};requestAnimationFrame(probe);tabs[tabs.length-1].click();return {w:th.getBoundingClientRect().width,t0};})()")
             time.sleep(0.45)
-            hub_slider_moved = cdp.eval_js("(()=>{const th=document.querySelector('.hg-toolbar-row .hg-segmented .hg-sliding-thumb');const tabs=[...document.querySelectorAll('.hg-toolbar-row .hg-segmented [role=\"tab\"]')];if(!th||!tabs.length)return null;const t1=th.getBoundingClientRect().left;tabs[0].click();return t1;})()")
+            hub_slider_moved = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const tabs=[...(seg?.querySelectorAll('[role=\"tab\"]')||[])];if(!seg||!th||!tabs.length)return null;const t1=th.getBoundingClientRect().left;tabs[0].click();return t1;})()")
             time.sleep(0.45)
+            hub_slider_max_overflow = cdp.eval_js("(()=>{window.__hgSliderTracking=false;return Number(window.__hgSliderMaxOverflow ?? 999);})()")
             hub_slider_ok = bool(isinstance(hub_slider_before, dict) and float(hub_slider_before.get("w", 0)) > 20 and isinstance(hub_slider_moved, (int, float)) and float(hub_slider_moved) > float(hub_slider_before.get("t0", 0)) + 20)
+            slider_no_overflow_ok = bool(hub_slider_ok and isinstance(hub_slider_max_overflow, (int, float)) and float(hub_slider_max_overflow) <= 1.0)
 
             # Mutate official registry so baidunetdisk is stopped -> alert banner + deeper crimson pill, then restore
             reg_raw = json.loads(installer.registry.registry_path.read_text(encoding="utf-8"))
@@ -713,10 +796,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
-            diag_open_ok = wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+            diag_open_ok = wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-preview\"]'))", 5.0)
             diag_check_ok = bool(diag_open_ok and cdp.eval_js("(()=>{const inp=document.getElementById('hg-diag-include-logs');const box=inp?.parentElement?.querySelector('.hg-check-box');if(!box)return false;const r=box.getBoundingClientRect();return r.width>=16 && r.height>=16;})()"))
             hub_more_menu_ok = bool(hub_menu_btn_geometry_ok and hub_menu_theme_ok and diag_check_ok)
             esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
             cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
             cdp.eval_js("document.getElementById('hg-uninstall-trigger-dockerctl')?.click()"); time.sleep(0.2)
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()
@@ -724,6 +808,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             dm_b.ups.on_battery = False
             cdp.eval_js("document.querySelector('.hg-plugin-card[data-plugin-id=\"devicemanager\"] .hg-btn-open-main')?.click()")
             wait_u("Boolean(document.getElementById('managedPluginView')?.shadowRoot?.querySelector('#drivesList')?.textContent.includes('WDC'))")
+            wait_for_brand_logo(in_shadow=True)
             set_theme("light")
             cdp.eval_js("(()=>{const s=document.getElementById('managedPluginView')?.shadowRoot?.querySelector('.hg-chart-svg');if(s){const r=s.getBoundingClientRect();s.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.right-4,clientY:r.top+r.height/2}));}})()")
             time.sleep(0.18)
@@ -754,6 +839,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             set_theme("light")
             cdp.eval_js("document.querySelector('.hg-plugin-card[data-plugin-id=\"dockerctl\"] .hg-btn-open-main')?.click()")
             inline_ok = wait_u("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('iframe.managed-plugin-frame') && document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-trigger\"]'))")
+            wait_for_brand_logo(in_shadow=True)
             single_topbar = bool(inline_ok and cdp.eval_js("Boolean(document.getElementById('managedPluginView')?.shadowRoot && !document.getElementById('managedPluginView').shadowRoot.querySelector('.managed-plugin-bar') && document.getElementById('managedPluginView').shadowRoot.querySelector('[data-return-to-market]'))"))
             snap("05_pc_app_inline_dockerctl_light", "pc_xiaomi_app")
             cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-return-to-market]')?.click()")
@@ -767,6 +853,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             set_env(390, 844, 3.0, True, "dark")
             nav(f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/devicemanager/index.html", "#drivesList"); set_theme("dark"); time.sleep(0.25)
+            wait_for_brand_logo()
             snap("07_mobile_app_390_dm_ups_dark", "mobile_xiaomi_app", full=True)
 
             # ENV 3: Desktop Chromium LAN Direct + Standalone Workbenches
@@ -781,14 +868,45 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
             wait_for_market_icons()
+            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.12)
+            cdp.eval_js("document.getElementById('changeLanPasswordBtn')?.click()")
+            wait_u("Boolean(document.getElementById('new-lan-password'))", 5.0)
+            snap("08a_desktop_chromium_lan_reset_light", "desktop_chromium")
+            cdp.eval_js("document.querySelector('.hg-lan-auth-card button[type=\"button\"]')?.click()")
+            wait_u("Boolean(document.getElementById('pluginGrid'))", 5.0)
             topbar_left_before = float(cdp.eval_js("document.querySelector('.hg-topbar-inner')?.getBoundingClientRect().left ?? -1"))
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.12)
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-preview\"]'))", 5.0)
             modal_blur_and_jitter_ok = bool(cdp.eval_js(f"(()=>{{const bd=document.querySelector('.hg-modal-backdrop');const tb=document.querySelector('.hg-topbar-inner');if(!bd||!tb)return false;const cs=getComputedStyle(bd);const bf=(cs.backdropFilter||cs.webkitBackdropFilter||'');const leftAfter=tb.getBoundingClientRect().left;return bf.includes('blur(') && Math.abs(leftAfter-({topbar_left_before!r}))<=0.5;}})()"))
             esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+
+            # Verify simplified plugin info modal and storage breakdown
+            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
+            cdp.eval_js("document.getElementById('hg-plugin-info-trigger-dockerctl')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-storage-toggle-dockerctl\"]'))", 5.0)
+            plugin_info_pre_ok = bool(cdp.eval_js("""(()=>{const dlg=document.querySelector('[data-testid="hg-plugin-info-modal-dockerctl"]')?.closest('[role="dialog"]');if(!dlg)return false;const txt=dlg.textContent||'';const sub=dlg.querySelector('.hg-storage-sub')?.textContent?.trim()||'';return txt.includes('未固定') && !txt.includes('可通过「···」菜单固定') && sub==='点击查看明细';})()"""))
+            cdp.eval_js("document.querySelector('[data-testid=\"hg-storage-toggle-dockerctl\"]')?.click()")
+            wait_u("Boolean(document.querySelector('.hg-storage-breakdown'))", 5.0)
+            plugin_info_storage_ok = bool(plugin_info_pre_ok and cdp.eval_js("document.querySelectorAll('.hg-storage-path').length === 0"))
+            esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"hg-plugin-info-modal-dockerctl\"]'))", 5.0)
+
+            # Verify pin icon placement below plugin icon and toast-only feedback (no top dismissible card)
+            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
+            cdp.eval_js("document.getElementById('hg-projection-toggle-dockerctl')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-pinned-badge-dockerctl\"]'))", 6.0)
+            pinned_ok = bool(cdp.eval_js("""(()=>{const card=document.querySelector('.hg-plugin-card[data-plugin-id="dockerctl"]');const iconWrap=card?.querySelector('.hg-plugin-icon-col .hg-plugin-icon-wrap');const badge=card?.querySelector('[data-testid="hg-pinned-badge-dockerctl"]');const toast=document.getElementById('toastBanner');if(!card||!iconWrap||!badge||!toast)return false;const ir=iconWrap.getBoundingClientRect(),br=badge.getBoundingClientRect();const centered=Math.abs((br.left+br.width/2)-(ir.left+ir.width/2))<=1.5 && br.top>=ir.bottom-1;const hasSvg=Boolean(badge.querySelector('svg'));const noTopCard=!document.querySelector('[data-testid="hub-operation-card-dockerctl"]') && !document.querySelector('[data-testid="hub-operations-strip"]');const toastOk=!toast.hidden && (toast.textContent||'').includes('已固定');return centered && hasSvg && noTopCard && toastOk && !(card.textContent||'').includes('原生入口已固定');})()"""))
+            snap("08b_desktop_chromium_hub_pinned_light", "desktop_chromium")
+            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
+            cdp.eval_js("document.getElementById('hg-projection-toggle-dockerctl')?.click()")
+            wait_u("Boolean(!document.querySelector('[data-testid=\"hg-pinned-badge-dockerctl\"]'))", 6.0)
+            unpinned_ok = bool(cdp.eval_js("""(()=>{const toast=document.getElementById('toastBanner');const noTopCard=!document.querySelector('[data-testid="hub-operation-card-dockerctl"]') && !document.querySelector('[data-testid="hub-operations-strip"]');return Boolean(toast && !toast.hidden && (toast.textContent||'').includes('已取消') && noTopCard);})()"""))
+            pinned_indicator_toast_ok = bool(pinned_ok and unpinned_ok)
 
             nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
+            wait_for_brand_logo()
             snap("09_desktop_chromium_docker_light", "desktop_chromium", full=True)
             dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
             time.sleep(0.45)
@@ -840,6 +958,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             docker_volumes_networks_ok = bool(dk_topo_guards_ok and dk_vol_created_ok and dk_vol_removed_ok and net_removed)
 
             nav(app_url("webdav"), "[data-testid='webdav-saved-tasks'] [data-testid^='webdav-task-row-']"); set_theme("light")
+            wait_for_brand_logo()
             cdp.eval_js("document.getElementById('webdav-open-task-modal-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]'))", 5.0)
             wd_slider_ok = bool(cdp.eval_js("(()=>{const seg=document.querySelector('[data-testid=\"webdav-direction-segmented\"]');const th=seg?.querySelector('.hg-sliding-thumb');const dl=seg?.querySelector('[data-testid=\"webdav-direction-download\"]');if(!seg||!th||!dl)return false;dl.click();return th.getBoundingClientRect().width>30;})()"))
@@ -883,6 +1002,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             nav(app_url("qbittorrent"), "[data-testid='download-task-list'] .hg-dm-drive-card"); set_theme("dark")
             wait_u("Boolean(document.querySelector('[data-testid^=\"download-task-error-\"]'))", 6.0)
+            wait_for_brand_logo()
             snap("11_desktop_chromium_download_dark", "desktop_chromium", full=True)
             dl_error_card_ok = bool(cdp.eval_js("""(()=>{const errEl=document.querySelector('[data-testid^="download-task-error-"]');const card=errEl?.closest('.hg-dl-task-card');if(!errEl||!card)return false;const badge=card.querySelector('.hg-dl-status-badge');const retryBtn=card.querySelector('[data-testid^="download-toggle-pause-"]');const txt=card.textContent||'';const matches=txt.match(/文件缺失/g)||[];return Boolean(badge && badge.textContent?.trim()==='异常' && badge.classList.contains('is-danger') && retryBtn && retryBtn.textContent?.trim()==='重试' && matches.length===1);})()"""))
             no_waiting_rate_copy_ok = bool(cdp.eval_js("!((document.body.innerText||'').includes('等待传输速率'))"))
@@ -908,6 +1028,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             esc()
 
             nav(app_url("115sync"), "[data-testid='cloudsync-appid-input']"); set_theme("dark")
+            wait_for_brand_logo()
             cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-appid-input\"]')?.focus()"); cdp.call("Input.insertText", {"text": "115-open-884210"})
             cdp.eval_js("document.querySelector('[data-testid=\"cloudsync-verify-continue-btn\"]')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"cloudsync-qr-quiet-box\"] svg path'))", 6.0)
@@ -918,17 +1039,49 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.getElementById('cloudsync-open-logout-modal-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"cloudsync-logout-wipe-checkbox\"]'))", 5.0)
 
+            nav(app_url("motrix"), "[data-testid='download-task-list']"); set_theme("light")
+            wait_for_brand_logo(False, "/icon.png")
+            mx_probe = cdp.eval_js(AUDIT_PROBE_JS)
+            mx_logo_err = _brand_logo_error("motrix", mx_probe.get("innerChecks", {}).get("brandLogo") if isinstance(mx_probe, dict) else None, "/icon.png")
+
+            nav(app_url("aliyundrivesync"), "[data-testid='cloudsync-appid-input']"); set_theme("light")
+            wait_for_brand_logo(False, "/icon.svg")
+            ali_probe = cdp.eval_js(AUDIT_PROBE_JS)
+            ali_logo_err = _brand_logo_error("aliyundrivesync", ali_probe.get("innerChecks", {}).get("brandLogo") if isinstance(ali_probe, dict) else None, "/icon.svg")
+
             # ENV 4: Mobile Chromium (Wheel Picker + Mobile PCBackup)
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("dockerctl"), "[data-testid='docker-tab-images']"); set_theme("light")
             cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-images\"]')?.click()"); time.sleep(0.18)
-            cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-trigger\"]')?.click()"); time.sleep(0.22)
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-trigger\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"docker-image-sort-picker-sheet-backdrop\"]'))", 5.0)
+            time.sleep(0.22)
+            sort_picker_fs_ok = bool(cdp.eval_js("""(()=>{const el=document.querySelector('[data-testid="docker-image-sort-picker-sheet-backdrop"]');if(!el)return false;const r=el.getBoundingClientRect();return Math.abs(r.left)<=1 && Math.abs(r.top)<=1 && Math.abs(r.width-window.innerWidth)<=1 && Math.abs(r.height-window.innerHeight)<=1 && !el.closest('.hg-dm-panel');})()"""))
             snap("13_mobile_chromium_wheel_picker_light", "mobile_chromium")
             cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-sheet-cancel\"]')?.click()")
+            wait_u("Boolean(!document.querySelector('[data-testid=\"docker-image-sort-picker-sheet-backdrop\"]'))", 5.0)
+
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-containers\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-trigger\"]'))", 5.0)
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-trigger\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-sheet-backdrop\"]'))", 5.0)
+            time.sleep(0.22)
+            restart_picker_ok = bool(cdp.eval_js("""(()=>{const bd=document.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-sheet-backdrop"]');const title=document.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-sheet"] .hg-picker-sheet-title');if(!bd||!title)return false;const r=bd.getBoundingClientRect();const tr=title.getBoundingClientRect();return Math.abs(r.left)<=1 && Math.abs(r.top)<=1 && Math.abs(r.width-window.innerWidth)<=1 && Math.abs(r.height-window.innerHeight)<=1 && !bd.closest('.hg-dm-panel') && title.textContent?.trim()==='设置重启策略' && tr.height<=30;})()"""))
+            snap("13a_mobile_chromium_restart_picker_light", "mobile_chromium")
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-sheet-cancel\"]')?.click()")
+            wait_u("Boolean(!document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-sheet-backdrop\"]'))", 5.0)
 
             nav(app_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card"); set_theme("light")
+            wait_for_brand_logo()
             snap("14_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full=True)
             pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"pcbackup-wip-banner\"]')?.textContent?.includes('PC 备份测试版') && document.querySelector('[data-testid=\"pcbackup-devices-list\"]')?.textContent?.includes('Studio-PC') && !(document.body.innerText||'').includes('免填') && !(document.body.innerText||'').includes('19303'))"))
+            cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-trigger\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-backdrop\"]'))", 5.0)
+            time.sleep(0.22)
+            pcbackup_picker_fs_ok = bool(cdp.eval_js("""(()=>{const el=document.querySelector('[data-testid="pcbackup-schedule-picker-sheet-backdrop"]');if(!el)return false;const r=el.getBoundingClientRect();return Math.abs(r.left)<=1 && Math.abs(r.top)<=1 && Math.abs(r.width-window.innerWidth)<=1 && Math.abs(r.height-window.innerHeight)<=1 && !el.closest('.hg-dm-panel');})()"""))
+            cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-cancel\"]')?.click()")
+            wait_u("Boolean(!document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-backdrop\"]'))", 5.0)
+            mobile_picker_fullscreen_ok = bool(sort_picker_fs_ok and restart_picker_ok and pcbackup_picker_fs_ok)
             set_env(1440, 900, 1.0, False, "light")
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-open-pairing-btn\"]')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"pcbackup-pairing-dialog\"]'))", 5.0)
@@ -936,6 +1089,31 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             pairing_bundle_ok = wait_u("Boolean((document.querySelector('[data-testid=\"pcbackup-pairing-bundle-text\"]')?.value||'').startsWith('XMHUB-PAIR-V1:'))", 5.0)
             pcbackup_wip_banner_ok = bool(pcbackup_wip_banner_ok and pairing_bundle_ok)
             esc()
+
+            set_env(390, 844, 3.0, True, "light")
+            nav(app_url("qbittorrent"), "[data-testid='download-managed-engine-panel']"); set_theme("light")
+            wait_for_brand_logo()
+            snap("14a_mobile_chromium_download_light", "mobile_chromium", full=True)
+            mobile_download_wrap_ok = bool(cdp.eval_js("""(()=>{const panel=document.querySelector('[data-testid="download-managed-engine-panel"]');if(!panel)return false;const pr=panel.getBoundingClientRect();const btns=[...panel.querySelectorAll('.hg-wb-actions button')];const ov=Math.max(0, document.documentElement.scrollWidth - window.innerWidth);return btns.length>=2 && ov===0 && btns.every(b=>{const r=b.getBoundingClientRect();return r.right<=pr.right+1 && r.left>=pr.left-1;});})()"""))
+
+            inner_failures = validate_expected_inner_checks(captures)
+            for extra_err in (mx_logo_err, ali_logo_err):
+                if extra_err is not None:
+                    inner_failures.append(extra_err)
+            plugin_brand_icons_ok = (
+                mx_logo_err is None
+                and ali_logo_err is None
+                and not any(
+                    "brandLogo" in err or any(err.startswith(f"{s}:") for s in PLUGIN_BRAND_SCREENS)
+                    for err in inner_failures
+                )
+            )
+            lan_auth_card_width_ok = not any(
+                "lanAuthCard" in err
+                or err.startswith("08_desktop_chromium_lan_login_light:")
+                or err.startswith("08a_desktop_chromium_lan_reset_light:")
+                for err in inner_failures
+            )
 
             summary = {
                 "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -960,9 +1138,16 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "webdavEditConnVerified": webdav_edit_conn_ok,
                 "webdavAutoCompletionVerified": webdav_auto_completion_ok,
                 "downloadErrorStateVerified": download_error_state_ok,
+                "pluginBrandIconsVerified": plugin_brand_icons_ok,
+                "lanAuthCardWidthVerified": lan_auth_card_width_ok,
+                "sliderNoOverflowVerified": slider_no_overflow_ok,
+                "pluginInfoStorageVerified": plugin_info_storage_ok,
+                "pinnedIndicatorAndToastVerified": pinned_indicator_toast_ok,
+                "mobileDownloadWrapVerified": mobile_download_wrap_ok,
+                "mobilePickerFullscreenVerified": mobile_picker_fullscreen_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
-                "innerCheckFailures": validate_expected_inner_checks(captures),
+                "innerCheckFailures": inner_failures,
                 "captures": captures,
             }
             (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1007,6 +1192,13 @@ def main() -> int:
         "webdavEditConnVerified": summary["webdavEditConnVerified"],
         "webdavAutoCompletionVerified": summary["webdavAutoCompletionVerified"],
         "downloadErrorStateVerified": summary["downloadErrorStateVerified"],
+        "pluginBrandIconsVerified": summary["pluginBrandIconsVerified"],
+        "lanAuthCardWidthVerified": summary["lanAuthCardWidthVerified"],
+        "sliderNoOverflowVerified": summary["sliderNoOverflowVerified"],
+        "pluginInfoStorageVerified": summary["pluginInfoStorageVerified"],
+        "pinnedIndicatorAndToastVerified": summary["pinnedIndicatorAndToastVerified"],
+        "mobileDownloadWrapVerified": summary["mobileDownloadWrapVerified"],
+        "mobilePickerFullscreenVerified": summary["mobilePickerFullscreenVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
         "overflowScreens": ov,
@@ -1037,6 +1229,13 @@ def main() -> int:
         summary["webdavEditConnVerified"],
         summary["webdavAutoCompletionVerified"],
         summary["downloadErrorStateVerified"],
+        summary["pluginBrandIconsVerified"],
+        summary["lanAuthCardWidthVerified"],
+        summary["sliderNoOverflowVerified"],
+        summary["pluginInfoStorageVerified"],
+        summary["pinnedIndicatorAndToastVerified"],
+        summary["mobileDownloadWrapVerified"],
+        summary["mobilePickerFullscreenVerified"],
     )
     if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
         return 1

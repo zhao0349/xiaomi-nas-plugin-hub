@@ -1548,8 +1548,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         <div className="hg-dm-docker-list" data-testid="download-task-list">
           {visibleTasks.length === 0 ? (
             <div className="hg-modal-info-box" data-testid="download-live-empty-state">
-              {executionMode === 'live'
-                ? '尚未获取到真实下载引擎任务快照（真实设备模式下不展示任何模拟下载或已完成任务）。'
+              {executionMode === 'live' && !liveLoaded
+                ? '尚未获取到下载引擎任务列表，请刷新重试。'
                 : '当前筛选条件下暂无下载任务。'}
             </div>
           ) : null}

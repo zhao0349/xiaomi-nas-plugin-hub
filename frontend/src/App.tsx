@@ -1207,6 +1207,7 @@ const HubStoreScreen: React.FC = () => {
       selectVisibleOperations(hubOperations, {
         dismissedIds: dismissedHubOpIds,
         sessionOpIds: sessionHubOpIdsRef.current,
+        excludeKinds: ['plugin_projection'],
       }),
     [dismissedHubOpIds, hubOperations],
   );
@@ -1672,7 +1673,7 @@ const HubStoreScreen: React.FC = () => {
                       {info.nativeProjected
                         ? `已固定${info.nativeProjectionKey ? `（${info.nativeProjectionKey}）` : ''}`
                         : info.nativeProjectionAvailable
-                          ? '未固定（可通过「···」菜单固定）'
+                          ? '未固定'
                           : '未启用'}
                     </strong>
                   </div>
@@ -1701,9 +1702,7 @@ const HubStoreScreen: React.FC = () => {
                     >
                       <span>
                         <strong>存储占用</strong>
-                        <span className="hg-storage-sub">
-                          {st.truncated ? '（已按安全上限抽样）' : '点击查看类安卓明细划分'}
-                        </span>
+                        <span className="hg-storage-sub">点击查看明细</span>
                       </span>
                       <span className="hg-storage-total tabular-nums">
                         <strong>{formatStorageBytes(st.totalBytes)}</strong>
@@ -1720,25 +1719,18 @@ const HubStoreScreen: React.FC = () => {
                         <div className="hg-storage-item">
                           <div>
                             <strong>插件本体</strong>
-                            <div className="hg-storage-path">{st.appPaths.join(', ') || '—'}</div>
                           </div>
                           <span className="tabular-nums">{formatStorageBytes(st.appBytes)}</span>
                         </div>
                         <div className="hg-storage-item">
                           <div>
                             <strong>用户数据（配置与状态）</strong>
-                            <div className="hg-storage-path">{st.dataPaths.join(', ') || '—'}</div>
                           </div>
                           <span className="tabular-nums">{formatStorageBytes(st.dataBytes)}</span>
                         </div>
                         <div className="hg-storage-item">
                           <div>
                             <strong>缓存</strong>
-                            <div className="hg-storage-path">
-                              {st.cachePaths.length > 0
-                                ? `${st.cachePaths.join(', ')} · 仅清理 1 小时前遗留的 .tmp 临时文件`
-                                : '当前无冗余运行缓存（仅清理 1 小时前遗留的 .tmp 临时文件）'}
-                            </div>
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                             <span className="tabular-nums">{formatStorageBytes(st.cacheBytes)}</span>
@@ -1767,10 +1759,6 @@ const HubStoreScreen: React.FC = () => {
                           <div className="hg-storage-item">
                             <div>
                               <strong>受管容器（{st.managedContainer.name}）</strong>
-                              <div className="hg-storage-path">
-                                状态：{st.managedContainer.state || 'unknown'}
-                                {st.managedContainer.note ? ` · ${st.managedContainer.note}` : ''}
-                              </div>
                             </div>
                             <span className="tabular-nums">
                               {st.managedContainer.sizeText || '运行中/已创建'}
