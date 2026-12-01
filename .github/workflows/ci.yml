@@ -160,15 +160,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Require successful change and documentation checks
-        if: ${{ always() }}
+        if: ${{ always() && (needs.changes.result != 'success' || cancelled()) }}
         shell: python
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          RUN_CANCELLED: ${{ cancelled() }}
         run: |
-          import os
-          if os.environ["CHANGES_RESULT"] != "success" or os.environ["RUN_CANCELLED"] != "false":
-              raise SystemExit("Change checks failed or the run was cancelled.")
+          raise SystemExit("Change checks failed or the run was cancelled.")
 
       - name: Checkout repository
         if: ${{ success() && !cancelled() }}
@@ -330,21 +325,18 @@ jobs:
           ' sh "${NAS_ROOT}" "$(command -v python3)" "${GITHUB_WORKSPACE}/scripts/e2e_installed_pcbackup.py"
 
       - name: Require completed validation
-        if: ${{ always() }}
+        if: >-
+          ${{
+            always() &&
+            (
+              cancelled() ||
+              needs.changes.result != 'success' ||
+              steps.required_e2e.conclusion != 'success'
+            )
+          }}
         shell: python
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          RUN_CANCELLED: ${{ cancelled() }}
-          E2E_RESULT: ${{ steps.required_e2e.conclusion }}
         run: |
-          import os
-          complete = (
-              os.environ["CHANGES_RESULT"] == "success"
-              and os.environ["RUN_CANCELLED"] == "false"
-              and os.environ["E2E_RESULT"] == "success"
-          )
-          if not complete:
-              raise SystemExit("Required validation did not complete successfully.")
+          raise SystemExit("Required validation did not complete successfully.")
 
   windows-companion-e2e:
     name: Windows Companion PyInstaller Build & .exe E2E
@@ -362,15 +354,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Require successful change and documentation checks
-        if: ${{ always() }}
+        if: ${{ always() && (needs.changes.result != 'success' || cancelled()) }}
         shell: python
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          RUN_CANCELLED: ${{ cancelled() }}
         run: |
-          import os
-          if os.environ["CHANGES_RESULT"] != "success" or os.environ["RUN_CANCELLED"] != "false":
-              raise SystemExit("Change checks failed or the run was cancelled.")
+          raise SystemExit("Change checks failed or the run was cancelled.")
 
       - name: Checkout repository
         if: ${{ success() && !cancelled() }}
@@ -431,18 +418,15 @@ jobs:
           if-no-files-found: ignore
 
       - name: Require completed validation
-        if: ${{ always() }}
+        if: >-
+          ${{
+            always() &&
+            (
+              cancelled() ||
+              needs.changes.result != 'success' ||
+              steps.required_e2e.conclusion != 'success'
+            )
+          }}
         shell: python
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          RUN_CANCELLED: ${{ cancelled() }}
-          E2E_RESULT: ${{ steps.required_e2e.conclusion }}
         run: |
-          import os
-          complete = (
-              os.environ["CHANGES_RESULT"] == "success"
-              and os.environ["RUN_CANCELLED"] == "false"
-              and os.environ["E2E_RESULT"] == "success"
-          )
-          if not complete:
-              raise SystemExit("Required validation did not complete successfully.")
+          raise SystemExit("Required validation did not complete successfully.")
