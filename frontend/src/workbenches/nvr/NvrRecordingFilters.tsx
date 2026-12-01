@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from 'react';
 
+import { useNvrPickerPosition } from './useNvrPickerPosition';
 import { createPortal } from 'react-dom';
 import { resolvePickerPortalTarget } from '../../components/AdaptivePicker';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
@@ -40,56 +41,11 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState(pad(value));
-  const [clipParents, setClipParents] = useState<HTMLElement[] | null>(null);
-  const open = clipParents !== null;
-  const [flip, setFlip] = useState(false);
-  const [availableHeight, setAvailableHeight] = useState(224);
+  const { anchor, open, show: positionPicker, hide, flip, availableHeight } = useNvrPickerPosition(224);
   const [highlight, setHighlight] = useState<number | null>(null);
   const clamp = (n: number) => Math.max(min, Math.min(max, n));
 
   useEffect(() => { setDraft(pad(value)); }, [value]);
-  useLayoutEffect(() => {
-    const anchor = input.current?.parentElement;
-    if (!clipParents || !anchor) return;
-    const update = () => {
-      let top = 0;
-      let bottom = window.innerHeight;
-      for (const parent of clipParents) {
-        const rect = parent.getBoundingClientRect();
-        const scale = rect.height / parent.offsetHeight || 1;
-        const innerTop = rect.top + parent.clientTop * scale;
-        top = Math.max(top, innerTop);
-        bottom = Math.min(bottom, innerTop + parent.clientHeight * scale);
-      }
-      const rect = anchor.getBoundingClientRect();
-      if (rect.bottom <= top || rect.top >= bottom) {
-        setClipParents(null);
-        return;
-      }
-      const scale = rect.height / anchor.offsetHeight || 1;
-      const above = (rect.top - top) / scale - 8;
-      const below = (bottom - rect.bottom) / scale - 8;
-      const upward = below < 224 && above > below;
-      setFlip(upward);
-      setAvailableHeight(Math.max(0, Math.min(224, upward ? above : below)));
-    };
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(anchor);
-    for (const parent of clipParents) {
-      observer.observe(parent);
-      parent.addEventListener('scroll', update, { passive: true });
-    }
-    window.addEventListener('scroll', update, { passive: true });
-    window.addEventListener('resize', update);
-    return () => {
-      observer.disconnect();
-      for (const parent of clipParents) parent.removeEventListener('scroll', update);
-      window.removeEventListener('scroll', update);
-      window.removeEventListener('resize', update);
-    };
-  }, [clipParents]);
-
   useLayoutEffect(() => {
     const box = list.current;
     const option = box?.children[(highlight ?? value) - min] as HTMLElement | undefined;
@@ -108,7 +64,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     const dismissOutside = (event: Event) => {
       if (event.composedPath().includes(element)) return;
       input.current?.blur();
-      setClipParents(null);
+      hide();
     };
     const root = element.getRootNode();
     root.addEventListener('pointerdown', dismissOutside, true);
@@ -121,18 +77,14 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
       root.removeEventListener('pointerdown', dismissOutside, true);
       if (root instanceof ShadowRoot) root.ownerDocument.removeEventListener('pointerdown', outsideHost, true);
     };
-  }, [open, id]);
+  }, [open, id, hide]);
   function show(event: SyntheticEvent) {
-    const path = event.nativeEvent.composedPath();
-    // The native event path includes scroll containers outside the market's ShadowRoot.
-    const parents = path.slice(path.indexOf(event.currentTarget) + 1).filter((node): node is HTMLElement =>
-      (node as Node).nodeType === 1 && getComputedStyle(node as Element).overflowY !== 'visible');
     setHighlight(null);
-    setClipParents(parents);
+    positionPicker(event);
   }
   function commit(n: number) {
     setDraft(pad(n));
-    setClipParents(null);
+    hide();
     setHighlight(null);
     if (n !== value) onChange(n);
   }
@@ -141,7 +93,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     return /^\d+$/.test(draft) && num >= min && num <= max ? num : value;
   }
 
-  return <div className="nvr-date-combo" onBlur={e => {
+  return <div ref={anchor} className="nvr-date-combo" onBlur={e => {
     if (!e.currentTarget.contains(e.relatedTarget)) commit(typedValue());
   }}>
     <input ref={input} className="hg-text-input hg-tabular nvr-keyboard-field" aria-label={label}
@@ -153,7 +105,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
       onKeyDown={e => {
         if (e.key === 'Escape') {
           if (open) { e.preventDefault(); e.stopPropagation(); }
-          setDraft(pad(value)); setClipParents(null); setHighlight(null);
+          setDraft(pad(value)); hide(); setHighlight(null);
         } else if (e.key === 'Enter') {
           e.preventDefault(); commit(highlight ?? typedValue());
         } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -169,7 +121,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     <button type="button" className="nvr-date-toggle" tabIndex={-1} aria-label={'选择' + label}
       aria-haspopup="listbox" aria-expanded={open} disabled={disabled}
       onMouseDown={e => e.preventDefault()} onClick={e => {
-        input.current?.focus(); if (open) setClipParents(null); else show(e);
+        input.current?.focus(); if (open) hide(); else show(e);
       }}><HyperGlassIcon name="chevron-down" size={14} /></button>
     {open && !disabled && <div ref={list} id={id} role="listbox" aria-label={'选择' + label} tabIndex={-1}
       style={{ maxHeight: availableHeight }} className={'hg-picker-popover nvr-date-options' + (flip ? ' is-flipped-up' : '')}

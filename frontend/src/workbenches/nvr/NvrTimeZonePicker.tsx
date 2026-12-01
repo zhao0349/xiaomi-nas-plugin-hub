@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+import { useNvrPickerPosition } from './useNvrPickerPosition';
 
 function demoZones() {
   const intl = Intl as typeof Intl & { supportedValuesOf?: (key: 'timeZone') => string[] };
@@ -26,13 +27,18 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
   const [zones, setZones] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
-  const [open, setOpen] = useState(false);
+  const { anchor, open, show, hide, flip, availableHeight } = useNvrPickerPosition(288);
   const [search, setSearch] = useState('');
-  const [highlight, setHighlight] = useState(0);
+  const [pendingIndex, setHighlight] = useState<number | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const matches = zones.filter(zone => zone.toLowerCase().includes(search.trim().toLowerCase()));
+  const highlight = pendingIndex ?? Math.max(0, matches.indexOf(value));
 
+  useLayoutEffect(() => {
+    if (open) searchInput.current?.focus({ preventScroll: true });
+  }, [open]);
   useEffect(() => {
     if (demo) { setZones(demoZones()); return; }
     if (!ctx) return;
@@ -45,7 +51,7 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
     });
     return () => request.abort();
   }, [ctx, demo, attempt]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open && list.current) {
       const box = list.current;
       const item = box.children[highlight] as HTMLElement | undefined;
@@ -53,41 +59,46 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
       else if (item && item.offsetTop + item.offsetHeight > box.scrollTop + box.clientHeight)
         box.scrollTop = item.offsetTop + item.offsetHeight - box.clientHeight;
     }
-  }, [highlight, open, search]);
+  }, [highlight, open, availableHeight, matches.length, search]);
 
-  function close() { setOpen(false); trigger.current?.focus(); }
+  function close() { hide(); trigger.current?.focus({ preventScroll: true }); }
   function choose(zone: string) { onChange(zone); close(); }
   return <div className="nvr-time-zone" onBlur={e => {
-    if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+    if (!e.currentTarget.contains(e.relatedTarget)) hide();
   }}>
     <label className="hg-field-label" htmlFor="nvr-device-time-zone">录像时区</label>
-    <button type="button" ref={trigger} id="nvr-device-time-zone" className="hg-btn nvr-zone-trigger"
-      aria-expanded={open} aria-controls={open ? 'nvr-time-zone-options' : undefined} onClick={() => {
-        setSearch(''); setHighlight(Math.max(0, zones.indexOf(value))); setOpen(!open);
-      }}>
-      <span>{value || '正在读取…'} {zoneOffset(value)}</span><HyperGlassIcon name="chevron-down" size={15} />
-    </button>
-    {open && <div className="nvr-zone-picker">
-      <input type="search" id="nvr-time-zone-search" className="hg-text-input" role="combobox"
-        aria-label="搜索录像时区" placeholder="搜索时区，例如 Asia/Shanghai" autoFocus autoComplete="off"
-        aria-expanded="true" aria-controls="nvr-time-zone-options"
-        aria-activedescendant={matches[highlight] ? 'nvr-zone-' + highlight : undefined}
-        value={search} onChange={e => { setSearch(e.target.value); setHighlight(0); }} onKeyDown={e => {
-          if (e.key === 'Escape') { e.preventDefault(); close(); }
-          else if (e.key === 'Enter') { e.preventDefault(); if (matches[highlight]) choose(matches[highlight]); }
-          else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            setHighlight(i => Math.max(0, Math.min(matches.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))));
-          }
-        }} />
-      <div ref={list} id="nvr-time-zone-options" role="listbox" aria-label="录像时区" className="nvr-zone-list">
-        {matches.map((zone, i) => <button type="button" role="option" id={'nvr-zone-' + i} key={zone} tabIndex={-1}
-          className={'hg-picker-option' + (i === highlight ? ' is-highlighted' : '')} aria-selected={zone === value}
-          onMouseDown={e => e.preventDefault()} onClick={() => choose(zone)}>{zone}</button>)}
-      </div>
-      {error ? <div role="alert" className="hg-nvr-banner is-error">{error}
-        <button type="button" className="hg-btn hg-btn-sm" onClick={() => setAttempt(n => n + 1)}>重试</button></div>
-        : !matches.length && <p className="hg-field-hint">{zones.length ? '没有匹配的时区' : '正在读取时区…'}</p>}
-    </div>}
+    <div ref={anchor} className="nvr-zone-anchor">
+      <button type="button" ref={trigger} id="nvr-device-time-zone" className="hg-btn nvr-zone-trigger"
+        aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? 'nvr-time-zone-options' : undefined} onClick={e => {
+          if (open) { close(); return; }
+          setSearch(''); setHighlight(null); show(e);
+        }}>
+        <span>{value || '正在读取…'} {zoneOffset(value)}</span><HyperGlassIcon name="chevron-down" size={15} />
+      </button>
+      {open && <div className={'hg-picker-popover nvr-zone-picker' + (flip ? ' is-flipped-up' : '')}
+        style={{ maxHeight: availableHeight }} onKeyDown={e => {
+          if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+        }}>
+        <input ref={searchInput} type="search" id="nvr-time-zone-search" className="hg-text-input" role="combobox"
+          aria-label="搜索录像时区" placeholder="搜索时区，例如 Asia/Shanghai" autoComplete="off"
+          aria-expanded="true" aria-controls="nvr-time-zone-options"
+          aria-activedescendant={matches[highlight] ? 'nvr-zone-' + highlight : undefined}
+          value={search} onChange={e => { setSearch(e.target.value); setHighlight(0); }} onKeyDown={e => {
+            if (e.key === 'Enter') { e.preventDefault(); if (matches[highlight]) choose(matches[highlight]); }
+            else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              setHighlight(Math.max(0, Math.min(matches.length - 1, highlight + (e.key === 'ArrowDown' ? 1 : -1))));
+            }
+          }} />
+        <div ref={list} id="nvr-time-zone-options" role="listbox" aria-label="录像时区" className="nvr-zone-list">
+          {matches.map((zone, i) => <button type="button" role="option" id={'nvr-zone-' + i} key={zone} tabIndex={-1}
+            className={'hg-picker-option' + (i === highlight ? ' is-highlighted' : '')} aria-selected={zone === value}
+            onMouseDown={e => e.preventDefault()} onClick={() => choose(zone)}>{zone}</button>)}
+        </div>
+        {error ? <div role="alert" className="hg-nvr-banner is-error">{error}
+          <button type="button" className="hg-btn hg-btn-sm" onClick={() => setAttempt(n => n + 1)}>重试</button></div>
+          : !matches.length && <p className="hg-field-hint">{zones.length ? '没有匹配的时区' : '正在读取时区…'}</p>}
+      </div>}
+    </div>
   </div>;
 }

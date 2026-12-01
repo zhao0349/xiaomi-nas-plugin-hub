@@ -287,8 +287,6 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             ) : null}
 
             <dl className="hg-nvr-kv-grid hg-tabular" data-testid="nvr-archive-status">
-              <div><dt>录像时区</dt><dd>{state.storage.deviceTimeZone || state.deviceTimeZone || '随 NAS 设置'}</dd></div>
-              <div><dt>原片目标时长</dt><dd>{state.storage.segmentSeconds !== undefined ? `${state.storage.segmentSeconds} 秒` : '尚未读取'}</dd></div>
               <div><dt>原片目录布局</dt><dd>{state.storage.archiveLayoutAvailable ? '相机 / 日期 / 小时，文件名含起止时间' : '当前引擎使用原有目录布局'}</dd></div>
             </dl>
             {state.storage.archiveLayoutAvailable ? (
