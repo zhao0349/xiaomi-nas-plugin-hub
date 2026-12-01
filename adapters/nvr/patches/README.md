@@ -70,7 +70,12 @@ not a deployable NVR release.
   boundary. Sparse keyframes, startup or a full buffer can shorten pre-roll;
   detection also follows the source keyframe cadence. A reconnect or closed
   schedule discards its history. Changing sensitivity preserves the event and
-  its pre-roll. Continuous mode uses the ordinary recorder directly.
+  its pre-roll. The RTSP recording switch seals the active file and clears
+  buffered history while the shared live stream stays connected. Continuous
+  mode uses the ordinary recorder directly.
+- The managed supervisor sets `NVR_HUB_QUICK_AUDIT_ONLY=1`. Closed segments
+  keep their native metadata integrity checks. The periodic full-segment
+  FFmpeg audit is disabled in this mode to bound post-recording CPU usage.
 - New originals use `01-门口/YYYY-MM-DD/HH时/` and names such as
   `2026-12-01_14-04-01至14-04-30_01-门口_UTC+0800.mp4`.
   Channel numbers stay stable; renamed camera directories remain registered

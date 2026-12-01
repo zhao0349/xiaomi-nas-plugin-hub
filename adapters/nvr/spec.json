@@ -12,14 +12,14 @@
   "iconName": "nvr.icon",
   "mibeeNvrBinary": {
     "version": "v0.15.0-hub.5",
-    "sha256": "8fe721d724a46b0da7e98a474e4d0cc179249c6f3eb33c2cf675c3a4fdfde63c",
+    "sha256": "281427fd9c6176d7012bdd934345ba1e97b35a13692ea8506688ce99cd39f5e1",
     "path": "bin/mibee-nvr",
     "sourceBuild": {
       "repository": "https://github.com/Mi-Bee-Studio/MiBeeNvr.git",
       "commit": "5a6ed9679648d7f9655ddfea55693def9175ebaf",
       "goVersion": "go1.26.2",
       "patch": "adapters/nvr/patches/human-archive.patch",
-      "patchSha256": "8d29467e8dcdf5dc95f69981af9ce4f3ca10119afc298acf549fec73f07db54c",
+      "patchSha256": "32a83b08040fe2a2c3cc5745d8434ebc6bee295542694edd1352d5e11c0d10b2",
       "builder": "scripts/build_nvr_engine.py",
       "target": "linux/arm64",
       "profile": "managed-api-with-hub-frontend"

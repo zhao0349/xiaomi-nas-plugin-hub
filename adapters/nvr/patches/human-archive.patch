@@ -115,11 +115,66 @@ index d805e07..7d8d818 100644
  	deps.store = store
  
  	// Step 3.5: Background storage migrator (idle-time, rate-limited; the
+diff --git a/internal/app/register.go b/internal/app/register.go
+index 3b2c510..8b2d2a2 100644
+--- a/internal/app/register.go
++++ b/internal/app/register.go
+@@ -14,6 +14,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"log/slog"
++	"os"
+ 	"os/exec"
+ 	"time"
+ 
+@@ -205,8 +206,12 @@ func registerCoreServices(a *App, deps *appDeps) error {
+ 	// OPTIONAL — no binary, no deep check). Nil-safe when bus/metrics are
+ 	// absent; stops before health in reverse order (no ordering dependency —
+ 	// it only reads files).
++	auditFFmpeg := ""
++	if os.Getenv("NVR_HUB_QUICK_AUDIT_ONLY") != "1" {
++		auditFFmpeg = resolveFFmpegPath(deps.cfg.Transcoding.FFmpegPath)
++	}
+ 	auditor := health.NewRecordingAuditor(deps.eventBus, deps.metrics,
+-		health.WithFFmpegPath(resolveFFmpegPath(deps.cfg.Transcoding.FFmpegPath)))
++		health.WithFFmpegPath(auditFFmpeg))
+ 	if err := a.Register(&serviceFunc{
+ 		name: "recording-auditor",
+ 		startFunc: func(ctx context.Context) error {
 diff --git a/internal/camera/crud.go b/internal/camera/crud.go
-index 5e0a148..28e789f 100644
+index 5e0a148..7bb7c3e 100644
 --- a/internal/camera/crud.go
 +++ b/internal/camera/crud.go
-@@ -713,6 +713,9 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+@@ -528,6 +528,7 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+ 	savedCam := *cam
+ 
+ 	// Determine if recorder needs restart
++	hotMaster := false
+ 	needsRestart := false
+ 	onvifEndpointChanged := false
+ 	// Credential-only updates must also invalidate the cached ONVIF client —
+@@ -683,15 +684,13 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+ 		cam.DarkFrameThreshold = *updates.DarkFrameThreshold
+ 	}
+ 	if updates.RecordingEnabled != nil {
+-		// Toggling live-only mode requires a recorder restart to take effect
+-		// (the writeFrames loop reads RecordEnabled once at Start).
+-		// Compare the EFFECTIVE old value (nil defaults to true = record) against
+-		// the new value. The previous expression mishandled the nil→false case,
+-		// so disabling recording on a camera whose recording_enabled was never
+-		// explicitly persisted left the old recorder writing segments to disk.
+ 		oldEffective := cm.cfg.RecordingGate(cam.RecordingEnabled)
+ 		if oldEffective != *updates.RecordingEnabled {
+-			needsRestart = true
++			_, supported := cm.snapshotRecorder(cameraID).(interface{ SetHubRecordingEnabled(bool) })
++			hotMaster = supported && cam.Protocol == "rtsp" && cam.Timelapse == nil && (cam.RecordingMode == "" || cam.RecordingMode == "continuous")
++			if !hotMaster {
++				needsRestart = true
++			}
+ 		}
+ 		cam.RecordingEnabled = updates.RecordingEnabled
+ 	}
+@@ -713,6 +712,9 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
  			cam.RecordingSchedule = updates.RecordingSchedule
  		}
  	}
@@ -129,10 +184,29 @@ index 5e0a148..28e789f 100644
  	if updates.RecordingMode != nil {
  		if *updates.RecordingMode != cam.RecordingMode {
  			needsRestart = true
-@@ -862,6 +865,11 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+@@ -862,6 +864,30 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
  		}
  	}
  
++	if hotMaster && !needsRestart {
++		// Apply only the successfully persisted value, under the same lifecycle
++		// guard used by restarts. A newer concurrent edit wins.
++		_ = cm.withCameraLifecycle(cameraID, func() error {
++			cm.configMu.Lock()
++			var enabled, found bool
++			for _, current := range cm.cfg.Cameras {
++				if current.ID == cameraID {
++					enabled, found = cm.cfg.RecordingGate(current.RecordingEnabled), true
++					break
++				}
++			}
++			cm.configMu.Unlock()
++			if dst, ok := cm.snapshotRecorder(cameraID).(interface{ SetHubRecordingEnabled(bool) }); ok && found {
++				dst.SetHubRecordingEnabled(enabled)
++			}
++			return nil
++		})
++	}
 +	if updates.HubMotionSensitivity != nil {
 +		if rec, ok := cm.snapshotRecorder(cameraID).(interface{ SetHubMotionSensitivity(string) }); ok {
 +			rec.SetHubMotionSensitivity(camCopy.HubMotionSensitivity)
@@ -141,7 +215,7 @@ index 5e0a148..28e789f 100644
  	// Sub-stream target inputs changed (protocol/credentials/endpoint/sub
  	// fields) → recycle the on-demand pull so the next Acquire re-resolves
  	// from the new config (#513). Runs for sub-only changes too, which need
-@@ -891,11 +899,11 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+@@ -891,11 +917,11 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
  	// Start or update recording schedule monitor if a schedule is configured;
  	// otherwise make sure none is left behind. A recorder the old schedule had
  	// stopped is resumed, since the camera is now meant to record 24/7.
@@ -895,7 +969,7 @@ index 0000000..41fc60b
 +	return changed*1000 >= GridW*GridH/4*areaPermille
 +}
 diff --git a/internal/recorder/base.go b/internal/recorder/base.go
-index 66aa898..1ea0de8 100644
+index 66aa898..b71ae05 100644
 --- a/internal/recorder/base.go
 +++ b/internal/recorder/base.go
 @@ -57,14 +57,15 @@ import (
@@ -922,10 +996,13 @@ index 66aa898..1ea0de8 100644
  	// Prealloc carries the storage.prealloc_* knobs (#757). Zero value =
  	// documented defaults (enabled, 10%% headroom, 4MiB floor, 512MiB cap).
  	Prealloc PreallocParams
-@@ -318,6 +319,12 @@ func (f *frameBufPool) put(nb *naluFrameBuf) {
+@@ -318,6 +319,15 @@ func (f *frameBufPool) put(nb *naluFrameBuf) {
  }
  
  type baseRecorder struct {
++	hubMaster       atomic.Pointer[hubRecordingMaster]
++	hubApplied      atomic.Pointer[hubRecordingMaster]
++	hubWriter       atomic.Pointer[hubMasterSignal]
 +	dropLeadingRASL bool // video writer only, reset by the first sample of each segment
 +	motionLevel     atomic.Int32
 +	motion          atomic.Pointer[motionWindow]
@@ -935,7 +1012,7 @@ index 66aa898..1ea0de8 100644
  	// driver provides codec-specific behavior (NAL parsing, track creation).
  	driver codecDriver
  
-@@ -353,10 +360,11 @@ type baseRecorder struct {
+@@ -353,10 +363,11 @@ type baseRecorder struct {
  	audioTrackID int
  	// ambientFile is the raw G.711 sidecar handle (nil unless
  	// adaptive.ambient_audio+ambient_archive; guarded by mu like muxer).
@@ -951,7 +1028,7 @@ index 66aa898..1ea0de8 100644
  	// frameCount is Tier-3-owned (writeFrames goroutine is the only writer)
  	// but RecordingStats reads it from HTTP goroutines, so it lives behind an
  	// atomic instead of the Tier-3 plain fields below (#1001).
-@@ -450,6 +458,19 @@ type codecParams struct {
+@@ -450,6 +461,19 @@ type codecParams struct {
  // partial updates; build the full triplet first, then Store.
  // SetHub wires the StreamHub for frame fan-out (streamhub.HubHost); shared by
  // every recorder embedding baseRecorder. HubSource stays leaf-specific.
@@ -971,7 +1048,7 @@ index 66aa898..1ea0de8 100644
  func (b *baseRecorder) SetHub(hub *streamhub.StreamHub) { b.Hub = hub }
  
  // ArmManualRecording opens (or extends) a timed forced-recording window
-@@ -629,6 +650,7 @@ func (b *baseRecorder) run(ctx context.Context) {
+@@ -629,6 +653,7 @@ func (b *baseRecorder) run(ctx context.Context) {
  func (b *baseRecorder) writeFrames(done chan struct{}) {
  	defer b.recoverPanic("writeFrames")
  	defer close(done)
@@ -979,10 +1056,35 @@ index 66aa898..1ea0de8 100644
  
  	// Adaptive write-density tracker: armed by resetAdaptive() in
  	// connectAndRecord BEFORE this goroutine starts (the audio RTP callbacks
-@@ -691,6 +713,15 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -652,7 +677,22 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 		}
+ 	}()
+ 
+-	for pkt := range b.frameCh {
++	writer := &hubMasterSignal{wake: make(chan struct{}, 1), done: done}
++	b.hubWriter.Store(writer)
++	defer b.hubWriter.CompareAndSwap(writer, nil)
++	for {
++		var pkt framePacket
++		select {
++		case <-writer.wake:
++			b.applyHubMaster()
++			continue
++		case next, ok := <-b.frameCh:
++			if !ok {
++				return
++			}
++			pkt = next
++		}
++		b.applyHubMaster()
+ 		if held != nil {
+ 			b.frameBufPool.put(held)
+ 			held = nil
+@@ -691,7 +731,19 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// nil => recording enabled (default); pointer to false => live-only.
  		// (Reached AFTER parameter-set capture above, so live preview still has
  		// the codec params it needs.)
+-		if b.cfg.RecordEnabled != nil && !*b.cfg.RecordEnabled {
 +		gate := b.prepareMotion(pkt.at)
 +		if b.motionLevel.Load() != 0 && gate == nil {
 +			b.closeCurrentSegment()
@@ -992,10 +1094,14 @@ index 66aa898..1ea0de8 100644
 +			b.closeCurrentSegment()
 +			continue
 +		}
- 		if b.cfg.RecordEnabled != nil && !*b.cfg.RecordEnabled {
++		if gate := b.hubMaster.Load(); gate != nil && (!gate.enabled || pkt.at.Before(gate.from)) {
++			continue
++		}
++		if b.hubMaster.Load() == nil && b.cfg.RecordEnabled != nil && !*b.cfg.RecordEnabled {
  			// Manual recording window (#660): an armed window overrides the
  			// live-only gate for its duration — segments are written, and the
-@@ -710,6 +741,9 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 			// in-flight segment is closed when the window lapses.
+@@ -710,6 +762,9 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  			continue
  		}
  
@@ -1005,7 +1111,7 @@ index 66aa898..1ea0de8 100644
  		// Step 4.5: adaptive write-density gate (issue #435). While the
  		// compressed-domain activity signal is calm, only sparse keyframes
  		// reach the disk; on a spike the retained GOP ring is flushed and
-@@ -780,7 +814,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -780,7 +835,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// crossed SegmentDur left the new segment waiting for the next IDR
  		// and dropped the rest of that GOP — up to a whole GOP of footage
  		// lost at every boundary (~1.8s per 30s segment at a 4s GOP).
@@ -1014,7 +1120,7 @@ index 66aa898..1ea0de8 100644
  			b.closeCurrentSegment()
  		}
  
-@@ -791,6 +825,10 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -791,6 +846,10 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  			continue
  		}
  
@@ -1025,7 +1131,7 @@ index 66aa898..1ea0de8 100644
  		// Step 8: Create new segment if needed (anchored to this frame's
  		// arrival so pts start at zero for the first sample).
  		if b.muxer == nil {
-@@ -824,7 +862,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -824,7 +883,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  
  		// Step 10: Fallback rollover for a stream that sends no IDR for a
  		// further SegmentDur past the target, so segment length stays bounded.
@@ -1034,7 +1140,7 @@ index 66aa898..1ea0de8 100644
  			b.closeCurrentSegment()
  		}
  	}
-@@ -853,6 +891,9 @@ func (b *baseRecorder) writeFlushedGOP(frames []gopFrame) {
+@@ -853,6 +912,9 @@ func (b *baseRecorder) writeFlushedGOP(frames []gopFrame) {
  			// anchor (duplicate POC / dts collision, issue #473).
  			continue
  		}
@@ -1044,7 +1150,7 @@ index 66aa898..1ea0de8 100644
  		if b.muxer == nil {
  			if !f.isIDR {
  				continue // never start a segment on a P frame
-@@ -1008,7 +1049,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
+@@ -1008,7 +1070,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
  // codec-specific video track (and audio track if configured), and stores
  // the muxer + segment metadata. Returns false on failure.
  func (b *baseRecorder) createNewSegment(at time.Time) bool {
@@ -1061,7 +1167,7 @@ index 66aa898..1ea0de8 100644
  	if err != nil {
  		b.log.Error("failed to create segment",
  			"camera_id", b.cfg.CameraID, "error", err)
-@@ -1052,6 +1101,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
+@@ -1052,6 +1122,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
  	b.mu.Lock()
  	b.muxer = m
  	b.segStart = at
@@ -1069,7 +1175,7 @@ index 66aa898..1ea0de8 100644
  	b.audioTrackID = audioTrackID
  	b.ambientFile = b.openAmbientSidecar(finalPath)
  	b.mu.Unlock()
-@@ -1125,6 +1175,7 @@ func (b *baseRecorder) closeCurrentSegment() {
+@@ -1125,6 +1196,7 @@ func (b *baseRecorder) closeCurrentSegment() {
  		TempPath:     b.curTempPath,
  		FinalPath:    b.curFinalPath,
  		SegStart:     b.segStart,
@@ -1078,7 +1184,7 @@ index 66aa898..1ea0de8 100644
  		Format:       b.driver.segmentFormat(),
  		LastSegBytes: &b.lastSegBytes,
 diff --git a/internal/recorder/h265.go b/internal/recorder/h265.go
-index e594425..e2192a1 100644
+index e594425..eef9d54 100644
 --- a/internal/recorder/h265.go
 +++ b/internal/recorder/h265.go
 @@ -36,7 +36,9 @@ func (d H265NALDriver) segmentFormat() model.Format { return model.FormatH265 }
@@ -1120,6 +1226,24 @@ index e594425..e2192a1 100644
  func (d H265NALDriver) handleParamSet(b *baseRecorder, nalu []byte, typ int) bool {
  	// Load the current snapshot once; this method runs only on the single
  	// writeFrames goroutine, so load-then-store is race-free. We always rebuild
+@@ -257,7 +280,7 @@ func (r *H265Recorder) connectAndRecord(ctx context.Context) (error, bool) {
+ 			// already captured and store atomically as a full triplet so
+ 			// concurrent live-preview reads see a consistent VPS/SPS/PPS
+ 			// set (#219).
+-			vps, sps, pps := r.codecSnapshot()
++			sps, pps, vps := r.codecSnapshot()
+ 			if forma.VPS != nil {
+ 				vps = forma.VPS
+ 			}
+@@ -267,7 +290,7 @@ func (r *H265Recorder) connectAndRecord(ctx context.Context) (error, bool) {
+ 			if forma.PPS != nil {
+ 				pps = forma.PPS
+ 			}
+-			r.setCodecParams(vps, sps, pps)
++			r.setCodecParams(sps, pps, vps)
+ 
+ 			return &rtspVideoStream{
+ 				medi:   medi,
 diff --git a/internal/recorder/hub_grid.go b/internal/recorder/hub_grid.go
 new file mode 100644
 index 0000000..db3a5d6
@@ -1198,10 +1322,10 @@ index 0000000..7ed4f6c
 +}
 diff --git a/internal/recorder/hub_motion.go b/internal/recorder/hub_motion.go
 new file mode 100644
-index 0000000..77b7aa6
+index 0000000..aaea80e
 --- /dev/null
 +++ b/internal/recorder/hub_motion.go
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,361 @@
 +package recorder
 +
 +import (
@@ -1225,6 +1349,54 @@ index 0000000..77b7aa6
 +var motionRingBytes atomic.Int64
 +var motionPending = make(chan struct{}, 8)
 +var motionDecoders = make(chan struct{}, 2)
++
++// The camera lifecycle guard serializes changes. The video writer owns the
++// muxer and acknowledges a change only after closing it and dropping pre-roll.
++type hubRecordingMaster struct {
++	enabled bool
++	from    time.Time
++	applied chan struct{}
++}
++type hubMasterSignal struct {
++	wake chan struct{}
++	done <-chan struct{}
++}
++
++func (b *baseRecorder) SetHubRecordingEnabled(enabled bool) {
++	if old := b.hubMaster.Load(); old != nil && old.enabled == enabled {
++		return
++	}
++	g := &hubRecordingMaster{enabled: enabled, from: time.Now(), applied: make(chan struct{})}
++	b.hubMaster.Store(g)
++	if writer := b.hubWriter.Load(); writer != nil {
++		select {
++		case writer.wake <- struct{}{}:
++		default:
++		}
++		select {
++		case <-g.applied:
++		case <-writer.done:
++		}
++	}
++}
++
++func (b *baseRecorder) applyHubMaster() {
++	g := b.hubMaster.Load()
++	if g == nil || g == b.hubApplied.Load() {
++		return
++	}
++	b.stopMotion()
++	b.closeCurrentSegment()
++	b.hubApplied.Store(g)
++	close(g.applied)
++}
++
++func (b *baseRecorder) hubMasterAllows(at time.Time) bool {
++	if g := b.hubMaster.Load(); g != nil {
++		return g.enabled && g == b.hubApplied.Load() && !at.Before(g.from)
++	}
++	return b.cfg.RecordEnabled == nil || *b.cfg.RecordEnabled
++}
 +
 +type motionPacket struct {
 +	at            time.Time
@@ -1266,7 +1438,7 @@ index 0000000..77b7aa6
 +
 +func (b *baseRecorder) MotionListening() bool {
 +	g := b.motion.Load()
-+	return g != nil && g.ready.Load() && b.motionLevel.Load() != 0 && g.scope == b.recordingWindow.Load() &&
++	return g != nil && g.ready.Load() && b.motionLevel.Load() != 0 && b.hubMasterAllows(time.Now()) && g.scope == b.recordingWindow.Load() &&
 +		b.recordingWindowActive(time.Now())
 +}
 +
@@ -1276,7 +1448,7 @@ index 0000000..77b7aa6
 +	if level == 0 && g == nil {
 +		return nil
 +	}
-+	enabled := level != 0 && (b.cfg.RecordEnabled == nil || *b.cfg.RecordEnabled) && b.recordingWindowActive(at)
++	enabled := level != 0 && b.hubMasterAllows(at) && b.recordingWindowActive(at)
 +	if g != nil && (!enabled || g.scope != scope) {
 +		b.stopMotion()
 +		b.closeCurrentSegment()
@@ -1350,10 +1522,13 @@ index 0000000..77b7aa6
 +
 +// Gate camera audio after live distribution and before any native disk write.
 +func (b *baseRecorder) holdMotionAudio(data []byte, dur time.Duration) bool {
++	at := time.Now()
++	if b.hubMaster.Load() != nil && !b.hubMasterAllows(at) {
++		return true
++	}
 +	if b.motionLevel.Load() == 0 {
 +		return false
 +	}
-+	at := time.Now()
 +	g := b.motion.Load()
 +	if !b.cfg.AudioInRecordings || g == nil || g.scope != b.recordingWindow.Load() || !b.recordingWindowActive(at) {
 +		return true
@@ -1443,7 +1618,7 @@ index 0000000..77b7aa6
 +
 +func (b *baseRecorder) sampleMotionAU(au [][]byte, at time.Time) {
 +	g := b.motion.Load()
-+	if g == nil || b.motionLevel.Load() == 0 || g.scope != b.recordingWindow.Load() || !b.recordingWindowActive(at) ||
++	if g == nil || b.motionLevel.Load() == 0 || !b.hubMasterAllows(at) || g.scope != b.recordingWindow.Load() || !b.recordingWindowActive(at) ||
 +		at.Sub(g.lastSample) < 900*time.Millisecond || !g.busy.CompareAndSwap(false, true) {
 +		return
 +	}
@@ -1514,10 +1689,10 @@ index 0000000..77b7aa6
 +}
 diff --git a/internal/recorder/hub_motion_test.go b/internal/recorder/hub_motion_test.go
 new file mode 100644
-index 0000000..4683020
+index 0000000..5f6fd58
 --- /dev/null
 +++ b/internal/recorder/hub_motion_test.go
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,122 @@
 +package recorder
 +
 +import (
@@ -1570,6 +1745,32 @@ index 0000000..4683020
 +		if got := b.omitLeadingRASL(p.typ, p.first); got != p.skip {
 +			t.Fatalf("NAL type %d: drop=%t", p.typ, got)
 +		}
++	}
++}
++
++func TestHubArchiveRecordingSwitchKeepsIdleStream(t *testing.T) {
++	b := &baseRecorder{frameCh: make(chan framePacket)}
++	done := make(chan struct{})
++	go b.writeFrames(done)
++	defer func() { close(b.frameCh); <-done }()
++	deadline := time.Now().Add(time.Second)
++	for b.hubWriter.Load() == nil && time.Now().Before(deadline) {
++		time.Sleep(time.Millisecond)
++	}
++	stream := b.hubWriter.Load()
++	if stream == nil {
++		t.Fatal("writer did not start")
++	}
++	b.SetHubMotionSensitivity("medium")
++	g := b.prepareMotion(time.Now())
++	b.SetHubRecordingEnabled(false)
++	if b.hubWriter.Load() != stream || !b.holdMotionAudio([]byte{1}, time.Millisecond) || b.hubMasterAllows(time.Now()) || g.ctx.Err() == nil {
++		t.Fatal("disable did not acknowledge the idle writer and discard captured media")
++	}
++	previous := time.Now()
++	b.SetHubRecordingEnabled(true)
++	if b.hubWriter.Load() != stream || !b.hubMasterAllows(time.Now()) || b.hubMasterAllows(previous) {
++		t.Fatal("reenable reused frames from before the switch")
 +	}
 +}
 +

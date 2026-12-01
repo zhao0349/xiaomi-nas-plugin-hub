@@ -534,6 +534,8 @@ class ManagedNvrEngine:
             # The marked source build runs behind the Hub's complete frontend.
             # MiBee requires an explicit opt-in when its own web UI is absent.
             environment["NVR_ALLOW_EMPTY_UI"] = "1"
+            # Keep the MP4 metadata check without re-decoding a closed recording in the background.
+            environment["NVR_HUB_QUICK_AUDIT_ONLY"] = "1"
         try:
             self.process = subprocess.Popen(
                 [str(self.binary), "-config", str(self.child_state / self.yaml_file.name)], cwd=self.child_state, shell=False,
