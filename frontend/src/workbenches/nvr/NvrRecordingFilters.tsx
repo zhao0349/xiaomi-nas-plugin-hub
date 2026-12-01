@@ -1,11 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from 'react';
 
 import { createPortal } from 'react-dom';
 import { resolvePickerPortalTarget } from '../../components/AdaptivePicker';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../../lib/modalScrollLock';
-import { useModalKeyboardFocus } from '../../components/useModalKeyboardFocus';
+import { registerTransientModalLayer, useModalKeyboardFocus } from '../../components/useModalKeyboardFocus';
 
 export interface RecordingFilter {
   year: number;
@@ -40,13 +40,56 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState(pad(value));
-  const [open, setOpen] = useState(false);
+  const [clipParents, setClipParents] = useState<HTMLElement[] | null>(null);
+  const open = clipParents !== null;
   const [flip, setFlip] = useState(false);
   const [availableHeight, setAvailableHeight] = useState(224);
   const [highlight, setHighlight] = useState<number | null>(null);
   const clamp = (n: number) => Math.max(min, Math.min(max, n));
 
   useEffect(() => { setDraft(pad(value)); }, [value]);
+  useLayoutEffect(() => {
+    const anchor = input.current?.parentElement;
+    if (!clipParents || !anchor) return;
+    const update = () => {
+      let top = 0;
+      let bottom = window.innerHeight;
+      for (const parent of clipParents) {
+        const rect = parent.getBoundingClientRect();
+        const scale = rect.height / parent.offsetHeight || 1;
+        const innerTop = rect.top + parent.clientTop * scale;
+        top = Math.max(top, innerTop);
+        bottom = Math.min(bottom, innerTop + parent.clientHeight * scale);
+      }
+      const rect = anchor.getBoundingClientRect();
+      if (rect.bottom <= top || rect.top >= bottom) {
+        setClipParents(null);
+        return;
+      }
+      const scale = rect.height / anchor.offsetHeight || 1;
+      const above = (rect.top - top) / scale - 8;
+      const below = (bottom - rect.bottom) / scale - 8;
+      const upward = below < 224 && above > below;
+      setFlip(upward);
+      setAvailableHeight(Math.max(0, Math.min(224, upward ? above : below)));
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(anchor);
+    for (const parent of clipParents) {
+      observer.observe(parent);
+      parent.addEventListener('scroll', update, { passive: true });
+    }
+    window.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    return () => {
+      observer.disconnect();
+      for (const parent of clipParents) parent.removeEventListener('scroll', update);
+      window.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+    };
+  }, [clipParents]);
+
   useLayoutEffect(() => {
     const box = list.current;
     const option = box?.children[(highlight ?? value) - min] as HTMLElement | undefined;
@@ -56,15 +99,16 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     if (highlight === null) box.scrollTop = top - (box.clientHeight - option.offsetHeight) / 2;
     else if (top < box.scrollTop) box.scrollTop = top;
     else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
-  }, [open, highlight, min, value]);
+  }, [open, availableHeight, highlight, min, value]);
 
   useEffect(() => {
     const element = input.current?.parentElement;
     if (!open || !element) return;
+    const unregister = registerTransientModalLayer(id);
     const dismissOutside = (event: Event) => {
       if (event.composedPath().includes(element)) return;
       input.current?.blur();
-      setOpen(false);
+      setClipParents(null);
     };
     const root = element.getRootNode();
     root.addEventListener('pointerdown', dismissOutside, true);
@@ -73,24 +117,22 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     };
     if (root instanceof ShadowRoot) root.ownerDocument.addEventListener('pointerdown', outsideHost, true);
     return () => {
+      unregister();
       root.removeEventListener('pointerdown', dismissOutside, true);
       if (root instanceof ShadowRoot) root.ownerDocument.removeEventListener('pointerdown', outsideHost, true);
     };
-  }, [open]);
-  function show() {
-    const rect = input.current?.getBoundingClientRect();
-    if (rect) {
-      const below = window.innerHeight - rect.bottom;
-      const upward = below < 232 && rect.top > below;
-      setFlip(upward);
-      setAvailableHeight(Math.min(224, (upward ? rect.top : below) - 8));
-    }
+  }, [open, id]);
+  function show(event: SyntheticEvent) {
+    const path = event.nativeEvent.composedPath();
+    // The native event path includes scroll containers outside the market's ShadowRoot.
+    const parents = path.slice(path.indexOf(event.currentTarget) + 1).filter((node): node is HTMLElement =>
+      (node as Node).nodeType === 1 && getComputedStyle(node as Element).overflowY !== 'visible');
     setHighlight(null);
-    setOpen(true);
+    setClipParents(parents);
   }
   function commit(n: number) {
     setDraft(pad(n));
-    setOpen(false);
+    setClipParents(null);
     setHighlight(null);
     if (n !== value) onChange(n);
   }
@@ -106,17 +148,17 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
       role="combobox" aria-autocomplete="none" aria-expanded={open} aria-controls={open ? id : undefined}
       aria-activedescendant={open ? id + '-' + (highlight ?? value) : undefined}
       inputMode="numeric" autoComplete="off" value={draft} disabled={disabled}
-      onFocus={e => e.currentTarget.select()} onClick={() => { if (!open) show(); }}
+      onFocus={e => e.currentTarget.select()} onClick={e => { if (!open) show(e); }}
       onChange={e => { setDraft(e.target.value); setHighlight(null); }}
       onKeyDown={e => {
         if (e.key === 'Escape') {
           if (open) { e.preventDefault(); e.stopPropagation(); }
-          setDraft(pad(value)); setOpen(false); setHighlight(null);
+          setDraft(pad(value)); setClipParents(null); setHighlight(null);
         } else if (e.key === 'Enter') {
           e.preventDefault(); commit(highlight ?? typedValue());
         } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault();
-          if (!open) show();
+          if (!open) show(e);
           else setHighlight(clamp((highlight ?? typedValue()) + (e.key === 'ArrowDown' ? 1 : -1)));
         } else if (open && (e.key === 'PageDown' || e.key === 'PageUp')) {
           e.preventDefault(); setHighlight(clamp((highlight ?? typedValue()) + (e.key === 'PageDown' ? 5 : -5)));
@@ -126,8 +168,8 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
       }} />
     <button type="button" className="nvr-date-toggle" tabIndex={-1} aria-label={'选择' + label}
       aria-haspopup="listbox" aria-expanded={open} disabled={disabled}
-      onMouseDown={e => e.preventDefault()} onClick={() => {
-        input.current?.focus(); if (open) setOpen(false); else show();
+      onMouseDown={e => e.preventDefault()} onClick={e => {
+        input.current?.focus(); if (open) setClipParents(null); else show(e);
       }}><HyperGlassIcon name="chevron-down" size={14} /></button>
     {open && !disabled && <div ref={list} id={id} role="listbox" aria-label={'选择' + label} tabIndex={-1}
       style={{ maxHeight: availableHeight }} className={'hg-picker-popover nvr-date-options' + (flip ? ' is-flipped-up' : '')}

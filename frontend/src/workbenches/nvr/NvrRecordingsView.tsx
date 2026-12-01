@@ -14,12 +14,15 @@ import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
 import { RecordingFilters, initialRecordingFilter, filterDate, pad } from './NvrRecordingFilters';
 import { RecordingPages } from './NvrRecordingPages';
 import { ForgetRecording } from './NvrForgetRecording';
+import { BulkDeleteRecordings } from './NvrBulkDelete';
+import type { MissingCleanup } from './NvrMissingCleanup';
 
 interface RecordingsPage {
   segments: NvrTimelineSegment[]; total: number; page: number; totalPages: number;
   from: string; to: string; deviceTimeZone?: string | null;
 }
 interface NvrRecordingsProps {
+  missingCleanup?: MissingCleanup;
   executionMode: WorkbenchExecutionMode;
   cameras: NvrCameraItem[];
   capabilities: NvrCapabilities;
@@ -30,7 +33,7 @@ interface NvrRecordingsProps {
 const hasVisibleOverlap = (job: NvrPreparation) => job.overlaps?.some((range) =>
   Date.parse(range.endTime) - Date.parse(range.startTime) >= 1000);
 
-export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cameras, ensureMediaSession, deviceTimeZone }: NvrRecordingsProps) {
+export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cameras, ensureMediaSession, deviceTimeZone, missingCleanup }: NvrRecordingsProps) {
   const [camera, setCamera] = useState('');
   const selectedCameraId = cameras.some(c => c.id === camera) ? camera : cameras[0]?.id ?? '';
   const [filter, setFilter] = useState(() => initialRecordingFilter(deviceTimeZone));
@@ -42,6 +45,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   const [listError, setListError] = useState('');
   const [hiddenDemo, setHiddenDemo] = useState<string[]>([]);
   const [selected, setSelected] = useState<NvrTimelineSegment | null>(null);
+  const playingDate = useRef('');
   const [playError, setPlayError] = useState('');
   const [actionTip, setActionTip] = useState<string | null>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -94,7 +98,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       if (!request.signal.aborted) { setResult(null); setListError(e instanceof Error ? e.message : '读取录像列表失败'); }
     });
     return () => request.abort();
-  }, [query, revision, selectedCameraId, selectedDate, pageSize, page, hour, minute, hiddenDemo, runtimeCtx, executionMode]);
+  }, [query, revision, selectedCameraId, selectedDate, pageSize, page, hour, minute, hiddenDemo, runtimeCtx, executionMode,
+    missingCleanup?.job?.id, missingCleanup?.job?.status]);
 
   useEffect(() => {
     setActionTip(null); setDownloadNotice(null);
@@ -236,19 +241,36 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     </section>
     {actionTip && <p role="status" className="hg-field-hint">{actionTip}</p>}
     <section className="hg-dm-panel">
-      <h3 className="hg-dm-panel-title">当日原始录像</h3>
+      <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">当日原始录像</h3>
+        <BulkDeleteRecordings key={camera} cameraId={selectedCameraId} filter={filter} missingCleanup={missingCleanup}
+          ctx={runtimeCtx} demo={executionMode === 'demo'} hiddenDemo={hiddenDemo}
+          onDeleted={(range, count, ids) => {
+            const date = filterDate(range);
+            if (selected && playingDate.current === date) {
+              const time = clock(selected.startTime);
+              if ((!range.useHour || time.slice(0, 2) === pad(range.hour))
+                && (!range.useMinute || time.slice(3, 5) === pad(range.minute))) {
+                setSelected(null); setPlayError('');
+              }
+            }
+            if (ids.length) setHiddenDemo(prev => [...prev, ...ids.map(id => date + '/' + id)]);
+            setResult(null); refresh(n => n + 1); setActionTip(`已删除 ${count} 条录像记录。`);
+          }} /></div>
       <RecordingFilters value={filter} onChange={next => { setPage(1); setFilter(next); }} />
       {listError ? <p role="alert" className="hg-nvr-banner is-error">{listError}
         <button className="hg-btn hg-btn-sm" onClick={() => refresh(n => n + 1)}>重试</button></p>
         : !listing ? <p className="hg-field-hint">{selectedCameraId ? '正在读取录像…' : '暂无摄像机'}</p>
-        : !listing.segments.length ? <p className="hg-field-hint">所选时段没有录像。</p> : null}
+        : !listing.segments.length ? <div className="nvr-recordings-empty" role="status">
+          <HyperGlassIcon name="camera-video" size={52} />
+          <p>所选时段没有录像</p>
+        </div> : null}
       <div className="hg-nvr-segment-list">{listing?.segments.map(seg =>
         <div key={seg.id} className={'hg-nvr-segment-row' + (selected?.id === seg.id ? ' is-active' : '')}>
           <div className="hg-nvr-segment-meta hg-tabular"><strong>{clock(seg.startTime)} – {clock(seg.endTime)}</strong>
             <span className="hg-field-hint">{seg.displayName} · {formatDurationHms(seg.durationSec)} · {seg.videoCodec.toUpperCase()}
               {' · '}{seg.audioKnown === false ? '音轨待确认' : formatAudioCodecLabel(seg.audioCodec)} · {formatStorageCapacity(seg.fileSize)}</span></div>
           <div className="hg-nvr-controls-group">
-            <button className="hg-btn hg-btn-sm" onClick={() => { setPlayError(''); setSelected({ ...seg }); }}>播放</button>
+            <button className="hg-btn hg-btn-sm" onClick={() => { playingDate.current = selectedDate; setPlayError(''); setSelected({ ...seg }); }}>播放</button>
             <button className="hg-btn hg-btn-sm" disabled={preparingDownloadId !== null}
               data-testid={`nvr-download-seg-${seg.id}`} onClick={() => handleClickSegmentDownload(seg)}>
               <HyperGlassIcon name="download-install" size={14} />{preparingDownloadId === seg.id ? '准备中…' : '下载'}</button>

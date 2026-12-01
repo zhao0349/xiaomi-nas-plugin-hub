@@ -10,6 +10,7 @@ import {
   type NvrStorageState,
 } from '../../lib/nvrState';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+import { NvrTimeZonePicker } from './NvrTimeZonePicker';
 
 export interface NvrStorageEngineViewProps {
   state: NvrStatePayload;
@@ -38,6 +39,10 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const [diskThreshold, setDiskThreshold] = useState<string>(() =>
     String(state.storage.diskThresholdPercent || 85),
   );
+  const savedSeconds = state.storage.segmentSeconds ?? 30;
+  const savedZone = state.storage.deviceTimeZone || state.deviceTimeZone || '';
+  const [segmentSeconds, setSegmentSeconds] = useState(String(savedSeconds));
+  const [deviceTimeZone, setDeviceTimeZone] = useState(savedZone);
   const [savingStorage, setSavingStorage] = useState(false);
   const [engineBusy, setEngineBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
@@ -46,6 +51,8 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
     setRetentionDays(String(state.storage.retentionDays || 30));
     setDiskThreshold(String(state.storage.diskThresholdPercent || 85));
   }, [state.storage.retentionDays, state.storage.diskThresholdPercent]);
+  useEffect(() => { setSegmentSeconds(String(savedSeconds)); }, [savedSeconds]);
+  useEffect(() => { setDeviceTimeZone(savedZone); }, [savedZone]);
 
   const poolTotal = state.storage.poolTotalBytes ?? 0;
   const poolFree = state.storage.poolFreeBytes ?? 0;
@@ -59,6 +66,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
     const dir = selectedRecordingDir.trim();
     const ret = Number(retentionDays);
     const thr = Number(diskThreshold);
+    const seconds = Number(segmentSeconds);
     if (!dir) {
       setFeedback({ tone: 'error', text: '请先选择专用录像目录' });
       return;
@@ -71,17 +79,15 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
       setFeedback({ tone: 'error', text: '磁盘清理阈值需为 50 至 99 之间的整数' });
       return;
     }
+    if (!Number.isInteger(seconds) || seconds < 30 || seconds > 600) {
+      setFeedback({ tone: 'error', text: '原片目标时长须为 30 到 600 之间的整数秒' });
+      return;
+    }
+    if (!deviceTimeZone) { setFeedback({ tone: 'error', text: '请选择录像时区' }); return; }
+    const config = { recordingDir: dir, retentionDays: ret, diskThresholdPercent: thr, segmentSeconds: seconds, deviceTimeZone };
     if (executionMode === 'demo') {
-      onDemoUpdateState((prev) => ({
-        ...prev,
-        storage: {
-          ...prev.storage,
-          recordingDir: dir,
-          retentionDays: ret,
-          diskThresholdPercent: thr,
-        },
-        engine: { ...prev.engine, storageConfigured: true },
-      }));
+      try { onStorageSaved({ ...state.storage, ...config }); }
+      catch { setFeedback({ tone: 'error', text: '无法将演示设置保存到此浏览器' }); return; }
       setFeedback({ tone: 'ok', text: '演示沙箱：存储策略已更新' });
       return;
     }
@@ -94,11 +100,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
       const res = await workbenchApiPost<{ storage?: NvrStorageState }>(
         runtimeCtx,
         '/api/storage/config',
-        {
-          recordingDir: dir,
-          retentionDays: ret,
-          diskThresholdPercent: thr,
-        },
+        config,
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.storage) {
@@ -185,7 +187,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
       ) : null}
 
       <div className="hg-wb-grid-2">
-        <form className="hg-dm-panel" onSubmit={(e) => void handleSaveStorage(e)}>
+        <form className="hg-dm-panel" noValidate onSubmit={(e) => void handleSaveStorage(e)}>
           <div className="hg-dm-panel-head">
             <div className="hg-dm-panel-title-wrap">
               <span className="hg-dm-section-icon">
@@ -256,6 +258,14 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               </div>
             </div>
 
+            <div className="hg-wb-grid-2">
+              <div>
+                <label className="hg-field-label" htmlFor="nvr-segment-seconds">原片目标时长（30–600 秒）</label>
+                <input id="nvr-segment-seconds" className="hg-text-input hg-tabular" type="number" inputMode="numeric"
+                  min={30} max={600} step={1} value={segmentSeconds} onChange={e => setSegmentSeconds(e.target.value)} />
+              </div>
+              <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} demo={executionMode === 'demo'} ctx={runtimeCtx} />
+            </div>
             {poolTotal > 0 ? (
               <div>
                 <p className="hg-field-hint hg-tabular">

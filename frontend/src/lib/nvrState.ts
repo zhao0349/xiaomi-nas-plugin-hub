@@ -902,6 +902,7 @@ export function buildProbeCameraRequestBody(
 
 export function createDemoNvrState(): NvrStatePayload {
   return {
+    deviceTimeZone: 'Asia/Shanghai',
     engine: {
       status: 'running',
       pid: 24810,
@@ -917,6 +918,8 @@ export function createDemoNvrState(): NvrStatePayload {
     },
     storage: {
       recordingDir: '/nas/pool0/u10001/data/CameraRecordings',
+      deviceTimeZone: 'Asia/Shanghai',
+      segmentSeconds: 30,
       poolRoot: '/nas/pool0/u10001/data',
       poolReady: true,
       poolTotalBytes: 15 * 1024 * 1024 * 1024 * 1024,

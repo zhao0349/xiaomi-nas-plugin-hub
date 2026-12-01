@@ -1,0 +1,5 @@
+.nvr-zone-trigger { width: 100%; justify-content: space-between; text-align: start; overflow-wrap: anywhere; }
+.nvr-zone-trigger svg { flex: none; }
+.nvr-zone-picker { display: grid; gap: 6px; margin-top: 6px; }
+.nvr-zone-list { position: relative; max-height: min(224px, 36vh); overflow-y: auto; overscroll-behavior: contain; }
+.nvr-zone-list .hg-picker-option { width: 100%; min-height: 36px; padding-inline: 10px; text-align: start; }

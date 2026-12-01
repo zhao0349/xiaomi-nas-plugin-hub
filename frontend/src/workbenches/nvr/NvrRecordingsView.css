@@ -6,6 +6,17 @@
 .nvr-recordings-root .hg-nvr-segment-row { overflow: visible; }
 .nvr-recordings-root .hg-nvr-segment-meta { min-width: 0; overflow-wrap: anywhere; }
 .nvr-recordings-root .hg-nvr-segment-list { overflow: visible; }
+.nvr-recordings-empty {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: clamp(24px, 5vh, 44px) 12px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+.nvr-recordings-empty svg { color: var(--text-muted); }
+.nvr-recordings-empty p { margin: 0; font-size: 16px; font-weight: 600; }
 .nvr-page-options { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; margin-block: 14px; }
 .nvr-forget { position: relative; }
 .nvr-forget-card { position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 6; width: min(256px, 72vw); padding: 14px; background: var(--surface-glass-1-fallback); color: var(--text-primary); box-shadow: 0 6px 28px #0003; }
@@ -27,3 +38,9 @@
   .nvr-page-nav { gap: 2px; }
   .nvr-page-nav > .hg-btn { min-width: 26px; }
 }
+.nvr-bulk-overlay { position: fixed; inset: 0; pointer-events: none; z-index: 190; }
+.nvr-bulk-overlay > .hg-modal-backdrop { position: absolute; inset: auto; left: var(--nvr-overlay-x); top: var(--nvr-overlay-y); width: var(--nvr-overlay-width); height: var(--nvr-overlay-height); box-sizing: border-box; pointer-events: auto; }
+.nvr-bulk-overlay .hg-modal-dialog { max-height: 100%; }
+.nvr-missing-action { position: relative; margin-inline-end: auto; }
+.nvr-missing-warning { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 2; width: min(292px, calc(var(--nvr-overlay-width) - 80px)); max-height: calc(var(--nvr-overlay-height) - 100px); overflow-y: auto; box-sizing: border-box; gap: 8px; padding: 12px; }
+.nvr-missing-warning p { margin: 0; }
