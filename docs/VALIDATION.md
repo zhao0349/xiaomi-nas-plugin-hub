@@ -5,9 +5,30 @@
 ## 1. 当前验证基线
 
 ### 自动化离线与 CI 门禁
-每次推送检查本次推送的差异，PR 检查相对目标分支的完整差异。若改动仅涉及仓库根目录或 `docs/` 下的 Markdown、插件的 `DESIGN.md` / `SECURITY.md`、PR 模板或 `docs/evidence/` 下的 JSON / JSONL 验收记录，CI 只运行差异空白检查、Markdown 相对链接检查和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）。
 
-其余改动运行完整 CI，Linux 和 Windows 作业并行。Linux 运行 Python 单元与集成测试（`python3 -X utf8 -m unittest discover -s tests -v`）、前端类型检查与生产构建（`npm run typecheck && npm run test:unit && npm run build` 及 `tests/test_frontend_build_gate.py`）、四环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）、离线目录签名构建与隐私扫描（`scripts/verify_release.py`）、安装恢复与 root/`www-data` Unix Socket 隔离测试。Windows 构建并验签独立伴侣 `.exe`，随后执行端到端测试（`scripts/e2e_pcbackup_windows_exe.py`）。工作流见 [`ci.yml`](../.github/workflows/ci.yml)。
+`CI` 在 PR、新提交合入 `main` 和手动 `workflow_dispatch` 时运行。PR 接受所有目标分支，以支持叠加 PR；功能分支的普通 `push` 不再重复触发整套检查。PR 检查相对目标分支 merge-base 的完整差异，并继续检出 GitHub 默认的 PR 合并结果；`main` 检查本次推送差异。手动完整检查用于主动预检和发行前复核，不能替代 PR 的必需检查。
+
+若改动仅涉及仓库根目录或 `docs/` 下的 Markdown、插件的 `DESIGN.md` / `SECURITY.md`、PR 模板或 `docs/evidence/` 下的 JSON / JSONL 验收记录，PR 和 `main` 只运行差异空白检查、Markdown 相对链接检查和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）。其余改动的验证范围如下：
+
+| 触发与变更范围 | Linux 综合验证 | Windows 伴侣构建与 `.exe` E2E |
+| --- | --- | --- |
+| PR，仅修改下述已审查 Docker 独立路径及文档 | 完整运行 | 跳过 |
+| PR，涉及其他代码、公共模块、构建依赖、工作流或未知路径 | 完整运行 | 完整运行 |
+| `main` 的非文档变更 | 完整运行 | 完整运行 |
+| 手动 `workflow_dispatch`，无论变更范围 | 完整运行 | 完整运行 |
+| 无法可靠确定变更范围 | 完整运行 | 完整运行 |
+
+Windows 豁免仅包括 `adapters/dockerctl/**`、`hub/services/dockerctl_service.py`、`frontend/src/lib/dockerOperationState.ts`、`frontend/src/lib/operationState.test.ts`、`frontend/src/workbenches/DockerWorkbench.tsx`、`tests/test_dockerctl_backend.py` 和 `tests/test_hub_server.py`。这些路径已对照 Windows 测试、构建脚本和夹具检查；`test_hub_server.py` 由 Linux 全量测试运行，未被当前 Windows 测试链导入。其他路径默认运行 Windows，尤其包括 `companion/**`、Hub 公共模块、`pcbackup_service.py`、`cloudsync_service.py`、共享测试夹具、构建脚本和依赖锁定文件。引入新的共享依赖时，应同步复核豁免范围。差异使用 `--no-renames`，跨范围移动文件时新旧路径均参与判断。
+
+Linux 运行 Python 单元与集成测试（`python3 -X utf8 -m unittest discover -s tests -v`）、前端类型检查与生产构建（`npm run typecheck && npm run test:unit && npm run build` 及 `tests/test_frontend_build_gate.py`）、四环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）、离线目录签名构建与隐私扫描（`scripts/verify_release.py`）、安装恢复与 root/`www-data` Unix Socket 隔离测试，以及已安装并恢复后的 PC 备份闭环。Windows 构建并验签独立伴侣 `.exe`，随后执行端到端测试（`scripts/e2e_pcbackup_windows_exe.py`）。需要两个平台时，作业仍并行。工作流见 [`ci.yml`](../.github/workflows/ci.yml)。
+
+同一 PR 的新运行会取消旧运行；`main` 和手动检查使用独立并发组，不互相取消。两个必需检查继续使用 `Unit Tests, Link Check & Offline Catalog E2E` 和 `Windows Companion PyInstaller Build & .exe E2E` 原名。分类失败会明确报错；耗时步骤在成功且未取消时执行，末尾短检查拒绝取消或最后 E2E 未成功的结果。仅在范围判断明确允许时跳过整项验证。以后启用 merge queue，须同时添加 `merge_group` 触发并保持完整验证。
+
+npm 下载缓存由 `package-lock.json` 定位，Windows pip 下载缓存由 `companion/pcbackup/requirements-build.txt` 定位；命中缓存后仍执行正常依赖安装、测试、干净打包、验签和真实 `.exe` E2E。Dependabot 的 Windows 构建依赖更新始终运行 Windows，自动合并仍等待同一 PR head 的 `CI` 成功。
+
+### 正式发行前的验证边界
+
+当前 CI 的 Windows 产物使用临时测试密钥，Linux 离线目录检查允许缺少部分外部组件；这些结果不能直接当作正式发行包验收。正式发行应在待发行 SHA 上完成 Linux 与 Windows 的完整验证，并对包含所需组件的最终产物执行正式签名、完整性和安装后业务验证；不得用其他提交的绿色结果或缓存旧包代替。现有 RP05、Windows 桌面与真实外部服务的实机验收要求继续按下文执行。
 
 ### RP05 真机验证基线（固件 `1.0.9.464`，2026-11-28）
 实测使用的 Windows 官方客户端版本为 `1.0.9.212`。Hub `1b7f1ba` 上复测了官方应用状态；`devicemanager` `1.0.0-hub.7` 观测了断电与复电采样，`1.0.0-hub.9` 观测了 Windows 同窗断电倒计时；其余 7 款插件基于 [`4a0a2ee`](https://github.com/zhao0349/xiaomi-nas-plugin-hub/commit/4a0a2ee65fa6c8478853ea05be5ad17ba4ca0465) 构建的签名包实测（部分项目沿用 `33a156b` 同包）：
@@ -100,3 +121,4 @@
 2. **用户操作入口、路径与最终可观察结果**：说明用户从哪个界面或命令进入、执行了什么动作、在页面或 NAS 磁盘上观察到何种真实结果。
 3. **Mock、跳过与绕过范围**：逐项标明离线或脚本中替代、跳过了哪些真实环境依赖。
 4. **运行前置依赖与未闭环项**：仍依赖什么前置服务/硬件/账号，或还有哪部分真机/OTA 场景待验（无则写“无”）。
+

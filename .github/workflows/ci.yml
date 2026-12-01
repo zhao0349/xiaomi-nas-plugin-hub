@@ -2,19 +2,27 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
-  pull_request:
-    branches: ["**"]
+    branches: [main]
+  # Keep all PR target branches, including stacked feature branches.
+  pull_request: {}
+  workflow_dispatch: {}
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
     name: Classify changes and check documentation
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      windows_needed: ${{ steps.windows_scope.outputs.windows_needed }}
+      force_full: ${{ steps.windows_scope.outputs.force_full }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -54,6 +62,59 @@ jobs:
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Decide whether Windows validation is required
+        id: windows_scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          event = os.environ["EVENT_NAME"]
+          docs_only = os.environ.get("DOCS_ONLY") == "true"
+          force_full = (
+              event in {"workflow_dispatch", "merge_group"}
+              or os.environ["REF_NAME"].startswith("refs/tags/")
+          )
+          path_file = Path(os.environ["RUNNER_TEMP"]) / "non-doc-paths"
+
+          # Audited against the Windows tests, packaging scripts and fixtures.
+          # All other paths, including shared Hub code and dependencies, run Windows.
+          independent_files = {
+              "hub/services/dockerctl_service.py",
+              "frontend/src/lib/dockerOperationState.ts",
+              "frontend/src/lib/operationState.test.ts",
+              "frontend/src/workbenches/DockerWorkbench.tsx",
+              "tests/test_dockerctl_backend.py",
+              "tests/test_hub_server.py",
+          }
+          if force_full:
+              needed = True
+          elif docs_only:
+              needed = False
+          elif event != "pull_request" or not path_file.is_file():
+              needed = True
+          else:
+              paths = [
+                  os.fsdecode(path)
+                  for path in path_file.read_bytes().split(b"\0")
+                  if path
+              ]
+              needed = not paths or any(
+                  path not in independent_files
+                  and not path.startswith("adapters/dockerctl/")
+                  for path in paths
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"windows_needed={str(needed).lower()}\n")
+              output.write(f"force_full={str(force_full).lower()}\n")
+          print(f"Windows required: {needed}; force full: {force_full}")
+          PY
+
       - name: Validate Markdown links
         run: |
           python3 - <<'PY'
@@ -84,29 +145,63 @@ jobs:
   verify:
     name: Unit Tests, Link Check & Offline Catalog E2E
     needs: changes
-    # This required check must also report failures of the lightweight checks.
-    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')
+    # Keep the required result alive; cancellable steps and the final gate
+    # prevent interrupted or incomplete validation from reporting success.
+    if: >-
+      ${{
+        always() &&
+        (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.force_full == 'true' ||
+          needs.changes.outputs.docs_only != 'true'
+        )
+      }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Require successful change and documentation checks
-        if: needs.changes.result != 'success'
-        run: exit 1
+        if: ${{ always() }}
+        shell: python
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CANCELLED: ${{ cancelled() }}
+        run: |
+          import os
+          if os.environ["CHANGES_RESULT"] != "success" or os.environ["RUN_CANCELLED"] != "false":
+              raise SystemExit("Change checks failed or the run was cancelled.")
 
       - name: Checkout repository
+        if: ${{ success() && !cancelled() }}
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: ${{ success() && !cancelled() }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install build-time PNG verification dependency
+        if: ${{ success() && !cancelled() }}
         run: python3 -m pip install Pillow
 
+      - name: Set up Node and npm cache
+        if: ${{ success() && !cancelled() }}
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install frontend dependencies
+        if: ${{ success() && !cancelled() }}
+        run: npm ci --no-audit --no-fund
+
       - name: Run unit tests
+        if: ${{ success() && !cancelled() }}
         run: python3 -X utf8 -m unittest discover -s tests -v
 
       - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
+        if: ${{ success() && !cancelled() }}
         run: |
           if ! fc-list :lang=zh | grep -q .; then
             sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
@@ -119,7 +214,7 @@ jobs:
             --strict
 
       - name: Upload UI smoke walkthrough & accessibility evidence
-        if: always() && needs.changes.result == 'success'
+        if: ${{ !cancelled() && needs.changes.result == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: ui-smoke-walkthrough-evidence
@@ -128,9 +223,12 @@ jobs:
           if-no-files-found: ignore
 
       - name: Verify root-to-www-data Unix socket proxy group isolation
+        if: ${{ success() && !cancelled() }}
         run: sudo "$(which python3)" -X utf8 -m unittest discover -s tests -k unix_socket -v
 
       - name: Offline Catalog Build & E2E Install/Restore/Uninstall
+        if: ${{ success() && !cancelled() }}
+        id: required_e2e
         run: |
           WORK_DIR="${RUNNER_TEMP}/hub-e2e"
           mkdir -p "${WORK_DIR}"
@@ -231,31 +329,75 @@ jobs:
               "$2" -B "$3" --nas-root "$1" --companion "$PWD/companion.pyz" --lan-password-file "$PWD/lan-password"
           ' sh "${NAS_ROOT}" "$(command -v python3)" "${GITHUB_WORKSPACE}/scripts/e2e_installed_pcbackup.py"
 
+      - name: Require completed validation
+        if: ${{ always() }}
+        shell: python
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CANCELLED: ${{ cancelled() }}
+          E2E_RESULT: ${{ steps.required_e2e.conclusion }}
+        run: |
+          import os
+          complete = (
+              os.environ["CHANGES_RESULT"] == "success"
+              and os.environ["RUN_CANCELLED"] == "false"
+              and os.environ["E2E_RESULT"] == "success"
+          )
+          if not complete:
+              raise SystemExit("Required validation did not complete successfully.")
+
   windows-companion-e2e:
     name: Windows Companion PyInstaller Build & .exe E2E
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: >-
+      ${{
+        always() &&
+        (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.force_full == 'true' ||
+          needs.changes.outputs.windows_needed != 'false'
+        )
+      }}
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
+      - name: Require successful change and documentation checks
+        if: ${{ always() }}
+        shell: python
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CANCELLED: ${{ cancelled() }}
+        run: |
+          import os
+          if os.environ["CHANGES_RESULT"] != "success" or os.environ["RUN_CANCELLED"] != "false":
+              raise SystemExit("Change checks failed or the run was cancelled.")
+
       - name: Checkout repository
+        if: ${{ success() && !cancelled() }}
         uses: actions/checkout@v4
 
       - name: Set up Python 3.12
+        if: ${{ success() && !cancelled() }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: companion/pcbackup/requirements-build.txt
 
       - name: Install pinned Windows companion build dependencies
+        if: ${{ success() && !cancelled() }}
         run: |
           python -m venv "${{ runner.temp }}/companion-venv"
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install --upgrade pip
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install -r companion/pcbackup/requirements-build.txt
 
       - name: Run companion unit and live TLS E2E tests on Windows
+        if: ${{ success() && !cancelled() }}
         run: |
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
 
       - name: Build and sign Windows x64 PyInstaller --onedir portable ZIP (CI ephemeral test key)
+        if: ${{ success() && !cancelled() }}
         run: |
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/build_pcbackup_companion.py `
             --signing-key "${{ runner.temp }}/ci-keys/companion-ci-test.pem" `
@@ -264,18 +406,21 @@ jobs:
             --output "${{ runner.temp }}/companion-dist"
 
       - name: Verify signed companion release manifest and ZIP integrity
+        if: ${{ success() && !cancelled() }}
         run: |
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/verify_pcbackup_companion.py `
             --release-dir "${{ runner.temp }}/companion-dist"
 
       - name: Run real standalone .exe E2E against live TLS NAS
+        if: ${{ success() && !cancelled() }}
+        id: required_e2e
         run: |
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/e2e_pcbackup_windows_exe.py `
             --release-dir "${{ runner.temp }}/companion-dist" `
             --report-out "${{ runner.temp }}/companion-e2e-report.json"
 
       - name: Upload Windows companion artifact and E2E report
-        if: always()
+        if: ${{ !cancelled() && needs.changes.result == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: windows-pcbackup-companion-e2e
@@ -284,3 +429,20 @@ jobs:
             ${{ runner.temp }}/companion-e2e-report.json
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Require completed validation
+        if: ${{ always() }}
+        shell: python
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CANCELLED: ${{ cancelled() }}
+          E2E_RESULT: ${{ steps.required_e2e.conclusion }}
+        run: |
+          import os
+          complete = (
+              os.environ["CHANGES_RESULT"] == "success"
+              and os.environ["RUN_CANCELLED"] == "false"
+              and os.environ["E2E_RESULT"] == "success"
+          )
+          if not complete:
+              raise SystemExit("Required validation did not complete successfully.")
