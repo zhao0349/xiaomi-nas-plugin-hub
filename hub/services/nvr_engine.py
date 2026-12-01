@@ -27,6 +27,7 @@ from hub.security import (
     DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json,
     ensure_private_dir, read_private_json, resolve_data_owner_identity,
 )
+from .nvr_recording_rules import changed_rules, native_schedule
 
 
 ENGINE_HOST = "127.0.0.1"
@@ -315,12 +316,17 @@ class ManagedNvrEngine:
     def api_headers(self):
         return {"Authorization": "Bearer " + self.secrets["key"]}
 
-    def api_json(self, path):
+    def api_json(self, path, *, update=None):
         if not path.startswith("/api/") or "\r" in path or "\n" in path:
             raise _invalid("无效的引擎 API 路径")
         conn = http.client.HTTPConnection(ENGINE_HOST, ENGINE_PORT, timeout=3)
         try:
-            conn.request("GET", path, headers=self.api_headers())
+            headers = self.api_headers()
+            if update is None:
+                conn.request("GET", path, headers=headers)
+            else:
+                headers["Content-Type"] = "application/json"
+                conn.request("PUT", path, body=json.dumps(update).encode(), headers=headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise SecurityBoundaryError("ENGINE_API_FAILED", f"引擎返回 HTTP {response.status}", 502)
@@ -347,7 +353,8 @@ class ManagedNvrEngine:
                   ("id", "name", "enabled", "recordingEnabled", "audioEnabled", "probed")}
         result.update(archiveChannel=row.get("archiveChannel"),
                       archiveDirectory=row.get("archiveDirectory"),
-                      archiveLayoutAvailable=self.archive_layout_available)
+                      archiveLayoutAvailable=self.archive_layout_available,
+                      recordingRules=copy.deepcopy(row.get("recordingRules", [])))
         for key in ("main", "sub"):
             result[key + "UrlMasked"] = _masked(streams[key])
             result["has" + key.title() + "Credentials"] = bool(streams[key].get("username"))
@@ -460,12 +467,14 @@ class ManagedNvrEngine:
                 "sub_stream_url": _connect_url(streams["sub"], userinfo=True) if streams["sub"] else "",
                 "audio_enabled": row["audioEnabled"], "audio_in_recordings": row["audioEnabled"],
                 "recording_enabled": row["recordingEnabled"], "recording_mode": "continuous",
+                **({"recording_schedule": native_schedule(row["recordingRules"])} if row.get("recordingRules") else {}),
                 "segment_duration": f"{self.config['segmentSeconds']}s",
                 **({"archive_directory": row["archiveDirectory"],
                     "archive_directories": row["archiveDirectories"],
                     "wall_clock_segments": True} if self.archive_layout_available else {}),
             })
         return {
+            "timezone": self.config["deviceTimeZone"],
             "server": {"listen": f"{ENGINE_HOST}:{ENGINE_PORT}", "rtsp": {"enabled": False},
                        "discovery": {"mdns": {"enabled": False}, "udp": {"enabled": False}}},
             "storage": {"root_dir": str(root), "db_path": str(self.child_state / self.database_path.name)},
@@ -701,17 +710,45 @@ class ManagedNvrEngine:
             self._persist(cfg, restart=changed)
             return {"camera": self.camera(camera_id)}
 
+    def change_recording_rule(self, payload, *, delete=False):
+        with self.lock:
+            row = self._row(payload.get("cameraId"))
+            previous = row.get("recordingRules", [])
+            updated = changed_rules(previous, payload, delete)
+            cfg = copy.deepcopy(self.config)
+            cfg["cameras"][row["id"]]["recordingRules"] = updated
+            self._persist_camera_update(row, cfg, {"recording_schedule": native_schedule(previous)},
+                                        {"recording_schedule": native_schedule(updated)})
+            return {"camera": self.camera(row["id"])}
+
+    def _persist_camera_update(self, row, cfg, previous, updated):
+        apply_live = previous != updated and self._alive() and row["enabled"] and row.get("encoding")
+        path = "/api/cameras/" + quote(row["id"], safe="")
+        if apply_live:
+            self.api_json(path, update=updated)
+        try:
+            self._persist(cfg, restart=False)
+        except OSError:
+            if apply_live:
+                self.api_json(path, update=previous)
+            raise
+
     def toggle_camera(self, payload):
         with self.lock:
-            row = dict(self._row(payload.get("id")))
+            old = self._row(payload.get("id"))
+            row = dict(old)
             if not {"recordingEnabled", "audioEnabled"}.intersection(payload):
                 raise _invalid("请选择需要更改的开关")
-            for key in ("recordingEnabled", "audioEnabled"):
+            previous, updated = {}, {}
+            for key, fields in (("recordingEnabled", ("recording_enabled",)),
+                                ("audioEnabled", ("audio_enabled", "audio_in_recordings"))):
                 if key in payload:
                     row[key] = _bool(payload[key])
+                    previous.update(dict.fromkeys(fields, old[key]))
+                    updated.update(dict.fromkeys(fields, row[key]))
             cfg = copy.deepcopy(self.config)
             cfg["cameras"][row["id"]] = row
-            self._persist(cfg, restart=True)
+            self._persist_camera_update(old, cfg, previous, updated)
             return {"camera": self.camera(row["id"])}
 
     def delete_camera(self, payload):

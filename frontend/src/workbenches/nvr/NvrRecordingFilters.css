@@ -66,12 +66,16 @@
   clip-path: inset(50%);
 }
 
-.nvr-wheel-frame { position: relative; padding: 10px 16px; }
+.nvr-wheel-frame {
+  --nvr-wheel-height: clamp(40px, calc(var(--nvr-overlay-height) - 74px - env(safe-area-inset-bottom, 12px)), 200px);
+  position: relative;
+  padding: 10px 16px;
+}
 .nvr-number-wheel {
   position: relative;
   box-sizing: border-box;
-  height: 200px;
-  padding-block: 80px;
+  height: var(--nvr-wheel-height);
+  padding-block: calc((var(--nvr-wheel-height) - 40px) / 2);
   overflow-y: auto;
   overscroll-behavior: contain;
   scroll-snap-type: y mandatory;

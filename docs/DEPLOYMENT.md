@@ -25,7 +25,7 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 - **离线构建与测试**：如果构建机无法联网拉取 `rclone`，正式构建可通过 `--rclone-bin <path>` 传入预先核对过 SHA-256 的 Linux ARM64 `rclone` 可执行文件；若仅用于离线测试或 CI，可加 `--allow-missing-rclone` 跳过该文件（产出的 WebDAV 包仅供测试，不能作正式分发）。
 - **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制内置在插件的 `bin/rclone`，许可与源码声明文件随包置于插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
 
-NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py) 从固定官方源码与仓内补丁构建 `v0.15.0-hub.3`，要求精确 Go 1.26.2；编译结果必须匹配发行清单中的 SHA-256，也可复用已核对摘要的构建缓存。完整命令和源码范围见[引擎重建说明](../adapters/nvr/patches/README.md)。使用预先构建的 Linux ARM64 成品时传入 `--mibee-nvr-bin <path>`，仍会校验同一摘要；未修改的官方发行二进制不满足当前 pin。
+NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py) 从固定官方源码与仓内补丁构建 `v0.15.0-hub.4`，要求精确 Go 1.26.2；编译结果必须匹配发行清单中的 SHA-256，也可复用已核对摘要的构建缓存。完整命令和源码范围见[引擎重建说明](../adapters/nvr/patches/README.md)。使用预先构建的 Linux ARM64 成品时传入 `--mibee-nvr-bin <path>`，仍会校验同一摘要；未修改的官方发行二进制不满足当前 pin。
 
 包内包含引擎构建能力记录、源补丁、重建脚本和[引擎声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)，正式验签同时检查对应关系。引擎运行管理 API 与录制进程，工作台使用插件自带前端；管理器为标记的源码构建显式设置 `NVR_ALLOW_EMPTY_UI=1`，不依赖上游 Web UI。离线契约测试可在构建与验签时传入 `--allow-missing-mibee-nvr`，现有 CI 的离线目录验证继续使用该选项；其产物不构成完整 NVR 发行包。
 

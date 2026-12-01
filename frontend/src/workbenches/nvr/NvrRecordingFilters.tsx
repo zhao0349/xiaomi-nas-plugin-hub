@@ -1,8 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from 'react';
 
 import { useNvrPickerPosition } from './useNvrPickerPosition';
-import { createPortal } from 'react-dom';
-import { resolvePickerPortalTarget } from '../../components/AdaptivePicker';
+import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../../lib/modalScrollLock';
@@ -141,20 +140,21 @@ interface NumberPickerProps {
 function MobileNumberPicker(props: NumberPickerProps) {
   const { label, value, min, max, disabled, onChange } = props;
   const id = useId();
-  const [open, setOpen] = useState(false);
+  const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
+  const open = surface !== null;
   const [pending, setPending] = useState(value);
   const wheel = useRef<HTMLDivElement>(null);
   const sheet = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const { restoreTriggerFocus } = useModalKeyboardFocus({ layerId: id, isOpen: open, dialogRef: sheet,
-    triggerRef: trigger, onCancel: () => setOpen(false) });
+    triggerRef: trigger, onCancel: () => setSurface(null) });
   useLayoutEffect(() => {
     if (open && wheel.current) wheel.current.scrollTop = (value - min) * 40;
   }, [open, min, value]);
   useEffect(() => {
     if (open) return acquireModalScrollLock(resolveScrollLockTarget(trigger.current));
   }, [open]);
-  function close() { setOpen(false); restoreTriggerFocus(); }
+  function close() { setSurface(null); restoreTriggerFocus(); }
   const modal = open && <div className="hg-picker-sheet-backdrop nvr-wheel-overlay" onClick={close}>
     <section ref={sheet} className="hg-picker-sheet nvr-wheel-sheet" role="dialog" aria-modal="true" aria-label={'选择' + label}
       onClick={e => e.stopPropagation()}>
@@ -178,23 +178,26 @@ function MobileNumberPicker(props: NumberPickerProps) {
       </div></div>
     </section>
   </div>;
-  const portal = modal && resolvePickerPortalTarget(trigger.current);
   return <>
     <button ref={trigger} type="button" className="hg-btn nvr-wheel-trigger hg-tabular" aria-label={label}
       aria-haspopup="dialog" aria-expanded={open} disabled={disabled}
-      onClick={() => { setPending(value); setOpen(true); }}>{pad(value)}</button>
-    {modal && (portal ? createPortal(modal, portal) : modal)}
+      onClick={e => { setPending(value); setSurface(nvrDialogSurface(e)); }}>{pad(value)}</button>
+    {surface && <NvrDialogLayer surface={surface} sheet>{modal}</NvrDialogLayer>}
   </>;
 }
 
-export function RecordingFilters({ value, onChange }: { value: RecordingFilter; onChange: (v: RecordingFilter) => void }) {
+export function useNvrNumberPicker() {
   const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth < 640);
   useEffect(() => {
     const update = () => setMobile(window.innerWidth < 640);
     window.addEventListener('resize', update);
     return () => window.removeEventListener('resize', update);
   }, []);
-  const NumberPicker = mobile ? MobileNumberPicker : DesktopNumberPicker;
+  return mobile ? MobileNumberPicker : DesktopNumberPicker;
+}
+
+export function RecordingFilters({ value, onChange }: { value: RecordingFilter; onChange: (v: RecordingFilter) => void }) {
+  const NumberPicker = useNvrNumberPicker();
   const limits: Record<Field, [number, number]> = { year: [1970, Math.max(new Date().getFullYear(), value.year)],
     month: [1, 12], day: [1, daysInMonth(value.year, value.month)], hour: [0, 23], minute: [0, 59] };
   return <div className="nvr-archive-filters">{fields.map(([field, label]) => {

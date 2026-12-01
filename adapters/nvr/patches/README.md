@@ -1,6 +1,6 @@
 # Managed MiBee source build
 
-The NVR adapter uses MiBee NVR `v0.15.0-hub.3`, built from the official source
+The NVR adapter uses MiBee NVR `v0.15.0-hub.4`, built from the official source
 commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
 The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
 code. The original upstream release binary does not contain these changes and

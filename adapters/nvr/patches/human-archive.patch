@@ -1,3 +1,32 @@
+diff --git a/internal/api/handlers_camera.go b/internal/api/handlers_camera.go
+index 62c1a5f..0045af8 100644
+--- a/internal/api/handlers_camera.go
++++ b/internal/api/handlers_camera.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/camera"
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/config"
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/model"
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/recorder"
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/storage"
+ 	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/transcoding"
+ 	"github.com/go-chi/chi/v5"
+@@ -190,6 +191,16 @@ func (h *Handler) handleListCameras(w http.ResponseWriter, r *http.Request) {
+ 				Group:       c.GroupName,
+ 				ImagingType: c.ImagingType,
+ 			}
++			if h.camMgr != nil {
++				if writer, ok := h.camMgr.GetRecorder(c.ID).(interface {
++					RecordingStats() recorder.RecordingStats
++				}); ok {
++					summaries[i].IsRecording = c.Status == model.StatusRecording && writer.RecordingStats().Segmenting
++				}
++			}
++			if summaries[i].IsRecording {
++				etagHash = crc32.Update(etagHash, crc32.IEEETable, []byte{1})
++			}
+ 			if c.LastSeen != nil && !c.LastSeen.IsZero() {
+ 				ts := c.LastSeen.Format(time.RFC3339)
+ 				summaries[i].LastSeen = &ts
 diff --git a/internal/app/builders_core.go b/internal/app/builders_core.go
 index d805e07..7d8d818 100644
 --- a/internal/app/builders_core.go
@@ -15,6 +44,19 @@ index d805e07..7d8d818 100644
  	deps.store = store
  
  	// Step 3.5: Background storage migrator (idle-time, rate-limited; the
+diff --git a/internal/camera/crud.go b/internal/camera/crud.go
+index 5e0a148..33758a5 100644
+--- a/internal/camera/crud.go
++++ b/internal/camera/crud.go
+@@ -895,7 +895,7 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+ 		cm.startRecordingScheduleMonitor(context.Background(), cameraID)
+ 	} else {
+ 		cm.stopRecordingScheduleMonitor(cameraID)
+-		if scheduleCleared {
++		if scheduleCleared && !cm.applyRecordingWindow(cm.snapshotRecorder(cameraID), nil) {
+ 			if rec := cm.snapshotRecorder(cameraID); rec != nil && rec.Status() == model.StatusStopped {
+ 				logger.Info("recording schedule cleared, resuming recorder", "camera_id", cameraID)
+ 				if err := rec.Start(context.Background()); err != nil {
 diff --git a/internal/camera/recorder_builders.go b/internal/camera/recorder_builders.go
 index 80d035e..0a63800 100644
 --- a/internal/camera/recorder_builders.go
@@ -35,6 +77,49 @@ index 80d035e..0a63800 100644
  			Prealloc:          preallocParamsFromConfig(cm.cfg),
  			DB:                cm.db,
  			AudioEnabled:      cam.AudioEnabled,
+diff --git a/internal/camera/recorder_factory.go b/internal/camera/recorder_factory.go
+index 3c99563..db9b861 100644
+--- a/internal/camera/recorder_factory.go
++++ b/internal/camera/recorder_factory.go
+@@ -115,6 +115,7 @@ func (cm *CameraManager) startRecorderLocked(ctx context.Context, cam config.Cam
+ 	if rec == nil {
+ 		return fmt.Errorf("camera %q: protocol %q does not support recording", cam.ID, cam.Protocol)
+ 	}
++	cm.applyRecordingWindow(rec, cam.RecordingSchedule)
+ 	// Register the recorder in the snapshot before Start so concurrent readers
+ 	// (statusSnapshot, GetRecorder) observe it immediately.
+ 	cm.apply(func(s *snapshot) *snapshot {
+diff --git a/internal/camera/timelapse.go b/internal/camera/timelapse.go
+index c01f5df..a4d2cbf 100644
+--- a/internal/camera/timelapse.go
++++ b/internal/camera/timelapse.go
+@@ -367,7 +367,26 @@ func (cm *CameraManager) startDualModeTimelapseScheduleMonitorForCamera(
+ // recorder based on its recording_schedule config (e.g. daytime-only recording).
+ // This reuses the timelapse scheduler's IsScheduleActive for time-range evaluation.
+ // The monitor checks every minute and transitions the recorder state accordingly.
++// applyRecordingWindow lets RTSP video recorders gate segment writes while
++// their connection and StreamHub remain live outside recording hours.
++func (cm *CameraManager) applyRecordingWindow(rec model.Recorder, schedule *config.ScheduleConfig) bool {
++	dst, ok := rec.(interface{ SetRecordingWindow(func(time.Time) bool) })
++	if !ok {
++		return false
++	}
++	if schedule == nil || len(schedule.TimeRanges) == 0 {
++		dst.SetRecordingWindow(nil)
++	} else {
++		dst.SetRecordingWindow(func(at time.Time) bool { return cm.scheduler.ScheduleActiveAt(schedule, at) })
++	}
++	return true
++}
++
+ func (cm *CameraManager) startRecordingScheduleMonitor(ctx context.Context, cameraID string) {
++	if cm.applyRecordingWindow(cm.snapshotRecorder(cameraID), cm.recordingScheduleFor(cameraID)) {
++		cm.stopRecordingScheduleMonitor(cameraID)
++		return
++	}
+ 	cm.auxMu.Lock()
+ 	// Cancel any existing monitor for this camera.
+ 	if cancel, ok := cm.scheduleMonitors["rec-"+cameraID]; ok {
 diff --git a/internal/cleanup/cleanup.go b/internal/cleanup/cleanup.go
 index 8dfd48f..128c26f 100644
 --- a/internal/cleanup/cleanup.go
@@ -627,7 +712,7 @@ index 429e3d9..3b0d488 100644
  // patches the mdat size placeholder, and appends the moov. The only burst I/O
  // left is the (small) moov — media bytes went out incrementally during the
 diff --git a/internal/recorder/base.go b/internal/recorder/base.go
-index 66aa898..0d54ff1 100644
+index 66aa898..d6de02a 100644
 --- a/internal/recorder/base.go
 +++ b/internal/recorder/base.go
 @@ -57,14 +57,15 @@ import (
@@ -654,7 +739,17 @@ index 66aa898..0d54ff1 100644
  	// Prealloc carries the storage.prealloc_* knobs (#757). Zero value =
  	// documented defaults (enabled, 10%% headroom, 4MiB floor, 512MiB cap).
  	Prealloc PreallocParams
-@@ -353,10 +354,11 @@ type baseRecorder struct {
+@@ -318,6 +319,9 @@ func (f *frameBufPool) put(nb *naluFrameBuf) {
+ }
+ 
+ type baseRecorder struct {
++	// Immutable predicate swapped by authenticated camera updates. Live RTP
++	// fan-out happens before this disk-only gate; reconnects retain it.
++	recordingWindow atomic.Pointer[func(time.Time) bool]
+ 	// driver provides codec-specific behavior (NAL parsing, track creation).
+ 	driver codecDriver
+ 
+@@ -353,10 +357,11 @@ type baseRecorder struct {
  	audioTrackID int
  	// ambientFile is the raw G.711 sidecar handle (nil unless
  	// adaptive.ambient_audio+ambient_archive; guarded by mu like muxer).
@@ -670,7 +765,38 @@ index 66aa898..0d54ff1 100644
  	// frameCount is Tier-3-owned (writeFrames goroutine is the only writer)
  	// but RecordingStats reads it from HTTP goroutines, so it lives behind an
  	// atomic instead of the Tier-3 plain fields below (#1001).
-@@ -780,7 +782,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -450,6 +455,19 @@ type codecParams struct {
+ // partial updates; build the full triplet first, then Store.
+ // SetHub wires the StreamHub for frame fan-out (streamhub.HubHost); shared by
+ // every recorder embedding baseRecorder. HubSource stays leaf-specific.
++func (b *baseRecorder) SetRecordingWindow(active func(time.Time) bool) {
++	if active == nil {
++		b.recordingWindow.Store(nil)
++	} else {
++		b.recordingWindow.Store(&active)
++	}
++}
++
++func (b *baseRecorder) recordingWindowActive(at time.Time) bool {
++	active := b.recordingWindow.Load()
++	return active == nil || (*active)(at)
++}
++
+ func (b *baseRecorder) SetHub(hub *streamhub.StreamHub) { b.Hub = hub }
+ 
+ // ArmManualRecording opens (or extends) a timed forced-recording window
+@@ -691,6 +709,10 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 		// nil => recording enabled (default); pointer to false => live-only.
+ 		// (Reached AFTER parameter-set capture above, so live preview still has
+ 		// the codec params it needs.)
++		if !b.recordingWindowActive(pkt.at) {
++			b.closeCurrentSegment()
++			continue
++		}
+ 		if b.cfg.RecordEnabled != nil && !*b.cfg.RecordEnabled {
+ 			// Manual recording window (#660): an armed window overrides the
+ 			// live-only gate for its duration — segments are written, and the
+@@ -780,7 +802,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// crossed SegmentDur left the new segment waiting for the next IDR
  		// and dropped the rest of that GOP — up to a whole GOP of footage
  		// lost at every boundary (~1.8s per 30s segment at a 4s GOP).
@@ -679,7 +805,7 @@ index 66aa898..0d54ff1 100644
  			b.closeCurrentSegment()
  		}
  
-@@ -824,7 +826,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -824,7 +846,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  
  		// Step 10: Fallback rollover for a stream that sends no IDR for a
  		// further SegmentDur past the target, so segment length stays bounded.
@@ -688,7 +814,7 @@ index 66aa898..0d54ff1 100644
  			b.closeCurrentSegment()
  		}
  	}
-@@ -1008,7 +1010,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
+@@ -1008,7 +1030,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
  // codec-specific video track (and audio track if configured), and stores
  // the muxer + segment metadata. Returns false on failure.
  func (b *baseRecorder) createNewSegment(at time.Time) bool {
@@ -705,7 +831,7 @@ index 66aa898..0d54ff1 100644
  	if err != nil {
  		b.log.Error("failed to create segment",
  			"camera_id", b.cfg.CameraID, "error", err)
-@@ -1052,6 +1062,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
+@@ -1052,6 +1082,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
  	b.mu.Lock()
  	b.muxer = m
  	b.segStart = at
@@ -713,7 +839,7 @@ index 66aa898..0d54ff1 100644
  	b.audioTrackID = audioTrackID
  	b.ambientFile = b.openAmbientSidecar(finalPath)
  	b.mu.Unlock()
-@@ -1125,6 +1136,7 @@ func (b *baseRecorder) closeCurrentSegment() {
+@@ -1125,6 +1156,7 @@ func (b *baseRecorder) closeCurrentSegment() {
  		TempPath:     b.curTempPath,
  		FinalPath:    b.curFinalPath,
  		SegStart:     b.segStart,
@@ -797,6 +923,37 @@ index 0000000..7ed4f6c
 +	require.Empty(t, insertSegmentRow(slog.Default(), db, "cam-1", "archive.mp4", model.FormatH265, start, 450, 1000, end),
 +		"failed index insertion must not publish a successful recording ID")
 +}
+diff --git a/internal/recorder/rtsp_connect.go b/internal/recorder/rtsp_connect.go
+index f4b4896..4c75e48 100644
+--- a/internal/recorder/rtsp_connect.go
++++ b/internal/recorder/rtsp_connect.go
+@@ -324,7 +324,7 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+ 				aid := b.audioTrackID
+ 				start := b.segStart
+ 				b.mu.Unlock()
+-				if m != nil && aid > 0 && !b.audioSparse.Load() { // sparse drops disk audio; the track exists only when AudioInRecordings is on
++				if m != nil && aid > 0 && !b.audioSparse.Load() && b.recordingWindowActive(time.Now()) { // sparse drops disk audio; the track exists only when AudioInRecordings is on
+ 					pts := time.Since(start)
+ 					dur := 1024 * time.Second / time.Duration(audioForma.ClockRate())
+ 					if err := m.WriteAudioSample(aid, aacData, pts, dur); err != nil {
+@@ -358,7 +358,7 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+ 			aid := b.audioTrackID
+ 			start := b.segStart
+ 			b.mu.Unlock()
+-			if m != nil && aid > 0 && !b.audioSparse.Load() { // sparse drops disk audio; the track exists only when AudioInRecordings is on
++			if m != nil && aid > 0 && !b.audioSparse.Load() && b.recordingWindowActive(time.Now()) { // sparse drops disk audio; the track exists only when AudioInRecordings is on
+ 				pts := time.Since(start)
+ 				// g711SampleRate is read from the immutable audio snapshot
+ 				// (this callback runs on the RTP reader goroutine, concurrently
+@@ -390,7 +390,7 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+ 			aid := b.audioTrackID
+ 			start := b.segStart
+ 			b.mu.Unlock()
+-			if m != nil && aid > 0 && !b.audioSparse.Load() { // sparse drops disk audio; the track exists only when AudioInRecordings is on
++			if m != nil && aid > 0 && !b.audioSparse.Load() && b.recordingWindowActive(time.Now()) { // sparse drops disk audio; the track exists only when AudioInRecordings is on
+ 				pts := time.Since(start)
+ 				dur := 20 * time.Millisecond // nominal Opus frame; arrival time drives rotation
+ 				if err := m.WriteAudioSample(aid, au, pts, dur); err != nil {
 diff --git a/internal/recorder/segment_finalize.go b/internal/recorder/segment_finalize.go
 index 360c573..22ee778 100644
 --- a/internal/recorder/segment_finalize.go
@@ -1827,6 +1984,22 @@ index 6ef5a58..71fa716 100644
  	var toInsert []*model.Recording
  	for i := range cameraOrphans {
  		if !existing[cameraOrphans[i].FilePath] {
+diff --git a/internal/timelapse/scheduler.go b/internal/timelapse/scheduler.go
+index 90494fc..761b0d0 100644
+--- a/internal/timelapse/scheduler.go
++++ b/internal/timelapse/scheduler.go
+@@ -68,6 +68,11 @@ func (s *Scheduler) IsScheduleActive(schedule *config.ScheduleConfig) bool {
+ 	return schedule.ActiveAt(s.getNow())
+ }
+ 
++// ScheduleActiveAt evaluates captured packet times in the configured NAS zone.
++func (s *Scheduler) ScheduleActiveAt(schedule *config.ScheduleConfig, at time.Time) bool {
++	return schedule.ActiveAt(at.In(s.loc))
++}
++
+ // NextTransition returns the duration until the next schedule state change
+ // (recording ↔ not recording). Returns 0 when:
+ //   - The schedule is nil (always recording — no transitions).
 diff --git a/internal/vod/cache.go b/internal/vod/cache.go
 index e680439..809f8e7 100644
 --- a/internal/vod/cache.go

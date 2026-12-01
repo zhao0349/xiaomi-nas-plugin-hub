@@ -57,11 +57,20 @@ export interface NvrCameraProbed {
   error: string | null;
 }
 
+export interface NvrRecordingRule {
+  id: string;
+  name: string;
+  weekdays: number[];
+  start: string;
+  end: string;
+}
+
 export interface NvrCameraItem {
   id: string;
   name: string;
   enabled: boolean;
   recordingEnabled: boolean;
+  recordingRules?: NvrRecordingRule[];
   online: boolean;
   recording: boolean;
   archiveChannel?: number;

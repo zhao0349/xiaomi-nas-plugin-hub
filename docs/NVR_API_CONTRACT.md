@@ -25,12 +25,18 @@
 | POST `/api/cameras/probe` | 主流及可选子流字段，可选 `cameraId` 复用已保存的源 | `probed`，每路有独立结果 |
 | POST `/api/cameras/save` | 新增提供 `name, mainUrl`。编辑提供 `id`。可选源字段及 `enabled, recordingEnabled, audioEnabled, keepMainPassword, keepSubPassword` | `camera` |
 | POST `/api/cameras/toggle` | `{id, recordingEnabled?, audioEnabled?}`，至少一个布尔开关 | `camera` |
+| POST `/api/cameras/recording-rules/save` | `{cameraId, id?, name, weekdays, start, end}` | `camera`。省略 `id` 新建，提供已有规则 ID 时修改该摄像机的规则 |
+| POST `/api/cameras/recording-rules/delete` | `{cameraId, id}` | `camera`，包含删除后的 `recordingRules` |
 | POST `/api/cameras/reprobe` | `{id}` | `camera`，含更新后的 `probed` |
 | POST `/api/cameras/delete` | `{id, confirmDelete:true}` | `id`。移除配置并停录，磁盘上的原片保留。该相机的媒体入口随即失效 |
 | POST `/api/media/session` | `{}` | `expiresAt, ttlSec, mediaBasePath` 及响应头 `Set-Cookie` |
 | POST `/api/auth/logout` | `{}` | `ok`，同时撤销该插件会话派生的媒体授权 |
 
 在「存储与引擎」保存后，正在运行的引擎会重新载入设置，已停止的引擎在下次启动时使用新设置。原片按关键帧封段，实际片长可能偏离目标时长。修改插件时区会改变后续归档的日期与文件名，也会改变回看日历、筛选和导出的时间显示。历史原片保留原来的路径与文件名。
+
+摄像机卡片中，「录像规则」列出该机的 `recordingRules`。规则名称去除首尾空格后为 1–32 个字符，可用字母、数字、普通空格、连字符和下划线。每条规则至少选择一个星期，`weekdays` 中 1 为周一、7 为周日。`start` 和 `end` 都使用两位小时和分钟，起点包含、终点不包含，只有终点可以为 `24:00`。跨日时分别在开始日和次日建立两条规则，例如每日夜间录像可设为每日 `23:00–24:00` 和 `00:00–06:00`。
+
+引擎以插件设置的录像时区匹配星期和时间。录像总开关开启且规则为空时连续录像，有规则时命中任意一条即可录像。总开关关闭后仍可维护规则；相机画面与录像文件使用各自的开关。修改规则或删除最后一条规则不影响已有原片。
 
 **源与凭据。** 主流字段为 `mainUrl, mainUsername?, mainPassword?`，子流为 `subUrl?, subUsername?, subPassword?`。允许 `rtsp://` 和 `rtsps://`，包括 RFC1918 摄像机。回环、未指定和链路本地地址会被拦截。编辑时省略未变更的 URL，可使用 `keepMainPassword`、`keepSubPassword` 复用对应源凭据。清空 `subUrl` 可移除子流。脱敏 URL 仅供展示。每次变更摄像机画质、音频编码或子流后，可调用重测。
 

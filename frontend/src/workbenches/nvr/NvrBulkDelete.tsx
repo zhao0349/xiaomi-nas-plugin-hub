@@ -1,6 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
-import { resolvePickerPortalTarget } from '../../components/AdaptivePicker';
+import { useEffect, useRef, useState } from 'react';
+import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { createDemoTimeline, formatClockTime } from '../../lib/nvrState';
@@ -32,48 +31,6 @@ interface RangeProps {
   cameraId: string; ctx: WorkbenchRuntimeContext | null; demo: boolean; hiddenDemo: string[];
   filter: RecordingFilter; onClose: () => void;
   onDeleted: (filter: RecordingFilter, count: number, demoIds: string[]) => void;
-}
-
-// The Windows host may clip a workbench inside a smaller, movable desktop window.
-function BulkDialogLayer({ parents, children }: { parents: HTMLElement[]; children: ReactNode }) {
-  const layer = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const el = layer.current;
-    if (!el) return;
-    const position = () => {
-      const rect = el.getBoundingClientRect();
-      let left = Math.max(0, rect.left), top = Math.max(0, rect.top);
-      let right = Math.min(window.innerWidth, rect.right), bottom = Math.min(window.innerHeight, rect.bottom);
-      for (const p of parents) {
-        const bounds = p.getBoundingClientRect();
-        const css = getComputedStyle(p);
-        const sx = bounds.width / p.offsetWidth || 1, sy = bounds.height / p.offsetHeight || 1;
-        if (css.overflowX !== 'visible') {
-          const x = bounds.left + p.clientLeft * sx;
-          left = Math.max(left, x); right = Math.min(right, x + p.clientWidth * sx);
-        }
-        if (css.overflowY !== 'visible') {
-          const y = bounds.top + p.clientTop * sy;
-          top = Math.max(top, y); bottom = Math.min(bottom, y + p.clientHeight * sy);
-        }
-      }
-      const sx = rect.width / el.offsetWidth || 1, sy = rect.height / el.offsetHeight || 1;
-      el.style.setProperty('--nvr-overlay-x', (left - rect.left) / sx + 'px');
-      el.style.setProperty('--nvr-overlay-y', (top - rect.top) / sy + 'px');
-      el.style.setProperty('--nvr-overlay-width', Math.max(0, right - left) / sx + 'px');
-      el.style.setProperty('--nvr-overlay-height', Math.max(0, bottom - top) / sy + 'px');
-    };
-    position();
-    const observer = new ResizeObserver(position);
-    observer.observe(el);
-    for (const p of parents) { observer.observe(p); p.addEventListener('scroll', position, { passive: true }); }
-    window.addEventListener('resize', position);
-    return () => {
-      observer.disconnect(); window.removeEventListener('resize', position);
-      for (const p of parents) p.removeEventListener('scroll', position);
-    };
-  }, [parents]);
-  return <div className="nvr-bulk-overlay" ref={layer}>{children}</div>;
 }
 
 function ConfirmBulkDelete({ cameraId, ctx, demo, hiddenDemo, filter, onClose, onDeleted }: RangeProps) {
@@ -170,7 +127,7 @@ function ConfirmBulkDelete({ cameraId, ctx, demo, hiddenDemo, filter, onClose, o
 }
 
 export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { missingCleanup?: MissingCleanup }) {
-  const [surface, setSurface] = useState<{ target: Element | DocumentFragment; parents: HTMLElement[] } | null>(null);
+  const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
   const [range, setRange] = useState<RecordingFilter | null>(null);
   const [confirmCamera, setConfirmCamera] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ cameraId: string; filter: RecordingFilter; count?: number; error?: string } | null>(null);
@@ -197,14 +154,11 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
   return <>
     <button type="button" className="hg-btn hg-btn-sm" id="nvr-bulk-open" disabled={!cameraId && !props.missingCleanup}
       onClick={e => {
-        const target = resolvePickerPortalTarget(e.currentTarget);
-        if (!target) return;
-        const path = e.nativeEvent.composedPath();
-        const parents = path.slice(Math.max(0, path.indexOf(target))).filter((node): node is HTMLElement =>
-          (node as Node).nodeType === 1 && (getComputedStyle(node as Element).overflowX !== 'visible' || getComputedStyle(node as Element).overflowY !== 'visible'));
-        setSurface({ target, parents }); setPreview(null); setRange(props.filter);
+        const next = nvrDialogSurface(e);
+        if (!next) return;
+        setSurface(next); setPreview(null); setRange(props.filter);
       }}>批量删除</button>
-    {range && surface && createPortal(<BulkDialogLayer parents={surface.parents}><HyperGlassModal isOpen modalId="nvr-bulk-range" dialogTestId="nvr-bulk-range-dialog"
+    {range && surface && <NvrDialogLayer surface={surface}><HyperGlassModal isOpen modalId="nvr-bulk-range" dialogTestId="nvr-bulk-range-dialog"
       title="选择批量删除范围" subtitle="按录像开始的 NAS 本地时间筛选当天记录。" triggerElementId="nvr-bulk-open"
       coveredByNestedModal={confirming} onClose={() => setRange(null)}
       footer={({ onRequestClose }) => <>
@@ -221,6 +175,6 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
       setPreview(null); setConfirmCamera(null);
     }} onDeleted={(filter, count, ids) => {
       setConfirmCamera(null); setRange(null); props.onDeleted(filter, count, ids);
-    }} />}</BulkDialogLayer>, surface.target)}
+    }} />}</NvrDialogLayer>}
   </>;
 }

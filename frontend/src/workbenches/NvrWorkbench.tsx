@@ -28,6 +28,7 @@ import {
   workbenchApiPost,
 } from '../lib/workbenchClient';
 import { NvrCameraModal } from './nvr/NvrCameraModal';
+import { NvrRecordingRules } from './nvr/NvrRecordingRules';
 import { NvrLiveView } from './nvr/NvrLiveView';
 import { NvrPlaybackView } from './nvr/NvrPlaybackView';
 import { NvrRecordingsView } from './nvr/NvrRecordingsView';
@@ -680,6 +681,12 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
                           <HyperGlassIcon name={cam.audioEnabled ? 'volume-on' : 'volume-off'} size={14} />
                           <span>{cam.audioEnabled ? '音频已开启' : '音频已关闭'}</span>
                         </button>
+                        <NvrRecordingRules camera={cam} demo={executionMode === 'demo'} ctx={runtimeCtx}
+                          onUpdated={updated => {
+                            if (executionMode === 'live') stateRequestRef.current?.request.abort();
+                            const update = executionMode === 'demo' ? setDemoState : setLiveState;
+                            update(prev => ({ ...prev, cameras: prev.cameras.map(item => item.id === updated.id ? updated : item) }));
+                          }} />
                       </div>
 
                       <div className="hg-nvr-controls-group">

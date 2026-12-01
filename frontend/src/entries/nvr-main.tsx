@@ -4,6 +4,7 @@ import '../workbenches/nvr/nvrTimeline.css';
 import '../workbenches/nvr/NvrRecordingsView.css';
 import '../workbenches/nvr/NvrRecordingFilters.css';
 import '../workbenches/nvr/NvrTimeZonePicker.css';
+import '../workbenches/nvr/NvrRecordingRules.css';
 
 mountStandaloneWorkbench(
   {

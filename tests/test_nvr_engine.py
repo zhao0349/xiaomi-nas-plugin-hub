@@ -44,6 +44,52 @@ class NvrEngineTest(unittest.TestCase):
             clock.now.return_value.astimezone.return_value = local
             self.assertEqual("Etc/GMT-8", nvr_engine._device_time_zone())
 
+    def test_weekly_rules_are_persisted_and_applied_to_only_the_selected_camera(self):
+        tracks = {"main": {"available": True, "videoCodec": "hevc"}, "sub": {"available": False}}
+        with patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam = self.engine.save_camera({"name": "一号", "mainUrl": "rtsp://192.168.8.4/one"})["camera"]["id"]
+            other = self.engine.save_camera({"name": "二号", "mainUrl": "rtsp://192.168.8.4/two"})["camera"]["id"]
+        data = {"cameraId": cam, "name": " 周日 全天 ", "weekdays": [7], "start": "00:00", "end": "24:00"}
+        self.assertEqual(self.engine.camera(cam)["recordingRules"], [])
+        with patch.object(self.engine, "_alive", return_value=True), patch.object(self.engine, "api_json") as api, \
+                patch.object(self.engine, "_stop") as stop:
+            rule, = self.engine.change_recording_rule(data)["camera"]["recordingRules"]
+            self.assertEqual(rule["name"], "周日 全天")
+            ranges = [{"start": "00:00", "end": "00:00", "days_of_week": [0]}]
+            path = "/api/cameras/" + cam
+            api.assert_called_once_with(path, update={"recording_schedule": {"time_ranges": ranges}})
+            for invalid in ({"name": "a\tb"}, {"name": "名称/一"}, {"name": "长" * 33}, {"weekdays": []},
+                            {"weekdays": [False]}, {"weekdays": [0]}, {"start": "24:00"}, {"end": "00:00"},
+                            {"start": "23:00", "end": "06:00"}, {"end": "24:01"}):
+                with self.assertRaises(SecurityBoundaryError) as error:
+                    self.engine.change_recording_rule({**data, **invalid})
+                self.assertEqual(error.exception.status, 400)
+            self.assertEqual(api.call_count, 1)
+            self.engine.change_recording_rule({**data, "name": "上午", "start": "08:00", "end": "12:00",
+                                               "weekdays": [7, 1]})
+            self.assertEqual(self.engine.camera(other)["recordingRules"], [])
+            self.engine.toggle_camera({"id": cam, "recordingEnabled": False})
+            api.assert_called_with(path, update={"recording_enabled": False})
+            stop.assert_not_called()
+        loaded = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        loaded.save_camera({"id": cam, "name": "改名保留规则", "keepMainPassword": True})
+        yaml = loaded._yaml(self.library)
+        selected = next(c for c in yaml["cameras"] if c["id"] == cam)
+        self.assertEqual(selected["recording_schedule"]["time_ranges"], ranges + [
+            {"days_of_week": [1, 0], "start": "08:00", "end": "12:00"}])
+        self.assertFalse(selected["recording_enabled"])
+        self.assertNotIn("recording_schedule", next(c for c in yaml["cameras"] if c["id"] == other))
+        self.assertEqual(yaml["timezone"], loaded.device_time_zone)
+        with patch.object(loaded, "_alive", return_value=True), patch.object(loaded, "api_json") as api:
+            api.side_effect = SecurityBoundaryError("ENGINE_API_FAILED", "update failed", 502)
+            with self.assertRaises(SecurityBoundaryError):
+                loaded.change_recording_rule({"cameraId": cam, "id": rule["id"]}, delete=True)
+            self.assertEqual(len(loaded.camera(cam)["recordingRules"]), 2)
+            api.side_effect = None
+            for row in loaded.camera(cam)["recordingRules"]:
+                loaded.change_recording_rule({"cameraId": cam, "id": row["id"]}, delete=True)
+            api.assert_called_with(path, update={"recording_schedule": {"time_ranges": []}})
+
     def test_only_existing_dedicated_mounted_data_child_can_start(self):
         with self.assertRaisesRegex(SecurityBoundaryError, "专用录像目录"):
             self.engine.action("start")

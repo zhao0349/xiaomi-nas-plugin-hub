@@ -1,0 +1,18 @@
+.nvr-rule-intro, .nvr-rule-list li, .nvr-rule-actions, .nvr-rule-clock, .nvr-rule-days > div, .nvr-rule-times {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nvr-rule-intro, .nvr-rule-list li { justify-content: space-between; }
+.nvr-rule-list { padding: 0; margin: 12px 0 0; list-style: none; }
+.nvr-rule-list li { padding: 10px 0; border-top: 1px solid var(--border-hairline); }
+.nvr-rule-summary, .nvr-rule-fields { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.nvr-rule-fields { gap: 14px; }
+.nvr-rule-fields fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.nvr-rule-fields legend { padding: 0; margin-bottom: 6px; font-weight: 600; }
+.nvr-rule-times, .nvr-rule-days > div { gap: 10px 18px; }
+.nvr-rule-days .hg-check-label { flex: none; }
+.nvr-rule-clock { flex-wrap: nowrap; gap: 4px; }
+.nvr-rule-clock .nvr-date-combo { width: 62px; }
+.nvr-rule-clock .nvr-wheel-trigger { min-width: 50px; }
