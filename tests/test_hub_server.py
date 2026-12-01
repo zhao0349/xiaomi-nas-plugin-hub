@@ -781,7 +781,7 @@ class HubServerTest(unittest.TestCase):
 
             if os.name == "posix":
                 with self.subTest("posix_installed_services_cgi_and_lan_cookie_proxy"):
-                    reads = {"dockerctl": "catalog", "pcbackup": "jobs", "motrix": "tasks", "qbittorrent": "tasks", "115sync": "tasks", "aliyundrivesync": "tasks", "webdav": "tasks"}
+                    reads = {"dockerctl": "operations", "pcbackup": "jobs", "motrix": "tasks", "qbittorrent": "tasks", "115sync": "tasks", "aliyundrivesync": "tasks", "webdav": "tasks"}
                     writes = {"dockerctl": "containers/action", "pcbackup": "jobs", "motrix": "tasks", "qbittorrent": "tasks", "115sync": "tasks", "aliyundrivesync": "tasks", "webdav": "tasks"}
                     inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=work / "nas", execute_system=False)
                     access = {"user_id": "u10001", "allowed_users": ["u10001"]}
