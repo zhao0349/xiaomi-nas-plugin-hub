@@ -386,6 +386,29 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(c_args[3]["Cookie"], "xiaomi_devicemanager_session=child")
                 self.assertEqual(conn.call_args.kwargs["socket_path"], "/run/xiaomi-device-manager/http.sock")
 
+            with self.subTest("nvr_media_grant_cookie_uses_the_actual_projection_path"):
+                _write_bridge_state(state_dir, "nvr", socket_bridge=True, native_projected=True)
+                resp.status = 200
+                resp.getheaders.return_value = [("Set-Cookie", "xiaomi_nvr_media_session=test; "
+                    "Path=/plugin/u10001/nvr/media/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=600")]
+                resp.read.return_value = b"{}"
+                env = {"USER": "10001", "REQUEST_URI": "/plugin/10001/xmhubnvr/api/media/session",
+                       "REQUEST_METHOD": "POST", "CONTENT_LENGTH": "2", "HTTP_X_NVR_SESSION": "child",
+                       "HTTP_X_XIAOMI_NVR_ENTRY": "lan"}
+                status, headers, _ = page_request(env, io.BytesIO(b"{}"), access, state_dir)
+                self.assertEqual(status, 200)
+                self.assertIn("Path=/plugin/10001/xmhubnvr/media/", dict(headers)["Set-Cookie"])
+                self.assertIn("SameSite=None; Partitioned", dict(headers)["Set-Cookie"])
+                forwarded = conn.return_value.request.call_args.args[3]
+                self.assertEqual(forwarded["X-Xiaomi-Nvr-Entry"], "projection")
+                self.assertEqual(forwarded["X-Nvr-Session"], "child")
+                self.assertEqual(_sanitize_forwarded_query("cameraId=c&from=1&to=2&month=m&date=d&token=x"),
+                                 "cameraId=c&from=1&to=2&month=m&date=d")
+                nginx = render_nginx("u10001")
+                self.assertLess(nginx.index("proxy_pass http://unix:/run/xiaomi-nvr/http.sock"),
+                                nginx.index("SCRIPT_FILENAME", nginx.index("xmhubdevicemanager")))
+                self.assertIn("proxy_pass_request_headers off", nginx)
+
             with self.subTest("js_assets_unmutated_and_business_query_strips_firmware_tokens"):
                 resp.status = 200
                 resp.getheaders.return_value = [("Content-Type", "application/javascript; charset=utf-8")]

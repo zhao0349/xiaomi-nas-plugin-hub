@@ -2,7 +2,7 @@
 
 本文说明发行目录的打包校验、NAS 上的一键部署/升级/修复/卸载命令，以及出错回退与数据保留规则。本文档仅作技术操作参考，**在真实 NAS 上执行任何变更或清理前必须得到机主明确授权**（详见 [`AGENTS.md`](../AGENTS.md)）。
 
-> RP05 `1.0.10.499` 已部署主干 `e1a4b28` 的 Hub 与签名目录，沿用既有信任锚完成旧令牌迁移和密码登录。固件 `1.0.9.464` 的重启恢复、诊断导出及各版本实机覆盖范围见 [`VALIDATION.md`](VALIDATION.md)。
+> RP05 `1.0.10.499` 已部署主干 `e1a4b28` 的 Hub 与签名目录，并已从旧令牌迁移到密码登录。普通整机重启后，Hub 与 8 款插件自动恢复，原信任锚继续通过目录验签。完整固件 OTA 恢复待验。各固件的实测范围见 [`VALIDATION.md`](VALIDATION.md)。
 
 ## 打包与离线构建目录
 
@@ -12,7 +12,7 @@
 # 1. 构建机需安装 Pillow 校验图标尺寸与格式
 python -m pip install Pillow
 
-# 2. 从仓内适配器打包并签名 8 款第一方插件（在线校验并拉取 WebDAV 官方 rclone）
+# 2. 从仓内适配器打包并签名，同时下载并校验官方 rclone 与 MiBee NVR ARM64 二进制
 python -X utf8 scripts/build_catalog.py --output artifacts/catalog
 
 # 3. 校验完整性、分离签名、SHA256SUMS.txt 与隐私边界，生成 verification.json
@@ -22,6 +22,8 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 - **构建密钥**：优先使用 `--signing-key <path>`，其次使用环境变量 `XMHUB_SIGNING_KEY`。指定的文件必须已存在，除非同时加 `--create-key`。两者均省略时，首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建 P-256 开发私钥，后续构建沿用该密钥。私钥须位于仓库和输出目录之外。构建结果会显示所用私钥路径及公钥的 DER SHA-256 指纹。
 - **离线构建与测试**：如果构建机无法联网拉取 `rclone`，正式构建可通过 `--rclone-bin <path>` 传入预先核对过 SHA-256 的 Linux ARM64 `rclone` 可执行文件；若仅用于离线测试或 CI，可加 `--allow-missing-rclone` 跳过该文件（产出的 WebDAV 包仅供测试，不能作正式分发）。
 - **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制内置在插件的 `bin/rclone`，许可与源码声明文件随包置于插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
+
+NVR 使用本地引擎构建时传入 `--mibee-nvr-bin <path>`。离线契约测试可在构建与验签时传入 `--allow-missing-mibee-nvr`。分发完整安装包时应同时提供含固定版本对应源码地址的[引擎声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)。
 
 ## 部署前检查
 

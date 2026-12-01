@@ -76,6 +76,7 @@ ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'tab',
     'seq',
     'clientId',
+    'cameraId', 'month', 'date', 'from', 'to',
     'v',
 })
 
@@ -97,6 +98,7 @@ def _sanitize_forwarded_query(raw_query: str) -> str:
 # Managed plugins activate their dedicated Unix socket bridge uniformly when their installed
 # package manifest sets `"firstPartySocketBridge": true` (zero plugin-specific hardcoding).
 MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
+    'nvr': ('nvr', '/run/xiaomi-nvr/http.sock', ('HTTP_X_NVR_SESSION', 'X-Nvr-Session'), 'xiaomi_nvr_session'),
     'devicemanager': (
         'devicemanager',
         '/run/xiaomi-device-manager/http.sock',
@@ -148,6 +150,7 @@ MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
 }
 
 MANAGED_APP_RELEASE_ROOTS: dict[str, str] = {
+    'nvr': '/data/plugin/nvr',
     'devicemanager': '/data/plugin/xiaomi-device-manager',
     'dockerctl': '/data/plugin/dockerctl',
     'pcbackup': '/data/plugin/pcbackup',
@@ -168,6 +171,7 @@ PROJECTION_KEY_TO_APP_ID: dict[str, str] = {
     proj_key: app_id for app_id, proj_key in MANAGED_APP_PROJECTION_KEYS.items()
 }
 MANAGED_APP_PROJECTION_IDS: dict[str, int] = {
+    'nvr': 11109,
     'devicemanager': 11101,
     'dockerctl': 11102,
     'pcbackup': 11103,
@@ -420,16 +424,43 @@ def render_nginx(user_id: str) -> str:
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
     keys_alt = '|'.join(('pluginhub', *MANAGED_APP_PROJECTION_KEYS.values()))
-    blocks.append(f'''location ~ ^/plugin/(?:u?{user_id[1:]})/(?:{keys_alt})(?:/.*)?$ {{
+    # This include lives in server context. Do not rely on an http-level map
+    # being present in the firmware. Pass only headers needed for playback.
+    blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/media/ {{
+    set $nvr_upgrade "";
+    set $nvr_connection close;
+    if ($http_upgrade ~* ^websocket$) {{ set $nvr_upgrade websocket; set $nvr_connection upgrade; }}
+    proxy_pass_request_headers off;
+    proxy_pass_request_body off;
+    proxy_set_header Host localhost;
+    proxy_set_header Cookie "xiaomi_nvr_media_session=$cookie_xiaomi_nvr_media_session";
+    proxy_set_header Range $http_range;
+    proxy_set_header Upgrade $nvr_upgrade;
+    proxy_set_header Connection $nvr_connection;
+    proxy_set_header Sec-WebSocket-Key $http_sec_websocket_key;
+    proxy_set_header Sec-WebSocket-Version $http_sec_websocket_version;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_read_timeout 300s;
+    proxy_intercept_errors on;
+    error_page 502 504 =403 /__xmhub_nvr_unavailable;
+    proxy_pass http://unix:/run/xiaomi-nvr/http.sock;
+}}
+location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
+    def page_location(pattern: str, timeout: int) -> str:
+        return f'''location ~ {pattern} {{
     include /etc/nginx/fastcgi_params;
     fastcgi_param SCRIPT_FILENAME {runtime}/native-page.cgi;
     fastcgi_param NAS_AUTH_METHOD "3";
     fastcgi_param NAS_SET_USER "0";
-    fastcgi_read_timeout 90s;
+    fastcgi_read_timeout {timeout}s;
     fastcgi_request_buffering off;
     client_max_body_size 12m;
     fastcgi_pass unix:/var/run/fcgi.sock;
-}}''')
+}}'''
+    # Audio-only MP4 export can outlast an ordinary control request.
+    blocks.append(page_location(f'^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/api/recordings/prepare-download$', 1830))
+    blocks.append(page_location(f'^/plugin/(?:u?{user_id[1:]})/(?:{keys_alt})(?:/.*)?$', 90))
     return '\n\n'.join(blocks) + '\n'
 
 
@@ -709,6 +740,8 @@ def page_request(
         loc = public_prefix + '/' + (f'?{safe_query}' if safe_query else '')
         return 302, [('Location', loc)], b''
     method = env.get('REQUEST_METHOD', 'GET')
+    if app_id == 'nvr' and subpath.startswith('/media/'):
+        return 403, [], b'Media gateway required'
     if method not in ('GET', 'POST'):
         return 405, [], b'Method not allowed'
     if companion_auth_mode:
@@ -772,6 +805,9 @@ def page_request(
         ).encode('utf-8')
         return 200, [('Content-Type', 'application/json; charset=utf-8')], cfg_body
     headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
+    if app_id == 'nvr':
+        headers['X-Xiaomi-Nvr-Entry'] = 'lan' if lan_market_prefix is not None else ('projection' if is_direct_projection else 'market')
+        headers['X-Xiaomi-Nvr-Prefix'] = public_prefix
     if app_id is not None:
         effective_proxy_token = app_proxy_token or ''
     else:
@@ -825,7 +861,9 @@ def page_request(
     req_body: bytes | None = stream.read(length) if method == 'POST' else None
     if method == 'POST' and (req_body is None or len(req_body) != length):
         return 400, [], b'Incomplete request body'
-    if app_id is None and subpath in ('/api/install', '/api/uninstall'):
+    if app_id == 'nvr' and subpath == '/api/recordings/prepare-download':
+        upstream_timeout = 1815
+    elif app_id is None and subpath in ('/api/install', '/api/uninstall'):
         upstream_timeout = 85
     elif app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up'):
         upstream_timeout = 75
@@ -853,6 +891,8 @@ def page_request(
                 continue
             if kl == 'set-cookie':
                 v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
+                if app_id == 'nvr' and '; Secure' in v:
+                    v = v.replace('SameSite=Strict', 'SameSite=None; Partitioned')
             elif kl == 'location' and (
                 v == backend_prefix
                 or v.startswith(backend_prefix + '/')

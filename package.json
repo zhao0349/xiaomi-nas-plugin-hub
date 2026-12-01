@@ -5,10 +5,12 @@
   "scripts": {
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test:unit": "tsx --test frontend/src/lib/navigation.test.ts frontend/src/lib/modalStack.test.ts frontend/src/lib/modalScrollLock.test.ts frontend/src/lib/pluginCardState.test.ts frontend/src/lib/deviceManagerState.test.ts frontend/src/lib/m5cWorkbenches.test.ts frontend/src/lib/diagnosticsClient.test.ts frontend/src/lib/folderBrowserState.test.ts frontend/src/lib/operationState.test.ts frontend/src/lib/springPhysics.test.ts",
+    "test:unit": "tsx --test frontend/src/lib/navigation.test.ts frontend/src/lib/modalStack.test.ts frontend/src/lib/modalScrollLock.test.ts frontend/src/lib/pluginCardState.test.ts frontend/src/lib/deviceManagerState.test.ts frontend/src/lib/m5cWorkbenches.test.ts frontend/src/lib/diagnosticsClient.test.ts frontend/src/lib/folderBrowserState.test.ts frontend/src/lib/operationState.test.ts frontend/src/lib/springPhysics.test.ts frontend/src/lib/nvrState.test.ts",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
+    "hls.js": "^1.7.4",
+    "mpegts.js": "^1.8.2",
     "react": "^19.0.1",
     "react-dom": "^19.0.1"
   },

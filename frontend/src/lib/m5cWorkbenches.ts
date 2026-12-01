@@ -1,4 +1,5 @@
 export type ManagedM5cPluginId =
+  | 'nvr'
   | 'dockerctl'
   | 'pcbackup'
   | 'webdav'
@@ -8,6 +9,7 @@ export type ManagedM5cPluginId =
   | 'aliyundrivesync';
 
 export const M5C_PLUGIN_IDS: readonly ManagedM5cPluginId[] = [
+  'nvr',
   'dockerctl',
   'pcbackup',
   'webdav',

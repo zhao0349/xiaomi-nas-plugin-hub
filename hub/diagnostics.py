@@ -64,7 +64,7 @@ _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECASE), "pairing_bundle"),
     (
         re.compile(
-            r"\bX-(?:Hub|DeviceManager|Dockerctl|Pcbackup|Motrix|Webdav|Qbittorrent|115sync|Aliyundrivesync)-Session\b"
+            r"\bX-(?:Hub|DeviceManager|Dockerctl|Pcbackup|Motrix|Webdav|Qbittorrent|115sync|Aliyundrivesync|Nvr)-Session\b"
             r"|\bX-Xiaomi-(?:LAN-)?Proxy-Token\b"
             r"|\bX-CSRF-Token\b",
             re.IGNORECASE,
@@ -72,6 +72,7 @@ _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "internal_session_header",
     ),
     (re.compile(r"\bxiaomi_[a-z0-9_]*_session\s*=", re.IGNORECASE), "session_cookie"),
+    (re.compile(r"\brtsps?://", re.IGNORECASE), "camera_source"),
     (
         re.compile(
             r"\b(?:ADMIN_TOKEN|SESSION_SECRET|GATEWAY_PROXY_TOKEN|REFRESH_TOKEN|ACCESS_TOKEN|"

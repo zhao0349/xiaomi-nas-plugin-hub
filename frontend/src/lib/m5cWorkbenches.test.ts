@@ -819,7 +819,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.equal(resolveWorkbenchBrandIconUrl('dockerctl'), './icon.svg');
   assert.equal(resolveWorkbenchRuntimeContext('pcbackup', makeDoc({ 'plugin-base-path': '/apps/../etc' }), { pathname: '/' }), null);
   assert.equal(resolveWorkbenchRuntimeContext('pcbackup', makeDoc({ 'plugin-base-path': '//evil.example/a' }), { pathname: '/' }), null);
-  assert.equal(Object.keys(PLUGIN_SESSION_HEADER_MAP).length, 7);
+  assert.equal(Object.keys(PLUGIN_SESSION_HEADER_MAP).length, 8);
 
   try {
     setInlineWorkbenchRuntimeContext('dockerctl', { pluginId: 'dockerctl', basePath: '/plugin/10001/pluginhub/apps/dockerctl/', marketPath: '/plugin/10001/pluginhub/', sessionToken: 's', csrfToken: 'c', sessionHeaderName: 'X-Dockerctl-Session', assetBase: 'https://127.0.0.1:24443/plugin/10001/pluginhub/' });

@@ -26,6 +26,7 @@ const PLUGIN_BRAND_ICONS: Record<string, string> = {
   webdav: "assets/icons/webdav.svg",
   "115sync": "assets/icons/115sync.svg",
   aliyundrivesync: "assets/icons/aliyundrivesync.svg",
+  nvr: "assets/icons/nvr.svg",
   qbittorrent: "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
   motrix: "adapters/motrix/assets/motrix.png",
 };
@@ -103,6 +104,7 @@ export default defineConfig({
 
         // Build strictly independent M5c plugin static closures (1 bundle per plugin)
         const m5cPlugins = [
+          "nvr",
           "dockerctl",
           "pcbackup",
           "webdav",

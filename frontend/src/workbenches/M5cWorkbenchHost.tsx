@@ -10,6 +10,7 @@ import {
 import { CloudSyncWorkbench } from './CloudSyncWorkbench';
 import { DockerWorkbench } from './DockerWorkbench';
 import { DownloadWorkbench } from './DownloadWorkbench';
+import { NvrWorkbench } from './NvrWorkbench';
 import { PcBackupWorkbench } from './PcBackupWorkbench';
 import { WebdavWorkbench } from './WebdavWorkbench';
 import { resolveWorkbenchBrandIconUrl } from './WorkbenchShell';
@@ -22,6 +23,12 @@ export interface M5cPluginWorkbenchMeta {
 }
 
 export const M5C_PLUGIN_METADATA: readonly M5cPluginWorkbenchMeta[] = [
+  {
+    id: 'nvr',
+    label: '摄像头录像',
+    icon: 'camera-video',
+    port: 18124,
+  },
   {
     id: 'dockerctl',
     label: 'Docker 容器管理',
@@ -231,6 +238,9 @@ export const M5cWorkbenchHost: React.FC<M5cWorkbenchHostProps> = ({
             providerId="aliyundrivesync"
             executionMode={executionMode}
           />
+        ) : null}
+        {activePluginId === 'nvr' ? (
+          <NvrWorkbench key={`nvr-${executionMode}`} executionMode={executionMode} />
         ) : null}
       </main>
     </div>

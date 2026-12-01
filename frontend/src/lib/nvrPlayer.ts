@@ -1,0 +1,588 @@
+import type Hls from 'hls.js';
+import type mpegts from 'mpegts.js';
+
+export { NvrMediaSessionManager, type NvrMediaSessionManagerOptions } from './nvrSession';
+
+export type NvrVideoPlayerStatus =
+  | 'idle'
+  | 'connecting'
+  | 'playing'
+  | 'buffering'
+  | 'reconnecting'
+  | 'lagging'
+  | 'error';
+
+export type NvrVideoEngineKind = 'hls' | 'flv' | 'mp4';
+
+export interface AttachNvrVideoPlayerOptions {
+  video: HTMLVideoElement;
+  kind: NvrVideoEngineKind;
+  sourceUrl: string;
+  isLive: boolean;
+  muted: boolean;
+  playbackRate?: number;
+  initialSeekSec?: number;
+  ensureSession?: (force?: boolean) => Promise<boolean>;
+  onStatusChange?: (status: NvrVideoPlayerStatus, detail?: string) => void;
+  onLagUpdate?: (lagSec: number | null) => void;
+  onEnded?: () => void;
+  onMediaError?: (reason: string, suggestFallback: boolean) => void;
+}
+
+export interface NvrVideoPlayerHandle {
+  destroy: () => void;
+  jumpToLiveEdge: () => void;
+  setPlaybackRate: (rate: number) => void;
+  setMuted: (muted: boolean) => void;
+}
+
+type HlsCtor = typeof Hls;
+type MpegtsMod = typeof mpegts;
+
+let cachedHlsCtor: HlsCtor | null = null;
+let cachedMpegtsMod: MpegtsMod | null = null;
+
+async function loadHlsCtor(): Promise<HlsCtor> {
+  if (!cachedHlsCtor) {
+    const mod = await import('hls.js');
+    cachedHlsCtor = (mod.default ?? mod) as HlsCtor;
+  }
+  return cachedHlsCtor;
+}
+
+async function loadMpegtsMod(): Promise<MpegtsMod> {
+  if (!cachedMpegtsMod) {
+    const mod = await import('mpegts.js');
+    cachedMpegtsMod = (mod.default ?? mod) as MpegtsMod;
+  }
+  return cachedMpegtsMod;
+}
+
+export function isHlsPlaybackSupported(video?: Pick<HTMLVideoElement, 'canPlayType'> | null): {
+  mse: boolean;
+  native: boolean;
+} {
+  let mse = false;
+  if (typeof window !== 'undefined') {
+    const ms =
+      (window as unknown as { MediaSource?: typeof MediaSource; ManagedMediaSource?: typeof MediaSource })
+        .ManagedMediaSource ??
+      (typeof MediaSource !== 'undefined' ? MediaSource : undefined);
+    try {
+      mse = Boolean(ms && typeof ms.isTypeSupported === 'function' && ms.isTypeSupported('video/mp4; codecs="avc1.42E01E"'));
+    } catch {
+      mse = false;
+    }
+  }
+  let native = false;
+  if (video && typeof video.canPlayType === 'function') {
+    const can = video.canPlayType('application/vnd.apple.mpegurl');
+    native = can === 'probably' || can === 'maybe';
+  }
+  return { mse, native };
+}
+
+export function isFlvPlaybackSupported(): boolean {
+  if (typeof window === 'undefined' || typeof MediaSource === 'undefined') {
+    return false;
+  }
+  try {
+    return (
+      typeof MediaSource.isTypeSupported === 'function' &&
+      MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function tryPlayVideo(video: HTMLVideoElement): void {
+  try {
+    const p = video.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        // Autoplay restriction or immediate teardown; UI keeps explicit play control
+      });
+    }
+  } catch {
+    // Ignore synchronous play errors on torn-down media element
+  }
+}
+
+export function computeLiveEdgeLagSeconds(video: Pick<HTMLMediaElement, 'buffered' | 'currentTime'>): number | null {
+  try {
+    if (!video.buffered || video.buffered.length === 0) {
+      return null;
+    }
+    const end = video.buffered.end(video.buffered.length - 1);
+    if (!Number.isFinite(end) || !Number.isFinite(video.currentTime)) {
+      return null;
+    }
+    return Math.max(0, end - video.currentTime);
+  } catch {
+    return null;
+  }
+}
+
+export function captureVideoFramePng(
+  video: HTMLVideoElement | null,
+  filenameBase: string,
+  docOverride?: Document | null,
+): { ok: boolean; error: string | null; filename: string } {
+  if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    return { ok: false, error: '当前画面尚未就绪，无法抓拍', filename: '' };
+  }
+  const doc = docOverride ?? (typeof document !== 'undefined' ? document : null);
+  if (!doc || typeof doc.createElement !== 'function') {
+    return { ok: false, error: '当前环境不支持画布抓拍', filename: '' };
+  }
+  const canvas = doc.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return { ok: false, error: '无法创建抓拍画布上下文', filename: '' };
+  }
+  const safeName =
+    `${String(filenameBase || 'snapshot').replace(/[^A-Za-z0-9_.-]+/g, '_')}-${Date.now()}.png`;
+  try {
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/png');
+    const anchor = doc.createElement('a');
+    anchor.href = dataUrl;
+    anchor.download = safeName;
+    anchor.style.display = 'none';
+    const host = doc.body ?? doc.documentElement;
+    if (!host || typeof host.appendChild !== 'function') {
+      return { ok: false, error: '无法触发抓拍图片保存', filename: '' };
+    }
+    host.appendChild(anchor);
+    try {
+      anchor.click();
+    } finally {
+      if (typeof anchor.remove === 'function') {
+        anchor.remove();
+      } else if (typeof host.removeChild === 'function') {
+        host.removeChild(anchor);
+      }
+    }
+    return { ok: true, error: null, filename: safeName };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error && err.message ? err.message : '抓拍失败（可能受媒体跨域或解码状态限制）',
+      filename: '',
+    };
+  }
+}
+
+export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrVideoPlayerHandle {
+  const {
+    video,
+    kind,
+    sourceUrl,
+    isLive,
+    muted,
+    playbackRate = 1,
+    initialSeekSec,
+    ensureSession,
+    onStatusChange,
+    onLagUpdate,
+    onEnded,
+    onMediaError,
+  } = options;
+
+  let destroyed = false;
+  let hlsInstance: Hls | null = null;
+  let flvPlayer: ReturnType<MpegtsMod['createPlayer']> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let lagTimer: ReturnType<typeof setInterval> | null = null;
+  let authRetried = false;
+  let mediaRecoveryUsed = false;
+  let networkRetries = 0;
+
+  const emitStatus = (status: NvrVideoPlayerStatus, detail?: string) => {
+    if (!destroyed) {
+      onStatusChange?.(status, detail);
+    }
+  };
+
+  video.muted = muted;
+  video.playsInline = true;
+  if (!isLive) {
+    video.playbackRate = playbackRate;
+  }
+
+  const clearTimers = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (lagTimer !== null) {
+      clearInterval(lagTimer);
+      lagTimer = null;
+    }
+  };
+
+  const applyInitialSeek = () => {
+    if (!isLive && typeof initialSeekSec === 'number' && initialSeekSec > 0 && Number.isFinite(initialSeekSec)) {
+      try {
+        video.currentTime = initialSeekSec;
+      } catch {
+        // Ignore seek before metadata is loaded; retry on loadedmetadata
+      }
+    }
+  };
+
+  const handlePlaying = () => {
+    networkRetries = 0;
+    const lag = isLive ? computeLiveEdgeLagSeconds(video) : null;
+    if (isLive) {
+      onLagUpdate?.(lag);
+    }
+    emitStatus(isLive && lag !== null && lag > 8 ? 'lagging' : 'playing');
+  };
+
+  const handleWaiting = () => {
+    if (!destroyed && !video.paused) {
+      emitStatus('buffering');
+    }
+  };
+
+  const handleLoadedMetadata = () => {
+    applyInitialSeek();
+    if (!isLive) {
+      video.playbackRate = playbackRate;
+    }
+  };
+
+  const handleVideoEnded = () => {
+    if (!destroyed) {
+      onEnded?.();
+    }
+  };
+
+  const handleNativeMediaError = async () => {
+    if (destroyed) {
+      return;
+    }
+    if ((kind === 'hls' && hlsInstance) || (kind === 'flv' && flvPlayer)) {
+      return;
+    }
+    if (!authRetried && ensureSession) {
+      authRetried = true;
+      emitStatus('reconnecting', '正在刷新媒体访问会话...');
+      const ok = await ensureSession(true);
+      if (ok && !destroyed) {
+        const sep = sourceUrl.includes('?') ? '&' : '?';
+        video.src = `${sourceUrl}${sep}_r=${Date.now()}`;
+        video.load();
+        tryPlayVideo(video);
+        return;
+      }
+    }
+    emitStatus('error', '视频加载或解码失败');
+    onMediaError?.('录像或流媒体无法在当前浏览器解码播放，可尝试切换播放方式或直接下载', true);
+  };
+
+  video.addEventListener('playing', handlePlaying);
+  video.addEventListener('waiting', handleWaiting);
+  video.addEventListener('loadedmetadata', handleLoadedMetadata);
+  video.addEventListener('ended', handleVideoEnded);
+  video.addEventListener('error', handleNativeMediaError);
+
+  if (isLive) {
+    lagTimer = setInterval(() => {
+      if (destroyed) {
+        return;
+      }
+      const lag = computeLiveEdgeLagSeconds(video);
+      onLagUpdate?.(lag);
+      if (lag !== null && lag > 8 && !video.paused && !video.ended) {
+        emitStatus('lagging');
+      }
+    }, 1000);
+  }
+
+  const cleanupEngine = () => {
+    if (hlsInstance) {
+      try {
+        hlsInstance.destroy();
+      } catch {
+        // Ignore teardown error
+      }
+      hlsInstance = null;
+    }
+    if (flvPlayer) {
+      try {
+        flvPlayer.pause();
+        flvPlayer.unload();
+        flvPlayer.detachMediaElement();
+        flvPlayer.destroy();
+      } catch {
+        // Ignore teardown error
+      }
+      flvPlayer = null;
+    }
+  };
+
+  const startPlayback = async () => {
+    if (destroyed) {
+      return;
+    }
+    cleanupEngine();
+    emitStatus('connecting');
+
+    if (kind === 'hls') {
+      const support = isHlsPlaybackSupported(video);
+      if (support.mse || typeof window !== 'undefined') {
+        try {
+          const HlsCtor = await loadHlsCtor();
+          if (destroyed) {
+            return;
+          }
+          if (typeof HlsCtor?.isSupported === 'function' && HlsCtor.isSupported()) {
+            const hls = new HlsCtor({
+              enableWorker: false,
+              lowLatencyMode: false,
+              backBufferLength: isLive ? 15 : 60,
+              maxBufferLength: isLive ? 12 : 30,
+              maxMaxBufferLength: isLive ? 20 : 60,
+              liveSyncDurationCount: isLive ? 2 : 3,
+              liveMaxLatencyDurationCount: isLive ? 5 : 6,
+              xhrSetup(xhr) {
+                xhr.withCredentials = true;
+              },
+            });
+            hlsInstance = hls;
+            hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+              if (destroyed) {
+                return;
+              }
+              if (!isLive) {
+                video.playbackRate = playbackRate;
+              }
+              tryPlayVideo(video);
+            });
+            hls.on(HlsCtor.Events.ERROR, async (_evt, data) => {
+              if (destroyed) {
+                return;
+              }
+              const httpCode = data?.response?.code;
+              const retryLoad = () => {
+                if (destroyed || hlsInstance !== hls) return;
+                if (data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_ERROR ||
+                    data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_TIMEOUT) {
+                  hls.loadSource(sourceUrl);
+                } else {
+                  hls.startLoad();
+                }
+              };
+              if ((httpCode === 401 || httpCode === 403) && ensureSession) {
+                if (!authRetried) {
+                  authRetried = true;
+                  emitStatus('reconnecting', '正在续期媒体播放凭据...');
+                  const ok = await ensureSession(true);
+                  if (destroyed || hlsInstance !== hls) return;
+                  if (ok) {
+                    retryLoad();
+                    return;
+                  }
+                }
+                emitStatus('error', '媒体访问会话已失效');
+                cleanupEngine();
+                onMediaError?.('未能恢复媒体授权，请重新进入工作台后重试', false);
+                return;
+              }
+              if (!data.fatal) {
+                return;
+              }
+              if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+                networkRetries += 1;
+                const delayMs = networkRetries === 1 ? 600 : 1500;
+                emitStatus('reconnecting', `网络波动，正在第 ${networkRetries} 次重连...`);
+                reconnectTimer = setTimeout(retryLoad, delayMs);
+                return;
+              }
+              if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && !mediaRecoveryUsed) {
+                mediaRecoveryUsed = true;
+                emitStatus('reconnecting', '尝试恢复媒体解码...');
+                hls.recoverMediaError();
+                return;
+              }
+              emitStatus('error', '视频流连接或解码失败');
+              cleanupEngine();
+              onMediaError?.(
+                data.type === HlsCtor.ErrorTypes.MEDIA_ERROR
+                  ? '当前浏览器无法解码该视频/音频编码（如 HEVC 或转码分段）'
+                  : '媒体流请求失败（请检查摄像机推流或存储状态）',
+                true,
+              );
+            });
+            hls.loadSource(sourceUrl);
+            hls.attachMedia(video);
+            return;
+          }
+        } catch (err) {
+          if (destroyed) {
+            return;
+          }
+          if (!support.native) {
+            emitStatus('error', '加载 HLS 播放组件失败');
+            onMediaError?.(err instanceof Error ? err.message : '加载 HLS 播放组件失败', true);
+            return;
+          }
+        }
+      }
+      if (support.native) {
+        video.src = sourceUrl;
+        video.load();
+        tryPlayVideo(video);
+        return;
+      }
+      emitStatus('error', '当前浏览器不支持 HLS MSE 播放');
+      onMediaError?.('当前浏览器不支持 HLS 播放组件', true);
+      return;
+    }
+
+    if (kind === 'flv') {
+      try {
+        const mpegtsMod = await loadMpegtsMod();
+        if (destroyed) {
+          return;
+        }
+        if (typeof mpegtsMod?.isSupported !== 'function' || !mpegtsMod.isSupported()) {
+          emitStatus('error', '当前浏览器不支持 HTTP-FLV 播放');
+          onMediaError?.('当前环境不支持 HTTP-FLV MSE，已可切换回标准 HLS', true);
+          return;
+        }
+        const player = mpegtsMod.createPlayer(
+          {
+            type: 'flv',
+            isLive: true,
+            url: sourceUrl,
+            withCredentials: true,
+          },
+          {
+            enableWorker: false,
+            enableStashBuffer: false,
+            stashInitialSize: 64,
+            liveBufferLatencyChasing: true,
+            liveBufferLatencyMaxLatency: 2.2,
+            liveBufferLatencyMinRemain: 0.5,
+            autoCleanupSourceBuffer: true,
+            autoCleanupMaxBackwardDuration: 20,
+            autoCleanupMinBackwardDuration: 8,
+          },
+        );
+        flvPlayer = player;
+        player.on(
+          mpegtsMod.Events.ERROR,
+          async (errorType: string, errorDetail: string, info?: { code?: number }) => {
+            if (destroyed) {
+              return;
+            }
+            const statusCode = info?.code;
+            if ((statusCode === 401 || statusCode === 403) && !authRetried && ensureSession) {
+              authRetried = true;
+              emitStatus('reconnecting', '正在续期媒体播放凭据...');
+              const ok = await ensureSession(true);
+              if (ok && !destroyed) {
+                void startPlayback();
+                return;
+              }
+            }
+            if (errorType === mpegtsMod.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+              networkRetries += 1;
+              const delayMs = networkRetries === 1 ? 600 : 1500;
+              emitStatus('reconnecting', `低延迟流正在第 ${networkRetries} 次重连...`);
+              reconnectTimer = setTimeout(() => {
+                if (!destroyed) {
+                  void startPlayback();
+                }
+              }, delayMs);
+              return;
+            }
+            emitStatus('error', `FLV 播放异常（${errorDetail || errorType}）`);
+            cleanupEngine();
+            onMediaError?.('低延迟 HTTP-FLV 连接失败，建议切换回标准 HLS 协议', true);
+          },
+        );
+        player.attachMediaElement(video);
+        player.load();
+        try {
+          const res = player.play();
+          if (res && typeof (res as Promise<void>).catch === 'function') {
+            (res as Promise<void>).catch(() => {});
+          }
+        } catch {
+          // Ignore autoplay rejection
+        }
+      } catch (err) {
+        if (!destroyed) {
+          emitStatus('error', '加载 FLV 播放组件失败');
+          onMediaError?.(err instanceof Error ? err.message : '加载 HTTP-FLV 组件失败', true);
+        }
+      }
+      return;
+    }
+
+    // Standard MP4 Range playback for historical clips
+    video.src = sourceUrl;
+    video.load();
+    tryPlayVideo(video);
+  };
+
+  void startPlayback();
+
+  return {
+    destroy() {
+      if (destroyed) {
+        return;
+      }
+      destroyed = true;
+      clearTimers();
+      video.removeEventListener('playing', handlePlaying);
+      video.removeEventListener('waiting', handleWaiting);
+      video.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      video.removeEventListener('ended', handleVideoEnded);
+      video.removeEventListener('error', handleNativeMediaError);
+      cleanupEngine();
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // Ignore cleanup errors on unmounted element
+      }
+      onLagUpdate?.(null);
+      onStatusChange?.('idle');
+    },
+    jumpToLiveEdge() {
+      if (destroyed || !isLive || !video.buffered || video.buffered.length === 0) {
+        return;
+      }
+      try {
+        const edge = video.buffered.end(video.buffered.length - 1);
+        if (Number.isFinite(edge) && edge > 0.5) {
+          video.currentTime = Math.max(0, edge - 0.4);
+          onLagUpdate?.(0.4);
+          emitStatus('playing');
+          tryPlayVideo(video);
+        }
+      } catch {
+        // Ignore seek error
+      }
+    },
+    setPlaybackRate(rate: number) {
+      if (!destroyed && !isLive && Number.isFinite(rate) && rate > 0) {
+        video.playbackRate = rate;
+      }
+    },
+    setMuted(nextMuted: boolean) {
+      if (!destroyed) {
+        video.muted = nextMuted;
+      }
+    },
+  };
+}

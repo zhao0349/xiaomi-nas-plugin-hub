@@ -470,6 +470,19 @@ def resolve_data_owner_ids(data_root: Path) -> tuple[int, int] | None:
     return None
 
 
+def resolve_data_owner_identity(data_root: Path) -> tuple[int, int, list[int]] | None:
+    """Include the NAS login's supplementary groups needed to traverse the pool."""
+    ids = resolve_data_owner_ids(data_root)
+    if ids is None or pwd is None:
+        return None
+    uid, gid = ids
+    try:
+        login = pwd.getpwuid(uid)
+        return uid, gid, os.getgrouplist(login.pw_name, gid)
+    except (KeyError, OSError):
+        return None
+
+
 class DataPoolSandbox:
     """Anchors all user-configurable NAS business directories inside /nas/pool0/<owner>/data.
 
@@ -1559,9 +1572,11 @@ class BoundedRevocationStore:
             self._persist_locked()
 
     def is_revoked(self, token: str) -> bool:
+        return self.is_digest_revoked(self._digest(token), _extract_token_epoch(token))
+
+    def is_digest_revoked(self, digest: str, tok_epoch: int) -> bool:
+        """Check a signed child grant without carrying its parent bearer token."""
         now = int(self.wall_clock())
-        digest = self._digest(token)
-        tok_epoch = _extract_token_epoch(token)
         with self._lock:
             if self._corrupted:
                 return True

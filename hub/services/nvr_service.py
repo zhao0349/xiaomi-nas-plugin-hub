@@ -1,0 +1,286 @@
+"""Owner-scoped NVR control plane and authenticated playback gateway."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import subprocess
+import threading
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from hub.nvr_transport import native_media_epoch
+from hub.security import (
+    DEFAULT_CSP, DataPoolSandbox, SecurityBoundaryError, ZeroTrustPluginHTTPServer,
+    ZeroTrustPluginRequestHandler, extract_cookie_value, load_native_access_and_proxy_token,
+    read_private_json, sigterm_shutdown_context,
+)
+from .nvr_engine import ManagedNvrEngine
+from .nvr_media import NvrMedia
+
+
+MEDIA_COOKIE = "xiaomi_nvr_media_session"
+SOCKET = "/run/xiaomi-nvr/http.sock"
+SOURCE_FIELDS = {"mainUrl", "mainUsername", "mainPassword", "subUrl", "subUsername", "subPassword"}
+SAVE_FIELDS = SOURCE_FIELDS | {"id", "name", "enabled", "recordingEnabled", "audioEnabled",
+                               "keepMainPassword", "keepSubPassword"}
+
+
+def _forbidden():
+    return SecurityBoundaryError("MEDIA_FORBIDDEN", "媒体授权已失效，请从当前入口重新打开录像。", 403)
+
+
+class NvrHTTPServer(ZeroTrustPluginHTTPServer):
+    def __init__(self, address, *, engine, media, install_state, **kwargs):
+        self.engine = engine
+        self.media = media
+        self.install_state = Path(install_state)
+        # Grants last for one running installation, even across a rapid reinstall.
+        self.media_key = secrets.token_bytes(32)
+        self.ffmpeg_version = None
+        if not kwargs.get("health_only"):
+            try:
+                version = subprocess.run(["/usr/bin/ffmpeg", "-version"], capture_output=True,
+                                         timeout=3, check=True).stdout.splitlines()
+                if version:
+                    self.ffmpeg_version = version[0][:200].decode("ascii", "replace")
+            except (OSError, subprocess.SubprocessError):
+                pass
+        super().__init__(address, NvrRequestHandler, plugin_id="nvr", ui_key="nvr",
+                         cookie_name="xiaomi_nvr_session", session_header_name="X-Nvr-Session",
+                         state_dir=engine.state_dir, default_dedicated_socket=SOCKET, **kwargs)
+
+    def installation(self, entry):
+        try:
+            state = read_private_json(self.install_state, {})
+            market_epoch = native_media_epoch(self.install_state)
+        except (OSError, SecurityBoundaryError):
+            raise _forbidden() from None
+        if not isinstance(state, dict) or state.get("managed") is not True:
+            raise _forbidden()
+        manifest = state.get("manifest")
+        if (str(state.get("userId", "")).removeprefix("u") != self.uid_num
+                or not isinstance(manifest, dict) or manifest.get("id") != "nvr"
+                or manifest.get("firstPartySocketBridge") is not True):
+            raise _forbidden()
+        if entry == "projection":
+            if state.get("nativeProjected") is not True:
+                raise _forbidden()
+            return f"{market_epoch}:{state.get('nvrProjectionEpoch', '0')}"
+        return market_epoch
+
+    def media_signature(self, body):
+        return hmac.new(self.media_key, body.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+class NvrRequestHandler(ZeroTrustPluginRequestHandler):
+    def _content_security_policy(self, content_type):
+        return DEFAULT_CSP + "; media-src 'self' blob:; worker-src 'self' blob:"
+
+    def _entry(self, prefix):
+        if self.server.dev and not self._has_valid_cgi_proxy_token():
+            return "market", prefix
+        if not self._has_valid_cgi_proxy_token() or not self._is_trusted_client():
+            raise _forbidden()
+        entry = self.headers.get("X-Xiaomi-Nvr-Entry")
+        public = self.headers.get("X-Xiaomi-Nvr-Prefix", "")
+        owner_base = rf"/plugin/u?{re.escape(self.server.uid_num)}"
+        patterns = {"projection": owner_base + "/xmhubnvr", "market": owner_base + "/pluginhub/apps/nvr",
+                    "lan": "(?:" + owner_base + "/pluginhub)?/apps/nvr"}
+        if entry not in patterns or not re.fullmatch(patterns[entry], public):
+            raise _forbidden()
+        if (entry == "lan") != (self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None):
+            raise _forbidden()
+        return entry, public
+
+    def _grant(self, prefix, session):
+        entry, public = self._entry(prefix)
+        projection_epoch = self.server.installation(entry)
+        now = int(time.time())
+        expiry = min(now + 600, session["expires"])
+        if expiry <= now:
+            raise _forbidden()
+        parent = hashlib.sha256(session["token"].encode("ascii")).hexdigest()
+        body = ".".join(map(str, (now, expiry, self.server.user_id, entry, self.server.revocations.epoch,
+                                  projection_epoch, parent)))
+        token = body + "." + self.server.media_signature(body)
+        path = public + "/media/"
+        cookie = (f"{MEDIA_COOKIE}={token}; Path={path}; HttpOnly; Secure; SameSite=None; "
+                  f"Partitioned; Max-Age={expiry - now}")
+        self._send_json(200, {"ok": True, "expiresAt": expiry, "ttlSec": expiry - now,
+                              "mediaBasePath": path}, {"Set-Cookie": cookie})
+
+    def _authorize_media(self, entry):
+        if self.server.health_only:
+            raise _forbidden()
+        projection_epoch = self.server.installation(entry)
+        if entry == "lan":
+            if (self._has_valid_cgi_proxy_token() and self._is_trusted_client()
+                    and self.headers.get("X-Xiaomi-LAN-Proxy-Token")):
+                return
+            raise _forbidden()
+        token = extract_cookie_value(self.headers.get("Cookie"), MEDIA_COOKIE) or ""
+        if len(token) > 384 or not token.isascii():
+            raise _forbidden()
+        try:
+            body, sig = token.rsplit(".", 1)
+            if not hmac.compare_digest(self.server.media_signature(body), sig):
+                raise _forbidden()
+            issued, expires, user, source, epoch, pin, parent = body.split(".")
+            issued, expires, epoch = int(issued), int(expires), int(epoch)
+        except ValueError:
+            raise _forbidden() from None
+        if (user != self.server.user_id or source != entry or pin != projection_epoch
+                or not issued <= time.time() < expires or expires - issued > 900
+                or epoch != self.server.revocations.epoch or self.server.revocations.is_digest_revoked(parent, epoch)):
+            raise _forbidden()
+
+    def _media_request(self):
+        try:
+            url = urlsplit(self.path)
+            path = url.path
+            owner = re.escape(self.server.uid_num)
+            match = re.fullmatch(rf"/plugin/u?{owner}/(pluginhub/apps/nvr|xmhubnvr)(/media/.*)", path)
+            if match:
+                entry = "market" if match[1] == "pluginhub/apps/nvr" else "projection"
+                subpath = match[2]
+            elif path.startswith("/apps/nvr/media/"):
+                entry, subpath = "lan", path[len("/apps/nvr"):]
+            elif self.server.dev and self.parse_route()[1].startswith("/media/"):
+                entry, subpath = "market", self.parse_route()[1]
+            elif "/media/" in path:
+                raise _forbidden()
+            else:
+                return False
+            self._authorize_media(entry)
+            self.server.media.serve(self, subpath, parse_qs(url.query, keep_blank_values=True))
+        except SecurityBoundaryError as exc:
+            if self.command == "HEAD":
+                self.send_error(exc.status)
+            else:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except (ValueError, OSError):
+            self.send_error(400, "Invalid media request")
+        return True
+
+    def do_GET(self):
+        if not self._media_request():
+            super().do_GET()
+
+    def do_HEAD(self):
+        if not self._media_request():
+            self.send_error(405)
+
+    def handle_api_get(self, base_prefix, sub_path, query):
+        if not self._require_auth():
+            return
+        params = parse_qs(query, keep_blank_values=True)
+        engine = self.server.engine
+        if sub_path == "/api/state":
+            _, prefix = self._entry(base_prefix)
+            result = engine.state()
+            result["capabilities"] = {
+                "hasFfmpeg": bool(self.server.ffmpeg_version), "ffmpegVersion": self.server.ffmpeg_version,
+                "mediaBasePath": prefix + "/media/", "downloadBridge": {
+                    "androidNormalDownload": True, "windowsMicroApp": True, "browserHttp": True},
+                "officialIpcNotice": "仅管理机主添加的 RTSP 摄像机，米家摄像机由原厂应用管理。",
+            }
+        elif sub_path == "/api/storage/dirs":
+            result = {"directories": engine.sandbox.list_directories(params.get("parent", [""])[0])}
+        elif sub_path == "/api/recordings/days":
+            result = self.server.media.days(params)
+        elif sub_path == "/api/recordings/timeline":
+            result = self.server.media.timeline(params)
+        else:
+            raise SecurityBoundaryError("NOT_FOUND", "接口不存在", 404)
+        self._send_json(200, {"ok": True, **result})
+
+    def handle_api_post(self, base_prefix, sub_path):
+        session = self._require_auth(mutate=True)
+        if not session:
+            return
+        engine = self.server.engine
+        if sub_path == "/api/media/session":
+            self._read_json_object(allowed_keys=set())
+            self._grant(base_prefix, session)
+            return
+        if sub_path == "/api/auth/logout":
+            self._read_json_object(allowed_keys=set())
+            self.server.revocations.revoke(session["token"], session["expires"])
+            self._send_json(200, {"ok": True})
+            return
+        if sub_path == "/api/storage/dirs":
+            data = self._read_json_object(allowed_keys={"parent", "name"})
+            if not isinstance(data.get("parent"), str) or not isinstance(data.get("name"), str):
+                raise SecurityBoundaryError("INVALID_REQUEST", "需要父目录和目录名", 400)
+            result = {"path": engine.sandbox.create_subdirectory(data["parent"], data["name"]),
+                      "directories": engine.sandbox.list_directories(data["parent"])}
+        else:
+            routes = {
+                "/api/storage/config": ({"recordingDir", "retentionDays", "diskThresholdPercent"}, engine.configure_storage),
+                "/api/engine/action": ({"action"}, lambda p: engine.action(p.get("action"))),
+                "/api/cameras/probe": (SOURCE_FIELDS | {"cameraId"}, engine.probe_camera),
+                "/api/cameras/save": (SAVE_FIELDS, engine.save_camera),
+                "/api/cameras/toggle": ({"id", "recordingEnabled", "audioEnabled"}, engine.toggle_camera),
+                "/api/cameras/reprobe": ({"id"}, lambda p: engine.reprobe_camera(p.get("id"))),
+                "/api/cameras/delete": ({"id", "confirmDelete"}, engine.delete_camera),
+                "/api/recordings/prepare-download": ({"recordingId", "mode"}, self.server.media.prepare_download),
+            }
+            if sub_path not in routes:
+                self._drain_small_request_body()
+                raise SecurityBoundaryError("NOT_FOUND", "接口不存在", 404)
+            keys, action = routes[sub_path]
+            body = self._read_json_object(allowed_keys=keys)
+            result = action(body)
+            if sub_path in ("/api/storage/config", "/api/engine/action"):
+                self.server.media.invalidate_live()
+            elif sub_path in ("/api/cameras/save", "/api/cameras/toggle", "/api/cameras/reprobe", "/api/cameras/delete"):
+                self.server.media.invalidate_live(result["camera"]["id"] if "camera" in result else result["id"])
+        self._send_json(200, {"ok": True, **result})
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Xiaomi NAS NVR gateway")
+    parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "u10001"))
+    parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
+    parser.add_argument("--port", type=int, default=18124)
+    parser.add_argument("--unix-socket", default=SOCKET)
+    parser.add_argument("--socket-group", default="www-data")
+    parser.add_argument("--native-access-file", type=Path)
+    parser.add_argument("--proxy-token-file", type=Path)
+    parser.add_argument("--install-state", type=Path, required=True)
+    parser.add_argument("--state-dir", type=Path, default=Path("/data/backup/plugins/nvr/state"))
+    parser.add_argument("--ui-dir", type=Path, default=Path(os.environ.get("STATIC_DIR", "/data/plugin/nvr/current/ui")))
+    parser.add_argument("--pool-mount", type=Path, default=Path("/nas/pool0"))
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    sandbox = DataPoolSandbox(args.pool_mount, args.user_id, require_ready=True, require_mount=True)
+    owner = sandbox.owner_id
+    admins, token = load_native_access_and_proxy_token(native_access_file=args.native_access_file,
+                                                       proxy_token_file=args.proxy_token_file, owner_uid=owner)
+    with sigterm_shutdown_context() as (stop, register, dispatched), ExitStack() as stack:
+        engine = ManagedNvrEngine(args.state_dir, sandbox, Path("/data/plugin/nvr/current/bin/mibee-nvr"))
+        media = NvrMedia(engine, sandbox)
+        stack.callback(media.close)
+        stack.callback(engine.close)
+        config = dict(engine=engine, media=media, user_id=owner, install_state=args.install_state)
+        gateway = stack.enter_context(NvrHTTPServer(args.unix_socket, **config, ui_dir=args.ui_dir,
+                                                   socket_group=args.socket_group, cgi_proxy_token=token,
+                                                   trusted_proxy=True, admin_users=admins))
+        health = stack.enter_context(NvrHTTPServer((args.host, args.port), **config, health_only=True))
+        threading.Thread(target=health.serve_forever, daemon=True, name="nvr-health").start()
+        stack.callback(health.shutdown)
+        engine.restore()
+        register(gateway)
+        if not stop.is_set() or dispatched[0]:
+            gateway.serve_forever()
+        register(None)
+    return 0
