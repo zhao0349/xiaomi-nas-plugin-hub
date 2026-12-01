@@ -90,6 +90,31 @@ class NvrEngineTest(unittest.TestCase):
                 loaded.change_recording_rule({"cameraId": cam, "id": row["id"]}, delete=True)
             api.assert_called_with(path, update={"recording_schedule": {"time_ranges": []}})
 
+    def test_motion_mode_persists_per_camera_and_updates_the_running_engine(self):
+        tracks = {"main": {"available": True, "videoCodec": "hevc"}, "sub": {"available": False}}
+        with patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            def add(name):
+                return self.engine.save_camera({"name": name, "mainUrl": "rtsp://192.168.8.4/" + name})["camera"]["id"]
+            selected, other = add("first"), add("second")
+        settings = {"cameraId": selected, "recordingMode": "motion", "motionSensitivity": "high"}
+        with patch.object(self.engine, "_alive", return_value=True), patch.object(self.engine, "api_json") as api:
+            self.engine.set_recording_mode(settings)
+            api.assert_called_once_with("/api/cameras/" + selected, update={"hub_motion_sensitivity": "high"})
+        loaded = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        cameras = {c["id"]: c for c in loaded._yaml(self.library)["cameras"]}
+        self.assertEqual(cameras[selected]["hub_motion_sensitivity"], "high")
+        self.assertEqual(cameras[other]["hub_motion_sensitivity"], "")
+        self.assertEqual(loaded.camera(other)["motionSensitivity"], "medium")
+        with patch.object(loaded, "_alive", return_value=True), patch.object(loaded, "api_json") as api:
+            api.side_effect = SecurityBoundaryError("ENGINE_API_FAILED", "update failed", 502)
+            with self.assertRaises(SecurityBoundaryError):
+                loaded.set_recording_mode({**settings, "recordingMode": "continuous"})
+            self.assertEqual(loaded.camera(selected)["recordingMode"], "motion")
+            api.side_effect = None
+            changed = loaded.set_recording_mode({**settings, "recordingMode": "continuous"})["camera"]
+            api.assert_called_with("/api/cameras/" + selected, update={"hub_motion_sensitivity": ""})
+            self.assertEqual(changed["motionSensitivity"], "high")
+
     def test_only_existing_dedicated_mounted_data_child_can_start(self):
         with self.assertRaisesRegex(SecurityBoundaryError, "专用录像目录"):
             self.engine.action("start")

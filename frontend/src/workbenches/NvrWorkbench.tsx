@@ -29,6 +29,7 @@ import {
 } from '../lib/workbenchClient';
 import { NvrCameraModal } from './nvr/NvrCameraModal';
 import { NvrRecordingRules } from './nvr/NvrRecordingRules';
+import { NvrRecordingModePicker } from './nvr/NvrRecordingMode';
 import { NvrLiveView } from './nvr/NvrLiveView';
 import { NvrPlaybackView } from './nvr/NvrPlaybackView';
 import { NvrRecordingsView } from './nvr/NvrRecordingsView';
@@ -105,7 +106,21 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
     }
     return initial;
   });
-  const state = executionMode === 'demo' ? demoState : liveState;
+  const state = useMemo(() => {
+    if (executionMode !== 'demo') return liveState;
+    const time = new Intl.DateTimeFormat('en-GB', { timeZone: demoState.deviceTimeZone || undefined,
+      weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+    const parts = Object.fromEntries(time.map(part => [part.type, part.value]));
+    const today = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(parts.weekday) + 1;
+    const clock = parts.hour + ':' + parts.minute;
+    return { ...demoState, cameras: demoState.cameras.map(camera => {
+      const rules = camera.recordingRules;
+      const active = demoState.engine.status === 'running' && camera.enabled && camera.online && camera.recordingEnabled &&
+        (!rules?.length || rules.some(rule => rule.weekdays.includes(today) && rule.start <= clock && clock < rule.end));
+      const motion = camera.recordingMode === 'motion';
+      return { ...camera, recording: active && !motion, motionListening: active && motion };
+    }) };
+  }, [executionMode, demoState, liveState]);
 
   const [loadingState, setLoadingState] = useState<boolean>(executionMode === 'live');
   const [stateError, setStateError] = useState<string | null>(null);
@@ -132,6 +147,11 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
   const [dirError, setDirError] = useState<string | null>(null);
 
   const stateRequestRef = useRef<{ ctx: WorkbenchRuntimeContext; request: AbortController; promise: Promise<void> } | null>(null);
+  const updateCamera = (updated: NvrCameraItem) => {
+    if (executionMode === 'live') stateRequestRef.current?.request.abort();
+    const update = executionMode === 'demo' ? setDemoState : setLiveState;
+    update(prev => ({ ...prev, cameras: prev.cameras.map(item => item.id === updated.id ? updated : item) }));
+  };
   const fetchState = useCallback(async () => {
     if (executionMode !== 'live' || !runtimeCtx) {
       setLoadingState(false);
@@ -635,8 +655,9 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
                           <p className="hg-field-hint hg-tabular">主码流：{cam.mainUrlMasked}</p>
                         </div>
                       </div>
-                      <span className={`hg-dm-status-pill ${cam.recording ? 'hg-pill-ok' : 'hg-pill-neutral'}`}>
-                        {cam.recording ? '录像中' : !cam.enabled ? '已停用' : cam.online ? '在线 · 未录像' : '未连接 · 未录像'}
+                      <span className={`hg-dm-status-pill ${cam.recording || cam.motionListening ? 'hg-pill-ok' : 'hg-pill-neutral'}`}
+                        data-testid={'nvr-camera-status-' + cam.id}>
+                        {cam.recording ? '录像中' : cam.motionListening ? '监听中' : !cam.enabled ? '已停用' : cam.online ? '在线 · 未录像' : '未连接 · 未录像'}
                       </span>
                     </div>
 
@@ -681,42 +702,40 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
                           <HyperGlassIcon name={cam.audioEnabled ? 'volume-on' : 'volume-off'} size={14} />
                           <span>{cam.audioEnabled ? '音频已开启' : '音频已关闭'}</span>
                         </button>
-                        <NvrRecordingRules camera={cam} demo={executionMode === 'demo'} ctx={runtimeCtx}
-                          onUpdated={updated => {
-                            if (executionMode === 'live') stateRequestRef.current?.request.abort();
-                            const update = executionMode === 'demo' ? setDemoState : setLiveState;
-                            update(prev => ({ ...prev, cameras: prev.cameras.map(item => item.id === updated.id ? updated : item) }));
-                          }} />
+                        <NvrRecordingRules camera={cam} demo={executionMode === 'demo'} ctx={runtimeCtx} onUpdated={updateCamera} />
                       </div>
 
-                      <div className="hg-nvr-controls-group">
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm"
-                          disabled={busy}
-                          onClick={() => void handleReprobeCamera(cam)}
-                        >
-                          {busy ? '处理中…' : '重新探测'}
-                        </button>
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm"
-                          disabled={busy}
-                          onClick={() => {
-                            setEditingCamera(cam);
-                            setCameraModalOpen(true);
-                          }}
-                        >
-                          编辑
-                        </button>
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm"
-                          disabled={busy}
-                          onClick={() => setDeletingCamera(cam)}
-                        >
-                          删除
-                        </button>
+                      <div className="nvr-camera-mode-actions">
+                        <NvrRecordingModePicker camera={cam} ctx={runtimeCtx} demo={executionMode === 'demo'} disabled={busy} onUpdated={updateCamera} />
+                        <div className="hg-nvr-controls-group">
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={busy}
+                            onClick={() => void handleReprobeCamera(cam)}
+                          >
+                            {busy ? '处理中…' : '重新探测'}
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditingCamera(cam);
+                              setCameraModalOpen(true);
+                            }}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={busy}
+                            onClick={() => setDeletingCamera(cam)}
+                          >
+                            删除
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </article>

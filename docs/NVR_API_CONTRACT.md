@@ -25,6 +25,7 @@
 | POST `/api/cameras/probe` | 主流及可选子流字段，可选 `cameraId` 复用已保存的源 | `probed`，每路有独立结果 |
 | POST `/api/cameras/save` | 新增提供 `name, mainUrl`。编辑提供 `id`。可选源字段及 `enabled, recordingEnabled, audioEnabled, keepMainPassword, keepSubPassword` | `camera` |
 | POST `/api/cameras/toggle` | `{id, recordingEnabled?, audioEnabled?}`，至少一个布尔开关 | `camera` |
+| POST `/api/cameras/recording-mode` | `{cameraId, recordingMode, motionSensitivity}`。模式为 `continuous` 或 `motion`，灵敏度为 `low / medium / high` | `camera`。按摄像机保存，切换模式时保留灵敏度 |
 | POST `/api/cameras/recording-rules/save` | `{cameraId, id?, name, weekdays, start, end}` | `camera`。省略 `id` 新建，提供已有规则 ID 时修改该摄像机的规则 |
 | POST `/api/cameras/recording-rules/delete` | `{cameraId, id}` | `camera`，包含删除后的 `recordingRules` |
 | POST `/api/cameras/reprobe` | `{id}` | `camera`，含更新后的 `probed` |
@@ -36,7 +37,11 @@
 
 摄像机卡片中，「录像规则」列出该机的 `recordingRules`。规则名称去除首尾空格后为 1–32 个字符，可用字母、数字、普通空格、连字符和下划线。每条规则至少选择一个星期，`weekdays` 中 1 为周一、7 为周日。`start` 和 `end` 都使用两位小时和分钟，起点包含、终点不包含，只有终点可以为 `24:00`。跨日时分别在开始日和次日建立两条规则，例如每日夜间录像可设为每日 `23:00–24:00` 和 `00:00–06:00`。
 
-引擎以插件设置的录像时区匹配星期和时间。录像总开关开启且规则为空时连续录像，有规则时命中任意一条即可录像。总开关关闭后仍可维护规则；相机画面与录像文件使用各自的开关。修改规则或删除最后一条规则不影响已有原片。
+引擎按配置的录像时区匹配星期和时间。录像总开关开启时，无规则表示全天允许录像，有规则时命中任一条即可进入允许时段。总开关关闭时仍可编辑规则和模式。修改规则或删除最后一条规则不影响已有原片。
+
+每台摄像机默认使用持续录像，灵敏度默认为中。画面变动录像在允许时段内监听画面，触发时写入此前已缓冲的约 10 秒原始音视频。画面继续变动时持续录像，最后一次变动后保留 30 秒。音轨遵循摄像机的音频开关。刚启用、重新连接或刚进入录像时段时，可回溯的内容从该次开始监听起算。状态中的 `motionListening` 表示正在等待变动，`recording` 表示正在写入原片。
+
+检测复用主码流，每台摄像机约每秒抽取一个可独立解码的关键帧，在 160 × 120 灰度图上比较亮度与变化面积。摄像机关键帧间隔越长，检测间隔也越长；只发生在两次采样之间的短暂动作可能漏录。原片从可解码的关键帧开始，码率很高或多路预录缓冲已满时，预录可能短于 10 秒。
 
 **源与凭据。** 主流字段为 `mainUrl, mainUsername?, mainPassword?`，子流为 `subUrl?, subUsername?, subPassword?`。允许 `rtsp://` 和 `rtsps://`，包括 RFC1918 摄像机。回环、未指定和链路本地地址会被拦截。编辑时省略未变更的 URL，可使用 `keepMainPassword`、`keepSubPassword` 复用对应源凭据。清空 `subUrl` 可移除子流。脱敏 URL 仅供展示。每次变更摄像机画质、音频编码或子流后，可调用重测。
 
@@ -46,7 +51,7 @@
 | --- | --- |
 | `engine` | `status` 为 `stopped / starting / running / failed`；`pid`、`uptimeSec`、`version`、`rssBytes`、`cpuPercent`、`lastError`、`poolReady`、`storageConfigured`、`recordingCount`、`activeCameraCount`。CPU 以单核为 100%。无进程或无采样时指标可为 null |
 | `storage` | `recordingDir, poolRoot, poolReady, poolTotalBytes, poolFreeBytes, recordingsBytes, retentionDays, diskThresholdPercent, diskThresholdNotice, deviceTimeZone, segmentSeconds, archiveLayoutAvailable, updatedAt`。路径为机主数据池逻辑路径，容量单位为字节；容量/计数缓存 30 秒，无法读取时可为 null |
-| `cameras[]` | `id, name, enabled, recordingEnabled, online, recording, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed, archiveChannel, archiveDirectory, archiveLayoutAvailable`。档案通道编号稳定，历史目录映射不会因摄像头改名丢失 |
+| `cameras[]` | `id, name, enabled, recordingEnabled, recordingMode, motionSensitivity, recordingRules, online, recording, motionListening, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed, archiveChannel, archiveDirectory, archiveLayoutAvailable`。档案通道编号稳定，历史目录映射不会因摄像头改名丢失 |
 | `probed` | `probedAt, main, sub, error`。每路 StreamProbe 含 `available, videoCodec, width, height, fps, audioCodec, audioSampleRate, audioChannels, error`。采样率单位为 Hz，无音轨或没有测量值时字段可为 null |
 | `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥声明 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔字段，客户端仍需调用各自的文件下载接口 |
 

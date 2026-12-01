@@ -65,12 +65,18 @@ export interface NvrRecordingRule {
   end: string;
 }
 
+export type NvrRecordingMode = 'continuous' | 'motion';
+export type NvrMotionSensitivity = 'low' | 'medium' | 'high';
+
 export interface NvrCameraItem {
   id: string;
   name: string;
   enabled: boolean;
   recordingEnabled: boolean;
   recordingRules?: NvrRecordingRule[];
+  recordingMode?: NvrRecordingMode;
+  motionSensitivity?: NvrMotionSensitivity;
+  motionListening?: boolean;
   online: boolean;
   recording: boolean;
   archiveChannel?: number;

@@ -97,7 +97,7 @@ export function NvrRecordingRules({ camera, demo, ctx, onUpdated }: {
         onClose={() => setSurface(null)}>
         {!camera.recordingEnabled && <RecordingOffNotice />}
         <div className="nvr-rule-intro">
-          <p className="hg-field-hint">{rules.length ? '在录像时区内，符合任一规则的时段会录像。' : '尚无规则。开启录像后将全天录像。'}</p>
+          <p className="hg-field-hint">{rules.length ? '在录像时区内，符合任一规则的时段会按所选模式录像。' : '尚无规则。开启录像后，所选模式全天生效。'}</p>
           <button type="button" className="hg-btn hg-btn-sm" disabled={busy} data-testid="nvr-rule-add"
             onClick={e => edit(newRule(), e.currentTarget)}><HyperGlassIcon name="plus" size={14} />新增规则</button>
         </div>

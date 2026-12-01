@@ -1,6 +1,6 @@
 # Managed MiBee source build
 
-The NVR adapter uses MiBee NVR `v0.15.0-hub.4`, built from the official source
+The NVR adapter uses MiBee NVR `v0.15.0-hub.5`, built from the official source
 commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
 The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
 code. The original upstream release binary does not contain these changes and
@@ -55,6 +55,22 @@ not a deployable NVR release.
 
 ## Changes and boundaries
 
+- Managed RTSP H.264/H.265 cameras can record on picture changes during
+  their enabled hours. The sampler decodes complete keyframes from the live
+  primary stream with the NAS system's `/usr/bin/ffmpeg`, at most about once per
+  second per camera. It compares successive 160 × 120 grayscale images.
+  Low, medium and high sensitivity set both the minimum brightness difference
+  and the area that must change. The fleet runs up to two single-threaded
+  decoders at once and admits eight work items including those in flight.
+- An event copies the primary video and enabled audio starting at a buffered
+  keyframe around ten seconds before the change. Recording continues for
+  thirty seconds after the last detected change. Each camera retains up to
+  24 MiB of encoded packets and all cameras share 64 MiB. Up to four seconds
+  of additional history can supply a playable keyframe at the ten-second
+  boundary. Sparse keyframes, startup or a full buffer can shorten pre-roll;
+  detection also follows the source keyframe cadence. A reconnect or closed
+  schedule discards its history. Changing sensitivity preserves the event and
+  its pre-roll. Continuous mode uses the ordinary recorder directly.
 - New originals use `01-门口/YYYY-MM-DD/HH时/` and names such as
   `2026-12-01_14-04-01至14-04-30_01-门口_UTC+0800.mp4`.
   Channel numbers stay stable; renamed camera directories remain registered

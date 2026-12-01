@@ -39,7 +39,7 @@
   .nvr-page-nav > .hg-btn { min-width: 26px; }
 }
 .nvr-bulk-overlay { position: fixed; inset: 0; pointer-events: none; z-index: 190; }
-.nvr-bulk-overlay > .hg-modal-backdrop, .nvr-sheet-layer > .nvr-wheel-overlay { position: absolute; inset: auto; left: var(--nvr-overlay-x); top: var(--nvr-overlay-y); width: var(--nvr-overlay-width); height: var(--nvr-overlay-height); box-sizing: border-box; pointer-events: auto; }
+.nvr-bulk-overlay > .hg-modal-backdrop, .nvr-sheet-layer > .hg-picker-sheet-backdrop { position: absolute; inset: auto; left: var(--nvr-overlay-x); top: var(--nvr-overlay-y); width: var(--nvr-overlay-width); height: var(--nvr-overlay-height); box-sizing: border-box; pointer-events: auto; }
 .nvr-sheet-layer { z-index: 240; }
 .nvr-bulk-overlay .hg-modal-dialog { max-height: 100%; }
 .nvr-missing-action { position: relative; margin-inline-end: auto; }

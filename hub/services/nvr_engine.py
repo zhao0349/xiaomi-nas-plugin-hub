@@ -104,6 +104,17 @@ def _invalid(message):
     return SecurityBoundaryError("INVALID_INPUT", message, 400)
 
 
+def _camera_activity(live):
+    online = live.get("status") == "recording"
+    recording = online and live.get("is_recording") is True
+    return {"online": online, "recording": recording,
+            "motionListening": online and not recording and live.get("motion_listening") is True}
+
+
+def _motion_setting(row):
+    return row.get("motionSensitivity", "medium") if row.get("recordingMode") == "motion" else ""
+
+
 def _text(value, limit):
     if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise _invalid("字段含有无效字符或超长")
@@ -354,12 +365,13 @@ class ManagedNvrEngine:
         result.update(archiveChannel=row.get("archiveChannel"),
                       archiveDirectory=row.get("archiveDirectory"),
                       archiveLayoutAvailable=self.archive_layout_available,
+                      recordingMode=row.get("recordingMode", "continuous"),
+                      motionSensitivity=row.get("motionSensitivity", "medium"),
                       recordingRules=copy.deepcopy(row.get("recordingRules", [])))
         for key in ("main", "sub"):
             result[key + "UrlMasked"] = _masked(streams[key])
             result["has" + key.title() + "Credentials"] = bool(streams[key].get("username"))
-        result["online"] = live.get("status") == "recording"
-        result["recording"] = result["online"] and live.get("is_recording") is True
+        result.update(_camera_activity(live))
         return result
 
     def camera(self, camera_id):
@@ -467,6 +479,7 @@ class ManagedNvrEngine:
                 "sub_stream_url": _connect_url(streams["sub"], userinfo=True) if streams["sub"] else "",
                 "audio_enabled": row["audioEnabled"], "audio_in_recordings": row["audioEnabled"],
                 "recording_enabled": row["recordingEnabled"], "recording_mode": "continuous",
+                "hub_motion_sensitivity": _motion_setting(row),
                 **({"recording_schedule": native_schedule(row["recordingRules"])} if row.get("recordingRules") else {}),
                 "segment_duration": f"{self.config['segmentSeconds']}s",
                 **({"archive_directory": row["archiveDirectory"],
@@ -721,6 +734,24 @@ class ManagedNvrEngine:
                                         {"recording_schedule": native_schedule(updated)})
             return {"camera": self.camera(row["id"])}
 
+    def set_recording_mode(self, payload):
+        mode, sensitivity = payload.get("recordingMode"), payload.get("motionSensitivity")
+        if mode not in ("continuous", "motion") or sensitivity not in ("low", "medium", "high"):
+            raise _invalid("请选择有效的录像模式和灵敏度")
+        with self.lock:
+            row = self._row(payload.get("cameraId"))
+            cfg = copy.deepcopy(self.config)
+            selected = cfg["cameras"][row["id"]]
+            selected.update(recordingMode=mode, motionSensitivity=sensitivity)
+            self._persist_camera_update(row, cfg, {"hub_motion_sensitivity": _motion_setting(row)},
+                                        {"hub_motion_sensitivity": _motion_setting(selected)})
+            camera = self._public_camera(selected, {})
+            pid = self.process.pid if self.process is not None and self._alive() else None
+        if pid is not None:
+            live, _ = self._live_summary(pid)
+            camera.update(_camera_activity(live.get(camera["id"], {})))
+        return {"camera": camera}
+
     def _persist_camera_update(self, row, cfg, previous, updated):
         apply_live = previous != updated and self._alive() and row["enabled"] and row.get("encoding")
         path = "/api/cameras/" + quote(row["id"], safe="")
@@ -854,9 +885,7 @@ class ManagedNvrEngine:
             rss, cpu = self._metrics(pid) if alive else (None, None)
         storage, count = self._storage()
         for camera in cameras:
-            item = live.get(camera["id"], {})
-            camera["online"] = item.get("status") == "recording"
-            camera["recording"] = camera["online"] and item.get("is_recording") is True
+            camera.update(_camera_activity(live.get(camera["id"], {})))
         engine = {"status": ("running" if reachable else "starting") if alive else
                   ("failed" if last_error else "stopped"),
                   "pid": pid, "uptimeSec": int(time.monotonic() - started) if alive else 0,

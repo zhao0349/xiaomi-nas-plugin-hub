@@ -248,6 +248,8 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 "/api/engine/action": ({"action"}, lambda p: engine.action(p.get("action"))),
                 "/api/cameras/probe": (SOURCE_FIELDS | {"cameraId"}, engine.probe_camera),
                 "/api/cameras/save": (SAVE_FIELDS, engine.save_camera),
+                "/api/cameras/recording-mode": ({"cameraId", "recordingMode", "motionSensitivity"},
+                                                engine.set_recording_mode),
                 "/api/cameras/recording-rules/save": ({"cameraId", "id", "name", "weekdays", "start", "end"},
                                                       engine.change_recording_rule),
                 "/api/cameras/recording-rules/delete": ({"cameraId", "id"},

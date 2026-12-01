@@ -1,5 +1,5 @@
 diff --git a/internal/api/handlers_camera.go b/internal/api/handlers_camera.go
-index 62c1a5f..0045af8 100644
+index 62c1a5f..c5f0b47 100644
 --- a/internal/api/handlers_camera.go
 +++ b/internal/api/handlers_camera.go
 @@ -12,6 +12,7 @@ import (
@@ -10,7 +10,31 @@ index 62c1a5f..0045af8 100644
  	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/storage"
  	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/transcoding"
  	"github.com/go-chi/chi/v5"
-@@ -190,6 +191,16 @@ func (h *Handler) handleListCameras(w http.ResponseWriter, r *http.Request) {
+@@ -161,14 +162,15 @@ func (h *Handler) handleListCameras(w http.ResponseWriter, r *http.Request) {
+ 	// Supports ETag conditional requests: 304 Not Modified when status unchanged.
+ 	if r.URL.Query().Get("view") == "summary" {
+ 		type cameraSummary struct {
+-			ID          string  `json:"id"`
+-			Name        string  `json:"name"`
+-			Status      string  `json:"status"`
+-			Encoding    string  `json:"encoding,omitempty"`
+-			Protocol    string  `json:"protocol,omitempty"`
+-			IsRecording bool    `json:"is_recording"`
+-			LastSeen    *string `json:"last_seen,omitempty"`
+-			ErrorCode   *string `json:"error_code,omitempty"`
++			ID              string  `json:"id"`
++			Name            string  `json:"name"`
++			Status          string  `json:"status"`
++			Encoding        string  `json:"encoding,omitempty"`
++			Protocol        string  `json:"protocol,omitempty"`
++			MotionListening bool    `json:"motion_listening"`
++			IsRecording     bool    `json:"is_recording"`
++			LastSeen        *string `json:"last_seen,omitempty"`
++			ErrorCode       *string `json:"error_code,omitempty"`
+ 			// Group（v36 分组）也进 summary：手机 App 宫格用 summary 视图
+ 			// 渲染分组——缺这个字段 App 侧分组永远为空（2026-10-03 App 重构
+ 			// 实测发现；SPA 走全量视图不受影响）。
+@@ -190,6 +192,24 @@ func (h *Handler) handleListCameras(w http.ResponseWriter, r *http.Request) {
  				Group:       c.GroupName,
  				ImagingType: c.ImagingType,
  			}
@@ -21,12 +45,59 @@ index 62c1a5f..0045af8 100644
 +					summaries[i].IsRecording = c.Status == model.StatusRecording && writer.RecordingStats().Segmenting
 +				}
 +			}
++			if h.camMgr != nil && !summaries[i].IsRecording && c.Status == model.StatusRecording {
++				if motion, ok := h.camMgr.GetRecorder(c.ID).(interface{ MotionListening() bool }); ok {
++					summaries[i].MotionListening = motion.MotionListening()
++				}
++			}
++			if summaries[i].MotionListening {
++				etagHash = crc32.Update(etagHash, crc32.IEEETable, []byte{2})
++			}
 +			if summaries[i].IsRecording {
 +				etagHash = crc32.Update(etagHash, crc32.IEEETable, []byte{1})
 +			}
  			if c.LastSeen != nil && !c.LastSeen.IsZero() {
  				ts := c.LastSeen.Format(time.RFC3339)
  				summaries[i].LastSeen = &ts
+@@ -392,8 +412,9 @@ func (h *Handler) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
+ 		RecordingSchedule *config.ScheduleConfig `json:"recording_schedule"`
+ 		// Recording mode (#435): ""/"continuous" or "adaptive" (+ tuning).
+ 		// Validated at this boundary with the startup rules (#402 class).
+-		RecordingMode *string `json:"recording_mode"`
+-		RecordingTier *string `json:"recording_tier"`
++		HubMotionSensitivity *string `json:"hub_motion_sensitivity"`
++		RecordingMode        *string `json:"recording_mode"`
++		RecordingTier        *string `json:"recording_tier"`
+ 		// Motion signal source (#711): ""/"nvr" or "camera:onvif".
+ 		MotionSource *string `json:"motion_source"`
+ 		// Imaging channel (dual-spectrum): ""/"visible" or "thermal". nil =
+@@ -528,6 +549,7 @@ func (h *Handler) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
+ 		CascadeEnabled:         body.CascadeEnabled,
+ 		CascadeSubStream:       body.CascadeSubStream,
+ 		RecordingSchedule:      body.RecordingSchedule,
++		HubMotionSensitivity:   body.HubMotionSensitivity,
+ 		RecordingMode:          body.RecordingMode,
+ 		RecordingTier:          body.RecordingTier,
+ 		MotionSource:           body.MotionSource,
+@@ -561,7 +583,7 @@ func (h *Handler) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
+ 	// startup path enforces, resolved against the camera's CURRENT encoding
+ 	// (or the new one, when the same request changes it) — adaptive needs
+ 	// h264/h265.
+-	if body.RecordingMode != nil || body.Adaptive != nil || body.AudioTrigger != nil ||
++	if body.HubMotionSensitivity != nil || body.RecordingMode != nil || body.Adaptive != nil || body.AudioTrigger != nil ||
+ 		body.MotionSource != nil || body.MJPEGForm != nil || body.ImagingType != nil ||
+ 		body.SpectrumGroup != nil {
+ 		probe := config.CameraConfig{ID: id}
+@@ -591,6 +613,9 @@ func (h *Handler) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
+ 		if body.MJPEGForm != nil {
+ 			probe.MJPEGForm = *body.MJPEGForm
+ 		}
++		if body.HubMotionSensitivity != nil {
++			probe.HubMotionSensitivity = *body.HubMotionSensitivity
++		}
+ 		if body.RecordingMode != nil {
+ 			probe.RecordingMode = *body.RecordingMode
+ 		}
 diff --git a/internal/app/builders_core.go b/internal/app/builders_core.go
 index d805e07..7d8d818 100644
 --- a/internal/app/builders_core.go
@@ -45,18 +116,60 @@ index d805e07..7d8d818 100644
  
  	// Step 3.5: Background storage migrator (idle-time, rate-limited; the
 diff --git a/internal/camera/crud.go b/internal/camera/crud.go
-index 5e0a148..33758a5 100644
+index 5e0a148..28e789f 100644
 --- a/internal/camera/crud.go
 +++ b/internal/camera/crud.go
-@@ -895,7 +895,7 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+@@ -713,6 +713,9 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+ 			cam.RecordingSchedule = updates.RecordingSchedule
+ 		}
+ 	}
++	if updates.HubMotionSensitivity != nil {
++		cam.HubMotionSensitivity = *updates.HubMotionSensitivity
++	}
+ 	if updates.RecordingMode != nil {
+ 		if *updates.RecordingMode != cam.RecordingMode {
+ 			needsRestart = true
+@@ -862,6 +865,11 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+ 		}
+ 	}
+ 
++	if updates.HubMotionSensitivity != nil {
++		if rec, ok := cm.snapshotRecorder(cameraID).(interface{ SetHubMotionSensitivity(string) }); ok {
++			rec.SetHubMotionSensitivity(camCopy.HubMotionSensitivity)
++		}
++	}
+ 	// Sub-stream target inputs changed (protocol/credentials/endpoint/sub
+ 	// fields) → recycle the on-demand pull so the next Acquire re-resolves
+ 	// from the new config (#513). Runs for sub-only changes too, which need
+@@ -891,11 +899,11 @@ func (cm *CameraManager) UpdateCamera(ctx context.Context, cameraID string, upda
+ 	// Start or update recording schedule monitor if a schedule is configured;
+ 	// otherwise make sure none is left behind. A recorder the old schedule had
+ 	// stopped is resumed, since the camera is now meant to record 24/7.
+-	if hasSchedule {
++	if hasSchedule && (updates.RecordingSchedule != nil || needsRestart) {
  		cm.startRecordingScheduleMonitor(context.Background(), cameraID)
- 	} else {
+-	} else {
++	} else if !hasSchedule {
  		cm.stopRecordingScheduleMonitor(cameraID)
 -		if scheduleCleared {
 +		if scheduleCleared && !cm.applyRecordingWindow(cm.snapshotRecorder(cameraID), nil) {
  			if rec := cm.snapshotRecorder(cameraID); rec != nil && rec.Status() == model.StatusStopped {
  				logger.Info("recording schedule cleared, resuming recorder", "camera_id", cameraID)
  				if err := rec.Start(context.Background()); err != nil {
+diff --git a/internal/camera/manager.go b/internal/camera/manager.go
+index 57e2240..770d22b 100644
+--- a/internal/camera/manager.go
++++ b/internal/camera/manager.go
+@@ -82,7 +82,8 @@ type CameraUpdate struct {
+ 	// RecordingMode selects the write-density strategy (#435): ""/"continuous"
+ 	// or "adaptive". nil = unchanged. Changing it (or Adaptive params) requires
+ 	// a recorder restart — the mode is read at recorder construction.
+-	RecordingMode *string
++	HubMotionSensitivity *string
++	RecordingMode        *string
+ 	// RecordingTier enables the continuous sub-stream recording channel
+ 	// (#637): ""/"single" or "tiered". nil = unchanged. Tier changes are read
+ 	// by the tiered-recording service — applies on NVR restart.
 diff --git a/internal/camera/recorder_builders.go b/internal/camera/recorder_builders.go
 index 80d035e..0a63800 100644
 --- a/internal/camera/recorder_builders.go
@@ -78,17 +191,21 @@ index 80d035e..0a63800 100644
  			DB:                cm.db,
  			AudioEnabled:      cam.AudioEnabled,
 diff --git a/internal/camera/recorder_factory.go b/internal/camera/recorder_factory.go
-index 3c99563..db9b861 100644
+index 3c99563..d29f925 100644
 --- a/internal/camera/recorder_factory.go
 +++ b/internal/camera/recorder_factory.go
-@@ -115,6 +115,7 @@ func (cm *CameraManager) startRecorderLocked(ctx context.Context, cam config.Cam
- 	if rec == nil {
- 		return fmt.Errorf("camera %q: protocol %q does not support recording", cam.ID, cam.Protocol)
+@@ -25,6 +25,11 @@ func (cm *CameraManager) createRecorder(cam config.CameraConfig, segDur time.Dur
+ 		return nil
  	}
+ 
++	if motion, ok := rec.(interface{ SetHubMotionSensitivity(string) }); ok {
++		motion.SetHubMotionSensitivity(cam.HubMotionSensitivity)
++	}
 +	cm.applyRecordingWindow(rec, cam.RecordingSchedule)
- 	// Register the recorder in the snapshot before Start so concurrent readers
- 	// (statusSnapshot, GetRecorder) observe it immediately.
- 	cm.apply(func(s *snapshot) *snapshot {
++
+ 	// Initialize StreamHub for frame fan-out on all recorders
+ 	initStreamHub(rec, cam.ID, cm.metrics)
+ 	// Register the recorder's hub in the central registry so that push ingest
 diff --git a/internal/camera/timelapse.go b/internal/camera/timelapse.go
 index c01f5df..a4d2cbf 100644
 --- a/internal/camera/timelapse.go
@@ -412,7 +529,7 @@ index 5018c71..83fbf7b 100644
  
  	cfg := defaultCleanupConfig()
 diff --git a/internal/config/config_camera.go b/internal/config/config_camera.go
-index 3f2841e..5a0c9ec 100644
+index 3f2841e..885b12b 100644
 --- a/internal/config/config_camera.go
 +++ b/internal/config/config_camera.go
 @@ -158,6 +158,11 @@ type CameraConfig struct {
@@ -427,6 +544,36 @@ index 3f2841e..5a0c9ec 100644
  
  	// ThermalReadout points the live-view temperature chip at the device's
  	// readout endpoint (dual-spectrum thermal cameras; the SPEC-style
+@@ -174,7 +179,8 @@ type CameraConfig struct {
+ 	//                       TimelapseInterval is written; any activity spike
+ 	//                       flushes the retained GOP pre-buffer and resumes
+ 	//                       full-rate recording. H.264/H.265 cameras only.
+-	RecordingMode string `yaml:"recording_mode,omitempty" json:"recording_mode,omitempty"`
++	HubMotionSensitivity string `yaml:"hub_motion_sensitivity,omitempty" json:"hub_motion_sensitivity,omitempty"`
++	RecordingMode        string `yaml:"recording_mode,omitempty" json:"recording_mode,omitempty"`
+ 
+ 	// RecordingTier adds a CONTINUOUS sub-stream recording channel (#637):
+ 	// "tiered" records the camera's low-bitrate sub-stream 24/7 as layer-1
+diff --git a/internal/config/validate.go b/internal/config/validate.go
+index 0db609e..5c18eaa 100644
+--- a/internal/config/validate.go
++++ b/internal/config/validate.go
+@@ -1095,6 +1095,15 @@ const (
+ // startup config validation and the camera create/update API boundaries so an
+ // invalid value is rejected at the wire instead of bricking the next restart.
+ func ValidateCameraRecordingMode(cam CameraConfig) error {
++	switch cam.HubMotionSensitivity {
++	case "":
++	case "low", "medium", "high":
++		if cam.Protocol != "rtsp" || (cam.Encoding != "h264" && cam.Encoding != "h265") || (cam.RecordingMode != "" && cam.RecordingMode != "continuous") {
++			return fmt.Errorf("hub motion recording requires a continuous RTSP H.264/H.265 camera")
++		}
++	default:
++		return fmt.Errorf("invalid hub_motion_sensitivity")
++	}
+ 	switch cam.MotionSource {
+ 	case "", "nvr", MotionSourceCameraONVIF:
+ 	default:
 diff --git a/internal/mediaprobe/hub_segment_bounds.go b/internal/mediaprobe/hub_segment_bounds.go
 new file mode 100644
 index 0000000..3e1cbbb
@@ -711,8 +858,44 @@ index 429e3d9..3b0d488 100644
  // Close finalizes the streamed MP4 (#521): flushes the buffered media,
  // patches the mdat size placeholder, and appends the moov. The only burst I/O
  // left is the (small) moov — media bytes went out incrementally during the
+diff --git a/internal/pixgate/hub_frame_change.go b/internal/pixgate/hub_frame_change.go
+new file mode 100644
+index 0000000..41fc60b
+--- /dev/null
++++ b/internal/pixgate/hub_frame_change.go
+@@ -0,0 +1,30 @@
++package pixgate
++
++// HubFrameChanged compares successive grayscale samples on the PixGate grid.
++// A 2x2 mean suppresses isolated compression noise. Using the previous
++// frame makes a newly stationary subject stop extending the event tail.
++func HubFrameChanged(before, after []byte, sensitivity int) bool {
++	var threshold, areaPermille int
++	switch sensitivity {
++	case 1:
++		threshold, areaPermille = 28, 30
++	case 2:
++		threshold, areaPermille = 18, 15
++	case 3:
++		threshold, areaPermille = 10, 5
++	default:
++		return false
++	}
++	changed := 0
++	for y := 0; y < GridH; y += 2 {
++		for x := 0; x < GridW; x += 2 {
++			i := y*GridW + x
++			a := int(after[i]) + int(after[i+1]) + int(after[i+GridW]) + int(after[i+GridW+1])
++			b := int(before[i]) + int(before[i+1]) + int(before[i+GridW]) + int(before[i+GridW+1])
++			if a-b > 4*threshold || b-a > 4*threshold {
++				changed++
++			}
++		}
++	}
++	return changed*1000 >= GridW*GridH/4*areaPermille
++}
 diff --git a/internal/recorder/base.go b/internal/recorder/base.go
-index 66aa898..d6de02a 100644
+index 66aa898..7bdc9fa 100644
 --- a/internal/recorder/base.go
 +++ b/internal/recorder/base.go
 @@ -57,14 +57,15 @@ import (
@@ -739,17 +922,19 @@ index 66aa898..d6de02a 100644
  	// Prealloc carries the storage.prealloc_* knobs (#757). Zero value =
  	// documented defaults (enabled, 10%% headroom, 4MiB floor, 512MiB cap).
  	Prealloc PreallocParams
-@@ -318,6 +319,9 @@ func (f *frameBufPool) put(nb *naluFrameBuf) {
+@@ -318,6 +319,11 @@ func (f *frameBufPool) put(nb *naluFrameBuf) {
  }
  
  type baseRecorder struct {
++	motionLevel atomic.Int32
++	motion      atomic.Pointer[motionWindow]
 +	// Immutable predicate swapped by authenticated camera updates. Live RTP
 +	// fan-out happens before this disk-only gate; reconnects retain it.
 +	recordingWindow atomic.Pointer[func(time.Time) bool]
  	// driver provides codec-specific behavior (NAL parsing, track creation).
  	driver codecDriver
  
-@@ -353,10 +357,11 @@ type baseRecorder struct {
+@@ -353,10 +359,11 @@ type baseRecorder struct {
  	audioTrackID int
  	// ambientFile is the raw G.711 sidecar handle (nil unless
  	// adaptive.ambient_audio+ambient_archive; guarded by mu like muxer).
@@ -765,7 +950,7 @@ index 66aa898..d6de02a 100644
  	// frameCount is Tier-3-owned (writeFrames goroutine is the only writer)
  	// but RecordingStats reads it from HTTP goroutines, so it lives behind an
  	// atomic instead of the Tier-3 plain fields below (#1001).
-@@ -450,6 +455,19 @@ type codecParams struct {
+@@ -450,6 +457,19 @@ type codecParams struct {
  // partial updates; build the full triplet first, then Store.
  // SetHub wires the StreamHub for frame fan-out (streamhub.HubHost); shared by
  // every recorder embedding baseRecorder. HubSource stays leaf-specific.
@@ -785,10 +970,23 @@ index 66aa898..d6de02a 100644
  func (b *baseRecorder) SetHub(hub *streamhub.StreamHub) { b.Hub = hub }
  
  // ArmManualRecording opens (or extends) a timed forced-recording window
-@@ -691,6 +709,10 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -629,6 +649,7 @@ func (b *baseRecorder) run(ctx context.Context) {
+ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 	defer b.recoverPanic("writeFrames")
+ 	defer close(done)
++	defer b.stopMotion()
+ 
+ 	// Adaptive write-density tracker: armed by resetAdaptive() in
+ 	// connectAndRecord BEFORE this goroutine starts (the audio RTP callbacks
+@@ -691,6 +712,15 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// nil => recording enabled (default); pointer to false => live-only.
  		// (Reached AFTER parameter-set capture above, so live preview still has
  		// the codec params it needs.)
++		gate := b.prepareMotion(pkt.at)
++		if b.motionLevel.Load() != 0 && gate == nil {
++			b.closeCurrentSegment()
++			continue
++		}
 +		if !b.recordingWindowActive(pkt.at) {
 +			b.closeCurrentSegment()
 +			continue
@@ -796,7 +994,17 @@ index 66aa898..d6de02a 100644
  		if b.cfg.RecordEnabled != nil && !*b.cfg.RecordEnabled {
  			// Manual recording window (#660): an armed window overrides the
  			// live-only gate for its duration — segments are written, and the
-@@ -780,7 +802,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -710,6 +740,9 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 			continue
+ 		}
+ 
++		if gate != nil && !b.motionVideo(gate, nalu, b.driver.isIDR(typ), pkt.at) {
++			continue
++		}
+ 		// Step 4.5: adaptive write-density gate (issue #435). While the
+ 		// compressed-domain activity signal is calm, only sparse keyframes
+ 		// reach the disk; on a spike the retained GOP ring is flushed and
+@@ -780,7 +813,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// crossed SegmentDur left the new segment waiting for the next IDR
  		// and dropped the rest of that GOP — up to a whole GOP of footage
  		// lost at every boundary (~1.8s per 30s segment at a 4s GOP).
@@ -805,7 +1013,7 @@ index 66aa898..d6de02a 100644
  			b.closeCurrentSegment()
  		}
  
-@@ -824,7 +846,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -824,7 +857,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  
  		// Step 10: Fallback rollover for a stream that sends no IDR for a
  		// further SegmentDur past the target, so segment length stays bounded.
@@ -814,7 +1022,7 @@ index 66aa898..d6de02a 100644
  			b.closeCurrentSegment()
  		}
  	}
-@@ -1008,7 +1030,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
+@@ -1008,7 +1041,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
  // codec-specific video track (and audio track if configured), and stores
  // the muxer + segment metadata. Returns false on failure.
  func (b *baseRecorder) createNewSegment(at time.Time) bool {
@@ -831,7 +1039,7 @@ index 66aa898..d6de02a 100644
  	if err != nil {
  		b.log.Error("failed to create segment",
  			"camera_id", b.cfg.CameraID, "error", err)
-@@ -1052,6 +1082,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
+@@ -1052,6 +1093,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
  	b.mu.Lock()
  	b.muxer = m
  	b.segStart = at
@@ -839,7 +1047,7 @@ index 66aa898..d6de02a 100644
  	b.audioTrackID = audioTrackID
  	b.ambientFile = b.openAmbientSidecar(finalPath)
  	b.mu.Unlock()
-@@ -1125,6 +1156,7 @@ func (b *baseRecorder) closeCurrentSegment() {
+@@ -1125,6 +1167,7 @@ func (b *baseRecorder) closeCurrentSegment() {
  		TempPath:     b.curTempPath,
  		FinalPath:    b.curFinalPath,
  		SegStart:     b.segStart,
@@ -923,11 +1131,429 @@ index 0000000..7ed4f6c
 +	require.Empty(t, insertSegmentRow(slog.Default(), db, "cam-1", "archive.mp4", model.FormatH265, start, 450, 1000, end),
 +		"failed index insertion must not publish a successful recording ID")
 +}
+diff --git a/internal/recorder/hub_motion.go b/internal/recorder/hub_motion.go
+new file mode 100644
+index 0000000..77b7aa6
+--- /dev/null
++++ b/internal/recorder/hub_motion.go
+@@ -0,0 +1,310 @@
++package recorder
++
++import (
++	"bytes"
++	"context"
++	"os/exec"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/pixgate"
++)
++
++const motionPre = 10 * time.Second
++const motionPost = 30 * time.Second
++const motionGOPSlack = 4 * time.Second
++const motionCameraBytes = 24 << 20
++const motionFleetBytes = 64 << 20
++const motionMaxSample = 4 << 20
++
++var motionRingBytes atomic.Int64
++var motionPending = make(chan struct{}, 8)
++var motionDecoders = make(chan struct{}, 2)
++
++type motionPacket struct {
++	at            time.Time
++	data          []byte
++	audioDuration time.Duration // positive on audio packets
++	idr           bool
++}
++
++// One window on one RTSP connection. The video writer owns transitions;
++// audio RTP callbacks share its bounded pre-roll. The image worker consumes
++// one sampled access unit at a time and never holds a recorder/muxer lock.
++type motionWindow struct {
++	scope      *func(time.Time) bool
++	ctx        context.Context
++	cancel     context.CancelFunc
++	mu         sync.Mutex
++	ring       []motionPacket
++	bytes      int64
++	writing    bool
++	busy       atomic.Bool
++	ready      atomic.Bool
++	lastSample time.Time    // video RTP producer only
++	previous   []byte       // single sample worker
++	changed    atomic.Int64 // timestamp of last observed change, nanoseconds
++}
++
++func (b *baseRecorder) SetHubMotionSensitivity(level string) {
++	var v int32
++	switch level {
++	case "low":
++		v = 1
++	case "medium":
++		v = 2
++	case "high":
++		v = 3
++	}
++	b.motionLevel.Store(v)
++}
++
++func (b *baseRecorder) MotionListening() bool {
++	g := b.motion.Load()
++	return g != nil && g.ready.Load() && b.motionLevel.Load() != 0 && g.scope == b.recordingWindow.Load() &&
++		b.recordingWindowActive(time.Now())
++}
++
++func (b *baseRecorder) prepareMotion(at time.Time) *motionWindow {
++	level, scope := b.motionLevel.Load(), b.recordingWindow.Load()
++	g := b.motion.Load()
++	if level == 0 && g == nil {
++		return nil
++	}
++	enabled := level != 0 && (b.cfg.RecordEnabled == nil || *b.cfg.RecordEnabled) && b.recordingWindowActive(at)
++	if g != nil && (!enabled || g.scope != scope) {
++		b.stopMotion()
++		b.closeCurrentSegment()
++		g = nil
++	}
++	if enabled && g == nil {
++		b.closeCurrentSegment()
++		ctx, cancel := context.WithCancel(context.Background())
++		g = &motionWindow{scope: scope, ctx: ctx, cancel: cancel}
++		b.motion.Store(g)
++	}
++	return g
++}
++
++func (b *baseRecorder) stopMotion() {
++	if g := b.motion.Swap(nil); g != nil {
++		g.cancel()
++		g.mu.Lock()
++		g.clear()
++		g.mu.Unlock()
++	}
++}
++
++func (g *motionWindow) clear() {
++	motionRingBytes.Add(-g.bytes)
++	g.bytes = 0
++	g.ring = nil
++}
++
++func (g *motionWindow) dropFirst() {
++	n := int64(len(g.ring[0].data))
++	g.ring[0] = motionPacket{}
++	g.ring = g.ring[1:]
++	g.bytes -= n
++	motionRingBytes.Add(-n)
++}
++
++// Store only owned bytes. Holding one extra, bounded GOP around the ten
++// second boundary lets a normal recording start at a decodable keyframe.
++func (g *motionWindow) append(p motionPacket) {
++	n := int64(len(p.data))
++	if n == 0 {
++		return
++	}
++	if n > motionCameraBytes {
++		if p.audioDuration == 0 {
++			g.clear()
++		}
++		return
++	}
++	for len(g.ring) > 0 && (p.at.Sub(g.ring[0].at) > motionPre+motionGOPSlack || len(g.ring) >= 8192 || g.bytes+n > motionCameraBytes) {
++		g.dropFirst()
++	}
++	for {
++		total := motionRingBytes.Load()
++		if total+n > motionFleetBytes {
++			if len(g.ring) == 0 {
++				return
++			}
++			g.dropFirst()
++			continue
++		}
++		if motionRingBytes.CompareAndSwap(total, total+n) {
++			break
++		}
++	}
++	p.data = bytes.Clone(p.data)
++	g.bytes += n
++	g.ring = append(g.ring, p)
++}
++
++// Gate camera audio after live distribution and before any native disk write.
++func (b *baseRecorder) holdMotionAudio(data []byte, dur time.Duration) bool {
++	if b.motionLevel.Load() == 0 {
++		return false
++	}
++	at := time.Now()
++	g := b.motion.Load()
++	if !b.cfg.AudioInRecordings || g == nil || g.scope != b.recordingWindow.Load() || !b.recordingWindowActive(at) {
++		return true
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.ctx.Err() != nil {
++		return true
++	}
++	if g.writing && at.UnixNano() < g.changed.Load()+int64(motionPost) {
++		return false
++	}
++	g.append(motionPacket{at: at, data: data, audioDuration: dur})
++	return true
++}
++
++// Return true to continue through the normal RTSP video writer. During
++// opening the audio callback remains behind the same gate until older audio
++// has been written, so each track's decode timestamps stay in order.
++func (b *baseRecorder) motionVideo(g *motionWindow, nalu []byte, idr bool, at time.Time) bool {
++	g.mu.Lock()
++	last := g.changed.Load()
++	if last == 0 || at.UnixNano() >= last+int64(motionPost) {
++		wasWriting := g.writing
++		g.writing = false
++		g.append(motionPacket{at: at, data: nalu, idr: idr})
++		g.mu.Unlock()
++		if wasWriting {
++			b.closeCurrentSegment()
++		}
++		return false
++	}
++	if g.writing {
++		g.mu.Unlock()
++		return true
++	}
++	history, heldBytes := g.ring, g.bytes
++	g.ring = nil
++	g.bytes = 0
++	g.mu.Unlock()
++	defer motionRingBytes.Add(-heldBytes)
++	start := -1
++	cut := time.Unix(0, last).Add(-motionPre)
++	for i, p := range history {
++		if p.idr && at.Sub(p.at) <= motionPre+motionGOPSlack {
++			if start < 0 || !p.at.After(cut) {
++				start = i
++			} else {
++				break
++			}
++		}
++	}
++	if start >= 0 {
++		var frames []gopFrame
++		anchor := history[start].at
++		for _, p := range history[start:] {
++			if p.audioDuration == 0 {
++				frames = append(frames, gopFrame{nalu: p.data, isIDR: p.idr, at: p.at})
++			}
++		}
++		b.writeFlushedGOP(frames)
++		b.flushMotionAudio(history, anchor)
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	b.flushMotionAudio(g.ring, b.segStart)
++	g.clear()
++	if b.muxer == nil && !idr {
++		return false
++	}
++	g.writing = true
++	return true
++}
++
++func (b *baseRecorder) flushMotionAudio(packets []motionPacket, start time.Time) {
++	if b.muxer == nil || b.audioTrackID == 0 {
++		return
++	}
++	for _, p := range packets {
++		if p.audioDuration > 0 && !p.at.Before(start) {
++			if err := b.muxer.WriteAudioSample(b.audioTrackID, p.data, p.at.Sub(b.segStart), p.audioDuration); err != nil {
++				return
++			}
++		}
++	}
++}
++
++func (b *baseRecorder) sampleMotionAU(au [][]byte, at time.Time) {
++	g := b.motion.Load()
++	if g == nil || b.motionLevel.Load() == 0 || g.scope != b.recordingWindow.Load() || !b.recordingWindowActive(at) ||
++		at.Sub(g.lastSample) < 900*time.Millisecond || !g.busy.CompareAndSwap(false, true) {
++		return
++	}
++	select {
++	case motionPending <- struct{}{}:
++	default:
++		g.busy.Store(false)
++		return
++	}
++	g.lastSample = at
++	sps, pps, vps := b.codecSnapshot()
++	prefix := [][]byte{vps, sps, pps}
++	total := 0
++	for _, units := range [][][]byte{prefix, au} {
++		for _, n := range units {
++			if len(n) > 0 {
++				total += 4 + len(n)
++			}
++		}
++	}
++	if total <= 0 || total > motionMaxSample {
++		<-motionPending
++		g.busy.Store(false)
++		return
++	}
++	frame := make([]byte, 0, total)
++	for _, units := range [][][]byte{prefix, au} {
++		for _, n := range units {
++			if len(n) > 0 {
++				frame = append(frame, 0, 0, 0, 1)
++				frame = append(frame, n...)
++			}
++		}
++	}
++	codec := "h264"
++	if b.driver.segmentFormat() == "h265" {
++		codec = "hevc"
++	}
++	go func() {
++		defer func() { <-motionPending; g.busy.Store(false) }()
++		ctx, cancel := context.WithTimeout(g.ctx, 3*time.Second)
++		defer cancel()
++		select {
++		case motionDecoders <- struct{}{}:
++		case <-ctx.Done():
++			return
++		}
++		defer func() { <-motionDecoders }()
++		// A single keyframe per invocation avoids decoder reordering/probe
++		// latency between samples. Pipe input reuses the existing RTSP pull.
++		cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
++			"-max_alloc", "67108864", "-threads", "1", "-f", codec, "-protocol_whitelist", "pipe", "-i", "pipe:0",
++			"-frames:v", "1", "-filter_threads", "1", "-vf", "scale=160:120:flags=fast_bilinear", "-pix_fmt", "gray",
++			"-threads", "1", "-f", "rawvideo", "pipe:1")
++		cmd.Stdin = bytes.NewReader(frame)
++		gray, err := cmd.Output()
++		if err != nil || len(gray) != pixgate.GridW*pixgate.GridH || ctx.Err() != nil {
++			g.ready.Store(false)
++			g.previous = nil
++			return
++		}
++		if g.previous != nil && pixgate.HubFrameChanged(g.previous, gray, int(b.motionLevel.Load())) {
++			g.changed.Store(at.UnixNano())
++		}
++		g.previous = gray
++		g.ready.Store(true)
++	}()
++}
+diff --git a/internal/recorder/hub_motion_test.go b/internal/recorder/hub_motion_test.go
+new file mode 100644
+index 0000000..2142fa5
+--- /dev/null
++++ b/internal/recorder/hub_motion_test.go
+@@ -0,0 +1,78 @@
++package recorder
++
++import (
++	"testing"
++	"time"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/pixgate"
++)
++
++func TestHubArchiveMotionThresholds(t *testing.T) {
++	original := make([]byte, pixgate.GridW*pixgate.GridH)
++	for _, tc := range []struct {
++		width, height, luma int
++		want                [3]bool
++	}{
++		{160, 120, 0, [3]bool{false, false, false}},
++		{12, 10, 14, [3]bool{false, false, true}},
++		{28, 16, 24, [3]bool{false, true, true}},
++		{40, 24, 55, [3]bool{true, true, true}},
++	} {
++		now := make([]byte, len(original))
++		for y := 0; y < tc.height; y++ {
++			for x := 0; x < tc.width; x++ {
++				now[y*pixgate.GridW+x] = byte(tc.luma)
++			}
++		}
++		for idx, want := range tc.want {
++			if got := pixgate.HubFrameChanged(original, now, idx+1); got != want {
++				t.Fatalf("%+v level %d: got %t", tc, idx+1, got)
++			}
++			if pixgate.HubFrameChanged(now, now, idx+1) {
++				t.Fatal("stationary changed picture prolonged the event")
++			}
++		}
++	}
++}
++
++func TestHubArchiveMotionWindow(t *testing.T) {
++	b := new(baseRecorder)
++	base := time.Now()
++	b.SetRecordingWindow(func(at time.Time) bool { return at.Before(base.Add(time.Minute)) })
++	b.SetHubMotionSensitivity("low")
++	g := b.prepareMotion(base)
++	if g == nil {
++		t.Fatal("missing listening window")
++	}
++	defer b.stopMotion()
++	fleet := motionRingBytes.Load()
++	data := []byte{1, 2, 3}
++	g.append(motionPacket{at: base, data: data, idr: true})
++	data[0] = 4
++	if g.ring[0].data[0] != 1 {
++		t.Fatal("retained reusable input packet")
++	}
++	g.changed.Store(base.UnixNano())
++	g.writing = true
++	b.SetHubMotionSensitivity("high")
++	if next := b.prepareMotion(base.Add(time.Second)); next != g || !next.writing || len(next.ring) != 1 || next.changed.Load() != base.UnixNano() {
++		t.Fatal("sensitivity update discarded event history")
++	}
++	if got := b.prepareMotion(base.Add(time.Minute)); got != nil || g.ctx.Err() == nil || motionRingBytes.Load() != fleet {
++		t.Fatal("pre-roll or active worker escaped closed window")
++	}
++	b.SetRecordingWindow(nil)
++	if next := b.prepareMotion(base.Add(2 * time.Minute)); next == nil || len(next.ring) > 0 || next.changed.Load() != 0 {
++		t.Fatal("next window inherited earlier video")
++	}
++	off := false
++	b.cfg.RecordEnabled = &off
++	if next := b.prepareMotion(base.Add(3 * time.Minute)); next != nil {
++		t.Fatal("disabled master admitted motion")
++	}
++	b.cfg.RecordEnabled = nil
++	b.SetHubMotionSensitivity("")
++	if next := b.prepareMotion(base.Add(4 * time.Minute)); next != nil {
++		t.Fatal("continuous recorder started motion sampling")
++	}
++}
 diff --git a/internal/recorder/rtsp_connect.go b/internal/recorder/rtsp_connect.go
-index f4b4896..4c75e48 100644
+index f4b4896..3fbcbb0 100644
 --- a/internal/recorder/rtsp_connect.go
 +++ b/internal/recorder/rtsp_connect.go
-@@ -324,7 +324,7 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+@@ -285,6 +285,9 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+ 			b.Hub.Broadcast(int64(pkt.Timestamp), au, isIDR)
+ 		}
+ 		at := time.Now() // one arrival stamp for the whole AU (#506)
++		if isIDR {
++			b.sampleMotionAU(au, at)
++		}
+ 		for _, nalu := range au {
+ 			buf := b.frameBufPool.get(4 + len(nalu))
+ 			data := buf.b
+@@ -319,12 +322,15 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+ 				if b.Hub != nil {
+ 					b.Hub.BroadcastAudio(int64(pkt.Timestamp), model.AudioAAC, aacData)
+ 				}
++				if b.holdMotionAudio(aacData, 1024*time.Second/time.Duration(audioForma.ClockRate())) {
++					continue
++				}
+ 				b.mu.Lock()
+ 				m := b.muxer
  				aid := b.audioTrackID
  				start := b.segStart
  				b.mu.Unlock()
@@ -936,7 +1562,15 @@ index f4b4896..4c75e48 100644
  					pts := time.Since(start)
  					dur := 1024 * time.Second / time.Duration(audioForma.ClockRate())
  					if err := m.WriteAudioSample(aid, aacData, pts, dur); err != nil {
-@@ -358,7 +358,7 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+@@ -353,12 +359,15 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+ 			}
+ 			b.audioTriggerIngest(g711Forma.MULaw, data, g711Rate, time.Now())
+ 			b.writeAmbientArchive(data) // raw sidecar when adaptive.ambient_archive is on
++			if b.holdMotionAudio(data, time.Duration(len(data))*time.Second/time.Duration(g711Rate)) {
++				return
++			}
+ 			b.mu.Lock()
+ 			m := b.muxer
  			aid := b.audioTrackID
  			start := b.segStart
  			b.mu.Unlock()
@@ -945,7 +1579,15 @@ index f4b4896..4c75e48 100644
  				pts := time.Since(start)
  				// g711SampleRate is read from the immutable audio snapshot
  				// (this callback runs on the RTP reader goroutine, concurrently
-@@ -390,7 +390,7 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+@@ -385,12 +394,15 @@ func (b *baseRecorder) connectAndRecordShared(ctx context.Context, h rtspConnect
+ 			if b.Hub != nil {
+ 				b.Hub.BroadcastAudio(int64(pkt.Timestamp), model.AudioOpus, au)
+ 			}
++			if b.holdMotionAudio(au, 20*time.Millisecond) {
++				return
++			}
+ 			b.mu.Lock()
+ 			m := b.muxer
  			aid := b.audioTrackID
  			start := b.segStart
  			b.mu.Unlock()

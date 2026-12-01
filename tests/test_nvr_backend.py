@@ -137,9 +137,16 @@ class NvrGatewayTest(unittest.TestCase):
             camera, _ = self.post("/api/cameras/save", {"name": "Fixture", "mainUrl": "rtsp://192.0.2.2/main",
                                                          "mainUsername": "fixture", "mainPassword": "probe-private"})
         cam = camera["camera"]["id"]
+        self.assertEqual(camera["camera"]["recordingMode"], "continuous")
+        mode = {"cameraId": cam, "recordingMode": "motion", "motionSensitivity": "high"}
+        self.assertEqual(self.request("POST", self.control + "/api/cameras/recording-mode", self.headers,
+                                      {**mode, "motionSensitivity": "auto"})[0], 400)
+        changed, _ = self.post("/api/cameras/recording-mode", mode)
+        self.assertEqual(changed["camera"]["motionSensitivity"], "high")
         status, state, _ = self.request("GET", self.control + "/api/state", self.headers)
         self.assertEqual(status, 200)
         self.assertNotIn(b"probe-private", state)
+        self.assertEqual(json.loads(state)["cameras"][0]["recordingMode"], "motion")
         self.assertEqual(json.loads(state)["capabilities"]["mediaBasePath"], self.public + "/media/")
         self.assertEqual(json.loads(state)["storage"]["segmentSeconds"], 120)
         self.assertEqual(json.loads(state)["deviceTimeZone"], "UTC")
