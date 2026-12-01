@@ -1,6 +1,6 @@
 # Managed MiBee source build
 
-The NVR adapter uses MiBee NVR `v0.15.0-hub.1`, built from the official source
+The NVR adapter uses MiBee NVR `v0.15.0-hub.2`, built from the official source
 commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
 The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
 code. The original upstream release binary does not contain these changes and
@@ -21,8 +21,9 @@ directory, which carries the same patch, build script and pin:
 python3 scripts/build_nvr_engine.py --go /path/to/go1.26.2/bin/go --output /tmp/mibee-nvr-arm64 --test
 ```
 
-The script fetches the exact official commit, verifies the patch hash, applies
-the patch, verifies Go module checksums, runs the six archive regression tests
+The script exports the exact official commit with `git archive`, preserving the
+bytes of embedded SVGs on Windows. It verifies and applies the patch, checks
+Go module checksums, runs the archive, segment and cleanup regression tests
 on the development host and cross-compiles Linux ARM64. It verifies the result
 against `adapters/nvr/spec.json` before publishing it. It never connects to a NAS.
 `--source-dir /path/to/MiBeeNvr` reuses Git objects while still exporting the
@@ -77,7 +78,11 @@ not a deployable NVR release.
   as part of a history browsing request. Missing database rows in managed
   archives use an in-process MP4 header parser to recover H.264/H.265, duration
   and sample count. Indexed originals are skipped before stat or media parsing.
-  The patch does not repair incomplete MP4 temporary files after power loss.
+  Daily maintenance also checks registered archive directories, including
+  earlier names. Sealed originals missing an index row re-enter normal
+  retention and disk-pressure processing. Empty date/hour directories from
+  earlier days are pruned. The patch does not repair incomplete MP4 temporary
+  files after power loss.
 
 The remote regressions establish file lifecycle, collision safety, directory
 mapping and recorder behavior. They do not establish RP05 disk noise, memory

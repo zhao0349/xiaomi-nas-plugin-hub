@@ -71,25 +71,23 @@ def build_engine(
     with tempfile.TemporaryDirectory(prefix="hub-mibee-source-") as temporary:
         work = Path(temporary)
         source = work / "source"
-        source.mkdir()
         commit = profile["commit"]
-        if source_dir is not None:
-            archive = work / "source.tar"
-            with archive.open("wb") as target:
-                subprocess.run(["git", "-C", str(source_dir.resolve()), "archive", "--format=tar", commit],
-                               stdout=target, check=True)
-            with tarfile.open(archive) as contents:
-                contents.extractall(source, filter="data")
-        else:
-            _run(["git", "init", "--quiet"], cwd=source)
-            _run(["git", "remote", "add", "origin", profile["repository"]], cwd=source)
-            _run(["git", "fetch", "--quiet", "--depth=1", "origin", commit], cwd=source)
-            _run(["git", "checkout", "--quiet", "--detach", commit], cwd=source)
-            actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-            if actual != commit:
-                raise RuntimeError("MiBee NVR source commit mismatch")
-        _run(["git", "apply", "--check", str(patch)], cwd=source)
-        _run(["git", "apply", str(patch)], cwd=source)
+        repository = source_dir.resolve() if source_dir is not None else work / "upstream.git"
+        if source_dir is None:
+            _run(["git", "init", "--quiet", "--bare", str(repository)])
+            _run(["git", "fetch", "--quiet", "--depth=1", profile["repository"], commit], cwd=repository)
+        # Both git archive and git apply honor core.autocrlf. Keep embedded
+        # SVGs and patched Go source byte-identical across build hosts.
+        git_lf = ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf"]
+        archive = work / "source.tar"
+        with archive.open("wb") as target:
+            subprocess.run([*git_lf, "-C", str(repository), "archive", "--format=tar", commit],
+                           stdout=target, check=True)
+        with tarfile.open(archive) as contents:
+            contents.extractall(source, filter="data")
+        apply = [*git_lf, "apply"]
+        _run([*apply, "--check", str(patch)], cwd=source)
+        _run([*apply, str(patch)], cwd=source)
         env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH=arch, GOARM64="v8.0", GOAMD64="v1",
                    GOFLAGS="", GOEXPERIMENT="", GOTOOLCHAIN="local")
         _run([go, "mod", "download"], cwd=source, env=env)
@@ -99,8 +97,9 @@ def build_engine(
             # Tests run on the build host, never on the NAS or an emulator.
             test_env.pop("GOOS")
             test_env.pop("GOARCH")
-            _run([go, "test", "./internal/storage", "./internal/recorder", "./internal/muxer",
-                  "-run", "TestHubArchive|TestHubGrid|TestHubVideoDuration", "-count=1"], cwd=source, env=test_env)
+            _run([go, "test", "./internal/storage", "./internal/recorder", "./internal/muxer", "./internal/cleanup",
+                  "-run", "TestHubArchive|TestHubGrid|TestHubVideoDuration|TestDeepOrphanCleanup_NestedTree",
+                  "-count=1"], cwd=source, env=test_env)
         result = work / "mibee-nvr"
         _run([go, "build", "-trimpath", "-buildvcs=false", "-ldflags",
               f"-s -w -X main.appVersion={spec['version']}", "-o", str(result), "./cmd/mibee-nvr/"],

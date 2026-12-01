@@ -35,6 +35,52 @@ index 80d035e..0a63800 100644
  			Prealloc:          preallocParamsFromConfig(cm.cfg),
  			DB:                cm.db,
  			AudioEnabled:      cam.AudioEnabled,
+diff --git a/internal/cleanup/orphans.go b/internal/cleanup/orphans.go
+index 16845c4..907763a 100644
+--- a/internal/cleanup/orphans.go
++++ b/internal/cleanup/orphans.go
+@@ -126,6 +126,9 @@ func (cm *CleanupManager) cleanOrphansForCamera(ctx context.Context, cameraID st
+ func (cm *CleanupManager) deepOrphanCleanup(ctx context.Context, cameras []string) int {
+ 	var deleted int
+ 	for _, cam := range cameras {
++		if err := cm.store.MaintainArchiveDirectories(ctx, cm.db, cam); err != nil {
++			logger.Warn("archive maintenance failed", "camera_id", cam, "error", err)
++		}
+ 		refs, err := cm.db.ListRecordingArtifactPathsByCamera(ctx, cam)
+ 		if err != nil {
+ 			logger.Warn("deep orphan cleanup: failed to list artifacts", "camera_id", cam, "error", err)
+diff --git a/internal/cleanup/orphans_deep_test.go b/internal/cleanup/orphans_deep_test.go
+index 0460e82..36535ad 100644
+--- a/internal/cleanup/orphans_deep_test.go
++++ b/internal/cleanup/orphans_deep_test.go
+@@ -58,7 +58,27 @@ func TestDeepOrphanCleanup_NestedTree(t *testing.T) {
+ 	notes := filepath.Join(env.store.RootDir(), "cam1", "202609", "11", "10", "notes.txt")
+ 	touch(notes)
+ 
++	// A renamed managed camera keeps its old archive alias. A published
++	// original with a missing DB row must re-enter normal retention, while
++	// a previously expired empty hour/date disappears from the file browser.
++	require.NoError(t, env.store.SetCameraArchive("cam1", "01-new", []string{"01-old"}))
++	orphanArchive := filepath.Join(env.store.RootDir(), "01-old", "2020-04-01", "12时",
++		"2020-04-01_12-00-00至12-00-30_01-old_UTC+0800.mp4")
++	touch(orphanArchive)
++	emptyDay := filepath.Join(env.store.RootDir(), "01-new", "2020-04-02")
++	require.NoError(t, os.MkdirAll(filepath.Join(emptyDay, "13时"), 0o755))
++	currentHour := filepath.Join(env.store.RootDir(), "01-new", time.Now().Format("2006-01-02"), "15时")
++	require.NoError(t, os.MkdirAll(currentHour, 0o755))
++	keep := filepath.Join(env.store.RootDir(), "01-old", "2020-04-03", "11时", "user.mp4")
++	touch(keep)
+ 	require.NoError(t, cm.RunOnce(context.Background()))
++	refs, err := env.db.GetRecordingPathsByCamera(context.Background(), "cam1")
++	require.NoError(t, err)
++	require.True(t, refs[orphanArchive])
++	require.FileExists(t, orphanArchive)
++	require.NoDirExists(t, emptyDay)
++	require.DirExists(t, currentHour)
++	require.FileExists(t, keep)
+ 
+ 	_, err = os.Stat(referenced)
+ 	require.NoError(t, err, "referenced file_path must survive")
 diff --git a/internal/config/config_camera.go b/internal/config/config_camera.go
 index 3f2841e..5a0c9ec 100644
 --- a/internal/config/config_camera.go
@@ -394,10 +440,10 @@ index 360c573..22ee778 100644
  	})
 diff --git a/internal/storage/hub_archive.go b/internal/storage/hub_archive.go
 new file mode 100644
-index 0000000..de85527
+index 0000000..af80952
 --- /dev/null
 +++ b/internal/storage/hub_archive.go
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,293 @@
 +package storage
 +
 +import (
@@ -592,8 +638,10 @@ index 0000000..de85527
 +// or arbitrary user directories, and never run this from a browsing request.
 +func archiveEntries(ctx context.Context, root string) ([]archiveEntry, error) {
 +	var result []archiveEntry
-+	var visit func(string, int) error
-+	visit = func(dir string, depth int) error {
++	today := time.Now().Local().Format("2006-01-02")
++	var visit func(string, int, bool) error
++	visit = func(dir string, depth int, prune bool) error {
++		initial := len(result)
 +		entries, err := os.ReadDir(dir)
 +		if err != nil {
 +			return err
@@ -608,7 +656,11 @@ index 0000000..de85527
 +			path := filepath.Join(dir, entry.Name())
 +			if entry.IsDir() && archiveBucket.MatchString(entry.Name()) {
 +				if depth < 3 {
-+					if err := visit(path, depth+1); err != nil {
++					// Only prune a previous day's generated date/hour buckets.
++					// The recorder can be between MkdirAll and opening today's .tmp file.
++					pastDay := depth == 0 && len(entry.Name()) == len(today) && entry.Name() < today
++					oldHour := depth == 1 && prune && strings.HasSuffix(entry.Name(), "时")
++					if err := visit(path, depth+1, pastDay || oldHour); err != nil {
 +						return err
 +					}
 +				}
@@ -616,10 +668,43 @@ index 0000000..de85527
 +			}
 +			result = append(result, archiveEntry{entry, path})
 +		}
++		if prune && len(result) == initial {
++			// Remove only empty directories. User files, links and other children survive.
++			_ = os.Remove(dir)
++		}
 +		return nil
 +	}
-+	err := visit(root, 0)
++	err := visit(root, 0, false)
 +	return result, err
++}
++
++// MaintainArchiveDirectories returns sealed originals without an index row to
++// normal retention/disk-pressure processing. Directly deleting unindexed media
++// would also destroy a recording whose database insert failed after publication.
++func (m *Manager) MaintainArchiveDirectories(ctx context.Context, db *DB, cameraID string) error {
++	if m.archiveDirectory(cameraID) == cameraID {
++		return nil
++	}
++	for _, root := range m.Roots() {
++		for _, directory := range m.cameraDirectories(cameraID) {
++			if directory == cameraID {
++				continue // the upstream cleaner owns this legacy path
++			}
++			info, err := os.Lstat(filepath.Join(root, directory))
++			if errors.Is(err, fs.ErrNotExist) {
++				continue // an alias need not exist on every root
++			}
++			if err != nil {
++				return err
++			}
++			if info.IsDir() {
++				if _, err := m.reconcileCameraPath(ctx, db, root, directory, cameraID); err != nil {
++					return err
++				}
++			}
++		}
++	}
++	return nil
 +}
 +
 +func (m *Manager) listArchivePaths(cameraID string, segments bool) ([]string, error) {
