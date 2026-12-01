@@ -109,6 +109,7 @@ class _Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     result: dict = field(default_factory=dict)
     assets: dict = field(default_factory=dict)
+    directories: set = field(default_factory=set)
     sources: list = field(default_factory=list)
     playlist: str = ''
     export_identity: tuple | None = None
@@ -136,11 +137,10 @@ class Preparations:
                 self._release(job)
 
     def _release(self, job):
-        directories = {directory for _, directory in job.assets.values() if directory}
         in_use = {directory for other in self.jobs.values() if other is not job and other.refs
-                  and not other.cancel.is_set() for _, directory in other.assets.values() if directory}
+                  and not other.cancel.is_set() for directory in other.directories}
         with self.media.renditions.lock:
-            for directory in directories - in_use:
+            for directory in job.directories - in_use:
                 self.media.renditions.leases.pop(directory, None)
 
     def _drop_cancelled_pending(self):
@@ -153,7 +153,9 @@ class Preparations:
             except queue.Empty:
                 break
             self.pending.task_done()
-            if not job.cancel.is_set():
+            if job.cancel.is_set():
+                job.state = 'cancelled'
+            else:
                 retained.append(job)
         for job in retained:
             self.pending.put_nowait(job)
@@ -188,14 +190,16 @@ class Preparations:
             if len(self.refs) >= 128:
                 raise _error('NVR_MEDIA_BUSY', '播放请求过多，请先关闭不用的播放页')
             job = self.jobs.get(key)
-            if job and job.state == 'ready' and not job.export:
+            if job and job.state == 'ready':
                 try:
-                    for directory in {d for _, d in job.assets.values() if d}:
-                        self.media.renditions.pin(directory)
+                    if job.export:
+                        self._check_export(job)
+                    else:
+                        for directory in job.directories:
+                            self.media.renditions.pin(directory)
                 except SecurityBoundaryError:
-                    # Job metadata lives longer than an idle cache lease.
-                    # A repeated explicit play request must rebuild an evicted
-                    # rendition instead of returning the same unusable URL.
+                    # An evicted rendition or a user-moved export must be
+                    # recreated before returning another ready subscription.
                     job.cancel.set()
                     self._release(job)
             if not job or job.state in ('failed', 'cancelled') or job.cancel.is_set():
@@ -340,6 +344,9 @@ class Preparations:
             if not job.export and media._vod_mode('auto', codec):
                 directory = media.renditions.vod(path, 'aac', offset=offset, duration=span,
                     source_seconds=source_seconds, cancel=job.cancel)
+                with self.lock:
+                    job.directories.add(directory)
+                    media.renditions.extend_leases(job.directories)
                 selected = _fragments(media._read_manifest(directory))
                 span = sum(f[1] for f in selected)
             entry = {'recordingId': rec['id'], 'startTime': _iso(actual_start), 'endTime': _iso(actual_end),
@@ -351,8 +358,10 @@ class Preparations:
             last_init = None
             for _, seconds, init, uri in selected:
                 if directory is None:
-                    init_url = f'../../vod/{job.camera}/{rec["id"]}/' + init[len(prefix):]
-                    uri_url = f'../../vod/{job.camera}/{rec["id"]}/' + uri[len(prefix):]
+                    init_url, uri_url = f'{entry_index}/{init[len(prefix):]}', f'{entry_index}/{uri[len(prefix):]}'
+                    if not job.export:
+                        job.assets[init_url] = (init, None)
+                        job.assets[uri_url] = (uri, None)
                 else:
                     if not re.fullmatch(r'init\.mp4|seg\d+\.m4s', init) or not re.fullmatch(r'seg\d+\.m4s', uri):
                         raise _error('NVR_PLAYLIST_UNAVAILABLE', '转换分片地址无效')
@@ -496,7 +505,11 @@ class Preparations:
             if not manifest and item is None:
                 raise _error('NOT_FOUND', '分片不存在', 404)
             sources = list(job.sources) if manifest else ([] if job.export else [job.sources[int(asset.split('/')[0])]])
-            directories = {d for _, d in job.assets.values() if d} if manifest else ({item[1]} if item[1] else set())
+            directories = job.directories if manifest else ({item[1]} if item[1] else set())
+            if job.directories:
+                # Later originals in the same finite playback must survive
+                # cache pressure while the viewer is reading earlier ones.
+                self.media.renditions.extend_leases(job.directories)
         # Validate only the selected source for an asset, outside the job lock.
         # An independently published export survives normal source retention.
         if sources:
@@ -509,15 +522,24 @@ class Preparations:
             self.media.renditions.pin(directory)
         if manifest:
             return _manifest_response(handler, job.playlist.splitlines())
-        path, _ = item
+        path, directory = item
         if job.export:
-            logical = self.media.sandbox.default_logical_root + '/' + path.relative_to(self.media.sandbox.data_root).as_posix()
-            self.media.sandbox.normalize_logical_and_host_path(logical)
+            self._check_export(job)
+        elif directory is None:
+            return self.media._relay(handler, path)
+        return _stream_file(handler, path, 'video/mp4', job.export)
+
+    def _check_export(self, job):
+        path, _ = job.assets['export.mp4']
+        logical = self.media.sandbox.default_logical_root + '/' + path.relative_to(self.media.sandbox.data_root).as_posix()
+        self.media.sandbox.normalize_logical_and_host_path(logical)
+        try:
             with open_regular(path) as stream:
                 info = os.fstat(stream.fileno())
-            if (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) != job.export_identity:
-                raise _error('NVR_EXPORT_CONFLICT', '导出文件已发生变化')
-        return _stream_file(handler, path, 'video/mp4', job.export)
+        except OSError:
+            raise _error('NVR_EXPORT_MISSING', '导出文件已移动或删除', 404) from None
+        if (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) != job.export_identity:
+            raise _error('NVR_EXPORT_CONFLICT', '导出文件已发生变化')
 
     def close(self):
         self.closed.set()

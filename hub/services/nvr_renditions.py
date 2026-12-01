@@ -22,6 +22,7 @@ FFMPEG = "/usr/bin/ffmpeg"
 CACHE_LIMIT = 512 * 1024 * 1024
 VOD_LIMIT = 128 * 1024 * 1024
 LIVE_IDLE = 30
+VOD_IDLE = 120
 _OWNED = re.compile(r"(?:vod|live|work)-[a-z0-9_-]+")
 
 
@@ -175,7 +176,13 @@ class Renditions:
         with self.lock:
             if not directory.is_dir() or directory.is_symlink():
                 raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "播放缓存已过期，请重新选择时段", 409)
-            self.leases[directory] = time.monotonic() + 120
+            self.extend_leases((directory,))
+
+    def extend_leases(self, directories):
+        with self.lock:
+            expires = time.monotonic() + VOD_IDLE
+            for directory in directories:
+                self.leases[directory] = expires
 
     @contextmanager
     def work_slot(self, cancel=None):

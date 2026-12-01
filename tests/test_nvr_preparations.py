@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from hub.security import SecurityBoundaryError
 from hub.services.nvr_media import NvrMedia, _audio_metadata
+from hub.services.nvr_renditions import VOD_IDLE
 from tests.test_nvr_media import RecordingIndex, Response
 
 
@@ -145,6 +146,18 @@ class NvrPreparationTests(unittest.TestCase):
         self.assertEqual(path.stat().st_size, download["size"])
         self.assertEqual(_audio_metadata(path, path.stat().st_size, path.stat().st_mtime_ns)[0], "aac")
         self.assert_real_video_and_sound(path)
+        # A renamed export belongs to the user. Repeating the same range
+        # must publish a usable file again without touching their copy.
+        moved = path.with_name("kept.mp4")
+        path.rename(moved)
+        previous_job = self.media.preparations.refs[export_ref]
+        export_ref = self.media.preparations.prepare(requested, export=True)["jobId"]
+        self.assertIsNot(self.media.preparations.refs[export_ref], previous_job)
+        replacement = self.wait_result(export_ref)
+        self.assertEqual(replacement["state"], "ready", replacement)
+        path = self.engine.sandbox.data_root / replacement["download"]["fileServicePath"][len(logical_prefix):]
+        self.assertTrue(path.is_file())
+        self.assertTrue(moved.is_file())
         shared_ref = self.media.preparations.prepare(requested)["jobId"]
         directories = {directory for _, directory in job.assets.values()}
         self.media.preparations.cancel(ref)
@@ -187,6 +200,35 @@ class NvrPreparationTests(unittest.TestCase):
         self.media.serve(response, f"/media/prepared/{second}/index.m3u8", {})
         self.assertEqual(response.status, 200)
         self.assertTrue(all(path.is_file() for path, _ in manager.refs[second].assets.values()))
+
+    def test_reading_first_original_keeps_later_original_available_under_cache_pressure(self):
+        manager = self.media.preparations
+        # Even an initial native period must renew the later AAC rendition.
+        with patch.object(self.media, "_vod_mode", side_effect=(None, "aac")):
+            ref = manager.prepare(self.request())["jobId"]
+            self.assertEqual(self.wait_result(ref)["state"], "ready")
+        renditions = self.media.renditions
+        cache = renditions._cache()
+        total = sum(p.stat().st_size for directory in cache.iterdir() for p in directory.iterdir())
+        now = time.monotonic()
+        self.media.serve(Response("HEAD"), f"/media/prepared/{ref}/index.m3u8", {})
+        with patch("time.monotonic", return_value=now + VOD_IDLE - 5), patch.object(self.media, "_relay") as relay:
+            handler = Response()
+            self.media.serve(handler, f"/media/prepared/{ref}/0/f0-9.m4s", {})
+            relay.assert_called_once_with(handler, "/api/cameras/cam/playback/clip0/f0-9.m4s")
+        with patch("time.monotonic", return_value=now + VOD_IDLE + 5), \
+                patch("hub.services.nvr_renditions.CACHE_LIMIT", total):
+            with self.assertRaises(SecurityBoundaryError) as error:
+                renditions._reserve(cache, 1)
+            self.assertEqual(error.exception.code, "NVR_CACHE_LIMIT")
+            response = Response()
+            self.media.serve(response, f"/media/prepared/{ref}/1/init.mp4", {})
+            self.assertEqual(response.status, 200)
+            self.assertGreater(len(response.wfile.getvalue()), 0)
+        with patch("time.monotonic", return_value=now + 2 * VOD_IDLE + 10), \
+                patch("hub.services.nvr_renditions.CACHE_LIMIT", total):
+            renditions._reserve(cache, 1)
+            self.assertFalse(any(cache.iterdir()))
 
     def test_external_output_descriptor_is_bounded_during_conversion(self):
         work = self.root / "empty-work"
@@ -237,8 +279,8 @@ class NvrPreparationTests(unittest.TestCase):
                 self.assertFalse(manager.refs[second].cancel.is_set())
                 # Superseded seeks must release pending capacity immediately,
                 # even while a different viewer's conversion is still active.
-                for offset in (.51, .52, .53, .54, .55):
-                    stale = manager.prepare(self.request(offset))["jobId"]
+                for index in range(40):
+                    stale = manager.prepare(self.request(.51 + index / 1000))["jobId"]
                     manager.cancel(stale)
                 for offset in (.6, .7, .8, .9):
                     manager.prepare(self.request(offset))
