@@ -782,7 +782,7 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             cfg["cameras"][row["id"]] = row
             self._persist_camera_update(old, cfg, previous, updated)
-            return {"camera": self.camera(row["id"])}
+            return {"camera": self.camera(row["id"]), "audioChanged": row["audioEnabled"] != old["audioEnabled"]}
 
     def delete_camera(self, payload):
         with self.lock:

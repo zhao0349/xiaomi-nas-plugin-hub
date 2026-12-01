@@ -282,7 +282,10 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             result = action(body)
             if sub_path in ("/api/storage/config", "/api/engine/action"):
                 self.server.media.invalidate_live()
-            elif sub_path in ("/api/cameras/save", "/api/cameras/toggle", "/api/cameras/reprobe", "/api/cameras/delete"):
+            elif sub_path == "/api/cameras/toggle":
+                if result.pop("audioChanged"):
+                    self.server.media.invalidate_live(result["camera"]["id"])
+            elif sub_path in ("/api/cameras/save", "/api/cameras/reprobe", "/api/cameras/delete"):
                 self.server.media.invalidate_live(result["camera"]["id"] if "camera" in result else result["id"])
         self._send_json(200, {"ok": True, **result})
 

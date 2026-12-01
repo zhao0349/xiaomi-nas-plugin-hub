@@ -143,6 +143,12 @@ class NvrGatewayTest(unittest.TestCase):
                                       {**mode, "motionSensitivity": "auto"})[0], 400)
         changed, _ = self.post("/api/cameras/recording-mode", mode)
         self.assertEqual(changed["camera"]["motionSensitivity"], "high")
+        with patch.object(self.server.media, "invalidate_live") as invalidate:
+            switched, _ = self.post("/api/cameras/toggle", {"id": cam, "recordingEnabled": False, "audioEnabled": True})
+            self.assertNotIn("audioChanged", switched)
+            invalidate.assert_not_called()
+            self.post("/api/cameras/toggle", {"id": cam, "audioEnabled": False})
+            invalidate.assert_called_once_with(cam)
         status, state, _ = self.request("GET", self.control + "/api/state", self.headers)
         self.assertEqual(status, 200)
         self.assertNotIn(b"probe-private", state)
