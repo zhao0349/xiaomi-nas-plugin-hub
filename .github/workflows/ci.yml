@@ -135,12 +135,12 @@ jobs:
           WORK_DIR="${RUNNER_TEMP}/hub-e2e"
           mkdir -p "${WORK_DIR}"
           python3 scripts/build_catalog.py \
-            --allow-missing-rclone \
+            --allow-missing-rclone --allow-missing-mibee-nvr \
             --signing-key "${WORK_DIR}/keys/signing.pem" \
             --create-key \
             --output "${WORK_DIR}/catalog"
 
-          python3 scripts/verify_release.py --catalog-dir "${WORK_DIR}/catalog"
+          python3 scripts/verify_release.py --allow-missing-mibee-nvr --catalog-dir "${WORK_DIR}/catalog"
 
           NAS_ROOT="${WORK_DIR}/nas-root"
           mkdir -p "${NAS_ROOT}/data/plugin"
@@ -166,7 +166,7 @@ jobs:
           cmp hub/web/icon.png "${NAS_ROOT}/data/plugin/www/icon/pluginhub.icon"
 
           cd "${NAS_ROOT}/data/plugin/plugin-hub/current"
-          for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
+          for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync nvr; do
             python3 -m hub.cli \
               --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
               --public-key "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem" \
@@ -179,7 +179,7 @@ jobs:
             cmp "${WORK_DIR}/catalog/icons/${plugin}.png" "${NAS_ROOT}/data/plugin/www/icon/${icon_name}"
           done
 
-          for release in xiaomi-device-manager dockerctl pcbackup motrix webdav qbittorrent 115-sync aliyundrive-sync; do
+          for release in xiaomi-device-manager dockerctl pcbackup motrix webdav qbittorrent 115-sync aliyundrive-sync nvr; do
             plugin_root="${NAS_ROOT}/data/plugin/${release}"
             test -s "${plugin_root}/current/server.py"
             test -s "${plugin_root}/current/ui/index.html"
@@ -194,7 +194,7 @@ jobs:
             --root "${NAS_ROOT}" \
             --json
 
-          for ui_key in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync; do
+          for ui_key in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync nvr; do
             test -f "${NAS_ROOT}/data/plugin/www/u10001/${ui_key}/index.html"
             test -f "${NAS_ROOT}/home/u10001/plugin/${ui_key}/src/ui/index.html"
           done
@@ -206,7 +206,7 @@ jobs:
             --root "${NAS_ROOT}" \
             --no-system \
             status > "${WORK_DIR}/status.json"
-          python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert len(s["catalog"]["packages"]) == 8 and all(p["status"] == "installed" for p in s["catalog"]["packages"])' "${WORK_DIR}/status.json"
+          python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert len(s["catalog"]["packages"]) == 9 and all(p["status"] == "installed" for p in s["catalog"]["packages"])' "${WORK_DIR}/status.json"
 
           python3 -m hub.cli \
             --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
@@ -215,7 +215,7 @@ jobs:
             --root "${NAS_ROOT}" \
             --no-system \
             diagnostics --output "${WORK_DIR}/diagnostics.json"
-          python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 1; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert len(d["plugins"]["packages"]) == 8' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
+          python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 1; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert len(d["plugins"]["packages"]) == 9' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
 
           # Only the test client is staged from source. Both NAS services run from the repaired installation.
           cd "${WORK_DIR}"

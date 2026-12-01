@@ -167,6 +167,10 @@ for _, dev in ipairs({'2', '3', '4'}) do
         assert(info.data.upgrade == false and info.data.status == 'running')
         assert(info.data.info.id == projection.info.id and info.data.info.plugin == key)
         assert(info.data.frontend.url == market.data[key].frontend.url)
+        if key == 'xmhubnvr' then
+            assert(info.data.info.id == 11109)
+            assert(info.data.frontend.url == 'https://localhost:443/plugin/10001/xmhubnvr/index.html#/')
+        end
         local cached = app_in(cached_apps, key)
         assert(cached.id == info.data.info.id and cached.url == info.data.frontend.url,
                'the first icon click must resolve against the pre-pin desktop cache for ' .. key)

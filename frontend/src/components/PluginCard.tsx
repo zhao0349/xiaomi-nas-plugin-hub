@@ -31,6 +31,8 @@ function categoryFallbackIcon(category: string): HyperGlassIconName {
       return 'plugin-download';
     case 'files':
       return 'plugin-files';
+    case 'media':
+      return 'plugin-media';
     default:
       return 'hub-prism';
   }

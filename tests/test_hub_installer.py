@@ -78,6 +78,7 @@ class HubInstallerTest(unittest.TestCase):
             signing_key=cls._signing_key,
             create_key=True,
             allow_missing_rclone=True,
+            allow_missing_mibee_nvr=True,
         )
         cls._full_pub_key = cls._full_catalog_dir / "repository-public.pem"
 
@@ -206,8 +207,10 @@ class HubInstallerTest(unittest.TestCase):
             shutil.copytree(self._full_catalog_dir, cat_copy)
 
             with self.subTest("ui_closures_and_release_gate"):
-                verified = verify_release_catalog(cat_copy, repo_root=REPO_ROOT)
-                self.assertEqual(verified["packageCount"], 8)
+                with self.assertRaisesRegex(VerificationError, "Missing pinned MiBee"):
+                    verify_release_catalog(cat_copy, repo_root=None)
+                verified = verify_release_catalog(cat_copy, repo_root=REPO_ROOT, allow_missing_mibee_nvr=True)
+                self.assertCountEqual(verified["verifiedPackages"], ALL_PLUGIN_IDS)
                 by_id = {p["id"]: p for p in json.loads((cat_copy / "catalog.json").read_text(encoding="utf-8"))["packages"]}
                 for pid in M5C_PLUGIN_IDS:
                     with zipfile.ZipFile(cat_copy / by_id[pid]["bundle"]) as zf:
@@ -234,11 +237,11 @@ class HubInstallerTest(unittest.TestCase):
                 fake_repo.mkdir()
                 (fake_repo / "gateway-proxy-token").write_text("secret", encoding="utf-8")
                 with self.assertRaisesRegex(VerificationError, "forbidden file name"):
-                    verify_release_catalog(cat_copy, repo_root=fake_repo)
+                    verify_release_catalog(cat_copy, repo_root=fake_repo, allow_missing_mibee_nvr=True)
                 (fake_repo / "gateway-proxy-token").unlink()
                 (fake_repo / "leaked.txt").write_bytes(b"-----BEGIN " + b"EC PRIVATE KEY-----\nx\n")
                 with self.assertRaisesRegex(VerificationError, "private_key"):
-                    verify_release_catalog(cat_copy, repo_root=fake_repo)
+                    verify_release_catalog(cat_copy, repo_root=fake_repo, allow_missing_mibee_nvr=True)
                 self.assertIn("lan-auth.json", FORBIDDEN_NAMES)
 
     def test_webdav_rclone_binary_verification_and_packaging(self) -> None:
@@ -265,6 +268,17 @@ class HubInstallerTest(unittest.TestCase):
             pkg_rc = build_plugin_bundle(**bundle_args, rclone_bin=rclone_bin)
             with zipfile.ZipFile(rc_cat / pkg_rc["bundle"]) as zf:
                 self.assertEqual((zf.getinfo("runtime/bin/rclone").external_attr >> 16) & 0o777, 0o755)
+
+    def test_nvr_build_rejects_wrong_engine_even_with_offline_option(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            binary = work / "mibee-nvr"
+            binary.write_bytes(b"incorrect release")
+            with self.assertRaisesRegex(RuntimeError, "mibee-nvr binary SHA-256 mismatch"):
+                build_plugin_bundle(
+                    REPO_ROOT / "adapters/nvr", work / "catalog", self._signing_key,
+                    mibee_nvr_bin=binary, allow_missing_mibee_nvr=True,
+                )
 
     def test_catalog_cli_reuses_local_development_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -366,7 +380,7 @@ class HubInstallerTest(unittest.TestCase):
         self.assertEqual(compare_semver("1.0.0-rc1", "1.0.0-rc.1"), 1)
         self.assertEqual(DEFAULT_HUB_RESTORE_TEMPLATE.strip(), HUB_RESTORE_TEMPLATE_PATH.read_text(encoding="utf-8").strip())
 
-    def test_all_eight_plugins_install_coexist_catalog_status_boot_restore_and_uninstall(self) -> None:
+    def test_all_plugins_install_coexist_catalog_status_boot_restore_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             nas_root = work / "nas-root"
@@ -405,7 +419,7 @@ class HubInstallerTest(unittest.TestCase):
                 (inst.state_dir / "pcbackup.json").write_text(json.dumps(pcb_st), encoding="utf-8")
 
                 status = inst.catalog_status()
-                self.assertEqual([c["id"] for c in status["categories"]], ["monitoring", "container", "backup", "download", "files"])
+                self.assertEqual([c["id"] for c in status["categories"]], ["monitoring", "container", "backup", "download", "files", "media"])
                 by_id = {p["id"]: p for p in status["packages"]}
                 self.assertEqual(by_id["devicemanager"]["status"], "installed")
                 self.assertEqual(by_id["dockerctl"]["status"], "update_available")
@@ -427,7 +441,7 @@ class HubInstallerTest(unittest.TestCase):
                 cwd=deployed_hub_cwd, capture_output=True, text=True, check=True,
             )
             restore_unit = (nas_root / "etc/systemd/system/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")
-            for svc in ("nginx.service", "xiaomi-dockerctl.service", "xiaomi-pcbackup.service", "motrix-web-proxy.service", "xiaomi-device-manager.service", "xiaomi-webdav.service", "xiaomi-qbittorrent.service", "xiaomi-115-sync.service", "xiaomi-aliyundrive-sync.service"):
+            for svc in ("nginx.service", "xiaomi-dockerctl.service", "xiaomi-pcbackup.service", "motrix-web-proxy.service", "xiaomi-device-manager.service", "xiaomi-webdav.service", "xiaomi-qbittorrent.service", "xiaomi-115-sync.service", "xiaomi-aliyundrive-sync.service", "xiaomi-nvr.service"):
                 self.assertIn(svc, restore_unit)
             restore_cron = (nas_root / "etc/cron.d/xiaomi-plugin-hub-restore").read_bytes()
             self.assertNotIn(b"\r\n", restore_cron)
@@ -450,7 +464,7 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertNotIn(hub_current, removed_paths)
                 self.assertTrue((hub_current / "hub").is_dir())
 
-            with self.subTest("reboot_restore_cli_restores_all_eight"):
+            with self.subTest("reboot_restore_cli_restores_all"):
                 shutil.rmtree(nas_root / "home/u10001/plugin")
                 shutil.rmtree(nas_root / "data/plugin/www/u10001")
                 reg_path.write_text(json.dumps({"baidupan": {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}}}), encoding="utf-8")
@@ -460,7 +474,7 @@ class HubInstallerTest(unittest.TestCase):
                 )
                 self.assertEqual(json.loads(cli_res.stdout.strip())["restored"], sorted(ALL_PLUGIN_IDS))
 
-            with self.subTest("uninstall_all_eight_preserves_official_and_persisted"):
+            with self.subTest("uninstall_all_preserves_official_and_persisted"):
                 for pid in ALL_PLUGIN_IDS:
                     inst.uninstall(pid)
                 self.assertIn("baidupan", json.loads(reg_path.read_text(encoding="utf-8")))
@@ -667,6 +681,22 @@ class HubInstallerTest(unittest.TestCase):
                     ["/data/backup/plugins/dockerctl/state", "/data/backup/plugins/dockerctl/compose", "/data/plugin/dockerctl/bin"],
                 )
                 self.assertFalse((nas_root / "data/plugin/dockerctl/bin").exists())
+
+            recording = nas_root / "nas/pool0/u10001/data/cameras/lobby.mp4"
+            recording.parent.mkdir(parents=True)
+            recording.write_bytes(b"recorded media")
+            for mode in ("none", "config", "all"):
+                with self.subTest(nvr_uninstall=mode):
+                    inst.install("nvr")
+                    unit = (nas_root / "etc/systemd/system/xiaomi-nvr.service").read_text(encoding="utf-8")
+                    self.assertIn("--install-state /data/plugin/plugin-hub/state/nvr.json", unit)
+                    config = nas_root / "data/backup/plugins/nvr/state/plugin-config.json"
+                    config.parent.mkdir(parents=True, exist_ok=True)
+                    config.write_text('{"recordingDir":"cameras"}', encoding="utf-8")
+                    result = inst.uninstall("nvr", clean_mode=mode)
+                    self.assertEqual(result["cleanedPaths"], [] if mode == "none" else ["/data/backup/plugins/nvr/state"])
+                    self.assertEqual(config.exists(), mode == "none")
+                    self.assertEqual(recording.read_bytes(), b"recorded media")
 
             with self.subTest("motrix_qbittorrent_and_devicemanager_clean_targets"):
                 inst.install("motrix")

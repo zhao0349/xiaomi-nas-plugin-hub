@@ -1,0 +1,523 @@
+"""Owner-scoped recording index, HTTP media routes and file-service bridge."""
+
+from __future__ import annotations
+
+import calendar
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+import http.client
+import math
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import struct
+from urllib.parse import quote, urlencode
+
+from .. import nvr_transport
+from ..security import SecurityBoundaryError
+from .nvr_renditions import Renditions, open_regular
+
+
+ID = r"[A-Za-z0-9_-]{1,96}"
+HLS_ASSET = r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,170}\.(?:m3u8|m4s|mp4|ts)"
+VOD_NATIVE = r"(?:init\.mp4|f\d+-\d+\.m4s)"
+VOD_CACHE = r"(aac|none)-(init\.mp4|seg\d+\.m4s)"
+CHUNK = 64 * 1024
+MAX_MANIFEST = 2 * 1024 * 1024
+UTC = timezone.utc
+_RECORD = "SELECT id,camera_id,file_path,format,started_at,ended_at,duration,file_size FROM recordings"
+
+
+def _denied():
+    return SecurityBoundaryError("NVR_MEDIA_FORBIDDEN", "此媒体资源不可访问", 403)
+
+
+def _param(query, name, default=None, allowed=None):
+    value = query.get(name, default)
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    if not isinstance(value, str) or (allowed and value not in allowed):
+        raise SecurityBoundaryError("NVR_INVALID_QUERY", f"参数 {name} 无效", 400)
+    return value
+
+
+def _date_range(q):
+    try:
+        if "date" in q:
+            value = _param(q, "date")
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+                raise ValueError()
+            # The NAS local calendar is used for date/month UI selection.
+            day = datetime.strptime(value, "%Y-%m-%d")
+            return day.astimezone(UTC), (day + timedelta(days=1)).astimezone(UTC)
+        values = []
+        for key in ("from", "to"):
+            raw = _param(q, key)
+            if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", raw):
+                raise ValueError()
+            values.append(datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC))
+        if values[1] <= values[0]:
+            raise ValueError()
+        return tuple(values)
+    except (ValueError, OverflowError):
+        raise SecurityBoundaryError("NVR_INVALID_RANGE", "请选择有效的日期或 RFC3339 起止时间", 400) from None
+
+
+def _utc(value):
+    return datetime.fromisoformat(value).replace(tzinfo=UTC)
+
+
+def _iso(value):
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _db_time(value):
+    return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip(".")
+
+
+def _boxes(f, start, end):
+    while start + 8 <= end:
+        f.seek(start)
+        header = f.read(8)
+        if len(header) < 8:
+            return
+        size, tag = struct.unpack(">I4s", header)
+        skip = 8
+        if size == 1:
+            raw = f.read(8)
+            if len(raw) != 8:
+                return
+            size = int.from_bytes(raw, "big")
+            skip = 16
+        if size == 0:
+            size = end - start
+        if size < skip or size > end - start:
+            return
+        yield tag, start + skip, start + size
+        start += size
+
+
+@lru_cache(maxsize=1024)
+def _audio_metadata(path, size, mtime_ns):
+    """Read only sample descriptions. moov may follow gigabytes of mdat."""
+    codecs = {b"alaw": "pcm_alaw", b"ulaw": "pcm_mulaw", b"mp4a": "aac", b"Opus": "opus",
+              b"ac-3": "ac3", b"ec-3": "eac3", b"fLaC": "flac", b"lpcm": "lpcm"}
+    with open_regular(path) as f:
+        children = [(0, size)]
+        for needed in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"):
+            children = [(a, b) for lo, hi in children for tag, a, b in _boxes(f, lo, hi) if tag == needed]
+        for start, end in children:
+            for tag, body, limit in _boxes(f, start + 8, end):
+                if tag not in codecs or limit - body < 28:
+                    continue
+                f.seek(body + 16)
+                data = f.read(12)
+                return codecs[tag], int.from_bytes(data[8:12], "big") >> 16, int.from_bytes(data[:2], "big")
+    return None, None, None
+
+
+def _playlist_lines(text, change_uri):
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("#"):
+            line = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{change_uri(m[1])}"', line)
+        elif line:
+            line = change_uri(line)
+        lines.append(line)
+    if not lines or lines[0] != "#EXTM3U":
+        raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "媒体引擎返回了无效清单", 502)
+    return lines
+
+
+def _manifest_response(handler, lines):
+    data = ("\n".join(lines) + "\n").encode("utf-8")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/vnd.apple.mpegurl")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Cache-Control", "private, no-store")
+    handler.end_headers()
+    if handler.command != "HEAD":
+        handler.wfile.write(data)
+
+
+def _stream_file(handler, path, mime, download=False):
+    try:
+        stream = open_regular(path)
+    except OSError:
+        raise _denied() from None
+    with stream as f:
+        size = f.seek(0, 2)
+        start, end = 0, size - 1
+        value = handler.headers.get("Range")
+        if value is not None:
+            match = re.fullmatch(r"bytes=(\d{0,19})-(\d{0,19})", value.strip())
+            if match and match[1]:
+                start = int(match[1])
+                if match[2]:
+                    end = min(end, int(match[2]))
+            elif match and match[2] and int(match[2]) > 0:
+                start = max(0, size - int(match[2]))
+            else:
+                start = size
+            if start > end:
+                handler.send_response(416)
+                handler.send_header("Content-Range", f"bytes */{size}")
+                handler.send_header("Accept-Ranges", "bytes")
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+        length = end + 1 - start
+        handler.send_response(206 if value is not None else 200)
+        handler.send_header("Content-Type", mime)
+        handler.send_header("Accept-Ranges", "bytes")
+        handler.send_header("Content-Length", str(length))
+        handler.send_header("Cache-Control", "private, no-store")
+        disposition = "attachment" if download else "inline"
+        handler.send_header("Content-Disposition", f"{disposition}; filename*=UTF-8''{quote(path.name, safe='')}")
+        if value is not None:
+            handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        handler.end_headers()
+        if handler.command == "HEAD":
+            return
+        f.seek(start)
+        while length:
+            chunk = f.read(min(CHUNK, length))
+            if not chunk:
+                handler.close_connection = True
+                break
+            handler.wfile.write(chunk)
+            length -= len(chunk)
+
+
+class NvrMedia:
+    def __init__(self, engine, sandbox):
+        self.engine = engine
+        self.sandbox = sandbox
+        self.renditions = Renditions(engine, sandbox)
+
+    def close(self):
+        self.renditions.close()
+
+    def invalidate_live(self, camera_id=None):
+        self.renditions.stop_live(camera_id)
+
+    def _camera(self, camera_id):
+        if not re.fullmatch(ID, camera_id):
+            raise _denied()
+        try:
+            return self.engine.camera(camera_id)
+        except SecurityBoundaryError:
+            raise _denied() from None
+
+    def _db(self):
+        db = self.engine.database_path
+        if db.is_symlink():
+            raise _denied()
+        conn = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _rows(self, camera_id, start, end):
+        self._camera(camera_id)
+        self.engine.recording_root()
+        if not self.engine.database_path.exists():
+            return
+        try:
+            with closing(self._db()) as db:
+                # v0.15.0 filters on start and caps VOD at 48 h / 200 rows.
+                # Select true overlaps in the first window and page every
+                # window of the read-only index without dropping tied starts.
+                left = start
+                while left < end:
+                    right = min(end, left + timedelta(hours=48))
+                    where = "ended_at > ?" if left == start else "started_at >= ?"
+                    records = db.execute(
+                        _RECORD + " WHERE camera_id=? AND format IN ('h264','h265') AND ended_at IS NOT NULL"
+                        + f" AND {where} AND started_at < ? ORDER BY started_at,id",
+                        (camera_id, _db_time(left), _db_time(right)))
+                    while batch := records.fetchmany(200):
+                        yield from batch
+                    left = right
+        except sqlite3.Error:
+            raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引尚不可用", 503) from None
+
+    def _record(self, recording_id, camera_id=None):
+        if not isinstance(recording_id, str) or not re.fullmatch(ID, recording_id):
+            raise _denied()
+        try:
+            with closing(self._db()) as db:
+                rec = db.execute(_RECORD + " WHERE id=?", (recording_id,)).fetchone()
+        except sqlite3.Error:
+            raise _denied() from None
+        if rec is None or (camera_id is not None and rec["camera_id"] != camera_id):
+            raise _denied()
+        self._camera(rec["camera_id"])
+        self._path(rec)
+        return rec
+
+    def _path(self, rec):
+        if (not rec["ended_at"] or not rec["file_size"] or rec["format"] not in {"h264", "h265"}
+                or not re.fullmatch(ID, rec["id"])):
+            raise _denied()
+        root = self.engine.recording_root()
+        path = Path(rec["file_path"])
+        try:
+            rel = path.relative_to(root)
+            if (".." in rel.parts or len(rel.parts) < 2 or rel.parts[0] != rec["camera_id"]
+                    or path.suffix.lower() != ".mp4"):
+                raise ValueError()
+            logical = self.sandbox.default_logical_root + "/" + path.relative_to(self.sandbox.data_root).as_posix()
+            _, path = self.sandbox.normalize_logical_and_host_path(logical)
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != rec["file_size"]:
+                raise ValueError()
+            return path, info
+        except (OSError, ValueError, SecurityBoundaryError):
+            raise _denied() from None
+
+    def days(self, q):
+        cam, month = _param(q, "cameraId"), _param(q, "month")
+        try:
+            if not re.fullmatch(r"\d{4}-\d\d", month):
+                raise ValueError()
+            first = datetime.strptime(month, "%Y-%m")
+            after = first + timedelta(days=calendar.monthrange(first.year, first.month)[1])
+        except (ValueError, OverflowError):
+            raise SecurityBoundaryError("NVR_INVALID_RANGE", "month 应为 YYYY-MM", 400) from None
+        start, end = first.astimezone(UTC), after.astimezone(UTC)
+        days = set()
+        for rec in self._rows(cam, start, end):
+            try:
+                self._path(rec)
+            except SecurityBoundaryError:
+                continue
+            day = max(start, _utc(rec["started_at"])).astimezone().date()
+            last = (min(end, _utc(rec["ended_at"])) - timedelta(microseconds=1)).astimezone().date()
+            while day <= last:
+                days.add(day.isoformat())
+                day += timedelta(days=1)
+        return {"cameraId": cam, "month": month, "days": sorted(days)}
+
+    def timeline(self, q):
+        camera_id = _param(q, "cameraId")
+        start, end = _date_range(q)
+        cursor, segments, gaps = start, [], []
+        for rec in self._rows(camera_id, start, end):
+            try:
+                path, info = self._path(rec)
+                audio, rate, channels = _audio_metadata(path, info.st_size, info.st_mtime_ns)
+            except (SecurityBoundaryError, OSError):
+                continue
+            a, b = _utc(rec["started_at"]), _utc(rec["ended_at"])
+            if a > cursor:
+                gaps.append({"startTime": _iso(cursor), "endTime": _iso(a)})
+            cursor = max(cursor, b)
+            file_url = f"media/recordings/{rec['id']}/file"
+            query = urlencode({"recordingId": rec["id"], "audio": "aac"})
+            segments.append({"id": rec["id"], "cameraId": camera_id, "startTime": _iso(a), "endTime": _iso(b),
+                             "durationSec": rec["duration"], "fileSize": info.st_size,
+                             "videoCodec": "hevc" if rec["format"] == "h265" else "h264",
+                             "audioCodec": audio, "audioSampleRate": rate, "audioChannels": channels,
+                             "finalized": True, "playUrl": file_url + "?download=0",
+                             "aacHlsUrl": f"media/vod/{camera_id}/playlist.m3u8?{query}",
+                             "downloadUrl": file_url + "?download=1"})
+        if cursor < end:
+            gaps.append({"startTime": _iso(cursor), "endTime": _iso(end)})
+        return {"cameraId": camera_id, "from": _iso(start), "to": _iso(end), "segments": segments, "gaps": gaps}
+
+    def prepare_download(self, body):
+        if set(body) != {"recordingId", "mode"}:
+            raise _denied()
+        rec = self._record(body["recordingId"])
+        path, info = self._path(rec)
+        mode = _param(body, "mode", allowed={"original", "compat_aac"})
+        if mode == "compat_aac":
+            path = self.renditions.export(path, rec["id"], create=True)
+            info = path.stat()
+        return {"fileServicePath": "/pool0/data/" + path.relative_to(self.sandbox.data_root).as_posix(),
+                "filename": path.name, "size": info.st_size, "mtime": int(info.st_mtime),
+                "mimeType": "video/mp4",
+                "browserDownloadUrl": f"media/recordings/{rec['id']}/file?download=1&mode={mode}"}
+
+    @staticmethod
+    def _connection():
+        return http.client.HTTPConnection("127.0.0.1", 18125, timeout=15)
+
+    def _fetch_playlist(self, path):
+        try:
+            with closing(self._connection()) as conn:
+                conn.request("GET", path, headers=self.engine.api_headers())
+                with conn.getresponse() as res:
+                    if res.status != 200:
+                        raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "媒体引擎暂时没有可播放清单", 503)
+                    data = res.read(MAX_MANIFEST + 1)
+                    if len(data) > MAX_MANIFEST:
+                        raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "媒体清单超出容量", 502)
+                    return data.decode("utf-8")
+        except (OSError, http.client.HTTPException, UnicodeError):
+            raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503) from None
+
+    def _relay(self, handler, path):
+        return nvr_transport.relay(handler, self._connection(), path, self.engine.api_headers(), upstream_method="GET")
+
+    def _live(self, handler, cam, endpoint, q):
+        camera = self._camera(cam)
+        if not camera.get("enabled"):
+            raise _denied()
+        self.engine.recording_root()
+        if not self.engine.running():
+            raise SecurityBoundaryError("STREAM_UNAVAILABLE", "录像引擎尚未运行", 409)
+        base = f"/api/cameras/{cam}/stream"
+        quality = _param(q, "quality", "main", {"main", "sub"})
+        if quality == "sub" and not camera["subUrlMasked"]:
+            raise SecurityBoundaryError("STREAM_UNAVAILABLE", "未配置副码流", 409)
+        if endpoint in ("ws", "flv"):
+            if handler.command != "GET":
+                raise _denied()
+            if endpoint == "ws":
+                audio_only = _param(q, "audio_only", "0", {"0", "1"})
+                if audio_only == "1" and not camera["audioEnabled"]:
+                    raise SecurityBoundaryError("STREAM_UNAVAILABLE", "该摄像头未启用声音", 409)
+                return self._relay(handler, base + f"/ws?quality={quality}&audio_only={audio_only}")
+            return self._relay(handler, base + f".flv?quality={quality}")
+        match = re.fullmatch(f"hls/({HLS_ASSET})", endpoint)
+        if not match:
+            raise _denied()
+        asset = match[1]
+        audio = _param(q, "audio", "none", {"aac", "none"})
+        prefix = base + ("/sub/" if quality == "sub" else "/")
+        if audio == "aac":
+            if not camera["audioEnabled"]:
+                raise SecurityBoundaryError("STREAM_UNAVAILABLE", "该摄像头未启用声音", 409)
+            if not re.fullmatch(r"index\.m3u8|init\.mp4|seg\d+\.m4s", asset):
+                raise _denied()
+            directory = self.renditions.live_dir(cam, quality, start=asset == "index.m3u8")
+            if not asset.endswith(".m3u8"):
+                return _stream_file(handler, directory / asset, "video/mp4")
+            text = self._read_manifest(directory)
+        elif asset.endswith(".m3u8"):
+            text = self._fetch_playlist(prefix + asset)
+        else:
+            return self._relay(handler, prefix + asset)
+
+        def rewrite(uri):
+            if uri.startswith(prefix):
+                uri = uri[len(prefix):]
+            if not re.fullmatch(HLS_ASSET, uri):
+                raise _denied()
+            return uri + f"?quality={quality}&audio={audio}"
+
+        return _manifest_response(handler, _playlist_lines(text, rewrite))
+
+    @staticmethod
+    def _read_manifest(directory):
+        try:
+            with (directory / "index.m3u8").open("rb") as f:
+                data = f.read(MAX_MANIFEST + 1)
+            if len(data) <= MAX_MANIFEST:
+                return data.decode("utf-8")
+        except (OSError, UnicodeError):
+            pass
+        raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "播放缓存清单尚不可用", 503)
+
+    def _vod_playlist(self, handler, cam, q):
+        audio = _param(q, "audio", "auto", {"auto", "aac", "none"})
+        if "recordingId" in q:
+            records = (self._record(_param(q, "recordingId"), cam),)
+        else:
+            start, end = _date_range(q)
+            records = self._rows(cam, start, end)
+        periods = []
+        target = 1
+        for rec in records:
+            try:
+                path, info = self._path(rec)
+            except SecurityBoundaryError:
+                continue
+            codec, _, _ = _audio_metadata(path, info.st_size, info.st_mtime_ns)
+            rid = rec["id"]
+            mode = self._vod_mode(audio, codec)
+            if mode:
+                text = self._read_manifest(self.renditions.vod(path, mode))
+
+                def rewrite(uri):
+                    if not re.fullmatch(r"init\.mp4|seg\d+\.m4s", uri):
+                        raise _denied()
+                    return f"{rid}/{mode}-{uri}"
+            else:
+                # Use exact stored nanoseconds: inserting datetime's six-digit
+                # timestamp here could lose this recording at a query boundary.
+                stamp = rec["started_at"].replace(" ", "T") + "Z"
+                later = _iso(_utc(rec["started_at"]) + timedelta(seconds=1))
+                prefix = f"/api/cameras/{cam}/playback/{rid}/"
+                text = self._fetch_playlist(f"/api/cameras/{cam}/playback/playlist.m3u8?"
+                                            + urlencode({"start": stamp, "end": later}))
+                # Multiple recordings can start in the same second. Keep the
+                # period belonging to this index row.
+                text = self._native_period(text, prefix)
+
+                def rewrite(uri):
+                    if not uri.startswith(prefix) or not re.fullmatch(VOD_NATIVE, uri[len(prefix):]):
+                        raise _denied()
+                    return f"{rid}/" + uri[len(prefix):]
+            lines = _playlist_lines(text, rewrite)
+            period = [f"#EXT-X-PROGRAM-DATE-TIME:{_iso(_utc(rec['started_at']))}"]
+            for line in lines:
+                if line.startswith("#EXTINF:"):
+                    target = max(target, math.ceil(float(line[8:].split(",")[0])))
+                if line.startswith(("#EXT-X-MAP:", "#EXTINF:")) or (line and not line.startswith("#")):
+                    period.append(line)
+            if len(period) > 1:
+                if periods:
+                    periods.append("#EXT-X-DISCONTINUITY")
+                periods.extend(period)
+        if not periods:
+            raise SecurityBoundaryError("NVR_RECORDINGS_EMPTY", "该时段没有已封口的录像", 404)
+        return _manifest_response(handler, ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD",
+                                            f"#EXT-X-TARGETDURATION:{target}", "#EXT-X-MEDIA-SEQUENCE:0",
+                                            *periods, "#EXT-X-ENDLIST"])
+
+    @staticmethod
+    def _native_period(text, prefix):
+        for section in text.split("#EXT-X-DISCONTINUITY"):
+            if f'URI="{prefix}init.mp4"' in section:
+                return "#EXTM3U\n" + section
+        raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "录像切片已变化，请刷新时间轴", 409)
+
+    @staticmethod
+    def _vod_mode(audio, codec):
+        if audio == "none":
+            # MiBeeNvr omits G.711 itself when building browser VOD.
+            return "none" if codec not in {None, "pcm_alaw", "pcm_mulaw"} else None
+        if audio == "auto" and codec == "opus":
+            return None
+        if codec not in {None, "aac"}:
+            return "aac"
+        return None
+
+    def serve(self, handler, path, q):
+        if handler.command not in ("GET", "HEAD"):
+            raise _denied()
+        if match := re.fullmatch(f"/media/live/({ID})/(.+)", path):
+            return self._live(handler, *match.groups(), q)
+        if match := re.fullmatch(f"/media/recordings/({ID})/file", path):
+            rec = self._record(match[1])
+            source, _ = self._path(rec)
+            mode = _param(q, "mode", "original", {"original", "compat_aac"})
+            download = _param(q, "download", "0", {"0", "1"}) == "1"
+            if mode == "compat_aac":
+                source = self.renditions.export(source, rec["id"], create=False)
+            return _stream_file(handler, source, "video/mp4", download)
+        if match := re.fullmatch(f"/media/vod/({ID})/playlist\\.m3u8", path):
+            return self._vod_playlist(handler, match[1], q)
+        if match := re.fullmatch(f"/media/vod/({ID})/({ID})/({HLS_ASSET})", path):
+            cam, rid, asset = match.groups()
+            rec = self._record(rid, cam)
+            if cached := re.fullmatch(VOD_CACHE, asset):
+                directory = self.renditions.vod(self._path(rec)[0], cached[1])
+                return _stream_file(handler, directory / cached[2], "video/mp4")
+            if re.fullmatch(VOD_NATIVE, asset):
+                return self._relay(handler, f"/api/cameras/{cam}/playback/{rid}/{asset}")
+        raise _denied()

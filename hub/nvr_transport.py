@@ -1,0 +1,141 @@
+"""Streaming transport shared by the NVR socket gateway and Hub LAN listener."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import http.client
+from pathlib import Path
+import secrets
+import select
+import socket
+import ssl
+import threading
+from http.server import BaseHTTPRequestHandler
+
+from .security import atomic_write_private_json, read_private_json
+
+
+CHUNK = 64 * 1024
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_RESPONSE_HEADERS = {
+    "content-type", "content-length", "content-range", "accept-ranges", "content-disposition", "x-stream-quality",
+}
+
+
+def native_media_epoch(install_state: Path) -> str:
+    return read_private_json(install_state.with_suffix(".media-epoch"), "0", max_bytes=128)
+
+
+def revoke_native_media(install_state: Path) -> None:
+    if install_state.is_file():
+        atomic_write_private_json(install_state.with_suffix(".media-epoch"), secrets.token_hex(16))
+
+
+def _shutdown(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _tunnel(handler, response, upstream) -> None:
+    # Both HTTP parsers can read past the handshake. Drain their buffered
+    # readers, including the first frame already received with the 101.
+    client = handler.connection
+    timeout = client.gettimeout()
+    client.setblocking(False)
+    try:
+        buffered = handler.rfile.read1(CHUNK)
+    except (BlockingIOError, ssl.SSLWantReadError):
+        buffered = b""
+    finally:
+        client.settimeout(timeout)
+    if buffered:
+        upstream.sendall(buffered)
+
+    def client_to_engine():
+        try:
+            while True:
+                # A viewer may receive video for hours without sending a frame.
+                # Apply the socket timeout to I/O, not the wait for client input.
+                if not isinstance(client, ssl.SSLSocket) or not client.pending():
+                    select.select([client], [], [])
+                data = handler.rfile.read1(CHUNK)
+                if not data:
+                    break
+                upstream.sendall(data)
+        except (ValueError, OSError):
+            pass
+        finally:
+            _shutdown(upstream)
+
+    incoming = threading.Thread(target=client_to_engine, daemon=True, name="nvr-ws-upload")
+    incoming.start()
+    try:
+        while data := response.fp.read1(CHUNK):
+            handler.wfile.write(data)
+    finally:
+        _shutdown(handler.connection)
+        incoming.join(timeout=2)
+
+
+def relay(handler: BaseHTTPRequestHandler, conn: http.client.HTTPConnection, path: str, headers: dict,
+          *, upstream_method: str | None = None) -> None:
+    """Forward a GET/HEAD or WebSocket to an already authorized, fixed peer."""
+    handler.close_connection = True
+    headers = dict(headers)
+    if handler.headers.get("Range"):
+        headers["Range"] = handler.headers["Range"]
+    upgrade = handler.headers.get("Upgrade", "").lower()
+    expected = None
+    if upgrade:
+        key = handler.headers.get("Sec-WebSocket-Key", "")
+        try:
+            valid_key = len(base64.b64decode(key, validate=True)) == 16
+        except (ValueError, binascii.Error):
+            valid_key = False
+        if (handler.command != "GET" or upgrade != "websocket" or not valid_key
+                or handler.headers.get("Sec-WebSocket-Version") != "13"
+                or "upgrade" not in [p.strip().lower() for p in handler.headers.get("Connection", "").split(",")]):
+            handler.send_error(400, "Invalid WebSocket handshake")
+            return
+        headers.update({"Upgrade": "websocket", "Connection": "Upgrade",
+                        "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13"})
+        expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode()
+    sent = False
+    try:
+        conn.request(upstream_method or handler.command, path, headers=headers)
+        upstream = conn.sock
+        with conn.getresponse() as response:
+            if response.status == 101:
+                if (not expected or not upstream or response.getheader("Sec-WebSocket-Accept") != expected
+                        or response.getheader("Upgrade", "").lower() != "websocket"):
+                    handler.send_error(502, "Invalid upstream handshake")
+                    return
+                handler.protocol_version = "HTTP/1.1"
+                handler.send_response(101)
+                handler.send_header("Upgrade", "websocket")
+                handler.send_header("Connection", "Upgrade")
+                handler.send_header("Sec-WebSocket-Accept", expected)
+                sent = True
+                handler.end_headers()
+                _tunnel(handler, response, upstream)
+                return
+            handler.send_response(response.status)
+            for name, value in response.getheaders():
+                if name.lower() in _RESPONSE_HEADERS:
+                    handler.send_header(name, value)
+            handler.send_header("Cache-Control", "private, no-store")
+            handler.send_header("Connection", "close")
+            sent = True
+            handler.end_headers()
+            if handler.command != "HEAD":
+                while data := response.read1(CHUNK):
+                    handler.wfile.write(data)
+    except (OSError, http.client.HTTPException):
+        if not sent:
+            handler.send_error(502, "Media service unavailable")
+    finally:
+        conn.close()

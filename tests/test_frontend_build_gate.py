@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 M5C_PLUGIN_IDS = (
+    "nvr",
     "dockerctl",
     "pcbackup",
     "webdav",
@@ -129,6 +130,7 @@ class FrontendBuildGateTest(unittest.TestCase):
 
     def test_m5c_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {
+            "nvr": ("standalone-workbench-", 'pluginId:"nvr"', "nvr-workbench"),
             "dockerctl": ("standalone-workbench-", 'pluginId:"dockerctl"', "docker-workbench"),
             "pcbackup": ("standalone-workbench-", 'pluginId:"pcbackup"', "pcbackup-workbench"),
             "webdav": ("standalone-workbench-", 'pluginId:"webdav"', "webdav-workbench"),
@@ -142,6 +144,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             ),
         }
         forbidden_if_foreign = {
+            "nvr": ('pluginId:"nvr"', "nvr-workbench"),
             "dockerctl": ('pluginId:"dockerctl"', "docker-workbench"),
             "pcbackup": ('pluginId:"pcbackup"', "pcbackup-workbench"),
             "webdav": ('pluginId:"webdav"', "webdav-workbench"),

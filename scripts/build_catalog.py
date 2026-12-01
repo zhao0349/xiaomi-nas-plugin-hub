@@ -77,12 +77,30 @@ def _stage_rclone(spec: dict[str, str], runtime: Path, binary: Path | None) -> N
         )
 
 
+def _stage_mibee_nvr(spec: dict[str, str], runtime: Path, binary: Path | None) -> None:
+    destination = runtime / spec["path"]
+    if binary is None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        request = urllib.request.Request(spec["url"], headers={"User-Agent": "Xiaomi-NAS-Plugin-Hub/catalog-builder"})
+        with urllib.request.urlopen(request, timeout=120) as source, destination.open("wb") as target:
+            shutil.copyfileobj(source, target)
+    else:
+        if not binary.is_file():
+            raise RuntimeError(f"Missing Linux ARM64 mibee-nvr binary at {binary}")
+        _copy_entry(binary, destination)
+    actual = sha256_digest(destination)
+    if actual != spec["sha256"]:
+        raise RuntimeError(f"mibee-nvr binary SHA-256 mismatch: expected {spec['sha256']}, got {actual}")
+
+
 def build_plugin_bundle(
     adapter_dir: Path,
     catalog_dir: Path,
     signing_key: Path,
     rclone_bin: Path | None = None,
     allow_missing_rclone: bool = False,
+    mibee_nvr_bin: Path | None = None,
+    allow_missing_mibee_nvr: bool = False,
 ) -> dict[str, Any]:
     spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
     icon = adapter_dir / spec["iconSource"]
@@ -93,6 +111,8 @@ def build_plugin_bundle(
             _copy_entry(adapter_dir / src_rel, stage / "runtime" / dst_rel)
         if "rcloneBinary" in spec and (rclone_bin is not None or not allow_missing_rclone):
             _stage_rclone(spec["rcloneBinary"], stage / "runtime", rclone_bin)
+        if "mibeeNvrBinary" in spec and (mibee_nvr_bin is not None or not allow_missing_mibee_nvr):
+            _stage_mibee_nvr(spec["mibeeNvrBinary"], stage / "runtime", mibee_nvr_bin)
         vendor_modules = spec.get("vendorModules")
         if vendor_modules is not None:
             if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
@@ -195,7 +215,7 @@ def build_plugin_bundle(
     }
 
 
-ALL_PLUGIN_IDS = ["devicemanager", "dockerctl", "pcbackup", "motrix", "webdav", "qbittorrent", "115sync", "aliyundrivesync"]
+ALL_PLUGIN_IDS = ["devicemanager", "dockerctl", "pcbackup", "motrix", "webdav", "qbittorrent", "115sync", "aliyundrivesync", "nvr"]
 MANAGED_CATALOG_ENTRIES = frozenset({
     "bundles",
     "icons",
@@ -266,6 +286,8 @@ def build_catalog(
     plugin_ids: list[str] | None = None,
     rclone_bin: Path | None = None,
     allow_missing_rclone: bool = False,
+    mibee_nvr_bin: Path | None = None,
+    allow_missing_mibee_nvr: bool = False,
 ) -> dict[str, Any]:
     if output_dir.is_symlink():
         raise RuntimeError(f"Output path must not be a symlink: {output_dir}")
@@ -314,6 +336,8 @@ def build_catalog(
                     signing_key=signing_key_resolved,
                     rclone_bin=rclone_bin,
                     allow_missing_rclone=allow_missing_rclone,
+                    mibee_nvr_bin=mibee_nvr_bin,
+                    allow_missing_mibee_nvr=allow_missing_mibee_nvr,
                 )
             )
         catalog = {
@@ -376,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
         "--plugins",
         type=str,
         default=None,
-        help="Comma-separated plugin IDs to build (default: all eight first-party plugins)",
+        help="Comma-separated plugin IDs to build (default: all first-party plugins)",
     )
     rclone_options = parser.add_mutually_exclusive_group()
     rclone_options.add_argument(
@@ -388,6 +412,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Omit the WebDAV rclone binary for offline contract testing only",
     )
+    nvr_options = parser.add_mutually_exclusive_group()
+    nvr_options.add_argument("--mibee-nvr-bin", type=Path, help="Use the local pinned Linux ARM64 MiBee NVR release binary")
+    nvr_options.add_argument("--allow-missing-mibee-nvr", action="store_true", help="Omit MiBee NVR for offline contract testing only")
     args = parser.parse_args(argv)
     signing_key = args.signing_key
     create_key = args.create_key
@@ -409,6 +436,8 @@ def main(argv: list[str] | None = None) -> int:
         create_key=create_key,
         rclone_bin=args.rclone_bin,
         allow_missing_rclone=args.allow_missing_rclone,
+        mibee_nvr_bin=args.mibee_nvr_bin,
+        allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
         plugin_ids=plugin_ids,
     )
     key_action = "created" if info["keyCreated"] else "reused"

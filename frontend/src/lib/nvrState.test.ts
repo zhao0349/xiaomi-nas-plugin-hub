@@ -1,0 +1,466 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildNvrWebSocketUrl,
+  buildProbeCameraRequestBody,
+  buildSaveCameraRequestBody,
+  createDemoNvrState,
+  createDemoTimeline,
+  findNextSegmentAfter,
+  findSegmentAtDaySeconds,
+  resolveLiveStreamPlan,
+  resolveNvrMediaUrl,
+  resolvePlaybackSegmentSource,
+  resolveRtspEditPasswordPolicy,
+  type NvrCameraDraft,
+  type NvrCameraItem,
+} from './nvrState';
+import {
+  WS_AUDIO_CODEC_ALAW,
+  WS_AUDIO_CODEC_ULAW,
+  decodeAlawToFloat32,
+  decodeUlawToFloat32,
+  parseNvrWsAudioFrame,
+} from './nvrAudioDecoder';
+import {
+  detectNvrClientPlatform,
+  dispatchNvrPreparedDownload,
+  extractWebdavAliasRoot,
+  joinAliasRootAndFileServicePath,
+} from './nvrDownloadBridge';
+import { NvrMediaSessionManager } from './nvrPlayer';
+
+function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
+  const demo = createDemoNvrState().cameras[0];
+  return { ...demo, ...overrides };
+}
+
+test('resolveNvrMediaUrl and buildNvrWebSocketUrl handle LAN, Market, Projection, assetBase and reject unsafe paths', () => {
+  assert.equal(
+    resolveNvrMediaUrl({ basePath: '/apps/nvr' }, 'live/cam-1/hls/index.m3u8?quality=main'),
+    '/apps/nvr/media/live/cam-1/hls/index.m3u8?quality=main',
+  );
+  assert.equal(
+    resolveNvrMediaUrl(
+      { basePath: '/plugin/10001/pluginhub/apps/nvr', assetBase: 'https://192.168.31.10:18443/plugin/10001/pluginhub/' },
+      'media/recordings/rec-1/file?download=0',
+      '/plugin/10001/pluginhub/apps/nvr/media/',
+    ),
+    'https://192.168.31.10:18443/plugin/10001/pluginhub/apps/nvr/media/recordings/rec-1/file?download=0',
+  );
+  assert.equal(
+    buildNvrWebSocketUrl(
+      { basePath: '/plugin/10001/xmhubnvr' },
+      'live/cam-1/ws?quality=main&audio_only=1',
+      '/plugin/10001/xmhubnvr/media/',
+      'https://192.168.31.10:18443/plugin/10001/xmhubnvr/',
+    ),
+    'wss://192.168.31.10:18443/plugin/10001/xmhubnvr/media/live/cam-1/ws?quality=main&audio_only=1',
+  );
+
+  // Reject path traversal & scheme smuggling
+  assert.equal(resolveNvrMediaUrl({ basePath: '/apps/nvr' }, '../../etc/passwd'), '');
+  assert.equal(resolveNvrMediaUrl({ basePath: '/apps/nvr' }, 'https://evil.example/a.m3u8'), '');
+  assert.equal(resolveNvrMediaUrl({ basePath: '/apps/nvr' }, '//evil.example/a.m3u8'), '');
+  assert.equal(buildNvrWebSocketUrl({ basePath: '/apps/nvr' }, 'live\\bad'), '');
+});
+
+test('resolveLiveStreamPlan chooses quality, HEVC fallback, and audio transport across devices', () => {
+  const hevcCam = makeCamera(); // main=hevc+pcm_alaw, sub=h264+pcm_alaw
+
+  // Mobile defaults to muted sub stream
+  const mobilePlan = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'auto',
+    hostChannel: 'mobile_app_webview',
+    viewportWidth: 390,
+    canPlayHevc: true,
+    audioWanted: false,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'hls',
+    hasFfmpeg: true,
+  });
+  assert.equal(mobilePlan.effectiveQuality, 'sub');
+  assert.equal(mobilePlan.audioChannel, 'none');
+  assert.equal(mobilePlan.videoMediaPath, 'live/cam-demo-entrance/hls/index.m3u8?quality=sub&audio=none');
+
+  // Desktop defaults to main, falls back to sub when HEVC is unsupported cleanly
+  const hevcFallback = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'auto',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: false,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  assert.equal(hevcFallback.effectiveQuality, 'sub');
+  assert.equal(hevcFallback.hevcFallbackToSub, true);
+  assert.equal(hevcFallback.transport, 'hls'); // unmuted hls_aac forces HLS
+  assert.equal(hevcFallback.audioChannel, 'hls_aac');
+  assert.match(hevcFallback.fallbackNotice || '', /HEVC/);
+
+  // WS audio subscribes quality=main even while watching H.264 sub video, and FLV works on H.264 sub
+  const wsSubPlan = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'sub',
+    hostChannel: 'desktop_micro_app',
+    viewportWidth: 1280,
+    canPlayHevc: false,
+    audioWanted: true,
+    preferredAudioMode: 'ws_audio',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  assert.equal(wsSubPlan.effectiveQuality, 'sub');
+  assert.equal(wsSubPlan.transport, 'flv');
+  assert.equal(wsSubPlan.videoMediaPath, 'live/cam-demo-entrance/flv?quality=sub');
+  assert.equal(wsSubPlan.audioChannel, 'ws_audio');
+  assert.equal(wsSubPlan.audioWsMediaPath, 'live/cam-demo-entrance/ws?quality=main&audio_only=1');
+
+  // Sub stream missing audio falls back to main WS audio even if preferred mode is hls_aac
+  const subNoAudioCam = makeCamera({
+    probed: {
+      ...hevcCam.probed!,
+      sub: { ...hevcCam.probed!.sub, audioCodec: null, audioSampleRate: null, audioChannels: null },
+    },
+  });
+  const subFallbackAudio = resolveLiveStreamPlan({
+    camera: subNoAudioCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'hls',
+    hasFfmpeg: true,
+  });
+  assert.equal(subFallbackAudio.audioChannel, 'ws_audio');
+  assert.equal(subFallbackAudio.audioWsMediaPath, 'live/cam-demo-entrance/ws?quality=main&audio_only=1');
+
+  // HEVC disables FLV; audioEnabled=false suppresses audio channels
+  const hevcNoFlv = resolveLiveStreamPlan({
+    camera: makeCamera({ audioEnabled: false }),
+    qualityPref: 'main',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  assert.equal(hevcNoFlv.canUseFlv, false);
+  assert.equal(hevcNoFlv.transport, 'hls');
+  assert.equal(hevcNoFlv.audioChannel, 'none');
+});
+
+test('resolvePlaybackSegmentSource & timeline helpers handle G.711 vs AAC/Opus and scrubbing', () => {
+  const tlG711 = createDemoTimeline('cam-demo-entrance', '2026-11-30');
+  const tlAac = createDemoTimeline('cam-demo-yard', '2026-11-30');
+
+  const g711Source = resolvePlaybackSegmentSource(tlG711.segments[0], true);
+  assert.equal(g711Source.kind, 'hls');
+  assert.equal(g711Source.relativeUrl, tlG711.segments[0].aacHlsUrl);
+  assert.equal(g711Source.fallbackRelativeUrl, tlG711.segments[0].playUrl);
+  assert.equal(g711Source.isTranscodedAudio, true);
+
+  const aacSource = resolvePlaybackSegmentSource(tlAac.segments[0], true);
+  assert.equal(aacSource.kind, 'mp4');
+  assert.equal(aacSource.relativeUrl, tlAac.segments[0].playUrl);
+  assert.equal(aacSource.isTranscodedAudio, false);
+
+  const dayStartMs = Date.parse(tlG711.from);
+  // Inside first segment (480 min + 5 min)
+  const hit = findSegmentAtDaySeconds(tlG711.segments, dayStartMs, 485 * 60);
+  assert.ok(hit);
+  assert.equal(hit.segment.id, tlG711.segments[0].id);
+  assert.equal(Math.round(hit.offsetSec), 300);
+
+  // Gap at 600 min -> advances to seg-3 (780 min)
+  const gapJump = findSegmentAtDaySeconds(tlG711.segments, dayStartMs, 600 * 60);
+  assert.ok(gapJump);
+  assert.equal(gapJump.segment.id, tlG711.segments[2].id);
+  assert.equal(gapJump.offsetSec, 0);
+
+  // Next segment lookup
+  assert.equal(findNextSegmentAfter(tlG711.segments, tlG711.segments[0].id)?.id, tlG711.segments[1].id);
+  assert.equal(findNextSegmentAfter(tlG711.segments, tlG711.segments[2].id), null);
+});
+
+test('RTSP edit password policy and request builders keep vs require credentials cleanly', () => {
+  const existingCam = makeCamera({
+    mainUrlMasked: 'rtsp://192.168.31.120:554/***',
+    subUrlMasked: 'rtsp://192.168.31.120:554/***',
+    hasMainCredentials: true,
+    hasSubCredentials: true,
+  });
+
+  // Same host, blank password -> keepMainPassword: true, mainPassword omitted
+  const sameHostPolicy = resolveRtspEditPasswordPolicy({
+    isEditing: true,
+    originalMaskedUrl: existingCam.mainUrlMasked,
+    draftUrl: '',
+    urlDirty: false,
+    hasExistingCredentials: true,
+    draftUsername: '',
+  });
+  assert.equal(sameHostPolicy.canKeepExistingPassword, true);
+  assert.equal(sameHostPolicy.requiresPasswordReentry, false);
+
+  for (const [scheme, port, canKeep] of [
+    ['rtsp', 554, true],
+    ['rtsps', 322, true],
+    ['rtsps', 554, false],
+  ] as const) {
+    const policy = resolveRtspEditPasswordPolicy({
+      isEditing: true,
+      originalMaskedUrl: `${scheme}://camera/***`,
+      draftUrl: `${scheme}://camera:${port}/stream`,
+      urlDirty: true,
+      hasExistingCredentials: true,
+      draftUsername: '',
+    });
+    assert.equal(policy.canKeepExistingPassword, canKeep);
+    assert.equal(policy.requiresPasswordReentry, !canKeep);
+  }
+
+  const keepDraft: NvrCameraDraft = {
+    id: existingCam.id,
+    name: '大门口（改名）',
+    mainUrl: '',
+    mainUrlDirty: false,
+    mainUsername: '',
+    mainPassword: '',
+    subUrl: '',
+    subUrlDirty: false,
+    subCleared: false,
+    subUsername: '',
+    subPassword: '',
+    enabled: true,
+    recordingEnabled: true,
+    audioEnabled: true,
+  };
+  const saveKeepBody = buildSaveCameraRequestBody(keepDraft, existingCam);
+  assert.equal(saveKeepBody.keepMainPassword, true);
+  assert.equal('mainPassword' in saveKeepBody, false);
+  assert.equal('mainUrl' in saveKeepBody, false);
+
+  // Changed host -> requiresPasswordReentry: true, canKeepExistingPassword: false
+  const changedHostPolicy = resolveRtspEditPasswordPolicy({
+    isEditing: true,
+    originalMaskedUrl: existingCam.mainUrlMasked,
+    draftUrl: 'rtsp://192.168.31.222:554/stream1',
+    urlDirty: true,
+    hasExistingCredentials: true,
+    draftUsername: 'admin',
+  });
+  assert.equal(changedHostPolicy.urlHostChanged, true);
+  assert.equal(changedHostPolicy.requiresPasswordReentry, true);
+  assert.equal(changedHostPolicy.canKeepExistingPassword, false);
+
+  // Clearing sub-stream + probe payload
+  const clearSubDraft: NvrCameraDraft = {
+    ...keepDraft,
+    subCleared: true,
+    subUrl: '',
+    mainUrlDirty: true,
+    mainUrl: 'rtsp://192.168.31.120:554/h264Preview_01_main',
+    mainUsername: 'admin',
+    mainPassword: 'secret',
+  };
+  const clearSave = buildSaveCameraRequestBody(clearSubDraft, existingCam);
+  assert.equal(clearSave.subUrl, '');
+  assert.equal(clearSave.keepMainPassword, false);
+  assert.equal(clearSave.mainPassword, 'secret');
+
+  const probeBody = buildProbeCameraRequestBody(clearSubDraft, existingCam);
+  assert.equal(probeBody.cameraId, existingCam.id);
+  assert.equal(probeBody.subUrl, '');
+  assert.equal(probeBody.mainPassword, 'secret');
+});
+
+test('G.711 decoders and MiBeeNvr WebSocket frame parser decode binary wire frames', () => {
+  const alawOut = decodeAlawToFloat32(new Uint8Array([0x00, 0x55, 0xaa, 0xff]));
+  const ulawOut = decodeUlawToFloat32(new Uint8Array([0x00, 0x7f, 0xff]));
+  assert.equal(alawOut.length, 4);
+  assert.equal(ulawOut.length, 3);
+  for (const sample of [...alawOut, ...ulawOut]) {
+    assert.ok(Number.isFinite(sample) && sample >= -1 && sample <= 1);
+  }
+
+  // 0x05 AudioCodecInfo
+  const codecBuf = new ArrayBuffer(7);
+  const cv = new DataView(codecBuf);
+  cv.setUint8(0, 0x05);
+  cv.setUint8(1, WS_AUDIO_CODEC_ALAW);
+  cv.setUint32(2, 8000, false);
+  cv.setUint8(6, 1);
+  const parsedCodec = parseNvrWsAudioFrame(codecBuf);
+  assert.deepEqual(parsedCodec?.kind, 'codec_info');
+  if (parsedCodec?.kind === 'codec_info') {
+    assert.equal(parsedCodec.codecId, WS_AUDIO_CODEC_ALAW);
+    assert.equal(parsedCodec.sampleRate, 8000);
+    assert.equal(parsedCodec.channels, 1);
+  }
+
+  // 0x03 AudioFrame
+  const frameBuf = new ArrayBuffer(14 + 3);
+  const fv = new DataView(frameBuf);
+  fv.setUint8(0, 0x03);
+  fv.setUint32(1, 0, false);
+  fv.setUint32(5, 90000, false);
+  fv.setUint8(9, WS_AUDIO_CODEC_ULAW);
+  fv.setUint32(10, 3, false);
+  new Uint8Array(frameBuf, 14).set([0x10, 0x20, 0x30]);
+  const parsedFrame = parseNvrWsAudioFrame(frameBuf);
+  assert.equal(parsedFrame?.kind, 'audio_frame');
+  if (parsedFrame?.kind === 'audio_frame') {
+    assert.equal(parsedFrame.pts90k, 90000);
+    assert.equal(parsedFrame.codecId, WS_AUDIO_CODEC_ULAW);
+    assert.deepEqual([...parsedFrame.payload], [0x10, 0x20, 0x30]);
+  }
+
+  // Truncated audio frame & codec frame & EOS
+  const truncAudio = new Uint8Array([0x03, 0, 0, 0, 0, 0, 0, 0, 0, 1]).buffer;
+  const truncCodec = new Uint8Array([0x05, 0x02, 0, 0]).buffer;
+  assert.equal(parseNvrWsAudioFrame(truncAudio), null);
+  assert.equal(parseNvrWsAudioFrame(truncCodec), null);
+  assert.deepEqual(parseNvrWsAudioFrame(new Uint8Array([0xff]).buffer), { kind: 'eos' });
+});
+
+test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser downloads cleanly', async () => {
+  const prepared = {
+    fileServicePath: '/pool0/data/CameraRecordings/cam-1/clip.mp4',
+    filename: 'clip.mp4',
+    size: 4096,
+    mtime: 1732900000,
+    mimeType: 'video/mp4',
+    browserDownloadUrl: 'media/recordings/rec-1/file?download=1&mode=compat_aac',
+  };
+
+  // Android WebView bridge
+  const androidCalls: Array<{ name: string; data: Record<string, unknown> }> = [];
+  const androidEnv = {
+    hs_callHandler(name: string, data: Record<string, unknown>, cb?: (res: unknown) => void) {
+      androidCalls.push({ name, data });
+      cb?.({ code: 0 });
+    },
+  };
+  assert.equal(detectNvrClientPlatform(androidEnv), 'mobile_app_webview');
+  const androidRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
+    win: androidEnv,
+  });
+  assert.equal(androidRes.ok, true);
+  assert.equal(androidRes.dispatchedVia, 'android_normal_download');
+  assert.deepEqual(androidCalls, [{ name: 'normal_download', data: { pathList: [prepared.fileServicePath] } }]);
+
+  // Windows micro-app bridge
+  assert.equal(extractWebdavAliasRoot({ data: { webDAV: { alias_root: '/dav/sata0' } } }), '/dav/sata0');
+  assert.equal(
+    joinAliasRootAndFileServicePath('/dav/sata0/', '/pool0/data/CameraRecordings/cam-1/clip.mp4'),
+    '/dav/sata0/pool0/data/CameraRecordings/cam-1/clip.mp4',
+  );
+  const dispatched: Array<Record<string, unknown>> = [];
+  const winEnv = {
+    __MICRO_APP_ENVIRONMENT__: true,
+    __MICRO_APP_NAME__: 'pluginhub',
+    microApp: {
+      dispatch(payload: Record<string, unknown>) {
+        dispatched.push(payload);
+      },
+    },
+  };
+  assert.equal(detectNvrClientPlatform(winEnv), 'desktop_micro_app');
+  const winRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr', assetBase: 'http://192.168.31.10/plugin/10001/pluginhub/' },
+    win: winEnv,
+    fetchImpl: (async () =>
+      new Response(JSON.stringify({ webDAV: { alias_root: '/dav/sata0' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch,
+  });
+  assert.equal(winRes.ok, true);
+  assert.equal(winRes.dispatchedVia, 'windows_micro_app');
+  assert.equal((dispatched[0] as { params: { spath: Array<{ sPath: string }> } }).params.spath[0].sPath, '/dav/sata0/pool0/data/CameraRecordings/cam-1/clip.mp4');
+
+  // LAN browser streaming <a download>
+  let clickedHref = '';
+  let clickedDownload = '';
+  const fakeAnchor = {
+    href: '',
+    download: '',
+    rel: '',
+    style: { display: '' },
+    click() {
+      clickedHref = this.href;
+      clickedDownload = this.download;
+    },
+    remove() {},
+  };
+  const fakeDoc = {
+    createElement: () => fakeAnchor,
+    body: { appendChild: () => {} },
+  } as unknown as Document;
+  const lanRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/apps/nvr' },
+    win: {
+      document: fakeDoc,
+      parent: new Proxy({}, { get() { throw new DOMException('Cross-origin frame', 'SecurityError'); } }),
+    },
+  });
+  assert.equal(lanRes.ok, true);
+  assert.equal(lanRes.dispatchedVia, 'browser_http');
+  assert.equal(clickedHref, '/apps/nvr/media/recordings/rec-1/file?download=1&mode=compat_aac');
+  assert.equal(clickedDownload, 'clip.mp4');
+});
+
+test('NvrMediaSessionManager caches, deduplicates, and renews 60s before expiry', async () => {
+  let currentNowMs = 1_000_000;
+  let calls = 0;
+  const mgr = new NvrMediaSessionManager({
+    refreshLeadMs: 60_000,
+    nowMs: () => currentNowMs,
+    requestSession: async () => {
+      calls += 1;
+      const expSec = Math.floor((currentNowMs + 600_000) / 1000);
+      return {
+        ok: true,
+        data: { expiresAt: expSec, ttlSec: 600, mediaBasePath: '/apps/nvr/media/' },
+        error: null,
+      };
+    },
+  });
+
+  const ctx = {
+    pluginId: 'nvr' as const,
+    basePath: '/apps/nvr',
+    marketPath: '/',
+    sessionToken: 's',
+    csrfToken: 'c',
+    sessionHeaderName: 'X-Nvr-Session',
+  };
+
+  // Deduplicates concurrent calls
+  const [a, b] = await Promise.all([mgr.ensureSession(ctx), mgr.ensureSession(ctx)]);
+  assert.equal(a.ok && b.ok, true);
+  assert.equal(calls, 1);
+
+  // Within valid window (>60s left) -> cached
+  currentNowMs += 500_000;
+  await mgr.ensureSession(ctx);
+  assert.equal(calls, 1);
+
+  // Within 60s of expiry -> renews
+  currentNowMs += 50_000;
+  await mgr.ensureSession(ctx);
+  assert.equal(calls, 2);
+});

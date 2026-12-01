@@ -210,7 +210,7 @@ DEFAULT_HUB_RESTORE_TEMPLATE = """[Unit]
 Description=Xiaomi NAS Plugin Hub Managed Boot Restore
 RequiresMountsFor=/data
 After=local-fs.target network-online.target
-Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service
+Before=nginx.service xiaomi-dockerctl.service xiaomi-pcbackup.service motrix-web-proxy.service xiaomi-device-manager.service xiaomi-webdav.service xiaomi-qbittorrent.service xiaomi-115-sync.service xiaomi-aliyundrive-sync.service xiaomi-nvr.service
 ConditionPathExists=/data/plugin/plugin-hub/current
 
 [Service]
@@ -1316,7 +1316,7 @@ class HubInstaller:
 
                 svc_content = self._render_template(
                     (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8"),
-                ).replace("\r\n", "\n")
+                ).replace("__INSTALL_STATE_FILE__", "/" + state_file.relative_to(self.root).as_posix()).replace("\r\n", "\n")
                 nginx_content = self._render_template(
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
                 ).replace("\r\n", "\n")
@@ -1558,6 +1558,8 @@ class HubInstaller:
         else:
             self.registry.remove_plugin(manifest["id"])
         _remove_path(state_file)
+        if package_id == "nvr":
+            state_file.with_suffix(".media-epoch").unlink(missing_ok=True)
         self.sync_native_projections()
 
         self._run_cmd(["systemctl", "daemon-reload"])
@@ -1857,7 +1859,10 @@ class HubInstaller:
                 code="NATIVE_PROJECTION_UNSUPPORTED",
                 status_code=400,
             )
-        atomic_write_json(state_file, {**state, "nativeProjected": enabled}, mode=0o600)
+        updated = {**state, "nativeProjected": enabled}
+        if package_id == "nvr" and enabled != bool(state.get("nativeProjected")):
+            updated["nvrProjectionEpoch"] = secrets.token_hex(16)
+        atomic_write_json(state_file, updated, mode=0o600)
         try:
             self.sync_native_projections()
         except (HubError, RegistryError, OSError):

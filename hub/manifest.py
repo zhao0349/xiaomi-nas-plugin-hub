@@ -31,6 +31,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "backup": "备份与同步",
     "download": "下载管理",
     "files": "文件共享",
+    "media": "影音与安防",
 }
 
 REQUIRED_MANIFEST_KEYS = {

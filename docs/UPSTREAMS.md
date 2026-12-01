@@ -1,10 +1,10 @@
 # 发行素材、许可与历史参考记录
 
-本项目的所有发行包均由仓内 8 个适配目录直接生成，不依赖外部参考仓库提供源码或运行文件。除仓内自有资产外，WebDAV 正式打包会校验并嵌入官方 ARM64 `rclone` 可执行文件，机器读校验记录保存在 [`upstreams.lock.json`](../upstreams.lock.json)，构建与验签方法见 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
+各插件的发行包由仓内适配目录生成。WebDAV 和摄像头录像的正式包分别嵌入经过 SHA-256 校验的官方 ARM64 `rclone` 和 `mibee-nvr`。发行素材记录见 [`upstreams.lock.json`](../upstreams.lock.json)，构建与验签方法见 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
 
 ## 1. 市场与插件图标
 
-插件市场顶栏与 8 款插件共使用 9 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
+插件市场顶栏与 9 款插件共使用 10 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
 
 | 图标 | 设计或来源 | 许可与署名说明 |
 | :--- | :--- | :--- |
@@ -13,12 +13,13 @@
 | Docker 管理 | [层叠货柜](../assets/icons/dockerctl.svg) | 本项目原创 |
 | PC 备份 | [显示器与备份时钟](../assets/icons/pcbackup.svg) | 本项目原创 |
 | WebDAV 文件桥 | [互传文件夹](../assets/icons/webdav.svg) | 本项目原创 |
+| 摄像头录像 | [半球摄像头](../assets/icons/nvr.svg) | 本项目原创 |
 | 115 云备份 | [云端归档托盘](../assets/icons/115sync.svg) | 本项目原创图案，服务名称仅用于标识备份对象 |
 | 阿里云盘备份 | [折角文档与云朵](../assets/icons/aliyundrivesync.svg) | 本项目原创图案，服务名称仅用于标识备份对象 |
 | qBittorrent | [5.1.4 官方 ICO](https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent.ico) 256 像素原始 PNG 帧 | HVS 原作，Atif Afzal 矢量化修改；官方标注 GPL-2.0-or-later，本包按 GPLv3 随附于 [`adapters/qbittorrent/licenses`](../adapters/qbittorrent/licenses) |
 | Motrix | [1.8.19 官方应用图标](https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/build/256x256.png) 裁剪全透明外边并缩放 | Dr_rOot，MIT 许可；原文与处理说明随附于 [`adapters/motrix/licenses`](../adapters/motrix/licenses) |
 
-两个下载引擎官方图标仅用于标识对应底层引擎，相关商标权利归各自权利人所有。若后续重绘 7 枚原创 SVG（位于 [`assets/icons`](../assets/icons)），需在开发机使用以下工具链导出覆盖入库 PNG：
+两个下载引擎官方图标仅用于标识对应底层引擎，相关商标权利归各自权利人所有。若后续重绘 8 枚原创 SVG（位于 [`assets/icons`](../assets/icons)），需在开发机使用以下工具链导出覆盖入库 PNG：
 
 ```sh
 python -m pip install resvg-py==0.5.0
@@ -32,9 +33,19 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 - **依赖声明**：根据二进制内 Go 1.26.5 构建信息梳理了 244 个模块的版本、下载地址、校验和与许可全文，及嵌入式 `rclone-web v1.1.11` 与标准库声明，完整存放在 [`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)。日后升级 `rclone` 版本时必须用新文件的 `go version -m` 重新核对更新。
 - **LGPLv3 / MPL-2.0 静态链接说明**：`rclone` 主体为 MIT 许可，但该官方编译产物静态链接了 LGPLv3 的 `cloudsoda/sddl` 与 MPL-2.0 组件。随包声明 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt) 写明了对应源码获取与自行重新编译替换二进制的途径，保证接收者的合法权益。
 
-## 3. 早期参考仓库及许可核对（2026-11-29 复核）
+## 3. 摄像头录像引擎 MiBee NVR
 
-本项目早期设计时参考过下述两个小米 NAS 社区仓库；当前核心底座与 8 款插件均已在仓内独立重写实现，这两个仓库不向现行发行包提供任何源码或静态资源，以下表格仅留作设计来源与许可审计备查：
+录像工作台在浏览器中使用 hls.js 和 mpegts.js 播放视频。随安装包提供的[播放器许可及署名](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt)包含两个播放器及其内嵌依赖的声明。版本与摘要见 [package-lock.json](../package-lock.json)。
+
+摄像头录像插件随包提供 MiBee NVR v0.15.0 官方 Linux ARM64 ELF。对应源码提交为 `5a6ed9679648d7f9655ddfea55693def9175ebaf`。引擎以独立进程运行，程序和上游前端资源保持原样。[对应源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
+
+二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外。运行目录的 `licenses/` 收录原版许可证、例外、上游 NOTICE，以及带官方二进制和对应源码地址的再分发说明。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
+
+构建器默认从固定发行地址获取引擎。`--mibee-nvr-bin <path>` 可使用本地副本，两种方式均校验 [发行清单](../adapters/nvr/spec.json) 中的 SHA-256。离线契约测试可在构建与验签时显式使用 `--allow-missing-mibee-nvr`。正式验签要求包内含有匹配摘要的引擎。
+
+## 4. 早期参考仓库及许可核对（2026-11-29 复核）
+
+早期设计参考过下列两个小米 NAS 社区仓库。核心底座和插件适配器由本项目维护。下表保留两处历史参考的版本、用途与许可核对记录。
 
 | 参考仓库 | 2026-11-06 调研时对应提交 | 提交日期 | 许可核查状态（2026-11-29 复核） | 参考方向 |
 | :--- | :--- | :--- | :--- | :--- |

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import base64
 import hashlib
 import http.client
 import http.cookiejar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -162,6 +164,104 @@ class HubServerTest(unittest.TestCase):
     _full_catalog_dir: Path
     _full_pub_key: Path
 
+    def test_lan_nvr_media_range_live_stream_and_websocket(self):
+        release = threading.Event()
+        seen = []
+        server_frame = bytes.fromhex("82020503")
+        client_frame = bytes.fromhex("82810102030404")
+
+        class Peer(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                seen.append(dict(self.headers))
+                if self.path.endswith("/ws"):
+                    key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                    self.send_response(101)
+                    self.send_header("Upgrade", "websocket")
+                    self.send_header("Connection", "Upgrade")
+                    self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+                    self.end_headers()
+                    self.wfile.write(server_frame)
+                    if self.rfile.read(len(client_frame)) == client_frame:
+                        self.wfile.write(bytes.fromhex("820103"))
+                elif self.path.endswith("/flv"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "6")
+                    self.end_headers()
+                    self.wfile.write(b"FLV")
+                    release.wait(5)
+                    self.wfile.write(b"END")
+                else:
+                    partial = self.headers.get("Range") == "bytes=2-4"
+                    self.send_response(206 if partial else 416)
+                    self.send_header("Content-Range", "bytes 2-4/10" if partial else "bytes */10")
+                    self.send_header("Content-Length", "3" if partial else "0")
+                    self.end_headers()
+                    if partial and self.command == "GET":
+                        self.wfile.write(b"234")
+                self.close_connection = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp), execute_system=False)
+            installer.install("nvr")
+            with (ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer,
+                  HubWebServer(("127.0.0.1", 0), installer=installer, trusted_proxy=False, request_timeout_sec=1) as hub):
+                for server in (peer, hub):
+                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    hub.lan_auth.reset_password("local-recordings-fixture")
+                    port = hub.server_address[1]
+                    base = f"http://127.0.0.1:{port}"
+                    _, auth, _ = json_request(urllib.request.urlopen, base + "/api/auth/login",
+                                               {"userId": "u10001", "password": "local-recordings-fixture"})
+                    headers = {"X-Hub-Session": auth["sessionToken"]}
+                    def connect(*args, **kwargs):
+                        return http.client.HTTPConnection(*peer.server_address, timeout=4)
+                    media = "/apps/nvr/media/"
+                    with patch("hub.server.UnixConnection", side_effect=connect):
+                        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as client:
+                            client.request("GET", media + "recordings/rec/file")
+                            self.assertEqual(client.getresponse().status, 403)
+                        for method, value, expected in (("HEAD", "bytes=2-4", 206), ("GET", "bytes=2-4", 206),
+                                                        ("GET", "bytes=20-", 416)):
+                            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as client:
+                                client.request(method, media + "recordings/rec/file", headers={**headers, "Range": value})
+                                res = client.getresponse()
+                                self.assertEqual(res.status, expected)
+                                self.assertEqual(res.getheader("Content-Range"), "bytes 2-4/10" if expected == 206 else "bytes */10")
+                                self.assertEqual(res.read(), b"234" if method == "GET" and expected == 206 else b"")
+                        self.assertNotIn("X-Hub-Session", seen[-1])
+                        self.assertIn("X-Xiaomi-LAN-Proxy-Token", seen[-1])
+                        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as client:
+                            client.request("GET", media + "live/c/flv", headers=headers)
+                            res = client.getresponse()
+                            self.assertEqual(res.read(3), b"FLV")  # producer has not finished
+                            release.set()
+                            self.assertEqual(res.read(), b"END")
+                        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock, sock.makefile("rb") as stream:
+                            request = (f"GET {media}live/c/ws HTTP/1.1\r\nHost: localhost\r\n"
+                                       f"X-Hub-Session: {auth['sessionToken']}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                            sock.sendall(request.encode())
+                            self.assertTrue(stream.readline().startswith(b"HTTP/1.1 101"))
+                            while stream.readline() not in (b"\r\n", b""):
+                                pass
+                            self.assertEqual(stream.read(len(server_frame)), server_frame)
+                            time.sleep(1.2)  # a receiving viewer need not send a heartbeat every HTTP read timeout
+                            sock.sendall(client_frame)
+                            self.assertEqual(stream.read(3), bytes.fromhex("820103"))
+                finally:
+                    release.set()
+                    hub.shutdown()
+                    peer.shutdown()
+
     @classmethod
     def setUpClass(cls) -> None:
         cls._shared_tmp = tempfile.TemporaryDirectory()
@@ -172,6 +272,7 @@ class HubServerTest(unittest.TestCase):
             signing_key=base / "keys" / "signing.pem",
             create_key=True,
             allow_missing_rclone=True,
+            allow_missing_mibee_nvr=True,
         )
         cls._full_pub_key = cls._full_catalog_dir / "repository-public.pem"
 
@@ -531,7 +632,11 @@ class HubServerTest(unittest.TestCase):
                     try:
                         app_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "hub-cgi-tok"}
                         conn.request("GET", "/plugin/10001/pluginhub/index.html", headers=app_hdrs)
-                        ah_html = conn.getresponse().read().decode("utf-8")
+                        ah_resp = conn.getresponse()
+                        ah_csp = ah_resp.getheader("Content-Security-Policy", "")
+                        self.assertIn("media-src 'self' blob:", ah_csp)
+                        self.assertIn("script-src 'self'", ah_csp)
+                        ah_html = ah_resp.read().decode("utf-8")
                         ah_csrf = re.search(r'name="csrf-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
                         ah_sess = re.search(r'name="session-token" content="([^"]+)"', ah_html).group(1)  # type: ignore[union-attr]
                         conn.request("POST", "/plugin/10001/pluginhub/api/auth/logout", body=b"{}", headers={**app_hdrs, "Host": f"127.0.0.1:{ahport}", "Origin": "file://", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Hub-Session": ah_sess, "X-CSRF-Token": ah_csrf})
