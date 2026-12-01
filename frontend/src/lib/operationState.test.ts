@@ -1,3 +1,4 @@
+import { mergeOperationDetails, mergeOverviewOperations } from './dockerOperationState.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -10,6 +11,30 @@ import {
   OPERATION_POLL_INTERVAL_MS,
   selectVisibleOperations,
 } from './operationState.ts';
+
+test('a compact overview retains session operations until the active poll reconciles them', () => {
+  const oldFailure = normalizeOperationSnapshot({ operationId: 'old', operationStatus: 'failed' })!;
+  const pending = normalizeOperationSnapshot({ operationId: 'pending', operationStatus: 'running' })!;
+  const other = normalizeOperationSnapshot({ operationId: 'other', operationStatus: 'succeeded' })!;
+  const session = new Set(['old', 'pending']);
+  assert.deepEqual(mergeOverviewOperations([], [pending, oldFailure, other], session), [pending, oldFailure]);
+
+  const polled = { ...pending, operationStatus: 'succeeded' as const };
+  assert.deepEqual(mergeOverviewOperations([], [polled, oldFailure, other], session), [polled, oldFailure]);
+  assert.deepEqual(mergeOverviewOperations([polled], [pending, oldFailure], session), [polled, oldFailure]);
+  assert.deepEqual(mergeOverviewOperations([pending], [polled, oldFailure], session), [polled, oldFailure]);
+});
+
+test('a Docker detail poll updates only its tracked records and preserves known final states', () => {
+  const op = (id: string) => normalizeOperationSnapshot({ operationId: id, operationStatus: 'running' })!;
+  const active = op('tracked');
+  const newlySubmitted = op('submitted-during-poll');
+  const done = { ...active, operationStatus: 'succeeded' as const };
+  const updates = new Map<string, typeof active | null>([[active.operationId, done], ['expired', null]]);
+  const merged = mergeOperationDetails([newlySubmitted, active, op('expired')], updates);
+  assert.deepEqual(merged, [newlySubmitted, done]);
+  assert.deepEqual(mergeOperationDetails(merged, new Map([[active.operationId, active]])), merged);
+});
 
 test('normalizeOperationSnapshot enforces honest progressMode and preserves stages', () => {
   assert.equal(OPERATION_POLL_INTERVAL_MS, 1200);

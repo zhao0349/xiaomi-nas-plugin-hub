@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -168,6 +168,11 @@ class DockerCtlBackendTest(unittest.TestCase):
                         return _http_post_json(base + "/api/" + path, body, headers)
 
                     overview = get("overview")
+                    self.assertNotIn("presets", overview)
+                    with self.assertRaises(urllib.error.HTTPError) as removed_catalog:
+                        get("catalog")
+                    with removed_catalog.exception as response:
+                        self.assertEqual(response.status, HTTPStatus.NOT_FOUND)
                     self.assertEqual(sum(cmd[0] == "ps" for cmd in calls), 1)
                     self.assertEqual(overview["volumes"], get("volumes")["volumes"])
                     self.assertEqual(overview["networks"], get("networks")["networks"])
@@ -671,6 +676,60 @@ class DockerCtlBackendTest(unittest.TestCase):
                     self.assertFalse(_is_trusted_host_compose_binary(bad_p, TRUSTED_EXTERNAL_COMPOSE_DIRS, enforce_posix_ownership=True))
                 self.assertFalse(_is_trusted_host_compose_binary("/usr/bin/docker-compose", TRUSTED_EXTERNAL_COMPOSE_DIRS, exclude_dir=Path("/usr/bin"), enforce_posix_ownership=True))
 
+    def test_compose_probe_races_arm64_prefixes_and_retains_slow_source(self) -> None:
+        official, mirror = DEFAULT_COMPOSE_ARM64_URL, dockerctl_service.DEFAULT_COMPOSE_DAOCLOUD_URL
+        size = dockerctl_service.COMPOSE_PROBE_BYTES
+        header = bytearray(64)
+        header[:7] = b"\x7fELF\x02\x01\x01"
+        header[18:20] = (183).to_bytes(2, "little")
+        sample = bytes(header).ljust(size, b"\0")
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+        slow_finished = threading.Event()
+        stream = io.BytesIO(sample)
+        response = mock.Mock(status=206, read=stream.read, read1=stream.read1)
+        response.getheader.side_effect = {"Content-Range": f"bytes 0-{size - 1}/{size * 2}", "Content-Length": str(size)}.get
+        ranges = {}
+
+        def open_response(url, timeout_sec, dns_resolver, *, byte_range="", cancelled=None):
+            ranges[url] = byte_range
+            if url == official:
+                slow_started.set()
+                release_slow.wait(timeout=3)
+                slow_finished.set()
+                raise TimeoutError()
+            if not slow_started.wait(timeout=2):
+                raise AssertionError("The mirror probe must overlap the official probe")
+            return nullcontext((response, url))
+
+        with mock.patch.object(dockerctl_service, "_open_compose_response", side_effect=open_response):
+            try:
+                self.assertEqual(dockerctl_service.select_compose_download_sources(), [mirror, official])
+                self.assertFalse(slow_finished.is_set())
+            finally:
+                release_slow.set()
+                self.assertTrue(slow_finished.wait(timeout=2))
+        self.assertEqual(ranges, {url: f"bytes=0-{size - 1}" for url in (official, mirror)})
+        self.assertEqual(stream.tell(), size)
+
+        for body, status, content_range, valid in (
+            (sample * 2, 200, None, True),
+            (b"<html>mirror unavailable</html>", 200, None, False),
+            (sample, 206, f"bytes 1-{size}/{size * 2}", False),
+        ):
+            with self.subTest(status=status, content_range=content_range, valid=valid):
+                stream = io.BytesIO(body)
+                response = mock.Mock(status=status, read=stream.read, read1=stream.read1)
+                response.getheader.side_effect = {"Content-Range": content_range, "Content-Length": str(len(body))}.get
+                with mock.patch.object(dockerctl_service, "_open_compose_response", return_value=nullcontext((response, mirror))):
+                    args = (mirror, time.monotonic() + 3, threading.Event(), mock.Mock(), socket.getaddrinfo)
+                    if valid:
+                        dockerctl_service._probe_compose_download_source(*args)
+                        self.assertEqual(stream.tell(), size)
+                    else:
+                        with self.assertRaises(SecurityBoundaryError):
+                            dockerctl_service._probe_compose_download_source(*args)
+
     def test_compose_engine_install_verify_tamper_and_http_lifecycle(self) -> None:
         def make_elf(ei_class: int = 2, ei_data: int = 1, e_machine: int = 183) -> bytes:
             hdr = bytearray(64)
@@ -681,7 +740,11 @@ class DockerCtlBackendTest(unittest.TestCase):
         arm64_elf, x86_elf = make_elf(2, 1, 183), make_elf(2, 1, 62)
         arm64_sha, x86_sha = hashlib.sha256(arm64_elf).hexdigest(), hashlib.sha256(x86_elf).hexdigest()
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(dockerctl_service, "DEFAULT_COMPOSE_ARM64_SHA256", arm64_sha),
+            mock.patch.object(dockerctl_service, "select_compose_download_sources", return_value=[DEFAULT_COMPOSE_ARM64_URL]) as select_sources,
+        ):
             root = Path(tmp)
             pool_mount = root / "pool0"
             (pool_mount / "u10001" / "data" / "app").mkdir(parents=True)
@@ -751,6 +814,41 @@ class DockerCtlBackendTest(unittest.TestCase):
                 with self.assertRaises(SecurityBoundaryError) as ctx_smk:
                     dk.install_compose_engine(source_mode="official")
                 self.assertEqual(ctx_smk.exception.code, "COMPOSE_ENGINE_SMOKE_FAILED")
+
+            with self.subTest("selected_mirror_and_official_fallback"):
+                mirror = dockerctl_service.DEFAULT_COMPOSE_DAOCLOUD_URL
+                select_sources.return_value = [mirror, DEFAULT_COMPOSE_ARM64_URL]
+                smoke_rc[0] = 0
+                dl_payload[0] = (arm64_elf, None)
+                for first_result in ("ok", "interrupted", "wrong_digest"):
+                    with self.subTest(first_result=first_result):
+                        def download(url: str, dest: Path, limit: int) -> tuple[str, int, str]:
+                            if url == mirror and first_result != "ok":
+                                dest.write_bytes(b"incomplete")
+                                if first_result == "interrupted":
+                                    raise SecurityBoundaryError("COMPOSE_DOWNLOAD_FAILED", "transfer interrupted", 502)
+                                return hashlib.sha256(b"incomplete").hexdigest(), 10, url
+                            return fake_dl(url, dest, limit)
+
+                        with mock.patch.object(dk, "_compose_downloader", side_effect=download) as downloader:
+                            result = dk.install_compose_engine(source_mode="official")
+                        expected_urls = [mirror] if first_result == "ok" else [mirror, DEFAULT_COMPOSE_ARM64_URL]
+                        self.assertEqual([call.args[0] for call in downloader.call_args_list], expected_urls)
+                        self.assertEqual(result["sha256"], arm64_sha)
+                        self.assertEqual(json.loads(dk.compose_meta_file.read_bytes())["url"], expected_urls[-1])
+                        self.assertEqual((compose_bin_dir / "docker-compose").read_bytes(), arm64_elf)
+                select_sources.return_value = [DEFAULT_COMPOSE_ARM64_URL]
+
+            with self.subTest("explicit_url_never_uses_built_in_sources"):
+                custom_url = "https://mirror.example.com/custom-compose"
+                select_sources.reset_mock()
+                failure = SecurityBoundaryError("COMPOSE_DOWNLOAD_FAILED", "transfer interrupted", 502)
+                with mock.patch.object(dk, "_compose_downloader", side_effect=failure) as downloader:
+                    with self.assertRaises(SecurityBoundaryError):
+                        dk.install_compose_engine(custom_url=custom_url)
+                select_sources.assert_not_called()
+                self.assertEqual([call.args[0] for call in downloader.call_args_list], [custom_url])
+                self.assertEqual((compose_bin_dir / "docker-compose").read_bytes(), arm64_elf)
 
             with self.subTest("install_native_direct_exec_tamper_block_and_external_binary"):
                 smoke_rc[0] = 0
@@ -859,6 +957,11 @@ class DockerCtlBackendTest(unittest.TestCase):
             pull_entered, pull_release = threading.Event(), threading.Event()
             pull_workers: list[threading.Thread] = []
             cmp_mode, pull_mode = ["slow_fail"], ["slow_ok"]
+            clock = mock.Mock(return_value=1_800_000_000)
+            interrupted_id = "dk-op-001122334455"
+            dockerctl_service.save_operation_state_snapshot(root / "op-st" / "operations-state.json", [{
+                "operationId": interrupted_id, "kind": "pull_image", "status": "interrupted", "finishedAtMs": 1,
+            }])
 
             def op_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
                 if "-f" in argv and "up" in argv:
@@ -876,7 +979,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, json.dumps({"ID": "sha256:" + "9" * 64, "Repository": "alpine", "Tag": "3.20", "Size": "7MB", "CreatedAt": "2026-11-01 00:00:00 +0000 UTC"}) + "\n", ""
                 return 0, "", ""
 
-            dk_op = DockerCtlBackend(state_dir=root / "op-st", compose_dir=root / "op-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=op_runner, http_long_op_wait_sec=0.05, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_op = DockerCtlBackend(state_dir=root / "op-st", compose_dir=root / "op-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=op_runner, wall_clock=clock, http_long_op_wait_sec=0.05, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             ui_dir = root / "op-ui"
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -891,10 +994,12 @@ class DockerCtlBackendTest(unittest.TestCase):
                     st_a, acc = _http_post_json(f"{toks['base']}/api/compose/up", {"stackName": "slow-fail", "yaml": "name: slow-fail\nservices:\n  app:\n    image: alpine:3.20\n"}, post_h)
                     self.assertEqual((st_a, acc["operationStatus"]), (202, "running"))
                     self.assertTrue(cmp_entered.wait(timeout=2.0))
+                    clock.return_value += 301
                     t0 = time.monotonic()
                     with urllib.request.urlopen(urllib.request.Request(f"{toks['base']}/api/overview", headers=get_h), timeout=2) as r_ov:
                         ov_mid = json.loads(r_ov.read().decode("utf-8"))
                     self.assertLess(time.monotonic() - t0, 1.0)
+                    self.assertEqual([op["operationId"] for op in ov_mid["operations"]], [acc["operationId"], interrupted_id])
                     self.assertEqual([u["name"] for u in ov_mid["unconfirmedComposeDeployments"]], ["slow-fail"])
                     cmp_release.set()
                     deadline = time.monotonic() + 3.0
@@ -922,13 +1027,20 @@ class DockerCtlBackendTest(unittest.TestCase):
                     with mock.patch.object(dockerctl_service, "audit_and_rewrite_compose_yaml", wraps=dockerctl_service.audit_and_rewrite_compose_yaml) as spy:
                         st_f, f_doc = _http_post_json(f"{toks['base']}/api/compose/up", {"stackName": "lite", "yaml": "name: lite\nservices:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/Apps/lite:/data\n"}, post_h)
                     self.assertEqual((st_f, spy.call_count, f_doc["stackName"]), (200, 1, "lite"))
-                    with urllib.request.urlopen(urllib.request.Request(f"{toks['base']}/api/overview", headers=get_h), timeout=2) as r_ov2:
-                        ov2 = json.loads(r_ov2.read().decode("utf-8"))
-                    with urllib.request.urlopen(urllib.request.Request(f"{toks['base']}/api/operations", headers=get_h), timeout=2) as r_ops:
-                        self.assertEqual(json.loads(r_ops.read().decode("utf-8"))["operations"], ov2["operations"])
-                    for item in ov2["operations"]:
+                    def read_operations(endpoint: str) -> list[dict]:
+                        request = urllib.request.Request(f"{toks['base']}/api/{endpoint}", headers=get_h)
+                        with urllib.request.urlopen(request, timeout=2) as response:
+                            return json.load(response)["operations"]
+
+                    history = read_operations("operations")
+                    clock.return_value += 300
+                    self.assertEqual(read_operations("overview"), history)
+                    for item in history:
                         self.assertNotIn("result", item)
                         self.assertNotIn("images", item)
+                    clock.return_value += 1
+                    self.assertEqual([op["operationId"] for op in read_operations("overview")], [interrupted_id])
+                    self.assertEqual(read_operations("operations"), history)
             finally:
                 cmp_release.set(); pull_release.set(); srv.shutdown(); srv.server_close()
 
@@ -1566,7 +1678,10 @@ class DockerCtlBackendTest(unittest.TestCase):
                 (ctx_c3.exception.extra["digestTrustSource"], ctx_c3.exception.extra["actualSha256"], smoke_calls),
                 ("host_privileged_recorded_sha256", cust_sha, []),
             )
-            with self.assertRaises(SecurityBoundaryError) as wrong_official:
+            with (
+                mock.patch.object(dockerctl_service, "select_compose_download_sources", return_value=[DEFAULT_COMPOSE_ARM64_URL]),
+                self.assertRaises(SecurityBoundaryError) as wrong_official,
+            ):
                 dk.install_compose_engine(source_mode="official")
             self.assertEqual((wrong_official.exception.code, smoke_calls), ("COMPOSE_SHA256_MISMATCH", []))
 
@@ -1710,6 +1825,8 @@ class DockerCtlBackendTest(unittest.TestCase):
                         return self._cl if name.lower() == "content-length" else None
                     def read(self, _n: int = -1) -> bytes:
                         return self._chunks.pop(0) if self._chunks else b""
+                    def close(self) -> None:
+                        pass
 
                 current_resp: list[Any] = [_FakeResp([b"abcde", b"fghij"], "10")]
 
@@ -1749,7 +1866,13 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertEqual(sha_d, hashlib.sha256(b"abcdefghij").hexdigest())
                 self.assertEqual((n_i, ticks_indet[-1]), (11, (11, None)))
 
-            with self.subTest("conflict_returns_429_activeOperation_and_no_disk_writes_on_ticks"):
+            release_elf = b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 11 + (183).to_bytes(2, "little") + b"\x00" * 64
+            release_sha = hashlib.sha256(release_elf).hexdigest()
+            with (
+                self.subTest("conflict_returns_429_activeOperation_and_no_disk_writes_on_ticks"),
+                mock.patch.object(dockerctl_service, "select_compose_download_sources", return_value=[DEFAULT_COMPOSE_ARM64_URL]),
+                mock.patch.object(dockerctl_service, "DEFAULT_COMPOSE_ARM64_SHA256", release_sha),
+            ):
                 pull_entered = threading.Event()
                 pull_release = threading.Event()
                 dl_entered = threading.Event()
@@ -1767,9 +1890,8 @@ class DockerCtlBackendTest(unittest.TestCase):
                 def fake_compose_dl(_u: str, dest: Path, _m: int) -> tuple[str, int, str]:
                     dl_entered.set()
                     dl_release.wait(timeout=5.0)
-                    raw = b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 11 + (183).to_bytes(2, "little") + b"\x00" * 64
-                    dest.write_bytes(raw)
-                    return hashlib.sha256(raw).hexdigest(), len(raw), "https://example.com/compose"
+                    dest.write_bytes(release_elf)
+                    return release_sha, len(release_elf), "https://example.com/compose"
 
                 dk = DockerCtlBackend(
                     state_dir=st_dir,
@@ -1779,11 +1901,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     cmd_runner=runner,
                     http_long_op_wait_sec=0.05,
                     compose_downloader=fake_compose_dl,
-                    trusted_compose_sha256s={
-                        hashlib.sha256(
-                            b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 11 + (183).to_bytes(2, "little") + b"\x00" * 64
-                        ).hexdigest()
-                    },
+                    trusted_compose_sha256s={release_sha},
                 )
                 with mock.patch.object(
                     dockerctl_service,
