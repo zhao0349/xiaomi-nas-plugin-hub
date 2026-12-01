@@ -19,7 +19,7 @@
 | qBittorrent | [5.1.4 官方 ICO](https://github.com/qbittorrent/qBittorrent/blob/33e5e772200b5e2f9d23af8870ce7436ec216faa/src/icons/qbittorrent.ico) 256 像素原始 PNG 帧 | HVS 原作，Atif Afzal 矢量化修改；官方标注 GPL-2.0-or-later，本包按 GPLv3 随附于 [`adapters/qbittorrent/licenses`](../adapters/qbittorrent/licenses) |
 | Motrix | [1.8.19 官方应用图标](https://github.com/agalwood/Motrix/blob/a0a1fe90f7e9f6d305ed2b512f62c8d36c2fb95a/build/256x256.png) 裁剪全透明外边并缩放 | Dr_rOot，MIT 许可；原文与处理说明随附于 [`adapters/motrix/licenses`](../adapters/motrix/licenses) |
 
-两个下载引擎官方图标仅用于标识对应底层引擎，相关商标权利归各自权利人所有。若后续重绘 7 枚原创 SVG（位于 [`assets/icons`](../assets/icons)），需在开发机使用以下工具链导出覆盖入库 PNG：
+两个下载引擎官方图标仅用于标识对应底层引擎，相关商标权利归各自权利人所有。若后续重绘 8 枚原创 SVG（位于 [`assets/icons`](../assets/icons)），需在开发机使用以下工具链导出覆盖入库 PNG：
 
 ```sh
 python -m pip install resvg-py==0.5.0
@@ -45,7 +45,7 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 ## 4. 早期参考仓库及许可核对（2026-11-29 复核）
 
-本项目早期设计时参考过下述两个小米 NAS 社区仓库；当前核心底座与 8 款插件均已在仓内独立重写实现，这两个仓库不向现行发行包提供任何源码或静态资源，以下表格仅留作设计来源与许可审计备查：
+早期设计参考过下列两个小米 NAS 社区仓库。核心底座和插件适配器由本项目维护。下表保留两处历史参考的版本、用途与许可核对记录。
 
 | 参考仓库 | 2026-11-06 调研时对应提交 | 提交日期 | 许可核查状态（2026-11-29 复核） | 参考方向 |
 | :--- | :--- | :--- | :--- | :--- |
