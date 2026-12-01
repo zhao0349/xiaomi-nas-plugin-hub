@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { dispatchNvrPreparedDownload } from '../../lib/nvrDownloadBridge';
 import { prepareNvrRange } from '../../lib/nvrPreparation';
@@ -194,10 +195,11 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     <div className="nvr-recordings-root" data-testid="nvr-recordings-view">
     <section className="hg-dm-panel hg-nvr-stage-card">
       <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">原片回放</h3>
-        <select className="hg-text-input" aria-label="选择摄像机" value={selectedCameraId} onChange={e => {
-          setCamera(e.target.value); setSelected(null); setPlayError(''); setPage(1);
-        }}>{cameras.length ? cameras.map(c => <option key={c.id} value={c.id}>{c.name}</option>)
-          : <option value="">暂无摄像机</option>}</select></div>
+        {cameras.length > 1 ? (
+          <AdaptivePicker label="摄像机" sheetTitle="选择摄像机" variant="dual-line"
+            options={cameras.map(c => ({ value: c.id, label: c.name }))} value={selectedCameraId}
+            onChange={id => { setCamera(id); setSelected(null); setPlayError(''); setPage(1); }} />
+        ) : <span className="hg-field-hint">{cameras[0]?.name ?? '暂无摄像机'}</span>}</div>
       <div className="nvr-original-stage">
         {selected && executionMode !== 'demo' ? <video ref={video} controls playsInline preload="metadata" aria-label="录像原片" />
           : <span>{selected ? '演示模式不提供录像文件' : '选择下方录像即可播放'}</span>}

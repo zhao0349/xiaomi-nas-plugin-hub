@@ -1,0 +1,86 @@
+.nvr-archive-filters, .nvr-date-part { display: flex; align-items: center; gap: 6px; }
+.nvr-archive-filters { flex-wrap: wrap; gap: 10px 16px; margin-block: 14px; }
+
+.nvr-date-combo {
+  position: relative;
+  width: 72px;
+}
+
+.nvr-date-part:first-child .nvr-date-combo { width: 96px; }
+
+.nvr-date-combo .hg-text-input,
+.nvr-date-part:first-child .nvr-date-combo .hg-text-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding-inline-start: 10px;
+  padding-inline-end: 27px;
+}
+
+.nvr-date-toggle {
+  position: absolute;
+  inset: 1px 1px 1px auto;
+  width: 26px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0 8px 8px 0;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.nvr-date-toggle:disabled { opacity: .5; cursor: default; }
+.nvr-date-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+
+.nvr-date-combo .nvr-date-options {
+  min-width: 100%;
+  max-height: min(224px, 45vh);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  box-sizing: border-box;
+}
+
+.nvr-date-options .hg-picker-option {
+  flex: none;
+  justify-content: center;
+  padding: 6px 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.nvr-date-check {
+  position: relative;
+  min-width: 24px;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+}
+
+.nvr-date-check .hg-check-box { margin: 0; }
+.nvr-date-check .hg-check-copy {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+
+.nvr-wheel-frame { position: relative; padding: 10px 16px; }
+.nvr-number-wheel {
+  position: relative;
+  box-sizing: border-box;
+  height: 200px;
+  padding-block: 80px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-snap-type: y mandatory;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.nvr-number-wheel::-webkit-scrollbar { display: none; }
+.nvr-number-wheel [role="option"] { scroll-snap-align: center; user-select: none; }
+
+@media (max-width: 639px) {
+  .nvr-archive-filters { column-gap: 10px; }
+}

@@ -26,8 +26,9 @@ export function ForgetRecording({ segment, ctx, demo, onDeleted }: {
     return () => abort.abort();
   }, [ctx, demo, open, segment.cameraId, segment.id]);
   useEffect(() => {
-    if (!open || sending) return;
-    const outside = (e: PointerEvent) => { if (!host.current?.contains(e.target as Node)) setOpen(false); };
+    const container = host.current;
+    if (!open || sending || !container) return;
+    const outside = (e: PointerEvent) => { if (!e.composedPath().includes(container)) setOpen(false); };
     const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
     document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape);
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape); };

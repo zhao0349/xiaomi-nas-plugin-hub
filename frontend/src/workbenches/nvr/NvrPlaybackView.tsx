@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
+import { AdaptivePicker } from '../../components/AdaptivePicker';
 import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
 import {
@@ -46,6 +47,11 @@ function dayStart(date: string, zone: string | null | undefined, offset: number)
   return Date.parse(recordingLocalTimeToIso(date, '00:00:00', zone, fixed) || '');
 }
 
+function isPanelFullscreen(panel: HTMLElement) {
+  // The outer document exposes the shadow host when an inline panel goes fullscreen.
+  return (panel.getRootNode() as Document | ShadowRoot).fullscreenElement === panel;
+}
+
 function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
   NvrPlaybackViewProps & { cameraId: string }) {
   const demo = executionMode === 'demo';
@@ -57,9 +63,11 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
   const [windowFullscreen, setWindowFullscreen] = useState(false);
   const fullscreen = nativeFullscreen || windowFullscreen;
   useEffect(() => {
-    const sync = () => setNativeFullscreen(document.fullscreenElement === playbackPanel.current);
-    document.addEventListener('fullscreenchange', sync);
-    return () => document.removeEventListener('fullscreenchange', sync);
+    const panel = playbackPanel.current;
+    if (!panel) return;
+    const sync = () => setNativeFullscreen(isPanelFullscreen(panel));
+    panel.ownerDocument.addEventListener('fullscreenchange', sync);
+    return () => panel.ownerDocument.removeEventListener('fullscreenchange', sync);
   }, []);
   useEffect(() => {
     if (!windowFullscreen) return;
@@ -74,11 +82,11 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
     const panel = playbackPanel.current;
     if (!panel) return;
     if (windowFullscreen) { setWindowFullscreen(false); return; }
-    if (document.fullscreenElement === panel) {
-      await document.exitFullscreen().catch(() => setNativeFullscreen(document.fullscreenElement === panel));
+    if (isPanelFullscreen(panel)) {
+      await panel.ownerDocument.exitFullscreen().catch(() => setNativeFullscreen(isPanelFullscreen(panel)));
       return;
     }
-    if (document.fullscreenEnabled && panel.requestFullscreen) {
+    if (panel.ownerDocument.fullscreenEnabled && panel.requestFullscreen) {
       try { await panel.requestFullscreen(); return; }
       catch { /* Some embedded clients only allow expansion inside the workbench. */ }
     }
@@ -222,9 +230,8 @@ export function NvrPlaybackView(props: NvrPlaybackViewProps) {
   </div>;
   if (!camera) return <div className="hg-dm-panel" data-testid="nvr-playback-view">请先添加摄像头。</div>;
   return <div className="hg-nvr-playback-root" data-testid="nvr-playback-view">
-    {props.cameras.length > 1 && <label className="hg-nvr-controls-group">摄像头
-      <select value={camera.id} onChange={e => setSelection(e.target.value)} className="hg-text-input">
-        {props.cameras.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>}
+    {props.cameras.length > 1 && <AdaptivePicker label="摄像机" sheetTitle="选择摄像机" variant="dual-line"
+      options={props.cameras.map(c => ({ value: c.id, label: c.name }))} value={camera.id} onChange={setSelection} />}
     <CameraPlayback key={`${camera.id}/${props.executionMode}/${props.runtimeCtx?.basePath}/${props.runtimeCtx?.sessionToken}`}
       {...props} cameraId={camera.id} />
   </div>;

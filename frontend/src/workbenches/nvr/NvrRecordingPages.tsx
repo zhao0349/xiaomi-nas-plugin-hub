@@ -1,4 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { SegmentedControl } from '../../components/SegmentedControl';
+
+const pageSizes = [20, 50, 100].map(n => ({ id: String(n), label: String(n) }));
 
 function pageNumbers(page: number, total: number, level: number): (number | string)[] {
   const pages = new Set([1, page, total]);
@@ -50,8 +53,9 @@ export function RecordingPages({ page, totalPages, total, pageSize, onPage, onSi
       <button className="hg-btn" aria-label="尾页" title="尾页" disabled={page >= last} onClick={() => onPage(last)}>»</button>
     </div>
     <div className="nvr-page-options"><span>共 {total} 条 · {totalPages} 页</span>
-      <label>每页 <select className="hg-text-input" value={pageSize} onChange={e => onSize(Number(e.target.value))}>
-        {[20, 50, 100].map(n => <option key={n}>{n}</option>)}</select> 条</label>
+      <div className="nvr-page-size"><span>每页条数</span>
+        <SegmentedControl role="radiogroup" ariaLabel="每页条数" options={pageSizes}
+          value={String(pageSize)} onChange={size => onSize(Number(size))} /></div>
       <form onSubmit={e => { e.preventDefault(); const n = Number(jump); if (Number.isInteger(n) && n >= 1 && n <= last) onPage(n); }}>
         <label>跳至 <input className="hg-text-input" required type="number" min={1} max={last}
           value={jump} onChange={e => setJump(e.target.value)} /> 页</label> <button className="hg-btn hg-btn-sm" type="submit">跳转</button>
