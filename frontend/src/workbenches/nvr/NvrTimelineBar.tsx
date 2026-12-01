@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatClockTime } from '../../lib/nvrState';
 import { axisScale, clamp, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
-import './nvrTimeline.css';
 
 export interface NvrTimelineBarProps {
   timeMs: number;

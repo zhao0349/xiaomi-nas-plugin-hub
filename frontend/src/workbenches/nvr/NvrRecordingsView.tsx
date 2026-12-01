@@ -13,7 +13,6 @@ import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
 import { RecordingFilters, initialRecordingFilter, filterDate, pad } from './NvrRecordingFilters';
 import { RecordingPages } from './NvrRecordingPages';
 import { ForgetRecording } from './NvrForgetRecording';
-import './NvrRecordingsView.css';
 
 interface RecordingsPage {
   segments: NvrTimelineSegment[]; total: number; page: number; totalPages: number;
