@@ -55,7 +55,7 @@
 | GET `/api/recordings/preparations/<jobId>` | 无 | 当前任务状态及可用结果 |
 | POST `/api/recordings/cancel-preparation` | `{jobId}` | 释放本次调用的订阅；其他观看者仍可继续 |
 
-`date` 和 `month` 按配置的 NAS 时区解释，前端使用服务返回的真实日期范围。显式 `from`、`to` 使用带时区的 RFC3339，构造查询时使用 `URLSearchParams` 编码时区正号。返回区间左闭右开，包含跨过起点的已封口片段。单次时间轴范围最多48小时；概览覆盖完整查询范围，明细按起点及ID分页。下一页保持同一相机/范围并携带不透明 `nextCursor`，不能把第一页误当全部录像。原生 CGI 同样透传 NVR 的 `limit/cursor`。
+`date` 和 `month` 按配置的 NAS 时区解释，前端使用服务返回的真实日期范围。显式 `from`、`to` 使用带时区的 RFC3339，构造查询时使用 `URLSearchParams` 编码时区正号。返回区间左闭右开，包含跨过起点的已封口片段。单次时间轴范围最多48小时；概览覆盖完整查询范围，明细按起点及ID分页。下一页保持同一相机和范围，将不透明的 `nextCursor` 作为 `cursor` 或其别名 `seq` 传回。工作台使用 `seq`，可通过既有 Hub 原生入口翻页；该入口使用默认页长 100。新版 Hub 原生入口也透传 `limit` 和 `cursor`。
 
 每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历和列表只读索引，不逐片检查文件或解析音轨；未知音频为 `audioKnown:false` 及 null，不能解释为无声。外部删除可能使索引短暂陈旧，真正播放/下载时仍检查库根、相机目录、文件身份、符号链接和大小。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。
 

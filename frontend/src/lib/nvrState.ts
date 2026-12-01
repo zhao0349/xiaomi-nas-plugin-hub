@@ -775,17 +775,24 @@ export function recordingLocalTimeToIso(date: string, time: string, timeZone?: s
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
 }
 
+let recordingClockZone: string | undefined;
+let recordingClock: Intl.DateTimeFormat | undefined;
+
 export function formatClockTime(iso: string, timeZone?: string | null): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return '--:--:--';
   if (timeZone) {
-    try {
-      return new Intl.DateTimeFormat('en-GB', {
-        timeZone, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-      }).format(new Date(ms));
-    } catch {
-      // A firmware timezone label may not be an IANA name; keep the recorded offset.
+    if (timeZone !== recordingClockZone) {
+      recordingClockZone = timeZone;
+      try {
+        recordingClock = new Intl.DateTimeFormat('en-GB', {
+          timeZone, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+        });
+      } catch {
+        recordingClock = undefined; // An unknown firmware zone falls back to the recorded offset.
+      }
     }
+    if (recordingClock) return recordingClock.format(ms);
   }
   const clock = iso.match(/T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/);
   return clock?.[1] ?? new Date(ms).toLocaleTimeString('en-GB', { hour12: false });

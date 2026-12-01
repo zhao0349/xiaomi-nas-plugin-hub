@@ -419,7 +419,9 @@ class NvrMedia:
         limit = int(raw_limit)
         root, where, params = self._index_scope(camera_id)
         identity = [camera_id, str(root), _iso(start), _iso(end)]
-        after = self._page_cursor(_param(q, "cursor") if "cursor" in q else None, identity)
+        # The original Hub bridge already forwards seq. Keep cursor for direct API callers.
+        cursor_key = "cursor" if "cursor" in q else "seq"
+        after = self._page_cursor(_param(q, cursor_key) if cursor_key in q else None, identity)
         result = {"cameraId": camera_id, "from": _iso(start), "to": _iso(end), "segments": [],
                   "coverage": [], "gaps": [], "totalRecordings": 0, "nextCursor": None, "hasMore": False,
                   **self._calendar_info(start)}

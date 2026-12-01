@@ -155,6 +155,7 @@ class NvrMediaTests(unittest.TestCase):
         self.assertEqual(timeline["segments"][0]["id"], "first")
         self.assertTrue(timeline["hasMore"])
         page = self.media.timeline({**query, "cursor":timeline["nextCursor"]})
+        self.assertEqual(self.media.timeline({**query, "seq": timeline["nextCursor"]}), page)
         self.assertEqual([item["id"] for item in page["segments"]], [f"tie{n:03}" for n in range(199, 204)])
         self.assertFalse(page["hasMore"])
         self.assertIsNone(page["nextCursor"])

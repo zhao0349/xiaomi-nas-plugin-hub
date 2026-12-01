@@ -33,7 +33,7 @@ import {
   joinAliasRootAndFileServicePath,
 } from './nvrDownloadBridge';
 import { NvrMediaSessionManager, attachNvrVideoPlayer } from './nvrPlayer';
-import { prepareNvrRange } from './nvrPreparation';
+import { findNvrOriginalAt, prepareNvrRange } from './nvrPreparation';
 
 function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
   const demo = createDemoNvrState().cameras[0];
@@ -493,6 +493,31 @@ test('recording clocks and exports use the NAS timezone instead of the phone tim
   assert.equal(recordingLocalTimeToIso('2026-12-01', '14:04', null, '+08:00'), '2026-12-01T06:04:00.000Z');
   assert.equal(recordingLocalTimeToIso('2026-02-30', '10:00', 'Asia/Shanghai'), null);
   assert.equal(recordingLocalTimeToIso('2026-03-08', '02:30', 'America/New_York'), null);
+});
+
+test('raw fallback locates the active original outside the loaded list, including overlaps', async () => {
+  const originalFetch = globalThis.fetch;
+  const ctx = { pluginId: 'nvr' as const, basePath: '/apps/nvr', marketPath: '/', sessionToken: 'fixture',
+    csrfToken: 'fixture', sessionHeaderName: 'X-Nvr-Session' };
+  const instant = Date.parse('2026-12-01T15:15:01Z');
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input), 'https://nas.example');
+    assert.equal(url.pathname, '/apps/nvr/api/recordings/timeline');
+    assert.equal(url.searchParams.get('cameraId'), 'cam1');
+    assert.equal(Date.parse(url.searchParams.get('from')!), instant);
+    assert.equal(Date.parse(url.searchParams.get('to')!), instant + 1);
+    return new Response(JSON.stringify({ ok: true, segments: [
+      { id: 'previous', playUrl: 'media/recordings/previous/file?download=0' },
+      { id: 'after-first-page', playUrl: 'media/recordings/after-first-page/file?download=0' },
+    ] }));
+  };
+  try {
+    const signal = new AbortController().signal;
+    const active = await findNvrOriginalAt(ctx, 'cam1', instant, 'after-first-page', signal);
+    assert.equal(active.playUrl, 'media/recordings/after-first-page/file?download=0');
+    assert.equal((await findNvrOriginalAt(ctx, 'cam1', instant, undefined, signal)).id, 'previous');
+    await assert.rejects(findNvrOriginalAt(ctx, 'cam1', instant, 'removed', signal), /原片已不可用/);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test('Android callback timeout reports an unconfirmed call without dispatching a second download', async () => {

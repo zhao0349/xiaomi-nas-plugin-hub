@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { prepareNvrRange } from '../../lib/nvrPreparation';
+import { findNvrOriginalAt, prepareNvrRange } from '../../lib/nvrPreparation';
 import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
 import { dispatchNvrPreparedDownload } from '../../lib/nvrDownloadBridge';
 import {
@@ -85,7 +85,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [actionTip, setActionTip] = useState<string | null>(null);
   const [playbackTarget, setPlaybackTarget] = useState<{
-    cameraId: string; date: string; timeMs: number; segment?: NvrTimelineSegment;
+    cameraId: string; date: string; timeMs: number; segment?: NvrTimelineSegment; recordingId?: string;
   } | null>(null);
   const [playbackSession, setPlaybackSession] = useState<{
     job: NvrPreparation; initialSeekSec: number; sourceUrl: string; kind: 'hls' | 'mp4';
@@ -193,7 +193,7 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
     pageRequestRef.current = request;
     setLoadingMore(true);
     const res = await workbenchApiGet<NvrTimelinePayload>(runtimeCtx,
-      `/api/recordings/timeline?cameraId=${encodeURIComponent(selectedCameraId)}&date=${encodeURIComponent(selectedDate)}&limit=100&cursor=${encodeURIComponent(timeline.nextCursor)}`,
+      `/api/recordings/timeline?cameraId=${encodeURIComponent(selectedCameraId)}&date=${encodeURIComponent(selectedDate)}&limit=100&seq=${encodeURIComponent(timeline.nextCursor)}`,
       { timeoutMs: 12000, signal: request.signal });
     if (pageRequestRef.current === request) pageRequestRef.current = null;
     if (request.signal.aborted) return;
@@ -230,8 +230,10 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
       try {
         if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，请重新进入页面或重试。');
         if (request.signal.aborted) return;
-        if (forceRawMp4 && playbackTarget.segment) {
-          const segment = playbackTarget.segment;
+        if (forceRawMp4) {
+          const segment = playbackTarget.segment ?? await findNvrOriginalAt(runtimeCtx, selectedCameraId, start,
+            playbackTarget.recordingId, request.signal);
+          if (request.signal.aborted) return;
           const sourceUrl = resolveNvrMediaUrl(runtimeCtx, segment.playUrl, capabilities.mediaBasePath);
           if (!sourceUrl) throw new Error('无法解析原片媒体路径');
           setPlaybackSession({ kind: 'mp4', sourceUrl,
@@ -580,13 +582,18 @@ export const NvrPlaybackView: React.FC<NvrPlaybackViewProps> = ({
             {playerError ? (
               <div className="hg-nvr-banner is-error" role="alert">
                 <span>{playerError}</span>
-                {activeSegment && !forceRawMp4 ? (
+                {playbackTarget && !forceRawMp4 ? (
                   <button
                     type="button"
                     className="hg-btn hg-btn-sm"
                     onClick={() => {
-                      setPlaybackTarget({ cameraId: selectedCameraId, date: selectedDate,
-                        timeMs: Date.parse(activeSegment.startTime), segment: activeSegment });
+                      const entry = playbackSession?.job.entries?.find((item) => item.recordingId === activeSegmentId);
+                      const wallMs = timeline ? Date.parse(timeline.from) + currentDaySec * 1000 : playbackTarget.timeMs;
+                      const timeMs = entry
+                        ? Math.max(Date.parse(entry.startTime), Math.min(wallMs, Date.parse(entry.endTime) - 1))
+                        : playbackTarget.timeMs;
+                      setPlaybackTarget({ cameraId: selectedCameraId, date: selectedDate, timeMs,
+                        segment: activeSegment ?? undefined, recordingId: entry?.recordingId });
                       setForceRawMp4(true);
                     }}
                   >
