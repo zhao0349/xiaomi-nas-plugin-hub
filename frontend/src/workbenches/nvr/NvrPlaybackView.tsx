@@ -52,6 +52,38 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
   const [bounds, setBounds] = useState<Bounds | null>(null);
   const [days, setDays] = useState<string[]>([]);
   const [metaError, setMetaError] = useState('');
+  const playbackPanel = useRef<HTMLDivElement>(null);
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [windowFullscreen, setWindowFullscreen] = useState(false);
+  const fullscreen = nativeFullscreen || windowFullscreen;
+  useEffect(() => {
+    const sync = () => setNativeFullscreen(document.fullscreenElement === playbackPanel.current);
+    document.addEventListener('fullscreenchange', sync);
+    return () => document.removeEventListener('fullscreenchange', sync);
+  }, []);
+  useEffect(() => {
+    if (!windowFullscreen) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setWindowFullscreen(false);
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [windowFullscreen]);
+
+  async function toggleFullscreen() {
+    const panel = playbackPanel.current;
+    if (!panel) return;
+    if (windowFullscreen) { setWindowFullscreen(false); return; }
+    if (document.fullscreenElement === panel) {
+      await document.exitFullscreen().catch(() => setNativeFullscreen(document.fullscreenElement === panel));
+      return;
+    }
+    if (document.fullscreenEnabled && panel.requestFullscreen) {
+      try { await panel.requestFullscreen(); return; }
+      catch { /* Some embedded clients only allow expansion inside the workbench. */ }
+    }
+    setWindowFullscreen(true);
+  }
   const [revision, setRevision] = useState(0);
   const queue = useNvrPlaybackQueue(demo ? null : runtimeCtx, cameraId, capabilities.mediaBasePath,
     ensureMediaSession, Date.now());
@@ -135,7 +167,7 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
   const canPlay = Boolean(bounds?.firstStart);
   const selectedDate = deviceDate(queue.timeMs, zone, offset);
   return (
-    <div className="hg-nvr-playback-main">
+    <div ref={playbackPanel} className={`hg-nvr-playback-main${fullscreen ? ' is-expanded' : ''}${windowFullscreen ? ' is-window-fullscreen' : ''}`}>
       <div className="hg-dm-panel hg-nvr-stage-card">
         <div className="hg-nvr-stage-box" role="button" aria-label={queue.playing ? '暂停回看' : '播放录像'}
           aria-pressed={queue.playing} tabIndex={canPlay ? 0 : -1} data-testid="nvr-playback-stage"
@@ -156,9 +188,16 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
               className={`hg-btn hg-btn-sm hg-tabular${queue.rate === speed ? ' hg-btn-primary' : ''}`}
               data-testid={`nvr-playback-rate-${speed}`} onClick={() => queue.setRate(speed)}>{speed}×</button>)}
           </div>
-          <button type="button" className="hg-btn hg-btn-sm" aria-pressed={queue.muted} data-testid="nvr-playback-mute"
-            onClick={() => queue.setMuted(!queue.muted)}><HyperGlassIcon name={queue.muted ? 'volume-off' : 'volume-on'} size={16} />
-            {queue.muted ? '开启声音' : '静音'}</button>
+          <div className="hg-nvr-controls-group">
+            <button type="button" className="hg-btn hg-btn-sm" aria-pressed={queue.muted} data-testid="nvr-playback-mute"
+              onClick={() => queue.setMuted(!queue.muted)}><HyperGlassIcon name={queue.muted ? 'volume-off' : 'volume-on'} size={16} />
+              {queue.muted ? '开启声音' : '静音'}</button>
+            <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fullscreen} data-testid="nvr-playback-fullscreen-btn"
+              onClick={() => void toggleFullscreen()}>
+              <HyperGlassIcon name={fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={16} />
+              {fullscreen ? '退出全屏' : '全屏'}
+            </button>
+          </div>
         </div>
         {metaError && <div role="alert" className="hg-nvr-banner is-error">{metaError}
           <button type="button" className="hg-btn hg-btn-sm" onClick={() => setRevision(i => i + 1)}>重新读取</button></div>}
