@@ -31,4 +31,4 @@ source/adapters/nvr/patches/README.md
 source/adapters/nvr/spec.json
 
 Patched executable SHA-256
-35200973fc2af641d473661cd419abe503378f2ad5ea449df3804ea8cc62755a
+8fe721d724a46b0da7e98a474e4d0cc179249c6f3eb33c2cf675c3a4fdfde63c

@@ -895,7 +895,7 @@ index 0000000..41fc60b
 +	return changed*1000 >= GridW*GridH/4*areaPermille
 +}
 diff --git a/internal/recorder/base.go b/internal/recorder/base.go
-index 66aa898..7bdc9fa 100644
+index 66aa898..1ea0de8 100644
 --- a/internal/recorder/base.go
 +++ b/internal/recorder/base.go
 @@ -57,14 +57,15 @@ import (
@@ -922,19 +922,20 @@ index 66aa898..7bdc9fa 100644
  	// Prealloc carries the storage.prealloc_* knobs (#757). Zero value =
  	// documented defaults (enabled, 10%% headroom, 4MiB floor, 512MiB cap).
  	Prealloc PreallocParams
-@@ -318,6 +319,11 @@ func (f *frameBufPool) put(nb *naluFrameBuf) {
+@@ -318,6 +319,12 @@ func (f *frameBufPool) put(nb *naluFrameBuf) {
  }
  
  type baseRecorder struct {
-+	motionLevel atomic.Int32
-+	motion      atomic.Pointer[motionWindow]
++	dropLeadingRASL bool // video writer only, reset by the first sample of each segment
++	motionLevel     atomic.Int32
++	motion          atomic.Pointer[motionWindow]
 +	// Immutable predicate swapped by authenticated camera updates. Live RTP
 +	// fan-out happens before this disk-only gate; reconnects retain it.
 +	recordingWindow atomic.Pointer[func(time.Time) bool]
  	// driver provides codec-specific behavior (NAL parsing, track creation).
  	driver codecDriver
  
-@@ -353,10 +359,11 @@ type baseRecorder struct {
+@@ -353,10 +360,11 @@ type baseRecorder struct {
  	audioTrackID int
  	// ambientFile is the raw G.711 sidecar handle (nil unless
  	// adaptive.ambient_audio+ambient_archive; guarded by mu like muxer).
@@ -950,7 +951,7 @@ index 66aa898..7bdc9fa 100644
  	// frameCount is Tier-3-owned (writeFrames goroutine is the only writer)
  	// but RecordingStats reads it from HTTP goroutines, so it lives behind an
  	// atomic instead of the Tier-3 plain fields below (#1001).
-@@ -450,6 +457,19 @@ type codecParams struct {
+@@ -450,6 +458,19 @@ type codecParams struct {
  // partial updates; build the full triplet first, then Store.
  // SetHub wires the StreamHub for frame fan-out (streamhub.HubHost); shared by
  // every recorder embedding baseRecorder. HubSource stays leaf-specific.
@@ -970,7 +971,7 @@ index 66aa898..7bdc9fa 100644
  func (b *baseRecorder) SetHub(hub *streamhub.StreamHub) { b.Hub = hub }
  
  // ArmManualRecording opens (or extends) a timed forced-recording window
-@@ -629,6 +649,7 @@ func (b *baseRecorder) run(ctx context.Context) {
+@@ -629,6 +650,7 @@ func (b *baseRecorder) run(ctx context.Context) {
  func (b *baseRecorder) writeFrames(done chan struct{}) {
  	defer b.recoverPanic("writeFrames")
  	defer close(done)
@@ -978,7 +979,7 @@ index 66aa898..7bdc9fa 100644
  
  	// Adaptive write-density tracker: armed by resetAdaptive() in
  	// connectAndRecord BEFORE this goroutine starts (the audio RTP callbacks
-@@ -691,6 +712,15 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -691,6 +713,15 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// nil => recording enabled (default); pointer to false => live-only.
  		// (Reached AFTER parameter-set capture above, so live preview still has
  		// the codec params it needs.)
@@ -994,7 +995,7 @@ index 66aa898..7bdc9fa 100644
  		if b.cfg.RecordEnabled != nil && !*b.cfg.RecordEnabled {
  			// Manual recording window (#660): an armed window overrides the
  			// live-only gate for its duration — segments are written, and the
-@@ -710,6 +740,9 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -710,6 +741,9 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  			continue
  		}
  
@@ -1004,7 +1005,7 @@ index 66aa898..7bdc9fa 100644
  		// Step 4.5: adaptive write-density gate (issue #435). While the
  		// compressed-domain activity signal is calm, only sparse keyframes
  		// reach the disk; on a spike the retained GOP ring is flushed and
-@@ -780,7 +813,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -780,7 +814,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// crossed SegmentDur left the new segment waiting for the next IDR
  		// and dropped the rest of that GOP — up to a whole GOP of footage
  		// lost at every boundary (~1.8s per 30s segment at a 4s GOP).
@@ -1013,7 +1014,18 @@ index 66aa898..7bdc9fa 100644
  			b.closeCurrentSegment()
  		}
  
-@@ -824,7 +857,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -791,6 +825,10 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+ 			continue
+ 		}
+ 
++		if b.omitLeadingRASL(typ, b.muxer == nil) {
++			continue
++		}
++
+ 		// Step 8: Create new segment if needed (anchored to this frame's
+ 		// arrival so pts start at zero for the first sample).
+ 		if b.muxer == nil {
+@@ -824,7 +862,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  
  		// Step 10: Fallback rollover for a stream that sends no IDR for a
  		// further SegmentDur past the target, so segment length stays bounded.
@@ -1022,7 +1034,17 @@ index 66aa898..7bdc9fa 100644
  			b.closeCurrentSegment()
  		}
  	}
-@@ -1008,7 +1041,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
+@@ -853,6 +891,9 @@ func (b *baseRecorder) writeFlushedGOP(frames []gopFrame) {
+ 			// anchor (duplicate POC / dts collision, issue #473).
+ 			continue
+ 		}
++		if b.omitLeadingRASL(b.driver.naluType(f.nalu[0]), b.muxer == nil) {
++			continue
++		}
+ 		if b.muxer == nil {
+ 			if !f.isIDR {
+ 				continue // never start a segment on a P frame
+@@ -1008,7 +1049,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
  // codec-specific video track (and audio track if configured), and stores
  // the muxer + segment metadata. Returns false on failure.
  func (b *baseRecorder) createNewSegment(at time.Time) bool {
@@ -1039,7 +1061,7 @@ index 66aa898..7bdc9fa 100644
  	if err != nil {
  		b.log.Error("failed to create segment",
  			"camera_id", b.cfg.CameraID, "error", err)
-@@ -1052,6 +1093,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
+@@ -1052,6 +1101,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
  	b.mu.Lock()
  	b.muxer = m
  	b.segStart = at
@@ -1047,7 +1069,7 @@ index 66aa898..7bdc9fa 100644
  	b.audioTrackID = audioTrackID
  	b.ambientFile = b.openAmbientSidecar(finalPath)
  	b.mu.Unlock()
-@@ -1125,6 +1167,7 @@ func (b *baseRecorder) closeCurrentSegment() {
+@@ -1125,6 +1175,7 @@ func (b *baseRecorder) closeCurrentSegment() {
  		TempPath:     b.curTempPath,
  		FinalPath:    b.curFinalPath,
  		SegStart:     b.segStart,
@@ -1055,6 +1077,49 @@ index 66aa898..7bdc9fa 100644
  		FrameCount:   b.frameCount.Load(),
  		Format:       b.driver.segmentFormat(),
  		LastSegBytes: &b.lastSegBytes,
+diff --git a/internal/recorder/h265.go b/internal/recorder/h265.go
+index e594425..e2192a1 100644
+--- a/internal/recorder/h265.go
++++ b/internal/recorder/h265.go
+@@ -36,7 +36,9 @@ func (d H265NALDriver) segmentFormat() model.Format { return model.FormatH265 }
+ func (d H265NALDriver) rtpFormat() format.Format    { return &format.H265{} }
+ func (d H265NALDriver) minNALUDataLen() int         { return 6 }
+ func (d H265NALDriver) naluType(firstByte byte) int { return int((firstByte >> 1) & 0x3F) }
+-func (d H265NALDriver) isIDR(typ int) bool          { return typ == 19 || typ == 20 }
++func (d H265NALDriver) isIDR(typ int) bool {
++	return nalutil.IsKeyframeNALU([]byte{byte(typ << 1)}, true)
++}
+ func (d H265NALDriver) isParameterSet(typ int) bool { return typ == 32 || typ == 33 || typ == 34 }
+ func (d H265NALDriver) isVCL(typ int) bool          { return typ < 32 }
+ func (d H265NALDriver) paramSetsReady(b *baseRecorder) bool {
+@@ -44,6 +46,27 @@ func (d H265NALDriver) paramSetsReady(b *baseRecorder) bool {
+ 	return vps != nil && sps != nil && pps != nil
+ }
+ 
++// A segment beginning at CRA/BLA has no references from the preceding GOP.
++// Drop just its associated RASL pictures. RADL pictures can be decoded from
++// the new anchor. Internal GOPs retain all their original leading pictures.
++func (b *baseRecorder) omitLeadingRASL(typ int, first bool) bool {
++	if first {
++		b.dropLeadingRASL = b.driver.segmentFormat() == model.FormatH265 && (typ == 21 || (typ >= 16 && typ <= 18))
++		return false
++	}
++	if !b.dropLeadingRASL {
++		return false
++	}
++	switch typ {
++	case 8, 9:
++		return true
++	case 6, 7, 16, 17, 18, 21: // RADL or another slice in the opening IRAP
++	default:
++		b.dropLeadingRASL = false
++	}
++	return false
++}
++
+ func (d H265NALDriver) handleParamSet(b *baseRecorder, nalu []byte, typ int) bool {
+ 	// Load the current snapshot once; this method runs only on the single
+ 	// writeFrames goroutine, so load-then-store is race-free. We always rebuild
 diff --git a/internal/recorder/hub_grid.go b/internal/recorder/hub_grid.go
 new file mode 100644
 index 0000000..db3a5d6
@@ -1449,10 +1514,10 @@ index 0000000..77b7aa6
 +}
 diff --git a/internal/recorder/hub_motion_test.go b/internal/recorder/hub_motion_test.go
 new file mode 100644
-index 0000000..2142fa5
+index 0000000..4683020
 --- /dev/null
 +++ b/internal/recorder/hub_motion_test.go
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,96 @@
 +package recorder
 +
 +import (
@@ -1486,6 +1551,24 @@ index 0000000..2142fa5
 +			if pixgate.HubFrameChanged(now, now, idx+1) {
 +				t.Fatal("stationary changed picture prolonged the event")
 +			}
++		}
++	}
++}
++
++func TestHubArchiveHEVCOpenGOP(t *testing.T) {
++	b := &baseRecorder{driver: H265NALDriver{}}
++	if !b.driver.isIDR(21) {
++		t.Fatal("CRA cannot open pre-roll")
++	}
++	for _, p := range []struct {
++		typ         int
++		first, skip bool
++	}{
++		{21, true, false}, {21, false, false}, {8, false, true}, {6, false, false}, {9, false, true}, {1, false, false},
++		{21, false, false}, {8, false, false}, {19, true, false}, {1, false, false},
++	} {
++		if got := b.omitLeadingRASL(p.typ, p.first); got != p.skip {
++			t.Fatalf("NAL type %d: drop=%t", p.typ, got)
 +		}
 +	}
 +}
