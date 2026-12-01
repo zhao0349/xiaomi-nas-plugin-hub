@@ -59,7 +59,7 @@
 
 每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历和列表只读索引，不逐片检查文件或解析音轨；未知音频为 `audioKnown:false` 及 null，不能解释为无声。外部删除可能使索引短暂陈旧，真正播放/下载时仍检查库根、相机目录、文件身份、符号链接和大小。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。
 
-下载仅接受 `recordingId`。返回的 `fileServicePath` 形如 `/pool0/data/CameraRecordings/<cameraId>/clip.mp4`，`mtime` 为 Unix 整秒。Android 将该路径传入 `normal_download` 的 `pathList`，Windows micro-app 使用客户端提供的 `webDAV.alias_root` 拼接同一逻辑路径。普通浏览器使用 `browserDownloadUrl`。`compat_aac` 生成可供文件服务访问的 MP4，保存在录像库的 `NVR-Exports/`。重启后如需浏览器兼容下载，应重新调用准备接口。
+下载仅接受 `recordingId`。返回的 `fileServicePath` 形如 `/pool0/data/CameraRecordings/<cameraId>/clip.mp4`，`mtime` 为 Unix 整秒。Android 将该路径传入 `normal_download` 的 `pathList`，Windows micro-app 向客户端文件服务 `/cgi-bin/luci/filemgr/get_pool_info` 发送经过认证的 JSON POST 请求（请求体为 `{}`），用返回的 `data.webDAV.alias_root` 拼接同一逻辑路径，再调用宿主下载。普通浏览器使用 `browserDownloadUrl`。`compat_aac` 生成可供文件服务访问的 MP4，保存在录像库的 `NVR-Exports/`。重启后如需浏览器兼容下载，应重新调用准备接口。
 
 上述单原片接口保持不变；范围导出使用独立的 `prepare-export`。前端下载分派结果使用 `state:called/acknowledged/failed`，这些不是准备接口的任务状态。Android 1.2秒无回调为 `called`，表示“已调用，待客户端确认”，不会自动再次提交下载；收到未报告失败的回调为 `acknowledged`，只证明桥接方已响应，仍不能证明原生任务已创建或文件已完整保存。浏览器和Windows下载器调用也为 `called`。页面提示、桥回调和实际落盘须分别观察。已封口原片直接复制，无需为了友好名称再生成副本。
 

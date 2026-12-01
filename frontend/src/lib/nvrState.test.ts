@@ -387,16 +387,25 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr', assetBase: 'http://192.168.31.10/plugin/10001/pluginhub/' },
     win: winEnv,
-    fetchImpl: (async () =>
-      new Response(JSON.stringify({ webDAV: { alias_root: '/dav/sata0' } }), {
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'http://192.168.31.10/cgi-bin/luci/filemgr/get_pool_info');
+      assert.equal(init?.method, 'POST');
+      assert.equal(init?.credentials, 'include');
+      assert.equal(new Headers(init?.headers).get('Content-Type'), 'application/json');
+      assert.equal(init?.body, '{}');
+      return new Response(JSON.stringify({ data: { webDAV: { alias_root: '/dav/sata0' } } }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
-      })) as typeof fetch,
+      });
+    },
   });
   assert.equal(winRes.ok, true);
   assert.equal(winRes.state, 'called');
   assert.equal(winRes.dispatchedVia, 'windows_micro_app');
-  assert.equal((dispatched[0] as { params: { spath: Array<{ sPath: string }> } }).params.spath[0].sPath, '/dav/sata0/pool0/data/CameraRecordings/cam-1/clip.mp4');
+  assert.deepEqual(dispatched, [{ params: { cmd: 'download', spath: [{
+    name: prepared.filename, size: prepared.size, mtime: prepared.mtime,
+    sPath: '/dav/sata0/pool0/data/CameraRecordings/cam-1/clip.mp4',
+  }] } }]);
 
   // LAN browser streaming <a download>
   let clickedHref = '';

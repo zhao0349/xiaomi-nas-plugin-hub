@@ -1,5 +1,5 @@
 import { resolveNvrMediaUrl, type NvrCapabilities, type NvrPrepareDownloadResponse } from './nvrState';
-import { readMicroAppPublicPath, type WorkbenchRuntimeContext } from './workbenchClient';
+import { buildEndpointUrl, readMicroAppPublicPath, type WorkbenchRuntimeContext } from './workbenchClient';
 
 export type NvrClientPlatform = 'mobile_app_webview' | 'desktop_micro_app' | 'lan_browser';
 
@@ -52,7 +52,6 @@ function safeReadParent(win: NvrWindowBridgeEnv | null | undefined): NvrWindowBr
 
 function getMicroAppBridge(win?: NvrWindowBridgeEnv | null): {
   bridge: NvrMicroAppBridgeLike | null;
-  appName: string;
   isMicroAppEnv: boolean;
 } {
   const candidates: NvrWindowBridgeEnv[] = [];
@@ -66,25 +65,19 @@ function getMicroAppBridge(win?: NvrWindowBridgeEnv | null): {
   }
   for (const w of candidates) {
     const rawMicro = w.microApp;
-    const rawName =
-      typeof w.__MICRO_APP_NAME__ === 'string' && w.__MICRO_APP_NAME__.trim()
-        ? w.__MICRO_APP_NAME__.trim()
-        : typeof rawMicro?.name === 'string' && rawMicro.name.trim()
-          ? rawMicro.name.trim()
-          : '';
     const hasEnv = Boolean(w.__MICRO_APP_ENVIRONMENT__) || Boolean(w.__MICRO_APP_PUBLIC_PATH__);
     if (rawMicro && typeof rawMicro.dispatch === 'function') {
-      return { bridge: rawMicro, appName: rawName || 'pluginhub', isMicroAppEnv: true };
+      return { bridge: rawMicro, isMicroAppEnv: true };
     }
     if (hasEnv) {
-      return { bridge: rawMicro ?? null, appName: rawName || 'pluginhub', isMicroAppEnv: true };
+      return { bridge: rawMicro ?? null, isMicroAppEnv: true };
     }
   }
   const publicPath = readMicroAppPublicPath();
   if (publicPath) {
-    return { bridge: null, appName: 'pluginhub', isMicroAppEnv: true };
+    return { bridge: null, isMicroAppEnv: true };
   }
-  return { bridge: null, appName: 'pluginhub', isMicroAppEnv: false };
+  return { bridge: null, isMicroAppEnv: false };
 }
 
 function getAndroidCallHandler(
@@ -294,12 +287,12 @@ export async function dispatchNvrPreparedDownload(options: {
       fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
     if (micro.bridge && typeof micro.bridge.dispatch === 'function' && activeFetch && prepared.fileServicePath) {
       try {
-        const poolInfoUrl = ctx.assetBase
-          ? new URL('/cgi-bin/luci/nas/get_pool_info', ctx.assetBase).href
-          : '/cgi-bin/luci/nas/get_pool_info';
+        const poolInfoUrl = buildEndpointUrl('', '/cgi-bin/luci/filemgr/get_pool_info', ctx.assetBase || readMicroAppPublicPath());
         const resp = await activeFetch(poolInfoUrl, {
-          method: 'GET',
-          credentials: 'same-origin',
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
           cache: 'no-store',
         });
         if (resp.ok) {
@@ -310,8 +303,6 @@ export async function dispatchNvrPreparedDownload(options: {
             : '';
           if (sPath) {
             micro.bridge.dispatch({
-              type: 'plugin',
-              name: micro.appName,
               params: {
                 cmd: 'download',
                 spath: [
