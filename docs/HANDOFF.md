@@ -13,7 +13,7 @@
 
 ## 2. 正在推进的任务
 
-- [ ] **摄像头录像增量验收**：纯索引历史查询、友好原片归档补丁、有限范围连续回放与准备/导出任务已接入。沿用2026-11-30 Phase 0的ARM64录制、官方蜂窝媒体和宿主下载证据，不重做通用探针。待获准候选环境验证新档案、实际MSE连续声画、正式目录蜂窝保存、续签/网络恢复；默认仍为30秒。云端无可用Chromium且标准下载受阻，未宣称本轮浏览器连续声画通过。具体接续见 [NVR_LOCAL_ACCEPTANCE.md](NVR_LOCAL_ACCEPTANCE.md)，接口见 [NVR_API_CONTRACT.md](NVR_API_CONTRACT.md)。
+- [ ] **摄像头录像增量验收**：纯索引历史查询、友好原片归档补丁、有限范围连续回放与准备/导出任务已接入。沿用2026-11-30 Phase 0的ARM64录制、官方蜂窝媒体和宿主下载证据，不重做通用探针。本地 Linux Chrome 158 已补通 UI 巡检及合成 H.264+PCMA→AAC 多原片 fMP4 MSE 连续声画与交互验证（不含 HEVC MSE）；CI 补丁空白检查兼容已修复。待获准候选环境验证新档案、真实 HEVC+PCMA 连续声画、正式目录蜂窝保存、续签/网络恢复；默认仍为30秒。具体接续见 [NVR_LOCAL_ACCEPTANCE.md](NVR_LOCAL_ACCEPTANCE.md)，接口见 [NVR_API_CONTRACT.md](NVR_API_CONTRACT.md)。
 - [ ] **Windows 伴侣正式发行（机主操作）**：使用机主离线持有的长期 ECDSA P-256 发行私钥对便携包签名，发布 GitHub Release 并固定公钥指纹，向 NAS 提供正式签名的 `companion-release.json`（此前实测便携包使用的是 CI 临时密钥）。
 
 ## 3. 下一步行动

@@ -50,7 +50,7 @@
 
 故障、时钟跳变、发布后入库失败的注入只在隔离开发环境做；真实录像不改名、不全量合并、不删除来测试。公司网络、明确异网Windows、其他输入编码及下载中断恢复按实际支持声明补验，不阻塞已明确的优化开发。
 
-## 云端验证的具体边界
+## 云端与本地离线验证的具体边界
 
 本轮执行记录及固定源码/二进制哈希见 [云端验证记录](evidence/nvr-cloud-20261201.json)。受影响Python路径43项、完整前端单元集70项、独立前端闭包检查2项通过；MiBee受影响包24个顶层测试通过，含子测试有26条通过结果。新增6项归档回归同时在干净源码构建中运行。ARM64两次独立构建哈希一致，实际签名开发包通过完整性、能力标记、对应源码及运行模块检查。
 
@@ -62,6 +62,6 @@
 
 Go引擎已由上游嵌入时区数据库。Python缺少时区数据库时，UTC及 `Etc/GMT-8` 等固定偏移可正常解释当地日期；带夏令时的命名时区仍要求真实时区数据，不能用当前偏移猜历史时间。本地第2项核对设备时区、文件名与拍摄内容一致即可。
 
-云端环境没有可运行的Chromium，标准Playwright headless-shell下载被网络返回403阻止。因此**新的多原片静态HLS在实际MSE播放器里的连续声画未验，浏览器交互检查也未完成，两项均为 `BLOCKED`**。已验证每个AAC period实际可解码、有非零声音及导出MP4实际解码；不能把它们改称整条浏览器连续播放已通过。FFmpeg对独立fMP4 period时间戳重置的整体HLS解码表现也不能替代hls.js/官方WebView实测。本地重点补第1项交互和第3项连续声画。
+云端环境没有可运行的Chromium，标准Playwright headless-shell下载被网络返回403阻止；该阶段中浏览器多原片连续声画和交互检查曾为 `BLOCKED`。随后本地接续（见 [本地浏览器与MSE验证记录](evidence/nvr-local-browser-20261201.json)）已完成以下离线补验：`.gitattributes` 已为 `*.patch` 配置 `-whitespace`（保持 `human-archive.patch` SHA-256 不变）以修复 CI 差异空白检查；`npm run test:unit` 原 `tsx` 包装器 70 项、`scripts/ui_smoke_walkthrough.py --strict`（Linux Chrome 158，25 张截图与 27 项门禁全绿）以及真实 Chrome 158 正式前端对多原片 fMP4 `#EXT-X-DISCONTINUITY` 的交互与 MSE 连续声画验证均已通过（3 段 H.264+PCMA→AAC 原片在单一 `<video>` / 单一 `MediaSource` 内连续解码红/绿/蓝画面及 440/660/880 Hz 音频、不自动播首段、拖动松手后提交、刷新与加载更多保活、范围结束不自动重载且可手动“继续下一范围”、范围切换保留墙钟、空档与明显重叠提示、零控制台错误）。本机无头 Linux Chrome 158 不支持 HEVC MSE（`hvc1` 返回 `false`），因此**真实 TP-LINK HEVC+PCMA 连续声画、RP05 `fuse.cfs` 新档案与并发预算、以及官方手机 App 蜂窝会话与两类下载（上表第 1–7 项）仍为 `BLOCKED`**，必须等待机主明确授权后再部署与实测。
 
 所有沿用结果写 `REUSED-PASS` 并附报告章节；新结果写 `PASS/FAIL/BLOCKED/NOT COVERED`、实际版本、素材和观察值。这里只定义本地接续，不授予部署或改动真实设备的权限。
