@@ -45,7 +45,13 @@ class RecordingHistory:
         first, last = None, None
         if self.media.engine.database_path.exists():
             with self._connection() as db:
-                first, last = db.execute("SELECT min(started_at),max(ended_at) FROM recordings WHERE " + where, args).fetchone()
+                # Each endpoint has a different camera/time index. Combining
+                # min and max in one aggregate scans the entire camera history.
+                first, last = db.execute(
+                    f"SELECT (SELECT started_at FROM recordings WHERE {where} ORDER BY started_at LIMIT 1),"
+                    f"(SELECT ended_at FROM recordings WHERE {where} ORDER BY ended_at DESC LIMIT 1)",
+                    (*args, *args),
+                ).fetchone()
         return {"cameraId": cam, "firstStart": _iso(_utc(first)) if first else None,
                 "lastEnd": _iso(_utc(last)) if last else None, **self.media._calendar_info()}
 

@@ -71,8 +71,10 @@ class NvrPreparationTests(unittest.TestCase):
                         "-c:a", "pcm_alaw", "-f", "mov", str(path)], check=True, capture_output=True)
 
     def native_playlist(self, path):
-        stamp = parse_qs(urlsplit(path).query)["start"][0]
+        query = parse_qs(urlsplit(path).query)
+        stamp = query["start"][0]
         index = self.source_starts.index(datetime.fromisoformat(stamp.replace("Z", "+00:00")))
+        self.assertEqual(query["recordingId"], [f"clip{index}"])
         prefix = f"/api/cameras/cam/playback/clip{index}/"
         return (f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
                 f'#EXTINF:1.000000,\n{prefix}f0-9.m4s\n#EXTINF:1.000000,\n{prefix}f10-19.m4s\n#EXT-X-ENDLIST\n')
@@ -220,6 +222,20 @@ class NvrPreparationTests(unittest.TestCase):
         self.media.serve(response, f"/media/prepared/{second}/index.m3u8", {})
         self.assertEqual(response.status, 200)
         self.assertTrue(all(path.is_file() for path, _ in manager.refs[second].assets.values()))
+
+        # Restoring the same original under its indexed name leaves the row
+        # unchanged but invalidates the source identity of the old playback.
+        restored = self.sources[0].with_suffix(".restored")
+        shutil.copy2(self.sources[0], restored)
+        restored.replace(self.sources[0])
+        with self.assertRaises(SecurityBoundaryError):
+            self.media.serve(Response(), f"/media/prepared/{second}/index.m3u8", {})
+        third = manager.prepare(self.request())["jobId"]
+        self.assertIsNot(manager.refs[third], manager.refs[second])
+        self.assertEqual(self.wait_result(third)["state"], "ready")
+        response = Response()
+        self.media.serve(response, f"/media/prepared/{third}/index.m3u8", {})
+        self.assertEqual(response.status, 200)
 
     def test_reading_first_original_keeps_later_original_available_under_cache_pressure(self):
         manager = self.media.preparations

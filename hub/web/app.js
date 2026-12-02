@@ -26,7 +26,7 @@ let activeCategory = 'all';
 let isPreview = false;
 let closeManagedView = null;
 let openPluginSeq = 0;
-const loadedPluginScriptVersions = new Map();
+const loadedPluginAdapters = new Map();
 
 function inferPluginId(pkg, basePath, pluginUrl) {
   if (pkg && typeof pkg.id === 'string' && pkg.id.trim()) return pkg.id.trim();
@@ -438,7 +438,9 @@ async function openManagedPlugin(pkg) {
       }
       throw new Error(errMsg);
     }
-    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const html = await response.text();
+    if (seq !== openPluginSeq) return;
+    const page = new DOMParser().parseFromString(html, 'text/html');
     const rawBasePathMeta = page.querySelector('meta[name="plugin-base-path"]')?.content?.trim() || '';
     const safeBasePath = resolveSafePluginUrl(rawBasePathMeta);
     const basePathMeta = safeBasePath ? safeBasePath.split(/[?#]/)[0].replace(/\/+$/, '') : '';
@@ -481,47 +483,28 @@ async function openManagedPlugin(pkg) {
     const pluginId = inferPluginId(pkg, basePathMeta, pluginUrl);
     const versionKey = String(pkg.installedVersion || 'latest');
     const assetVersion = encodeURIComponent(versionKey);
-    const cacheKey = `${pluginId || basePathMeta}@${versionKey}`;
-
+    const assetUrl = asset => resolveAssetHref(
+      `${basePathMeta}/${asset.includes('?') ? asset : `${asset}?v=${assetVersion}`}`, assetBase,
+    );
     const moduleScripts =
       typeof page.querySelectorAll === 'function'
         ? Array.from(page.querySelectorAll('script[type="module"][src]'))
         : [];
-    const hadModuleScripts = moduleScripts.length > 0;
-    if (hadModuleScripts && loadedPluginScriptVersions.get(`mod:${cacheKey}`) !== versionKey) {
-      for (const modEl of moduleScripts) {
-        const safeRelAsset = isSafeRelativePluginAsset(modEl.getAttribute('src') || '');
-        if (safeRelAsset) {
-          const versionedAsset = safeRelAsset.includes('?') ? safeRelAsset : `${safeRelAsset}?v=${assetVersion}`;
-          const modPath = `${basePathMeta}/${versionedAsset}`;
-          const modUrl = assetBase && typeof URL === 'function' ? new URL(modPath, assetBase).href : modPath;
-          await loadExternalScript(modUrl, true, '无法加载插件前端模块');
-          if (seq !== openPluginSeq) return;
-        }
+    const moduleUrls = moduleScripts.map(el => isSafeRelativePluginAsset(el.getAttribute('src')))
+      .filter(Boolean).map(assetUrl);
+    const legacyUrl = assetUrl('app.js');
+    const cacheKey = JSON.stringify([pluginId, moduleUrls.length ? moduleUrls : legacyUrl]);
+    let uiAdapter = loadedPluginAdapters.get(cacheKey);
+    if (!uiAdapter) {
+      for (const url of moduleUrls) await loadExternalScript(url, true, '无法加载插件前端模块');
+      if (moduleUrls.length) uiAdapter = resolvePluginUiAdapter(pluginId);
+      if (!uiAdapter) {
+        await loadExternalScript(legacyUrl, false, '无法加载插件界面');
+        uiAdapter = resolvePluginUiAdapter(pluginId);
       }
+      if (uiAdapter) loadedPluginAdapters.set(cacheKey, uiAdapter);
     }
-
-    let uiAdapter = resolvePluginUiAdapter(pluginId);
-    if (hadModuleScripts && uiAdapter) {
-      loadedPluginScriptVersions.set(`mod:${cacheKey}`, versionKey);
-    }
-    const hasCachedModuleAdapter =
-      hadModuleScripts &&
-      loadedPluginScriptVersions.get(`mod:${cacheKey}`) === versionKey &&
-      Boolean(uiAdapter);
-    if (!hasCachedModuleAdapter && (!uiAdapter || loadedPluginScriptVersions.get(cacheKey) !== versionKey)) {
-      const scriptPath = `${basePathMeta}/app.js?v=${assetVersion}`;
-      const scriptUrl = assetBase && typeof URL === 'function' ? new URL(scriptPath, assetBase).href : scriptPath;
-      await loadExternalScript(scriptUrl, false, '无法加载插件界面');
-      if (seq !== openPluginSeq) return;
-      uiAdapter = resolvePluginUiAdapter(pluginId);
-      if (uiAdapter) {
-        loadedPluginScriptVersions.set(cacheKey, versionKey);
-        if (hadModuleScripts) {
-          loadedPluginScriptVersions.set(`mod:${cacheKey}`, versionKey);
-        }
-      }
-    }
+    if (seq !== openPluginSeq) return;
     if (!uiAdapter) {
       throw new Error('插件界面入口未注册');
     }
@@ -529,8 +512,8 @@ async function openManagedPlugin(pkg) {
     const styles = document.createElement('link');
     styles.rel = 'stylesheet';
     styles.setAttribute('ignore', 'true');
-    const stylesPath = `${basePathMeta}/styles.css?v=${assetVersion}`;
-    styles.href = assetBase && typeof URL === 'function' ? new URL(stylesPath, assetBase).href : stylesPath;
+    const declaredStyles = page.querySelector('link[rel="stylesheet"][href]')?.getAttribute?.('href');
+    styles.href = assetUrl(isSafeRelativePluginAsset(declaredStyles) || 'styles.css');
     root.appendChild(styles);
     root.appendChild(document.importNode(inlineShell, true));
     const cleanupThemeSync = syncManagedContainerTheme(container);

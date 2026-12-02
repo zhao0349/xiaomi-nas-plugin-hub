@@ -103,14 +103,17 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
     ensureMediaSession, Date.now());
   const position = useRef(queue.updateTime);
   position.current = queue.updateTime;
+  const hasSelection = useRef(false);
   const zone = bounds?.deviceTimeZone || deviceTimeZone;
   const offset = bounds?.deviceUtcOffsetMinutes ?? -new Date().getTimezoneOffset();
   const today = bounds?.deviceToday ?? deviceDate(Date.now(), zone, offset);
 
   useEffect(() => {
     const request = new AbortController();
+    let timer: number;
+    let calendarKey = '';
     setMetaError('');
-    void (async () => {
+    const read = async () => {
       if (demo) {
         const date = extractLocalCalendarDate();
         const rows = createDemoTimeline(cameraId, date).segments;
@@ -132,19 +135,26 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
       const recent = await recentPlaybackBounds(info.firstStart, info.lastEnd, dayStart(shiftDate(info.deviceToday, -29), tz, off),
         ms => locatePlayback(runtimeCtx, cameraId, ms, request.signal));
       if (request.signal.aborted) return;
-      if (recent.firstStart && recent.lastEnd) {
+      if (recent.firstStart && recent.lastEnd && !hasSelection.current) {
         // Open the latest populated day with its first recording selected and paused.
         const lastMs = exclusiveEndMs(recent.lastEnd) - 1;
         const first = Math.max(Date.parse(recent.firstStart), lastMs >= firstOfToday
           ? firstOfToday : dayStart(deviceDate(lastMs, tz, off), tz, off));
         const segment = await locatePlayback(runtimeCtx, cameraId, first, request.signal);
         if (request.signal.aborted) return;
-        if (segment) position.current(Math.max(first, Date.parse(segment.startTime)));
-      } else {
+        if (segment) {
+          position.current(Math.max(first, Date.parse(segment.startTime)));
+          hasSelection.current = true;
+        }
+      } else if (!recent.firstStart) {
+        hasSelection.current = false;
         position.current(firstOfToday);
       }
       setBounds({ ...info, ...recent });
-      if (!recent.firstStart) { setDays([]); return; }
+      if (!recent.firstStart || !recent.lastEnd) { calendarKey = ''; setDays([]); return; }
+      const key = [info.deviceToday, deviceDate(Date.parse(recent.firstStart), tz, off),
+        deviceDate(exclusiveEndMs(recent.lastEnd) - 1, tz, off), tz, off].join('/');
+      if (calendarKey === key) return;
       const months = new Set(Array.from({ length: 30 }, (_, i) => shiftDate(info.deviceToday, -i).slice(0, 7)));
       const responses = await Promise.all([...months].map(month => workbenchApiGet<NvrDaysPayload>(runtimeCtx,
         `/api/recordings/days?cameraId=${camera}&month=${month}`, { signal: request.signal })));
@@ -152,8 +162,22 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
       const failure = responses.find(res => !res.ok || !res.data);
       if (failure) throw new Error(failure.error || '无法读取录像日期');
       setDays(responses.flatMap(res => res.data!.days));
-    })().catch(err => { if (!request.signal.aborted) setMetaError(err instanceof Error ? err.message : '无法读取录像'); });
-    return () => request.abort();
+      calendarKey = key;
+    };
+    const refresh = async () => {
+      try {
+        if (demo || document.visibilityState !== 'hidden') {
+          await read();
+          if (!request.signal.aborted) setMetaError('');
+        }
+      } catch (err) {
+        if (!request.signal.aborted) setMetaError(err instanceof Error ? err.message : '无法读取录像');
+      } finally {
+        if (!demo && !request.signal.aborted) timer = window.setTimeout(() => void refresh(), 30_000);
+      }
+    };
+    void refresh();
+    return () => { request.abort(); window.clearTimeout(timer); };
   }, [cameraId, demo, runtimeCtx, deviceTimeZone, revision]);
 
   const loadCoverage = useCallback(async (fromMs: number, toMs: number, signal: AbortSignal): Promise<NvrTimelineGap[]> => {

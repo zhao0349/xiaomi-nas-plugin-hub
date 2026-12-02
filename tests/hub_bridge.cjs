@@ -95,6 +95,9 @@ async function verifyHubBridge() {
 
   // 4. Module-based inline Shadow DOM opening syncs dark theme, skips app.js, and cleans up on return / window unmount
   const loadedScriptUrls = [];
+  let scriptRevision = '';
+  let styleRevision = '';
+  let mountedScript = '';
   let unmountCount = 0;
   let capturedReturn = null;
   let capturedWindowUnmount = null;
@@ -114,6 +117,7 @@ async function verifyHubBridge() {
           modCtx.XiaomiNasPluginUI = {
             mockinline: {
               mount(_root, ctx) {
+                mountedScript = script.src;
                 capturedReturn = ctx.onReturn;
                 return () => { unmountCount += 1; };
               },
@@ -138,6 +142,7 @@ async function verifyHubBridge() {
         return {
           querySelector(sel) {
             if (sel === '.mock-shell') return makeElement('div');
+            if (sel === 'link[rel="stylesheet"][href]') return { getAttribute: () => './styles.css' + styleRevision };
             const name = (sel.match(/name="([^"]+)"/) || [])[1];
             return {
               content: {
@@ -148,7 +153,7 @@ async function verifyHubBridge() {
               }[name],
             };
           },
-          querySelectorAll() { return [{ getAttribute: () => './assets/mockinline.js' }]; },
+          querySelectorAll() { return [{ getAttribute: () => './assets/mockinline.js' + scriptRevision }]; },
         };
       }
     },
@@ -188,6 +193,36 @@ async function verifyHubBridge() {
   capturedWindowUnmount();
   assert.equal(unmountCount, 2);
   assert.equal(modContainer.hidden, true);
+
+  // The host can stay open while a plugin is rebuilt or rolled back.
+  const sameVersion = { id: 'mockinline', installedVersion: '2.0.0', entryUrl: '/plugin/10001/pluginhub/apps/mockinline/index.html#/' };
+  for (const rev of ['aaaa', 'bbbb', 'aaaa']) {
+    scriptRevision = '?v=' + rev;
+    styleRevision = '?v=' + rev + '99';
+    await modCtx.openManagedPlugin(sameVersion);
+    assert.ok(mountedScript.endsWith('mockinline.js' + scriptRevision));
+    assert.ok(modShadow.children[0].href.endsWith('/styles.css' + styleRevision));
+    capturedReturn();
+  }
+  assert.equal(loadedScriptUrls.length, 3, 'each distinct module URL loads once');
+
+  const fastFetch = modCtx.fetch;
+  let finishFirst;
+  let started;
+  const readingFirst = new Promise(resolve => { started = resolve; });
+  modCtx.fetch = async () => ({
+    ok: true,
+    text: () => new Promise(resolve => { finishFirst = resolve; started(); }),
+  });
+  const slowOpen = modCtx.openManagedPlugin(sameVersion);
+  await readingFirst;
+  modCtx.fetch = fastFetch;
+  await modCtx.openManagedPlugin(sameVersion);
+  const activeShell = modShadow.children[1];
+  finishFirst('inline');
+  await slowOpen;
+  assert.ok(activeShell && modShadow.children[1] === activeShell, 'late HTML must leave the newer view mounted');
+  capturedReturn();
 
   // 5. Dynamic meta token reads & X-Hub-Session isolation (never sent to standalone plugin routes)
   const metaTokens = { 'plugin-base-path': '/plugin/10001/pluginhub', 'session-token': '', 'csrf-token': '' };

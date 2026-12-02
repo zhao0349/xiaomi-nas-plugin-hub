@@ -41,6 +41,7 @@ export function NvrPlaybackVideo(props: Props) {
     const video = ref.current!;
     const handle = attachNvrVideoPlayer({
       video, kind: 'hls', sourceUrl: clip.url, isLive: false, autoPlay: false, muted: latest.current.muted,
+      shouldResume: () => latest.current.active && latest.current.playing,
       playbackRate: latest.current.rate, initialSeekSec: clip.initialSeekSec, ensureSession: latest.current.ensureSession,
       onEnded: () => latest.current.onEnded(clip),
       onMediaError: (reason) => latest.current.onError(clip, reason),

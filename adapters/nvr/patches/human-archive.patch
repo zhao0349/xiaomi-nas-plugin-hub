@@ -98,6 +98,95 @@ index 62c1a5f..c5f0b47 100644
  		if body.RecordingMode != nil {
  			probe.RecordingMode = *body.RecordingMode
  		}
+diff --git a/internal/api/handlers_vod.go b/internal/api/handlers_vod.go
+index 7d3988b..a145ea7 100644
+--- a/internal/api/handlers_vod.go
++++ b/internal/api/handlers_vod.go
+@@ -61,15 +61,28 @@ func (h *Handler) handlePlaybackPlaylist(w http.ResponseWriter, r *http.Request)
+ 		return
+ 	}
+ 
+-	recs, err := h.db.ListRecordings(r.Context(), model.RecordingFilter{
+-		CameraID:  cameraID,
+-		StartTime: start,
+-		EndTime:   end,
+-		Formats:   []model.Format{model.FormatH264, model.FormatH265},
+-		Limit:     200,
+-		SortBy:    "started_at",
+-		SortOrder: "asc",
+-	})
++	var recs []model.Recording
++	if id := q.Get("recordingId"); id != "" {
++		// The hub can retain an archived alias of an original. Resolve only
++		// the requested record, without exposing other archived rows.
++		var rec *model.Recording
++		rec, err = h.db.GetRecording(r.Context(), id)
++		if err == nil && rec != nil && rec.CameraID == cameraID &&
++			(rec.Format == model.FormatH264 || rec.Format == model.FormatH265) &&
++			rec.StartedAt.Before(end) && rec.EndedAt.After(start) {
++			recs = []model.Recording{*rec}
++		}
++	} else {
++		recs, err = h.db.ListRecordings(r.Context(), model.RecordingFilter{
++			CameraID:  cameraID,
++			StartTime: start,
++			EndTime:   end,
++			Formats:   []model.Format{model.FormatH264, model.FormatH265},
++			Limit:     200,
++			SortBy:    "started_at",
++			SortOrder: "asc",
++		})
++	}
+ 	if err != nil {
+ 		WriteError(w, http.StatusInternalServerError, "list recordings: "+err.Error())
+ 		return
+@@ -104,7 +117,7 @@ func (h *Handler) handlePlaybackSegment(w http.ResponseWriter, r *http.Request)
+ 		WriteError(w, http.StatusNotFound, "recording not found")
+ 		return
+ 	}
+-	if rec.CameraID != cameraID {
++	if rec.CameraID != cameraID || rec.EndedAt.IsZero() {
+ 		WriteError(w, http.StatusNotFound, "recording not found")
+ 		return
+ 	}
+diff --git a/internal/api/handlers_vod_test.go b/internal/api/handlers_vod_test.go
+index b8f60a1..eb9bb07 100644
+--- a/internal/api/handlers_vod_test.go
++++ b/internal/api/handlers_vod_test.go
+@@ -50,6 +50,33 @@ func TestVODPlaylist_Validation(t *testing.T) {
+ 	}
+ }
+ 
++func TestHubArchivePlaybackByRecordingID(t *testing.T) {
++	db, store := setupTestDB(t)
++	defer db.Close()
++	routes := TestHandler(db, store).Routes()
++	start, err := time.Parse(time.RFC3339, vodDay)
++	require.NoError(t, err)
++	rec := makeRecording("retained", "cam-1", "h264", start, false)
++	rec.FilePath = buildRepairFixtureMP4(t, t.TempDir(), "retained.mp4")
++	seedRecording(t, db, rec)
++	_, err = db.DB().Exec("UPDATE recordings SET archived=1 WHERE id=?", rec.ID)
++	require.NoError(t, err)
++	const base = "/api/cameras/cam-1/playback/"
++	const playlist = "playlist.m3u8"
++	exact := vodRange("&recordingId=retained")
++	result := doRequest(t, routes, http.MethodGet, base+playlist+exact, nil, "", "")
++	require.Equal(t, http.StatusOK, result.Code)
++	require.Contains(t, result.Body.String(), "retained/init.mp4")
++	require.Equal(t, http.StatusOK, doRequest(t, routes, http.MethodGet, base+"retained/init.mp4", nil, "", "").Code)
++	for _, path := range []string{base + playlist + vodRange(""), "/api/cameras/cam-2/playback/" + playlist + exact,
++		base + playlist + "?start=2026-08-21T00:00:00Z&end=2026-08-22T00:00:00Z&recordingId=retained"} {
++		require.Equal(t, http.StatusNotFound, doRequest(t, routes, http.MethodGet, path, nil, "", "").Code)
++	}
++	_, err = db.DB().Exec("UPDATE recordings SET format='hub_untracked' WHERE id=?", rec.ID)
++	require.NoError(t, err)
++	require.Equal(t, http.StatusNotFound, doRequest(t, routes, http.MethodGet, base+playlist+exact, nil, "", "").Code)
++}
++
+ func TestVODSegment_Guards(t *testing.T) {
+ 	t.Parallel()
+ 	db, store := setupTestDB(t)
 diff --git a/internal/app/builders_core.go b/internal/app/builders_core.go
 index d805e07..7d8d818 100644
 --- a/internal/app/builders_core.go
@@ -3071,7 +3160,7 @@ index 90494fc..761b0d0 100644
  // (recording ↔ not recording). Returns 0 when:
  //   - The schedule is nil (always recording — no transitions).
 diff --git a/internal/vod/cache.go b/internal/vod/cache.go
-index e680439..809f8e7 100644
+index e680439..948a042 100644
 --- a/internal/vod/cache.go
 +++ b/internal/vod/cache.go
 @@ -37,6 +37,7 @@ var logger = slogx.Component("vod")
@@ -3088,7 +3177,7 @@ index e680439..809f8e7 100644
  type cacheItem struct {
 -	rec  model.Recording // snapshot for stat validation
 -	info *merge.SegmentInfo
-+	mtimeNs int64
++	version fileVersion
 +	rec     model.Recording // snapshot for stat validation
 +	info    *merge.SegmentInfo
 +}
@@ -3105,7 +3194,7 @@ index e680439..809f8e7 100644
  		return nil, fmt.Errorf("recording %s has no file path", rec.ID)
  	}
  
-+	_, mtimeNs, ok := statFile(rec.FilePath)
++	version, ok := statFile(rec.FilePath)
 +	if !ok {
 +		return nil, fmt.Errorf("recording is not a regular file")
 +	}
@@ -3113,7 +3202,7 @@ index e680439..809f8e7 100644
  	if el, ok := c.entries[rec.ID]; ok {
  		item := el.Value.(*cacheItem)
 -		if sameFileState(item.rec, rec) {
-+		if sameFileState(item.rec, rec) && item.mtimeNs == mtimeNs {
++		if sameFileState(item.rec, rec) && item.version == version {
  			c.ll.MoveToFront(el)
  			c.mu.Unlock()
  			return item.info, nil
@@ -3125,9 +3214,10 @@ index e680439..809f8e7 100644
  	}
  	c.mu.Unlock()
  
- 	v, err, _ := c.sf.Do(rec.ID, func() (any, error) {
+-	v, err, _ := c.sf.Do(rec.ID, func() (any, error) {
 -		return parseAndStore(c, rec)
-+		return parseAndStore(c, rec, mtimeNs)
++	v, err, _ := c.sf.Do(fmt.Sprintf("%s:%v", rec.ID, version), func() (any, error) {
++		return parseAndStore(c, rec, version)
  	})
  	if err != nil {
  		return nil, err
@@ -3136,14 +3226,14 @@ index e680439..809f8e7 100644
  }
  
 -func parseAndStore(c *segmentCache, rec model.Recording) (*merge.SegmentInfo, error) {
-+func parseAndStore(c *segmentCache, rec model.Recording, mtimeNs int64) (*merge.SegmentInfo, error) {
++func parseAndStore(c *segmentCache, rec model.Recording, version fileVersion) (*merge.SegmentInfo, error) {
  	// Re-check under the key: another goroutine may have stored a fresh entry
  	// between our lock release and the singleflight start.
  	c.mu.Lock()
  	if el, ok := c.entries[rec.ID]; ok {
  		item := el.Value.(*cacheItem)
 -		if sameFileState(item.rec, rec) {
-+		if sameFileState(item.rec, rec) && item.mtimeNs == mtimeNs {
++		if sameFileState(item.rec, rec) && item.version == version {
  			c.ll.MoveToFront(el)
  			c.mu.Unlock()
  			return item.info, nil
@@ -3154,12 +3244,20 @@ index e680439..809f8e7 100644
  	}
  	c.mu.Unlock()
  
-@@ -116,22 +127,21 @@ func parseAndStore(c *segmentCache, rec model.Recording) (*merge.SegmentInfo, er
+@@ -112,26 +123,29 @@ func parseAndStore(c *segmentCache, rec model.Recording) (*merge.SegmentInfo, er
+ 		return nil, fmt.Errorf("parse %s: %w", rec.FilePath, err)
+ 	}
+ 
++	if current, ok := statFile(rec.FilePath); !ok || current != version {
++		return nil, fmt.Errorf("recording changed during parsing")
++	}
++
+ 	c.mu.Lock()
  	defer c.mu.Unlock()
  	if el, ok := c.entries[rec.ID]; ok { // lost a race with another store
  		item := el.Value.(*cacheItem)
 -		if sameFileState(item.rec, rec) {
-+		if sameFileState(item.rec, rec) && item.mtimeNs == mtimeNs {
++		if sameFileState(item.rec, rec) && item.version == version {
  			c.ll.MoveToFront(el)
  			return item.info, nil
  		}
@@ -3168,7 +3266,7 @@ index e680439..809f8e7 100644
 +		c.remove(el)
  	}
 -	el := c.ll.PushFront(&cacheItem{rec: rec, info: info})
-+	el := c.ll.PushFront(&cacheItem{rec: rec, info: info, mtimeNs: mtimeNs})
++	el := c.ll.PushFront(&cacheItem{rec: rec, info: info, version: version})
  	c.entries[rec.ID] = el
 -	for c.ll.Len() > c.max {
 +	c.samples += len(info.Samples) + len(info.AudioSamples)
@@ -3183,6 +3281,66 @@ index e680439..809f8e7 100644
  	}
  	return info, nil
  }
+diff --git a/internal/vod/coverage_test.go b/internal/vod/coverage_test.go
+index b29d92b..c661a91 100644
+--- a/internal/vod/coverage_test.go
++++ b/internal/vod/coverage_test.go
+@@ -203,7 +203,9 @@ func TestSidecar_RoundtripAndStale(t *testing.T) {
+ 		{First: 0, End: 5, StartUnits: 0, DurationUnits: 165},
+ 		{First: 5, End: 10, StartUnits: 165, DurationUnits: 165},
+ 	}
+-	writeSidecar(path, frags, 1000)
++	version, ok := statFile(path)
++	require.True(t, ok)
++	writeSidecar(path, version, frags, 1000)
+ 
+ 	got, ts, ok := readSidecar(path)
+ 	require.True(t, ok)
+@@ -212,7 +214,9 @@ func TestSidecar_RoundtripAndStale(t *testing.T) {
+ 
+ 	// Stale: identity mismatch after a size change.
+ 	staleRec := buildTestMP4(t, dir, "stale.mp4", 5, 5)
+-	writeSidecar(staleRec, frags, 1000) // identity recorded for this file
++	version, ok = statFile(staleRec)
++	require.True(t, ok)
++	writeSidecar(staleRec, version, frags, 1000) // identity recorded for this file
+ 	_, _, ok = readSidecar(staleRec)
+ 	require.True(t, ok) // identity still matches (nothing changed yet)
+ 	require.NoError(t, os.WriteFile(staleRec, []byte("replaced by a re-merge"), 0o644))
+diff --git a/internal/vod/file_identity_linux.go b/internal/vod/file_identity_linux.go
+new file mode 100644
+index 0000000..418d60e
+--- /dev/null
++++ b/internal/vod/file_identity_linux.go
+@@ -0,0 +1,14 @@
++package vod
++
++import (
++	"os"
++	"syscall"
++)
++
++// Storage-pool restores may preserve both the file size and modification time.
++func setFileIdentity(v *fileVersion, fi os.FileInfo) {
++	st := fi.Sys().(*syscall.Stat_t)
++	v.Device = uint64(st.Dev)
++	v.Inode = uint64(st.Ino)
++	v.ChangeNs = st.Ctim.Nano()
++}
+diff --git a/internal/vod/file_identity_other.go b/internal/vod/file_identity_other.go
+new file mode 100644
+index 0000000..496e408
+--- /dev/null
++++ b/internal/vod/file_identity_other.go
+@@ -0,0 +1,8 @@
++//go:build !linux
++
++package vod
++
++import "os"
++
++// The plugin ships on Linux. Other hosts use the portable size/mtime identity.
++func setFileIdentity(*fileVersion, os.FileInfo) {}
 diff --git a/internal/vod/fragment.go b/internal/vod/fragment.go
 index 2be1ce4..fc7ff61 100644
 --- a/internal/vod/fragment.go
@@ -3209,15 +3367,16 @@ index 2be1ce4..fc7ff61 100644
  			audioBytes += r.Size
 diff --git a/internal/vod/hub_plan_limits_test.go b/internal/vod/hub_plan_limits_test.go
 new file mode 100644
-index 0000000..5a02756
+index 0000000..52af50c
 --- /dev/null
 +++ b/internal/vod/hub_plan_limits_test.go
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,49 @@
 +package vod
 +
 +import (
 +	"os"
 +	"path/filepath"
++	"runtime"
 +	"testing"
 +
 +	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/model"
@@ -3237,16 +3396,35 @@ index 0000000..5a02756
 +	}
 +	require.Len(t, m.plans, 2)
 +	require.NotContains(t, m.plans, "one")
++	if runtime.GOOS == "linux" {
++		rec := model.Recording{ID: "three", FilePath: filepath.Join(dir, "three.mp4")}
++		before, err := m.GetInfo(rec)
++		require.NoError(t, err)
++		fi, err := os.Stat(rec.FilePath)
++		require.NoError(t, err)
++		restored := buildTestMP4(t, dir, "restored.mp4", 10, 5)
++		require.NoError(t, os.Chtimes(restored, fi.ModTime(), fi.ModTime()))
++		require.NoError(t, os.Rename(restored, rec.FilePath))
++		_, _, ok := readSidecar(rec.FilePath)
++		require.False(t, ok, "the sidecar belongs to the previous file")
++		_, _, err = m.Fragments(rec)
++		require.NoError(t, err)
++		_, _, ok = readSidecar(rec.FilePath)
++		require.True(t, ok, "the memory plan must also be recomputed")
++		after, err := m.GetInfo(rec)
++		require.NoError(t, err)
++		require.NotSame(t, before, after)
++	}
 +	text := filepath.Join(dir, "ordinary.mp4")
 +	require.NoError(t, os.WriteFile(text, []byte("This is an ordinary text file."), 0600))
 +	_, _, err := m.Fragments(model.Recording{ID: "ordinary", FilePath: text})
 +	require.Error(t, err)
 +}
 diff --git a/internal/vod/playlist.go b/internal/vod/playlist.go
-index ba4010a..1cb64a2 100644
+index ba4010a..a94331c 100644
 --- a/internal/vod/playlist.go
 +++ b/internal/vod/playlist.go
-@@ -35,8 +35,9 @@ type Manager struct {
+@@ -35,14 +35,14 @@ type Manager struct {
  	targetSec     float64
  	maxRecordings int
  
@@ -3258,16 +3436,68 @@ index ba4010a..1cb64a2 100644
  }
  
  type planCacheItem struct {
-@@ -63,7 +64,7 @@ func NewManager() *Manager {
- // statFile returns (size, mtime) for plan-cache validation.
- func statFile(path string) (int64, int64, bool) {
+ 	path    string
+-	size    int64
+-	mtimeNs int64
++	version fileVersion
+ 	ts      uint32
+ 	frags   []Fragment
+ }
+@@ -60,13 +60,23 @@ func NewManager() *Manager {
+ 	}
+ }
+ 
+-// statFile returns (size, mtime) for plan-cache validation.
+-func statFile(path string) (int64, int64, bool) {
++// fileVersion identifies the bytes used to parse sample tables and plan fragments.
++type fileVersion struct {
++	Size      int64  `json:"size"`
++	ModTimeNs int64  `json:"mtime_ns"`
++	Device    uint64 `json:"dev"`
++	Inode     uint64 `json:"ino"`
++	ChangeNs  int64  `json:"ctime_ns"`
++}
++
++func statFile(path string) (fileVersion, bool) {
  	fi, err := os.Stat(path)
 -	if err != nil {
+-		return 0, 0, false
 +	if err != nil || !fi.Mode().IsRegular() {
- 		return 0, 0, false
++		return fileVersion{}, false
  	}
- 	return fi.Size(), fi.ModTime().UnixNano(), true
-@@ -113,7 +114,7 @@ func (m *Manager) Fragments(rec model.Recording) ([]Fragment, uint32, error) {
+-	return fi.Size(), fi.ModTime().UnixNano(), true
++	version := fileVersion{Size: fi.Size(), ModTimeNs: fi.ModTime().UnixNano()}
++	setFileIdentity(&version, fi)
++	return version, true
+ }
+ 
+ // Fragments returns the fragment plan for a recording, resolving through
+@@ -78,13 +88,13 @@ func (m *Manager) Fragments(rec model.Recording) ([]Fragment, uint32, error) {
+ 	if rec.FilePath == "" {
+ 		return nil, 0, fmt.Errorf("recording %s has no file path", rec.ID)
+ 	}
+-	size, mtimeNs, ok := statFile(rec.FilePath)
++	version, ok := statFile(rec.FilePath)
+ 	if !ok {
+ 		return nil, 0, fmt.Errorf("stat %s", rec.FilePath)
+ 	}
+ 
+ 	m.planMu.Lock()
+-	if pc, ok := m.plans[rec.ID]; ok && pc.path == rec.FilePath && pc.size == size && pc.mtimeNs == mtimeNs {
++	if pc, ok := m.plans[rec.ID]; ok && pc.path == rec.FilePath && pc.version == version {
+ 		frags, ts := pc.frags, pc.ts
+ 		m.planMu.Unlock()
+ 		return frags, ts, nil
+@@ -93,7 +103,7 @@ func (m *Manager) Fragments(rec model.Recording) ([]Fragment, uint32, error) {
+ 
+ 	// Persisted plan (validated internally against the same stat fields).
+ 	if frags, ts, ok := readSidecar(rec.FilePath); ok {
+-		m.storePlan(rec.ID, rec.FilePath, size, mtimeNs, ts, frags)
++		m.storePlan(rec.ID, rec.FilePath, version, ts, frags)
+ 		return frags, ts, nil
+ 	}
+ 
+@@ -113,17 +123,24 @@ func (m *Manager) Fragments(rec model.Recording) ([]Fragment, uint32, error) {
  		defer f.Close()
  	}
  	frags := PlanFragments(info, m.targetSec, oracle)
@@ -3275,11 +3505,17 @@ index ba4010a..1cb64a2 100644
 +	if len(frags) == 0 || len(frags) > maxPlanFragments {
  		return nil, 0, fmt.Errorf("no fragments planned for %s", rec.ID)
  	}
- 	writeSidecar(info.FilePath, frags, info.Timescale)
-@@ -123,6 +124,13 @@ func (m *Manager) Fragments(rec model.Recording) ([]Fragment, uint32, error) {
+-	writeSidecar(info.FilePath, frags, info.Timescale)
+-	m.storePlan(rec.ID, rec.FilePath, size, mtimeNs, info.Timescale, frags)
++	writeSidecar(info.FilePath, version, frags, info.Timescale)
++	m.storePlan(rec.ID, rec.FilePath, version, info.Timescale, frags)
+ 	return frags, info.Timescale, nil
+ }
  
- func (m *Manager) storePlan(id, path string, size, mtimeNs int64, ts uint32, frags []Fragment) {
+-func (m *Manager) storePlan(id, path string, size, mtimeNs int64, ts uint32, frags []Fragment) {
++func (m *Manager) storePlan(id, path string, version fileVersion, ts uint32, frags []Fragment) {
  	m.planMu.Lock()
+-	m.plans[id] = &planCacheItem{path: path, size: size, mtimeNs: mtimeNs, ts: ts, frags: frags}
 +	if _, exists := m.plans[id]; !exists {
 +		if len(m.planOrder) >= m.maxRecordings {
 +			delete(m.plans, m.planOrder[0])
@@ -3287,11 +3523,12 @@ index ba4010a..1cb64a2 100644
 +		}
 +		m.planOrder = append(m.planOrder, id)
 +	}
- 	m.plans[id] = &planCacheItem{path: path, size: size, mtimeNs: mtimeNs, ts: ts, frags: frags}
++	m.plans[id] = &planCacheItem{path: path, version: version, ts: ts, frags: frags}
  	m.planMu.Unlock()
  }
+ 
 diff --git a/internal/vod/sidecar.go b/internal/vod/sidecar.go
-index 38748ea..1f66809 100644
+index 38748ea..b254353 100644
 --- a/internal/vod/sidecar.go
 +++ b/internal/vod/sidecar.go
 @@ -2,6 +2,7 @@ package vod
@@ -3302,22 +3539,37 @@ index 38748ea..1f66809 100644
  	"os"
  )
  
-@@ -16,8 +17,10 @@ import (
+@@ -16,16 +17,17 @@ import (
  // Best-effort: any read/write failure falls back to live computation.
  
  const (
 -	sidecarSuffix  = ".vodidx"
 -	sidecarVersion = 2
 +	sidecarSuffix    = ".vodidx"
-+	sidecarVersion   = 2
++	sidecarVersion   = 3
 +	maxSidecarBytes  = 256 << 10
 +	maxPlanFragments = 2048
  )
  
  type sidecarData struct {
-@@ -44,7 +47,20 @@ func sidecarPath(mp4Path string) string {
+-	Version   int           `json:"version"`
+-	ModTimeNs int64         `json:"mtime_ns"`
+-	Size      int64         `json:"size"`
+-	Ts        uint32        `json:"ts"` // video timescale
+-	Frags     []sidecarFrag `json:"frags"`
++	Version int `json:"version"`
++	fileVersion
++	Ts    uint32        `json:"ts"` // video timescale
++	Frags []sidecarFrag `json:"frags"`
+ }
+ 
+ type sidecarFrag struct {
+@@ -42,9 +44,22 @@ func sidecarPath(mp4Path string) string {
+ }
+ 
  // readSidecar returns the persisted fragment plan (+ video timescale) when
- // the sidecar matches the recording file's identity (size + mtime).
+-// the sidecar matches the recording file's identity (size + mtime).
++// the sidecar matches the recording file's current identity.
  func readSidecar(mp4Path string) ([]Fragment, uint32, bool) {
 -	raw, err := os.ReadFile(sidecarPath(mp4Path))
 +	path := sidecarPath(mp4Path)
@@ -3337,13 +3589,14 @@ index 38748ea..1f66809 100644
  	if err != nil {
  		return nil, 0, false
  	}
-@@ -52,15 +68,19 @@ func readSidecar(mp4Path string) ([]Fragment, uint32, bool) {
+@@ -52,15 +67,19 @@ func readSidecar(mp4Path string) ([]Fragment, uint32, bool) {
  	if err := json.Unmarshal(raw, &d); err != nil || d.Version != sidecarVersion || d.Ts == 0 {
  		return nil, 0, false
  	}
 -	fi, err := os.Stat(mp4Path)
-+	fi, err = os.Stat(mp4Path)
- 	if err != nil || fi.Size() != d.Size || fi.ModTime().UnixNano() != d.ModTimeNs {
+-	if err != nil || fi.Size() != d.Size || fi.ModTime().UnixNano() != d.ModTimeNs {
++	version, ok := statFile(mp4Path)
++	if !ok || version != d.fileVersion {
  		return nil, 0, false // stale — file was re-merged/replaced
  	}
 -	if len(d.Frags) == 0 {
@@ -3359,3 +3612,26 @@ index 38748ea..1f66809 100644
  		frags[i] = Fragment{
  			First: f.First, End: f.End,
  			AudioFirst: f.AudioFirst, AudioEnd: f.AudioEnd,
+@@ -71,17 +90,12 @@ func readSidecar(mp4Path string) ([]Fragment, uint32, bool) {
+ }
+ 
+ // writeSidecar persists a fragment plan. Failures are silent (best-effort).
+-func writeSidecar(mp4Path string, frags []Fragment, ts uint32) {
+-	fi, err := os.Stat(mp4Path)
+-	if err != nil {
+-		return
+-	}
++func writeSidecar(mp4Path string, version fileVersion, frags []Fragment, ts uint32) {
+ 	d := sidecarData{
+-		Version:   sidecarVersion,
+-		ModTimeNs: fi.ModTime().UnixNano(),
+-		Size:      fi.Size(),
+-		Ts:        ts,
+-		Frags:     make([]sidecarFrag, len(frags)),
++		Version:     sidecarVersion,
++		fileVersion: version,
++		Ts:          ts,
++		Frags:       make([]sidecarFrag, len(frags)),
+ 	}
+ 	for i, f := range frags {
+ 		d.Frags[i] = sidecarFrag{

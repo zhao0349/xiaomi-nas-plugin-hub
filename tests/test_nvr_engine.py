@@ -52,8 +52,11 @@ class NvrEngineTest(unittest.TestCase):
         data = {"cameraId": cam, "name": " 周日 全天 ", "weekdays": [7], "start": "00:00", "end": "24:00"}
         self.assertEqual(self.engine.camera(cam)["recordingRules"], [])
         with patch.object(self.engine, "_alive", return_value=True), patch.object(self.engine, "api_json") as api, \
-                patch.object(self.engine, "_stop") as stop:
-            rule, = self.engine.change_recording_rule(data)["camera"]["recordingRules"]
+                patch.object(self.engine, "_stop") as stop, patch.object(self.engine, "process", Mock(pid=42)), \
+                patch.object(self.engine, "_live_summary", return_value=({cam: {"status": "recording", "is_recording": True}}, True)) as live:
+            camera = self.engine.change_recording_rule(data)["camera"]
+            self.assertTrue(camera["online"] and camera["recording"])
+            rule, = camera["recordingRules"]
             self.assertEqual(rule["name"], "周日 全天")
             ranges = [{"start": "00:00", "end": "00:00", "days_of_week": [0]}]
             path = "/api/cameras/" + cam
@@ -68,7 +71,10 @@ class NvrEngineTest(unittest.TestCase):
             self.engine.change_recording_rule({**data, "name": "上午", "start": "08:00", "end": "12:00",
                                                "weekdays": [7, 1]})
             self.assertEqual(self.engine.camera(other)["recordingRules"], [])
-            self.engine.toggle_camera({"id": cam, "recordingEnabled": False})
+            live.return_value = ({cam: {"status": "recording", "is_recording": False}}, True)
+            camera = self.engine.toggle_camera({"id": cam, "recordingEnabled": False})["camera"]
+            self.assertTrue(camera["online"])
+            self.assertFalse(camera["recording"])
             api.assert_called_with(path, update={"recording_enabled": False})
             stop.assert_not_called()
         loaded = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)

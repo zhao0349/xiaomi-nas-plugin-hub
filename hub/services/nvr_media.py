@@ -588,16 +588,7 @@ class NvrMedia:
                         raise _denied()
                     return f"{rid}/{mode}-{uri}"
             else:
-                # Use exact stored nanoseconds: inserting datetime's six-digit
-                # timestamp here could lose this recording at a query boundary.
-                stamp = rec["started_at"].replace(" ", "T") + "Z"
-                later = _iso(_utc(rec["started_at"]) + timedelta(seconds=1))
-                prefix = f"/api/cameras/{cam}/playback/{rid}/"
-                text = self._fetch_playlist(f"/api/cameras/{cam}/playback/playlist.m3u8?"
-                                            + urlencode({"start": stamp, "end": later}))
-                # Multiple recordings can start in the same second. Keep the
-                # period belonging to this index row.
-                text = self._native_period(text, prefix)
+                prefix, text = self._recording_playlist(cam, rec)
 
                 def rewrite(uri):
                     if not uri.startswith(prefix) or not re.fullmatch(VOD_NATIVE, uri[len(prefix):]):
@@ -623,11 +614,18 @@ class NvrMedia:
                                             f"#EXT-X-TARGETDURATION:{target}", "#EXT-X-MEDIA-SEQUENCE:0",
                                             *periods, "#EXT-X-ENDLIST"])
 
-    @staticmethod
-    def _native_period(text, prefix):
+    def _recording_playlist(self, cam, rec):
+        # Date-only playlists omit archived aliases and can include other
+        # recordings that started in the same second. Select the indexed ID.
+        stamp = rec["started_at"].replace(" ", "T") + "Z"
+        later = _iso(_utc(rec["started_at"]) + timedelta(seconds=1))
+        base = f"/api/cameras/{cam}/playback/"
+        query = urlencode({"recordingId": rec["id"], "start": stamp, "end": later})
+        text = self._fetch_playlist(base + "playlist.m3u8?" + query)
+        prefix = base + rec["id"] + "/"
         for section in text.split("#EXT-X-DISCONTINUITY"):
             if f'URI="{prefix}init.mp4"' in section:
-                return "#EXTM3U\n" + section
+                return prefix, "#EXTM3U\n" + section
         raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "录像切片已变化，请刷新时间轴", 409)
 
     @staticmethod

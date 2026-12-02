@@ -20,6 +20,8 @@ export interface AttachNvrVideoPlayerOptions {
   sourceUrl: string;
   isLive: boolean;
   autoPlay?: boolean;
+  /** Controlled replay re-reads the current user's intent after an asynchronous reconnect. */
+  shouldResume?: () => boolean;
   muted: boolean;
   playbackRate?: number;
   initialSeekSec?: number;
@@ -303,7 +305,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
         const sep = sourceUrl.includes('?') ? '&' : '?';
         video.src = `${sourceUrl}${sep}_r=${Date.now()}`;
         video.load();
-        if (shouldResume) tryPlayVideo(video);
+        if (options.shouldResume?.() ?? shouldResume) tryPlayVideo(video);
         return;
       }
     }
@@ -387,7 +389,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
               if (!isLive) {
                 video.playbackRate = desiredPlaybackRate;
               }
-              if (playOnManifest) tryPlayVideo(video);
+              if (playOnManifest && (options.shouldResume?.() ?? true)) tryPlayVideo(video);
             });
             hls.on(HlsCtor.Events.FRAG_LOADED, () => { authRetried = false; });
             hls.on(HlsCtor.Events.ERROR, async (_evt, data) => {
@@ -586,10 +588,10 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     authRetried = false;
     if (hlsInstance) {
       hlsInstance.startLoad(isLive ? -1 : video.currentTime);
-      if (!wasPausedOffline) tryPlayVideo(video);
+      if (options.shouldResume?.() ?? !wasPausedOffline) tryPlayVideo(video);
     } else {
       if (!isLive && video.currentTime > 0) pendingSeekSec = video.currentTime;
-      await startPlayback(!wasPausedOffline);
+      await startPlayback(options.shouldResume?.() ?? !wasPausedOffline);
     }
   };
   if (typeof window !== 'undefined') {

@@ -1,6 +1,6 @@
 # Managed MiBee source build
 
-The NVR adapter uses MiBee NVR `v0.15.0-hub.6`, built from the official source
+The NVR adapter uses MiBee NVR `v0.15.0-hub.7`, built from the official source
 commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
 The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
 code. The original upstream release binary does not contain these changes and
@@ -111,7 +111,12 @@ not a deployable NVR release.
 
 - Missing indexed originals survive automatic housekeeping. Reclamation skips
   retained paths across cameras and continues with eligible files.
+- The hub requests a single playback playlist by camera, recording ID and time
+  range. A retained alias can still play after another index entry for the same
+  original is forgotten. Time-range listings keep their upstream archive filter.
 - Native playback and maintenance accept up to 16 MiB of MP4 movie metadata
   and 262,144 samples per track. The fragmenter streams media bytes from disk.
   It accepts fragment-plan sidecars up to 256 KiB and rebuilds an unreadable
-  sidecar from the original.
+  sidecar from the original. Linux file identity and change time invalidate
+  both sample tables and fragment plans when a storage-pool restore preserves
+  the original size and modification time.

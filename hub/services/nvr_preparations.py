@@ -23,7 +23,6 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import urlencode
 
 from ..security import SecurityBoundaryError
 from .nvr_media_process import limited_command
@@ -185,7 +184,11 @@ class Preparations:
             raise _error('NVR_RECORDINGS_EMPTY', '该时段没有已封口的录像', 404)
         if estimate * 2 > VOD_LIMIT:
             raise _error('NVR_CACHE_LIMIT', '所选录像超过准备预算，请缩短时段')
-        identity = [(r['id'], r['file_path'], r['file_size'], r['started_at'], r['ended_at']) for r in records]
+        root = self.media.engine.recording_root()
+        identity = []
+        for rec in records:
+            path, info = self.media._path(rec, root)
+            identity.append((rec['id'], str(path), media_identity(info), rec['started_at'], rec['ended_at']))
         key = hashlib.sha256(json.dumps([cam, _iso(start), _iso(end), export, identity]).encode()).hexdigest()
         with self.lock:
             self._expire()
@@ -316,11 +319,8 @@ class Preparations:
             path, info = media._path(rec, root)
             codec, _, _ = inspect_original(path, info)
             source_start, source_end = _utc(rec['started_at']), _utc(rec['ended_at'])
-            prefix = f"/api/cameras/{job.camera}/playback/{rec['id']}/"
-            stamp = rec['started_at'].replace(' ', 'T') + 'Z'
-            text = media._fetch_playlist(f'/api/cameras/{job.camera}/playback/playlist.m3u8?' +
-                urlencode({'start': stamp, 'end': _iso(source_start + timedelta(seconds=1))}))
-            fragments = _fragments(media._native_period(text, prefix))
+            prefix, playlist = media._recording_playlist(job.camera, rec)
+            fragments = _fragments(playlist)
             selected = []
             for offset, seconds, init, uri in fragments:
                 a, b = source_start + timedelta(seconds=offset), source_start + timedelta(seconds=offset + seconds)

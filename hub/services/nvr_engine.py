@@ -378,6 +378,14 @@ class ManagedNvrEngine:
         with self.lock:
             return self._public_camera(self._row(camera_id), {})
 
+    def _with_live_activity(self, camera):
+        with self.lock:
+            pid = self.process.pid if self.process is not None and self._alive() else None
+        if pid is not None:
+            live, _ = self._live_summary(pid)
+            camera.update(_camera_activity(live.get(camera["id"], {})))
+        return camera
+
     def rtsp_input(self, camera_id, quality):
         with self.lock:
             row = self._row(camera_id)
@@ -704,7 +712,8 @@ class ManagedNvrEngine:
             _archive_defaults(cfg)
             self._persist(cfg, restart=True)
             self._prune_streams()
-            return {"camera": self.camera(camera_id)}
+            camera = self._public_camera(row, {})
+        return {"camera": self._with_live_activity(camera)}
 
     def reprobe_camera(self, camera_id):
         with self.lock:
@@ -723,7 +732,8 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             cfg["cameras"][camera_id] = row
             self._persist(cfg, restart=changed)
-            return {"camera": self.camera(camera_id)}
+            camera = self._public_camera(row, {})
+        return {"camera": self._with_live_activity(camera)}
 
     def change_recording_rule(self, payload, *, delete=False):
         with self.lock:
@@ -734,7 +744,8 @@ class ManagedNvrEngine:
             cfg["cameras"][row["id"]]["recordingRules"] = updated
             self._persist_camera_update(row, cfg, {"recording_schedule": native_schedule(previous)},
                                         {"recording_schedule": native_schedule(updated)})
-            return {"camera": self.camera(row["id"])}
+            camera = self._public_camera(cfg["cameras"][row["id"]], {})
+        return {"camera": self._with_live_activity(camera)}
 
     def set_recording_mode(self, payload):
         mode, sensitivity = payload.get("recordingMode"), payload.get("motionSensitivity")
@@ -748,11 +759,7 @@ class ManagedNvrEngine:
             self._persist_camera_update(row, cfg, {"hub_motion_sensitivity": _motion_setting(row)},
                                         {"hub_motion_sensitivity": _motion_setting(selected)})
             camera = self._public_camera(selected, {})
-            pid = self.process.pid if self.process is not None and self._alive() else None
-        if pid is not None:
-            live, _ = self._live_summary(pid)
-            camera.update(_camera_activity(live.get(camera["id"], {})))
-        return {"camera": camera}
+        return {"camera": self._with_live_activity(camera)}
 
     def _persist_camera_update(self, row, cfg, previous, updated):
         apply_live = previous != updated and self._alive() and row["enabled"] and row.get("encoding")
@@ -782,7 +789,8 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             cfg["cameras"][row["id"]] = row
             self._persist_camera_update(old, cfg, previous, updated)
-            return {"camera": self.camera(row["id"]), "audioChanged": row["audioEnabled"] != old["audioEnabled"]}
+            camera = self._public_camera(row, {})
+        return {"camera": self._with_live_activity(camera), "audioChanged": row["audioEnabled"] != old["audioEnabled"]}
 
     def delete_camera(self, payload):
         with self.lock:

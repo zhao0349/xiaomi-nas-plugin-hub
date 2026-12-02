@@ -595,16 +595,24 @@ test('media sessions cannot carry a stale grant across a changed host or parent 
   assert.equal(mgr.currentSession?.mediaBasePath, '/new/');
 });
 
-test('MP4 metadata reloads do not reset playback position or chosen speed', async () => {
+test('MP4 metadata and network recovery preserve position, speed and the latest play intent', async (t) => {
   class FakeVideo extends EventTarget {
     currentTime = 0; playbackRate = 1; muted = false; playsInline = false; paused = false; ended = false; src = '';
     load() {} pause() { this.paused = true; } play() { this.paused = false; return Promise.resolve(); }
     removeAttribute() { this.src = ''; }
   }
   const video = new FakeVideo();
+  const network = new EventTarget();
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: network });
+  t.after(() => {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  let wantsPlayback = true;
   const handle = attachNvrVideoPlayer({ video: video as unknown as HTMLVideoElement, kind: 'mp4',
     sourceUrl: '/file.mp4', isLive: false, muted: false, initialSeekSec: 12, playbackRate: 1,
-    ensureSession: async () => true });
+    shouldResume: () => wantsPlayback, ensureSession: async () => true });
   video.dispatchEvent(new Event('loadedmetadata'));
   assert.equal(video.currentTime, 12);
   handle.setPlaybackRate(2);
@@ -620,9 +628,19 @@ test('MP4 metadata reloads do not reset playback position or chosen speed', asyn
   assert.equal(video.playbackRate, 2);
   video.dispatchEvent(new Event('playing'));
   video.pause();
+  wantsPlayback = false;
   video.dispatchEvent(new Event('error'));
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(video.paused, true, 'renewing media authorization must not unpause the user');
+  await video.play();
+  wantsPlayback = true;
+  network.dispatchEvent(new Event('offline'));
+  network.dispatchEvent(new Event('online'));
+  // A pause while the reconnect is awaiting the session supersedes the pre-outage state.
+  video.pause();
+  wantsPlayback = false;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(video.paused, true, 'network recovery must respect a newer pause');
   handle.destroy();
 });
 

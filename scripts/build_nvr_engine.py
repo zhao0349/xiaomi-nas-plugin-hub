@@ -97,7 +97,7 @@ def build_engine(
             # Tests run on the build host, never on the NAS or an emulator.
             test_env.pop("GOOS")
             test_env.pop("GOARCH")
-            _run([go, "test", "./internal/storage", "./internal/recorder", "./internal/muxer", "./internal/cleanup", "./internal/vod",
+            _run([go, "test", "./internal/storage", "./internal/recorder", "./internal/muxer", "./internal/cleanup", "./internal/vod", "./internal/api",
                   "-run", "TestHubArchive|TestHubGrid|TestHubVideoDuration|TestDeepOrphanCleanup_NestedTree",
                   "-count=1"], cwd=source, env=test_env)
         result = work / "mibee-nvr"
