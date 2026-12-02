@@ -8,6 +8,7 @@ import { acquireModalScrollLock, resolveScrollLockTarget } from '../../lib/modal
 import { registerTransientModalLayer, useModalKeyboardFocus } from '../../components/useModalKeyboardFocus';
 
 export interface RecordingFilter {
+  deviceYear: number;
   year: number;
   month: number;
   day: number;
@@ -28,7 +29,7 @@ export function initialRecordingFilter(zone?: string | null): RecordingFilter {
   try { format = new Intl.DateTimeFormat('en-GB', { ...options, timeZone: zone || undefined }); }
   catch { format = new Intl.DateTimeFormat('en-GB', options); }
   const parts = Object.fromEntries(format.formatToParts(new Date()).map(p => [p.type, p.value]));
-  return { year: +parts.year, month: +parts.month, day: +parts.day, hour: +parts.hour, minute: +parts.minute,
+  return { deviceYear: +parts.year, year: +parts.year, month: +parts.month, day: +parts.day, hour: +parts.hour, minute: +parts.minute,
     useHour: true, useMinute: false };
 }
 const daysInMonth = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate();
@@ -200,7 +201,7 @@ export function RecordingFilters({ value, onChange, dateOnly = false }: {
   value: RecordingFilter; onChange: (v: RecordingFilter) => void; dateOnly?: boolean;
 }) {
   const NumberPicker = useNvrNumberPicker();
-  const limits: Record<Field, [number, number]> = { year: [1970, Math.max(new Date().getFullYear(), value.year)],
+  const limits: Record<Field, [number, number]> = { year: [1970, value.deviceYear],
     month: [1, 12], day: [1, daysInMonth(value.year, value.month)], hour: [0, 23], minute: [0, 59] };
   const visibleFields = dateOnly ? fields.slice(0, 3) : fields;
   return <div className="nvr-archive-filters">{visibleFields.map(([field, label]) => {
