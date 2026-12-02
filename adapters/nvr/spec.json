@@ -19,7 +19,7 @@
       "commit": "5a6ed9679648d7f9655ddfea55693def9175ebaf",
       "goVersion": "go1.26.2",
       "patch": "adapters/nvr/patches/human-archive.patch",
-      "patchSha256": "09b790d13cd2e9ba3b0d5092ec7f84f783452b0f336643caeb239364d5bdd215",
+      "patchSha256": "a4d94802839d19e3a1eb48131c5bcdd2992436fca9ba8e0ac2551e9ce62f1c1c",
       "builder": "scripts/build_nvr_engine.py",
       "target": "linux/arm64",
       "profile": "managed-api-with-hub-frontend"

@@ -1793,13 +1793,14 @@ index 0000000..da151a2
 +}
 diff --git a/internal/recorder/hub_motion_test.go b/internal/recorder/hub_motion_test.go
 new file mode 100644
-index 0000000..354ac90
+index 0000000..f6be845
 --- /dev/null
 +++ b/internal/recorder/hub_motion_test.go
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,162 @@
 +package recorder
 +
 +import (
++	"math/rand/v2"
 +	"testing"
 +	"time"
 +
@@ -1838,16 +1839,18 @@ index 0000000..354ac90
 +	const w, h = pixgate.GridW, pixgate.GridH
 +	before := make([]byte, w*h)
 +	after := make([]byte, w*h)
++	noise := rand.New(rand.NewPCG(741, 17291))
 +	for y := range h {
 +		for x := range w {
 +			i := y*w + x
-+			before[i] = byte(55 + (x*7+y*11)%55)
-+			// Texture, additive exposure drift, a local light gradient and
-+			// low-amplitude, spatially uncorrelated change on a static scene.
-+			after[i] = byte(int(before[i]) + 5 + x*8/w + (x*13+y*17)%7 - 3)
++			scene := 55 + (x*7+y*11)%55
++			next := scene + 5 + x*8/w // exposure drift and local light gradient
 +			if y >= 3 && y < 14 && x >= 6 && x < 36 && x%5 == 0 {
-+				after[i] = 235 // disconnected thin digit strokes on the clock
++				next = 235 // disconnected thin digit strokes on the clock
 +			}
++			// Separate draws model independent sensor noise in both sampled frames.
++			before[i] = byte(scene + noise.IntN(15) - 7)
++			after[i] = byte(next + noise.IntN(15) - 7)
 +		}
 +	}
 +	if pixgate.HubFrameChanged(before, after, 3) {
