@@ -934,39 +934,138 @@ index 429e3d9..3b0d488 100644
  // left is the (small) moov — media bytes went out incrementally during the
 diff --git a/internal/pixgate/hub_frame_change.go b/internal/pixgate/hub_frame_change.go
 new file mode 100644
-index 0000000..41fc60b
+index 0000000..786a023
 --- /dev/null
 +++ b/internal/pixgate/hub_frame_change.go
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,129 @@
 +package pixgate
 +
-+// HubFrameChanged compares successive grayscale samples on the PixGate grid.
-+// A 2x2 mean suppresses isolated compression noise. Using the previous
-+// frame makes a newly stationary subject stop extending the event tail.
++// HubFrameChanged compares successive keyframes. A signed local reference
++// compensates gentle illumination changes before looking for a compact patch
++// that changes coherently. Isolated sensor noise and thin glyph strokes do
++// not add up across distant parts of the picture.
 +func HubFrameChanged(before, after []byte, sensitivity int) bool {
-+	var threshold, areaPermille int
++	var threshold, minCore int
 +	switch sensitivity {
 +	case 1:
-+		threshold, areaPermille = 28, 30
++		threshold, minCore = 25, 180
 +	case 2:
-+		threshold, areaPermille = 18, 15
++		threshold, minCore = 17, 42
 +	case 3:
-+		threshold, areaPermille = 10, 5
++		threshold, minCore = 10, 6
 +	default:
 +		return false
 +	}
-+	changed := 0
-+	for y := 0; y < GridH; y += 2 {
-+		for x := 0; x < GridW; x += 2 {
++	const tileW, tileH = 32, 24
++	const cols = GridW / tileW
++	var offsets [GridH / tileH][cols]int
++	// Median drift rides through camera-wide exposure changes. Limit each
++	// tile's adjustment so a moving subject cannot set its own noise floor.
++	var hist [511]int
++	for y := 0; y < GridH; y += 4 {
++		for x := 0; x < GridW; x += 4 {
 +			i := y*GridW + x
-+			a := int(after[i]) + int(after[i+1]) + int(after[i+GridW]) + int(after[i+GridW+1])
-+			b := int(before[i]) + int(before[i+1]) + int(before[i+GridW]) + int(before[i+GridW+1])
-+			if a-b > 4*threshold || b-a > 4*threshold {
-+				changed++
++			hist[int(after[i])-int(before[i])+255]++
++		}
++	}
++	drift := 0
++	samples := 0
++	for i, n := range hist {
++		samples += n
++		if samples >= GridW*GridH/32 {
++			drift = i - 255
++			break
++		}
++	}
++	for y := range GridH {
++		for x := range GridW {
++			i := y*GridW + x
++			d := int(after[i]) - int(before[i]) - drift
++			offsets[y/tileH][x/tileW] += max(-12, min(d, 12))
++		}
++	}
++	for y := range offsets {
++		for x := range offsets[y] {
++			offsets[y][x] = drift + offsets[y][x]/(tileW*tileH)
++		}
++	}
++
++	var sign [GridW * GridH]int8
++	for y := range GridH {
++		for x := range GridW {
++			i := y*GridW + x
++			d := int(after[i]) - int(before[i]) - offsets[y/tileH][x/tileW]
++			switch {
++			case d >= threshold:
++				sign[i] = 1
++			case d <= -threshold:
++				sign[i] = -1
 +			}
 +		}
 +	}
-+	return changed*1000 >= GridW*GridH/4*areaPermille
++	// Require a solid 3x3 interior. Compute it as three horizontal runs
++	// so an isolated thin stroke in a ticking digit cannot bridge blobs.
++	var runs [GridW * GridH]int8
++	for y := range GridH {
++		for x := 1; x < GridW-1; x++ {
++			i := y*GridW + x
++			s := sign[i]
++			if s != 0 && s == sign[i-1] && s == sign[i+1] {
++				runs[i] = s
++			}
++		}
++	}
++	var core [GridW * GridH]bool
++	cores := 0
++	for y := 1; y < GridH-1; y++ {
++		for x := 1; x < GridW-1; x++ {
++			i := y*GridW + x
++			s := runs[i]
++			if s != 0 && s == runs[i-GridW] && s == runs[i+GridW] {
++				core[i] = true
++				cores++
++			}
++		}
++	}
++	if cores >= minCore {
++		area, _, _ := largestBlob(core[:])
++		if area >= minCore {
++			return true
++		}
++	}
++	// A tiny moving subject often leaves two even smaller, opposite-polarity
++	// footprints: its old position clears as it enters its new position.
++	return sensitivity == 3 && cores >= 2 && hubDisplacedCore(core[:], runs[:])
++}
++
++func hubDisplacedCore(core []bool, signs []int8) bool {
++	// A summed-area table keeps the neighborhood lookup bounded even on a
++	// noisy frame. Counts fit in uint16 for the fixed 160x120 analysis grid.
++	var negative [GridH + 1][GridW + 1]uint16
++	for y := range GridH {
++		var row uint16
++		for x := range GridW {
++			i := y*GridW + x
++			if core[i] && signs[i] < 0 {
++				row++
++			}
++			negative[y+1][x+1] = negative[y][x+1] + row
++		}
++	}
++	if negative[GridH][GridW] == 0 {
++		return false
++	}
++	nearby := func(x, y, radius int) int {
++		x0, x1 := max(0, x-radius), min(GridW, x+radius+1)
++		y0, y1 := max(0, y-radius), min(GridH, y+radius+1)
++		return int(negative[y1][x1]) + int(negative[y0][x0]) - int(negative[y0][x1]) - int(negative[y1][x0])
++	}
++	for i, on := range core {
++		if on && signs[i] > 0 && nearby(i%GridW, i/GridW, 32) > nearby(i%GridW, i/GridW, 4) {
++			return true
++		}
++	}
++	return false
 +}
 diff --git a/internal/recorder/base.go b/internal/recorder/base.go
 index 66aa898..b71ae05 100644
@@ -1322,10 +1421,10 @@ index 0000000..7ed4f6c
 +}
 diff --git a/internal/recorder/hub_motion.go b/internal/recorder/hub_motion.go
 new file mode 100644
-index 0000000..aaea80e
+index 0000000..da151a2
 --- /dev/null
 +++ b/internal/recorder/hub_motion.go
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,366 @@
 +package recorder
 +
 +import (
@@ -1618,8 +1717,13 @@ index 0000000..aaea80e
 +
 +func (b *baseRecorder) sampleMotionAU(au [][]byte, at time.Time) {
 +	g := b.motion.Load()
-+	if g == nil || b.motionLevel.Load() == 0 || !b.hubMasterAllows(at) || g.scope != b.recordingWindow.Load() || !b.recordingWindowActive(at) ||
-+		at.Sub(g.lastSample) < 900*time.Millisecond || !g.busy.CompareAndSwap(false, true) {
++	level := b.motionLevel.Load()
++	interval := 900 * time.Millisecond
++	if level == 3 {
++		interval = 450 * time.Millisecond
++	}
++	if g == nil || level == 0 || !b.hubMasterAllows(at) || g.scope != b.recordingWindow.Load() || !b.recordingWindowActive(at) ||
++		at.Sub(g.lastSample) < interval || !g.busy.CompareAndSwap(false, true) {
 +		return
 +	}
 +	select {
@@ -1671,7 +1775,7 @@ index 0000000..aaea80e
 +		// latency between samples. Pipe input reuses the existing RTSP pull.
 +		cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
 +			"-max_alloc", "67108864", "-threads", "1", "-f", codec, "-protocol_whitelist", "pipe", "-i", "pipe:0",
-+			"-frames:v", "1", "-filter_threads", "1", "-vf", "scale=160:120:flags=fast_bilinear", "-pix_fmt", "gray",
++			"-frames:v", "1", "-filter_threads", "1", "-vf", "scale=160:120:flags=area", "-pix_fmt", "gray",
 +			"-threads", "1", "-f", "rawvideo", "pipe:1")
 +		cmd.Stdin = bytes.NewReader(frame)
 +		gray, err := cmd.Output()
@@ -1689,10 +1793,10 @@ index 0000000..aaea80e
 +}
 diff --git a/internal/recorder/hub_motion_test.go b/internal/recorder/hub_motion_test.go
 new file mode 100644
-index 0000000..5f6fd58
+index 0000000..354ac90
 --- /dev/null
 +++ b/internal/recorder/hub_motion_test.go
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,159 @@
 +package recorder
 +
 +import (
@@ -1727,6 +1831,43 @@ index 0000000..5f6fd58
 +				t.Fatal("stationary changed picture prolonged the event")
 +			}
 +		}
++	}
++}
++
++func TestHubArchiveClockAndLocalMotion(t *testing.T) {
++	const w, h = pixgate.GridW, pixgate.GridH
++	before := make([]byte, w*h)
++	after := make([]byte, w*h)
++	for y := range h {
++		for x := range w {
++			i := y*w + x
++			before[i] = byte(55 + (x*7+y*11)%55)
++			// Texture, additive exposure drift, a local light gradient and
++			// low-amplitude, spatially uncorrelated change on a static scene.
++			after[i] = byte(int(before[i]) + 5 + x*8/w + (x*13+y*17)%7 - 3)
++			if y >= 3 && y < 14 && x >= 6 && x < 36 && x%5 == 0 {
++				after[i] = 235 // disconnected thin digit strokes on the clock
++			}
++		}
++	}
++	if pixgate.HubFrameChanged(before, after, 3) {
++		t.Fatal("clock strokes and gentle light/noise change triggered high sensitivity")
++	}
++	for y := 14; y < 20; y++ {
++		for x := 33; x < 37; x++ {
++			after[y*w+x] = 220 // compact object immediately beside the clock
++		}
++	}
++	if !pixgate.HubFrameChanged(before, after, 3) || pixgate.HubFrameChanged(before, after, 1) {
++		t.Fatal("a small object beside the clock should distinguish high from low")
++	}
++	for y := 50; y < 86; y++ {
++		for x := 68; x < 84; x++ {
++			after[y*w+x] = 220
++		}
++	}
++	if !pixgate.HubFrameChanged(before, after, 1) {
++		t.Fatal("large body on the same background did not trigger low sensitivity")
 +	}
 +}
 +

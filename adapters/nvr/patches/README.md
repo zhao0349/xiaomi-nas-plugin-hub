@@ -1,6 +1,6 @@
 # Managed MiBee source build
 
-The NVR adapter uses MiBee NVR `v0.15.0-hub.5`, built from the official source
+The NVR adapter uses MiBee NVR `v0.15.0-hub.6`, built from the official source
 commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
 The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
 code. The original upstream release binary does not contain these changes and
@@ -57,10 +57,14 @@ not a deployable NVR release.
 
 - Managed RTSP H.264/H.265 cameras can record on picture changes during
   their enabled hours. The sampler decodes complete keyframes from the live
-  primary stream with the NAS system's `/usr/bin/ffmpeg`, at most about once per
-  second per camera. It compares successive 160 × 120 grayscale images.
-  Low, medium and high sensitivity set both the minimum brightness difference
-  and the area that must change. The fleet runs up to two single-threaded
+  primary stream with the NAS system's `/usr/bin/ffmpeg`. The minimum sample
+  interval is 450 ms at high sensitivity and 900 ms at medium or low.
+  Area downsampling averages sensor noise onto a 160 × 120 grayscale grid.
+  The detector compensates for scene-wide exposure and local brightness shifts,
+  then looks for adjacent pixels that change in the same direction. Thin clock
+  strokes and scattered pixel noise contribute little. High sensitivity can also
+  detect the small pair of changes left by a moving object. Low sensitivity
+  requires a larger connected change. The fleet runs up to two single-threaded
   decoders at once and admits eight work items including those in flight.
 - An event copies the primary video and enabled audio starting at a buffered
   keyframe around ten seconds before the change. Recording continues for
