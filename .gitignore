@@ -1,3 +1,6 @@
+# Local developer preferences
+/AGENTS.local.md
+
 # Local credentials and device state
 private/
 .env

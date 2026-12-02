@@ -889,6 +889,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             cdp.eval_js("document.querySelector('.hg-plugin-card[data-plugin-id=\"nvr\"] .hg-btn-open-main')?.click()")
             nvr_shadow_ok = wait_u("Boolean(!document.getElementById('managedPluginView')?.shadowRoot?.querySelector('iframe.managed-plugin-frame') && document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-testid=\"nvr-workbench\"]'))", 6.0)
+            # A floating desktop child window resizes without resizing the Chromium viewport.
+            host = "document.getElementById('managedPluginView')"
+            for height in (290, 460):
+                cdp.eval_js(f"{host}.style.height = '{height}px'; {host}.style.overflow = 'hidden'")
+                fits_host = wait_u(f"""(() => {{
+                    const host = {host}, sc = host.shadowRoot.querySelector('[data-hg-scroll-container]');
+                    if (!sc || Math.abs(sc.clientHeight - host.clientHeight) > 1) return false;
+                    sc.scrollTop = sc.scrollHeight;
+                    return sc.querySelector('main').getBoundingClientRect().bottom <= host.getBoundingClientRect().bottom + 1;
+                }})()""", 3.0)
+                desktop_micro_app_scroll_ok = desktop_micro_app_scroll_ok and fits_host
+            cdp.eval_js(f"{host}.style.removeProperty('height'); {host}.style.removeProperty('overflow')")
             snap("05a_pc_app_inline_nvr_light", "pc_xiaomi_app")
             cdp.eval_js("document.getElementById('managedPluginView')?.shadowRoot?.querySelector('[data-return-to-market]')?.click()")
             return_closed = bool(return_closed and wait_u("Boolean(document.getElementById('managedPluginView')?.hidden && !document.getElementById('marketView')?.hidden)", 6.0))

@@ -11,7 +11,7 @@ import threading
 import time
 
 from ..security import SecurityBoundaryError
-from .nvr_media import _RECORD, ID, _date_range, _db_time, _denied, _iso, _param, _utc
+from .nvr_media import _RECORD, ID, _date_range, _db_time, _db_time_upper, _denied, _iso, _param, _utc
 
 
 BULK_TTL = 300
@@ -85,7 +85,7 @@ class RecordingHistory:
         if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", at):
             raise invalid("定位时间需要包含时区")
         try:
-            value = _db_time(datetime.fromisoformat(at.replace("Z", "+00:00")))
+            value = _db_time_upper(datetime.fromisoformat(at.replace("Z", "+00:00")))
         except (OverflowError, ValueError):
             raise invalid("定位时间无效") from None
         _, where, args = self.media._index_scope(cam)
@@ -99,6 +99,30 @@ class RecordingHistory:
                     rec = db.execute(_RECORD + " WHERE " + where + " AND started_at>?"
                                      " ORDER BY started_at,id LIMIT 1", (*args, value)).fetchone()
         return {"cameraId": cam, "segment": self.media._segment(rec, cam) if rec else None}
+
+    def exhausted_resume(self, camera, media_end, window_end, indexed_end):
+        media_end_key = _db_time_upper(media_end)
+        if indexed_end <= media_end_key:
+            return None
+        if indexed_end > _db_time_upper(window_end):
+            # A different recording may start inside the tail beyond the
+            # prepared window. Only read its indexed start, never its media.
+            _, where, args = self.media._index_scope(camera)
+            with self._connection() as db:
+                row = db.execute("SELECT started_at FROM recordings WHERE " + where
+                                 + " AND started_at>=? AND started_at<? AND ended_at>?"
+                                 " ORDER BY started_at,id LIMIT 1",
+                                 (*args, _db_time(window_end), indexed_end, media_end_key)).fetchone()
+            if row:
+                if row[0] <= media_end_key:
+                    return _iso(media_end)
+                indexed_end = row[0]
+        # Python ranges use microseconds. Round up only when the index has
+        # a non-zero nanosecond remainder so locate can consume this verbatim.
+        resume = _utc(indexed_end)
+        if indexed_end > _db_time_upper(resume):
+            resume += timedelta(microseconds=1)
+        return _iso(resume)
 
     def _day_scope(self, query):
         cam, date = _param(query, "cameraId"), _param(query, "date")

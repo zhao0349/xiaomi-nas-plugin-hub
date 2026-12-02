@@ -294,6 +294,85 @@ class NvrPreparationTests(unittest.TestCase):
         self.assertEqual(result["entries"][1]["startTime"], "2026-01-01T00:00:01.990000Z")
         self.assertEqual(result["entries"][1]["mediaEndSec"] - result["entries"][1]["mediaStartSec"], 2)
 
+    def test_continuous_window_hands_off_at_track_changes_in_both_directions(self):
+        silent = self.root / "silent.mp4"
+        subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-i", str(self.sources[0]),
+                        "-c:v", "copy", "-an", str(silent)], check=True, capture_output=True)
+        manager = self.media.preparations
+        for silent_index, second_start in ((0, 2.25), (1, 1.99)):
+            with self.subTest(silent_index=silent_index):
+                self.source_starts[1] = self.start + timedelta(seconds=second_start)
+                for i, path in enumerate(self.sources):
+                    path.write_bytes(silent.read_bytes() if i == silent_index else self.clips[i])
+                    start = self.source_starts[i]
+                    # The first file's media is shorter than its index interval, as on the camera.
+                    end = start + timedelta(seconds=2 if i else 2.04)
+                    self.engine.db.execute("UPDATE recordings SET started_at=?,ended_at=?,file_size=? WHERE id=?",
+                                           (start.strftime("%Y-%m-%d %H:%M:%S.%f"), end.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                                            path.stat().st_size, f"clip{i}"))
+                self.engine.db.commit()
+                request = self.request()
+                full_ref = manager.prepare(request)["jobId"]
+                window_ref = manager.prepare({**request, "continuous": True})["jobId"]
+                full, window = self.wait_result(full_ref), self.wait_result(window_ref)
+                self.assertEqual(full["state"], "ready", full)
+                self.assertEqual(window["state"], "ready", window)
+                self.assertEqual([e["recordingId"] for e in full["entries"]], ["clip0", "clip1"])
+                self.assertNotIn("resumeFrom", full)
+                self.assertEqual(window["entries"], full["entries"][:1])
+                self.assertEqual(window["actualRange"]["to"], "2026-01-01T00:00:02Z")
+                self.assertEqual(window["gaps"], [])
+                self.assertEqual(datetime.fromisoformat(window["resumeFrom"].replace("Z", "+00:00")),
+                                 self.start + timedelta(seconds=max(2, second_start)))
+                tail = self.wait_result(manager.prepare({**request, "from": window["resumeFrom"],
+                                                         "continuous": True})["jobId"])
+                self.assertEqual(tail["state"], "ready", tail)
+                self.assertEqual([e["recordingId"] for e in tail["entries"]], ["clip1"])
+                self.assertEqual(tail["entries"][0]["startTime"], full["entries"][1]["startTime"])
+
+        def continuous(start, end):
+            ref = manager.prepare({**self.request(start, end), "continuous": True})["jobId"]
+            result = self.wait_result(ref)
+            self.assertEqual(result["state"], "ready", result)
+            return result
+
+        # A partial file must continue at its next GOP. The final GOP can
+        # cross the requested end and overlap a file outside this query.
+        partial = continuous(0, .8)
+        self.assertNotIn("resumeFrom", partial)
+        self.assertEqual(partial["actualRange"]["to"], "2026-01-01T00:00:01Z")
+        def move_second(seconds):
+            start = self.source_starts[1] = self.start + timedelta(seconds=seconds)
+            end = start + timedelta(seconds=2)
+            self.engine.db.execute("UPDATE recordings SET started_at=?,ended_at=? WHERE id='clip1'",
+                                   (start.strftime("%Y-%m-%d %H:%M:%S.%f"), end.strftime("%Y-%m-%d %H:%M:%S.%f")))
+            self.engine.db.commit()
+
+        for window_end, second_start in ((1.5, 1.99), (1.75, 2.025)):
+            move_second(second_start)
+            overlap = continuous(1, window_end)
+            at = (datetime.fromisoformat(overlap["resumeFrom"]) - self.start).total_seconds()
+            self.assertEqual(at, max(2, second_start))
+            self.assertEqual(continuous(at, 3)["entries"][0]["recordingId"], "clip1")
+
+        # A motion gap exceeds the entire prefetch window. Follow the same
+        # locate -> prepare route the player uses at the exclusive end.
+        move_second(300)
+        for fraction, cursor, browser_ms in (("04", "040000", 40), ("040000", "040000", 40),
+                                             ("040000125", "040001", 41)):
+            with self.subTest(index_fraction=fraction):
+                self.engine.db.execute("UPDATE recordings SET ended_at=? WHERE id='clip0'",
+                                       ("2026-01-01 00:00:02." + fraction,))
+                self.engine.db.commit()
+                head = continuous(0, 12)
+                self.assertEqual(head["actualRange"]["to"], "2026-01-01T00:00:02Z")
+                self.assertEqual(head["resumeFrom"], f"2026-01-01T00:00:02.{cursor}Z")
+                for next_at in (head["resumeFrom"], f"2026-01-01T00:00:02.{browser_ms:03}Z"):
+                    segment = self.media.history.locate({"cameraId": ["cam"], "at": [next_at]})["segment"]
+                    self.assertEqual(segment["id"], "clip1")
+                at = (datetime.fromisoformat(segment["startTime"]) - self.start).total_seconds()
+                self.assertEqual(continuous(at, at + 36)["entries"][0]["recordingId"], "clip1")
+
     def test_cancelled_viewer_does_not_cancel_shared_work_and_queue_is_bounded(self):
         started, release = threading.Event(), threading.Event()
 

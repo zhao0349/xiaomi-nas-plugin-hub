@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
@@ -185,6 +186,9 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '',
   );
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
+  const [topbarHeight, setTopbarHeight] = useState(0);
+  const maxMenuHeight = 240;
+  const schedulePicker = usePickerPosition(maxMenuHeight + topbarHeight);
 
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [pairingModalOpen, setPairingModalOpen] = useState<boolean>(false);
@@ -862,7 +866,8 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
       </section>
 
       {/* Panel 2: Cross-Client Backup Job Creation Wizard */}
-      <section className="hg-dm-panel" data-testid="pcbackup-wizard-panel">
+      <section className="hg-dm-panel" data-testid="pcbackup-wizard-panel"
+        style={schedulePicker.open ? { zIndex: 1 } : undefined}>
         <div className="hg-dm-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div className="hg-dm-panel-title-wrap">
             <span className="hg-dm-section-icon">
@@ -960,15 +965,26 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         </div>
 
         <div className="hg-wb-toolbar">
-          <AdaptivePicker
-            label="4 · 自动备份计划"
-            sheetTitle="选择自动备份频率"
-            variant="wheel"
-            options={WEBDAV_SCHEDULE_OPTIONS}
-            value={schedule}
-            onChange={setSchedule}
-            testId="pcbackup-schedule-picker"
-          />
+          <div ref={schedulePicker.anchor}>
+            <AdaptivePicker
+              label="4 · 自动备份计划"
+              sheetTitle="选择自动备份频率"
+              variant="wheel"
+              options={WEBDAV_SCHEDULE_OPTIONS}
+              value={schedule}
+              onChange={setSchedule}
+              onOpen={(event, mobile) => {
+                if (mobile) return;
+                const shell = event.currentTarget.closest('.hg-app-shell');
+                setTopbarHeight(shell?.querySelector<HTMLElement>('.hg-topbar')?.offsetHeight ?? 0);
+                schedulePicker.show(event);
+              }}
+              onClose={schedulePicker.hide}
+              desktopPosition={{ ...schedulePicker, availableHeight: Math.max(0, Math.min(maxMenuHeight,
+                schedulePicker.availableHeight - (schedulePicker.flip ? topbarHeight : 0))) }}
+              testId="pcbackup-schedule-picker"
+            />
+          </div>
           <button
             type="button"
             className="hg-btn hg-btn-primary"

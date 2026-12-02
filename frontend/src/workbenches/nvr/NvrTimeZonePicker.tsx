@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
-import { useNvrPickerPosition } from './useNvrPickerPosition';
+import { usePickerPosition } from '../../components/usePickerPosition';
 
 function demoZones() {
   const intl = Intl as typeof Intl & { supportedValuesOf?: (key: 'timeZone') => string[] };
@@ -27,7 +27,7 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
   const [zones, setZones] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
-  const { anchor, open, show, hide, flip, availableHeight } = useNvrPickerPosition(288);
+  const { anchor, open, show, hide, flip, availableHeight } = usePickerPosition(288);
   const [search, setSearch] = useState('');
   const [pendingIndex, setHighlight] = useState<number | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);

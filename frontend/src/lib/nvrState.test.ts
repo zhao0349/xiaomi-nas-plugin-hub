@@ -512,6 +512,7 @@ test('continuous HLS skips gaps across midnight and resumes after the sealed fra
   const requested = Date.parse('2026-12-01T15:59:59Z');
   const startTime = '2026-12-01T16:00:02.000Z';
   const endTime = '2026-12-01T16:00:32.000425Z';
+  let resumeFrom: string | undefined;
   const calls: string[] = [];
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input), 'https://nas.example');
@@ -523,9 +524,10 @@ test('continuous HLS skips gaps across midnight and resumes after the sealed fra
     assert.equal(url.pathname, '/apps/nvr/api/recordings/prepare-playback');
     const body = JSON.parse(String(init?.body));
     assert.equal(body.from, startTime);
+    assert.equal(body.continuous, true);
     assert.equal(Date.parse(body.to) - Date.parse(body.from), 12000);
     return new Response(JSON.stringify({ok: true, jobId: 'ready-range', state: 'ready',
-      mediaUrl: 'media/prepared/ready-range/index.m3u8',
+      mediaUrl: 'media/prepared/ready-range/index.m3u8', resumeFrom,
       entries: [
         {recordingId: 'next-day', startTime, endTime, mediaStartSec: 0, mediaEndSec: 30},
         {recordingId: 'overlap', startTime: '2026-12-01T16:00:29Z', endTime: '2026-12-01T16:00:31Z',
@@ -546,6 +548,10 @@ test('continuous HLS skips gaps across midnight and resumes after the sealed fra
     // A calendar selection does not cross the selected day's upper boundary.
     assert.equal(await loadPlaybackClip(ctx, 'cam1', undefined, requested, 1, signal, requested + 1000), null);
     assert.equal(calls.filter(path => path.endsWith('/prepare-playback')).length, 1);
+    // The next recording can start after the media ends and after a gap.
+    resumeFrom = '2026-12-01T16:00:34.125300Z';
+    const split = await loadPlaybackClip(ctx, 'cam1', undefined, requested, 4, signal);
+    assert.equal(split?.nextMs, Date.parse(resumeFrom) + 1);
   } finally { globalThis.fetch = previous; }
 });
 

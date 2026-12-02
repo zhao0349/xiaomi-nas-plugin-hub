@@ -80,6 +80,7 @@
 | ES Module 全局域隔离 | 动态 `<script type="module">` 可能跑在 `rawWindow`（`file://`）而不是 `microAppWindow`，拿不到 `__MICRO_APP_PUBLIC_PATH__` | 内联挂载时显式向 `uiAdapter.mount(root, ctx)` 传 `assetBase` 与运行上下文，并支持跨全局域查找适配器。 |
 | `ShadowRoot.append()` 崩溃与 CSS 改写 | 宿主对 `DocumentFragment.prototype.append` 的劫持错误转调了 `Element.prototype.append`，在 Shadow DOM 调 `append()` 会抛 `Illegal invocation`；CSS 作用域器也会改写未豁免的选择器 | Shadow DOM 插入子节点统一用 `appendChild()`，外联 `<link rel="stylesheet">` 保留 `ignore="true"`。 |
 | `rem` 相对单位基准偏移 | `rem` 仍挂在宿主根字号上，受桌面端字号配置影响 | 为插件内部建立独立稳定的字号与布局基准（兼顾缩放），不假设 Shadow DOM 能隔绝一切继承样式。 |
+| 浮动子窗的滚动范围 | 调整插件子窗大小时，外层 Chromium 的视口可以保持原高度。同一插件从桌面图标打开时能滚到底，从市场卡片打开时仍可能被截断。 | 按实际裁切底边计算工作台的滚动高度。市场内打开的插件复用市场的可见区域，并随子窗缩放。验收时从两种入口打开长页面，滚到底并检查末项的下边缘和点击响应。 |
 | 静态资源缓存复用 | Windows 客户端 `1.0.10.237` 按 URL 复用微应用样式。同一进程从桌面图标和市场内打开工作台时，实际生效的样式可能不同。 | NVR 桌面入口的样式和模块 URL 带构建内容指纹。升级后保留客户端进程，在桌面图标和市场内分别重开并核对工作台布局。 |
 | 历史返回拦截与样式覆盖 | `pluginHistoryGuard` 会拦截 `history.back()`/`go(-1)`；宿主还会注入 `user-select: none`、`outline: none`、`font-family: MiSans` 与固定 `localStorage.currentColor = 1` | 内联模式「返回插件市场」改调宿主 `onReturn()` 回调；Shadow DOM 内显式恢复文本可选中、`focus-visible` 焦点环与字体声明，主题属性只绑在插件自身容器上。 |
 | 关闭即销毁 & 动态代理地址 | `destroy: true` 关闭窗口即销毁前端状态；客户端还会在 `https://<lan-ip>:443` 与本地 P2P 代理 `https://127.0.0.1:<port>` 间动态切换 | 长耗时操作与状态全部驻留 NAS 后端；前端请求一律基于 `assetBase` 与相对前缀构造，不硬编码主机名和 `:443`。 |

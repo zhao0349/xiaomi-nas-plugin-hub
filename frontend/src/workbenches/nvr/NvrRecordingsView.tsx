@@ -246,16 +246,20 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       {selected && (selected.audioKnown === false || isG711AudioCodec(selected.audioCodec)) &&
         <p className="hg-field-hint">{selected.audioKnown === false ? '原片音轨尚未识别。' : '部分浏览器无法播放原片的 G.711 音轨。'}如需兼容音频，可在该录像的下载菜单中选择 AAC 兼容版。</p>}
     </section>
-    <section className="hg-dm-panel">
+    <section className="hg-dm-panel nvr-export-panel">
       <h3 className="hg-dm-panel-title">按时间范围导出</h3>
       <p className="hg-field-hint">NAS 当地时间，单次最长 10 分钟。日期与下方录像列表同步。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
-      <div role="group" aria-label="导出日期"><RecordingFilters dateOnly value={filter}
-        onChange={next => { setPage(1); setFilter(next); }} /></div>
-      <div className="hg-nvr-controls-group">
-        <TimePicker label="开始" testId="nvr-export-start" value={exportStart} onChange={setExportStart} showSeconds disabled={exportBusy} />
-        <TimePicker label="结束" testId="nvr-export-end" value={exportEnd} onChange={setExportEnd} showSeconds disabled={exportBusy} />
-        <button type="button" className="hg-btn hg-btn-sm" disabled={!listing || !exportStart || !exportEnd || exportBusy} onClick={() => void exportRange()}>{exportBusy ? '正在准备导出…' : '准备并下载'}</button>
-        {exportBusy ? <button type="button" className="hg-btn hg-btn-sm" onClick={() => { exportRequestRef.current?.abort(); setDownloadNotice({ tone: 'info', text: '已取消等待导出。' }); }}>取消</button> : null}
+      <div className="nvr-export-controls">
+        <div role="group" aria-label="导出日期"><RecordingFilters dateOnly value={filter}
+          onChange={next => { setPage(1); setFilter(next); }} /></div>
+        <div className="nvr-export-times">
+          <TimePicker label="开始" testId="nvr-export-start" value={exportStart} onChange={setExportStart} showSeconds disabled={exportBusy} />
+          <TimePicker label="结束" testId="nvr-export-end" value={exportEnd} onChange={setExportEnd} showSeconds disabled={exportBusy} />
+        </div>
+        <div className="nvr-export-actions">
+          <button type="button" className="hg-btn hg-btn-sm" disabled={!listing || !exportStart || !exportEnd || exportBusy} onClick={() => void exportRange()}>{exportBusy ? '正在准备导出…' : '准备并下载'}</button>
+          {exportBusy ? <button type="button" className="hg-btn hg-btn-sm" onClick={() => { exportRequestRef.current?.abort(); setDownloadNotice({ tone: 'info', text: '已取消等待导出。' }); }}>取消</button> : null}
+        </div>
       </div>
       {downloadNotice && <DownloadFeedback notice={downloadNotice} />}
     </section>

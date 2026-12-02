@@ -268,7 +268,7 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                     lambda p: self.server.media.history.request(p, session["token"])),
                 "/api/recordings/delete-confirm": ({"confirmationId"},
                     lambda p: self.server.media.history.confirm(p, session["token"])),
-                "/api/recordings/prepare-playback": ({"cameraId", "from", "to"}, self.server.media.preparations.prepare),
+                "/api/recordings/prepare-playback": ({"cameraId", "from", "to", "continuous"}, self.server.media.preparations.prepare),
                 "/api/recordings/prepare-export": ({"cameraId", "from", "to"},
                                                      lambda p: self.server.media.preparations.prepare(p, export=True)),
                 "/api/recordings/cancel-preparation": ({"jobId"},

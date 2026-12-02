@@ -1,7 +1,7 @@
 {
   "id": "webdav",
   "name": "WebDAV 文件桥",
-  "version": "0.2.1-rc.2",
+  "version": "0.2.1-rc.3",
   "category": "files",
   "summary": "管理远程 WebDAV 连接、文件传输和定时备份",
   "pluginId": 11003,
@@ -33,7 +33,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/webdav-file-bridge.icon?v=0.2.1-rc.2",
+    "icon": "/icon/webdav-file-bridge.icon?v=0.2.1-rc.3",
     "frontend": {
       "title": "WebDAV 文件桥",
       "desc": "文件共享与备份",

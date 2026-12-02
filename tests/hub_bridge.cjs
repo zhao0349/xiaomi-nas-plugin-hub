@@ -5,6 +5,7 @@ const vm = require('node:vm');
 function makeElement(tagName) {
   return {
     tagName: tagName.toUpperCase(),
+    style: { removeProperty(name) { delete this[name]; } },
     children: [],
     events: {},
     attributes: {},
@@ -265,8 +266,11 @@ async function verifyHubBridge() {
   assert.equal(nav.hostChannel({ location: { pathname: '/' } }), 'lan_browser');
 
   const desktopCalls = [];
-  const desktopMarket = { hidden: false };
+  const catalog = { ...makeElement('div'), contains: () => false };
+  const viewport = { ...makeElement('div'), querySelector: () => catalog, appendChild(el) { this.plugin = el; } };
+  const desktopMarket = { hidden: false, querySelector: () => viewport, after() { delete viewport.plugin; } };
   const { shadow: deskShadow, container: deskContainer } = makeShadowHost();
+  deskContainer.style = makeElement('div').style;
   const deskCtx = vm.createContext({
     URL,
     HubNavigation: nav,
@@ -317,6 +321,13 @@ async function verifyHubBridge() {
   assert.equal(desktopCalls[0].assetBase, 'https://127.0.0.1:24443/plugin/10001/pluginhub/');
   assert.equal(desktopCalls[0].basePath, '/plugin/10001/pluginhub/apps/dockerctl');
   assert.equal(deskShadow.children[0].attributes.ignore, 'true');
+  assert.equal(viewport.plugin, deskContainer);
+  assert.equal(desktopMarket.hidden, false);
+  assert.equal(catalog.inert, true);
+  desktopCalls[0].onReturn();
+  assert.equal(viewport.plugin, undefined);
+  assert.equal(catalog.inert, false);
+  assert.equal(deskContainer.hidden, true);
 
   const lanAssigned = [];
   const lanCtx = vm.createContext({

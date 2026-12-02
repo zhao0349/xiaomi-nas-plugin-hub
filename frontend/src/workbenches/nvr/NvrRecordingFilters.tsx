@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 
-import { useNvrPickerPosition } from './useNvrPickerPosition';
+import { usePickerPosition } from '../../components/usePickerPosition';
 import { useMobilePicker } from '../../components/AdaptivePicker';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
@@ -43,7 +43,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState(pad(value));
-  const { anchor, open, show: positionPicker, hide, flip, availableHeight, portalTarget, portalStyle } = useNvrPickerPosition(224, true);
+  const { anchor, open, show: positionPicker, hide, flip, availableHeight, portalTarget, portalStyle } = usePickerPosition(224, true);
   const [highlight, setHighlight] = useState<number | null>(null);
   const clamp = (n: number) => Math.max(min, Math.min(max, n));
 
