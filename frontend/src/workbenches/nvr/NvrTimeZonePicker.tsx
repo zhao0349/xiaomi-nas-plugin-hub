@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { useNvrPickerPosition } from './useNvrPickerPosition';
@@ -17,7 +17,7 @@ function zoneOffset(zone: string) {
     const name = new Intl.DateTimeFormat('en', {
       timeZone: zone, timeZoneName: 'longOffset' as Intl.DateTimeFormatOptions['timeZoneName'],
     }).formatToParts().find(p => p.type === 'timeZoneName')?.value;
-    return name?.replace(/^GMT/, 'UTC') ?? '';
+    return name === 'GMT' ? 'UTC+00:00' : name?.replace(/^GMT/, 'UTC') ?? '';
   } catch { return ''; }
 }
 
@@ -33,7 +33,12 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
   const trigger = useRef<HTMLButtonElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const matches = zones.filter(zone => zone.toLowerCase().includes(search.trim().toLowerCase()));
+  const offsets = useMemo(() => new Map(zones.map(zone => [zone, zoneOffset(zone)])), [zones]);
+  const query = search.trim().toLowerCase();
+  const parts = /^(?:utc|gmt)?([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(query);
+  const offsetQuery = parts && 'UTC' + parts[1] + parts[2].padStart(2, '0') + (parts[3] ? ':' + parts[3] : '');
+  const matches = zones.filter(zone => offsetQuery ? offsets.get(zone)?.startsWith(offsetQuery)
+    : zone.toLowerCase().includes(query) || offsets.get(zone)?.toLowerCase().includes(query));
   const highlight = pendingIndex ?? Math.max(0, matches.indexOf(value));
 
   useLayoutEffect(() => {
@@ -97,7 +102,7 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
           if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
         }}>
         <input ref={searchInput} type="search" id="nvr-time-zone-search" className="hg-text-input" role="combobox"
-          aria-label="搜索录像时区" placeholder="搜索时区，例如 Asia/Shanghai" autoComplete="off"
+          aria-label="搜索录像时区" placeholder="搜索时区或偏移，例如 UTC+8" autoComplete="off"
           aria-expanded="true" aria-controls="nvr-time-zone-options"
           aria-activedescendant={matches[highlight] ? 'nvr-zone-' + highlight : undefined}
           value={search} onChange={e => { setSearch(e.target.value); setHighlight(0); }} onKeyDown={e => {
@@ -110,7 +115,9 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
         <div ref={list} id="nvr-time-zone-options" role="listbox" aria-label="录像时区" className="nvr-zone-list">
           {matches.map((zone, i) => <button type="button" role="option" id={'nvr-zone-' + i} key={zone} tabIndex={-1}
             className={'hg-picker-option' + (i === highlight ? ' is-highlighted' : '')} aria-selected={zone === value}
-            onMouseDown={e => e.preventDefault()} onClick={() => choose(zone)}>{zone}</button>)}
+            onMouseDown={e => e.preventDefault()} onClick={() => choose(zone)}>
+            <span>{zone}</span><span className="nvr-zone-offset">{offsets.get(zone)}</span>
+          </button>)}
         </div>
         {error ? <div role="alert" className="hg-nvr-banner is-error">{error}
           <button type="button" className="hg-btn hg-btn-sm" onClick={() => setAttempt(n => n + 1)}>重试</button></div>
