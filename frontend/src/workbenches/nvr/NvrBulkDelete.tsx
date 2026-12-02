@@ -85,14 +85,14 @@ function ConfirmBulkDelete({ cameraId, ctx, demo, hiddenDemo, filter, onClose, o
   const challenge = snapshot?.challenge;
   const canSelect = Boolean(challenge && snapshot?.count && !error);
   async function acknowledge(next: boolean) {
-    setChecked(next);
-    if (!next || acked || !challenge || !canSelect || busy) return;
-    if (demo) { setAcked(true); return; }
+    if (!challenge || !canSelect || busy) return;
+    if (!next || acked) { setChecked(next); return; }
+    if (demo) { setAcked(true); setChecked(true); return; }
     if (!ctx) return;
     setBusy('ack');
     const r = await workbenchApiPost<{ confirmed: boolean }>(ctx, endpoint + 'confirm',
       { ...identity(challenge), confirmed: true });
-    if (r.ok && r.data?.confirmed) setAcked(true);
+    if (r.ok && r.data?.confirmed) { setAcked(true); setChecked(true); }
     else setError(r.error || '服务端未能确认勾选，请返回重新核对数量。');
     setBusy('');
   }
