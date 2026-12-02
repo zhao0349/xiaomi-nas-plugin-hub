@@ -47,6 +47,7 @@ export function NvrRecordingRules({ camera, demo, ctx, onUpdated }: {
 }) {
   const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
   const [draft, setDraft] = useState<RuleDraft | null>(null);
+  const [lastRule, setLastRule] = useState<NvrRecordingRule | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -93,7 +94,7 @@ export function NvrRecordingRules({ camera, demo, ctx, onUpdated }: {
       }}><HyperGlassIcon name="calendar" size={14} />录像规则</button>
     {surface && <NvrDialogLayer surface={surface}>
       <HyperGlassModal isOpen modalId="nvr-rules-list" dialogTestId="nvr-rules-list" title="录像规则" subtitle={camera.name}
-        closeAriaLabel="关闭录像规则" triggerRef={trigger} coveredByNestedModal={Boolean(draft)} closeDisabled={busy}
+        closeAriaLabel="关闭录像规则" triggerRef={trigger} coveredByNestedModal={Boolean(draft || lastRule)} closeDisabled={busy}
         onClose={() => setSurface(null)}>
         {!camera.recordingEnabled && <RecordingOffNotice />}
         <div className="nvr-rule-intro">
@@ -110,11 +111,25 @@ export function NvrRecordingRules({ camera, demo, ctx, onUpdated }: {
               <button type="button" className="hg-btn hg-btn-sm" aria-label={'编辑 ' + rule.name} disabled={busy}
                 onClick={e => edit(rule, e.currentTarget)}>编辑</button>
               <button type="button" className="hg-btn hg-btn-sm hg-btn-danger" aria-label={'删除 ' + rule.name} disabled={busy}
-                onClick={() => void change('delete', rule)}>删除</button>
+                onClick={e => {
+                  if (rules.length > 1) { void change('delete', rule); return; }
+                  editorTrigger.current = e.currentTarget;
+                  setError(''); setLastRule(rule);
+                }}>删除</button>
             </div>
           </li>)}</ul>}
-        {!draft && error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
+        {!draft && !lastRule && error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
       </HyperGlassModal>
+      {lastRule && <HyperGlassModal isOpen nested modalId="nvr-rule-delete-last" title="删除最后一条录像规则？"
+        triggerRef={editorTrigger} closeDisabled={busy} onClose={() => { setLastRule(null); setError(''); }}
+        footer={({ onRequestClose }) => <>
+          <button type="button" className="hg-btn" disabled={busy} onClick={onRequestClose} data-autofocus>取消</button>
+          <button type="button" className="hg-btn hg-btn-danger" disabled={busy}
+            onClick={() => void change('delete', lastRule, () => setLastRule(null))}>确认删除</button>
+        </>}>
+        <p>删除「{lastRule.name}」后，{camera.name} 的录像模式将在录像总开关开启时全天生效。</p>
+        {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
+      </HyperGlassModal>}
       {draft && <HyperGlassModal isOpen nested modalId="nvr-rule-editor" dialogTestId="nvr-rule-editor"
         title={draft.id ? '编辑录像规则' : '新增录像规则'} triggerRef={editorTrigger} closeDisabled={busy}
         onClose={closeEditor} footer={({ onRequestClose, restoreTriggerFocus }) => <>
