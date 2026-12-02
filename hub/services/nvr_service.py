@@ -195,10 +195,20 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             }
         elif sub_path == "/api/storage/dirs":
             result = {"directories": engine.sandbox.list_directories(params.get("parent", [""])[0])}
+        elif sub_path == "/api/storage/time-zones":
+            result = engine.storage_time_zones()
         elif sub_path == "/api/recordings/days":
             result = self.server.media.days(params)
+        elif sub_path == "/api/recordings/missing-cleanup/status":
+            result = self.server.media.missing_cleanup.status()
         elif sub_path == "/api/recordings/timeline":
             result = self.server.media.timeline(params)
+        elif sub_path in ("/api/recordings/bounds", "/api/recordings/coverage", "/api/recordings/locate", "/api/recordings/list"):
+            history = self.server.media.history
+            result = {"bounds": history.bounds, "coverage": history.coverage, "locate": history.locate,
+                      "list": history.list}[sub_path.rsplit("/", 1)[1]](params)
+        elif match := re.fullmatch(r"/api/recordings/preparations/([a-f0-9]{32})", sub_path):
+            result = self.server.media.preparations.status(match[1])
         else:
             raise SecurityBoundaryError("NOT_FOUND", "接口不存在", 404)
         self._send_json(200, {"ok": True, **result})
@@ -223,16 +233,46 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 raise SecurityBoundaryError("INVALID_REQUEST", "需要父目录和目录名", 400)
             result = {"path": engine.sandbox.create_subdirectory(data["parent"], data["name"]),
                       "directories": engine.sandbox.list_directories(data["parent"])}
+        elif sub_path in ("/api/recordings/bulk-delete/confirm", "/api/recordings/bulk-delete/submit",
+                          "/api/recordings/bulk-delete/cancel"):
+            action = sub_path.rsplit("/", 1)[1]
+            keys = {"challengeId", "nonce", "issuedAtMs"}
+            if action == "confirm":
+                keys.add("confirmed")
+            body = self._read_json_object(allowed_keys=keys, max_bytes=1024)
+            result = self.server.media.history.bulk_action(action, body, session["token"])
         else:
             routes = {
-                "/api/storage/config": ({"recordingDir", "retentionDays", "diskThresholdPercent"}, engine.configure_storage),
+                "/api/storage/config": ({"recordingDir", "retentionDays", "diskThresholdPercent", "segmentSeconds",
+                                        "deviceTimeZone"}, engine.configure_storage),
                 "/api/engine/action": ({"action"}, lambda p: engine.action(p.get("action"))),
                 "/api/cameras/probe": (SOURCE_FIELDS | {"cameraId"}, engine.probe_camera),
                 "/api/cameras/save": (SAVE_FIELDS, engine.save_camera),
+                "/api/cameras/recording-mode": ({"cameraId", "recordingMode", "motionSensitivity"},
+                                                engine.set_recording_mode),
+                "/api/cameras/recording-rules/save": ({"cameraId", "id", "name", "weekdays", "start", "end"},
+                                                      engine.change_recording_rule),
+                "/api/cameras/recording-rules/delete": ({"cameraId", "id"},
+                                                        lambda p: engine.change_recording_rule(p, delete=True)),
                 "/api/cameras/toggle": ({"id", "recordingEnabled", "audioEnabled"}, engine.toggle_camera),
                 "/api/cameras/reprobe": ({"id"}, lambda p: engine.reprobe_camera(p.get("id"))),
                 "/api/cameras/delete": ({"id", "confirmDelete"}, engine.delete_camera),
                 "/api/recordings/prepare-download": ({"recordingId", "mode"}, self.server.media.prepare_download),
+                "/api/recordings/missing-cleanup/start": ({"confirmed"}, self.server.media.missing_cleanup.start),
+                "/api/recordings/missing-cleanup/dismiss": ({"jobId"}, self.server.media.missing_cleanup.dismiss),
+                "/api/recordings/bulk-delete/count": ({"cameraId", "date", "hour", "minute"},
+                    self.server.media.history.bulk_preview),
+                "/api/recordings/bulk-delete/init": ({"cameraId", "date", "hour", "minute"},
+                    lambda p: self.server.media.history.bulk_preview(p, session["token"])),
+                "/api/recordings/delete-request": ({"cameraId", "recordingId"},
+                    lambda p: self.server.media.history.request(p, session["token"])),
+                "/api/recordings/delete-confirm": ({"confirmationId"},
+                    lambda p: self.server.media.history.confirm(p, session["token"])),
+                "/api/recordings/prepare-playback": ({"cameraId", "from", "to"}, self.server.media.preparations.prepare),
+                "/api/recordings/prepare-export": ({"cameraId", "from", "to"},
+                                                     lambda p: self.server.media.preparations.prepare(p, export=True)),
+                "/api/recordings/cancel-preparation": ({"jobId"},
+                                                     lambda p: self.server.media.preparations.cancel(p.get("jobId"))),
             }
             if sub_path not in routes:
                 self._drain_small_request_body()
@@ -242,7 +282,10 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             result = action(body)
             if sub_path in ("/api/storage/config", "/api/engine/action"):
                 self.server.media.invalidate_live()
-            elif sub_path in ("/api/cameras/save", "/api/cameras/toggle", "/api/cameras/reprobe", "/api/cameras/delete"):
+            elif sub_path == "/api/cameras/toggle":
+                if result.pop("audioChanged"):
+                    self.server.media.invalidate_live(result["camera"]["id"])
+            elif sub_path in ("/api/cameras/save", "/api/cameras/reprobe", "/api/cameras/delete"):
                 self.server.media.invalidate_live(result["camera"]["id"] if "camera" in result else result["id"])
         self._send_json(200, {"ok": True, **result})
 

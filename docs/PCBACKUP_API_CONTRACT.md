@@ -1,0 +1,55 @@
+# PC 增量备份插件 API
+
+工作台管理配对设备和任务。Windows 伴侣在本机获得目录授权，主动通过 HTTPS 联系 NAS、扫描源目录并上传变更。还原时从 NAS 目标目录读取备份文件。伴侣安装、证书固定及本地权限见 [Windows 伴侣指南](PCBACKUP_COMPANION.md)。
+
+## 入口与认证
+
+- 管理端从工作台 HTML 的 `plugin-base-path`、`session-token` 和 `csrf-token` 读取当前入口。以下路径接在该前缀后，例如市场入口 `/plugin/<uid>/pluginhub/apps/pcbackup`。LAN 入口还需 Hub 登录会话。读请求使用 `X-Pcbackup-Session` 或 `xiaomi_pcbackup_session` Cookie，写请求同时携带 `X-CSRF-Token` 并发送 JSON 对象。
+- 伴侣的默认前缀为配对串中 NAS HTTPS 地址下的 `/apps/pcbackup`。配对时先校验 TLS 叶证书的 SHA-256 指纹，再发送一次性配对码。换取设备令牌后，后续伴侣请求使用 `Authorization: Bearer <deviceToken>`。只允许下表中的八个方法与路径组合，浏览器 Origin 和跨站请求会被拒绝。机主网页会话和设备令牌各自独立。
+- 成功 JSON 含 `ok: true`。业务错误通常含 `ok: false, errorCode, error`。探活 `GET /healthz` 和 `GET /api/health` 返回服务状态，不表示 Windows 设备在线或备份已完成。
+
+正式安装的 `xiaomi-pcbackup.service` 从 `/data/plugin/pcbackup/current` 启动，通过 `/run/xiaomi-pcbackup/http.sock` 接收代理请求，回环探活端口为 `9303`。状态默认保存在 `/data/backup/plugins/pcbackup/state`，备份文件写入任务指定的 NAS 目标目录。
+
+## 工作台管理接口
+
+| 方法与路径 | 输入 | 成功响应或行为 |
+| --- | --- | --- |
+| GET `/api/status`、GET `/api/jobs` | 无 | 两者均返回 `poolReady, jobs, devices, directories, lanTlsCertSha256, lanTlsPort, companionRelease`。数据池未就绪时目录数组为空。发行信息以 `companionRelease.available` 指示当前是否有可用下载 |
+| GET `/api/companion/devices` | 无 | `devices[]` 含设备标识、名称、版本、`lastSeenAt, online, revoked, authorizedSources`。通常每 30 秒心跳，在线判定窗口为 90 秒 |
+| POST `/api/companion/pairings` | `{nasUrl?, label?}`；显式地址为纯 `https://host[:port]`，省略时根据当前 Host 与 LAN TLS 端口构造 | `pairingId, nasUrl, certSha256, expiresAt, ttlSec, pairingBundle`。配对串以 `XMHUB-PAIR-V1:` 开头，有效期 600 秒，只能兑换一次 |
+| POST `/api/companion/devices/revoke` | `{deviceId}` | `device`；设备令牌失效，已备份文件保留 |
+| GET `/api/directories` | 可选查询 `parent` | `directories[]` 包含所选父目录自身及可见的直属子目录，省略 `parent` 时从机主数据根列起 |
+| POST `/api/directories/mkdir` | `{parentPath?, name}` | `path, directories`；省略父目录时使用机主数据根 |
+| POST `/api/jobs` | `{deviceId, sourceId, nasTargetPath, schedule?}` | `job`；源目录从该设备已授权的 `sourceId` 中选择，目标位于机主数据目录。周期为 `manual / 15m / 1h / 6h / 24h`，默认 `6h` |
+| POST `/api/jobs/action` | `{jobId, action}`；支持 `pause / resume / trigger / full_verify / delete` | 除删除返回 `deletedJobId` 外均返回 `job`。手动触发和完整校验写入 `pendingCommand`，由伴侣接收并确认。删除任务保留备份文件 |
+| GET、POST `/api/select-folder` | 无 | 固定返回 403 `NAS_SELECT_FOLDER_FORBIDDEN` 和 `deviceScope: "nas"`。Windows 源目录在伴侣上选择 |
+
+`job.id` 是后续操作的 `jobId`。工作台可展示 `deviceId, sourceId, sourcePath, nasTargetPath, phase, status, percent, transferredBytesText, reportSummary, lastSyncAt`。`lastSyncAt` 是显示文本；配对到期时间 `expiresAt`、设备最近心跳 `lastSeenAt`、心跳响应 `serverTime` 和传输会话 `createdAt` 均为 Unix 秒。本机暂停看 `localPaused`，设备授权看 `deviceRevoked`。服务端以 `serverConfirmedCompleted` 表示提交完成，传输达到 100% 仍可能处于 `confirming`。
+
+## 伴侣配对、轮询和上传
+
+下列接口均返回 HTTP 200 成功 JSON。除兑换外都校验设备令牌；任务和传输会话还校验设备归属。`plan / chunk / commit` 在管理通道也接受已认证的插件会话和 CSRF。
+
+| 方法与路径 | 输入 | 结果 |
+| --- | --- | --- |
+| POST `/api/companion/exchange` | `{pairCode, deviceName, clientVersion?, protocolVersion?, authorizedSources?}`，当前协议版本为整数 1 | `deviceId, deviceToken, deviceName, protocolVersion, ownerId, pollIntervalSec`。服务器仅持久化设备令牌摘要 |
+| POST `/api/companion/heartbeat` | `{deviceName?, clientVersion?, authorizedSources?}` | `serverTime, deviceId, pollIntervalSec, jobs`。`jobs` 返回本设备的任务。省略 `authorizedSources` 时保留原授权，传入列表时更新目录授权快照，空列表清空快照。每个授权目录含 `sourceId, displayName, displayPath, available, revoked, updatedAt` |
+| GET `/api/companion/jobs` | 无 | `deviceId, jobs[]`，只包含本设备所属任务 |
+| GET `/api/jobs/session` | 查询 `jobId` | `session` 为 null 或可续传会话，含 `sessionId, jobId, baseGeneration, mode, runId, commitStarted, uploadPaths, uploadedOffsets, targetManifest, totalBytes, createdAt`。偏移单位为字节 |
+| POST `/api/jobs/plan` | `{jobId, files, mode?, runId?}`；每项为 `{relPath, size, sha256}`，大小为非负字节数，摘要为 SHA-256 十六进制。每批最多 10,000 项，JSON 请求体上限 10 MiB | `sessionId, mode, runId, uploadPaths, unchangedPaths, deletedPaths, totalUploadBytes, job` |
+| POST `/api/jobs/chunk` | `{jobId, sessionId, relPath, offset, dataBase64, chunkSha256?, fileSha256?}`；`offset` 为字节偏移，当前 Windows 伴侣默认读取 4 MiB 分片，单片解码后服务端最多接受 8 MiB | `relPath, nextOffset, idempotentReplay, job`。已接收且内容一致的重复片段可返回现有偏移。发生偏移冲突时重新查询会话 |
+| POST `/api/jobs/commit` | `{jobId, sessionId, excludeRelPaths?}`，可选数组列出本次跳过的相对路径 | 校验清单、已上传长度与摘要，提交到 NAS 目标目录后返回 `manifestGeneration, job`；重复提交已完成会话可返回 `idempotentReplay: true` |
+| POST `/api/companion/job-state` | `{jobId, phase, localPaused?, percent?, transferredBytesText?, lastSyncAt?, commandAck?, reportSummary?, runId?}` | `job`；`commandAck` 用 `id, status` 回应之前的命令。上报完成不能代替服务器提交 |
+
+`plan.mode` 默认为 `full`，按完整清单计算增、改、缺失项，已有备份中确认删除的项在 NAS 端按 `.del` 归档规则保留。当前 Windows 伴侣显式使用 `batch`，默认每批最多 1,000 个文件，只处理本批文件，未列出的文件不进入删除计划。伴侣断线后以服务端会话和偏移恢复，任务报告用 `runId` 关联本轮。常见阶段包括 `scanning, hashing, planning, transferring, retrying, resuming, confirming, completed, completed_with_warnings, paused, failed`，等待执行时为 `queued`。命令回执的 `status` 支持 `acknowledged / running / completed / rejected`，更新已有命令时须匹配其 ID。
+
+## 错误与验证
+
+| 错误码 | 客户端处理 |
+| --- | --- |
+| `INVALID_PAIRING_CODE / PAIRING_CODE_USED / PAIRING_CODE_EXPIRED`、`LAN_TLS_CERT_UNAVAILABLE` | 检查 NAS HTTPS 入口并重新生成配对串。429 `PAIRING_RATE_LIMITED / COMPANION_RATE_LIMITED` 按 `retryAfterSec` 等待 |
+| `INVALID_COMPANION_TOKEN / DEVICE_REVOKED / DEVICE_JOB_FORBIDDEN` | 核对配对设备、任务归属和授权；设备撤销后需重新配对 |
+| `SOURCE_NOT_AUTHORIZED / TARGET_PATH_CONFLICT / DATA_POOL_NOT_READY` | 复核伴侣源目录授权、NAS 目标目录是否与其他任务重叠，以及数据池实际挂载状态 |
+| `OFFSET_MISMATCH / SESSION_NOT_FOUND / STALE_BACKUP_SESSION / INCOMPLETE_UPLOAD / CHUNK_CHECKSUM_MISMATCH / CHECKSUM_MISMATCH / COMMIT_REQUIRED` | 查询当前任务、会话与偏移，按需重新制定计划或重传缺失的数据，再提交并确认结果 |
+
+NAS 路由和传输见 [pcbackup_service.py](../hub/services/pcbackup_service.py)，客户端 TLS 与 HTTP 请求见 [tls_client.py](../companion/pcbackup/tls_client.py)。配对步骤与包签名见[伴侣指南](PCBACKUP_COMPANION.md)，断点续传与 Windows、SMB 读回实测见[验收基线](VALIDATION.md)。

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import socket
+import tempfile
+import threading
 import urllib.error
 import urllib.request
+from functools import cache
 from pathlib import Path
+from socketserver import BaseServer
 from typing import Any
 from urllib.request import HTTPHandler, Request
 
@@ -15,6 +20,25 @@ from hub.manifest import validate_manifest
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def start_test_server(server: BaseServer) -> None:
+    # shutdown() waits for the serve_forever poll, which defaults to half a second.
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+
+@cache
+def full_catalog_fixture() -> tuple[Path, Path, Path]:
+    """Build the read-only offline catalog once per test process. Copy it before tampering."""
+    from scripts.build_catalog import build_catalog
+
+    temp = tempfile.TemporaryDirectory()
+    atexit.register(temp.cleanup)
+    base = Path(temp.name)
+    catalog = base / "catalog"
+    signing_key = base / "keys" / "signing.pem"
+    build_catalog(catalog, signing_key, create_key=True, allow_missing_rclone=True, allow_missing_mibee_nvr=True)
+    return catalog, catalog / "repository-public.pem", signing_key
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -103,12 +127,18 @@ def build_sample_catalog(
     version: str = "0.1.0",
     numeric_id: int = 12001,
     port: int = 19001,
-) -> tuple[Path, Path]:
-    """Build a standalone signed catalog containing a minimal demo bundle."""
-    key_path = work_dir / "keys" / "test-signing.pem"
+    *,
+    signing_key: Path | None = None,
+    first_party_socket_bridge: bool = False,
+) -> tuple[Path, Path, str]:
+    """Return a signed single-plugin catalog, an external trust anchor, and its fingerprint."""
+    key_path = signing_key or work_dir / "keys" / "test-signing.pem"
     catalog_dir = work_dir / "catalog"
-    pub_key = catalog_dir / "repository-public.pem"
-    ensure_signing_key(key_path, pub_key, create=True)
+    pub_key = work_dir / "keys" / "public.pem"
+    fingerprint = ensure_signing_key(key_path, pub_key, create=True)
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+    (catalog_dir / "repository-public.pem").write_bytes(pub_key.read_bytes())
+    (catalog_dir / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
 
     src_bundle = work_dir / f"src-{plugin_id}-{version}"
     (src_bundle / "runtime").mkdir(parents=True, exist_ok=True)
@@ -136,6 +166,8 @@ def build_sample_catalog(
         "healthPath": "/healthz",
         "registry": {"icon": f"/icon/{plugin_id}.icon", "frontend": {"title": "示例插件", "type": "url", "sortid": numeric_id}, "info": {"tags": ["tool"], "publisher": "community"}},
     }
+    if first_party_socket_bridge:
+        manifest["firstPartySocketBridge"] = True
     validate_manifest(manifest)
     (src_bundle / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -154,9 +186,29 @@ def build_sample_catalog(
         "schemaVersion": 1,
         "name": "测试插件目录",
         "generatedAt": 1762420000,
-        "packages": [{"id": plugin_id, "name": "示例插件", "version": version, "summary": "离线隔离验证包", "bundle": bundle_rel, "signature": sig_rel, "sha256": sha256_digest(bundle_file), "icon": icon_rel, "channel": "stable"}],
+        "packages": [{
+            "id": plugin_id, "name": "示例插件", "version": version, "summary": "离线隔离验证包",
+            "category": "files", "navigation": {"entryPath": f"/plugin/u10001/{plugin_id}/index.html#/"},
+            "bundle": bundle_rel, "signature": sig_rel, "sha256": sha256_digest(bundle_file),
+            "icon": icon_rel, "channel": "stable",
+        }],
     }
+    if first_party_socket_bridge:
+        catalog["packages"][0]["firstPartySocketBridge"] = True
     catalog_path = catalog_dir / "catalog.json"
     catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sign_detached(catalog_path, key_path, catalog_dir / "catalog.json.sig")
-    return catalog_dir, pub_key
+    checksums = "".join(
+        f"{sha256_digest(p)}  {p.relative_to(catalog_dir).as_posix()}\n"
+        for p in sorted(catalog_dir.rglob("*")) if p.is_file()
+    )
+    (catalog_dir / "SHA256SUMS.txt").write_text(checksums, encoding="ascii")
+    return catalog_dir, pub_key, fingerprint
+
+
+def snapshot_tree(root: Path) -> dict[str, bytes | None]:
+    snap: dict[str, bytes | None] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        snap[rel] = p.read_bytes() if (p.is_file() and not p.is_symlink()) else None
+    return snap

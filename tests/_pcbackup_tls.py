@@ -1,0 +1,156 @@
+"""Signed PC backup NAS fixture for companion source and packaged executable tests."""
+
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+import ssl
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterator
+from unittest import mock
+
+from hub.installer import HubInstaller
+from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
+from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from tests._helpers import REPO_ROOT, build_sample_catalog, start_test_server
+
+
+@contextlib.contextmanager
+def start_live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
+    cat_dir, pub_key, _ = build_sample_catalog(
+        work, "pcbackup", "1.7.0-hub.1", 11004, 9303, first_party_socket_bridge=True,
+    )
+    nas_root = work / "nas"
+    pool_mount = nas_root / "nas" / "pool0"
+    (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+    inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
+    inst.install("pcbackup")
+
+    access = {"user_id": "u10001", "allowed_users": ["u10001"], "proxy_token": "hub-cgi-secret-token-2026"}
+    inst.hub_root.mkdir(parents=True, exist_ok=True)
+    (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
+
+    tls_dir = inst.hub_root / "tls"
+    cert_path, key_path = tls_dir / "lan-cert.pem", tls_dir / "lan-key.pem"
+    ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:127.0.0.1", "DNS:localhost"])
+    ssl_ctx = create_lan_ssl_context(cert_path, key_path)
+    cert_fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))).hexdigest()
+
+    pcb_tok_file = nas_root / "data" / "plugin" / "pcbackup" / "gateway-proxy-token"
+    pcb_tok_file.parent.mkdir(parents=True, exist_ok=True)
+    pcb_tok_file.write_text("pcbackup-plugin-proxy-token-2026\n", encoding="utf-8")
+
+    backend = PcBackupBackend(state_dir=work / "pcb-state", pool_mount=pool_mount, owner_id="u10001")
+    use_unix = os.name == "posix"
+    address = work / "pcbackup.sock" if use_unix else ("127.0.0.1", 0)
+    pcb_srv = PcBackupHTTPServer(
+        address, backend=backend, ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001",
+        dev=False, trusted_proxy=True, cgi_proxy_token="pcbackup-plugin-proxy-token-2026",
+        require_account_header=True, lan_tls_cert_path=cert_path,
+    )
+    if use_unix:
+        bridge_patch = mock.patch.dict(
+            "hub.native_entry.MANAGED_APP_BRIDGES",
+            {"pcbackup": ("pcbackup", str(address), ("HTTP_X_PCBACKUP_SESSION", "X-Pcbackup-Session"), "xiaomi_pcbackup_session")},
+        )
+    else:
+        def tcp_bridge(host: str, timeout: float = 60, socket_path: str = "") -> http.client.HTTPConnection:
+            return http.client.HTTPConnection("127.0.0.1", pcb_srv.server_port, timeout=timeout)
+        bridge_patch = mock.patch("hub.native_entry.UnixConnection", side_effect=tcp_bridge)
+
+    password = "companion-test-owner-password"
+    hub_srv = HubWebServer(
+        ("127.0.0.1", 0),
+        installer=inst,
+        dev=False,
+        trusted_proxy=False,
+        cgi_proxy_token="hub-cgi-secret-token-2026",
+        ssl_context=ssl_ctx,
+        lan_tls_cert_path=cert_path,
+    )
+    hub_srv.lan_auth.reset_password(password)
+
+    with bridge_patch:
+        start_test_server(pcb_srv)
+        start_test_server(hub_srv)
+        try:
+            port = hub_srv.server_port
+            hub_base = f"https://127.0.0.1:{port}"
+            client_ctx = ssl.create_default_context()
+            client_ctx.check_hostname = False
+            client_ctx.verify_mode = ssl.CERT_NONE
+            https_open = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=client_ctx)
+            ).open
+
+            def admin_login() -> dict[str, Any]:
+                login_req = urllib.request.Request(
+                    f"{hub_base}/api/auth/login",
+                    data=json.dumps({"userId": "u10001", "password": password}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with https_open(login_req, timeout=5) as rl:
+                    admin_sess = json.loads(rl.read().decode("utf-8"))
+                admin_cookie = f"xiaomi_plugin_hub_session={admin_sess['sessionToken']}"
+                with https_open(
+                    urllib.request.Request(f"{hub_base}/apps/pcbackup/index.html", headers={"Cookie": admin_cookie}),
+                    timeout=5,
+                ) as ri:
+                    html = ri.read().decode("utf-8")
+                    child_cookie = ri.headers["Set-Cookie"].split(";", 1)[0]
+                child_csrf = html.split('name="csrf-token" content="')[1].split('"')[0]
+                return {
+                    "adminCookie": admin_cookie,
+                    "adminCsrf": admin_sess["csrfToken"],
+                    "bothCookies": f"{admin_cookie}; {child_cookie}",
+                    "childCsrf": child_csrf,
+                }
+
+            def admin_post(subpath: str, payload: dict[str, Any], auth: dict[str, Any]) -> dict[str, Any]:
+                req = urllib.request.Request(
+                    f"{hub_base}/apps/pcbackup{subpath}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": auth["bothCookies"],
+                        "X-CSRF-Token": auth["childCsrf"],
+                    },
+                    method="POST",
+                )
+                with https_open(req, timeout=5) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            def admin_logout(auth: dict[str, Any]) -> None:
+                req = urllib.request.Request(
+                    f"{hub_base}/api/auth/logout",
+                    data=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": auth["adminCookie"],
+                        "X-CSRF-Token": auth["adminCsrf"],
+                    },
+                    method="POST",
+                )
+                with https_open(req, timeout=5) as r:
+                    assert r.status == 200
+
+            yield {
+                "hub_base": hub_base,
+                "installer": inst,
+                "access": access,
+                "cert_fp": cert_fp,
+                "backend": backend,
+                "pool_mount": pool_mount,
+                "admin_login": admin_login,
+                "admin_post": admin_post,
+                "admin_logout": admin_logout,
+                "https_open": https_open,
+            }
+        finally:
+            hub_srv.shutdown()
+            hub_srv.server_close()
+            pcb_srv.shutdown()
+            pcb_srv.server_close()

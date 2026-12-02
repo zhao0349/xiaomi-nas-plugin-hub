@@ -294,8 +294,8 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
             onClick={() => void handleNavigateToDirectory(parentDir)}
             data-testid="folder-browser-up-btn"
           >
-            <HyperGlassIcon name="arrow-left" size={14} />
-            <span>↑ 上一级</span>
+            <span aria-hidden="true">↑</span>
+            <span>上一级</span>
           </button>
         ) : null}
       </div>

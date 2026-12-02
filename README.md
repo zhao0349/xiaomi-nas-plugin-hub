@@ -10,17 +10,17 @@
 
 目录包含 9 款插件，各自的数据、配置与后端进程彼此独立。
 
-| 插件 | 主要功能 | 插件 ID |
-| :--- | :--- | :--- |
-| 设备管家 | 系统实时遥测、硬盘 SMART 状态与休眠防唤醒保护、UPS 供电与自动关机策略、Windows 同窗监测 | `devicemanager` |
-| Docker 控制台 | 容器、镜像、Compose 编排、卷与网络管理，以及按需申请的分级宿主授权 | `dockerctl` |
-| qBittorrent | 受管下载容器部署与 BT/磁力下载管理 | `qbittorrent` |
-| Motrix | Motrix 下载管理与网关代理适配 | `motrix` |
-| 115 网盘同步 | 115 网盘文件同步任务管理 | `115sync` |
-| 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` |
-| WebDAV 传输 | 基于官方 `rclone` 的 WebDAV 远程文件传输与备份 | `webdav` |
-| 摄像头录像 | 管理 RTSP 摄像头和录像目录，查看直播、按日期回放和下载录像。RP05 真机验收待完成。见[接口与验收范围](docs/NVR_API_CONTRACT.md) | `nvr` |
-| PC 增量备份 | 搭配独立 Windows 绿色便携伴侣，纯出站单向增量备份本机文件夹到 NAS（见[伴侣指南](docs/PCBACKUP_COMPANION.md)） | `pcbackup` |
+| 插件 | 主要功能 | 插件 ID | 后端与 API |
+| :--- | :--- | :--- | :--- |
+| 设备管家 | 系统实时遥测、硬盘 SMART 状态与休眠防唤醒保护、UPS 供电与自动关机策略、Windows 同窗监测 | `devicemanager` | [遥测与 UPS](docs/DEVICEMANAGER_API_CONTRACT.md) |
+| Docker 控制台 | 容器、镜像、Compose 编排、卷与网络管理，以及按需申请的分级宿主授权 | `dockerctl` | [容器管理与后台任务](docs/DOCKERCTL_API_CONTRACT.md) |
+| qBittorrent | 受管下载容器部署与 BT/磁力下载管理 | `qbittorrent` | [BT 任务与下载引擎](docs/QBITTORRENT_API_CONTRACT.md) |
+| Motrix | Motrix 下载管理与网关代理适配 | `motrix` | [直链、磁力链与下载引擎](docs/MOTRIX_API_CONTRACT.md) |
+| 115 网盘同步 | 115 网盘文件同步任务管理 | `115sync` | [115 授权与同步](docs/115SYNC_API_CONTRACT.md) |
+| 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` | [阿里云盘授权与同步](docs/ALIYUNDRIVESYNC_API_CONTRACT.md) |
+| WebDAV 传输 | 基于官方 `rclone` 的 WebDAV 远程文件传输与备份 | `webdav` | [连接与传输任务](docs/WEBDAV_API_CONTRACT.md) |
+| 摄像头录像 | 管理 RTSP 摄像头和录像目录，查看直播、按日期回放和下载录像 | `nvr` | [录像、播放与下载](docs/NVR_API_CONTRACT.md) |
+| PC 增量备份 | 搭配独立 Windows 绿色便携伴侣，纯出站单向增量备份本机文件夹到 NAS（见[伴侣指南](docs/PCBACKUP_COMPANION.md)） | `pcbackup` | [设备配对与增量传输](docs/PCBACKUP_API_CONTRACT.md) |
 
 ## 使用前提与共存边界
 
@@ -35,7 +35,7 @@
 - **方式 A：直接下载正式 Release（公开发布后推荐）**
   正式 Release 的安装器内置官方公钥指纹后，从 GitHub Releases 页面下载该版本的发行包与签名 `catalog` 目录即可。当前开发版尚未内置官方指纹。
 - **方式 B：从源码本地构建签名目录（公开发布前或自建使用）**
-  在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）：
+  在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）。包含 NVR 的默认构建还需要 Git 和精确版本 Go **1.26.2**；也可通过 `--mibee-nvr-bin <path>` 使用按[固定源码构建说明](adapters/nvr/patches/README.md)生成并通过 SHA-256 校验的 Linux ARM64 引擎：
 
   ```bash
   python -m pip install Pillow
@@ -43,7 +43,7 @@
   python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
   ```
 
-  默认首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建开发私钥，后续构建复用同一把钥匙。终端会打印公钥指纹 `public-key sha256=...`，也可在 `artifacts/catalog/repository-public.sha256` 查看。如果构建机无法联网下载官方 `rclone`，可加 `--rclone-bin <path>` 指定已核对 SHA-256 的 Linux ARM64 可执行文件。
+  默认首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建开发私钥，后续构建复用同一把钥匙。终端会打印公钥指纹 `public-key sha256=...`，也可在 `artifacts/catalog/repository-public.sha256` 查看。如果构建机无法联网下载官方 `rclone`，可加 `--rclone-bin <path>` 指定已核对 SHA-256 的 Linux ARM64 可执行文件。NVR 默认编译固定 MiBee 源码与仓内补丁；`NVR_GO_BINARY` 可指定 Go 1.26.2 的路径，官方未修改的 MiBee 发行二进制不符合当前 NVR 包的摘要。
 
 ### 2. 上传到 NAS 并执行预检
 
@@ -116,7 +116,7 @@ sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalo
 ```text
 .
 ├── hub/                # Hub 核心底座：安装器、签名校验、部署维护、网关与各插件服务端
-├── adapters/           # 核心适配（hub-store / hub-restore）及 8 款插件打包配置（spec/service/conf/ui）
+├── adapters/           # 底座适配及第一方插件打包配置（spec/service/conf/ui）
 ├── frontend/           # React + TypeScript + Vite 前端源码（插件市场与各插件工作台）
 ├── companion/          # 独立桌面伴侣客户端源码（companion/pcbackup/ Windows 增量备份伴侣）
 ├── assets/             # 原创矢量图标源（SVG）
@@ -137,4 +137,4 @@ sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalo
 - **[lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin)**（作者：[lvmaple](https://github.com/lvmaple)）：开源分享了 `sysmon`、`dockerctl`、`pcbackup`、`motrix` 等实用插件，为本项目在系统监控、容器管理、备份下载以及插件部署与持久化设计上提供了重要启发；同时也感谢作者在授权边界与致谢方式上的坦诚沟通。
 - **[nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market)**（作者：[nijez](https://github.com/nijez)）：分享了小米 NAS 社区插件市场的先行探索，为本项目在插件目录结构、`bundle-v1` 清单格式及安装流程设计上提供了宝贵参考。
 
-早期原型阶段曾通过适配器打包配置引用上述仓库的部分脚本与界面文件；随着架构演进，目前的插件市场与八款第一方插件前后端均已在本仓独立实现，当前源码树与发行包不再直接包含上述仓库的源码。随包分发的 `rclone` 程序以及 qBittorrent、Motrix 应用图标均取自各自官方项目，完整素材来源、历史参考记录与许可说明见 [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)。
+参考仓库的版本、随包程序与图标来源及许可说明见[上游与许可说明](docs/UPSTREAMS.md)。

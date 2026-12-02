@@ -1,0 +1,9 @@
+.nvr-time-zone { min-width: 0; }
+.nvr-zone-anchor { position: relative; min-width: 0; }
+.nvr-zone-trigger { width: 100%; justify-content: space-between; text-align: start; overflow-wrap: anywhere; }
+.nvr-zone-trigger svg { flex: none; }
+.nvr-zone-anchor .nvr-zone-picker { box-sizing: border-box; min-width: 0; gap: 6px; }
+.nvr-zone-picker .hg-text-input { flex: none; box-sizing: border-box; width: 100%; }
+.nvr-zone-list { position: relative; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.nvr-zone-list .hg-picker-option { width: 100%; min-height: 36px; padding-inline: 10px; text-align: start; }
+.nvr-zone-offset { margin-inline-start: auto; color: var(--text-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; }

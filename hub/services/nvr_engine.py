@@ -1,4 +1,4 @@
-"""Owner-scoped MiBeeNvr v0.15.0 supervisor and explicit RTSP camera inputs."""
+"""Owner-scoped MiBeeNvr supervisor and explicit RTSP camera inputs."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import contextlib
 import copy
 from datetime import datetime, timezone
 from fractions import Fraction
+from functools import lru_cache
 import http.client
 import ipaddress
 import json
+import re
 import os
 from pathlib import Path
 import secrets
@@ -19,11 +21,13 @@ import subprocess
 import threading
 import time
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from hub.security import (
     DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json,
     ensure_private_dir, read_private_json, resolve_data_owner_identity,
 )
+from .nvr_recording_rules import changed_rules, native_schedule
 
 
 ENGINE_HOST = "127.0.0.1"
@@ -33,8 +37,82 @@ PROTOCOLS = "pipe,rtsp,rtp,tcp,udp,tls,crypto"
 CODECS = {"h264": "h264", "hevc": "h265"}
 
 
+STORAGE_CACHE_SECONDS = 30
+LIVE_CACHE_SECONDS = 2
+
+
+@lru_cache(maxsize=1)
+def _selectable_time_zones():
+    return frozenset((available_timezones() - {"localtime", "posixrules", "Factory"}) | {"UTC"})
+
+
+def _device_time_zone():
+    candidates = [os.environ.get("TZ", "").lstrip(":")]
+    for path in ("/etc/timezone", "/etc/TZ"):
+        with contextlib.suppress(OSError):
+            candidates.append(Path(path).read_text().strip())
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        candidates.append(str(Path("/etc/localtime").resolve()).split("/zoneinfo/", 1)[1])
+    for name in candidates:
+        if name:
+            try:
+                ZoneInfo(name)
+                return name
+            except (ZoneInfoNotFoundError, ValueError):
+                pass
+    # OpenWrt can configure libc with a POSIX constant-offset string (CST-8)
+    # without an IANA symlink. Etc/GMT uses that same reversed sign convention.
+    for name in candidates:
+        offset = re.fullmatch(r"(?:[A-Za-z]{3,}|<[^>]+>)([+-]?)(\d{1,2})(?::00(?::00)?)?", name)
+        if offset and int(offset[2]) <= 14:
+            hours = int(offset[2]) * (-1 if offset[1] == "-" else 1)
+            return "UTC" if hours == 0 else f"Etc/GMT{hours:+d}"
+    # A copied /etc/localtime still tells libc the correct local offset. Avoid
+    # silently turning this NAS's +08:00 wall clock into UTC in that case.
+    offset = datetime.now().astimezone().utcoffset()
+    if offset is not None and offset.total_seconds() % 3600 == 0:
+        hours = -int(offset.total_seconds() / 3600)
+        if abs(hours) <= 14:
+            return "UTC" if hours == 0 else f"Etc/GMT{hours:+d}"
+    return "UTC"
+
+
+def _archive_component(channel, name):
+    # Channel prefix disambiguates cameras and Windows reserved basenames.
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name).strip(" .") or "摄像头"
+    clean = clean[:48].rstrip(" .") or "摄像头"
+    return f"{channel:02d}-{clean}"
+
+
+def _archive_defaults(config):
+    if not config.get("deviceTimeZone"):
+        config["deviceTimeZone"] = _device_time_zone()
+    config.setdefault("segmentSeconds", 30)
+    config.setdefault("nextArchiveChannel", 1)
+    for row in config["cameras"].values():
+        if not row.get("archiveChannel"):
+            row["archiveChannel"] = config["nextArchiveChannel"]
+        config["nextArchiveChannel"] = max(config["nextArchiveChannel"], row["archiveChannel"] + 1)
+        directory = _archive_component(row["archiveChannel"], row["name"])
+        directories = row.setdefault("archiveDirectories", [row["id"]])
+        if directory not in directories:
+            directories.append(directory)
+        row["archiveDirectory"] = directory
+
+
 def _invalid(message):
     return SecurityBoundaryError("INVALID_INPUT", message, 400)
+
+
+def _camera_activity(live):
+    online = live.get("status") == "recording"
+    recording = online and live.get("is_recording") is True
+    return {"online": online, "recording": recording,
+            "motionListening": online and not recording and live.get("motion_listening") is True}
+
+
+def _motion_setting(row):
+    return row.get("motionSensitivity", "medium") if row.get("recordingMode") == "motion" else ""
 
 
 def _text(value, limit):
@@ -213,6 +291,23 @@ class ManagedNvrEngine:
             "recordingDir": "", "knownLibraries": [], "retentionDays": 30, "diskThresholdPercent": 85,
             "desiredRunning": False, "cameras": {},
         })
+        original = copy.deepcopy(self.config)
+        _archive_defaults(self.config)
+        if self.config != original:
+            atomic_write_private_json(self.config_file, self.config)
+        self.engine_version = "v0.15.0"
+        try:
+            capability = json.loads(self.binary.with_name("mibee-nvr.capabilities.json").read_text())
+            self.archive_layout_available = capability.get("humanArchive") == 1
+            if self.archive_layout_available:
+                self.engine_version = capability.get("version", self.engine_version)
+        except (OSError, ValueError, AttributeError):
+            self.archive_layout_available = False
+        self._storage_lock = threading.Lock()
+        self._storage_cache = None
+        self._live_lock = threading.Lock()
+        self._live_cache = None
+        self._metrics_lock = threading.Lock()
         self.secrets = read_private_json(self.secrets_file)
         if self.secrets is None:
             self.secrets = {"key": "mbv_" + secrets.token_hex(24), "password": secrets.token_urlsafe(32),
@@ -232,12 +327,17 @@ class ManagedNvrEngine:
     def api_headers(self):
         return {"Authorization": "Bearer " + self.secrets["key"]}
 
-    def api_json(self, path):
+    def api_json(self, path, *, update=None):
         if not path.startswith("/api/") or "\r" in path or "\n" in path:
             raise _invalid("无效的引擎 API 路径")
         conn = http.client.HTTPConnection(ENGINE_HOST, ENGINE_PORT, timeout=3)
         try:
-            conn.request("GET", path, headers=self.api_headers())
+            headers = self.api_headers()
+            if update is None:
+                conn.request("GET", path, headers=headers)
+            else:
+                headers["Content-Type"] = "application/json"
+                conn.request("PUT", path, body=json.dumps(update).encode(), headers=headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise SecurityBoundaryError("ENGINE_API_FAILED", f"引擎返回 HTTP {response.status}", 502)
@@ -262,16 +362,29 @@ class ManagedNvrEngine:
         streams = self._streams(row)
         result = {key: copy.deepcopy(row[key]) for key in
                   ("id", "name", "enabled", "recordingEnabled", "audioEnabled", "probed")}
+        result.update(archiveChannel=row.get("archiveChannel"),
+                      archiveDirectory=row.get("archiveDirectory"),
+                      archiveLayoutAvailable=self.archive_layout_available,
+                      recordingMode=row.get("recordingMode", "continuous"),
+                      motionSensitivity=row.get("motionSensitivity", "medium"),
+                      recordingRules=copy.deepcopy(row.get("recordingRules", [])))
         for key in ("main", "sub"):
             result[key + "UrlMasked"] = _masked(streams[key])
             result["has" + key.title() + "Credentials"] = bool(streams[key].get("username"))
-        result["online"] = live.get("status") == "recording"
-        result["recording"] = result["online"] and live.get("is_recording") is True
+        result.update(_camera_activity(live))
         return result
 
     def camera(self, camera_id):
         with self.lock:
             return self._public_camera(self._row(camera_id), {})
+
+    def _with_live_activity(self, camera):
+        with self.lock:
+            pid = self.process.pid if self.process is not None and self._alive() else None
+        if pid is not None:
+            live, _ = self._live_summary(pid)
+            camera.update(_camera_activity(live.get(camera["id"], {})))
+        return camera
 
     def rtsp_input(self, camera_id, quality):
         with self.lock:
@@ -281,14 +394,25 @@ class ManagedNvrEngine:
                 raise SecurityBoundaryError("STREAM_UNAVAILABLE", "摄像头或所选码流不可用", 404)
             return _concat_input(stream)
 
+    @property
+    def device_time_zone(self):
+        with self.lock:
+            return self.config["deviceTimeZone"]
+
+    def recording_directories(self, camera_id):
+        with self.lock:
+            row = self._row(camera_id)
+            return tuple(row.get("archiveDirectories", [camera_id]))
+
     def recording_root(self):
         with self.lock:
-            if not self.config["recordingDir"]:
-                raise SecurityBoundaryError("STORAGE_NOT_CONFIGURED", "请先选择专用录像目录", 409)
-            logical, root = self.sandbox.require_existing_host_dir(self.config["recordingDir"])
-            if logical == self.sandbox.default_logical_root:
-                raise _invalid("不能将机主数据根目录用作录像库")
-            return root
+            library = self.config["recordingDir"]
+        if not library:
+            raise SecurityBoundaryError("STORAGE_NOT_CONFIGURED", "请先选择专用录像目录", 409)
+        logical, root = self.sandbox.require_existing_host_dir(library)
+        if logical == self.sandbox.default_logical_root:
+            raise _invalid("不能将机主数据根目录用作录像库")
+        return root
 
     @property
     def database_path(self):
@@ -296,7 +420,18 @@ class ManagedNvrEngine:
         with self.lock:
             library = self.config["recordingDir"]
             index = self.config["knownLibraries"].index(library) if library else 0
-            return self.state_dir / (f"nvr-library-{index + 1}.db" if index else "nvr.db")
+            return self._library_database(index)
+
+    def _library_database(self, index):
+        return self.state_dir / (f"nvr-library-{index + 1}.db" if index else "nvr.db")
+
+    def recording_indexes(self):
+        with self.lock:
+            return [(library, self._library_database(index))
+                    for index, library in enumerate(self.config["knownLibraries"])]
+
+    def storage_time_zones(self):
+        return {"timeZones": sorted(_selectable_time_zones() | {self.device_time_zone})}
 
     def running(self):
         with self.lock:
@@ -352,8 +487,15 @@ class ManagedNvrEngine:
                 "sub_stream_url": _connect_url(streams["sub"], userinfo=True) if streams["sub"] else "",
                 "audio_enabled": row["audioEnabled"], "audio_in_recordings": row["audioEnabled"],
                 "recording_enabled": row["recordingEnabled"], "recording_mode": "continuous",
+                "hub_motion_sensitivity": _motion_setting(row),
+                **({"recording_schedule": native_schedule(row["recordingRules"])} if row.get("recordingRules") else {}),
+                "segment_duration": f"{self.config['segmentSeconds']}s",
+                **({"archive_directory": row["archiveDirectory"],
+                    "archive_directories": row["archiveDirectories"],
+                    "wall_clock_segments": True} if self.archive_layout_available else {}),
             })
         return {
+            "timezone": self.config["deviceTimeZone"],
             "server": {"listen": f"{ENGINE_HOST}:{ENGINE_PORT}", "rtsp": {"enabled": False},
                        "discovery": {"mdns": {"enabled": False}, "udp": {"enabled": False}}},
             "storage": {"root_dir": str(root), "db_path": str(self.child_state / self.database_path.name)},
@@ -394,12 +536,19 @@ class ManagedNvrEngine:
             os.chown(self.state_dir, uid, gid, follow_symlinks=False)
             os.chown(self.yaml_file, uid, gid, follow_symlinks=False)
             kwargs.update(user=uid, group=gid, extra_groups=groups, umask=0o007)
+        environment = {"HOME": str(self.child_state), "NVR_DATA_DIR": str(self.child_state),
+                       "GOMEMLIMIT": "384MiB", "PATH": "/usr/bin:/bin", "TZ": self.config["deviceTimeZone"]}
+        if self.archive_layout_available:
+            # The marked source build runs behind the Hub's complete frontend.
+            # MiBee requires an explicit opt-in when its own web UI is absent.
+            environment["NVR_ALLOW_EMPTY_UI"] = "1"
+            # Keep the MP4 metadata check without re-decoding a closed recording in the background.
+            environment["NVR_HUB_QUICK_AUDIT_ONLY"] = "1"
         try:
             self.process = subprocess.Popen(
                 [str(self.binary), "-config", str(self.child_state / self.yaml_file.name)], cwd=self.child_state, shell=False,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                env={"HOME": str(self.child_state), "NVR_DATA_DIR": str(self.child_state), "GOMEMLIMIT": "384MiB",
-                     "PATH": "/usr/bin:/bin", "TZ": os.environ.get("TZ", "Asia/Shanghai")},
+                env=environment,
                 **kwargs,
             )
         except OSError as exc:
@@ -458,6 +607,8 @@ class ManagedNvrEngine:
         try:
             atomic_write_private_json(self.config_file, config)
             self.config = config
+            self._storage_cache = None
+            self._live_cache = None
             if restart and not running:
                 self.yaml_file.unlink(missing_ok=True)
                 self.yaml_file.with_suffix(".yaml.last-good").unlink(missing_ok=True)
@@ -474,6 +625,13 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             cfg["retentionDays"] = _int(payload.get("retentionDays"), 1, 3650)
             cfg["diskThresholdPercent"] = _int(payload.get("diskThresholdPercent"), 50, 99)
+            if "segmentSeconds" in payload:
+                cfg["segmentSeconds"] = _int(payload["segmentSeconds"], 30, 600)
+            if "deviceTimeZone" in payload:
+                zone = _text(payload["deviceTimeZone"], 100)
+                if not zone or (zone != cfg["deviceTimeZone"] and zone not in _selectable_time_zones()):
+                    raise _invalid("请选择 NAS 支持的时区")
+                cfg["deviceTimeZone"] = zone
             if logical not in cfg["knownLibraries"]:
                 if any(logical.startswith(old + "/") or old.startswith(logical + "/") for old in cfg["knownLibraries"]):
                     raise _invalid("录像库不能互相嵌套")
@@ -481,8 +639,9 @@ class ManagedNvrEngine:
                     raise SecurityBoundaryError("LIBRARY_NOT_EMPTY", "新录像库须使用专用空目录", 409)
                 cfg["knownLibraries"].append(logical)
             cfg["recordingDir"] = logical
-            self._persist(cfg, restart=True)
-            return {"storage": self._storage()[0]}
+            if cfg != self.config:
+                self._persist(cfg, restart=True)
+        return {"storage": self._storage()[0]}
 
     def action(self, action):
         with self.lock:
@@ -501,7 +660,7 @@ class ManagedNvrEngine:
                     raise
             cfg = dict(self.config, desiredRunning=action != "stop")
             self._persist(cfg, restart=False)
-            return {"engine": self.state()["engine"]}
+        return {"engine": self.state()["engine"]}
 
     def _inputs(self, payload, previous, *, probe=False):
         return {key: _stream_fields(payload, key, previous.get(key, {}), probe=probe) for key in ("main", "sub")}
@@ -531,7 +690,7 @@ class ManagedNvrEngine:
         if not name:
             raise _invalid("请输入摄像头名称")
         camera_id = old.get("id") or "cam-" + secrets.token_hex(8)
-        row = dict(old, id=camera_id, name=name)
+        row = dict(copy.deepcopy(old), id=camera_id, name=name)
         for key in ("enabled", "recordingEnabled", "audioEnabled"):
             row[key] = _bool(payload.get(key, old.get(key, True)))
         streams = self._inputs(payload, previous)
@@ -550,9 +709,11 @@ class ManagedNvrEngine:
                 self._write_streams({**self.secrets["streams"], row["streamRef"]: streams})
             cfg = copy.deepcopy(self.config)
             cfg["cameras"][camera_id] = row
+            _archive_defaults(cfg)
             self._persist(cfg, restart=True)
             self._prune_streams()
-            return {"camera": self.camera(camera_id)}
+            camera = self._public_camera(row, {})
+        return {"camera": self._with_live_activity(camera)}
 
     def reprobe_camera(self, camera_id):
         with self.lock:
@@ -571,20 +732,65 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             cfg["cameras"][camera_id] = row
             self._persist(cfg, restart=changed)
-            return {"camera": self.camera(camera_id)}
+            camera = self._public_camera(row, {})
+        return {"camera": self._with_live_activity(camera)}
+
+    def change_recording_rule(self, payload, *, delete=False):
+        with self.lock:
+            row = self._row(payload.get("cameraId"))
+            previous = row.get("recordingRules", [])
+            updated = changed_rules(previous, payload, delete)
+            cfg = copy.deepcopy(self.config)
+            cfg["cameras"][row["id"]]["recordingRules"] = updated
+            self._persist_camera_update(row, cfg, {"recording_schedule": native_schedule(previous)},
+                                        {"recording_schedule": native_schedule(updated)})
+            camera = self._public_camera(cfg["cameras"][row["id"]], {})
+        return {"camera": self._with_live_activity(camera)}
+
+    def set_recording_mode(self, payload):
+        mode, sensitivity = payload.get("recordingMode"), payload.get("motionSensitivity")
+        if mode not in ("continuous", "motion") or sensitivity not in ("low", "medium", "high"):
+            raise _invalid("请选择有效的录像模式和灵敏度")
+        with self.lock:
+            row = self._row(payload.get("cameraId"))
+            cfg = copy.deepcopy(self.config)
+            selected = cfg["cameras"][row["id"]]
+            selected.update(recordingMode=mode, motionSensitivity=sensitivity)
+            self._persist_camera_update(row, cfg, {"hub_motion_sensitivity": _motion_setting(row)},
+                                        {"hub_motion_sensitivity": _motion_setting(selected)})
+            camera = self._public_camera(selected, {})
+        return {"camera": self._with_live_activity(camera)}
+
+    def _persist_camera_update(self, row, cfg, previous, updated):
+        apply_live = previous != updated and self._alive() and row["enabled"] and row.get("encoding")
+        path = "/api/cameras/" + quote(row["id"], safe="")
+        if apply_live:
+            self.api_json(path, update=updated)
+        try:
+            self._persist(cfg, restart=False)
+        except OSError:
+            if apply_live:
+                self.api_json(path, update=previous)
+            raise
 
     def toggle_camera(self, payload):
         with self.lock:
-            row = dict(self._row(payload.get("id")))
+            old = self._row(payload.get("id"))
+            row = dict(old)
             if not {"recordingEnabled", "audioEnabled"}.intersection(payload):
                 raise _invalid("请选择需要更改的开关")
-            for key in ("recordingEnabled", "audioEnabled"):
+            previous, updated = {}, {}
+            for key, fields in (("recordingEnabled", ("recording_enabled",)),
+                                ("audioEnabled", ("audio_enabled", "audio_in_recordings"))):
                 if key in payload:
                     row[key] = _bool(payload[key])
+                    previous.update(dict.fromkeys(fields, old[key]))
+                    updated.update(dict.fromkeys(fields, row[key]))
             cfg = copy.deepcopy(self.config)
             cfg["cameras"][row["id"]] = row
-            self._persist(cfg, restart=True)
-            return {"camera": self.camera(row["id"])}
+            self._persist_camera_update(old, cfg, previous, updated)
+            camera = self._public_camera(row, {})
+        return {"camera": self._with_live_activity(camera), "audioChanged": row["audioEnabled"] != old["audioEnabled"]}
 
     def delete_camera(self, payload):
         with self.lock:
@@ -598,26 +804,68 @@ class ManagedNvrEngine:
             return {"id": row["id"]}
 
     def _storage(self):
-        ready = self.sandbox.is_pool_ready() and self.sandbox.data_root.is_dir()
-        space = shutil.disk_usage(self.sandbox.data_root) if ready else None
-        db = self.database_path
-        count, size = (0, 0) if not db.exists() else (None, None)
-        if ready and db.is_file() and self.config["recordingDir"]:
-            try:
-                prefix = str(self.recording_root()) + os.sep
-                with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
-                    count, size = conn.execute(
-                        "SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM recordings "
-                        "WHERE ended_at IS NOT NULL AND substr(file_path,1,?)=?",
-                        (len(prefix), prefix),
-                    ).fetchone()
-            except (sqlite3.Error, SecurityBoundaryError, OSError):
-                pass
-        return {"recordingDir": self.config["recordingDir"], "poolRoot": self.sandbox.default_logical_root,
-                "poolReady": ready, "poolTotalBytes": space.total if space else None,
-                "poolFreeBytes": space.free if space else None, "recordingsBytes": size,
-                "retentionDays": self.config["retentionDays"], "diskThresholdPercent": self.config["diskThresholdPercent"],
-                "diskThresholdNotice": "录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。"}, count
+        with self.lock:
+            cfg = copy.deepcopy(self.config)
+            db = self.database_path
+        key = (cfg["recordingDir"], cfg["retentionDays"], cfg["diskThresholdPercent"],
+               cfg["deviceTimeZone"], cfg["segmentSeconds"])
+        cached = self._storage_cache
+        if cached and cached[0] == key and time.monotonic() - cached[1] < STORAGE_CACHE_SECONDS:
+            return copy.deepcopy(cached[2])
+        # A concurrent refresh never holds the engine lock. Reuse a prior
+        # snapshot while it refreshes; only the first cold request must wait.
+        if cached and cached[0] == key and not self._storage_lock.acquire(blocking=False):
+            return copy.deepcopy(cached[2])
+        if not (cached and cached[0] == key):
+            self._storage_lock.acquire()
+        try:
+            cached = self._storage_cache
+            if cached and cached[0] == key and time.monotonic() - cached[1] < STORAGE_CACHE_SECONDS:
+                return copy.deepcopy(cached[2])
+            ready = self.sandbox.is_pool_ready() and self.sandbox.data_root.is_dir()
+            space = None
+            with contextlib.suppress(OSError):
+                space = shutil.disk_usage(self.sandbox.data_root) if ready else None
+            count, size = (0, 0) if not db.exists() else (None, None)
+            if ready and db.is_file() and cfg["recordingDir"]:
+                try:
+                    _, root = self.sandbox.require_existing_host_dir(cfg["recordingDir"])
+                    prefix = str(root) + os.sep
+                    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+                        count, size = conn.execute(
+                            "SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM recordings "
+                            "WHERE format!='hub_untracked' AND ended_at IS NOT NULL AND substr(file_path,1,?)=?",
+                            (len(prefix), prefix),
+                        ).fetchone()
+                except (sqlite3.Error, SecurityBoundaryError, OSError):
+                    pass
+            result = ({"recordingDir": cfg["recordingDir"], "poolRoot": self.sandbox.default_logical_root,
+                       "poolReady": ready, "poolTotalBytes": space.total if space else None,
+                       "poolFreeBytes": space.free if space else None, "recordingsBytes": size,
+                       "retentionDays": cfg["retentionDays"], "diskThresholdPercent": cfg["diskThresholdPercent"],
+                       "deviceTimeZone": cfg["deviceTimeZone"], "segmentSeconds": cfg["segmentSeconds"],
+                       "archiveLayoutAvailable": self.archive_layout_available,
+                       "updatedAt": datetime.now(timezone.utc).isoformat(),
+                       "diskThresholdNotice": "录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。"}, count)
+            self._storage_cache = (key, time.monotonic(), result)
+            return copy.deepcopy(result)
+        finally:
+            self._storage_lock.release()
+
+    def _live_summary(self, pid):
+        with self._live_lock:
+            cached = self._live_cache
+            if cached and cached[0] == pid and time.monotonic() - cached[1] < LIVE_CACHE_SECONDS:
+                return cached[2]
+            result = ({}, False)
+            if pid is not None:
+                try:
+                    summary = self.api_json("/api/cameras?view=summary")
+                    result = ({cam["id"]: cam for cam in (summary or [])}, True)
+                except SecurityBoundaryError:
+                    pass
+            self._live_cache = (pid, time.monotonic(), result)
+            return result
 
     def _metrics(self, pid):
         try:
@@ -638,22 +886,21 @@ class ManagedNvrEngine:
         with self.lock:
             alive = self._alive()
             pid = self.process.pid if alive else None
+            started, last_error = self.started, self.last_error
+            cameras = [self._public_camera(c, {}) for c in self.config["cameras"].values()]
+        # Neither slow upstream HTTP nor SQL/filesystem work can block a
+        # recording_root/camera lookup or configuration snapshot.
+        live, reachable = self._live_summary(pid)
+        with self._metrics_lock:
             rss, cpu = self._metrics(pid) if alive else (None, None)
-            live = {}
-            reachable = False
-            if alive:
-                try:
-                    summary = self.api_json("/api/cameras?view=summary")
-                    live = {cam["id"]: cam for cam in (summary or [])}
-                    reachable = True
-                except SecurityBoundaryError:
-                    pass
-            cameras = [self._public_camera(c, live.get(c["id"], {})) for c in self.config["cameras"].values()]
-            storage, count = self._storage()
-            engine = {"status": ("running" if reachable else "starting") if alive else
-                      ("failed" if self.last_error else "stopped"),
-                      "pid": pid, "uptimeSec": int(time.monotonic() - self.started) if alive else 0,
-                      "version": "v0.15.0", "rssBytes": rss, "cpuPercent": cpu, "lastError": self.last_error,
-                      "poolReady": storage["poolReady"], "storageConfigured": bool(storage["recordingDir"]),
-                      "recordingCount": count, "activeCameraCount": sum(c["online"] for c in cameras)}
-            return {"engine": engine, "storage": storage, "cameras": cameras}
+        storage, count = self._storage()
+        for camera in cameras:
+            camera.update(_camera_activity(live.get(camera["id"], {})))
+        engine = {"status": ("running" if reachable else "starting") if alive else
+                  ("failed" if last_error else "stopped"),
+                  "pid": pid, "uptimeSec": int(time.monotonic() - started) if alive else 0,
+                  "version": self.engine_version, "rssBytes": rss, "cpuPercent": cpu, "lastError": last_error,
+                  "poolReady": storage["poolReady"], "storageConfigured": bool(storage["recordingDir"]),
+                  "recordingCount": count, "activeCameraCount": sum(c["online"] for c in cameras)}
+        return {"engine": engine, "storage": storage, "cameras": cameras,
+                "deviceTimeZone": self.device_time_zone}

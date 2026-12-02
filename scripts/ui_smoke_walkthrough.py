@@ -717,20 +717,47 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
 
             def set_theme(t: str) -> None:
-                cdp.eval_js(f"(()=>{{try{{localStorage.setItem('xiaomi_nas_ui_theme',{json.dumps(t)})}}catch(e){{}}document.documentElement.setAttribute('data-theme',{json.dumps(t)});window.dispatchEvent(new CustomEvent('hg-theme-change',{{detail:{{mode:{json.dumps(t)}}}}}));const mpv=document.getElementById('managedPluginView');if(mpv){{mpv.setAttribute('data-theme',{json.dumps(t)});mpv.shadowRoot?.querySelector('.dm-shell')?.setAttribute('data-theme',{json.dumps(t)});}}}})()")
-                time.sleep(0.18)
+                changed = cdp.eval_js(f"""(() => {{
+                    const mode = {json.dumps(t)};
+                    const host = document.getElementById('managedPluginView');
+                    const shell = host?.shadowRoot?.querySelector('.dm-shell');
+                    const targets = [document.documentElement, host, shell].filter(Boolean);
+                    const changed = targets.some(el => el.getAttribute('data-theme') !== mode);
+                    try {{ localStorage.setItem('xiaomi_nas_ui_theme', mode); }} catch {{}}
+                    targets.forEach(el => el.setAttribute('data-theme', mode));
+                    window.dispatchEvent(new CustomEvent('hg-theme-change', {{detail: {{mode}}}}));
+                    return changed;
+                }})()""")
+                if changed:
+                    time.sleep(0.18)
 
             def wait_u(pred: str, sec: float = 12.0) -> bool:
-                dl = time.time() + sec
-                while time.time() < dl:
+                dl = time.monotonic() + sec
+                while time.monotonic() < dl:
                     if cdp.eval_js(pred): return True
                     time.sleep(0.12)
                 raise TimeoutError(f"Walkthrough timed out waiting for: {pred}")
 
             def nav(url: str, sel: str = ".hg-topbar") -> None:
                 cdp.call("Page.navigate", {"url": url})
-                wait_u(f"document.readyState === 'complete' && Boolean(document.querySelector({json.dumps(sel)}))")
-                time.sleep(0.22)
+                wait_u(f"location.href === {json.dumps(url)} && document.readyState === 'complete' && Boolean(document.querySelector({json.dumps(sel)}))")
+
+            def choose_menu_item(trigger_id: str, item_id: str) -> None:
+                cdp.eval_js(f"document.getElementById({json.dumps(trigger_id)}).click()")
+                item = f"document.getElementById({json.dumps(item_id)})"
+                wait_u(f"Boolean({item}?.getClientRects().length)")
+                cdp.eval_js(f"{item}.click()")
+
+            def picker_fills_viewport(test_id: str) -> bool:
+                selector = json.dumps(f'[data-testid="{test_id}-sheet-backdrop"]')
+                wait_u(f"Boolean(document.querySelector({selector}))", 5.0)
+                return bool(cdp.eval_js(f"""(() => {{
+                    const el = document.querySelector({selector});
+                    if (!el || el.closest('.hg-dm-panel')) return false;
+                    const r = el.getBoundingClientRect();
+                    return Math.abs(r.left) <= 1 && Math.abs(r.top) <= 1
+                        && Math.abs(r.width - innerWidth) <= 1 && Math.abs(r.height - innerHeight) <= 1;
+                }})()"""))
 
             def wait_for_market_icons() -> None:
                 wait_u("""(() => {
@@ -816,8 +843,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             hub_more_menu_ok = bool(hub_menu_btn_geometry_ok and hub_menu_theme_ok and diag_check_ok)
             esc()
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
-            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
-            cdp.eval_js("document.getElementById('hg-uninstall-trigger-dockerctl')?.click()"); time.sleep(0.2)
+            choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-uninstall-trigger-dockerctl")
+            wait_u("Boolean(document.querySelector('[role=dialog]'))")
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()
 
             dm_b.ups.on_battery = False
@@ -889,23 +916,20 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
             wait_for_market_icons()
-            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.12)
-            cdp.eval_js("document.getElementById('changeLanPasswordBtn')?.click()")
+            choose_menu_item("hubMoreMenuBtn", "changeLanPasswordBtn")
             wait_u("Boolean(document.getElementById('new-lan-password'))", 5.0)
             snap("08a_desktop_chromium_lan_reset_light", "desktop_chromium")
             cdp.eval_js("document.querySelector('.hg-lan-auth-card button[type=\"button\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 5.0)
             topbar_left_before = float(cdp.eval_js("document.querySelector('.hg-topbar-inner')?.getBoundingClientRect().left ?? -1"))
-            cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.12)
-            cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
+            choose_menu_item("hubMoreMenuBtn", "diagnosticsBtn")
             wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-preview\"]'))", 5.0)
             modal_blur_and_jitter_ok = bool(cdp.eval_js(f"(()=>{{const bd=document.querySelector('.hg-modal-backdrop');const tb=document.querySelector('.hg-topbar-inner');if(!bd||!tb)return false;const cs=getComputedStyle(bd);const bf=(cs.backdropFilter||cs.webkitBackdropFilter||'');const leftAfter=tb.getBoundingClientRect().left;return bf.includes('blur(') && Math.abs(leftAfter-({topbar_left_before!r}))<=0.5;}})()"))
             esc()
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
 
             # Verify simplified plugin info modal and storage breakdown
-            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
-            cdp.eval_js("document.getElementById('hg-plugin-info-trigger-dockerctl')?.click()")
+            choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-plugin-info-trigger-dockerctl")
             wait_u("Boolean(document.querySelector('[data-testid=\"hg-storage-toggle-dockerctl\"]'))", 5.0)
             plugin_info_pre_ok = bool(cdp.eval_js("""(()=>{const dlg=document.querySelector('[data-testid="hg-plugin-info-modal-dockerctl"]')?.closest('[role="dialog"]');if(!dlg)return false;const txt=dlg.textContent||'';const sub=dlg.querySelector('.hg-storage-sub')?.textContent?.trim()||'';return txt.includes('未固定') && !txt.includes('可通过「···」菜单固定') && sub==='点击查看明细';})()"""))
             cdp.eval_js("document.querySelector('[data-testid=\"hg-storage-toggle-dockerctl\"]')?.click()")
@@ -915,13 +939,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-plugin-info-modal-dockerctl\"]'))", 5.0)
 
             # Verify pin icon placement below plugin icon and toast-only feedback (no top dismissible card)
-            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
-            cdp.eval_js("document.getElementById('hg-projection-toggle-dockerctl')?.click()")
+            choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-projection-toggle-dockerctl")
             wait_u("Boolean(document.querySelector('[data-testid=\"hg-pinned-badge-dockerctl\"]'))", 6.0)
             pinned_ok = bool(cdp.eval_js("""(()=>{const card=document.querySelector('.hg-plugin-card[data-plugin-id="dockerctl"]');const iconWrap=card?.querySelector('.hg-plugin-icon-col .hg-plugin-icon-wrap');const badge=card?.querySelector('[data-testid="hg-pinned-badge-dockerctl"]');const toast=document.getElementById('toastBanner');if(!card||!iconWrap||!badge||!toast)return false;const ir=iconWrap.getBoundingClientRect(),br=badge.getBoundingClientRect();const centered=Math.abs((br.left+br.width/2)-(ir.left+ir.width/2))<=1.5 && br.top>=ir.bottom-1;const hasSvg=Boolean(badge.querySelector('svg'));const noTopCard=!document.querySelector('[data-testid="hub-operation-card-dockerctl"]') && !document.querySelector('[data-testid="hub-operations-strip"]');const toastOk=!toast.hidden && (toast.textContent||'').includes('已固定');return centered && hasSvg && noTopCard && toastOk && !(card.textContent||'').includes('原生入口已固定');})()"""))
             snap("08b_desktop_chromium_hub_pinned_light", "desktop_chromium")
-            cdp.eval_js("document.getElementById('hg-card-menu-trigger-dockerctl')?.click()"); time.sleep(0.15)
-            cdp.eval_js("document.getElementById('hg-projection-toggle-dockerctl')?.click()")
+            choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-projection-toggle-dockerctl")
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-pinned-badge-dockerctl\"]'))", 6.0)
             unpinned_ok = bool(cdp.eval_js("""(()=>{const toast=document.getElementById('toastBanner');const noTopCard=!document.querySelector('[data-testid="hub-operation-card-dockerctl"]') && !document.querySelector('[data-testid="hub-operations-strip"]');return Boolean(toast && !toast.hidden && (toast.textContent||'').includes('已取消') && noTopCard);})()"""))
             pinned_indicator_toast_ok = bool(pinned_ok and unpinned_ok)
@@ -1075,9 +1097,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(app_url("dockerctl"), "[data-testid='docker-tab-images']"); set_theme("light")
             cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-images\"]')?.click()"); time.sleep(0.18)
             cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-trigger\"]')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"docker-image-sort-picker-sheet-backdrop\"]'))", 5.0)
-            time.sleep(0.22)
-            sort_picker_fs_ok = bool(cdp.eval_js("""(()=>{const el=document.querySelector('[data-testid="docker-image-sort-picker-sheet-backdrop"]');if(!el)return false;const r=el.getBoundingClientRect();return Math.abs(r.left)<=1 && Math.abs(r.top)<=1 && Math.abs(r.width-window.innerWidth)<=1 && Math.abs(r.height-window.innerHeight)<=1 && !el.closest('.hg-dm-panel');})()"""))
+            sort_picker_fs_ok = picker_fills_viewport("docker-image-sort-picker")
             snap("13_mobile_chromium_wheel_picker_light", "mobile_chromium")
             cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-sheet-cancel\"]')?.click()")
             wait_u("Boolean(!document.querySelector('[data-testid=\"docker-image-sort-picker-sheet-backdrop\"]'))", 5.0)
@@ -1085,9 +1105,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-containers\"]')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-trigger\"]'))", 5.0)
             cdp.eval_js("document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-trigger\"]')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-sheet-backdrop\"]'))", 5.0)
-            time.sleep(0.22)
-            restart_picker_ok = bool(cdp.eval_js("""(()=>{const bd=document.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-sheet-backdrop"]');const title=document.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-sheet"] .hg-picker-sheet-title');if(!bd||!title)return false;const r=bd.getBoundingClientRect();const tr=title.getBoundingClientRect();return Math.abs(r.left)<=1 && Math.abs(r.top)<=1 && Math.abs(r.width-window.innerWidth)<=1 && Math.abs(r.height-window.innerHeight)<=1 && !bd.closest('.hg-dm-panel') && title.textContent?.trim()==='设置重启策略' && tr.height<=30;})()"""))
+            restart_picker_fullscreen = picker_fills_viewport("docker-restart-picker-jellyfin-hw")
+            restart_picker_ok = restart_picker_fullscreen and bool(cdp.eval_js("""(() => {
+                const title = document.querySelector('[data-testid="docker-restart-picker-jellyfin-hw-sheet"] .hg-picker-sheet-title');
+                return title?.textContent?.trim() === '设置重启策略' && title.getBoundingClientRect().height <= 30;
+            })()"""))
             snap("13a_mobile_chromium_restart_picker_light", "mobile_chromium")
             cdp.eval_js("document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-sheet-cancel\"]')?.click()")
             wait_u("Boolean(!document.querySelector('[data-testid=\"docker-restart-picker-jellyfin-hw-sheet-backdrop\"]'))", 5.0)
@@ -1097,9 +1119,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             snap("14_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full=True)
             pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"pcbackup-wip-banner\"]')?.textContent?.includes('PC 备份测试版') && document.querySelector('[data-testid=\"pcbackup-devices-list\"]')?.textContent?.includes('Studio-PC') && !(document.body.innerText||'').includes('免填') && !(document.body.innerText||'').includes('19303'))"))
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-trigger\"]')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-backdrop\"]'))", 5.0)
-            time.sleep(0.22)
-            pcbackup_picker_fs_ok = bool(cdp.eval_js("""(()=>{const el=document.querySelector('[data-testid="pcbackup-schedule-picker-sheet-backdrop"]');if(!el)return false;const r=el.getBoundingClientRect();return Math.abs(r.left)<=1 && Math.abs(r.top)<=1 && Math.abs(r.width-window.innerWidth)<=1 && Math.abs(r.height-window.innerHeight)<=1 && !el.closest('.hg-dm-panel');})()"""))
+            pcbackup_picker_fs_ok = picker_fills_viewport("pcbackup-schedule-picker")
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-cancel\"]')?.click()")
             wait_u("Boolean(!document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-backdrop\"]'))", 5.0)
             mobile_picker_fullscreen_ok = bool(sort_picker_fs_ok and restart_picker_ok and pcbackup_picker_fs_ok)
@@ -1142,7 +1162,6 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 and nvr_cameras_ok
             )
 
-            set_env(390, 844, 3.0, True, "light")
             nav(app_url("qbittorrent"), "[data-testid='download-managed-engine-panel']"); set_theme("light")
             wait_for_brand_logo()
             snap("14a_mobile_chromium_download_light", "mobile_chromium", full=True)

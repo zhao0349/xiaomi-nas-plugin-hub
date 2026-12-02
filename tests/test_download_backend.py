@@ -36,6 +36,7 @@ from hub.services.download_service import (
     validate_engine_image_ref,
     validate_rfc1918_bridge_cidr,
 )
+from tests._helpers import start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -118,7 +119,7 @@ class DownloadBackendTest(unittest.TestCase):
                 ui_dir.mkdir(parents=True)
                 (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
                 srv = DownloadHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 try:
                     base, get_h, post_h = _bootstrap_http_tokens(srv.server_address[1], provider_id)
                     for bad_uri in (
@@ -310,7 +311,7 @@ class DownloadBackendTest(unittest.TestCase):
                     self._send(404, b"")
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), MockEnginesHandler)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             base_url = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
                 tok_file = root / "op.tok"
@@ -781,7 +782,7 @@ class DownloadBackendTest(unittest.TestCase):
                     ui_dir.mkdir(parents=True)
                     (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
                     srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-                    threading.Thread(target=srv.serve_forever, daemon=True).start()
+                    start_test_server(srv)
                     try:
                         base, get_h, post_h = _bootstrap_http_tokens(srv.server_address[1], "qbittorrent")
                         self.assertTrue(_http_req(f"{base}/api/engine/status", get_h)[1]["managedEngine"]["running"])
@@ -844,7 +845,7 @@ class DownloadBackendTest(unittest.TestCase):
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base, get_h, post_h = _bootstrap_http_tokens(srv.server_address[1], "qbittorrent")
                 with mock.patch.object(

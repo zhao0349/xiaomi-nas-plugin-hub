@@ -1,6 +1,6 @@
 # 发行素材、许可与历史参考记录
 
-各插件的发行包由仓内适配目录生成。WebDAV 和摄像头录像的正式包分别嵌入经过 SHA-256 校验的官方 ARM64 `rclone` 和 `mibee-nvr`。发行素材记录见 [`upstreams.lock.json`](../upstreams.lock.json)，构建与验签方法见 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
+各插件的发行包由仓内适配目录生成。WebDAV 正式包嵌入经过 SHA-256 校验的官方 ARM64 `rclone`；摄像头录像正式包嵌入从固定官方源码与仓内补丁构建、同样固定 SHA-256 的 ARM64 `mibee-nvr`。发行素材记录见 [`upstreams.lock.json`](../upstreams.lock.json)，构建与验签方法见 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
 
 ## 1. 市场与插件图标
 
@@ -37,11 +37,11 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 录像工作台在浏览器中使用 hls.js 和 mpegts.js 播放视频。随安装包提供的[播放器许可及署名](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt)包含两个播放器及其内嵌依赖的声明。版本与摘要见 [package-lock.json](../package-lock.json)。
 
-摄像头录像插件随包提供 MiBee NVR v0.15.0 官方 Linux ARM64 ELF。对应源码提交为 `5a6ed9679648d7f9655ddfea55693def9175ebaf`。引擎以独立进程运行，程序和上游前端资源保持原样。[对应源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
+摄像头录像插件随包提供 MiBee NVR `v0.15.0-hub.7` Linux ARM64 ELF：基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 和仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建。补丁实现原片友好目录与名称、无覆盖发布、墙钟切段和新旧归档恢复。引擎以独立进程提供 API 和录制，插件使用自己的前端；本构建不编译上游 Web 应用，管理器为已标记构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
 
-二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外。运行目录的 `licenses/` 收录原版许可证、例外、上游 NOTICE，以及带官方二进制和对应源码地址的再分发说明。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
+二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外；对 `internal/` 的补丁沿用 AGPL-3.0-only。运行目录的 `licenses/` 收录原版许可证、例外、上游 NOTICE，以及说明修改范围和对应源码地址的再分发声明；`licenses/source/` 随附精确补丁、构建脚本、构建说明和发行 pin。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
 
-构建器默认从固定发行地址获取引擎。`--mibee-nvr-bin <path>` 可使用本地副本，两种方式均校验 [发行清单](../adapters/nvr/spec.json) 中的 SHA-256。离线契约测试可在构建与验签时显式使用 `--allow-missing-mibee-nvr`。正式验签要求包内含有匹配摘要的引擎。
+构建器默认调用[可复现源码构建脚本](../scripts/build_nvr_engine.py)，使用精确 Go 1.26.2、固定官方 commit、补丁摘要和 Go 模块校验和，校验最终 ARM64 摘要后才能打包。`--mibee-nvr-bin <path>` 可传入该构建的本地成品，两种方式均校验[发行清单](../adapters/nvr/spec.json)；旧官方发行二进制仅保留作来源记录，不能替代新引擎。正式验签还检查引擎能力记录和随包源码补丁。离线契约测试可在构建与验签时显式使用 `--allow-missing-mibee-nvr`，不代表完整引擎发行验证。
 
 ## 4. 早期参考仓库及许可核对（2026-11-29 复核）
 
@@ -54,5 +54,3 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 - **关于 `nijez/xiaomi-nas-plugin-market`**：作者尚未为仓库内自编代码明确通用开源许可（见[作者说明](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/THIRD_PARTY_NOTICES.md#L9)），仓内随附组件（`WsgiDAV`、`Cheroot`、`Jinja2`、`Radix Icons` 等）保留各自上游声明；如需直接复制再分发作者自编部分仍须单独取得许可。
 - **关于 `lvmaple/minas_plugin`**：原作者于 2026-11-18 为 `xiaomi-nas-plugin-sysmon/`、`xiaomi-nas-plugin-pcbackup/`、`xiaomi-nas-plugin-dockerctl/` 与 `xiaomi-nas-plugin-motrix/` 发布了《[minas_plugin 非商业许可 1.0](https://github.com/lvmaple/minas_plugin/blob/f36ed18973a6c81f060554901e3499b211ecbfe2/LICENSE)》，允许非商业聚合再分发并无需公开独立管理端源码，但明确排除上述四目录以外的根部署脚本、Docker/仪表盘含标图标及 Motrix 上游构建前端等第三方资产。
-
-> **注**：2026-11-06 阶段对比上述参考仓库早期端口与结构快照的详细记录已留存于 Git 历史中。本项目现行各模块职责、内部端口与当前真机验收状态，请直接查阅 [`ARCHITECTURE.md`](ARCHITECTURE.md)、各 `adapters/*/spec.json` 与 [`VALIDATION.md`](VALIDATION.md)。

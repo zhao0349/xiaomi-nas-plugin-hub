@@ -2,7 +2,7 @@ import type { FrontendHostChannel } from './navigation';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
 
 export type NvrEngineStatus = 'stopped' | 'starting' | 'running' | 'failed';
-export type NvrWorkbenchTab = 'live' | 'playback' | 'cameras' | 'storage';
+export type NvrWorkbenchTab = 'live' | 'playback' | 'recordings' | 'cameras' | 'storage';
 export type NvrLiveAudioMode = 'hls_aac' | 'ws_audio';
 export type NvrLiveTransportMode = 'hls' | 'flv';
 export type NvrQualityMode = 'auto' | 'main' | 'sub';
@@ -32,6 +32,10 @@ export interface NvrStorageState {
   retentionDays: number;
   diskThresholdPercent: number;
   diskThresholdNotice: string;
+  deviceTimeZone?: string;
+  segmentSeconds?: number;
+  archiveLayoutAvailable?: boolean;
+  updatedAt?: string;
 }
 
 export interface NvrStreamProbe {
@@ -53,13 +57,31 @@ export interface NvrCameraProbed {
   error: string | null;
 }
 
+export interface NvrRecordingRule {
+  id: string;
+  name: string;
+  weekdays: number[];
+  start: string;
+  end: string;
+}
+
+export type NvrRecordingMode = 'continuous' | 'motion';
+export type NvrMotionSensitivity = 'low' | 'medium' | 'high';
+
 export interface NvrCameraItem {
   id: string;
   name: string;
   enabled: boolean;
   recordingEnabled: boolean;
+  recordingRules?: NvrRecordingRule[];
+  recordingMode?: NvrRecordingMode;
+  motionSensitivity?: NvrMotionSensitivity;
+  motionListening?: boolean;
   online: boolean;
   recording: boolean;
+  archiveChannel?: number;
+  archiveDirectory?: string;
+  archiveLayoutAvailable?: boolean;
   mainUrlMasked: string;
   subUrlMasked: string;
   hasMainCredentials: boolean;
@@ -83,6 +105,7 @@ export interface NvrCapabilities {
 }
 
 export interface NvrStatePayload {
+  deviceTimeZone?: string | null;
   engine: NvrEngineState;
   storage: NvrStorageState;
   cameras: NvrCameraItem[];
@@ -101,6 +124,8 @@ export interface NvrTimelineSegment {
   audioSampleRate: number | null;
   audioChannels: number | null;
   finalized: boolean;
+  audioKnown?: boolean;
+  displayName?: string;
   playUrl: string;
   aacHlsUrl: string;
   downloadUrl: string;
@@ -117,12 +142,21 @@ export interface NvrTimelinePayload {
   to: string;
   segments: NvrTimelineSegment[];
   gaps: NvrTimelineGap[];
+  coverage?: NvrTimelineGap[];
+  nextCursor?: string | null;
+  hasMore?: boolean;
+  totalRecordings?: number;
+  deviceTimeZone?: string | null;
+  deviceUtcOffsetMinutes?: number;
 }
 
 export interface NvrDaysPayload {
   cameraId: string;
   month: string;
   days: string[];
+  deviceToday?: string;
+  deviceTimeZone?: string | null;
+  deviceUtcOffsetMinutes?: number;
 }
 
 export interface NvrPrepareDownloadResponse {
@@ -132,6 +166,56 @@ export interface NvrPrepareDownloadResponse {
   mtime: number;
   mimeType: string;
   browserDownloadUrl: string;
+}
+
+export interface NvrPlaybackEntry {
+  recordingId: string;
+  startTime: string;
+  endTime: string;
+  mediaStartSec: number;
+  mediaEndSec: number;
+}
+
+export interface NvrPreparation {
+  jobId: string;
+  state: 'queued' | 'running' | 'ready' | 'failed' | 'cancelled';
+  requestedRange?: { from: string; to: string };
+  actualRange?: { from: string; to: string };
+  durationSeconds?: number;
+  mediaUrl?: string;
+  entries?: NvrPlaybackEntry[];
+  gaps?: NvrTimelineGap[];
+  overlaps?: NvrTimelineGap[];
+  download?: NvrPrepareDownloadResponse;
+  error?: { code: string; message: string } | null;
+}
+
+export function wallTimeToPlaybackSeconds(entries: readonly NvrPlaybackEntry[], timeMs: number): number | null {
+  for (const entry of entries) {
+    const start = Date.parse(entry.startTime);
+    const end = Date.parse(entry.endTime);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    if (timeMs < start) return entry.mediaStartSec;
+    if (timeMs < end) {
+      return Math.min(entry.mediaEndSec, entry.mediaStartSec + (timeMs - start) / 1000);
+    }
+  }
+  return null;
+}
+
+export function playbackSecondsToWallTime(entries: readonly NvrPlaybackEntry[], seconds: number): {
+  timeMs: number;
+  recordingId: string;
+} | null {
+  if (!Number.isFinite(seconds)) return null;
+  for (const entry of entries) {
+    if (seconds >= entry.mediaStartSec && seconds < entry.mediaEndSec) {
+      const start = Date.parse(entry.startTime);
+      if (!Number.isFinite(start)) return null;
+      return { timeMs: Math.min(Date.parse(entry.endTime), start + (seconds - entry.mediaStartSec) * 1000), recordingId: entry.recordingId };
+    }
+  }
+  return null;
 }
 
 export interface NvrMediaSessionState {
@@ -677,12 +761,56 @@ export function extractLocalCalendarMonth(dateStr: string): string {
   return /^\d{4}-\d{2}/.test(dateStr) ? dateStr.slice(0, 7) : extractLocalCalendarDate().slice(0, 7);
 }
 
-export function formatClockTime(iso: string): string {
+/** Resolve a NAS-local wall clock without interpreting it in the phone's timezone. */
+export function recordingLocalTimeToIso(date: string, time: string, timeZone?: string | null, offset = 'Z'): string | null {
+  const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  const timeParts = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(time);
+  if (!dateParts || !timeParts) return null;
+  const [year, month, day] = dateParts.slice(1).map(Number);
+  const [hour, minute, second] = [Number(timeParts[1]), Number(timeParts[2]), Number(timeParts[3] || 0)];
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  const wallMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (new Date(wallMs).toISOString().slice(0, 10) !== date) return null;
+  if (timeZone) {
+    try {
+      const formatter = new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit',
+        day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+      let instant = wallMs;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const parts = Object.fromEntries(formatter.formatToParts(new Date(instant)).map((part) => [part.type, part.value]));
+        const observed = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+        if (observed === wallMs) return new Date(instant).toISOString();
+        instant += wallMs - observed;
+      }
+      return null; // A missing local time during a clock jump must not silently shift the export.
+    } catch { /* Firmware labels may not be IANA names; use the day boundary's explicit offset. */ }
+  }
+  if (!/^(Z|[+-]\d{2}:\d{2})$/.test(offset)) return null;
+  const parsed = Date.parse(`${date}T${timeParts[1]}:${timeParts[2]}:${String(second).padStart(2, '0')}${offset}`);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+let recordingClockZone: string | undefined;
+let recordingClock: Intl.DateTimeFormat | undefined;
+
+export function formatClockTime(iso: string, timeZone?: string | null): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return '--:--:--';
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (timeZone) {
+    if (timeZone !== recordingClockZone) {
+      recordingClockZone = timeZone;
+      try {
+        recordingClock = new Intl.DateTimeFormat('en-GB', {
+          timeZone, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+        });
+      } catch {
+        recordingClock = undefined; // An unknown firmware zone falls back to the recorded offset.
+      }
+    }
+    if (recordingClock) return recordingClock.format(ms);
+  }
+  const clock = iso.match(/T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/);
+  return clock?.[1] ?? new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
 }
 
 export function buildSaveCameraRequestBody(
@@ -789,6 +917,7 @@ export function buildProbeCameraRequestBody(
 
 export function createDemoNvrState(): NvrStatePayload {
   return {
+    deviceTimeZone: 'Asia/Shanghai',
     engine: {
       status: 'running',
       pid: 24810,
@@ -804,6 +933,8 @@ export function createDemoNvrState(): NvrStatePayload {
     },
     storage: {
       recordingDir: '/nas/pool0/u10001/data/CameraRecordings',
+      deviceTimeZone: 'Asia/Shanghai',
+      segmentSeconds: 30,
       poolRoot: '/nas/pool0/u10001/data',
       poolReady: true,
       poolTotalBytes: 15 * 1024 * 1024 * 1024 * 1024,

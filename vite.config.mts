@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import { buildSync } from "esbuild";
 import path from "node:path";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 
 process.env.NODE_ENV = "production";
 
@@ -31,11 +32,12 @@ const PLUGIN_BRAND_ICONS: Record<string, string> = {
   motrix: "adapters/motrix/assets/motrix.png",
 };
 
-function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: string): void {
+function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: string, workbenchCss = ""): void {
   const hubCss = path.join(hubOutDir, "styles.css");
   const pluginCss = path.join(uiOutDir, "styles.css");
   if (fs.existsSync(hubCss)) {
     fs.copyFileSync(hubCss, pluginCss);
+    if (workbenchCss) fs.appendFileSync(pluginCss, "\n" + workbenchCss);
     stripTrailingWhitespace(pluginCss);
   }
 
@@ -119,9 +121,10 @@ export default defineConfig({
           fs.mkdirSync(assetsDir, { recursive: true });
 
           const bundlePath = path.join(assetsDir, `${pluginId}.js`);
-          buildSync({
+          const result = buildSync({
             entryPoints: [path.resolve(__dirname, "frontend/src/entries", `${pluginId}-main.tsx`)],
             outfile: bundlePath,
+            write: false,
             bundle: true,
             format: "esm",
             target: ["es2020"],
@@ -131,12 +134,30 @@ export default defineConfig({
               "process.env.NODE_ENV": '"production"',
             },
             loader: {
-              ".css": "empty",
+              ".css": "css",
             },
           });
+          let workbenchCss = "";
+          for (const file of result.outputFiles) {
+            if (file.path.endsWith(".css")) workbenchCss = file.text;
+            else fs.writeFileSync(file.path, file.contents);
+          }
           stripTrailingWhitespace(bundlePath);
 
-          syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId);
+          syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
+          if (pluginId === "nvr") {
+            // Xiaomi's direct desktop entry caches scripts and styles by URL across window closes.
+            const indexPath = path.join(uiOutDir, "index.html");
+            const html = fs.readFileSync(indexPath, "utf8").replace(
+              /((?:href|src)="\.\/)(styles\.css|assets\/nvr\.js)(?:\?v=[a-f0-9]+)?"/g,
+              (_, prefix, asset) => {
+                const bytes = fs.readFileSync(path.join(uiOutDir, asset));
+                const revision = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+                return `${prefix}${asset}?v=${revision}"`;
+              },
+            );
+            fs.writeFileSync(indexPath, html);
+          }
         }
       },
     },

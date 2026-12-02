@@ -1,6 +1,6 @@
 # 贡献指南
 
-欢迎提 Issue 反馈兼容问题或使用故障，也欢迎直接提 PR 修 Bug、完善文档或改进已有插件。本项目目前仍处于正式公开发布前的开发阶段，暂未确定对外的整体开源许可证，仅围绕仓内现有 8 款第一方插件和底座做维护。
+欢迎提 Issue 反馈兼容问题或使用故障，也欢迎直接提 PR 修 Bug、完善文档或改进已有插件。本项目仍处于正式公开发布前的开发阶段，暂未确定对外的整体开源许可证，维护范围为仓内的第一方插件和底座。
 
 ## 本地开发环境
 
@@ -14,22 +14,19 @@
 提交前请按改动范围跑通对应的本地检查：
 
 ```bash
-# 后端单元与集成测试
+# 完整测试，包含前端单测、类型检查、构建及产物比对
 python -X utf8 -m unittest discover -s tests -v
 
-# 前端依赖、类型检查、单元测试与构建产物检查
-npm ci
-npm run typecheck
-npm run test:unit
-npm run build
+# 单独验证前端时，在仓库根目录运行
+python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v
 ```
 
 需要验证目录打包和发布签名链路时，可在本地生成测试目录并运行发布扫描：
 
 ```bash
-# --allow-missing-rclone 仅用于离线开发校验，正式构建请去掉该参数以打包并校验官方 rclone
-python -X utf8 scripts/build_catalog.py --allow-missing-rclone --output /tmp/dev-catalog
-python -X utf8 scripts/verify_release.py --catalog-dir /tmp/dev-catalog
+# 离线开发校验可跳过 rclone 和 NVR 媒体引擎；正式构建须包含两者
+python -X utf8 scripts/build_catalog.py --allow-missing-rclone --allow-missing-mibee-nvr --output /tmp/dev-catalog
+python -X utf8 scripts/verify_release.py --allow-missing-mibee-nvr --catalog-dir /tmp/dev-catalog
 ```
 
 省略 `--signing-key` 且未设置 `XMHUB_SIGNING_KEY` 时，首次构建自动创建本机开发私钥，后续复用。隔离测试或 CI 可用 `--signing-key <临时私钥路径> --create-key` 在仓库与输出目录之外创建独立密钥。

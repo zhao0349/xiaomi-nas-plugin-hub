@@ -1,15 +1,34 @@
-MiBee NVR v0.15.0 for Linux ARM64
+MiBee NVR v0.15.0-hub.7 for Linux ARM64
 Copyright (c) 2026 Mi&Bee Studio
 
-This plugin redistributes the unmodified upstream executable as bin/mibee-nvr.
+This plugin redistributes a modified source build as bin/mibee-nvr.
 The program runs as a separate process. Its license is AGPL-3.0-only with an
 additional linking exception for the upstream pkg/ tree. See LICENSE,
 LICENSE.pkg-linking-exception and NOTICE in this directory.
 
-Official binary
+Upstream release reference (not the executable shipped by this plugin)
 https://github.com/Mi-Bee-Studio/MiBeeNvr/releases/download/v0.15.0/mibee-nvr-arm64
 SHA-256 7b10e11f1c44803c7709acbe9c78a96e51cc2186d990b96b77fe80869e7013b9
 
-Corresponding source, including build scripts, for this exact executable
+Exact upstream source before the bundled Hub patch
 https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf
 https://github.com/Mi-Bee-Studio/MiBeeNvr/archive/5a6ed9679648d7f9655ddfea55693def9175ebaf.tar.gz
+
+The Hub changes add human-readable original archive paths, wall-clock segment
+targets, media-duration end timestamps, retained original indexes and bounded
+playback metadata parsing for current and earlier archives. The patch also
+provides weekly recording gates and sampled picture-change recording with
+bounded audiovisual pre-roll.
+They are licensed under the same AGPL-3.0-only terms as the modified internal/
+files. The build uses official Go 1.26.2, CGO_ENABLED=0 and the pinned go.sum.
+It retains upstream API and recorder code but does not compile the upstream web
+application: the managed plugin supplies its own frontend.
+
+Reproducible build recipe, exact patch and pin are supplied in this bundle:
+source/scripts/build_nvr_engine.py
+source/adapters/nvr/patches/human-archive.patch
+source/adapters/nvr/patches/README.md
+source/adapters/nvr/spec.json
+
+Patched executable SHA-256
+83947062e89e5fed3d51911b6821b11b7ceeae8c1f5a42e917a75fd5750a07ec

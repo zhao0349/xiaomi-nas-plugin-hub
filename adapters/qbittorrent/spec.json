@@ -1,7 +1,7 @@
 {
   "id": "qbittorrent",
   "name": "qB 下载",
-  "version": "0.1.0-rc5",
+  "version": "0.1.0-rc6",
   "category": "download",
   "summary": "通过已配置的 qBittorrent Web API 管理下载、暂停续传和限速",
   "pluginId": 11004,
@@ -28,7 +28,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/qbittorrent.icon?v=0.1.0-rc5",
+    "icon": "/icon/qbittorrent.icon?v=0.1.0-rc6",
     "frontend": {
       "title": "qB 下载",
       "desc": "下载任务管理",

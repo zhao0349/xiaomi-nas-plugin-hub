@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, urlopen
 
-from tests._helpers import FakeClock, REPO_ROOT, UnixHTTPHandler
+from tests._helpers import FakeClock, REPO_ROOT, UnixHTTPHandler, start_test_server
 
 SERVER_PATH = REPO_ROOT / "adapters" / "devicemanager" / "runtime" / "server.py"
 
@@ -426,7 +426,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
 
             h_srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, health_only=True)
             h_port = h_srv.server_address[1]
-            threading.Thread(target=h_srv.serve_forever, daemon=True).start()
+            start_test_server(h_srv)
             try:
                 self.assertEqual(h_srv.secret_key, b"")
                 with urlopen(f"http://127.0.0.1:{h_port}/plugin/u10001/devicemanager/healthz", timeout=5) as r:
@@ -459,7 +459,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 server = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, trusted_proxy=True)
                 host_base, open_url = f"http://127.0.0.1:{server.server_address[1]}", urlopen
 
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            start_test_server(server)
             try:
                 base = f"{host_base}/plugin/u10001/devicemanager"
                 with open_url(f"{base}/healthz", timeout=5) as r:
@@ -533,7 +533,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             backend.sample_live_snapshot()
             lan_srv = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, user_id="u10001", trusted_proxy=True, cgi_proxy_token="dm-lan-tok")
             lport = lan_srv.server_address[1]
-            threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
+            start_test_server(lan_srv)
             try:
                 lan_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-LAN-Proxy-Token": "dm-lan-tok"}
                 conn = http.client.HTTPConnection("127.0.0.1", lport, timeout=5)
@@ -646,7 +646,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 expected_gid = dm.resolve_socket_gid(target_group)
                 proxy_sock = shared_run / "dm-proxy" / "http.sock"
                 srv = dm.DeviceManagerUnixHTTPServer(proxy_sock, backend=backend, ui_dir=ui_dir, dev=False, socket_group=target_group)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 try:
                     self.assertEqual(stat.S_IMODE(proxy_sock.stat().st_mode), 0o660)
                     self.assertEqual(proxy_sock.stat().st_gid, expected_gid)

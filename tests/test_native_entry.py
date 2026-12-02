@@ -11,7 +11,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.request
 import zipfile
@@ -37,7 +36,7 @@ from hub.security import LanAuthManager, load_native_access_and_proxy_token, loa
 from hub.server import HubRequestHandler, HubWebServer
 from scripts.build_catalog import build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
-from tests._helpers import REPO_ROOT, build_sample_catalog, json_request
+from tests._helpers import REPO_ROOT, build_sample_catalog, json_request, start_test_server
 
 
 def _write_bridge_state(
@@ -204,7 +203,7 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertFalse(trust_anchor.exists())
 
             with self.subTest("clean_security_reinstall_invalidates_prior_revoked_and_active_sessions"):
-                cat_dir, pub_key = build_sample_catalog(root / "cat")
+                cat_dir, pub_key, _ = build_sample_catalog(root / "cat")
                 reinstall_root = root / "reinstall"
                 (reinstall_root / "data/plugin").mkdir(parents=True)
                 install("u10001", reinstall_root, cat_dir)
@@ -224,7 +223,7 @@ class NativeEntryTest(unittest.TestCase):
                     trusted_proxy=False,
                     session_signing_key=old_signing_key,
                 )
-                threading.Thread(target=srv1.serve_forever, daemon=True).start()
+                start_test_server(srv1)
                 try:
                     base1 = f"http://127.0.0.1:{srv1.server_address[1]}/plugin/u10001/pluginhub"
                     _, a_rev, _ = json_request(urllib.request.urlopen, f"{base1}/api/auth/login", {"userId": "u10001", "password": password})
@@ -253,7 +252,7 @@ class NativeEntryTest(unittest.TestCase):
                     trusted_proxy=False,
                     session_signing_key=new_signing_key,
                 )
-                threading.Thread(target=srv2.serve_forever, daemon=True).start()
+                start_test_server(srv2)
                 try:
                     base2 = f"http://127.0.0.1:{srv2.server_address[1]}/plugin/u10001/pluginhub"
                     self.assertEqual(json_request(urllib.request.urlopen, f"{base2}/api/catalog", headers={"X-Hub-Session": a_rev["sessionToken"]})[0], 401)
@@ -404,6 +403,16 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(forwarded["X-Nvr-Session"], "child")
                 self.assertEqual(_sanitize_forwarded_query("cameraId=c&from=1&to=2&month=m&date=d&token=x"),
                                  "cameraId=c&from=1&to=2&month=m&date=d")
+                env.update(REQUEST_METHOD="GET", CONTENT_LENGTH="0", REQUEST_URI=
+                           "/plugin/10001/xmhubnvr/api/recordings/timeline?cameraId=c&date=2026-12-01&limit=100&cursor=next-page&token=secret")
+                self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
+                forwarded_uri = conn.return_value.request.call_args.args[1]
+                self.assertIn("limit=100&cursor=next-page", forwarded_uri)
+                self.assertNotIn("secret", forwarded_uri)
+                fields = "hour=12&minute=05&page=2&pageSize=50&at=now"
+                self.assertEqual(_sanitize_forwarded_query(fields, app_id="nvr"), fields)
+                self.assertEqual(_sanitize_forwarded_query(fields, app_id="webdav"), "")
+                self.assertEqual(_sanitize_forwarded_query("limit=100&cursor=next-page", app_id="webdav"), "")
                 nginx = render_nginx("u10001")
                 self.assertLess(nginx.index("proxy_pass http://unix:/run/xiaomi-nvr/http.sock"),
                                 nginx.index("SCRIPT_FILENAME", nginx.index("xmhubdevicemanager")))

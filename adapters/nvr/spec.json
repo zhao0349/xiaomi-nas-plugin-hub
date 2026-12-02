@@ -1,7 +1,7 @@
 {
   "id": "nvr",
   "name": "摄像头录像",
-  "version": "0.1.0-rc1",
+  "version": "0.1.1-rc.3",
   "category": "media",
   "summary": "管理 RTSP 摄像头、录像存储与回放",
   "pluginId": 11005,
@@ -11,10 +11,19 @@
   "iconSource": "assets/nvr.png",
   "iconName": "nvr.icon",
   "mibeeNvrBinary": {
-    "version": "v0.15.0",
-    "url": "https://github.com/Mi-Bee-Studio/MiBeeNvr/releases/download/v0.15.0/mibee-nvr-arm64",
-    "sha256": "7b10e11f1c44803c7709acbe9c78a96e51cc2186d990b96b77fe80869e7013b9",
-    "path": "bin/mibee-nvr"
+    "version": "v0.15.0-hub.7",
+    "sha256": "83947062e89e5fed3d51911b6821b11b7ceeae8c1f5a42e917a75fd5750a07ec",
+    "path": "bin/mibee-nvr",
+    "sourceBuild": {
+      "repository": "https://github.com/Mi-Bee-Studio/MiBeeNvr.git",
+      "commit": "5a6ed9679648d7f9655ddfea55693def9175ebaf",
+      "goVersion": "go1.26.2",
+      "patch": "adapters/nvr/patches/human-archive.patch",
+      "patchSha256": "6dc2751668b7b5ef2c5734e630fd03a03b4c9c0bfcc7b0e3831e2c10d2788ca1",
+      "builder": "scripts/build_nvr_engine.py",
+      "target": "linux/arm64",
+      "profile": "managed-api-with-hub-frontend"
+    }
   },
   "runtime": {
     "licenses": "licenses",
@@ -26,8 +35,14 @@
     "hub/operations.py",
     "hub/nvr_transport.py",
     "hub/services/nvr_engine.py",
+    "hub/services/nvr_recording_rules.py",
     "hub/services/nvr_renditions.py",
     "hub/services/nvr_media.py",
+    "hub/services/nvr_mp4.py",
+    "hub/services/nvr_history.py",
+    "hub/services/nvr_missing_cleanup.py",
+    "hub/services/nvr_media_process.py",
+    "hub/services/nvr_preparations.py",
     "hub/services/nvr_service.py"
   ],
   "ui": "ui",
@@ -38,24 +53,48 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/nvr.icon?v=0.1.0-rc1",
+    "icon": "/icon/nvr.icon?v=0.1.1-rc.3",
     "frontend": {
       "title": "摄像头录像",
       "desc": "RTSP 实时视频与录像",
       "type": "url",
-      "permission": ["admin"],
-      "dev_type": [1, 2, 3, 4],
+      "permission": [
+        "admin"
+      ],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
       "url": [
-        {"dev_type": [1], "url": "/index.html#/nvr_app"},
-        {"dev_type": [2, 3, 4], "url": "/index.html#/nvr_pc"}
+        {
+          "dev_type": [
+            1
+          ],
+          "url": "/index.html#/nvr_app"
+        },
+        {
+          "dev_type": [
+            2,
+            3,
+            4
+          ],
+          "url": "/index.html#/nvr_pc"
+        }
       ],
       "sortid": 11005,
       "widget": []
     },
     "info": {
-      "tags": ["media", "nvr"],
+      "tags": [
+        "media",
+        "nvr"
+      ],
       "publisher": "community",
-      "ext": {"admin": true}
+      "ext": {
+        "admin": true
+      }
     }
   }
 }

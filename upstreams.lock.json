@@ -2,12 +2,17 @@
   "schemaVersion": 2,
   "releaseAssets": {
     "mibeeNvr": {
-      "version": "v0.15.0",
+      "version": "v0.15.0-hub.7",
       "source": "https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf",
-      "distribution": "https://github.com/Mi-Bee-Studio/MiBeeNvr/releases/download/v0.15.0/mibee-nvr-arm64",
       "binaryPin": "adapters/nvr/spec.json#mibeeNvrBinary",
       "license": "AGPL-3.0-only with upstream pkg/ linking exception",
-      "notices": "adapters/nvr/licenses"
+      "notices": "adapters/nvr/licenses",
+      "upstreamVersion": "v0.15.0",
+      "upstreamDistribution": "https://github.com/Mi-Bee-Studio/MiBeeNvr/releases/download/v0.15.0/mibee-nvr-arm64",
+      "distribution": "built from pinned source by scripts/build_nvr_engine.py",
+      "patch": "adapters/nvr/patches/human-archive.patch",
+      "goToolchain": "go1.26.2",
+      "sourceAndRebuilding": "adapters/nvr/patches/README.md"
     },
     "qbittorrentIcon": {
       "version": "5.1.4",

@@ -77,13 +77,15 @@ def _stage_rclone(spec: dict[str, str], runtime: Path, binary: Path | None) -> N
         )
 
 
-def _stage_mibee_nvr(spec: dict[str, str], runtime: Path, binary: Path | None) -> None:
+def _stage_mibee_nvr(spec: dict[str, Any], runtime: Path, binary: Path | None) -> None:
     destination = runtime / spec["path"]
+    profile = spec["sourceBuild"]
+    source_patch = REPO_ROOT / profile["patch"]
+    if sha256_digest(source_patch) != profile["patchSha256"]:
+        raise RuntimeError("MiBee NVR source patch SHA-256 mismatch")
     if binary is None:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        request = urllib.request.Request(spec["url"], headers={"User-Agent": "Xiaomi-NAS-Plugin-Hub/catalog-builder"})
-        with urllib.request.urlopen(request, timeout=120) as source, destination.open("wb") as target:
-            shutil.copyfileobj(source, target)
+        from scripts.build_nvr_engine import build_engine
+        build_engine(spec, destination)
     else:
         if not binary.is_file():
             raise RuntimeError(f"Missing Linux ARM64 mibee-nvr binary at {binary}")
@@ -91,6 +93,17 @@ def _stage_mibee_nvr(spec: dict[str, str], runtime: Path, binary: Path | None) -
     actual = sha256_digest(destination)
     if actual != spec["sha256"]:
         raise RuntimeError(f"mibee-nvr binary SHA-256 mismatch: expected {spec['sha256']}, got {actual}")
+    destination.chmod(0o755)
+    destination.with_name("mibee-nvr.capabilities.json").write_text(json.dumps({
+        "humanArchive": 1, "wallClockSegments": 1, "version": spec["version"],
+        "sourceCommit": profile["commit"], "patchSha256": profile["patchSha256"],
+    }, sort_keys=True) + "\n", encoding="utf-8")
+    # Recipients receive the exact local changes and standalone reproduction
+    # instructions, alongside the immutable official upstream source reference.
+    source_root = runtime / "licenses/source"
+    for relative in (profile["patch"], "adapters/nvr/patches/README.md",
+                     "adapters/nvr/spec.json", "scripts/build_nvr_engine.py"):
+        _copy_entry(REPO_ROOT / relative, source_root / relative)
 
 
 def build_plugin_bundle(
@@ -413,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Omit the WebDAV rclone binary for offline contract testing only",
     )
     nvr_options = parser.add_mutually_exclusive_group()
-    nvr_options.add_argument("--mibee-nvr-bin", type=Path, help="Use the local pinned Linux ARM64 MiBee NVR release binary")
+    nvr_options.add_argument("--mibee-nvr-bin", type=Path, help="Use the local hash-pinned patched Linux ARM64 MiBee NVR build")
     nvr_options.add_argument("--allow-missing-mibee-nvr", action="store_true", help="Omit MiBee NVR for offline contract testing only")
     args = parser.parse_args(argv)
     signing_key = args.signing_key

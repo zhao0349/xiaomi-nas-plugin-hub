@@ -2,42 +2,19 @@
 
 > **维护规则**：本文件只记录当前有效状态与下一步可执行动作，禁止追加开发流水账或历史清单。任务完成后直接原地更新或删除旧条目；完整历史请查阅 Git 提交与 PR。
 
-## 1. 当前基线与状态
+## 当前状态
 
-- **主干代码基线**（PR #62，`e1a4b28`）：
-  - 核心能力：已实现 Hub 底座、原生入口按需投影（`pluginhub` + `xmhub<id>`）、8 款第一方插件、`dockerctl` 宿主级权限模式（`DISABLED → PENDING → ENABLED`）、`devicemanager` UPS 断电监控与 Windows 同窗只读连接、`pcbackup` 独立纯出站 Windows 便携伴侣、`scripts/deploy.sh` 一键部署/修复/两档受控清理与白名单诊断导出。
-  - RP05 `1.0.10.499` 已部署此版本的 Hub 和全部 8 款插件。普通整机重启后，9 项服务均自动恢复，原信任锚可继续验证签名目录，原管理密码可在局域网面板重新登录。5 项原厂应用的注册状态保留。Windows 小米智能存储客户端可打开原厂应用市场、迅雷、百度网盘和影视，也可从社区插件市场进入 Docker 控制台和设备管家并返回市场。重启、文件、下载及原厂共存结果见 [`VALIDATION.md`](VALIDATION.md)。
-- **实机验证基线**：
-  - **RP05 `1.0.9.464`（2026-11-28 已验，详情见 [`VALIDATION.md`](VALIDATION.md)）**：旧版签名包部署与重启自动恢复、官方应用状态观测、Windows 市场打开与桌面新固定图标首击、设备管家 SMART / 24h / 短时断电（~23s 进原厂 `sleep`）与 Windows 同窗倒计时、qBittorrent / Motrix 实际下载、WebDAV 上传下载与 SMB 读回、`pcbackup` + CI 测试密钥便携包实机增量同步/断点续传/托盘恢复。
-  - **RP05 `1.0.10.499`（2026-11-29 已确认的平台事实）**：数据池普通目录归机主 UID/GID（实测 `0774`/`0775`）；OTA 首次开机 `/etc/syshotplug/ota/01.sysclean` 会删除 `/home/rootx`，Cronie 1.7.2 未设 `HOME=/` 会因 `chdir(/home/rootx)` 失败跳过 `@reboot`，实机探针及重启确认显式 `HOME=/` 可正常执行 `boot-restore.sh`。
+- 仓库提供 Hub、九款独立插件和 Windows 备份伴侣。RP05 上已验证签名目录更新、局域网密码登录，以及固件 `1.0.10.499` 普通重启后的恢复。按版本和入口划分的已测范围见 [验收基线](VALIDATION.md)。
+- NVR 已部署到 RP05，可按摄像机时段持续录制或监听画面变动，支持按时间轴回看及录像管理中的原片播放、导出和索引清理。各入口和移动网络的覆盖范围见 [NVR 契约](NVR_API_CONTRACT.md)。
 
-## 2. 正在推进的任务
+## 下一步行动
 
-- [ ] **摄像头录像实机验收**：工作台和 RTSP 录像服务已接入。待机主授权后，在 RP05 验证真实摄像头录像、官方客户端回放与下载，以及重启后继续录像。接口和运行前提见 [NVR_API_CONTRACT.md](NVR_API_CONTRACT.md)。
-- [ ] **Windows 伴侣正式发行（机主操作）**：使用机主离线持有的长期 ECDSA P-256 发行私钥对便携包签名，发布 GitHub Release 并固定公钥指纹，向 NAS 提供正式签名的 `companion-release.json`（此前实测便携包使用的是 CI 临时密钥）。
+1. 在局域网面板重置密码后，复核新密码登录及旧会话失效。设备变更与重启须在机主已授权的范围内进行。[部署说明](DEPLOYMENT.md)
+2. 在实体手机复核新版市场与插件图标的固定、直开和取消固定。Windows 升级后仍持有旧启动清单时，可重启客户端或先在原厂市场打开一次插件。[原生入口](NATIVE_ENTRY.md)
+3. 新建独立下载样本，用机主账号从 SMB 和小米 App 打开并删除。
+4. 在实体手机复核 NVR 当前版本的时间选择、历史播放、蜂窝下载及网络切换。续签需跨过会话到期时间并打开未缓冲内容。[NVR 契约](NVR_API_CONTRACT.md)
 
-## 3. 下一步行动
+## 待补实测与发行条件
 
-> **前置门禁**：以下真实 NAS 操作必须事先获得机主明确授权，未经授权严禁连接或变更设备。
-
-1. 在局域网面板右上角「重置密码」后复核重新登录及旧会话失效。
-2. 在手机小米智能存储 App 检查新版市场和插件图标，复核固定、直开与取消固定。
-3. 新建独立下载样本，在 SMB 与小米 App 中用机主账号验证打开、删除文件。
-
-## 4. 阻塞及未验证事项
-
-- **桌面端升级缓存边界**：升级 Hub 前已处于打开状态的 Windows 客户端仍持有旧启动清单，需重启客户端或在当前会话打开一次官方市场内插件后，新固定入口才会命中首击直开。
-- **尚未在实机验证的能力/场景**：
-  - 手机端独立原生入口与固定图标直开/取消固定回归；
-  - 使用当前安装验证完整固件 OTA 升级后的自动恢复；
-  - 涉及数据池读写的服务整服务非 root 降权实机测试；
-  - 真实 115 / 阿里云盘开放平台账号同步、外部 WebDAV 服务端、机械硬盘休眠防唤醒；
-  - Windows 带 Internet 来源标记（Mark of the Web）的 SmartScreen 首次双击启动、HKCU 开机自启重启恢复、SMB 对 `.tmp`/隐藏暂存目录的可见性。
-
-## 5. 关键检查入口
-
-- [`VALIDATION.md`](VALIDATION.md)：RP05 实机基线记录、未验证项与 PR 交付门槛
-- [`DEPLOYMENT.md`](DEPLOYMENT.md)：目录打包、`scripts/deploy.sh` 部署/升级/修复/卸载与排障步骤
-- [`NATIVE_ENTRY.md`](NATIVE_ENTRY.md)：原生投影键名（`xmhub<id>`）、Windows 客户端启动清单与撤下边界
-- [`PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)：Windows 伴侣打包签名与正式发行前未闭环项
-- [`RUNTIME_CONSTRAINTS.md`](RUNTIME_CONSTRAINTS.md)：RP05 固件、目录权限、Cronie/OTA 与客户端壳限制
+- Windows 伴侣便携包已用 CI 临时密钥验签。正式发行需机主使用离线长期 ECDSA P-256 密钥签名，固定公钥指纹并向 NAS 发布 `companion-release.json`。SmartScreen 来源标记、HKCU 开机自启及 SMB 中隐藏暂存目录的可见性仍待实测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
+- 其他待验范围包括完整固件 OTA 后的恢复、真实云盘账号同步、外部 WebDAV、机械硬盘休眠防唤醒，以及不读写数据池组件的整服务降权。[验收基线](VALIDATION.md)

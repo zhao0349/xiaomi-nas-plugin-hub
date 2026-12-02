@@ -6,7 +6,7 @@
 
 - **核心定位**：面向单机主，在 Windows 上通过独立绿色便携工具连接 NAS 的 `pcbackup` 服务，把本机选定文件夹**单向非破坏增量备份**到 NAS `/nas/pool0/<owner>/data/` 下的指定目录。
 - **不在范围内**：不装高权限 Windows 系统服务，不做卷影复制（VSS 读独占锁文件）、双向同步、镜像删端文件或内网穿透中继，也不引入商用自动更新器。
-- **全出站零端口**：已彻底淘汰早先 `127.0.0.1:19303` 本机回环 HTTP 监听架构。新版伴侣不在 Windows 开任何入站监听端口；图形界面防多开通过 Win32 原生命名互斥体 `Local\`（`CreateMutexW` / `CreateEventW`）实现。
+- **网络与单实例**：伴侣仅向 NAS 发起出站连接。图形界面使用 Win32 `Local\` 命名互斥体和事件（`CreateMutexW` / `CreateEventW`）限制重复启动并唤回已有窗口。
 
 ## 2. 安全模型与目录保护
 
@@ -38,14 +38,10 @@
 - **产物结构**：通过 `PyInstaller --onedir` 构建为便携目录 `xiaomi-pcbackup-companion-<version>-win-x64.zip`，解压即包含共享 `_internal/` 依赖的双入口——桌面图形端 `xiaomi-pcbackup-companion.exe`（无控制台黑窗、高 DPI 缩放、4 面板视图、系统托盘、`HKCU Run` 可选开机自启）与命令行工具 `xiaomi-pcbackup-cli.exe`（适合脚本或计划任务调用）。
 - **关于 SmartScreen 提示的诚实说明**：`scripts/build_pcbackup_companion.py` 会生成清单与分离签名（`companion-release.json`、`.sig`、`companion-public.pem`、`SHA256SUMS.txt`），使用本项目 ECDSA P-256 密钥验签，清单元数据明确标明 `"authenticodeSigned": false` 与 `"signatureType": "project-p256-detached"`。由于本项目未购买商业受信任 CA 签发的 Windows Authenticode 代码签名证书，从外网下载后首次在 Windows 双击弹出 SmartScreen 提醒属于正常现象——运行前请先从可信发布渠道核对发行公钥的 DER SHA-256 指纹，再使用 `scripts/verify_pcbackup_companion.py --release-dir <目录> --public-key-sha256 <可信指纹>` 验证分离签名与包摘要（仅核对随包 `SHA256SUMS.txt` 无法防范包体与校验文件同时被替换，不能替代发行者验真）；确认验签通过后再决定是否点击「仍要运行」放行。
 
-## 5. 常见问题排查与当前验收状态
+## 5. 常见问题排查
 
 - **NAS 更换 HTTPS 证书后同步被阻断**：如果你重装或手工替换了 NAS 上 `:18443` 面板的 `lan-cert.pem` 证书，伴侣端会立刻检测到指纹不匹配并进入 `tls_mismatch` 拒绝发令牌。确认证书变动确系本人所为后，在网页端吊销旧设备、生成新配对串重绑即可，NAS 端原有备份目录无需清空（指向原目录继续增量）。
 - **为什么 `.del` 结尾文件没有备份上去**：NAS 端把 `.del` 作为历史保留后缀，扫描阶段会明确过滤这类源文件名并在任务「跳过/失败明细」如实列明原因。
 - **本地哈希缓存损坏**：`cache.sqlite3` 仅用作比对加速，即使意外断电损坏，`CacheDB` 也会自动将其重命名为 `cache.sqlite3.corrupt.<ts>` 并重建新库，之后运行一次「完整校验扫描」即可重新与 NAS 对齐。
 
-| 验收级别（按 `VALIDATION.md`） | 覆盖模块 | 当前实际情况与边界 |
-| :--- | :--- | :--- |
-| **`发行产物闭环`（CI 临时测试密钥）** | Windows 便携 CLI & 服务端协议 | Windows Actions CI 构建、P-256 验签并在解压目录用 `.exe` 验证真实 sync、NTFS 联接点过滤、证书指纹固定、中断续传、SQLite 自愈与 DPAPI 落盘；GUI 独立进程验证了窗口启动与单实例互斥。 |
-| **`实机验收通过`（部分场景已验，CI 密钥便携包）** | RP05 `1.0.9.464` + 真实 Windows 桌面端 | 实机完成网页生成配对串、便携包配对、两个独立目标的首次/零传输/单文件增量及 `8 MiB` 断点续传、中文空格路径还原、Windows 盘符与 SMB 逐字节读回、以及桌面 GUI 与系统托盘唤回验证（详见 [`VALIDATION.md`](VALIDATION.md)）。 |
-| **`WIP / 待补完实机与发行闭环`** | 正式长期公钥签发与余下桌面体验 | 服务端虽支持 `companion-release.json` 投影，但仍需机主用离线长期 P-256 密钥发布正式 GitHub Release；此外带 Internet 来源标记的 SmartScreen 首次打开、HKCU 开机自启重启恢复、及 SMB 对隐藏暂存目录可见性待真机复核（Web 工作台暂保留状态提示横幅）。 |
+当前便携包的签名类型、Windows 与 RP05 已验证的配对和恢复场景，以及 SmartScreen、开机自启和 SMB 隐藏目录的待验项目，见[验收基线](VALIDATION.md)。

@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -15,6 +14,8 @@ from unittest.mock import patch
 from hub.security import DataPoolSandbox
 from hub.nvr_transport import revoke_native_media
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
+from tests._helpers import start_test_server
+from tests.test_nvr_media import SAMPLE_MP4
 
 
 class NvrGatewayTest(unittest.TestCase):
@@ -37,7 +38,7 @@ class NvrGatewayTest(unittest.TestCase):
         self.server = NvrHTTPServer(("127.0.0.1", 0), engine=engine, media=media,
                                     install_state=self.installed, trusted_proxy=True, cgi_proxy_token="fixture-gateway",
                                     ui_dir=Path(__file__).resolve().parents[1] / "adapters/nvr/ui")
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        start_test_server(self.server)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.proxy = {"X-Xiaomi-Proxy-Token": "fixture-gateway", "X-Xiaomi-Authenticated-User": "u10001",
@@ -64,29 +65,106 @@ class NvrGatewayTest(unittest.TestCase):
         self.assertEqual(status, 200, data)
         return json.loads(data), headers
 
+    def test_range_preparations_keep_control_csrf_and_media_cookie_boundaries(self):
+        manager = self.server.media.preparations
+        job_id = "a" * 32
+        body = {"cameraId":"cam", "from":"2026-10-01T01:00:00Z", "to":"2026-10-01T01:02:00Z"}
+        queued = {"jobId":job_id, "state":"queued"}
+        with patch.object(manager, "prepare", return_value=queued) as prepare:
+            missing_csrf = {**self.headers, "X-CSRF-Token":""}
+            for route in ("prepare-playback", "prepare-export"):
+                endpoint = self.control + "/api/recordings/" + route
+                self.assertEqual(self.request("POST", endpoint, missing_csrf, body)[0], 403)
+                prepare.assert_not_called()
+                self.assertEqual(self.request("POST", endpoint, self.headers, {**body,"path":"/etc/passwd"})[0], 400)
+                prepare.assert_not_called()
+            result, _ = self.post("/api/recordings/prepare-playback", body)
+            self.assertEqual(result["jobId"], job_id)
+            prepare.assert_called_once_with(body)
+            prepare.reset_mock()
+            self.post("/api/recordings/prepare-export", body)
+            prepare.assert_called_once_with(body, export=True)
+        status_path = self.control + "/api/recordings/preparations/" + job_id
+        with patch.object(manager, "status", return_value=queued) as status:
+            self.assertIn(self.request("GET", status_path)[0], (401,403))
+            status.assert_not_called()
+            self.assertEqual(self.request("GET", status_path, self.headers)[0], 200)
+            status.assert_called_once_with(job_id)
+        with patch.object(manager, "cancel", return_value={"jobId":job_id,"state":"cancelled"}) as cancel:
+            self.assertEqual(self.request("POST", self.control + "/api/recordings/cancel-preparation",
+                                          missing_csrf, {"jobId":job_id})[0], 403)
+            cancel.assert_not_called()
+            self.post("/api/recordings/cancel-preparation", {"jobId":job_id})
+            cancel.assert_called_once_with(job_id)
+
+        def serve(handler, actual_job, asset):
+            self.assertEqual((actual_job,asset),(job_id,"index.m3u8"))
+            data = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+
+        media_url = self.public + f"/media/prepared/{job_id}/index.m3u8"
+        with patch.object(manager, "serve", side_effect=serve) as served:
+            self.assertEqual(self.request("GET", media_url)[0], 403)
+            self.assertEqual(self.request("GET", media_url, self.headers)[0], 403)
+            served.assert_not_called()
+            _, headers = self.post("/api/media/session", {})
+            cookie = {"Cookie":headers["Set-Cookie"].split(";",1)[0]}
+            self.assertEqual(self.request("GET", media_url, cookie)[:2], (200,b"#EXTM3U\n#EXT-X-ENDLIST\n"))
+            self.post("/api/auth/logout", {})
+            self.assertEqual(self.request("GET", media_url, cookie)[0], 403)
+            self.assertEqual(served.call_count,1)
+
     def test_control_to_range_and_media_grant_lifecycle(self):
         logical = self.sandbox.default_logical_root
         folder, _ = self.post("/api/storage/dirs", {"parent": logical, "name": "NVR"})
         self.assertIn(folder["path"], folder["directories"])
-        self.post("/api/storage/config", {"recordingDir": folder["path"], "retentionDays": 10,
-                                          "diskThresholdPercent": 85})
+        status, zones, _ = self.request("GET", self.control + "/api/storage/time-zones", self.headers)
+        self.assertEqual(status, 200)
+        self.assertIn("UTC", json.loads(zones)["timeZones"])
+        storage = {"recordingDir": folder["path"], "retentionDays": 10, "diskThresholdPercent": 85}
+        for fields in ({"segmentSeconds": 0}, {"deviceTimeZone": "Unknown/Location"}):
+            self.assertEqual(self.request("POST", self.control + "/api/storage/config", self.headers,
+                                          {**storage, **fields})[0], 400)
+        saved, _ = self.post("/api/storage/config", {**storage, "segmentSeconds": 120, "deviceTimeZone": "UTC"})
+        self.assertEqual((saved["storage"]["segmentSeconds"], saved["storage"]["deviceTimeZone"]), (120, "UTC"))
+        # Directory-only clients preserve the newly configured fields.
+        self.post("/api/storage/config", storage)
         # Offline source. Failure to find ffprobe still permits a saved camera.
         with patch("hub.services.nvr_engine.FFPROBE", str(self.db.parent / "missing-probe")):
             camera, _ = self.post("/api/cameras/save", {"name": "Fixture", "mainUrl": "rtsp://192.0.2.2/main",
                                                          "mainUsername": "fixture", "mainPassword": "probe-private"})
         cam = camera["camera"]["id"]
+        self.assertEqual(camera["camera"]["recordingMode"], "continuous")
+        mode = {"cameraId": cam, "recordingMode": "motion", "motionSensitivity": "high"}
+        self.assertEqual(self.request("POST", self.control + "/api/cameras/recording-mode", self.headers,
+                                      {**mode, "motionSensitivity": "auto"})[0], 400)
+        changed, _ = self.post("/api/cameras/recording-mode", mode)
+        self.assertEqual(changed["camera"]["motionSensitivity"], "high")
+        with patch.object(self.server.media, "invalidate_live") as invalidate:
+            switched, _ = self.post("/api/cameras/toggle", {"id": cam, "recordingEnabled": False, "audioEnabled": True})
+            self.assertNotIn("audioChanged", switched)
+            invalidate.assert_not_called()
+            self.post("/api/cameras/toggle", {"id": cam, "audioEnabled": False})
+            invalidate.assert_called_once_with(cam)
         status, state, _ = self.request("GET", self.control + "/api/state", self.headers)
         self.assertEqual(status, 200)
         self.assertNotIn(b"probe-private", state)
+        self.assertEqual(json.loads(state)["cameras"][0]["recordingMode"], "motion")
         self.assertEqual(json.loads(state)["capabilities"]["mediaBasePath"], self.public + "/media/")
+        self.assertEqual(json.loads(state)["storage"]["segmentSeconds"], 120)
+        self.assertEqual(json.loads(state)["deviceTimeZone"], "UTC")
         sample = self.sandbox.data_root / "NVR" / cam / "fixture.mp4"
         sample.parent.mkdir()
-        sample.write_bytes(b"playback-fixture")
+        sample.write_bytes(SAMPLE_MP4)
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("CREATE TABLE recordings(id,camera_id,file_path,format,started_at,ended_at,duration,file_size)")
             db.execute("INSERT INTO recordings VALUES(?,?,?,?,?,?,?,?)",
                        ("rec", cam, str(sample), "h264", "2026-10-01 01:00:00", "2026-10-01 01:00:08",
                         8, sample.stat().st_size))
+            db.execute("ALTER TABLE recordings ADD COLUMN archived INTEGER DEFAULT 0")
         download, _ = self.post("/api/recordings/prepare-download", {"recordingId": "rec", "mode": "original"})
         self.assertEqual(download["fileServicePath"], f"/pool0/data/NVR/{cam}/fixture.mp4")
         request_headers = {**self.headers, "X-CSRF-Token": ""}
@@ -109,8 +187,8 @@ class NvrGatewayTest(unittest.TestCase):
             self.assertEqual(self.request("GET", url, {"Cookie": oversized})[0], 403)
         self.assertEqual(self.request("HEAD", url, {"Cookie": cookie})[:2], (200, b""))
         status, data, headers = self.request("GET", url, {"Cookie": cookie, "Range": "bytes=1-4"})
-        self.assertEqual((status, data, headers["Content-Range"]), (206, b"layb", "bytes 1-4/16"))
-        self.assertEqual(self.request("GET", url, {"Cookie": cookie, "Range": "bytes=90-"})[0], 416)
+        self.assertEqual((status, data, headers["Content-Range"]), (206, SAMPLE_MP4[1:5], f"bytes 1-4/{len(SAMPLE_MP4)}"))
+        self.assertEqual(self.request("GET", url, {"Cookie": cookie, "Range": f"bytes={len(SAMPLE_MP4)}-"})[0], 416)
         self.installed.write_text(json.dumps({**self.state, "nativeProjected": False}))
         self.assertEqual(self.request("GET", url, {"Cookie": cookie})[0], 403)
         self.installed.write_text(json.dumps({**self.state, "nvrProjectionEpoch": "next"}))
@@ -125,5 +203,27 @@ class NvrGatewayTest(unittest.TestCase):
         self.installed.unlink()
         self.assertEqual(self.request("GET", url, fresh)[0], 403)
         self.installed.write_text(json.dumps({**self.state, "nvrProjectionEpoch": "next"}))
+        history = self.control + "/api/recordings/"
+        status, body, _ = self.request("GET", history + "bounds?cameraId=" + cam, self.headers)
+        self.assertEqual((status, json.loads(body)["firstStart"]), (200, "2026-10-01T01:00:00Z"))
+        base = "/api/recordings/bulk-delete/"
+        selection = {"cameraId": cam, "date": "2026-10-01"}
+        self.assertEqual(self.post(base + "count", selection)[0], {"ok": True, "count": 1})
+        challenge = self.post(base + "init", selection)[0]["challenge"]
+        ticket = {k: challenge[k] for k in ("challengeId", "issuedAtMs", "nonce")}
+        for action, payload in (("count", selection), ("init", selection), ("confirm", {**ticket, "confirmed": True}),
+                                ("submit", ticket), ("cancel", ticket)):
+            self.assertEqual(self.request("POST", self.control + base + action, request_headers, payload)[0], 403)
+        self.assertEqual(self.post(base + "confirm", {**ticket, "confirmed": True})[0]["confirmed"], True)
+        self.assertEqual(self.request("POST", self.control + base + "submit", self.headers, ticket)[0], 409)
+        self.assertTrue(self.post(base + "cancel", ticket)[0]["cancelled"])
+        selected = {"cameraId": cam, "recordingId": "rec"}
+        self.assertEqual(self.request("POST", history + "delete-request", request_headers, selected)[0], 403)
+        result, _ = self.post("/api/recordings/delete-request", selected)
+        confirm = {"confirmationId": result["confirmationId"]}
+        self.assertEqual(self.request("POST", history + "delete-confirm", request_headers, confirm)[0], 403)
+        self.assertEqual(self.post("/api/recordings/delete-confirm", confirm)[0]["deleted"], True)
+        self.assertEqual(self.request("POST", history + "delete-confirm", self.headers, confirm)[0], 409)
+        self.assertEqual(sample.read_bytes(), SAMPLE_MP4)
         self.post("/api/auth/logout", {})
         self.assertEqual(self.request("GET", url, fresh)[0], 403)

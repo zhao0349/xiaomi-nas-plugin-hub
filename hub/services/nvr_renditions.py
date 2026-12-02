@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -15,11 +16,17 @@ import threading
 import time
 
 from ..security import SecurityBoundaryError
+from .nvr_media_process import limited_command
+from .nvr_mp4 import inspect_mp4, media_identity
 
 
 FFMPEG = "/usr/bin/ffmpeg"
+MOV_INPUT_OPTIONS = ["-max_alloc", "33554432", "-probesize", "2097152", "-analyzeduration", "2000000",
+                     "-max_streams", "8", "-protocol_whitelist", "file", "-f", "mov"]
 CACHE_LIMIT = 512 * 1024 * 1024
+VOD_LIMIT = 128 * 1024 * 1024
 LIVE_IDLE = 30
+VOD_IDLE = 120
 _OWNED = re.compile(r"(?:vod|live|work)-[a-z0-9_-]+")
 
 
@@ -75,13 +82,17 @@ def _stop(proc):
     proc.wait()
 
 
-def _file_identity(path):
-    st = path.stat()
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+def _cached_export(path, identity):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if media_identity(info) == identity:
+        return path, info
 
 
-def _fingerprint(path):
-    return hashlib.sha256(f"{path}:{_file_identity(path)}".encode()).hexdigest()
+def _fingerprint(path, expected):
+    return hashlib.sha256(f"{path}:{media_identity(expected)}".encode()).hexdigest()
 
 
 class Renditions:
@@ -94,6 +105,9 @@ class Renditions:
         self.live = {}
         self.live_epoch = 0
         self.exports = {}
+        self.leases = {}
+        self.working = set()
+        self.work_gate = threading.BoundedSemaphore(1)
         self.closed = threading.Event()
         self.reaper = None
 
@@ -104,7 +118,9 @@ class Renditions:
         if needed > CACHE_LIMIT:
             raise SecurityBoundaryError("NVR_CACHE_LIMIT", "录像超过单次播放缓存容量", 409)
         with self.live_lock:
-            active = {value[1] for value in self.live.values()}
+            now = time.monotonic()
+            self.leases = {p: expiry for p, expiry in self.leases.items() if expiry > now}
+            active = {value[1] for value in self.live.values()} | set(self.leases) | self.working
             dirs = [p for p in root.iterdir() if _OWNED.fullmatch(p.name) and not p.is_symlink() and p.is_dir()]
             sizes = {p: _size(p) for p in dirs}
             total = sum(sizes.values())
@@ -133,53 +149,133 @@ class Renditions:
                  "-hls_segment_filename", "seg%d.m4s", "index.m3u8"]
         return args
 
-    def _run(self, args, dest, limit, timeout, pass_fds=()):
+    def _run(self, args, dest, limit, timeout, pass_fds=(), cancel=None, output_fd=None):
         try:
-            proc = subprocess.Popen(args, cwd=dest, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
+            proc = subprocess.Popen(limited_command(args), cwd=dest, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             raise SecurityBoundaryError("FFMPEG_UNAVAILABLE", "无法启动 FFmpeg", 503) from None
         deadline = time.monotonic() + timeout
+        next_size_check = time.monotonic()
+
+        def output_size():
+            # Published exports are written to an anchored descriptor outside
+            # the temporary working directory. Count that file, not unrelated
+            # user exports already present beside it.
+            return os.fstat(output_fd).st_size if output_fd is not None else _size(dest)
+
         try:
             while proc.poll() is None:
-                if self.closed.wait(.25) or time.monotonic() >= deadline:
+                if self.closed.wait(.25) or (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
                     raise SecurityBoundaryError("FFMPEG_TIMEOUT", "音频转换已停止或超时", 503)
-                if limit and _size(dest) > limit:
-                    raise SecurityBoundaryError("NVR_CACHE_LIMIT", "录像超过播放缓存容量", 409)
+                if limit and time.monotonic() >= next_size_check:
+                    next_size_check = time.monotonic() + 2
+                    if output_size() > limit:
+                        raise SecurityBoundaryError("NVR_CACHE_LIMIT", "录像超过播放缓存容量", 409)
             if proc.returncode:
                 raise SecurityBoundaryError("FFMPEG_FAILED", "FFmpeg 未能转换这段录像", 422)
+            if limit and output_size() > limit:
+                raise SecurityBoundaryError("NVR_CACHE_LIMIT", "录像超过播放缓存容量", 409)
         finally:
             _stop(proc)
 
-    def vod(self, source, audio):
-        key = _fingerprint(source)
+    def pin(self, directory):
+        """A current player keeps its immutable files through cache pressure."""
         with self.lock:
-            cache = self._cache()
-            target = cache / f"vod-{key}-{audio}"
+            if not directory.is_dir() or directory.is_symlink():
+                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "播放缓存已过期，请重新选择时段", 409)
+            self.extend_leases((directory,))
+
+    def extend_leases(self, directories):
+        with self.lock:
+            expires = time.monotonic() + VOD_IDLE
+            for directory in directories:
+                self.leases[directory] = expires
+
+    @contextmanager
+    def work_slot(self, cancel=None):
+        deadline = time.monotonic() + 30
+        while not self.work_gate.acquire(timeout=.25):
+            if self.closed.is_set() or (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
+                raise SecurityBoundaryError("NVR_MEDIA_BUSY", "正在处理其他录像，请稍后重试", 409)
+        try:
+            if self.closed.is_set() or (cancel is not None and cancel.is_set()):
+                raise SecurityBoundaryError("NVR_MEDIA_BUSY", "录像准备已取消", 409)
+            yield
+        finally:
+            self.work_gate.release()
+
+    def vod(self, source, audio, *, offset=0, duration=None, source_seconds=None, cancel=None, expected=None):
+        if offset < 0 or (duration is not None and not 0 < duration <= 600):
+            raise SecurityBoundaryError("NVR_INVALID_RANGE", "请选择十分钟以内的录像范围", 400)
+        expected = expected or source.stat()
+        identity = _fingerprint(source, expected)
+        key = hashlib.sha256(f"{identity}:{offset:.6f}:{duration}:{audio}".encode()).hexdigest()
+        cache = self._cache()
+        target = cache / f"vod-{key}-{audio}"
+        with self.lock:
             if target.is_dir() and not target.is_symlink():
-                os.utime(target)
+                self.pin(target)
                 return target
-            # Copying video preserves most of the source size. Enforce a hard
-            # byte limit on the generated files as well as the pool reserve.
-            needed = min(CACHE_LIMIT, source.stat().st_size * 2 + 1024 * 1024)
-            self._reserve(cache, needed)
-            tmp = Path(tempfile.mkdtemp(prefix="work-", dir=cache))
+        # Only producers wait. Cached reads and live viewers never wait behind
+        # FFmpeg; the lock protects short cache mutations, not process lifetime.
+        with self.work_slot(cancel):
+            with self.lock:
+                if target.is_dir() and not target.is_symlink():
+                    self.pin(target)
+                    return target
+                fraction = min(1, duration / source_seconds) if duration and source_seconds else 1
+                needed = int(expected.st_size * fraction * 2) + 1024 * 1024
+                if needed > VOD_LIMIT:
+                    raise SecurityBoundaryError("NVR_CACHE_LIMIT", "该范围超过准备预算，请缩短时段", 409)
+                self._reserve(cache, needed)
+                tmp = Path(tempfile.mkdtemp(prefix="work-", dir=cache))
+                self.working.add(tmp)
             try:
                 with open_regular(source) as src:
+                    inspect_mp4(src, expected)
                     use_fd = os.name == "posix"
                     src_name = f"/proc/self/fd/{src.fileno()}" if use_fd else str(source)
-                    self._run(self._base() + ["-protocol_whitelist", "file", "-f", "mov", "-i", src_name]
-                              + self._hls_args(audio), tmp, needed, 300, (src.fileno(),) if use_fd else ())
+                    seek = ["-ss", f"{offset:.6f}"] if offset else []
+                    stop = ["-t", f"{duration:.6f}"] if duration else []
+                    kwargs = {"cancel": cancel} if cancel is not None else {}
+                    self._run(self._base() + MOV_INPUT_OPTIONS + seek + ["-i", src_name] + stop + self._hls_args(audio),
+                              tmp, needed, 120, (src.fileno(),) if use_fd else (), **kwargs)
                 if _size(tmp) > needed or not (tmp / "index.m3u8").is_file():
                     raise SecurityBoundaryError("NVR_CACHE_LIMIT", "转换结果不完整或超出容量", 409)
-                tmp.rename(target)
+                with self.lock:
+                    tmp.rename(target)
+                    self.pin(target)
             finally:
-                if tmp.exists():
-                    shutil.rmtree(tmp)
+                with self.lock:
+                    self.working.discard(tmp)
+                    if tmp.exists():
+                        shutil.rmtree(tmp)
             return target
 
-    def export(self, source, recording_id, *, create):
-        fingerprint = _fingerprint(source)
+    def export(self, source, recording_id, *, create, expected=None):
+        expected = expected or source.stat()
+        fingerprint = _fingerprint(source, expected)
+        with self.lock:
+            existing = self.exports.get(recording_id)
+        if existing and existing[0] == fingerprint:
+            path = existing[1]
+            root = self.engine.recording_root()
+            logical = self.sandbox.default_logical_root + '/' + path.relative_to(self.sandbox.data_root).as_posix()
+            self.sandbox.normalize_logical_and_host_path(logical)
+            if path.parent == root / 'NVR-Exports':
+                result = _cached_export(path, existing[2])
+                if result:
+                    return result
+        if not create:
+            raise SecurityBoundaryError('NVR_EXPORT_MISSING', '请重新准备导出文件', 404)
+        if expected.st_size * 2 > VOD_LIMIT:
+            raise SecurityBoundaryError('NVR_CACHE_LIMIT', '请使用时间范围导出较长录像', 409)
+        with self.work_slot():
+            return self._export_source(source, recording_id, expected)
+
+    def _export_source(self, source, recording_id, expected):
+        fingerprint = _fingerprint(source, expected)
         root = self.engine.recording_root()
         rel = (root / "NVR-Exports").relative_to(self.sandbox.data_root).as_posix()
         logical = f"{self.sandbox.default_logical_root}/{rel}"
@@ -188,17 +284,16 @@ class Renditions:
             if existing and existing[0] == fingerprint:
                 path = existing[1]
                 self.sandbox.normalize_logical_and_host_path(f"{logical}/{path.name}")
-                if (path.parent == root / "NVR-Exports" and path.is_file()
-                        and _file_identity(path) == existing[2]):
-                    return path
-            if not create:
-                raise SecurityBoundaryError("NVR_EXPORT_MISSING", "请重新准备导出文件", 404)
+                if path.parent == root / "NVR-Exports":
+                    result = _cached_export(path, existing[2])
+                    if result:
+                        return result
             _, directory = self.sandbox.ensure_host_dir(logical)
-            self.sandbox.assert_pool_space_available(source.stat().st_size * 2)
+            self.sandbox.assert_pool_space_available(expected.st_size * 2)
             # Keep the destination directory and FFmpeg's output descriptor
             # open across conversion. An SMB rename cannot redirect the writer.
             directory_fd = _open_directory(directory) if os.name == "posix" else None
-            stem = f"{recording_id}-aac-{secrets.token_hex(12)}"
+            stem = '.aac-' + secrets.token_hex(12)
             partial_name = stem + ".partial"
             dest_fd = None
             created = False
@@ -209,16 +304,17 @@ class Renditions:
                 args = self._base()
                 args[args.index("-n")] = "-y"
                 with open_regular(source) as src:
+                    inspect_mp4(src, expected)
                     if directory_fd is not None:
                         input_name, output_name = f"/proc/self/fd/{src.fileno()}", f"/proc/self/fd/{dest_fd}"
                         inherited = (src.fileno(), dest_fd)
                     else:
                         input_name, output_name = str(source), str(directory / partial_name)
                         inherited = ()
-                    args += ["-protocol_whitelist", "file", "-f", "mov", "-i", input_name, "-map", "0:v:0",
+                    args += MOV_INPUT_OPTIONS + ["-i", input_name, "-map", "0:v:0",
                              "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-threads:a", "1",
                              "-b:a", "64k", "-movflags", "+faststart", "-f", "mp4", output_name]
-                    self._run(args, directory, None, 1800, inherited)
+                    self._run(args, directory, VOD_LIMIT, 120, inherited, output_fd=dest_fd)
                 if directory_fd is not None:
                     owner = self.sandbox.data_owner_ids()
                     if os.geteuid() == 0 and owner:
@@ -226,13 +322,32 @@ class Renditions:
                     os.fchmod(dest_fd, 0o660)
                     if not os.path.samestat(os.fstat(dest_fd), os.stat(partial_name, dir_fd=directory_fd, follow_symlinks=False)):
                         raise SecurityBoundaryError("NVR_EXPORT_CONFLICT", "导出期间目标发生变化", 409)
-                os.close(dest_fd)
-                dest_fd = None
-                target = directory / f"{recording_id}-aac-{secrets.token_hex(12)}.mp4"
+                # Source archive names already identify the camera/time; keep
+                # that meaning in derived files instead of exposing IDs.
+                from .nvr_preparations import _publish, _friendly
+                base = _friendly(source.stem) + '_AAC'
+                target = None
                 if directory_fd is not None:
-                    os.rename(partial_name, target.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                    for index in range(1, 1000):
+                        name = base + ('' if index == 1 else f'_{index:02d}') + '.mp4'
+                        try:
+                            _publish(directory_fd, partial_name, name)
+                            target = directory / name
+                            break
+                        except FileExistsError:
+                            continue
+                    if target is None:
+                        raise SecurityBoundaryError('NVR_EXPORT_CONFLICT', '同名导出过多', 409)
+                    output_info = os.fstat(dest_fd)
                 else:
+                    # Windows requires the writer to release its handle for rename.
+                    output_info = os.fstat(dest_fd)
+                    os.close(dest_fd)
+                    dest_fd = None
+                    target = directory / (base + '.mp4')
                     (directory / partial_name).rename(target)
+                if media_identity(target.stat()) != media_identity(output_info):
+                    raise SecurityBoundaryError("NVR_EXPORT_CONFLICT", "导出文件已变更，请重新准备", 409)
             finally:
                 if dest_fd is not None:
                     os.close(dest_fd)
@@ -244,8 +359,9 @@ class Renditions:
                 finally:
                     if directory_fd is not None:
                         os.close(directory_fd)
-            self.exports[recording_id] = (fingerprint, target, _file_identity(target))
-            return target
+            with self.lock:
+                self.exports[recording_id] = (fingerprint, target, media_identity(output_info))
+            return target, output_info
 
     def live_dir(self, camera_id, quality, *, start):
         key = (camera_id, quality)
@@ -333,5 +449,7 @@ class Renditions:
             self.reaper.join()
         # In-flight conversions observe closed, terminate and reap FFmpeg
         # before the service's daemon request threads are allowed to exit.
-        with self.lock, self.export_lock:
-            pass
+        # VOD process lifetime is no longer covered by the cache lock.
+        # Producers observe closed and stop their process before releasing.
+        if self.work_gate.acquire(timeout=6):
+            self.work_gate.release()

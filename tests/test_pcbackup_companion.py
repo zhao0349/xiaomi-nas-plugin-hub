@@ -5,12 +5,10 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import http.client
 import io
 import json
 import os
 import secrets
-import shutil
 import socket
 import ssl
 import subprocess
@@ -22,7 +20,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from unittest import mock
 
 from companion.pcbackup.cache_db import CacheDB
@@ -39,258 +37,13 @@ from companion.pcbackup.tls_client import (
     RedirectDisallowedError,
     TlsPinMismatchError,
 )
-from hub.installer import HubInstaller
-from hub.manifest import CATEGORY_LABELS
-from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
-from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
-from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
+from hub.native_entry import page_request
+from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import CompanionVerificationError, verify_companion_release
+from tests._pcbackup_tls import start_live_tls_nas
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _build_pcbackup_fixture_catalog(work: Path) -> tuple[Path, Path]:
-    priv_key, pub_key = ensure_signing_key(
-        work / "keys" / "priv.pem", work / "keys" / "pub.pem", create=True
-    ), work / "keys" / "pub.pem"
-    priv_pem = work / "keys" / "priv.pem"
-    cat_dir = work / "catalog"
-    (cat_dir / "icons").mkdir(parents=True, exist_ok=True)
-    (cat_dir / "packages").mkdir(parents=True, exist_ok=True)
-    svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6'/></svg>"
-    (cat_dir / "icons" / "pcbackup.svg").write_text(svg, encoding="utf-8")
-
-    st = work / "stage-pcbackup"
-    for sub in ("runtime", "ui", "icon", "config"):
-        (st / sub).mkdir(parents=True, exist_ok=True)
-    (st / "runtime" / "server.py").write_text("# stub\n", encoding="utf-8")
-    (st / "ui" / "index.html").write_text(
-        '<meta name="csrf-token" content="__CSRF_TOKEN__"><meta name="session-token" content="__SESSION_TOKEN__">',
-        encoding="utf-8",
-    )
-    (st / "icon" / "pcbackup.icon").write_text(svg, encoding="utf-8")
-    (st / "config" / "xiaomi-pcbackup.service").write_text("[Unit]\nDescription=stub\n", encoding="utf-8")
-    (st / "config" / "xiaomi-pcbackup.conf").write_text("# stub\n", encoding="utf-8")
-    man = {
-        "schemaVersion": 1,
-        "id": "pcbackup",
-        "name": "PC 增量备份",
-        "version": "1.7.0-hub.1",
-        "pluginId": 11004,
-        "port": 9303,
-        "firstPartySocketBridge": True,
-        "paths": {"releaseRoot": "/data/plugin/pcbackup", "uiKey": "pcbackup", "iconName": "pcbackup.icon"},
-        "service": "xiaomi-pcbackup.service",
-        "nginx": "xiaomi-pcbackup.conf",
-        "healthPath": "/healthz",
-        "registry": {"status": "running", "info": {"id": 11004, "name": "PC 增量备份", "version": "1.7.0-hub.1"}},
-    }
-    (st / "manifest.json").write_text(json.dumps(man, ensure_ascii=False), encoding="utf-8")
-    zp = cat_dir / "packages" / "pcbackup-1.7.0-hub.1.zip"
-    pack_deterministic_zip(st, zp)
-    sign_detached(zp, priv_pem, cat_dir / "packages" / "pcbackup-1.7.0-hub.1.zip.sig")
-
-    cat_json = cat_dir / "catalog.json"
-    cat_json.write_text(
-        json.dumps(
-            {
-                "schemaVersion": 1,
-                "name": "TestHub",
-                "generatedAt": "2026-11-28T00:00:00Z",
-                "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()],
-                "packages": [
-                    {
-                        "id": "pcbackup",
-                        "name": "PC 增量备份",
-                        "version": "1.7.0-hub.1",
-                        "pluginId": 11004,
-                        "port": 9303,
-                        "category": "backup",
-                        "summary": "PC backup",
-                        "firstPartySocketBridge": True,
-                        "bundle": "packages/pcbackup-1.7.0-hub.1.zip",
-                        "signature": "packages/pcbackup-1.7.0-hub.1.zip.sig",
-                        "sha256": sha256_digest(zp),
-                        "size": zp.stat().st_size,
-                        "icon": "icons/pcbackup.svg",
-                    }
-                ],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    sign_detached(cat_json, priv_pem, cat_dir / "catalog.json.sig")
-    return cat_dir, pub_key
-
-
-@contextlib.contextmanager
-def start_live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
-    cat_dir, pub_key = _build_pcbackup_fixture_catalog(work)
-    nas_root = work / "nas"
-    pool_mount = nas_root / "nas" / "pool0"
-    (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
-    inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
-    inst.install("pcbackup")
-
-    pcb_state_path = inst.state_dir / "pcbackup.json"
-    pcb_doc = json.loads(pcb_state_path.read_text(encoding="utf-8"))
-    pcb_doc["manifest"]["firstPartySocketBridge"] = True
-    pcb_state_path.write_text(json.dumps(pcb_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    access = {"user_id": "u10001", "allowed_users": ["u10001"], "proxy_token": "hub-cgi-secret-token-2026"}
-    inst.hub_root.mkdir(parents=True, exist_ok=True)
-    (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
-
-    tls_dir = inst.hub_root / "tls"
-    cert_path, key_path = tls_dir / "lan-cert.pem", tls_dir / "lan-key.pem"
-    ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:127.0.0.1", "DNS:localhost"])
-    ssl_ctx = create_lan_ssl_context(cert_path, key_path)
-    cert_fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))).hexdigest()
-
-    pcb_tok_file = nas_root / "data" / "plugin" / "pcbackup" / "gateway-proxy-token"
-    pcb_tok_file.parent.mkdir(parents=True, exist_ok=True)
-    pcb_tok_file.write_text("pcbackup-plugin-proxy-token-2026\n", encoding="utf-8")
-
-    ui_dir = work / "pcb-ui"
-    ui_dir.mkdir(parents=True, exist_ok=True)
-    (ui_dir / "index.html").write_text(
-        '<meta name="csrf-token" content="__CSRF_TOKEN__"><meta name="session-token" content="__SESSION_TOKEN__">',
-        encoding="utf-8",
-    )
-
-    backend = PcBackupBackend(state_dir=work / "pcb-state", pool_mount=pool_mount, owner_id="u10001")
-    has_unix = os.name == "posix" and hasattr(socket, "AF_UNIX")
-    if has_unix:
-        pcb_sock = work / "pcbackup.sock"
-        pcb_srv = PcBackupHTTPServer(
-            pcb_sock,
-            backend=backend,
-            ui_dir=ui_dir,
-            user_id="u10001",
-            dev=False,
-            trusted_proxy=True,
-            cgi_proxy_token="pcbackup-plugin-proxy-token-2026",
-            require_account_header=True,
-            lan_tls_cert_path=cert_path,
-        )
-        bridge_patch = mock.patch.dict(
-            "hub.native_entry.MANAGED_APP_BRIDGES",
-            {"pcbackup": ("pcbackup", str(pcb_sock), ("HTTP_X_PCBACKUP_SESSION", "X-Pcbackup-Session"), "xiaomi_pcbackup_session")},
-        )
-    else:
-        pcb_srv = PcBackupHTTPServer(
-            ("127.0.0.1", 0),
-            backend=backend,
-            ui_dir=ui_dir,
-            user_id="u10001",
-            dev=False,
-            trusted_proxy=True,
-            cgi_proxy_token="pcbackup-plugin-proxy-token-2026",
-            require_account_header=True,
-            lan_tls_cert_path=cert_path,
-        )
-        pcb_port = pcb_srv.server_port
-
-        def _tcp_bridge_factory(host: str, timeout: float = 60, socket_path: str = "") -> http.client.HTTPConnection:
-            return http.client.HTTPConnection("127.0.0.1", pcb_port, timeout=timeout)
-
-        bridge_patch = mock.patch("hub.native_entry.UnixConnection", side_effect=_tcp_bridge_factory)
-
-    password = "companion-test-owner-password"
-    hub_srv = HubWebServer(
-        ("127.0.0.1", 0),
-        installer=inst,
-        dev=False,
-        trusted_proxy=False,
-        cgi_proxy_token="hub-cgi-secret-token-2026",
-        ssl_context=ssl_ctx,
-        lan_tls_cert_path=cert_path,
-    )
-    hub_srv.lan_auth.reset_password(password)
-
-    with bridge_patch:
-        threading.Thread(target=pcb_srv.serve_forever, daemon=True).start()
-        threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
-        try:
-            port = hub_srv.server_port
-            hub_base = f"https://127.0.0.1:{port}"
-            client_ctx = ssl.create_default_context()
-            client_ctx.check_hostname = False
-            client_ctx.verify_mode = ssl.CERT_NONE
-            https_open = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=client_ctx)
-            ).open
-
-            def admin_login() -> dict[str, Any]:
-                login_req = urllib.request.Request(
-                    f"{hub_base}/api/auth/login",
-                    data=json.dumps({"userId": "u10001", "password": password}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with https_open(login_req, timeout=5) as rl:
-                    admin_sess = json.loads(rl.read().decode("utf-8"))
-                admin_cookie = f"xiaomi_plugin_hub_session={admin_sess['sessionToken']}"
-                with https_open(
-                    urllib.request.Request(f"{hub_base}/apps/pcbackup/index.html", headers={"Cookie": admin_cookie}),
-                    timeout=5,
-                ) as ri:
-                    html = ri.read().decode("utf-8")
-                    child_cookie = ri.headers["Set-Cookie"].split(";", 1)[0]
-                child_csrf = html.split('name="csrf-token" content="')[1].split('"')[0]
-                return {
-                    "adminCookie": admin_cookie,
-                    "adminCsrf": admin_sess["csrfToken"],
-                    "bothCookies": f"{admin_cookie}; {child_cookie}",
-                    "childCsrf": child_csrf,
-                }
-
-            def admin_post(subpath: str, payload: dict[str, Any], auth: dict[str, Any]) -> dict[str, Any]:
-                req = urllib.request.Request(
-                    f"{hub_base}/apps/pcbackup{subpath}",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Cookie": auth["bothCookies"],
-                        "X-CSRF-Token": auth["childCsrf"],
-                    },
-                    method="POST",
-                )
-                with https_open(req, timeout=5) as r:
-                    return json.loads(r.read().decode("utf-8"))
-
-            def admin_logout(auth: dict[str, Any]) -> None:
-                req = urllib.request.Request(
-                    f"{hub_base}/api/auth/logout",
-                    data=b"{}",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Cookie": auth["adminCookie"],
-                        "X-CSRF-Token": auth["adminCsrf"],
-                    },
-                    method="POST",
-                )
-                with https_open(req, timeout=5) as r:
-                    assert r.status == 200
-
-            yield {
-                "hub_base": hub_base,
-                "port": port,
-                "cert_fp": cert_fp,
-                "backend": backend,
-                "pool_mount": pool_mount,
-                "admin_login": admin_login,
-                "admin_post": admin_post,
-                "admin_logout": admin_logout,
-                "https_open": https_open,
-            }
-        finally:
-            hub_srv.shutdown()
-            hub_srv.server_close()
-            pcb_srv.shutdown()
-            pcb_srv.server_close()
 
 
 class PcBackupCompanionTest(unittest.TestCase):
@@ -529,6 +282,7 @@ class PcBackupCompanionTest(unittest.TestCase):
             with start_live_tls_nas(work) as nas:
                 auth = nas["admin_login"]()
                 pair_doc = nas["admin_post"]("/api/companion/pairings", {"nasUrl": nas["hub_base"], "label": "Win11"}, auth)
+                self.assertEqual(pair_doc["certSha256"], nas["cert_fp"])
                 bundle = pair_doc["pairingBundle"]
                 pair_code = parse_pairing_bundle(bundle)["pairCode"]
 
@@ -570,6 +324,22 @@ class PcBackupCompanionTest(unittest.TestCase):
 
                     # Log out admin web session completely; companion bearer sync MUST work independently
                     nas["admin_logout"](auth)
+
+                    # A companion bearer can sync through LAN HTTPS only on its allowed routes.
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        nas["https_open"](urllib.request.Request(
+                            nas["hub_base"] + "/apps/pcbackup/api/status",
+                            headers={"Authorization": f"Bearer {raw_dev_token}"},
+                        ), timeout=5)
+                    self.assertEqual(denied.exception.code, 403)
+                    denied.exception.close()
+                    inst = nas["installer"]
+                    status, _, _ = page_request(
+                        {"USER": "u10001", "REQUEST_METHOD": "GET", "HTTP_AUTHORIZATION": f"Bearer {raw_dev_token}",
+                         "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/companion/jobs"},
+                        io.BytesIO(), nas["access"], inst.state_dir, nas_root=inst.root, companion_auth_mode=True,
+                    )
+                    self.assertEqual(status, 403)
 
                     res1 = ctrl.run_sync_cycle(target_job_id=jid, force=True)
                     self.assertEqual(len(res1), 1)

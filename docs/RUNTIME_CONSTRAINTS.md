@@ -2,7 +2,7 @@
 
 本文件记录小米 NAS 宿主机固件特性、硬件资源边界及客户端宿主壳限制，作为全仓长期可复用的平台知识库。文档严格区分**已确认平台事实**、**根因尚未完全确认的可复用经验**与**待进一步核实边界**。
 
-- **证据适用范围**：下列结论主要采自 **小米 NAS RP05（固件 `1.0.9.464` / `1.0.10.499`）**、**Windows 小米智能存储桌面客户端（`1.0.9 / extVersion 503`）**、手机端小米智能存储 App WebView 及常见局域网桌面浏览器。特定设备的实测现象不能自动当成所有机型或未来固件的通用保证。
+- **证据适用范围**：下列结论主要采自 **小米 NAS RP05（固件 `1.0.9.464` / `1.0.10.499`）**、**Windows 小米智能存储桌面客户端（`1.0.9 / extVersion 503`、`1.0.10.237`）**、手机端小米智能存储 App WebView 及常见局域网桌面浏览器。特定设备的实测现象不能自动当成所有机型或未来固件的通用保证。
 - **原始采证归档**（历史原始现场保留于固定提交，仅作工程查证参考）：
   - [RP05 M5 实机采证与复验](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/e1a167f14830cfb8d36672dce54fafc0b4174417/docs/RP05_M5_HARDWARE_ACCEPTANCE.md)
   - [旧客户端兼容与桌面壳排查](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/e1a167f14830cfb8d36672dce54fafc0b4174417/docs/LEGACY_CLIENT_ACCEPTANCE.md)
@@ -69,7 +69,7 @@
 
 全仓服务端默认下发严格 CSP（`script-src 'self'; style-src 'self'; base-uri 'none'`）与 `X-Frame-Options: SAMEORIGIN`，前端必须适配严格 CSP，不得全局放宽 `unsafe-inline`、`unsafe-eval`。
 
-### 2.2 Windows 桌面端（`1.0.9 / extVersion 503`）`micro-app` 壳专属机制
+### 2.2 Windows 桌面端 `micro-app` 壳专属机制
 
 通过分析桌面客户端打包产物，其底层为 **`Electron 35.7.2` + `Chromium 134.0.6998.205` + `Vue 3.5.18` + `ee-core 4.0.0` + `@micro-zoe/micro-app 1.0.0-rc.24`**。现代 CSS/Web 特性（`backdrop-filter`、Shadow DOM、ES Module、Web Crypto）本身都完整可用，真正触发兼容性异常的是 `ee-core` + `micro-app` 沙箱壳的包装方式：
 
@@ -80,7 +80,7 @@
 | ES Module 全局域隔离 | 动态 `<script type="module">` 可能跑在 `rawWindow`（`file://`）而不是 `microAppWindow`，拿不到 `__MICRO_APP_PUBLIC_PATH__` | 内联挂载时显式向 `uiAdapter.mount(root, ctx)` 传 `assetBase` 与运行上下文，并支持跨全局域查找适配器。 |
 | `ShadowRoot.append()` 崩溃与 CSS 改写 | 宿主对 `DocumentFragment.prototype.append` 的劫持错误转调了 `Element.prototype.append`，在 Shadow DOM 调 `append()` 会抛 `Illegal invocation`；CSS 作用域器也会改写未豁免的选择器 | Shadow DOM 插入子节点统一用 `appendChild()`，外联 `<link rel="stylesheet">` 保留 `ignore="true"`。 |
 | `rem` 相对单位基准偏移 | `rem` 仍挂在宿主根字号上，受桌面端字号配置影响 | 为插件内部建立独立稳定的字号与布局基准（兼顾缩放），不假设 Shadow DOM 能隔绝一切继承样式。 |
-| 静态资源缓存复用 | **可复用经验（根因尚未完全确认）**：更新内嵌脚本后，`micro-app` 可能残留旧版缓存 | 静态脚本与样式 URL 带上 `?v=...` 版本参数，网关桥接放行该查询参数。 |
+| 静态资源缓存复用 | Windows 客户端 `1.0.10.237` 按 URL 复用微应用样式。同一进程从桌面图标和市场内打开工作台时，实际生效的样式可能不同。 | NVR 桌面入口的样式和模块 URL 带构建内容指纹。升级后保留客户端进程，在桌面图标和市场内分别重开并核对工作台布局。 |
 | 历史返回拦截与样式覆盖 | `pluginHistoryGuard` 会拦截 `history.back()`/`go(-1)`；宿主还会注入 `user-select: none`、`outline: none`、`font-family: MiSans` 与固定 `localStorage.currentColor = 1` | 内联模式「返回插件市场」改调宿主 `onReturn()` 回调；Shadow DOM 内显式恢复文本可选中、`focus-visible` 焦点环与字体声明，主题属性只绑在插件自身容器上。 |
 | 关闭即销毁 & 动态代理地址 | `destroy: true` 关闭窗口即销毁前端状态；客户端还会在 `https://<lan-ip>:443` 与本地 P2P 代理 `https://127.0.0.1:<port>` 间动态切换 | 长耗时操作与状态全部驻留 NAS 后端；前端请求一律基于 `assetBase` 与相对前缀构造，不硬编码主机名和 `:443`。 |
 
@@ -103,7 +103,7 @@
 ### 3.3 安全上下文、Origin/Cookie 隔离与高级 Web API
 - **安全上下文与 HTTPS**：局域网 `http://<nas-ip>[:port]` 在浏览器中不属于安全上下文（`localhost` 除外）。局域网面板默认提供独立 HTTPS（支持自签或替换为自定义受信任证书），但注意：**仅自签 HTTPS 并不保证高级 Web API（如完整剪贴板/目录选择器）可用，客户端仍需信任证书后才构成完整安全上下文**。
 - **Cookie 跨端口共享特性**：协议或端口不同虽属于不同 origin（不共享 `localStorage`），但 Cookie **本身不按端口隔离**（RFC 6265 §8.5），绝对不能靠“换一个端口”来隔离两个插件的 Cookie 会话。
-- **浏览器直连本机服务的 CORS 参考注记**：早期 `pcbackup` 在本机监听 `127.0.0.1:19303` 的方案已彻底退役并改为伴侣纯出站固定 TLS 直连 NAS（详见 [`PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)）。若日后其他场景确需浏览器直连本机环回端口，须注意：① `OPTIONS` 预检不带自定义令牌；② 仅对命中 `Origin` 白名单的来源精确回显 `Access-Control-Allow-Origin` 与 `Vary: Origin`（含合法来源的 `401`/`403` 业务错误，禁止通配符 `*`）；③ 当前 Chromium 134 与 Chrome 142+（LNA 取代 PNA）策略存在差异，应按实际宿主版本测试适配。
+- **PC 备份伴侣**主动通过 HTTPS 连接 NAS。浏览器工作台从 NAS 获取伴侣状态，本机无需开放环回监听端口。配对和证书校验见 [Windows 伴侣指南](PCBACKUP_COMPANION.md)。
 - **高级 Web API 按需启用**：`File System Access`、`Async Clipboard`、`Service Worker`、`Web Worker`、`Wasm` 等能力按 `CSS.supports()` / 特征检测与安全上下文按需使用，不在启动时批量探权；不支持 `backdrop-filter` 的环境下按消费页面降级为可读性等价的实底样式；浏览器端目录选择仅限本机浏览器上下文且关闭页面即中断，NAS 服务端目录选择完全由已认证后端提供。
 
 ---

@@ -53,19 +53,25 @@ export interface AdaptivePickerProps<T extends string = string> {
   disabled?: boolean;
   className?: string;
   testId?: string;
+  triggerLabel?: string;
+  optionAccessory?: (value: T, selectMobileDraft?: () => void) => React.ReactNode;
+  onOpen?: (event: React.SyntheticEvent<HTMLButtonElement>, mobile: boolean) => void;
+  onClose?: () => void;
+  mobileLayer?: (sheet: React.ReactNode) => React.ReactNode;
+  desktopPosition?: { open: boolean; flip: boolean; availableHeight: number };
 }
 
-function useIsMobileViewport(): boolean {
-  const [isMobile, setIsMobile] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 640 : false,
-  );
+export function useMobilePicker(): boolean {
+  const query = '(max-width: 639px), (pointer: coarse)';
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia(query).matches);
 
   useEffect(() => {
-    const handleResize = () => {
-      setIsMobile(window.innerWidth < 640);
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    const media = window.matchMedia(query);
+    const update = () => setIsMobile(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
   }, []);
 
   return isMobile;
@@ -82,10 +88,16 @@ export function AdaptivePicker<T extends string = string>({
   disabled = false,
   className = '',
   testId,
+  optionAccessory,
+  triggerLabel,
+  onOpen,
+  onClose,
+  mobileLayer,
+  desktopPosition,
 }: AdaptivePickerProps<T>): React.ReactElement {
   const generatedId = useId();
   const triggerId = id ?? `hg-picker-${generatedId}`;
-  const isMobile = useIsMobileViewport();
+  const isMobile = useMobilePicker();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -184,15 +196,25 @@ export function AdaptivePicker<T extends string = string>({
     [options, draftIndex],
   );
 
-  const handleTriggerClick = () => {
+  const isOpen = desktopOpen || mobileDraft.isOpen;
+  useEffect(() => {
+    if (desktopOpen && desktopPosition?.open === false) setDesktopOpen(false);
+  }, [desktopOpen, desktopPosition?.open]);
+  useEffect(() => {
+    if (!isOpen) onClose?.();
+  }, [isOpen, onClose]);
+
+  const handleTriggerClick = (event: React.MouseEvent<HTMLButtonElement>) => {
     if (disabled) {
       return;
     }
     if (isMobile) {
+      onOpen?.(event, true);
       setMobileDraft(openMobilePickerDraft(value));
       return;
     }
     if (!desktopOpen && triggerRef.current) {
+      onOpen?.(event, false);
       const rect = triggerRef.current.getBoundingClientRect();
       const spaceBelow = window.innerHeight - rect.bottom;
       setFlipUpward(spaceBelow < 240 && rect.top > 240);
@@ -200,7 +222,7 @@ export function AdaptivePicker<T extends string = string>({
     setDesktopOpen((prev) => !prev);
   };
 
-  const handleDesktopKeyDown = (event: React.KeyboardEvent) => {
+  const handleDesktopKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (disabled) {
       return;
     }
@@ -210,6 +232,7 @@ export function AdaptivePicker<T extends string = string>({
     if (!desktopOpen) {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
+        onOpen?.(event, false);
         setDesktopOpen(true);
       }
       return;
@@ -278,7 +301,7 @@ export function AdaptivePicker<T extends string = string>({
     isMobile && mobileDraft.isOpen ? (
       <div
         ref={sheetBackdropRef}
-        className="hg-picker-sheet-backdrop"
+        className={`hg-picker-sheet-backdrop${mobileLayer ? ' hg-custom-picker-layer' : ''}`}
         role="presentation"
         onClick={(e) => {
           e.stopPropagation();
@@ -375,18 +398,20 @@ export function AdaptivePicker<T extends string = string>({
           ) : (
             <div
               className="hg-sheet-dualline-list"
-              role="listbox"
+              role={optionAccessory ? 'group' : 'listbox'}
               aria-label={sheetTitle}
               data-testid={testId ? `${testId}-dualline-list` : undefined}
             >
               {options.map((option) => {
                 const isDraftSelected = option.value === mobileDraft.draftValue;
-                return (
+                const button = (
                   <button
                     key={option.value}
                     type="button"
-                    role="option"
-                    aria-selected={isDraftSelected}
+                    disabled={disabled}
+                    role={optionAccessory ? undefined : 'option'}
+                    aria-pressed={optionAccessory ? isDraftSelected : undefined}
+                    aria-selected={optionAccessory ? undefined : isDraftSelected}
                     className={`hg-sheet-dualline-item ${isDraftSelected ? 'is-selected' : ''}`}
                     onClick={() =>
                       setMobileDraft((prev) => updateMobilePickerDraft(prev, option.value))
@@ -406,6 +431,9 @@ export function AdaptivePicker<T extends string = string>({
                     ) : null}
                   </button>
                 );
+                const accessory = optionAccessory?.(option.value,
+                  () => setMobileDraft(prev => updateMobilePickerDraft(prev, option.value)));
+                return accessory ? <div key={option.value} className="hg-picker-with-accessory">{button}{accessory}</div> : button;
               })}
             </div>
           )}
@@ -433,14 +461,14 @@ export function AdaptivePicker<T extends string = string>({
         type="button"
         disabled={disabled}
         className={`hg-picker-trigger ${desktopOpen || mobileDraft.isOpen ? 'is-open' : ''}`}
-        aria-haspopup="listbox"
+        aria-haspopup={optionAccessory ? (isMobile ? 'dialog' : undefined) : 'listbox'}
         aria-expanded={desktopOpen || mobileDraft.isOpen}
         onClick={handleTriggerClick}
         onKeyDown={handleDesktopKeyDown}
         data-testid={testId ? `${testId}-trigger` : undefined}
       >
         <span className="hg-picker-trigger-copy">
-          <span className="hg-picker-trigger-primary">{selectedOption?.label ?? '请选择'}</span>
+          <span className="hg-picker-trigger-primary">{triggerLabel ?? selectedOption?.label ?? '请选择'}</span>
           {variant === 'dual-line' && selectedOption?.description ? (
             <span className="hg-picker-trigger-secondary">{selectedOption.description}</span>
           ) : null}
@@ -451,20 +479,23 @@ export function AdaptivePicker<T extends string = string>({
       {/* Desktop Anchored Frosted Popover */}
       {!isMobile && desktopOpen ? (
         <div
-          role="listbox"
+          role={optionAccessory ? 'group' : 'listbox'}
           aria-label={sheetTitle}
-          className={`hg-picker-popover ${flipUpward ? 'is-flipped-up' : ''}`}
+          className={`hg-picker-popover ${(desktopPosition?.flip ?? flipUpward) ? 'is-flipped-up' : ''}`}
+          style={desktopPosition ? { maxHeight: desktopPosition.availableHeight } : undefined}
           data-testid={testId ? `${testId}-popover` : undefined}
         >
           {options.map((option, idx) => {
             const isSelected = option.value === value;
             const isHighlighted = idx === highlightedIndex;
-            return (
+            const button = (
               <button
                 key={option.value}
                 type="button"
-                role="option"
-                aria-selected={isSelected}
+                disabled={disabled}
+                role={optionAccessory ? undefined : 'option'}
+                aria-pressed={optionAccessory ? isSelected : undefined}
+                aria-selected={optionAccessory ? undefined : isSelected}
                 className={`hg-picker-option ${variant === 'dual-line' ? 'is-dual-line' : ''} ${
                   isSelected ? 'is-selected' : ''
                 } ${isHighlighted ? 'is-highlighted' : ''}`}
@@ -489,12 +520,14 @@ export function AdaptivePicker<T extends string = string>({
                 ) : null}
               </button>
             );
+            const accessory = optionAccessory?.(option.value);
+            return accessory ? <div key={option.value} className="hg-picker-with-accessory">{button}{accessory}</div> : button;
           })}
         </div>
       ) : null}
 
       {/* Mobile Bottom Sheet Portaled Out of Backdrop-Filter Panels (§3.2) */}
-      {mobileSheet ? (portalTarget ? createPortal(mobileSheet, portalTarget) : mobileSheet) : null}
+      {mobileSheet ? (mobileLayer ? mobileLayer(mobileSheet) : portalTarget ? createPortal(mobileSheet, portalTarget) : mobileSheet) : null}
     </div>
   );
 }

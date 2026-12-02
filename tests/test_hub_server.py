@@ -59,8 +59,9 @@ from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
-from scripts.build_catalog import build_catalog
 from tests._helpers import (
+    full_catalog_fixture,
+    start_test_server,
     FakeClock,
     REPO_ROOT,
     json_request,
@@ -160,7 +161,6 @@ def _installed_service(installer: HubInstaller, work: Path, pid: str):
 
 
 class HubServerTest(unittest.TestCase):
-    _shared_tmp: tempfile.TemporaryDirectory[str]
     _full_catalog_dir: Path
     _full_pub_key: Path
 
@@ -214,7 +214,7 @@ class HubServerTest(unittest.TestCase):
             with (ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer,
                   HubWebServer(("127.0.0.1", 0), installer=installer, trusted_proxy=False, request_timeout_sec=1) as hub):
                 for server in (peer, hub):
-                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                    start_test_server(server)
                 try:
                     hub.lan_auth.reset_password("local-recordings-fixture")
                     port = hub.server_address[1]
@@ -264,21 +264,7 @@ class HubServerTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._shared_tmp = tempfile.TemporaryDirectory()
-        base = Path(cls._shared_tmp.name)
-        cls._full_catalog_dir = base / "catalog"
-        build_catalog(
-            output_dir=cls._full_catalog_dir,
-            signing_key=base / "keys" / "signing.pem",
-            create_key=True,
-            allow_missing_rclone=True,
-            allow_missing_mibee_nvr=True,
-        )
-        cls._full_pub_key = cls._full_catalog_dir / "repository-public.pem"
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._shared_tmp.cleanup()
+        cls._full_catalog_dir, cls._full_pub_key, _ = full_catalog_fixture()
 
     def test_data_pool_sandbox_paths_spaces_mount_readiness_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -434,7 +420,7 @@ class HubServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp), execute_system=False)
             with HubWebServer(("127.0.0.1", 0), inst, trusted_proxy=False) as srv:
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 base = f"http://127.0.0.1:{srv.server_port}"
                 password = "first-local-owner-password"
                 previous_headers = {}
@@ -485,7 +471,7 @@ class HubServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp) / "nas", execute_system=False)
             health_hub = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, health_only=True)
-            threading.Thread(target=health_hub.serve_forever, daemon=True).start()
+            start_test_server(health_hub)
             try:
                 self.assertEqual(_raw_http_get(health_hub.server_address[1], "/healthz", []), 200)
                 self.assertEqual(_raw_http_get(health_hub.server_address[1], "/api/catalog", []), 403)
@@ -508,7 +494,7 @@ class HubServerTest(unittest.TestCase):
                 ui_dir=zt_ui, user_id="u10001", dev=False, trusted_proxy=True, proxy_token="zt-tok",
                 max_concurrent_requests=2, slot_acquire_timeout_sec=0.15,
             )
-            threading.Thread(target=zt_srv.serve_forever, daemon=True).start()
+            start_test_server(zt_srv)
             try:
                 port = zt_srv.server_address[1]
                 ws = [threading.Thread(target=_raw_http_get, args=(port, "/plugin/10001/gate/api/hold", []), daemon=True) for _ in range(2)]
@@ -539,7 +525,7 @@ class HubServerTest(unittest.TestCase):
             secret = "rate-limiter-password-2026"
             lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False)
             lan_srv.login_limiter = LoginRateLimiter(max_failures=5, window_sec=60.0, clock=FakeClock(1000.0))
-            threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
+            start_test_server(lan_srv)
             try:
                 base = f"http://127.0.0.1:{lan_srv.server_address[1]}"
                 self.assertEqual(json_request(urllib.request.urlopen, f"{base}/api/auth/login", {"userId": "u10001", "password": secret, "extra": 1})[0], 400)
@@ -604,8 +590,8 @@ class HubServerTest(unittest.TestCase):
             lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"})
             lan_srv.lan_auth.reset_password(secret)
             app_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"}, trusted_proxy=True, cgi_proxy_token="hub-cgi-tok")
-            threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
-            threading.Thread(target=app_srv.serve_forever, daemon=True).start()
+            start_test_server(lan_srv)
+            start_test_server(app_srv)
             try:
                 with self.subTest("lan_login_csrf_install_uninstall_and_logout_revocation"):
                     lbase = f"http://127.0.0.1:{lan_srv.server_address[1]}/plugin/u10001/pluginhub"
@@ -657,7 +643,7 @@ class HubServerTest(unittest.TestCase):
                 backend=DockerCtlBackend(state_dir=root / "dk-s", compose_dir=root / "dk-c", pool_mount=pool_dir, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), require_pool_ready=False),
                 ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", trusted_proxy=True, cgi_proxy_token="valid-lan-tok-2026", dev=False,
             )
-            threading.Thread(target=dk_srv.serve_forever, daemon=True).start()
+            start_test_server(dk_srv)
             try:
                 p = dk_srv.server_address[1]
                 base_p = "/plugin/u10001/dockerctl/index.html"
@@ -691,7 +677,7 @@ class HubServerTest(unittest.TestCase):
             primary_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=True, proxy_token="proxy-tok")
             primary_srv.lan_auth.reset_password(secret)
             tls_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, ssl_context=ssl_ctx, shared_security_from=primary_srv)
-            threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+            start_test_server(tls_srv)
             try:
                 port = tls_srv.server_address[1]
                 client_ctx = ssl.create_default_context(cafile=str(cert_path))
@@ -731,7 +717,7 @@ class HubServerTest(unittest.TestCase):
                 ("127.0.0.1", 0), inst, trusted_proxy=False, ssl_context=create_lan_ssl_context(cert, key)
             ) as market:
                 market.lan_auth.reset_password(secret)
-                threading.Thread(target=market.serve_forever, daemon=True).start()
+                start_test_server(market)
                 try:
                     origin = f"https://127.0.0.1:{market.server_port}"
                     sample = origin + "/api/ups-monitor/sample"
@@ -813,7 +799,7 @@ class HubServerTest(unittest.TestCase):
                 expected_gid = resolve_socket_gid(target_group)
                 proxy_sock = shared_run / "hub-proxy" / "http.sock"
                 srv = HubUnixWebServer(proxy_sock, installer=inst, dev=False, socket_group=target_group)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 try:
                     self.assertEqual(stat.S_IMODE(proxy_sock.stat().st_mode), 0o660)
                     self.assertEqual(proxy_sock.stat().st_gid, expected_gid)
@@ -865,7 +851,7 @@ class HubServerTest(unittest.TestCase):
                     ("aliyundrivesync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
                 ]
                 for _, s, _, _, _ in servers:
-                    threading.Thread(target=s.serve_forever, daemon=True).start()
+                    start_test_server(s)
                 try:
                     mtls = {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}
                     for pid, s, sess_hdr, read_ep, write_ep in servers:
@@ -894,7 +880,7 @@ class HubServerTest(unittest.TestCase):
                     (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
                     with HubWebServer(("127.0.0.1", 0), inst) as market:
                         market.lan_auth.reset_password("test-owner-password")
-                        threading.Thread(target=market.serve_forever, daemon=True).start()
+                        start_test_server(market)
                         try:
                             mport = market.server_address[1]
                             _, _, lhdrs = json_request(urllib.request.urlopen, f"http://127.0.0.1:{mport}/api/auth/login", {"userId": "u10001", "password": "test-owner-password"})
@@ -937,7 +923,7 @@ class HubServerTest(unittest.TestCase):
 
             srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False)
             srv.lan_auth.reset_password("test-owner-password")
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
@@ -979,7 +965,7 @@ class HubServerTest(unittest.TestCase):
 
             srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, state_dir=work / "hub_state")
             srv.lan_auth.reset_password("test-owner-password")
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open

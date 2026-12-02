@@ -85,12 +85,39 @@ jobs:
           # All other paths, including shared Hub code and dependencies, run Windows.
           independent_files = {
               "hub/services/dockerctl_service.py",
+              "hub/services/nvr_engine.py",
+              "hub/services/nvr_history.py",
+              "hub/services/nvr_media.py",
+              "hub/services/nvr_media_process.py",
+              "hub/services/nvr_missing_cleanup.py",
+              "hub/services/nvr_mp4.py",
+              "hub/services/nvr_preparations.py",
+              "hub/services/nvr_recording_rules.py",
+              "hub/services/nvr_renditions.py",
+              "hub/services/nvr_service.py",
+              "frontend/src/entries/nvr-main.tsx",
               "frontend/src/lib/dockerOperationState.ts",
+              "frontend/src/lib/nvrAudioDecoder.ts",
+              "frontend/src/lib/nvrContinuousPlayback.ts",
+              "frontend/src/lib/nvrDownloadBridge.ts",
+              "frontend/src/lib/nvrPlayer.ts",
+              "frontend/src/lib/nvrPreparation.ts",
+              "frontend/src/lib/nvrSession.ts",
+              "frontend/src/lib/nvrState.ts",
+              "frontend/src/lib/nvrState.test.ts",
               "frontend/src/lib/operationState.test.ts",
               "frontend/src/workbenches/DockerWorkbench.tsx",
+              "frontend/src/workbenches/NvrWorkbench.tsx",
+              "scripts/build_nvr_engine.py",
               "tests/test_dockerctl_backend.py",
               "tests/test_hub_server.py",
+              "tests/test_nvr_backend.py",
+              "tests/test_nvr_engine.py",
+              "tests/test_nvr_media.py",
+              "tests/test_nvr_missing_cleanup.py",
+              "tests/test_nvr_preparations.py",
           }
+          independent_dirs = ("adapters/dockerctl/", "adapters/nvr/", "frontend/src/workbenches/nvr/")
           if force_full:
               needed = True
           elif docs_only:
@@ -105,7 +132,7 @@ jobs:
               ]
               needed = not paths or any(
                   path not in independent_files
-                  and not path.startswith("adapters/dockerctl/")
+                  and not path.startswith(independent_dirs)
                   for path in paths
               )
 
@@ -191,19 +218,26 @@ jobs:
         if: ${{ success() && !cancelled() }}
         run: npm ci --no-audit --no-fund
 
-      - name: Run unit tests
+      - name: Run unit tests and prepare fonts for browser checks
         if: ${{ success() && !cancelled() }}
-        run: python3 -X utf8 -m unittest discover -s tests -v
+        run: |
+          (
+            if ! fc-list :lang=zh | grep . >/dev/null; then
+              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+              }
+            fi
+          ) &
+          font_job=$!
+          test_status=0
+          python3 -X utf8 -m unittest discover -s tests -v || test_status=$?
+          wait "$font_job"
+          exit "$test_status"
 
       - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
         if: ${{ success() && !cancelled() }}
         run: |
-          if ! fc-list :lang=zh | grep -q .; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
-          fi
-          if [ ! -d node_modules ]; then
-            npm ci --no-audit --no-fund
-          fi
           python3 -X utf8 scripts/ui_smoke_walkthrough.py \
             --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
             --strict
@@ -219,7 +253,10 @@ jobs:
 
       - name: Verify root-to-www-data Unix socket proxy group isolation
         if: ${{ success() && !cancelled() }}
-        run: sudo "$(which python3)" -X utf8 -m unittest discover -s tests -k unix_socket -v
+        run: |
+          sudo "$(which python3)" -X utf8 -m unittest -v \
+            tests.test_hub_server.HubServerTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access \
+            tests.test_devicemanager_backend.DeviceManagerBackendTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access
 
       - name: Offline Catalog Build & E2E Install/Restore/Uninstall
         if: ${{ success() && !cancelled() }}
@@ -375,7 +412,6 @@ jobs:
         if: ${{ success() && !cancelled() }}
         run: |
           python -m venv "${{ runner.temp }}/companion-venv"
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install --upgrade pip
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install -r companion/pcbackup/requirements-build.txt
 
       - name: Run companion unit and live TLS E2E tests on Windows
@@ -392,13 +428,7 @@ jobs:
             --signing-mode ci-ephemeral-test-key `
             --output "${{ runner.temp }}/companion-dist"
 
-      - name: Verify signed companion release manifest and ZIP integrity
-        if: ${{ success() && !cancelled() }}
-        run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/verify_pcbackup_companion.py `
-            --release-dir "${{ runner.temp }}/companion-dist"
-
-      - name: Run real standalone .exe E2E against live TLS NAS
+      - name: Verify signed ZIP and run standalone .exe E2E against live TLS NAS
         if: ${{ success() && !cancelled() }}
         id: required_e2e
         run: |
