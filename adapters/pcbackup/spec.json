@@ -1,7 +1,7 @@
 {
   "id": "pcbackup",
   "name": "PC 备份",
-  "version": "1.7.0-hub.4",
+  "version": "1.7.0-hub.5",
   "category": "backup",
   "summary": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，默认非破坏性保留历史备份",
   "pluginId": 96,
@@ -26,13 +26,13 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/pcbackup.icon?v=1.7.0-hub.4",
+    "icon": "/icon/pcbackup.icon?v=1.7.0-hub.5",
     "progress": "100",
     "upgrade": false,
     "frontend": {
       "title": "PC 备份",
       "desc": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，电脑上已删除的文件在 NAS 端标记为 .del",
-      "icon": "/pcbackup.icon?v=1.7.0-hub.4",
+      "icon": "/pcbackup.icon?v=1.7.0-hub.5",
       "type": "url",
       "dev_type": [1, 2, 3, 4],
       "url": [
