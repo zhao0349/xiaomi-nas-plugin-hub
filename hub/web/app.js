@@ -394,6 +394,27 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
   return stop;
 }
 
+// Keep the desktop market's measured scrollport in layout while a plugin is open.
+// Shadow DOM styles can otherwise size a plugin against the full Electron window.
+function showDesktopInlineView(market, container, mount) {
+  const viewport = market.querySelector('#marketViewport');
+  const catalog = viewport.querySelector('#hubRoot');
+  const trigger = document.activeElement;
+  viewport.style.position = 'relative';
+  catalog.inert = true;
+  catalog.style.visibility = 'hidden';
+  Object.assign(container.style, { position: 'absolute', inset: '0', height: '100%', maxHeight: '100%', minHeight: '0' });
+  Object.assign(mount.style, { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '0' });
+  viewport.appendChild(container);
+  return () => {
+    market.after(container);
+    for (const name of ['position', 'inset', 'height', 'max-height', 'min-height']) container.style.removeProperty(name);
+    catalog.style.removeProperty('visibility');
+    catalog.inert = false;
+    if (catalog.contains(trigger)) trigger.focus({ preventScroll: true });
+  };
+}
+
 async function openManagedPlugin(pkg) {
   if (!pkg || !pkg.entryUrl) return;
   const safeEntryUrl = resolveSafePluginUrl(pkg.entryUrl);
@@ -515,7 +536,10 @@ async function openManagedPlugin(pkg) {
     const declaredStyles = page.querySelector('link[rel="stylesheet"][href]')?.getAttribute?.('href');
     styles.href = assetUrl(isSafeRelativePluginAsset(declaredStyles) || 'styles.css');
     root.appendChild(styles);
-    root.appendChild(document.importNode(inlineShell, true));
+    const mount = document.importNode(inlineShell, true);
+    root.appendChild(mount);
+    const restoreDesktopView = hostChannel === 'desktop_micro_app'
+      ? showDesktopInlineView(market, container, mount) : null;
     const cleanupThemeSync = syncManagedContainerTheme(container);
     let stopped = false;
     let unmountAdapter = null;
@@ -528,6 +552,7 @@ async function openManagedPlugin(pkg) {
       } finally {
         root.replaceChildren();
         container.hidden = true;
+        restoreDesktopView?.();
         market.hidden = false;
         if (closeManagedView === teardown) {
           closeManagedView = null;
@@ -558,7 +583,7 @@ async function openManagedPlugin(pkg) {
       }
       return;
     }
-    market.hidden = true;
+    if (!restoreDesktopView) market.hidden = true;
     container.hidden = false;
     closeManagedView = teardown;
   } catch (err) {
