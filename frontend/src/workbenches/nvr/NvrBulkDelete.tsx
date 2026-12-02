@@ -28,12 +28,12 @@ function demoIds(camera: string, filter: RecordingFilter, hidden: string[]) {
 }
 
 interface RangeProps {
-  cameraId: string; ctx: WorkbenchRuntimeContext | null; demo: boolean; hiddenDemo: string[];
+  cameraId: string; cameraName: string; ctx: WorkbenchRuntimeContext | null; demo: boolean; hiddenDemo: string[];
   filter: RecordingFilter; onClose: () => void;
   onDeleted: (filter: RecordingFilter, count: number, demoIds: string[]) => void;
 }
 
-function ConfirmBulkDelete({ cameraId, ctx, demo, hiddenDemo, filter, onClose, onDeleted }: RangeProps) {
+function ConfirmBulkDelete({ cameraId, cameraName, ctx, demo, hiddenDemo, filter, onClose, onDeleted }: RangeProps) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [checked, setChecked] = useState(false);
   const [acked, setAcked] = useState(false);
@@ -112,8 +112,11 @@ function ConfirmBulkDelete({ cameraId, ctx, demo, hiddenDemo, filter, onClose, o
     consumed.current = true;
     onDeleted(filter, count, demo ? demoIds(cameraId, filter, hiddenDemo) : []);
   }
+  const period = !filter.useHour ? '全天' : filter.useMinute
+    ? `${pad(filter.hour)}:${pad(filter.minute)} 这一分钟` : `${pad(filter.hour)}:00–${pad(filter.hour)}:59`;
   return <HyperGlassModal isOpen nested modalId="nvr-bulk-confirm" dialogTestId="nvr-bulk-confirm-dialog"
-    title="确认批量删除" onClose={onClose} closeDisabled={busy === 'submit'} triggerElementId="nvr-bulk-open-confirm"
+    title="确认批量删除" subtitle={`${cameraName} · ${filterDate(filter)} ${period}（NAS 当地时间）`}
+    onClose={onClose} closeDisabled={busy === 'submit'} triggerElementId="nvr-bulk-open-confirm"
     footer={({ onRequestClose }) => <>
       <button className="hg-btn" disabled={busy === 'submit'} onClick={onRequestClose}>取消</button>
       <button className="hg-btn hg-btn-danger" data-testid="nvr-bulk-submit" disabled={!canSubmit} onClick={() => void submit()}>
@@ -159,7 +162,7 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
         setSurface(next); setPreview(null); setRange(props.filter);
       }}>批量删除</button>
     {range && surface && <NvrDialogLayer surface={surface}><HyperGlassModal isOpen modalId="nvr-bulk-range" dialogTestId="nvr-bulk-range-dialog"
-      title="选择批量删除范围" subtitle="按录像开始的 NAS 本地时间筛选当天记录。" triggerElementId="nvr-bulk-open"
+      title="选择批量删除范围" subtitle={`${props.cameraName || '暂无摄像机'} · 按录像开始的 NAS 当地时间筛选`} triggerElementId="nvr-bulk-open"
       coveredByNestedModal={confirming} onClose={() => setRange(null)}
       footer={({ onRequestClose }) => <>
         {props.missingCleanup && <MissingCleanupAction cleanup={props.missingCleanup} onStarted={onRequestClose} />}

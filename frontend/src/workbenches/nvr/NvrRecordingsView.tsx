@@ -248,7 +248,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     {actionTip && <p role="status" className="hg-field-hint">{actionTip}</p>}
     <section className="hg-dm-panel">
       <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">当日原始录像</h3>
-        <BulkDeleteRecordings key={camera} cameraId={selectedCameraId} filter={filter} missingCleanup={missingCleanup}
+        <BulkDeleteRecordings key={selectedCameraId} cameraId={selectedCameraId} cameraName={cameras.find(c => c.id === selectedCameraId)?.name || selectedCameraId}
+          filter={filter} missingCleanup={missingCleanup}
           ctx={runtimeCtx} demo={executionMode === 'demo'} hiddenDemo={hiddenDemo}
           onDeleted={(range, count, ids) => {
             const date = filterDate(range);
