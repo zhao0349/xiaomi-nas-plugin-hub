@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from 'react';
 
 import { useNvrPickerPosition } from './useNvrPickerPosition';
+import { useMobilePicker } from '../../components/AdaptivePicker';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
@@ -188,13 +189,7 @@ function MobileNumberPicker(props: NumberPickerProps) {
 }
 
 export function useNvrNumberPicker() {
-  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth < 640);
-  useEffect(() => {
-    const update = () => setMobile(window.innerWidth < 640);
-    window.addEventListener('resize', update);
-    return () => window.removeEventListener('resize', update);
-  }, []);
-  return mobile ? MobileNumberPicker : DesktopNumberPicker;
+  return useMobilePicker() ? MobileNumberPicker : DesktopNumberPicker;
 }
 
 export function RecordingFilters({ value, onChange, dateOnly = false }: {

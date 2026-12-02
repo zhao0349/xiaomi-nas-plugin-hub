@@ -61,17 +61,17 @@ export interface AdaptivePickerProps<T extends string = string> {
   desktopPosition?: { open: boolean; flip: boolean; availableHeight: number };
 }
 
-function useIsMobileViewport(): boolean {
-  const [isMobile, setIsMobile] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 640 : false,
-  );
+export function useMobilePicker(): boolean {
+  const query = '(max-width: 639px), (pointer: coarse)';
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia(query).matches);
 
   useEffect(() => {
-    const handleResize = () => {
-      setIsMobile(window.innerWidth < 640);
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    const media = window.matchMedia(query);
+    const update = () => setIsMobile(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
   }, []);
 
   return isMobile;
@@ -97,7 +97,7 @@ export function AdaptivePicker<T extends string = string>({
 }: AdaptivePickerProps<T>): React.ReactElement {
   const generatedId = useId();
   const triggerId = id ?? `hg-picker-${generatedId}`;
-  const isMobile = useIsMobileViewport();
+  const isMobile = useMobilePicker();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);

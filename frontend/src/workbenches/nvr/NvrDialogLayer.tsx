@@ -23,10 +23,13 @@ export function NvrDialogLayer({ surface, children, sheet = false }: {
   useLayoutEffect(() => {
     const el = layer.current;
     if (!el) return;
+    const viewport = window.visualViewport;
     const position = () => {
       const rect = el.getBoundingClientRect();
-      let left = Math.max(0, rect.left), top = Math.max(0, rect.top);
-      let right = Math.min(window.innerWidth, rect.right), bottom = Math.min(window.innerHeight, rect.bottom);
+      const x = viewport?.offsetLeft ?? 0, y = viewport?.offsetTop ?? 0;
+      let left = Math.max(x, rect.left), top = Math.max(y, rect.top);
+      let right = Math.min(x + (viewport?.width ?? window.innerWidth), rect.right);
+      let bottom = Math.min(y + (viewport?.height ?? window.innerHeight), rect.bottom);
       for (const p of parents) {
         const bounds = p.getBoundingClientRect();
         const css = getComputedStyle(p);
@@ -51,8 +54,12 @@ export function NvrDialogLayer({ surface, children, sheet = false }: {
     observer.observe(el);
     for (const p of parents) { observer.observe(p); p.addEventListener('scroll', position, { passive: true }); }
     window.addEventListener('resize', position);
+    viewport?.addEventListener('resize', position);
+    viewport?.addEventListener('scroll', position);
     return () => {
       observer.disconnect(); window.removeEventListener('resize', position);
+      viewport?.removeEventListener('resize', position);
+      viewport?.removeEventListener('scroll', position);
       for (const p of parents) p.removeEventListener('scroll', position);
     };
   }, [parents]);
