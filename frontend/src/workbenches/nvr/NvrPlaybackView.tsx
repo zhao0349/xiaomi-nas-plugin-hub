@@ -216,7 +216,9 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
     latestLookup.current = request;
     try {
       const latest = await locatePlayback(runtimeCtx, cameraId, exclusiveEndMs(bounds.lastEnd) - 1, request.signal);
-      if (!request.signal.aborted && latest) seek(Date.parse(latest.startTime));
+      if (request.signal.aborted) return;
+      if (latest) seek(Date.parse(latest.startTime));
+      else setMetaError('未找到最近一段录像，请重新读取录像范围。');
     } catch (err) {
       if (!request.signal.aborted) queue.setNotice(err instanceof Error ? err.message : '无法定位最近录像');
     }
