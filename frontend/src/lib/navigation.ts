@@ -290,17 +290,11 @@ export function resolveLanLogoutOutcome(params: {
  * so inner `.hg-app-shell` owns scrolling reliably without relying on document scroll.
  */
 export function computeDesktopScrollViewportHeight(
-  viewportHeight: number,
+  visibleBottom: number,
   topOffsetPx: number,
-  minHeightPx = 320,
+  scale = 1,
 ): number {
-  const safeMin = Number.isFinite(minHeightPx) ? Math.max(0, Math.round(minHeightPx)) : 320;
-  const safeViewport = Number.isFinite(viewportHeight) ? viewportHeight : 0;
-  if (safeViewport <= 0) {
-    return safeMin;
-  }
-  const safeOffset = Number.isFinite(topOffsetPx) ? Math.max(0, topOffsetPx) : 0;
-  return Math.max(safeMin, Math.round(safeViewport - safeOffset));
+  return Math.max(0, Math.floor((visibleBottom - Math.max(0, topOffsetPx)) / (scale || 1)));
 }
 
 export function formatHostChannelLabel(channel: FrontendHostChannel): string {

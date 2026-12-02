@@ -1,7 +1,7 @@
 {
   "id": "pcbackup",
   "name": "PC 备份",
-  "version": "1.7.0-hub.5",
+  "version": "1.7.0-hub.6",
   "category": "backup",
   "summary": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，默认非破坏性保留历史备份",
   "pluginId": 96,
@@ -26,7 +26,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/pcbackup.icon?v=1.7.0-hub.5",
+    "icon": "/icon/pcbackup.icon?v=1.7.0-hub.6",
     "progress": "100",
     "upgrade": false,
     "frontend": {
