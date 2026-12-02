@@ -24,7 +24,8 @@ function Sensitivity({ value, onChange, busy }: {
     const index = Array.from(buttons).findIndex(button => event.clientX < button.getBoundingClientRect().right);
     return levels[index < 0 ? levels.length - 1 : index].id;
   }
-  return <fieldset aria-disabled={busy || undefined} className="nvr-motion-sensitivity"><legend>灵敏度</legend>
+  return <div aria-disabled={busy || undefined} className="nvr-motion-sensitivity">
+    <span className="nvr-sensitivity-label">灵敏度</span>
     <div onPointerDown={e => {
       if (!e.isPrimary || e.button !== 0 || busy) return;
       skipClick.current = false;
@@ -47,7 +48,7 @@ function Sensitivity({ value, onChange, busy }: {
       <SegmentedControl role="radiogroup" ariaLabel="画面变动灵敏度" options={levels}
         value={preview ?? value} onChange={next => { if (!busy) onChange(next as NvrMotionSensitivity); }} />
     </div>
-  </fieldset>;
+  </div>;
 }
 
 export function NvrRecordingModePicker({ camera, demo, ctx, disabled, onUpdated }: {

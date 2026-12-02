@@ -1,9 +1,25 @@
+.hg-nvr-camera-card { container: nvr-camera / inline-size; }
 .hg-nvr-camera-card > .hg-dm-panel-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
 .hg-nvr-camera-card:focus-within { position: relative; z-index: 1; }
 .hg-nvr-camera-card .hg-dm-panel-title-wrap { min-width: 0; overflow-wrap: anywhere; }
 .hg-nvr-camera-card .hg-dm-panel-head > .hg-dm-status-pill { justify-self: end; white-space: nowrap; }
-.hg-nvr-camera-card-actions { align-items: flex-end; }
-.nvr-camera-mode-actions { width: min(100%, 296px); margin-inline-start: auto; display: grid; gap: 8px; }
+.nvr-camera-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "streams" "recording" "mode" "management";
+  align-items: center;
+  gap: 8px 16px;
+}
+.nvr-camera-layout > .hg-nvr-probe-details { grid-area: streams; overflow-wrap: anywhere; }
+.nvr-camera-recording-controls { grid-area: recording; }
+.nvr-camera-layout > .nvr-mode-picker { grid-area: mode; }
+.nvr-camera-management-controls { grid-area: management; }
+@container nvr-camera (min-width: 544px) {
+  .nvr-camera-layout {
+    grid-template-columns: minmax(0, 1fr) clamp(232px, 36%, 296px);
+    grid-template-areas: "streams mode" "recording management";
+  }
+}
 .nvr-mode-picker { min-width: 0; }
 .nvr-mode-picker .hg-picker-popover { left: auto; right: 0; width: 100%; min-width: 0; box-sizing: border-box; }
 .nvr-mode-picker .hg-picker-option { flex: none; }
@@ -12,11 +28,11 @@
   border: 1px solid var(--border-hairline); border-radius: 12px; background: var(--surface-recessed);
 }
 .hg-custom-picker-layer .hg-picker-with-accessory > .hg-sheet-dualline-item { border-radius: 11px 11px 0 0; }
-.nvr-motion-sensitivity { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0; padding: 4px 10px 8px; border: 0; }
-.nvr-motion-sensitivity legend { float: left; align-self: center; padding: 0; font-size: 12px; color: var(--text-secondary); }
-.nvr-motion-sensitivity > div { flex: 1; min-width: 0; touch-action: pan-y; }
-.nvr-motion-sensitivity .hg-segmented { width: 100%; }
-.nvr-motion-sensitivity .hg-segmented-item { flex: 1; touch-action: pan-y; }
+.nvr-motion-sensitivity { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 4px 10px 8px; }
+.nvr-sensitivity-label { text-align: center; font-size: 12px; color: var(--text-secondary); }
+.nvr-motion-sensitivity > div { min-width: 0; touch-action: pan-y; }
+.nvr-motion-sensitivity .hg-segmented { display: flex; width: 100%; box-sizing: border-box; }
+.nvr-motion-sensitivity .hg-segmented-item { flex: 1 1 0; min-width: 0; padding-inline: 0; justify-content: center; touch-action: pan-y; }
 .nvr-mode-error { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--status-danger-text); font-size: 13px; }
 .nvr-sheet-layer > .hg-custom-picker-layer .hg-picker-sheet { display: flex; flex-direction: column; max-height: 100%; box-sizing: border-box; }
 .hg-custom-picker-layer .hg-picker-sheet-topbar { flex: none; }

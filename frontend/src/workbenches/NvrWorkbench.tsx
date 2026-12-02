@@ -661,24 +661,23 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
                       </span>
                     </div>
 
-                    <div className="hg-nvr-probe-details">
-                      <div>
-                        <strong>主码流：</strong>
-                        <span>{formatStreamProbeSummary(cam.probed?.main)}</span>
-                      </div>
-                      {cam.subUrlMasked ? (
+                    <div className="nvr-camera-layout">
+                      <div className="hg-nvr-probe-details">
                         <div>
-                          <strong>子码流：</strong>
-                          <span>{formatStreamProbeSummary(cam.probed?.sub)}</span>
+                          <strong>主码流：</strong>
+                          <span>{formatStreamProbeSummary(cam.probed?.main)}</span>
                         </div>
-                      ) : null}
-                      {cam.probed?.error ? (
-                        <p className="hg-field-hint is-warn">探测提示：{cam.probed.error}</p>
-                      ) : null}
-                    </div>
-
-                    <div className="hg-nvr-camera-card-actions">
-                      <div className="hg-nvr-controls-group">
+                        {cam.subUrlMasked ? (
+                          <div>
+                            <strong>子码流：</strong>
+                            <span>{formatStreamProbeSummary(cam.probed?.sub)}</span>
+                          </div>
+                        ) : null}
+                        {cam.probed?.error ? (
+                          <p className="hg-field-hint is-warn">探测提示：{cam.probed.error}</p>
+                        ) : null}
+                      </div>
+                      <div className="hg-nvr-controls-group nvr-camera-recording-controls">
                         <button
                           type="button"
                           className={`hg-btn hg-btn-sm ${cam.recordingEnabled ? 'hg-btn-primary' : ''}`}
@@ -705,37 +704,35 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
                         <NvrRecordingRules camera={cam} demo={executionMode === 'demo'} ctx={runtimeCtx} onUpdated={updateCamera} />
                       </div>
 
-                      <div className="nvr-camera-mode-actions">
-                        <NvrRecordingModePicker camera={cam} ctx={runtimeCtx} demo={executionMode === 'demo'} disabled={busy} onUpdated={updateCamera} />
-                        <div className="hg-nvr-controls-group">
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            disabled={busy}
-                            onClick={() => void handleReprobeCamera(cam)}
-                          >
-                            {busy ? '处理中…' : '重新探测'}
-                          </button>
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            disabled={busy}
-                            onClick={() => {
-                              setEditingCamera(cam);
-                              setCameraModalOpen(true);
-                            }}
-                          >
-                            编辑
-                          </button>
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            disabled={busy}
-                            onClick={() => setDeletingCamera(cam)}
-                          >
-                            删除
-                          </button>
-                        </div>
+                      <NvrRecordingModePicker camera={cam} ctx={runtimeCtx} demo={executionMode === 'demo'} disabled={busy} onUpdated={updateCamera} />
+                      <div className="hg-nvr-controls-group nvr-camera-management-controls">
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleReprobeCamera(cam)}
+                        >
+                          {busy ? '处理中…' : '重新探测'}
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          disabled={busy}
+                          onClick={() => {
+                            setEditingCamera(cam);
+                            setCameraModalOpen(true);
+                          }}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          disabled={busy}
+                          onClick={() => setDeletingCamera(cam)}
+                        >
+                          删除
+                        </button>
                       </div>
                     </div>
                   </article>
