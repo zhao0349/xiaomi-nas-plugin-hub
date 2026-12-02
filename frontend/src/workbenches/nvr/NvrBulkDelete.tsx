@@ -160,7 +160,7 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
         const next = nvrDialogSurface(e);
         if (!next) return;
         setSurface(next); setPreview(null); setRange(props.filter);
-      }}>批量删除</button>
+      }}>{props.missingCleanup ? '批量删除与清理' : '批量删除'}</button>
     {range && surface && <NvrDialogLayer surface={surface}><HyperGlassModal isOpen modalId="nvr-bulk-range" dialogTestId="nvr-bulk-range-dialog"
       title="选择批量删除范围" subtitle={`${props.cameraName || '暂无摄像机'} · 按录像开始的 NAS 当地时间筛选`} triggerElementId="nvr-bulk-open"
       coveredByNestedModal={confirming} onClose={() => setRange(null)}
