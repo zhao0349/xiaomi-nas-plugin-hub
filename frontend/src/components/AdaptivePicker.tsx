@@ -53,7 +53,8 @@ export interface AdaptivePickerProps<T extends string = string> {
   disabled?: boolean;
   className?: string;
   testId?: string;
-  optionAccessory?: (value: T, mobile: boolean) => React.ReactNode;
+  triggerLabel?: string;
+  optionAccessory?: (value: T, selectMobileDraft?: () => void) => React.ReactNode;
   onOpen?: (event: React.SyntheticEvent<HTMLButtonElement>, mobile: boolean) => void;
   onClose?: () => void;
   mobileLayer?: (sheet: React.ReactNode) => React.ReactNode;
@@ -88,6 +89,7 @@ export function AdaptivePicker<T extends string = string>({
   className = '',
   testId,
   optionAccessory,
+  triggerLabel,
   onOpen,
   onClose,
   mobileLayer,
@@ -429,7 +431,8 @@ export function AdaptivePicker<T extends string = string>({
                     ) : null}
                   </button>
                 );
-                const accessory = optionAccessory?.(option.value, true);
+                const accessory = optionAccessory?.(option.value,
+                  () => setMobileDraft(prev => updateMobilePickerDraft(prev, option.value)));
                 return accessory ? <div key={option.value} className="hg-picker-with-accessory">{button}{accessory}</div> : button;
               })}
             </div>
@@ -465,7 +468,7 @@ export function AdaptivePicker<T extends string = string>({
         data-testid={testId ? `${testId}-trigger` : undefined}
       >
         <span className="hg-picker-trigger-copy">
-          <span className="hg-picker-trigger-primary">{selectedOption?.label ?? '请选择'}</span>
+          <span className="hg-picker-trigger-primary">{triggerLabel ?? selectedOption?.label ?? '请选择'}</span>
           {variant === 'dual-line' && selectedOption?.description ? (
             <span className="hg-picker-trigger-secondary">{selectedOption.description}</span>
           ) : null}
@@ -517,7 +520,7 @@ export function AdaptivePicker<T extends string = string>({
                 ) : null}
               </button>
             );
-            const accessory = optionAccessory?.(option.value, false);
+            const accessory = optionAccessory?.(option.value);
             return accessory ? <div key={option.value} className="hg-picker-with-accessory">{button}{accessory}</div> : button;
           })}
         </div>

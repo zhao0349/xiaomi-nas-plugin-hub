@@ -82,15 +82,16 @@ export function NvrRecordingModePicker({ camera, demo, ctx, disabled, onUpdated 
   return <div ref={position.anchor} className="nvr-mode-picker">
     <AdaptivePicker<NvrRecordingMode> label="录像模式" sheetTitle="选择录像模式" variant="dual-line"
       options={options} value={mode} disabled={busy || disabled} testId={'nvr-mode-' + camera.id}
+      triggerLabel={mode === 'motion' ? '画面变动录像 · ' + levels.find(level => level.id === sensitivity)!.label + '灵敏度' : undefined}
       onOpen={(event, mobile) => {
         setDraft(sensitivity);
         if (mobile) setSurface(nvrDialogSurface(event)); else position.show(event);
       }} onClose={close} desktopPosition={position}
       mobileLayer={sheet => surface && <NvrDialogLayer surface={surface} sheet>{sheet}</NvrDialogLayer>}
-      optionAccessory={(option, mobile) => option === 'motion' && <Sensitivity busy={busy || disabled}
-        value={mobile ? draft : sensitivity} onChange={level => {
-          if (mobile) setDraft(level);
-          else void save({ recordingMode: mode, motionSensitivity: level });
+      optionAccessory={(option, selectMobileDraft) => option === 'motion' && <Sensitivity busy={busy || disabled}
+        value={selectMobileDraft ? draft : sensitivity} onChange={level => {
+          if (selectMobileDraft) { setDraft(level); selectMobileDraft(); }
+          else void save({ recordingMode: 'motion', motionSensitivity: level });
         }} />}
       onChange={next => void save({ recordingMode: next, motionSensitivity: surface ? draft : sensitivity })} />
     {error && <div role="alert" className="nvr-mode-error"><span>{error.text}</span>
