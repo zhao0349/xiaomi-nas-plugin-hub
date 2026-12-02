@@ -147,10 +147,12 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
   const [dirError, setDirError] = useState<string | null>(null);
 
   const stateRequestRef = useRef<{ ctx: WorkbenchRuntimeContext; request: AbortController; promise: Promise<void> } | null>(null);
-  const updateCamera = (updated: NvrCameraItem) => {
+  const applyStateMutation = (mutate: (previous: NvrStatePayload) => NvrStatePayload) => {
     if (executionMode === 'live') stateRequestRef.current?.request.abort();
-    const update = executionMode === 'demo' ? setDemoState : setLiveState;
-    update(prev => ({ ...prev, cameras: prev.cameras.map(item => item.id === updated.id ? updated : item) }));
+    (executionMode === 'demo' ? setDemoState : setLiveState)(mutate);
+  };
+  const updateCamera = (updated: NvrCameraItem) => {
+    applyStateMutation(prev => ({ ...prev, cameras: prev.cameras.map(item => item.id === updated.id ? updated : item) }));
   };
   const fetchState = useCallback(async () => {
     if (executionMode !== 'live' || !runtimeCtx) {
@@ -325,12 +327,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
         setCameraNotice({ tone: 'error', text: res.error || '切换摄像机设置失败' });
         return;
       }
-      setLiveState((prev) => ({
-        ...prev,
-        cameras: prev.cameras.map((item) =>
-          item.id === cam.id ? res.data!.camera! : item,
-        ),
-      }));
+      updateCamera(res.data.camera);
     } finally {
       setCameraBusyId(null);
     }
@@ -355,12 +352,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
         setCameraNotice({ tone: 'error', text: res.error || '重新探测码流失败' });
         return;
       }
-      setLiveState((prev) => ({
-        ...prev,
-        cameras: prev.cameras.map((item) =>
-          item.id === cam.id ? res.data!.camera! : item,
-        ),
-      }));
+      updateCamera(res.data.camera);
       setCameraNotice({ tone: 'ok', text: `已完成「${cam.name}」的码流重新探测` });
     } finally {
       setCameraBusyId(null);
@@ -393,7 +385,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
         setCameraNotice({ tone: 'error', text: res.error || '删除摄像机失败' });
         return;
       }
-      setLiveState((prev) => ({
+      applyStateMutation((prev) => ({
         ...prev,
         cameras: prev.cameras.filter((c) => c.id !== cam.id),
       }));
@@ -760,8 +752,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
               localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify({ recordingDir, retentionDays, diskThresholdPercent, segmentSeconds, deviceTimeZone }));
             }
             setSelectedRecordingDir(nextStorage.recordingDir);
-            const setState = executionMode === 'demo' ? setDemoState : setLiveState;
-            setState((prev) => ({
+            applyStateMutation((prev) => ({
               ...prev,
               deviceTimeZone: nextStorage.deviceTimeZone ?? prev.deviceTimeZone,
               storage: nextStorage,
@@ -769,7 +760,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
             }));
           }}
           onEngineUpdated={(nextEngine: NvrEngineState) => {
-            setLiveState((prev) => ({ ...prev, engine: nextEngine }));
+            applyStateMutation((prev) => ({ ...prev, engine: nextEngine }));
           }}
           onDemoUpdateState={setDemoState}
         />
@@ -784,7 +775,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
         triggerElementId="nvr-top-add-camera-btn"
         onClose={() => setCameraModalOpen(false)}
         onSaved={(savedCam) => {
-          setLiveState((prev) => {
+          applyStateMutation((prev) => {
             const exists = prev.cameras.some((c) => c.id === savedCam.id);
             return {
               ...prev,
