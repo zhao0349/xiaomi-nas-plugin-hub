@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type SyntheticEvent } from 'react';
 
-export function useNvrPickerPosition(preferredHeight: number, useDialogBackdrop = false) {
+export function usePickerPosition(preferredHeight: number, useDialogBackdrop = false) {
   const anchor = useRef<HTMLDivElement>(null);
   const [clipParents, setClipParents] = useState<HTMLElement[] | null>(null);
   const [flip, setFlip] = useState(false);

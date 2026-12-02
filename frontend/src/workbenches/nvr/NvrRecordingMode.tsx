@@ -4,7 +4,7 @@ import { SegmentedControl } from '../../components/SegmentedControl';
 import type { NvrCameraItem, NvrMotionSensitivity, NvrRecordingMode } from '../../lib/nvrState';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
-import { useNvrPickerPosition } from './useNvrPickerPosition';
+import { usePickerPosition } from '../../components/usePickerPosition';
 
 const options = [
   { value: 'continuous', label: '持续录像', description: '在录像时段内持续保存' },
@@ -55,7 +55,7 @@ export function NvrRecordingModePicker({ camera, demo, ctx, disabled, onUpdated 
   camera: NvrCameraItem; demo: boolean; ctx: WorkbenchRuntimeContext | null; disabled: boolean; onUpdated: (cam: NvrCameraItem) => void;
 }) {
   const mode = camera.recordingMode ?? 'continuous', sensitivity = camera.motionSensitivity ?? 'medium';
-  const position = useNvrPickerPosition(220);
+  const position = usePickerPosition(220);
   const { hide } = position;
   const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
   const [draft, setDraft] = useState(sensitivity);
