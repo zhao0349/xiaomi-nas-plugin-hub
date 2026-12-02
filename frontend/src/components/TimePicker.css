@@ -78,12 +78,29 @@
   box-shadow: var(--shadow-modal);
 }
 .hg-time-layer[data-flip="true"] .hg-time-dialog { top: auto; bottom: var(--hg-time-y); }
-.hg-time-layer[data-floating="true"] .hg-time-dialog { top: 50%; left: 50%; transform: translate(-50%, -50%); }
-.hg-time-layer[data-mobile="true"] .hg-time-available { background: rgba(15, 23, 42, .24); }
+.hg-time-layer[data-mobile="false"][data-floating="true"] .hg-time-dialog { top: 50%; left: 50%; transform: translate(-50%, -50%); }
+.hg-time-layer[data-mobile="true"] .hg-time-available {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(15, 23, 42, .24);
+}
 .hg-time-layer[data-mobile="true"] .hg-time-dialog {
-  width: min(340px, calc(100% - 24px));
+  position: static;
+  width: 100%;
+  max-width: 640px;
+  border-radius: 22px 22px 0 0;
+  border-bottom: 0;
+  padding: 10px 16px max(12px, env(safe-area-inset-bottom, 0px));
   grid-template-columns: auto 1fr auto;
   grid-template-areas: "cancel title confirm" "wheels wheels wheels";
+}
+@keyframes hg-time-sheet-enter {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hg-time-layer[data-mobile="true"] .hg-time-dialog { animation: hg-time-sheet-enter 200ms ease-out; }
 }
 .hg-time-title { grid-area: title; font-size: 15px; text-align: center; }
 .hg-time-cancel { grid-area: cancel; }
