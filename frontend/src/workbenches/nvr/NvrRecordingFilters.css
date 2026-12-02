@@ -33,8 +33,9 @@
 .nvr-date-toggle:disabled { opacity: .5; cursor: default; }
 .nvr-date-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 
-.nvr-date-combo .nvr-date-options {
-  min-width: 100%;
+.nvr-date-combo .nvr-date-options { min-width: 100%; }
+.nvr-date-options {
+  min-width: 0;
   max-height: min(224px, 45vh);
   overscroll-behavior: contain;
   scrollbar-width: thin;

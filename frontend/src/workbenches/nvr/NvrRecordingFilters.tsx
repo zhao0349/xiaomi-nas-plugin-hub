@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from 'react';
+import { createPortal } from 'react-dom';
 
 import { useNvrPickerPosition } from './useNvrPickerPosition';
 import { useMobilePicker } from '../../components/AdaptivePicker';
@@ -42,7 +43,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState(pad(value));
-  const { anchor, open, show: positionPicker, hide, flip, availableHeight } = useNvrPickerPosition(224);
+  const { anchor, open, show: positionPicker, hide, flip, availableHeight, portalTarget, portalStyle } = useNvrPickerPosition(224, true);
   const [highlight, setHighlight] = useState<number | null>(null);
   const clamp = (n: number) => Math.max(min, Math.min(max, n));
 
@@ -63,7 +64,8 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     if (!open || !element) return;
     const unregister = registerTransientModalLayer(id);
     const dismissOutside = (event: Event) => {
-      if (event.composedPath().includes(element)) return;
+      const path = event.composedPath();
+      if (path.includes(element) || (list.current && path.includes(list.current))) return;
       input.current?.blur();
       hide();
     };
@@ -94,6 +96,14 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     return /^\d+$/.test(draft) && num >= min && num <= max ? num : value;
   }
 
+  const options = open && !disabled && <div ref={list} id={id} role="listbox" aria-label={'选择' + label} tabIndex={-1}
+    style={{ ...(portalTarget && portalStyle), maxHeight: availableHeight }}
+    className={'hg-picker-popover nvr-date-options' + (flip ? ' is-flipped-up' : '')} onMouseDown={e => e.preventDefault()}>
+    {Array.from({ length: max - min + 1 }, (_, i) => min + i).map(n =>
+      <button type="button" role="option" id={id + '-' + n} key={n} tabIndex={-1} aria-selected={value === n}
+        className={'hg-picker-option' + (value === n ? ' is-selected' : '') + (highlight === n ? ' is-highlighted' : '')}
+        onClick={() => { commit(n); input.current?.focus(); }}>{pad(n)}</button>)}
+  </div>;
   return <div ref={anchor} className="nvr-date-combo" onBlur={e => {
     if (!e.currentTarget.contains(e.relatedTarget)) commit(typedValue());
   }}>
@@ -124,14 +134,7 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
       onMouseDown={e => e.preventDefault()} onClick={e => {
         input.current?.focus(); if (open) hide(); else show(e);
       }}><HyperGlassIcon name="chevron-down" size={14} /></button>
-    {open && !disabled && <div ref={list} id={id} role="listbox" aria-label={'选择' + label} tabIndex={-1}
-      style={{ maxHeight: availableHeight }} className={'hg-picker-popover nvr-date-options' + (flip ? ' is-flipped-up' : '')}
-      onMouseDown={e => e.preventDefault()}>
-      {Array.from({ length: max - min + 1 }, (_, i) => min + i).map(n =>
-        <button type="button" role="option" id={id + '-' + n} key={n} tabIndex={-1} aria-selected={value === n}
-          className={'hg-picker-option' + (value === n ? ' is-selected' : '') + (highlight === n ? ' is-highlighted' : '')}
-          onClick={() => { commit(n); input.current?.focus(); }}>{pad(n)}</button>)}
-    </div>}
+    {portalTarget ? createPortal(options, portalTarget) : options}
   </div>;
 }
 
