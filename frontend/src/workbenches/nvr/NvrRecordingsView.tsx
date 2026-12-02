@@ -22,6 +22,15 @@ interface RecordingsPage {
   segments: NvrTimelineSegment[]; total: number; page: number; totalPages: number;
   from: string; to: string; deviceTimeZone?: string | null;
 }
+interface DownloadNotice {
+  tone: 'info' | 'error'; text: string; fallbackUrl?: string | null; filename?: string;
+}
+function DownloadFeedback({ notice }: { notice: DownloadNotice }) {
+  return <div className={`hg-nvr-banner is-${notice.tone}`} role={notice.tone === 'error' ? 'alert' : 'status'}>
+    <span>{notice.text}</span>
+    {notice.fallbackUrl && <a className="hg-btn hg-btn-sm" href={notice.fallbackUrl} download={notice.filename || 'recording.mp4'}>直链下载 MP4</a>}
+  </div>;
+}
 interface NvrRecordingsProps {
   missingCleanup?: MissingCleanup;
   executionMode: WorkbenchExecutionMode;
@@ -61,6 +70,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   const [playError, setPlayError] = useState('');
   const [actionTip, setActionTip] = useState<string | null>(null);
   const video = useRef<HTMLVideoElement>(null);
+  const playerPanel = useRef<HTMLElement>(null);
   const [downloadChoiceSeg, setDownloadChoiceSeg] = useState<NvrTimelineSegment | null>(null);
   const [downloadMode, setDownloadMode] = useState<NvrDownloadMode>('original');
   const [preparingDownloadId, setPreparingDownloadId] = useState<string | null>(null);
@@ -68,9 +78,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   const [exportEnd, setExportEnd] = useState(() => exportClock(Math.max(1, filter.hour * 60 + filter.minute)));
   const [exportBusy, setExportBusy] = useState(false);
   const exportRequestRef = useRef<AbortController | null>(null);
-  const [downloadNotice, setDownloadNotice] = useState<{
-    tone: 'ok' | 'info' | 'error'; text: string; fallbackUrl?: string | null; filename?: string;
-  } | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<DownloadNotice | null>(null);
+  const [segmentNotice, setSegmentNotice] = useState<{ id: string; notice: DownloadNotice } | null>(null);
   const hour = filter.useHour ? pad(filter.hour) : '';
   const minute = filter.useMinute ? pad(filter.minute) : '';
   const params = new URLSearchParams({ cameraId: selectedCameraId, date: selectedDate, page: String(page), pageSize: String(pageSize) });
@@ -136,18 +145,17 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     return () => { active = false; handle?.destroy(); };
   }, [selected, runtimeCtx, ensureMediaSession, executionMode, capabilities.mediaBasePath]);
 
-  const dispatchDownload = async (prepared: NvrPrepareDownloadResponse) => {
-    if (!runtimeCtx) return;
-    const dispatched = await dispatchNvrPreparedDownload({ prepared, ctx: runtimeCtx, capabilities });
-    setDownloadNotice({ tone: dispatched.ok ? 'info' : 'error',
+  const dispatchDownload = async (prepared: NvrPrepareDownloadResponse, ctx: WorkbenchRuntimeContext): Promise<DownloadNotice> => {
+    const dispatched = await dispatchNvrPreparedDownload({ prepared, ctx, capabilities });
+    return { tone: dispatched.ok ? 'info' : 'error',
       text: dispatched.ok ? dispatched.message : dispatched.error || dispatched.message,
-      fallbackUrl: dispatched.fallbackBrowserUrl, filename: prepared.filename });
+      fallbackUrl: dispatched.fallbackBrowserUrl, filename: prepared.filename };
   };
 
   const executeDownload = async (seg: NvrTimelineSegment, mode: NvrDownloadMode) => {
-    setDownloadNotice(null);
+    setSegmentNotice(null);
     if (executionMode === 'demo') {
-      setDownloadNotice({ tone: 'info', text: '演示沙箱：真实设备将准备文件并交给当前客户端保存。' });
+      setSegmentNotice({ id: seg.id, notice: { tone: 'info', text: '演示沙箱：真实设备将准备文件并交给当前客户端保存。' } });
       return;
     }
     if (!runtimeCtx || preparingDownloadId !== null) return;
@@ -157,9 +165,9 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
         { recordingId: seg.id, mode }, { timeoutMs: mode === 'compat_aac' ? 1_840_000 : 120_000 });
       if (!prep.ok || !prep.data) throw new Error(prep.error || '准备录像下载文件失败');
       if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，无法启动下载');
-      await dispatchDownload(prep.data);
+      setSegmentNotice({ id: seg.id, notice: await dispatchDownload(prep.data, runtimeCtx) });
     } catch (error) {
-      setDownloadNotice({ tone: 'error', text: error instanceof Error ? error.message : '准备下载失败' });
+      setSegmentNotice({ id: seg.id, notice: { tone: 'error', text: error instanceof Error ? error.message : '准备下载失败' } });
     } finally { setPreparingDownloadId(null); }
   };
 
@@ -205,7 +213,11 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
         setActionTip(`实际导出 ${start} – ${end}${result.gaps?.length ? '，包含录像空档，文件不填充空白画面' : ''}${hasVisibleOverlap(result) ? '，原片时间戳有重叠，重叠画面已保留' : ''}。`);
       }
       if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，请重试下载');
-      if (!request.signal.aborted) { downloadCalled = true; await dispatchDownload(result.download); }
+      if (!request.signal.aborted) {
+        downloadCalled = true;
+        const notice = await dispatchDownload(result.download, runtimeCtx);
+        if (!request.signal.aborted) setDownloadNotice(notice);
+      }
     } catch (error) {
       if (!request.signal.aborted) setDownloadNotice({ tone: 'error', text: error instanceof Error ? error.message : '导出失败' });
     } finally {
@@ -218,7 +230,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
 
   return (
     <div className="nvr-recordings-root" data-testid="nvr-recordings-view">
-    <section className="hg-dm-panel hg-nvr-stage-card">
+    <section ref={playerPanel} tabIndex={-1} aria-label="原片回放" className="hg-dm-panel hg-nvr-stage-card">
       <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">原片回放</h3>
         {cameras.length > 1 ? (
           <AdaptivePicker label="摄像机" sheetTitle="选择摄像机" variant="dual-line"
@@ -231,24 +243,9 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       </div>
       {playError && <p className="hg-nvr-banner is-error" role="alert">{playError}</p>}
       {selected && <p className="hg-field-hint">{selected.displayName ?? (clock(selected.startTime) + ' – ' + clock(selected.endTime))}</p>}
+      {selected && (selected.audioKnown === false || isG711AudioCodec(selected.audioCodec)) &&
+        <p className="hg-field-hint">{selected.audioKnown === false ? '原片音轨尚未识别。' : '部分浏览器无法播放原片的 G.711 音轨。'}如需兼容音频，可在该录像的下载菜单中选择 AAC 兼容版。</p>}
     </section>
-      {downloadNotice ? (
-        <div
-          className={`hg-nvr-banner ${downloadNotice.tone === 'error' ? 'is-error' : downloadNotice.tone === 'ok' ? 'is-ok' : 'is-info'}`}
-          role={downloadNotice.tone === 'error' ? 'alert' : 'status'}
-        >
-          <span>{downloadNotice.text}</span>
-          {downloadNotice.fallbackUrl ? (
-            <a
-              className="hg-btn hg-btn-sm"
-              href={downloadNotice.fallbackUrl}
-              download={downloadNotice.filename || 'recording.mp4'}
-            >
-              直链下载 MP4
-            </a>
-          ) : null}
-        </div>
-      ) : null}
     <section className="hg-dm-panel">
       <h3 className="hg-dm-panel-title">按时间范围导出</h3>
       <p className="hg-field-hint">NAS 当地时间，单次最长 10 分钟。日期与下方录像列表同步。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
@@ -260,6 +257,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
         <button type="button" className="hg-btn hg-btn-sm" disabled={!listing || !exportStart || !exportEnd || exportBusy} onClick={() => void exportRange()}>{exportBusy ? '正在准备导出…' : '准备并下载'}</button>
         {exportBusy ? <button type="button" className="hg-btn hg-btn-sm" onClick={() => { exportRequestRef.current?.abort(); setDownloadNotice({ tone: 'info', text: '已取消等待导出。' }); }}>取消</button> : null}
       </div>
+      {downloadNotice && <DownloadFeedback notice={downloadNotice} />}
     </section>
     {actionTip && <p role="status" className="hg-field-hint">{actionTip}</p>}
     <section className="hg-dm-panel">
@@ -293,7 +291,11 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
             <span className="hg-field-hint">{seg.displayName} · {formatDurationHms(seg.durationSec)} · {seg.videoCodec.toUpperCase()}
               {' · '}{seg.audioKnown === false ? '音轨待确认' : formatAudioCodecLabel(seg.audioCodec)} · {formatStorageCapacity(seg.fileSize)}</span></div>
           <div className="hg-nvr-controls-group">
-            <button className="hg-btn hg-btn-sm" onClick={() => { playingDate.current = selectedDate; setPlayError(''); setSelected({ ...seg }); }}>播放</button>
+            <button className="hg-btn hg-btn-sm" onClick={() => {
+              playingDate.current = selectedDate; setPlayError(''); setSelected({ ...seg });
+              playerPanel.current?.focus({ preventScroll: true });
+              playerPanel.current?.scrollIntoView({ block: 'start' });
+            }}>播放</button>
             <button className="hg-btn hg-btn-sm" disabled={preparingDownloadId !== null}
               data-testid={`nvr-download-seg-${seg.id}`} onClick={() => handleClickSegmentDownload(seg)}>
               <HyperGlassIcon name="download-install" size={14} />{preparingDownloadId === seg.id ? '准备中…' : '下载'}</button>
@@ -303,6 +305,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
               setResult(null); refresh(n => n + 1);
             }} />
           </div>
+          {segmentNotice?.id === seg.id && <DownloadFeedback notice={segmentNotice.notice} />}
         </div>)}</div>
       {listing && <RecordingPages page={page} pageSize={pageSize} totalPages={listing.totalPages} total={listing.total}
         onPage={setPage} onSize={size => { setPageSize(size); setPage(1); }} />}

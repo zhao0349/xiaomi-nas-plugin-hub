@@ -11,6 +11,7 @@
 .nvr-original-stage video { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 .nvr-recordings-root .hg-nvr-stage-header .hg-adaptive-picker { min-width: min(160px, 100%); max-width: 100%; }
 .nvr-recordings-root .hg-nvr-segment-row { overflow: visible; }
+.nvr-recordings-root .hg-nvr-segment-row > .hg-nvr-banner { flex-basis: 100%; }
 .nvr-recordings-root .hg-nvr-segment-meta { min-width: 0; overflow-wrap: anywhere; }
 .nvr-recordings-root .hg-nvr-segment-list { overflow: visible; }
 .nvr-recordings-empty {
