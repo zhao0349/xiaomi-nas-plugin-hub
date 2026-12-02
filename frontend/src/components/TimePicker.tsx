@@ -9,8 +9,8 @@ const counts = [24, 60, 60];
 const rowHeight = 40;
 const pad = (n: number) => String(n).padStart(2, '0');
 const split = (text: string, count: number) => units.slice(0, count).map((_, i) => text.split(':')[i] ?? '');
-const valid = (text: string, i: number) => /^\d{2}$/.test(text) && Number(text) < counts[i];
-const serialize = (parts: string[]) => parts.every(valid) ? parts.join(':') : '';
+const valid = (text: string, i: number) => /^\d{1,2}$/.test(text) && Number(text) < counts[i];
+const serialize = (parts: string[]) => parts.every(valid) ? parts.map(part => pad(Number(part))).join(':') : '';
 const chosen = (wheel: HTMLElement, count: number) => stepWheelIndex(count, 0, Math.round(wheel.scrollTop / rowHeight));
 
 interface TimePickerProps {
@@ -158,12 +158,12 @@ export function TimePicker({ label, value, onChange, showSeconds = false, disabl
         {i > 0 && <span className="hg-time-colon" aria-hidden="true">:</span>}
         <input type="text" id={groupId + '-' + i} inputMode="numeric" autoComplete="off" maxLength={2}
           aria-label={label + units[i]} value={part} placeholder="--" disabled={disabled}
-          aria-invalid={part.length > 0 && !(/^\d$/.test(part) || valid(part, i)) || undefined}
+          aria-invalid={part.length > 0 && !valid(part, i) || undefined}
           onFocus={e => e.currentTarget.select()} onClick={e => e.currentTarget.select()}
           onChange={e => {
             const text = e.currentTarget.value;
             changePart(i, text);
-            if (valid(text, i)) field.current?.querySelectorAll('input')[i + 1]?.focus();
+            if (text.length === 2 && valid(text, i)) field.current?.querySelectorAll('input')[i + 1]?.focus();
           }}
           onBlur={e => { if (/^\d$/.test(e.currentTarget.value)) changePart(i, pad(Number(e.currentTarget.value))); }} />
       </Fragment>)}
