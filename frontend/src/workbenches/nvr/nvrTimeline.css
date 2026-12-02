@@ -198,4 +198,8 @@
 }
 .hg-nvr-axis-tools button { width: 30px; height: 30px; font-size: 16px; }
 .hg-nvr-axis-tools .hg-nvr-axis-latest { width: auto; padding: 0 8px; font-size: 12px; }
+@media (max-width: 639px), (pointer: coarse) {
+  .hg-nvr-dates-head button,
+  .hg-nvr-axis-tools button { min-inline-size: 44px; min-block-size: 44px; }
+}
 .hg-nvr-axis-error { color: var(--text-secondary); font-size: 13px; }
