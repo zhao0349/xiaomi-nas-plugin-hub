@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useModalKeyboardFocus } from '../../components/useModalKeyboardFocus';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 
@@ -102,6 +102,20 @@ export function MissingCleanupAction({ cleanup, onStarted }: { cleanup: MissingC
   const holder = useRef<HTMLDivElement>(null);
   const { restoreTriggerFocus } = useModalKeyboardFocus({ layerId: 'nvr-missing-warning', isOpen: open,
     dialogRef: card, triggerRef: trigger, disabled: cleanup.busy, onCancel: () => setOpen(false) });
+  useLayoutEffect(() => {
+    const anchor = holder.current, panel = card.current;
+    const dialog = anchor?.closest<HTMLElement>('.hg-modal-dialog');
+    if (!open || !panel || !anchor || !dialog) return;
+    const measure = () => {
+      const bounds = dialog.getBoundingClientRect();
+      const scale = bounds.height / dialog.offsetHeight || 1;
+      panel.style.maxHeight = Math.max(0, (anchor.getBoundingClientRect().top - bounds.top) / scale - 12) + 'px';
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(dialog); observer.observe(anchor);
+    return () => observer.disconnect();
+  }, [open]);
   useEffect(() => {
     const el = holder.current;
     if (!open || !el || cleanup.busy) return;
