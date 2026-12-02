@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatClockTime } from '../../lib/nvrState';
-import { axisScale, clamp, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
+import { axisScale, clamp, deviceDate, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
 
 export interface NvrTimelineBarProps {
   timeMs: number;
@@ -14,6 +14,7 @@ export interface NvrTimelineBarProps {
   loadCoverage: CoverageLoader;
   onSelectDate: (date: string) => void;
   onSeek: (unixMs: number) => void;
+  onLatest: () => void;
 }
 
 function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pick<
@@ -97,7 +98,7 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
 }
 
 function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtcOffsetMinutes,
-  recordedDays, bounds, loadCoverage, onSelectDate, onSeek }: NvrTimelineBarProps) {
+  recordedDays, bounds, loadCoverage, onSelectDate, onSeek, onLatest }: NvrTimelineBarProps) {
   const first = Date.parse(bounds?.firstStart ?? '');
   const last = Date.parse(bounds?.lastEnd ?? '');
   const enabled = first < last;
@@ -158,15 +159,16 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     draftRef.current = ms;
     setDraft(ms);
   }, []);
+  const confirmDraft = useCallback(() => {
+    const target = draftRef.current;
+    changeDraft(null);
+    if (target !== null) seek.current(target);
+  }, [changeDraft]);
   const confirmAfterRelease = useCallback(() => {
     window.clearTimeout(timer.current);
     if (draftRef.current === null) return;
-    timer.current = window.setTimeout(() => {
-      const target = draftRef.current;
-      changeDraft(null);
-      if (target !== null) seek.current(target);
-    }, 2000);
-  }, [changeDraft]);
+    timer.current = window.setTimeout(confirmDraft, 2000);
+  }, [confirmDraft]);
   const candidateAt = useCallback((ms: number) => {
     window.clearTimeout(timer.current);
     if (enabled) changeDraft(clamp(Math.round(ms / 1000) * 1000, first, last));
@@ -205,6 +207,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     } else {
       gesture.current.distance = Math.max(1, pinchDistance());
       gesture.current.zoom = zoom;
+      gesture.current.moved = true;
     }
   };
   const pointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -234,30 +237,47 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     if (points.current.size === 1) {
       // Rebase the remaining finger after a pinch so it can pan without jumping.
       gesture.current = { x: [...points.current.values()][0], center: draftRef.current ?? timeMs,
-        span, distance: 0, zoom, moved: false };
-    } else confirmAfterRelease();
+        span, distance: 0, zoom, moved: true };
+    } else {
+      if (!gesture.current.moved) {
+        const box = event.currentTarget.getBoundingClientRect();
+        candidateAt(gesture.current.center + ((event.clientX - box.left) / box.width - .5) * gesture.current.span);
+      }
+      confirmAfterRelease();
+    }
   };
   const selectDate = (date: string) => {
     window.clearTimeout(timer.current);
     changeDraft(null);
     onSelectDate(date);
   };
+  const shownDate = draft === null ? selectedDate : deviceDate(draft, deviceTimeZone, deviceUtcOffsetMinutes ?? 0);
+  const shortcuts = '方向键移动，Shift + 方向键移动一大格，Enter 确认，Esc 取消';
   return (
     <section className="hg-nvr-axis" data-testid="nvr-timeline-bar">
-      <DateRail {...{ selectedDate, deviceToday, recordedDays }} onSelectDate={selectDate} />
+      <DateRail selectedDate={shownDate} {...{ deviceToday, recordedDays }} onSelectDate={selectDate} />
       <div className="hg-nvr-axis-clocks hg-tabular">
         <time aria-label="当前时间">{clock(timeMs)}</time>
-        {draft !== null && <time aria-label="目标时间">{clock(draft)}</time>}
+        {draft !== null && <><small>停止调整 2 秒后定位</small><time aria-label="目标时间">{clock(draft)}</time></>}
       </div>
       <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular" tabIndex={enabled ? 0 : -1}
         aria-label="录像时间轴" aria-disabled={!enabled}
         aria-valuemin={enabled ? Math.floor(first / 1000) : 0} aria-valuemax={enabled ? Math.ceil(last / 1000) : 0}
-        aria-valuenow={enabled ? Math.round(clamp(center, first, last) / 1000) : 0} aria-valuetext={clock(center)}
+        aria-valuenow={enabled ? Math.round(clamp(center, first, last) / 1000) : 0} aria-valuetext={`${shownDate} ${clock(center)}`} title={shortcuts} aria-description={shortcuts}
         onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={(e) => release(e)}
         onPointerCancel={(e) => release(e, true)} onLostPointerCapture={(e) => release(e, true)}
         onKeyDown={(event) => {
           if (!enabled) return;
-          const delta = event.shiftKey ? tick : 1000;
+          if (event.key === 'Enter' || event.key === 'Escape') {
+            if (draftRef.current !== null && points.current.size === 0) {
+              event.preventDefault();
+              window.clearTimeout(timer.current);
+              if (event.key === 'Enter') confirmDraft();
+              else changeDraft(null);
+            }
+            return;
+          }
+          const delta = event.shiftKey ? tick : Math.max(1000, Math.round(tick / 5000) * 1000);
           const target = { ArrowLeft: center - delta, ArrowRight: center + delta,
             Home: first, End: last }[event.key];
           if (target === undefined) return;
@@ -277,6 +297,9 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
       <div className="hg-nvr-axis-tools">
         <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
         <div>
+          <button type="button" className="hg-nvr-axis-latest" disabled={!enabled} onClick={() => {
+            window.clearTimeout(timer.current); changeDraft(null); onLatest();
+          }}>最近一段</button>
           <button type="button" aria-label="缩小时间轴" disabled={zoom <= 0 || !enabled}
             onClick={() => setZoom((value) => clamp(value - .2, 0, 1))}>−</button>
           <button type="button" aria-label="放大时间轴" disabled={zoom >= 1 || !enabled}

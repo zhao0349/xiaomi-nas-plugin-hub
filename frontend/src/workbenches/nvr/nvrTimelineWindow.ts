@@ -21,6 +21,13 @@ export function axisScale(width: number, labelWidth: number, zoom: number) {
   return { span, tick };
 }
 
+export function deviceDate(ms: number, zone: string | null | undefined, offset: number) {
+  if (zone) {
+    try { return new Intl.DateTimeFormat('sv-SE', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(ms); }
+    catch { /* The firmware may expose a fixed offset without an IANA name. */ }
+  }
+  return new Date(ms + offset * 60_000).toISOString().slice(0, 10);
+}
 // Calendar arithmetic here uses a date-only UTC surrogate, independent of the viewing device's zone.
 export function recentDates(today: string) {
   const end = Date.parse(`${today}T00:00:00Z`);

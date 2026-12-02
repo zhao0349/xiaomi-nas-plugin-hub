@@ -122,7 +122,8 @@
   font-variant-numeric: tabular-nums;
 }
 
-.hg-nvr-axis-clocks time:nth-child(2) { color: var(--accent-primary); }
+.hg-nvr-axis-clocks time:not(:first-child) { color: var(--accent-primary); }
+.hg-nvr-axis-clocks small { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
 .hg-nvr-axis-track {
   position: relative;
   overflow: hidden;
@@ -202,4 +203,5 @@
   opacity: .72;
 }
 .hg-nvr-axis-tools button { width: 30px; height: 30px; font-size: 16px; }
+.hg-nvr-axis-tools .hg-nvr-axis-latest { width: auto; padding: 0 8px; font-size: 12px; }
 .hg-nvr-axis-error { color: var(--text-secondary); font-size: 13px; }

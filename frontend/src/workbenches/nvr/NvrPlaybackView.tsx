@@ -10,6 +10,7 @@ import {
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrPlaybackVideo } from './NvrPlaybackVideo';
 import { NvrTimelineBar } from './NvrTimelineBar';
+import { deviceDate } from './nvrTimelineWindow';
 import { useNvrPlaybackQueue } from './useNvrPlaybackQueue';
 
 export interface NvrPlaybackViewProps {
@@ -33,13 +34,6 @@ const DAY = 86_400_000;
 const SPEEDS = [.5, 1, 2, 4];
 function shiftDate(date: string, days: number) {
   return new Date(Date.parse(date + 'T00:00:00Z') + days * DAY).toISOString().slice(0, 10);
-}
-function deviceDate(ms: number, zone: string | null | undefined, offset: number) {
-  if (zone) {
-    try { return new Intl.DateTimeFormat('sv-SE', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(ms); }
-    catch { /* The firmware may expose a fixed offset without an IANA name. */ }
-  }
-  return new Date(ms + offset * 60_000).toISOString().slice(0, 10);
 }
 function dayStart(date: string, zone: string | null | undefined, offset: number) {
   const n = Math.abs(offset);
@@ -192,7 +186,10 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
     return r.data.coverage;
   }, [cameraId, demo, runtimeCtx]);
 
+  const latestLookup = useRef<AbortController | null>(null);
+  useEffect(() => () => latestLookup.current?.abort(), []);
   const seek = (ms: number, end?: number) => {
+    latestLookup.current?.abort();
     if (!bounds?.firstStart || !bounds.lastEnd) return;
     const first = Date.parse(bounds.firstStart);
     const last = exclusiveEndMs(bounds.lastEnd);
@@ -203,6 +200,24 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
       if (row && (end === undefined || Date.parse(row.startTime) < end)) queue.updateTime(Math.max(ms, Date.parse(row.startTime)));
       else queue.setNotice('该时间后没有录像');
     } else queue.seek(ms, end);
+  };
+  const seekLatest = async () => {
+    if (!bounds?.lastEnd) return;
+    if (demo) {
+      const latest = createDemoTimeline(cameraId, today).segments.at(-1);
+      if (latest) seek(Date.parse(latest.startTime));
+      return;
+    }
+    if (!runtimeCtx) return;
+    latestLookup.current?.abort();
+    const request = new AbortController();
+    latestLookup.current = request;
+    try {
+      const latest = await locatePlayback(runtimeCtx, cameraId, exclusiveEndMs(bounds.lastEnd) - 1, request.signal);
+      if (!request.signal.aborted && latest) seek(Date.parse(latest.startTime));
+    } catch (err) {
+      if (!request.signal.aborted) queue.setNotice(err instanceof Error ? err.message : '无法定位最近录像');
+    }
   };
   const toggle = () => { if (bounds?.firstStart && !demo) queue.toggle(); };
   const canPlay = Boolean(bounds?.firstStart);
@@ -218,7 +233,7 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
             onProgress={queue.progress} onEnded={queue.finished} onError={queue.failed} onBlocked={queue.blocked} />)}
           {(!queue.clips.length || !queue.playing || queue.loading) && <div className="hg-nvr-playback-overlay"
             style={{ position: 'absolute', color: 'white', pointerEvents: 'none' }} aria-hidden="true">
-            {queue.loading ? '正在准备回看…' : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : demo ? '回看预览' : <HyperGlassIcon name="play" size={38} />}
+            {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : demo ? '回看预览' : <HyperGlassIcon name="play" size={38} />}
           </div>}
         </div>
         {bounds && !canPlay && <button type="button" className="hg-btn hg-btn-sm" onClick={onOpenRecordings}>
@@ -230,6 +245,9 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
               data-testid={`nvr-playback-rate-${speed}`} onClick={() => queue.setRate(speed)}>{speed}×</button>)}
           </div>
           <div className="hg-nvr-controls-group">
+            <button type="button" className="hg-btn hg-btn-sm" disabled={!canPlay || demo} onClick={toggle}>
+              <HyperGlassIcon name={queue.playing ? 'pause' : 'play'} size={16} />{queue.playing ? '暂停' : '播放'}
+            </button>
             <button type="button" className="hg-btn hg-btn-sm" aria-pressed={queue.muted} data-testid="nvr-playback-mute"
               onClick={() => queue.setMuted(!queue.muted)}><HyperGlassIcon name={queue.muted ? 'volume-off' : 'volume-on'} size={16} />
               {queue.muted ? '开启声音' : '静音'}</button>
@@ -248,7 +266,7 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
       {bounds && <NvrTimelineBar timeMs={queue.timeMs} selectedDate={selectedDate} deviceToday={today}
         deviceTimeZone={zone} deviceUtcOffsetMinutes={offset} recordedDays={days} bounds={bounds}
         cacheKey={`${cameraId}/${executionMode}/${revision}`} loadCoverage={loadCoverage}
-        onSeek={ms => seek(ms)} onSelectDate={date => seek(dayStart(date, zone, offset), dayStart(shiftDate(date, 1), zone, offset))} />}
+        onLatest={() => void seekLatest()} onSeek={ms => seek(ms)} onSelectDate={date => seek(dayStart(date, zone, offset), dayStart(shiftDate(date, 1), zone, offset))} />}
     </div>
   );
 }
