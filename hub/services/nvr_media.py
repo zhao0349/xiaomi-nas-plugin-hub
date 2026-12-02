@@ -84,6 +84,12 @@ def _db_time(value):
     return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip(".")
 
 
+def _db_time_upper(value):
+    # MiBee omits trailing zeros or stores up to nine fractional digits.
+    # The padded spelling sorts after every equivalent spelling in the index.
+    return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f") + "000"
+
+
 def inspect_original(path, expected):
     """Check the opened recording, then verify its name still points to it."""
     try:
@@ -276,7 +282,7 @@ class NvrMedia:
         try:
             while True:
                 after = " AND (started_at > ? OR (started_at=? AND id>?))" if last else ""
-                values = [*params, _db_time(start), _db_time(end)]
+                values = [*params, _db_time_upper(start), _db_time(end)]
                 if last:
                     values.extend((last[0], last[0], last[1]))
                 with closing(self._db()) as db:

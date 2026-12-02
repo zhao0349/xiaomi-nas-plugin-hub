@@ -318,6 +318,7 @@ class Preparations:
         periods, entries, clips = [], [], []
         cursor, previous_end, bytes_planned = 0.0, None, 0
         window_has_audio, resume_from = None, None
+        unread_fragments = False
         for rec in job.records:
             if job.cancel.is_set():
                 raise _error('NVR_PREPARATION_CANCELLED', '录像准备已取消')
@@ -332,7 +333,10 @@ class Preparations:
                 # Keep a keyframe fragment containing any new footage. A few
                 # milliseconds of clock overlap must not discard its entire
                 # GOP; report the retained overlap rather than invent a gap.
-                if b <= job.start or a >= job.end or (previous_end is not None and b <= previous_end):
+                if a >= job.end:
+                    unread_fragments = True
+                    break
+                if b <= job.start or (previous_end is not None and b <= previous_end):
                     continue
                 if not init.startswith(prefix) or not uri.startswith(prefix):
                     raise _error('NVR_PLAYLIST_UNAVAILABLE', '录像分片来源发生变化')
@@ -351,7 +355,7 @@ class Preparations:
                 # and has the same track layout as native AAC or Opus.
                 has_audio = codec is not None
                 if entries and has_audio != window_has_audio:
-                    resume_from = max(previous_end, actual_start)
+                    resume_from = _iso(max(previous_end, actual_start))
                     break
                 window_has_audio = has_audio
             source_seconds = max(.001, (source_end - source_start).total_seconds())
@@ -412,10 +416,13 @@ class Preparations:
             covered_end = max(covered_end, b) if covered_end is not None else b
         if resume_from is None and wall < job.end:
             gaps.append({'startTime': _iso(wall), 'endTime': _iso(job.end)})
+        if job.continuous and resume_from is None and not unread_fragments:
+            resume_from = media.history.exhausted_resume(job.camera, previous_end, job.end,
+                                                        max(rec['ended_at'] for rec in job.records))
         job.result = {'actualRange': {'from': entries[0]['startTime'], 'to': entries[-1]['endTime']},
                       'entries': entries, 'gaps': gaps, 'overlaps': overlaps, 'durationSeconds': cursor}
         if resume_from is not None:
-            job.result['resumeFrom'] = _iso(resume_from)
+            job.result['resumeFrom'] = resume_from
         target = max(math.ceil(float(line[8:].rstrip(','))) for line in periods if line.startswith('#EXTINF:'))
         job.playlist = '\n'.join(['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-PLAYLIST-TYPE:VOD',
             f'#EXT-X-TARGETDURATION:{target}', '#EXT-X-MEDIA-SEQUENCE:0', *periods, '#EXT-X-ENDLIST', ''])
