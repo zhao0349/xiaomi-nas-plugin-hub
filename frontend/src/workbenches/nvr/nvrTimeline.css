@@ -40,18 +40,11 @@
 
 .hg-nvr-dates-head button,
 .hg-nvr-axis-tools button {
-  display: inline-grid;
-  place-items: center;
   width: 32px;
   height: 32px;
-  border: 1px solid var(--border-hairline);
-  border-radius: 50%;
-  background: var(--surface-glass-2-fallback);
-  color: var(--text-secondary);
-  font: inherit;
+  padding: 0;
   font-size: 21px;
   line-height: 1;
-  cursor: pointer;
 }
 
 .hg-nvr-axis button:disabled {
@@ -109,7 +102,7 @@
   inset: 1px 0;
   width: min(100%, 47px);
   margin: auto;
-  border-radius: 22px;
+  border-radius: inherit;
   background: var(--surface-recessed);
   z-index: -1;
 }
@@ -205,4 +198,8 @@
 }
 .hg-nvr-axis-tools button { width: 30px; height: 30px; font-size: 16px; }
 .hg-nvr-axis-tools .hg-nvr-axis-latest { width: auto; padding: 0 8px; font-size: 12px; }
+@media (max-width: 639px), (pointer: coarse) {
+  .hg-nvr-dates-head button,
+  .hg-nvr-axis-tools button { min-inline-size: 44px; min-block-size: 44px; }
+}
 .hg-nvr-axis-error { color: var(--text-secondary); font-size: 13px; }

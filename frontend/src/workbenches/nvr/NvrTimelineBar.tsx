@@ -58,9 +58,9 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
   return (
     <div className="hg-nvr-dates">
       <div className="hg-nvr-dates-head">
-        <button type="button" aria-label="浏览较早日期" disabled={edges.first} onClick={() => scrollWeek(-1)}>‹</button>
+        <button type="button" className="hg-btn hg-btn-sm" aria-label="浏览较早日期" disabled={edges.first} onClick={() => scrollWeek(-1)}>‹</button>
         <strong>{heading}</strong>
-        <button type="button" aria-label="浏览较晚日期" disabled={edges.last} onClick={() => scrollWeek(1)}>›</button>
+        <button type="button" className="hg-btn hg-btn-sm" aria-label="浏览较晚日期" disabled={edges.last} onClick={() => scrollWeek(1)}>›</button>
       </div>
       <div ref={rail} role="group" aria-label="最近 30 天" className="hg-nvr-dates-rail" onScroll={measureEdges}
         onPointerDown={(event) => {
@@ -86,7 +86,7 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
       >
         {days.map(({ date, weekday }) => (
           <button type="button" key={date} aria-pressed={date === selectedDate} data-date={date} disabled={!recorded.has(date)}
-            className={recorded.has(date) ? 'has-recordings' : undefined}
+            className={recorded.has(date) ? 'hg-btn-sm has-recordings' : 'hg-btn-sm'}
             aria-label={`${date} 周${weekday}${recorded.has(date) ? '，有录像' : '，无录像'}`}
             onClick={() => onSelectDate(date)}>
             <span>{weekday}</span><b>{date.slice(-2)}</b>
@@ -307,12 +307,12 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
       <div className="hg-nvr-axis-tools">
         <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
         <div>
-          <button type="button" className="hg-nvr-axis-latest" disabled={!enabled} onClick={() => {
+          <button type="button" className="hg-btn hg-btn-sm hg-nvr-axis-latest" disabled={!enabled} onClick={() => {
             cancelDraft(); onLatest();
           }}>最近一段</button>
-          <button type="button" aria-label="缩小时间轴" disabled={zoom <= 0 || !enabled}
+          <button type="button" className="hg-btn hg-btn-sm" aria-label="缩小时间轴" disabled={zoom <= 0 || !enabled}
             onClick={() => setZoom((value) => clamp(value - .2, 0, 1))}>−</button>
-          <button type="button" aria-label="放大时间轴" disabled={zoom >= 1 || !enabled}
+          <button type="button" className="hg-btn hg-btn-sm" aria-label="放大时间轴" disabled={zoom >= 1 || !enabled}
             onClick={() => setZoom((value) => clamp(value + .2, 0, 1))}>＋</button>
         </div>
       </div>
