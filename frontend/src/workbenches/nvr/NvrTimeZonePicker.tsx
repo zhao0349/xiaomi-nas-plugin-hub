@@ -40,6 +40,23 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
     if (open) searchInput.current?.focus({ preventScroll: true });
   }, [open]);
   useEffect(() => {
+    const element = anchor.current;
+    if (!open || !element) return;
+    const root = element.getRootNode();
+    const outside = (event: Event) => {
+      if (!event.composedPath().includes(element)) hide();
+    };
+    const outsideHost = (event: Event) => {
+      if (root instanceof ShadowRoot && !event.composedPath().includes(root.host)) hide();
+    };
+    root.addEventListener('pointerdown', outside, true);
+    if (root instanceof ShadowRoot) root.ownerDocument.addEventListener('pointerdown', outsideHost, true);
+    return () => {
+      root.removeEventListener('pointerdown', outside, true);
+      if (root instanceof ShadowRoot) root.ownerDocument.removeEventListener('pointerdown', outsideHost, true);
+    };
+  }, [anchor, hide, open]);
+  useEffect(() => {
     if (demo) { setZones(demoZones()); return; }
     if (!ctx) return;
     const request = new AbortController();
@@ -64,7 +81,7 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
   function close() { hide(); trigger.current?.focus({ preventScroll: true }); }
   function choose(zone: string) { onChange(zone); close(); }
   return <div className="nvr-time-zone" onBlur={e => {
-    if (!e.currentTarget.contains(e.relatedTarget)) hide();
+    if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) hide();
   }}>
     <label className="hg-field-label" htmlFor="nvr-device-time-zone">录像时区</label>
     <div ref={anchor} className="nvr-zone-anchor">
