@@ -1,3 +1,10 @@
+.hg-nvr-workbench input[type="number"] { appearance: textfield; }
+.hg-nvr-workbench input[type="number"]::-webkit-inner-spin-button,
+.hg-nvr-workbench input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
 .nvr-recordings-root { display: grid; gap: 16px; min-width: 0; }
 .nvr-recordings-root > section { min-width: 0; }
 .nvr-original-stage { aspect-ratio: 16 / 9; width: 100%; max-height: 62vh; display: grid; place-items: center; overflow: hidden; background: #101419; color: #c5cbd5; border-radius: 12px; }
