@@ -10,17 +10,17 @@
 
 目录包含 9 款插件，各自的数据、配置与后端进程彼此独立。
 
-| 插件 | 主要功能 | 插件 ID |
-| :--- | :--- | :--- |
-| 设备管家 | 系统实时遥测、硬盘 SMART 状态与休眠防唤醒保护、UPS 供电与自动关机策略、Windows 同窗监测 | `devicemanager` |
-| Docker 控制台 | 容器、镜像、Compose 编排、卷与网络管理，以及按需申请的分级宿主授权 | `dockerctl` |
-| qBittorrent | 受管下载容器部署与 BT/磁力下载管理 | `qbittorrent` |
-| Motrix | Motrix 下载管理与网关代理适配 | `motrix` |
-| 115 网盘同步 | 115 网盘文件同步任务管理 | `115sync` |
-| 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` |
-| WebDAV 传输 | 基于官方 `rclone` 的 WebDAV 远程文件传输与备份 | `webdav` |
-| 摄像头录像 | 管理 RTSP 摄像头和录像目录，查看直播、按日期回放和下载录像。RP05 真机验收待完成。见[接口与验收范围](docs/NVR_API_CONTRACT.md) | `nvr` |
-| PC 增量备份 | 搭配独立 Windows 绿色便携伴侣，纯出站单向增量备份本机文件夹到 NAS（见[伴侣指南](docs/PCBACKUP_COMPANION.md)） | `pcbackup` |
+| 插件 | 主要功能 | 插件 ID | 后端与 API |
+| :--- | :--- | :--- | :--- |
+| 设备管家 | 系统实时遥测、硬盘 SMART 状态与休眠防唤醒保护、UPS 供电与自动关机策略、Windows 同窗监测 | `devicemanager` | [遥测与 UPS](docs/DEVICEMANAGER_API_CONTRACT.md) |
+| Docker 控制台 | 容器、镜像、Compose 编排、卷与网络管理，以及按需申请的分级宿主授权 | `dockerctl` | [容器管理与后台任务](docs/DOCKERCTL_API_CONTRACT.md) |
+| qBittorrent | 受管下载容器部署与 BT/磁力下载管理 | `qbittorrent` | [BT 任务与下载引擎](docs/QBITTORRENT_API_CONTRACT.md) |
+| Motrix | Motrix 下载管理与网关代理适配 | `motrix` | [直链、磁力链与下载引擎](docs/MOTRIX_API_CONTRACT.md) |
+| 115 网盘同步 | 115 网盘文件同步任务管理 | `115sync` | [115 授权与同步](docs/115SYNC_API_CONTRACT.md) |
+| 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` | [阿里云盘授权与同步](docs/ALIYUNDRIVESYNC_API_CONTRACT.md) |
+| WebDAV 传输 | 基于官方 `rclone` 的 WebDAV 远程文件传输与备份 | `webdav` | [连接与传输任务](docs/WEBDAV_API_CONTRACT.md) |
+| 摄像头录像 | 管理 RTSP 摄像头和录像目录，查看直播、按日期回放和下载录像 | `nvr` | [录像、播放与下载](docs/NVR_API_CONTRACT.md) |
+| PC 增量备份 | 搭配独立 Windows 绿色便携伴侣，纯出站单向增量备份本机文件夹到 NAS（见[伴侣指南](docs/PCBACKUP_COMPANION.md)） | `pcbackup` | [设备配对与增量传输](docs/PCBACKUP_API_CONTRACT.md) |
 
 ## 使用前提与共存边界
 

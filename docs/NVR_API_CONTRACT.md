@@ -16,16 +16,17 @@
 
 | 方法与路径 | 请求 | 结果 |
 | --- | --- | --- |
+| GET `/healthz` | 无，免插件会话 | `{"ok":true,"service":"xiaomi-nvr"}`。检查插件服务是否应答；引擎和摄像机状态见 `/api/state` |
 | GET `/api/state` | 无 | `engine, storage, cameras, capabilities, deviceTimeZone` |
 | GET `/api/storage/dirs` | 可选查询 `parent`，首次省略 | `directories: string[]`，供 FolderBrowserModal 浏览 |
 | POST `/api/storage/dirs` | `{parent, name}` | `path, directories`，分别为新目录的逻辑路径和刷新后的父目录列表 |
-| GET `/api/storage/time-zones` | 无 | `timeZones: string[]`，NAS 可用的时区名称和当前选项 |
-| POST `/api/storage/config` | `{recordingDir, retentionDays, diskThresholdPercent, segmentSeconds?, deviceTimeZone?}` | `storage`。原片目标时长为 30 至 600 整秒，时区选自上面的列表。省略字段保留已有设置 |
+| GET `/api/storage/time-zones` | 无 | `timeZones: string[]`，包含当前配置的时区。当前选中值从 `/api/state` 的 `deviceTimeZone` 读取 |
+| POST `/api/storage/config` | 必填 `recordingDir, retentionDays, diskThresholdPercent`。可选 `segmentSeconds, deviceTimeZone` | `storage`。原片目标时长为 30 至 600 整秒，时区选自上面的列表。省略任一可选字段会保留其已有值 |
 | POST `/api/engine/action` | `{action}`，取 `start`、`stop` 或 `restart` | `engine`，之后重新查询状态观察进程和摄像机 |
 | POST `/api/cameras/probe` | 主流及可选子流字段，可选 `cameraId` 复用已保存的源 | `probed`，每路有独立结果 |
 | POST `/api/cameras/save` | 新增提供 `name, mainUrl`。编辑提供 `id`。可选源字段及 `enabled, recordingEnabled, audioEnabled, keepMainPassword, keepSubPassword` | `camera` |
 | POST `/api/cameras/toggle` | `{id, recordingEnabled?, audioEnabled?}`，至少一个布尔开关 | `camera` |
-| POST `/api/cameras/recording-mode` | `{cameraId, recordingMode, motionSensitivity}`。模式为 `continuous` 或 `motion`，灵敏度为 `low / medium / high` | `camera`。按摄像机保存，切换模式时保留灵敏度 |
+| POST `/api/cameras/recording-mode` | `{cameraId, recordingMode, motionSensitivity}`。模式为 `continuous` 或 `motion`，灵敏度为 `low / medium / high` | `camera`。两项设置一起保存；切换模式时传入当前灵敏度即可保留该值 |
 | POST `/api/cameras/recording-rules/save` | `{cameraId, id?, name, weekdays, start, end}` | `camera`。省略 `id` 新建，提供已有规则 ID 时修改该摄像机的规则 |
 | POST `/api/cameras/recording-rules/delete` | `{cameraId, id}` | `camera`，包含删除后的 `recordingRules` |
 | POST `/api/cameras/reprobe` | `{id}` | `camera`，含更新后的 `probed` |
@@ -64,17 +65,17 @@
 | 方法与路径 | 查询或 JSON | 结果 |
 | --- | --- | --- |
 | GET `/api/recordings/days` | `cameraId, month=YYYY-MM` | `cameraId,month,days,deviceToday,deviceTimeZone,deviceUtcOffsetMinutes` |
-| GET `/api/recordings/bounds` | `cameraId` | 返回已索引录像的 `firstStart,lastEnd`，无录像时均为 null |
-| GET `/api/recordings/coverage` | `cameraId,from,to` | 返回可跨自然日的着色区间 `coverage[{startTime,endTime}]` |
+| GET `/api/recordings/bounds` | `cameraId` | `cameraId,firstStart,lastEnd` 及设备日历信息。没有已索引录像时两个边界均为 null |
+| GET `/api/recordings/coverage` | `cameraId,date` 或 `cameraId,from,to`，最多 31 天 | `cameraId,from,to,coverage` 及设备日历信息。每个着色区间含 `startTime,endTime`；绘图时合并不足一秒的间隙 |
 | GET `/api/recordings/locate` | `cameraId,at`，旧原生入口使用 `from` | 返回覆盖该时刻或其后首份录像的 `segment`，到末尾时为 null |
-| GET `/api/recordings/list` | `cameraId,date,page,pageSize`，可选 `hour,minute` | NAS 自然日内按开始时间和 ID 稳定排序，返回 `segments,total,totalPages,page,from,to`。页长为 20、50 或 100，指定分钟时须同时指定小时 |
-| POST `/api/recordings/delete-request` | `{cameraId,recordingId}` | 为该记录申请短时有效的 `confirmationId` |
+| GET `/api/recordings/list` | 必填 `cameraId,date`。可选 `page`（默认 1）、`pageSize`（默认 20，可取 20、50 或 100）、`hour,minute`。指定分钟须同时指定小时 | `cameraId,date,from,to,segments,total,totalPages,page,pageSize` 及设备日历信息。按原片开始时间筛选 NAS 当地日期、小时和分钟，再按开始时间和 ID 排序 |
+| POST `/api/recordings/delete-request` | `{cameraId,recordingId}` | `confirmationId,expiresAt,recordingId,displayName`。确认限当前会话，有效期 120 秒，`expiresAt` 为 Unix 秒。同一会话再次申请会替换上次确认 |
 | POST `/api/recordings/delete-confirm` | `{confirmationId}` | 一次确认后返回 `{recordingId,deleted:true}`。插件从列表、时间轴和媒体入口排除该文件，并保留原文件 |
 | POST `/api/recordings/bulk-delete/count` | `{cameraId,date,hour?,minute?}` | 只返回匹配的 `count`。日期为 NAS 当地的一个自然日，小时和分钟为整数，指定分钟时必须指定小时 |
-| POST `/api/recordings/bulk-delete/init` | 同上 | 重新统计并固定本次确认的记录集合。返回 `count,challenge`，零条时 `challenge` 为 null |
-| POST `/api/recordings/bulk-delete/confirm` | `{challengeId,nonce,issuedAtMs,confirmed:true}` | 同一工作台会话登记已勾选知情确认 |
-| POST `/api/recordings/bulk-delete/submit` | `{challengeId,nonce,issuedAtMs}` | 确认已登记且已满 3 秒后可提交。服务端在同一事务内重新核对记录集合并解除追踪，返回实际处理的 `count`。集合变化时须重新确认 |
-| POST `/api/recordings/bulk-delete/cancel` | `{challengeId,nonce,issuedAtMs}` | 关闭二级确认时作废凭证。确认有效期为 5 分钟，一次提交只生效一次 |
+| POST `/api/recordings/bulk-delete/init` | 同上 | 重新统计并固定本次确认的记录集合。返回 `count,challenge`。零条时 `challenge` 为 null，否则包含 `challengeId,nonce,issuedAtMs,expiresAtMs,ttlSec,minDelaySec` |
+| POST `/api/recordings/bulk-delete/confirm` | `{challengeId,nonce,issuedAtMs,confirmed:true}` | 同一工作台会话登记已勾选知情确认，返回 `confirmed:true` |
+| POST `/api/recordings/bulk-delete/submit` | `{challengeId,nonce,issuedAtMs}` | 确认已登记且距 `init` 签发已满 3 秒后可提交。服务端在同一事务内重新核对记录集合并解除追踪，返回实际处理的 `count`。集合变化时须重新确认 |
+| POST `/api/recordings/bulk-delete/cancel` | `{challengeId,nonce,issuedAtMs}` | 关闭二级确认时作废凭证，返回 `cancelled:true`。确认有效期为 5 分钟，一次提交只生效一次 |
 | GET `/api/recordings/missing-cleanup/status` | 无 | 获取后台清理任务 `job` 和待确认通知 `notice`。读取保留通知 |
 | POST `/api/recordings/missing-cleanup/start` | `{confirmed:true}` | 启动全库检查并立即返回 `job,notice`。已有任务运行时返回该任务，保留已有通知 |
 | POST `/api/recordings/missing-cleanup/dismiss` | `{jobId}` | 手动清除与编号匹配的通知或已结束任务，返回当前 `job,notice` |
@@ -82,14 +83,14 @@
 | POST `/api/recordings/prepare-download` | `{recordingId,mode:"original"}` 或 `{recordingId,mode:"compat_aac"}` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}` |
 | POST `/api/recordings/prepare-playback` | `{cameraId,from,to}`，RFC3339，最多10分钟 | 准备任务，见下文 |
 | POST `/api/recordings/prepare-export` | `{cameraId,from,to}`，同上 | 准备独立 MP4；不改写原片 |
-| GET `/api/recordings/preparations/<jobId>` | 无 | 当前任务状态及可用结果 |
-| POST `/api/recordings/cancel-preparation` | `{jobId}` | 释放本次调用的订阅；其他观看者仍可继续 |
+| GET `/api/recordings/preparations/<jobId>` | 无 | 当前任务状态及可用结果。订阅编号不存在或已过期时返回 HTTP 404（`NVR_PREPARATION_MISSING`） |
+| POST `/api/recordings/cancel-preparation` | `{jobId}` | 释放本次调用的订阅，返回 `jobId,state:"cancelled"`。其他观看者仍可继续 |
 
 `date` 和 `month` 按配置的 NAS 时区解释，前端使用服务返回的真实日期范围。显式 `from`、`to` 使用带时区的 RFC3339，构造查询时使用 `URLSearchParams` 编码时区正号。返回区间左闭右开，包含跨过起点的已封口片段。单次时间轴范围最多48小时；概览覆盖完整查询范围，明细按起点及ID分页。下一页保持同一相机和范围，将不透明的 `nextCursor` 作为 `cursor` 或其别名 `seq` 传回。工作台使用 `seq`，可通过既有 Hub 原生入口翻页；该入口使用默认页长 100。新版 Hub 原生入口也透传 `limit` 和 `cursor`。
 
 每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历和列表只读索引，不逐片检查文件或解析音轨；未知音频为 `audioKnown:false` 及 null，不能解释为无声。在文件管理器移走原片后，列表可保留原记录，机主可通过失效记录清理解除追踪。播放及下载时仍检查库根、相机目录、文件身份、符号链接和大小。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。
 
-下载仅接受 `recordingId`。返回的 `fileServicePath` 形如 `/pool0/data/CameraRecordings/<cameraId>/clip.mp4`，`mtime` 为 Unix 整秒。Android 将该路径传入 `normal_download` 的 `pathList`，Windows micro-app 向客户端文件服务 `/cgi-bin/luci/filemgr/get_pool_info` 发送经过认证的 JSON POST 请求（请求体为 `{}`），用返回的 `data.webDAV.alias_root` 拼接同一逻辑路径，再调用宿主下载。普通浏览器使用 `browserDownloadUrl`。`compat_aac` 生成可供文件服务访问的 MP4，保存在录像库的 `NVR-Exports/`。重启后如需浏览器兼容下载，应重新调用准备接口。
+单片下载请求只接受 `recordingId` 和 `mode` 两个字段，两者均为必填。`original` 返回原片，`compat_aac` 接受不超过 10 分钟的原片，生成的 MP4 保存在录像库的 `NVR-Exports/`。返回的 `fileServicePath` 以 `/pool0/data/` 开头，`mtime` 为 Unix 整秒。Android 将该路径传入 `normal_download` 的 `pathList`，Windows micro-app 向客户端文件服务 `/cgi-bin/luci/filemgr/get_pool_info` 发送经过认证的 JSON POST 请求（请求体为 `{}`），用返回的 `data.webDAV.alias_root` 拼接同一逻辑路径，再调用宿主下载。普通浏览器使用 `browserDownloadUrl`。重启后如需浏览器兼容下载，应重新调用准备接口。
 
 上述单原片接口保持不变；范围导出使用独立的 `prepare-export`。前端下载分派结果使用 `state:called/acknowledged/failed`，这些不是准备接口的任务状态。Android 1.2秒无回调为 `called`，表示“已调用，待客户端确认”，不会自动再次提交下载；收到未报告失败的回调为 `acknowledged`，只证明桥接方已响应，仍不能证明原生任务已创建或文件已完整保存。浏览器和Windows下载器调用也为 `called`。页面提示、桥回调和实际落盘须分别观察。已封口原片直接复制，无需为了友好名称再生成副本。
 
@@ -123,7 +124,7 @@
 
 带 `humanArchive` 能力标记的受管引擎直接写入 `01-门口/2026-12-01/14时/` 等真实目录；完成文件名包含日期、实际起止时间、通道/名称和UTC偏移。同名追加可读序号，不覆盖旧文件。摄像头改名只改变后续归档，历史路径按映射访问；旧的 cameraId 日期桶仍可读取和恢复。内部ID保留在程序索引，普通用户无需读数据库寻找原片。
 
-默认仍为30秒目标网格，在可用关键帧切段，不能保证边界恰为整秒。两分钟档需要本地验证最新可回看延迟及资源后再放行，界面当前不提供提前启用。完整 MP4 仍需封口后才能回看，直播不替代最近一分钟的历史回看。
+工作台「存储与引擎」可设置 30 至 600 整秒的原片目标时长，默认 30 秒。引擎在可用关键帧切段，实际片长可能偏离目标。完整 MP4 封口后才能回看，调长目标时长也可能延后最新录像出现在历史回看中的时间。
 
 ## 流式媒体
 

@@ -1,0 +1,66 @@
+# 下载工作台公共 API
+
+[Motrix](MOTRIX_API_CONTRACT.md) 和 [qBittorrent](QBITTORRENT_API_CONTRACT.md) 共用同一套 HTTP 路由。每款插件有自己的会话、任务、配置与引擎操作历史。下表中的路径相对于当前工作台 HTML 注入的 `plugin-base-path`，调用方从同页读取 `session-token`、`csrf-token`。LAN 入口还需要有效的 Hub 登录会话。
+
+业务 GET 使用该插件的会话头或 Cookie；已通过后端身份检查的受信代理也可在首次只读请求时建立会话。POST 需要已有会话，同时验证来源和 `X-CSRF-Token`，请求体为 JSON 对象，只接受表中字段。成功 JSON 含 `ok: true`，业务错误通常含 `ok: false, errorCode, error`。下表只写额外的成功字段。
+
+`GET /healthz` 返回 `{ok:true, service:"xiaomi-<插件ID>"}`，仅表示插件服务可响应。正式安装的回环探活端口拒绝业务 API。
+
+## 下载任务、目录与限速
+
+| 方法与路径 | 输入 | 成功结果 |
+| --- | --- | --- |
+| GET `/api/status` 或 GET `/api/tasks` | 查询 `filter=all\|downloading\|completed\|stopped`，默认 `all` | 同一份对象，含 `providerId, poolReady, speedLimits, tasks, totalCount, directories, operations`。按 `category` 筛选 `tasks`，`totalCount` 始终是全部本地任务数。 |
+| GET `/api/directories` | 可选查询 `parent`，默认机主数据根 | `directories: string[]`。可访问时包括当前父目录及其可选的直接子目录，目录项是完整逻辑路径。 |
+| POST `/api/directories/mkdir` | `{parentPath?, name}`，省略父目录使用机主数据根；`name` 为单级目录名 | `path, directories`，分别为创建的目录和刷新的父目录列表。 |
+| POST `/api/tasks` | `{sourceUri, savePath}`。插件支持的链接类型见各自文档 | `task`，其中 `id` 是后续动作使用的工作台任务 ID。 |
+| POST `/api/tasks/action` | `{taskId, action, deleteWithFiles?}`。动作支持 `pause, resume, verify_complete, delete`。删文件标志为布尔值，默认 `false` | 前三种返回 `task`。删除返回 `deletedTaskId`，还可能附带 `deferredEngineCancel: true` 或 `deferredFileCleanup: true`。 |
+| POST `/api/limits` | `{downloadLimitMib?, uploadLimitMib?}`。整数 MiB/s，下载 5–500、上传 1–200。省略的方向沿用现值 | `speedLimits: {downloadLimitMib, uploadLimitMib}`。服务先将全局限速提交给引擎。 |
+
+任务字段包括 `id, name, sourceUri, savePath, status, category, engineStatus, percent, serverConfirmedCompleted, totalBytes, downloadedBytes, sizeText, downloadedSizeText, downloadSpeedText, uploadSpeedText, etaText, errorMessage, peersText`。进度是百分数，两个字节数字段以 B 计；`engineStatus` 是引擎报告的状态，可能为空。任务由当前插件登记，列表不用于枚举引擎中的任意外部任务。
+
+| 用户看到的状态 | 判定 |
+| --- | --- |
+| 下载中 | 新接单通常为 `transferring`。从已有状态读出的任务也可能是 `queued`。 |
+| 等待落盘确认 | `confirming` 仍属 `downloading`。即使显示 100%，也要等引擎确认和 NAS 上的文件核验。 |
+| 已完成 | `status=completed, category=completed, serverConfirmedCompleted=true`。服务核对引擎选中文件的清单、目录归属、普通文件大小和总字节数，并排除任务开始前已有且未变化的文件。手动 `verify_complete` 使用相同条件。 |
+| 已停止或异常 | `status=paused` 或 `error`，归入 `stopped`；错误原因见 `errorMessage`。可恢复时使用 `resume`。 |
+
+下载源限 2048 字符。磁力链须含有效的 BTIH（40 个十六进制字符或 32 个 Base32 字符）。服务检查下载主机以及磁力链提供的 Tracker、Web Seed、Peer 等附属地址，拒绝内部网络目标。相同 BTIH 重复提交可返回 409。使用目录接口返回的 `/nas/pool0/<owner>/data/…` 路径；机主备份目录、其他账户目录和本地电脑路径均在可选范围外。
+
+删除默认保留下载文件。显式选择 `deleteWithFiles: true` 时，服务根据该任务的清单、文件指纹及目录快照判断可清理项，保留原有文件及其他活动任务占用的文件。若取消或清理延后，记录可已从页面移除，后台会在引擎或数据池恢复后继续处理。
+
+## 引擎安装、状态与资源
+
+| 方法与路径 | 输入 | 成功结果 |
+| --- | --- | --- |
+| GET `/api/engine/status` | 无 | `providerId, dockerReady, dockerVersion, managedEngine, diskSpace, bridgeNat, operations`。 |
+| POST `/api/engine/deploy` | `{image?, mirrorPrefix?, waitTimeoutSec?}`。空镜像使用本插件默认值。非空前缀是域名与可选路径，拼为 `<prefix>/<image>`。等待窗口默认 3 秒，显式值为有限非负秒数，最多等 30 秒 | 窗口内成功为 200，含 `operationId, operationStatus:"succeeded", image, engineStatus`。仍在后台执行为 202，含 `accepted:true` 和操作摘要。窗口内失败直接返回错误。 |
+| GET `/api/engine/operations` | 省略 `id` 查本插件的保留历史；传 `?id=<operationId>` 查单项 | 列表返回 `operations`；单项直接在顶层返回操作字段，成功且仍保有详情时含 `result`。 |
+| POST `/api/engine/action` | `{action:"start"}` 或 `{action:"stop"}` | `action, engineStatus`。 |
+| POST `/api/engine/uninstall` | `{}` | `removed, preservedDataRoot, preservedConfigDir, engineStatus`。移除受管容器和部署元数据，保留引擎配置、机主下载目录与文件。 |
+| POST `/api/engine/bridge-nat` | `{enabled:boolean, confirmNatMutation:true}`，启用和撤销均需明确确认 | `enabled, docker0Cidr, bridgeNat`。操作的是 NAS 上供 Docker 网桥出网使用的共享规则。 |
+
+`managedEngine` 提供 `providerId, containerName, defaultImage, recommendedImages, loopbackBind, port, memoryLimit, pidsLimit, readOnlyRootFs, configDir, dataMountLogical, exists, running, status, image, ownershipVerified, canStart, canStop, canUninstall, metadataPresent`。不存在时状态为 `not_installed`。同名容器缺少本插件的受管标签时是 `external_conflict`；按钮依据服务返回的 `can*` 字段。引擎占用与下载文件占用分别落在不同位置。部署要求数据池已就绪且能解析机主 UID/GID，默认在 `/data` 检查至少 768 MiB 可用空间。
+
+`diskSpace` 含 `probePath, totalBytes, freeBytes, freeMiB, minRequiredMiB, sufficient, available`，探测失败时有 `error`。`bridgeNat` 含 `daemonIptablesFalse, ipForwardEnabled, docker0Cidr, masqueradeRuleActive, forwardPolicy, persistedEnabled, natNeeded, stateFilePath`。部署只探测网桥；用户单独确认变更后，后端使用探测到的私有 IPv4 网段维护 MASQUERADE 规则和共享状态文件。
+
+引擎部署的 `operationId` 形如 `dl-op-<12位十六进制>`，与下载文件的 `taskId` 分开使用。摘要含 `kind=engine_deploy, target, resourceKey, title, operationStatus, stage, progressMode, percent, detail, createdAtMs, startedAtMs, updatedAtMs, finishedAtMs`。不定进度时 `percent=null`。部署从 `running` 进入 `succeeded` 或 `failed`；服务重启时尚在进行的操作恢复为 `interrupted`。失败与中断含 `errorCode, error`。每款插件最多保留 32 项引擎操作。`/api/status` 中的 `operations` 也指这组部署记录。
+
+## 常见错误与调用方处理
+
+| 错误 | 处理 |
+| --- | --- |
+| 401 `UNAUTHORIZED`、403 `INVALID_CSRF_TOKEN / CROSS_ORIGIN_DENIED` | 通过原工作台入口重新取得当前插件会话。 |
+| `INVALID_FILTER / INVALID_FIELD_TYPE / INVALID_BOOLEAN / INVALID_LIMIT / LIMIT_OUT_OF_RANGE` | 检查查询值、JSON 类型和 MiB/s 范围。 |
+| `INVALID_URI / INVALID_MAGNET_URI / UNSUPPORTED_DOWNLOAD_SCHEME / SSRF_INTERNAL_ADDRESS_DENIED / SSRF_INTERNAL_HOST_DENIED` | 检查链接类型、磁力标识和目标主机。 |
+| `INVALID_PATH / LOCAL_PC_PATH_ON_NAS / INVALID_SUBFOLDER_NAME / DATA_POOL_NOT_READY / DATA_POOL_OWNER_UNKNOWN` | 从目录选择器重新选择机主数据目录，必要时等待池挂载、恢复属主。 |
+| `TASK_NOT_FOUND / DUPLICATE_DOWNLOAD_TASK / TASK_ALREADY_COMPLETED / ENGINE_TASK_PENDING` | 刷新下载列表并使用当前任务 ID；等待元数据解析后再控制任务。 |
+| `ENGINE_NOT_COMPLETED / ENGINE_MANIFEST_INVALID / PAYLOAD_NOT_ON_DISK / PAYLOAD_SIZE_MISMATCH` | 仍未满足落盘条件，展示核验结果。 |
+| 429 `ENGINE_OP_BUSY` | 等待现有维护操作；有 `activeOperation` 时可用其 ID 跟踪。 |
+| `INVALID_OPERATION_ID / OPERATION_NOT_FOUND` | 检查部署操作 ID；后者表示找不到保留记录。 |
+| `INVALID_IMAGE_REF / INSUFFICIENT_DATA_SPACE / UNMANAGED_CONTAINER_CONFLICT / CONTAINER_NOT_MANAGED / ENGINE_NOT_INSTALLED` | 检查镜像、系统分区容量及容器归属，再选择可用的引擎动作。 |
+| `NAT_CONFIRMATION_REQUIRED / BRIDGE_CIDR_UNAVAILABLE` | 核对显式确认或网桥探测结果。 |
+| `ENGINE_RPC_ERROR / ENGINE_UNAVAILABLE / ENGINE_UNCONFIGURED` | 以响应中的错误和引擎状态为准，检查容器及本机控制接口。 |
+
+HTTP 路由、驱动与持久化在 [下载后端](../hub/services/download_service.py)，目录、身份和请求体约束在 [插件服务公共实现](../hub/security.py)。[工作台](../frontend/src/workbenches/DownloadWorkbench.tsx) 在有活动传输且页面可见时刷新下载列表；受管引擎部署操作使用独立的进度卡和轮询。

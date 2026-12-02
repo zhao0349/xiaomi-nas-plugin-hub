@@ -1,0 +1,56 @@
+# 设备管家后端与 API
+
+设备管家（`devicemanager`）提供 NAS 遥测、硬盘和 Docker 状态，以及 UPS 供电监测与自动关机策略。工作台通常先取实时快照，再单独加载 SMART、容器统计和历史趋势。修改 UPS 策略与授权 Windows 只读监测是两种独立操作。
+
+## 入口与认证
+
+工作台 HTML 的 `plugin-base-path` 给出当前入口前缀。LAN 入口通常为 `/apps/devicemanager`，官方客户端可能经社区市场或固定投影进入。下表的路径相对此前缀，只有单列的 Hub 采样接口使用独立地址。工作台使用 `X-DeviceManager-Session` 或 `xiaomi_devicemanager_session` Cookie。写请求发送 JSON 对象，并携带页面 `csrf-token` 对应的 `X-CSRF-Token`，经后端同源检查。配对状态和票据仅向指定入口开放。
+
+## 插件工作台接口
+
+| 方法与路径 | 输入 | 成功响应与行为 |
+| --- | --- | --- |
+| GET `/healthz` | 无 | `ok, service, version`。可匿名探活 |
+| GET `/api/live` | 无 | `ok, sampledAtMs, updatedAt, hostname, platform, kernel, uptimeSec, cpu, memory, storage, network, diskIo, sensors, ups` |
+| GET `/api/details` | 无 | `ok, sampledAtMs, drives, docker, history`。慢速数据有各自的缓存时间 |
+| GET `/api/ups/watch` | 可选查询 `mode=ADAPTER`、`UPS`、`DISABLE` 或 `UNKNOWN` | `ok, sampledAtMs, ups`。首次省略立即返回。传入上次模式时，供电变化、关机请求状态变化、电池供电新样本，或等待约 15 秒后返回 |
+| POST `/api/ups/policy` | `{enabled: boolean, clientSeq?, clientId?}` | `{ok:true, applied:true, ups}`。同一客户端提交的序号小于或等于已接收值时返回 409，响应带最新 `ups` 与 `applied:false` |
+| GET `/api/ups/pairing` | 从已登录的 LAN 管理面板调用 | `{ok:true, paired:false}` 或 `{ok:true, paired:true, origin, clientId}` |
+| POST `/api/ups/pairing` | LAN 面板提交 `{"action":"authorize","clientId":"<配对标识>"}` 或 `{"action":"revoke"}` | 返回更新后的配对状态。授权绑定当前客户端，改绑或撤销会使旧只读票据失效 |
+| GET `/api/ups/monitor-ticket` | 官方客户端入口，查询 `clientId` | 已配对时返回 `ok, origin, key, expiresAt`。`expiresAt` 为 Unix 秒，票据有效期 15 分钟 |
+
+策略请求体最大 2048 字节。`enabled` 必须为布尔值，`clientSeq` 为正整数，`clientId` 最长 128 个字符。前端可为同一页面实例分配稳定 ID 并逐次递增序号。UPS 配对使用另一种标识，由 Windows 工作台生成 32 位小写十六进制串，供机主在 LAN 面板确认。
+
+## 快照字段
+
+| 对象 | 字段、单位与读取方式 |
+| --- | --- |
+| 实时快照 | `sampledAtMs` 为 Unix 毫秒，`updatedAt` 为 NAS 本地时分秒，`uptimeSec` 为系统运行秒数。近期快照可复用，比较新旧时分别处理实时与详情请求 |
+| `cpu, memory` | CPU 含 `percent, cores, source, load.{load1,load5,load15}`。首次采样等情况下可按负载估算，见 `source`。内存含 `available, percent, totalBytes, usedBytes, availBytes, availableBytes, cachedBytes, swapTotalBytes, swapUsedBytes, swapPercent, source` |
+| `storage, network, diskIo` | 存储含 `mount, percent, totalBytes, usedBytes, freeBytes, source`。网络含 `interfaces, rxBps, txBps`，磁盘含 `devices, readBps, writeBps`，两者的 `unit` 均为 `B/s`，并标注 `source` |
+| `sensors` | `available, summary, temperatures[], fans[]`。温度条目给出 `chip, label, source, celsius`，风扇给出 `rpm`。`summary.maxCelsius` 对应可用传感器的最高温，可依 `sensorLabel, sensorSource, chip` 确认来源 |
+| `drives` | `available, cachedAtMs, ttlSec, standbyProtected, items[]`。每盘有 `device, model, serial, capacityBytes, rotationRate, standby, smartAvailable, smartPassed, temperatureCelsius, powerOnHours` 及重映射、待处理、不可校正扇区和 CRC 错误计数。SMART 默认缓存 300 秒；待机盘允许健康读数为空 |
+| `docker` | `available, serviceActive, version, error, cachedAtMs, statsTtlSec, counts, containers[]`。计数分 `total/running/exited/other`。每个容器有 `id, name, image, state, status, ports, runningFor, system, stats`。统计默认缓存 10 秒，`stats` 可为 `null`，可用时含 `cpuPercent, memoryPercent, memoryUsage, networkIo, blockIo, pids` |
+| `history` | `intervalSec, maxPoints, points[]`。默认每 60 秒保存一个点，最多 1440 点。每点含 `at`（Unix 毫秒）、`cpuPercent, memoryPercent, storagePercent, maxTempCelsius, networkBps, diskIoBps`。后两项分别是收发、读写合计的字节速率；任一分量缺失时，对应合计为 `null` |
+
+页面可见时，工作台通常每 2 秒更新 `live`、每 15 秒更新 `details`。`available:false`、`null`、空列表和计数 `0` 表达不同状态。例如 Docker 不可用时也会返回空列表和零计数，应先检查 `docker.available` 再显示容器数量。
+
+## UPS 状态、计时与 Windows 同窗监测
+
+- `ups.state` 报告原厂供电状态，`ADAPTER` 表示市电，`UPS` 表示电池，`DISABLE` 表示未连接。无法读取时可能为 `null`，未识别的原值在下一次 `watch` 查询中用 `UNKNOWN` 表示。`connected` 可为 `true/false/null`。`health` 报告固件健康读数；`devicePower` 的 `wake/sleep` 描述原厂存储电源状态。`sampledAtMs, sampleAgeMs` 提供时间和新鲜度。
+- `policyEnabled` 是已保存的开关，初始默认关闭。`shutdownAfterSec` 默认为 300 秒。`timer.active, elapsedSec, remainingSec, startedAt, bootId` 描述当前连续电池供电周期；`startedAt` 为 Unix 秒。持续电池供电满时长且复核仍符合条件，插件才向系统请求关机。恢复市电或关闭策略可取消尚未提交的倒计时。
+- `timer.shutdownRequest` 可为 `null, pending, accepted, failed, unconfirmed`。进入请求阶段后，`timer.active` 为 `false`、`remainingSec` 为 `null`，界面应继续展示请求结果。`accepted` 表示系统已接收请求，最终关机需另外观察。失败或未确认时，若策略仍生效且电池仍供电，按 30 秒间隔重试，可读 `timer.retryInSec`。`requestRevision` 在发起或更新关机请求、重置已启动的计时时递增。失联时界面应标明最后采样时间。
+- 官方 Windows 窗口展示配对标识 → 机主在 LAN 面板授权 → 官方窗口以该标识领取票据。随后向票据的 `origin` **根路径**请求 `GET /api/ups-monitor/sample`，仅携带 `X-UPS-Monitor-Key`，采用 `credentials: "omit"`。Hub 返回 `{ok, sampledAtMs, ups}`，浏览器的 CORS 预检使用 `OPTIONS /api/ups-monitor/sample`。该通道只授权读取 UPS 样本；票据应保存在页面内存中。
+
+## 错误与处理
+
+| 场景 | 响应及处理 |
+| --- | --- |
+| 会话失效或写请求校验失败 | 401 或 403，重新从原工作台打开并读取当前会话。部分错误仅含 `ok:false, error` |
+| 无效模式、配对标识、字段或请求体 | 策略或配对写入参数有误返回 400；从错误入口读取配对、领票或修改配对返回 403 |
+| 策略更新乱序 | 409，读取响应的 `ups` 还原服务端状态。持久化失败时返回 500 |
+| 领票或采样失败 | 403 `UPS_MONITOR_NOT_PAIRED` 表示尚未配对或提供的客户端标识无效，401 `UPS_TICKET_INVALID` 需要重新领票；Hub 返回 503 `PLUGIN_UNAVAILABLE` 时保留最后一次有效采样并标明非实时 |
+
+## 运行与验收边界
+
+服务 `xiaomi-device-manager.service` 从 `/data/plugin/xiaomi-device-manager/current` 运行，业务流量经专用 Unix socket，`127.0.0.1:18080` 仅作健康检查。历史、策略、计时及配对保存在 `/data/plugin/xiaomi-device-manager/state`。RP05 已观测到 SMART、趋势、断电切换、Windows 同窗倒计时和复电取消；既有短时断电验收在 300 秒内复电，未覆盖最终整机关机。[后端实现](../adapters/devicemanager/runtime/server.py) · [设备管家设计](../adapters/devicemanager/DESIGN.md) · [Hub 只读采样入口](../hub/server.py) · [验收记录](VALIDATION.md)
