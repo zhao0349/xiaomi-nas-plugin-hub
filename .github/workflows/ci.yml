@@ -218,16 +218,26 @@ jobs:
         if: ${{ success() && !cancelled() }}
         run: npm ci --no-audit --no-fund
 
-      - name: Run unit tests
+      - name: Run unit tests and prepare fonts for browser checks
         if: ${{ success() && !cancelled() }}
-        run: python3 -X utf8 -m unittest discover -s tests -v
+        run: |
+          (
+            if ! fc-list :lang=zh | grep . >/dev/null; then
+              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+              }
+            fi
+          ) &
+          font_job=$!
+          test_status=0
+          python3 -X utf8 -m unittest discover -s tests -v || test_status=$?
+          wait "$font_job"
+          exit "$test_status"
 
       - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
         if: ${{ success() && !cancelled() }}
         run: |
-          if ! fc-list :lang=zh | grep -q .; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
-          fi
           python3 -X utf8 scripts/ui_smoke_walkthrough.py \
             --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
             --strict

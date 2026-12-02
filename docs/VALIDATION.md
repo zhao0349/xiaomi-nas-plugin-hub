@@ -20,7 +20,7 @@
 
 [CI 工作流](../.github/workflows/ci.yml)列出 Windows 伴侣不依赖的路径，包括 Docker、NVR 的独立适配器、列明的服务模块、工作台和专项测试。共享 Hub 代码仍触发 Windows，包括伴侣测试导入的 `hub/server.py` 及其依赖 `hub/nvr_transport.py`。共享测试夹具、伴侣、打包依赖和未列明的路径也运行 Windows。跨范围重命名按新旧两个路径判断。
 
-Linux 的 `python3 -X utf8 -m unittest discover -s tests -v` 包含前端单测、生产构建和产物一致性检查。`npm run build` 自带 TypeScript 类型检查。Linux 还运行四环境浏览器走查、签名目录与隐私校验、两个需要 root 切换用户的 Unix Socket 权限测试，以及安装并恢复后的 PC 备份端到端测试。Windows 构建独立伴侣，由 `.exe` 端到端脚本先验签同一份 ZIP，再解压运行。两个平台需要验证时并行执行。
+Linux 的 `python3 -X utf8 -m unittest discover -s tests -v` 包含前端单测、生产构建和产物一致性检查。`npm run build` 自带 TypeScript 类型检查。运行单测时并行准备中文字体，两者均成功后执行四环境浏览器走查。其后校验签名目录与隐私规则，用 root 切换用户验证 Unix Socket 权限，并从安装、恢复后的环境执行 PC 备份端到端测试。Windows 构建独立伴侣，由 `.exe` 端到端脚本先验签同一份 ZIP，再解压运行。两个平台需要验证时并行执行。
 
 同一 PR 的新运行会取消旧运行；`main` 和手动检查使用独立并发组，不互相取消。两个必需检查继续使用 `Unit Tests, Link Check & Offline Catalog E2E` 和 `Windows Companion PyInstaller Build & .exe E2E` 原名。分类失败会明确报错；耗时步骤在成功且未取消时执行，末尾短检查拒绝取消或最后 E2E 未成功的结果。仅在范围判断明确允许时跳过整项验证。以后启用 merge queue，须同时添加 `merge_group` 触发并保持完整验证。
 
