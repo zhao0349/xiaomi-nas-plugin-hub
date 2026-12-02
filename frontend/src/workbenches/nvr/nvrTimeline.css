@@ -89,6 +89,7 @@
 }
 
 .hg-nvr-dates-rail button span { font-size: 11px; }
+.hg-nvr-dates-rail button:disabled { pointer-events: none; }
 .hg-nvr-dates-rail button b { font-size: 17px; font-variant-numeric: tabular-nums; }
 .hg-nvr-dates-rail .has-recordings { color: var(--text-primary); }
 .hg-nvr-dates-rail .has-recordings::after {

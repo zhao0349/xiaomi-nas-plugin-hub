@@ -194,7 +194,10 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
 
   const seek = (ms: number, end?: number) => {
     if (!bounds?.firstStart || !bounds.lastEnd) return;
-    ms = Math.max(Date.parse(bounds.firstStart), Math.min(ms, exclusiveEndMs(bounds.lastEnd)));
+    const first = Date.parse(bounds.firstStart);
+    const last = exclusiveEndMs(bounds.lastEnd);
+    if (end !== undefined && (end <= first || ms >= last)) return;
+    ms = Math.max(first, Math.min(ms, last));
     if (demo) {
       const row = createDemoTimeline(cameraId, today).segments.find(s => Date.parse(s.endTime) > ms);
       if (row && (end === undefined || Date.parse(row.startTime) < end)) queue.updateTime(Math.max(ms, Date.parse(row.startTime)));

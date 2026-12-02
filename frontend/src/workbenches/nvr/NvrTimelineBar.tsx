@@ -84,7 +84,7 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
         }}
       >
         {days.map(({ date, weekday }) => (
-          <button type="button" key={date} aria-pressed={date === selectedDate} data-date={date}
+          <button type="button" key={date} aria-pressed={date === selectedDate} data-date={date} disabled={!recorded.has(date)}
             className={recorded.has(date) ? 'has-recordings' : undefined}
             aria-label={`${date} 周${weekday}${recorded.has(date) ? '，有录像' : '，无录像'}`}
             onClick={() => onSelectDate(date)}>
