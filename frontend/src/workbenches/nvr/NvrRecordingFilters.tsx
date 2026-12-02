@@ -196,11 +196,14 @@ export function useNvrNumberPicker() {
   return mobile ? MobileNumberPicker : DesktopNumberPicker;
 }
 
-export function RecordingFilters({ value, onChange }: { value: RecordingFilter; onChange: (v: RecordingFilter) => void }) {
+export function RecordingFilters({ value, onChange, dateOnly = false }: {
+  value: RecordingFilter; onChange: (v: RecordingFilter) => void; dateOnly?: boolean;
+}) {
   const NumberPicker = useNvrNumberPicker();
   const limits: Record<Field, [number, number]> = { year: [1970, Math.max(new Date().getFullYear(), value.year)],
     month: [1, 12], day: [1, daysInMonth(value.year, value.month)], hour: [0, 23], minute: [0, 59] };
-  return <div className="nvr-archive-filters">{fields.map(([field, label]) => {
+  const visibleFields = dateOnly ? fields.slice(0, 3) : fields;
+  return <div className="nvr-archive-filters">{visibleFields.map(([field, label]) => {
     const enabled = field === 'hour' ? value.useHour : field === 'minute' ? value.useMinute : true;
     return <div className="nvr-date-part" key={field}>
       {(field === 'hour' || field === 'minute') && <HyperGlassCheckbox className="nvr-date-check"

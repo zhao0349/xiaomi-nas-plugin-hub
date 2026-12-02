@@ -33,6 +33,7 @@ interface NvrRecordingsProps {
 }
 const hasVisibleOverlap = (job: NvrPreparation) => job.overlaps?.some((range) =>
   Date.parse(range.endTime) - Date.parse(range.startTime) >= 1000);
+const exportClock = (minute: number) => `${pad(Math.floor(minute / 60))}:${pad(minute % 60)}:00`;
 
 export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cameras, ensureMediaSession, deviceTimeZone, missingCleanup }: NvrRecordingsProps) {
   const [camera, setCamera] = useState('');
@@ -53,8 +54,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   const [downloadChoiceSeg, setDownloadChoiceSeg] = useState<NvrTimelineSegment | null>(null);
   const [downloadMode, setDownloadMode] = useState<NvrDownloadMode>('original');
   const [preparingDownloadId, setPreparingDownloadId] = useState<string | null>(null);
-  const [exportStart, setExportStart] = useState('00:00:00');
-  const [exportEnd, setExportEnd] = useState('00:05:00');
+  const [exportStart, setExportStart] = useState(() => exportClock(Math.max(0, filter.hour * 60 + filter.minute - 5)));
+  const [exportEnd, setExportEnd] = useState(() => exportClock(Math.max(1, filter.hour * 60 + filter.minute)));
   const [exportBusy, setExportBusy] = useState(false);
   const exportRequestRef = useRef<AbortController | null>(null);
   const [downloadNotice, setDownloadNotice] = useState<{
@@ -234,7 +235,9 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       ) : null}
     <section className="hg-dm-panel">
       <h3 className="hg-dm-panel-title">按时间范围导出</h3>
-      <p className="hg-field-hint">{selectedDate} · NAS 当地时间，单次最长 10 分钟。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
+      <p className="hg-field-hint">NAS 当地时间，单次最长 10 分钟。日期与下方录像列表同步。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
+      <div role="group" aria-label="导出日期"><RecordingFilters dateOnly value={filter}
+        onChange={next => { setPage(1); setFilter(next); }} /></div>
       <div className="hg-nvr-controls-group">
         <TimePicker label="开始" testId="nvr-export-start" value={exportStart} onChange={setExportStart} showSeconds disabled={exportBusy} />
         <TimePicker label="结束" testId="nvr-export-end" value={exportEnd} onChange={setExportEnd} showSeconds disabled={exportBusy} />
