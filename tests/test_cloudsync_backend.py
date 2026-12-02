@@ -46,6 +46,7 @@ from hub.services.cloudsync_service import (
     normalize_cloud_remote_path,
     run_cloudsync_cli,
 )
+from tests._helpers import start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -287,7 +288,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     _send_json_resp(self, 404, {"code": "NotFound"})
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), QrAndPkceHandler)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
                 with self.subTest("115sync_qr_routes_40101017_and_pkce_restart"):
@@ -367,7 +368,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             gw = StubCloudGateway()
             b = CloudSyncBackend(provider_id="115sync", state_dir=root / "cs-iso", pool_mount=pool_mount, owner_id="u10001", gateway=gw, artifact_remover=guarded_rm, start_workers=False)
             srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=b, ui_dir=ui_dir, user_id="u10001", dev=False, trusted_proxy=True, proxy_token="cs-proxy-tok")
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 _base, _hdrs, post = _http_client(srv)
                 ep_a = _connect_stub(b, gw, account_id="acct-A", account_name="A", access_token="tok-a")["sessionEpoch"]
@@ -592,7 +593,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
             race_srv = ThreadingHTTPServer(("127.0.0.1", 0), WipeRaceAlipanHandler)
             srv_url_ref[0] = f"http://127.0.0.1:{race_srv.server_address[1]}"
-            threading.Thread(target=race_srv.serve_forever, daemon=True).start()
+            start_test_server(race_srv)
 
             def _new_backend(sub_name: str) -> tuple[CloudSyncBackend, Path]:
                 st_d = root / sub_name
@@ -857,7 +858,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), CombinedCloudHandler)
             st["url"] = f"http://127.0.0.1:{srv.server_address[1]}"
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 gw = RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": st["url"], "115sync": st["url"]})
                 a115 = Open115TransferAdapter(api_base=st["url"], timeout_sec=4.0, part_bytes=65536, map_http_error=RealHttpCloudProviderGateway._map_http_error)
@@ -1070,7 +1071,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), RefreshHandler)
             srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 with self.subTest("115_auto_refresh_and_revoked_scheduler_stop"):
                     b115 = CloudSyncBackend(provider_id="115sync", state_dir=root / "r115", pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=0.04)
@@ -1274,7 +1275,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), CdnHandler)
             srv_u[0] = f"http://127.0.0.1:{srv.server_address[1]}"
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             gw_h = RealHttpCloudProviderGateway(timeout_sec=3.0, api_base_overrides={"115sync": srv_u[0]})
             co_st = root / "co-st"
             b = CloudSyncBackend(provider_id="115sync", state_dir=co_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw_h, start_workers=True, scheduler_poll_sec=60.0)
@@ -1438,7 +1439,7 @@ class CloudSyncBackendTest(unittest.TestCase):
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), LedgerAndResumeHandler)
             srv_u[0] = f"http://127.0.0.1:{srv.server_address[1]}"
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             lg_st = root / "lg-ali-st"
             gw = RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"aliyundrivesync": srv_u[0], "115sync": srv_u[0]})
             try:
@@ -1628,7 +1629,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             gw = StubCloudGateway()
             b = CloudSyncBackend(provider_id="115sync", state_dir=root / "http-st", pool_mount=pool_mount, owner_id="u10001", gateway=gw, start_workers=False)
             srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=b, ui_dir=ui_dir, user_id="u10001", dev=False, trusted_proxy=True, proxy_token="cs-proxy-tok")
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 _base, hdrs, post = _http_client(srv)
                 _connect_stub(b, gw)
@@ -1781,8 +1782,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.rfile.read(int(self.headers.get("Content-Length") or 0)); self.do_GET()
 
         red_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirH)
-        threading.Thread(target=sec_srv.serve_forever, daemon=True).start()
-        threading.Thread(target=red_srv.serve_forever, daemon=True).start()
+        start_test_server(sec_srv)
+        start_test_server(red_srv)
         try:
             cb = f"http://127.0.0.1:{red_srv.server_address[1]}"
             with self.assertRaises(CloudProviderError):

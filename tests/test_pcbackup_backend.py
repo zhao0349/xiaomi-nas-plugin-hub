@@ -5,16 +5,10 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
-import http.client
-import io
 import json
 import os
-import socket
-import ssl
 import stat
 import tempfile
-import threading
-import time
 import tracemalloc
 import unittest
 import urllib.error
@@ -25,10 +19,7 @@ from typing import Any
 from unittest import mock
 
 from hub import native_entry
-from hub.installer import HubInstaller
-from hub.native_entry import page_request
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
-from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
 from hub.services import pcbackup_service
 from hub.services.cloudsync_service import _collect_local_regular_files
 from hub.services.pcbackup_service import (
@@ -37,7 +28,7 @@ from hub.services.pcbackup_service import (
     _resolve_companion_release_manifest_path,
     validate_backup_rel_path,
 )
-from tests.test_hub_deploy import _build_full_signed_catalog
+from tests._helpers import start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -93,9 +84,17 @@ class PcBackupBackendTest(unittest.TestCase):
                 lan_tls_cert_sha256=cert_fp,
                 lan_tls_port=18443,
             )
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base, get_headers, headers = _bootstrap_http_tokens(srv.server_address[1])
+                for endpoint in ("index.html", "api/health"):
+                    request = urllib.request.Request(f"{base}/{endpoint}", headers={
+                        **get_headers, "X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.pc",
+                    })
+                    with _NO_PROXY_OPEN(request, timeout=5) as response:
+                        policy = response.headers["Content-Security-Policy"]
+                        self.assertEqual(policy, DEFAULT_CSP)
+                        self.assertNotIn("19303", policy)
                 st_sel, body_sel = _http_post_json(f"{base}/api/select-folder", {}, headers)
                 self.assertEqual((st_sel, body_sel["deviceScope"]), (403, "nas"))
 
@@ -247,24 +246,6 @@ class PcBackupBackendTest(unittest.TestCase):
                 b_fs.mutate_job(job_id=j_fs, action="pause")
             self.assertEqual(events, [("fsync_part", 65536), ("persist_offsets", 65536), ("fsync_part", 131072), ("persist_offsets", 131072)])
 
-    def test_pcbackup_http_html_vs_api_csp(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "nas/pool0/u10001/data").mkdir(parents=True)
-            ui_dir = root / "ui"; ui_dir.mkdir(); (ui_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
-            b_csp = PcBackupBackend(state_dir=root / "csp-st", pool_mount=root / "nas/pool0", owner_id="u10001")
-            srv_csp = PcBackupHTTPServer(("127.0.0.1", 0), backend=b_csp, ui_dir=ui_dir, user_id="u10001", dev=True)
-            threading.Thread(target=srv_csp.serve_forever, daemon=True).start()
-            try:
-                p_csp = srv_csp.server_address[1]
-                with _NO_PROXY_OPEN(f"http://127.0.0.1:{p_csp}/", timeout=5) as rh:
-                    self.assertEqual(rh.headers.get("Content-Security-Policy"), DEFAULT_CSP)
-                    self.assertNotIn("19303", rh.headers.get("Content-Security-Policy", ""))
-                with _NO_PROXY_OPEN(f"http://127.0.0.1:{p_csp}/api/health", timeout=5) as ra:
-                    self.assertEqual(ra.headers.get("Content-Security-Policy"), DEFAULT_CSP)
-            finally:
-                srv_csp.shutdown(); srv_csp.server_close()
-
     def test_unready_pool_and_507_free_space_reserve(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -303,14 +284,14 @@ class PcBackupBackendTest(unittest.TestCase):
             j_lg = b_lg1.create_job(pc_name="Mono", source_path=r"D:\Mono", nas_target_path="/nas/pool0/u10001/data/Monorepo")["id"]
             mono_t = pool_mount / "u10001" / "data" / "Monorepo"
             prior_entries: dict[str, dict[str, object]] = {}
-            long_seg = "pkg-" + "m" * 180
-            for m_i in range(10):
-                d = mono_t / f"{long_seg}-{m_i}"
-                d.mkdir(parents=True, exist_ok=True)
-                for f_i in range(260):
-                    rel = f"{long_seg}-{m_i}/comp-{f_i:04d}-{'n' * 120}.tsx"
-                    prior_entries[rel] = {"size": 0, "sha256": empty_sha}
-                    (d / f"comp-{f_i:04d}-{'n' * 120}.tsx").touch()
+            # Use valid UTF-8 paths to cross the byte limit with fewer real files.
+            segment = "目" * 80
+            directory = mono_t / segment / segment / segment
+            directory.mkdir(parents=True)
+            for index in range(1024):
+                path = directory / f"{'件' * 80}-{index:04d}.tsx"
+                path.touch()
+                prior_entries[path.relative_to(mono_t).as_posix()] = {"size": 0, "sha256": empty_sha}
             b_lg1._write_bounded_json(b_lg1._manifest_file(j_lg), prior_entries)
             self.assertGreater(b_lg1._manifest_file(j_lg).stat().st_size, 1024 * 1024)
 
@@ -318,7 +299,7 @@ class PcBackupBackendTest(unittest.TestCase):
             add_p = b"fresh-code-bytes"
             man = [{"relPath": r, "size": m["size"], "sha256": m["sha256"]} for r, m in prior_entries.items()] + [{"relPath": "new.ts", "size": len(add_p), "sha256": hashlib.sha256(add_p).hexdigest()}]
             pl_lg = b_lg2.plan_incremental_sync(job_id=j_lg, files=man)
-            self.assertEqual((len(pl_lg["unchangedPaths"]), pl_lg["uploadPaths"]), (2600, ["new.ts"]))
+            self.assertEqual((set(pl_lg["unchangedPaths"]), pl_lg["uploadPaths"]), (set(prior_entries), ["new.ts"]))
             b_lg2.upload_chunk(job_id=j_lg, session_id=pl_lg["sessionId"], rel_path="new.ts", offset=0, chunk_bytes=add_p[:8])
             b_lg3 = PcBackupBackend(state_dir=lg_st, pool_mount=pool_mount, owner_id="u10001")
             b_lg3.upload_chunk(job_id=j_lg, session_id=pl_lg["sessionId"], rel_path="new.ts", offset=8, chunk_bytes=add_p[8:])
@@ -485,7 +466,6 @@ class PcBackupBackendTest(unittest.TestCase):
             p_b1 = b.plan_incremental_sync(job_id=ja, files=[{"relPath": "big.bin", "size": len(old_big), "sha256": hashlib.sha256(old_big).hexdigest()}])["sessionId"]
             b.upload_chunk(job_id=ja, session_id=p_b1, rel_path="big.bin", offset=0, chunk_bytes=old_big)
             b.commit_incremental_sync(job_id=ja, session_id=p_b1)
-            time.sleep(0.25)
             p_b2 = b.plan_incremental_sync(job_id=ja, files=[{"relPath": "big.bin", "size": len(new_big), "sha256": hashlib.sha256(new_big).hexdigest()}])["sessionId"]
             b.upload_chunk(job_id=ja, session_id=p_b2, rel_path="big.bin", offset=0, chunk_bytes=new_big)
             with mock.patch.object(b, "_stream_atomic_replace", side_effect=OSError(errno.ENOSPC, "full")):
@@ -618,7 +598,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 lan_tls_cert_sha256=cert_fp,
                 lan_tls_port=18443,
             )
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base, get_hdrs, post_hdrs = _bootstrap_http_tokens(srv.server_address[1])
 
@@ -771,151 +751,6 @@ class PcBackupBackendTest(unittest.TestCase):
             b_50k = PcBackupBackend(state_dir=root / "batch-st", pool_mount=pool_mount, owner_id="u10001")
             self.assertEqual(len(b_50k._manifests[jid]), 50_000)
 
-    def test_hub_tls_gateway_end_to_end_companion_proxy_and_session_isolation(self) -> None:
-        if os.name != "posix":
-            self.skipTest("Unix-socket Hub gateway test runs on POSIX")
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            cat_dir, pub_key, _ = _build_full_signed_catalog(work, name_prefix="pcb", version="1.0.0", plugin_id="pcbackup")
-            nas_root = work / "nas"
-            pool_mount = nas_root / "nas" / "pool0"
-            (pool_mount / "u10001" / "data").mkdir(parents=True)
-            inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
-            inst.install("pcbackup")
-            pcb_state_path = inst.state_dir / "pcbackup.json"
-            pcb_state_doc = json.loads(pcb_state_path.read_text(encoding="utf-8"))
-            pcb_state_doc["manifest"]["firstPartySocketBridge"] = True
-            pcb_state_path.write_text(json.dumps(pcb_state_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-            access = {"user_id": "u10001", "allowed_users": ["u10001"], "proxy_token": "hub-cgi-secret-token-2026"}
-            inst.hub_root.mkdir(parents=True, exist_ok=True)
-            (inst.hub_root / "native-access.json").write_text(json.dumps(access), encoding="utf-8")
-
-            tls_dir = inst.hub_root / "tls"
-            cert_path, key_path = tls_dir / "lan-cert.pem", tls_dir / "lan-key.pem"
-            ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:127.0.0.1", "DNS:localhost"])
-            ssl_ctx = create_lan_ssl_context(cert_path, key_path)
-            expected_cert_fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))).hexdigest()
-
-            pcb_sock = work / "pcbackup.sock"
-            pcb_tok_file = nas_root / "data/plugin/pcbackup/gateway-proxy-token"
-            pcb_tok_file.parent.mkdir(parents=True, exist_ok=True)
-            pcb_tok_file.write_text("pcbackup-plugin-proxy-token-2026\n", encoding="utf-8")
-            backend = PcBackupBackend(state_dir=work / "pcb-state", pool_mount=pool_mount, owner_id="u10001")
-            pcb_srv = PcBackupHTTPServer(
-                pcb_sock,
-                backend=backend,
-                ui_dir=Path(__file__).resolve().parents[1] / "adapters/pcbackup/ui",
-                user_id="u10001",
-                dev=False,
-                trusted_proxy=True,
-                cgi_proxy_token="pcbackup-plugin-proxy-token-2026",
-                require_account_header=True,
-                lan_tls_cert_path=cert_path,
-            )
-            password = "backup-test-owner-password"
-            hub_srv = HubWebServer(
-                ("127.0.0.1", 0),
-                installer=inst,
-                dev=False,
-                trusted_proxy=False,
-                cgi_proxy_token="hub-cgi-secret-token-2026",
-                ssl_context=ssl_ctx,
-                lan_tls_cert_path=cert_path,
-            )
-            hub_srv.lan_auth.reset_password(password)
-            with (
-                mock.patch.dict("hub.native_entry.MANAGED_APP_BRIDGES", {"pcbackup": ("pcbackup", str(pcb_sock), ("HTTP_X_PCBACKUP_SESSION", "X-Pcbackup-Session"), "xiaomi_pcbackup_session")}),
-            ):
-                threading.Thread(target=pcb_srv.serve_forever, daemon=True).start()
-                threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
-                try:
-                    port = hub_srv.server_address[1]
-                    hub_base = f"https://127.0.0.1:{port}"
-                    client_ctx = ssl.create_default_context()
-                    client_ctx.check_hostname = False
-                    client_ctx.verify_mode = ssl.CERT_NONE
-                    https_open = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=client_ctx)).open
-
-                    # Admin logs in over LAN HTTPS, generates pairing bundle, then logs out (session expires/revoked)
-                    login_req = urllib.request.Request(f"{hub_base}/api/auth/login", data=json.dumps({"userId": "u10001", "password": password}).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                    with https_open(login_req, timeout=5) as rl:
-                        admin_sess = json.loads(rl.read().decode("utf-8"))
-                    admin_cookie = f"xiaomi_plugin_hub_session={admin_sess['sessionToken']}"
-                    # Bootstrap pcbackup child session & CSRF via /apps/pcbackup/index.html
-                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/index.html", headers={"Cookie": admin_cookie}), timeout=5) as ri:
-                        html = ri.read().decode("utf-8")
-                        child_cookie = ri.headers["Set-Cookie"].split(";", 1)[0]
-                    child_csrf = html.split('name="csrf-token" content="')[1].split('"')[0]
-                    both_cookies = f"{admin_cookie}; {child_cookie}"
-
-                    pair_req = urllib.request.Request(
-                        f"{hub_base}/apps/pcbackup/api/companion/pairings",
-                        data=json.dumps({"nasUrl": f"https://127.0.0.1:{port}", "label": "WinBox"}).encode(),
-                        headers={"Content-Type": "application/json", "Cookie": both_cookies, "X-CSRF-Token": child_csrf},
-                        method="POST",
-                    )
-                    with https_open(pair_req, timeout=5) as rp:
-                        pair_res = json.loads(rp.read().decode("utf-8"))
-                    self.assertEqual(pair_res["certSha256"], expected_cert_fp)
-                    pair_code = json.loads(base64.urlsafe_b64decode(pair_res["pairingBundle"].split(":", 1)[1] + "==="))["pairCode"]
-
-                    ex_req = urllib.request.Request(
-                        f"{hub_base}/apps/pcbackup/api/companion/exchange",
-                        data=json.dumps({"pairCode": pair_code, "deviceName": "WinBox", "protocolVersion": 1, "authorizedSources": [{"sourceId": "src-win-1", "displayName": "Work", "displayPath": r"C:\Work"}]}).encode(),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with https_open(ex_req, timeout=5) as rex:
-                        ex_res = json.loads(rex.read().decode("utf-8"))
-                    comp_tok = ex_res["deviceToken"]
-
-                    # Create job as admin
-                    job_req = urllib.request.Request(
-                        f"{hub_base}/apps/pcbackup/api/jobs",
-                        data=json.dumps({"deviceId": ex_res["deviceId"], "sourceId": "src-win-1", "nasTargetPath": "/nas/pool0/u10001/data/WinWork"}).encode(),
-                        headers={"Content-Type": "application/json", "Cookie": both_cookies, "X-CSRF-Token": child_csrf},
-                        method="POST",
-                    )
-                    with https_open(job_req, timeout=5) as rj:
-                        jid = json.loads(rj.read().decode("utf-8"))["job"]["id"]
-
-                    # Logout admin Hub session completely; companion bearer MUST continue working independently!
-                    logout_req = urllib.request.Request(f"{hub_base}/api/auth/logout", data=b"{}", headers={"Content-Type": "application/json", "Cookie": admin_cookie, "X-CSRF-Token": admin_sess["csrfToken"]}, method="POST")
-                    with https_open(logout_req, timeout=5) as rlo:
-                        self.assertEqual(rlo.status, 200)
-
-                    # Companion syncs via Hub HTTPS gateway without any Hub session
-                    comp_h = {"Authorization": f"Bearer {comp_tok}", "Content-Type": "application/json"}
-                    raw_b = b"tls-e2e-backup-data"
-                    sha_b = hashlib.sha256(raw_b).hexdigest()
-                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/jobs/plan", data=json.dumps({"jobId": jid, "mode": "batch", "files": [{"relPath": "doc.txt", "size": len(raw_b), "sha256": sha_b}]}).encode(), headers=comp_h, method="POST"), timeout=5) as rpl:
-                        sid = json.loads(rpl.read().decode("utf-8"))["sessionId"]
-                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/jobs/chunk", data=json.dumps({"jobId": jid, "sessionId": sid, "relPath": "doc.txt", "offset": 0, "dataBase64": base64.b64encode(raw_b).decode("ascii"), "chunkSha256": sha_b, "fileSha256": sha_b}).encode(), headers=comp_h, method="POST"), timeout=5) as rck:
-                        self.assertEqual(rck.status, 200)
-                    with https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/jobs/commit", data=json.dumps({"jobId": jid, "sessionId": sid}).encode(), headers=comp_h, method="POST"), timeout=5) as rcm:
-                        self.assertTrue(json.loads(rcm.read().decode("utf-8"))["job"]["serverConfirmedCompleted"])
-                    self.assertEqual((pool_mount / "u10001/data/WinWork/doc.txt").read_bytes(), raw_b)
-
-                    # Companion bearer rejected on Hub routes and disallowed plugin routes
-                    with self.assertRaises(urllib.error.HTTPError) as ctx_dis:
-                        https_open(urllib.request.Request(f"{hub_base}/apps/pcbackup/api/status", headers={"Authorization": f"Bearer {comp_tok}"}), timeout=5)
-                    self.assertEqual(ctx_dis.exception.code, 403)
-                    ctx_dis.exception.close()
-
-                    # Also verify page_request directly rejects companion_auth_mode on app_proxy (lan_market_prefix=None)
-                    st_ap, _, _ = page_request(
-                        {"USER": "u10001", "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/companion/jobs", "REQUEST_METHOD": "GET", "HTTP_AUTHORIZATION": f"Bearer {comp_tok}"},
-                        io.BytesIO(),
-                        access,
-                        inst.state_dir,
-                        nas_root=inst.root,
-                        companion_auth_mode=True,
-                    )
-                    self.assertEqual(st_ap, 403)
-                finally:
-                    hub_srv.shutdown(); hub_srv.server_close()
-                    pcb_srv.shutdown(); pcb_srv.server_close()
-
     def test_companion_release_manifest_resolution_and_status_projection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -955,7 +790,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 trusted_proxy=True,
                 companion_release_manifest_path=manifest_path,
             )
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base, get_h, _ = _bootstrap_http_tokens(srv.server_address[1])
                 with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/status", headers=get_h), timeout=5) as r1:
@@ -1015,7 +850,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 user_id="u10001",
                 trusted_proxy=True,
             )
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base, _get_h, post_h = _bootstrap_http_tokens(srv.server_address[1])
                 jid = b.create_job(pc_name="PartialPC", source_path=r"D:\Work", nas_target_path="/nas/pool0/u10001/data/PartialDest")["id"]

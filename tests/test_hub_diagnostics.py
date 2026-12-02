@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -25,8 +24,7 @@ from hub import deploy as deploy_mod
 from hub import diagnostics as diag_mod
 from hub.installer import HubInstaller
 from hub.server import HubWebServer
-from tests._helpers import json_request
-from tests.test_hub_deploy import _build_full_signed_catalog, _snapshot_tree
+from tests._helpers import build_sample_catalog, json_request, snapshot_tree, start_test_server
 
 
 def _jlog(msg: str, *, priority: str = "3", ts: str = "1762420000123456") -> str:
@@ -45,8 +43,8 @@ class HubDiagnosticsTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory()
         cls._work = Path(cls._tmp.name)
-        cls._cat_dir, cls._pub_key, cls._fp = _build_full_signed_catalog(
-            cls._work, name_prefix="diag", version="1.0.0", plugin_id="dockerctl"
+        cls._cat_dir, cls._pub_key, cls._fp = build_sample_catalog(
+            cls._work, version="1.0.0", plugin_id="dockerctl"
         )
 
     @classmethod
@@ -104,7 +102,7 @@ class HubDiagnosticsTest(unittest.TestCase):
             root = work / "nas"
             root.mkdir()
             planted = self._prepare_nas_with_secrets(root)
-            before = _snapshot_tree(root)
+            before = snapshot_tree(root)
 
             called_units: list[str] = []
 
@@ -120,7 +118,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                 include_logs=False,
                 log_runner=_unexpected_runner,
             )
-            after = _snapshot_tree(root)
+            after = snapshot_tree(root)
             self.assertEqual(before, after)
             self.assertEqual(called_units, [])
             self.assertEqual(report["schemaVersion"], 1)
@@ -137,7 +135,7 @@ class HubDiagnosticsTest(unittest.TestCase):
             # Verify read-only even on a completely blank root via CLI (zero directories created!)
             virgin_root = work / "virgin-nas"
             virgin_root.mkdir()
-            before_virgin = _snapshot_tree(virgin_root)
+            before_virgin = snapshot_tree(virgin_root)
             with patch("sys.stdout") as mock_out:
                 rc = hub_cli.main(
                     [
@@ -154,7 +152,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 0)
-            self.assertEqual(before_virgin, _snapshot_tree(virgin_root))
+            self.assertEqual(before_virgin, snapshot_tree(virgin_root))
             self.assertFalse((virgin_root / "data").exists())
             self.assertTrue(mock_out.write.called)
 
@@ -334,7 +332,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                 dev=False,
                 trusted_proxy=False,
             )
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open

@@ -49,7 +49,7 @@ from hub.services.dockerctl_service import (
     validate_compose_download_url,
     verify_elf64_aarch64_binary,
 )
-from tests._helpers import REPO_ROOT
+from tests._helpers import REPO_ROOT, start_test_server
 
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
@@ -154,7 +154,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             ui.mkdir()
             (ui / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             with DockerCtlHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui, trusted_proxy=True) as server:
-                threading.Thread(target=server.serve_forever, daemon=True).start()
+                start_test_server(server)
                 try:
                     tokens = _bootstrap_http_tokens(server.server_port)
                     base = tokens["base"]
@@ -314,7 +314,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 ui_dir.mkdir(parents=True)
                 (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
                 srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 try:
                     toks = _bootstrap_http_tokens(srv.server_address[1])
                     with urllib.request.urlopen(f"{toks['base']}/api/health", timeout=5) as rh:
@@ -890,7 +890,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 ui_dir.mkdir(parents=True)
                 (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
                 srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 try:
                     toks = _bootstrap_http_tokens(srv.server_address[1])
                     hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
@@ -984,7 +984,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk_op, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 get_h = {"X-Dockerctl-Session": toks["sess"]}
@@ -1136,7 +1136,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 get_h = {"X-Dockerctl-Session": toks["sess"]}
@@ -1362,7 +1362,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 ui_dir.mkdir(parents=True)
                 (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
                 srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 try:
                     toks = _bootstrap_http_tokens(srv.server_address[1])
                     hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
@@ -1721,7 +1721,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
@@ -1920,7 +1920,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 ui_dir.mkdir(parents=True)
                 (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
                 srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                start_test_server(srv)
                 try:
                     toks = _bootstrap_http_tokens(srv.server_address[1])
                     post_h = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}

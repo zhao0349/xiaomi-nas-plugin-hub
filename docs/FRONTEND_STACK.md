@@ -37,7 +37,7 @@
    - 服务端启用严格 `Content-Security-Policy`（`script-src 'self'; style-src 'self'`），禁止页面内联脚本；因此主题预初始化逻辑放进外部 `./theme-init.js` 在首次绘制前同步执行。
    - 注入了令牌的 `index.html` 响应始终带 `Cache-Control: no-store`；各插件只共享 `xiaomi_nas_ui_theme`，会话与 CSRF 令牌按入口独立签发校验。
 3. **固定构建环境与质量门禁**：
-   - `.nvmrc` 与 `package-lock.json` 锁定依赖与工具版本；本地及 CI 强制运行 `npm run typecheck && npm run test:unit && npm run build` 及产物一致性校验（`tests/test_frontend_build_gate.py`）。
+   - `.nvmrc` 与 `package-lock.json` 锁定依赖与工具版本。`tests/test_frontend_build_gate.py` 运行 `npm run test:unit` 和 `npm run build`，并检查产物一致性。构建命令包含 TypeScript 类型检查。
    - Vite 构建目标固定为 `build.target: "es2020"`；按 `CSS.supports()` / 能力检测和运行通道适配特性。
 4. **高频轮询请求防乱序**：
    - 设备管家 `2s` 实时快照（`/api/live`）与 `15s` 详情轮询（`/api/details`）分别维护递增请求序号（Request Sequence ID），只丢弃各通道内已被新请求超越的旧回包，不用易受 NTP 校时回拨影响的墙上时钟（`sampledAtMs`）做丢包依据。

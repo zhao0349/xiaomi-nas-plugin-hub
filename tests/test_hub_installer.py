@@ -43,8 +43,10 @@ from hub.signing import (
     extract_verified_bundle,
 )
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle, main as build_catalog_cli
-from scripts.verify_release import FORBIDDEN_NAMES, VerificationError, verify_release_catalog
+from scripts.verify_release import VerificationError, verify_release_catalog
 from tests._helpers import (
+    full_catalog_fixture,
+    start_test_server,
     REPO_ROOT,
     build_sample_catalog,
     json_request,
@@ -62,29 +64,13 @@ M5C_PLUGIN_IDS = (
 
 
 class HubInstallerTest(unittest.TestCase):
-    _shared_tmp: tempfile.TemporaryDirectory[str]
     _full_catalog_dir: Path
     _full_pub_key: Path
     _signing_key: Path
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._shared_tmp = tempfile.TemporaryDirectory()
-        base = Path(cls._shared_tmp.name)
-        cls._signing_key = base / "keys" / "signing.pem"
-        cls._full_catalog_dir = base / "full-catalog"
-        build_catalog(
-            output_dir=cls._full_catalog_dir,
-            signing_key=cls._signing_key,
-            create_key=True,
-            allow_missing_rclone=True,
-            allow_missing_mibee_nvr=True,
-        )
-        cls._full_pub_key = cls._full_catalog_dir / "repository-public.pem"
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._shared_tmp.cleanup()
+        cls._full_catalog_dir, cls._full_pub_key, cls._signing_key = full_catalog_fixture()
 
     def test_catalog_signature_tamper_and_bundle_zip_slip_guards(self) -> None:
         with self.subTest("zip_slip_path_validation"):
@@ -106,7 +92,7 @@ class HubInstallerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             with self.subTest("detached_ed25519_tamper_detection"):
-                cat_dir, pub_key = build_sample_catalog(work)
+                cat_dir, pub_key, _ = build_sample_catalog(work)
                 loaded = load_verified_catalog(cat_dir, pub_key)
                 self.assertEqual(loaded["packages"][0]["id"], "demoapp")
 
@@ -176,7 +162,7 @@ class HubInstallerTest(unittest.TestCase):
                         RegistryCoordinator(work / "sym.list", work / "real.lock").restore_plugin_entry("demoapp", None)
 
             with self.subTest("concurrent_writer_preserved_on_failed_install_and_upgrade"):
-                cat_dir, pub_key = build_sample_catalog(work, version="0.1.0")
+                cat_dir, pub_key, _ = build_sample_catalog(work, version="0.1.0")
                 inst = HubInstaller(cat_dir, pub_key, user_id="10001", root=nas_root, execute_system=False)
 
                 def _concurrent_nginx_fail(cmd: list[str]) -> None:
@@ -193,7 +179,7 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertNotIn("demoapp", reg_fail)
 
                 inst.install("demoapp")
-                cat_v2, pub_v2 = build_sample_catalog(work / "v2", version="0.2.0")
+                cat_v2, pub_v2, _ = build_sample_catalog(work / "v2", version="0.2.0")
                 inst_v2 = HubInstaller(cat_v2, pub_v2, user_id="10001", root=nas_root, execute_system=False)
                 with patch("hub.installer.atomic_write_json", side_effect=OSError("disk full")):
                     with self.assertRaises(HubError):
@@ -203,46 +189,54 @@ class HubInstallerTest(unittest.TestCase):
     def test_release_gate_ui_closures_tamper_and_secret_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            cat_copy = work / "full-cat"
-            shutil.copytree(self._full_catalog_dir, cat_copy)
-
             with self.subTest("ui_closures_and_release_gate"):
                 with self.assertRaisesRegex(VerificationError, "Missing pinned MiBee"):
-                    verify_release_catalog(cat_copy, repo_root=None)
-                verified = verify_release_catalog(cat_copy, repo_root=REPO_ROOT, allow_missing_mibee_nvr=True)
-                self.assertCountEqual(verified["verifiedPackages"], ALL_PLUGIN_IDS)
-                by_id = {p["id"]: p for p in json.loads((cat_copy / "catalog.json").read_text(encoding="utf-8"))["packages"]}
+                    verify_release_catalog(self._full_catalog_dir, repo_root=None)
+                by_id = {p["id"]: p for p in json.loads((self._full_catalog_dir / "catalog.json").read_text(encoding="utf-8"))["packages"]}
+                self.assertCountEqual(by_id, ALL_PLUGIN_IDS)
                 for pid in M5C_PLUGIN_IDS:
-                    with zipfile.ZipFile(cat_copy / by_id[pid]["bundle"]) as zf:
+                    with zipfile.ZipFile(self._full_catalog_dir / by_id[pid]["bundle"]) as zf:
                         names = set(zf.namelist())
                     for rel in ("ui/index.html", "ui/styles.css", "ui/theme-init.js", f"ui/assets/{pid}.js"):
                         self.assertIn(rel, names, f"{pid} missing {rel}")
 
             with self.subTest("checksum_rogue_files_forbidden_names_and_private_key_scan"):
-                icon_f = cat_copy / "icons" / "devicemanager.png"
+                catalog, _, _ = build_sample_catalog(work)
+                fake_repo = work / "fake-repo"
+                fake_repo.mkdir()
+                (fake_repo / "guide.txt").write_text("public", encoding="utf-8")
+                verified = verify_release_catalog(catalog, repo_root=fake_repo)
+                self.assertEqual(verified["verifiedPackages"], ["demoapp"])
+                self.assertEqual(verified["sourceFilesScanned"], 1)
+
+                icon_f = catalog / "icons" / "demoapp.png"
                 orig_icon = icon_f.read_bytes()
                 icon_f.write_bytes(orig_icon + b"x")
                 with self.assertRaisesRegex(VerificationError, "Checksum mismatch"):
-                    verify_release_catalog(cat_copy, repo_root=None)
+                    verify_release_catalog(catalog, repo_root=None)
                 icon_f.write_bytes(orig_icon)
 
                 for rogue_rel in ("bundles/verification.json", "icons/SHA256SUMS.txt"):
-                    rp = cat_copy / rogue_rel
+                    rp = catalog / rogue_rel
                     rp.write_text("stray", encoding="utf-8")
                     with self.assertRaisesRegex(VerificationError, "SHA256SUMS.txt file list mismatch"):
-                        verify_release_catalog(cat_copy, repo_root=None)
+                        verify_release_catalog(catalog, repo_root=None)
                     rp.unlink()
 
-                fake_repo = work / "fake-repo"
-                fake_repo.mkdir()
-                (fake_repo / "gateway-proxy-token").write_text("secret", encoding="utf-8")
-                with self.assertRaisesRegex(VerificationError, "forbidden file name"):
-                    verify_release_catalog(cat_copy, repo_root=fake_repo, allow_missing_mibee_nvr=True)
-                (fake_repo / "gateway-proxy-token").unlink()
-                (fake_repo / "leaked.txt").write_bytes(b"-----BEGIN " + b"EC PRIVATE KEY-----\nx\n")
-                with self.assertRaisesRegex(VerificationError, "private_key"):
-                    verify_release_catalog(cat_copy, repo_root=fake_repo, allow_missing_mibee_nvr=True)
-                self.assertIn("lan-auth.json", FORBIDDEN_NAMES)
+                for name, content, diagnostic in (
+                    ("gateway-proxy-token", b"secret", "forbidden file name"),
+                    ("lan-auth.json", b"{}", "forbidden file name"),
+                    ("leaked.txt", b"-----BEGIN " + b"EC PRIVATE KEY-----\nx\n", "private_key"),
+                ):
+                    with self.subTest(source_file=name):
+                        path = fake_repo / name
+                        path.write_bytes(content)
+                        try:
+                            with self.assertRaises(VerificationError) as blocked:
+                                verify_release_catalog(catalog, repo_root=fake_repo)
+                            self.assertIn(f"{name} ({diagnostic})", str(blocked.exception))
+                        finally:
+                            path.unlink()
 
     def test_webdav_rclone_binary_verification_and_packaging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -775,7 +769,7 @@ class HubInstallerTest(unittest.TestCase):
             password = "installer-test-password"
             srv = HubWebServer(("127.0.0.1", 0), installer=installer, dev=False, trusted_proxy=False)
             srv.lan_auth.reset_password(password)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 base_url = f"http://127.0.0.1:{srv.server_address[1]}"
                 opener = http.cookiejar.CookieJar()

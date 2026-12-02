@@ -1,7 +1,6 @@
 """Finite history preparation: real decoded media and shared work ownership."""
 
 from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +24,16 @@ from tests.test_nvr_media import RecordingIndex, Response
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "real media tools required")
 class NvrPreparationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Encode once. Each test writes its own copies to exercise replacement and deletion.
+        cls.clips = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.mp4"
+            for frequency in (440, 660):
+                cls.make_clip(path, frequency=frequency)
+                cls.clips.append(path.read_bytes())
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -38,23 +47,23 @@ class NvrPreparationTests(unittest.TestCase):
         self.sources = []
         self.start = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.source_starts = [self.start + timedelta(seconds=2*index) for index in range(2)]
-        for index in range(2):
+        for index, clip in enumerate(self.clips):
             source = self.directory / f"original{index}.mp4"
-            self.make_clip(source, frequency=440 + 220*index)
+            source.write_bytes(clip)
             self.sources.append(source)
             self.engine.add(f"clip{index}", source,
                             start=(self.start + timedelta(seconds=2*index)).strftime("%Y-%m-%d %H:%M:%S"),
                             end=(self.start + timedelta(seconds=2*index+2)).strftime("%Y-%m-%d %H:%M:%S"))
         self.engine.db.execute("UPDATE recordings SET duration=2.0")
         self.engine.db.commit()
-        self.original_hashes = [hashlib.sha256(source.read_bytes()).digest() for source in self.sources]
         # Only the upstream sample-table index is simulated. Codec conversion,
         # concatenation, published files and output decoding below are real.
         mocked = patch.object(self.media, "_fetch_playlist", side_effect=self.native_playlist)
         mocked.start()
         self.addCleanup(mocked.stop)
 
-    def make_clip(self, path, *, frequency=440, width=128):
+    @staticmethod
+    def make_clip(path, *, frequency=440, width=128):
         subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-y", "-f", "lavfi", "-i",
                         f"testsrc2=size={width}x96:rate=10", "-f", "lavfi", "-i",
                         f"sine=frequency={frequency}:sample_rate=8000", "-t", "2", "-c:v", "libx264",
@@ -82,13 +91,12 @@ class NvrPreparationTests(unittest.TestCase):
         self.fail("Preparation did not finish within the bounded test window")
 
     def assert_real_video_and_sound(self, source, minimum_seconds=3):
-        command = [shutil.which("ffmpeg"), "-v", "error", "-protocol_whitelist", "file,crypto,data",
-                   "-i", str(source)]
-        subprocess.run(command + ["-map", "0:v:0", "-an", "-f", "null", "-"],
-                       check=True, capture_output=True, timeout=15)
-        pcm = subprocess.run(command + ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000",
-                                        "-f", "s16le", "pipe:1"],
-                             check=True, capture_output=True, timeout=15).stdout
+        pcm = subprocess.run(
+            [shutil.which("ffmpeg"), "-v", "error", "-y", "-protocol_whitelist", "file,crypto,data",
+             "-i", str(source), "-map", "0:v:0", "-f", "null", os.devnull,
+             "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"],
+            check=True, capture_output=True, timeout=15,
+        ).stdout
         samples = struct.unpack("<" + "h" * (len(pcm)//2), pcm)
         self.assertGreater(len(samples), 8000 * minimum_seconds)
         self.assertGreater(sum(sample*sample for sample in samples)/len(samples), 10000)
@@ -164,7 +172,7 @@ class NvrPreparationTests(unittest.TestCase):
         self.assertTrue(all(directory in self.media.renditions.leases for directory in directories))
         self.media.preparations.cancel(shared_ref)
         self.assertTrue(all(directory not in self.media.renditions.leases for directory in directories))
-        self.assertEqual([hashlib.sha256(source.read_bytes()).digest() for source in self.sources], self.original_hashes)
+        self.assertEqual([source.read_bytes() for source in self.sources], self.clips)
         # A completed export is an independent user file; normal source
         # retention must not make its download fail afterward.
         for source in self.sources:

@@ -20,146 +20,21 @@ if str(REPO_ROOT) not in sys.path:
 from hub import deploy as deploy_mod
 from hub.installer import HubInstaller
 from hub.security import LanAuthManager
-from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
-
-
-def _build_full_signed_catalog(
-    work_dir: Path,
-    *,
-    name_prefix: str = "cat",
-    version: str = "1.0.0",
-    plugin_id: str = "demoapp",
-) -> tuple[Path, Path, str]:
-    """Create a complete verifiable catalog matching verify_signed_catalog_dir rules."""
-    key_dir = work_dir / f"{name_prefix}-keys"
-    priv_key = key_dir / "signing.pem"
-    pub_key_ext = key_dir / "external-public.pem"
-    fp = ensure_signing_key(priv_key, pub_key_ext, create=True)
-
-    cat_dir = work_dir / f"{name_prefix}-catalog"
-    cat_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(pub_key_ext, cat_dir / "repository-public.pem")
-    (cat_dir / "repository-public.sha256").write_text(fp + "\n", encoding="ascii")
-
-    src_bundle = work_dir / f"{name_prefix}-src-{plugin_id}-{version}"
-    (src_bundle / "runtime").mkdir(parents=True, exist_ok=True)
-    (src_bundle / "ui").mkdir(parents=True, exist_ok=True)
-    (src_bundle / "config").mkdir(parents=True, exist_ok=True)
-    (src_bundle / "runtime" / "server.py").write_text(f"# {plugin_id} {version}\n", encoding="utf-8")
-    (src_bundle / "ui" / "index.html").write_text(f"<h1>{plugin_id} {version}</h1>\n", encoding="utf-8")
-    (src_bundle / "icon").write_bytes(b"\x89PNG\r\n\x1a\n")
-    svc = f"xiaomi-{plugin_id}.service"
-    ngx = f"xiaomi-{plugin_id}.conf"
-    (src_bundle / "config" / svc).write_text("[Service]\nEnvironment=NAS_USER=__NAS_USER_ID__\n", encoding="utf-8")
-    (src_bundle / "config" / ngx).write_text("# user=__NAS_USER_ID__ uid=__NAS_UID__\n", encoding="utf-8")
-    manifest = {
-        "schemaVersion": 1,
-        "id": plugin_id,
-        "name": f"示例插件 {version}",
-        "version": version,
-        "pluginId": 12001,
-        "port": 19001,
-        "paths": {"releaseRoot": f"/data/plugin/{plugin_id}", "uiKey": plugin_id, "iconName": f"{plugin_id}.icon"},
-        "service": svc,
-        "nginx": ngx,
-        "healthPath": "/healthz",
-        "registry": {"icon": f"/icon/{plugin_id}.icon", "frontend": {"title": "示例插件", "type": "url", "sortid": 12001}, "info": {"tags": ["tool"], "publisher": "community"}},
-    }
-    (src_bundle / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    bundle_rel = f"bundles/{plugin_id}-{version}.bundle.zip"
-    sig_rel = f"{bundle_rel}.sig"
-    icon_rel = f"icons/{plugin_id}.png"
-    bundle_file = cat_dir / bundle_rel
-    sig_file = cat_dir / sig_rel
-    icon_file = cat_dir / icon_rel
-    icon_file.parent.mkdir(parents=True, exist_ok=True)
-    icon_file.write_bytes(b"\x89PNG\r\n\x1a\n")
-    pack_deterministic_zip(src_bundle, bundle_file)
-    sign_detached(bundle_file, priv_key, sig_file)
-
-    catalog = {
-        "schemaVersion": 1,
-        "name": "测试目录",
-        "generatedAt": 1762420000,
-        "packages": [
-            {
-                "id": plugin_id,
-                "name": f"示例插件 {version}",
-                "version": version,
-                "summary": "离线验证包",
-                "category": "files",
-                "navigation": {"entryPath": f"/plugin/u10001/{plugin_id}/index.html#/"},
-                "bundle": bundle_rel,
-                "signature": sig_rel,
-                "sha256": sha256_digest(bundle_file),
-                "icon": icon_rel,
-                "channel": "stable",
-            }
-        ],
-    }
-    cat_json = cat_dir / "catalog.json"
-    cat_json.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    sign_detached(cat_json, priv_key, cat_dir / "catalog.json.sig")
-
-    sum_lines = []
-    for p in sorted(cat_dir.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(cat_dir).as_posix()
-        if rel in ("SHA256SUMS.txt", "verification.json"):
-            continue
-        sum_lines.append(f"{sha256_digest(p)}  {rel}\n")
-    (cat_dir / "SHA256SUMS.txt").write_text("".join(sum_lines), encoding="ascii")
-    return cat_dir, pub_key_ext, fp
-
-
-def _snapshot_tree(root: Path) -> dict[str, bytes | None]:
-    snap: dict[str, bytes | None] = {}
-    for p in sorted(root.rglob("*")):
-        rel = p.relative_to(root).as_posix()
-        snap[rel] = p.read_bytes() if (p.is_file() and not p.is_symlink()) else None
-    return snap
+from hub.signing import sha256_digest
+from tests._helpers import build_sample_catalog, snapshot_tree
 
 
 class HubDeployTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp_dir = tempfile.TemporaryDirectory()
-        cls._work = Path(cls._tmp_dir.name)
-        cls._cat_v1, cls._pub_v1, cls._fp_v1 = _build_full_signed_catalog(cls._work, name_prefix="v1", version="1.0.0")
-        cls._cat_v2_same_key = cls._work / "v2-same-key"
-        cls._cat_v2_same_key.mkdir(parents=True, exist_ok=True)
-        # Build v1.1.0 signed with v1 key
-        src_v11, _, fp_same = _build_full_signed_catalog(cls._work, name_prefix="v2same", version="1.1.0")
-        # Copy same-key signature? Easier: sign v1.1.0 using v1-keys/signing.pem directly
-        priv_v1 = cls._work / "v1-keys/signing.pem"
-        src_dir = cls._work / "v2same-src-demoapp-1.1.0"
-        cat_11 = cls._cat_v2_same_key / "catalog"
-        cat_11.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(cls._pub_v1, cat_11 / "repository-public.pem")
-        (cat_11 / "repository-public.sha256").write_text(cls._fp_v1 + "\n", encoding="ascii")
-        b_file = cat_11 / "bundles/demoapp-1.1.0.bundle.zip"
-        s_file = cat_11 / "bundles/demoapp-1.1.0.bundle.zip.sig"
-        i_file = cat_11 / "icons/demoapp.png"
-        i_file.parent.mkdir(parents=True, exist_ok=True)
-        i_file.write_bytes(b"\x89PNG\r\n\x1a\n")
-        pack_deterministic_zip(src_dir, b_file)
-        sign_detached(b_file, priv_v1, s_file)
-        cat_obj = json.loads((src_v11 / "catalog.json").read_text(encoding="utf-8"))
-        cat_obj["packages"][0]["sha256"] = sha256_digest(b_file)
-        cat_json = cat_11 / "catalog.json"
-        cat_json.write_text(json.dumps(cat_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        sign_detached(cat_json, priv_v1, cat_11 / "catalog.json.sig")
-        sums = [
-            f"{sha256_digest(p)}  {p.relative_to(cat_11).as_posix()}\n"
-            for p in sorted(cat_11.rglob("*"))
-            if p.is_file()
-        ]
-        (cat_11 / "SHA256SUMS.txt").write_text("".join(sums), encoding="ascii")
-        cls._cat_v11 = cat_11
-        cls._cat_v2_newkey, cls._pub_v2, cls._fp_v2 = _build_full_signed_catalog(cls._work, name_prefix="v2new", version="2.0.0")
-        assert fp_same != cls._fp_v1
+        work = Path(cls._tmp_dir.name)
+        signing_key = work / "keys" / "v1.pem"
+        cls._cat_v1, cls._pub_v1, cls._fp_v1 = build_sample_catalog(
+            work / "v1", version="1.0.0", signing_key=signing_key,
+        )
+        cls._cat_v11, _, _ = build_sample_catalog(work / "v1.1", version="1.1.0", signing_key=signing_key)
+        cls._cat_v2_newkey, cls._pub_v2, cls._fp_v2 = build_sample_catalog(work / "v2", version="2.0.0")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -169,9 +44,9 @@ class HubDeployTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nas"
             root.mkdir()
-            before = _snapshot_tree(root)
+            before = snapshot_tree(root)
             res = deploy_mod.run_preflight(root, user_id="u10001")
-            after = _snapshot_tree(root)
+            after = snapshot_tree(root)
             self.assertEqual(before, after)
             self.assertTrue(res["ok"])
             self.assertTrue(res["isolatedRoot"])
@@ -183,9 +58,9 @@ class HubDeployTest(unittest.TestCase):
 
             stale_dir = root / "data/plugin/plugin-hub/.deploy-backup-99999"
             stale_dir.mkdir(parents=True)
-            before_stale = _snapshot_tree(root)
+            before_stale = snapshot_tree(root)
             res_stale = deploy_mod.run_preflight(root, user_id="u10001")
-            self.assertEqual(before_stale, _snapshot_tree(root))
+            self.assertEqual(before_stale, snapshot_tree(root))
             self.assertTrue(res_stale["ok"])
             self.assertGreaterEqual(res_stale["summary"]["warn"], 1)
             stale_check = next(c for c in res_stale["checks"] if c["id"] == "stale_deploy_backup")
@@ -247,7 +122,7 @@ class HubDeployTest(unittest.TestCase):
                     public_key_sha256=self._fp_v1,
                 )
             self.assertEqual(undecl.exception.code, "CATALOG_VERIFICATION_FAILED")
-            self.assertEqual(_snapshot_tree(root), {})
+            self.assertEqual(snapshot_tree(root), {})
 
     def test_embedded_fingerprint_authenticates_first_install(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.object(
@@ -257,7 +132,7 @@ class HubDeployTest(unittest.TestCase):
             with self.assertRaises(deploy_mod.DeployError) as mismatch:
                 deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v2_newkey, root=root)
             self.assertEqual(mismatch.exception.code, "TRUST_ANCHOR_FINGERPRINT_MISMATCH")
-            self.assertEqual(_snapshot_tree(root), {})
+            self.assertEqual(snapshot_tree(root), {})
 
             installed = deploy_mod.deploy_install(
                 user_id="u10001", catalog_dir=self._cat_v1, root=root,
@@ -344,7 +219,7 @@ class HubDeployTest(unittest.TestCase):
                 self.assertTrue(dry["ok"])
                 self.assertTrue(dry["dryRun"])
                 self.assertFalse(dry["executeSystem"])
-                self.assertEqual(_snapshot_tree(root), {})
+                self.assertEqual(snapshot_tree(root), {})
 
                 with self.assertRaises(deploy_mod.DeployError) as missing_password:
                     deploy_mod.deploy_install(

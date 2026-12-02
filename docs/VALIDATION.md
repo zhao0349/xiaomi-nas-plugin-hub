@@ -12,15 +12,15 @@
 
 | 触发与变更范围 | Linux 综合验证 | Windows 伴侣构建与 `.exe` E2E |
 | --- | --- | --- |
-| PR，仅修改下述已审查 Docker 独立路径及文档 | 完整运行 | 跳过 |
+| PR，仅修改已审查的 Docker、NVR 独立路径或 Linux 专项测试，可同时修改文档 | 完整运行 | 跳过 |
 | PR，涉及其他代码、公共模块、构建依赖、工作流或未知路径 | 完整运行 | 完整运行 |
 | `main` 的非文档变更 | 完整运行 | 完整运行 |
 | 手动 `workflow_dispatch`，无论变更范围 | 完整运行 | 完整运行 |
 | 无法可靠确定变更范围 | 完整运行 | 完整运行 |
 
-Windows 豁免仅包括 `adapters/dockerctl/**`、`hub/services/dockerctl_service.py`、`frontend/src/lib/dockerOperationState.ts`、`frontend/src/lib/operationState.test.ts`、`frontend/src/workbenches/DockerWorkbench.tsx`、`tests/test_dockerctl_backend.py` 和 `tests/test_hub_server.py`。这些路径已对照 Windows 测试、构建脚本和夹具检查；`test_hub_server.py` 由 Linux 全量测试运行，未被当前 Windows 测试链导入。其他路径默认运行 Windows，尤其包括 `companion/**`、Hub 公共模块、`pcbackup_service.py`、`cloudsync_service.py`、共享测试夹具、构建脚本和依赖锁定文件。引入新的共享依赖时，应同步复核豁免范围。差异使用 `--no-renames`，跨范围移动文件时新旧路径均参与判断。
+[CI 工作流](../.github/workflows/ci.yml)列出 Windows 伴侣不依赖的路径，包括 Docker、NVR 的独立适配器、列明的服务模块、工作台和专项测试。共享 Hub 代码仍触发 Windows，包括伴侣测试导入的 `hub/server.py` 及其依赖 `hub/nvr_transport.py`。共享测试夹具、伴侣、打包依赖和未列明的路径也运行 Windows。跨范围重命名按新旧两个路径判断。
 
-Linux 运行 Python 单元与集成测试（`python3 -X utf8 -m unittest discover -s tests -v`）、前端类型检查与生产构建（`npm run typecheck && npm run test:unit && npm run build` 及 `tests/test_frontend_build_gate.py`）、四环境无头浏览器走查（`scripts/ui_smoke_walkthrough.py --strict`）、离线目录签名构建与隐私扫描（`scripts/verify_release.py`）、安装恢复与 root/`www-data` Unix Socket 隔离测试，以及已安装并恢复后的 PC 备份闭环。Windows 构建并验签独立伴侣 `.exe`，随后执行端到端测试（`scripts/e2e_pcbackup_windows_exe.py`）。需要两个平台时，作业仍并行。工作流见 [`ci.yml`](../.github/workflows/ci.yml)。
+Linux 的 `python3 -X utf8 -m unittest discover -s tests -v` 包含前端单测、生产构建和产物一致性检查。`npm run build` 自带 TypeScript 类型检查。Linux 还运行四环境浏览器走查、签名目录与隐私校验、两个需要 root 切换用户的 Unix Socket 权限测试，以及安装并恢复后的 PC 备份端到端测试。Windows 构建独立伴侣，由 `.exe` 端到端脚本先验签同一份 ZIP，再解压运行。两个平台需要验证时并行执行。
 
 同一 PR 的新运行会取消旧运行；`main` 和手动检查使用独立并发组，不互相取消。两个必需检查继续使用 `Unit Tests, Link Check & Offline Catalog E2E` 和 `Windows Companion PyInstaller Build & .exe E2E` 原名。分类失败会明确报错；耗时步骤在成功且未取消时执行，末尾短检查拒绝取消或最后 E2E 未成功的结果。仅在范围判断明确允许时跳过整项验证。以后启用 merge queue，须同时添加 `merge_group` 触发并保持完整验证。
 
@@ -88,7 +88,7 @@ npm 下载缓存由 `package-lock.json` 定位，Windows pip 下载缓存由 `co
 | 安全与路径权限 | 认证、CSRF、路径/符号链接逃逸拦截与二次确认；涉及 `/nas/pool0` 属主变更须核对 `RUNTIME_CONSTRAINTS.md` |
 | PC 备份 | Linux 端安装 + `repair` 后走 `scripts/e2e_installed_pcbackup.py`（TLS + Unix Socket + 伴侣 CLI 同步/续传/读回）；Windows 端跑 CI `windows-companion-e2e` 独立 `.exe` E2E |
 | 下载与同步 | WebDAV / 云盘 / 下载器验证真实单任务建单、暂停恢复、正确写盘及异常反馈，不拿接口 HTTP 200 代替成功 |
-| 前端与界面 | `npm run typecheck && npm run test:unit && npm run build` 与 `tests/test_frontend_build_gate.py`，检查目标客户端主流程及窄屏折行，确保状态反馈真实 |
+| 前端与界面 | `tests/test_frontend_build_gate.py` 执行 `npm run test:unit` 与 `npm run build`，核对构建产物。涉及交互时检查目标客户端主流程及窄屏折行 |
 
 ---
 

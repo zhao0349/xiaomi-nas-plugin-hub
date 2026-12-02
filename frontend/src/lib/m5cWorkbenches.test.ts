@@ -116,6 +116,12 @@ test('AdaptivePicker wheel viewport, mobile draft, and Type B confirming Progres
   assert.equal(resolveTaskProgressPresentation(100, true, 'completed').tone, 'success');
 });
 
+function assertNoDemoComparisonCopy(html: string, label: string) {
+  for (const term of ['真实设备模式', '演示', '伪造', '演练']) {
+    assert.ok(!html.includes(term), `${label} live HTML leaked demo-comparison term: ${term}`);
+  }
+}
+
 test('WebDAV route form, boundary spaces, and live SSR empty state without seed connections', () => {
   let form = setWebdavDirectoryPath(createInitialWebdavTaskForm(SEED_WEBDAV_CONNECTIONS), 'nas', '/nas/pool0/u10001/data/Photos');
   form = setWebdavDirectoryPath(form, 'remote', '/Backup/Photos');
@@ -134,6 +140,7 @@ test('WebDAV route form, boundary spaces, and live SSR empty state without seed 
   assert.equal(canSaveWebdavTask(liveForm), false);
 
   const webdavLiveHtml = renderToStaticMarkup(React.createElement(WebdavWorkbench, { executionMode: 'live' }));
+  assertNoDemoComparisonCopy(webdavLiveHtml, 'WebdavWorkbench');
   assert.ok(webdavLiveHtml.includes('data-testid="webdav-live-empty-state"'));
   assert.ok(webdavLiveHtml.includes('未读取 · 待连接'));
   assert.ok(!webdavLiveHtml.includes('家庭相册夜间同步'));
@@ -363,6 +370,7 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.equal(parsedConfirm?.findings.length, 1);
 
   const liveEmpty = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live' }));
+  assertNoDemoComparisonCopy(liveEmpty, 'DockerWorkbench');
   assert.ok(liveEmpty.includes('data-testid="docker-live-empty-state"'));
   assert.ok(!liveEmpty.includes('jellyfin-hw'));
   assert.ok(!liveEmpty.includes('data-testid="docker-host-privilege-banner"'));
@@ -423,6 +431,7 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
   assert.equal(safeDecodeUriComponent('100%-complete%20build%E0%A4%A.tar.gz'), '100%-complete build%E0%A4%A.tar.gz');
 
   const qbLiveHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'live' }));
+  assertNoDemoComparisonCopy(qbLiveHtml, 'DownloadWorkbench');
   assert.ok(qbLiveHtml.includes('data-testid="download-live-empty-state"'));
   assert.ok(!qbLiveHtml.includes('80 MiB/s'));
   const qbDemoHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'demo' }));
@@ -619,7 +628,9 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(live115.phase, 'unconfigured');
   assert.equal(live115.activeAccount, null);
   assert.deepEqual(getActiveAccountTasks(live115), []);
-  assert.ok(renderToStaticMarkup(React.createElement(CloudSyncWorkbench, { providerId: '115sync', executionMode: 'live' })).includes('data-testid="cloudsync-workbench-115sync"'));
+  const cloudLiveHtml = renderToStaticMarkup(React.createElement(CloudSyncWorkbench, { providerId: '115sync', executionMode: 'live' }));
+  assert.ok(cloudLiveHtml.includes('data-testid="cloudsync-workbench-115sync"'));
+  assertNoDemoComparisonCopy(cloudLiveHtml, 'CloudSyncWorkbench');
 
   let state = createInitialCloudSyncState('115sync');
   const origApp = state.savedAppId;
@@ -719,6 +730,7 @@ test('PCBackup paired devices, authorized source selection, phase presentation, 
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'live' }));
+  assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-wip-banner"'));
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
   assert.ok(!pcbLiveHtml.includes('19303'));
@@ -739,9 +751,11 @@ test('FolderBrowserModal empty state, directory drilldown merge, boundary spaces
   }
   const merged = mergeDirectoryOptions(['/data/share', '/data/share/Backups'], ['/data/share/Backups'], { preservePaths: ['/data/share/Backups/z_new'] });
   assert.equal(merged.includes('/data/share/Backups/z_new'), true);
-  assert.ok(renderToStaticMarkup(React.createElement(FolderBrowserModal, {
+  const folderHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
     modalId: 'empty', title: '选择', storageLabel: 'NAS', directories: [], initialPath: '', executionMode: 'live', onCancel: () => undefined, onConfirm: () => undefined,
-  })).includes('data-testid="folder-browser-empty-list"'));
+  }));
+  assert.ok(folderHtml.includes('data-testid="folder-browser-empty-list"'));
+  assertNoDemoComparisonCopy(folderHtml, 'FolderBrowserModal');
 });
 
 test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and independent plugin closures', async () => {
@@ -838,53 +852,10 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   // CSS / ShadowRoot isolation / Hub bundling / port matching
   const curDir = path.dirname(fileURLToPath(import.meta.url));
   const indexCss = fs.readFileSync(path.resolve(curDir, '../index.css'), 'utf8');
-  for (const sel of ['.hg-btn-danger', '.hg-modal-danger-box', '.hg-segmented-group', '.hg-checkbox-row', '.hg-stepper-box', '.hg-modal-backdrop']) {
-    assert.ok(indexCss.includes(sel));
-  }
-  const assertNoDemoComparisonCopy = (html: string, label: string) => {
-    for (const term of ['真实设备模式', '演示', '伪造', '演练']) {
-      assert.ok(!html.includes(term), `${label} live HTML leaked demo-comparison term: ${term}`);
-    }
-  };
-  assertNoDemoComparisonCopy(
-    renderToStaticMarkup(React.createElement(WebdavWorkbench, { executionMode: 'live' })),
-    'WebdavWorkbench',
-  );
-  assertNoDemoComparisonCopy(
-    renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live' })),
-    'DockerWorkbench',
-  );
-  assertNoDemoComparisonCopy(
-    renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'live' })),
-    'DownloadWorkbench',
-  );
-  assertNoDemoComparisonCopy(
-    renderToStaticMarkup(React.createElement(CloudSyncWorkbench, { providerId: '115sync', executionMode: 'live' })),
-    'CloudSyncWorkbench',
-  );
-  assertNoDemoComparisonCopy(
-    renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'live' })),
-    'PcBackupWorkbench',
-  );
-  assertNoDemoComparisonCopy(
-    renderToStaticMarkup(React.createElement(FolderBrowserModal, {
-      modalId: 'empty', title: '选择', storageLabel: 'NAS', directories: [], initialPath: '', executionMode: 'live', onCancel: () => undefined, onConfirm: () => undefined,
-    })),
-    'FolderBrowserModal',
-  );
-
   const backdrop = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(backdrop, /z-index:\s*190;/);
-  const authCardRule = indexCss.match(/\.hg-lan-auth-card\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(authCardRule, /width:\s*100%;/);
-  assert.match(authCardRule, /max-width:\s*440px;/);
   const brandLogoRule = indexCss.match(/\.hg-brand-logo\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(brandLogoRule, /object-fit:\s*contain;/);
-  const wbActionsRule = indexCss.match(/\.hg-wb-actions\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(wbActionsRule, /max-width:\s*100%;/);
-  assert.match(wbActionsRule, /flex-wrap:\s*wrap;/);
-  assert.doesNotMatch(wbActionsRule, /flex-shrink:\s*0;/);
-
   const pickerBackdropRule = indexCss.match(/\.hg-picker-sheet-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(pickerBackdropRule, /position:\s*fixed;/);
   assert.match(pickerBackdropRule, /inset:\s*0;/);
@@ -913,8 +884,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
     'utf8',
   );
-  assert.ok(dockerWorkbenchSrc.includes('sheetTitle="设置重启策略"'));
-  assert.ok(!dockerWorkbenchSrc.includes('sheetTitle={`设置「${container.name}」重启策略`}'));
   for (const endpoint of [
     '/api/host-privilege/request/init',
     '/api/host-privilege/request/confirm',

@@ -34,6 +34,7 @@ from hub.services.webdav_service import (
     normalize_remote_dav_path,
     validate_remote_webdav_url,
 )
+from tests._helpers import start_test_server
 
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
@@ -164,7 +165,7 @@ class WebdavBackendTest(unittest.TestCase):
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             srv = WebdavHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 get_h = {"X-Webdav-Session": toks["sess"]}
@@ -539,7 +540,7 @@ class WebdavBackendTest(unittest.TestCase):
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
             srv = WebdavHTTPServer(("127.0.0.1", 0), backend=b, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            start_test_server(srv)
             try:
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 post_h = {"X-Webdav-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}

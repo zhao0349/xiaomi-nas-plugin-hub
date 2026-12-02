@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -15,6 +14,7 @@ from unittest.mock import patch
 from hub.security import DataPoolSandbox
 from hub.nvr_transport import revoke_native_media
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
+from tests._helpers import start_test_server
 from tests.test_nvr_media import SAMPLE_MP4
 
 
@@ -38,7 +38,7 @@ class NvrGatewayTest(unittest.TestCase):
         self.server = NvrHTTPServer(("127.0.0.1", 0), engine=engine, media=media,
                                     install_state=self.installed, trusted_proxy=True, cgi_proxy_token="fixture-gateway",
                                     ui_dir=Path(__file__).resolve().parents[1] / "adapters/nvr/ui")
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        start_test_server(self.server)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.proxy = {"X-Xiaomi-Proxy-Token": "fixture-gateway", "X-Xiaomi-Authenticated-User": "u10001",

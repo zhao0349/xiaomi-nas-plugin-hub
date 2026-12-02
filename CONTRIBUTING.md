@@ -14,14 +14,11 @@
 提交前请按改动范围跑通对应的本地检查：
 
 ```bash
-# 后端单元与集成测试
+# 完整测试，包含前端单测、类型检查、构建及产物比对
 python -X utf8 -m unittest discover -s tests -v
 
-# 前端依赖、类型检查、单元测试与构建产物检查
-npm ci
-npm run typecheck
-npm run test:unit
-npm run build
+# 单独验证前端时，在仓库根目录运行
+python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v
 ```
 
 需要验证目录打包和发布签名链路时，可在本地生成测试目录并运行发布扫描：
