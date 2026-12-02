@@ -124,6 +124,7 @@
 
 .hg-nvr-axis-clocks time:not(:first-child) { color: var(--accent-primary); }
 .hg-nvr-axis-clocks small { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.hg-nvr-seek-pending { display: inline-flex; align-items: center; gap: 4px; }
 .hg-nvr-axis-track {
   position: relative;
   overflow: hidden;

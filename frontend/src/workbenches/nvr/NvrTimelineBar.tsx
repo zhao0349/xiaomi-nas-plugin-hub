@@ -159,7 +159,13 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     draftRef.current = ms;
     setDraft(ms);
   }, []);
+  const cancelDraft = () => {
+    window.clearTimeout(timer.current);
+    points.current.clear();
+    changeDraft(null);
+  };
   const confirmDraft = useCallback(() => {
+    window.clearTimeout(timer.current);
     const target = draftRef.current;
     changeDraft(null);
     if (target !== null) seek.current(target);
@@ -229,9 +235,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
   const release = (event: React.PointerEvent<HTMLDivElement>, cancelled = false) => {
     if (!points.current.delete(event.pointerId)) return;
     if (cancelled) {
-      points.current.clear();
-      window.clearTimeout(timer.current);
-      changeDraft(null);
+      cancelDraft();
       return;
     }
     if (points.current.size === 1) {
@@ -247,8 +251,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     }
   };
   const selectDate = (date: string) => {
-    window.clearTimeout(timer.current);
-    changeDraft(null);
+    cancelDraft();
     onSelectDate(date);
   };
   const shownDate = draft === null ? selectedDate : deviceDate(draft, deviceTimeZone, deviceUtcOffsetMinutes ?? 0);
@@ -258,7 +261,15 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
       <DateRail selectedDate={shownDate} {...{ deviceToday, recordedDays }} onSelectDate={selectDate} />
       <div className="hg-nvr-axis-clocks hg-tabular">
         <time aria-label="当前时间">{clock(timeMs)}</time>
-        {draft !== null && <><small>停止调整 2 秒后定位</small><time aria-label="目标时间">{clock(draft)}</time></>}
+        {draft !== null && <>
+          <span className="hg-nvr-seek-pending"><small>停止调整 2 秒后定位</small>
+            <button type="button" className="hg-btn hg-btn-sm" aria-label="取消定位" onClick={() => {
+              cancelDraft();
+              track.current?.focus({ preventScroll: true });
+            }}>取消</button>
+          </span>
+          <time aria-label="目标时间">{clock(draft)}</time>
+        </>}
       </div>
       <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular" tabIndex={enabled ? 0 : -1}
         aria-label="录像时间轴" aria-disabled={!enabled}
@@ -271,9 +282,8 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
           if (event.key === 'Enter' || event.key === 'Escape') {
             if (draftRef.current !== null && points.current.size === 0) {
               event.preventDefault();
-              window.clearTimeout(timer.current);
               if (event.key === 'Enter') confirmDraft();
-              else changeDraft(null);
+              else cancelDraft();
             }
             return;
           }
@@ -298,7 +308,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
         <span><i aria-hidden="true" />{loading ? '正在读取录像覆盖…' : '有录像'}</span>
         <div>
           <button type="button" className="hg-nvr-axis-latest" disabled={!enabled} onClick={() => {
-            window.clearTimeout(timer.current); changeDraft(null); onLatest();
+            cancelDraft(); onLatest();
           }}>最近一段</button>
           <button type="button" aria-label="缩小时间轴" disabled={zoom <= 0 || !enabled}
             onClick={() => setZoom((value) => clamp(value - .2, 0, 1))}>−</button>
