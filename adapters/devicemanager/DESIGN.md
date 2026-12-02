@@ -23,7 +23,7 @@
 ### RP05 原厂供电状态与存储保护机制
 在 RP05 固件 `1.0.9.464` 上，原厂 `/usr/sbin/ups` 收到电源切换事件后会写入 `system.ups.state`：切入 `UPS` 电池供电时由固件自动调 `power sleep` 进入存储休眠保护以护住数据池与磁盘，恢复 `ADAPTER` 市电时再调 `power wake`。需要注意，原厂自己的 `/system/get_device_status` 会把供电来源折叠成简单开关，所以设备管家直接读取底层 UCI 原字段来区分来源与工作模式。
 
-此外，原厂钩子 `/etc/syshotplug/power/01.pre` 无论进 `sleep` 还是 `reboot` 都会调 `xqled sys_shutdown` 改变指示灯，而 `99.post` 在这两个分支都会操作 SATA，因此不能凭灯效判断是否真正关机。在短时物理断电实测中（见[该次断电采样记录](../../docs/evidence/pr53-ups/ups-capture-dm9.jsonl)），固件约 `23` 秒后把存储带入 `sleep` 保护，此时 Linux 内核和设备管家仍继续运行，市电恢复后系统开机时间并没有重置。另查固件 `do_unhealth` 分支只负责把 `system.ups.health` 与内存状态标为 `UNHEALTH`（提示外接 UPS 健康异常）。**至于持续电池供电超过更长时间后原厂是否最终会触发整机关机，现有 5 分钟内复电的短测尚未覆盖**。
+此外，原厂钩子 `/etc/syshotplug/power/01.pre` 无论进 `sleep` 还是 `reboot` 都会调 `xqled sys_shutdown` 改变指示灯，而 `99.post` 在这两个分支都会操作 SATA，因此不能凭灯效判断是否真正关机。在 `1.0.9.464` 固件的短时物理断电实测中，固件约 `23` 秒后把存储带入 `sleep` 保护，此时 Linux 内核和设备管家仍继续运行，市电恢复后系统开机时间并没有重置。另查固件 `do_unhealth` 分支只负责把 `system.ups.health` 与内存状态标为 `UNHEALTH`（提示外接 UPS 健康异常）。**至于持续电池供电超过更长时间后原厂是否最终会触发整机关机，现有 5 分钟内复电的短测尚未覆盖**。
 
 | 界面展示字段 | 数据来源与判定逻辑 |
 | :--- | :--- |

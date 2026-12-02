@@ -53,7 +53,6 @@ jobs:
           git diff --check "$base" "$head"
           git diff --name-only --no-renames -z "$base" "$head" -- . \
             ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' \
-            ':(exclude,glob)docs/evidence/**/*.json' ':(exclude,glob)docs/evidence/**/*.jsonl' \
             ':(exclude,glob)adapters/*/DESIGN.md' ':(exclude,glob)adapters/*/SECURITY.md' \
             ':(exclude).github/pull_request_template.md' > "$RUNNER_TEMP/non-doc-paths"
           if [[ -s "$RUNNER_TEMP/non-doc-paths" ]]; then
