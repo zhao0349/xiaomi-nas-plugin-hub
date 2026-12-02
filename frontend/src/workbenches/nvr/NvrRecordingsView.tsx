@@ -34,6 +34,16 @@ interface NvrRecordingsProps {
 const hasVisibleOverlap = (job: NvrPreparation) => job.overlaps?.some((range) =>
   Date.parse(range.endTime) - Date.parse(range.startTime) >= 1000);
 const exportClock = (minute: number) => `${pad(Math.floor(minute / 60))}:${pad(minute % 60)}:00`;
+function exportTimestamp(iso: string, zone: string | null | undefined, offset: string) {
+  const instant = Date.parse(iso);
+  if (zone) {
+    try {
+      return new Intl.DateTimeFormat('sv-SE', { timeZone: zone, dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' }).format(instant);
+    } catch { /* Use the listing's NAS-local offset for an unknown firmware zone. */ }
+  }
+  const local = instant - Date.parse('1970-01-01T00:00:00' + offset);
+  return new Date(local).toISOString().slice(0, 19).replace('T', ' ');
+}
 
 export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cameras, ensureMediaSession, deviceTimeZone, missingCleanup }: NvrRecordingsProps) {
   const [camera, setCamera] = useState('');
@@ -104,10 +114,13 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   }, [query, revision, selectedCameraId, selectedDate, pageSize, page, hour, minute, hiddenDemo, runtimeCtx, executionMode,
     missingCleanup?.job?.id, missingCleanup?.job?.status]);
 
+  useEffect(() => () => exportRequestRef.current?.abort(), []);
   useEffect(() => {
-    setActionTip(null); setDownloadNotice(null);
-    return () => exportRequestRef.current?.abort();
-  }, [selectedCameraId, selectedDate]);
+    setActionTip(null);
+    const request = exportRequestRef.current;
+    request?.abort();
+    setDownloadNotice(request ? { tone: 'info', text: '已切换摄像机，原摄像机的导出已取消。' } : null);
+  }, [selectedCameraId]);
   useEffect(() => {
     if (!selected || !video.current || !runtimeCtx || executionMode === 'demo') return;
     const url = resolveNvrMediaUrl(runtimeCtx, selected.playUrl, capabilities.mediaBasePath);
@@ -176,7 +189,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     exportRequestRef.current?.abort();
     exportRequestRef.current = request;
     setExportBusy(true);
-    setDownloadNotice({ tone: 'info', text: '正在准备所选范围的导出文件…' });
+    setActionTip(null);
+    setDownloadNotice({ tone: 'info', text: `正在准备 ${selectedDate} ${exportStart}–${exportEnd} 的导出文件…` });
     let readyJobId: string | null = null;
     let downloadCalled = false;
     try {
@@ -186,7 +200,9 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       if (request.signal.aborted) return;
       if (!result.download) throw new Error('导出文件未就绪');
       if (result.actualRange) {
-        setActionTip(`实际导出 ${clock(result.actualRange.from)} – ${clock(result.actualRange.to)}${result.gaps?.length ? '，包含录像空档，文件不填充空白画面' : ''}${hasVisibleOverlap(result) ? '，原片时间戳有重叠，重叠画面已保留' : ''}。`);
+        const start = exportTimestamp(result.actualRange.from, zone, offset);
+        const end = exportTimestamp(result.actualRange.to, zone, offset);
+        setActionTip(`实际导出 ${start} – ${end}${result.gaps?.length ? '，包含录像空档，文件不填充空白画面' : ''}${hasVisibleOverlap(result) ? '，原片时间戳有重叠，重叠画面已保留' : ''}。`);
       }
       if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，请重试下载');
       if (!request.signal.aborted) { downloadCalled = true; await dispatchDownload(result.download); }
