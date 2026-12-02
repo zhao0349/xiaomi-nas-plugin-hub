@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { TimePicker } from '../../components/TimePicker';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { dispatchNvrPreparedDownload } from '../../lib/nvrDownloadBridge';
 import { prepareNvrRange } from '../../lib/nvrPreparation';
@@ -81,7 +82,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
           return !hiddenDemo.includes(selectedDate + '/' + seg.id) && (!hour || time.slice(0, 2) === hour)
             && (!minute || time.slice(3, 5) === minute);
         });
-        data = { ...day, total: segments.length, totalPages: Math.ceil(segments.length / pageSize), page,
+        data = { ...day, deviceTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          total: segments.length, totalPages: Math.ceil(segments.length / pageSize), page,
           segments: segments.slice((page - 1) * pageSize, page * pageSize) };
       } else {
         if (!runtimeCtx) throw new Error('录像服务不可用');
@@ -155,8 +157,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   };
 
   const exportRange = async () => {
-    if (executionMode === 'demo') { setDownloadNotice({ tone: 'info', text: '演示沙箱：真实设备会按所选范围准备独立导出文件。' }); return; }
-    if (!runtimeCtx || !listing || exportBusy) return;
+    if (!listing || exportBusy) return;
     const offset = listing.from.match(/(Z|[+-]\d{2}:\d{2})$/)?.[1] ?? 'Z';
     const zone = listing.deviceTimeZone || deviceTimeZone;
     const fromMs = Date.parse(recordingLocalTimeToIso(selectedDate, exportStart, zone, offset) || '');
@@ -168,6 +169,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     if (toMs - fromMs > 600_000) {
       setDownloadNotice({ tone: 'error', text: '单次范围导出最长 10 分钟，请缩小起止范围。大量原片可直接从录像库复制。' }); return;
     }
+    if (executionMode === 'demo') { setDownloadNotice({ tone: 'info', text: '演示沙箱：真实设备会按所选范围准备独立导出文件。' }); return; }
+    if (!runtimeCtx) return;
     const request = new AbortController();
     exportRequestRef.current?.abort();
     exportRequestRef.current = request;
@@ -233,9 +236,9 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       <h3 className="hg-dm-panel-title">按时间范围导出</h3>
       <p className="hg-field-hint">{selectedDate} · NAS 当地时间，单次最长 10 分钟。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
       <div className="hg-nvr-controls-group">
-        <label>开始 <input className="hg-text-input hg-tabular" type="time" step="1" value={exportStart} disabled={exportBusy} onChange={(event) => setExportStart(event.target.value)} /></label>
-        <label>结束 <input className="hg-text-input hg-tabular" type="time" step="1" value={exportEnd} disabled={exportBusy} onChange={(event) => setExportEnd(event.target.value)} /></label>
-        <button type="button" className="hg-btn hg-btn-sm" disabled={!listing || exportBusy} onClick={() => void exportRange()}>{exportBusy ? '正在准备导出…' : '准备并下载'}</button>
+        <TimePicker label="开始" testId="nvr-export-start" value={exportStart} onChange={setExportStart} showSeconds disabled={exportBusy} />
+        <TimePicker label="结束" testId="nvr-export-end" value={exportEnd} onChange={setExportEnd} showSeconds disabled={exportBusy} />
+        <button type="button" className="hg-btn hg-btn-sm" disabled={!listing || !exportStart || !exportEnd || exportBusy} onClick={() => void exportRange()}>{exportBusy ? '正在准备导出…' : '准备并下载'}</button>
         {exportBusy ? <button type="button" className="hg-btn hg-btn-sm" onClick={() => { exportRequestRef.current?.abort(); setDownloadNotice({ tone: 'info', text: '已取消等待导出。' }); }}>取消</button> : null}
       </div>
     </section>
