@@ -112,7 +112,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
   const seek = useRef(onSeek);
   seek.current = onSeek;
   const points = useRef(new Map<number, number>());
-  const gesture = useRef({ x: 0, center: 0, span: 0, distance: 0, zoom: 0, moved: false });
+  const gesture = useRef({ x: 0, center: 0, span: 0, distance: 0, zoom: 0, moved: false, canTap: true });
   const { span, tick } = axisScale(measure.width, measure.labelWidth, zoom);
   const center = draft ?? timeMs;
   const from = center - span / 2;
@@ -203,11 +203,11 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     points.current.set(event.pointerId, event.clientX);
     event.currentTarget.setPointerCapture(event.pointerId);
     if (points.current.size === 1) {
-      gesture.current = { x: event.clientX, center: draftRef.current ?? timeMs, span, distance: 0, zoom, moved: false };
+      gesture.current = { x: event.clientX, center: draftRef.current ?? timeMs, span, distance: 0, zoom, moved: false, canTap: true };
     } else {
       gesture.current.distance = Math.max(1, pinchDistance());
       gesture.current.zoom = zoom;
-      gesture.current.moved = true;
+      gesture.current.canTap = false;
     }
   };
   const pointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -235,11 +235,11 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
       return;
     }
     if (points.current.size === 1) {
-      // Rebase the remaining finger after a pinch so it can pan without jumping.
+      // A remaining finger can start a new pan, but lifting it is never a tap.
       gesture.current = { x: [...points.current.values()][0], center: draftRef.current ?? timeMs,
-        span, distance: 0, zoom, moved: true };
+        span, distance: 0, zoom, moved: false, canTap: false };
     } else {
-      if (!gesture.current.moved) {
+      if (gesture.current.canTap && !gesture.current.moved) {
         const box = event.currentTarget.getBoundingClientRect();
         candidateAt(gesture.current.center + ((event.clientX - box.left) / box.width - .5) * gesture.current.span);
       }
