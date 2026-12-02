@@ -103,6 +103,7 @@ class _Job:
     end: object
     records: list
     export: bool
+    continuous: bool
     created: float = field(default_factory=time.monotonic)
     touched: float = field(default_factory=time.monotonic)
     state: str = 'queued'
@@ -166,6 +167,9 @@ class Preparations:
         self.media.require_history_engine(export=export)
         if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ('cameraId', 'from', 'to')):
             raise _error('INVALID_REQUEST', '需要摄像头及带时区的起止时间', 400)
+        continuous = body.get('continuous', False)
+        if type(continuous) is not bool or (continuous and export):
+            raise _error('INVALID_REQUEST', '连续窗口仅适用于回看', 400)
         cam = body['cameraId']
         self.media._camera(cam)
         start, end = _date_range({k: [body[k]] for k in ('from', 'to')}, self.media._timezone())
@@ -189,7 +193,7 @@ class Preparations:
         for rec in records:
             path, info = self.media._path(rec, root)
             identity.append((rec['id'], str(path), media_identity(info), rec['started_at'], rec['ended_at']))
-        key = hashlib.sha256(json.dumps([cam, _iso(start), _iso(end), export, identity]).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps([cam, _iso(start), _iso(end), export, continuous, identity]).encode()).hexdigest()
         with self.lock:
             self._expire()
             self._drop_cancelled_pending()
@@ -214,7 +218,7 @@ class Preparations:
                         self.refs.pop(old_ref, None)
                 if job is None and len(self.jobs) >= 32:
                     raise _error('NVR_MEDIA_BUSY', '已有较多播放任务，请先关闭不用的播放页')
-                job = _Job(key, cam, start, end, records, export)
+                job = _Job(key, cam, start, end, records, export, continuous)
                 try:
                     self.pending.put_nowait(job)
                 except queue.Full:
@@ -313,6 +317,7 @@ class Preparations:
         root = media.engine.recording_root()
         periods, entries, clips = [], [], []
         cursor, previous_end, bytes_planned = 0.0, None, 0
+        window_has_audio, resume_from = None, None
         for rec in job.records:
             if job.cancel.is_set():
                 raise _error('NVR_PREPARATION_CANCELLED', '录像准备已取消')
@@ -340,6 +345,15 @@ class Preparations:
             span = sum(f[1] for f in selected)
             actual_start = source_start + timedelta(seconds=offset)
             actual_end = min(source_end, actual_start + timedelta(seconds=span))
+            if job.continuous:
+                # hls.js needs a fresh MediaSource to switch between video
+                # alone and multiplexed audio/video. G.711 is rendered as AAC
+                # and has the same track layout as native AAC or Opus.
+                has_audio = codec is not None
+                if entries and has_audio != window_has_audio:
+                    resume_from = max(previous_end, actual_start)
+                    break
+                window_has_audio = has_audio
             source_seconds = max(.001, (source_end - source_start).total_seconds())
             bytes_planned += int(info.st_size * min(1, span / source_seconds)) * 2 + 1024 * 1024
             if bytes_planned > VOD_LIMIT:
@@ -396,10 +410,12 @@ class Preparations:
                 gaps.append({'startTime': _iso(wall), 'endTime': _iso(min(a, job.end))})
             wall = max(wall, b)
             covered_end = max(covered_end, b) if covered_end is not None else b
-        if wall < job.end:
+        if resume_from is None and wall < job.end:
             gaps.append({'startTime': _iso(wall), 'endTime': _iso(job.end)})
         job.result = {'actualRange': {'from': entries[0]['startTime'], 'to': entries[-1]['endTime']},
                       'entries': entries, 'gaps': gaps, 'overlaps': overlaps, 'durationSeconds': cursor}
+        if resume_from is not None:
+            job.result['resumeFrom'] = _iso(resume_from)
         target = max(math.ceil(float(line[8:].rstrip(','))) for line in periods if line.startswith('#EXTINF:'))
         job.playlist = '\n'.join(['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-PLAYLIST-TYPE:VOD',
             f'#EXT-X-TARGETDURATION:{target}', '#EXT-X-MEDIA-SEQUENCE:0', *periods, '#EXT-X-ENDLIST', ''])

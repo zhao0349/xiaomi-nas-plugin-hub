@@ -184,6 +184,7 @@ export interface NvrPreparation {
   durationSeconds?: number;
   mediaUrl?: string;
   entries?: NvrPlaybackEntry[];
+  resumeFrom?: string;
   gaps?: NvrTimelineGap[];
   overlaps?: NvrTimelineGap[];
   download?: NvrPrepareDownloadResponse;

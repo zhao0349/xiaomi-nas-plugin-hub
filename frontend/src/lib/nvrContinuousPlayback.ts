@@ -71,12 +71,12 @@ export async function loadPlaybackClip(ctx: WorkbenchRuntimeContext, cameraId: s
   // The backend reserves roughly twice the selected original bytes and may
   // expand to keyframes. Leave room below its 128 MiB preparation ceiling.
   const seconds = bytesPerSec > 0 ? Math.min(desired, Math.max(1, Math.floor(48 * 1024 * 1024 / bytesPerSec))) : desired;
-  const job = await prepareNvrRange(ctx, 'playback', { cameraId,
+  const job = await prepareNvrRange(ctx, 'playback', { cameraId, continuous: true,
     from: new Date(startMs).toISOString(), to: new Date(startMs + seconds * 1000).toISOString() }, signal);
   const entries = job.entries ?? [];
   const url = resolveNvrMediaUrl(ctx, job.mediaUrl || '', mediaBase);
   const initialSeekSec = wallTimeToPlaybackSeconds(entries, startMs);
-  const nextMs = Math.max(...entries.map(entry => exclusiveEndMs(entry.endTime)));
+  const nextMs = job.resumeFrom ? exclusiveEndMs(job.resumeFrom) : Math.max(...entries.map(entry => exclusiveEndMs(entry.endTime)));
   if (signal.aborted || !url || initialSeekSec === null || !(nextMs > startMs)) {
     releasePlaybackClip(ctx, job.jobId);
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');

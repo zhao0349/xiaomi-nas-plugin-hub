@@ -14,7 +14,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 export async function prepareNvrRange(
   ctx: WorkbenchRuntimeContext,
   kind: 'playback' | 'export',
-  body: { cameraId: string; from: string; to: string },
+  body: { cameraId: string; from: string; to: string; continuous?: boolean },
   signal: AbortSignal,
   onProgress?: (job: NvrPreparation) => void,
 ): Promise<NvrPreparation> {

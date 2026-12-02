@@ -83,7 +83,7 @@
 | POST `/api/recordings/missing-cleanup/dismiss` | `{jobId}` | 手动清除与编号匹配的通知或已结束任务，返回当前 `job,notice` |
 | GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认100，最多200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息 |
 | POST `/api/recordings/prepare-download` | `{recordingId,mode:"original"}` 或 `{recordingId,mode:"compat_aac"}` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}` |
-| POST `/api/recordings/prepare-playback` | `{cameraId,from,to}`，RFC3339，最多10分钟 | 准备任务，见下文 |
+| POST `/api/recordings/prepare-playback` | `{cameraId,from,to,continuous?}`，RFC3339，最多10分钟 | 准备任务，见下文 |
 | POST `/api/recordings/prepare-export` | `{cameraId,from,to}`，同上 | 准备独立 MP4；不改写原片 |
 | GET `/api/recordings/preparations/<jobId>` | 无 | 当前任务状态及可用结果。订阅编号不存在或已过期时返回 HTTP 404（`NVR_PREPARATION_MISSING`） |
 | POST `/api/recordings/cancel-preparation` | `{jobId}` | 释放本次调用的订阅，返回 `jobId,state:"cancelled"`。其他观看者仍可继续 |
@@ -99,6 +99,8 @@
 ### 有限范围准备
 
 准备响应含 `jobId,state,requestedRange`。状态为 `queued/running/ready/failed/cancelled`；失败携带 `error:{code,message}`。`ready` 才发布完整可取的媒体资源，并返回 `actualRange,entries,gaps,overlaps,durationSeconds`。每个 entry 有 `recordingId,startTime,endTime,mediaStartSec,mediaEndSec`；`gaps` 和 `overlaps` 均为 `{startTime,endTime}` 数组。关键帧可能扩展选区，录像缺口不填充假画面，时间戳重叠仍保留原有画面。原片ID仅用于高亮/操作，不驱动每片重建播放器。
+
+时间轴传入 `continuous: true`。同一窗口可以包含多条录像。由纯视频切换为音视频或反向切换时，当前清单在交界前结束，`entries`、`actualRange` 和缺口统计只覆盖已交付的部分。响应中的可选字段 `resumeFrom` 是下一窗口的起始时间，客户端从此处准备新的播放器。普通范围回看省略 `continuous` 时仍准备整个请求，范围导出始终处理完整选区。
 
 播放结果另含 `mediaUrl`，是静态 HLS VOD 清单；导出结果另含 `download`，字段与单原片准备一致。导出前实际核对各段编码、轨道与初始化参数，不能无条件把不同编码拼成一个 MP4。请求范围、实际范围、缺口、重叠和可播放时长是独立字段；`durationSeconds` 不是墙钟范围长度。当前界面提供起止选择，显示实际导出范围及空档提示；重叠至少1秒时还提示保留重叠画面，并未单独渲染 `durationSeconds`。
 

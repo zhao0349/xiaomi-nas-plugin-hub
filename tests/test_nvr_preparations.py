@@ -294,6 +294,42 @@ class NvrPreparationTests(unittest.TestCase):
         self.assertEqual(result["entries"][1]["startTime"], "2026-01-01T00:00:01.990000Z")
         self.assertEqual(result["entries"][1]["mediaEndSec"] - result["entries"][1]["mediaStartSec"], 2)
 
+    def test_continuous_window_hands_off_at_track_changes_in_both_directions(self):
+        silent = self.root / "silent.mp4"
+        subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-i", str(self.sources[0]),
+                        "-c:v", "copy", "-an", str(silent)], check=True, capture_output=True)
+        manager = self.media.preparations
+        for silent_index, second_start in ((0, 2.25), (1, 1.99)):
+            with self.subTest(silent_index=silent_index):
+                self.source_starts[1] = self.start + timedelta(seconds=second_start)
+                for i, path in enumerate(self.sources):
+                    path.write_bytes(silent.read_bytes() if i == silent_index else self.clips[i])
+                    start = self.source_starts[i]
+                    # The first file's media is shorter than its index interval, as on the camera.
+                    end = start + timedelta(seconds=2 if i else 2.04)
+                    self.engine.db.execute("UPDATE recordings SET started_at=?,ended_at=?,file_size=? WHERE id=?",
+                                           (start.strftime("%Y-%m-%d %H:%M:%S.%f"), end.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                                            path.stat().st_size, f"clip{i}"))
+                self.engine.db.commit()
+                request = self.request()
+                full_ref = manager.prepare(request)["jobId"]
+                window_ref = manager.prepare({**request, "continuous": True})["jobId"]
+                full, window = self.wait_result(full_ref), self.wait_result(window_ref)
+                self.assertEqual(full["state"], "ready", full)
+                self.assertEqual(window["state"], "ready", window)
+                self.assertEqual([e["recordingId"] for e in full["entries"]], ["clip0", "clip1"])
+                self.assertNotIn("resumeFrom", full)
+                self.assertEqual(window["entries"], full["entries"][:1])
+                self.assertEqual(window["actualRange"]["to"], "2026-01-01T00:00:02Z")
+                self.assertEqual(window["gaps"], [])
+                self.assertEqual(datetime.fromisoformat(window["resumeFrom"].replace("Z", "+00:00")),
+                                 self.start + timedelta(seconds=max(2, second_start)))
+                tail = self.wait_result(manager.prepare({**request, "from": window["resumeFrom"],
+                                                         "continuous": True})["jobId"])
+                self.assertEqual(tail["state"], "ready", tail)
+                self.assertEqual([e["recordingId"] for e in tail["entries"]], ["clip1"])
+                self.assertEqual(tail["entries"][0]["startTime"], full["entries"][1]["startTime"])
+
     def test_cancelled_viewer_does_not_cancel_shared_work_and_queue_is_bounded(self):
         started, release = threading.Event(), threading.Event()
 
