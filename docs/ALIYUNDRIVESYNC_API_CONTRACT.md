@@ -21,8 +21,6 @@
 - 上传和下载均先查询账号的 `default_drive_id`。上传按路径定位或建立云目录，创建云文件时使用 `auto_rename` 处理重名；调用方应允许供应商分配新名称。后端支持秒传、分片上传及远端合并确认，并核对已记录文件与实际云端条目。
 - 下载递归列举默认云盘下的目标目录，通过供应商签发的下载链接获取文件。后端支持按字节范围续传，在发布临时文件前核对大小和可用的 SHA-1。进度为 100 且状态为 `confirming` 时应继续等待后端确认。
 
-## 部署与验证
+## 部署
 
 运行单元为 `xiaomi-aliyundrive-sync.service`，程序入口在 `/data/plugin/aliyundrive-sync/current`，默认状态目录为 `/data/backup/plugins/aliyundrivesync/state`。正式业务通过本机 Unix socket 提供，`127.0.0.1:18117` 为探活端口。此端口上的 `GET /healthz` 和 `GET /api/status` 仅返回 `ok, service`；账号、二维码和任务状态通过已认证的工作台查询。[插件配置](../adapters/aliyundrivesync/spec.json) · [服务单元](../adapters/aliyundrivesync/xiaomi-aliyundrive-sync.service)
-
-RP05 已记录状态展示与非法 App ID 拦截。阿里云盘真账号的扫码、上传、下载及断点恢复仍待现场验收。供应商协议适配由本地模拟服务覆盖。[验证范围](VALIDATION.md) · [云盘接口测试](../tests/test_cloudsync_backend.py)

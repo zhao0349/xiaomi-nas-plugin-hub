@@ -21,8 +21,6 @@
 - 上传按 `cloudPath` 定位或建立 115 目录。后端计算文件 SHA-1 和前 128 KiB 摘要，由 115 判定能否秒传；其余文件使用 115 签发的 OSS 上传信息，支持分片续传以及完成确认。已有上传记录会与实际云端目录条目再次核对。
 - 下载递归枚举指定 115 目录，通过供应商取得文件下载地址，使用临时文件保存进度，按大小及可用的 SHA-1 校验后发布到 NAS 目标。完成状态以任务的 `serverConfirmedCompleted` 为准。
 
-## 部署与验证
+## 部署
 
 运行单元为 `xiaomi-115-sync.service`，程序入口在 `/data/plugin/115-sync/current`，默认状态目录为 `/data/backup/plugins/115sync/state`。正式业务通过本机 Unix socket 提供，`127.0.0.1:18115` 为探活端口。此端口上的 `GET /healthz` 和 `GET /api/status` 仅返回 `ok, service`；账号、二维码和任务状态通过已认证的工作台查询。[插件配置](../adapters/115sync/spec.json) · [服务单元](../adapters/115sync/xiaomi-115-sync.service)
-
-RP05 已记录状态展示与非法 App ID 拦截。115 真账号的扫码、上传、下载及断点恢复仍待现场验收。供应商协议适配由本地模拟服务覆盖。[验证范围](VALIDATION.md) · [云盘接口测试](../tests/test_cloudsync_backend.py)

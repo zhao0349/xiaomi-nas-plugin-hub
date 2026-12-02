@@ -7,11 +7,9 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { resolvePickerPortalTarget } from '../components/AdaptivePicker.tsx';
 import { FolderBrowserModal } from '../components/FolderBrowserModal.tsx';
-import { ThemeProvider } from '../components/ThemeProvider.tsx';
 import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
-import { M5C_PLUGIN_METADATA, M5cWorkbenchHost } from '../workbenches/M5cWorkbenchHost.tsx';
 import { PcBackupWorkbench } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
 import {
@@ -23,6 +21,7 @@ import {
   HOST_PRIVILEGE_CHALLENGE_TTL_SEC,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
+  M5C_PLUGIN_IDS,
   buildDefaultLanHttpsNasUrl,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
@@ -937,16 +936,24 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   const appSrc = fs.readFileSync(path.resolve(curDir, '../App.tsx'), 'utf8');
   const mainSrc = fs.readFileSync(path.resolve(curDir, '../main.tsx'), 'utf8');
   for (const src of [mainSrc, appSrc]) {
-    assert.ok(!src.includes('DeviceManagerApp') && !src.includes('M5cWorkbenchHost'));
+    assert.ok(!src.includes('DeviceManagerApp') && !src.includes('/workbenches/'));
   }
   assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
 
   const adaptersRoot = path.resolve(curDir, '../../../adapters');
-  for (const meta of M5C_PLUGIN_METADATA) {
-    const spec = JSON.parse(fs.readFileSync(path.join(adaptersRoot, meta.id, 'spec.json'), 'utf8')) as { port: number };
-    assert.equal(meta.port, spec.port);
-    const html = renderToStaticMarkup(React.createElement(ThemeProvider, null, React.createElement(M5cWorkbenchHost, { activePluginId: meta.id, initialExecutionMode: 'live', onReturnToMarket: () => undefined })));
-    const expectedIcon = meta.id === 'motrix' ? 'icon.png' : 'icon.svg';
+  for (const pluginId of M5C_PLUGIN_IDS) {
+    const spec = JSON.parse(fs.readFileSync(path.join(adaptersRoot, pluginId, 'spec.json'), 'utf8')) as { name: string; port: number };
+    const entry = fs.readFileSync(path.resolve(curDir, `../entries/${pluginId}-main.tsx`), 'utf8');
+    assert.match(entry, new RegExp(`\\bpluginId:\\s*['"]${pluginId}['"]`));
+    assert.match(entry, new RegExp(`\\bport:\\s*${spec.port}\\b`));
+    const iconFile = entry.match(/\biconFile:\s*['"]([^'"]+)['"]/)?.[1];
+    const html = renderToStaticMarkup(React.createElement(WorkbenchShell, {
+      meta: { pluginId, label: spec.name, icon: 'plugin-backup', port: spec.port, iconFile },
+      executionMode: 'live',
+      onReturn: () => undefined,
+      children: null,
+    }));
+    const expectedIcon = pluginId === 'motrix' ? 'icon.png' : 'icon.svg';
     assert.ok(html.includes('data-testid="m5c-return-market-btn"') && !html.includes('m5c-workbench-switcher'));
     assert.ok(
       html.includes(`<img class="hg-brand-logo" src="./${expectedIcon}"`) &&

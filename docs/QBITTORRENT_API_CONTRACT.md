@@ -27,6 +27,4 @@ qBittorrent 工作台接收 BT 磁力链和公开 HTTP(S) 种子文件链接。H
 
 从受管引擎面板部署、启动、停止或卸载。部署返回 202 时，使用操作 ID 查询 `/api/engine/operations?id=…`。部署冲突返回 429，存在进度记录时可接续跟踪 `activeOperation`。已有同名外部容器会阻止接管，移除受管容器会保留引擎配置和机主数据。网桥 NAT 变更需要单独确认。
 
-## 已验证范围
-
-RP05 固件 `1.0.10.499` 的既有验收在已部署的受管容器上，通过工作台 API 提交带 HTTPS Web Seed 的 BitTorrent 任务。后端确认完成，65,536 字节样本与源数据逐字节一致；目录为 `0770`、文件为 `0660`，UID/GID 与机主匹配，机主 Unix 身份能删除文件。延迟哈希关联、选择性下载、相同种子去重与上游拒绝由本地测试验证。小米客户端下载文件删除及不同公共 Tracker、DHT 网络条件需独立验证。[实机记录](VALIDATION.md) · [下载后端测试](../tests/test_download_backend.py) · [服务定义](../adapters/qbittorrent/xiaomi-qbittorrent.service)
+服务定义见 [xiaomi-qbittorrent.service](../adapters/qbittorrent/xiaomi-qbittorrent.service)。带 HTTPS Web Seed 的 BitTorrent 任务及文件权限的实测范围见[验收基线](VALIDATION.md)，种子去重与选择性下载见[后端测试](../tests/test_download_backend.py)。

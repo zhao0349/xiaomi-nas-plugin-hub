@@ -60,4 +60,4 @@ NAS 路径位于 `/nas/pool0/<owner>/data` 下。远端路径以 `/` 为根，�
 | 404 `CONNECTION_NOT_FOUND / TASK_NOT_FOUND`；409 `CONNECTION_IN_USE / TASK_ALREADY_RUNNING / CONNECTION_CHANGED` | 刷新连接和任务快照，核对任务引用与当前执行后再操作 |
 | 502 `REMOTE_WEBDAV_ERROR / REMOTE_MKDIR_FAILED` | 核查远端服务是否在线、账号权限、父路径与 TLS；异步复制失败从任务状态和最近执行结果读取 |
 
-接口与运行行为见 [WebDAV 后端](../hub/services/webdav_service.py)，打包的传输程序见 [适配器清单](../adapters/webdav/spec.json)。[实机验证记录](VALIDATION.md)包含两项检查。工作台连接带认证的测试 WebDAV 服务，验证修改连接后原任务仍可使用，上传与下载的 34 字节样本哈希一致。另在 RP05 上直接运行随包 ARM64 `rclone`，向临时回环 WebDAV 服务上传、下载并逐字节核对 65,536 字节样本。两项记录均使用测试服务。
+接口与运行行为见 [WebDAV 后端](../hub/services/webdav_service.py)，随包传输程序见[适配器清单](../adapters/webdav/spec.json)。工作台任务和 ARM64 `rclone` 的测试服务与实测范围见[验收基线](VALIDATION.md)。

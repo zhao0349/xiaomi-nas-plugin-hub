@@ -88,4 +88,4 @@
 
 `xiaomi-dockerctl.service` 通过 `/run/xiaomi-dockerctl/http.sock` 提供业务 API，回环端口 `9302` 用于探活。程序位于 `/data/plugin/dockerctl/current`，受管引擎位于 `/data/plugin/dockerctl/bin`，状态与栈配置分别位于 `/data/backup/plugins/dockerctl/state` 和 `/data/backup/plugins/dockerctl/compose`。
 
-RP05 固件 `1.0.10.499` 的官方 Windows 客户端已验证 `1.0.0-hub.5` 的真实镜像拉取、按 ID 查询至成功与终态停询。NAS 上以临时安装目录验证了默认选源，经 DaoCloud 下载 v2.40.3 并通过摘要校验。该版本的客户端与下载验证见 [PR #68 的验收说明](https://github.com/zhao0349/xiaomi-nas-plugin-hub/pull/68)。完整历史和五分钟边界另由本地 HTTP 集成测试覆盖。卷、网络与机主授权的既有实机记录见[验收基线](VALIDATION.md)。接口实现及回归用例见[Docker 后端](../hub/services/dockerctl_service.py)和[后端测试](../tests/test_dockerctl_backend.py)。
+接口行为见 [Docker 后端](../hub/services/dockerctl_service.py)和[后端测试](../tests/test_dockerctl_backend.py)。Windows 客户端拉取镜像与 Compose 选源的实测见 [PR #68](https://github.com/zhao0349/xiaomi-nas-plugin-hub/pull/68)，其他 RP05 场景见[验收基线](VALIDATION.md)。

@@ -116,7 +116,7 @@ sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalo
 ```text
 .
 ├── hub/                # Hub 核心底座：安装器、签名校验、部署维护、网关与各插件服务端
-├── adapters/           # 核心适配（hub-store / hub-restore）及 8 款插件打包配置（spec/service/conf/ui）
+├── adapters/           # 底座适配及第一方插件打包配置（spec/service/conf/ui）
 ├── frontend/           # React + TypeScript + Vite 前端源码（插件市场与各插件工作台）
 ├── companion/          # 独立桌面伴侣客户端源码（companion/pcbackup/ Windows 增量备份伴侣）
 ├── assets/             # 原创矢量图标源（SVG）
@@ -137,4 +137,4 @@ sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalo
 - **[lvmaple/minas_plugin](https://github.com/lvmaple/minas_plugin)**（作者：[lvmaple](https://github.com/lvmaple)）：开源分享了 `sysmon`、`dockerctl`、`pcbackup`、`motrix` 等实用插件，为本项目在系统监控、容器管理、备份下载以及插件部署与持久化设计上提供了重要启发；同时也感谢作者在授权边界与致谢方式上的坦诚沟通。
 - **[nijez/xiaomi-nas-plugin-market](https://github.com/nijez/xiaomi-nas-plugin-market)**（作者：[nijez](https://github.com/nijez)）：分享了小米 NAS 社区插件市场的先行探索，为本项目在插件目录结构、`bundle-v1` 清单格式及安装流程设计上提供了宝贵参考。
 
-早期原型阶段曾通过适配器打包配置引用上述仓库的部分脚本与界面文件；随着架构演进，目前的插件市场与八款第一方插件前后端均已在本仓独立实现，当前源码树与发行包不再直接包含上述仓库的源码。随包分发的 `rclone` 程序以及 qBittorrent、Motrix 应用图标均取自各自官方项目，完整素材来源、历史参考记录与许可说明见 [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)。
+参考仓库的版本、随包程序与图标来源及许可说明见[上游与许可说明](docs/UPSTREAMS.md)。

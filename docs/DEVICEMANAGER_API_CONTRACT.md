@@ -51,6 +51,6 @@
 | 策略更新乱序 | 409，读取响应的 `ups` 还原服务端状态。持久化失败时返回 500 |
 | 领票或采样失败 | 403 `UPS_MONITOR_NOT_PAIRED` 表示尚未配对或提供的客户端标识无效，401 `UPS_TICKET_INVALID` 需要重新领票；Hub 返回 503 `PLUGIN_UNAVAILABLE` 时保留最后一次有效采样并标明非实时 |
 
-## 运行与验收边界
+## 运行环境
 
-服务 `xiaomi-device-manager.service` 从 `/data/plugin/xiaomi-device-manager/current` 运行，业务流量经专用 Unix socket，`127.0.0.1:18080` 仅作健康检查。历史、策略、计时及配对保存在 `/data/plugin/xiaomi-device-manager/state`。RP05 已观测到 SMART、趋势、断电切换、Windows 同窗倒计时和复电取消；既有短时断电验收在 300 秒内复电，未覆盖最终整机关机。[后端实现](../adapters/devicemanager/runtime/server.py) · [设备管家设计](../adapters/devicemanager/DESIGN.md) · [Hub 只读采样入口](../hub/server.py) · [验收记录](VALIDATION.md)
+服务 `xiaomi-device-manager.service` 从 `/data/plugin/xiaomi-device-manager/current` 运行，业务流量经专用 Unix socket，`127.0.0.1:18080` 仅作健康检查。历史、策略、计时及配对保存在 `/data/plugin/xiaomi-device-manager/state`。[后端实现](../adapters/devicemanager/runtime/server.py) · [设备管家设计与断电实测](../adapters/devicemanager/DESIGN.md) · [Hub 只读采样入口](../hub/server.py)

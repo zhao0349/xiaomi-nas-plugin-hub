@@ -54,5 +54,3 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 - **关于 `nijez/xiaomi-nas-plugin-market`**：作者尚未为仓库内自编代码明确通用开源许可（见[作者说明](https://github.com/nijez/xiaomi-nas-plugin-market/blob/8cce2f1340ab07221072abad272beee5e0f9c715/THIRD_PARTY_NOTICES.md#L9)），仓内随附组件（`WsgiDAV`、`Cheroot`、`Jinja2`、`Radix Icons` 等）保留各自上游声明；如需直接复制再分发作者自编部分仍须单独取得许可。
 - **关于 `lvmaple/minas_plugin`**：原作者于 2026-11-18 为 `xiaomi-nas-plugin-sysmon/`、`xiaomi-nas-plugin-pcbackup/`、`xiaomi-nas-plugin-dockerctl/` 与 `xiaomi-nas-plugin-motrix/` 发布了《[minas_plugin 非商业许可 1.0](https://github.com/lvmaple/minas_plugin/blob/f36ed18973a6c81f060554901e3499b211ecbfe2/LICENSE)》，允许非商业聚合再分发并无需公开独立管理端源码，但明确排除上述四目录以外的根部署脚本、Docker/仪表盘含标图标及 Motrix 上游构建前端等第三方资产。
-
-> **注**：2026-11-06 阶段对比上述参考仓库早期端口与结构快照的详细记录已留存于 Git 历史中。本项目现行各模块职责、内部端口与当前真机验收状态，请直接查阅 [`ARCHITECTURE.md`](ARCHITECTURE.md)、各 `adapters/*/spec.json` 与 [`VALIDATION.md`](VALIDATION.md)。

@@ -9,13 +9,9 @@
 - **读取层无侵入投影（[`NATIVE_ENTRY.md`](NATIVE_ENTRY.md)）**：不往固件用户列表 `<uid>.list` 写非官方条目，也不修改共享目录缓存 `server.list`、系统 Lua 原厂代码或签名公钥；而是通过独立的 Nginx 精确路由配合 FCGI 读取扩展，在接口返回时动态合并 `pluginhub` 入口及机主主动固定的第一方插件（`xmhub<id>`）。
 - **默认入口与按需固定并存**：正常使用路径支持两种方式——统一打开「社区插件市场」（`pluginhub`）或局域网面板（`:18443`），以及将常用第一方插件按需固定到小米客户端首页/应用列表直达，各插件顶栏仍保留返回市场路径（桌面宿主微应用下为避免覆盖宿主窗口会自动隐藏）。
 
-## 2. 复用边界与独立实现原则
+## 2. 软件来源与分发边界
 
-本项目早期设计时参考了 `lvmaple/minas_plugin` 与 `nijez/xiaomi-nas-plugin-market` 两个社区仓库，当前仓内核心底座、安装事务、签名校验、网关代理与 8 款第一方插件前后端均已独立重写实现：
-
-- 仓库源码树与发行包不包含上述两个参考仓库的原作者源码，历史调查记录与许可审计留档见 [`UPSTREAMS.md`](UPSTREAMS.md) 与 [`upstreams.lock.json`](../upstreams.lock.json)。
-- WebDAV 随包分发的 `rclone` 及 qBittorrent / Motrix 标识图标直接取自对应组件官方项目，随包附带许可和源码说明。
-- 当前只维护仓内第一方插件的签名目录与独立发行公钥身份，不支持任意第三方包侧载或自定义多源订阅。
+Hub 只分发仓内第一方插件，使用项目的发行公钥验证签名目录。上游组件的来源与许可见 [UPSTREAMS.md](UPSTREAMS.md)。
 
 ## 3. 核心契约与宿主机布局
 
@@ -49,11 +45,11 @@ NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因
 ### 4.3 特殊持久化与伴随组件边界
 - **`pcbackup`**：持久化任务与断点状态固定位于 `/data/backup/plugins/pcbackup/state`（经 `PCBACKUP_DATA` 注入），升级、回退与默认卸载均保留。Windows 伴侣改用出站固定 TLS 指纹直连，不再在本机开监听端口，详情见 [`PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)。
 - **`motrix` 与 `qbittorrent`**：受管下载引擎以独立 Docker 容器（`xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent`）运行，引擎配置位于 `/data/plugin/<id>/engine-config`，任务状态位于 `/data/backup/plugins/<id>/state`。普通卸载插件程序不会销毁容器、配置或已下载文件；若用户主动勾选“清理配置”，安装器在发现受管容器或仍在挂载 `engine-config` 的容器时会明确拦截（`409 ENGINE_CONTAINER_EXISTS`），要求先在工作台卸载对应引擎容器，避免残留失控容器或误删配置。
-- **`devicemanager`**：统一承担系统遥测与 UPS 保护（已整合早期独立监控构想），状态位于 `/data/plugin/xiaomi-device-manager/state/`，详见 [`../adapters/devicemanager/DESIGN.md`](../adapters/devicemanager/DESIGN.md)。
+- **`devicemanager`**：负责系统遥测与 UPS 保护，状态位于 `/data/plugin/xiaomi-device-manager/state/`，详见[设备管家设计](../adapters/devicemanager/DESIGN.md)。
 
 ## 5. 插件独立性与数据目录红线
 
-- **业务零互调**：8 款插件支持任意子集单独安装与卸载，前端仅提供「返回插件市场」而不设跨插件跳转或公共调度引擎，后端彼此无运行期调用依赖。
+- **业务零互调**：第一方插件可按需独立安装与卸载，前端提供返回插件市场的入口，后端彼此无运行期调用依赖。
 - **全仓安全共识**：单机主模型、认证、CSRF 与高影响二次确认要求统一见 [`SECURITY_ARCHITECTURE.md`](SECURITY_ARCHITECTURE.md)；`dockerctl` 等高权限模型单独记录在自身专项规范中。
 
 ### 三类目录分离原则

@@ -93,10 +93,10 @@ not a deployable NVR release.
   a hard link and removes the temporary name. If neither operation is supported,
   publication fails and never substitutes a copy or overwrites an existing file.
 - Segment targets follow the NAS's local wall clock and cut on the first eligible
-  keyframe. A delayed keyframe or reconnect does not shift all later targets.
-  A connection is never restarted just to align a boundary. The adapter retains
-  **30 seconds** as the default; 2-minute/5-minute settings require later hardware
-  acceptance because MP4 sample metadata and close latency still need measurement.
+  keyframe. The stream stays connected across a segment boundary. A delayed
+  keyframe or reconnect does not shift all later targets.
+  The adapter accepts targets of 30 to 600 seconds and defaults to 30 seconds.
+  Longer targets delay when the current recording appears as a finalized file.
 - New path aliases work with listing, original-path retention and startup orphan
   recovery. Recovery traverses known legacy/new date buckets only for opted-in
   archives, ignores symbolic links and unregistered user trees, and never runs
@@ -115,7 +115,3 @@ not a deployable NVR release.
   and 262,144 samples per track. The fragmenter streams media bytes from disk.
   It accepts fragment-plan sidecars up to 256 KiB and rebuilds an unreadable
   sidecar from the original.
-
-The remote regressions establish file lifecycle, collision safety, directory
-mapping and recorder behavior. They do not establish RP05 disk noise, memory
-headroom, long-run recording stability or official mobile-app compatibility.

@@ -52,4 +52,4 @@
 | `SOURCE_NOT_AUTHORIZED / TARGET_PATH_CONFLICT / DATA_POOL_NOT_READY` | 复核伴侣源目录授权、NAS 目标目录是否与其他任务重叠，以及数据池实际挂载状态 |
 | `OFFSET_MISMATCH / SESSION_NOT_FOUND / STALE_BACKUP_SESSION / INCOMPLETE_UPLOAD / CHUNK_CHECKSUM_MISMATCH / CHECKSUM_MISMATCH / COMMIT_REQUIRED` | 查询当前任务、会话与偏移，按需重新制定计划或重传缺失的数据，再提交并确认结果 |
 
-NAS 路由和传输实现在 [pcbackup_service.py](../hub/services/pcbackup_service.py)，客户端 TLS 与 HTTP 请求在 [tls_client.py](../companion/pcbackup/tls_client.py)。[验证记录](VALIDATION.md)记录了 Windows 便携包通过 RP05 工作台配对两个源目录，完成首次同步、二次零传输、单文件改写增量与 8 MiB 中断续传，并从 Windows 盘符和 NAS SMB 共享逐字节核对内容。伴侣版本、签名与交付边界见 [PC 备份伴侣指南](PCBACKUP_COMPANION.md)。
+NAS 路由和传输见 [pcbackup_service.py](../hub/services/pcbackup_service.py)，客户端 TLS 与 HTTP 请求见 [tls_client.py](../companion/pcbackup/tls_client.py)。配对步骤与包签名见[伴侣指南](PCBACKUP_COMPANION.md)，断点续传与 Windows、SMB 读回实测见[验收基线](VALIDATION.md)。
