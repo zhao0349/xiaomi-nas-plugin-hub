@@ -642,6 +642,27 @@ test('MP4 metadata and network recovery preserve position, speed and the latest 
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(video.paused, true, 'network recovery must respect a newer pause');
   handle.destroy();
+
+  // Native media can fail before the first frame, while paused still reads true.
+  const firstFrame = new FakeVideo();
+  firstFrame.paused = true;
+  let attempts = 0;
+  firstFrame.play = async () => { attempts++; };
+  const original = attachNvrVideoPlayer({ video: firstFrame as unknown as HTMLVideoElement, kind: 'mp4',
+    sourceUrl: '/original.mp4', isLive: false, muted: true, ensureSession: async () => true });
+  firstFrame.dispatchEvent(new Event('error'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 2, 'renewing before the first frame retries the requested playback');
+  network.dispatchEvent(new Event('offline'));
+  network.dispatchEvent(new Event('online'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 3);
+  firstFrame.dispatchEvent(new Event('playing'));
+  firstFrame.dispatchEvent(new Event('pause'));
+  firstFrame.dispatchEvent(new Event('error'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 3, 'renewing a paused native player leaves it paused');
+  original.destroy();
 });
 
 test('range preparation releases a cancelled subscription and reports the backend failure message', async () => {

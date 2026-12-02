@@ -217,7 +217,15 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
   let pendingSeekSec = initialSeekSec;
   let desiredPlaybackRate = playbackRate;
   let wentOffline = false;
-  let wasPausedOffline = false;
+  let wantsPlay = options.autoPlay ?? true;
+  let playStarted = false;
+  const shouldPlay = () => options.shouldResume?.() ?? wantsPlay;
+  const startPosition = () => isLive ? -1 : pendingSeekSec ?? video.currentTime;
+  const handlePlay = () => { playStarted = true; wantsPlay = true; };
+  const handlePause = () => {
+    // A source reload or a failed first frame can leave the video paused by itself.
+    if (playStarted && video.paused && !video.error) wantsPlay = false;
+  };
   let nativeRetrying = false;
   let authRefresh: Promise<boolean> | null = null;
 
@@ -256,6 +264,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
   };
 
   const handlePlaying = () => {
+    handlePlay();
     networkRetries = 0;
     if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (!hlsInstance) authRetried = false;
@@ -296,16 +305,16 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     if (!authRetried && ensureSession) {
       authRetried = true;
       nativeRetrying = true;
-      const shouldResume = !video.paused;
       if (!isLive && video.currentTime > 0) pendingSeekSec = video.currentTime;
       emitStatus('reconnecting', '正在刷新媒体访问会话...');
       const ok = await ensureSession(true).catch(() => false);
       nativeRetrying = false;
       if (ok && !destroyed) {
         const sep = sourceUrl.includes('?') ? '&' : '?';
+        playStarted = false;
         video.src = `${sourceUrl}${sep}_r=${Date.now()}`;
         video.load();
-        if (options.shouldResume?.() ?? shouldResume) tryPlayVideo(video);
+        if (shouldPlay()) tryPlayVideo(video);
         return;
       }
     }
@@ -313,6 +322,8 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     onMediaError?.('录像或流媒体无法在当前浏览器解码播放，可尝试切换播放方式或直接下载', true);
   };
 
+  video.addEventListener('play', handlePlay);
+  video.addEventListener('pause', handlePause);
   video.addEventListener('playing', handlePlaying);
   video.addEventListener('waiting', handleWaiting);
   video.addEventListener('loadedmetadata', handleLoadedMetadata);
@@ -354,10 +365,11 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     }
   };
 
-  const startPlayback = async (autoplay = true) => {
+  const startPlayback = async () => {
     if (destroyed) {
       return;
     }
+    playStarted = false;
     cleanupEngine();
     emitStatus('connecting');
 
@@ -381,7 +393,6 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
               },
             });
             hlsInstance = hls;
-            let playOnManifest = autoplay;
             hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
               if (destroyed) {
                 return;
@@ -389,7 +400,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
               if (!isLive) {
                 video.playbackRate = desiredPlaybackRate;
               }
-              if (playOnManifest && (options.shouldResume?.() ?? true)) tryPlayVideo(video);
+              if (shouldPlay()) tryPlayVideo(video);
             });
             hls.on(HlsCtor.Events.FRAG_LOADED, () => { authRetried = false; });
             hls.on(HlsCtor.Events.ERROR, async (_evt, data) => {
@@ -402,10 +413,10 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
                 if (data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_ERROR ||
                     data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_TIMEOUT) {
                   if (!isLive && video.currentTime > 0) pendingSeekSec = video.currentTime;
-                  playOnManifest = !video.paused;
+                  playStarted = false;
                   hls.loadSource(sourceUrl);
                 } else {
-                  hls.startLoad(isLive ? -1 : video.currentTime);
+                  hls.startLoad(startPosition());
                 }
               };
               if ((httpCode === 401 || httpCode === 403) && ensureSession) {
@@ -471,7 +482,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
       if (support.native) {
         video.src = sourceUrl;
         video.load();
-        if (autoplay) tryPlayVideo(video);
+        if (shouldPlay()) tryPlayVideo(video);
         return;
       }
       emitStatus('error', '当前浏览器不支持 HLS MSE 播放');
@@ -519,24 +530,22 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
             const statusCode = info?.code;
             if ((statusCode === 401 || statusCode === 403) && !authRetried && ensureSession) {
               authRetried = true;
-              const shouldResume = !video.paused;
               emitStatus('reconnecting', '正在续期媒体播放凭据...');
               const ok = await ensureSession(true).catch(() => false);
               if (ok && !destroyed) {
-                void startPlayback(shouldResume);
+                void startPlayback();
                 return;
               }
             }
             if (errorType === mpegtsMod.ErrorTypes.NETWORK_ERROR && reconnectTimer !== null) return;
             if (errorType === mpegtsMod.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
               networkRetries += 1;
-              const shouldResume = !video.paused;
               const delayMs = networkRetries === 1 ? 600 : 1500;
               emitStatus('reconnecting', `低延迟流正在第 ${networkRetries} 次重连...`);
               reconnectTimer = setTimeout(() => {
                 reconnectTimer = null;
                 if (!destroyed) {
-                  void startPlayback(shouldResume);
+                  void startPlayback();
                 }
               }, delayMs);
               return;
@@ -548,7 +557,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
         );
         player.attachMediaElement(video);
         player.load();
-        if (!autoplay) return;
+        if (!shouldPlay()) return;
         try {
           const res = player.play();
           if (res && typeof (res as Promise<void>).catch === 'function') {
@@ -569,13 +578,12 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     // Standard MP4 Range playback for historical clips
     video.src = sourceUrl;
     video.load();
-    if (autoplay) tryPlayVideo(video);
+    if (shouldPlay()) tryPlayVideo(video);
   };
 
   const handleOffline = () => {
     if (destroyed) return;
     wentOffline = true;
-    wasPausedOffline = video.paused;
     emitStatus('reconnecting', '网络已断开，等待恢复…');
   };
   const handleOnline = async () => {
@@ -587,18 +595,18 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     networkRetries = 0;
     authRetried = false;
     if (hlsInstance) {
-      hlsInstance.startLoad(isLive ? -1 : video.currentTime);
-      if (options.shouldResume?.() ?? !wasPausedOffline) tryPlayVideo(video);
+      hlsInstance.startLoad(startPosition());
+      if (shouldPlay()) tryPlayVideo(video);
     } else {
       if (!isLive && video.currentTime > 0) pendingSeekSec = video.currentTime;
-      await startPlayback(options.shouldResume?.() ?? !wasPausedOffline);
+      await startPlayback();
     }
   };
   if (typeof window !== 'undefined') {
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
   }
-  void startPlayback(options.autoPlay ?? true);
+  void startPlayback();
 
   return {
     destroy() {
@@ -611,6 +619,8 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
         window.removeEventListener('offline', handleOffline);
         window.removeEventListener('online', handleOnline);
       }
+      video.removeEventListener('play', handlePlay);
+      video.removeEventListener('pause', handlePause);
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('waiting', handleWaiting);
       video.removeEventListener('loadedmetadata', handleLoadedMetadata);
