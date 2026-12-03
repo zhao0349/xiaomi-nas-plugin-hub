@@ -38,8 +38,10 @@ from .signing import SignatureError, find_openssl, public_key_der_sha256
 
 USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-# Set to the long-term P-256 public key's DER SHA-256 fingerprint for the first official release.
-EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256: str | None = None
+# The signed bootstrap carries the release key's SPKI fingerprint. Source builds leave it empty.
+EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 = (
+    Path(__file__).with_name("official-release-key.sha256").read_text(encoding="ascii").strip() or None
+)
 
 HUB_BASE_POSIX = "/data/plugin/plugin-hub"
 TRUSTED_PUBLIC_KEY_POSIX = f"{HUB_BASE_POSIX}/{native_entry.TRUSTED_PUBLIC_KEY_FILE}"

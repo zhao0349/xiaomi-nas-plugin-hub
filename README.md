@@ -32,8 +32,8 @@
 
 ### 1. 获取签名安装包
 
-- **方式 A：直接下载正式 Release（公开发布后推荐）**
-  正式 Release 的安装器内置官方公钥指纹后，从 GitHub Releases 页面下载该版本的发行包与签名 `catalog` 目录即可。当前开发版尚未内置官方指纹。
+- **方式 A：下载正式 Release（公开发布后使用）**
+  从[本项目的 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 下载同一版的 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包内含安装器和签名目录。首次安装前，请当面或通过你已确认属于维护者的独立联系方式取得发行公钥指纹，按[首次安装验签步骤](docs/DEPLOYMENT.md#正式安装包的分发与核对)核对指纹并验证整包签名，然后解包。长期发行身份将在正式发版时确定。
 - **方式 B：从源码本地构建签名目录（公开发布前或自建使用）**
   在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）。包含 NVR 的默认构建还需要 Git 和精确版本 Go **1.26.2**；也可通过 `--mibee-nvr-bin <path>` 使用按[固定源码构建说明](adapters/nvr/patches/README.md)生成并通过 SHA-256 校验的 Linux ARM64 引擎：
 
@@ -47,7 +47,7 @@
 
 ### 2. 上传到 NAS 并执行预检
 
-将发行包（或仓库里的 `hub/`、`scripts/deploy.sh`、`adapters/hub-store/`、`adapters/hub-restore/`）连同签名好的 `catalog` 目录传到 NAS 临时目录（例如 `/tmp/xmhub-deploy`）。
+将验签后解出的部署目录传到 NAS 临时目录（例如 `/tmp/xmhub-deploy`）。自建时，复制同版本的 `hub/`、`scripts/deploy.sh`、`adapters/hub-store/`、`adapters/hub-restore/` 和签名好的 `catalog/`。
 
 通过 `root` SSH 登录 NAS，先查一下自己的机主账号 ID（`/data/plugin/` 下形如 `u10001.list` 的文件名，传入 `u10001` 或 `10001` 均可），再运行只读预检确认路径、磁盘空间和系统工具无异常：
 
