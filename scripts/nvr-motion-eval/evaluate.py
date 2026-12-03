@@ -173,7 +173,14 @@ def score(name, rows, intervals):
                            "latency_s": None if first is None else first - interval.start})
     # A quiet comparison requires both endpoints and the whole interval to
     # have been labelled quiet. A departure-only trigger is not a quiet FP.
-    quiet = [i for i in intervals if i.label == "quiet"]
+    quiet = []
+    for interval in intervals:
+        if interval.label != "quiet":
+            continue
+        if quiet and quiet[-1].end == interval.start:
+            quiet[-1] = Interval(quiet[-1].start, interval.end, "quiet")
+        else:
+            quiet.append(interval)
     quiet_pairs = [now for prev, now in zip(rows, rows[1:]) if now["compared"] and
                    any(i.start <= prev["time_s"] and now["time_s"] < i.end for i in quiet)]
     false_hits = sum(r["changed"] for r in quiet_pairs)
