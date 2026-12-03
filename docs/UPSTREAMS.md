@@ -37,7 +37,7 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 录像工作台在浏览器中使用 hls.js 和 mpegts.js 播放视频。随安装包提供的[播放器许可及署名](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt)包含两个播放器及其内嵌依赖的声明。版本与摘要见 [package-lock.json](../package-lock.json)。
 
-摄像头录像插件随包提供 MiBee NVR `v0.15.0-hub.8` Linux ARM64 ELF：基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 和仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建。补丁实现原片友好目录与名称、无覆盖发布、墙钟切段和新旧归档恢复。引擎以独立进程提供 API 和录制，插件使用自己的前端；本构建不编译上游 Web 应用，管理器为已标记构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
+摄像头录像插件随包提供 MiBee NVR `v0.15.0-hub.9` Linux ARM64 ELF：基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 和仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建。补丁实现原片友好目录与名称、无覆盖发布、墙钟切段和新旧归档恢复。引擎以独立进程提供 API 和录制，插件使用自己的前端；本构建不编译上游 Web 应用，管理器为已标记构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
 
 二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外；对 `internal/` 的补丁沿用 AGPL-3.0-only。运行目录的 `licenses/` 收录原版许可证、例外、上游 NOTICE，以及说明修改范围和对应源码地址的再分发声明；`licenses/source/` 随附精确补丁、构建脚本、构建说明和发行 pin。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
 

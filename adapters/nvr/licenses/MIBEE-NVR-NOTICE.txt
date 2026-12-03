@@ -1,4 +1,4 @@
-MiBee NVR v0.15.0-hub.8 for Linux ARM64
+MiBee NVR v0.15.0-hub.9 for Linux ARM64
 Copyright (c) 2026 Mi&Bee Studio
 
 This plugin redistributes a modified source build as bin/mibee-nvr.
@@ -31,4 +31,4 @@ source/adapters/nvr/patches/README.md
 source/adapters/nvr/spec.json
 
 Patched executable SHA-256
-1b7ad30ac8412c7e31a39d14e4d1a1a34ff63d9d96cf5480ba1abf280c8ad5da
+5d36c34b2e1ec3eda1147bedb53d1fc7f608357fac02daab81c95775af1a9bb8
