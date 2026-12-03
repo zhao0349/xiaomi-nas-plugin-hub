@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.15"
+PLUGIN_VERSION = "1.0.0-hub.17"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -166,17 +166,41 @@ def _default_cmd_runner(cmd: list[str], timeout: float = 5.0) -> tuple[int, str,
         return 127, "", str(exc)
 
 
-def _default_statvfs_reader(mount_path: Path) -> tuple[int, int] | None:
+def _read_mount_identity(mount_path: Path, proc_root: Path) -> bytes | None:
+    # Read kernel metadata without resolving or touching the pool path.
+    target = os.fsencode(mount_path.absolute())
+    match = None
+    for line in (proc_root / "self" / "mountinfo").read_bytes().split(b"\n"):
+        before, separator, after = line.partition(b" - ")
+        fields = before.split(b" ")
+        if not separator or len(fields) < 6 or len(after.split(b" ")) < 3:
+            continue
+        mounted_at = fields[4]
+        if b"\\" in mounted_at:
+            mounted_at = re.sub(rb"\\([0-3][0-7]{2})", lambda m: bytes([int(m[1], 8)]), mounted_at)
+        if mounted_at == target:
+            if match is not None:  # Stacked entries at the same path are ambiguous.
+                return None
+            match = line
+    return match
+
+
+def _default_statvfs_reader(mount_path: Path, proc_root: Path = Path("/proc")) -> tuple[int, int] | None:
     try:
-        if not mount_path.exists():
+        mount_identity = _read_mount_identity(mount_path, proc_root)
+        if mount_identity is None:
             return None
         if hasattr(os, "statvfs"):
             st = os.statvfs(mount_path)
             total = int(st.f_blocks) * int(st.f_frsize)
             free = int(st.f_bavail) * int(st.f_frsize)
-            return (total, free) if total > 0 else None
-        usage = shutil.disk_usage(mount_path)
-        return (int(usage.total), int(usage.free)) if usage.total > 0 else None
+        else:
+            usage = shutil.disk_usage(mount_path)
+            total, free = int(usage.total), int(usage.free)
+        # Discard a sample if the pool disappeared or changed while querying its capacity.
+        if _read_mount_identity(mount_path, proc_root) != mount_identity:
+            return None
+        return (total, free) if total > 0 else None
     except OSError:
         return None
 
@@ -1146,7 +1170,7 @@ class DeviceMonitorBackend:
         docker_bin: str = "/data/docker/docker",
         smartctl_bin: str = "/usr/sbin/smartctl",
         cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_cmd_runner,
-        statvfs_reader: Callable[[Path], tuple[int, int] | None] = _default_statvfs_reader,
+        statvfs_reader: Callable[[Path], tuple[int, int] | None] | None = None,
         clock: Callable[[], float] = _default_boottime,
         wall_clock: Callable[[], float] = time.time,
         boot_id_reader: Callable[[], str | None] | None = None,
@@ -1164,7 +1188,9 @@ class DeviceMonitorBackend:
         self.docker_bin = docker_bin
         self.smartctl_bin = smartctl_bin
         self.cmd_runner = cmd_runner
-        self.statvfs_reader = statvfs_reader
+        self.statvfs_reader = statvfs_reader if statvfs_reader is not None else (
+            lambda path: _default_statvfs_reader(path, self.proc_root)
+        )
         self.clock = clock
         self.wall_clock = wall_clock
         self.drive_ttl_sec = drive_ttl_sec
