@@ -19,4 +19,4 @@
 - 完整固件 OTA 后的自动恢复验收长期暂缓。待小米向这台 RP05 推送适用固件且机主决定升级时，记录升级前的插件安装与固定状态，升级后在手动修复前核对 Hub、原生入口和已安装插件能否自动恢复并正常使用。[验收基线](VALIDATION.md)
 - 正式发版时选定长期 P-256 发行身份，用同一把密钥签发完整目录和安装包，通过独立渠道提供公钥指纹，再将三份安装附件发布到项目 GitHub Releases。[发行和核对步骤](DEPLOYMENT.md#正式安装包的分发与核对)
 - 随二进制发布同版对应源码、构建材料及第三方源码入口，核对接收者可免费下载与重建。[上游组件与授权](UPSTREAMS.md)
-- Windows 伴侣便携包已用 CI 临时密钥验签。正式发行需机主使用离线长期 ECDSA P-256 密钥签名，固定公钥指纹并向 NAS 发布 `companion-release.json`。SmartScreen 来源标记、HKCU 开机自启及 SMB 中隐藏暂存目录的可见性仍待实测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
+- Windows 伴侣 `0.2.0` 配合 PC 备份插件 `1.7.0-hub.9` 支持从网页打开或唤回桌面窗口。便携包已用临时密钥验签，新网页入口尚待在 RP05 上与该版伴侣联调。正式发行时使用长期 ECDSA P-256 密钥签名，固定公钥指纹并向 NAS 发布 `companion-release.json`。SmartScreen 来源标记、HKCU 开机自启及 SMB 中隐藏暂存目录的可见性仍待实测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)

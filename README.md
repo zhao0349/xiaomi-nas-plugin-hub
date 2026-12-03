@@ -32,7 +32,7 @@
 
 首次安装请从 **[RP05 首次安装指南](docs/INSTALL.md)** 开始。指南列出已测固件和客户端，带你下载正式附件、核对签名、设置局域网密码，并打开第一个插件。首次遇到浏览器证书提示、市场入口或固定图标未出现时，可直接查看[首次安装常见问题](docs/INSTALL.md#首次安装常见问题)。
 
-如需自行构建，请按[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)生成签名目录。PC 增量备份的 Windows 伴侣在装好对应插件后单独配对。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
+如需自行构建，请按[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)生成签名目录。使用 PC 增量备份时，先在 Windows 电脑解压并运行一次伴侣，之后可从该电脑的 PC 备份工作台一键打开。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
 
 ## 升级、修复、卸载与排障
 

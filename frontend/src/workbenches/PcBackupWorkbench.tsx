@@ -155,6 +155,27 @@ function formatUnixTime(ts: number): string {
   }
 }
 
+function OpenCompanionLink() {
+  const [requested, setRequested] = useState(false);
+  return (
+    <>
+      <a
+        className="hg-btn hg-btn-sm"
+        href="xmhub-pcbackup://open"
+        onClick={() => setRequested(true)}
+      >
+        <HyperGlassIcon name="open-external" size={14} />
+        打开 Windows 伴侣
+      </a>
+      {requested && (
+        <small role="status">
+          如有提示，请允许打开伴侣。网页无法确认启动结果。若未弹出窗口，可从解压目录手动启动。
+        </small>
+      )}
+    </>
+  );
+}
+
 export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   executionMode = 'live',
 }) => {
@@ -220,6 +241,10 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const onWindows = typeof navigator !== 'undefined' && (
+    /Windows NT/i.test(navigator.userAgent) || /^Win/i.test(navigator.platform)
+  );
+  const companionDownloadUrl = companionRelease.available ? companionRelease.downloadUrl : null;
 
   const selectableDevices = useMemo(() => getSelectableDevices(devices), [devices]);
   const selectedDeviceObj = useMemo(
@@ -436,7 +461,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(pairingBundleResult.pairingBundle);
-        setNotice('已复制配对串到剪贴板，请前往 Windows 伴侣「1. 连接与配对」粘贴并连接。');
+        setNotice('已复制配对串，请在 Windows 伴侣中粘贴并连接。');
         return;
       }
     } catch {
@@ -735,36 +760,34 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
           data-testid="pcbackup-companion-release-box"
           style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-            <strong>Windows 独立伴侣客户端（便携压缩包 · 仅出站固定 NAS HTTPS 证书指纹）</strong>
-            {companionRelease.available && companionRelease.downloadUrl ? (
-              <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                版本 {companionRelease.version}（{companionRelease.arch}）· SHA-256：
-                <code style={{ overflowWrap: 'anywhere', wordBreak: 'break-all' }}>
-                  {companionRelease.sha256}
-                </code>{' '}
-                · 项目 P-256 独立签名（未包含商业 Authenticode 代码签名）。
-                <a
-                  href={companionRelease.downloadUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ marginLeft: 8, fontWeight: 600 }}
-                >
-                  下载 {companionRelease.filename || 'Windows 便携压缩包'}
-                </a>
-              </span>
+          <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
+            <strong>Windows 备份伴侣</strong>
+            <span>首次使用，请在要备份的 Windows 电脑上解压便携包并运行 <code>xiaomi-pcbackup-companion.exe</code>。0.2.0 起，首次运行后即可从该电脑的网页打开伴侣。</span>
+            {(onWindows || companionDownloadUrl) && (
+              <div className="hg-wb-actions">
+                {onWindows && <OpenCompanionLink />}
+                {companionDownloadUrl && (
+                  <a
+                    className="hg-btn hg-btn-sm"
+                    href={companionDownloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={companionRelease.filename || undefined}
+                  >
+                    <HyperGlassIcon name="download-install" size={14} />
+                    下载 Windows 便携包
+                  </a>
+                )}
+              </div>
+            )}
+            {companionDownloadUrl ? (
+              <small>
+                版本 {companionRelease.version}（{companionRelease.arch}）· 项目 P-256 签名，未作 Authenticode 签名 · SHA-256：<code>{companionRelease.sha256}</code>
+              </small>
             ) : (
-              <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                尚未部署正式版下载地址。请从 GitHub Release / CI 产物获取{' '}
-                <code style={{ overflowWrap: 'anywhere', wordBreak: 'break-all' }}>
-                  xiaomi-pcbackup-companion-win-x64.zip
-                </code>{' '}
-                并先核对{' '}
-                <code style={{ overflowWrap: 'anywhere', wordBreak: 'break-all' }}>
-                  companion-release.json.sig
-                </code>
-                （项目 P-256 分离签名；当前无商业 Authenticode 签名，首次运行 SmartScreen 提示属预期行为）。
-              </span>
+              <small>
+                当前 NAS 未提供下载。请从项目 Release 获取对应版本的 Windows x64 便携包（测试包见 CI 产物），核对签名和 ZIP 摘要后再运行。
+              </small>
             )}
           </div>
         </div>
@@ -855,7 +878,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                     </div>
                   ) : (
                     <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                      该电脑尚未上报任何已授权本机目录，请在 Windows 伴侣「2. 本机已授权目录」中添加后再创建任务。
+                      该电脑尚未上报已授权的本机目录，请先在 Windows 伴侣中添加文件夹，再创建任务。
                     </div>
                   )}
                 </div>
@@ -1295,6 +1318,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
                   <HyperGlassIcon name="copy" size={14} />
                   <span>复制配对串</span>
                 </button>
+                {onWindows && <OpenCompanionLink />}
               </div>
             </div>
           ) : (
