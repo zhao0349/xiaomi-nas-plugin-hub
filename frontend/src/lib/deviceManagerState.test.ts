@@ -268,13 +268,43 @@ describe('ProgressBar, UPS Panel (3D Orthogonal), SMART & Docker View Models', (
 });
 
 describe('InteractiveChart Geometry, Gaps, Non-Finite Guards & Pinned Point', () => {
+  it('plots signed used-space changes from the first valid reading in the last 24 hours', () => {
+    const end = 1700000000000;
+    const day = 24 * 60 * 60_000;
+    const mb = 1024 ** 2;
+    const point = (at: number, used?: number | null): HistoryPoint => ({
+      at, storageUsedBytes: used, storagePercent: 61, cpuPercent: null, memoryPercent: null,
+      diskIoBps: null, networkBps: null, maxTempCelsius: null,
+    });
+    const points = [
+      point(end - day - 1, 3000 * mb), point(end - day), point(end - 240_000, 300 * mb),
+      point(end - 180_000, 550 * mb), point(end - 120_000, null), point(end - 60_000, 0), point(end),
+    ];
+    const chart = deriveChartGeometry(points, 'storageUsedBytes');
+    assert.deepEqual(chart.timeDomain, [end - day, end]);
+    assert.deepEqual(chart.segments.map(seg => seg.map(p => p.formattedValue)), [['0 B', '+250.0 MB'], ['-300.0 MB']]);
+    assert.equal(chart.latestPoint?.formattedValue, '-300.0 MB');
+    assert.deepEqual(chart.gridLines.map(line => line.label), ['+500.0 MB', '+250.0 MB', '0 B', '-250.0 MB', '-500.0 MB']);
+    const zeroY = chart.gridLines[2].y;
+    assert.equal(chart.plottedPoints[0].y, zeroY);
+    assert.ok(chart.plottedPoints[1].y < zeroY && chart.plottedPoints[2].y > zeroY);
+    assert.ok(chart.areaPath.startsWith(`M ${chart.plottedPoints[0].x} ${zeroY} `));
+
+    const expanded = deriveChartGeometry([point(end - 60_000, 1024 * mb), point(end, 0)], 'storageUsedBytes');
+    assert.equal(expanded.gridLines[0].label, '+1.00 GB');
+    assert.equal(expanded.gridLines[4].label, '-1.00 GB');
+    const nextDay = deriveChartGeometry([...points, point(end + day - 180_000, 600 * mb)], 'storageUsedBytes');
+    assert.equal(nextDay.latestPoint?.formattedValue, '+50.0 MB');
+    assert.equal(deriveChartGeometry([point(end)], 'storageUsedBytes').plottedPoints.length, 0);
+  });
+
   it('computes proportional timestamps, breaks segments across null/outage/NaN, and keeps pinned point', () => {
     const t0 = 1700000000000;
     const pts: HistoryPoint[] = [
       { at: t0, cpuPercent: 18.5, memoryPercent: 45, storagePercent: 61, maxTempCelsius: 40, networkBps: 102400, diskIoBps: 204800 },
-      { at: t0 + 60_000, cpuPercent: 34.0, memoryPercent: 46, storagePercent: 61, maxTempCelsius: 41, networkBps: 512000, diskIoBps: 409600 },
-      { at: t0 + 120_000, cpuPercent: 22.1, memoryPercent: 45.8, storagePercent: 61.3, maxTempCelsius: null, networkBps: 256000, diskIoBps: 102400 },
-      { at: t0 + 180_000, cpuPercent: 30, memoryPercent: 42, storagePercent: 50, maxTempCelsius: 44, networkBps: 1400, diskIoBps: 1300 },
+      { at: t0 + 60_000, cpuPercent: 34.0, memoryPercent: 46, storagePercent: 61, maxTempCelsius: 41, maxFanRpm: 0, networkBps: 512000, diskIoBps: 409600 },
+      { at: t0 + 120_000, cpuPercent: 22.1, memoryPercent: 45.8, storagePercent: 61.3, maxTempCelsius: null, maxFanRpm: null, networkBps: 256000, diskIoBps: 102400 },
+      { at: t0 + 180_000, cpuPercent: 30, memoryPercent: 42, storagePercent: 50, maxTempCelsius: 44, maxFanRpm: 1770, networkBps: 1400, diskIoBps: 1300 },
       { at: t0 + 7_200_000, cpuPercent: 60, memoryPercent: 55, storagePercent: 51, maxTempCelsius: 52, networkBps: 5000, diskIoBps: 4000 },
     ];
     const g1 = deriveChartGeometry(pts.slice(0, 3), 'cpuPercent', 760, 240);
@@ -290,6 +320,17 @@ describe('InteractiveChart Geometry, Gaps, Non-Finite Guards & Pinned Point', ()
     assert.ok(tempGeom.plottedPoints[1].x < 70);
     assert.equal(tempGeom.plottedPoints[3].x, 740);
     assert.equal((tempGeom.linePath.match(/M /g) ?? []).length, 3);
+
+    const fanGeom = deriveChartGeometry(pts, 'maxFanRpm');
+    assert.deepEqual(fanGeom.segments.map(segment => segment.map(p => p.formattedValue)),
+      [['0 RPM'], ['1770 RPM']]);
+    assert.ok(fanGeom.gridLines.every(line => /^\d+ RPM$/.test(line.label)));
+    assert.deepEqual(fanGeom.timeDomain, [t0, t0 + 7_200_000]);
+    const firstReading = deriveChartGeometry(pts.slice(0, 2), 'maxFanRpm');
+    assert.deepEqual(firstReading.timeDomain, [t0, pts[1].at]);
+    assert.equal(firstReading.plottedPoints[0].x, firstReading.width - firstReading.padRight);
+    const onlyReading = deriveChartGeometry([pts[1]], 'maxFanRpm');
+    assert.deepEqual(onlyReading.timeDomain, [pts[1].at, pts[1].at]);
 
     const nonFinite = deriveChartGeometry(
       [

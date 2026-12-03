@@ -848,8 +848,9 @@ export function deriveDockerContainerModel(
 export type HistoryMetricKey =
   | 'cpuPercent'
   | 'memoryPercent'
-  | 'storagePercent'
+  | 'storageUsedBytes'
   | 'maxTempCelsius'
+  | 'maxFanRpm'
   | 'networkBps'
   | 'diskIoBps';
 
@@ -858,7 +859,9 @@ export interface HistoryPoint {
   cpuPercent: number | null;
   memoryPercent: number | null;
   storagePercent: number | null;
+  storageUsedBytes?: number | null;
   maxTempCelsius: number | null;
+  maxFanRpm?: number | null;
   networkBps: number | null;
   diskIoBps: number | null;
 }
@@ -887,17 +890,28 @@ export const HISTORY_METRICS: ReadonlyArray<HistoryMetricMeta> = [
     isPercentage: true,
   },
   {
-    key: 'storagePercent',
-    label: '存储池占用',
-    shortLabel: '存储池',
-    formatValue: (v) => (v === null || v === undefined ? '不可用' : `${Number(v).toFixed(1)}%`),
-    isPercentage: true,
+    key: 'storageUsedBytes',
+    label: '存储池已用空间变化',
+    shortLabel: '存储变化',
+    formatValue: (v) => {
+      if (v == null) return '不可用';
+      const sign = v > 0 ? '+' : v < 0 ? '-' : '';
+      return `${sign}${formatBytes(Math.abs(v))}`;
+    },
+    isPercentage: false,
   },
   {
     key: 'maxTempCelsius',
     label: '最高温度',
     shortLabel: '温度',
     formatValue: (v) => (v === null || v === undefined ? '不可用' : `${Number(v).toFixed(1)}°C`),
+    isPercentage: false,
+  },
+  {
+    key: 'maxFanRpm',
+    label: '最高风扇转速',
+    shortLabel: '风扇转速',
+    formatValue: (rpm) => (rpm == null ? '无数据' : `${Math.round(rpm)} RPM`),
     isPercentage: false,
   },
   {
@@ -950,9 +964,17 @@ export interface ChartGeometry {
   polylinePoints: string;
   areaPath: string;
   gridLines: ChartGridLine[];
+  timeDomain: [number, number] | null;
   minValue: number | null;
   maxValue: number | null;
   latestPoint: PlottedHistoryPoint | null;
+}
+
+function storageHistoryWindow(points: ReadonlyArray<HistoryPoint>): HistoryPoint[] {
+  const dated = points.filter(p => Number.isFinite(p.at) && p.at > 0).sort((a, b) => a.at - b.at);
+  const latestAt = dated[dated.length - 1]?.at ?? 0;
+  const startAt = latestAt - 24 * 60 * 60 * 1000;
+  return dated.filter(p => p.at >= startAt);
 }
 
 /**
@@ -970,7 +992,8 @@ export function deriveChartGeometry(
   maxGapMs = 180_000,
 ): ChartGeometry {
   const metric = getHistoryMetricMeta(metricKey);
-  const padLeft = 56;
+  const isStorageChange = metricKey === 'storageUsedBytes';
+  const padLeft = isStorageChange ? 76 : 56;
   const padRight = 20;
   const padTop = 20;
   const padBottom = 32;
@@ -986,8 +1009,9 @@ export function deriveChartGeometry(
   const valid: ValidSampleEntry[] = [];
   const allValidTimestamps: number[] = [];
   let sawMissingSinceLastValid = false;
+  let baselineBytes: number | null = null;
 
-  for (const pt of points) {
+  for (const pt of isStorageChange ? storageHistoryWindow(points) : points) {
     const atNum = Number(pt.at);
     const hasValidAt = Number.isFinite(atNum) && atNum > 0;
     if (hasValidAt) {
@@ -1000,7 +1024,7 @@ export function deriveChartGeometry(
         : typeof raw === 'string' && raw.trim() !== ''
           ? Number(raw)
           : NaN;
-    const hasValue = Number.isFinite(numVal);
+    const hasValue = Number.isFinite(numVal) && (!isStorageChange || numVal >= 0);
     if (!hasValue) {
       if (valid.length > 0) {
         sawMissingSinceLastValid = true;
@@ -1014,9 +1038,14 @@ export function deriveChartGeometry(
       Number.isFinite(prev.at) &&
       prev.at > 0 &&
       (atNum - prev.at > maxGapMs || atNum < prev.at);
+    let value = numVal;
+    if (isStorageChange) {
+      baselineBytes ??= numVal;
+      value -= baselineBytes;
+    }
     valid.push({
       at: atNum,
-      value: numVal,
+      value,
       hasGapBefore: prev !== null && (sawMissingSinceLastValid || timeGapExceeded),
     });
     sawMissingSinceLastValid = false;
@@ -1037,6 +1066,7 @@ export function deriveChartGeometry(
       polylinePoints: '',
       areaPath: '',
       gridLines: [],
+      timeDomain: null,
       minValue: null,
       maxValue: null,
       latestPoint: null,
@@ -1045,12 +1075,16 @@ export function deriveChartGeometry(
 
   const rawMin = Math.min(...valid.map((v) => v.value));
   const rawMax = Math.max(...valid.map((v) => v.value));
-  const minBound = metric.isPercentage ? 0 : Math.min(0, rawMin);
-  const maxBound = metric.isPercentage
+  let minBound = metric.isPercentage ? 0 : Math.min(0, rawMin);
+  let maxBound = metric.isPercentage
     ? 100
     : rawMax <= minBound
       ? minBound + 10
       : rawMax * 1.1;
+  if (isStorageChange) {
+    maxBound = Math.max(500 * 1024 ** 2, Math.abs(rawMin), Math.abs(rawMax));
+    minBound = -maxBound;
+  }
   const span = Math.max(1e-6, maxBound - minBound);
 
   const domainStartAt =
@@ -1095,7 +1129,7 @@ export function deriveChartGeometry(
   }
 
   const polylinePoints = plottedPoints.map((pt) => `${pt.x},${pt.y}`).join(' ');
-  const baselineY = Number((padTop + plotH).toFixed(1));
+  const baselineY = Number((padTop + (isStorageChange ? plotH / 2 : plotH)).toFixed(1));
 
   const linePath = segments
     .map((seg) => {
@@ -1155,6 +1189,7 @@ export function deriveChartGeometry(
     polylinePoints,
     areaPath,
     gridLines,
+    timeDomain: allValidTimestamps.length > 0 ? [domainStartAt, domainEndAt] : null,
     minValue: rawMin,
     maxValue: rawMax,
     latestPoint: lastPt,
