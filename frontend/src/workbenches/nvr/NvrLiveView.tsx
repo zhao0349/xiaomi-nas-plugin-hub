@@ -24,6 +24,7 @@ import {
   type NvrQualityMode,
 } from '../../lib/nvrState';
 import type { WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
 
 export interface NvrLiveViewProps {
   executionMode: WorkbenchExecutionMode;
@@ -164,10 +165,12 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   ensureMediaSession,
   onNavigateTab,
 }) => {
-  const stageRef = useRef<HTMLDivElement | null>(null);
+  const fs = useNvrFullscreen();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playerHandleRef = useRef<NvrVideoPlayerHandle | null>(null);
   const wsAudioRef = useRef<NvrWsAudioPlayer | null>(null);
+  const wantsPlayback = useRef(true);
+  const [paused, setPaused] = useState(executionMode === 'live');
 
   const [selectedCameraId, setSelectedCameraId] = useState<string>(
     () => cameras.find((c) => c.enabled)?.id ?? cameras[0]?.id ?? '',
@@ -184,7 +187,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [wsAudioNotice, setWsAudioNotice] = useState<string | null>(null);
   const [actionTip, setActionTip] = useState<string | null>(null);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [retryNonce, setRetryNonce] = useState<number>(0);
   const [audioRetryNonce, setAudioRetryNonce] = useState(0);
 
@@ -210,14 +212,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     }
     const onResize = () => setViewportWidth(window.innerWidth);
     const onVisibility = () => setIsVisible(document.visibilityState !== 'hidden');
-    const onFullscreen = () => setIsFullscreen(Boolean(document.fullscreenElement));
     window.addEventListener('resize', onResize);
     document.addEventListener('visibilitychange', onVisibility);
-    document.addEventListener('fullscreenchange', onFullscreen);
     return () => {
       window.removeEventListener('resize', onResize);
       document.removeEventListener('visibilitychange', onVisibility);
-      document.removeEventListener('fullscreenchange', onFullscreen);
     };
   }, []);
 
@@ -225,6 +224,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     () => cameras.find((c) => c.id === selectedCameraId) ?? cameras[0] ?? null,
     [cameras, selectedCameraId],
   );
+
+  useEffect(() => {
+    wantsPlayback.current = true;
+    setPaused(executionMode === 'live');
+  }, [activeCamera?.id, executionMode, viewMode]);
 
   const plan = useMemo(() => {
     if (!activeCamera) {
@@ -258,6 +262,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     playerHandleRef.current?.destroy();
     playerHandleRef.current = null;
     setErrorBanner(null);
+    if (executionMode === 'live') setPaused(true);
 
     const videoEl = videoRef.current;
     if (
@@ -299,10 +304,12 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         kind: plan.transport,
         sourceUrl: url,
         isLive: true,
+        shouldResume: () => wantsPlayback.current,
         muted: muted || plan.audioChannel === 'ws_audio',
         ensureSession: ensureMediaSession,
         onStatusChange: (st, detail) => {
           setPlayerStatus(st);
+          if (st === 'error') setPaused(true);
           setStatusDetail(detail || '');
         },
         onLagUpdate: (lag) => setLagSec(lag),
@@ -350,6 +357,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       !activeCamera?.enabled ||
       engineStatus !== 'running' ||
       !isVisible ||
+      paused ||
       muted ||
       plan?.audioChannel !== 'ws_audio' ||
       !plan.audioWsMediaPath
@@ -398,6 +406,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     activeCamera?.enabled,
     engineStatus,
     isVisible,
+    paused,
     muted,
     plan?.audioChannel,
     plan?.audioWsMediaPath,
@@ -406,22 +415,27 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     ensureMediaSession,
   ]);
 
-  const handleToggleFullscreen = useCallback(async () => {
-    setActionTip(null);
-    const el = stageRef.current;
-    if (!el) return;
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else if (typeof el.requestFullscreen === 'function') {
-        await el.requestFullscreen();
-      } else {
-        setActionTip('当前宿主环境暂不支持网页全屏接口，可旋转屏幕或最大化窗口观看');
-      }
-    } catch {
-      setActionTip('当前宿主环境限制了全屏请求，建议横屏或直接放大窗口查看');
+  const togglePlayback = () => {
+    if (executionMode === 'demo') {
+      wantsPlayback.current = paused;
+      setPaused(!paused);
+      return;
     }
-  }, []);
+    const video = videoRef.current;
+    if (!paused) {
+      wantsPlayback.current = false;
+      wsAudioRef.current?.setMuted(true);
+      video?.pause();
+      setPaused(true);
+      return;
+    }
+    if (!video || !playerHandleRef.current) return;
+    wantsPlayback.current = true;
+    playerHandleRef.current.jumpToLiveEdge();
+    if (video.paused) {
+      void video.play().catch(() => setPaused(true));
+    }
+  };
 
   const handleSnapshot = useCallback(() => {
     setActionTip(null);
@@ -441,7 +455,8 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     );
   }
 
-  const badge = STATUS_BADGE_MAP[playerStatus];
+  const userPaused = paused && !wantsPlayback.current;
+  const badge = userPaused ? { cls: 'hg-pill-neutral', label: '已暂停' } : STATUS_BADGE_MAP[playerStatus];
   const gridCameras = cameras.filter((c) => c.enabled).slice(0, 4);
   const canToggleAudio =
     plan?.hasAudioTrack || isStreamAudioAvailable(activeCamera, plan?.effectiveQuality ?? 'main');
@@ -520,12 +535,12 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
           )}
         </div>
       ) : (
-        <div ref={stageRef} className="hg-dm-panel hg-nvr-stage-card">
+        <div className="hg-dm-panel hg-nvr-stage-card">
           <div className="hg-nvr-stage-header">
             <div className="hg-nvr-stage-title-group">
               <strong className="hg-nvr-stage-title">{activeCamera.name}</strong>
               <span className={`hg-dm-status-pill ${badge.cls}`} data-testid="nvr-live-status-pill">
-                {executionMode === 'demo' ? '沙箱模拟' : badge.label}
+                {executionMode === 'demo' && !userPaused ? '沙箱模拟' : badge.label}
               </span>
               {plan ? (
                 <span className="hg-dm-status-pill hg-pill-neutral">
@@ -537,7 +552,10 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-primary"
-                  onClick={() => playerHandleRef.current?.jumpToLiveEdge()}
+                  onClick={() => {
+                    wantsPlayback.current = true;
+                    playerHandleRef.current?.jumpToLiveEdge();
+                  }}
                 >
                   回到最新画面（落后 {Math.round(lagSec)}s）
                 </button>
@@ -554,27 +572,38 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
             </button>
           </div>
 
-          <div className="hg-nvr-stage-box">
+          <NvrFullscreenStage controls={fs} paused={paused} onTogglePlayback={togglePlayback}>
             {executionMode === 'live' ? (
               <video
                 ref={videoRef}
                 className="hg-nvr-video"
                 muted
                 playsInline
+                onPlaying={(event) => {
+                  if (wantsPlayback.current) setPaused(false);
+                  else event.currentTarget.pause();
+                }}
+                onPause={(event) => { if (event.currentTarget.paused) setPaused(true); }}
+                onEmptied={() => setPaused(true)}
+                onError={() => setPaused(true)}
                 data-testid="nvr-live-video"
               />
             ) : (
               <div className="hg-nvr-demo-canvas" data-testid="nvr-live-demo-stage">
-                <HyperGlassIcon name="camera-video" size={44} />
-                <strong>{activeCamera.name} · 演示沙箱画面（非真实视频流）</strong>
-                <span>
-                  {formatStreamProbeSummary(
-                    plan?.effectiveQuality === 'sub' ? activeCamera.probed?.sub : activeCamera.probed?.main,
-                  )}
-                </span>
+                {!fs.fullscreen && (
+                  <>
+                    <HyperGlassIcon name="camera-video" size={44} />
+                    <strong>{activeCamera.name} · 演示沙箱画面（非真实视频流）</strong>
+                    <span>
+                      {formatStreamProbeSummary(
+                        plan?.effectiveQuality === 'sub' ? activeCamera.probed?.sub : activeCamera.probed?.main,
+                      )}
+                    </span>
+                  </>
+                )}
               </div>
             )}
-          </div>
+          </NvrFullscreenStage>
 
           {statusDetail && playerStatus !== 'playing' && playerStatus !== 'idle' ? (
             <p className="hg-field-hint">{statusDetail}</p>
@@ -640,6 +669,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
           {/* Controls Bar */}
           <div className="hg-nvr-controls-bar">
             <div className="hg-nvr-controls-group">
+              {userPaused && (
+                <button type="button" className="hg-btn hg-btn-sm" onClick={togglePlayback}>
+                  继续直播
+                </button>
+              )}
               <button
                 type="button"
                 className={`hg-btn hg-btn-sm ${!muted ? 'hg-btn-primary' : ''}`}
@@ -695,11 +729,12 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-sm"
-                onClick={() => void handleToggleFullscreen()}
+                aria-pressed={fs.fullscreen}
+                onClick={() => void fs.toggleFullscreen()}
                 data-testid="nvr-live-fullscreen-btn"
               >
-                <HyperGlassIcon name={isFullscreen ? 'fullscreen-exit' : 'fullscreen'} size={15} />
-                <span>{isFullscreen ? '退出全屏' : '全屏'}</span>
+                <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={15} />
+                <span>{fs.fullscreen ? '退出全屏' : '全屏'}</span>
               </button>
             </div>
           </div>

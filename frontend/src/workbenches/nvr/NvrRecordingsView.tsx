@@ -16,6 +16,7 @@ import { RecordingFilters, initialRecordingFilter, filterDate, pad } from './Nvr
 import { RecordingPages } from './NvrRecordingPages';
 import { ForgetRecording } from './NvrForgetRecording';
 import { BulkDeleteRecordings } from './NvrBulkDelete';
+import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
 import type { MissingCleanup } from './NvrMissingCleanup';
 
 interface RecordingsPage {
@@ -70,6 +71,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   const [playError, setPlayError] = useState('');
   const [actionTip, setActionTip] = useState<string | null>(null);
   const video = useRef<HTMLVideoElement>(null);
+  const fs = useNvrFullscreen();
+  const [originalPaused, setOriginalPaused] = useState(true);
   const playerPanel = useRef<HTMLElement>(null);
   const [downloadChoiceSeg, setDownloadChoiceSeg] = useState<NvrTimelineSegment | null>(null);
   const [downloadMode, setDownloadMode] = useState<NvrDownloadMode>('original');
@@ -131,6 +134,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     setDownloadNotice(request ? { tone: 'info', text: '已切换摄像机，原摄像机的导出已取消。' } : null);
   }, [selectedCameraId]);
   useEffect(() => {
+    setOriginalPaused(true);
     if (!selected || !video.current || !runtimeCtx || executionMode === 'demo') return;
     const url = resolveNvrMediaUrl(runtimeCtx, selected.playUrl, capabilities.mediaBasePath);
     let active = true;
@@ -144,6 +148,15 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     })().catch(e => { if (active) setPlayError(e instanceof Error ? e.message : '播放失败'); });
     return () => { active = false; handle?.destroy(); };
   }, [selected, runtimeCtx, ensureMediaSession, executionMode, capabilities.mediaBasePath]);
+
+  function toggleOriginalPlayback() {
+    const player = video.current;
+    if (!player) return;
+    if (!player.paused) player.pause();
+    else void player.play().catch((error: Error) => {
+      if (error.name !== 'AbortError') setPlayError(error.message || '无法播放录像原片');
+    });
+  }
 
   const dispatchDownload = async (prepared: NvrPrepareDownloadResponse, ctx: WorkbenchRuntimeContext): Promise<DownloadNotice> => {
     const dispatched = await dispatchNvrPreparedDownload({ prepared, ctx, capabilities });
@@ -237,10 +250,22 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
             options={cameras.map(c => ({ value: c.id, label: c.name }))} value={selectedCameraId}
             onChange={id => { setCamera(id); setSelected(null); setPlayError(''); setPage(1); }} />
         ) : <span className="hg-field-hint">{cameras[0]?.name ?? '暂无摄像机'}</span>}</div>
-      <div className="nvr-original-stage">
-        {selected && executionMode !== 'demo' ? <video ref={video} controls playsInline preload="metadata" aria-label="录像原片" />
-          : <span>{selected ? '演示模式不提供录像文件' : '选择下方录像即可播放'}</span>}
-      </div>
+      <NvrFullscreenStage controls={fs} className="nvr-original-stage" paused={originalPaused || !!playError}
+        onTogglePlayback={toggleOriginalPlayback}>
+        {selected && executionMode !== 'demo' ? <video ref={video} controls={!fs.fullscreen} controlsList="nofullscreen"
+          playsInline preload="metadata" aria-label="录像原片"
+          onPlaying={() => { setOriginalPaused(false); setPlayError(''); }}
+          onPause={() => setOriginalPaused(true)} onEnded={() => setOriginalPaused(true)}
+          onEmptied={() => setOriginalPaused(true)} onError={() => setOriginalPaused(true)} />
+          : !fs.fullscreen && <span>{selected ? '演示模式不提供录像文件' : '选择下方录像即可播放'}</span>}
+      </NvrFullscreenStage>
+      {selected && executionMode !== 'demo' && <div className="hg-nvr-controls-group">
+        <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fs.fullscreen}
+          data-testid="nvr-original-fullscreen-btn" onClick={() => void fs.toggleFullscreen()}>
+          <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={16} />
+          {fs.fullscreen ? '退出全屏' : '全屏'}
+        </button>
+      </div>}
       {playError && <p className="hg-nvr-banner is-error" role="alert">{playError}</p>}
       {selected && <p className="hg-field-hint">{selected.displayName ?? (clock(selected.startTime) + ' – ' + clock(selected.endTime))}</p>}
       {selected && (selected.audioKnown === false || isG711AudioCodec(selected.audioCodec)) &&

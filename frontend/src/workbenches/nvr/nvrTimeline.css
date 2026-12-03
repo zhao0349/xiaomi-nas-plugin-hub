@@ -1,20 +1,71 @@
-.hg-nvr-playback-main.is-expanded {
+.nvr-fullscreen-frame { display: contents; }
+.hg-nvr-stage-box.is-nvr-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
   box-sizing: border-box;
   width: 100%;
   height: 100%;
-  gap: 4px;
-  padding: 6px;
-  background: var(--bg-canvas);
-  overflow: auto;
+  max-width: none;
+  max-height: none;
+  aspect-ratio: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: #000;
+  overflow: hidden;
   overscroll-behavior: contain;
 }
-.hg-nvr-playback-main.is-window-fullscreen { position: fixed; inset: 0; z-index: 1200; }
-.hg-nvr-playback-main.is-expanded .hg-nvr-stage-card { flex: 1 0 128px; min-height: 0; padding: 4px; gap: 4px; }
-.hg-nvr-playback-main.is-expanded .hg-nvr-stage-box { flex: 1; min-height: 0; aspect-ratio: auto; border-radius: 4px; }
-.hg-nvr-playback-main.is-expanded .hg-nvr-axis { flex: none; }
-@media (max-height: 520px) and (orientation: landscape) {
-  .hg-nvr-playback-main.is-expanded .hg-nvr-dates-rail button { height: 34px; }
-  .hg-nvr-playback-main.is-expanded .hg-nvr-axis-track { height: 46px; }
+.is-nvr-fullscreen::backdrop { background: #000; }
+.is-nvr-fullscreen > .nvr-fullscreen-frame {
+  display: flex;
+  position: absolute;
+  inset: 0;
+  align-items: center;
+  justify-content: center;
+}
+.is-nvr-fullscreen video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.nvr-original-stage video::-webkit-media-controls-fullscreen-button { display: none; }
+.is-nvr-fullscreen button {
+  position: absolute;
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.nvr-fullscreen-gesture { inset: 0; width: 100%; height: 100%; outline: none; }
+.nvr-fullscreen-exit {
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  width: 48px;
+  height: 48px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+}
+.nvr-fullscreen-exit svg { filter: drop-shadow(0 1px 2px #000); }
+.nvr-fullscreen-exit:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+@media (orientation: portrait) {
+  .is-nvr-fullscreen.is-nvr-touch > .nvr-fullscreen-frame {
+    inset: 50% auto auto 50%;
+    width: 100vh;
+    height: 100vw;
+    width: 100dvh;
+    height: 100dvw;
+    transform: translate(-50%, -50%) rotate(90deg);
+  }
+  .is-nvr-touch .nvr-fullscreen-exit {
+    right: max(12px, env(safe-area-inset-bottom));
+    bottom: max(12px, env(safe-area-inset-left));
+  }
 }
 
 .hg-nvr-axis {
