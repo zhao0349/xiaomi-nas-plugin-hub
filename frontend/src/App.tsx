@@ -30,6 +30,7 @@ import {
   type PluginInfoDetail,
 } from './lib/pluginCardState';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
+import { HubAboutDialog } from './components/HubAboutDialog';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -158,6 +159,7 @@ const HubStoreScreen: React.FC = () => {
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
@@ -306,6 +308,7 @@ const HubStoreScreen: React.FC = () => {
       pluginInfoRequest.current?.abort();
       setSessionToken('');
       setCsrfToken('');
+      setAboutOpen(false);
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
       setView('login');
@@ -1316,6 +1319,18 @@ const HubStoreScreen: React.FC = () => {
                           <HyperGlassIcon name="diagnostics" size={15} />
                           <span>导出诊断信息</span>
                         </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="hg-card-menu-item"
+                          onClick={() => {
+                            setHubMenuOpen(false);
+                            setAboutOpen(true);
+                          }}
+                        >
+                          <HyperGlassIcon name="info-circle" size={15} />
+                          <span>关于</span>
+                        </button>
                       </>
                     )}
 
@@ -1518,6 +1533,15 @@ const HubStoreScreen: React.FC = () => {
         )}
       </main>
 
+      {marketVisible && aboutOpen && (
+        <HubAboutDialog
+          apiUrl={hubUrl('api/hub-update')}
+          buildHeaders={buildAuthedHeaders}
+          onAuthExpired={clearAuthSession}
+          isPreview={isPreview}
+          onClose={() => setAboutOpen(false)}
+        />
+      )}
       {/* 3-Zone Multi-Layer ModalStack for Uninstall & Plugin Info (§3.3, §7.1) */}
       <ModalStackHost
         stack={modalState.stack}

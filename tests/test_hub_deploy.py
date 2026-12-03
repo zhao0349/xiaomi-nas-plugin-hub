@@ -443,6 +443,8 @@ class HubDeployTest(unittest.TestCase):
             # Simulate deleted nginx config & volatile UI dirs
             (root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").unlink()
             shutil.rmtree(root / "home/u10001/plugin/demoapp")
+            hub_root = root / "data/plugin/plugin-hub"
+            (hub_root / "current/hub/VERSION").unlink()  # Original Hub 1.0.0 runtime.
 
             stale_repair_dir = root / "data/plugin/plugin-hub/.deploy-backup-99999"
             stale_repair_dir.mkdir(parents=True, exist_ok=True)
@@ -456,6 +458,8 @@ class HubDeployTest(unittest.TestCase):
             with patch.object(deploy_mod.native_entry, "SOURCE", Path(tmp) / "different-checkout"):
                 rep = deploy_mod.deploy_repair(user_id="u10001", root=root)
             self.assertTrue(rep["ok"])
+            entry = json.loads((hub_root / "native-entry.json").read_text(encoding="utf-8"))
+            self.assertEqual(entry["info"]["version"], "1.0.0")
             self.assertFalse(stale_repair_dir.exists())
             self.assertEqual(rep.get("cleanedStaleBackups"), [".deploy-backup-99999"])
             preflight_after = deploy_mod.run_preflight(root, user_id="u10001")

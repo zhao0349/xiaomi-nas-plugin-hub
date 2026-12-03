@@ -840,6 +840,7 @@ def _execute_hub_deploy(
                 "current": _safe_hub_current_target(resolved_root),
                 "nginx": _safe_target(resolved_root, NGINX_CONF_POSIX),
                 "hub_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub.service"),
+                "update_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub-update.service"),
                 "restore_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub-restore.service"),
                 "restore_cron": _safe_target(resolved_root, "/etc/cron.d/xiaomi-plugin-hub-restore"),
                 "boot_script": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/boot-restore.sh"),

@@ -27,10 +27,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .deploy import DeployError, _deploy_lock
 from .diagnostics import build_diagnostics_filename, collect_diagnostics
 from .installer import HubError, HubInstaller
 from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
+from .updater import HubUpdater
+from .version import HUB_VERSION
 from .native_entry import (
     MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, UnixConnection,
     _load_bridged_app_runtime, page_request,
@@ -77,6 +80,8 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
 
 
 def _classify_plugin_operation_error(exc: BaseException) -> tuple[int, str, str]:
+    if isinstance(exc, DeployError) and exc.code == "DEPLOY_LOCKED":
+        return int(HTTPStatus.CONFLICT), exc.code, "Hub 正在升级或维护，请稍后重试"
     if isinstance(exc, HubError):
         detail = str(exc)
         if exc.code in _PASSTHROUGH_PLUGIN_ERROR_CODES:
@@ -413,6 +418,7 @@ class HubWebServer(ThreadingHTTPServer):
             )
         self.state_dir = effective_state_dir
         self.ssl_context = ssl_context
+        self.hub_updater = shared_security_from.hub_updater if shared_security_from else HubUpdater(installer)
         if shared_security_from is not None and not health_only:
             self.login_concurrency_guard = shared_security_from.login_concurrency_guard
             self.login_limiter = shared_security_from.login_limiter
@@ -602,7 +608,7 @@ class HubUnixWebServer(HubWebServer):
 
 
 class HubRequestHandler(BaseHTTPRequestHandler):
-    server_version = "XiaomiNASPluginHub/1.0"
+    server_version = f"XiaomiNASPluginHub/{HUB_VERSION}"
 
     @property
     def hub_server(self) -> HubWebServer:
@@ -1366,9 +1372,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {
                         "ok": True,
                         "service": "xiaomi-nas-plugin-hub",
+                        "version": HUB_VERSION,
                         "mode": "preview" if self.hub_server.dev else "active",
                     },
                 )
+                return
+            if req_path == "/api/hub-update":
+                if self._require_auth(mutate=False):
+                    try:
+                        update = self.hub_server.hub_updater.status()
+                    except SecurityBoundaryError as exc:
+                        self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                    else:
+                        self._send_json(HTTPStatus.OK, {"ok": True, **update})
                 return
             if req_path == "/api/auth/security":
                 if not self._require_auth(mutate=False):
@@ -1598,6 +1614,29 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
             )
 
+    def _handle_hub_update(self, *, install: bool) -> None:
+        if not self._require_auth(mutate=True):
+            return
+        if install and self.hub_server.dev:
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式下无法安装 Hub 更新"})
+            return
+        try:
+            body = self._read_strict_json_dict(max_bytes=1024, allowed_keys={"version"} if install else set())
+            if install:
+                version = self._require_str_field(body, "version")
+                if not version:
+                    raise HubError("Missing version")
+                result = self.hub_server.hub_updater.install(version)
+            else:
+                result = self.hub_server.hub_updater.check()
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except HubError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": "更新请求参数无效"})
+        else:
+            self._send_json(HTTPStatus.ACCEPTED if install else HTTPStatus.OK, {"ok": True, **result})
+
     def _dispatch_post(self) -> None:
         if getattr(getattr(self, "server", None), "health_only", False):
             self._drain_small_request_body()
@@ -1764,6 +1803,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_lan_session(base_prefix, epoch)
             return
+        if req_path in ("/api/hub-update/check", "/api/hub-update/install"):
+            self._handle_hub_update(install=req_path == "/api/hub-update/install")
+            return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -1869,6 +1911,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             op_stage = "清理受管缓存目录"
             op_runner = lambda _op_id: self.hub_server.installer.clear_plugin_cache(pkg_id)
 
+        def run_plugin_operation(op_id: str) -> dict[str, Any]:
+            if "host:lifecycle" in op_scopes:
+                # An independent update worker can replace the catalog and restart this process.
+                with _deploy_lock(self.hub_server.installer.root):
+                    return op_runner(op_id)
+            return op_runner(op_id)
+
         try:
             status_code, res = self.hub_server.operation_coordinator.run_operation(
                 kind=op_kind,
@@ -1877,7 +1926,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 lock_scopes=op_scopes,
                 title=op_title,
                 initial_stage=op_stage,
-                runner_fn=op_runner,
+                runner_fn=run_plugin_operation,
                 wait_timeout_sec=wait_sec,
                 error_mapper=_classify_plugin_operation_error,
             )

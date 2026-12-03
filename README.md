@@ -36,8 +36,8 @@
 
 ## 升级、修复、卸载与排障
 
-- **升级 Hub 本体与插件目录**（保留所有已装插件、配置、管理密码与本机信任锚）：
-  升级 Hub 本体时，必须先将同版本的新版部署文件（`hub/`、`adapters/hub-store/`、`adapters/hub-restore/`、`scripts/deploy.sh`）连同对应的 `catalog/` 上传至新的临时目录（如 `/tmp/xmhub-deploy-new`），再从该新版目录执行升级（`deploy.sh` 会复制自身所在目录下的 Hub 运行文件；直接运行已安装的旧维护脚本只传入新 `catalog` 只会更新插件目录，不会更新 Hub 本体代码）：
+- **升级 Hub 本体与插件目录**。在市场右上角菜单打开「关于」，点击「检查更新」即可查询本仓库最新的稳定版。没有更新时，按钮旁会显示「未发现更新」。有新版时可点击「一键安装」。NAS 使用已固定的发行公钥验证安装包，升级保留现有插件、配置和管理密码。
+  旧版市场首次升级到带「关于」的版本，或需要离线升级时，将已验签的完整新版安装包解压到临时目录（如 `/tmp/xmhub-deploy-new`），从该目录执行：
   ```sh
   cd /tmp/xmhub-deploy-new
   sh scripts/deploy.sh upgrade --user-id u10001 --catalog /tmp/xmhub-deploy-new/catalog

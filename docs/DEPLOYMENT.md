@@ -48,6 +48,8 @@ python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/cat
 
 使用新的输出目录。将生成的安装包、分离签名和公钥作为同一 Release 的附件发布，将打包命令输出的公钥指纹通过前述独立渠道提供给安装者。Release 说明中提供接收者可访问的同版[首次安装指南](INSTALL.md)。开发树中的指纹模板留空，打包时才将所选发行身份固定到安装包内。
 
+稳定版标签用 `vX.Y.Z` 或 `X.Y.Z`，数字须与发行提交中的 `hub/VERSION` 一致。保留安装包名 `xmhub-bootstrap.tar.gz` 及签名名 `xmhub-bootstrap.tar.gz.sig`，市场按这两个名称识别更新。
+
 在同一 Release 下载页免费提供该版本的对应源码，包含用于生成随包前端、插件和 Windows 伴侣的输入文件、锁文件、构建脚本及本地补丁。仓库公开且 Release 标签指向实际发行提交时，可使用该标签的源码归档提供项目部分；仓库仍为私有时，另提供接收者可访问的源码附件。按组件列出上游固定源码、重建和重链接材料的获取位置，发布前从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
 ## 部署前检查
@@ -94,7 +96,9 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 ### 3. 升级、修复、换钥与受控卸载
 
 - **日常升级**（保留所有已安装插件、配置、状态、原生投影与既有信任锚）：
-  升级 Hub 本体时，须上传同版本的新版部署文件（`hub/`、`adapters/hub-store/`、`adapters/hub-restore/`、`scripts/deploy.sh`）与对应 `catalog/`，并**从新版目录执行**（直接运行已安装的旧 `deploy.sh` 只会更新插件目录，不会更新 Hub 本体运行文件）：
+  从市场右上角菜单打开「关于」，点击「检查更新」。NAS 能访问项目的公开稳定版且版本更新时，会显示版本号和「一键安装」。设备用已固定的发行公钥验证安装包，并核对包内版本与发行标签后执行升级。服务重启后可在「关于」查看结果。仓库尚未公开或尚无公开稳定版时，页面会提示暂无可获取的版本。
+
+  旧版市场首次获得此入口，或需要离线升级时，上传已核验的新版部署文件（`hub/`、`adapters/hub-store/`、`adapters/hub-restore/`、`scripts/deploy.sh`）与同版 `catalog/`，**从新版目录执行**：
   ```sh
   cd /tmp/xmhub-deploy-new
   sh scripts/deploy.sh upgrade --user-id u10001 --catalog /tmp/xmhub-deploy-new/catalog
