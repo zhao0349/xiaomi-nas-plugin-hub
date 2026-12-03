@@ -1,0 +1,64 @@
+.hub-about-identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 18px;
+  line-height: 1.3;
+}
+
+.hub-about-identity img {
+  flex: 0 0 auto;
+}
+
+.hub-about-identity small {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.hub-about-label {
+  display: block;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.hub-about-source a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--accent-primary);
+  overflow-wrap: anywhere;
+}
+
+.hub-about-source svg {
+  flex-shrink: 0;
+}
+
+.hub-about-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.hub-about-update > div {
+  flex: 1 1 12em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.hub-about-update .hub-about-label {
+  font-size: 14px;
+}
+
+.hub-about-error {
+  color: var(--status-danger-text);
+}

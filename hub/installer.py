@@ -850,6 +850,7 @@ class HubInstaller:
             _mkdir_traversable(hub_pkg_dst, 0o755)
             for py_file in sorted(HUB_PACKAGE_DIR.glob("*.py")):
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
+            shutil.copy2(HUB_PACKAGE_DIR / "VERSION", hub_pkg_dst)
             shutil.copy2(HUB_PACKAGE_DIR / "official-release-key.sha256", hub_pkg_dst)
             services_src = HUB_PACKAGE_DIR / "services"
             if services_src.is_dir():

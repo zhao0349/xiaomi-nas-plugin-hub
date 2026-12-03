@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from hub.signing import find_openssl
+from hub.version import HUB_VERSION, parse_version
 from tests._helpers import REPO_ROOT, build_sample_catalog
 
 
@@ -42,6 +43,9 @@ class BootstrapReleaseTest(unittest.TestCase):
             unpacked = work / "unpacked"
             with tarfile.open(archive, "r:gz") as bundle:
                 bundle.extractall(unpacked, filter="data")
+            bundled_version = (unpacked / "hub" / "VERSION").read_text(encoding="ascii").strip()
+            self.assertEqual(bundled_version, HUB_VERSION)
+            parse_version(bundled_version)
             root = work / "nas"
             root.mkdir()
             if os.name == "nt":
@@ -64,3 +68,5 @@ class BootstrapReleaseTest(unittest.TestCase):
             self.assertEqual(accepted.returncode, 0, accepted.stderr or accepted.stdout)
             self.assertEqual(json.loads(accepted.stdout)["trustAnchor"]["sha256"], pin)
             self.assertEqual(anchor.read_bytes(), independent_public_key.read_bytes())
+            installed_version = anchor.parent / "current" / "hub" / "VERSION"
+            self.assertEqual(installed_version.read_text(encoding="ascii").strip(), bundled_version)

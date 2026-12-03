@@ -1,0 +1,13 @@
+[Unit]
+Description=Xiaomi NAS Plugin Hub signed update
+RequiresMountsFor=/data
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/data/plugin/plugin-hub/current
+UMask=0077
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=NAS_USER_ID=__NAS_USER_ID__
+ExecStart=/usr/bin/python3 -B -m hub.updater

@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes
+from .version import HUB_VERSION
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
@@ -390,7 +391,7 @@ def _log_redacted_origin_denial(
         pass
 
 
-def entry_descriptor() -> dict:
+def entry_descriptor(version: str = HUB_VERSION) -> dict:
     return {
         'status': 'running', 'install': True, 'enable': True, 'upgrade': False,
         'icon': '/icon/pluginhub.icon?v=2',
@@ -402,7 +403,7 @@ def entry_descriptor() -> dict:
         },
         'info': {
             'plugin': 'pluginhub', 'name': '社区插件市场', 'id': 11002,
-            'version': '1.0.0', 'tags': ['store', 'community'],
+            'version': version, 'tags': ['store', 'community'],
             'desc': '安装和管理经过签名验证的社区插件',
             'developer': 'Xiaomi NAS Plugin Hub', 'publisher': 'community',
             'system': False, 'port': '18119', 'type': 'standard',
@@ -1019,7 +1020,12 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     # Keep desktop launch metadata for signed packages available before the owner
     # installs or pins them. The firmware adapter exposes pins separately.
     catalog_packages = json.loads((catalog_dst / 'catalog.json').read_text(encoding='utf-8')).get('packages', [])
-    entry = entry_descriptor()
+    try:
+        runtime_version = (source_root / 'hub/VERSION').read_text(encoding='ascii').strip()
+    except FileNotFoundError:
+        # Runtimes predating the version marker registered their native entry as 1.0.0.
+        runtime_version = '1.0.0'
+    entry = entry_descriptor(runtime_version)
     entry['desktopLaunchers'] = [
         {
             'id': MANAGED_APP_PROJECTION_IDS[package['id']],
@@ -1099,13 +1105,20 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     ).replace('__NAS_USER_ID__', user_id)
     boot_cron = (source_root / 'adapters/hub-restore/xiaomi-plugin-hub-restore.cron').read_text(encoding='utf-8')
     boot_script = (source_root / 'adapters/hub-restore/boot-restore.sh').read_text(encoding='utf-8')
-    for path, text, mode in (
+    resources = [
         ('/etc/systemd/system/xiaomi-plugin-hub.service', service, 0o644),
         ('/etc/systemd/system/xiaomi-plugin-hub-restore.service', restore_service, 0o644),
         ('/etc/cron.d/xiaomi-plugin-hub-restore', boot_cron, 0o644),
         ('/data/plugin/plugin-hub/boot-restore.sh', boot_script, 0o755),
         ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx, 0o644),
-    ):
+    ]
+    # Repair can be run from a newer checkout against an older installed runtime.
+    if (source_root / 'hub/updater.py').is_file():
+        update_service = (source_root / 'adapters/hub-store/xiaomi-plugin-hub-update.service').read_text(
+            encoding='utf-8'
+        ).replace('__NAS_USER_ID__', user_id)
+        resources.append(('/etc/systemd/system/xiaomi-plugin-hub-update.service', update_service, 0o644))
+    for path, text, mode in resources:
         p = _managed_target(root, path)
         _mkdir_traversable(p.parent, 0o755)
         _atomic_write_file_bytes(p, text.replace('\r\n', '\n').encode('utf-8'), mode=mode)
@@ -1208,6 +1221,7 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
 
     names = [
         '/etc/systemd/system/xiaomi-plugin-hub.service',
+        '/etc/systemd/system/xiaomi-plugin-hub-update.service',
         '/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf',
         '/data/plugin/www/icon/pluginhub.svg',
         '/data/plugin/www/icon/pluginhub.icon',

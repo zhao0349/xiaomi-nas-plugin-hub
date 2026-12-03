@@ -107,7 +107,6 @@ export default defineConfig({
         for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js"]) {
           stripTrailingWhitespace(path.join(hubOutDir, rel));
         }
-        versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js"]);
 
         // Each workbench gets the shared HyperGlass styles and its own component CSS.
         const plugins = [
@@ -156,6 +155,11 @@ export default defineConfig({
           if (pluginId === "nvr" || pluginId === "devicemanager") versionedAssets.push("styles.css");
           versionDirectAssets(uiOutDir, versionedAssets);
         }
+
+        // Add market-only styles after copying shared styles to each workbench.
+        const aboutCss = fs.readFileSync(path.resolve(__dirname, "frontend/src/components/HubAboutDialog.css"), "utf8");
+        fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + aboutCss.replace(/\r\n/g, "\n"));
+        versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js", "styles.css"]);
       },
     },
   ],

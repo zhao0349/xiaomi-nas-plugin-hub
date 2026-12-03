@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
 from hub.native_entry import MANAGED_APP_BRIDGES, page_request
 from hub.security import (
@@ -59,6 +60,7 @@ from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
+from hub.version import HUB_VERSION
 from tests._helpers import (
     full_catalog_fixture,
     start_test_server,
@@ -597,6 +599,7 @@ class HubServerTest(unittest.TestCase):
                     lbase = f"http://127.0.0.1:{lan_srv.server_address[1]}/plugin/u10001/pluginhub"
                     open_fn = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/catalog")[0], 401)
+                    self.assertEqual(json_request(open_fn, f"{lbase}/api/hub-update")[0], 401)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "token": secret})[0], 400)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10002", "password": secret})[0], 403)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/login", {"userId": "u10001", "password": secret}, headers={"Origin": "file://", "Sec-Fetch-Site": "cross-site"})[0], 403)
@@ -604,7 +607,20 @@ class HubServerTest(unittest.TestCase):
                     self.assertEqual(st_l, 200)
                     self.assertIn("; Secure", l_hdrs.get("Set-Cookie", ""))
                     hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+                    update_url = f"{lbase}/api/hub-update"
+                    self.assertEqual(json_request(open_fn, update_url, headers=hdrs)[1]["currentVersion"], HUB_VERSION)
+                    with patch("hub.updater._latest_release", return_value=("v99.0.0", "99.0.0")), patch.object(lan_srv.hub_updater, "_start_update_service") as start:
+                        self.assertEqual(json_request(open_fn, f"{update_url}/check", {}, headers=hdrs)[1]["status"], "available")
+                        self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
+                        self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0", "url": "other"}, headers=hdrs)[0], 400)
+                        start.assert_not_called()
+                        status, update, _ = json_request(open_fn, f"{update_url}/install", {"version": "99.0.0"}, headers=hdrs)
+                        self.assertEqual((status, update["status"]), (202, "installing"))
+                        start.assert_called_once_with()
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
+                    with _deploy_lock(nas_root):
+                        status, conflict, _ = json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)
+                        self.assertEqual((status, conflict["errorCode"]), (409, "DEPLOY_LOCKED"))
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)[0], 200)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/uninstall", {"id": "devicemanager"}, headers=hdrs)[0], 200)
                     lan_srv.revocation_store.revoke("1.u10001.exp", 1)
