@@ -109,35 +109,9 @@ export default defineConfig({
         }
         versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js"]);
 
-        const dmOutDir = path.resolve(__dirname, "adapters/devicemanager/ui");
-        const dmAssetsDir = path.join(dmOutDir, "assets");
-        fs.mkdirSync(dmAssetsDir, { recursive: true });
-
-        // Build self-contained Device Manager M5b React HyperGlass bundle
-        const dmBundlePath = path.join(dmAssetsDir, "devicemanager.js");
-        buildSync({
-          entryPoints: [path.resolve(__dirname, "frontend/src/devicemanager-main.tsx")],
-          outfile: dmBundlePath,
-          bundle: true,
-          format: "esm",
-          target: ["es2020"],
-          minify: true,
-          jsx: "automatic",
-          define: {
-            "process.env.NODE_ENV": '"production"',
-          },
-          loader: {
-            ".css": "empty",
-          },
-        });
-        stripTrailingWhitespace(dmBundlePath);
-        versionDirectAssets(dmOutDir, ["assets/devicemanager.js"]);
-
-        // Sync shared HyperGlass stylesheet, theme-init, and brand icon into Device Manager static closure
-        syncPluginStaticAssets(hubOutDir, dmOutDir, "devicemanager");
-
-        // Build strictly independent M5c plugin static closures (1 bundle per plugin)
-        const m5cPlugins = [
+        // Each workbench gets the shared HyperGlass styles and its own component CSS.
+        const plugins = [
+          "devicemanager",
           "nvr",
           "dockerctl",
           "pcbackup",
@@ -147,14 +121,15 @@ export default defineConfig({
           "115sync",
           "aliyundrivesync",
         ];
-        for (const pluginId of m5cPlugins) {
+        for (const pluginId of plugins) {
           const uiOutDir = path.resolve(__dirname, "adapters", pluginId, "ui");
           const assetsDir = path.join(uiOutDir, "assets");
           fs.mkdirSync(assetsDir, { recursive: true });
 
           const bundlePath = path.join(assetsDir, `${pluginId}.js`);
           const result = buildSync({
-            entryPoints: [path.resolve(__dirname, "frontend/src/entries", `${pluginId}-main.tsx`)],
+            entryPoints: [path.resolve(__dirname, "frontend/src",
+              pluginId === "devicemanager" ? "devicemanager-main.tsx" : `entries/${pluginId}-main.tsx`)],
             outfile: bundlePath,
             write: false,
             bundle: true,
@@ -178,7 +153,7 @@ export default defineConfig({
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
           const versionedAssets = [`assets/${pluginId}.js`];
-          if (pluginId === "nvr") versionedAssets.push("styles.css");
+          if (pluginId === "nvr" || pluginId === "devicemanager") versionedAssets.push("styles.css");
           versionDirectAssets(uiOutDir, versionedAssets);
         }
       },
