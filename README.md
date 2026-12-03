@@ -6,7 +6,7 @@
 
 ## 功能与内置插件
 
-部署完成后，你可以通过局域网浏览器访问插件中心面板，也可以直接在小米官方客户端里打开「社区插件市场」入口；NAS 重启或固件 OTA 更新后，内置的自愈任务会自动恢复服务和插件界面映射。
+部署完成后，你可以通过局域网浏览器访问面板，也可以在小米官方客户端打开「社区插件市场」。RP05 的普通重启已验证能恢复市场和已装插件，固件 OTA 后的自动恢复仍待实机验证。[固件与客户端实测范围](docs/INSTALL.md#先确认设备和客户端)
 
 目录包含 9 款插件，各自的数据、配置与后端进程彼此独立。
 
@@ -30,55 +30,9 @@
 
 ## 下载、安装与首次设置
 
-### 1. 获取签名安装包
+首次安装请从 **[RP05 首次安装指南](docs/INSTALL.md)** 开始。指南列出已测固件和客户端，带你下载正式附件、核对签名、设置局域网密码，并打开第一个插件。首次遇到浏览器证书提示、市场入口或固定图标未出现时，可直接查看[首次安装常见问题](docs/INSTALL.md#首次安装常见问题)。
 
-- **方式 A：下载正式 Release（公开发布后使用）**
-  从[本项目的 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 下载同一版的 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包内含安装器和签名目录。首次安装前，请当面或通过你已确认属于维护者的独立联系方式取得发行公钥指纹，按[首次安装验签步骤](docs/DEPLOYMENT.md#正式安装包的分发与核对)核对指纹并验证整包签名，然后解包。长期发行身份将在正式发版时确定。
-- **方式 B：从源码本地构建签名目录（公开发布前或自建使用）**
-  在装有 Python 3.12+ 与 `openssl` 的电脑上克隆仓库，安装图标校验依赖 `Pillow`，生成并校验签名目录（签名私钥留在构建机本地安全目录，不要上传到 NAS）。包含 NVR 的默认构建还需要 Git 和精确版本 Go **1.26.2**；也可通过 `--mibee-nvr-bin <path>` 使用按[固定源码构建说明](adapters/nvr/patches/README.md)生成并通过 SHA-256 校验的 Linux ARM64 引擎：
-
-  ```bash
-  python -m pip install Pillow
-  python -X utf8 scripts/build_catalog.py --output artifacts/catalog
-  python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
-  ```
-
-  默认首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建开发私钥，后续构建复用同一把钥匙。终端会打印公钥指纹 `public-key sha256=...`，也可在 `artifacts/catalog/repository-public.sha256` 查看。如果构建机无法联网下载官方 `rclone`，可加 `--rclone-bin <path>` 指定已核对 SHA-256 的 Linux ARM64 可执行文件。NVR 默认编译固定 MiBee 源码与仓内补丁；`NVR_GO_BINARY` 可指定 Go 1.26.2 的路径，官方未修改的 MiBee 发行二进制不符合当前 NVR 包的摘要。
-
-### 2. 上传到 NAS 并执行预检
-
-将验签后解出的部署目录传到 NAS 临时目录（例如 `/tmp/xmhub-deploy`）。自建时，复制同版本的 `hub/`、`scripts/deploy.sh`、`adapters/hub-store/`、`adapters/hub-restore/` 和签名好的 `catalog/`。
-
-通过 `root` SSH 登录 NAS，先查一下自己的机主账号 ID（`/data/plugin/` 下形如 `u10001.list` 的文件名，传入 `u10001` 或 `10001` 均可），再运行只读预检确认路径、磁盘空间和系统工具无异常：
-
-```sh
-ls /data/plugin/u*.list
-cd /tmp/xmhub-deploy
-sh scripts/deploy.sh preflight --user-id u10001
-```
-
-### 3. 首次安装并设置局域网管理密码
-
-按安装包来源选择下面的一条命令。预演时在命令末尾加 `--dry-run`，确认后执行原命令。
-
-```sh
-# 正式 Release 已内置官方公钥指纹时
-sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog
-
-# 从自己构建并上传的目录安装，显式采信其中的 repository-public.pem
-sh scripts/deploy.sh install --user-id u10001 --catalog /tmp/xmhub-deploy/catalog --trust-catalog-key
-```
-
-如需独立核对发行方身份，可使用 `--public-key-sha256 <64位十六进制指纹>` 或 `--trusted-public-key <目录外可信PEM路径>` 指定从可信渠道取得的 DER SHA-256 指纹或公钥。这两种选项均与 `--trust-catalog-key` 互斥。
-
-安装过程中终端会隐藏提示连续输入两次至少 12 个字符的局域网管理密码（无人值守脚本可通过 `--lan-password-stdin` 从标准输入读取），同时将这次校验通过的发行公钥固定为本机信任锚（`/data/plugin/plugin-hub/trusted-repository-public.pem`），用于后续升级和开机恢复验签。安装完成后即可删除 `/tmp/xmhub-deploy`。
-
-### 4. 首次登录、装插件与日常入口
-
-- **局域网浏览器访问**：打开 `https://<NAS-IP>:18443`（首次出现自签名证书警告时确认 IP 正确后放行），输入机主账号 ID（如 `u10001`）和刚才设定的管理密码登录。
-- **小米官方客户端直开**：打开小米智能存储桌面端或手机 App，进入应用列表点击「社区插件市场」，沿用客户端已有登录态无需再输局域网密码。
-- **安装与固定插件**：在插件卡片上点击「安装」；装好后点卡片右上角 `···` 菜单，可选择「固定到原生入口」，把常用插件直接投影到小米客户端桌面或首页。
-- **修改密码与 PC 备份配对**：登录后可随时通过页面右上角菜单「重置密码」更换管理密码；使用「PC 增量备份」时，先在插件工作台点击「生成配对串」，再粘贴到 Windows 便携伴侣端即可连接（详见 [`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)）。
+如需自行构建，请按[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)生成签名目录。PC 增量备份的 Windows 伴侣在装好对应插件后单独配对。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
 
 ## 升级、修复、卸载与排障
 

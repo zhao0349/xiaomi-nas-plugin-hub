@@ -6,7 +6,7 @@
 
 ## 打包与离线构建目录
 
-在开发机或构建机生成签名目录与校验清单时，可通过各自脚本 `--help` 查看全部参数；签名私钥必须留在独立安全位置，严禁带入仓库或 NAS 安装包：
+自建目录时，在装有 Python 3.12 或更高版本与 OpenSSL 的开发机上执行以下命令。签名私钥应保存在仓库、输出目录和 NAS 之外，可用各脚本的 `--help` 查看全部参数。
 
 ```powershell
 # 1. 构建机需安装 Pillow 校验图标尺寸与格式
@@ -35,27 +35,9 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 正式版从[项目 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 按版本分发。首次使用时，向维护者当面索取发行公钥的 64 位小写十六进制指纹，或通过此前已确认属于维护者、独立于该 GitHub 账号的联系方式取得。Release 页面、附件及附件里的校验文件共享同一发布来源。长期发行公钥将在正式发版时选定。
 
-**首次安装者**从同一 Release 下载 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`，放到一个新目录。在可信电脑上进入该目录，用本机的 POSIX shell 和 OpenSSL 运行以下命令。也可以把这三个文件传到 NAS 临时目录，在已有的 SSH 会话里核验。指纹计算对象是公钥的 SubjectPublicKeyInfo DER 编码。
+**首次安装者**请按[首次安装指南](INSTALL.md#1-下载并核对签名)下载同一 Release 的三个附件，用 OpenSSL 核对公钥 DER 指纹和整包签名，再执行预检。指南中的命令可直接在 NAS 的 root SSH 终端运行。若在可信电脑上先完成验签和解包，将解出的完整 `xmhub-deploy` 目录传到 NAS，再从指南第 2 步继续。
 
-```sh
-(
-  set -eu
-  printf '粘贴从独立渠道取得的发行公钥指纹：'
-  IFS= read -r expected
-  openssl pkey -pubin -in repository-public.pem -outform DER -out release-public.der
-  digest=$(openssl dgst -sha256 release-public.der)
-  if [ "${digest##* }" != "$expected" ]; then
-    echo '发行公钥指纹不符，已停止。' >&2
-    exit 1
-  fi
-  openssl dgst -sha256 -verify repository-public.pem \
-    -signature xmhub-bootstrap.tar.gz.sig xmhub-bootstrap.tar.gz
-  mkdir xmhub-deploy
-  tar -xzf xmhub-bootstrap.tar.gz -C xmhub-deploy
-)
-```
-
-外层签名覆盖安装脚本、Hub 运行时和 `catalog/`。验签成功后，在 NAS 上从解出的 `xmhub-deploy` 目录执行下文的预检和首次安装；在电脑上验签的用户先将此目录传到 NAS。安装器会用包内固定的同一公钥指纹复核目录与插件签名，已有安装继续使用设备上已固定的公钥。
+外层签名覆盖安装器、Hub 运行时和 `catalog/`。首次安装时，包内固定的公钥指纹用于复核目录与插件签名。已有安装继续使用设备上固定的公钥。
 
 **维护者**从干净的待发版提交构建完整 `catalog/`，构建时用 `--signing-key` 指定长期 P-256 私钥，并按上文运行正式目录校验。在受控签名环境中使用同一把密钥和同一提交生成安装包：
 
@@ -64,7 +46,7 @@ python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/cat
   --signing-key /path/to/offline/release-key.pem --output artifacts/bootstrap
 ```
 
-使用新的输出目录。将生成的安装包、分离签名和公钥作为同一 Release 的附件发布，将打包命令输出的公钥指纹通过前述独立渠道提供给安装者。开发树中的指纹模板留空，打包时才将所选发行身份固定到安装包内。
+使用新的输出目录。将生成的安装包、分离签名和公钥作为同一 Release 的附件发布，将打包命令输出的公钥指纹通过前述独立渠道提供给安装者。Release 说明中提供接收者可访问的同版[首次安装指南](INSTALL.md)。开发树中的指纹模板留空，打包时才将所选发行身份固定到安装包内。
 
 在同一 Release 下载页免费提供该版本的对应源码，包含用于生成随包前端、插件和 Windows 伴侣的输入文件、锁文件、构建脚本及本地补丁。仓库公开且 Release 标签指向实际发行提交时，可使用该标签的源码归档提供项目部分；仓库仍为私有时，另提供接收者可访问的源码附件。按组件列出上游固定源码、重建和重链接材料的获取位置，发布前从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
@@ -72,7 +54,7 @@ python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/cat
 
 1. 确认操作范围已获机主授权，核对设备型号、固件版本、架构（RP05 为 ARM64/`aarch64`）、SSH、`docker` 与 `/data` 剩余空间。
 2. 只读盘点当前已安装插件、占用端口、Nginx 与 systemd 配置及已有恢复脚本；在本地或私有位置留存配置备份，切勿放入 Git 仓库。
-3. 正式包按[分发与核对步骤](#正式安装包的分发与核对)验签后再执行安装器。自建包从自己的构建机传入。
+3. 正式包按[分发与核对步骤](#正式安装包的分发与核对)验签后再执行安装器。自建时，将同一版本的 `hub/`、`scripts/deploy.sh`、`adapters/hub-store/`、`adapters/hub-restore/` 和已验签的 `catalog/` 按原目录结构传到 NAS 的部署目录。
 
 ## 一键部署、日常维护与卸载
 
