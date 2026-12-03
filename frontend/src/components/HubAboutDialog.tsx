@@ -26,8 +26,8 @@ type Action = 'status' | 'check' | 'install';
 function updateMessage(update: HubUpdate | null): string {
   switch (update?.status) {
     case 'available': return `发现新版本 ${update.latestVersion}`;
-    case 'up_to_date': return '当前已是最新版本';
-    case 'no_release': return update.message || '暂无可安装的发行版本';
+    case 'up_to_date': return '未发现更新';
+    case 'no_release': return '未发现更新。暂无可获取的公开稳定版。';
     case 'installing': return update.message || '正在安装更新，服务重启后会自动连接。';
     case 'succeeded': return `已更新至 ${update.currentVersion}`;
     case 'failed': return update.message || '更新失败，请重新检查。';
@@ -66,7 +66,9 @@ export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, isPreview,
       }
       throw new Error(result?.error || `Hub 请求失败（HTTP ${response.status}）`);
     }
-    setUpdate(result);
+    // A saved release lookup should never offer an install before a fresh check in this dialog.
+    const cachedCheck = action === 'status' && ['available', 'up_to_date', 'no_release'].includes(result.status);
+    setUpdate(cachedCheck ? { currentVersion: result.currentVersion, status: 'idle' } : result);
     setError('');
     setWatching(result.status === 'installing');
     return result as HubUpdate;
@@ -165,7 +167,7 @@ export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, isPreview,
         <div>
           <span className="hub-about-label">Hub 更新</span>
           <div role="status" className={(!watching && error) || update?.status === 'failed' ? 'hub-about-error' : undefined}>
-            {message}
+            {busy !== 'check' && message}
           </div>
           {canInstall && isPreview && <small>请在 NAS 上安装更新</small>}
         </div>
