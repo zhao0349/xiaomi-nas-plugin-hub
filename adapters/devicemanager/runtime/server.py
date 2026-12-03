@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.14"
+PLUGIN_VERSION = "1.0.0-hub.15"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -1408,6 +1408,7 @@ class DeviceMonitorBackend:
             "cpuPercent": snap["cpu"]["percent"],
             "memoryPercent": snap["memory"]["percent"],
             "storagePercent": snap["storage"]["percent"],
+            "storageUsedBytes": snap["storage"]["usedBytes"],
             "maxTempCelsius": snap["sensors"]["summary"]["maxCelsius"],
             "maxFanRpm": max((fan["rpm"] for fan in snap["sensors"]["fans"]), default=None),
             "networkBps": net_total,
@@ -1434,8 +1435,8 @@ class DeviceMonitorBackend:
 
     def get_history(self) -> dict[str, Any]:
         with self._history_lock:
-            # History written before fan telemetry has no RPM reading for that minute.
-            points = [{"maxFanRpm": None, **item} for item in self._history]
+            # Older samples keep their original readings, including unknown byte counts and RPM.
+            points = [{"storageUsedBytes": None, "maxFanRpm": None, **item} for item in self._history]
         return {
             "intervalSec": self.history_interval_sec,
             "maxPoints": self.max_history_points,

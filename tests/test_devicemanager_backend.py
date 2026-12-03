@@ -151,15 +151,18 @@ class DeviceManagerBackendTest(unittest.TestCase):
             clock.advance(60)
             (hw0 / "fan1_input").write_text("0\n", encoding="utf-8")
             (hw0 / "fan2_input").unlink()
+            backend.statvfs_reader = lambda p: (1000 * 1024 * 1024, 400 * 1024 * 1024 + 1024)
             backend.record_history_point(backend.sample_live_snapshot())
 
             # Include a point persisted by an older version alongside the new samples.
             saved = json.loads(backend.history_file.read_text(encoding="utf-8"))
-            legacy = {"at": saved[0]["at"] - 60000, "cpuPercent": 12.5}
+            legacy = {"at": saved[0]["at"] - 60000, "cpuPercent": 12.5, "storagePercent": 60.0}
             backend.history_file.write_text(json.dumps([legacy, *saved]), encoding="utf-8")
             reloaded = dm.DeviceMonitorBackend(state_dir=state_dir, proc_root=proc, sys_root=sys_root, pool_mount=pool, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: "boot-alpha")
             points = reloaded.get_history()["points"]
             self.assertEqual([point["maxFanRpm"] for point in points], [None, None, 1800, 0])
+            self.assertEqual([point["storageUsedBytes"] for point in points],
+                             [None, None, 600 * 1024 * 1024, 600 * 1024 * 1024 - 1024])
             self.assertEqual(points[0]["cpuPercent"], 12.5)
             self.assertEqual(points[2]["cpuPercent"], 25.0)
             self.assertIsNone(dm.read_sensors(root / "empty-sys")["summary"]["maxCelsius"])

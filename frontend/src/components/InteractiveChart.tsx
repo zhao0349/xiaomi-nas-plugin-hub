@@ -3,6 +3,7 @@ import {
   computeChartPopoverLayout,
   deriveChartGeometry,
   findNearestPointByX,
+  formatWallClockTime,
   HISTORY_METRICS,
   mapClientXToChartX,
   reconcileActiveInspectionPoint,
@@ -88,6 +89,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   );
 
   const latestPoint = geometry.latestPoint;
+  const isStorageChange = activeMetric === 'storageUsedBytes';
+  const timeDomain = geometry.timeDomain;
+  const singleTime = timeDomain && timeDomain[0] === timeDomain[1];
 
   const popoverLayout = useMemo(() => {
     if (!activePoint) {
@@ -405,6 +409,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         </div>
       </div>
 
+      {isStorageChange && (
+        <div className="hg-chart-readout-time">
+          以最近 24 小时内首个有效读数{geometry.plottedPoints[0] && `（${geometry.plottedPoints[0].timeLabel}）`}为基准，正值表示占用增加，负值表示空间释放。
+        </div>
+      )}
+
       {/* Recessed Well Canvas Container */}
       <div id="historyChartWrap" ref={wellRef} className="hg-chart-recessed-well">
         {geometry.plottedPoints.length === 0 ? (
@@ -435,26 +445,30 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             </defs>
 
             {/* Horizontal Reference Grid Lines */}
-            {geometry.gridLines.map((line, idx) => (
-              <g key={idx}>
-                <line
-                  x1={geometry.padLeft}
-                  y1={line.y}
-                  x2={geometry.width - geometry.padRight}
-                  y2={line.y}
-                  stroke="var(--border-hairline)"
-                  strokeDasharray={idx === geometry.gridLines.length - 1 ? undefined : '4 4'}
-                />
-                <text
-                  x={geometry.padLeft - 8}
-                  y={line.y + 4}
-                  textAnchor="end"
-                  className="hg-chart-axis-text tabular-nums"
-                >
-                  {line.label}
-                </text>
-              </g>
-            ))}
+            {geometry.gridLines.map((line, idx) => {
+              const zeroLine = isStorageChange && line.value === 0;
+              return (
+                <g key={idx}>
+                  <line
+                    x1={geometry.padLeft}
+                    y1={line.y}
+                    x2={geometry.width - geometry.padRight}
+                    y2={line.y}
+                    stroke={zeroLine ? 'var(--text-muted)' : 'var(--border-hairline)'}
+                    strokeWidth={zeroLine ? 1.5 : 1}
+                    strokeDasharray={zeroLine || idx === geometry.gridLines.length - 1 ? undefined : '4 4'}
+                  />
+                  <text
+                    x={geometry.padLeft - 8}
+                    y={line.y + 4}
+                    textAnchor="end"
+                    className="hg-chart-axis-text tabular-nums"
+                  >
+                    {line.label}
+                  </text>
+                </g>
+              );
+            })}
 
             {/* Area Fill & Primary Metric Curve (Segmented across missing-data gaps) */}
             <path d={geometry.areaPath} fill={`url(#area-${gradientId})`} />
@@ -502,24 +516,24 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             )}
 
             {/* Time Axis Endpoints */}
-            {geometry.plottedPoints.length > 0 && (
+            {timeDomain && (
               <>
                 <text
-                  x={geometry.padLeft}
+                  x={singleTime ? (geometry.padLeft + geometry.width - geometry.padRight) / 2 : geometry.padLeft}
                   y={geometry.height - 8}
-                  textAnchor="start"
+                  textAnchor={singleTime ? 'middle' : 'start'}
                   className="hg-chart-axis-text tabular-nums"
                 >
-                  {geometry.plottedPoints[0].timeLabel}
+                  {formatWallClockTime(timeDomain[0])}
                 </text>
-                {geometry.plottedPoints.length > 1 && (
+                {!singleTime && (
                   <text
                     x={geometry.width - geometry.padRight}
                     y={geometry.height - 8}
                     textAnchor="end"
                     className="hg-chart-axis-text tabular-nums"
                   >
-                    {geometry.plottedPoints[geometry.plottedPoints.length - 1].timeLabel}
+                    {formatWallClockTime(timeDomain[1])}
                   </text>
                 )}
               </>
