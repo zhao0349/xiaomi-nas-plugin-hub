@@ -28,6 +28,7 @@
 }
 .is-nvr-fullscreen video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .nvr-original-stage video::-webkit-media-controls-fullscreen-button { display: none; }
+.nvr-original-stage video::-webkit-media-controls-overlay-play-button { display: none; }
 .is-nvr-fullscreen button {
   position: absolute;
   appearance: none;
@@ -50,16 +51,31 @@
   color: #fff;
   outline: none;
 }
-.nvr-fullscreen-gesture > svg {
+.nvr-inline-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.nvr-stage-play-icon {
+  display: block;
+  color: #fff;
   opacity: 0.7;
   pointer-events: none;
   filter: drop-shadow(0 0 3px rgb(255 255 255 / 85%)) drop-shadow(0 1px 3px rgb(0 0 0 / 80%));
 }
-.nvr-fullscreen-gesture > svg polygon {
+.nvr-stage-play-icon polygon {
   fill-opacity: 1;
   stroke: #000;
   stroke-width: 1px;
   vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 1px #000);
 }
 .nvr-fullscreen-exit {
   right: max(12px, env(safe-area-inset-right));
@@ -70,7 +86,17 @@
   place-items: center;
   color: #fff;
 }
-.nvr-fullscreen-exit svg { filter: drop-shadow(0 1px 2px #000); }
+.nvr-fullscreen-exit svg {
+  grid-area: 1 / 1;
+  z-index: 1;
+  pointer-events: none;
+}
+.nvr-fullscreen-exit .nvr-exit-underlay {
+  z-index: 0;
+  stroke: #111;
+  stroke-width: 4.5;
+  filter: drop-shadow(0 1px 2px #000) drop-shadow(0 0 2px rgb(255 255 255 / 45%));
+}
 .nvr-fullscreen-exit:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
 @media (orientation: portrait) {
   .is-nvr-fullscreen.is-nvr-touch > .nvr-fullscreen-frame {

@@ -9,7 +9,7 @@ import {
 } from '../../lib/nvrState';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrPlaybackVideo } from './NvrPlaybackVideo';
-import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
+import { NvrFullscreenStage, NvrPlayIcon, useNvrFullscreen } from './NvrFullscreenStage';
 import { captureVideoFramePng } from '../../lib/nvrPlayer';
 import { NvrTimelineBar } from './NvrTimelineBar';
 import { deviceDate } from './nvrTimelineWindow';
@@ -202,7 +202,7 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
             onProgress={queue.progress} onEnded={queue.finished} onError={queue.failed} onBlocked={queue.blocked} />)}
           {!fs.fullscreen && (!queue.clips.length || !queue.playing || queue.loading) && <div className="hg-nvr-playback-overlay"
             style={{ position: 'absolute', color: 'white', pointerEvents: 'none' }} aria-hidden="true">
-            {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : demo ? '回看预览' : <HyperGlassIcon name="play" size={38} />}
+            {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : demo ? '回看预览' : <NvrPlayIcon />}
           </div>}
         </NvrFullscreenStage>
         {bounds && !canPlay && <button type="button" className="hg-btn hg-btn-sm" onClick={onOpenRecordings}>

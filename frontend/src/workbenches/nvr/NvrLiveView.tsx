@@ -572,7 +572,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
             </button>
           </div>
 
-          <NvrFullscreenStage controls={fs} paused={paused} onTogglePlayback={togglePlayback}>
+          <NvrFullscreenStage controls={fs} paused={paused} showInlinePlay={userPaused} onTogglePlayback={togglePlayback}>
             {executionMode === 'live' ? (
               <video
                 ref={videoRef}
