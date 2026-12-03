@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>NVR 本地视频标注</title>
+<style>
+:root{color-scheme:dark;--bg:#10151e;--panel:#19212e;--line:#334154;--muted:#b2c0d2;--ink:#f0f5fc;--motion:#f7b95a;--quiet:#59d7bc;--ignore:#a0aabd;--accent:#6be5d0;--error:#ffaaa2}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1440px;margin:auto;padding:26px 28px 50px}header{display:flex;gap:18px;align-items:start;justify-content:space-between;flex-wrap:wrap;margin-bottom:20px}h1{font-size:25px;margin:0 0 5px;letter-spacing:.02em}h2{font-size:17px;margin:0 0 12px}p{margin:6px 0}.muted,.hint{color:var(--muted)}.hint{font-size:13px}.privacy{padding:7px 12px;border:1px solid #3c8177;border-radius:30px;color:var(--accent);font-size:13px;white-space:nowrap}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}.toolbar,.controls,.actions{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.toolbar{justify-content:space-between}.toolbar-left{display:flex;gap:9px;align-items:center;flex-wrap:wrap}button,.file-button{font:inherit;color:var(--ink);background:#263348;border:1px solid #4b5c75;border-radius:8px;padding:7px 12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;line-height:1.5;text-decoration:none}button:hover,.file-button:hover{background:#32445e}button:disabled{opacity:.45;cursor:not-allowed}.primary{background:#247b6c;border-color:#4dbaaa}.primary:hover{background:#2b9583}.danger{color:#ffb3ad}.small{font-size:13px;padding:4px 9px}.hidden{display:none!important}.file-button input{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}.file-button:focus-within,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--accent);outline-offset:3px}input,select,textarea{font:inherit;color:var(--ink);background:#111a27;border:1px solid #4c5d73;border-radius:7px;padding:8px 10px;min-width:0}input[type=number]{font-variant-numeric:tabular-nums}input[type=range]{padding:0;accent-color:var(--accent)}textarea{resize:vertical;min-height:64px}label.field{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--muted)}label.field>*{font-size:14px}.project-id{width:min(300px,100%)}.workspace{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(320px,1fr);gap:18px;align-items:start}.video-stage{aspect-ratio:16/9;position:relative;background:#070b11;border-radius:9px;overflow:hidden;display:grid;place-items:center}.video-stage video{width:100%;height:100%;max-height:62vh;object-fit:contain}.empty-video{position:absolute;text-align:center;color:var(--muted);padding:25px;pointer-events:none}.empty-video strong{display:block;color:var(--ink);font-size:19px;margin-bottom:6px}.controls{margin-top:12px}.time-readout{font-variant-numeric:tabular-nums;color:var(--accent);font-size:16px;min-width:145px}.controls select{padding:5px 8px;font-size:13px}.seek{display:flex;gap:10px;align-items:center;margin-top:10px}.seek input{flex:1;min-width:0}.video-meta{overflow-wrap:anywhere;margin-top:8px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.full{grid-column:1/-1}.stamp{display:flex;gap:6px}.stamp input{width:100%}.stamp button{white-space:nowrap;padding-inline:9px}.editor-head{display:flex;align-items:start;justify-content:space-between;gap:10px}.editor-head h2{margin:0 0 12px}.label-motion{color:var(--motion)}.label-quiet{color:var(--quiet)}.label-ignore{color:var(--ignore)}.status{padding:11px 14px;border-radius:9px;border:1px solid #3c5267;background:#182b3b;margin:12px 0;overflow-wrap:anywhere}.status.error{background:#3c2428;border-color:#96575b;color:#ffd1cc}.status.success{background:#18362f;border-color:#387e6d;color:#bcf7e7}.status:empty{display:none}.saved-state{font-size:13px;color:var(--muted)}.saved-state.dirty{color:var(--motion)}.timeline-heading{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:10px}.legend{display:flex;gap:15px;flex-wrap:wrap;font-size:13px}.legend span:before{content:"";display:inline-block;width:9px;height:9px;margin-right:6px;background:currentColor;border-radius:2px}.legend .unknown{color:#607088}.timeline{height:42px;border:1px solid #596a80;background:repeating-linear-gradient(135deg,#293342,#293342 5px,#232c39 5px,#232c39 10px);border-radius:6px;position:relative;overflow:hidden;cursor:crosshair}.timeline[aria-disabled=true]{opacity:.5;cursor:default}.segment{position:absolute;top:0;height:100%;border:0;border-radius:0;min-width:2px;padding:0;opacity:.88}.segment:hover{opacity:1;filter:brightness(1.15)}.segment.motion{background:var(--motion)}.segment.quiet{background:var(--quiet)}.segment.ignore{background:var(--ignore)}.segment.selected{outline:3px solid white;outline-offset:-3px}.playhead{height:100%;width:2px;position:absolute;top:0;background:white;box-shadow:0 0 3px #000;pointer-events:none;z-index:2}.timeline-scale{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;margin-top:4px}.coverage{font-size:13px;color:var(--muted);margin:7px 0 12px}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:9px}table{border-collapse:collapse;min-width:830px;width:100%;font-size:13px}th,td{padding:10px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{background:#222e40;white-space:nowrap;color:#dce8f7}tr:last-child td{border-bottom:0}tr.active{background:#2a3b51}td.num{font-variant-numeric:tabular-nums;white-space:nowrap}td.note{min-width:160px;max-width:380px;white-space:pre-wrap;overflow-wrap:anywhere}.row-actions{display:flex;gap:5px;white-space:nowrap}.empty-table{text-align:center;padding:25px;color:var(--muted)}details{margin-top:14px;color:var(--muted)}summary{cursor:pointer;color:var(--ink)}code,kbd{background:#101927;border:1px solid #3a4c63;border-radius:4px;padding:1px 5px;font-size:12px}pre{overflow:auto;background:#111a26;padding:12px;border:1px solid var(--line);border-radius:7px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.footer-actions{justify-content:space-between;margin-top:14px}.warning-note{color:#f5ce8e}.shortcuts{margin-top:9px;font-size:12px;color:var(--muted)}.checkbox-row{display:flex;align-items:center;gap:7px}.filename{max-width:100%;overflow-wrap:anywhere}
+@media(max-width:960px){.workspace{grid-template-columns:1fr}.video-stage video{max-height:none}}@media(max-width:560px){main{padding:16px 12px 35px}.panel{padding:14px}.grid{gap:9px}.privacy{white-space:normal}.toolbar-left{width:100%}.project-id{width:100%}.toolbar .actions{margin-top:5px}.controls{gap:6px}.controls button{padding:6px 9px}.time-readout{font-size:14px;min-width:125px}h1{font-size:22px}.legend{gap:10px}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>NVR 本地视频标注</h1><p class="muted">圈出运动、静止和不计分区间，供三档运动检测评估使用。</p></div>
+    <div class="privacy">离线页面 · 视频留在本机 · 无网络请求</div>
+  </header>
+  <section class="panel" aria-label="项目与文件">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <label class="file-button primary">选择本地视频<input id="video-file" type="file" accept="video/*,.mkv,.avi,.mov,.mp4,.m4v,.webm,.ts"></label>
+        <label class="file-button">导入标注 CSV<input id="csv-file" type="file" accept=".csv,text/csv"></label>
+        <button id="new-project" type="button">新建标注</button>
+      </div>
+      <label class="field project-id">视频标识 video_id<input id="video-id" type="text" value="" placeholder="默认使用不含扩展名的文件名" autocomplete="off" spellcheck="false"></label>
+    </div>
+    <div id="status" class="status" role="status" aria-live="polite">先选择视频，或先导入一份已有 CSV。未标注区间不会被视为静止。</div>
+    <div id="invalid-media" class="status error" role="alert"></div>
+    <div id="save-state" class="saved-state">尚未添加标注</div>
+  </section>
+  <div class="workspace">
+    <section class="panel" aria-label="本地视频播放器">
+      <div class="video-stage">
+        <video id="video" controls preload="metadata" playsinline></video>
+        <div id="empty-video" class="empty-video"><strong>在此查看本地录像</strong>文件通过浏览器的本地文件接口打开<br>无需服务器、账号或上传</div>
+      </div>
+      <div class="controls">
+        <button id="play" type="button" disabled>播放</button>
+        <button class="step" data-step="-1" type="button" disabled>−1 s</button>
+        <button class="step" data-step="-0.1" type="button" disabled>−0.1 s</button>
+        <button class="step" data-step="0.1" type="button" disabled>+0.1 s</button>
+        <button class="step" data-step="1" type="button" disabled>+1 s</button>
+        <span id="time" class="time-readout">0.000 / — s</span>
+        <label class="hint">倍速 <select id="speed" aria-label="播放速度"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+      </div>
+      <div class="seek"><input id="seek" type="range" min="0" max="1" step="0.001" value="0" disabled aria-label="跳转到视频时间"></div>
+      <p id="video-meta" class="hint video-meta">所有区间时间均为从视频开头起算的秒数。</p>
+      <p class="shortcuts"><kbd>空格</kbd> 播放 / 暂停　<kbd>I</kbd> 记起点　<kbd>O</kbd> 记终点　<kbd>←</kbd> / <kbd>→</kbd> 跳转 0.1 秒</p>
+      <p class="hint">按钮和方向键按时间跳转，浏览器不保证精确逐帧。需要细边界时可放慢播放并手工输入时间。</p>
+      <details><summary>浏览器无法播放 HEVC / MKV 时</summary>
+        <p>可在本机用 FFmpeg 生成 H.264 标注副本。标注副本只用于查看，评估时仍选择原视频，以保留原始压缩与关键帧信息。</p>
+        <pre>ffmpeg -i "original.mkv" -map 0:v:0 -an -c:v libx264 -crf 18 -preset fast -fps_mode passthrough "annotation-proxy.mp4"</pre>
+        <p class="warning-note">将 video_id 设为原视频标识。对非零起始时间、可变帧率或有时间戳断点的视频，先核对原片与副本的起点、末点和运动事件位置；转换可能改变时间轴，未经核对的副本不能作为精确标注依据。</p>
+      </details>
+    </section>
+    <section class="panel" aria-label="标注编辑器">
+      <div class="editor-head"><h2 id="editor-title">添加区间</h2><button id="cancel-edit" class="small hidden" type="button">退出编辑</button></div>
+      <form id="annotation-form" novalidate>
+        <div class="grid">
+          <label class="field">起点 / 秒<div class="stamp"><input id="start" type="number" min="0" step="0.001" value="0" required><button id="mark-in" class="small" type="button" title="使用播放器当前时间（I）" disabled>记起点</button></div></label>
+          <label class="field">终点 / 秒<div class="stamp"><input id="end" type="number" min="0" step="0.001" value="" required><button id="mark-out" class="small" type="button" title="使用播放器当前时间（O）" disabled>记终点</button></div></label>
+          <label class="field full">区间类型<select id="label"><option value="motion">运动 motion：应当检出的目标运动</option><option value="quiet">静止 quiet：已确认没有目标运动</option><option value="ignore">忽略 ignore：无法判断或不计分</option></select></label>
+          <label class="field">目标宽 / 源画面像素<input id="width" type="number" min="1" step="1" placeholder="可留空，例如 24"></label>
+          <label class="field">目标高 / 源画面像素<input id="height" type="number" min="1" step="1" placeholder="可留空，例如 32"></label>
+          <label class="field">速度 / 源画面像素每秒<input id="target-speed" type="number" min="0" step="any" placeholder="可留空"></label>
+          <label class="field">光照 lighting<input id="lighting" type="text" placeholder="例如稳定、渐变、开灯"></label>
+          <label class="field full">位置 location<input id="location" type="text" placeholder="例如中央、左上钟旁"></label>
+          <label class="field full">备注 notes<textarea id="notes" rows="2" placeholder="可写目标、遮挡、标注不确定性等"></textarea></label>
+        </div>
+        <p class="hint">宽、高描述目标在原始视频中的尺寸，评估缩小到 160 × 120 后的尺寸由工具处理。区间采用 [起点, 终点)，相邻区间可共用边界，区间之间不可重叠。</p>
+        <div class="actions" style="margin-top:12px"><button id="submit-annotation" class="primary" type="submit">添加区间</button><button id="clear-form" type="button">清空表单</button></div>
+      </form>
+    </section>
+  </div>
+  <section class="panel" aria-label="标注时间轴与列表">
+    <div class="timeline-heading"><h2 style="margin:0">标注时间轴</h2><div class="legend"><span class="label-motion">运动</span><span class="label-quiet">静止</span><span class="label-ignore">忽略</span><span class="unknown">未标注</span></div></div>
+    <div id="timeline" class="timeline" tabindex="0" role="slider" aria-label="标注时间轴，左右方向键跳转" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-disabled="true"><div id="playhead" class="playhead" style="left:0"></div></div>
+    <div class="timeline-scale"><span>0 s</span><span id="timeline-end">—</span></div>
+    <p id="coverage" class="coverage">0 个区间。未标注区间不参与误报率与漏检率计算。</p>
+    <div class="table-wrap"><table><thead><tr><th>类型</th><th>起点 / s</th><th>终点 / s</th><th>目标 / px</th><th>速度 / px·s⁻¹</th><th>光照 · 位置</th><th>备注</th><th>操作</th></tr></thead><tbody id="rows"><tr><td colspan="8" class="empty-table">尚无标注。播放视频，在事件前后记下起点和终点。</td></tr></tbody></table></div>
+    <div class="actions footer-actions"><div class="actions"><button id="fill-quiet" type="button" disabled>将未标注区间补为静止…</button><button id="clear-all" class="danger" type="button" disabled>清空全部标注…</button></div><button id="export" class="primary" type="button" disabled>导出标注 CSV</button></div>
+    <details><summary>CSV 格式与计分约定</summary>
+      <p>列顺序固定如下；编码为 UTF-8（带 BOM，便于 Excel 打开）。一个文件对应一个 video_id。CSV 可先导入，再选择同一视频。路径与视频内容不写入 CSV。</p>
+      <pre>video_id,start_s,end_s,label,width_px,height_px,speed_px_s,lighting,location,notes</pre>
+      <p><strong>静止需要明确标注。</strong>未标注与 ignore 均不作为负样本。只有明确核对完剩余画面时，才使用“补为静止”。忽略区间和未标注区间仍保留在视频时间轴上。</p>
+      <p>光照、位置和备注等文本字段如以电子表格公式字符开头，导出时添加前导单引号；再次导入本页时恢复。播放源只保存在本页面内存中，刷新页面后需重新选择。修改标注后请导出 CSV。</p>
+    </details>
+  </section>
+</main>
+<script>
+'use strict';
+(() => {
+  const $ = id => document.getElementById(id);
+  const FIELDS = ['video_id','start_s','end_s','label','width_px','height_px','speed_px_s','lighting','location','notes'];
+  const TEXT_FIELDS = new Set(['video_id','lighting','location','notes']);
+  const LABEL_NAMES = {motion:'运动',quiet:'静止',ignore:'忽略'};
+  const EPS = 1e-7;
+  const video = $('video');
+  let rows = [], nextId = 1, editing = null, dirty = false, mediaURL = null, selectedFile = null, duration = null;
+  let loadingFile = false;
+  const finite = x => typeof x === 'number' && Number.isFinite(x);
+  const round = x => Math.round(x * 1e6) / 1e6;
+  const timeText = x => finite(x) ? x.toFixed(3) : '—';
+  const message = (text, kind='') => { $('status').textContent = text; $('status').className = 'status' + (kind ? ' '+kind : ''); };
+  const idValue = () => $('video-id').value.trim();
+  const sorted = items => [...items].sort((a,b) => a.start_s-b.start_s || a.end_s-b.end_s || a._id-b._id);
+  function markDirty(){ dirty = true; renderSave(); }
+  function renderSave(){
+    $('save-state').textContent = dirty ? '有未导出的修改 · 请导出 CSV 保存' : rows.length ? '当前标注已导入或已生成 CSV 下载' : '尚未添加标注';
+    $('save-state').className = 'saved-state' + (dirty ? ' dirty' : '');
+  }
+  function parseRequiredNumber(value, name){
+    if (String(value).trim() === '') throw new Error(name+'不能为空。');
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) throw new Error(name+'必须是有限的非负数字。');
+    return round(n);
+  }
+  function parseOptionalNumber(value, name, integer=false){
+    if (String(value).trim() === '') return '';
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || (integer && (!Number.isInteger(n) || n < 1))) throw new Error(name+(integer?'必须是正整数。':'必须是有限的非负数字。'));
+    return n;
+  }
+  function normalizedRow(data, rowId){
+    const r = {
+      _id:rowId,
+      start_s:parseRequiredNumber(data.start_s,'起点'),
+      end_s:parseRequiredNumber(data.end_s,'终点'),
+      label:String(data.label),
+      width_px:parseOptionalNumber(data.width_px??'','目标宽',true),
+      height_px:parseOptionalNumber(data.height_px??'','目标高',true),
+      speed_px_s:parseOptionalNumber(data.speed_px_s??'','目标速度'),
+      lighting:String(data.lighting??''), location:String(data.location??''), notes:String(data.notes??'')
+    };
+    if (!(r.end_s > r.start_s)) throw new Error('终点必须大于起点。');
+    if (!Object.hasOwn(LABEL_NAMES,r.label)) throw new Error('label 必须是 motion、quiet 或 ignore。');
+    return r;
+  }
+  function validateRows(items, limit=duration){
+    const list = sorted(items);
+    for (let i=0;i<list.length;i++){
+      const row = list[i];
+      if (finite(limit) && row.end_s > limit + EPS) throw new Error('区间 '+timeText(row.start_s)+'–'+timeText(row.end_s)+' s 超出视频时长 '+timeText(limit)+' s。');
+      if (i && row.start_s < list[i-1].end_s - EPS) throw new Error('区间 '+timeText(list[i-1].start_s)+'–'+timeText(list[i-1].end_s)+' s 与 '+timeText(row.start_s)+'–'+timeText(row.end_s)+' s 重叠，请先拆分。');
+    }
+    return list;
+  }
+  function validProject(){
+    try { if (!idValue()) throw new Error('请填写 video_id。'); if (/[\\/\r\n]/.test(idValue())) throw new Error('video_id 不能含路径分隔符或换行。'); validateRows(rows); return true; }
+    catch { return false; }
+  }
+  function updateMediaValidation(){
+    try { validateRows(rows); $('invalid-media').textContent=''; }
+    catch(error){ $('invalid-media').textContent=error.message+' 已保留标注，请修正区间或选择匹配的视频。'; }
+  }
+  function mediaReady(){ return finite(duration) && duration > 0 && !!mediaURL; }
+  function updateControls(){
+    const ready = mediaReady();
+    for (const el of [$('play'),$('mark-in'),$('mark-out'),$('seek'),...document.querySelectorAll('.step')]) el.disabled=!ready;
+    $('fill-quiet').disabled=!ready;
+    $('clear-all').disabled=!rows.length;
+    $('export').disabled=!rows.length || !validProject();
+    $('timeline').setAttribute('aria-disabled',String(!ready));
+  }
+  function updateTime(){
+    const now = video.currentTime || 0;
+    $('time').textContent=timeText(now)+' / '+timeText(duration)+' s';
+    $('seek').value=String(now);
+    $('playhead').style.left=(finite(duration)&&duration>0?Math.min(100,now/duration*100):0)+'%';
+    $('timeline').setAttribute('aria-valuenow',String(round(now)));
+    $('timeline').setAttribute('aria-valuetext',timeText(now)+' 秒');
+  }
+  function renderTimeline(){
+    $('timeline').querySelectorAll('.segment').forEach(x=>x.remove());
+    const length=finite(duration)?duration:Math.max(0,...rows.map(x=>x.end_s));
+    $('timeline-end').textContent=length>0?timeText(length)+' s':'—';
+    $('timeline').setAttribute('aria-valuemax',String(length));
+    if(length>0) for(const row of sorted(rows)){
+      const btn=document.createElement('button'); btn.type='button'; btn.className='segment '+row.label+(editing===row._id?' selected':'');
+      btn.style.left=Math.max(0,row.start_s/length*100)+'%'; btn.style.width=Math.max(0,Math.min(length,row.end_s)-row.start_s)/length*100+'%';
+      btn.title=LABEL_NAMES[row.label]+' '+timeText(row.start_s)+'–'+timeText(row.end_s)+' s'; btn.setAttribute('aria-label',btn.title+'，编辑');
+      btn.addEventListener('click',event=>{event.stopPropagation();editRow(row._id);});
+      $('timeline').insertBefore(btn,$('playhead'));
+    }
+    const totals={motion:0,quiet:0,ignore:0};
+    rows.forEach(r=>totals[r.label]+=r.end_s-r.start_s);
+    const labelled=totals.motion+totals.quiet+totals.ignore;
+    $('coverage').textContent=rows.length+' 个区间 · 运动 '+timeText(totals.motion)+' s · 静止 '+timeText(totals.quiet)+' s · 忽略 '+timeText(totals.ignore)+' s'+(finite(duration)?' · 未标注 '+timeText(Math.max(0,duration-labelled))+' s':' · 视频未载入，暂无法计算未标注时长')+'。未标注与忽略区间不计分。';
+    updateTime();
+  }
+  function renderRows(){
+    $('rows').replaceChildren();
+    if(!rows.length){ const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=8;td.className='empty-table';td.textContent='尚无标注。播放视频，在事件前后记下起点和终点。';tr.append(td);$('rows').append(tr); }
+    for(const row of sorted(rows)){
+      const tr=document.createElement('tr'); if(editing===row._id) tr.className='active';
+      const data=[LABEL_NAMES[row.label],timeText(row.start_s),timeText(row.end_s),row.width_px!==''||row.height_px!==''?(row.width_px||'—')+' × '+(row.height_px||'—'):'—',row.speed_px_s===''?'—':String(row.speed_px_s),[row.lighting,row.location].filter(Boolean).join(' · ')||'—',row.notes||'—'];
+      data.forEach((value,index)=>{const td=document.createElement('td');td.textContent=value;if(index===0)td.className='label-'+row.label;if(index>0&&index<5)td.className='num';if(index===6)td.className='note';tr.append(td);});
+      const actions=document.createElement('td'),wrap=document.createElement('div');wrap.className='row-actions';
+      const edit=document.createElement('button');edit.type='button';edit.className='small';edit.textContent='编辑';edit.setAttribute('aria-label','编辑 '+timeText(row.start_s)+' 秒区间');edit.addEventListener('click',()=>editRow(row._id));
+      const del=document.createElement('button');del.type='button';del.className='small danger';del.textContent='删除';del.setAttribute('aria-label','删除 '+timeText(row.start_s)+' 秒区间');del.addEventListener('click',()=>{rows=rows.filter(r=>r._id!==row._id);if(editing===row._id)clearForm();markDirty();render();message('已删除该区间。请导出 CSV 保存修改。');});
+      wrap.append(edit,del);actions.append(wrap);tr.append(actions);$('rows').append(tr);
+    }
+  }
+  function render(){updateMediaValidation();renderRows();renderTimeline();renderSave();updateControls();}
+  function clearForm(){
+    editing=null; $('start').value='0';$('end').value='';$('label').value='motion';
+    for(const name of ['width','height','target-speed','lighting','location','notes'])$(name).value='';
+    $('editor-title').textContent='添加区间';$('submit-annotation').textContent='添加区间';$('cancel-edit').classList.add('hidden');
+  }
+  function editRow(rowId){
+    const row=rows.find(r=>r._id===rowId);if(!row)return;
+    editing=rowId;
+    for(const [id,key] of [['start','start_s'],['end','end_s'],['label','label'],['width','width_px'],['height','height_px'],['target-speed','speed_px_s'],['lighting','lighting'],['location','location'],['notes','notes']])$(id).value=String(row[key]);
+    $('editor-title').textContent='编辑区间';$('submit-annotation').textContent='保存修改';$('cancel-edit').classList.remove('hidden');
+    if(mediaReady())seekTo(row.start_s);
+    render();
+  }
+  function seekTo(at){if(mediaReady())video.currentTime=Math.max(0,Math.min(duration,at));updateTime();}
+  async function togglePlay(){
+    if(!mediaReady())return;
+    if(video.paused){try{await video.play();}catch(error){message('无法播放该视频：'+error.message+'。可展开播放器下方的转码说明。','error');}}
+    else video.pause();
+  }
+  function mark(which){if(!mediaReady())return;$(which).value=String(round(video.currentTime));message('已记录'+(which==='start'?'起点':'终点')+' '+timeText(video.currentTime)+' s；选择类型后添加区间。');}
+  $('annotation-form').addEventListener('submit',event=>{
+    event.preventDefault();
+    try{
+      if(!idValue())throw new Error('请先填写视频标识 video_id，或选择视频。');
+      if(/[\\/\r\n]/.test(idValue()))throw new Error('video_id 不能含路径分隔符或换行。');
+      const row=normalizedRow({start_s:$('start').value,end_s:$('end').value,label:$('label').value,width_px:$('width').value,height_px:$('height').value,speed_px_s:$('target-speed').value,lighting:$('lighting').value,location:$('location').value,notes:$('notes').value},editing??nextId);
+      const candidate=rows.filter(r=>r._id!==editing);candidate.push(row);validateRows(candidate);
+      const wasEditing=editing!==null;rows=candidate;if(!wasEditing)nextId++;
+      clearForm();$('start').value=String(row.end_s);markDirty();render();message(wasEditing?'区间修改已保存到页面，请导出 CSV。':'区间已添加。下一段起点已接到本段终点。','success');
+    }catch(error){message(error.message,'error');}
+  });
+  $('clear-form').addEventListener('click',()=>{clearForm();render();});
+  $('cancel-edit').addEventListener('click',()=>{clearForm();render();});
+  $('video-id').addEventListener('input',()=>{markDirty();updateControls();});
+  $('play').addEventListener('click',togglePlay);
+  $('speed').addEventListener('change',()=>{video.playbackRate=Number($('speed').value);});
+  $('seek').addEventListener('input',()=>seekTo(Number($('seek').value)));
+  document.querySelectorAll('.step').forEach(btn=>btn.addEventListener('click',()=>{video.pause();seekTo(video.currentTime+Number(btn.dataset.step));}));
+  $('mark-in').addEventListener('click',()=>mark('start'));
+  $('mark-out').addEventListener('click',()=>mark('end'));
+  $('timeline').addEventListener('click',event=>{if(!mediaReady())return;const rect=$('timeline').getBoundingClientRect();seekTo((event.clientX-rect.left)/rect.width*duration);});
+  video.addEventListener('timeupdate',updateTime);
+  video.addEventListener('seeked',updateTime);
+  video.addEventListener('play',()=>{$('play').textContent='暂停';});
+  video.addEventListener('pause',()=>{$('play').textContent='播放';});
+  video.addEventListener('loadedmetadata',()=>{
+    loadingFile=false;
+    if(!Number.isFinite(video.duration)||video.duration<=0){duration=null;message('浏览器无法取得有效视频时长。请换用本地标注副本，或用已知时间手工标注。','error');render();return;}
+    duration=round(video.duration);$('seek').max=String(duration);video.playbackRate=Number($('speed').value);
+    $('video-meta').textContent=(selectedFile?.name||'本地视频')+' · '+video.videoWidth+' × '+video.videoHeight+' · '+timeText(duration)+' s';
+    $('empty-video').classList.add('hidden');render();
+    message('视频已在本机打开。标注时间从视频开头起算；未标注画面不会被自动判为静止。','success');
+  });
+  video.addEventListener('error',()=>{
+    if(!mediaURL)return;loadingFile=false;duration=null;updateControls();
+    message('浏览器无法解码所选视频（常见于 HEVC 或部分容器）。标注已保留；可用播放器下方的 FFmpeg 命令在本机制作标注副本。','error');
+  });
+  function releaseVideo(){
+    video.pause();video.removeAttribute('src');video.load();
+    if(mediaURL)URL.revokeObjectURL(mediaURL);
+    mediaURL=null;selectedFile=null;duration=null;loadingFile=false;
+    $('video-file').value='';$('video-meta').textContent='所有区间时间均为从视频开头起算的秒数。';$('empty-video').classList.remove('hidden');$('seek').value='0';$('play').textContent='播放';
+  }
+  $('video-file').addEventListener('change',event=>{
+    const file=event.target.files?.[0];if(!file)return;
+    const replacing=!!selectedFile;
+    if(replacing&&rows.length&&!confirm('切换到另一视频将清空当前标注。请先导出 CSV。确定切换并清空吗？')){event.target.value='';return;}
+    if(replacing){rows=[];nextId=1;editing=null;dirty=false;clearForm();$('video-id').value='';}
+    releaseVideo();selectedFile=file;mediaURL=URL.createObjectURL(file);loadingFile=true;
+    if(!idValue())$('video-id').value=file.name.replace(/\.[^.]+$/,'');
+    video.src=mediaURL;video.load();render();message(rows.length?'已保留导入的标注，正在读取视频；请确认它与 video_id 对应。':'正在本机读取视频元数据…');
+  });
+  $('new-project').addEventListener('click',()=>{
+    if((rows.length||dirty)&&!confirm('新建标注会清空当前视频与标注。请先导出 CSV。确定继续吗？'))return;
+    releaseVideo();rows=[];nextId=1;editing=null;dirty=false;$('video-id').value='';clearForm();render();message('已新建空白标注，请选择视频或导入 CSV。');
+  });
+  $('clear-all').addEventListener('click',()=>{
+    if(!rows.length||!confirm('确定清空全部 '+rows.length+' 个标注区间吗？原视频不会改变。'))return;
+    rows=[];clearForm();markDirty();render();message('全部区间已清空，视频保留。');
+  });
+  $('fill-quiet').addEventListener('click',()=>{
+    if(!mediaReady())return;
+    try{
+      validateRows(rows);
+      if(!idValue())throw new Error('请先填写 video_id。');
+      const gaps=[];let cursor=0;
+      for(const row of sorted(rows)){if(row.start_s>cursor+EPS)gaps.push([cursor,row.start_s]);cursor=row.end_s;}
+      if(duration>cursor+EPS)gaps.push([cursor,round(duration)]);
+      const nonempty=gaps.filter(([start,end])=>end>start);
+      if(!nonempty.length){message('已无未标注区间。');return;}
+      if(!confirm('仅在已经查看并确认剩余画面没有目标运动时使用。将把 '+nonempty.length+' 段未标注区间全部标为 quiet（静止），已有 motion / ignore 不变。确定吗？'))return;
+      for(const [start,end] of nonempty)rows.push(normalizedRow({start_s:start,end_s:end,label:'quiet',notes:'人工确认未标注区间后补为静止'},nextId++));
+      markDirty();render();message('已明确补充静止标注。请复核各段并导出 CSV。','success');
+    }catch(error){message(error.message,'error');}
+  });
+  function parseCSV(text){
+    text=text.replace(/^\uFEFF/,'');
+    const records=[];let row=[],field='',inQuotes=false,afterQuote=false;
+    for(let i=0;i<text.length;i++){
+      const c=text[i];
+      if(inQuotes){if(c==='"'){if(text[i+1]==='"'){field+='"';i++;}else{inQuotes=false;afterQuote=true;}}else field+=c;continue;}
+      if(afterQuote&&c!==','&&c!=='\r'&&c!=='\n')throw new Error('CSV 引号结束后含非法字符。');
+      if(c==='"'){if(field||afterQuote)throw new Error('CSV 引号位置不合法。');inQuotes=true;continue;}
+      if(c===','){row.push(field);field='';afterQuote=false;continue;}
+      if(c==='\n'||c==='\r'){if(c==='\r'&&text[i+1]==='\n')i++;row.push(field);if(row.some(x=>x!==''))records.push(row);row=[];field='';afterQuote=false;continue;}
+      field+=c;
+    }
+    if(inQuotes)throw new Error('CSV 存在未闭合的引号。');
+    if(field!==''||row.length||afterQuote){row.push(field);if(row.some(x=>x!==''))records.push(row);}
+    return records;
+  }
+  const formulaLike=value=>/^[\s]*[=+\-@]/.test(value)||/^[\t\r]/.test(value);
+  const protectText=value=>formulaLike(value)?"'"+value:value;
+  const restoreText=value=>value.startsWith("'")&&formulaLike(value.slice(1))?value.slice(1):value;
+  const csvCell=value=>'"'+String(value).replaceAll('"','""')+'"';
+  function exportCSV(){
+    if(!rows.length)throw new Error('请先添加至少一个标注区间。');
+    if(!idValue())throw new Error('请填写 video_id。');
+    if(/[\\/\r\n]/.test(idValue()))throw new Error('video_id 不能含路径分隔符或换行。');
+    validateRows(rows);
+    const body=[FIELDS.join(',')];
+    for(const row of sorted(rows))body.push(FIELDS.map(key=>{let val=key==='video_id'?idValue():row[key];if(TEXT_FIELDS.has(key))val=protectText(String(val));return csvCell(val);}).join(','));
+    return '\uFEFF'+body.join('\r\n')+'\r\n';
+  }
+  $('export').addEventListener('click',()=>{
+    try{
+      const csv=exportCSV(),url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
+      const a=document.createElement('a');a.href=url;a.download=(idValue().replace(/[<>:"/\\|?*\x00-\x1F]/g,'_').slice(0,100)||'annotations')+'.annotations.csv';document.body.append(a);a.click();a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),30000);dirty=false;renderSave();message('已生成 '+rows.length+' 个区间的 CSV 下载。请保留此文件，刷新页面后可再次导入。','success');
+    }catch(error){message(error.message,'error');}
+  });
+  $('csv-file').addEventListener('change',async event=>{
+    const file=event.target.files?.[0];if(!file)return;
+    try{
+      if(file.size>10*1024*1024)throw new Error('CSV 大于 10 MiB，请先按单个视频筛选标注。');
+      const records=parseCSV(await file.text());
+      if(!records.length)throw new Error('CSV 为空。');
+      const header=records.shift();
+      if(header.length!==FIELDS.length||header.some((name,i)=>name!==FIELDS[i]))throw new Error('CSV 列名或顺序不匹配，请使用本页列出的 10 列格式。');
+      if(!records.length)throw new Error('CSV 只有表头，没有标注区间。');
+      const ids=new Set();const imported=[];let counter=1;
+      for(const [index,cells] of records.entries()){
+        if(cells.length!==FIELDS.length)throw new Error('CSV 第 '+(index+2)+' 条记录列数不正确。');
+        const data={};FIELDS.forEach((key,i)=>data[key]=TEXT_FIELDS.has(key)?restoreText(cells[i]):cells[i]);
+        const id=data.video_id.trim();if(!id||/[\\/\r\n]/.test(id))throw new Error('CSV 第 '+(index+2)+' 条记录的 video_id 为空或包含路径。');ids.add(id);
+        try{imported.push(normalizedRow(data,counter++));}catch(error){throw new Error('CSV 第 '+(index+2)+' 条记录：'+error.message);}
+      }
+      if(ids.size!==1)throw new Error('本页一次标注一个视频。此 CSV 包含多个 video_id，请先按视频拆分后导入。');
+      validateRows(imported,null);
+      if(rows.length&&!confirm('导入将替换当前 '+rows.length+' 个标注区间。请先导出尚未保存的修改。确定导入吗？'))return;
+      rows=imported;nextId=counter;$('video-id').value=[...ids][0];dirty=false;clearForm();render();
+      message('已导入 '+rows.length+' 个区间'+(mediaURL?'，请确认当前视频与 video_id 对应。':'。现在可选择同一视频；标注将保留。'),'success');
+    }catch(error){message(error.message,'error');}
+    finally{event.target.value='';}
+  });
+  document.addEventListener('keydown',event=>{
+    const target=event.target;
+    if(event.ctrlKey||event.metaKey||event.altKey||target.closest('input,textarea,select,button,label')||target.isContentEditable)return;
+    if(event.code==='Space'){event.preventDefault();togglePlay();}
+    else if(event.code==='KeyI'){event.preventDefault();mark('start');}
+    else if(event.code==='KeyO'){event.preventDefault();mark('end');}
+    else if(event.code==='ArrowLeft'||event.code==='ArrowRight'){event.preventDefault();video.pause();seekTo(video.currentTime+(event.code==='ArrowRight'?0.1:-0.1));}
+  });
+  window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
+  window.addEventListener('pagehide',()=>{if(mediaURL)URL.revokeObjectURL(mediaURL);});
+  render();
+})();
+</script>
+</body>
+</html>

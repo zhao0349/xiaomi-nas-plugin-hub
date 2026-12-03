@@ -1,0 +1,2 @@
+# Preserve the published ViBe files verbatim, including their original spacing.
+vibe/* text eol=lf whitespace=-blank-at-eol,-blank-at-eof

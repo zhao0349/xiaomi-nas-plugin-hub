@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "releaseAssets": {
     "mibeeNvr": {
-      "version": "v0.15.0-hub.7",
+      "version": "v0.15.0-hub.9",
       "source": "https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf",
       "binaryPin": "adapters/nvr/spec.json#mibeeNvrBinary",
       "license": "AGPL-3.0-only with upstream pkg/ linking exception",
