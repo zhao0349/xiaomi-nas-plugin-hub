@@ -10,33 +10,33 @@ Windows PowerShell 可以使用加入 PATH 的 MinGW-w64 GCC、Clang 或 TinyCC�
 
 ```powershell
 python build_vibe.py
-python make_example.py --out build/example
-python evaluate.py --video build/example/motion.mp4 --annotations build/example/annotations.csv --out build/motion-report
-python evaluate.py --video build/example/quiet.mp4 --annotations build/example/annotations.csv --out build/quiet-report
+python make_example.py --out artifacts/example
+python evaluate.py --video artifacts/example/motion.mp4 --annotations artifacts/example/annotations.csv --out artifacts/motion-report
+python evaluate.py --video artifacts/example/quiet.mp4 --annotations artifacts/example/annotations.csv --out artifacts/quiet-report
 ```
 
 Linux 使用系统 C 编译器。示例还需要 FFmpeg 的 libx264 编码器。
 
 ```sh
 python3 build_vibe.py
-python3 make_example.py --out build/example
-python3 evaluate.py --video build/example/motion.mp4 --annotations build/example/annotations.csv --out build/motion-report
-python3 evaluate.py --video build/example/quiet.mp4 --annotations build/example/annotations.csv --out build/quiet-report
+python3 make_example.py --out artifacts/example
+python3 evaluate.py --video artifacts/example/motion.mp4 --annotations artifacts/example/annotations.csv --out artifacts/motion-report
+python3 evaluate.py --video artifacts/example/quiet.mp4 --annotations artifacts/example/annotations.csv --out artifacts/quiet-report
 ```
 
-`build_vibe.py --cc <编译器路径>` 可指定编译器。默认产物是 Windows 的 `build/nvr-vibe.dll` 或 Linux 的 `build/libnvr-vibe.so`。如通过 `--out` 自定义库路径，在评测时使用 `--vibe-library <路径>`。每次评测指定新的报告目录，以便比较结果。
+`build_vibe.py --cc <编译器路径>` 可指定编译器。默认产物是 Windows 的 `artifacts/nvr-vibe.dll` 或 Linux 的 `artifacts/libnvr-vibe.so`。如通过 `--out` 自定义库路径，在评测时使用 `--vibe-library <路径>`。每次评测指定新的报告目录，以便比较结果。
 
 ### 加入当前 Hub 检测器
 
 有 Go 和 Git 时，可从本仓库补丁与固定版本的 MiBee 源码构建开发机检测器。实际生产代码取自当前检出版本。Windows 示例：
 
 ```powershell
-python hub/build.py --out build/hub.exe
-python evaluate.py --detector build/hub.exe --level high --video build/example/motion.mp4 --annotations build/example/annotations.csv --out build/compare-motion
-python evaluate.py --detector build/hub.exe --level high --video build/example/quiet.mp4 --annotations build/example/annotations.csv --out build/compare-quiet
+python hub/build.py --out artifacts/hub.exe
+python evaluate.py --detector artifacts/hub.exe --level high --video artifacts/example/motion.mp4 --annotations artifacts/example/annotations.csv --out artifacts/compare-motion
+python evaluate.py --detector artifacts/hub.exe --level high --video artifacts/example/quiet.mp4 --annotations artifacts/example/annotations.csv --out artifacts/compare-quiet
 ```
 
-Linux 使用 `python3` 和 `build/hub`。构建 Hub 时默认从上游获取锁定提交；已有包含该 Git 对象的本地检出时，可加 `--source-dir <MiBee源码仓库>` 离线构建。为比较自适应检测与原有相邻帧判据，可再用 `hub/build.py --pair-only --out <另一可执行文件>` 构建基线，配合同一段视频、标签和档位重跑。
+Linux 使用 `python3` 和 `artifacts/hub`。构建 Hub 时默认从上游获取锁定提交；已有包含该 Git 对象的本地检出时，可加 `--source-dir <MiBee源码仓库>` 离线构建。为比较自适应检测与原有相邻帧判据，可再用 `hub/build.py --pair-only --out <另一可执行文件>` 构建基线，配合同一段视频、标签和档位重跑。
 
 ### 评测自己的录像
 
@@ -52,7 +52,7 @@ door,14.8,30,quiet
 默认按文件名去扩展名选择 `video_id`，同一 CSV 可包含多条视频。标注以浏览器播放时间为准。使用原视频与原标注，例如：
 
 ```sh
-python3 evaluate.py --video door.mp4 --annotations door.csv --detector build/hub --level high --out build/door-report
+python3 evaluate.py --video door.mp4 --annotations door.csv --detector artifacts/hub --level high --out artifacts/door-report
 ```
 
 每段视频从空模型开始，首个有效采样用于初始化。如果要评估学习后的表现，在同一段连续录像开头保留预热画面并标记为 `ignore`。所有有效帧都会送给检测器，忽略和未标注区间只影响计分。评测固定机位长时间使用效果时，保留源视频的时间顺序。

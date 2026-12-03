@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-from build_vibe import LIB_NAME, ROOT
+from build_vibe import DEFAULT_LIBRARY
 
 
 PIXELS = 160 * 120
@@ -275,7 +275,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--video-id", help="CSV identifier (default: filename stem)")
     parser.add_argument("--detector", help="Optional local Hub JSONL detector executable")
-    parser.add_argument("--vibe-library", type=Path, default=ROOT/"build"/LIB_NAME)
+    parser.add_argument("--vibe-library", type=Path, default=DEFAULT_LIBRARY)
     parser.add_argument("--level", choices=LEVELS, default="high")
     parser.add_argument("--threshold", type=int, default=10, help="ViBe pixel matching distance")
     parser.add_argument("--update-factor", type=int, default=8, help="ViBe update subsampling factor")
