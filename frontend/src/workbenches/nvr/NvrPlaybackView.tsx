@@ -193,7 +193,7 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
   return (
     <div className="hg-nvr-playback-main">
       <div className="hg-dm-panel hg-nvr-stage-card">
-        <NvrFullscreenStage controls={fs} paused={!queue.playing || !queue.clips.length} onTogglePlayback={toggle}
+        <NvrFullscreenStage controls={fs} paused={!queue.playing} onTogglePlayback={toggle}
           role="button" aria-label={queue.playing ? '暂停回看' : '播放录像'}
           aria-pressed={queue.playing} tabIndex={canPlay ? 0 : -1} data-testid="nvr-playback-stage"
           onClick={toggle} onKeyDown={e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } }}>
