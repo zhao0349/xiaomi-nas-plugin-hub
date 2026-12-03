@@ -142,12 +142,6 @@ export const PluginCard: React.FC<PluginCardProps> = ({
             <span>{pkg.categoryLabel || pkg.category}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">ID {pkg.id}</span>
-            {pkg.channel === 'candidate' && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="hg-candidate-text">候选通道</span>
-              </>
-            )}
           </div>
 
           <p className="hg-plugin-summary">{pkg.summary}</p>

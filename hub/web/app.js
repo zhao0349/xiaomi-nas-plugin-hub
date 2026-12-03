@@ -716,12 +716,6 @@ function createPluginCard(pkg) {
   stateBadge.textContent = pkg.statusLabel || pkg.status;
 
   titleRow.append(title, catBadge, stateBadge);
-  if (pkg.channel === 'candidate') {
-    const chBadge = document.createElement('span');
-    chBadge.className = 'badge badge-warn';
-    chBadge.textContent = '候选通道';
-    titleRow.append(chBadge);
-  }
 
   const summary = document.createElement('p');
   summary.className = 'plugin-summary';
