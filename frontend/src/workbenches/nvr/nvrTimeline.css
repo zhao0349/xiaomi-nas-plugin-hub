@@ -50,7 +50,17 @@
   color: #fff;
   outline: none;
 }
-.nvr-fullscreen-gesture > svg { opacity: 0.5; pointer-events: none; }
+.nvr-fullscreen-gesture > svg {
+  opacity: 0.7;
+  pointer-events: none;
+  filter: drop-shadow(0 0 3px rgb(255 255 255 / 85%)) drop-shadow(0 1px 3px rgb(0 0 0 / 80%));
+}
+.nvr-fullscreen-gesture > svg polygon {
+  fill-opacity: 1;
+  stroke: #000;
+  stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+}
 .nvr-fullscreen-exit {
   right: max(12px, env(safe-area-inset-right));
   bottom: max(12px, env(safe-area-inset-bottom));
