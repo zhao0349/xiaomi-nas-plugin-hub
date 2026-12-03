@@ -251,6 +251,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
             onChange={id => { setCamera(id); setSelected(null); setPlayError(''); setPage(1); }} />
         ) : <span className="hg-field-hint">{cameras[0]?.name ?? '暂无摄像机'}</span>}</div>
       <NvrFullscreenStage controls={fs} className="nvr-original-stage" paused={originalPaused || !!playError}
+        showInlinePlay={!!selected && executionMode !== 'demo' && !playError}
         onTogglePlayback={toggleOriginalPlayback}>
         {selected && executionMode !== 'demo' ? <video ref={video} controls={!fs.fullscreen} controlsList="nofullscreen"
           playsInline preload="metadata" aria-label="录像原片"

@@ -77,11 +77,16 @@ export function useNvrFullscreen() {
 type StageProps = HTMLAttributes<HTMLDivElement> & {
   controls: ReturnType<typeof useNvrFullscreen>;
   paused: boolean;
+  showInlinePlay?: boolean;
   onTogglePlayback: () => void;
   children: ReactNode;
 };
 
-export function NvrFullscreenStage({ controls, paused, onTogglePlayback, children, className = '',
+export function NvrPlayIcon() {
+  return <HyperGlassIcon name="play" size={64} className="nvr-stage-play-icon" />;
+}
+
+export function NvrFullscreenStage({ controls, paused, showInlinePlay, onTogglePlayback, children, className = '',
   ...inlineProps }: StageProps) {
   const { stageRef, fullscreen, toggleFullscreen, touch } = controls;
   const gesture = useRef<HTMLButtonElement>(null);
@@ -95,14 +100,21 @@ export function NvrFullscreenStage({ controls, paused, onTogglePlayback, childre
     className={`hg-nvr-stage-box ${className}${fullscreen ? ' is-nvr-fullscreen' : ''}${touch ? ' is-nvr-touch' : ''}`}>
     <div className="nvr-fullscreen-frame">
       {children}
-      {fullscreen && <>
+      {fullscreen ? <>
         <button type="button" className="nvr-fullscreen-gesture" aria-label={paused ? '播放' : '暂停'}
           ref={gesture} onClick={onTogglePlayback}>
-          {paused && <HyperGlassIcon name="play" size={64} />}
+          {paused && <NvrPlayIcon />}
         </button>
         {paused && <button type="button" className="nvr-fullscreen-exit" aria-label="退出全屏"
-          onClick={() => void toggleFullscreen()}><HyperGlassIcon name="fullscreen-exit" size={28} /></button>}
-      </>}
+          onClick={() => void toggleFullscreen()}>
+          <HyperGlassIcon name="fullscreen-exit" size={28} className="nvr-exit-underlay" />
+          <HyperGlassIcon name="fullscreen-exit" size={28} />
+        </button>}
+      </> : paused && showInlinePlay && (
+        <button type="button" className="nvr-inline-play" aria-label="播放" onClick={onTogglePlayback}>
+          <NvrPlayIcon />
+        </button>
+      )}
     </div>
   </div>;
 }
