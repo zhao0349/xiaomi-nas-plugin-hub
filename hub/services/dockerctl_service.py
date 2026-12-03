@@ -3926,9 +3926,10 @@ class DockerCtlBackend:
         target: str,
         wait_timeout_sec: float | None,
         runner_fn: Callable[[str], dict[str, Any]],
-        on_finally: Callable[[], None] | None = None,
+        release_slot: Callable[[], None],
     ) -> tuple[int, dict[str, Any]]:
-        worker_started = False
+        op_id = None
+        th = None
         try:
             op_id, done_ev = self._create_operation(kind=kind, target=target)
             sync_result_box: list[dict[str, Any] | None] = [None]
@@ -3936,7 +3937,11 @@ class DockerCtlBackend:
 
             def _worker() -> None:
                 try:
-                    res = runner_fn(op_id)
+                    # A caller can retry as soon as it observes the terminal status.
+                    try:
+                        res = runner_fn(op_id)
+                    finally:
+                        release_slot()
                 except Exception as exc:
                     sync_exc_box[0] = exc
                     self._finish_operation_error(op_id, exc)
@@ -3946,23 +3951,18 @@ class DockerCtlBackend:
                 finally:
                     with self._ops_lock:
                         self._op_threads.discard(threading.current_thread())
-                    if on_finally is not None:
-                        on_finally()
 
             th = threading.Thread(target=_worker, name=f"dockerctl-op-{op_id}", daemon=True)
             with self._ops_lock:
                 self._op_threads.add(th)
-            try:
-                th.start()
-                worker_started = True
-            except Exception as exc:
+            th.start()
+        except Exception as exc:
+            release_slot()
+            if th is not None:
                 with self._ops_lock:
                     self._op_threads.discard(th)
+            if op_id is not None:
                 self._finish_operation_error(op_id, exc)
-                raise
-        except Exception:
-            if not worker_started and on_finally is not None:
-                on_finally()
             raise
 
         wait_sec = (
@@ -4660,6 +4660,8 @@ class DockerCtlBackend:
         op_id = _operation_id
         owns_op = False
         tmp_bin: Path | None = None
+        result = None
+        failure = None
         try:
             if op_id is None:
                 op_id, _ = self._create_operation(kind="compose_engine_install", target=mode)
@@ -4818,7 +4820,7 @@ class DockerCtlBackend:
                 )
             engine_status = self.detect_compose_engine()
             self._update_operation_progress(op_id, detail=f"{source_detail} · 已通过 SHA-256、架构和版本验证")
-            res = {
+            result = {
                 "ok": True,
                 "composeEngine": engine_status,
                 "installedVersion": installed_ver,
@@ -4828,12 +4830,9 @@ class DockerCtlBackend:
                 "operationId": op_id,
                 "operationStatus": "succeeded",
             }
-            if owns_op:
-                self._finish_operation_success(op_id, res)
-            return res
+            return result
         except Exception as exc:
-            if owns_op and op_id is not None:
-                self._finish_operation_error(op_id, exc)
+            failure = exc
             raise
         finally:
             if tmp_bin is not None:
@@ -4844,6 +4843,11 @@ class DockerCtlBackend:
                     pass
             if not _lock_held:
                 self._compose_engine_lock.release()
+            if owns_op:
+                if failure is not None:
+                    self._finish_operation_error(op_id, failure)
+                elif result is not None:
+                    self._finish_operation_success(op_id, result)
 
     def start_compose_engine_install_operation(
         self,
@@ -4874,7 +4878,7 @@ class DockerCtlBackend:
             kind="compose_engine_install",
             target=mode,
             wait_timeout_sec=wait_timeout_sec,
-            on_finally=self._compose_engine_lock.release,
+            release_slot=self._compose_engine_lock.release,
             runner_fn=lambda op_id: self.install_compose_engine(
                 source_mode=mode,
                 custom_url=custom_url,
@@ -5358,7 +5362,7 @@ class DockerCtlBackend:
             kind="pull_image",
             target=cleaned_ref,
             wait_timeout_sec=wait_timeout_sec,
-            on_finally=self._pull_semaphore.release,
+            release_slot=self._pull_semaphore.release,
             runner_fn=lambda op_id: self.pull_image(
                 image_ref=cleaned_ref,
                 _operation_id=op_id,
@@ -5918,7 +5922,7 @@ class DockerCtlBackend:
             kind="compose_up",
             target=cleaned_stack,
             wait_timeout_sec=wait_timeout_sec,
-            on_finally=self._pull_semaphore.release,
+            release_slot=self._pull_semaphore.release,
             runner_fn=lambda op_id: self.deploy_compose_stack(
                 stack_name=cleaned_stack,
                 yaml_text=yaml_text,

@@ -1685,20 +1685,34 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dk.install_compose_engine(source_mode="official")
             self.assertEqual((wrong_official.exception.code, smoke_calls), ("COMPOSE_SHA256_MISMATCH", []))
 
-            # Verify async operation polling (waitTimeoutSec=0) preserves 409 actualSha256 & findings without running smoke
-            st_async, acc_async = dk.start_compose_engine_install_operation(source_mode="custom", custom_url=cust_url, expected_sha256="", wait_timeout_sec=0.0)
-            self.assertEqual(st_async, 202)
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                op_async = dk.get_operation(acc_async["operationId"])
-                if op_async["operationStatus"] != "running":
-                    break
-                time.sleep(0.02)
-            self.assertEqual((op_async["operationStatus"], op_async["errorCode"], op_async["actualSha256"], op_async["digestTrustSource"], smoke_calls), ("failed", "HOST_PRIVILEGE_CONFIRM_REQUIRED", cust_sha, "host_privileged_recorded_sha256", []))
+            # Observe the published failure and retry before the original worker can exit.
+            request_accepted = threading.Event()
+            failure_published = threading.Event()
+            retry_finished = threading.Event()
+            finish_error = dk._finish_operation_error
 
-            # Recorded confirmHostPrivilege=True without confirmed_sha256 OR with mutated upstream bytes (TOCTOU) must reject with 409 and 0 smoke calls
-            with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_no_bind:
-                dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="", confirm_host_privilege=True)
+            def pause_after_publication(*args, **kwargs):
+                request_accepted.wait()
+                finish_error(*args, **kwargs)
+                failure_published.set()
+                retry_finished.wait()
+
+            try:
+                with mock.patch.object(dk, "_finish_operation_error", pause_after_publication):
+                    st_async, acc_async = dk.start_compose_engine_install_operation(
+                        source_mode="custom", custom_url=cust_url, expected_sha256="", wait_timeout_sec=0.0,
+                    )
+                    request_accepted.set()
+                    self.assertEqual(st_async, 202)
+                    self.assertTrue(failure_published.wait(timeout=3.0))
+
+                op_async = dk.get_operation(acc_async["operationId"])
+                self.assertEqual((op_async["operationStatus"], op_async["errorCode"], op_async["actualSha256"], op_async["digestTrustSource"], smoke_calls), ("failed", "HOST_PRIVILEGE_CONFIRM_REQUIRED", cust_sha, "host_privileged_recorded_sha256", []))
+                with self.assertRaises(dockerctl_service.HostPrivilegeConfirmationRequired) as ctx_no_bind:
+                    dk.install_compose_engine(source_mode="custom", custom_url=cust_url, expected_sha256="", confirm_host_privilege=True)
+            finally:
+                request_accepted.set()
+                retry_finished.set()
             self.assertEqual((ctx_no_bind.exception.status, ctx_no_bind.exception.extra["actualSha256"], smoke_calls), (409, cust_sha, []))
 
             dl_bytes[0] = cust_elf_2
