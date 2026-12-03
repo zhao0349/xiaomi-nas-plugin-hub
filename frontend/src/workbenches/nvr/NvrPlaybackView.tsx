@@ -9,6 +9,7 @@ import {
 } from '../../lib/nvrState';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrPlaybackVideo } from './NvrPlaybackVideo';
+import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
 import { captureVideoFramePng } from '../../lib/nvrPlayer';
 import { NvrTimelineBar } from './NvrTimelineBar';
 import { deviceDate } from './nvrTimelineWindow';
@@ -42,11 +43,6 @@ function dayStart(date: string, zone: string | null | undefined, offset: number)
   return Date.parse(recordingLocalTimeToIso(date, '00:00:00', zone, fixed) || '');
 }
 
-function isPanelFullscreen(panel: HTMLElement) {
-  // The desktop shell virtualizes getRootNode(). The panel still matches the browser's fullscreen state.
-  return panel.matches(':fullscreen');
-}
-
 function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
   NvrPlaybackViewProps & { cameraId: string }) {
   const demo = executionMode === 'demo';
@@ -54,46 +50,7 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
   const [days, setDays] = useState<string[]>([]);
   const [metaError, setMetaError] = useState('');
   const [snapshotNotice, setSnapshotNotice] = useState('');
-  const playbackPanel = useRef<HTMLDivElement>(null);
-  const [nativeFullscreen, setNativeFullscreen] = useState(false);
-  const [windowFullscreen, setWindowFullscreen] = useState(false);
-  const fullscreen = nativeFullscreen || windowFullscreen;
-  useEffect(() => {
-    const panel = playbackPanel.current;
-    if (!panel) return;
-    const sync = () => setNativeFullscreen(isPanelFullscreen(panel));
-    panel.addEventListener('fullscreenchange', sync);
-    return () => panel.removeEventListener('fullscreenchange', sync);
-  }, []);
-  useEffect(() => {
-    if (!windowFullscreen) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setWindowFullscreen(false);
-    };
-    document.addEventListener('keydown', escape);
-    return () => document.removeEventListener('keydown', escape);
-  }, [windowFullscreen]);
-
-  async function toggleFullscreen() {
-    const panel = playbackPanel.current;
-    if (!panel) return;
-    if (windowFullscreen) { setWindowFullscreen(false); return; }
-    if (isPanelFullscreen(panel)) {
-      try { await panel.ownerDocument.exitFullscreen(); }
-      catch { /* The browser can leave fullscreen before this click completes. */ }
-      setNativeFullscreen(isPanelFullscreen(panel));
-      return;
-    }
-    if (panel.ownerDocument.fullscreenEnabled && panel.requestFullscreen) {
-      try {
-        await panel.requestFullscreen();
-        setNativeFullscreen(isPanelFullscreen(panel));
-        return;
-      }
-      catch { /* Some embedded clients only allow expansion inside the workbench. */ }
-    }
-    setWindowFullscreen(true);
-  }
+  const fs = useNvrFullscreen();
   const [revision, setRevision] = useState(0);
   const queue = useNvrPlaybackQueue(demo ? null : runtimeCtx, cameraId, capabilities.mediaBasePath,
     ensureMediaSession, Date.now());
@@ -234,19 +191,20 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
     setSnapshotNotice(result.ok ? `已抓拍 ${result.filename}` : result.error || '抓拍失败');
   }
   return (
-    <div ref={playbackPanel} className={`hg-nvr-playback-main${fullscreen ? ' is-expanded' : ''}${windowFullscreen ? ' is-window-fullscreen' : ''}`}>
+    <div className="hg-nvr-playback-main">
       <div className="hg-dm-panel hg-nvr-stage-card">
-        <div className="hg-nvr-stage-box" role="button" aria-label={queue.playing ? '暂停回看' : '播放录像'}
+        <NvrFullscreenStage controls={fs} paused={!queue.playing} onTogglePlayback={toggle}
+          role="button" aria-label={queue.playing ? '暂停回看' : '播放录像'}
           aria-pressed={queue.playing} tabIndex={canPlay ? 0 : -1} data-testid="nvr-playback-stage"
           onClick={toggle} onKeyDown={e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } }}>
           {queue.clips.map((clip, i) => <NvrPlaybackVideo key={clip.jobId} clip={clip} active={i === 0} playing={queue.playing}
             rate={queue.rate} muted={queue.muted} players={queue.players} ensureSession={ensureMediaSession}
             onProgress={queue.progress} onEnded={queue.finished} onError={queue.failed} onBlocked={queue.blocked} />)}
-          {(!queue.clips.length || !queue.playing || queue.loading) && <div className="hg-nvr-playback-overlay"
+          {!fs.fullscreen && (!queue.clips.length || !queue.playing || queue.loading) && <div className="hg-nvr-playback-overlay"
             style={{ position: 'absolute', color: 'white', pointerEvents: 'none' }} aria-hidden="true">
             {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : demo ? '回看预览' : <HyperGlassIcon name="play" size={38} />}
           </div>}
-        </div>
+        </NvrFullscreenStage>
         {bounds && !canPlay && <button type="button" className="hg-btn hg-btn-sm" onClick={onOpenRecordings}>
           到录像管理查看原片</button>}
         <div className="hg-nvr-controls-bar">
@@ -264,10 +222,10 @@ function CameraPlayback({ cameraId, executionMode, runtimeCtx, capabilities, ens
               {queue.muted ? '开启声音' : '静音'}</button>
             <button type="button" className="hg-btn hg-btn-sm" disabled={!queue.clips.length && !demo}
               data-testid="nvr-playback-snapshot" onClick={snapshot}><HyperGlassIcon name="snapshot" size={16} />抓拍</button>
-            <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fullscreen} data-testid="nvr-playback-fullscreen-btn"
-              onClick={() => void toggleFullscreen()}>
-              <HyperGlassIcon name={fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={16} />
-              {fullscreen ? '退出全屏' : '全屏'}
+            <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fs.fullscreen} data-testid="nvr-playback-fullscreen-btn"
+              onClick={() => void fs.toggleFullscreen()}>
+              <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={16} />
+              {fs.fullscreen ? '退出全屏' : '全屏'}
             </button>
           </div>
         </div>

@@ -92,6 +92,7 @@ export default defineConfig({
         for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js"]) {
           stripTrailingWhitespace(path.join(hubOutDir, rel));
         }
+        versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js"]);
 
         const dmOutDir = path.resolve(__dirname, "adapters/devicemanager/ui");
         const dmAssetsDir = path.join(dmOutDir, "assets");
@@ -161,9 +162,9 @@ export default defineConfig({
           stripTrailingWhitespace(bundlePath);
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
-          if (pluginId === "nvr") {
-            versionDirectAssets(uiOutDir, ["styles.css", "assets/nvr.js"]);
-          }
+          const versionedAssets = [`assets/${pluginId}.js`];
+          if (pluginId === "nvr") versionedAssets.push("styles.css");
+          versionDirectAssets(uiOutDir, versionedAssets);
         }
       },
     },

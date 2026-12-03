@@ -1,7 +1,7 @@
 {
   "id": "dockerctl",
   "name": "Docker 控制台",
-  "version": "1.0.0-hub.7",
+  "version": "1.0.0-hub.8",
   "category": "container",
   "summary": "管理容器与镜像，查看运行日志并部署 Compose 项目",
   "pluginId": 97,
@@ -27,7 +27,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/dockerctl.icon?v=1.0.0-hub.7",
+    "icon": "/icon/dockerctl.icon?v=1.0.0-hub.8",
     "progress": "100",
     "upgrade": false,
     "frontend": {

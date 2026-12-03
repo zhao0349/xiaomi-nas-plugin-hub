@@ -167,6 +167,26 @@ test('detectFrontendHostChannel distinguishes desktop_micro_app, mobile_app_webv
     }),
     'mobile_app_webview',
   );
+  // A pinned NVR, the market it returns to, and the NVR reopened from that market.
+  for (const path of [
+    '/plugin/u10001/xmhubnvr/index.html',
+    '/plugin/u10001/pluginhub/',
+    '/plugin/u10001/pluginhub/apps/nvr/index.html',
+    '/plugin/10001/xmhub115sync/',
+  ]) {
+    assert.equal(detectFrontendHostChannel({ location: { pathname: path } }), 'mobile_app_webview');
+  }
+  // Some embedded pages expose the shell URL. Use the prefix supplied with the plugin HTML.
+  const embeddedPage = (prefix: string) => ({
+    location: { pathname: '/index.html', protocol: 'https:' },
+    document: { querySelector: (selector: string) => selector === 'meta[name="plugin-base-path"]'
+      ? { getAttribute: (name: string) => name === 'content' ? prefix : null } : null },
+  });
+  assert.equal(detectFrontendHostChannel(embeddedPage('/plugin/u10001/xmhubnvr')), 'mobile_app_webview');
+  assert.equal(detectFrontendHostChannel({
+    ...embeddedPage('/plugin/u10001/xmhubnvr'), __MICRO_APP_ENVIRONMENT__: true,
+  }), 'desktop_micro_app');
+  assert.equal(detectFrontendHostChannel(embeddedPage('/apps/nvr')), 'lan_browser');
   assert.equal(
     detectFrontendHostChannel({
       location: { pathname: '/', protocol: 'https:' },

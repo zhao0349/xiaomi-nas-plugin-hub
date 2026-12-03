@@ -19,6 +19,8 @@
 
 ## 2. 页面桥接、桌面首击加载与权限隔离
 
+手机从固定图标打开插件时使用 `/plugin/<uid>/xmhub<插件ID>/`，从社区插件市场打开时使用 `/plugin/<uid>/pluginhub/`。两种入口都显示「小米手机端」。WebView 只暴露外壳地址时，工作台可从网关写入的 `plugin-base-path` 识别入口。Windows 微应用显示「小米桌面客户端」，直接打开局域网面板显示「局域网直连」。
+
 - **通配路由与 FCGI 认证**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 为 `pluginhub` 与全部预设 `xmhub<id>` 静态匹配前缀配置代理，请求经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走固件统一的 FCGI `NAS_AUTH_METHOD=3` 鉴权；因此机主固定或取消固定入口无需重载 Nginx。
 - **按投影状态实时放行**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）只信网关校验后的 `USER` 变量（忽略任何客户端自报账号头），核查通过后再决定转发：访问 `xmhub<id>` 时额外要求插件已安装且 `nativeProjected: true`，否则直接返回 `404`；`/config` 请求由网关直接按描述符响应，其余资源与 API 请求附带对应插件 `gateway-proxy-token` 经独立 Unix Socket 转发到业务后端。
 - **客户端分端导航适应**：Windows 桌面客户端原生微应用（`micro-app`）通过 `__MICRO_APP_PUBLIC_PATH__` 解析静态资源基址，同时隐藏各插件顶栏左上角「返回插件市场」按钮以避免 `_self` 跳转顶掉宿主框架；手机端 WebView、局域网面板与 Hub 内嵌跳转保持返回市场按钮可用。

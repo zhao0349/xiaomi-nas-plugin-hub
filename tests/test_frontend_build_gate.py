@@ -61,8 +61,8 @@ class FrontendBuildGateTest(unittest.TestCase):
             )
 
         tracked_bundles = [
+            REPO_ROOT / "hub" / "web" / "index.html",
             REPO_ROOT / "adapters" / "devicemanager" / "ui" / "index.html",
-            REPO_ROOT / "adapters" / "nvr" / "ui" / "index.html",
             REPO_ROOT / "hub" / "web" / "assets" / "hub-store.js",
             REPO_ROOT / "hub" / "web" / "styles.css",
             REPO_ROOT / "hub" / "web" / "theme-init.js",
@@ -74,6 +74,7 @@ class FrontendBuildGateTest(unittest.TestCase):
         for pid in M5C_PLUGIN_IDS:
             tracked_bundles.extend(
                 [
+                    REPO_ROOT / "adapters" / pid / "ui" / "index.html",
                     REPO_ROOT / "adapters" / pid / "ui" / "assets" / f"{pid}.js",
                     REPO_ROOT / "adapters" / pid / "ui" / "styles.css",
                     REPO_ROOT / "adapters" / pid / "ui" / "theme-init.js",

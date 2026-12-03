@@ -93,49 +93,43 @@ export function buildHubResourceUrl(prefix: string, relativePath: string): strin
 /**
  * Classifies the active frontend entry channel into three mutually exclusive modes:
  * - `desktop_micro_app`: Windows Xiaomi NAS desktop Electron/micro-app shell
- * - `mobile_app_webview`: Mobile Xiaomi App WebView proxied via `/plugin/<uid>/pluginhub/`
+ * - `mobile_app_webview`: Xiaomi firmware market and pinned plugin routes
  * - `lan_browser`: Direct LAN browser access (e.g. `https://<nas>:18443/`)
  */
 export function detectFrontendHostChannel(
   win?: {
     location?: { pathname?: string; protocol?: string };
+    document?: { querySelector(selector: string): { getAttribute(name: string): string | null } | null };
     __MICRO_APP_ENVIRONMENT__?: unknown;
     __MICRO_APP_PUBLIC_PATH__?: unknown;
   },
   injectedBasePath?: string | null,
 ): FrontendHostChannel {
-  const target = win ?? (typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : undefined);
-  if (!target) {
-    const trimmedInjected = (injectedBasePath ?? '').trim();
-    if (/^\/[A-Za-z]:\/plugin\//.test(trimmedInjected)) {
-      return 'desktop_micro_app';
-    }
-    if (HUB_PATH_REGEX.test(trimmedInjected) || trimmedInjected.startsWith('/plugin/')) {
-      return 'mobile_app_webview';
-    }
-    return 'lan_browser';
-  }
-  const loc = target.location as { pathname?: string; protocol?: string } | undefined;
+  const target = win ?? (typeof window !== 'undefined' ? window as NonNullable<typeof win> : undefined);
+  const loc = target?.location;
   const pathname = loc?.pathname ?? '';
   const protocol = (loc?.protocol ?? '').toLowerCase();
+  // The CGI supplies the public prefix even when a WebView exposes only its outer shell URL.
+  const prefix = (
+    injectedBasePath ??
+    target?.document?.querySelector('meta[name="plugin-base-path"]')?.getAttribute('content') ??
+    ''
+  ).trim();
   if (
-    Boolean(target.__MICRO_APP_ENVIRONMENT__) ||
-    Boolean(target.__MICRO_APP_PUBLIC_PATH__) ||
+    target?.__MICRO_APP_ENVIRONMENT__ ||
+    target?.__MICRO_APP_PUBLIC_PATH__ ||
     protocol === 'file:' ||
-    /^\/[A-Za-z]:\/plugin\//.test(pathname)
+    /^\/[A-Za-z]:\/plugin\//.test(pathname) ||
+    /^\/[A-Za-z]:\/plugin\//.test(prefix)
   ) {
     return 'desktop_micro_app';
   }
-  const trimmedInjected = (injectedBasePath ?? '').trim();
   if (
     HUB_PATH_REGEX.test(pathname) ||
-    /^\/[A-Za-z]:\/plugin\//.test(trimmedInjected) ||
-    HUB_PATH_REGEX.test(trimmedInjected) ||
-    trimmedInjected.startsWith('/plugin/')
+    /^\/plugin\/u?\d+\/xmhub[a-z0-9]+(?:\/|$)/.test(pathname) ||
+    prefix.startsWith('/plugin/')
   ) {
-    return /^\/[A-Za-z]:\/plugin\//.test(trimmedInjected)
-      ? 'desktop_micro_app'
-      : 'mobile_app_webview';
+    return 'mobile_app_webview';
   }
   return 'lan_browser';
 }
