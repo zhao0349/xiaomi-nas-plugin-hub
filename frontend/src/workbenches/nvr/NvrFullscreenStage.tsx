@@ -97,7 +97,9 @@ export function NvrFullscreenStage({ controls, paused, onTogglePlayback, childre
       {children}
       {fullscreen && <>
         <button type="button" className="nvr-fullscreen-gesture" aria-label={paused ? '播放' : '暂停'}
-          ref={gesture} onClick={onTogglePlayback} />
+          ref={gesture} onClick={onTogglePlayback}>
+          {paused && <HyperGlassIcon name="play" size={64} />}
+        </button>
         {paused && <button type="button" className="nvr-fullscreen-exit" aria-label="退出全屏"
           onClick={() => void toggleFullscreen()}><HyperGlassIcon name="fullscreen-exit" size={28} /></button>}
       </>}

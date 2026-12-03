@@ -41,7 +41,16 @@
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
-.nvr-fullscreen-gesture { inset: 0; width: 100%; height: 100%; outline: none; }
+.nvr-fullscreen-gesture {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  outline: none;
+}
+.nvr-fullscreen-gesture > svg { opacity: 0.5; pointer-events: none; }
 .nvr-fullscreen-exit {
   right: max(12px, env(safe-area-inset-right));
   bottom: max(12px, env(safe-area-inset-bottom));
