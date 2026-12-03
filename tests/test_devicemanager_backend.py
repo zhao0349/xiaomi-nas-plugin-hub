@@ -149,6 +149,28 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(reloaded.get_history()["points"][0]["cpuPercent"], 25.0)
             self.assertIsNone(dm.read_sensors(root / "empty-sys")["summary"]["maxCelsius"])
 
+    def test_rp05_fan_rpm_when_hwmon_has_no_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp)
+            vendor_rpm = sys_root / "module/mifan_rpm/parameters/p_rpm"
+            vendor_rpm.parent.mkdir(parents=True)
+            hwmon_rpm = sys_root / "class/hwmon/hwmon0/fan1_input"
+            hwmon_rpm.parent.mkdir(parents=True)
+            hwmon_rpm.write_text("-1\n", encoding="utf-8")
+
+            for raw, expected in ((None, []), ("unavailable", []), ("-1", []), ("0", [0]), ("1380", [1380])):
+                with self.subTest(vendor_rpm=raw):
+                    if raw is not None:
+                        vendor_rpm.write_text(raw + "\n", encoding="utf-8")
+                    sensors = dm.read_sensors(sys_root)
+                    self.assertEqual([(fan["source"], fan["rpm"]) for fan in sensors["fans"]],
+                                     [("mifan_rpm", rpm) for rpm in expected])
+                    self.assertEqual(sensors["summary"]["fanCount"], len(expected))
+
+            hwmon_rpm.write_text("0\n", encoding="utf-8")
+            fans = dm.read_sensors(sys_root)["fans"]
+            self.assertEqual([(fan["source"], fan["rpm"]) for fan in fans], [("hwmon", 0)])
+
     def test_smart_standby_docker_stats_and_single_flight_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

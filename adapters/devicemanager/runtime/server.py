@@ -3,7 +3,7 @@
 
 Provides:
 - Shared real-time snapshot sampling (CPU, load, memory, storage, physical network & disk I/O,
-  hwmon/thermal multi-sensor temperatures, and hwmon fan RPMs) without per-request blocking sleeps.
+  hwmon/thermal multi-sensor temperatures, and hwmon or RP05 fan RPMs) without per-request blocking sleeps.
 - Cached slow probes: physical disk SMART health (300s TTL, `-n standby,0` standby protection)
   and all Docker containers merged with running-container resource stats (10s TTL).
 - Persistent 24-hour history (60s interval, 1440 points) stored outside `releases/`.
@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.12"
+PLUGIN_VERSION = "1.0.0-hub.14"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
@@ -536,6 +536,17 @@ def parse_diskstats_counters(text: str | None, allowed_disks: list[str]) -> tupl
     return (read_bytes, write_bytes) if matched else None
 
 
+def _read_fan_rpm(path: Path) -> int | None:
+    raw = _read_text(path)
+    if raw is None:
+        return None
+    try:
+        rpm = int(raw)
+    except ValueError:
+        return None
+    return rpm if rpm >= 0 else None
+
+
 def read_sensors(sys_root: Path) -> dict[str, Any]:
     temperatures: list[dict[str, Any]] = []
     fans: list[dict[str, Any]] = []
@@ -584,12 +595,8 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
                 )
             elif fname.startswith("fan") and fname.endswith("_input"):
                 idx = fname[3:-6]
-                raw_text = _read_text(item)
-                if raw_text is None:
-                    continue
-                try:
-                    rpm = int(raw_text)
-                except ValueError:
+                rpm = _read_fan_rpm(item)
+                if rpm is None:
                     continue
                 label = _read_text(hw_dir / f"fan{idx}_label") or f"{chip}:fan{idx}"
                 fans.append(
@@ -598,9 +605,20 @@ def read_sensors(sys_root: Path) -> dict[str, Any]:
                         "source": "hwmon",
                         "chip": chip,
                         "label": label,
-                        "rpm": max(0, rpm),
+                        "rpm": rpm,
                     }
                 )
+
+    if not fans:
+        rpm = _read_fan_rpm(sys_root / "module/mifan_rpm/parameters/p_rpm")
+        if rpm is not None:
+            fans.append({
+                "id": "mifan_rpm:p_rpm",
+                "source": "mifan_rpm",
+                "chip": "mifan_rpm",
+                "label": "机箱风扇",
+                "rpm": rpm,
+            })
 
     thermal_base = sys_root / "class" / "thermal"
     try:

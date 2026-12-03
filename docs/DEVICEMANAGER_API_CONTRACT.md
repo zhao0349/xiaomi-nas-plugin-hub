@@ -28,10 +28,12 @@
 | 实时快照 | `sampledAtMs` 为 Unix 毫秒，`updatedAt` 为 NAS 本地时分秒，`uptimeSec` 为系统运行秒数。近期快照可复用，比较新旧时分别处理实时与详情请求 |
 | `cpu, memory` | CPU 含 `percent, cores, source, load.{load1,load5,load15}`。首次采样等情况下可按负载估算，见 `source`。内存含 `available, percent, totalBytes, usedBytes, availBytes, availableBytes, cachedBytes, swapTotalBytes, swapUsedBytes, swapPercent, source` |
 | `storage, network, diskIo` | 存储含 `mount, percent, totalBytes, usedBytes, freeBytes, source`。网络含 `interfaces, rxBps, txBps`，磁盘含 `devices, readBps, writeBps`，两者的 `unit` 均为 `B/s`，并标注 `source` |
-| `sensors` | `available, summary, temperatures[], fans[]`。温度条目给出 `chip, label, source, celsius`，风扇给出 `rpm`。`summary.maxCelsius` 对应可用传感器的最高温，可依 `sensorLabel, sensorSource, chip` 确认来源 |
+| `sensors` | `available, summary, temperatures[], fans[]`。温度条目给出 `chip, label, source, celsius`。`summary.maxCelsius` 对应可用传感器的最高温，可依 `sensorLabel, sensorSource, chip` 确认来源。风扇条目给出 `id, label, chip, source, rpm`，`summary.fanCount` 为读到转速的通道数 |
 | `drives` | `available, cachedAtMs, ttlSec, standbyProtected, items[]`。每盘有 `device, model, serial, capacityBytes, rotationRate, standby, smartAvailable, smartPassed, temperatureCelsius, powerOnHours` 及重映射、待处理、不可校正扇区和 CRC 错误计数。SMART 默认缓存 300 秒；待机盘允许健康读数为空 |
 | `docker` | `available, serviceActive, version, error, cachedAtMs, statsTtlSec, counts, containers[]`。计数分 `total/running/exited/other`。每个容器有 `id, name, image, state, status, ports, runningFor, system, stats`。统计默认缓存 10 秒，`stats` 可为 `null`，可用时含 `cpuPercent, memoryPercent, memoryUsage, networkIo, blockIo, pids` |
 | `history` | `intervalSec, maxPoints, points[]`。默认每 60 秒保存一个点，最多 1440 点。每点含 `at`（Unix 毫秒）、`cpuPercent, memoryPercent, storagePercent, maxTempCelsius, networkBps, diskIoBps`。后两项分别是收发、读写合计的字节速率；任一分量缺失时，对应合计为 `null` |
+
+风扇转速优先采自 `hwmon`。没有有效的 hwmon 转速时，设备管家读取 RP05 原厂 `mifan rpm` 使用的节点 `/sys/module/mifan_rpm/parameters/p_rpm`，来源标记为 `mifan_rpm`（已在固件 `1.0.10.499` 确认）。`rpm: 0` 表示传感器报告零转速，`fans: []` 表示没有可用读数。
 
 页面可见时，工作台通常每 2 秒更新 `live`、每 15 秒更新 `details`。`available:false`、`null`、空列表和计数 `0` 表达不同状态。例如 Docker 不可用时也会返回空列表和零计数，应先检查 `docker.available` 再显示容器数量。
 

@@ -1128,6 +1128,7 @@ export const DeviceManagerWorkbench: React.FC<{
         ? tempItems.reduce((sum, item) => sum + item.celsius, 0) / tempItems.length
         : null;
   const avgTempText = avgTempValue !== null ? `${avgTempValue.toFixed(1)}°C` : '--°C';
+  const fanReadings = live?.sensors?.fans ?? [];
 
   const renderUpsSection = (placement: 'top-promoted' | 'normal') => (
     <section
@@ -1431,8 +1432,8 @@ export const DeviceManagerWorkbench: React.FC<{
                 : '运行状态正常'}
             </div>
             <div id="sysSummarySub" className="hg-dm-card-sub tabular-nums">
-              最高温度 {maxTempText} · 平均 {avgTempText} · 风扇{' '}
-              {live?.sensors?.fans?.length ?? 0} 路
+              最高温度 {maxTempText} · 平均 {avgTempText} · 风扇转速{' '}
+              {fanReadings.length ? `${fanReadings.length} 路` : '暂无读数'}
             </div>
           </article>
         </section>
@@ -1615,13 +1616,13 @@ export const DeviceManagerWorkbench: React.FC<{
             <div>
               <h3 className="hg-dm-subhead">
                 <HyperGlassIcon name="cooling-fan" size={15} />
-                <span>散热风扇 ({live?.sensors?.fans?.length ?? 0})</span>
+                <span>风扇转速</span>
               </h3>
               <div id="fanList" className="hg-dm-sensor-list">
-                {(live?.sensors?.fans ?? []).length === 0 ? (
-                  <div className="hg-dm-empty-box">未检测到转速传感器或风扇处于被动散热模式</div>
+                {fanReadings.length === 0 ? (
+                  <div className="hg-dm-empty-box">未获取到风扇转速</div>
                 ) : (
-                  (live?.sensors?.fans ?? []).map((f, idx) => (
+                  fanReadings.map((f, idx) => (
                     <div
                       key={f.id || `${f.source || 'fan'}:${f.label || 'fan'}:${idx}`}
                       className="hg-dm-sensor-chip"
