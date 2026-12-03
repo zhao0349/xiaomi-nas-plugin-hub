@@ -1023,10 +1023,10 @@ index 429e3d9..3b0d488 100644
  // left is the (small) moov — media bytes went out incrementally during the
 diff --git a/internal/pixgate/hub_frame_change.go b/internal/pixgate/hub_frame_change.go
 new file mode 100644
-index 0000000..786a023
+index 0000000..f7a90b8
 --- /dev/null
 +++ b/internal/pixgate/hub_frame_change.go
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,240 @@
 +package pixgate
 +
 +// HubFrameChanged compares successive keyframes. A signed local reference
@@ -1051,10 +1051,15 @@ index 0000000..786a023
 +	// Median drift rides through camera-wide exposure changes. Limit each
 +	// tile's adjustment so a moving subject cannot set its own noise floor.
 +	var hist [511]int
++	shifted := 0
 +	for y := 0; y < GridH; y += 4 {
 +		for x := 0; x < GridW; x += 4 {
 +			i := y*GridW + x
-+			hist[int(after[i])-int(before[i])+255]++
++			d := int(after[i]) - int(before[i])
++			hist[d+255]++
++			if d <= -10 || d >= 10 {
++				shifted++
++			}
 +		}
 +	}
 +	drift := 0
@@ -1079,16 +1084,32 @@ index 0000000..786a023
 +		}
 +	}
 +
++	// In a widespread light change the same scene can have several normal
++	// shifts: different colors respond differently to white balance, while
++	// the camera's clock plate can stay fixed. Keep testing other changes
++	// on this very frame, including a subject entering as the light switches.
++	var lighting [511]bool
++	if shifted >= GridW*GridH/16/4 {
++		lighting = hubLightingShifts(before, after, drift, threshold)
++	}
 +	var sign [GridW * GridH]int8
++	var strong [GridW * GridH]int8
 +	for y := range GridH {
 +		for x := range GridW {
 +			i := y*GridW + x
-+			d := int(after[i]) - int(before[i]) - offsets[y/tileH][x/tileW]
++			raw := int(after[i]) - int(before[i])
++			if lighting[raw+255] {
++				continue
++			}
++			d := raw - offsets[y/tileH][x/tileW]
 +			switch {
 +			case d >= threshold:
 +				sign[i] = 1
 +			case d <= -threshold:
 +				sign[i] = -1
++			}
++			if sensitivity == 3 && (d >= 24 || d <= -24) {
++				strong[i] = sign[i]
 +			}
 +		}
 +	}
@@ -1105,6 +1126,7 @@ index 0000000..786a023
 +		}
 +	}
 +	var core [GridW * GridH]bool
++	clear(sign[:]) // Reuse the sign buffer for solid core pixels only.
 +	cores := 0
 +	for y := 1; y < GridH-1; y++ {
 +		for x := 1; x < GridW-1; x++ {
@@ -1112,6 +1134,7 @@ index 0000000..786a023
 +			s := runs[i]
 +			if s != 0 && s == runs[i-GridW] && s == runs[i+GridW] {
 +				core[i] = true
++				sign[i] = s
 +				cores++
 +			}
 +		}
@@ -1124,10 +1147,98 @@ index 0000000..786a023
 +	}
 +	// A tiny moving subject often leaves two even smaller, opposite-polarity
 +	// footprints: its old position clears as it enters its new position.
-+	return sensitivity == 3 && cores >= 2 && hubDisplacedCore(core[:], runs[:])
++	if sensitivity != 3 {
++		return false
++	}
++	return (cores >= 2 && hubDisplacedCore(sign[:], 4, 32)) || hubSmallDisplacement(before, after, strong[:])
 +}
 +
-+func hubDisplacedCore(core []bool, signs []int8) bool {
++// Estimate common signed luma changes from four separated parts of the
++// image. A subject confined to one region cannot teach the rest of the
++// frame its own displacement. All four corners are still checked for motion.
++func hubLightingShifts(before, after []byte, drift, threshold int) [511]bool {
++	var support [511]int
++	for _, y0 := range []int{0, GridH - GridH/3} {
++		for _, x0 := range []int{0, GridW - GridW/3} {
++			var hist [511]int
++			for y := y0; y < y0+GridH/3; y += 4 {
++				for x := x0; x < x0+GridW/3; x += 4 {
++					i := y*GridW + x
++					hist[int(after[i])-int(before[i])+255]++
++				}
++			}
++			// Allow a few levels of acquisition and compression noise.
++			const radius = 4
++			count := 0
++			for i := -radius; i < len(hist); i++ {
++				if i+radius < len(hist) {
++					count += hist[i+radius]
++				}
++				if i > radius {
++					count -= hist[i-radius-1]
++				}
++				if i >= 0 && count >= 8 {
++					support[i]++
++				}
++			}
++		}
++	}
++	var lighting [511]bool
++	for i, regions := range support {
++		raw := i - 255
++		fixedOverlay := (drift >= 2*threshold || drift <= -2*threshold) && raw > -threshold && raw < threshold
++		lighting[i] = regions >= 3 || fixedOverlay
++	}
++	return lighting
++}
++
++// A distant subject can be only two grid pixels wide. Match two footprints
++// of the same kind (a bright spot or a dark spot) leaving and arriving.
++// Each must have contrast on all four sides in the frame where it is visible.
++func hubSmallDisplacement(before, after []byte, strong []int8) bool {
++	var bright, dark [GridW * GridH]int8
++	var hasBright, hasDark bool
++	for y := 3; y < GridH-4; y++ {
++		for x := 3; x < GridW-4; x++ {
++			i := y*GridW + x
++			s := strong[i]
++			if s == 0 || strong[i+1] != s || strong[i+GridW] != s || strong[i+GridW+1] != s {
++				continue
++			}
++			lighter, darker := after, before
++			if s < 0 {
++				lighter, darker = before, after
++			}
++			if hubSpotContrast(lighter, i) > 0 {
++				bright[i], hasBright = s, true
++			}
++			if hubSpotContrast(darker, i) < 0 {
++				dark[i], hasDark = -s, true
++			}
++		}
++	}
++	return (hasBright && hubDisplacedCore(bright[:], 1, 16)) ||
++		(hasDark && hubDisplacedCore(dark[:], 1, 16))
++}
++
++func hubSpotContrast(frame []byte, i int) int8 {
++	sum := func(i int) int {
++		return int(frame[i]) + int(frame[i+1]) + int(frame[i+GridW]) + int(frame[i+GridW+1])
++	}
++	left, right := sum(i-3), sum(i+3)
++	up, down := sum(i-3*GridW), sum(i+3*GridW)
++	center := sum(i)
++	switch {
++	case center >= max(left, right, up, down)+4*25:
++		return 1
++	case center <= min(left, right, up, down)-4*25:
++		return -1
++	default:
++		return 0
++	}
++}
++
++func hubDisplacedCore(signs []int8, innerRadius, outerRadius int) bool {
 +	// A summed-area table keeps the neighborhood lookup bounded even on a
 +	// noisy frame. Counts fit in uint16 for the fixed 160x120 analysis grid.
 +	var negative [GridH + 1][GridW + 1]uint16
@@ -1135,7 +1246,7 @@ index 0000000..786a023
 +		var row uint16
 +		for x := range GridW {
 +			i := y*GridW + x
-+			if core[i] && signs[i] < 0 {
++			if signs[i] < 0 {
 +				row++
 +			}
 +			negative[y+1][x+1] = negative[y][x+1] + row
@@ -1149,8 +1260,8 @@ index 0000000..786a023
 +		y0, y1 := max(0, y-radius), min(GridH, y+radius+1)
 +		return int(negative[y1][x1]) + int(negative[y0][x0]) - int(negative[y0][x1]) - int(negative[y1][x0])
 +	}
-+	for i, on := range core {
-+		if on && signs[i] > 0 && nearby(i%GridW, i/GridW, 32) > nearby(i%GridW, i/GridW, 4) {
++	for i, s := range signs {
++		if s > 0 && nearby(i%GridW, i/GridW, outerRadius) > nearby(i%GridW, i/GridW, innerRadius) {
 +			return true
 +		}
 +	}
@@ -1882,10 +1993,10 @@ index 0000000..da151a2
 +}
 diff --git a/internal/recorder/hub_motion_test.go b/internal/recorder/hub_motion_test.go
 new file mode 100644
-index 0000000..f6be845
+index 0000000..8f65414
 --- /dev/null
 +++ b/internal/recorder/hub_motion_test.go
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,213 @@
 +package recorder
 +
 +import (
@@ -1960,6 +2071,57 @@ index 0000000..f6be845
 +	}
 +	if !pixgate.HubFrameChanged(before, after, 1) {
 +		t.Fatal("large body on the same background did not trigger low sensitivity")
++	}
++}
++
++func TestHubArchiveLightingWithAndWithoutMotion(t *testing.T) {
++	const w, h = pixgate.GridW, pixgate.GridH
++	for _, shift := range [][2]int{{50, 50}, {-24, 18}} {
++		before, after := make([]byte, w*h), make([]byte, w*h)
++		for y := range h {
++			for x := range w {
++				i := y*w + x
++				band := (x/16 + y/12) % 2
++				before[i] = byte(80 + band*40)
++				after[i] = byte(int(before[i]) + shift[band])
++				if x < 22 && y < 8 {
++					before[i], after[i] = 28, 28 // fixed clock plate
++				}
++			}
++		}
++		for level := 1; level <= 3; level++ {
++			if pixgate.HubFrameChanged(before, after, level) {
++				t.Fatalf("light change %v alone triggered level %d", shift, level)
++			}
++		}
++		for y := 8; y < 34; y++ {
++			for x := 12; x < 40; x++ {
++				after[y*w+x] = 210
++			}
++		}
++		for level := 1; level <= 3; level++ {
++			if !pixgate.HubFrameChanged(before, after, level) {
++				t.Fatalf("missed subject entering on light change %v at level %d", shift, level)
++			}
++		}
++	}
++}
++
++func TestHubArchiveTinyDisplacedSubject(t *testing.T) {
++	const w, h = pixgate.GridW, pixgate.GridH
++	for _, subject := range []byte{40, 200} {
++		before, after := make([]byte, w*h), make([]byte, w*h)
++		for i := range before {
++			before[i], after[i] = 120, 120
++		}
++		for y := 50; y < 53; y++ {
++			for x := 60; x < 62; x++ {
++				before[y*w+x], after[y*w+x+5] = subject, subject
++			}
++		}
++		if !pixgate.HubFrameChanged(before, after, 3) || pixgate.HubFrameChanged(before, after, 2) {
++			t.Fatalf("expected only high to detect the displaced two-pixel-wide subject (%d)", subject)
++		}
 +	}
 +}
 +
