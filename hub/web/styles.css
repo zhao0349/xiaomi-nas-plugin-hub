@@ -5098,16 +5098,39 @@ html {
   font-weight: 600;
 }
 
-.hub-about-source a {
+.hub-about-details {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px 16px;
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  background: var(--surface-recessed);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.hub-about-details dt {
+  color: var(--text-secondary);
+}
+
+.hub-about-details dd {
+  margin: 0;
+}
+
+.hub-about-details a {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-top: 4px;
+  max-width: 100%;
   color: var(--accent-primary);
   overflow-wrap: anywhere;
+  text-underline-offset: 3px;
 }
 
-.hub-about-source svg {
+.hub-about-details svg {
   flex-shrink: 0;
 }
 

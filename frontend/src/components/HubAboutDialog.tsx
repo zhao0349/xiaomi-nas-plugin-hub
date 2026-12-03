@@ -18,7 +18,9 @@ interface Props {
   onClose: () => void;
 }
 
-const repository = 'github.com/zhao0349/xiaomi-nas-plugin-hub';
+const author = 'zhao0349';
+const authorUrl = `https://github.com/${author}`;
+const project = 'xiaomi-nas-plugin-hub';
 type Action = 'status' | 'check' | 'install';
 
 function updateMessage(update: HubUpdate | null): string {
@@ -143,12 +145,22 @@ export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, isPreview,
         </span>
       }
     >
-      <div className="hub-about-source">
-        <span className="hub-about-label">开源地址</span>
-        <a href={`https://${repository}`} target="_blank" rel="noopener noreferrer">
-          <span>{repository}</span><HyperGlassIcon name="open-external" size={14} />
-        </a>
-      </div>
+      <dl className="hub-about-details">
+        <dt>作者</dt>
+        <dd>
+          <a href={authorUrl} target="_blank" rel="noopener noreferrer">
+            <span>{author}</span><HyperGlassIcon name="open-external" size={13} />
+          </a>
+        </dd>
+        <dt>开源地址</dt>
+        <dd>
+          <a href={`${authorUrl}/${project}`} target="_blank" rel="noopener noreferrer">
+            <span>github.com/<wbr />{author}/<wbr />{project}</span><HyperGlassIcon name="open-external" size={13} />
+          </a>
+        </dd>
+        <dt>开源协议</dt>
+        <dd><code>GPL-v3-only</code></dd>
+      </dl>
       <div className="hub-about-update">
         <div>
           <span className="hub-about-label">Hub 更新</span>
