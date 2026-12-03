@@ -9,11 +9,12 @@
 
 ## 下一步行动
 
-在 RP05 的 Docker 工作台验收自定义 Compose 引擎。使用机主信任且 SHA-256 与官方锁定值不同的构建，核对宿主级授权和操作确认后的安装、版本探测，以及撤销授权后该引擎的停用行为。[Compose 引擎信任规则](../adapters/dockerctl/SECURITY.md)
+评估不读写数据池的组件能否以较低权限运行。先对照服务配置和 RP05 已知的目录属主，核实各组件的文件访问和系统操作需要哪些权限。[运行环境限制](RUNTIME_CONSTRAINTS.md)
 
 ## 待补实测与发行条件
 
 - 115 和阿里云盘的真实账号验收暂缓。取得某个平台的开放平台 App ID 后，即可在对应插件扫码授权，以独立样本验证上传、下载和断点恢复，核对 NAS 与云端的文件内容。[云盘同步契约](CLOUDSYNC_API_CONTRACT.md)
 - 外部 WebDAV 验收暂缓。待有可用服务器后，通过插件上传并下载测试文件，核对下载内容与原文件一致。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
+- 自定义 Compose 引擎的实机验收暂缓。待有使用非官方构建的实际需求时，再验证授权后的安装、版本探测及撤权后的停用行为。[Compose 引擎信任规则](../adapters/dockerctl/SECURITY.md)
 - Windows 伴侣便携包已用 CI 临时密钥验签。正式发行需机主使用离线长期 ECDSA P-256 密钥签名，固定公钥指纹并向 NAS 发布 `companion-release.json`。SmartScreen 来源标记、HKCU 开机自启及 SMB 中隐藏暂存目录的可见性仍待实测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
-- P1 还需评估不读写数据池组件的降权。完整固件 OTA 后的自动恢复列在 P2。[开发路线](ROADMAP.md)
+- 完整固件 OTA 后的自动恢复列在 P2。[开发路线](ROADMAP.md)
