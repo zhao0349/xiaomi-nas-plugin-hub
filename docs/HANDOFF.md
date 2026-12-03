@@ -9,10 +9,10 @@
 
 ## 下一步行动
 
-1. 在 115 和阿里云盘各自的插件工作台用真实账号扫码授权，以独立样本验证上传、下载和断点恢复，核对 NAS 与云端的文件内容。[云盘同步契约](CLOUDSYNC_API_CONTRACT.md)
-2. 用外部 WebDAV 服务端验证文件上传与下载，核对下载内容与原文件一致。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
+用外部 WebDAV 服务端验证文件上传与下载，核对下载内容与原文件一致。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
 
 ## 待补实测与发行条件
 
+- 115 和阿里云盘的真实账号验收暂缓。取得某个平台的开放平台 App ID 后，即可在对应插件扫码授权，以独立样本验证上传、下载和断点恢复，核对 NAS 与云端的文件内容。[云盘同步契约](CLOUDSYNC_API_CONTRACT.md)
 - Windows 伴侣便携包已用 CI 临时密钥验签。正式发行需机主使用离线长期 ECDSA P-256 密钥签名，固定公钥指纹并向 NAS 发布 `companion-release.json`。SmartScreen 来源标记、HKCU 开机自启及 SMB 中隐藏暂存目录的可见性仍待实测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
 - 其余 P1 项包括机械硬盘休眠防唤醒、自定义非官方摘要 Compose 引擎，以及对不读写数据池组件的降权评估。完整固件 OTA 后的自动恢复列在 P2。[开发路线](ROADMAP.md)
