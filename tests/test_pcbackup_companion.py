@@ -27,6 +27,7 @@ from companion.pcbackup.cache_db import CacheDB
 from companion.pcbackup.cli import main as companion_cli_main
 from companion.pcbackup.config import PairingBundleError, parse_pairing_bundle
 from companion.pcbackup.engine import CompanionController
+from companion.pcbackup.gui_entry import main as companion_gui_main
 from companion.pcbackup.paths import LocalPathSecurityError
 from companion.pcbackup.scanner import scan_authorized_directory
 from companion.pcbackup.secrets_store import SecretsStore
@@ -47,6 +48,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class PcBackupCompanionTest(unittest.TestCase):
+    def test_web_link_can_only_open_the_gui(self) -> None:
+        with mock.patch("companion.pcbackup.gui_entry.companion_main", return_value=0) as run:
+            for args in (["xmhub-pcbackup://pair"], ["xmhub-pcbackup://open?folder=test"],
+                         ["xmhub-pcbackup://open", "sync"], []):
+                self.assertEqual(companion_gui_main(["--open-uri", *args]), 2)
+            run.assert_not_called()
+            self.assertEqual(companion_gui_main(["--open-uri", "xmhub-pcbackup://open/"]), 0)
+            run.assert_called_once_with(["gui"])
+
     def test_pairing_bundle_validation_and_strict_tls_pin_zero_byte_leak(self) -> None:
         valid_b64 = (
             base64.urlsafe_b64encode(

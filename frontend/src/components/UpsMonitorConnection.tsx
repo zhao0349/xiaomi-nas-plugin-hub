@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { UpsSnapshot } from '../lib/deviceManagerState';
+import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 
 type UpsReading = { sampledAtMs: number; ups: UpsSnapshot };
 type Pairing = { paired: boolean; clientId?: string };
@@ -16,6 +17,31 @@ interface Props {
 
 const CLIENT_ID = /^[a-f0-9]{32}$/;
 
+type Tone = 'neutral' | 'success' | 'warning' | 'error';
+const WINDOWS_STATUS = {
+  checking: { label: '检查连接中', tone: 'neutral', hint: '正在向设备管家确认这台电脑的授权。' },
+  unpaired: { label: '待授权', tone: 'warning', hint: '复制本机配对码，在浏览器的局域网设备管家中展开「Windows 断电监测授权」并粘贴。' },
+  connected: { label: '已连接', tone: 'success', hint: '正在通过局域网读取 UPS 供电状态和关机倒计时。请保持此窗口打开。' },
+  retrying: { label: '正在重试', tone: 'warning', hint: '暂时无法读取监测数据。请确认电脑可以访问 NAS 的局域网 HTTPS 地址，且证书已受信任。' },
+  unavailable: { label: '配对码不可用', tone: 'error', hint: '无法取得本机配对码，请从 Windows 官方客户端重新打开设备管家。' },
+  paused: { label: '已暂停', tone: 'neutral', hint: '本机已暂停只读监测，启用连接后会重新检查授权。' },
+  hidden: { label: '窗口已隐藏', tone: 'neutral', hint: '窗口隐藏期间已暂停采样，返回后自动恢复。' },
+} as const;
+
+function MonitorSummary({ title, icon, badge, tone }: {
+  title: string; icon: HyperGlassIconName; badge: string; tone: Tone;
+}) {
+  const pill = { neutral: 'neutral', success: 'ok', warning: 'warn', error: 'danger' }[tone];
+  return (
+    <summary className="hg-ups-monitor-summary">
+      <span className="hg-dm-section-icon hg-ups-monitor-icon" aria-hidden="true"><HyperGlassIcon name={icon} size={18} /></span>
+      <span className="hg-dm-panel-title hg-ups-monitor-title">{title}</span>
+      <span className={`hg-dm-status-pill hg-pill-${pill} hg-ups-monitor-badge`} data-tone={tone}>{badge}</span>
+      <HyperGlassIcon name="chevron-down" size={16} className="hg-ups-monitor-chevron" />
+    </summary>
+  );
+}
+
 export function monitorSampleUrl(origin: string): string {
   const url = new URL(origin);
   if (url.protocol !== 'https:' || url.origin !== origin) throw new Error('需要已授权的 NAS HTTPS 地址');
@@ -30,9 +56,13 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
   // The desktop renderer shares file:// storage. Store only a public identifier and a user preference.
   const [identity, setIdentity] = useState<{ id: string; storageKey: string } | null>(null);
   const [paused, setPaused] = useState(false);
-  const [message, setMessage] = useState('正在检查配对');
+  const [connection, setConnection] = useState<keyof typeof WINDOWS_STATUS>('checking');
+  const codeInput = useRef<HTMLInputElement>(null);
+  const [copyHint, setCopyHint] = useState('');
   const [retry, setRetry] = useState(0);
   useEffect(() => {
+    setConnection('checking');
+    setCopyHint('');
     try {
       const api = new URL(apiRoot, window.location.href);
       if (api.protocol !== 'https:') throw new Error();
@@ -48,7 +78,7 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
       setIdentity({ id, storageKey });
     } catch {
       setIdentity(null);
-      setMessage('无法保存这台客户端的配对标识，请从官方桌面重新打开设备管家。');
+      setConnection('unavailable');
     }
   }, [apiRoot]);
 
@@ -89,7 +119,7 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
             if (!current()) return;
             if (data?.errorCode === 'UPS_MONITOR_NOT_PAIRED') {
               ticket = null;
-              setMessage('尚未授权此客户端。在局域网设备管家中输入下方配对码即可授权。');
+              setConnection('unpaired');
               delay = 15000;
               return;
             }
@@ -103,7 +133,6 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
         }
         if (!current()) return;
         if (!ticket || ticket.expiresAt * 1000 <= Date.now()) {
-          setMessage('等待设备管家确认配对');
           return;
         }
         const { response, data } = await read(monitorSampleUrl(ticket.origin), {
@@ -116,9 +145,9 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
           throw new Error();
         }
         onReading({ sampledAtMs: data.sampledAtMs, ups: data.ups });
-        setMessage('已连接 · 正在读取 NAS 的 UPS 状态');
+        setConnection('connected');
       } catch {
-        if (current()) setMessage('连接暂不可用，正在重试。请确认 NAS 局域网地址可达、证书已受信任。');
+        if (current()) setConnection('retrying');
         delay = 2000;
       } finally {
         if (current() && !document.hidden) nextPoll = window.setTimeout(poll, delay);
@@ -145,17 +174,51 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
   const toggle = () => {
     if (!identity) return;
     localStorage.setItem(identity.storageKey + '.paused', paused ? '0' : '1');
+    if (paused) setConnection('checking');
     setPaused(!paused);
   };
+  const copyCode = async () => {
+    if (!identity) return;
+    try {
+      await navigator.clipboard.writeText(identity.id);
+      setCopyHint('已复制本机配对码。');
+    } catch {
+      codeInput.current?.focus();
+      codeInput.current?.select();
+      let copied = false;
+      try { copied = document.execCommand('copy'); } catch { /* The selected code can be copied manually. */ }
+      setCopyHint(copied ? '已复制本机配对码。' : '配对码已选中，请按 Ctrl+C 复制。');
+    }
+  };
+  const status = WINDOWS_STATUS[identity && paused ? 'paused' : identity && hidden ? 'hidden' : connection];
   return (
-    <details className="hg-dm-panel">
-      <summary>Windows 断电监测连接</summary>
-      <p role="status">{paused ? '已断开此客户端的局域网监测' : hidden ? '窗口已隐藏，采样已暂停' : message}</p>
-      {identity && <>
-        <p><label>本机配对码　<input readOnly value={identity.id} size={32} onFocus={(e) => e.currentTarget.select()} /></label></p>
-        {!paused && <button type="button" className="hg-btn hg-btn-glass" onClick={() => setRetry((n) => n + 1)}>重新连接</button>}
-        <button type="button" className="hg-btn hg-btn-glass" onClick={toggle}>{paused ? '启用此连接' : '断开此连接'}</button>
-      </>}
+    <details className="hg-dm-panel hg-ups-monitor">
+      <MonitorSummary title="Windows 断电监测连接" icon="pc-sync" badge={status.label} tone={status.tone} />
+      <div className="hg-ups-monitor-body">
+        <p className="hg-ups-monitor-hint" role="status">{status.hint}</p>
+        {identity && <>
+          <div>
+            <label className="hg-ups-monitor-label" htmlFor="ups-monitor-local-code">本机配对码</label>
+            <div className="hg-ups-monitor-field-row">
+              <input id="ups-monitor-local-code" className="hg-input hg-ups-monitor-input" readOnly ref={codeInput}
+                value={identity.id} onFocus={(e) => e.currentTarget.select()} />
+              <button type="button" className="hg-btn hg-btn-glass" onClick={() => void copyCode()}>
+                <HyperGlassIcon name="copy" size={15} />复制配对码
+              </button>
+            </div>
+          </div>
+          {copyHint && <p className="hg-ups-monitor-feedback" role="status">{copyHint}</p>}
+          <div className="hg-ups-monitor-actions">
+            {!paused && <button type="button" className="hg-btn hg-btn-glass" onClick={() => {
+              setConnection('checking');
+              setRetry((n) => n + 1);
+            }}><HyperGlassIcon name="refresh" size={15} />重新连接</button>}
+            <button type="button" className="hg-btn hg-btn-glass" onClick={toggle}>
+              <HyperGlassIcon name={paused ? 'play' : 'pause'} size={15} />{paused ? '启用连接' : '暂停连接'}
+            </button>
+          </div>
+        </>}
+      </div>
     </details>
   );
 }
@@ -164,21 +227,27 @@ function LanUpsAuthorization({ apiRoot, sessionToken, csrfToken }: Props) {
   const [pairing, setPairing] = useState<Pairing | null>(null);
   const [clientId, setClientId] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState<'authorize' | 'revoke' | null>(null);
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
+    setError('');
+    setNotice('');
+    setPairing(null);
     fetch(apiRoot + '/pairing', { cache: 'no-store', credentials: 'same-origin', headers: nativeHeaders(sessionToken), signal: controller.signal })
       .then(async (response) => {
         const data = await response.json();
         if (!response.ok || data?.ok !== true) throw new Error();
         if (!controller.signal.aborted) setPairing(data);
       })
-      .catch(() => { if (!controller.signal.aborted) setError('无法取得配对状态'); });
+      .catch(() => { if (!controller.signal.aborted) setError('未能读取授权状态，请确认已登录局域网设备管家，再重新读取。'); });
     return () => controller.abort();
-  }, [apiRoot, sessionToken]);
+  }, [apiRoot, sessionToken, reload]);
   const update = async (action: 'authorize' | 'revoke') => {
-    setBusy(true);
+    setBusy(action);
     setError('');
+    setNotice('');
     try {
       const response = await fetch(apiRoot + '/pairing', {
         method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -189,23 +258,66 @@ function LanUpsAuthorization({ apiRoot, sessionToken, csrfToken }: Props) {
       if (!response.ok || data?.ok !== true) throw new Error();
       setPairing(data);
       setClientId('');
+      setNotice(action === 'authorize'
+        ? '授权已保存。请在 Windows 官方客户端重新打开设备管家，查看连接状态。'
+        : '已撤销授权，该客户端的只读监测连接已失效。');
     } catch {
-      setError('未能更新授权，请刷新后重试。');
-    } finally { setBusy(false); }
+      setPairing(null);
+      setError('未能确认授权结果，请重新读取当前状态后再试。');
+    } finally { setBusy(null); }
   };
+  const invalidCode = clientId !== '' && !CLIENT_ID.test(clientId);
+  const sameClient = pairing?.paired && clientId === pairing.clientId;
+  const canAuthorize = !busy && CLIENT_ID.test(clientId) && !sameClient;
+  const badge = error ? '待核实' : !pairing ? '读取中' : pairing.paired ? '已授权' : '未授权';
   return (
-    <details className="hg-dm-panel">
-      <summary>Windows 断电监测授权</summary>
-      {error && <p role="alert">{error}</p>}
-      {pairing && <>
-        <p>{pairing.paired ? <>已授权的客户端　<code>{pairing.clientId}</code>。更换客户端会撤销旧授权。</> : '授权后，Windows 官方客户端可以在断电时继续读取 UPS 供电状态和倒计时。'}</p>
-        <label>Windows 设备管家页面上的本机配对码　<input autoComplete="off" spellCheck={false} maxLength={32} value={clientId} onChange={(e) => setClientId(e.target.value.trim().toLowerCase())} /></label>
-        <button type="button" className="hg-btn hg-btn-glass" disabled={busy || !CLIENT_ID.test(clientId)}
-          onClick={() => void update('authorize')}>授权此客户端</button>
-        {pairing.paired && <button type="button" className="hg-btn hg-btn-glass" disabled={busy}
-          onClick={() => void update('revoke')}>撤销授权</button>}
-        {pairing.paired && <p>首次授权后，请重新打开 Windows 设备管家以载入连接设置。</p>}
-      </>}
+    <details className="hg-dm-panel hg-ups-monitor">
+      <MonitorSummary title="Windows 断电监测授权" icon="shield-check" badge={badge}
+        tone={error ? 'warning' : pairing?.paired ? 'success' : 'neutral'} />
+      <div className="hg-ups-monitor-body">
+        {error && <div className="hg-ups-monitor-actions">
+          <p className="hg-ups-monitor-feedback" data-tone="error" role="alert">{error}</p>
+          <button type="button" className="hg-btn hg-btn-glass" onClick={() => setReload((n) => n + 1)}>
+            <HyperGlassIcon name="refresh" size={15} />重新读取
+          </button>
+        </div>}
+        {!pairing && !error && <p className="hg-ups-monitor-hint" role="status">正在读取当前授权…</p>}
+        {pairing && <>
+          <p className="hg-ups-monitor-hint">在 Windows 官方客户端打开设备管家，从「Windows 断电监测连接」复制本机配对码。授权后，这台电脑即可通过局域网读取 UPS 状态和关机倒计时。</p>
+          {pairing.paired && <div className="hg-ups-monitor-current">
+            <span className="hg-ups-monitor-label">当前授权客户端</span>
+            <code>{pairing.clientId}</code>
+          </div>}
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            if (canAuthorize) void update('authorize');
+          }}>
+            <label className="hg-ups-monitor-label" htmlFor="ups-monitor-client-id">Windows 客户端配对码</label>
+            <div className="hg-ups-monitor-field-row">
+              <input id="ups-monitor-client-id" className="hg-input hg-ups-monitor-input"
+                autoComplete="off" spellCheck={false} autoCapitalize="none" disabled={busy !== null}
+                placeholder="粘贴 32 位配对码" value={clientId} aria-invalid={invalidCode}
+                aria-describedby={invalidCode || pairing.paired ? 'ups-monitor-code-hint' : undefined}
+                onChange={(e) => setClientId(e.target.value.trim().toLowerCase())} />
+              <button type="submit" className="hg-btn hg-btn-primary" disabled={!canAuthorize}>
+                <HyperGlassIcon name="shield-check" size={15} />
+                {busy === 'authorize' ? '正在授权…' : pairing.paired ? '更换授权客户端' : '授权此客户端'}
+              </button>
+            </div>
+            {(invalidCode || pairing.paired) && <p id="ups-monitor-code-hint"
+              className="hg-ups-monitor-hint" data-tone={invalidCode ? 'error' : undefined}>
+              {invalidCode ? '请完整粘贴 32 位配对码，仅包含 0–9 和 a–f。'
+                : sameClient ? '此客户端已获授权。如需重新绑定，请先撤销授权。'
+                : '授权新的配对码后，原客户端的只读监测连接将失效。'}
+            </p>}
+          </form>
+          {pairing.paired && <div className="hg-ups-monitor-actions">
+            <button type="button" className="hg-btn hg-btn-danger-subtle" disabled={busy !== null}
+              onClick={() => void update('revoke')}>{busy === 'revoke' ? '正在撤销…' : '撤销授权'}</button>
+          </div>}
+          {notice && <p className="hg-ups-monitor-feedback" data-tone="success" role="status">{notice}</p>}
+        </>}
+      </div>
     </details>
   );
 }

@@ -80,9 +80,6 @@ def _stage_rclone(spec: dict[str, str], runtime: Path, binary: Path | None) -> N
 def _stage_mibee_nvr(spec: dict[str, Any], runtime: Path, binary: Path | None) -> None:
     destination = runtime / spec["path"]
     profile = spec["sourceBuild"]
-    source_patch = REPO_ROOT / profile["patch"]
-    if sha256_digest(source_patch) != profile["patchSha256"]:
-        raise RuntimeError("MiBee NVR source patch SHA-256 mismatch")
     if binary is None:
         from scripts.build_nvr_engine import build_engine
         build_engine(spec, destination)
@@ -98,12 +95,19 @@ def _stage_mibee_nvr(spec: dict[str, Any], runtime: Path, binary: Path | None) -
         "humanArchive": 1, "wallClockSegments": 1, "version": spec["version"],
         "sourceCommit": profile["commit"], "patchSha256": profile["patchSha256"],
     }, sort_keys=True) + "\n", encoding="utf-8")
-    # Recipients receive the exact local changes and standalone reproduction
-    # instructions, alongside the immutable official upstream source reference.
-    source_root = runtime / "licenses/source"
+
+
+def _stage_mibee_sources(profile: dict[str, Any], stage: Path) -> None:
+    if sha256_digest(REPO_ROOT / profile["patch"]) != profile["patchSha256"]:
+        raise RuntimeError("MiBee NVR source patch SHA-256 mismatch")
+    licenses = stage / "runtime/licenses"
+    source_root = licenses / "source"
     for relative in (profile["patch"], "adapters/nvr/patches/README.md",
                      "adapters/nvr/spec.json", "scripts/build_nvr_engine.py"):
         _copy_entry(REPO_ROOT / relative, source_root / relative)
+    archive = stage / "ui/assets/mibee-source-and-licenses.zip"
+    pack_deterministic_zip(licenses, archive)
+    _copy_entry(archive, stage / "runtime/ui/assets" / archive.name)
 
 
 def build_plugin_bundle(
@@ -122,10 +126,15 @@ def build_plugin_bundle(
         stage = Path(tmp)
         for src_rel, dst_rel in spec["runtime"].items():
             _copy_entry(adapter_dir / src_rel, stage / "runtime" / dst_rel)
+        _copy_entry(adapter_dir / spec["ui"], stage / "ui")
+        for filename in ("LICENSE", "COPYING.md"):
+            _copy_entry(REPO_ROOT / filename, stage / "runtime" / "licenses" / "project" / filename)
         if "rcloneBinary" in spec and (rclone_bin is not None or not allow_missing_rclone):
             _stage_rclone(spec["rcloneBinary"], stage / "runtime", rclone_bin)
-        if "mibeeNvrBinary" in spec and (mibee_nvr_bin is not None or not allow_missing_mibee_nvr):
-            _stage_mibee_nvr(spec["mibeeNvrBinary"], stage / "runtime", mibee_nvr_bin)
+        if "mibeeNvrBinary" in spec:
+            _stage_mibee_sources(spec["mibeeNvrBinary"]["sourceBuild"], stage)
+            if mibee_nvr_bin is not None or not allow_missing_mibee_nvr:
+                _stage_mibee_nvr(spec["mibeeNvrBinary"], stage / "runtime", mibee_nvr_bin)
         vendor_modules = spec.get("vendorModules")
         if vendor_modules is not None:
             if not isinstance(vendor_modules, list) or not all(isinstance(m, str) for m in vendor_modules):
@@ -150,7 +159,6 @@ def build_plugin_bundle(
                     init_py = cur_pkg / "__init__.py"
                     if not init_py.exists():
                         init_py.write_text("", encoding="utf-8")
-        _copy_entry(adapter_dir / spec["ui"], stage / "ui")
         _copy_entry(icon, stage / "icon")
         _copy_entry(adapter_dir / spec["serviceTemplate"], stage / "config" / spec["service"])
         _copy_entry(adapter_dir / spec["nginxTemplate"], stage / "config" / spec["nginx"])

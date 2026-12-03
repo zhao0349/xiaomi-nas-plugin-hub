@@ -1,0 +1,136 @@
+.hg-ups-monitor {
+  display: block;
+}
+
+.hg-ups-monitor-summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "icon title badge chevron";
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 10px;
+}
+
+.hg-ups-monitor-summary::-webkit-details-marker {
+  display: none;
+}
+
+.hg-ups-monitor-summary:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 4px;
+}
+
+.hg-ups-monitor-icon { grid-area: icon; }
+.hg-ups-monitor-title { grid-area: title; }
+.hg-ups-monitor-badge { grid-area: badge; justify-self: start; }
+
+.hg-ups-monitor-chevron {
+  grid-area: chevron;
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.hg-ups-monitor[open] .hg-ups-monitor-chevron {
+  transform: rotate(180deg);
+}
+
+.hg-ups-monitor-body {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 16px;
+}
+
+.hg-ups-monitor-hint,
+.hg-ups-monitor-feedback,
+.hg-ups-monitor-current {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.hg-ups-monitor-hint[data-tone="error"],
+.hg-ups-monitor-feedback[data-tone="error"] { color: var(--status-danger-text); }
+.hg-ups-monitor-feedback[data-tone="success"] { color: var(--status-ok-text); }
+
+.hg-ups-monitor-current {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.hg-ups-monitor-current code,
+.hg-ups-monitor input.hg-ups-monitor-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.hg-ups-monitor-current code {
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.hg-ups-monitor-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.hg-ups-monitor-current .hg-ups-monitor-label {
+  margin-bottom: 0;
+}
+
+.hg-ups-monitor-field-row,
+.hg-ups-monitor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.hg-ups-monitor-field-row {
+  max-width: 640px;
+}
+
+.hg-ups-monitor-field-row + .hg-ups-monitor-hint {
+  margin-top: 6px;
+}
+
+.hg-input.hg-ups-monitor-input {
+  flex: 1 1 34ch;
+  min-width: 0;
+  border-color: var(--border-control);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.hg-ups-monitor-input::placeholder {
+  font-family: system-ui, "Microsoft YaHei", sans-serif;
+  color: var(--text-muted);
+}
+
+.hg-ups-monitor-input[aria-invalid="true"] {
+  border-color: var(--status-danger-icon);
+}
+
+.hg-input.hg-ups-monitor-input:focus {
+  border-color: var(--accent-primary);
+  box-shadow: var(--focus-ring);
+}
+
+@media (max-width: 480px) {
+  .hg-ups-monitor-summary {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "icon title chevron" "icon badge chevron";
+    gap: 6px 10px;
+  }
+}

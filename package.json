@@ -1,6 +1,7 @@
 {
   "name": "xiaomi-nas-plugin-hub-frontend",
   "private": true,
+  "license": "GPL-3.0-only",
   "version": "1.0.0",
   "scripts": {
     "lint": "tsc --noEmit",

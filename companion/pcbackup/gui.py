@@ -10,20 +10,37 @@ import subprocess
 import threading
 import time
 import webbrowser
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from . import APP_DISPLAY_NAME, __version__
-from .config import DEFAULT_TEMP_EXCLUDE_PATTERNS, PairingBundleError
+from .config import DEFAULT_TEMP_EXCLUDE_PATTERNS
 from .engine import CompanionController
 from .logging_utils import redact_sensitive_text
 from .paths import LocalPathSecurityError
 from .single_instance import SingleInstanceGuard
-from .tls_client import NasApiError, RedirectDisallowedError, TlsPinMismatchError
 from .tray import TrayController
+from .web_launch import register_web_launch
+
+
+PAGE = "#F3F6F3"
+SURFACE = "#FFFFFF"
+INK = "#172E28"
+MUTED = "#50675E"
+LINE = "#D3DFD8"
+GREEN = "#11694F"
+SIDEBAR = "#183B32"
+MINT = "#C6EDD1"
+
+PHASE_LABELS = {
+    "queued": "等待中", "scanning": "扫描中", "planning": "比对文件",
+    "transferring": "传输中", "confirming": "等待确认", "resuming": "断点续传",
+    "retrying": "正在重试", "paused": "已暂停", "failed": "失败",
+    "completed": "已完成", "completed_with_warnings": "完成，有提醒",
+}
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -92,8 +109,14 @@ class CompanionAppWindow:
         if headless_smoke:
             self.root.withdraw()
         self.root.title(f"{APP_DISPLAY_NAME} v{__version__}")
-        self.root.geometry("960x680")
-        self.root.minsize(780, 560)
+        self._scale = self.root.winfo_fpixels("1i") / 96
+        width = min(self._px(1020), self.root.winfo_screenwidth() - self._px(20))
+        height = min(self._px(688), self.root.winfo_screenheight() - self._px(72))
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(width, self._px(780)), min(height, self._px(548)))
+        self._editing_pair = False
+        self._shown_patterns: tuple[str, ...] | None = None
+        self.web_launch_status = register_web_launch() if not headless_smoke else "测试模式"
 
         self._configure_styles()
 
@@ -121,22 +144,72 @@ class CompanionAppWindow:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
         self._apply_snapshot(self._snapshot)
 
+    def _px(self, value: int) -> int:
+        return round(value * self._scale)
+
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
-        for theme in ("vista", "xpnative", "clam", "default"):
-            if theme in style.theme_names():
-                try:
-                    style.theme_use(theme)
-                    break
-                except Exception:
-                    pass
-        font_family = "Microsoft YaHei UI" if os.name == "nt" else "TkDefaultFont"
-        self.root.option_add("*Font", (font_family, 10))
-        style.configure("Title.TLabel", font=(font_family, 12, "bold"))
-        style.configure("Banner.TLabel", font=(font_family, 9))
-        style.configure("Warn.TLabel", foreground="#B91C1C", font=(font_family, 10, "bold"))
-        style.configure("Ok.TLabel", foreground="#047857", font=(font_family, 10, "bold"))
-        style.configure("Muted.TLabel", foreground="#475569", font=(font_family, 9))
+        style.theme_use("clam")
+        family = "Microsoft YaHei UI" if os.name == "nt" else tkfont.nametofont("TkDefaultFont").actual("family")
+        self.font_family = family
+        style.configure(".", font=(family, 10), background=SURFACE, foreground=INK)
+        style.configure("Page.TFrame", background=PAGE)
+        style.configure("TFrame", background=SURFACE)
+        style.configure("Card.TFrame", borderwidth=1, relief="solid", bordercolor=LINE, background=SURFACE)
+        style.configure("TLabel", background=SURFACE, foreground=INK)
+        style.configure("Title.TLabel", font=(family, 21, "bold"), background=PAGE)
+        style.configure("Subtitle.TLabel", background=PAGE, foreground=MUTED)
+        style.configure("Section.TLabel", font=(family, 12, "bold"))
+        style.configure("Muted.TLabel", font=(family, 9), foreground=MUTED)
+        style.configure("InlineError.TLabel", background="#FCE8DC", foreground="#843C19", padding=8)
+        style.configure("TButton", width=0, padding=(self._px(12), self._px(6)), bordercolor=LINE,
+                        background=SURFACE, lightcolor=SURFACE, darkcolor=SURFACE, focuscolor=GREEN)
+        style.map("TButton", background=[("active", "#E9F2EB")], foreground=[("disabled", "#75867E")])
+        style.configure("Primary.TButton", background=GREEN, foreground="white",
+                        bordercolor=GREEN, lightcolor=GREEN, darkcolor=GREEN, focuscolor=MINT)
+        style.map("Primary.TButton", background=[("disabled", "#E1E7E2"), ("active", "#0C543E")],
+                  foreground=[("disabled", "#65796C")])
+        style.configure("TEntry", padding=(7, 6), bordercolor=LINE, fieldbackground=SURFACE)
+        style.map("TEntry", bordercolor=[("focus", GREEN)])
+        style.configure("TCheckbutton", background=SURFACE, focuscolor=GREEN)
+        style.map("TCheckbutton", background=[("active", SURFACE)])
+        style.configure("Treeview", rowheight=self._px(34), background=SURFACE, fieldbackground=SURFACE,
+                        borderwidth=0, foreground=INK)
+        style.configure("Treeview.Heading", relief="flat", background="#EDF3EE", foreground=MUTED,
+                        font=(family, 9, "bold"), padding=(6, 7))
+        style.map("Treeview", background=[("selected", "#CEE8D5")], foreground=[("selected", INK)])
+        style.configure("TSeparator", background=LINE)
+        style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("Vertical.Scrollbar.thumb", {"expand": True, "sticky": "nswe"})]})])
+        style.configure("Vertical.TScrollbar", width=self._px(8), background="#BCCDC1",
+                        troughcolor="#F3F6F3", bordercolor=LINE, arrowcolor=MUTED, relief="flat")
+        style.configure("Horizontal.TProgressbar", troughcolor="#E2ECE5", background=GREEN,
+                        borderwidth=0, lightcolor=GREEN, darkcolor=GREEN)
+
+    def _card(self, parent: tk.Misc, padding: int = 16) -> ttk.Frame:
+        return ttk.Frame(parent, style="Card.TFrame", padding=self._px(padding))
+
+    def _nav_icons(self, glyph: str) -> tuple[Any, Any]:
+        """Use the Windows navigation glyphs at the current monitor's scale."""
+        if os.name != "nt":
+            return "", ""
+        try:
+            from PIL import Image, ImageDraw, ImageFont, ImageTk
+            font = ImageFont.truetype("segmdl2.ttf", self._px(16))
+        except (ImportError, OSError):
+            return "", ""
+        icons = []
+        for color in ("#CEE5D7", SIDEBAR):
+            icon = Image.new("RGBA", (self._px(29), self._px(23)))
+            ImageDraw.Draw(icon).text((self._px(9), self._px(11)), glyph, font=font, fill=color, anchor="mm")
+            icons.append(ImageTk.PhotoImage(icon, master=self.root))
+        return icons[0], icons[1]
+
+    @staticmethod
+    def _wrapped(parent: tk.Misc, **options: Any) -> ttk.Label:
+        label = ttk.Label(parent, anchor="w", justify="left", wraplength=400, **options)
+        label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width - 2)))
+        return label
 
     def _on_controller_snapshot(self, snap: dict[str, Any]) -> None:
         self._event_queue.put(snap)
@@ -185,339 +258,390 @@ class CompanionAppWindow:
             on_success(res)
 
     def _build_widgets(self) -> None:
-        root_frame = ttk.Frame(self.root, padding=12)
-        root_frame.pack(fill=tk.BOTH, expand=True)
+        sidebar = tk.Frame(self.root, background=SIDEBAR, width=self._px(166))
+        sidebar.pack(side=tk.LEFT, fill=tk.Y)
+        sidebar.pack_propagate(False)
+        tk.Label(sidebar, text="小米 NAS", bg=SIDEBAR, fg=MINT,
+                 font=(self.font_family, 10, "bold")).pack(anchor="w", padx=self._px(19), pady=(27, 0))
+        tk.Label(sidebar, text="备份伴侣", bg=SIDEBAR, fg="white",
+                 font=(self.font_family, 19, "bold")).pack(anchor="w", padx=self._px(17), pady=(0, 23))
 
-        header = ttk.Frame(root_frame)
-        header.pack(fill=tk.X, pady=(0, 8))
-        ttk.Label(header, text=f"{APP_DISPLAY_NAME} (v{__version__})", style="Title.TLabel").pack(side=tk.LEFT)
-        self.conn_badge_var = tk.StringVar(value="状态：未配对")
-        self.conn_badge_lbl = ttk.Label(header, textvariable=self.conn_badge_var, style="Muted.TLabel")
-        self.conn_badge_lbl.pack(side=tk.RIGHT)
+        main = ttk.Frame(self.root, style="Page.TFrame")
+        main.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.status_bar_var = tk.StringVar(value="就绪")
+        status = ttk.Frame(main, padding=(self._px(24), 5))
+        status.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Label(status, textvariable=self.status_bar_var, style="Muted.TLabel").pack(anchor="w")
+        ttk.Separator(main).pack(side=tk.BOTTOM, fill=tk.X)
+        stack = ttk.Frame(main, style="Page.TFrame", padding=(self._px(24), self._px(16)))
+        stack.pack(fill=tk.BOTH, expand=True)
+        stack.columnconfigure(0, weight=1)
+        stack.rowconfigure(0, weight=1)
 
-        self.notebook = ttk.Notebook(root_frame)
-        self.notebook.pack(fill=tk.BOTH, expand=True)
+        self.pages: dict[str, ttk.Frame] = {}
+        self.nav_buttons: dict[str, tk.Button] = {}
+        self.nav_icons = {}
+        titles = ("NAS 连接", "备份目录", "备份任务", "设置与日志")
+        for title, glyph in zip(titles, ("\uE839", "\uE8B7", "\uE895", "\uE713")):
+            page = ttk.Frame(stack, style="Page.TFrame")
+            self.pages[title] = page
+            self.nav_icons[title] = self._nav_icons(glyph)
+            button = tk.Button(sidebar, text=title, command=lambda name=title: self._show_page(name),
+                               anchor="w", compound="left", font=(self.font_family, 11), relief="flat", borderwidth=0,
+                               bg=SIDEBAR, fg="#E1EEE6", activebackground="#295345", activeforeground="white",
+                               highlightbackground=SIDEBAR, highlightcolor=MINT, highlightthickness=1,
+                               padx=self._px(14), pady=self._px(9), cursor="hand2")
+            button.pack(fill=tk.X, padx=self._px(8), pady=2)
+            self.nav_buttons[title] = button
+        self.tab_connect, self.tab_sources, self.tab_jobs, self.tab_settings = self.pages.values()
 
-        self.tab_connect = ttk.Frame(self.notebook, padding=12)
-        self.tab_sources = ttk.Frame(self.notebook, padding=12)
-        self.tab_jobs = ttk.Frame(self.notebook, padding=12)
-        self.tab_settings = ttk.Frame(self.notebook, padding=12)
-
-        self.notebook.add(self.tab_connect, text="1. 连接与配对")
-        self.notebook.add(self.tab_sources, text="2. 本机已授权目录")
-        self.notebook.add(self.tab_jobs, text="3. 备份任务与进度")
-        self.notebook.add(self.tab_settings, text="4. 设置与日志")
+        self.conn_badge_var = tk.StringVar()
+        self.conn_badge_lbl = tk.Label(sidebar, bg=SIDEBAR, fg=MINT, anchor="w",
+                                       textvariable=self.conn_badge_var, font=(self.font_family, 10, "bold"))
+        self.conn_badge_lbl.pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(18), pady=(0, 18))
+        tk.Label(sidebar, bg=SIDEBAR, fg="#AFCCBD", text="连接状态",
+                 font=(self.font_family, 9)).pack(side=tk.BOTTOM, anchor="w", padx=self._px(18))
+        tk.Frame(sidebar, bg="#3E6053", height=1).pack(side=tk.BOTTOM, fill=tk.X, padx=self._px(18), pady=10)
 
         self._build_connect_tab()
         self._build_sources_tab()
         self._build_jobs_tab()
         self._build_settings_tab()
+        self._show_page(titles[0])
 
-        footer = ttk.Frame(root_frame)
-        footer.pack(fill=tk.X, pady=(8, 0))
-        self.status_bar_var = tk.StringVar(value="就绪（仅出站 TLS 指纹固定连接，未开启任何本地监听端口）")
-        ttk.Label(footer, textvariable=self.status_bar_var, style="Muted.TLabel").pack(side=tk.LEFT)
+    def _show_page(self, title: str) -> None:
+        for name, page in self.pages.items():
+            selected = name == title
+            if selected:
+                page.grid(row=0, column=0, sticky="nsew")
+            else:
+                page.grid_remove()
+            self.nav_buttons[name].configure(bg=MINT if selected else SIDEBAR,
+                                             fg=SIDEBAR if selected else "#E1EEE6",
+                                             image=self.nav_icons[name][int(selected)])
+
+    def _page_title(self, page: ttk.Frame, title: str, subtitle: str = "") -> None:
+        ttk.Label(page, text=title, style="Title.TLabel").pack(anchor="w", pady=(0, 0 if subtitle else self._px(14)))
+        if subtitle:
+            self._wrapped(page, text=subtitle, style="Subtitle.TLabel").pack(fill=tk.X, pady=(2, self._px(14)))
 
     def _build_connect_tab(self) -> None:
-        self.alert_frame = ttk.LabelFrame(self.tab_connect, text="连接安全提醒", padding=10)
-        self.alert_var = tk.StringVar(value="")
-        ttk.Label(self.alert_frame, textvariable=self.alert_var, style="Warn.TLabel", wraplength=860).pack(
-            anchor=tk.W, fill=tk.X
-        )
+        self._page_title(self.tab_connect, "NAS 连接")
+        self.alert_var = tk.StringVar()
+        self.alert_frame = self._wrapped(self.tab_connect, textvariable=self.alert_var, style="InlineError.TLabel")
 
-        self.connect_info_box = ttk.LabelFrame(self.tab_connect, text="当前 NAS 绑定与 TLS 证书固定状态", padding=10)
-        self.connect_info_box.pack(fill=tk.X, pady=(0, 10))
-        grid = ttk.Frame(self.connect_info_box)
-        grid.pack(fill=tk.X)
+        strip = tk.Frame(self.tab_connect, bg="#DBECDF")
+        strip.pack(fill=tk.X, pady=(0, self._px(12)))
+        # This diagram mirrors the state of the actual link, including an interrupted pairing.
+        self.link_diagram = tk.Canvas(strip, width=self._px(120), height=self._px(60),
+                                      bg="#DBECDF", borderwidth=0, highlightthickness=0)
+        self.link_diagram.pack(side=tk.RIGHT, padx=self._px(14), pady=4)
+        d = self.link_diagram
+        p = self._px
+        d.create_rectangle(p(4), p(15), p(37), p(36), outline=SIDEBAR, width=p(2))
+        d.create_line(p(20), p(37), p(20), p(43), fill=SIDEBAR, width=p(2))
+        d.create_line(p(11), p(44), p(30), p(44), fill=SIDEBAR, width=p(2))
+        self.diagram_link = d.create_line(p(43), p(29), p(78), p(29), fill=GREEN, width=p(2), dash=(3, 3))
+        d.create_rectangle(p(85), p(12), p(110), p(45), outline=SIDEBAR, width=p(2))
+        for x in (91, 96):
+            d.create_line(p(x), p(18), p(x), p(32), fill=SIDEBAR, width=p(2))
+        d.create_oval(p(100), p(36), p(104), p(40), fill=GREEN, outline="")
+        self.strip_title = tk.StringVar()
+        self.strip_detail = tk.StringVar()
+        tk.Label(strip, textvariable=self.strip_title, anchor="w", font=(self.font_family, 13, "bold"),
+                 fg=SIDEBAR, bg="#DBECDF").pack(fill=tk.X, padx=p(15), pady=(9, 0))
+        tk.Label(strip, textvariable=self.strip_detail, anchor="w", font=(self.font_family, 9),
+                 fg="#385646", bg="#DBECDF").pack(fill=tk.X, padx=p(15), pady=(0, 9))
 
-        self.nas_url_var = tk.StringVar(value="-")
-        self.cert_fp_var = tk.StringVar(value="-")
-        self.tls_state_var = tk.StringVar(value="-")
-        self.device_info_var = tk.StringVar(value="-")
-        self.last_hb_var = tk.StringVar(value="-")
+        self.connect_info_box = self._card(self.tab_connect)
+        grid = self.connect_info_box
+        grid.columnconfigure(1, weight=1)
+        self.nas_url_var = tk.StringVar()
+        self.cert_fp_var = tk.StringVar()
+        self.tls_state_var = tk.StringVar()
+        self.device_info_var = tk.StringVar()
+        self.last_hb_var = tk.StringVar()
+        ttk.Label(grid, text="连接详情", style="Section.TLabel").grid(row=0, column=0, columnspan=2,
+                                                                    sticky="w", pady=(0, 9))
+        for row, (label, var) in enumerate((
+            ("NAS 地址", self.nas_url_var), ("本机设备", self.device_info_var), ("最近心跳", self.last_hb_var),
+            ("TLS 校验", self.tls_state_var), ("证书 SHA-256", self.cert_fp_var),
+        ), start=1):
+            ttk.Label(grid, text=label, style="Muted.TLabel").grid(row=row, column=0, sticky="nw", pady=4, padx=(0, 14))
+            self._wrapped(grid, textvariable=var).grid(row=row, column=1, sticky="ew", pady=4)
+        controls = ttk.Frame(grid)
+        controls.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(11, 0))
+        ttk.Button(controls, text="刷新连接", style="Primary.TButton", command=self._on_refresh_nas).pack(side=tk.LEFT)
+        ttk.Button(controls, text="打开 NAS 网页", command=self._on_open_hub_web).pack(side=tk.LEFT, padx=5)
+        ttk.Button(controls, text="重新配对", command=lambda: self._edit_pairing(True)).pack(side=tk.LEFT)
+        ttk.Button(controls, text="取消配对", command=self._on_unpair).pack(side=tk.RIGHT)
 
-        rows = [
-            ("NAS HTTPS 地址：", self.nas_url_var),
-            ("固定证书 SHA-256：", self.cert_fp_var),
-            ("TLS 校验状态：", self.tls_state_var),
-            ("设备 ID / 名称：", self.device_info_var),
-            ("最近心跳时间：", self.last_hb_var),
-        ]
-        for idx, (label, var) in enumerate(rows):
-            ttk.Label(grid, text=label).grid(row=idx, column=0, sticky=tk.W, pady=2, padx=(0, 8))
-            ttk.Label(grid, textvariable=var).grid(row=idx, column=1, sticky=tk.W, pady=2)
-
-        btn_row = ttk.Frame(self.connect_info_box)
-        btn_row.pack(fill=tk.X, pady=(8, 0))
-        ttk.Button(btn_row, text="立即心跳检测 / 拉取任务", command=self._on_refresh_nas).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(btn_row, text="在浏览器打开 Hub Web", command=self._on_open_hub_web).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(btn_row, text="取消配对（清除本机凭据）", command=self._on_unpair).pack(side=tk.RIGHT)
-
-        pair_box = ttk.LabelFrame(self.tab_connect, text="通过一次性配对串连接小米 NAS", padding=10)
-        pair_box.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(
-            pair_box,
-            text="请在 Hub Web「PC 增量备份 → 生成配对串」获取 10 分钟有效的 XMHUB-PAIR-V1:... 配对串，粘贴到下方：",
-            style="Banner.TLabel",
-        ).pack(anchor=tk.W, pady=(0, 6))
-
-        name_row = ttk.Frame(pair_box)
-        name_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(name_row, text="本机设备显示名称：").pack(side=tk.LEFT, padx=(0, 8))
+        self.pair_box = self._card(self.tab_connect)
+        pair = self.pair_box
+        ttk.Label(pair, text="配对这台电脑", style="Section.TLabel").pack(anchor="w")
+        self._wrapped(pair, text="在 NAS 网页的「PC 增量备份」中生成配对串，然后粘贴到这里。",
+                      style="Muted.TLabel").pack(fill=tk.X, pady=(2, 10))
+        ttk.Label(pair, text="设备名称").pack(anchor="w")
         self.device_name_var = tk.StringVar(value=str(self._snapshot.get("deviceName") or "Windows-PC"))
-        ttk.Entry(name_row, textvariable=self.device_name_var, width=36).pack(side=tk.LEFT)
+        ttk.Entry(pair, textvariable=self.device_name_var).pack(fill=tk.X, pady=(3, 9))
+        ttk.Label(pair, text="一次性配对串").pack(anchor="w")
+        self.bundle_text = tk.Text(pair, height=3, wrap=tk.CHAR, font=(self.font_family, 10),
+                                   foreground=INK, bg=SURFACE, relief="flat", borderwidth=0, padx=8, pady=6,
+                                   highlightthickness=1, highlightbackground=LINE, highlightcolor=GREEN)
+        self.bundle_text.pack(fill=tk.X, pady=(3, 4))
+        ttk.Label(pair, text="配对串在 10 分钟内有效，限用一次。", style="Muted.TLabel").pack(anchor="w")
+        actions = ttk.Frame(pair)
+        actions.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(actions, text="验证并连接", style="Primary.TButton", command=self._on_pair_submit).pack(side=tk.LEFT)
+        self.cancel_edit = ttk.Button(actions, text="返回连接详情", command=lambda: self._edit_pairing(False))
 
-        self.bundle_text = tk.Text(pair_box, height=5, wrap=tk.WORD)
-        self.bundle_text.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+    def _edit_pairing(self, editing: bool) -> None:
+        self._editing_pair = editing
+        self._display_connection(self._snapshot)
 
-        pair_actions = ttk.Frame(pair_box)
-        pair_actions.pack(fill=tk.X)
-        ttk.Button(pair_actions, text="验证 TLS 指纹并配对连接", command=self._on_pair_submit).pack(side=tk.LEFT)
+    def _display_connection(self, snap: dict[str, Any]) -> None:
+        paired = bool(snap.get("deviceId") and snap.get("nasUrl"))
+        editing = not paired or self._editing_pair
+        self.connect_info_box.pack_forget()
+        self.pair_box.pack_forget()
+        self.alert_frame.pack_forget()
+        if self.alert_var.get():
+            self.alert_frame.pack(fill=tk.X, pady=(0, 8))
+        (self.pair_box if editing else self.connect_info_box).pack(fill=tk.X)
+        if paired and editing:
+            self.cancel_edit.pack(side=tk.LEFT, padx=6)
+        else:
+            self.cancel_edit.pack_forget()
+
+    def _table(self, parent: ttk.Frame, columns: list[tuple[str, str, int]], empty: str,
+               *, height: int) -> tuple[ttk.Treeview, ttk.Label]:
+        body = ttk.Frame(parent)
+        body.pack(fill=tk.BOTH, expand=True)
+        tree = ttk.Treeview(body, columns=[key for key, _, _ in columns], show="headings",
+                            selectmode="browse", height=height)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.pack(fill=tk.BOTH, expand=True)
+        for key, heading, width in columns:
+            tree.heading(key, text=heading, anchor="w")
+            tree.column(key, width=self._px(width), minwidth=self._px(55), anchor="w")
+        return tree, ttk.Label(tree, text=empty, style="Muted.TLabel", anchor="center")
 
     def _build_sources_tab(self) -> None:
-        ttk.Label(
-            self.tab_sources,
-            text="安全边界：仅你在本机主动选择并确认授权的目录允许被读取并参与备份；NAS 网页端无权下发或修改任何本地路径。",
-            style="Banner.TLabel",
-            wraplength=880,
-        ).pack(anchor=tk.W, pady=(0, 8))
-
-        toolbar = ttk.Frame(self.tab_sources)
-        toolbar.pack(fill=tk.X, pady=(0, 8))
-        ttk.Button(toolbar, text="选择并授权本机目录…", command=self._on_authorize_dir).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(toolbar, text="撤销所选目录授权", command=self._on_revoke_dir).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(toolbar, text="在资源管理器打开", command=self._on_open_selected_dir).pack(side=tk.LEFT)
-
-        cols = ("sourceId", "label", "rootPath", "status")
-        self.sources_tree = ttk.Treeview(self.tab_sources, columns=cols, show="headings", height=12)
-        self.sources_tree.heading("sourceId", text="目录标识 (sourceId)")
-        self.sources_tree.heading("label", text="显示名称")
-        self.sources_tree.heading("rootPath", text="本机绝对路径")
-        self.sources_tree.heading("status", text="状态")
-        self.sources_tree.column("sourceId", width=150, stretch=False)
-        self.sources_tree.column("label", width=160, stretch=False)
-        self.sources_tree.column("rootPath", width=440)
-        self.sources_tree.column("status", width=120, stretch=False)
-        self.sources_tree.pack(fill=tk.BOTH, expand=True)
+        self._page_title(self.tab_sources, "备份目录", "选择允许备份的本机文件夹。只有在这台电脑上授权的目录才能参与同步。")
+        card = self._card(self.tab_sources)
+        card.pack(fill=tk.BOTH, expand=True)
+        toolbar = ttk.Frame(card)
+        toolbar.pack(fill=tk.X, pady=(0, 12))
+        ttk.Button(toolbar, text="添加目录", style="Primary.TButton", command=self._on_authorize_dir).pack(side=tk.LEFT)
+        self.open_dir_button = ttk.Button(toolbar, text="打开文件夹", command=self._on_open_selected_dir)
+        self.open_dir_button.pack(side=tk.LEFT, padx=6)
+        self.revoke_dir_button = ttk.Button(toolbar, text="撤销授权", command=self._on_revoke_dir)
+        self.revoke_dir_button.pack(side=tk.RIGHT)
+        self.sources_tree, self.empty_sources = self._table(
+            card, [("label", "目录名称", 140), ("rootPath", "本机路径", 275), ("status", "授权状态", 90)],
+            "尚未添加备份目录", height=5)
+        self.sources_tree.bind("<<TreeviewSelect>>", lambda _e: self._update_source_selection())
+        self.source_detail_var = tk.StringVar()
+        self._wrapped(card, textvariable=self.source_detail_var, style="Muted.TLabel").pack(fill=tk.X, pady=(8, 0))
 
     def _build_jobs_tab(self) -> None:
-        top_bar = ttk.Frame(self.tab_jobs)
-        top_bar.pack(fill=tk.X, pady=(0, 8))
-
-        self.global_pause_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            top_bar,
-            text="本机全局暂停所有同步任务（独立于 NAS 端状态，保留断点）",
-            variable=self.global_pause_var,
-            command=self._on_toggle_global_pause_ui,
-        ).pack(side=tk.LEFT)
-        ttk.Button(top_bar, text="刷新任务", command=self._on_refresh_nas).pack(side=tk.RIGHT)
-
-        cols = ("id", "source", "target", "phase", "percent", "summary")
-        self.jobs_tree = ttk.Treeview(self.tab_jobs, columns=cols, show="headings", height=8)
-        self.jobs_tree.heading("id", text="任务 ID")
-        self.jobs_tree.heading("source", text="本地源目录")
-        self.jobs_tree.heading("target", text="NAS 目标目录")
-        self.jobs_tree.heading("phase", text="状态")
-        self.jobs_tree.heading("percent", text="进度")
-        self.jobs_tree.heading("summary", text="最近摘要")
-        self.jobs_tree.column("id", width=120, stretch=False)
-        self.jobs_tree.column("source", width=180)
-        self.jobs_tree.column("target", width=210)
-        self.jobs_tree.column("phase", width=105, stretch=False)
-        self.jobs_tree.column("percent", width=60, stretch=False)
-        self.jobs_tree.column("summary", width=210)
-        self.jobs_tree.pack(fill=tk.BOTH, expand=True)
+        self._page_title(self.tab_jobs, "备份任务")
+        card = self._card(self.tab_jobs, 12)
+        card.pack(fill=tk.BOTH, expand=True)
+        toolbar = ttk.Frame(card)
+        toolbar.pack(fill=tk.X, pady=(0, 8))
+        self.global_pause_var = tk.BooleanVar()
+        ttk.Checkbutton(toolbar, text="暂停本机全部任务", variable=self.global_pause_var,
+                        command=self._on_toggle_global_pause_ui).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="刷新任务", command=self._on_refresh_nas).pack(side=tk.RIGHT)
+        self.jobs_tree, self.empty_jobs = self._table(
+            card, [("source", "本机目录", 165), ("target", "NAS 目标", 185), ("phase", "状态", 115), ("percent", "进度", 65)],
+            "尚无任务，请在 NAS 工作台创建备份任务", height=3)
         self.jobs_tree.bind("<<TreeviewSelect>>", lambda _e: self._render_selected_job_detail())
 
-        act_bar = ttk.Frame(self.tab_jobs)
-        act_bar.pack(fill=tk.X, pady=8)
-        ttk.Button(act_bar, text="立即增量备份", command=lambda: self._on_job_sync(full_verify=False)).pack(
-            side=tk.LEFT, padx=(0, 8)
-        )
-        ttk.Button(act_bar, text="完整校验扫描", command=lambda: self._on_job_sync(full_verify=True)).pack(
-            side=tk.LEFT, padx=(0, 8)
-        )
-        ttk.Button(act_bar, text="本机暂停 / 恢复此任务", command=self._on_toggle_selected_job_pause).pack(
-            side=tk.LEFT
-        )
+        actions = ttk.Frame(card)
+        actions.pack(fill=tk.X, pady=(10, 0))
+        self.sync_button = ttk.Button(actions, text="立即备份", style="Primary.TButton",
+                                      command=lambda: self._on_job_sync(full_verify=False))
+        self.verify_button = ttk.Button(actions, text="完整校验", command=lambda: self._on_job_sync(full_verify=True))
+        self.pause_button = ttk.Button(actions, text="暂停任务", command=self._on_toggle_selected_job_pause)
+        for button in (self.sync_button, self.verify_button, self.pause_button):
+            button.pack(side=tk.LEFT, padx=(0, 6))
 
-        detail_box = ttk.LabelFrame(self.tab_jobs, text="所选任务详情与跳过/失败明细", padding=8)
-        detail_box.pack(fill=tk.BOTH, expand=True)
-        self.job_detail_var = tk.StringVar(value="请选择上方一个备份任务查看详细进度与最近一次执行明细。")
-        ttk.Label(detail_box, textvariable=self.job_detail_var, wraplength=880).pack(anchor=tk.W, pady=(0, 4))
-        self.job_issues_text = scrolledtext.ScrolledText(detail_box, height=6, state=tk.DISABLED)
-        self.job_issues_text.pack(fill=tk.BOTH, expand=True)
+        detail = self._card(self.tab_jobs, 12)
+        detail.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        ttk.Label(detail, text="执行详情", style="Section.TLabel").pack(anchor="w")
+        self.job_detail_var = tk.StringVar()
+        self._wrapped(detail, textvariable=self.job_detail_var).pack(fill=tk.X, pady=(2, 6))
+        self.job_progress = ttk.Progressbar(detail, maximum=100, mode="determinate")
+        self.job_progress.pack(fill=tk.X, pady=(0, 6))
+        self.job_issues_text = self._text_viewer(detail, 2)
+
+    def _text_viewer(self, parent: ttk.Frame, height: int) -> tk.Text:
+        frame = ttk.Frame(parent)
+        frame.pack(fill=tk.BOTH, expand=True)
+        view = tk.Text(frame, height=height, state=tk.DISABLED, wrap=tk.WORD, font=(self.font_family, 9),
+                       foreground=INK, bg="#F4F7F4", relief="flat", borderwidth=0, padx=8, pady=6)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=view.yview)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        view.configure(yscrollcommand=scroll.set)
+        view.pack(fill=tk.BOTH, expand=True)
+        return view
 
     def _build_settings_tab(self) -> None:
-        opt_box = ttk.LabelFrame(self.tab_settings, text="运行与本机自启动设置", padding=10)
-        opt_box.pack(fill=tk.X, pady=(0, 10))
+        self._page_title(self.tab_settings, "设置与日志")
+        opts = self._card(self.tab_settings, 12)
+        opts.pack(fill=tk.X)
+        self.autostart_var = tk.BooleanVar()
+        self.autostart_cb = ttk.Checkbutton(opts, text="登录 Windows 后自动启动伴侣", variable=self.autostart_var,
+                                            command=self._on_toggle_autostart)
+        self.autostart_cb.pack(anchor="w")
+        self.autostart_note_var = tk.StringVar()
+        self._wrapped(opts, textvariable=self.autostart_note_var, style="Muted.TLabel").pack(fill=tk.X, pady=(2, 6))
+        launch = ttk.Frame(opts)
+        launch.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(launch, text="网页唤起").pack(side=tk.LEFT, anchor="n", padx=(0, 10))
+        self._wrapped(launch, text=self.web_launch_status, style="Muted.TLabel").pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._wrapped(opts, text=str(self.controller.paths.data_dir), style="Muted.TLabel").pack(
+            side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(opts, text="打开数据目录", command=lambda: _open_local_folder_in_explorer(
+            str(self.controller.paths.data_dir))).pack(side=tk.RIGHT)
 
-        self.autostart_var = tk.BooleanVar(value=False)
-        self.autostart_cb = ttk.Checkbutton(
-            opt_box,
-            text="开机自动启动系统托盘同步（仅写入当前用户 HKCU\\...\\Run，无需管理员权限）",
-            variable=self.autostart_var,
-            command=self._on_toggle_autostart,
-        )
-        self.autostart_cb.pack(anchor=tk.W)
-        self.autostart_note_var = tk.StringVar(value="")
-        ttk.Label(opt_box, textvariable=self.autostart_note_var, style="Muted.TLabel").pack(anchor=tk.W, pady=(2, 6))
+        filters = self._card(self.tab_settings, 12)
+        filters.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(filters, text="文件过滤", style="Section.TLabel").pack(anchor="w")
+        self._wrapped(filters, text="用逗号分隔要跳过的文件模式。普通隐藏文件默认备份，.del 文件始终跳过。",
+                      style="Muted.TLabel").pack(fill=tk.X, pady=(1, 5))
+        row = ttk.Frame(filters)
+        row.pack(fill=tk.X)
+        self.filter_patterns_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self.filter_patterns_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(row, text="保存", command=self._on_save_filters).pack(side=tk.LEFT, padx=5)
+        ttk.Button(row, text="恢复默认", command=self._on_reset_filters).pack(side=tk.LEFT)
 
-        dir_row = ttk.Frame(opt_box)
-        dir_row.pack(fill=tk.X)
-        ttk.Label(dir_row, text=f"本机数据与缓存目录：{self.controller.paths.data_dir}", style="Muted.TLabel").pack(
-            side=tk.LEFT
-        )
-        ttk.Button(
-            dir_row,
-            text="打开数据目录",
-            command=lambda: _open_local_folder_in_explorer(str(self.controller.paths.data_dir)),
-        ).pack(side=tk.RIGHT)
+        logs = self._card(self.tab_settings, 12)
+        logs.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        toolbar = ttk.Frame(logs)
+        toolbar.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(toolbar, text="运行日志", style="Section.TLabel").pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="退出伴侣", command=self.shutdown_completely).pack(side=tk.RIGHT)
+        ttk.Button(toolbar, text="刷新日志", command=self._refresh_log_viewer).pack(side=tk.RIGHT, padx=6)
+        self.log_viewer = self._text_viewer(logs, 2)
 
-        filter_box = ttk.LabelFrame(self.tab_settings, text="临时文件过滤规则（逗号分隔）", padding=10)
-        filter_box.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(
-            filter_box,
-            text="说明：普通隐藏点文件（如 .gitignore / .env.example）默认正常备份；以保留墓碑后缀 .del 结尾的文件会显式跳过并记录。",
-            style="Banner.TLabel",
-            wraplength=880,
-        ).pack(anchor=tk.W, pady=(0, 6))
-        frow = ttk.Frame(filter_box)
-        frow.pack(fill=tk.X)
-        self.filter_patterns_var = tk.StringVar(value=", ".join(DEFAULT_TEMP_EXCLUDE_PATTERNS))
-        ttk.Entry(frow, textvariable=self.filter_patterns_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        ttk.Button(frow, text="保存过滤规则", command=self._on_save_filters).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(frow, text="恢复默认", command=self._on_reset_filters).pack(side=tk.LEFT)
+    @staticmethod
+    def _update_rows(tree: ttk.Treeview, empty: ttk.Label, rows: dict[str, tuple]) -> None:
+        for row_id in tree.get_children():
+            if row_id not in rows:
+                tree.delete(row_id)
+        for row_id, values in rows.items():
+            if tree.exists(row_id):
+                tree.item(row_id, values=values)
+            else:
+                tree.insert("", tk.END, iid=row_id, values=values)
+        if rows:
+            empty.place_forget()
+        else:
+            empty.place(relx=0.5, rely=0.6, anchor="center")
 
-        log_box = ttk.LabelFrame(self.tab_settings, text="本机脱敏运行日志", padding=10)
-        log_box.pack(fill=tk.BOTH, expand=True)
-        lrow = ttk.Frame(log_box)
-        lrow.pack(fill=tk.X, pady=(0, 6))
-        ttk.Button(lrow, text="刷新日志", command=self._refresh_log_viewer).pack(side=tk.LEFT)
-        ttk.Button(lrow, text="安全退出（保留断点）", command=self.shutdown_completely).pack(side=tk.RIGHT)
-
-        self.log_viewer = scrolledtext.ScrolledText(log_box, height=10, state=tk.DISABLED)
-        self.log_viewer.pack(fill=tk.BOTH, expand=True)
+    def _update_source_selection(self) -> None:
+        selection = self.sources_tree.selection()
+        src = next((s for s in self._snapshot.get("authorizedSources", []) if s["sourceId"] in selection), None)
+        self.open_dir_button.configure(state=tk.NORMAL if src and src["available"] else tk.DISABLED)
+        self.revoke_dir_button.configure(state=tk.NORMAL if src and not src["revoked"] else tk.DISABLED)
+        self.source_detail_var.set(f"{src['rootPath']}  ·  {src['sourceId']}" if src else "")
 
     def _apply_snapshot(self, snap: dict[str, Any]) -> None:
+        self._snapshot = snap
         conn = str(snap.get("connectionState") or "unpaired")
-        conn_map = {
-            "unpaired": ("未配对", "Muted.TLabel"),
-            "ready": ("已配置（待心跳确认）", "Muted.TLabel"),
-            "connected": ("已连接 · TLS 指纹已固定", "Ok.TLabel"),
-            "offline": ("NAS 离线或不可达", "Warn.TLabel"),
-            "tls_mismatch": ("TLS 证书指纹变化（已阻断）", "Warn.TLabel"),
-            "revoked": ("设备授权已被吊销", "Warn.TLabel"),
-            "error": ("连接异常", "Warn.TLabel"),
+        states = {
+            "unpaired": "未配对", "ready": "等待心跳", "connected": "已连接",
+            "offline": "NAS 离线", "tls_mismatch": "证书指纹变化", "revoked": "授权已撤销", "error": "连接异常",
         }
-        badge_text, badge_style = conn_map.get(conn, (conn, "Muted.TLabel"))
-        self.conn_badge_var.set(f"状态：{badge_text}")
-        self.conn_badge_lbl.configure(style=badge_style)
-
-        self.nas_url_var.set(snap.get("nasUrl") or "未绑定")
-        fp = str(snap.get("certSha256") or "")
-        self.cert_fp_var.set(fp if fp else "未固定")
-        self.tls_state_var.set(str(snap.get("tlsStatus") or "-"))
-        dev_id = str(snap.get("deviceId") or "")
-        dev_name = str(snap.get("deviceName") or "")
-        self.device_info_var.set(f"{dev_name} ({dev_id})" if dev_id else f"{dev_name} (未配对)")
+        badge = states.get(conn, conn)
+        self.conn_badge_var.set(f"●  {badge}")
+        self.conn_badge_lbl.configure(fg="#F4C4AB" if conn in ("tls_mismatch", "revoked", "error", "offline") else MINT)
+        self.link_diagram.itemconfigure(self.diagram_link, dash=() if conn == "connected" else (3, 3))
+        dev_name = str(snap.get("deviceName") or "此电脑")
+        self.strip_title.set(dev_name)
+        self.strip_detail.set(snap.get("nasUrl") or "尚未绑定 NAS")
+        self.nas_url_var.set(snap.get("nasUrl") or "—")
+        self.cert_fp_var.set(str(snap.get("certSha256") or "—"))
+        self.tls_state_var.set(str(snap.get("tlsStatus") or "—"))
+        self.device_info_var.set(f"{dev_name}  ·  {snap['deviceId']}" if snap.get("deviceId") else dev_name)
         self.last_hb_var.set(_format_ts(snap.get("lastHeartbeatAt")))
-
         if conn in ("tls_mismatch", "revoked"):
-            detail = snap.get("lastError") or badge_text
-            hint = (
-                "请从小米 NAS Hub Web 重新生成一次性配对串完成绑定。"
-                if conn == "revoked"
-                else "出于防中间人安全策略，伴侣端已阻断后续请求且未发送令牌；若你在 NAS 上主动更换了局域网证书，请在 Hub Web 中吊销旧设备并重新生成配对串完成绑定。"
-            )
-            self.alert_var.set(f"{detail}\n{hint}")
-            if not self.alert_frame.winfo_ismapped():
-                self.alert_frame.pack(fill=tk.X, pady=(0, 10), before=self.connect_info_box)
-        elif self.alert_frame.winfo_ismapped():
-            self.alert_frame.pack_forget()
+            message = "设备授权已撤销，请生成新的配对串。" if conn == "revoked" else (
+                "证书指纹变化，连接已停止。确认 NAS 更换证书后，在网页撤销旧设备并重新配对。")
+            detail = redact_sensitive_text(str(snap.get("lastError") or ""))
+            self.alert_var.set(f"{message}\n{detail}" if detail else message)
+        else:
+            self.alert_var.set("")
+        self._display_connection(snap)
 
-        # Authorized sources table
-        for item_id in self.sources_tree.get_children():
-            self.sources_tree.delete(item_id)
+        sources = {}
         for src in snap.get("authorizedSources") or []:
-            status_txt = "已撤销" if src.get("revoked") else ("正常可用" if src.get("available") else "路径暂不可用")
-            self.sources_tree.insert(
-                "",
-                tk.END,
-                iid=src["sourceId"],
-                values=(src["sourceId"], src.get("label", ""), src.get("rootPath", ""), status_txt),
-            )
+            status = "已撤销" if src.get("revoked") else ("已授权" if src.get("available") else "路径不可用")
+            sources[src["sourceId"]] = (src.get("label", ""), src.get("rootPath", ""), status)
+        self._update_rows(self.sources_tree, self.empty_sources, sources)
+        self._update_source_selection()
 
-        # Jobs table
-        selected_jid = self.jobs_tree.selection()[0] if self.jobs_tree.selection() else None
-        for item_id in self.jobs_tree.get_children():
-            self.jobs_tree.delete(item_id)
-        self.global_pause_var.set(bool(snap.get("globalLocalPaused", False)))
-        local_paused_set = set(snap.get("localPausedJobs") or [])
+        self.global_pause_var.set(bool(snap.get("globalLocalPaused")))
+        paused = set(snap.get("localPausedJobs") or [])
+        jobs = {}
         for job in snap.get("jobs") or []:
-            jid = str(job.get("id") or "")
+            jid = str(job["id"])
             phase = str(job.get("phase") or job.get("status") or "queued")
-            if jid in local_paused_set or snap.get("globalLocalPaused"):
-                phase_lbl = "本机已暂停"
+            state = PHASE_LABELS.get(phase, phase)
+            if jid in paused or snap.get("globalLocalPaused"):
+                state = "本机已暂停"
             elif job.get("status") == "paused":
-                phase_lbl = "NAS 端暂停"
-            else:
-                phase_lbl = phase
-            self.jobs_tree.insert(
-                "",
-                tk.END,
-                iid=jid,
-                values=(
-                    jid,
-                    job.get("sourcePath", ""),
-                    job.get("nasTargetPath", ""),
-                    phase_lbl,
-                    f"{job.get('percent', 0)}%",
-                    job.get("lastSyncAt", ""),
-                ),
-            )
-        if selected_jid and self.jobs_tree.exists(selected_jid):
-            self.jobs_tree.selection_set(selected_jid)
+                state = "NAS 已暂停"
+            jobs[jid] = (job.get("sourcePath", ""), job.get("nasTargetPath", ""), state,
+                         f"{job.get('percent', 0)}%")
+        self._update_rows(self.jobs_tree, self.empty_jobs, jobs)
         self._render_selected_job_detail()
 
         auto = snap.get("autostart") or {}
-        if auto.get("supported"):
-            self.autostart_cb.configure(state=tk.NORMAL)
-            self.autostart_var.set(bool(auto.get("enabled")))
-            self.autostart_note_var.set(
-                f"当前已启用：{auto.get('command')}" if auto.get("enabled") else "当前未启用开机自启动（默认关闭）"
-            )
-        else:
-            self.autostart_cb.configure(state=tk.DISABLED)
-            self.autostart_var.set(False)
-            self.autostart_note_var.set("当前非 Windows 桌面环境，开机自启项仅在 Windows 生效。")
+        self.autostart_cb.configure(state=tk.NORMAL if auto.get("supported") else tk.DISABLED)
+        self.autostart_var.set(bool(auto.get("supported") and auto.get("enabled")))
+        self.autostart_note_var.set("仅对当前 Windows 用户生效。" if auto.get("supported") else "当前环境不支持 Windows 自启动。")
 
-        self.filter_patterns_var.set(", ".join(snap.get("filterPatterns") or []))
+        patterns = tuple(snap.get("filterPatterns") or [])
+        if patterns != self._shown_patterns:
+            self.filter_patterns_var.set(", ".join(patterns))
+            self._shown_patterns = patterns
         self._refresh_log_viewer()
 
     def _render_selected_job_detail(self) -> None:
         sel = self.jobs_tree.selection()
         jid = sel[0] if sel else None
         job = next((j for j in (self._snapshot.get("jobs") or []) if j.get("id") == jid), None)
+        for button in (self.sync_button, self.verify_button, self.pause_button):
+            button.configure(state=tk.NORMAL if job else tk.DISABLED)
+        self.pause_button.configure(text="恢复任务" if jid in (self._snapshot.get("localPausedJobs") or []) else "暂停任务")
+        self.job_progress.configure(value=(job.get("percent") or 0) if job else 0)
         if job is None:
             runs = self._snapshot.get("recentRuns") or []
             if runs:
                 latest = runs[0]
                 self.job_detail_var.set(
-                    f"最近本地执行 ({latest.get('jobId')})：阶段 {latest.get('phase')}，"
+                    f"最近执行 · {PHASE_LABELS.get(latest.get('phase'), latest.get('phase'))}，"
                     f"新增/更新 {latest.get('backedUp', 0)}，未变 {latest.get('unchanged', 0)}，"
                     f"跳过 {latest.get('skipped', 0)}，失败 {latest.get('failed', 0)}"
                 )
             else:
-                self.job_detail_var.set("请选择上方一个备份任务查看详细进度与跳过/失败明细。")
+                self.job_detail_var.set("选择任务后可查看传输进度和跳过的文件。")
             self._set_readonly_text(self.job_issues_text, "")
             return
 
+        source = PureWindowsPath(job.get("sourcePath") or "")
+        summary = f"{source.name or source.anchor or '所选目录'}  ·  {job.get('transferredBytesText') or '0 B / 0 B'}"
         rep = job.get("reportSummary") if isinstance(job.get("reportSummary"), dict) else None
         if rep:
             self.job_detail_var.set(
-                f"任务 {jid} · 进度 {job.get('percent', 0)}% ({job.get('transferredBytesText', '0 B / 0 B')}) | "
+                f"{summary}\n"
                 f"新增/更新 {rep.get('backedUp', 0)} · 未变 {rep.get('unchanged', 0)} · "
                 f"过滤 {rep.get('filtered', 0)} · 跳过 {rep.get('skipped', 0)} · 失败 {rep.get('failed', 0)}"
             )
@@ -525,14 +649,13 @@ class CompanionAppWindow:
             lines = [f"[{it.get('kind')}] {it.get('path')} -> {it.get('reason')}" for it in issues]
             self._set_readonly_text(self.job_issues_text, "\n".join(lines) if lines else "暂无跳过或失败条目。")
         else:
-            self.job_detail_var.set(
-                f"任务 {jid} · 进度 {job.get('percent', 0)}% ({job.get('transferredBytesText', '0 B / 0 B')}) | "
-                f"{job.get('lastSyncAt', '')}"
-            )
-            self._set_readonly_text(self.job_issues_text, "尚未完成首轮扫描或暂无异常条目。")
+            self.job_detail_var.set(summary)
+            self._set_readonly_text(self.job_issues_text, job.get("lastSyncAt") or "")
 
     @staticmethod
-    def _set_readonly_text(widget: scrolledtext.ScrolledText, content: str) -> None:
+    def _set_readonly_text(widget: tk.Text, content: str) -> None:
+        if widget.get("1.0", "end-1c") == content:
+            return
         widget.configure(state=tk.NORMAL)
         widget.delete("1.0", tk.END)
         if content:
@@ -553,6 +676,7 @@ class CompanionAppWindow:
 
         def _after(_res: Any) -> None:
             self.bundle_text.delete("1.0", tk.END)
+            self._edit_pairing(False)
             messagebox.showinfo("配对成功", "已完成 TLS 证书指纹固定并配对小米 NAS。", parent=self.root)
 
         self._run_bg(
@@ -669,6 +793,7 @@ class CompanionAppWindow:
 
     def _on_reset_filters(self) -> None:
         self.controller.set_filter_patterns(list(DEFAULT_TEMP_EXCLUDE_PATTERNS))
+        self.filter_patterns_var.set(", ".join(DEFAULT_TEMP_EXCLUDE_PATTERNS))
         self.status_bar_var.set("已恢复默认过滤规则")
 
     def show_window(self) -> None:
@@ -753,7 +878,7 @@ def run_gui_smoke(
 
     app = CompanionAppWindow(controller=controller, guard=guard, headless_smoke=True)
     try:
-        tab_titles = [app.notebook.tab(tid, "text") for tid in app.notebook.tabs()]
+        tab_titles = list(app.pages)
         app.root.update_idletasks()
         app.root.update()
         deadline = time.monotonic() + max(0.0, float(hold_sec))

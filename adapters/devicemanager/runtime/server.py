@@ -48,7 +48,7 @@ except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
 
 
-PLUGIN_VERSION = "1.0.0-hub.17"
+PLUGIN_VERSION = "1.0.0-hub.18"
 COOKIE_NAME = "xiaomi_devicemanager_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"

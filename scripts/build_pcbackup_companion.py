@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from importlib.metadata import distribution
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,32 @@ def _generate_windows_ico(ico_path: Path) -> Path:
         sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
     )
     return ico_path
+
+
+def _copy_runtime_licenses(onedir: Path) -> None:
+    """Use notices from the exact Windows Python and wheels frozen into the EXEs."""
+    licenses = onedir / "licenses"
+    shutil.copytree(REPO_ROOT / "companion" / "pcbackup" / "licenses", licenses)
+    shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", licenses / "Python-Windows.txt")
+    for package, filenames in (
+        ("Pillow", ("LICENSE",)),
+        ("six", ("LICENSE",)),
+        ("pystray", ("COPYING", "COPYING.LGPL")),
+        ("PyInstaller", ("COPYING.txt",)),
+    ):
+        dist = distribution(package)
+        dest = licenses / package
+        dest.mkdir()
+        for name in filenames:
+            source = next((entry for entry in dist.files or () if entry.name == name), None)
+            if source is None:
+                raise RuntimeError(f"{package} {dist.version} is missing {name}")
+            shutil.copyfile(dist.locate_file(source), dest / name)
+    pystray = distribution("pystray")
+    shutil.copytree(
+        pystray.locate_file("pystray"), licenses / "pystray" / "source" / "pystray",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
 
 
 def run_pyinstaller_onedir_build(
@@ -86,6 +113,7 @@ def run_pyinstaller_onedir_build(
         raise RuntimeError(
             f"PyInstaller output missing expected executables in {onedir_path}"
         )
+    _copy_runtime_licenses(onedir_path)
     return onedir_path
 
 
@@ -130,6 +158,8 @@ def package_and_sign_companion_dir(
             symlinks=False,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
         )
+        for name in ("LICENSE", "COPYING.md"):
+            shutil.copyfile(REPO_ROOT / name, target_folder / name)
         pack_deterministic_zip(stage_root, zip_path)
 
     zip_sha256 = sha256_digest(zip_path)

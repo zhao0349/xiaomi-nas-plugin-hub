@@ -13,3 +13,5 @@
 *.css text eol=lf
 *.svg text eol=lf
 *.patch text eol=lf -whitespace
+# Preserve hashed upstream license excerpts, including their original indentation.
+adapters/nvr/licenses/GO-DEPENDENCIES.txt text eol=lf whitespace=-space-before-tab

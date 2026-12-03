@@ -6,7 +6,7 @@
 
 ## 打包与离线构建目录
 
-在开发机或构建机生成签名目录与校验清单时，可通过各自脚本 `--help` 查看全部参数；签名私钥必须留在独立安全位置，严禁带入仓库或 NAS 安装包：
+自建目录时，在装有 Python 3.12 或更高版本与 OpenSSL 的开发机上执行以下命令。签名私钥应保存在仓库、输出目录和 NAS 之外，可用各脚本的 `--help` 查看全部参数。
 
 ```powershell
 # 1. 构建机需安装 Pillow 校验图标尺寸与格式
@@ -31,11 +31,30 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 包内包含引擎构建能力记录、源补丁、重建脚本和[引擎声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)，正式验签同时检查对应关系。引擎运行管理 API 与录制进程，工作台使用插件自带前端；管理器为标记的源码构建显式设置 `NVR_ALLOW_EMPTY_UI=1`，不依赖上游 Web UI。离线契约测试可在构建与验签时传入 `--allow-missing-mibee-nvr`，现有 CI 的离线目录验证继续使用该选项；其产物不构成完整 NVR 发行包。
 
+## 正式安装包的分发与核对
+
+正式版从[项目 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 按版本分发。首次使用时，向维护者当面索取发行公钥的 64 位小写十六进制指纹，或通过此前已确认属于维护者、独立于该 GitHub 账号的联系方式取得。Release 页面、附件及附件里的校验文件共享同一发布来源。长期发行公钥将在正式发版时选定。
+
+**首次安装者**请按[首次安装指南](INSTALL.md#1-下载并核对签名)下载同一 Release 的三个附件，用 OpenSSL 核对公钥 DER 指纹和整包签名，再执行预检。指南中的命令可直接在 NAS 的 root SSH 终端运行。若在可信电脑上先完成验签和解包，将解出的完整 `xmhub-deploy` 目录传到 NAS，再从指南第 2 步继续。
+
+外层签名覆盖安装器、Hub 运行时和 `catalog/`。首次安装时，包内固定的公钥指纹用于复核目录与插件签名。已有安装继续使用设备上固定的公钥。
+
+**维护者**从干净的待发版提交构建完整 `catalog/`，构建时用 `--signing-key` 指定长期 P-256 私钥，并按上文运行正式目录校验。在受控签名环境中使用同一把密钥和同一提交生成安装包：
+
+```sh
+python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/catalog \
+  --signing-key /path/to/offline/release-key.pem --output artifacts/bootstrap
+```
+
+使用新的输出目录。将生成的安装包、分离签名和公钥作为同一 Release 的附件发布，将打包命令输出的公钥指纹通过前述独立渠道提供给安装者。Release 说明中提供接收者可访问的同版[首次安装指南](INSTALL.md)。开发树中的指纹模板留空，打包时才将所选发行身份固定到安装包内。
+
+在同一 Release 下载页免费提供该版本的对应源码，包含用于生成随包前端、插件和 Windows 伴侣的输入文件、锁文件、构建脚本及本地补丁。仓库公开且 Release 标签指向实际发行提交时，可使用该标签的源码归档提供项目部分；仓库仍为私有时，另提供接收者可访问的源码附件。按组件列出上游固定源码、重建和重链接材料的获取位置，发布前从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
+
 ## 部署前检查
 
 1. 确认操作范围已获机主授权，核对设备型号、固件版本、架构（RP05 为 ARM64/`aarch64`）、SSH、`docker` 与 `/data` 剩余空间。
 2. 只读盘点当前已安装插件、占用端口、Nginx 与 systemd 配置及已有恢复脚本；在本地或私有位置留存配置备份，切勿放入 Git 仓库。
-3. 确认将安装的目录来自正式 Release 或自己的构建机。若计划独立核对发行方身份，提前通过可信渠道取得发行公钥或其 DER SHA-256 指纹。
+3. 正式包按[分发与核对步骤](#正式安装包的分发与核对)验签后再执行安装器。自建时，将同一版本的 `hub/`、`scripts/deploy.sh`、`adapters/hub-store/`、`adapters/hub-restore/` 和已验签的 `catalog/` 按原目录结构传到 NAS 的部署目录。
 
 ## 一键部署、日常维护与卸载
 
@@ -52,7 +71,7 @@ sh scripts/deploy.sh preflight --user-id u10001
 
 1. 指定 `--trusted-public-key <目录外可信PEM路径>` 或 `--public-key-sha256 <64位十六进制指纹>` 时，以机主从可信渠道取得的公钥或指纹为准。
 2. 对自己构建并上传的目录，可显式加 `--trust-catalog-key` 采信其中的 `repository-public.pem`。此开关与前两种参数互斥。
-3. 省略上述参数时，安装器使用内置官方指纹核对目录公钥。指纹不符即以 `TRUST_ANCHOR_FINGERPRINT_MISMATCH` 停止。当前开发版尚未配置官方指纹，省略信任来源会返回 `TRUST_SOURCE_REQUIRED`。
+3. 省略上述参数时，发行包内的安装器使用打包时固定的指纹核对目录公钥。指纹不符即以 `TRUST_ANCHOR_FINGERPRINT_MISMATCH` 停止。开发树的模板为空，直接从源码安装时须显式指定信任来源，否则返回 `TRUST_SOURCE_REQUIRED`。
 
 内置指纹来自安装器，请从可信渠道获取部署脚本。若安装器与目录均从同一来源取得，两者的可信度都取决于该来源。
 

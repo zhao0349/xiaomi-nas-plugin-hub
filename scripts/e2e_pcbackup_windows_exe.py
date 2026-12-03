@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from companion.pcbackup.single_instance import ACTIVATION_EVENT_NAME
+from companion.pcbackup.single_instance import ACTIVATION_EVENT_NAME, SingleInstanceGuard
 from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.verify_pcbackup_companion import verify_companion_release
 from tests._pcbackup_tls import start_live_tls_nas
@@ -389,6 +389,18 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None) ->
             assert s1_doc["activationSignalsReceived"] >= 1
             assert s2_doc["ok"] is True and s2_doc["alreadyRunning"] is True
             results["checks"]["packagedGuiSmokeAndSingleInstance"] = {"smoke1": s1_doc, "smoke2": s2_doc}
+
+            # A protocol launch must signal the same Win32 event consumed by the window above.
+            guard = SingleInstanceGuard(gui_data / "companion.lock")
+            assert guard.acquire()
+            try:
+                env = {**clean_env, "PCBACKUP_COMPANION_DATA_DIR": str(gui_data)}
+                subprocess.run([str(gui_exe), "--open-uri", "xmhub-pcbackup://open/"],
+                               cwd=exe_root, env=env, timeout=20, check=True)
+                assert guard.poll_activation_signal()
+            finally:
+                guard.release()
+            results["checks"]["webLaunchActivatedExisting"] = True
 
             # 9. DPAPI & secret hygiene check
             sec_raw = (data_a / "secrets.dpapi").read_text(encoding="utf-8")

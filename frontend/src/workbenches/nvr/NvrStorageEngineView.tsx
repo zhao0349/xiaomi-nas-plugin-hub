@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { ProgressBar } from '../../components/ProgressBar';
+import { mibeeNvrBinary } from '../../../../adapters/nvr/spec.json';
 import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
 import {
   formatDurationHms,
@@ -9,8 +10,11 @@ import {
   type NvrStatePayload,
   type NvrStorageState,
 } from '../../lib/nvrState';
-import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+import { buildEndpointUrl, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrTimeZonePicker } from './NvrTimeZonePicker';
+
+const engineSource = mibeeNvrBinary.sourceBuild;
+const upstreamSourceUrl = `${engineSource.repository.replace(/\.git$/, '')}/archive/${engineSource.commit}.tar.gz`;
 
 export interface NvrStorageEngineViewProps {
   state: NvrStatePayload;
@@ -356,6 +360,19 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               <dd>{state.capabilities.hasFfmpeg ? '可用' : '未就绪'}</dd>
             </div>
           </dl>
+
+          <div className="hg-nvr-actions-row">
+            <a className="hg-btn hg-btn-sm" href={upstreamSourceUrl} target="_blank" rel="noopener noreferrer">
+              下载引擎原版源码
+            </a>
+            {runtimeCtx && executionMode === 'live' && (
+              <a className="hg-btn hg-btn-sm"
+                href={buildEndpointUrl(runtimeCtx.basePath, '/assets/mibee-source-and-licenses.zip', runtimeCtx.assetBase)}
+                download="mibee-source-and-licenses.zip">
+                下载本版补丁、构建脚本和许可证
+              </a>
+            )}
+          </div>
 
           {state.engine.lastError ? (
             <div className="hg-nvr-banner is-error">引擎错误：{state.engine.lastError}</div>
