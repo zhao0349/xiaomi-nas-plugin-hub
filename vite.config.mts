@@ -32,6 +32,21 @@ const PLUGIN_BRAND_ICONS: Record<string, string> = {
   motrix: "adapters/motrix/assets/motrix.png",
 };
 
+// The Xiaomi desktop client caches direct-entry assets by URL across window closes.
+function versionDirectAssets(uiOutDir: string, assets: string[]): void {
+  const indexPath = path.join(uiOutDir, "index.html");
+  const html = fs.readFileSync(indexPath, "utf8").replace(
+    /((?:href|src)="\.\/)([^"?]+)(?:\?v=[a-f0-9]+)?"/g,
+    (ref, prefix, asset) => {
+      if (!assets.includes(asset)) return ref;
+      const bytes = fs.readFileSync(path.join(uiOutDir, asset));
+      const revision = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+      return `${prefix}${asset}?v=${revision}"`;
+    },
+  );
+  fs.writeFileSync(indexPath, html);
+}
+
 function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: string, workbenchCss = ""): void {
   const hubCss = path.join(hubOutDir, "styles.css");
   const pluginCss = path.join(uiOutDir, "styles.css");
@@ -100,6 +115,7 @@ export default defineConfig({
           },
         });
         stripTrailingWhitespace(dmBundlePath);
+        versionDirectAssets(dmOutDir, ["assets/devicemanager.js"]);
 
         // Sync shared HyperGlass stylesheet, theme-init, and brand icon into Device Manager static closure
         syncPluginStaticAssets(hubOutDir, dmOutDir, "devicemanager");
@@ -146,17 +162,7 @@ export default defineConfig({
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
           if (pluginId === "nvr") {
-            // Xiaomi's direct desktop entry caches scripts and styles by URL across window closes.
-            const indexPath = path.join(uiOutDir, "index.html");
-            const html = fs.readFileSync(indexPath, "utf8").replace(
-              /((?:href|src)="\.\/)(styles\.css|assets\/nvr\.js)(?:\?v=[a-f0-9]+)?"/g,
-              (_, prefix, asset) => {
-                const bytes = fs.readFileSync(path.join(uiOutDir, asset));
-                const revision = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
-                return `${prefix}${asset}?v=${revision}"`;
-              },
-            );
-            fs.writeFileSync(indexPath, html);
+            versionDirectAssets(uiOutDir, ["styles.css", "assets/nvr.js"]);
           }
         }
       },

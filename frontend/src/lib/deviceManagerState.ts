@@ -850,6 +850,7 @@ export type HistoryMetricKey =
   | 'memoryPercent'
   | 'storagePercent'
   | 'maxTempCelsius'
+  | 'maxFanRpm'
   | 'networkBps'
   | 'diskIoBps';
 
@@ -859,6 +860,7 @@ export interface HistoryPoint {
   memoryPercent: number | null;
   storagePercent: number | null;
   maxTempCelsius: number | null;
+  maxFanRpm?: number | null;
   networkBps: number | null;
   diskIoBps: number | null;
 }
@@ -898,6 +900,13 @@ export const HISTORY_METRICS: ReadonlyArray<HistoryMetricMeta> = [
     label: '最高温度',
     shortLabel: '温度',
     formatValue: (v) => (v === null || v === undefined ? '不可用' : `${Number(v).toFixed(1)}°C`),
+    isPercentage: false,
+  },
+  {
+    key: 'maxFanRpm',
+    label: '最高风扇转速',
+    shortLabel: '风扇转速',
+    formatValue: (rpm) => (rpm == null ? '无数据' : `${Math.round(rpm)} RPM`),
     isPercentage: false,
   },
   {

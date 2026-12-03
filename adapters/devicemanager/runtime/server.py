@@ -1409,6 +1409,7 @@ class DeviceMonitorBackend:
             "memoryPercent": snap["memory"]["percent"],
             "storagePercent": snap["storage"]["percent"],
             "maxTempCelsius": snap["sensors"]["summary"]["maxCelsius"],
+            "maxFanRpm": max((fan["rpm"] for fan in snap["sensors"]["fans"]), default=None),
             "networkBps": net_total,
             "diskIoBps": disk_total,
         }
@@ -1433,7 +1434,8 @@ class DeviceMonitorBackend:
 
     def get_history(self) -> dict[str, Any]:
         with self._history_lock:
-            points = [dict(item) for item in self._history]
+            # History written before fan telemetry has no RPM reading for that minute.
+            points = [{"maxFanRpm": None, **item} for item in self._history]
         return {
             "intervalSec": self.history_interval_sec,
             "maxPoints": self.max_history_points,

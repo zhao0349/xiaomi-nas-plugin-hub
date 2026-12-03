@@ -272,9 +272,9 @@ describe('InteractiveChart Geometry, Gaps, Non-Finite Guards & Pinned Point', ()
     const t0 = 1700000000000;
     const pts: HistoryPoint[] = [
       { at: t0, cpuPercent: 18.5, memoryPercent: 45, storagePercent: 61, maxTempCelsius: 40, networkBps: 102400, diskIoBps: 204800 },
-      { at: t0 + 60_000, cpuPercent: 34.0, memoryPercent: 46, storagePercent: 61, maxTempCelsius: 41, networkBps: 512000, diskIoBps: 409600 },
-      { at: t0 + 120_000, cpuPercent: 22.1, memoryPercent: 45.8, storagePercent: 61.3, maxTempCelsius: null, networkBps: 256000, diskIoBps: 102400 },
-      { at: t0 + 180_000, cpuPercent: 30, memoryPercent: 42, storagePercent: 50, maxTempCelsius: 44, networkBps: 1400, diskIoBps: 1300 },
+      { at: t0 + 60_000, cpuPercent: 34.0, memoryPercent: 46, storagePercent: 61, maxTempCelsius: 41, maxFanRpm: 0, networkBps: 512000, diskIoBps: 409600 },
+      { at: t0 + 120_000, cpuPercent: 22.1, memoryPercent: 45.8, storagePercent: 61.3, maxTempCelsius: null, maxFanRpm: null, networkBps: 256000, diskIoBps: 102400 },
+      { at: t0 + 180_000, cpuPercent: 30, memoryPercent: 42, storagePercent: 50, maxTempCelsius: 44, maxFanRpm: 1770, networkBps: 1400, diskIoBps: 1300 },
       { at: t0 + 7_200_000, cpuPercent: 60, memoryPercent: 55, storagePercent: 51, maxTempCelsius: 52, networkBps: 5000, diskIoBps: 4000 },
     ];
     const g1 = deriveChartGeometry(pts.slice(0, 3), 'cpuPercent', 760, 240);
@@ -290,6 +290,11 @@ describe('InteractiveChart Geometry, Gaps, Non-Finite Guards & Pinned Point', ()
     assert.ok(tempGeom.plottedPoints[1].x < 70);
     assert.equal(tempGeom.plottedPoints[3].x, 740);
     assert.equal((tempGeom.linePath.match(/M /g) ?? []).length, 3);
+
+    const fanGeom = deriveChartGeometry(pts, 'maxFanRpm');
+    assert.deepEqual(fanGeom.segments.map(segment => segment.map(p => p.formattedValue)),
+      [['0 RPM'], ['1770 RPM']]);
+    assert.ok(fanGeom.gridLines.every(line => /^\d+ RPM$/.test(line.label)));
 
     const nonFinite = deriveChartGeometry(
       [

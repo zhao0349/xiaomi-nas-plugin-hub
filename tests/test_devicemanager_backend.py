@@ -84,6 +84,8 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(missing_snap["cpu"]["source"], "unavailable")
             self.assertFalse(missing_snap["sensors"]["available"])
             self.assertEqual(backend.get_history()["points"], [])
+            self.assertIsNone(backend.record_history_point(missing_snap)["maxFanRpm"])
+            clock.advance(60)
 
             (proc / "loadavg").write_text("1.25 0.80 0.45 2/200 1001\n", encoding="utf-8")
             (proc / "uptime").write_text("3661.8 7000.0\n", encoding="utf-8")
@@ -114,6 +116,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             (hw0 / "temp1_label").write_text("Package id 0\n", encoding="utf-8")
             (hw0 / "temp1_input").write_text("48000\n", encoding="utf-8")
             (hw0 / "fan1_input").write_text("1450\n", encoding="utf-8")
+            (hw0 / "fan2_input").write_text("1800\n", encoding="utf-8")
             hw1 = sys_root / "class/hwmon/hwmon1"
             hw1.mkdir(parents=True)
             (hw1 / "name").write_text("drivetemp\n", encoding="utf-8")
@@ -145,8 +148,20 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(snap["sensors"]["fans"][0]["rpm"], 1450)
 
             backend.record_history_point(snap)
+            clock.advance(60)
+            (hw0 / "fan1_input").write_text("0\n", encoding="utf-8")
+            (hw0 / "fan2_input").unlink()
+            backend.record_history_point(backend.sample_live_snapshot())
+
+            # Include a point persisted by an older version alongside the new samples.
+            saved = json.loads(backend.history_file.read_text(encoding="utf-8"))
+            legacy = {"at": saved[0]["at"] - 60000, "cpuPercent": 12.5}
+            backend.history_file.write_text(json.dumps([legacy, *saved]), encoding="utf-8")
             reloaded = dm.DeviceMonitorBackend(state_dir=state_dir, proc_root=proc, sys_root=sys_root, pool_mount=pool, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: "boot-alpha")
-            self.assertEqual(reloaded.get_history()["points"][0]["cpuPercent"], 25.0)
+            points = reloaded.get_history()["points"]
+            self.assertEqual([point["maxFanRpm"] for point in points], [None, None, 1800, 0])
+            self.assertEqual(points[0]["cpuPercent"], 12.5)
+            self.assertEqual(points[2]["cpuPercent"], 25.0)
             self.assertIsNone(dm.read_sensors(root / "empty-sys")["summary"]["maxCelsius"])
 
     def test_rp05_fan_rpm_when_hwmon_has_no_reading(self) -> None:

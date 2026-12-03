@@ -31,9 +31,11 @@
 | `sensors` | `available, summary, temperatures[], fans[]`。温度条目给出 `chip, label, source, celsius`。`summary.maxCelsius` 对应可用传感器的最高温，可依 `sensorLabel, sensorSource, chip` 确认来源。风扇条目给出 `id, label, chip, source, rpm`，`summary.fanCount` 为读到转速的通道数 |
 | `drives` | `available, cachedAtMs, ttlSec, standbyProtected, items[]`。每盘有 `device, model, serial, capacityBytes, rotationRate, standby, smartAvailable, smartPassed, temperatureCelsius, powerOnHours` 及重映射、待处理、不可校正扇区和 CRC 错误计数。SMART 默认缓存 300 秒；待机盘允许健康读数为空 |
 | `docker` | `available, serviceActive, version, error, cachedAtMs, statsTtlSec, counts, containers[]`。计数分 `total/running/exited/other`。每个容器有 `id, name, image, state, status, ports, runningFor, system, stats`。统计默认缓存 10 秒，`stats` 可为 `null`，可用时含 `cpuPercent, memoryPercent, memoryUsage, networkIo, blockIo, pids` |
-| `history` | `intervalSec, maxPoints, points[]`。默认每 60 秒保存一个点，最多 1440 点。每点含 `at`（Unix 毫秒）、`cpuPercent, memoryPercent, storagePercent, maxTempCelsius, networkBps, diskIoBps`。后两项分别是收发、读写合计的字节速率；任一分量缺失时，对应合计为 `null` |
+| `history` | `intervalSec, maxPoints, points[]`。默认每 60 秒保存一个点，最多 1440 点。每点含 `at`（Unix 毫秒）、`cpuPercent, memoryPercent, storagePercent, maxTempCelsius, maxFanRpm, networkBps, diskIoBps`。后两项分别是收发、读写合计的字节速率；任一分量缺失时，对应合计为 `null` |
 
 风扇转速优先采自 `hwmon`。没有有效的 hwmon 转速时，设备管家读取 RP05 原厂 `mifan rpm` 使用的节点 `/sys/module/mifan_rpm/parameters/p_rpm`，来源标记为 `mifan_rpm`（已在固件 `1.0.10.499` 确认）。`rpm: 0` 表示传感器报告零转速，`fans: []` 表示没有可用读数。
+
+历史曲线的 `maxFanRpm` 取当次快照中各风扇的最高转速，单位为 RPM。没有读数的采样点和升级前未记录转速的历史点均返回 `null`，对应曲线留空。实测的零转速绘为 0 RPM。
 
 页面可见时，工作台通常每 2 秒更新 `live`、每 15 秒更新 `details`。`available:false`、`null`、空列表和计数 `0` 表达不同状态。例如 Docker 不可用时也会返回空列表和零计数，应先检查 `docker.available` 再显示容器数量。
 
