@@ -1,7 +1,7 @@
 {
   "id": "115sync",
   "name": "115 云备份",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "category": "backup",
   "summary": "使用 115 官方 OpenAPI 同步与备份 NAS 文件",
   "pluginId": 1000,
@@ -26,7 +26,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/115-sync.icon?v=0.1.7",
+    "icon": "/icon/115-sync.icon?v=0.1.8",
     "frontend": {
       "title": "115 云备份",
       "type": "url",

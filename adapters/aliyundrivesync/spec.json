@@ -1,7 +1,7 @@
 {
   "id": "aliyundrivesync",
   "name": "阿里云盘备份",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "category": "backup",
   "summary": "扫码连接阿里云盘并同步 NAS 文件",
   "pluginId": 1002,
@@ -26,7 +26,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/aliyundrive-sync.icon?v=0.1.7",
+    "icon": "/icon/aliyundrive-sync.icon?v=0.1.8",
     "frontend": {
       "title": "阿里云盘备份",
       "type": "url",
