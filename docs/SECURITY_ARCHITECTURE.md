@@ -37,6 +37,16 @@
 - 不涉及用户数据池读写的代理、网关、UI 服务优先使用非 root 身份运行；确需 root 或高权限的服务须写明具体原因与最小范围。
 - 涉及读写 `/nas/pool0/<owner>/data` 的服务，降权前必须先对照 [`RUNTIME_CONSTRAINTS.md`](RUNTIME_CONSTRAINTS.md) 确认与 SMB 及小米 App 文件属主的真实兼容性，不得为了形式上的最小权限导致机主无法删改下载或同步下来的文件。
 
+按仓内服务单元、请求处理和子进程启动路径核对，当前没有只需更改服务用户、又能保留现有功能的独立池外服务。判断依据如下。
+
+| 组件 | 决定运行权限的操作 |
+| --- | --- |
+| Hub 与开机恢复 | 局域网面板与市场共用 Hub 进程。机主从市场安装或卸载插件时，Hub 会写受管 systemd 单元并管理服务、重载 Nginx。开机恢复是单独的一次性任务，需要拉起受管服务。[市场请求](../hub/server.py) · [安装与恢复](../hub/installer.py) |
+| 原生入口 | Nginx 的代理用户为 `www-data`。原生页面和市场 API 由固件 FastCGI 调用，项目没有单独的网关服务单元。页面 CGI 每次请求读取权限为 `0600` 的准入配置和代理令牌。[原生入口实现](../hub/native_entry.py) |
+| 设备管家 | 容量采样只查挂载信息和文件系统统计。同一进程还通过 `smartctl` 访问原始磁盘、向 Docker 查询容器统计，并在启用 UPS 策略且满足条件时请求系统关机。改用普通账号仍需授予这些宿主权限。[采样与 UPS 实现](../adapters/devicemanager/runtime/server.py) |
+
+九款业务插件中，其余八款均有数据池操作。Docker 管家会为 Compose 创建机主目录下的绑定挂载源，Motrix 与 qBittorrent 的控制服务会删除任务对应的下载文件。115、阿里云盘、WebDAV、PC 备份和 NVR 均直接处理机主文件。WebDAV 下载和 NVR 录制已在子进程启动时使用机主 UID、GID 和附属组。[Docker 管家](../hub/services/dockerctl_service.py) · [下载服务](../hub/services/download_service.py) · [WebDAV 传输](../hub/services/webdav_service.py) · [NVR 引擎](../hub/services/nvr_engine.py)
+
 ### 2.6 包完整性、独立信任锚与诊断脱敏
 - **签名目录与本机信任锚**：安装器校验 ECDSA P-256 分离签名、SHA-256 摘要以及压缩包体积、文件数和路径边界，并拒绝包内符号链接。首次安装可用带外指纹或公钥核对发行方，也可由机主通过 `--trust-catalog-key` 显式采信自建目录公钥。省略信任参数时须匹配安装器内置的官方指纹（当前尚未配置）。完整校验后，公钥固定在 `/data/plugin/plugin-hub/trusted-repository-public.pem`。升级、修复与开机恢复沿用此锚点。换钥须显式指定新来源和 `--rotate-trust-anchor`，新目录校验通过后才原子替换锚点。
 - **凭据最小暴露**：私钥、网盘 Token、WebDAV 密码、Session 密钥等严禁写进源码、提交进仓库或随安装包分发，落盘文件设置最小可读权限（如 `0600`）。

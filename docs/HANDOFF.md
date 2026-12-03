@@ -9,7 +9,7 @@
 
 ## 下一步行动
 
-评估不读写数据池的组件能否以较低权限运行。先对照服务配置和 RP05 已知的目录属主，核实各组件的文件访问和系统操作需要哪些权限。[运行环境限制](RUNTIME_CONSTRAINTS.md)
+P2 首项为完整固件 OTA 后的自动恢复验收。待有适用更新且机主授权升级时，记录升级前的插件安装与固定状态，升级后在手动修复前核对 Hub、原生入口和已安装插件能否自动恢复并正常使用。[验收基线](VALIDATION.md)
 
 ## 待补实测与发行条件
 
@@ -17,4 +17,3 @@
 - 外部 WebDAV 验收暂缓。待有可用服务器后，通过插件上传并下载测试文件，核对下载内容与原文件一致。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
 - 自定义 Compose 引擎的实机验收暂缓。待有使用非官方构建的实际需求时，再验证授权后的安装、版本探测及撤权后的停用行为。[Compose 引擎信任规则](../adapters/dockerctl/SECURITY.md)
 - Windows 伴侣便携包已用 CI 临时密钥验签。正式发行需机主使用离线长期 ECDSA P-256 密钥签名，固定公钥指纹并向 NAS 发布 `companion-release.json`。SmartScreen 来源标记、HKCU 开机自启及 SMB 中隐藏暂存目录的可见性仍待实测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
-- 完整固件 OTA 后的自动恢复列在 P2。[开发路线](ROADMAP.md)
