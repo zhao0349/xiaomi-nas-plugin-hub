@@ -2,6 +2,8 @@
 
 各插件的发行包由仓内适配目录生成。WebDAV 正式包嵌入经过 SHA-256 校验的官方 ARM64 `rclone`；摄像头录像正式包嵌入从固定官方源码与仓内补丁构建、同样固定 SHA-256 的 ARM64 `mibee-nvr`。发行素材记录见 [`upstreams.lock.json`](../upstreams.lock.json)，构建与验签方法见 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
 
+项目原创部分使用 `GPL-3.0-only`。引导归档及 Windows 便携 ZIP 的顶层、各插件包的 `runtime/licenses/project/` 提供许可全文和适用范围。桌面运动评测工具中的 ViBe C 实现、标注页和基于 MiBee 的评测代码另有授权，源码分发时保留各自声明。[项目授权范围](../COPYING.md) · [评测工具来源](../scripts/nvr-motion-eval/README.md)
+
 ## 1. 市场与插件图标
 
 插件市场顶栏与 9 款插件共使用 10 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
@@ -31,19 +33,25 @@ python scripts/export_icons.py
 WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与离线构建均强校验其 SHA-256 摘要，参见 [`adapters/webdav/spec.json`](../adapters/webdav/spec.json) 与[官方下载地址](https://downloads.rclone.org/v1.75.0/rclone-v1.75.0-linux-arm64.zip)）。
 
 - **依赖声明**：根据二进制内 Go 1.26.5 构建信息梳理了 244 个模块的版本、下载地址、校验和与许可全文，及嵌入式 `rclone-web v1.1.11` 与标准库声明，完整存放在 [`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)。日后升级 `rclone` 版本时必须用新文件的 `go version -m` 重新核对更新。
-- **LGPLv3 / MPL-2.0 静态链接说明**：`rclone` 主体为 MIT 许可，但该官方编译产物静态链接了 LGPLv3 的 `cloudsoda/sddl` 与 MPL-2.0 组件。随包声明 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt) 写明了对应源码获取与自行重新编译替换二进制的途径，保证接收者的合法权益。
+- **LGPLv3 / MPL-2.0 静态链接说明**：`rclone` 本体使用 MIT 许可，官方二进制静态链接了 LGPLv3 的 `cloudsoda/sddl` 和 MPL-2.0 组件。随包清单列出与二进制相符的模块版本、源码入口和重新链接步骤。对外提供二进制时，在同一下载页给出对应源码与重链接材料的免费获取入口，并在分发期间维持可用；上游地址失效时由发布方提供镜像。[随包说明](../adapters/webdav/licenses/RCLONE-NOTICE.txt)
 
 ## 3. 摄像头录像引擎 MiBee NVR
 
-录像工作台在浏览器中使用 hls.js 和 mpegts.js 播放视频。随安装包提供的[播放器许可及署名](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt)包含两个播放器及其内嵌依赖的声明。版本与摘要见 [package-lock.json](../package-lock.json)。
+Hub 和插件工作台的前端资源目录含 `react.LICENSE.txt`，列出实际打包的 React、React DOM 和 Scheduler 版本与许可。录像工作台另附 hls.js、mpegts.js 及内嵌组件的来源和许可。[播放器声明](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt) · [前端依赖锁](../package-lock.json)
 
 摄像头录像插件随包提供 MiBee NVR `v0.15.0-hub.9` Linux ARM64 ELF：基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 和仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建。补丁实现原片友好目录与名称、无覆盖发布、墙钟切段和新旧归档恢复。引擎以独立进程提供 API 和录制，插件使用自己的前端；本构建不编译上游 Web 应用，管理器为已标记构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
 
-二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外；对 `internal/` 的补丁沿用 AGPL-3.0-only。运行目录的 `licenses/` 收录原版许可证、例外、上游 NOTICE，以及说明修改范围和对应源码地址的再分发声明；`licenses/source/` 随附精确补丁、构建脚本、构建说明和发行 pin。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
+二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外；对 `internal/` 的补丁沿用 AGPL-3.0-only。录像工作台「存储与引擎」提供固定的上游源码链接，以及本版补丁、构建脚本和许可证下载。发行方还需保证使用者可以取得该版本完整的对应源码，包括链接依赖所需的源码和重建材料。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
 
 构建器默认调用[可复现源码构建脚本](../scripts/build_nvr_engine.py)，使用精确 Go 1.26.2、固定官方 commit、补丁摘要和 Go 模块校验和，校验最终 ARM64 摘要后才能打包。`--mibee-nvr-bin <path>` 可传入该构建的本地成品，两种方式均校验[发行清单](../adapters/nvr/spec.json)；旧官方发行二进制仅保留作来源记录，不能替代新引擎。正式验签还检查引擎能力记录和随包源码补丁。离线契约测试可在构建与验签时显式使用 `--allow-missing-mibee-nvr`，不代表完整引擎发行验证。
 
-## 4. 早期参考仓库及许可核对（2026-11-29 复核）
+该 ARM64 文件的 Go 构建信息列出 103 个链接模块。随包清单记录了精确版本、校验和与原始许可。MiBee 的随包说明列出了 go2rtc 的署名、替换 FSM 后的重建方法和 Paho 选用的 BSD-3-Clause 许可。[Go 依赖清单](../adapters/nvr/licenses/GO-DEPENDENCIES.txt) · [MiBee 发行说明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
+
+## 4. Windows 备份伴侣
+
+便携 ZIP 的 `licenses/` 目录含构建所用 Windows CPython、Tcl/Tk、Pillow 及其图像库、six 与 PyInstaller 的声明。托盘库 pystray 使用 LGPL-3.0-or-later，随包提供库的原始 Python 源码、许可和使用修改后的库重建 EXE 的步骤。发布时同时提供该版伴侣的完整项目源码、依赖锁和 PyInstaller 构建文件。[随包说明](../companion/pcbackup/licenses/README.txt) · [PyInstaller 引导程序许可例外](https://pyinstaller.org/en/stable/license.html)
+
+## 5. 早期参考仓库及许可核对（2026-11-29 复核）
 
 早期设计参考过下列两个小米 NAS 社区仓库。核心底座和插件适配器由本项目维护。下表保留两处历史参考的版本、用途与许可核对记录。
 

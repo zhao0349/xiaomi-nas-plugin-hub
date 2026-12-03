@@ -47,7 +47,21 @@ function versionDirectAssets(uiOutDir: string, assets: string[]): void {
   fs.writeFileSync(indexPath, html);
 }
 
+function writeReactNotices(uiOutDir: string): void {
+  const licenses = new Map<string, string[]>();
+  for (const name of ["react", "react-dom", "scheduler"]) {
+    const dir = path.resolve(__dirname, "node_modules", name);
+    const { version } = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+    const license = fs.readFileSync(path.join(dir, "LICENSE"), "utf8").replace(/\r\n/g, "\n").trimEnd();
+    licenses.set(license, [...(licenses.get(license) ?? []), `${name} ${version}`]);
+  }
+  const notices = Array.from(licenses, ([text, names]) => `${names.join(", ")}\n\n${text}`);
+  notices.push("React DOM event detection includes code from Modernizr 3.0.0pre (Custom Build) | MIT.");
+  fs.writeFileSync(path.join(uiOutDir, "assets", "react.LICENSE.txt"), notices.join("\n\n") + "\n");
+}
+
 function syncPluginStaticAssets(hubOutDir: string, uiOutDir: string, pluginId: string, workbenchCss = ""): void {
+  writeReactNotices(uiOutDir);
   const hubCss = path.join(hubOutDir, "styles.css");
   const pluginCss = path.join(uiOutDir, "styles.css");
   if (fs.existsSync(hubCss)) {
@@ -89,6 +103,7 @@ export default defineConfig({
       name: "build-independent-plugin-closures",
       closeBundle() {
         const hubOutDir = path.resolve(__dirname, "hub/web");
+        writeReactNotices(hubOutDir);
         for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js"]) {
           stripTrailingWhitespace(path.join(hubOutDir, rel));
         }

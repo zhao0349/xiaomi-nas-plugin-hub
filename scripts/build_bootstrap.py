@@ -22,7 +22,7 @@ from hub.signing import SignatureError, ensure_signing_key, find_openssl, sign_d
 ARCHIVE_NAME = "xmhub-bootstrap.tar.gz"
 SIGNATURE_NAME = ARCHIVE_NAME + ".sig"
 PUBLIC_KEY_NAME = "repository-public.pem"
-BOOTSTRAP_PATHS = ("hub", "scripts/deploy.sh", "adapters/hub-store", "adapters/hub-restore")
+BOOTSTRAP_PATHS = ("LICENSE", "COPYING.md", "hub", "scripts/deploy.sh", "adapters/hub-store", "adapters/hub-restore")
 PIN_PATH = "hub/official-release-key.sha256"
 
 

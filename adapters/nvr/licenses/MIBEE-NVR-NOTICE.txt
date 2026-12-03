@@ -19,10 +19,40 @@ targets, media-duration end timestamps, retained original indexes and bounded
 playback metadata parsing for current and earlier archives. The patch also
 provides weekly recording gates and sampled picture-change recording with
 bounded audiovisual pre-roll.
-They are licensed under the same AGPL-3.0-only terms as the modified internal/
+The bundled Hub patch was last updated on 2026-12-03. Its changes are
+licensed under the same AGPL-3.0-only terms as the modified internal/
 files. The build uses official Go 1.26.2, CGO_ENABLED=0 and the pinned go.sum.
 It retains upstream API and recorder code but does not compile the upstream web
 application: the managed plugin supplies its own frontend.
+
+Third-party source in this build
+
+GO-DEPENDENCIES.txt lists the linked Go modules and the standard library.
+The upstream NOTICE describes both Go and upstream web components. The
+libde265 WASM decoder from that web application is not built into this
+managed engine. The Hub browser players have separate notices in the
+plugin's ui/assets/mpegts.js.LICENSE.txt.
+The adapted go2rtc code in internal/xiaomi and internal/tutk carries its
+upstream attribution in NOTICE and its MIT terms in GO2RTC-LICENSE.txt.
+
+The SIP stack links github.com/discoviking/fsm at f4a273feecca. Its
+LICENSE supplies LGPL version 2.1. Neither README.md nor fsm.go states
+an "or later" grant for this version. The corresponding library source
+can be downloaded from:
+https://proxy.golang.org/github.com/discoviking/fsm/@v/v0.0.0-20150126104936-f4a273feecca.zip
+To rebuild with modified library source, export and patch the engine
+as described in source/adapters/nvr/patches/README.md. In the resulting
+Go module, use a local replacement for github.com/discoviking/fsm and
+the Go build flags in source/scripts/build_nvr_engine.py.
+A modified executable has a new SHA-256. To package that executable in a
+personal build, update the binary pin in the adapter spec, build the
+catalog with the new binary, and sign the catalog with your own key.
+
+The MQTT client links github.com/eclipse/paho.mqtt.golang v1.5.1. Its
+NOTICE.md expressly offers EPL-2.0 or BSD-3-Clause. This distribution
+uses the Eclipse Distribution License v1.0 (BSD-3-Clause) option.
+https://github.com/eclipse-paho/paho.mqtt.golang/blob/v1.5.1/NOTICE.md
+https://proxy.golang.org/github.com/eclipse/paho.mqtt.golang/@v/v1.5.1.zip
 
 Reproducible build recipe, exact patch and pin are supplied in this bundle:
 source/scripts/build_nvr_engine.py

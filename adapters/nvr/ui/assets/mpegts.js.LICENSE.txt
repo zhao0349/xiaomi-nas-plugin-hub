@@ -1,3 +1,20 @@
+NVR browser playback libraries
+==============================
+hls.js 1.7.4: https://github.com/video-dev/hls.js/tree/v1.7.4
+mpegts.js 1.8.2: https://github.com/xqq/mpegts.js/tree/v1.8.2
+
+Both players use Apache License 2.0. Its full text appears below.
+The bundled hls.mjs also incorporates the following Apache-2.0 components:
+
+url-toolkit 2.2.5 — Copyright 2016 Tom Jenkinson
+https://github.com/tjenkinson/url-toolkit/tree/d02ff136835786a00c55c0e69e38dd7cc26d5acc
+
+@svta/cml-cmcd 2.4.0, @svta/cml-id3 1.0.6,
+@svta/cml-structured-field-values 1.1.3
+Copyright 2023 Streaming Video Technology Alliance
+https://github.com/streaming-video-technology-alliance/common-media-library/tree/5c4fa8d60794e2a68e9b286fb636c0eb0b217f83
+https://github.com/streaming-video-technology-alliance/common-media-library/tree/244ecf05132ae1d1dc9cbd01479fd88f7695dbce
+
 hls.js
 ======
 Copyright (c) 2017 Dailymotion (http://www.dailymotion.com)
@@ -297,3 +314,28 @@ NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+hls.js dependency: eventemitter3 5.0.4
+https://github.com/primus/eventemitter3/tree/b0144e940ace8add8f335a8adfbed9284eb419f3
+
+The MIT License (MIT)
+
+Copyright (c) 2014 Arnout Kazemier
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
