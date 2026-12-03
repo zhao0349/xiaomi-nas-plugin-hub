@@ -38,7 +38,110 @@ def _load_dm_module():
 dm = _load_dm_module()
 
 
+def _mountinfo_entry(path: Path, mount_id: int = 36) -> str:
+    escaped = str(path.absolute())
+    for char, octal in (("\\", "\\134"), (" ", "\\040"), ("\t", "\\011"), ("\n", "\\012")):
+        escaped = escaped.replace(char, octal)
+    return f"{mount_id} 1 0:39 / {escaped} rw shared:1 - fuse.cfs cfs rw\n"
+
+
 class DeviceManagerBackendTest(unittest.TestCase):
+    def test_storage_mount_loss_and_recovery_persist_history_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "nas/pool0"
+            pool.mkdir(parents=True)  # Unmounting can leave the directory in place.
+            mountinfo = root / "proc/self/mountinfo"
+            mountinfo.parent.mkdir(parents=True)
+            clock = FakeClock()
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state", proc_root=root / "proc", sys_root=root / "sys",
+                pool_mount=pool, clock=clock, wall_clock=clock.wall,
+                cmd_runner=lambda cmd, timeout=5.0: (1, "", "offline"),
+                boot_id_reader=lambda: "boot-storage", shutdown_executor=lambda: self.fail("must not poweroff"),
+            )
+            root_entry = "1 0 0:1 / / rw - overlay overlay rw\n"
+            expected_used = [None, 600 * 4096, None, 602 * 4096]
+            stats = Mock(f_blocks=1000, f_bavail=400, f_frsize=4096)
+            with patch.object(dm.os, "statvfs", return_value=stats, create=True) as statvfs:
+                for index, entry in enumerate(("", _mountinfo_entry(pool), "", _mountinfo_entry(pool, 37))):
+                    with self.subTest(sample=index):
+                        mountinfo.write_text(root_entry + entry, encoding="utf-8")
+                        stats.f_bavail = 398 if index == 3 else 400
+                        statvfs.reset_mock()
+                        clock.advance(60)
+                        snap = backend.sample_live_snapshot()
+                        backend.record_history_point(snap)
+                        self.assertEqual(snap["storage"]["usedBytes"], expected_used[index])
+                        if entry:
+                            self.assertEqual(snap["storage"]["source"], "statvfs")
+                            statvfs.assert_called_once_with(pool)
+                        else:
+                            self.assertEqual(snap["storage"]["source"], "unavailable")
+                            for field in ("percent", "totalBytes", "usedBytes", "freeBytes"):
+                                self.assertIsNone(snap["storage"][field])
+                            statvfs.assert_not_called()
+
+            self.assertTrue(pool.is_dir())
+            saved = json.loads(backend.history_file.read_text(encoding="utf-8"))
+            reloaded = dm.DeviceMonitorBackend(state_dir=root / "state")
+            self.assertEqual(reloaded.get_history()["points"], saved)
+            self.assertEqual([point["storageUsedBytes"] for point in saved], expected_used)
+            self.assertEqual([point["storagePercent"] for point in saved], [None, 60.0, None, 60.2])
+
+    def test_default_storage_reader_checks_exact_mount_and_discards_races(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool with space"
+            pool.mkdir()
+            mountinfo = root / "proc/self/mountinfo"
+            mountinfo.parent.mkdir(parents=True)
+            backend = dm.DeviceMonitorBackend(state_dir=root / "state", proc_root=root / "proc", pool_mount=pool)
+            root_entry = "1 0 0:39 / / rw - fuse.cfs cfs rw\n"
+            mounted = _mountinfo_entry(pool)
+            stats = Mock(f_blocks=1000, f_bavail=400, f_frsize=4096)
+            with patch.object(dm.os, "statvfs", return_value=stats, create=True) as statvfs, \
+                    patch.object(dm.shutil, "disk_usage") as disk_usage:
+                for content in (None, b"", b"\xff", b"36 1 0:39 /\n",
+                                mounted.split(" - ")[0].encode(), root_entry.encode(),
+                                _mountinfo_entry(Path(str(pool) + "1")).encode(),
+                                _mountinfo_entry(pool / "owner/data").encode(),
+                                (mounted + _mountinfo_entry(pool, 37)).encode()):
+                    with self.subTest(mountinfo=content):
+                        if content is not None:
+                            mountinfo.write_bytes(content)
+                        self.assertIsNone(backend.statvfs_reader(pool))
+                        statvfs.assert_not_called()
+                        disk_usage.assert_not_called()
+
+                mountinfo.unlink()
+                mountinfo.mkdir()  # A read error must also prevent a capacity query.
+                self.assertIsNone(backend.statvfs_reader(pool))
+                statvfs.assert_not_called()
+                disk_usage.assert_not_called()
+                mountinfo.rmdir()
+
+                # The target is matched after decoding proc escapes, without a device/type heuristic.
+                for target in (pool, Path(str(pool) + "\tline\n\\040"), Path(str(pool) + "\u00a0archive")):
+                    other = b"9 1 0:39 / /other-\xff rw - tmpfs tmpfs rw\n"
+                    mountinfo.write_bytes(other + _mountinfo_entry(target).encode())
+                    self.assertEqual(backend.statvfs_reader(target), (1000 * 4096, 400 * 4096))
+
+                mountinfo.write_text(mounted, encoding="utf-8")
+                # A symlink before ".." could lead statvfs to a different filesystem.
+                self.assertIsNone(backend.statvfs_reader(pool.parent / "alias" / ".." / pool.name))
+                statvfs.side_effect = OSError("filesystem unavailable")
+                self.assertIsNone(backend.statvfs_reader(pool))
+
+                for changed in (root_entry, _mountinfo_entry(pool, 37)):
+                    with self.subTest(changed_mount=changed):
+                        mountinfo.write_text(mounted, encoding="utf-8")
+                        def change_mount(_path):
+                            mountinfo.write_text(changed, encoding="utf-8")
+                            return stats
+                        statvfs.side_effect = change_mount
+                        self.assertIsNone(backend.statvfs_reader(pool))
+
     def test_rejected_post_reads_request_body_once_before_response(self) -> None:
         for reason, status in (("identity", 403), ("session", 401), ("csrf", 403)):
             with self.subTest(reason=reason):
