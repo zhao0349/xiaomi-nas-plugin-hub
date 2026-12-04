@@ -106,6 +106,15 @@ def ensure_signing_key(private_key: Path, public_key: Path, create: bool = False
     return fingerprint
 
 
+def require_p256_public_key(public_key: Path) -> None:
+    parameters = subprocess.check_output(
+        [find_openssl(), "ec", "-pubin", "-in", str(public_key), "-text", "-noout"],
+        stderr=subprocess.PIPE,
+    )
+    if b"ASN1 OID: prime256v1" not in parameters.splitlines():
+        raise SignatureError("Release signing requires an ECDSA P-256 key")
+
+
 def sign_detached(payload: Path, private_key: Path, signature: Path) -> None:
     openssl = find_openssl()
     signature.parent.mkdir(parents=True, exist_ok=True)

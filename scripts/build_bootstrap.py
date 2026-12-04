@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import io
+import json
 import shutil
 import subprocess
 import sys
@@ -16,9 +17,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import copy_catalog_index, verify_signed_catalog_dir
-from hub.signing import SignatureError, ensure_signing_key, find_openssl, sign_detached, verify_detached
-from scripts.prepare_catalog_branch import prepare_catalog_branch
+from hub.manifest import catalog_document, load_verified_catalog, verify_signed_catalog_dir
+from hub.signing import SignatureError, ensure_signing_key, require_p256_public_key, sha256_digest, sign_detached, verify_detached
 
 ARCHIVE_NAME = "xmhub-bootstrap.tar.gz"
 SIGNATURE_NAME = ARCHIVE_NAME + ".sig"
@@ -69,18 +69,53 @@ def build_archive(source_tar: Path, catalog: Path, output: Path, fingerprint: st
                         archive.addfile(info, data)
 
 
-def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path, output: Path) -> tuple[str, str]:
+def _stage_bootstrap_index(source: Path | None, staged: Path, signing_key: Path, public_key: Path, fingerprint: str) -> None:
+    staged.mkdir()
+    if source is None:
+        initial = catalog_document([], 0)
+        (staged / "catalog.json").write_text(json.dumps(initial, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        sign_detached(staged / "catalog.json", signing_key, staged / "catalog.json.sig")
+    else:
+        for name in ("catalog.json", "catalog.json.sig"):
+            shutil.copyfile(source / name, staged / name, follow_symlinks=False)
+        catalog = load_verified_catalog(staged, public_key)
+        if (source / "icons").is_symlink():
+            raise ValueError("Refusing a symlinked catalog icons directory")
+        if catalog["packages"]:
+            (staged / "icons").mkdir()
+        for entry in catalog["packages"]:
+            icon = f"icons/{entry['id']}.png"
+            if entry.get("icon") != icon or not entry.get("iconSha256"):
+                raise ValueError(f"Missing signed catalog icon metadata for {entry['id']}")
+            shutil.copyfile(source / icon, staged / icon, follow_symlinks=False)
+            if (staged / icon).is_symlink():
+                raise ValueError(f"Refusing symlinked catalog icon {icon}")
+
+    shutil.copyfile(public_key, staged / PUBLIC_KEY_NAME)
+    (staged / "repository-public.sha256").write_text(fingerprint + "\n", encoding="ascii")
+    sums = [
+        f"{sha256_digest(path)}  {path.relative_to(staged).as_posix()}\n"
+        for path in sorted(staged.rglob("*")) if path.is_file()
+    ]
+    (staged / "SHA256SUMS.txt").write_text("".join(sums), encoding="ascii")
+    verify_signed_catalog_dir(staged, public_key)
+
+
+def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path | None, output: Path) -> tuple[str, str]:
     signing_key = signing_key.resolve()
-    if catalog_dir.is_symlink() or not catalog_dir.is_dir():
-        raise ValueError("The signed catalog must be a regular directory")
-    catalog_dir = catalog_dir.resolve()
     if output.is_symlink():
         raise ValueError("The bootstrap output directory must not be a symlink")
     output = output.resolve()
-    if any(signing_key.is_relative_to(path) for path in (REPO_ROOT, catalog_dir, output)):
-        raise ValueError("Keep the signing private key outside the repository, catalog and bootstrap output")
-    if output.is_relative_to(catalog_dir) or catalog_dir.is_relative_to(output):
-        raise ValueError("Catalog and bootstrap output directories must be separate")
+    if signing_key.is_relative_to(REPO_ROOT) or signing_key.is_relative_to(output):
+        raise ValueError("Keep the signing private key outside the repository and bootstrap output")
+    if catalog_dir is not None:
+        if catalog_dir.is_symlink() or not catalog_dir.is_dir():
+            raise ValueError("The signed catalog must be a regular directory")
+        catalog_dir = catalog_dir.resolve()
+        if signing_key.is_relative_to(catalog_dir):
+            raise ValueError("Keep the signing private key outside the catalog")
+        if output.is_relative_to(catalog_dir) or catalog_dir.is_relative_to(output):
+            raise ValueError("Catalog and bootstrap output directories must be separate")
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError("Use a new or empty bootstrap output directory")
     commit = subprocess.check_output(
@@ -94,16 +129,10 @@ def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path, output: Path
         stage.mkdir()
         public_key = stage / PUBLIC_KEY_NAME
         fingerprint = ensure_signing_key(signing_key, public_key)
-        parameters = subprocess.check_output(
-            [find_openssl(), "ec", "-pubin", "-in", str(public_key), "-text", "-noout"],
-            stderr=subprocess.PIPE,
-        )
-        if b"ASN1 OID: prime256v1" not in parameters.splitlines():
-            raise ValueError("Bootstrap signing requires an ECDSA P-256 key")
+        require_p256_public_key(public_key)
 
         catalog = work / "catalog"
-        copy_catalog_index(catalog_dir, catalog)
-        verified = verify_signed_catalog_dir(catalog, public_key)
+        _stage_bootstrap_index(catalog_dir, catalog, signing_key, public_key, fingerprint)
         source_tar = work / "source.tar"
         subprocess.run(
             ["git", "-c", "core.autocrlf=false", "-c", "tar.umask=0022", "archive",
@@ -115,14 +144,6 @@ def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path, output: Path
         signature = stage / SIGNATURE_NAME
         sign_detached(archive, signing_key, signature)
         verify_detached(archive, signature, public_key)
-        for filename in ("catalog.json", "catalog.json.sig"):
-            shutil.copyfile(catalog / filename, stage / filename)
-        packages = verified["packages"]
-        for package in packages:
-            if "assetName" not in package:
-                raise ValueError("Rebuild the release catalog with build_catalog.py to generate .mihub attachments")
-            shutil.copyfile(catalog_dir / "bundles" / package["assetName"], stage / package["assetName"])
-        prepare_catalog_branch(stage, packages[0]["releaseTag"], work / "verified-public-index")
 
         if output.exists():
             output.rmdir()
@@ -134,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default="HEAD", help="Release commit, tag, or branch (default: HEAD)")
     parser.add_argument("--signing-key", type=Path, required=True, help="Existing external P-256 private PEM key")
-    parser.add_argument("--catalog-dir", type=Path, required=True, help="Signed catalog built for this release commit")
+    parser.add_argument("--catalog-dir", type=Path, help="Signed catalog.json, catalog.json.sig and icons from the catalog branch. Omit for the first Hub release with an empty initial index.")
     parser.add_argument("--output", type=Path, required=True, help="New or empty directory for bootstrap files")
     args = parser.parse_args(argv)
     try:
