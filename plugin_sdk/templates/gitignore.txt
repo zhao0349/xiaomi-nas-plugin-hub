@@ -1,0 +1,4 @@
+/.xmhub-dev/
+/dist/
+__pycache__/
+*.py[cod]

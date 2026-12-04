@@ -36,7 +36,9 @@
 
 如需自行构建，请按[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)生成签名目录。使用 PC 增量备份时，先在 Windows 电脑解压并运行一次伴侣，之后可从该电脑的 PC 备份工作台一键打开。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
 
-独立插件可使用[插件开发指南](docs/EXTENSION_DEVELOPMENT.md)中的工具打包和签名。机主可在市场的「软件源」中核对发布者指纹，订阅外部插件和更新。
+## 开发自己的插件
+
+纯网页工具可从 SDK 的 `static` 模板开始；需要查询接口或 NAS 端逻辑时选 `wsgi` 模板。两者都可以先在电脑上预览，再打成 `.mihub` 上传到开启开发者模式的 NAS。准备向其他机主分发时，使用自己的仓库和签名密钥发布软件源。[从创建项目到首次安装](docs/EXTENSION_DEVELOPMENT.md#创建预览和首次安装) · [软件源管理](docs/PLUGIN_SOURCES.md)
 
 ## 升级、修复、卸载与排障
 

@@ -22,6 +22,7 @@ from hub.manifest import PLUGIN_ID_RE, SEMVER_RE, load_verified_catalog
 from hub.signing import public_key_der_sha256, sha256_digest, verify_detached
 from hub.version import parse_version
 from scripts.prepare_catalog_branch import verify_candidate
+from scripts import build_plugin_sdk as sdk
 
 BOOTSTRAP = "xmhub-bootstrap.tar.gz"
 PUBLIC_KEY = "repository-public.pem"
@@ -170,6 +171,10 @@ def publish(tag: str, sha: str, repo: str, key: Path, work: Path) -> None:
     names = {asset["name"] for asset in info["assets"]}
     plugin_name = f"{plugin}-{version}.mihub"
     expected = {plugin_name} if plugin else {BOOTSTRAP, BOOTSTRAP + ".sig", PUBLIC_KEY}
+    minimum = None
+    if not plugin and command("git", "ls-tree", "--name-only", commit, "--", sdk.MIN_HUB_PATH):
+        minimum = command("git", "show", f"{commit}:{sdk.MIN_HUB_PATH}")
+        expected.update(sdk.release_names(version))
     if names != expected:
         raise ValueError(f"Expected exactly {sorted(expected)} on release {tag}")
     directory = work / "assets"
@@ -181,6 +186,8 @@ def publish(tag: str, sha: str, repo: str, key: Path, work: Path) -> None:
         base, advance = prepare_update(tag, sha, plugin, key, directory / plugin_name, work)
     else:
         verify_bootstrap(directory, version, public_key_der_sha256(key))
+        if minimum is not None:
+            sdk.verify_release(directory, version, commit, minimum, key)
         advance = False
     if info["isDraft"]:
         if not plugin:

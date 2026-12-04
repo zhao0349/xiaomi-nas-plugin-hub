@@ -19,6 +19,7 @@ from hub.manifest import PLUGIN_ID_RE, SEMVER_RE
 from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, verify_detached
 from hub.version import parse_version
 from scripts.build_bootstrap import ARCHIVE_NAME, PUBLIC_KEY_NAME, SIGNATURE_NAME
+from scripts import build_plugin_sdk as sdk
 from scripts.prepare_catalog_branch import entry_from_asset, make_candidate
 
 REPOSITORY = "zhao0349/xiaomi-nas-plugin-hub"
@@ -89,6 +90,10 @@ def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path]
     if existing and ARCHIVE_NAME in expected:
         # Authenticate the exact combination of retained and missing assets before uploading anything.
         with tempfile.TemporaryDirectory() as tmp:
+            sdk_names = sdk.release_names(tag[1:])
+            includes_sdk = sdk_names[0] in expected
+            if includes_sdk:
+                minimum = json.loads(expected[sdk_names[1]].read_bytes())["minHubVersion"]
             for name in existing:
                 output("gh", "release", "download", tag, "-R", REPOSITORY, "--pattern", name, "--dir", tmp)
                 expected[name] = Path(tmp) / name
@@ -101,6 +106,11 @@ def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path]
                     f"Draft {tag} contains an archive or signature that does not match the missing assets. "
                     "Recover the original signed set before retrying."
                 ) from exc
+            if includes_sdk:
+                for path in missing:
+                    if path.name in sdk_names:
+                        shutil.copyfile(path, Path(tmp) / path.name)
+                sdk.verify_release(Path(tmp), tag[1:], commit, minimum, expected[PUBLIC_KEY_NAME])
     output("gh", "release", "upload", tag, "-R", REPOSITORY, *missing)
 
 
@@ -172,8 +182,15 @@ def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str]
         parse_version(version)
         tag = "v" + version
         names = [ARCHIVE_NAME, SIGNATURE_NAME, PUBLIC_KEY_NAME]
+        if (source / sdk.MIN_HUB_PATH).is_file():
+            names.extend(sdk.release_names(version))
         title = f"Xiaomi NAS Plugin Hub {version}"
         notes = f"首次安装或更新市场，请下载下方的安装包、签名与公钥。[本版安装指南]({source_url}/docs/INSTALL.md)"
+        if (source / sdk.MIN_HUB_PATH).is_file():
+            notes += f"\n\n插件作者可下载同版 SDK 和已签名元数据。[下载、验签与首次发布]({source_url}/docs/EXTENSION_DEVELOPMENT.md)"
+        notes_file = source / "docs" / "releases" / (tag + ".md")
+        if notes_file.is_file():
+            notes += "\n\n" + notes_file.read_text(encoding="utf-8").strip()
     else:
         pid = target
         if not PLUGIN_ID_RE.fullmatch(pid):
@@ -237,6 +254,8 @@ def publish(args: argparse.Namespace) -> None:
                     if binary:
                         command += ["--" + option.replace("_", "-"), str(binary.resolve())]
             subprocess.run([*command, "--signing-key", str(key), "--output", str(release_dir)], cwd=source, check=True)
+            if args.kind == "hub" and (source / sdk.MIN_HUB_PATH).is_file():
+                sdk.build_release(release_dir, source, tag[1:], commit, key)
         ensure_source_tag(source, tag, commit)
         if not complete:
             stage_assets(tag, commit, release, [release_dir / name for name in names], title, notes)

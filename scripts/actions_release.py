@@ -16,6 +16,7 @@ from companion.pcbackup import __version__ as COMPANION_VERSION
 from hub.signing import ensure_signing_key, public_key_der_sha256, sha256_digest
 from scripts import publish_release as maintainer
 from scripts import publish_signed_release as publication
+from scripts import build_plugin_sdk as sdk
 from scripts.build_bootstrap import build_bootstrap
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_plugin_release
 from scripts.build_pcbackup_companion import sign_companion_zip
@@ -75,6 +76,13 @@ def assemble(args, commit: str, work: Path) -> None:
         maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY, "--dir", assets)
     elif args.target == "hub":
         build_bootstrap(commit, key, current, assets)
+        if (ROOT / sdk.MIN_HUB_PATH).is_file():
+            sdk.build_release(assets, ROOT, tag[1:], commit, key)
+        # ECDSA signatures need not be byte-identical. Recheck the retained
+        # files with the missing ones before the publication job resumes a draft.
+        for name in sorted(uploaded.intersection(names)):
+            maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY,
+                              "--pattern", name, "--dir", assets, "--clobber")
     elif args.target == COMPANION:
         if not args.companion_zip or args.companion_zip.name != ZIP:
             raise ValueError(f"Expected the Windows-tested {ZIP}")
@@ -90,6 +98,8 @@ def assemble(args, commit: str, work: Path) -> None:
         verify_companion(assets, tag, public_key, mode)
     elif args.target == "hub":
         publication.verify_bootstrap(assets, tag[1:], pin)
+        if (ROOT / sdk.MIN_HUB_PATH).is_file():
+            sdk.verify_release(assets, tag[1:], commit, (ROOT / sdk.MIN_HUB_PATH).read_text().strip(), public_key)
     else:
         asset = assets / names[0]
         entry, _ = entry_from_asset(asset, tag, public_key, maintainer.plugin_channel(ROOT, args.target))
@@ -109,6 +119,8 @@ def publish(target: str, commit: str, staged: Path, work: Path) -> None:
     candidate = ""
     if target == "hub":
         publication.verify_bootstrap(assets, tag[1:], public_key_der_sha256(OFFICIAL))
+        if (ROOT / sdk.MIN_HUB_PATH).is_file():
+            sdk.verify_release(assets, tag[1:], commit, (ROOT / sdk.MIN_HUB_PATH).read_text().strip(), OFFICIAL)
     elif target == COMPANION:
         verify_companion(assets, tag, OFFICIAL, "release-key")
     else:

@@ -14,11 +14,46 @@ import unittest
 from unittest.mock import patch
 
 from hub.signing import ensure_signing_key, sha256_digest, sign_detached
-from scripts import actions_release, publish_release as cli, publish_signed_release as workflow
+from scripts import actions_release, download_plugin_sdk, publish_release as cli, publish_signed_release as workflow
 from tests._helpers import REPO_ROOT
 
 
 class ReleaseCommandTest(unittest.TestCase):
+    def test_download_sdk_installs_verified_bytes_and_preserves_previous_tool_on_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            version = "1.3.2"
+            releases = work / "releases"
+            release = releases / ("v" + version)
+            release.mkdir(parents=True)
+            archive, metadata, signature = (release / name for name in cli.sdk.release_names(version))
+            private = work / "signing.pem"
+            pin = ensure_signing_key(private, release / cli.PUBLIC_KEY_NAME, create=True)
+            cli.sdk.build(archive)
+            record = cli.sdk.release_metadata(archive, version, "a" * 40, version)
+            metadata.write_text(json.dumps(record), encoding="utf-8")
+            sign_detached(metadata, private, signature)
+            installed = work / "author-tool.pyz"
+            with (patch.object(download_plugin_sdk, "RELEASES", releases.as_uri()),
+                  patch.object(download_plugin_sdk, "PUBLIC_KEY_SHA256", pin)):
+                self.assertEqual(download_plugin_sdk.download_sdk(version, installed), record)
+                valid_archive = archive.read_bytes()
+                self.assertEqual(installed.read_bytes(), valid_archive)
+                installed.write_bytes(b"previous SDK")
+                archive.write_bytes(b"modified archive")
+                with self.assertRaises(ValueError):
+                    download_plugin_sdk.download_sdk(version, installed)
+                self.assertEqual(installed.read_bytes(), b"previous SDK")
+                archive.write_bytes(valid_archive)
+                for field in ("sourceCommit", "minHubVersion"):
+                    incomplete = record.copy()
+                    del incomplete[field]
+                    metadata.write_text(json.dumps(incomplete), encoding="utf-8")
+                    sign_detached(metadata, private, signature)
+                    with self.subTest(missing=field), self.assertRaises(ValueError):
+                        download_plugin_sdk.download_sdk(version, installed)
+                    self.assertEqual(installed.read_bytes(), b"previous SDK")
+
     def test_partial_hub_draft_only_uploads_missing_matching_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -58,7 +93,7 @@ class ReleaseCommandTest(unittest.TestCase):
             work = Path(tmp)
             source, remote = work / "src", work / "remote.git"
             source.mkdir()
-            for directory in ("scripts", "hub", "adapters/devicemanager", "adapters/dockerctl", "adapters/pcbackup",
+            for directory in ("scripts", "hub", "plugin_sdk", "adapters/devicemanager", "adapters/dockerctl", "adapters/pcbackup",
                               "adapters/hub-store", "adapters/hub-restore"):
                 shutil.copytree(REPO_ROOT / directory, source / directory,
                                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -190,7 +225,11 @@ class ReleaseCommandTest(unittest.TestCase):
                 command("hub")
                 hub_tag = "v" + (source / "hub/VERSION").read_text().strip()
                 self.assertEqual({p.name for p in (work / hub_tag).iterdir()},
-                                 {cli.ARCHIVE_NAME, cli.SIGNATURE_NAME, cli.PUBLIC_KEY_NAME})
+                                 {cli.ARCHIVE_NAME, cli.SIGNATURE_NAME, cli.PUBLIC_KEY_NAME,
+                                  *cli.sdk.release_names(hub_tag[1:])})
+                sdk_name = cli.sdk.release_names(hub_tag[1:])[0]
+                subprocess.run([sys.executable, str(work / hub_tag / sdk_name), "--help"],
+                               check=True, cwd=work, stdout=subprocess.DEVNULL)
                 self.assertFalse(releases[hub_tag]["isDraft"])
                 self.assertEqual(git(remote, "rev-parse", "refs/heads/catalog"), current)
                 self.assertEqual(builds, ["scripts/build_catalog.py"] * 2 + ["scripts/build_bootstrap.py"])

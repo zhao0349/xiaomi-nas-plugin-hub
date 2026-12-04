@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__">
+  <title>__PROJECT_NAME__</title>
+  <style>
+    :root { color-scheme: light dark; font: 100%/1.6 system-ui, sans-serif; }
+    body { margin: 0; }
+    main { max-width: 36rem; margin: 8vh auto; padding: 0 1.25rem; }
+    h1 { font-size: 1.75rem; }
+    label { display: block; margin-bottom: .4rem; }
+    .search { display: flex; gap: .5rem; }
+    input, button { box-sizing: border-box; padding: .55rem .8rem; font: inherit; border-radius: .4rem; }
+    input { min-width: 0; flex: 1; border: 1px solid GrayText; }
+    button { border: 0; background: #275ca4; color: white; cursor: pointer; }
+    output { display: block; margin-top: 1rem; white-space: pre-line; }
+  </style>
+  <script src="./app.js?v=0.1.0" defer></script>
+</head>
+<body>
+  <main>
+    <h1>__PROJECT_NAME__</h1>
+    <form>
+      <label for="keyword">文件格式或用途</label>
+      <div class="search">
+        <input id="keyword" name="keyword" type="search" placeholder="例如 PNG、图片">
+        <button type="submit">查询</button>
+      </div>
+    </form>
+    <output id="results" aria-live="polite"></output>
+  </main>
+</body>
+</html>
