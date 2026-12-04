@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { extractActiveOperationFromPayload, isOperationActive, type OperationSnapshot } from '../lib/operationState';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { ModalStackHost } from './ModalStack';
@@ -32,7 +32,6 @@ interface Props {
 export const ManualInstallDialog: React.FC<Props> = ({
   hubUrl, buildHeaders, operations, observe, refresh, onAuthExpired, onClose, isPreview, hostBusy,
 }) => {
-  const fileInput = useRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<PackagePreview | null>(null);
   const [pending, setPending] = useState<'upload' | 'install' | 'discard' | null>(null);
   const [operationId, setOperationId] = useState<string | null>(null);
@@ -172,12 +171,6 @@ export const ManualInstallDialog: React.FC<Props> = ({
             <>
               <p>选择 .mihub 插件包，上传后可查看发布者签名和版本，再确认安装。</p>
               <DeveloperModeControl mode={mode} disabled={busy} isPreview={isPreview} />
-              <input ref={fileInput} type="file" accept=".mihub" hidden
-                onChange={event => {
-                  const file = event.currentTarget.files?.[0];
-                  event.currentTarget.value = '';
-                  if (file) void upload(file);
-                }} />
             </>
           )}
           {pending === 'upload' && <p role="status">正在上传并校验安装包…</p>}
@@ -198,13 +191,27 @@ export const ManualInstallDialog: React.FC<Props> = ({
             <button type="button" className="hg-btn hg-btn-glass" disabled={busy}
               onClick={() => void close()}>取消</button>
           )}
-          <button type="button" className={`hg-btn ${unsignedOverwrite && !complete ? 'hg-btn-danger' : 'hg-btn-primary'}`}
-            disabled={busy || (!complete && !operationFailed && (isPreview || Boolean(preview && hostBusy)))}
-            onClick={() => complete || operationFailed ? void close() : preview ? void install() : fileInput.current?.click()}>
-            {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
-            {complete ? '完成' : operationFailed ? '关闭' : installing || pending === 'install' ? '正在安装'
-              : pending === 'upload' ? '正在校验' : unsignedOverwrite ? '仍然安装' : preview ? '安装' : '选择插件包'}
-          </button>
+          {preview ? (
+            <button type="button" className={`hg-btn ${unsignedOverwrite && !complete ? 'hg-btn-danger' : 'hg-btn-primary'}`}
+              disabled={busy || (!complete && !operationFailed && (isPreview || hostBusy))}
+              onClick={() => complete || operationFailed ? void close() : void install()}>
+              {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
+              {complete ? '完成' : operationFailed ? '关闭' : installing || pending === 'install' ? '正在安装'
+                : unsignedOverwrite ? '仍然安装' : '安装'}
+            </button>
+          ) : (
+            <label className="hg-btn hg-btn-primary hg-package-picker" aria-disabled={busy || isPreview}>
+              {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
+              {pending === 'upload' ? '正在校验' : '选择插件包'}
+              <input type="file" aria-label="选择插件包" disabled={busy || isPreview}
+                accept={/Android/i.test(navigator.userAgent) ? 'application/*' : '.mihub'}
+                onChange={event => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = '';
+                  if (file) void upload(file);
+                }} />
+            </label>
+          )}
         </>
       )}
     />
