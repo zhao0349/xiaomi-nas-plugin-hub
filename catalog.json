@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796349570,
+  "generatedAt": 1796353228,
   "categories": [
     {
       "id": "monitoring",
@@ -65,6 +65,47 @@
               4
             ],
             "url": "/index.html#/115Sync_pc"
+          }
+        ]
+      },
+      "firstPartySocketBridge": true
+    },
+    {
+      "id": "devicemanager",
+      "name": "设备管家",
+      "version": "1.0.0-hub.18",
+      "category": "monitoring",
+      "categoryLabel": "系统监控",
+      "summary": "统一监控 NAS 系统、物理网卡与磁盘吞吐、传感器与风扇、硬盘 SMART、容器资源及 UPS 断电保护",
+      "pluginId": 11001,
+      "port": 18080,
+      "uiKey": "devicemanager",
+      "bundle": "bundles/devicemanager-1.0.0-hub.18.bundle.zip",
+      "signature": "bundles/devicemanager-1.0.0-hub.18.bundle.zip.sig",
+      "releaseTag": "plugin-devicemanager-v1.0.0-hub.18",
+      "assetName": "devicemanager-1.0.0-hub.18.mihub",
+      "assetSize": 314123,
+      "sha256": "338e0551496754d2ddbe6c267a0fe8106e318578347c9c17097ecf0fa1d8df46",
+      "iconSha256": "e18c265cc4d6452fc38d8efd6e3f5137ccf8ebc7c4add1b63421cb841056cee2",
+      "icon": "icons/devicemanager.png",
+      "channel": "stable",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/devicemanager/",
+        "sortid": 11001,
+        "urls": [
+          {
+            "dev_type": [
+              1
+            ],
+            "url": "/index.html#/deviceManager_app"
+          },
+          {
+            "dev_type": [
+              2,
+              3,
+              4
+            ],
+            "url": "/index.html#/deviceManager_pc"
           }
         ]
       },
