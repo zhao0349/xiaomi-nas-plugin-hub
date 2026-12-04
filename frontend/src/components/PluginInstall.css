@@ -43,6 +43,17 @@
 .hg-manual-install-body p { margin: 0; line-height: 1.6; }
 .hg-install-description { grid-column: 1 / -1; }
 .hg-manual-install-body .hg-install-error { color: var(--status-danger-text); }
+.hg-package-picker { overflow: hidden; }
+.hg-package-picker input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: inherit;
+}
+.hg-package-picker:focus-within { box-shadow: var(--focus-ring), var(--btn-glass-shadow); }
+.hg-package-picker[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .hg-source-error { color: var(--text-secondary); font-size: 14px; }
 
 .hg-plugin-icon-badges {
