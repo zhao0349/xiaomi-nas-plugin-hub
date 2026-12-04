@@ -210,7 +210,7 @@ def publish(args: argparse.Namespace) -> None:
         if ensure_signing_key(key, public_key) != public_key_der_sha256(REPO_ROOT / ".github/release-signing.pub"):
             raise ValueError("The signing key does not match the official release public key")
         source = work / "source"
-        git(work, "clone", "--quiet", "--local", "--no-checkout", str(REPO_ROOT), str(source))
+        git(work, "clone", "--quiet", "--local", "--no-hardlinks", "--no-checkout", str(REPO_ROOT), str(source))
         git(source, "remote", "set-url", "origin", origin)
         git(source, "checkout", "--quiet", "--detach", commit)
         release_dir = work / "assets"
