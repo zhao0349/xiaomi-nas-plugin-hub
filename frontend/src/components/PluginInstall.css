@@ -1,0 +1,46 @@
+.hg-install-action {
+  position: relative;
+  width: 100%;
+}
+.hg-install-action.is-inline {
+  width: auto;
+  flex-shrink: 0;
+}
+.hg-install-action-cancel {
+  display: none;
+}
+@media (hover: hover) {
+  .hg-install-action .is-downloading:hover .hg-install-action-label { display: none; }
+  .hg-install-action .is-downloading:hover .hg-install-action-cancel { display: inline; }
+}
+.hg-install-action .is-downloading:focus-visible .hg-install-action-label { display: none; }
+.hg-install-action .is-downloading:focus-visible .hg-install-action-cancel { display: inline; }
+.hg-plugin-card:focus-within { z-index: 40; }
+.hg-install-confirm {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  width: min(246px, calc(100vw - 64px));
+  box-sizing: border-box;
+  padding: 14px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 14px;
+  background: var(--surface-glass-3);
+  box-shadow: var(--shadow-modal);
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+.hg-install-confirm > span,
+.hg-install-description,
+.hg-manual-install-body p { color: var(--text-secondary); }
+.hg-install-confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.hg-install-confirm-actions .hg-btn { min-height: 32px; font-size: 13px; }
+.hg-manual-install-body { display: grid; gap: 12px; }
+.hg-install-package { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 12px; }
+.hg-install-package h3 { margin: 0 0 4px; font-size: 18px; }
+.hg-manual-install-body p { margin: 0; line-height: 1.6; }
+.hg-install-description { grid-column: 1 / -1; }
+.hg-manual-install-body .hg-install-error { color: var(--status-danger-text); }
+.hg-source-error { color: var(--text-secondary); font-size: 14px; }

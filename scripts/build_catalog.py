@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
+from hub.version import HUB_VERSION
 from hub.signing import (
     pack_deterministic_zip,
     prepare_signing_key,
@@ -118,6 +119,7 @@ def build_plugin_bundle(
     allow_missing_rclone: bool = False,
     mibee_nvr_bin: Path | None = None,
     allow_missing_mibee_nvr: bool = False,
+    release_tag: str = "v" + HUB_VERSION,
 ) -> dict[str, Any]:
     spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
     icon = adapter_dir / spec["iconSource"]
@@ -168,6 +170,8 @@ def build_plugin_bundle(
             "id": spec["id"],
             "name": spec["name"],
             "version": spec["version"],
+            "category": spec.get("category", "monitoring"),
+            "summary": spec["summary"],
             "pluginId": spec["pluginId"],
             "port": spec["port"],
             "paths": {
@@ -200,6 +204,12 @@ def build_plugin_bundle(
 
     sig_path = bundle_path.with_suffix(bundle_path.suffix + ".sig")
     sign_detached(bundle_path, signing_key, sig_path)
+    asset_name = f"{spec['id']}-{spec['version']}.mihub"
+    asset_path = bundle_path.with_name(asset_name)
+    # Both members are already compact. Store them verbatim for streaming upload/install.
+    with zipfile.ZipFile(asset_path, "w", compression=zipfile.ZIP_STORED) as envelope:
+        envelope.write(bundle_path, "package.zip")
+        envelope.write(sig_path, "package.sig")
     icon_filename = f"{spec['id']}.png"
     _copy_entry(icon, catalog_dir / "icons" / icon_filename)
     channel = spec.get("channel") or ("candidate" if "-rc" in spec["version"] else "stable")
@@ -220,7 +230,11 @@ def build_plugin_bundle(
         "uiKey": spec["uiKey"],
         "bundle": f"bundles/{bundle_filename}",
         "signature": f"bundles/{sig_path.name}",
+        "releaseTag": release_tag,
+        "assetName": asset_name,
+        "assetSize": asset_path.stat().st_size,
         "sha256": sha256_digest(bundle_path),
+        "iconSha256": sha256_digest(icon),
         "icon": f"icons/{icon_filename}",
         "channel": channel,
         "navigation": {
@@ -309,6 +323,7 @@ def build_catalog(
     allow_missing_rclone: bool = False,
     mibee_nvr_bin: Path | None = None,
     allow_missing_mibee_nvr: bool = False,
+    release_tag: str = "v" + HUB_VERSION,
 ) -> dict[str, Any]:
     if output_dir.is_symlink():
         raise RuntimeError(f"Output path must not be a symlink: {output_dir}")
@@ -359,6 +374,7 @@ def build_catalog(
                     allow_missing_rclone=allow_missing_rclone,
                     mibee_nvr_bin=mibee_nvr_bin,
                     allow_missing_mibee_nvr=allow_missing_mibee_nvr,
+                    release_tag=release_tag,
                 )
             )
         catalog = {
@@ -417,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--create-key", action="store_true", help="Create signing key if missing")
     parser.add_argument("--output", type=Path, required=True, help="Output catalog directory")
+    parser.add_argument("--release-tag", default="v" + HUB_VERSION, help="GitHub Release containing the signed .mihub files")
     parser.add_argument(
         "--plugins",
         type=str,
@@ -460,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
         mibee_nvr_bin=args.mibee_nvr_bin,
         allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
         plugin_ids=plugin_ids,
+        release_tag=args.release_tag,
     )
     key_action = "created" if info["keyCreated"] else "reused"
     print(

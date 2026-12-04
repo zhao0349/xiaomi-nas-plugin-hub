@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 
+from .deploy import DeployError, _deploy_lock
 from .diagnostics import collect_diagnostics
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes
 from .registry import RegistryError
@@ -135,15 +136,23 @@ def main(argv: list[str] | None = None) -> int:
             execute_system=not args.no_system,
         )
         if args.command == "install":
-            result = installer.install(args.package_id, clean_mode=clean_mode)
+            with _deploy_lock(installer.root):
+                result = installer.install(args.package_id, clean_mode=clean_mode)
         elif args.command == "uninstall":
-            result = installer.uninstall(args.package_id, clean_mode=clean_mode)
+            with _deploy_lock(installer.root):
+                result = installer.uninstall(args.package_id, clean_mode=clean_mode)
         elif args.command == "restore":
             result = installer.restore_managed()
-        elif args.command == "status":
-            result = {"ok": True, "catalog": installer.catalog_status()}
-        elif args.command == "info":
-            result = {"ok": True, "plugin": installer.plugin_info(args.package_id)}
+        elif args.command in ("status", "info"):
+            catalog = None
+            if args.catalog_dir is None:
+                from .distribution import PluginDistribution
+
+                catalog, _ = PluginDistribution(installer).catalog()
+            if args.command == "status":
+                result = {"ok": True, "catalog": installer.catalog_status(verified_catalog=catalog)}
+            else:
+                result = {"ok": True, "plugin": installer.plugin_info(args.package_id, verified_catalog=catalog)}
         elif args.command == "projection":
             if args.projection_action == "list":
                 result = {"ok": True, "projections": installer.list_native_projections()}
@@ -154,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
         else:
             result = {"ok": True, "inventory": installer.inventory()}
-    except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:
+    except (DeployError, HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
 

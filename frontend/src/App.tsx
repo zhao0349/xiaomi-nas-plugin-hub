@@ -31,6 +31,7 @@ import {
 } from './lib/pluginCardState';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HubAboutDialog } from './components/HubAboutDialog';
+import { ManualInstallDialog } from './components/ManualInstallDialog';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -86,6 +87,22 @@ function readMetaContent(name: string): string {
 
 function getStorageKey(kind: 'session' | 'csrf', hubPrefix: string): string {
   return `hg_${kind}:${hubPrefix || '/'}`;
+}
+
+const INSTALL_STAGE_TEXT: Record<string, string> = {
+  queued: '正在准备',
+  downloading: '正在下载',
+  installing: '正在安装',
+};
+
+function displayHubOperation(op: OperationSnapshot): OperationSnapshot {
+  if (op.kind !== 'plugin_install') return op;
+  return {
+    ...op,
+    stage: INSTALL_STAGE_TEXT[op.stage] || op.stage,
+    // The coordinator copies its initial stage into detail until a worker provides a message.
+    detail: INSTALL_STAGE_TEXT[op.detail] ? '' : op.detail,
+  };
 }
 
 function readInitialToken(metaName: string, kind: 'session' | 'csrf', hubPrefix: string): string {
@@ -160,6 +177,7 @@ const HubStoreScreen: React.FC = () => {
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [manualInstallOpen, setManualInstallOpen] = useState(false);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
@@ -309,6 +327,7 @@ const HubStoreScreen: React.FC = () => {
       setSessionToken('');
       setCsrfToken('');
       setAboutOpen(false);
+      setManualInstallOpen(false);
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
       setView('login');
@@ -718,6 +737,8 @@ const HubStoreScreen: React.FC = () => {
                     projectionEnabled: pendingMeta?.projectionEnabled,
                   }),
                 );
+              } else if (doneOp.errorCode === 'INSTALL_CANCELLED') {
+                showToast('已取消安装');
               } else {
                 showToast(doneOp.error || `${doneOp.title} 未完成`);
               }
@@ -780,7 +801,7 @@ const HubStoreScreen: React.FC = () => {
           headers: buildAuthedHeaders(true, true),
           body: JSON.stringify({
             ...buildPluginMutationPayload(pkg.id, effectiveCleanMode),
-            waitTimeoutSec: 0.4,
+            waitTimeoutSec: action === 'install' ? 0 : 0.4,
           }),
         });
 
@@ -814,7 +835,7 @@ const HubStoreScreen: React.FC = () => {
             });
             recordIncomingHubOperation(acceptedOp);
           }
-          showToast(`${pkg.name} ${action === 'install' ? '部署' : '卸载'}已转入后台执行`);
+          if (action === 'uninstall') showToast(`${pkg.name} 卸载已转入后台执行`);
           return true;
         }
 
@@ -1081,6 +1102,22 @@ const HubStoreScreen: React.FC = () => {
     );
   }, []);
 
+  const cancelDownload = async (operationId: string) => {
+    try {
+      const response = await fetch(hubUrl('api/install/cancel'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({ operationId }),
+      });
+      const result = await response.json();
+      if (response.status === 401) clearAuthSession(result.error);
+      if (!response.ok || !result.ok) throw new Error(result.error || '取消安装失败');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '取消安装失败');
+    }
+  };
+
   const handlePopTopModal = useCallback(() => {
     pluginInfoRequest.current?.abort();
     setUninstallCleanMode('none');
@@ -1207,7 +1244,7 @@ const HubStoreScreen: React.FC = () => {
   );
   const visibleHubOperations = useMemo(
     () =>
-      selectVisibleOperations(hubOperations, {
+      selectVisibleOperations(hubOperations.filter(op => op.errorCode !== 'INSTALL_CANCELLED'), {
         dismissedIds: dismissedHubOpIds,
         sessionOpIds: sessionHubOpIdsRef.current,
         excludeKinds: ['plugin_projection'],
@@ -1307,6 +1344,15 @@ const HubStoreScreen: React.FC = () => {
                       <>
                         <div className="hg-card-menu-divider" role="separator" />
                         <button
+                          type="button"
+                          role="menuitem"
+                          className="hg-card-menu-item"
+                          onClick={() => { setHubMenuOpen(false); setManualInstallOpen(true); }}
+                        >
+                          <HyperGlassIcon name="download-install" size={15} />
+                          <span>手动安装</span>
+                        </button>
+                        <button
                           id="diagnosticsBtn"
                           type="button"
                           role="menuitem"
@@ -1402,6 +1448,7 @@ const HubStoreScreen: React.FC = () => {
               {isPreview ? <span className="hg-status-chip">只读预览模式</span> : null}
             </section>
 
+            {catalog.sourceError && <p className="hg-source-error" role="status">{catalog.sourceError}</p>}
             {visibleHubOperations.length > 0 ? (
               <section
                 className="hg-workbench-stack"
@@ -1412,7 +1459,7 @@ const HubStoreScreen: React.FC = () => {
                 {visibleHubOperations.map((op) => (
                   <OperationProgressCard
                     key={op.operationId}
-                    operation={op}
+                    operation={displayHubOperation(op)}
                     onDismiss={handleDismissHubOperation}
                     testId={`hub-operation-card-${op.target || op.kind}`}
                   />
@@ -1517,6 +1564,8 @@ const HubStoreScreen: React.FC = () => {
                         pkg={pkg}
                         iconUrl={safeHubIconUrl(pkg.icon)}
                         busyAction={effectiveBusy}
+                        installOperation={activeHubOps.find(op => op.target === pkg.id && op.kind === 'plugin_install')}
+                        onCancelDownload={cancelDownload}
                         hostLifecycleBusy={hasActiveHostLifecycleOp && effectiveBusy === null}
                         onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
                         onRequestUninstall={handleRequestUninstall}
@@ -1533,6 +1582,22 @@ const HubStoreScreen: React.FC = () => {
         )}
       </main>
 
+      {marketVisible && manualInstallOpen && (
+        <ManualInstallDialog
+          hubUrl={hubUrl}
+          buildHeaders={buildAuthedHeaders}
+          operations={hubOperations}
+          observe={recordIncomingHubOperation}
+          refresh={() => void fetchCatalog(true)}
+          onAuthExpired={clearAuthSession}
+          isPreview={isPreview}
+          hostBusy={hasActiveHostLifecycleOp}
+          onClose={() => {
+            setManualInstallOpen(false);
+            hubMenuWrapRef.current?.querySelector('button')?.focus();
+          }}
+        />
+      )}
       {marketVisible && aboutOpen && (
         <HubAboutDialog
           apiUrl={hubUrl('api/hub-update')}

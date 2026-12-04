@@ -55,8 +55,8 @@ const samplePackages: CatalogPackage[] = [
     installedVersion: '2.0.0',
     category: 'backup',
     categoryLabel: '备份同步',
-    status: 'rollback_available',
-    statusLabel: '可回退',
+    status: 'installed',
+    statusLabel: '已安装',
     managed: true,
     port: 9303,
     summary: '将电脑目录增量备份到 NAS',
@@ -119,10 +119,10 @@ test('derivePluginCardModel renders external package as standby read-only withou
   }
 });
 
-test('derivePluginCardModel maps rollback_available and not_installed accurately', () => {
-  const rollbackVm = derivePluginCardModel(samplePackages[2]);
-  assert.equal(rollbackVm.versionInlineAction.kind, 'rollback');
-  assert.equal(rollbackVm.footer.layout, 'managed-active');
+test('newer installed versions remain manageable without an in-place downgrade', () => {
+  const newerVm = derivePluginCardModel(samplePackages[2]);
+  assert.equal(newerVm.versionInlineAction.kind, 'none');
+  assert.equal(newerVm.footer.layout, 'managed-active');
 
   const notInstalledVm = derivePluginCardModel(samplePackages[4]);
   assert.equal(notInstalledVm.footer.layout, 'install-only');
@@ -270,6 +270,7 @@ test('PluginCard renders pinned indicator as pin SVG below plugin icon instead o
       iconUrl: './catalog/icons/devicemanager.png',
       busyAction: null,
       onInstallOrUpdate: () => undefined,
+      onCancelDownload: async () => undefined,
       onRequestUninstall: () => undefined,
       onToggleProjection: () => undefined,
       onOpenInfo: () => undefined,

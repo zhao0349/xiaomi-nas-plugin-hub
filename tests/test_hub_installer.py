@@ -404,7 +404,7 @@ class HubInstallerTest(unittest.TestCase):
             for pid in ("devicemanager", "dockerctl", "pcbackup"):
                 self.assertTrue(inst.install(pid)["ok"])
 
-            with self.subTest("catalog_status_six_states"):
+            with self.subTest("catalog_status_installed_and_update_states"):
                 dk_st = json.loads((inst.state_dir / "dockerctl.json").read_text(encoding="utf-8"))
                 dk_st["manifest"]["version"] = "0.9.0-hub.1"
                 (inst.state_dir / "dockerctl.json").write_text(json.dumps(dk_st), encoding="utf-8")
@@ -417,7 +417,8 @@ class HubInstallerTest(unittest.TestCase):
                 by_id = {p["id"]: p for p in status["packages"]}
                 self.assertEqual(by_id["devicemanager"]["status"], "installed")
                 self.assertEqual(by_id["dockerctl"]["status"], "update_available")
-                self.assertEqual(by_id["pcbackup"]["status"], "rollback_available")
+                self.assertEqual(by_id["pcbackup"]["status"], "installed")
+                self.assertEqual(by_id["pcbackup"]["installedVersion"], "2.0.0")
                 self.assertEqual(by_id["webdav"]["status"], "external")
                 self.assertEqual(by_id["motrix"]["status"], "not_installed")
                 inst.registry.remove_plugin("devicemanager")
@@ -589,6 +590,37 @@ class HubInstallerTest(unittest.TestCase):
                     with self.assertRaises(HubError):
                         inst_rb.install("devicemanager")
                 self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
+
+    def test_signed_artifact_downgrade_requires_uninstall_and_removes_old_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            old_catalog, key, _ = build_sample_catalog(work / "old")
+            new_catalog, _, _ = build_sample_catalog(
+                work / "new", version="0.2.0", signing_key=work / "old/keys/test-signing.pem"
+            )
+            inst = HubInstaller(new_catalog, key, user_id="10001", root=work / "nas", execute_system=False)
+            inst.install("demoapp")
+            old = load_verified_catalog(old_catalog, key)["packages"][0]
+            def install_old() -> dict[str, Any]:
+                return inst.install_artifact(
+                    old_catalog / old["bundle"], old_catalog / old["signature"], package_id="demoapp"
+                )
+
+            with self.assertRaises(HubError) as blocked:
+                install_old()
+            self.assertEqual(blocked.exception.code, "PLUGIN_DOWNGRADE")
+            offline = inst.catalog_status(verified_catalog={"schemaVersion": 1, "packages": []})
+            self.assertEqual(
+                [(p["id"], p["status"], p["installedVersion"]) for p in offline["packages"]],
+                [("demoapp", "installed", "0.2.0")],
+            )
+            legacy_catalog = inst.hub_root / "catalog"
+            shutil.copytree(old_catalog, legacy_catalog)
+            inst.uninstall("demoapp")
+            self.assertFalse((legacy_catalog / old["bundle"]).exists())
+            self.assertFalse((legacy_catalog / old["signature"]).exists())
+            self.assertTrue((legacy_catalog / "catalog.json").exists())
+            self.assertEqual(install_old()["version"], "0.1.0")
 
     def test_uninstall_rejects_invalid_ids_manifest_mismatch_and_symlink_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

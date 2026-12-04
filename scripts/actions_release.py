@@ -22,6 +22,7 @@ from hub.version import HUB_VERSION, parse_version
 from scripts.build_bootstrap import ARCHIVE_NAME, PUBLIC_KEY_NAME, SIGNATURE_NAME, build_bootstrap
 from scripts.build_catalog import build_catalog
 from scripts.build_pcbackup_companion import sign_companion_zip
+from scripts.prepare_catalog_branch import prepare_catalog_branch
 from scripts.verify_pcbackup_companion import verify_companion_release
 from scripts.verify_release import verify_release_catalog
 
@@ -36,18 +37,24 @@ ASSETS = {
 }
 
 
-def verify_assets(directory: Path, pin: str, repo: str, signing_mode: str) -> None:
-    if {p.name for p in directory.iterdir()} != ASSETS:
-        raise ValueError("Expected exactly the 11 release assets")
+def verify_assets(directory: Path, pin: str, repo: str, signing_mode: str) -> set[str]:
     if public_key_der_sha256(directory / PUBLIC_KEY_NAME) != pin:
         raise ValueError("Bootstrap signing identity does not match the expected fingerprint")
     verify_detached(directory / ARCHIVE_NAME, directory / SIGNATURE_NAME, directory / PUBLIC_KEY_NAME)
+    with tempfile.TemporaryDirectory() as temporary:
+        index = Path(temporary) / "index"
+        prepare_catalog_branch(directory, TAG, index)
+        packages = json.loads((index / "catalog.json").read_bytes())["packages"]
+    expected = ASSETS | {"catalog.json", "catalog.json.sig"} | {p["assetName"] for p in packages}
+    if {p.name for p in directory.iterdir()} != expected:
+        raise ValueError("Release assets differ from the signed catalog and distribution files")
     verify_companion_release(release_dir=directory, expected_public_key_sha256=pin)
     manifest = json.loads((directory / "companion-release.json").read_text(encoding="utf-8"))
     if (manifest["signingMode"], manifest["version"], manifest["downloadUrl"]) != (
         signing_mode, COMPANION_VERSION, f"https://github.com/{repo}/releases/download/{TAG}/{COMPANION}"
     ):
         raise ValueError("Companion release identity, version or download URL does not match this release")
+    return expected
 
 
 def assemble(args, repo: str, commit: str) -> None:
@@ -76,8 +83,8 @@ def assemble(args, repo: str, commit: str) -> None:
         ["git", "-c", "core.autocrlf=false", "archive", "--format=zip", f"--prefix={SOURCE_PREFIX}/",
          "-o", str(output / SOURCE), commit], cwd=ROOT, check=True,
     )
-    verify_assets(output, pin, repo, mode)
-    print(f"Verified {len(ASSETS)} assets for {TAG} at {commit} ({mode})")
+    expected = verify_assets(output, pin, repo, mode)
+    print(f"Verified {len(expected)} assets for {TAG} at {commit} ({mode})")
 
 
 def gh_api(repo: str, route: str, *, optional: bool = False):
@@ -124,8 +131,8 @@ def matching_assets(assets: list[dict], expected: dict[str, str]) -> set[str]:
 
 def publish(directory: Path, repo: str, commit: str) -> None:
     pin = os.environ["RELEASE_PUBLIC_KEY_SHA256"]
-    verify_assets(directory, pin, repo, "release-key")
-    desired = {name: "sha256:" + sha256_digest(directory / name) for name in ASSETS}
+    expected = verify_assets(directory, pin, repo, "release-key")
+    desired = {name: "sha256:" + sha256_digest(directory / name) for name in expected}
     release = check_target(repo, commit, allow_published=True)
     if not release:
         tree = f"https://github.com/{repo}/blob/{TAG}"
@@ -139,20 +146,20 @@ def publish(directory: Path, repo: str, commit: str) -> None:
         raise ValueError(f"Could not locate draft for {TAG}")
     found = matching_assets(release["assets"], desired)
     if release["draft"]:
-        for name in sorted(ASSETS - found):
+        for name in sorted(expected - found):
             subprocess.run(["gh", "release", "upload", TAG, str(directory / name), "--repo", repo], check=True)
         draft = check_target(repo, commit)
-        if not draft or draft["id"] != release["id"] or matching_assets(draft["assets"], desired) != ASSETS:
+        if not draft or draft["id"] != release["id"] or matching_assets(draft["assets"], desired) != expected:
             raise ValueError("Draft assets are incomplete")
         subprocess.run(["gh", "release", "edit", TAG, "--repo", repo, "--draft=false", "--prerelease=false",
                         "--latest"], check=True)
-    elif found != ASSETS:
+    elif found != expected:
         raise ValueError("Existing public release differs from this run")
     if gh_api(repo, f"commits/{TAG}")["sha"] != commit:
         raise ValueError("Published tag does not resolve to the selected commit")
     with urllib.request.urlopen(f"https://api.github.com/repos/{repo}/releases/latest", timeout=60) as stream:
         latest = json.load(stream)
-    if latest["id"] != release["id"] or matching_assets(latest["assets"], desired) != ASSETS:
+    if latest["id"] != release["id"] or matching_assets(latest["assets"], desired) != expected:
         raise ValueError("The anonymous latest release does not match the signed assets")
     with tempfile.TemporaryDirectory(prefix="xmhub-public-download-") as tmp:
         downloaded = Path(tmp)
@@ -163,7 +170,7 @@ def publish(directory: Path, repo: str, commit: str) -> None:
             if "sha256:" + sha256_digest(destination) != desired[destination.name]:
                 raise ValueError(f"Public download digest mismatch: {destination.name}")
         verify_assets(downloaded, pin, repo, "release-key")
-    print(f"Verified all {len(ASSETS)} public downloads: {latest['html_url']}")
+    print(f"Verified all {len(expected)} public downloads: {latest['html_url']}")
 
 
 def main() -> None:

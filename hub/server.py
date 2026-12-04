@@ -29,7 +29,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import build_diagnostics_filename, collect_diagnostics
+from .distribution import PluginDistribution
 from .installer import HubError, HubInstaller
+from .manifest import MAX_PACKAGE_BYTES
 from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
 from .updater import HubUpdater
@@ -75,6 +77,14 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
         "NATIVE_PROJECTION_UNSUPPORTED",
         "PLUGIN_NOT_MANAGED",
         "INVALID_PLUGIN_ID",
+        "PLUGIN_DOWNGRADE",
+        "PLUGIN_DOWNLOAD_FAILED",
+        "PLUGIN_INSTALL_FAILED",
+        "PLUGIN_RELEASE_UNAVAILABLE",
+        "INVALID_PLUGIN_PACKAGE",
+        "INSTALL_CANCELLED",
+        "INSTALL_NOT_CANCELLABLE",
+        "PREVIEW_EXPIRED",
     }
 )
 
@@ -419,6 +429,7 @@ class HubWebServer(ThreadingHTTPServer):
         self.state_dir = effective_state_dir
         self.ssl_context = ssl_context
         self.hub_updater = shared_security_from.hub_updater if shared_security_from else HubUpdater(installer)
+        self.online_catalog = installer.catalog_dir == installer.hub_root / "catalog"
         if shared_security_from is not None and not health_only:
             self.login_concurrency_guard = shared_security_from.login_concurrency_guard
             self.login_limiter = shared_security_from.login_limiter
@@ -478,6 +489,8 @@ class HubWebServer(ThreadingHTTPServer):
             )
             bind_addr = address
         super().__init__(bind_addr, HubRequestHandler)
+        self.distribution = (shared_security_from.distribution if shared_security_from
+                             else PluginDistribution(installer, server=not (health_only or dev)))
         self.lan_tls_cert_path = Path(lan_tls_cert_path) if lan_tls_cert_path is not None else None
         if lan_tls_port is not None:
             self.lan_tls_port = int(lan_tls_port)
@@ -1402,10 +1415,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if not session:
                     return
                 try:
-                    if session["channel"] == "lan_direct":
-                        status_data = self.hub_server.installer.catalog_status(market_prefix=base_prefix)
-                    else:
-                        status_data = self.hub_server.installer.catalog_status()
+                    source, source_error = self.hub_server.distribution.catalog() if self.hub_server.online_catalog else (None, None)
+                    prefix = base_prefix if session["channel"] == "lan_direct" else None
+                    status_data = self.hub_server.installer.catalog_status(market_prefix=prefix, verified_catalog=source)
+                    if source_error:
+                        status_data["sourceError"] = source_error
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -1433,7 +1447,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 pkg_id = raw_ids[0].strip() if raw_ids else ""
                 try:
                     market_prefix = base_prefix if session["channel"] == "lan_direct" else None
-                    info = self.hub_server.installer.plugin_info(pkg_id, market_prefix=market_prefix)
+                    source = self.hub_server.distribution.catalog()[0] if self.hub_server.online_catalog else None
+                    info = self.hub_server.installer.plugin_info(pkg_id, market_prefix=market_prefix, verified_catalog=source)
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "preview": self.hub_server.dev, "plugin": info},
@@ -1531,6 +1546,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if req_path.startswith("/catalog/icons/"):
+                if self.hub_server.online_catalog:
+                    icon = self.hub_server.distribution.icon(req_path.removeprefix("/catalog/icons/"))
+                    if icon is not None:
+                        self._send_bytes(HTTPStatus.OK, icon, "image/png")
+                        return
                 target = self._resolve_static(
                     self.hub_server.installer.catalog_dir / "icons",
                     req_path.removeprefix("/catalog/icons/"),
@@ -1806,18 +1826,49 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path in ("/api/hub-update/check", "/api/hub-update/install"):
             self._handle_hub_update(install=req_path == "/api/hub-update/install")
             return
-        if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache"):
+        if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
+                            "/api/install/preview", "/api/install/manual", "/api/install/discard", "/api/install/cancel"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        if not self._require_auth(mutate=True):
+        session = self._require_auth(mutate=True)
+        if not session:
             return
         if self.hub_server.dev:
             self._drain_small_request_body()
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行宿主机变更操作"})
             return
+        distribution = self.hub_server.distribution
         try:
-            if req_path in ("/api/install", "/api/uninstall"):
+            if req_path == "/api/install/preview":
+                lengths = self._header_values("Content-Length")
+                if (self._header_values("Transfer-Encoding") or len(lengths) != 1
+                        or not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
+                    self.close_connection = True
+                    raise HubError("上传长度无效。", code="INVALID_PLUGIN_PACKAGE", status_code=400)
+                length = int(lengths[0])
+                if length > MAX_PACKAGE_BYTES:
+                    self.close_connection = True
+                preview = distribution.preview(self.rfile, length, session["token"])
+                self._send_json(HTTPStatus.OK, {"ok": True, "preview": preview})
+                return
+            if req_path == "/api/install/cancel":
+                body = self._read_strict_json_dict(allowed_keys={"operationId"})
+                distribution.cancel(self._require_str_field(body, "operationId"))
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if req_path == "/api/install/discard":
+                body = self._read_strict_json_dict(allowed_keys={"token"})
+                distribution.discard(self._require_str_field(body, "token"), session["token"])
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if req_path == "/api/install/manual":
+                body = self._read_strict_json_dict(allowed_keys={"token", "waitTimeoutSec"})
+                preview_token = self._require_str_field(body, "token")
+                pkg_id = distribution.preview_id(preview_token, session["token"])
+                clean_mode = "none"
+                confirm_clean = False
+            elif req_path in ("/api/install", "/api/uninstall"):
                 body = self._read_strict_json_dict(
                     max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean", "waitTimeoutSec"}
                 )
@@ -1864,7 +1915,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 ):
                     raise HubError("Request body field 'waitTimeoutSec' must be a non-negative finite number")
                 wait_sec = min(30.0, float(raw_wait))
-        except HubError:
+        except HubError as exc:
+            if exc.code:
+                self._send_json(exc.status_code or 400, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+                return
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "errorCode": "INVALID_REQUEST", "error": "插件请求参数无效"},
@@ -1881,12 +1935,21 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if req_path == "/api/install":
+        if req_path in ("/api/install", "/api/install/manual"):
             op_kind = "plugin_install"
             op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]
             op_title = f"安装 / 更新插件 {pkg_id}"
-            op_stage = "校验签名包并部署插件"
-            op_runner = lambda _op_id: self.hub_server.installer.install(pkg_id, clean_mode=clean_mode)
+            op_stage = "installing"
+            if req_path == "/api/install/manual":
+                op_runner = lambda _op_id: distribution.install_preview(preview_token, session["token"])
+            elif self.hub_server.online_catalog:
+                op_stage = "queued"
+                op_runner = lambda op_id: distribution.install_online(
+                    pkg_id, clean_mode=clean_mode, operation_id=op_id,
+                    progress=self.hub_server.operation_coordinator.update_progress,
+                )
+            else:
+                op_runner = lambda _op_id: self.hub_server.installer.install(pkg_id, clean_mode=clean_mode)
         elif req_path == "/api/uninstall":
             op_kind = "plugin_uninstall"
             op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]

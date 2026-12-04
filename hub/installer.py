@@ -852,14 +852,6 @@ class HubInstaller:
                 shutil.copy2(py_file, hub_pkg_dst / py_file.name)
             shutil.copy2(HUB_PACKAGE_DIR / "VERSION", hub_pkg_dst)
             shutil.copy2(HUB_PACKAGE_DIR / "official-release-key.sha256", hub_pkg_dst)
-            services_src = HUB_PACKAGE_DIR / "services"
-            if services_src.is_dir():
-                shutil.copytree(
-                    services_src,
-                    hub_pkg_dst / "services",
-                    dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-                )
             web_src = HUB_PACKAGE_DIR / "web"
             if web_src.is_dir():
                 shutil.copytree(
@@ -1140,15 +1132,37 @@ class HubInstaller:
         return candidate
 
     def install(self, package_id: str, *, clean_mode: str = "none") -> dict[str, Any]:
+        if self.catalog_dir == self.hub_root / "catalog":
+            from .distribution import PluginDistribution
+
+            return PluginDistribution(self).install_online(package_id, clean_mode=clean_mode)
+        pkg = self._find_package(package_id)
+        return self.install_artifact(
+            self._resolve_catalog_artifact(pkg["bundle"]),
+            self._resolve_catalog_artifact(pkg["signature"]),
+            package_id=package_id,
+            clean_mode=clean_mode,
+            expected_version=pkg["version"],
+            expected_sha256=pkg["sha256"],
+        )
+
+    def install_artifact(
+        self,
+        bundle_path: Path,
+        signature_path: Path,
+        *,
+        package_id: str,
+        clean_mode: str = "none",
+        expected_sha256: str | None = None,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Install an official signed bundle under the caller's deployment lock."""
         if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
             raise HubError(f"Invalid cleanMode: {clean_mode!r}")
-        pkg = self._find_package(package_id)
-        bundle_path = self._resolve_catalog_artifact(pkg["bundle"])
-        sig_path = self._resolve_catalog_artifact(pkg["signature"])
-        if sha256_digest(bundle_path) != pkg["sha256"]:
+        if expected_sha256 is not None and sha256_digest(bundle_path) != expected_sha256:
             raise HubError("Bundle SHA-256 mismatch")
         try:
-            verify_detached(bundle_path, sig_path, self.public_key)
+            verify_detached(bundle_path, signature_path, self.public_key)
         except SignatureError as exc:
             raise HubError(str(exc)) from exc
 
@@ -1177,8 +1191,22 @@ class HubInstaller:
             except (OSError, json.JSONDecodeError, SignatureError) as exc:
                 raise HubError(f"Invalid bundle manifest or payload: {exc}") from exc
 
-            if manifest["id"] != pkg["id"] or manifest["version"] != pkg["version"]:
+            if manifest["id"] != package_id or (expected_version is not None and manifest["version"] != expected_version):
                 raise HubError("Catalog package identity does not match bundle manifest")
+            state_file = self.state_dir / f"{package_id}.json"
+            previous_state = None
+            if state_file.exists() or state_file.is_symlink():
+                previous_state = self._read_state_file(state_file)
+                previous_manifest = validate_manifest(previous_state.get("manifest"))
+                if previous_manifest["id"] != package_id or previous_state.get("managed") is not True:
+                    raise HubError(f"Invalid managed plugin state for {package_id!r}")
+                installed_version = previous_manifest["version"]
+                if compare_semver(manifest["version"], installed_version) < 0:
+                    raise HubError(
+                        f"已安装版本 {installed_version} 高于待安装版本 {manifest['version']}，请先卸载当前版本",
+                        code="PLUGIN_DOWNGRADE",
+                        status_code=409,
+                    )
 
             required_items = (
                 "runtime",
@@ -1217,7 +1245,6 @@ class HubInstaller:
             icon_target = self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}")
             service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
             nginx_target = self._host(f"/etc/nginx/conf.d/luci/{manifest['nginx']}")
-            state_file = self.state_dir / f"{manifest['id']}.json"
             hub_current = self.hub_root / "current"
             hub_restore_unit = self._host(f"/etc/systemd/system/{HUB_RESTORE_UNIT_NAME}")
             will_update_hub_current = not _is_same_dir(hub_current / "hub", HUB_PACKAGE_DIR)
@@ -1236,28 +1263,12 @@ class HubInstaller:
             if will_update_hub_current:
                 tracked["hub_current"] = hub_current
             had_existing: dict[str, bool] = {}
-            prev_native_projected = False
-            if (
+            prev_native_projected = bool(
                 clean_mode == "none"
-                and state_file.is_file()
-                and not state_file.is_symlink()
-            ):
-                try:
-                    prev_state = self._read_state_file(state_file)
-                    prev_uid = str(prev_state.get("userId") or "").strip()
-                    norm_prev_uid = (
-                        prev_uid
-                        if prev_uid.startswith("u")
-                        else (f"u{prev_uid}" if prev_uid else "")
-                    )
-                    if (
-                        prev_state.get("managed") is True
-                        and norm_prev_uid == self.user_id
-                        and prev_state.get("nativeProjected") is True
-                    ):
-                        prev_native_projected = True
-                except Exception:
-                    prev_native_projected = False
+                and previous_state
+                and previous_state.get("userId") in (self.uid_num, self.user_id)
+                and previous_state.get("nativeProjected") is True
+            )
             for key, path in tracked.items():
                 had_existing[key] = path.exists() or path.is_symlink()
                 if had_existing[key]:
@@ -1546,6 +1557,17 @@ class HubInstaller:
             raise HubError("Managed releases directory must not be a symlink")
         if raw_releases_root.is_dir():
             shutil.rmtree(raw_releases_root)
+        # Pre-online Hub releases copied every ZIP into the deployed catalog. Never
+        # modify a separate release/source catalog supplied by a CLI operator.
+        deployed_catalog = self.hub_root / "catalog"
+        legacy_bundles = deployed_catalog / "bundles"
+        if legacy_bundles.is_dir() and not legacy_bundles.is_symlink() and not deployed_catalog.is_symlink():
+            prefix = f"{package_id}-"
+            for suffix in (".bundle.zip", ".bundle.zip.sig", ".mihub"):
+                for path in legacy_bundles.glob(f"{prefix}*{suffix}"):
+                    version = path.name[len(prefix):-len(suffix)]
+                    if SEMVER_RE.fullmatch(version):
+                        path.unlink()
 
         cleaned_posix: list[str] = []
         for posix_p, host_p in clean_targets:
@@ -2017,7 +2039,7 @@ class HubInstaller:
         docker_exe = self._resolve_docker_bin()
         if not docker_exe:
             return {"present": False, "name": cname, "unavailable": True}
-        from .services.download_service import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
+        from .download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
 
         try:
             proc = subprocess.run(
@@ -2142,10 +2164,11 @@ class HubInstaller:
         package_id: str,
         *,
         market_prefix: str | None = None,
+        verified_catalog: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
             raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
-        cat = self.catalog_status(market_prefix=market_prefix)
+        cat = self.catalog_status(market_prefix=market_prefix, verified_catalog=verified_catalog)
         pkg = next((p for p in cat["packages"] if p["id"] == package_id), None)
         if pkg is None:
             raise HubError(f"未在目录中找到插件 {package_id}", code="PLUGIN_NOT_FOUND", status_code=404)
@@ -2306,23 +2329,44 @@ class HubInstaller:
             result[key] = {"version": ver, "managed": True}
         return result
 
-    def catalog_status(self, *, market_prefix: str | None = None) -> dict[str, Any]:
+    def catalog_status(
+        self, *, market_prefix: str | None = None, verified_catalog: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Return verified catalog enriched with unified categories, navigation, install status, and official app coexistence."""
-        try:
-            catalog = load_verified_catalog(self.catalog_dir, self.public_key)
-        except SignatureError as exc:
-            raise HubError(str(exc)) from exc
+        catalog = verified_catalog
+        if catalog is None:
+            if self.catalog_dir == self.hub_root / "catalog" and not (self.catalog_dir / "catalog.json").exists():
+                catalog = {"schemaVersion": 1, "packages": []}
+            else:
+                try:
+                    catalog = load_verified_catalog(self.catalog_dir, self.public_key)
+                except SignatureError as exc:
+                    raise HubError(str(exc)) from exc
 
         inv = self.inventory()
         reg = self.registry.load()
         managed_states = self._load_valid_managed_states()
-        catalog_ids: set[str] = set()
+        packages = list(catalog["packages"])
+        catalog_ids = {pkg["id"] for pkg in packages}
+        for plugin_id, (_, manifest) in managed_states.items():
+            if plugin_id not in catalog_ids:
+                packages.append({
+                    "id": plugin_id,
+                    "name": manifest["name"],
+                    "version": manifest["version"],
+                    "pluginId": manifest["pluginId"],
+                    "port": manifest["port"],
+                    "uiKey": manifest["paths"]["uiKey"],
+                    "category": manifest.get("category", "monitoring"),
+                    "summary": manifest.get("summary", ""),
+                    "icon": f"icons/{plugin_id}.png",
+                })
+                catalog_ids.add(plugin_id)
         enriched: list[dict[str, Any]] = []
 
-        for raw_pkg in catalog["packages"]:
+        for raw_pkg in packages:
             pkg = dict(raw_pkg)
             pkg_id = pkg["id"]
-            catalog_ids.add(pkg_id)
             cat = str(pkg.get("category", "monitoring"))
             pkg["category"] = cat if cat in CATEGORY_LABELS else "monitoring"
             pkg["categoryLabel"] = pkg.get("categoryLabel") or CATEGORY_LABELS[pkg["category"]]
@@ -2362,15 +2406,12 @@ class HubInstaller:
                     ver_cmp = compare_semver(str(pkg["version"]), installed_ver)
                 except ValueError:
                     ver_cmp = 0 if installed_ver == str(pkg["version"]) else 1
-                if ver_cmp == 0:
+                if ver_cmp <= 0:
                     pkg["status"] = "installed"
                     pkg["statusLabel"] = "已安装"
-                elif ver_cmp > 0:
+                else:
                     pkg["status"] = "update_available"
                     pkg["statusLabel"] = "可更新"
-                else:
-                    pkg["status"] = "rollback_available"
-                    pkg["statusLabel"] = "可回退"
 
             proj_key = plugin_projection_key(pkg_id)
             proj_available = bool(

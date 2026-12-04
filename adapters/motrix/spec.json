@@ -16,6 +16,7 @@
     "ui": "ui"
   },
   "vendorModules": [
+    "hub/download_labels.py",
     "hub/security.py",
     "hub/operations.py",
     "hub/services/download_service.py"

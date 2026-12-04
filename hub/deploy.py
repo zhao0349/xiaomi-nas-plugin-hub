@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from . import native_entry
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
-from .manifest import validate_manifest, verify_signed_catalog_dir
+from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
 from .registry import RegistryError
 from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, find_openssl, public_key_der_sha256
@@ -629,7 +629,7 @@ def _sync_clean_catalog_dir(source_catalog: Path, dest_catalog: Path) -> None:
     stage_dir = dest_catalog.parent / f".catalog.stage-{os.getpid()}"
     _remove_path(stage_dir)
     try:
-        shutil.copytree(source_catalog, stage_dir)
+        copy_catalog_index(source_catalog, stage_dir)
         for item in (stage_dir, *stage_dir.rglob("*")):
             if not item.is_symlink():
                 os.chmod(item, 0o755 if item.is_dir() else 0o644)
@@ -779,12 +779,7 @@ def _execute_hub_deploy(
         started_system_changes = False
 
         try:
-            shutil.copytree(
-                catalog_dir.resolve(),
-                staged_catalog,
-                symlinks=True,
-                ignore=shutil.ignore_patterns(".deploy-backup-*"),
-            )
+            copy_catalog_index(catalog_dir.resolve(), staged_catalog)
             locked_anchor_res = resolve_and_verify_trust_anchor(
                 resolved_root=resolved_root,
                 isolated_root=isolated_root,

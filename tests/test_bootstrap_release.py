@@ -12,6 +12,8 @@ from pathlib import Path
 
 from hub.signing import find_openssl
 from hub.version import HUB_VERSION, parse_version
+from scripts.build_catalog import build_catalog
+from scripts.prepare_catalog_branch import prepare_catalog_branch
 from tests._helpers import REPO_ROOT, build_sample_catalog
 
 
@@ -20,7 +22,11 @@ class BootstrapReleaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             key = work / "keys" / "test-signing.pem"
-            catalog, independent_public_key, pin = build_sample_catalog(work / "issuer", signing_key=key)
+            catalog = work / "issuer/catalog"
+            info = build_catalog(catalog, key, create_key=True, plugin_ids=["devicemanager"])
+            pin = info["fingerprint"]
+            independent_public_key = work / "issuer.pem"
+            independent_public_key.write_bytes((catalog / "repository-public.pem").read_bytes())
             other_catalog, _, _ = build_sample_catalog(work / "other")
             release = work / "release"
             built = subprocess.run(
@@ -29,6 +35,12 @@ class BootstrapReleaseTest(unittest.TestCase):
                 cwd=REPO_ROOT, capture_output=True, text=True,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
+            published = work / "public-index"
+            package = info["catalog"]["packages"][0]
+            prepare_catalog_branch(release, package["releaseTag"], published)
+            for name in ("catalog.json", "catalog.json.sig", package["icon"]):
+                self.assertEqual((published / name).read_bytes(), (catalog / name).read_bytes())
+            self.assertFalse((published / "bundles").exists())
 
             archive = release / "xmhub-bootstrap.tar.gz"
             self.assertEqual((release / "repository-public.pem").read_bytes(), independent_public_key.read_bytes())
@@ -43,6 +55,8 @@ class BootstrapReleaseTest(unittest.TestCase):
             unpacked = work / "unpacked"
             with tarfile.open(archive, "r:gz") as bundle:
                 bundle.extractall(unpacked, filter="data")
+            self.assertFalse((unpacked / "catalog/bundles").exists())
+            self.assertFalse((unpacked / "hub/services").exists())
             bundled_version = (unpacked / "hub" / "VERSION").read_text(encoding="ascii").strip()
             self.assertEqual(bundled_version, HUB_VERSION)
             parse_version(bundled_version)

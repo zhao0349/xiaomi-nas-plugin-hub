@@ -37,6 +37,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from ..download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
 from ..operations import (
     ACTIVE_OP_STATUSES,
     DockerPullProgressParser,
@@ -72,8 +73,6 @@ MAX_VERIFIED_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_CLEANUP_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_ENGINE_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_CANCELLED_PENDING_ENTRIES = 1024
-MANAGED_CONTAINER_LABEL_KEY = "com.xiaomi-nas-plugin-hub.managed"
-MANAGED_PROVIDER_LABEL_KEY = "com.xiaomi-nas-plugin-hub.provider"
 MIN_DATA_PARTITION_FREE_BYTES = 768 * 1024 * 1024
 ENGINE_IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,255}$")
 ENGINE_OP_ID_RE = re.compile(r"^dl-op-[0-9a-f]{12}$")
