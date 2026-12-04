@@ -39,11 +39,13 @@ python /tmp/xmhub-plugin.pyz pack . --unsigned --out dist
 
 ## 运行、调试与升级
 
-SDK 生成 `entry.type = unix-http` 的 bundle-v1 包。安装器管理程序目录 `/data/plugin/<id>/current`、systemd 服务、Nginx 配置、图标和固件入口。SDK 适配器从该插件专属的 `/run/xmhub-<id>/http.sock` 接收已经 Hub 认证的请求，`GET /healthz` 用于探活。后端可读取 `environ["REMOTE_USER"]` 取得已核验身份。入口支持 GET 与 POST，表单和 API 使用相对路径，例如 `fetch('./api/note')`。包内可直接读取随附资源。需要的解释器、二进制或其他库须符合目标固件环境，额外依赖由作者随包提供。
+SDK 生成 `entry.type = unix-http` 的 bundle-v1 包。安装器管理程序目录 `/data/plugin/<id>/current`、systemd 服务、Nginx 配置、图标和固件入口。SDK 适配器从该插件专属的 `/run/xmhub-<id>/http.sock` 接收已经 Hub 认证的请求，`GET /healthz` 用于探活。后端可读取 `environ["REMOTE_USER"]` 取得已核验身份。入口支持 GET 与 POST。包内可直接读取随附资源。需要的解释器、二进制或其他库须符合目标固件环境，额外依赖由作者随包提供。
+
+小米 Windows 客户端的微应用资源可能经本地 HTTPS 代理打开。需要调用后端的页面可在 HTML 中放置 `<meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__">`，让 Hub 注入实际入口路径。将该路径下的 API 地址相对于宿主提供的 HTTP(S) `window.__MICRO_APP_PUBLIC_PATH__` 解析，普通浏览器可使用 `document.baseURI`。向本插件入口发起 `fetch` 时使用 `credentials: 'include'` 以沿用客户端的访问凭据。更新静态脚本时更换其版本化 URL，可参照[便笺的请求实现](https://github.com/zhao0349/xmhub-quicknote/blob/main/ui/note.js)。
 
 用 `XMHUB_STATE_DIR` 保存可重建配置，用 `XMHUB_DATA_DIR` 保存需要留给机主的数据。默认位置分别为 `/data/backup/plugins/<id>/state` 和 `/data/backup/plugins/<id>/data`。普通升级、默认卸载和重装均保留这些内容。作者应将大型媒体等业务数据放在机主明确选择的目录，并在卸载时遵循插件的数据保留约定。
 
-`dev` 同时预览网页和后端，只监听开发机回环地址，使用项目内 `.xmhub-dev/` 保存开发样本。按 Ctrl+C 退出后即可打包。机主开启开发者模式后，通过市场菜单的「手动安装」上传并核对预览。开发时提高插件补丁号再打包；正式发布前用同一签名身份演练覆盖安装、读取已有数据、卸载和重装。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
+`dev` 同时预览网页和后端，只监听开发机回环地址，使用项目内 `.xmhub-dev/` 保存开发样本。按 Ctrl+C 退出后即可打包。机主开启开发者模式后，通过市场菜单的「手动安装」上传并核对预览。开发模式的文件选择器也接受使用相同包结构的 `.zip` 文件；源代码目录应先用 `pack` 打包。开发时提高插件补丁号再打包；正式发布前用同一签名身份演练覆盖安装、读取已有数据、卸载和重装。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
 
 ## 签名并运行独立软件源
 

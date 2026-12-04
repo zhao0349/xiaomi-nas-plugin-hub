@@ -71,6 +71,9 @@ export const ManualInstallDialog: React.FC<Props> = ({
   }, [hubUrl, buildHeaders, observe, onAuthExpired]);
   const mode = useInstallDeveloperMode(request, isPreview);
 
+  const developerPackages = mode.status?.state === 'ENABLED';
+  const pickerTypes = /Android/i.test(navigator.userAgent) ? 'application/*' : developerPackages ? '.mihub,.zip' : '.mihub';
+
   async function upload(file: File) {
     setError('');
     setPending('upload');
@@ -174,7 +177,7 @@ export const ManualInstallDialog: React.FC<Props> = ({
             </div>
           ) : (
             <>
-              <p>选择 .mihub 插件包，上传后可查看发布者签名和版本，再确认安装。</p>
+              <p>选择 .mihub 插件包{developerPackages ? '或相同包格式的 .zip 文件' : ''}，核对发布者签名和版本后确认安装。</p>
               <DeveloperModeControl mode={mode} disabled={busy} isPreview={isPreview} />
             </>
           )}
@@ -209,7 +212,7 @@ export const ManualInstallDialog: React.FC<Props> = ({
               {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
               {pending === 'upload' ? '正在校验' : '选择插件包'}
               <input type="file" aria-label="选择插件包" disabled={busy || isPreview}
-                accept={/Android/i.test(navigator.userAgent) ? 'application/*' : '.mihub'}
+                accept={pickerTypes}
                 onChange={event => {
                   const file = event.currentTarget.files?.[0];
                   event.currentTarget.value = '';
