@@ -1,10 +1,10 @@
 # Docker 控制台后端与 API
 
-`dockerctl` 管理本机 Docker 容器、镜像、卷与网络，并负责校验、安装 Compose 引擎和部署编排栈。工作台首次进入时取总览，提交耗时操作后按任务 ID 查询进度。Compose 的安装源指向可执行文件，镜像拉取使用 Docker 镜像引用，两者有各自的输入和校验规则。
+`dockerctl` 负责管理本机 Docker 容器、镜像、卷与网络，并承接 Compose 引擎的摘要校验安装与编排栈部署。工作台进入时先获取总览，提交耗时操作后则按返回的任务 ID 轮询进度；需要注意 Compose 安装源指向可执行二进制，而镜像拉取使用 Docker 镜像引用，两者分别遵循不同的输入与校验规则。
 
 ## 入口与认证
 
-下表路径均相对当前工作台 HTML 的 `plugin-base-path`。例如 LAN 入口可请求 `/apps/dockerctl/api/overview`。从官方客户端的社区市场或固定投影进入时，沿用页面提供的前缀。工作台的业务 GET 使用 `X-Dockerctl-Session` 或 `xiaomi_dockerctl_session` Cookie。已认证的受信入口也可为首次只读请求建立会话。POST 还需要同源请求、JSON 对象与 `X-CSRF-Token`，令牌取自本页 `session-token`、`csrf-token`。成功 JSON 含 `ok:true`，业务错误通常含 `ok:false, errorCode, error`。
+下表所有路径均相对当前工作台 HTML 的 `plugin-base-path`（例如局域网入口为 `/apps/dockerctl/api/overview`，从小米客户端社区市场或固定入口打开时沿用页面注入的前缀）。业务 `GET` 使用 `X-Dockerctl-Session` 或 `xiaomi_dockerctl_session` Cookie（受控可信入口也可在首次只读请求时建立会话）；`POST` 则须同时校验同源、JSON 请求体及来自页面 `csrf-token` 的 `X-CSRF-Token`。成功响应包含 `ok: true`，业务错误通常返回 `ok: false, errorCode, error`。
 
 ## 总览、镜像与容器
 
@@ -44,9 +44,9 @@
 | POST `/api/compose/engine/uninstall` | `{}` | `removed, composeEngine`。卸载对象是插件管理的引擎 |
 | POST `/api/compose/up` | `{stackName, yaml, waitTimeoutSec?, confirmHostPrivilege?}`。`yaml` 是编排文本，栈名归一为小写，长 2–64 个字符，以字母或数字开头，可含 `-` 和 `_` | `stackName, composeStacks, operationId, operationStatus`，或 202 |
 
-`composeEngine.source` 依实际探测返回 `native_plugin`、`managed_binary`、`external_binary` 或 `missing`。`defaultRelease` 给出当前锁定版的 `version, url, sha256`。默认安装时，NAS 并行探测 GitHub 与 DaoCloud 上同一 ARM64 文件的前 256 KiB，探测窗口为 8 秒。优先选取最快完成有效样本的源；下载失败或摘要不符时尝试下一候选。填写 `url` 后只访问该自定义源。完整文件须通过架构和摘要校验。
+`composeEngine.source` 依现场探测结果返回 `native_plugin`、`managed_binary`、`external_binary` 或 `missing`，而 `defaultRelease` 给出当前锁定的 `version, url, sha256`。默认安装时，NAS 会在 8 秒窗口内并发试读 GitHub 与 DaoCloud 上同一 ARM64 文件的前 256 KiB，优先选择最快返回有效样本的源，并在下载失败或摘要不符时自动回退至另一候选源；传入自定义 `url` 时则仅从该地址下载。任何来源的完整文件都必须通过架构与 SHA-256 校验。
 
-`composeStacks[]` 列出已有正式配置的栈，含 `name, updatedAt`（Unix 秒），有待确认更新时可带 `pendingUpdate:true`。`unconfirmedComposeDeployments[]` 提供 `name, updatedAt, kind`（`create/update`）。部署失败或中途重启后应同时核对这些条目和实际容器，尤其是 Docker 已执行启动而正式配置写入失败的情况。
+`composeStacks[]` 列出已有正式配置的编排栈（含 `name, updatedAt` Unix 秒；存在待确认更新时带 `pendingUpdate: true`），`unconfirmedComposeDeployments[]` 则列出 `name, updatedAt, kind`（`create / update`）。一旦部署失败或服务中途重启，应核对这些状态条目与实际容器（尤其是容器已由引擎拉起但正式配置尚未写盘的情况）。
 
 ## 耗时任务与历史
 
@@ -55,11 +55,11 @@
 | GET `/api/operations?id=<operationId>` | 单个任务的字段位于 JSON 顶层。成功详情可含 `result`，失败或中断含 `errorCode, error`，可带 `errorStatus` 及权限确认详情 | 提交得到 202，或冲突响应给出 `activeOperation` 时，按该 ID 跟踪到终态 |
 | GET `/api/operations` | `operations[]`，按新到旧列出后端保留的任务摘要 | 查看历史。运行时最多保留 64 条已结束任务，活动任务单独保留 |
 
-`pull_image, compose_up, compose_engine_install` 均可用 `waitTimeoutSec` 限制此次 HTTP 等待时间，`0` 表示不等待。任务在等待期完成时直接返回业务结果或错误；否则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}`。202 表示已受理。提交前发生互斥冲突可能返回 429，已有任务可通过响应里的 `activeOperation.operationId` 继续跟踪。
+`pull_image`、`compose_up` 与 `compose_engine_install` 均支持以 `waitTimeoutSec` 指定本次 HTTP 同步等待上限（`0` 表示立即异步返回）：若任务在窗口内结束则直接返回结果或错误，超时未完则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}` 表示已受理；若提交前撞上同资源互斥锁，则会返回 `429`，若响应包含 `activeOperation.operationId`，可用该 ID 继续跟踪已有任务。
 
-任务快照包含 `operationId, kind, target, resourceKey, title, operationStatus, stage, progressMode, percent, detail, startedAtMs, updatedAtMs, finishedAtMs`。`queued/running` 表示活动，`succeeded/failed/interrupted` 为终态。`progressMode:"indeterminate"` 时 `percent` 为 `null`。读取失败任务详情也可得到 HTTP 200，业务结论以 `operationStatus` 为准。
+任务快照字段包括 `operationId, kind, target, resourceKey, title, operationStatus, stage, progressMode, percent, detail, startedAtMs, updatedAtMs, finishedAtMs`，其中 `queued / running` 为进行态，`succeeded / failed / interrupted` 为终态（`progressMode: "indeterminate"` 时 `percent` 为 `null`）。读取失败任务详情时 HTTP 状态码仍为 200，调用方应以 `operationStatus` 判断业务成败。
 
-工作台从总览恢复活动任务。总览的 `operations` 只含保留记录中的活动任务、已中断任务和最近 5 分钟结束的任务。页面每轮间隔约 1.2 秒，并发查询仍在跟踪的 ID；单次超时可再试，收到终态即停止查询该 ID。`404 OPERATION_NOT_FOUND` 表示这条记录已不可查。刷新镜像、栈等资源时重新读取总览。
+工作台在加载时从总览恢复活动任务（总览 `operations` 只返回留存记录里的活动任务、已中断任务以及最近 5 分钟内结束的任务）。前端每 `1.2` 秒轮询一次仍在跟踪的任务 ID（单次网络超时可重试，收到终态即停止跟踪；收到 `404 OPERATION_NOT_FOUND` 说明记录已过期不可查），资源列表如有更新则重新拉取总览。
 
 ## 宿主权限申请与确认
 

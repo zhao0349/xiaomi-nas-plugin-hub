@@ -1,12 +1,12 @@
 # Motrix 下载工作台 API
 
-Motrix 工作台接收公开 HTTP(S) 文件直链和 BT 磁力链，通过 NAS 上的 Motrix Server 建立下载任务。工作台维护自己的队列，展示引擎报告的传输进度，并在机主数据目录上核验完成结果。
+Motrix 工作台接收公开 HTTP(S) 文件直链与 BT 磁力链，通过 NAS 上的受管 Motrix Server 发起下载任务，并由工作台维护独立队列、展示实时传输进度及在机主数据目录中核验落盘文件。
 
 ## 入口与会话
 
-从社区市场打开 Motrix，或从已固定的客户端入口进入。LAN 工作台位于当前 Hub 的 `/apps/motrix` 下。在工作台 HTML 读取 `plugin-base-path`、`session-token` 和 `csrf-token`，相对该前缀请求 API。请求使用 `X-Motrix-Session` 或 `xiaomi_motrix_session` Cookie，POST 同时发送 `X-CSRF-Token`。
+可从社区市场或已固定的客户端入口打开 Motrix，局域网工作台则位于 Hub 前缀下的 `/apps/motrix`。前端从工作台 HTML 读取 `plugin-base-path`、`session-token` 和 `csrf-token` 并相对该前缀发起 API 请求——请求携带 `X-Motrix-Session` 或 `xiaomi_motrix_session` Cookie，`POST` 同时附加 `X-CSRF-Token`。
 
-例如，先用 `GET /api/directories` 选择 `savePath`，再将 `{sourceUri, savePath}` 提交到 `POST /api/tasks`。响应中的 `task.id` 形如 `mx-task-<12位十六进制>`。用 `GET /api/tasks?filter=downloading` 读取活动任务，或对该 ID 调用 `POST /api/tasks/action` 暂停、恢复、核验或删除。Motrix 初始下载、上传限速分别为 120、30 MiB/s，可用 `POST /api/limits` 调整。完整请求字段、操作响应和错误处理见[下载工作台公共 API](DOWNLOAD_API_COMMON.md)。
+常规流程为先通过 `GET /api/directories` 选定 `savePath`，再向 `POST /api/tasks` 提交 `{sourceUri, savePath}`（返回中的 `task.id` 形如 `mx-task-<12 位十六进制>`），之后便可调用 `GET /api/tasks?filter=downloading` 轮询进度，或针对该 ID 调用 `POST /api/tasks/action` 执行暂停、恢复、完成核验或删除；Motrix 默认全局限速为下载 `120 MiB/s`、上传 `30 MiB/s`，可通过 `POST /api/limits` 调整。完整请求字段、操作响应与错误码参见[下载工作台公共 API](DOWNLOAD_API_COMMON.md)。
 
 ## 链接如何进入引擎
 
@@ -27,4 +27,4 @@ Motrix 工作台接收公开 HTTP(S) 文件直链和 BT 磁力链，通过 NAS �
 
 从引擎面板部署时，`POST /api/engine/deploy` 可返回 202，用 `/api/engine/operations?id=…` 查看终态，再读取 `/api/engine/status`。启动、停止与卸载均检查本插件的容器所有权。卸载引擎会保留下载数据和引擎配置；“删除任务并清理文件”是对所选任务单独操作。NAT 是宿主机的共享设置，两款下载插件均可读取，改变开关需要二次确认。
 
-服务定义见 [motrix-web-proxy.service](../adapters/motrix/motrix-web-proxy.service)。HTTPS 直链下载与文件权限的实测范围见[验收基线](VALIDATION.md)，磁力链适配和 RPC 异常路径见[后端测试](../tests/test_download_backend.py)。
+服务单元定义见 [motrix-web-proxy.service](../adapters/motrix/motrix-web-proxy.service)。HTTPS 直链下载与文件权限的实机覆盖见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)，磁力链适配与 RPC 异常路径测试见[后端测试](../tests/test_download_backend.py)。

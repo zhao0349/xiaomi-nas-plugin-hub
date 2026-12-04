@@ -1,10 +1,10 @@
 # 设备管家后端与 API
 
-设备管家（`devicemanager`）提供 NAS 遥测、硬盘和 Docker 状态，以及 UPS 供电监测与自动关机策略。工作台通常先取实时快照，再单独加载 SMART、容器统计和历史趋势。修改 UPS 策略与授权 Windows 只读监测是两种独立操作。
+设备管家（`devicemanager`）提供 NAS 实时遥测、硬盘与 Docker 状态观测，以及 UPS 供电监测和自动关机策略。前端通常先拉取轻量的实时快照，再按各自周期加载 SMART、容器统计与 24 小时历史趋势；修改 UPS 关机策略与授权 Windows 同窗只读监测属于两条彼此独立的操作。
 
 ## 入口与认证
 
-工作台 HTML 的 `plugin-base-path` 给出当前入口前缀。LAN 入口通常为 `/apps/devicemanager`，官方客户端可能经社区市场或固定投影进入。下表的路径相对此前缀，只有单列的 Hub 采样接口使用独立地址。工作台使用 `X-DeviceManager-Session` 或 `xiaomi_devicemanager_session` Cookie。写请求发送 JSON 对象，并携带页面 `csrf-token` 对应的 `X-CSRF-Token`，经后端同源检查。配对状态和票据仅向指定入口开放。
+前端从工作台 HTML 读取 `plugin-base-path`、`session-token` 和 `csrf-token`：局域网入口通常为 `/apps/devicemanager`，小米客户端则经社区市场或固定入口进入。下表路径均拼接在该前缀之后（仅跨页面只读采样接口使用独立地址）。工作台请求须携带 `X-DeviceManager-Session` 或 `xiaomi_devicemanager_session` Cookie，写请求须通过同源检查、以 JSON 对象提交并携带有效的 `X-CSRF-Token`；配对状态与监控票据只向各自指定的入口开放。
 
 ## 插件工作台接口
 
@@ -39,9 +39,9 @@
 
 存储容量采样前先通过当前进程的 `/proc/self/mountinfo` 精确核对配置的池挂载点，采样后复核同一挂载记录。挂载信息不可读、目标未挂载或挂载记录在采样期间变化时，容量字段返回 `null`、`source` 为 `unavailable`，历史中的 `storagePercent` 与 `storageUsedBytes` 同样为 `null`；不会把卸载后遗留目录所在的文件系统容量作为池容量。挂载核验只读取内核挂载信息，不遍历池目录或发出唤醒命令；RP05 卸载后的具体容量返回行为及现有容量查询的休眠影响仍需实机核实。
 
-存储池曲线使用每分钟记录的原始已用字节数 `storageUsedBytes`。以最新采样为窗口终点，过去 24 小时内最早的有效字节读数为零点，后续各点显示相对它的净变化。占用增加为正，空间释放为负。纵轴以 0 为中线，最小范围为 ±500 MB（1 MB = 1,048,576 字节），随窗口内的最大绝对变化对称扩展。旧历史只有占用率或当次容量不可用时，字节数返回 `null`，对应曲线断开，空值不参与基准与纵轴范围计算。
+存储池曲线使用每分钟记录的原始已用字节数 `storageUsedBytes`：以最新采样为窗口终点，选取过去 24 小时内最早的有效字节读数作为零点，后续各点展示相对该起点的净变化（占用增加为正，空间释放为负）；纵轴以 `0` 为中心对称，最小跨度为 `±500 MB`（`1 MB = 1,048,576` 字节），并随窗口内最大绝对变化自动扩展。若早期历史仅有占用率或当次容量不可用，对应字节数返回 `null`，曲线在缺口处断开且空值不参与基准与纵轴计算。
 
-页面可见时，工作台通常每 2 秒更新 `live`、每 15 秒更新 `details`。`available:false`、`null`、空列表和计数 `0` 表达不同状态。例如 Docker 不可用时也会返回空列表和零计数，应先检查 `docker.available` 再显示容器数量。
+当页面可见时，工作台通常每 `2` 秒刷新 `live`、每 `15` 秒刷新 `details`。需要注意 `available: false`、`null`、空列表和计数 `0` 各自表达不同状态——例如 Docker 服务未开启时同样会返回空列表和 `0` 计数，界面应先判断 `docker.available` 再展示容器数目。
 
 ## UPS 状态、计时与 Windows 同窗监测
 
@@ -61,4 +61,4 @@
 
 ## 运行环境
 
-服务 `xiaomi-device-manager.service` 从 `/data/plugin/xiaomi-device-manager/current` 运行，业务流量经专用 Unix socket，`127.0.0.1:18080` 仅作健康检查。历史、策略、计时及配对保存在 `/data/plugin/xiaomi-device-manager/state`。[后端实现](../adapters/devicemanager/runtime/server.py) · [设备管家设计与断电实测](../adapters/devicemanager/DESIGN.md) · [Hub 只读采样入口](../hub/server.py)
+服务单元 `xiaomi-device-manager.service` 从 `/data/plugin/xiaomi-device-manager/current` 运行，业务请求经专用 Unix socket 转发，`127.0.0.1:18080` 仅作探活端口；历史趋势、策略、倒计时与配对状态保存在 `/data/plugin/xiaomi-device-manager/state`。[后端实现](../adapters/devicemanager/runtime/server.py) · [设备管家设计与断电实测](../adapters/devicemanager/DESIGN.md) · [Hub 只读采样入口](../hub/server.py)

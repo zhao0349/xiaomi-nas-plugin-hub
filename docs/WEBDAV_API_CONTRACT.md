@@ -1,14 +1,14 @@
 # WebDAV 文件桥接插件 API
 
-WebDAV 工作台管理远端 WebDAV 连接，以及机主 NAS 目录与远端目录之间的单向复制任务。后端调用插件自带的 `rclone` 完成远端列目录、建目录和双向可选的文件传输。浏览器只需调用插件 JSON API。
+WebDAV 工作台用于管理远端 WebDAV 连接，以及 NAS 机主目录与远端目录之间的单向复制任务。后端在执行阶段调用随包自带的 `rclone` 完成远端目录列举、新建目录与双向可选传输，浏览器前端只需直接请求插件 JSON API。
 
 ## 入口与认证
 
-以下路径均相对于工作台 HTML 的 `plugin-base-path`，例如市场入口 `/plugin/<uid>/pluginhub/apps/webdav` 或 LAN Hub 的 `/apps/webdav`。工作台从 `session-token`、`csrf-token` 读取令牌。读请求使用 `X-Webdav-Session` 或 `xiaomi_webdav_session` Cookie；写请求还需发送 `X-CSRF-Token` 和 JSON 对象。LAN 入口另需 Hub 登录会话。
+下表所有路径均相对当前工作台 HTML 的 `plugin-base-path`（例如市场入口 `/plugin/<uid>/pluginhub/apps/webdav` 或局域网入口 `/apps/webdav`），凭据直接读取同页的 `session-token` 与 `csrf-token`。读请求携带 `X-Webdav-Session` 或 `xiaomi_webdav_session` Cookie，写请求还须携带 `X-CSRF-Token` 并提交 JSON 对象（经局域网进入时另需 Hub 登录会话）。
 
-插件控制请求成功响应含 `ok: true`，业务失败通常含 `ok: false, errorCode, error`。健康检查 `GET /healthz` 只检查插件服务。远端 DAV 账号属于从 NAS 发起的出站连接，工作台会话用于管理 NAS 上的配置和任务。
+插件控制接口成功时返回 `ok: true`，业务错误通常返回 `ok: false, errorCode, error`；`GET /healthz` 仅用于探测插件服务存活。需要注意，远端 WebDAV 账号属于 NAS 主动发起的出站连接凭据，而工作台会话则用于管理 NAS 本机的配置与任务。
 
-正式安装的 `xiaomi-webdav.service` 从 `/data/plugin/webdav/current` 启动，通过 `/run/xiaomi-webdav/http.sock` 接收代理请求，回环探活端口为 `18120`。状态默认保存在 `/data/backup/plugins/webdav/state`，传输文件位于任务指定的目录。
+正式安装的 `xiaomi-webdav.service` 从 `/data/plugin/webdav/current` 启动，经 `/run/xiaomi-webdav/http.sock` 接收代理请求，回环探活端口为 `18120`；连接配置与任务状态默认存于 `/data/backup/plugins/webdav/state`，实际文件则传输至任务指定的目标目录。
 
 ## 设置与远端连接
 
@@ -60,4 +60,4 @@ NAS 路径位于 `/nas/pool0/<owner>/data` 下。远端路径以 `/` 为根，�
 | 404 `CONNECTION_NOT_FOUND / TASK_NOT_FOUND`；409 `CONNECTION_IN_USE / TASK_ALREADY_RUNNING / CONNECTION_CHANGED` | 刷新连接和任务快照，核对任务引用与当前执行后再操作 |
 | 502 `REMOTE_WEBDAV_ERROR / REMOTE_MKDIR_FAILED` | 核查远端服务是否在线、账号权限、父路径与 TLS；异步复制失败从任务状态和最近执行结果读取 |
 
-接口与运行行为见 [WebDAV 后端](../hub/services/webdav_service.py)，随包传输程序见[适配器清单](../adapters/webdav/spec.json)。工作台任务和 ARM64 `rclone` 的测试服务与实测范围见[验收基线](VALIDATION.md)。
+接口行为与后端实现见 [WebDAV 后端](../hub/services/webdav_service.py)，随包传输程序与校验摘要见[适配器清单](../adapters/webdav/spec.json)；工作台任务及 ARM64 `rclone` 的实测范围见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。

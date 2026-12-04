@@ -20,10 +20,10 @@
 1. **网页常规管理认证**：确认当前是合法登录后的机主管理会话。
 2. **`root SSH` 宿主级授权（`DISABLED → PENDING → ENABLED`）**：
    - 状态持久化于 `/data/backup/plugins/dockerctl/state/host-privilege.json`（私有 `0600`，符号链接、权限越界或损坏 JSON 一律 fail-closed 视为 `DISABLED`），服务端与 CLI 每次实时从磁盘重读，无需重启服务。
-   - **网页申请。** 以下接口均在 `/api/host-privilege/` 下，使用已认证的管理会话发送 POST 请求。仅在 `DISABLED` 时，打开申请弹窗才可通过 `request/init` 取得凭证。首次勾选确认框时，网页向 `request/confirm` 提交凭证及 `confirmed: true`。服务端收到确认并用单调时钟独立核实自签发已满 3 秒后，才接受 `request`，转为 `PENDING` 并签发 10 分钟有效的单次批准码。
-   - **SSH 申请与批准。** CLI 入口为 `python3 /data/plugin/dockerctl/current/server.py host-privilege`。机主也可在 root SSH 中运行子命令 `request` 进入 `PENDING`，从返回的 `sshApproveCommand` 取得完整批准命令。无论从哪个入口申请，都须在 10 分钟内以 root 运行 `approve --code <CODE>` 才会进入 `ENABLED`。批准时可用 `--ttl-hours <N>` 设置到期时间，默认持续至撤销或清理授权状态。状态文件中的 `ENABLED` 只认可 `enabledVia: "ssh_approve"`，旧的 `ssh_enable` 记录按 `DISABLED` 处理。可用 `status` 查看状态，或以 root 运行 `revoke` 立即撤销。
-   - **网页取消与撤销。** 等待批准时，`pending/cancel` 可直接取消申请，已是 `DISABLED` 时重复取消也会成功。已是 `ENABLED` 时，该接口返回 `409 HOST_PRIVILEGE_ENABLED_REQUIRES_REVOKE`。此时打开撤销弹窗通过 `revoke/init` 取得凭证，从签发起满 1 秒后方可通过 `revoke` 回到 `DISABLED`。
-   - **弹窗凭证。** 后续请求须原样带回对应操作的 `challengeId`、`nonce` 和整数 `issuedAtMs`。服务端仅在内存中保留一份凭证，有效期为 300 秒。重新签发、服务重启、提交成功或凭证不匹配都会使当前凭证失效。确认或等待时间尚未满足时可沿用同一凭证重试。关闭弹窗时，网页通过 `request/cancel` 或 `revoke/cancel` 作废凭证，持久化授权状态保持原值。
+   - **网页申请**：以下接口均位于 `/api/host-privilege/` 下，由已认证的管理会话发送 `POST` 请求。仅当状态为 `DISABLED` 时，打开申请弹窗才可通过 `request/init` 获取凭证；首次勾选确认框时网页向 `request/confirm` 提交凭证与 `confirmed: true`，服务端收到确认并用单调时钟核实自签发起已满 3 秒后，才接受 `request` 转为 `PENDING` 并签发有效期 10 分钟的单次批准码。
+   - **SSH 申请与批准**：CLI 入口为 `python3 /data/plugin/dockerctl/current/server.py host-privilege`。机主也可直接在 `root SSH` 中执行 `request` 子命令进入 `PENDING`，从输出中的 `sshApproveCommand` 取得完整批准命令；无论从哪个入口发起，均须在 10 分钟内以 `root` 执行 `approve --code <CODE>` 才可进入 `ENABLED`（批准时可通过 `--ttl-hours <N>` 指定有效期，省略则持续至显式撤销或清理授权状态；状态文件仅认可 `enabledVia: "ssh_approve"`，旧的 `ssh_enable` 记录按 `DISABLED` 处理）。日常可通过 `status` 查看当前状态，或以 `root` 执行 `revoke` 立即撤销。
+   - **网页取消与撤销**：尚在等待批准时，可通过 `pending/cancel` 直接取消申请（已是 `DISABLED` 时重复调用也会幂等成功）；若已处于 `ENABLED`，该接口会返回 `409 HOST_PRIVILEGE_ENABLED_REQUIRES_REVOKE`，此时需打开撤销弹窗通过 `revoke/init` 取得凭证，并在签发起满 1 秒后调用 `revoke` 回到 `DISABLED`。
+   - **弹窗凭证**：后续提交须原样带回当前操作对应的 `challengeId`、`nonce` 与整数 `issuedAtMs`。服务端在内存中只保留一份当前凭证（有效期 `300` 秒），重新签发、服务重启、提交成功或凭证不匹配均会使现有凭证立即作废；仅确认或等待时间尚未满足时可沿用同一凭证重试。关闭弹窗时，网页会调用 `request/cancel` 或 `revoke/cancel` 主动销毁凭证，但已落盘的授权状态保持不变。
 3. **高影响操作知情确认**：在 `ENABLED` 下提交越过普通边界的 Compose 或非官方 Compose 下载时，服务端先返回 `409 HOST_PRIVILEGE_CONFIRM_REQUIRED` 及按能力分类的真实影响列表（首次 `409` 不得创建任何目录或任务）；仅当请求显式传回 `confirmHostPrivilege: true`，**且在加锁部署前的瞬间实时复核状态仍是 `ENABLED`**，才允许真正执行。
 
 - **带外不可绕过**：网页确认框只防误操作，不能替代 `root SSH` 提权；任何正常管理接口不能自行推进 `PENDING → ENABLED`。
@@ -61,6 +61,6 @@
 | 用户自定义的 HTTPS 源（带自填 64 位 SHA-256） | `host_privileged_user_sha256` | 宿主级权限模式 + `confirmHostPrivilege: true` | 仅确保传输与给定摘要一致，无法证明来源可靠 |
 | 用户自定义的 HTTPS 源（留空 SHA-256，实为非官方） | `host_privileged_recorded_sha256` | 宿主级权限模式 + `confirmHostPrivilege: true` + `confirmedSha256` | 先落盘算出实测摘要经 `409` 返回 `actualSha256`；二次带 `confirmedSha256` 重下载完全吻合后方才生效，此前禁止跑 `version` |
 
-- 默认安装时，NAS 并发试读 GitHub 官方源与 DaoCloud 加速源上同一版本的 ARM64 文件。优先从最快返回有效样本的源下载，下载失败或文件摘要不匹配时尝试另一候选源。指定自定义 HTTPS 地址时仅从该地址下载。
+- 默认安装时，NAS 会并发试读 GitHub 官方源与 DaoCloud 加速源上同一版本的 ARM64 二进制，优先采用最快返回有效样本的源，并在下载失败或摘要不匹配时自动回退至另一候选源；若指定自定义 HTTPS 地址，则仅从该地址下载。
 - **全链路摘要校验**：无论首次落盘还是每次探测执行（`_verify_managed_compose_binary`），都会实时复核磁盘文件 SHA-256 且绝不在不匹配时偷偷改写元数据；撤销宿主权限后，对依赖宿主级授权的非官方摘要引擎立即拒绝探测与跑任务（`403 COMPOSE_ENGINE_UNTRUSTED`），匹配官方锁定摘要的受管引擎仍按普通模式正常使用。系统原生 Compose 插件同样校验 `root` 属主且无组/全局可写权限后以绝对路径直接拉起，绕开插件扫描目录。
 - **不动宿主机防火墙/NAT**：即便固件 `dockerd` 以 `"iptables": false` 运行导致默认容器无法联网，`dockerctl` 也绝不擅自写入宿主机 `iptables` / NAT；可选出网 NAT 由独立的显式授权机制控制（详见 [`../../docs/RUNTIME_CONSTRAINTS.md`](../../docs/RUNTIME_CONSTRAINTS.md)）。

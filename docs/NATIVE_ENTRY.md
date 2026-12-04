@@ -13,18 +13,18 @@
 - **受管插件按需原生投影**：
   - 除统一社区市场入口 `pluginhub` 外，`native-read.lua` 还会读取 `/data/plugin/plugin-hub/native-projections.json`（权限 `0644`），将机主主动固定的受管插件一并投射到官方应用列表；如果该文件丢失或无法解析，读写层自动降级为仅显示 `pluginhub`，不拖垮官方插件市场。
   - **对外入口键只使用 ASCII 字母数字（`^[A-Za-z0-9]+$`）**：统一市场键名为 `pluginhub`，第一方业务插件固定为 `xmhub` 拼接内部 ID（例如 `xmhubpcbackup`），数值 `id` 与 `sortid` 为 `11101–11109`。RP05 `1.0.9.464` 的 HTTP 控制器会在进入读取扩展前校验键名正则，旧键中的下划线会导致 `info` 请求虽返回 `code=0` 却无 `data`，致使 Windows 桌面「打开」按钮误跳下载安装。
-  - 外部插件在包内声明 `entry.type = unix-http`。Hub 从其数字 `pluginId` 生成固件键 `xmhubapp<pluginId>`，例如数字 ID `20481` 对应 `xmhubapp20481`。首次安装后 Windows 下次读取启动清单即可取得窗口信息，升级须沿用同一数字 ID。
+  - **外部插件声明 `entry.type = unix-http`**：Hub 会根据包内数字 `pluginId` 生成固件入口键 `xmhubapp<pluginId>`（例如 `20481` 对应 `xmhubapp20481`）。首次安装后 Windows 客户端下次读取启动清单即可取得窗口信息，后续升级必须沿用同一数字 ID。
   - **默认不固定与生命周期同步**：业务插件刚安装时默认关闭原生投影（`nativeProjected: false`），机主可通过 Hub 页面开关（`POST /api/native-projection`）或 CLI（`python3 -m hub.cli projection <list|enable|disable>`）按需固定；常规升级保留用户固定偏好，卸载或选择带配置清理（`clean_mode != "none"`）时同步清理投影状态；开机恢复（`boot-restore.sh`）会自动补全丢失图标并重写 `native-projections.json`。
 - **账号与管理隔离**：非白名单成员或家人账号看到的是原封不动的小米官方列表；受管入口均禁止走固件原生 `plugin_control` 发起卸载或升级，生命周期完全留在 Hub 内管理。
 - **严守固件零侵入边界**：不修改原厂 `/etc/config/plugin`、官方签发公钥或 Lua 源码，不靠后台轮询刷写 `server.list` 保活。
 
 ## 2. 页面桥接、桌面首击加载与权限隔离
 
-手机从固定图标打开插件时使用 `/plugin/<uid>/xmhub<插件ID>/`，从社区插件市场打开时使用 `/plugin/<uid>/pluginhub/`。两种入口都显示「小米手机端」。WebView 只暴露外壳地址时，工作台可从网关写入的 `plugin-base-path` 识别入口。Windows 微应用显示「小米桌面客户端」，直接打开局域网面板显示「局域网直连」。
+手机从固定图标打开插件时走 `/plugin/<uid>/xmhub<插件 ID>/`，从社区插件市场进入时走 `/plugin/<uid>/pluginhub/`，两种入口在页面中均识别为「小米手机端」；当 WebView 仅暴露宿主外壳地址时，工作台可从网关注入的 `plugin-base-path` 识别当前入口。Windows 微应用入口识别为「小米桌面客户端」，直接访问局域网面板则识别为「局域网直连」。
 
 - **通配路由与 FCGI 认证**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 为 `pluginhub` 与全部预设 `xmhub<id>` 静态匹配前缀配置代理，请求经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走固件统一的 FCGI `NAS_AUTH_METHOD=3` 鉴权；因此机主固定或取消固定入口无需重载 Nginx。
 - **按投影状态实时放行**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）只信网关校验后的 `USER` 变量（忽略任何客户端自报账号头），核查通过后再决定转发：访问 `xmhub<id>` 时额外要求插件已安装且 `nativeProjected: true`，否则直接返回 `404`；`/config` 请求由网关直接按描述符响应，其余资源与 API 请求附带对应插件 `gateway-proxy-token` 经独立 Unix Socket 转发到业务后端。
-- 外部插件在市场通过 `/apps/<id>/`、在固定入口通过 `/plugin/<uid>/xmhubapp<pluginId>/` 打开。网关把两者映射到 `/run/xmhub-<id>/http.sock`，上游收到规范化的 `/plugin/u<uid>/<id>/` 和已认证机主 ID。后端核对当前插件专用的网关凭据；Hub 会话 Cookie、会话头和 CSRF 令牌均留在网关。
+- **外部插件专用代理与会话隔离**：外部插件在市场通过 `/apps/<id>/`、在固定入口通过 `/plugin/<uid>/xmhubapp<pluginId>/` 访问；网关会把两条路径统一映射到 `/run/xmhub-<id>/http.sock`，让上游收到规范化的 `/plugin/u<uid>/<id>/` 路径和已认证的机主 ID。SDK 运行时适配器会同时核对机主身份和当前插件专用的网关凭据，验证通过后再剥离透传请求头并把 `REMOTE_USER` 交给插件的 WSGI 业务代码；Hub 自身的会话 Cookie、会话头与 CSRF 令牌均留在网关侧不透传。
 - **客户端分端导航适应**：Windows 桌面客户端原生微应用（`micro-app`）通过 `__MICRO_APP_PUBLIC_PATH__` 解析静态资源基址，同时隐藏各插件顶栏左上角「返回插件市场」按钮以避免 `_self` 跳转顶掉宿主框架；手机端 WebView、局域网面板与 Hub 内嵌跳转保持返回市场按钮可用。
 - **Windows 桌面端首击直开机制**：官方客户端 `1.0.9.212` 使用 `plugin_list` 渲染已固定图标，真正点击开窗时却用同一个数值 ID 去查询登录时拉取的 `get_app_list`。为此，Hub 会在机主的桌面启动清单中预先列齐内置签名目录中可固定的一方插件的 `id`、名称、图标和启动地址：未固定条目在启动清单里标为 `installed=false`，所以在桌面、市场和搜索里依然不可见；一旦机主从其他页面或终端点下固定，桌面上立刻出现图标并支持首次直接打开（独立页面与 API 访问仍在每次请求时核对实际固定状态）。
 - **升级后桌面旧会话的刷新限制**：升级前就已经一直开着的桌面客户端仍保留着旧启动清单，需要完整重开一次客户端或在当前会话里从官方「应用市场」进过任意插件以触发清单更新，之后新固定的插件才可支持首击直接打开。
