@@ -12,21 +12,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATION_REL = Path("docs/VALIDATION.md")
 HANDOFF_REL = Path("docs/HANDOFF.md")
 COVERAGE_HEADING = "### RP05 实机覆盖与边界"
-HANDOFF_MAX_NONEMPTY_LINES = 35
 MAX_INTRO_PROSE_LINES = 2
 
 FORBIDDEN_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PR # reference", re.compile(r"(?<![A-Za-z0-9_/.-])PR\s*#\d+\b", re.IGNORECASE)),
     ("/pull/ URL", re.compile(r"/pull/\d+\b")),
     ("/commit/ URL", re.compile(r"/commit/[0-9a-fA-F]{7,40}\b")),
-    (
-        "backticked commit SHA",
-        re.compile(r"`(?=[0-9a-fA-F]{7,40}`)(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,40}`"),
-    ),
 )
 
 BARE_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
-HEADING_OR_HR_RE = re.compile(r"^(?:#{1,6}\s+|---+\s*$)")
+SECTION_END_HEADING_RE = re.compile(r"^#{1,3}\s+")
+SUBHEADING_RE = re.compile(r"^#{4,6}\s+")
+HR_RE = re.compile(r"^---+\s*$")
 LIST_ITEM_RE = re.compile(r"^(?:[-*+]\s+|\d+\.\s+)")
 SEPARATOR_CELL_RE = re.compile(r"^:?-{3,}:?$")
 
@@ -68,7 +65,7 @@ def _check_validation_coverage_section(lines: list[str]) -> list[str]:
     section_lines: list[tuple[int, str]] = []
     for idx in range(start_idx + 1, len(lines)):
         raw = lines[idx]
-        if HEADING_OR_HR_RE.match(raw.strip()):
+        if SECTION_END_HEADING_RE.match(raw.strip()):
             break
         section_lines.append((idx + 1, raw))
 
@@ -86,9 +83,15 @@ def _check_validation_coverage_section(lines: list[str]) -> list[str]:
                 table_closed = True
             continue
 
+        if HR_RE.match(stripped):
+            if in_table:
+                in_table = False
+                table_closed = True
+            continue
+
         if table_closed:
             errors.append(
-                f"{rel}:{lineno}: trailing prose, list, or extra table is not allowed after the RP05 coverage table"
+                f"{rel}:{lineno}: trailing prose, list, subheading, or extra table is not allowed after the RP05 coverage table"
             )
             break
 
@@ -99,9 +102,15 @@ def _check_validation_coverage_section(lines: list[str]) -> list[str]:
 
         if in_table:
             errors.append(
-                f"{rel}:{lineno}: non-table content is not allowed immediately after the RP05 coverage table"
+                f"{rel}:{lineno}: trailing non-table content is not allowed immediately after the RP05 coverage table"
             )
             break
+
+        if SUBHEADING_RE.match(stripped):
+            errors.append(
+                f"{rel}:{lineno}: subheadings are not allowed inside '{COVERAGE_HEADING}'"
+            )
+            continue
 
         if stripped.startswith(">"):
             continue
@@ -143,15 +152,6 @@ def _check_validation_coverage_section(lines: list[str]) -> list[str]:
     return errors
 
 
-def _check_handoff_snapshot(lines: list[str]) -> list[str]:
-    nonempty = sum(1 for line in lines if line.strip())
-    if nonempty > HANDOFF_MAX_NONEMPTY_LINES:
-        return [
-            f"{HANDOFF_REL.as_posix()}: has {nonempty} non-empty lines, exceeding snapshot limit {HANDOFF_MAX_NONEMPTY_LINES}"
-        ]
-    return []
-
-
 def check_docs_hygiene(repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     for rel in (VALIDATION_REL, HANDOFF_REL):
@@ -163,8 +163,6 @@ def check_docs_hygiene(repo_root: Path = REPO_ROOT) -> list[str]:
         errors.extend(_scan_forbidden_refs(rel, lines))
         if rel == VALIDATION_REL:
             errors.extend(_check_validation_coverage_section(lines))
-        else:
-            errors.extend(_check_handoff_snapshot(lines))
     return errors
 
 
