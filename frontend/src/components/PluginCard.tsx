@@ -137,8 +137,8 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               <button type="button" className="hg-signature-badge" data-signature={signature}
                 title={signatureLabels[signature]} aria-label={signatureLabels[signature]}
                 onClick={() => onShowSignature(signatureLabels[signature])}>
-                {signature === 'official' ? <HyperGlassIcon name="shield-check" size={16} /> : (
-                  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"
+                {signature === 'official' ? <HyperGlassIcon name="shield-check" size={20} /> : (
+                  <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none"
                     stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" strokeLinecap="round">
                     <path d="M12 3L4.5 6.2v5.3c0 5 3.2 8.8 7.5 10 4.3-1.2 7.5-5 7.5-10V6.2L12 3z"
                       fill="currentColor" fillOpacity="var(--svg-duotone-opacity, 0.16)" />
