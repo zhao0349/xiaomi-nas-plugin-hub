@@ -1,0 +1,39 @@
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -12,6 +12,7 @@
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
++	"regexp"
+ 	"runtime"
+ 	"strconv"
+ 	"strings"
+@@ -619,6 +620,10 @@
+ }
+ 
+ // BuildHandler 构建 HTTP Handler（含 BasePath 处理），供外部自行绑定 http.Server
++// The Xiaomi NAS adapter uses the firmware-authenticated Hub for controls.
++// Speakers on the LAN may fetch a song using its normal authenticated media URL.
++var hubSpeakerMediaPath = regexp.MustCompile(`^/api/v1/songs/[1-9][0-9]*/play$`)
++
+ func (a *App) BuildHandler() http.Handler {
+ 	var handler http.Handler = a.router
+ 	if a.config.BasePath != "" {
+@@ -629,7 +634,16 @@
+ 		})
+ 		handler = mux
+ 	}
+-	return handler
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		peer, _, err := net.SplitHostPort(r.RemoteAddr)
++		if err != nil || !net.ParseIP(peer).IsLoopback() {
++			if (r.Method != http.MethodGet && r.Method != http.MethodHead) || !hubSpeakerMediaPath.MatchString(r.URL.EscapedPath()) {
++				http.NotFound(w, r)
++				return
++			}
++		}
++		handler.ServeHTTP(w, r)
++	})
+ }
+ 
+ // SetListenerPort publishes the port selected by the HTTP listener to every

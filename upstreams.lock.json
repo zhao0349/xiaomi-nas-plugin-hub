@@ -41,6 +41,32 @@
       "goToolchain": "go1.26.5",
       "embeddedGUI": "rclone-web v1.1.11",
       "sourceAndRelinking": "adapters/webdav/licenses/RCLONE-NOTICE.txt"
+    },
+    "songloft": {
+      "version": "v2.13.14",
+      "commit": "a58fe65c366c2b7c220119c855327b1a1a47e835",
+      "source": "https://github.com/songloft-org/songloft/tree/a58fe65c366c2b7c220119c855327b1a1a47e835",
+      "archive": "https://codeload.github.com/songloft-org/songloft/tar.gz/a58fe65c366c2b7c220119c855327b1a1a47e835",
+      "archiveSha256": "c710ab910129059d6b772e95b51561e446375f965ac7fd110750c10abf4782ea",
+      "tagModule": {
+        "source": "https://github.com/hanxi/tag/tree/bf09aa84183a4d70aa212ffb3f37dd280f15bd7d",
+        "archive": "https://codeload.github.com/hanxi/tag/tar.gz/bf09aa84183a4d70aa212ffb3f37dd280f15bd7d",
+        "archiveSha256": "b7badb3ed8d2355b247aacef101e014fab83c44b229aa822dde6db7e0df02173"
+      },
+      "goToolchain": "go1.26.2",
+      "distribution": "Patched Linux ARM64 lite build from scripts/stage_songloft.py",
+      "patch": "adapters/songloft/patches/lan-media-only.patch",
+      "sha256": "8f035f1763d6c5d8264e29ed259dcc97da7b5b90c51e4026c343483692032659",
+      "license": "Apache-2.0",
+      "notices": "adapters/songloft/licenses"
+    },
+    "songloftMiot": {
+      "version": "v2026.12.4.1",
+      "source": "https://github.com/songloft-org/songloft-plugin-miot/tree/aefb17e47b88c41f37c180c66ecad6ec364c9686",
+      "distribution": "https://github.com/songloft-org/songloft-plugin-miot/releases/download/v2026.12.4.1/miot.jsplugin.zip",
+      "sha256": "6ad0e5ee04f58f12d15e328ca101ac67a2d0d67fa226af06fe8539c3f3edd6d8",
+      "license": "Apache-2.0",
+      "notices": "adapters/songloft/licenses"
     }
   },
   "historicalSurveyDate": "2026-11-06",

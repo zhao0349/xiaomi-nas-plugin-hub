@@ -6,7 +6,7 @@
 
 ## 1. 市场与插件图标
 
-插件市场顶栏与 9 款插件共使用 10 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
+插件市场顶栏与 10 款插件共使用 11 枚 `256 × 256` 透明 PNG 图标（市场入口位于 `hub/web/icon.png`，各插件位于 `adapters/<id>/assets/<id>.png`），打包时同步写入安装包与目录的 `icons/` 下；各插件工作台顶栏图标在 `npm run build` 时同步至 `adapters/<id>/ui/icon.svg`（`motrix` 同步为 `adapters/motrix/ui/icon.png`）：
 
 | 图标 | 设计或来源 | 许可与署名说明 |
 | :--- | :--- | :--- |
@@ -15,6 +15,7 @@
 | Docker 管理 | [层叠货柜](../assets/icons/dockerctl.svg) | 本项目原创 |
 | PC 备份 | [显示器与备份时钟](../assets/icons/pcbackup.svg) | 本项目原创 |
 | WebDAV 文件桥 | [互传文件夹](../assets/icons/webdav.svg) | 本项目原创 |
+| 小爱点歌台 | [音箱与音符](../assets/icons/songloft.svg) | 本项目原创 |
 | 摄像头录像 | [半球摄像头](../assets/icons/nvr.svg) | 本项目原创 |
 | 115 云备份 | [云端归档托盘](../assets/icons/115sync.svg) | 本项目原创图案，服务名称仅用于标识备份对象 |
 | 阿里云盘备份 | [折角文档与云朵](../assets/icons/aliyundrivesync.svg) | 本项目原创图案，服务名称仅用于标识备份对象 |
@@ -46,6 +47,12 @@ Hub 和插件工作台的前端资源目录含 `react.LICENSE.txt`，列出实�
 构建器默认调用[可复现源码构建脚本](../scripts/build_nvr_engine.py)，严格锁定 Go 1.26.2、上述官方提交、补丁摘要与 Go 模块校验和，只有最终产出的 ARM64 二进制匹配预设摘要后才允许打包（也可通过 `--mibee-nvr-bin <path>` 复用同源构建缓存）；所有入口均会校验[发行清单](../adapters/nvr/spec.json)，旧版官方二进制仅作来源记录保留，不可替代新引擎。此外，正式验签还会一并核对引擎能力标记与随包源码补丁；离线契约测试虽可在构建与验签时显式传入 `--allow-missing-mibee-nvr`，但该产物不构成完整可发布的 NVR 发行包。
 
 该 ARM64 可执行文件的 Go 构建信息共列出 103 个链接模块，随包清单已记录精确版本、校验和与原始许可，MiBee 随包说明也列出了 go2rtc 的署名、替换 FSM 后的重建方法以及 Paho 选用的 BSD-3-Clause 许可。[Go 依赖清单](../adapters/nvr/licenses/GO-DEPENDENCIES.txt) · [MiBee 发行说明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
+
+## 小爱点歌台的 Songloft 和 MIoT
+
+插件使用 Songloft v2.13.14 的 Linux ARM64 精简引擎和上游原版 MIoT v2026.12.4.1。两者均附带 Apache-2.0 许可证，发布包保留 Songloft 的版权声明、MIoT 组件及其依赖的许可。音频处理使用固件提供的 FFmpeg 和 ffprobe。
+
+Hub 的补丁将局域网访问限制为带 Songloft 凭据的本地歌曲播放请求，曲库和音箱管理接口只接受本机连接。构建脚本固定 Go 工具链、Songloft 源码和标签解析子模块的版本，并校验引擎与 MIoT 成品的 SHA-256。发行包在 `runtime/licenses/rebuild/` 内附带补丁、来源清单和构建脚本。[构建说明](../adapters/songloft/licenses/BUILD.md) · [Songloft 许可](https://github.com/songloft-org/songloft/blob/v2.13.14/LICENSE) · [MIoT 许可与使用说明](https://github.com/songloft-org/songloft-plugin-miot/blob/v2026.12.4.1/README.en.md)
 
 ## 4. Windows 备份伴侣
 

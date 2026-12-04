@@ -1,0 +1,23 @@
+[Unit]
+Description=Xiaomi NAS Songloft music workbench
+After=network.target xiaomi-plugin-hub-restore.service
+
+[Service]
+Type=simple
+WorkingDirectory=/data/plugin/songloft/current
+RuntimeDirectory=xmhub-songloft
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=+/usr/bin/mkdir -p -m 0700 /data/backup/plugins/songloft/state/engine
+BindPaths=-/data/backup/plugins/songloft/state/engine:/run/xiaomi-songloft-engine-state
+Environment=NAS_USER_ID=__NAS_USER_ID__
+Environment=XMHUB_PLUGIN_ID=songloft
+Environment=XMHUB_PLUGIN_ROOT=/data/plugin/songloft
+Environment=XMHUB_STATE_DIR=/data/backup/plugins/songloft/state
+Environment=XMHUB_PLUGIN_SOCKET=/run/xmhub-songloft/http.sock
+ExecStart=/usr/bin/python3 /data/plugin/songloft/current/sdk_http.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

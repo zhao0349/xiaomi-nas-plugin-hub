@@ -9,7 +9,7 @@ on:
         type: choice
         required: true
         default: hub
-        options: [hub, devicemanager, dockerctl, pcbackup, motrix, webdav, qbittorrent, 115sync, aliyundrivesync, nvr, windows-companion]
+        options: [hub, devicemanager, dockerctl, pcbackup, motrix, webdav, qbittorrent, 115sync, aliyundrivesync, nvr, songloft, windows-companion]
       publish:
         description: Publish the signed release (leave unchecked for a rehearsal)
         type: boolean
@@ -100,6 +100,11 @@ jobs:
         with:
           name: ${{ needs.windows.outputs.artifact }}
           path: ${{ runner.temp }}/windows
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        if: inputs.target == 'songloft'
+        with:
+          go-version: '1.26.2'
+          cache: false
       - name: Sign and verify the release or rehearsal
         shell: bash
         env:

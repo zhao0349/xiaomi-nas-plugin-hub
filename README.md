@@ -8,7 +8,7 @@
 
 部署完成后，你可以通过局域网浏览器访问面板，也可以在小米官方客户端打开「社区插件市场」。RP05 的普通重启已验证能恢复市场和已装插件，固件 OTA 后的自动恢复仍待实机验证。[固件与客户端实测范围](docs/INSTALL.md#先确认设备和客户端)
 
-目录包含 9 款插件，各自的数据、配置与后端进程彼此独立。
+目录包含 10 款插件，各自的数据、配置与后端进程彼此独立。
 
 | 插件 | 主要功能 | 插件 ID | 后端与 API |
 | :--- | :--- | :--- | :--- |
@@ -20,6 +20,7 @@
 | 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` | [阿里云盘授权与同步](docs/ALIYUNDRIVESYNC_API_CONTRACT.md) |
 | WebDAV 传输 | 基于官方 `rclone` 的 WebDAV 远程文件传输与备份 | `webdav` | [连接与传输任务](docs/WEBDAV_API_CONTRACT.md) |
 | 摄像头录像 | 管理 RTSP 摄像头和录像目录，查看直播、按日期回放和下载录像 | `nvr` | [录像、播放与下载](docs/NVR_API_CONTRACT.md) · [电脑端运动检测评测](scripts/nvr-motion-eval/README.md) |
+| 小爱点歌台 | 选择 NAS 上的歌曲或歌单，在小爱音箱上连续播放 | `songloft` | [绑定音箱与点歌](adapters/songloft/README.md) |
 | PC 增量备份 | 搭配独立 Windows 绿色便携伴侣，纯出站单向增量备份本机文件夹到 NAS（见[伴侣指南](docs/PCBACKUP_COMPANION.md)） | `pcbackup` | [设备配对与增量传输](docs/PCBACKUP_API_CONTRACT.md) |
 
 ## 使用前提与共存边界

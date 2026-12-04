@@ -122,6 +122,8 @@ def build_plugin_bundle(
     mibee_nvr_bin: Path | None = None,
     allow_missing_mibee_nvr: bool = False,
     release_tag: str | None = None,
+    allow_missing_songloft: bool = False,
+    songloft_assets: Path | None = None,
 ) -> dict[str, Any]:
     spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
     if release_tag is None:
@@ -133,6 +135,11 @@ def build_plugin_bundle(
         for src_rel, dst_rel in spec["runtime"].items():
             _copy_entry(adapter_dir / src_rel, stage / "runtime" / dst_rel)
         _copy_entry(adapter_dir / spec["ui"], stage / "ui")
+        if spec.get("entry") == {"type": "unix-http"}:
+            _copy_entry(REPO_ROOT / "plugin_sdk/runtime.py", stage / "runtime/sdk_http.py")
+        if spec["id"] == "songloft" and not allow_missing_songloft:
+            from scripts.stage_songloft import stage_songloft
+            stage_songloft(stage / "runtime", songloft_assets)
         for filename in ("LICENSE", "COPYING.md"):
             _copy_entry(REPO_ROOT / filename, stage / "runtime" / "licenses" / "project" / filename)
         if "rcloneBinary" in spec and (rclone_bin is not None or not allow_missing_rclone):
@@ -190,6 +197,8 @@ def build_plugin_bundle(
         }
         if spec.get("requirements"):
             manifest["requirements"] = spec["requirements"]
+        if "entry" in spec:
+            manifest.update(entry=spec["entry"], extension=spec["extension"])
         if "firstPartySocketBridge" in spec:
             if type(spec["firstPartySocketBridge"]) is not bool:
                 raise RuntimeError(
@@ -221,7 +230,7 @@ def build_plugin_bundle(
                          bundle_sha256=sha256_digest(bundle_path), icon_sha256=sha256_digest(icon), channel=channel)
 
 
-ALL_PLUGIN_IDS = ["devicemanager", "dockerctl", "pcbackup", "motrix", "webdav", "qbittorrent", "115sync", "aliyundrivesync", "nvr"]
+ALL_PLUGIN_IDS = ["devicemanager", "dockerctl", "pcbackup", "motrix", "webdav", "qbittorrent", "115sync", "aliyundrivesync", "nvr", "songloft"]
 MANAGED_CATALOG_ENTRIES = frozenset({
     "bundles",
     "icons",
@@ -293,6 +302,8 @@ def build_catalog(
     mibee_nvr_bin: Path | None = None,
     allow_missing_mibee_nvr: bool = False,
     release_tag: str | None = None,
+    allow_missing_songloft: bool = False,
+    songloft_assets: Path | None = None,
 ) -> dict[str, Any]:
     if output_dir.is_symlink():
         raise RuntimeError(f"Output path must not be a symlink: {output_dir}")
@@ -343,6 +354,8 @@ def build_catalog(
                     allow_missing_rclone=allow_missing_rclone,
                     mibee_nvr_bin=mibee_nvr_bin,
                     allow_missing_mibee_nvr=allow_missing_mibee_nvr,
+                    allow_missing_songloft=allow_missing_songloft,
+                    songloft_assets=songloft_assets,
                     release_tag=release_tag,
                 )
             )
@@ -389,6 +402,7 @@ def build_catalog(
 def build_plugin_release(
     plugin_id: str, release_tag: str, signing_key: Path, output_dir: Path, *,
     rclone_bin: Path | None = None, mibee_nvr_bin: Path | None = None,
+    songloft_assets: Path | None = None,
 ) -> dict[str, Any]:
     """Produce a single complete .mihub and its catalog entry from this checkout."""
     if plugin_id not in ALL_PLUGIN_IDS:
@@ -405,7 +419,7 @@ def build_plugin_release(
         work = Path(tmp)
         catalog = work / "catalog"
         info = build_catalog(catalog, signing_key, plugin_ids=[plugin_id], release_tag=release_tag,
-                             rclone_bin=rclone_bin, mibee_nvr_bin=mibee_nvr_bin)
+                             rclone_bin=rclone_bin, mibee_nvr_bin=mibee_nvr_bin, songloft_assets=songloft_assets)
         require_p256_public_key(catalog / "repository-public.pem")
         verify_release_catalog(catalog, repo_root=None)
         package = info["catalog"]["packages"][0]
@@ -449,6 +463,11 @@ def main(argv: list[str] | None = None) -> int:
     nvr_options = parser.add_mutually_exclusive_group()
     nvr_options.add_argument("--mibee-nvr-bin", type=Path, help="Use the local hash-pinned patched Linux ARM64 MiBee NVR build")
     nvr_options.add_argument("--allow-missing-mibee-nvr", action="store_true", help="Omit MiBee NVR for offline contract testing only")
+    songloft_options = parser.add_mutually_exclusive_group()
+    songloft_options.add_argument("--songloft-assets", type=Path,
+                                  help="Use a directory containing the pinned Songloft build and MIoT archive")
+    songloft_options.add_argument("--allow-missing-songloft", action="store_true",
+                                  help="Omit Songloft and MIoT for offline contract testing only")
     args = parser.parse_args(argv)
     signing_key = args.signing_key
     create_key = args.create_key
@@ -457,10 +476,11 @@ def main(argv: list[str] | None = None) -> int:
             signing_key = Path(os.environ["XMHUB_SIGNING_KEY"])
         if not args.release_tag or not signing_key:
             parser.error("--release-plugin requires --release-tag and an existing --signing-key or XMHUB_SIGNING_KEY")
-        if create_key or args.allow_missing_rclone or args.allow_missing_mibee_nvr:
+        if create_key or args.allow_missing_rclone or args.allow_missing_mibee_nvr or args.allow_missing_songloft:
             parser.error("Plugin releases require the existing issuer key and all declared dependencies")
         package = build_plugin_release(args.release_plugin, args.release_tag, signing_key, args.output,
-                                       rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
+                                       rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin,
+                                       songloft_assets=args.songloft_assets)
         print(f"Built {package['assetName']} for {package['releaseTag']} in {args.output}")
         return 0
     if signing_key is None:
@@ -483,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
         allow_missing_rclone=args.allow_missing_rclone,
         mibee_nvr_bin=args.mibee_nvr_bin,
         allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
+        allow_missing_songloft=args.allow_missing_songloft,
+        songloft_assets=args.songloft_assets,
         plugin_ids=plugin_ids,
         release_tag=args.release_tag,
     )

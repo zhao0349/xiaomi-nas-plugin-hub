@@ -28,6 +28,7 @@ const PLUGIN_BRAND_ICONS: Record<string, string> = {
   "115sync": "assets/icons/115sync.svg",
   aliyundrivesync: "assets/icons/aliyundrivesync.svg",
   nvr: "assets/icons/nvr.svg",
+  songloft: "assets/icons/songloft.svg",
   qbittorrent: "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
   motrix: "adapters/motrix/assets/motrix.png",
 };
@@ -112,6 +113,7 @@ export default defineConfig({
         const plugins = [
           "devicemanager",
           "nvr",
+          "songloft",
           "dockerctl",
           "pcbackup",
           "webdav",
@@ -152,7 +154,7 @@ export default defineConfig({
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
           const versionedAssets = [`assets/${pluginId}.js`];
-          if (pluginId === "nvr" || pluginId === "devicemanager") versionedAssets.push("styles.css");
+          if (["nvr", "devicemanager", "songloft"].includes(pluginId)) versionedAssets.push("styles.css");
           versionDirectAssets(uiOutDir, versionedAssets);
         }
 
