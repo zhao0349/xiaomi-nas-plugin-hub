@@ -1,10 +1,10 @@
 # 下载工作台公共 API
 
-[Motrix](MOTRIX_API_CONTRACT.md) 和 [qBittorrent](QBITTORRENT_API_CONTRACT.md) 共用同一套 HTTP 路由。每款插件有自己的会话、任务、配置与引擎操作历史。下表中的路径相对于当前工作台 HTML 注入的 `plugin-base-path`，调用方从同页读取 `session-token`、`csrf-token`。LAN 入口还需要有效的 Hub 登录会话。
+[Motrix](MOTRIX_API_CONTRACT.md) 与 [qBittorrent](QBITTORRENT_API_CONTRACT.md) 共用同一套工作台 HTTP 路由，但各自维护独立的会话、任务、配置及受管引擎操作历史。下表所有路径均相对当前工作台 HTML 注入的 `plugin-base-path`，调用方直接读取同页提供的 `session-token` 与 `csrf-token`（经局域网进入时还需具备有效的 Hub 登录会话）。
 
-业务 GET 使用该插件的会话头或 Cookie；已通过后端身份检查的受信代理也可在首次只读请求时建立会话。POST 需要已有会话，同时验证来源和 `X-CSRF-Token`，请求体为 JSON 对象，只接受表中字段。成功 JSON 含 `ok: true`，业务错误通常含 `ok: false, errorCode, error`。下表只写额外的成功字段。
+业务 `GET` 请求使用对应插件的会话头或 Cookie（经后端鉴权的可信代理也可在首次只读请求时建立会话）；`POST` 请求则须在已有会话的基础上同时校验来源、JSON 对象与 `X-CSRF-Token`。所有成功响应均包含 `ok: true`，业务错误通常返回 `ok: false, errorCode, error`（下表仅列出各接口额外的成功字段）。
 
-`GET /healthz` 返回 `{ok:true, service:"xiaomi-<插件ID>"}`，仅表示插件服务可响应。正式安装的回环探活端口拒绝业务 API。
+`GET /healthz` 返回 `{ok:true, service:"xiaomi-<插件 ID>"}` 仅用于探测服务存活；正式安装下的回环探活端口一律拒绝业务 API 请求。
 
 ## 下载任务、目录与限速
 
@@ -63,4 +63,4 @@
 | `NAT_CONFIRMATION_REQUIRED / BRIDGE_CIDR_UNAVAILABLE` | 核对显式确认或网桥探测结果。 |
 | `ENGINE_RPC_ERROR / ENGINE_UNAVAILABLE / ENGINE_UNCONFIGURED` | 以响应中的错误和引擎状态为准，检查容器及本机控制接口。 |
 
-HTTP 路由、驱动与持久化在 [下载后端](../hub/services/download_service.py)，目录、身份和请求体约束在 [插件服务公共实现](../hub/security.py)。[工作台](../frontend/src/workbenches/DownloadWorkbench.tsx) 在有活动传输且页面可见时刷新下载列表；受管引擎部署操作使用独立的进度卡和轮询。
+HTTP 路由、驱动与持久化由[下载后端](../hub/services/download_service.py)实现，目录、身份与请求体安全校验位于[插件服务公共实现](../hub/security.py)；[下载工作台](../frontend/src/workbenches/DownloadWorkbench.tsx)在存在活动传输且页面可见时自动刷新任务列表，受管引擎部署则通过独立进度卡按任务 ID 轮询。

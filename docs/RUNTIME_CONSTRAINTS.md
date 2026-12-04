@@ -58,7 +58,7 @@
 
 | 宿主现象 | 性质 | 适配边界 |
 | :--- | :--- | :--- |
-| Android 上传 `.mihub` 时，机主在小米智能存储 `1.0.10.531` 中遇到点击后未弹出系统文件选择器 | 该版 APK 的 Flutter WebView 会将扩展名转换成 Android MIME 类型。系统不认识扩展名时，`EXTRA_MIME_TYPES` 可包含 `null`。宿主无法解析选择活动时也会结束请求。此次未采集手机运行日志。 | 手动安装让真实文件输入框直接接收触摸，在 Android 传入 `application/*`，可匹配二进制和 ZIP 文档，也避免请求图片和视频拍摄。选中文件后由 Hub 校验包内容与签名。 |
+| Android 上传 `.mihub` 时，机主在小米智能存储 `1.0.10.531` 中遇到点击后未弹出系统文件选择器 | 该版 APK 的 Flutter WebView 会把扩展名转换为 Android MIME 类型；当系统无法识别扩展名时，`EXTRA_MIME_TYPES` 筛选列表中可能包含 `null` 元素，宿主无法解析选择活动时也会直接结束请求（未采集故障手机运行日志）。 | 手动安装须让真实文件输入框直接接收触摸，且在 Android 下传 `application/*` 以兼容二进制与 ZIP 归档（同时避免拉起图片/视频拍摄）；选中文件后由 Hub 校验包内容与签名。 |
 | 桌面壳给页面路径前加盘符，导致相对请求变成 `/C:/plugin/...` | 已确认事实 | 从入口配置明确读取 `assetBase`，并同时处理有/无尾斜杠入口，不直接依赖 `window.location`。 |
 | `_self` 顶层跳转会直接把整个 Electron 宿主窗口替换掉，仅在 `<a>` 上调 `preventDefault()` 拦截不住 | 已确认事实 | 内嵌视图切换改用 `<button>` 且限定在自有容器内部跳转。 |
 | 桌面端打不开不带 hash 的裸 `/index.html` | 已确认事实 | 原生入口页面 URL 统一携带 hash（如 `/index.html#/`）并配套 `src/ui/config`。 |
@@ -81,8 +81,8 @@
 | ES Module 全局域隔离 | 动态 `<script type="module">` 可能跑在 `rawWindow`（`file://`）而不是 `microAppWindow`，拿不到 `__MICRO_APP_PUBLIC_PATH__` | 内联挂载时显式向 `uiAdapter.mount(root, ctx)` 传 `assetBase` 与运行上下文，并支持跨全局域查找适配器。 |
 | `ShadowRoot.append()` 崩溃与 CSS 改写 | 宿主对 `DocumentFragment.prototype.append` 的劫持错误转调了 `Element.prototype.append`，在 Shadow DOM 调 `append()` 会抛 `Illegal invocation`；CSS 作用域器也会改写未豁免的选择器 | Shadow DOM 插入子节点统一用 `appendChild()`，外联 `<link rel="stylesheet">` 保留 `ignore="true"`。 |
 | `rem` 相对单位基准偏移 | `rem` 仍挂在宿主根字号上，受桌面端字号配置影响 | 为插件内部建立独立稳定的字号与布局基准（兼顾缩放），不假设 Shadow DOM 能隔绝一切继承样式。 |
-| 浮动子窗的滚动范围 | 调整插件子窗大小时，外层 Chromium 的视口可以保持原高度。同一插件从桌面图标打开时能滚到底，从市场卡片打开时仍可能被截断。 | 按实际裁切底边计算工作台的滚动高度。市场内打开的插件复用市场的可见区域，并随子窗缩放。验收时从两种入口打开长页面，滚到底并检查末项的下边缘和点击响应。 |
-| 静态资源缓存复用 | Windows 客户端 `1.0.10.237` 按 URL 复用微应用样式。同一进程从桌面图标和市场内打开工作台时，实际生效的样式可能不同。 | NVR 桌面入口的样式和模块 URL 带构建内容指纹。升级后保留客户端进程，在桌面图标和市场内分别重开并核对工作台布局。 |
+| 浮动子窗的滚动范围 | 调整插件子窗大小时，外层 Chromium 的视口可能仍停留在原高度——同一插件从桌面图标打开时可以滚到底，从市场卡片打开时底部内容却可能被截断。 | 按实际裁切底边计算工作台滚动高度，市场内打开的插件复用市场可见区域并随子窗缩放；验收时务必分别从两种入口打开长页面，滚到底核对末项下边缘及点击响应。 |
+| 静态资源缓存复用 | Windows 客户端 `1.0.10.237` 按 URL 复用微应用样式，因此同一进程内先后从桌面图标与市场内打开工作台时，实际生效的样式可能不同。 | NVR 桌面入口的样式与模块 URL 均附带构建内容指纹；升级后在不退出客户端进程的情况下分别从桌面图标和市场重开工作台，核对布局一致。 |
 | 历史返回拦截与样式覆盖 | `pluginHistoryGuard` 会拦截 `history.back()`/`go(-1)`；宿主还会注入 `user-select: none`、`outline: none`、`font-family: MiSans` 与固定 `localStorage.currentColor = 1` | 内联模式「返回插件市场」改调宿主 `onReturn()` 回调；Shadow DOM 内显式恢复文本可选中、`focus-visible` 焦点环与字体声明，主题属性只绑在插件自身容器上。 |
 | 关闭即销毁 & 动态代理地址 | `destroy: true` 关闭窗口即销毁前端状态；客户端还会在 `https://<lan-ip>:443` 与本地 P2P 代理 `https://127.0.0.1:<port>` 间动态切换 | 长耗时操作与状态全部驻留 NAS 后端；前端请求一律基于 `assetBase` 与相对前缀构造，不硬编码主机名和 `:443`。 |
 
@@ -105,7 +105,7 @@
 ### 3.3 安全上下文、Origin/Cookie 隔离与高级 Web API
 - **安全上下文与 HTTPS**：局域网 `http://<nas-ip>[:port]` 在浏览器中不属于安全上下文（`localhost` 除外）。局域网面板默认提供独立 HTTPS（支持自签或替换为自定义受信任证书），但注意：**仅自签 HTTPS 并不保证高级 Web API（如完整剪贴板/目录选择器）可用，客户端仍需信任证书后才构成完整安全上下文**。
 - **Cookie 跨端口共享特性**：协议或端口不同虽属于不同 origin（不共享 `localStorage`），但 Cookie **本身不按端口隔离**（RFC 6265 §8.5），绝对不能靠“换一个端口”来隔离两个插件的 Cookie 会话。
-- **PC 备份伴侣**主动通过 HTTPS 连接 NAS。浏览器工作台从 NAS 获取伴侣状态，本机无需开放环回监听端口。配对和证书校验见 [Windows 伴侣指南](PCBACKUP_COMPANION.md)。
+- **PC 备份伴侣**主动通过 HTTPS 连接 NAS，浏览器工作台直接从 NAS 获取伴侣状态，无需在本机开放环回监听端口；配对步骤与证书校验见 [Windows 伴侣指南](PCBACKUP_COMPANION.md)。
 - **高级 Web API 按需启用**：`File System Access`、`Async Clipboard`、`Service Worker`、`Web Worker`、`Wasm` 等能力按 `CSS.supports()` / 特征检测与安全上下文按需使用，不在启动时批量探权；不支持 `backdrop-filter` 的环境下按消费页面降级为可读性等价的实底样式；浏览器端目录选择仅限本机浏览器上下文且关闭页面即中断，NAS 服务端目录选择完全由已认证后端提供。
 
 ---

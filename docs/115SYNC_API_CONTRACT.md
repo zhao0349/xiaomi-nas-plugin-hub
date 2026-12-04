@@ -1,10 +1,10 @@
 # 115 网盘同步插件 API
 
-`115sync` 在 NAS 用户数据目录与 115 网盘之间执行单向上传或下载。每个任务选择一个云目录、一个 NAS 目录和一个方向。请求表、状态字段、调度及退出清理见[云盘同步工作台共用 API](CLOUDSYNC_API_CONTRACT.md)。
+`115sync` 负责在 NAS 用户数据目录与 115 网盘之间执行单向上传或下载，每条任务需指定一个云端目录、一个 NAS 本地目录以及传输方向；完整的公共路由、状态字段、定时调度与退出清理规则见[云盘同步工作台共用 API](CLOUDSYNC_API_CONTRACT.md)。
 
 ## 工作台入口
 
-从工作台 HTML 读取 `plugin-base-path`、`session-token`、`csrf-token`。LAN 的前缀是 Hub 入口下的 `/apps/115sync`，小米客户端的市场前缀为 `/plugin/<uid>/pluginhub/apps/115sync`，固定入口为 `/plugin/<uid>/xmhub115sync`。业务请求使用 `X-115sync-Session` 或 `xiaomi_115sync_session` Cookie，POST 还需 `X-CSRF-Token`。
+前端从工作台 HTML 读取 `plugin-base-path`、`session-token` 和 `csrf-token`：局域网入口的前缀为 Hub 下的 `/apps/115sync`，小米客户端市场入口为 `/plugin/<uid>/pluginhub/apps/115sync`，固定快捷入口为 `/plugin/<uid>/xmhub115sync`。业务请求统一使用 `X-115sync-Session` 或 `xiaomi_115sync_session` Cookie，`POST` 请求同时需要附带 `X-CSRF-Token`。
 
 | 用户操作 | 接口 | 115 侧行为 |
 | --- | --- | --- |
@@ -16,11 +16,11 @@
 
 ## 115 的返回值与传输
 
-- `providerId` 固定为 `115sync`。`activeAccount.accountId` 取 115 稳定用户标识，账号名和容量来自用户资料。`quotaUsedText`、`quotaTotalText` 优先取 115 返回的已格式化容量，缺失时分别回退为“已授权”和“云端配额已连接”。
-- 展示后端返回的 `qrUrl`。普通链接可在工作台本地生成二维码，`data:image/` 内容可直接作为二维码图片。无需由前端接触 115 的授权交换参数。
-- 上传按 `cloudPath` 定位或建立 115 目录。后端计算文件 SHA-1 和前 128 KiB 摘要，由 115 判定能否秒传；其余文件使用 115 签发的 OSS 上传信息，支持分片续传以及完成确认。已有上传记录会与实际云端目录条目再次核对。
-- 下载递归枚举指定 115 目录，通过供应商取得文件下载地址，使用临时文件保存进度，按大小及可用的 SHA-1 校验后发布到 NAS 目标。完成状态以任务的 `serverConfirmedCompleted` 为准。
+- `providerId` 固定为 `115sync`，`activeAccount.accountId` 取自 115 的稳定用户标识，账号名与容量均读取自用户资料；其中 `quotaUsedText` 与 `quotaTotalText` 优先使用 115 返回的已格式化容量文本，缺失时分别回退展示为「已授权」和「云端配额已连接」。
+- 前端直接展示后端返回的 `qrUrl`：普通链接由工作台在本地生成二维码，若返回 `data:image/` 内容则直接作为图片渲染，前端无需接触 115 的任何授权交换参数。
+- 上传时会按 `cloudPath` 定位或创建 115 目录，先由后端计算文件 SHA-1 及前 128 KiB 摘要提交 115 判定能否秒传，非秒传文件则使用 115 签发的 OSS 凭据执行分片断点续传与完成确认，并核对已有上传记录与实际云端目录条目。
+- 下载时会递归枚举指定的 115 目录并通过供应商接口获取文件直链，先写入临时文件保存断点，经大小与可用 SHA-1 校验无误后再发布到 NAS 目标目录（任务终态以 `serverConfirmedCompleted` 为准）。
 
 ## 部署
 
-运行单元为 `xiaomi-115-sync.service`，程序入口在 `/data/plugin/115-sync/current`，默认状态目录为 `/data/backup/plugins/115sync/state`。正式业务通过本机 Unix socket 提供，`127.0.0.1:18115` 为探活端口。此端口上的 `GET /healthz` 和 `GET /api/status` 仅返回 `ok, service`；账号、二维码和任务状态通过已认证的工作台查询。[插件配置](../adapters/115sync/spec.json) · [服务单元](../adapters/115sync/xiaomi-115-sync.service)
+服务单元为 `xiaomi-115-sync.service`，程序入口位于 `/data/plugin/115-sync/current`，默认状态目录位于 `/data/backup/plugins/115sync/state`。正式业务流量统一经本机 Unix socket 提供，`127.0.0.1:18115` 仅作探活端口（该端口上的 `GET /healthz` 与 `GET /api/status` 只返回 `ok, service`，账号、二维码和任务详情均须经已认证工作台查询）。[插件配置](../adapters/115sync/spec.json) · [服务单元](../adapters/115sync/xiaomi-115-sync.service)

@@ -1,14 +1,14 @@
 # PC 增量备份插件 API
 
-工作台管理配对设备和任务。Windows 伴侣在本机获得目录授权，主动通过 HTTPS 联系 NAS、扫描源目录并上传变更。还原时从 NAS 目标目录读取备份文件。伴侣安装、证书固定及本地权限见 [Windows 伴侣指南](PCBACKUP_COMPANION.md)。
+工作台用于管理已配对的 Windows 设备与单向增量备份任务；Windows 伴侣在电脑本地获得目录授权后，会主动经 HTTPS 连接 NAS、扫描变化并上传分片（恢复文件时直接从 NAS 目标目录读取即可）。伴侣安装、证书固定与本地过滤规则见 [Windows 伴侣指南](PCBACKUP_COMPANION.md)。
 
 ## 入口与认证
 
-- 管理端从工作台 HTML 的 `plugin-base-path`、`session-token` 和 `csrf-token` 读取当前入口。以下路径接在该前缀后，例如市场入口 `/plugin/<uid>/pluginhub/apps/pcbackup`。LAN 入口还需 Hub 登录会话。读请求使用 `X-Pcbackup-Session` 或 `xiaomi_pcbackup_session` Cookie，写请求同时携带 `X-CSRF-Token` 并发送 JSON 对象。
-- 伴侣的默认前缀为配对串中 NAS HTTPS 地址下的 `/apps/pcbackup`。配对时先校验 TLS 叶证书的 SHA-256 指纹，再发送一次性配对码。换取设备令牌后，后续伴侣请求使用 `Authorization: Bearer <deviceToken>`。只允许下表中的八个方法与路径组合，浏览器 Origin 和跨站请求会被拒绝。机主网页会话和设备令牌各自独立。
-- 成功 JSON 含 `ok: true`。业务错误通常含 `ok: false, errorCode, error`。探活 `GET /healthz` 和 `GET /api/health` 返回服务状态，不表示 Windows 设备在线或备份已完成。
+- **工作台管理通道**：前端从工作台 HTML 的 `plugin-base-path`、`session-token` 和 `csrf-token` 读取当前入口与凭据（例如市场入口为 `/plugin/<uid>/pluginhub/apps/pcbackup`，局域网入口另需 Hub 登录会话）。读请求使用 `X-Pcbackup-Session` 或 `xiaomi_pcbackup_session` Cookie，写请求则须同时携带 `X-CSRF-Token` 并提交 JSON 对象。
+- **伴侣出站通道**：伴侣默认基于配对串中 NAS HTTPS 地址下的 `/apps/pcbackup` 发起请求，握手后先校验服务端 TLS 叶证书 SHA-256 指纹再提交一次性配对码；兑换设备令牌后，后续请求使用 `Authorization: Bearer <deviceToken>` 并仅放行下表 8 组精确的 HTTP 方法与路径组合（拒绝浏览器 `Origin` 与跨站请求，与机主网页会话严格隔离）。
+- **通用响应约定**：成功 JSON 包含 `ok: true`，业务错误通常返回 `ok: false, errorCode, error`；`GET /healthz` 与 `GET /api/health` 仅反映插件服务本身存活状态，不代表 Windows 客户端在线或备份任务已完成。
 
-正式安装的 `xiaomi-pcbackup.service` 从 `/data/plugin/pcbackup/current` 启动，通过 `/run/xiaomi-pcbackup/http.sock` 接收代理请求，回环探活端口为 `9303`。状态默认保存在 `/data/backup/plugins/pcbackup/state`，备份文件写入任务指定的 NAS 目标目录。
+正式安装的 `xiaomi-pcbackup.service` 从 `/data/plugin/pcbackup/current` 运行，经 `/run/xiaomi-pcbackup/http.sock` 接收代理流量，回环端口 `9303` 仅作探活；任务元数据与断点状态默认保存于 `/data/backup/plugins/pcbackup/state`，实际备份文件则写入各任务指定的 NAS 目标目录。
 
 ## 工作台管理接口
 
@@ -52,4 +52,4 @@
 | `SOURCE_NOT_AUTHORIZED / TARGET_PATH_CONFLICT / DATA_POOL_NOT_READY` | 复核伴侣源目录授权、NAS 目标目录是否与其他任务重叠，以及数据池实际挂载状态 |
 | `OFFSET_MISMATCH / SESSION_NOT_FOUND / STALE_BACKUP_SESSION / INCOMPLETE_UPLOAD / CHUNK_CHECKSUM_MISMATCH / CHECKSUM_MISMATCH / COMMIT_REQUIRED` | 查询当前任务、会话与偏移，按需重新制定计划或重传缺失的数据，再提交并确认结果 |
 
-NAS 路由和传输见 [pcbackup_service.py](../hub/services/pcbackup_service.py)，客户端 TLS 与 HTTP 请求见 [tls_client.py](../companion/pcbackup/tls_client.py)。配对步骤与包签名见[伴侣指南](PCBACKUP_COMPANION.md)，断点续传与 Windows、SMB 读回实测见[验收基线](VALIDATION.md)。
+NAS 路由与传输由 [pcbackup_service.py](../hub/services/pcbackup_service.py) 实现，客户端 TLS 固定与 HTTP 逻辑见 [tls_client.py](../companion/pcbackup/tls_client.py)；配对操作与便携包验签见[伴侣指南](PCBACKUP_COMPANION.md)，断点续传与 Windows/SMB 实测范围见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
