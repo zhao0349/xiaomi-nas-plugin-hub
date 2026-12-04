@@ -1,8 +1,10 @@
 # 小爱点歌台的上游组件
 
-Songloft 使用 Apache-2.0 许可证。本插件通过 Go 1.26.2 编译 Linux ARM64 精简引擎，修改了 `internal/app/app.go` 的 HTTP 请求处理。音箱可从局域网读取带有效凭据的本地歌曲，曲库和播放控制接口通过 NAS 本机访问。引擎使用固件已有的 FFmpeg 和 ffprobe。
+Songloft 使用 Apache-2.0 许可证。本插件通过 Go 1.26.2 编译 Linux ARM64 精简引擎，并使用固件已有的 FFmpeg 和 ffprobe。对 `internal/app/app.go` 的修改将非回环 HTTP 请求限制为读取歌曲的 GET 和 HEAD，曲库和播放控制接口只接受 NAS 本机连接。
 
-MIoT 使用上游发布的 `miot.jsplugin.zip` 原包，机主安装插件后即可绑定小米账号。包内保留上游前端和字体声明。MIoT 的许可证及第三方软件声明见同目录文件。
+局域网直连模式由 Hub 向选中的 DLNA 音箱发送播放地址。地址附带一张 HMAC-SHA256 签名票据，限定音箱的 IPv4 地址、歌曲路径和到期时间。`internal/middleware/auth.go` 在引擎收到请求时校验签名，允许音箱在有效期内分段读取同一首歌。插件服务每次启动都会生成新的签名密钥，重启前签发的地址随即失效。
+
+小米云模式使用上游发布的 `miot.jsplugin.zip` 原包。机主绑定小米账号后，MIoT 可向音箱下发带 Songloft 凭据的歌曲地址。包内保留上游前端和字体声明。MIoT 的许可证及第三方软件声明见同目录文件。
 
 要复现引擎和安装包，在对应版本的 Hub 源码根目录运行以下命令。需要 Git、Python 3.11 或更高版本、OpenSSL、Go 1.26.2，以及项目构建的前端文件。
 

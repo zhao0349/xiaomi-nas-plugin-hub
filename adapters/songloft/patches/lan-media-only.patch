@@ -37,3 +37,72 @@
  }
  
  // SetListenerPort publishes the port selected by the HTTP listener to every
+--- a/internal/middleware/auth.go
++++ b/internal/middleware/auth.go
+@@ -2,10 +2,18 @@
+ 
+ import (
+ 	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"log/slog"
++	"net"
+ 	"net/http"
++	"os"
++	"regexp"
++	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"songloft/internal/contextkeys"
+ 	"songloft/internal/services"
+@@ -71,8 +79,35 @@
+ 	IsPublicPath(path string) bool
+ }
+ 
++// Hub speaker tickets authorize range requests for one song from one LAN renderer.
++var hubSongPath = regexp.MustCompile(`^/api/v1/songs/[1-9][0-9]*/play$`)
++
++func validHubSpeakerTicket(r *http.Request, key []byte) bool {
++	if len(key) != 32 || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
++		return false
++	}
++	raw, ok := strings.CutPrefix(r.URL.RawQuery, "hub_ticket=")
++	if !ok || !hubSongPath.MatchString(r.URL.EscapedPath()) {
++		return false
++	}
++	expiry, signature, ok := strings.Cut(raw, ".")
++	until, err := strconv.ParseInt(expiry, 10, 64)
++	if !ok || err != nil || until <= time.Now().Unix() {
++		return false
++	}
++	peer, _, err := net.SplitHostPort(r.RemoteAddr)
++	sig, decodeErr := hex.DecodeString(signature)
++	if err != nil || decodeErr != nil {
++		return false
++	}
++	mac := hmac.New(sha256.New, key)
++	mac.Write([]byte(net.ParseIP(peer).String() + "\n" + r.URL.EscapedPath() + "\n" + expiry))
++	return hmac.Equal(sig, mac.Sum(nil))
++}
++
+ // AuthMiddleware 认证中间件
+ func AuthMiddleware(authService *services.AuthService, publicPathCheckers ...PublicPathChecker) func(http.Handler) http.Handler {
++	key, _ := hex.DecodeString(os.Getenv("XMHUB_SPEAKER_KEY"))
+ 	return func(next http.Handler) http.Handler {
+ 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 			// 检查是否为公开路径（如插件 publicPaths 声明的 Subsonic /rest/* 端点）
+@@ -81,6 +116,11 @@
+ 					next.ServeHTTP(w, r)
+ 					return
+ 				}
++			}
++
++			if validHubSpeakerTicket(r, key) {
++				next.ServeHTTP(w, r)
++				return
+ 			}
+ 
+ 			var tokenString string

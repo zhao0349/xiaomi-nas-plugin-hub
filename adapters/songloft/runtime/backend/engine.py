@@ -1,5 +1,7 @@
 """Run the packaged Songloft and its MIoT extension as the NAS data owner."""
 import http.client
+import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -64,6 +66,7 @@ class Engine:
         self.state_dir = Path("/data/backup/plugins/songloft/state")
         self.child_dir = Path("/run/xiaomi-songloft-engine-state")
         self.base_url = f"http://127.0.0.1:{ENGINE_PORT}"
+        self._speaker_key = secrets.token_bytes(32)
         self.process = None
         self.error = ""
         self.lock = threading.RLock()
@@ -83,6 +86,17 @@ class Engine:
             if len(password) < 24:
                 raise RuntimeError("Songloft 的本机管理员凭据不完整")
             return password
+
+    def local_media_url(self, server_url, song_id, renderer_ip):
+        """Authorize this renderer to fetch this track, including HTTP Range retries."""
+        if type(song_id) is not int or song_id < 1:
+            raise ValueError("Invalid Songloft track")
+        host = str(ipaddress.IPv4Address(renderer_ip))
+        path = f"/api/v1/songs/{song_id}/play"
+        expiry = str(int(time.time()) + 86400)
+        message = f"{host}\n{path}\n{expiry}".encode("ascii")
+        signature = hmac.digest(self._speaker_key, message, "sha256").hex()
+        return f"{server_url.rstrip('/')}{path}?hub_ticket={expiry}.{signature}"
 
     def _alive(self):
         return self.process is not None and self.process.poll() is None
@@ -169,7 +183,8 @@ class Engine:
                 raise RuntimeError(f"Songloft 媒体端口 {ENGINE_PORT} 已被占用") from exc
         password = self.login_password
         env = {"HOME": str(self.child_dir), "PATH": "/usr/bin:/bin", "TZ": "Asia/Shanghai",
-               "GOMEMLIMIT": "320MiB", "ADMIN_USERNAME": "admin", "ADMIN_PASSWORD": password}
+               "GOMEMLIMIT": "320MiB", "ADMIN_USERNAME": "admin", "ADMIN_PASSWORD": password,
+               "XMHUB_SPEAKER_KEY": self._speaker_key.hex()}
         self.process = subprocess.Popen(
             [str(RUNTIME / "bin/songloft"), "-port", str(ENGINE_PORT),
              "-db", str(self.child_dir / "songloft.db"), "-parent-watch-stdin"],

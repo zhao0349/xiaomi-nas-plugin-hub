@@ -10,6 +10,7 @@ from urllib.parse import parse_qs
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_vendor"))
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from engine import Engine
+from dlna import DlnaError
 from songloft_api import ApiError, Songloft
 
 
@@ -46,6 +47,9 @@ def create_application(api):
             payload = {"ok": True, **result}
         except (ApiError, SecurityBoundaryError) as exc:
             status = exc.status
+            payload = {"ok": False, "error": str(exc)}
+        except DlnaError as exc:
+            status = 502
             payload = {"ok": False, "error": str(exc)}
         except (OSError, RuntimeError):
             status = 503

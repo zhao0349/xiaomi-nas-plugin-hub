@@ -76,12 +76,15 @@ def qr_image(url):
 
 class Songloft:
     def __init__(self, engine, sandbox):
+        from local_music import LocalMusic
+
         self.engine = engine
         self.sandbox = sandbox
         self.port = urlsplit(engine.base_url).port
         self.token = ""
         self.login_lock = threading.Lock()
         self.settings_lock = threading.Lock()
+        self.local = LocalMusic(self)
 
     def _request(self, method, path, data, token):
         if not self.engine.state()["running"]:
@@ -134,7 +137,7 @@ class Songloft:
             raise ApiError("MIoT 插件未能完成请求，请确认引擎已启动后重试", 502)
         return result
 
-    def state(self):
+    def state(self, *, local=False):
         engine = self.engine.state()
         view = {"running": engine["running"], "engineError": engine.get("error", ""),
                 "libraryPath": "", "serverUrl": "", "suggestedUrls": [], "scan": {}}
@@ -145,8 +148,9 @@ class Songloft:
                     view["libraryPath"] = path
                 scan = self.call("/scan/progress")
                 view["scan"] = {key: scan.get(key) for key in ("status", "scanned_files", "total_files", "local_song_count", "failed_files")}
-                config = self.miot("/config")["data"]
-                view.update(serverUrl=config["server_host"], suggestedUrls=config["suggested_addresses"])
+                if not local:
+                    config = self.miot("/config")["data"]
+                    view.update(serverUrl=config["server_host"], suggestedUrls=config["suggested_addresses"])
             except ApiError as exc:
                 view["engineError"] = str(exc)
         return view
@@ -164,12 +168,12 @@ class Songloft:
         self.call("/scan", method="POST", data={})
         return {}
 
-    def settings(self, data):
+    def settings(self, data, *, local=False):
         logical, _ = self.sandbox.require_existing_host_dir(field(data, "libraryPath"))
-        url = server_url(field(data, "serverUrl"), self.port)
         with self.settings_lock:
             current = self.call("/settings/music-path")
-            self.miot("/config", {"server_host": url})
+            if not local:
+                self.miot("/config", {"server_host": server_url(field(data, "serverUrl"), self.port)})
             if current["path"] != logical:
                 current["path"] = logical
                 self.call("/settings/music-path", method="PUT", data=current)
@@ -177,6 +181,10 @@ class Songloft:
         return {}
 
     def get(self, path, query):
+        if path == "/api/local/state":
+            return self.state(local=True)
+        if path.startswith("/api/local/"):
+            return self.local.get(path[len("/api/local/"):], query)
         if path == "/api/state":
             return self.state()
         if path == "/api/storage/dirs":
@@ -208,6 +216,10 @@ class Songloft:
         raise ApiError("接口不存在", 404)
 
     def post(self, path, data):
+        if path == "/api/local/settings":
+            return self.settings(data, local=True)
+        if path.startswith("/api/local/"):
+            return self.local.post(path[len("/api/local/"):], data)
         if path == "/api/settings":
             return self.settings(data)
         if path == "/api/scan":
@@ -217,6 +229,7 @@ class Songloft:
             if path.endswith("/start"):
                 self.engine.start()
             else:
+                self.local.close()
                 self.engine.stop()
             return {}
         if path == "/api/auth/qrcode":

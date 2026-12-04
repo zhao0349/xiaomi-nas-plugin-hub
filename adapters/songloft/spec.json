@@ -1,9 +1,9 @@
 {
   "id": "songloft",
   "name": "小爱点歌台",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "category": "media",
-  "summary": "用小爱音箱播放 NAS 曲库和歌单，退出点歌页面后继续播放",
+  "summary": "小爱音箱播放 NAS 曲库和歌单，支持小米云点歌和 DLNA 局域网连播",
   "pluginId": 11006,
   "port": 18127,
   "releaseRoot": "/data/plugin/songloft",
@@ -31,7 +31,7 @@
     "architecture": "linux-arm64"
   },
   "registry": {
-    "icon": "/icon/songloft.icon?v=0.1.0",
+    "icon": "/icon/songloft.icon?v=0.1.1",
     "frontend": {
       "title": "小爱点歌台",
       "desc": "在小爱音箱上播放 NAS 音乐",
