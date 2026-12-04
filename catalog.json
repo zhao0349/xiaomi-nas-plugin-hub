@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796353402,
+  "generatedAt": 1796353467,
   "categories": [
     {
       "id": "monitoring",
@@ -229,6 +229,47 @@
               4
             ],
             "url": "/index.html#/"
+          }
+        ]
+      },
+      "firstPartySocketBridge": true
+    },
+    {
+      "id": "qbittorrent",
+      "name": "qB 下载",
+      "version": "0.1.0-rc8",
+      "category": "download",
+      "categoryLabel": "下载管理",
+      "summary": "通过已配置的 qBittorrent Web API 管理下载、暂停续传和限速",
+      "pluginId": 11004,
+      "port": 18122,
+      "uiKey": "qbittorrent",
+      "bundle": "bundles/qbittorrent-0.1.0-rc8.bundle.zip",
+      "signature": "bundles/qbittorrent-0.1.0-rc8.bundle.zip.sig",
+      "releaseTag": "plugin-qbittorrent-v0.1.0-rc8",
+      "assetName": "qbittorrent-0.1.0-rc8.mihub",
+      "assetSize": 377832,
+      "sha256": "e64591a06a3223aee98c402a11f660058aa4ba2827a0dc32c71f5a22d9a7f6c3",
+      "iconSha256": "55cf4958d0ce42177ce3eeebeeb77a7ef996c1252f90b77f05abaf4d6c8b0929",
+      "icon": "icons/qbittorrent.png",
+      "channel": "candidate",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/qbittorrent/",
+        "sortid": 11004,
+        "urls": [
+          {
+            "dev_type": [
+              1
+            ],
+            "url": "/index.html#/qbDownloads_app"
+          },
+          {
+            "dev_type": [
+              2,
+              3,
+              4
+            ],
+            "url": "/index.html#/qbDownloads_pc"
           }
         ]
       },
