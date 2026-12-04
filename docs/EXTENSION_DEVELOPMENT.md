@@ -20,8 +20,8 @@ Hub 1.3.2 起可根据已安装插件的描述注册市场入口、原生固定�
    python ./xmhub-plugin.pyz pack ./garden-search --unsigned --out ./garden-search/dist
    ```
 
-3. 在已授权开发者模式的 NAS 上，打开市场菜单的「手动安装」，选择生成的 `.mihub`。核对版本、身份和安装影响，确认后从市场卡片打开插件。
-4. 要建立公开源，将插件项目推送到 `--source` 指定的仓库，复制[样板发布工作流](https://github.com/zhao0349/xmhub-quicknote/blob/main/.github/workflows/release.yml)。按[签名并运行独立软件源](#签名并运行独立软件源)生成该源的密钥，把私钥保存在仓库的 Actions Secret `PLUGIN_SOURCE_SIGNING_KEY` 中，运行主分支的发布工作流。将生成的清单地址加入市场，核对公钥指纹并从来源安装。已用同 ID 侧载未签名包的设备须先默认卸载该包以切换发行身份。
+3. 在已授权开发者模式的 NAS 上，打开市场菜单的「自定义安装 → 手动安装」，选择生成的 `.mihub`。核对版本、身份和安装影响，确认后从市场卡片打开插件。
+4. 要建立公开源，将插件项目推送到 `--source` 指定的仓库，复制[样板发布工作流](https://github.com/zhao0349/xmhub-quicknote/blob/main/.github/workflows/release.yml)。按[签名并运行独立软件源](#签名并运行独立软件源)生成该源的密钥，把私钥保存在仓库的 Actions Secret `PLUGIN_SOURCE_SIGNING_KEY` 中，运行主分支的发布工作流。机主开启开发者模式后，在「自定义安装 → 自定义源」输入清单地址，核对公钥指纹并添加，再从该源安装。已用同 ID 侧载未签名包的设备须先默认卸载该包以切换发行身份。
 
 也可以从[录像容量计算器](https://github.com/zhao0349/xmhub-storage-calculator)或[NAS 便笺](https://github.com/zhao0349/xmhub-quicknote)复制完整项目，修改 `plugin.json` 的身份、版本和注册资源后，从第 1 步的 `check` 命令开始。
 
@@ -73,7 +73,7 @@ SDK 生成 `entry.type = unix-http` 的 bundle-v1 包。安装器管理程序目
 
 用 `XMHUB_STATE_DIR` 保存可重建配置，用 `XMHUB_DATA_DIR` 保存需要留给机主的数据。默认位置分别为 `/data/backup/plugins/<id>/state` 和 `/data/backup/plugins/<id>/data`。普通升级、默认卸载和重装均保留这些内容。作者应将大型媒体等业务数据放在机主明确选择的目录，并在卸载时遵循插件的数据保留约定。
 
-`dev` 同时预览网页和后端，只监听开发机回环地址，使用项目内 `.xmhub-dev/` 保存开发样本。按 Ctrl+C 退出后即可打包。机主开启开发者模式后，通过市场菜单的「手动安装」上传并核对预览。开发模式的文件选择器也接受使用相同包结构的 `.zip` 文件；源代码目录应先用 `pack` 打包。开发时提高插件补丁号再打包；正式发布前用同一签名身份演练覆盖安装、读取已有数据、卸载和重装。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
+`dev` 同时预览网页和后端，只监听开发机回环地址，使用项目内 `.xmhub-dev/` 保存开发样本。按 Ctrl+C 退出后即可打包。机主开启开发者模式后，在「自定义安装 → 手动安装」中上传并核对预览。开发模式的文件选择器也接受使用相同包结构的 `.zip` 文件；源代码目录应先用 `pack` 打包。开发时提高插件补丁号再打包；正式发布前用同一签名身份演练覆盖安装、读取已有数据、卸载和重装。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
 
 ## 签名并运行独立软件源
 

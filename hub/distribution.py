@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -151,7 +151,11 @@ class PluginDistribution:
                 self.sources.snapshots.pop(source_id, None)
                 (self.sources.directory / (source_id + ".json")).unlink(missing_ok=True)
             elif action in ("enable", "disable"):
-                self.sources.save([replace(s, enabled=action == "enable") if s.id == source_id else s for s in sources])
+                enabled = action == "enable"
+                if source.enabled == enabled:
+                    return
+                with self.sources.developer_mode.source_change() if enabled else nullcontext():
+                    self.sources.save([replace(s, enabled=enabled) if s.id == source_id else s for s in sources])
             elif action != "refresh":
                 raise HubError("无效的软件源操作。", code="INVALID_SOURCE_ACTION", status_code=400)
         if action == "refresh" and source.enabled:

@@ -32,8 +32,7 @@ import {
 import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HubAboutDialog } from './components/HubAboutDialog';
-import { MarketSourcesDialog } from './components/MarketSourcesDialog';
-import { ManualInstallDialog } from './components/ManualInstallDialog';
+import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -179,8 +178,7 @@ const HubStoreScreen: React.FC = () => {
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [manualInstallOpen, setManualInstallOpen] = useState(false);
-  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [customInstallOpen, setCustomInstallOpen] = useState(false);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
@@ -335,8 +333,7 @@ const HubStoreScreen: React.FC = () => {
       setSessionToken('');
       setCsrfToken('');
       setAboutOpen(false);
-      setManualInstallOpen(false);
-      setSourcesOpen(false);
+      setCustomInstallOpen(false);
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
       setView('login');
@@ -1363,14 +1360,10 @@ const HubStoreScreen: React.FC = () => {
                           type="button"
                           role="menuitem"
                           className="hg-card-menu-item"
-                          onClick={() => { setHubMenuOpen(false); setManualInstallOpen(true); }}
+                          onClick={() => { setHubMenuOpen(false); setCustomInstallOpen(true); }}
                         >
                           <HyperGlassIcon name="download-install" size={15} />
-                          <span>手动安装</span>
-                        </button>
-                        <button type="button" role="menuitem" className="hg-card-menu-item"
-                          onClick={() => { setHubMenuOpen(false); setSourcesOpen(true); }}>
-                          <HyperGlassIcon name="download-install" size={15} /><span>软件源</span>
+                          <span>自定义安装</span>
                         </button>
                         <button
                           id="diagnosticsBtn"
@@ -1603,11 +1596,8 @@ const HubStoreScreen: React.FC = () => {
         )}
       </main>
 
-      {marketVisible && sourcesOpen && <MarketSourcesDialog hubUrl={hubUrl} buildHeaders={buildAuthedHeaders}
-        onAuthExpired={clearAuthSession} refresh={() => void fetchCatalog('refresh')} isPreview={isPreview}
-        onClose={() => {setSourcesOpen(false); hubMenuWrapRef.current?.querySelector('button')?.focus();}} />}
-      {marketVisible && manualInstallOpen && (
-        <ManualInstallDialog
+      {marketVisible && customInstallOpen && (
+        <CustomInstallDialog
           hubUrl={hubUrl}
           buildHeaders={buildAuthedHeaders}
           operations={hubOperations}
@@ -1617,7 +1607,7 @@ const HubStoreScreen: React.FC = () => {
           isPreview={isPreview}
           hostBusy={hasActiveHostLifecycleOp}
           onClose={() => {
-            setManualInstallOpen(false);
+            setCustomInstallOpen(false);
             hubMenuWrapRef.current?.querySelector('button')?.focus();
           }}
         />

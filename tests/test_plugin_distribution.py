@@ -108,14 +108,26 @@ class MarketInstallTest(unittest.TestCase):
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(approve_developer_mode(["approve", "--code", supplied_code]), expected)
             self.assertEqual(self.api(base)[1]["developerMode"]["enabled"], expected == 0)
-        _, revoke = self.api(base + "/revoke/init", {})
-        clock.advance(revoke["challenge"]["minDelaySec"])
-        proof = {k: revoke["challenge"][k] for k in ("challengeId", "nonce", "issuedAtMs")}
-        self.assertEqual(self.api(base + "/revoke", proof)[1]["developerMode"]["state"], "DISABLED")
+        url, _, fingerprint = self.publish_sample_source("author", "0.1.0")
+        with ThreadPoolExecutor(1) as client:
+            with self.stall_metadata(url) as entered:
+                adding = client.submit(self.api, "sources/add", {"url": url, "fingerprint": fingerprint})
+                self.assertTrue(entered.wait(5))
+                _, revoke = self.api(base + "/revoke/init", {})
+                clock.advance(revoke["challenge"]["minDelaySec"])
+                proof = {k: revoke["challenge"][k] for k in ("challengeId", "nonce", "issuedAtMs")}
+                self.assertEqual(self.api(base + "/revoke", proof)[1]["developerMode"]["state"], "DISABLED")
+            status, denied = adding.result(timeout=5)
+        self.assertEqual((status, denied["errorCode"]), (403, "DEVELOPER_MODE_REQUIRED"))
+        self.assertEqual([source["id"] for source in self.api("sources")[1]["sources"]], ["official"])
 
     def api(self, path, body=None):
         status, response, _ = json_request(urllib.request.urlopen, self.base + "/api/" + path, body, headers=self.headers)
         return status, response
+
+    def add_trusted_source(self, url, fingerprint):
+        with patch.object(DeveloperModeStore, "is_enabled", return_value=True):
+            return self.api("sources/add", {"url": url, "fingerprint": fingerprint})
 
     @contextmanager
     def stall_metadata(self, url):
@@ -347,8 +359,11 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual(status, 200, result)
         source = result["source"]
         self.assertEqual(source["fingerprint"], fingerprint)
-        self.assertEqual(self.api("sources/add", {"url": url, "fingerprint": "0" * 64})[0], 409)
-        self.assertEqual(self.api("sources/add", {"url": url, "fingerprint": fingerprint})[0], 200)
+        status, denied = self.api("sources/add", {"url": url, "fingerprint": fingerprint})
+        self.assertEqual((status, denied["errorCode"]), (403, "DEVELOPER_MODE_REQUIRED"))
+        self.assertEqual(self.add_trusted_source(url, "0" * 64)[0], 409)
+        self.assertEqual(self.add_trusted_source(url, fingerprint)[0], 200)
+        self.assertEqual(self.api("sources/enable", {"id": source["id"]})[0], 200)
         self.assertEqual(self.api("sources/remove", {"id": "official"})[0], 409)
         payload = {"id": "sample-app", "sourceId": source["id"]}
         self.assertEqual(self.api("install", payload)[0], 200)
@@ -357,7 +372,7 @@ class MarketInstallTest(unittest.TestCase):
         self.api("sources/refresh", {"id": source["id"]})
         second_url, _, second_fp = self.publish_sample_source("another", "9.0.0", key)
         second = self.api("sources/preview", {"url": second_url})[1]["source"]
-        self.api("sources/add", {"url": second_url, "fingerprint": second_fp})
+        self.assertEqual(self.add_trusted_source(second_url, second_fp)[0], 200)
         def card():
             return next(p for p in self.api("catalog")[1]["catalog"]["packages"] if p["id"] == "sample-app")
         self.assertEqual((card()["sourceId"], card()["version"]), (source["id"], "0.1.1"))
@@ -371,7 +386,11 @@ class MarketInstallTest(unittest.TestCase):
         self.api("sources/disable", {"id": source["id"]})
         self.assertFalse(card()["marketPackageAvailable"])
         self.assertEqual(self.api("install", {**payload, "sourceId": second["id"]})[1]["errorCode"], "PLUGIN_SOURCE_MISMATCH")
-        self.api("sources/enable", {"id": source["id"]})
+        status, denied = self.api("sources/enable", {"id": source["id"]})
+        self.assertEqual((status, denied["errorCode"]), (403, "DEVELOPER_MODE_REQUIRED"))
+        self.assertFalse(card()["marketPackageAvailable"])
+        with patch.object(DeveloperModeStore, "is_enabled", return_value=True):
+            self.assertEqual(self.api("sources/enable", {"id": source["id"]})[0], 200)
         self.api("uninstall", {"id": "sample-app"})
         self.assertIn("ID 冲突", card()["sourceIssue"])
         self.assertEqual(self.api("install", payload)[0], 409)
@@ -382,7 +401,7 @@ class MarketInstallTest(unittest.TestCase):
 
     def test_offline_source_management_while_remote_refresh_is_pending(self):
         url, _, fingerprint = self.publish_sample_source("author", "0.1.0")
-        _, result = self.api("sources/add", {"url": url, "fingerprint": fingerprint})
+        _, result = self.add_trusted_source(url, fingerprint)
         source = next(s for s in result["sources"] if s["url"] == url)
         sources = self.server.distribution.sources
         with ThreadPoolExecutor(2) as clients:
@@ -399,7 +418,7 @@ class MarketInstallTest(unittest.TestCase):
 
     def test_cold_home_shows_signed_local_packages_until_remote_update_finishes(self):
         url, key, fingerprint = self.publish_sample_source("author", "0.1.0")
-        _, added = self.api("sources/add", {"url": url, "fingerprint": fingerprint})
+        _, added = self.add_trusted_source(url, fingerprint)
         source = next(s for s in added["sources"] if s["url"] == url)
         self.assertEqual(self.api("install", {"id": "sample-app", "sourceId": source["id"]})[0], 200)
         self.publish_sample_source("author", "0.1.1", key)

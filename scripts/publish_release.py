@@ -205,7 +205,7 @@ def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str]
         tag = f"plugin-{pid}-v{version}"
         names = [f"{pid}-{version}.mihub"]
         title = f"{spec['name']} {version}"
-        notes = "可在社区市场中安装或更新，也可下载 .mihub 附件后在市场菜单中选择「手动安装」。"
+        notes = "可在社区市场中安装或更新，也可下载 .mihub 附件后在市场菜单的「自定义安装 → 手动安装」中选择文件。"
         if (source / "adapters" / pid / "licenses").is_dir():
             notes += f"\n\n[随包组件许可与源码说明](https://github.com/{REPOSITORY}/tree/{commit}/adapters/{pid}/licenses)"
     notes += f"\n\n[下载本版对应的项目源码（GitHub ZIP）](https://github.com/{REPOSITORY}/archive/refs/tags/{tag}.zip)"

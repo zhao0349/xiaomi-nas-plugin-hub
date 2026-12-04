@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import zipfile
 import zlib
 
+from .developer_mode import DeveloperModeStore
 from .installer import HubError
 from .manifest import load_verified_catalog
 from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
@@ -108,6 +109,7 @@ class MarketSources:
         self.read_github_archive = read_github_archive
         self.directory = installer.hub_root / "market-sources"
         self.settings = self.directory / "subscriptions.json"
+        self.developer_mode = DeveloperModeStore(installer.security_state_dir)
         self.snapshots: dict[str, tuple[float, dict, str | None]] = {}
         self.state_lock = threading.RLock()
 
@@ -222,6 +224,8 @@ class MarketSources:
                 return catalog, error
 
     def inspect(self, raw_url: str, confirmed_fingerprint: str | None = None) -> Source:
+        if confirmed_fingerprint is not None:
+            self.developer_mode.require_source_permission()
         try:
             url = subscription_url(raw_url.strip())
             if urlsplit(url).hostname == "raw.githubusercontent.com" and len(urlsplit(url).path.strip("/").split("/")) < 4:
@@ -250,7 +254,7 @@ class MarketSources:
                     raise ValueError("软件源名称无效。")
                 source = Source(source_id, name.strip(), url, fingerprint, pem)
                 if confirmed_fingerprint is not None:
-                    with self.state_lock:
+                    with self.state_lock, self.developer_mode.source_change():
                         subscriptions = self.list()
                         if any(s.url == url for s in subscriptions):
                             raise HubError("该软件源已添加。如需更换签名公钥，请先移除旧源。",

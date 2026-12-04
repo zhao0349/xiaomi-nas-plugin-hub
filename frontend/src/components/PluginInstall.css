@@ -38,6 +38,10 @@
 .hg-install-confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .hg-install-confirm-actions .hg-btn { min-height: 32px; font-size: 13px; }
 .hg-manual-install-body { display: grid; gap: 12px; }
+.hg-custom-install-section { display: grid; gap: 8px; min-width: 0; }
+.hg-custom-install-section + .hg-custom-install-section { border-top: 1px solid var(--border-hairline); padding-top: 16px; }
+.hg-custom-install-section h3 { margin: 0; color: var(--text-primary); font-size: 15px; }
+.hg-custom-install-section .hg-package-picker { justify-self: start; }
 .hg-install-package { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 12px; }
 .hg-install-package h3 { margin: 0 0 4px; font-size: 18px; }
 .hg-manual-install-body p { margin: 0; line-height: 1.6; }

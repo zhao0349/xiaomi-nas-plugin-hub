@@ -34,8 +34,9 @@ class CatalogTransportTest(unittest.TestCase):
 
             raw = Mock(side_effect=lambda url, limit: files[url.rsplit("/", 1)[-1]])
             bundle = Mock(return_value=archive(files))
-            sources = MarketSources(SimpleNamespace(hub_root=root, public_key=public,
+            sources = MarketSources(SimpleNamespace(hub_root=root, public_key=public, security_state_dir=root / "security",
                                                     _key_fingerprint=public_key_der_sha256), raw, bundle)
+            sources.developer_mode.is_enabled = Mock(return_value=True)
             url = "https://raw.githubusercontent.com/example/sample/catalog/catalog.json"
             self.assertEqual(sources.inspect(url).fingerprint, fingerprint)
             bundle.assert_called_once_with("https://codeload.github.com/example/sample/zip/refs/heads/catalog",

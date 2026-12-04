@@ -5,6 +5,7 @@ import { PluginRequirements } from './PluginRequirements';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { ModalStackHost } from './ModalStack';
 import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
+import { MarketSourcesPanel, type SourceConfirmation } from './MarketSourcesPanel';
 
 interface PackagePreview {
   extension?: ExtensionMetadata;
@@ -32,7 +33,7 @@ interface Props {
   hostBusy: boolean;
 }
 
-export const ManualInstallDialog: React.FC<Props> = ({
+export const CustomInstallDialog: React.FC<Props> = ({
   hubUrl, buildHeaders, operations, observe, refresh, onAuthExpired, onClose, isPreview, hostBusy,
 }) => {
   const [preview, setPreview] = useState<PackagePreview | null>(null);
@@ -40,12 +41,14 @@ export const ManualInstallDialog: React.FC<Props> = ({
   const [operationId, setOperationId] = useState<string | null>(null);
   const [installed, setInstalled] = useState(false);
   const [error, setError] = useState('');
+  const [sourceAction, setSourceAction] = useState('');
+  const [sourceConfirmation, setSourceConfirmation] = useState<SourceConfirmation | null>(null);
   const unsignedOverwrite = preview?.signatureStatus === 'unsigned' && preview.installedSignatureStatus === 'unsigned';
   const operation = operations.find(op => op.operationId === operationId);
   const installing = Boolean(operationId && (!operation || isOperationActive(operation)));
   const complete = installed || operation?.operationStatus === 'succeeded';
   const operationFailed = Boolean(operation && !isOperationActive(operation) && !complete);
-  const busy = Boolean(pending) || installing;
+  const busy = Boolean(pending) || installing || Boolean(sourceAction);
 
   const request = useCallback(async (path: string, payload?: object, signal?: AbortSignal) => {
     const file = payload instanceof File;
@@ -71,8 +74,8 @@ export const ManualInstallDialog: React.FC<Props> = ({
   }, [hubUrl, buildHeaders, observe, onAuthExpired]);
   const mode = useInstallDeveloperMode(request, isPreview);
 
-  const developerPackages = mode.status?.state === 'ENABLED';
-  const pickerTypes = /Android/i.test(navigator.userAgent) ? 'application/*' : developerPackages ? '.mihub,.zip' : '.mihub';
+  const developerEnabled = mode.status?.state === 'ENABLED';
+  const pickerTypes = /Android/i.test(navigator.userAgent) ? 'application/*' : developerEnabled ? '.mihub,.zip' : '.mihub';
 
   async function upload(file: File) {
     setError('');
@@ -115,6 +118,11 @@ export const ManualInstallDialog: React.FC<Props> = ({
 
   async function close() {
     if (busy) return;
+    if (sourceConfirmation) {
+      setSourceConfirmation(null);
+      sourceConfirmation.trigger.focus();
+      return;
+    }
     if (preview && !operationId && !complete) {
       setPending('discard');
       try {
@@ -130,7 +138,7 @@ export const ManualInstallDialog: React.FC<Props> = ({
   }
 
   const step = preview ? 'installer' : 'upload';
-  const stack = [{ id: step, title: preview ? '插件安装器' : '手动安装', triggerElementId: 'hubMoreMenuBtn', payload: step }];
+  const stack = [{ id: step, title: preview ? '插件安装器' : '自定义安装', triggerElementId: 'hubMoreMenuBtn', payload: step }];
   if (mode.action) stack.push({
     id: 'developer-mode', title: mode.action === 'request' ? '开启开发者模式' : '关闭开发者模式',
     triggerElementId: 'install-developer-mode-switch', payload: 'developer-mode',
@@ -175,15 +183,35 @@ export const ManualInstallDialog: React.FC<Props> = ({
                 </p>}
               </div>
             </div>
-          ) : (
-            <>
-              <p>选择 .mihub 插件包{developerPackages ? '或相同包格式的 .zip 文件' : ''}，核对发布者签名和版本后确认安装。</p>
+          ) : <>
+            <section aria-label="开发者模式" className="hg-custom-install-section">
               <DeveloperModeControl mode={mode} disabled={busy} isPreview={isPreview} />
-            </>
-          )}
-          {pending === 'upload' && <p role="status">正在上传并校验安装包…</p>}
+            </section>
+            <section aria-labelledby="hg-manual-install-title" className="hg-custom-install-section">
+              <h3 id="hg-manual-install-title">手动安装</h3>
+              <p>选择 .mihub 插件包{developerEnabled ? '或相同包格式的 .zip 文件' : ''}，核对发布者签名和版本后确认安装。</p>
+              <label className="hg-btn hg-btn-primary hg-package-picker" aria-disabled={busy || isPreview}>
+                {pending === 'upload' && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
+                {pending === 'upload' ? '正在校验' : '选择插件包'}
+                <input type="file" aria-label="选择插件包" disabled={busy || isPreview}
+                  accept={pickerTypes}
+                  onChange={event => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = '';
+                    if (file) void upload(file);
+                  }} />
+              </label>
+              {pending === 'upload' && <p role="status">正在上传并校验安装包…</p>}
+              {error && <p className="hg-install-error" role="alert">{error}</p>}
+            </section>
+            <MarketSourcesPanel hubUrl={hubUrl} buildHeaders={buildHeaders}
+              onAuthExpired={onAuthExpired} refresh={refresh} isPreview={isPreview}
+              developerEnabled={developerEnabled} refreshMode={mode.refresh}
+              confirmation={sourceConfirmation} setConfirmation={setSourceConfirmation}
+              disabled={busy || mode.busy} action={sourceAction} setAction={setSourceAction} />
+          </>}
           {complete && <p role="status">已安装「{preview?.name}」。</p>}
-          {(error || operationFailed) && <p className="hg-install-error" role="alert">{error || operation?.error || '插件安装未完成'}</p>}
+          {preview && (error || operationFailed) && <p className="hg-install-error" role="alert">{error || operation?.error || '插件安装未完成'}</p>}
         </div>
       )}
       renderFooter={({ entry }) => entry.id === 'developer-mode' ? (
@@ -197,9 +225,9 @@ export const ManualInstallDialog: React.FC<Props> = ({
         <>
           {!complete && !operationFailed && (
             <button type="button" className="hg-btn hg-btn-glass" disabled={busy}
-              onClick={() => void close()}>取消</button>
+              onClick={() => void close()}>{preview ? '取消' : '关闭'}</button>
           )}
-          {preview ? (
+          {preview && (
             <button type="button" className={`hg-btn ${unsignedOverwrite && !complete ? 'hg-btn-danger' : 'hg-btn-primary'}`}
               disabled={busy || (!complete && !operationFailed && (isPreview || hostBusy))}
               onClick={() => complete || operationFailed ? void close() : void install()}>
@@ -207,18 +235,6 @@ export const ManualInstallDialog: React.FC<Props> = ({
               {complete ? '完成' : operationFailed ? '关闭' : installing || pending === 'install' ? '正在安装'
                 : unsignedOverwrite ? '仍然安装' : '安装'}
             </button>
-          ) : (
-            <label className="hg-btn hg-btn-primary hg-package-picker" aria-disabled={busy || isPreview}>
-              {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
-              {pending === 'upload' ? '正在校验' : '选择插件包'}
-              <input type="file" aria-label="选择插件包" disabled={busy || isPreview}
-                accept={pickerTypes}
-                onChange={event => {
-                  const file = event.currentTarget.files?.[0];
-                  event.currentTarget.value = '';
-                  if (file) void upload(file);
-                }} />
-            </label>
           )}
         </>
       )}
