@@ -37,9 +37,15 @@ export function useInstallDeveloperMode(request: Request, isPreview: boolean) {
     try {
       const result = await request('developer-mode', undefined, signal);
       if (!result.developerMode) throw new Error('无法读取开发者模式状态。');
-      if (!signal?.aborted) setStatus(result.developerMode);
+      if (signal?.aborted) return null;
+      setStatus(result.developerMode);
+      return result.developerMode.state;
     } catch (err) {
-      if (!signal?.aborted) setError(err instanceof Error ? err.message : '读取授权状态失败');
+      if (!signal?.aborted) {
+        setStatus(null);
+        setError(err instanceof Error ? err.message : '读取授权状态失败');
+      }
+      return null;
     } finally {
       if (!signal?.aborted) setBusy(false);
     }
@@ -161,9 +167,9 @@ export function DeveloperModeControl({ mode, disabled, isPreview }: { mode: Mode
         <span className="hg-ups-switch-copy">
           <span className="hg-ups-switch-title">开发者模式</span>
           <span className="hg-ups-switch-note">
-            {isPreview ? '连接 NAS 后可申请开启。' : enabled ? '已开启，可安装第三方签名包和未签名包。'
+            {isPreview ? '连接 NAS 后可申请开启。' : enabled ? '已开启，可手动安装第三方插件，也可添加或启用软件源。'
               : state === 'PENDING' ? '等待 NAS 机主通过 root SSH 授权。'
-              : state === 'DISABLED' ? '已关闭，仅接受本仓库签名的插件包。'
+              : state === 'DISABLED' ? '已关闭，手动安装仅接受本仓库签名的插件包。'
               : mode.busy ? '正在读取授权状态…' : '授权状态暂不可用。'}
           </span>
         </span>
@@ -215,7 +221,7 @@ export function DeveloperModeWarning({ mode }: { mode: Mode }) {
         <HyperGlassCheckbox id="install-developer-mode-ack" checked={mode.checked}
           disabled={mode.busy || !mode.ready || mode.expired} onChange={value => void mode.acknowledge(value)}
           label="我已了解安装第三方及未签名插件的风险，并愿意承担后果。" />
-      </> : <p>关闭后，手动安装将只接受本仓库签名的插件包。已安装的插件可以继续使用。</p>}
+      </> : <p>关闭后，手动安装仅接受本仓库签名的插件包。已安装的插件和已启用的软件源可以继续使用。添加软件源或重新启用已停用的源，需要再次开启开发者模式。</p>}
       {(mode.error || mode.expired) && <p role="alert" className="hg-install-error">
         {mode.error || '本次确认已过期，请关闭弹窗后重试。'}
       </p>}

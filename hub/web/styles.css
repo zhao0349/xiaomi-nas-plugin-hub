@@ -5200,6 +5200,10 @@ html {
 .hg-install-confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .hg-install-confirm-actions .hg-btn { min-height: 32px; font-size: 13px; }
 .hg-manual-install-body { display: grid; gap: 12px; }
+.hg-custom-install-section { display: grid; gap: 8px; min-width: 0; }
+.hg-custom-install-section + .hg-custom-install-section { border-top: 1px solid var(--border-hairline); padding-top: 16px; }
+.hg-custom-install-section h3 { margin: 0; color: var(--text-primary); font-size: 15px; }
+.hg-custom-install-section .hg-package-picker { justify-self: start; }
 .hg-install-package { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 12px; }
 .hg-install-package h3 { margin: 0 0 4px; font-size: 18px; }
 .hg-manual-install-body p { margin: 0; line-height: 1.6; }
@@ -5254,7 +5258,9 @@ html {
 .hg-source-item { border-bottom: 1px solid var(--border-soft, #8885); padding-bottom: 1rem; }
 .hg-source-item small, .hg-source-item code, .hg-source-issue { overflow-wrap: anywhere; }
 .hg-source-item small { line-height: 1.5; }
-.hg-source-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+.hg-source-actions { position: relative; display: flex; flex-wrap: wrap; gap: .45rem; }
+.hg-source-actions[hidden] { display: none; }
+.hg-source-confirm { left: 0; right: auto; width: min(18rem, 100%); }
 .hg-sources form input { width: 100%; padding: .6rem; box-sizing: border-box; color: inherit; background: transparent; border: 1px solid var(--border-soft, #8888); border-radius: .55rem; }
 .hg-sources .hg-btn { justify-self: start; }
 .hg-source-issue { font-size: .82rem; }
