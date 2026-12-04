@@ -263,10 +263,10 @@ test('partitionOfficialApps hides uninstalled optional apps and separates health
   assert.equal(formatOfficialAppStatus(''), '状态未知');
 });
 
-test('PluginCard renders pinned indicator as pin SVG below plugin icon instead of kicker pill', () => {
-  const pinnedHtml = renderToStaticMarkup(
+function renderCard(pkg: CatalogPackage) {
+  return renderToStaticMarkup(
     React.createElement(PluginCard, {
-      pkg: { ...samplePackages[0], nativeProjected: true, nativeProjectionAvailable: true },
+      pkg,
       iconUrl: './catalog/icons/devicemanager.png',
       busyAction: null,
       onInstallOrUpdate: () => undefined,
@@ -275,12 +275,33 @@ test('PluginCard renders pinned indicator as pin SVG below plugin icon instead o
       onToggleProjection: () => undefined,
       onOpenInfo: () => undefined,
       onOpenPlugin: () => undefined,
+      onShowSignature: () => undefined,
     }),
   );
+}
+
+test('PluginCard renders pinned indicator as pin SVG below plugin icon instead of kicker pill', () => {
+  const pinnedHtml = renderCard({ ...samplePackages[0], nativeProjected: true, nativeProjectionAvailable: true });
   assert.match(
     pinnedHtml,
     /<div class="hg-plugin-icon-col">[\s\S]*data-testid="hg-pinned-badge-devicemanager"[\s\S]*<svg[\s\S]*<\/div><div class="hg-plugin-head-meta">/,
   );
   assert.ok(!pinnedHtml.includes('原生入口已固定'));
   assert.ok(!/<div class="hg-plugin-kicker">[\s\S]*hg-pinned-badge-devicemanager/.test(pinnedHtml));
+});
+
+test('installed signature shields use the recorded signer and the corresponding publisher notice', () => {
+  for (const [signatureStatus, notice] of [
+    ['official', '已验签·来自原作者一方分发'],
+    ['thirdParty', '三方签名·来自其他作者，原作者不对其做任何担保'],
+    ['unsigned', '无签名·无法验证其来源与完整性，仅建议临时测试使用'],
+  ] as const) {
+    const card = renderCard({ ...samplePackages[0], signatureStatus, nativeProjected: true });
+    assert.ok(card.includes(`data-signature="${signatureStatus}"`));
+    assert.ok(card.includes(`title="${notice}"`));
+    assert.ok(card.includes(`aria-label="${notice}"`));
+  }
+  for (const pkg of [samplePackages[0], samplePackages[3], samplePackages[4]]) {
+    assert.ok(!renderCard(pkg).includes('data-signature='));
+  }
 });

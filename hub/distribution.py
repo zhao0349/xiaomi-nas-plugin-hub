@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from .installer import HubError, HubInstaller
-from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, compare_semver, load_verified_catalog, validate_manifest
+from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, load_verified_catalog, validate_manifest
 from .security import SecurityBoundaryError, ensure_private_dir
-from .signing import SignatureError, verify_detached
+from .signing import MAX_BUNDLE_BYTES, SignatureError, validated_bundle_entries
 from .updater import _asset_url, _open_url
 
 
@@ -59,23 +59,42 @@ def _read_asset(url: str, limit: int) -> bytes:
     return data
 
 
-def _unpack_envelope(path: Path, directory: Path) -> tuple[Path, Path]:
-    bundle, signature = directory / "package.zip", directory / "package.sig"
+@dataclass(frozen=True)
+class PackageFiles:
+    bundle: Path
+    signature: Path | None
+    signer_key: Path | None
+
+
+@dataclass
+class PackagePreview:
+    owner: str
+    files: PackageFiles
+    plugin_id: str
+    timer: threading.Timer
+    unsigned_overwrite_version: str | None
+
+
+def _unpack_envelope(path: Path, directory: Path) -> PackageFiles:
+    limits = {"package.zip": MAX_BUNDLE_BYTES, "package.sig": 16384, "signer.pem": 16384}
     try:
         with zipfile.ZipFile(path) as envelope:
-            if sorted(envelope.namelist()) != ["package.sig", "package.zip"]:
+            names = sorted(envelope.namelist())
+            if names not in (["package.zip"], ["package.sig", "package.zip"],
+                             ["package.sig", "package.zip", "signer.pem"]):
                 raise ValueError("Invalid package contents")
-            for dest, limit in ((bundle, MAX_PACKAGE_BYTES), (signature, 16384)):
-                member = envelope.getinfo(dest.name)
-                if not 0 < member.file_size <= limit:
+            for name in names:
+                member = envelope.getinfo(name)
+                if not 0 < member.file_size <= limits[name]:
                     raise ValueError("Invalid member size")
-                with envelope.open(member) as source, dest.open("xb") as output:
+                with envelope.open(member) as source, (directory / name).open("xb") as output:
                     shutil.copyfileobj(source, output, CHUNK)
     except (ValueError, RuntimeError, EOFError, zipfile.BadZipFile, NotImplementedError) as exc:
-        raise HubError("插件包格式无效，请选择本市场发布的 .mihub 文件。",
+        raise HubError("插件包格式无效，请选择有效的 .mihub 文件。",
                        code="INVALID_PLUGIN_PACKAGE", status_code=400) from exc
     path.unlink()
-    return bundle, signature
+    return PackageFiles(directory / "package.zip", directory / "package.sig" if "package.sig" in names else None,
+                        directory / "signer.pem" if "signer.pem" in names else None)
 
 
 class PluginDistribution:
@@ -88,7 +107,7 @@ class PluginDistribution:
         self._next_check = 0.0
         self._icons: dict[str, tuple[str, bytes]] = {}
         self._lock = threading.Lock()
-        self._previews: dict[str, tuple[str, Path, str, threading.Timer]] = {}
+        self._previews: dict[str, PackagePreview] = {}
         self._downloads: dict[str, Download] = {}
         if server and self.work.exists():
             # Only the primary server owns this directory. Interrupted transfers cannot resume.
@@ -205,9 +224,10 @@ class PluginDistribution:
                         progress(operation_id, stage="installing", progress_mode="indeterminate",
                                  detail="正在校验签名并安装插件")
                 try:
-                    bundle, signature = _unpack_envelope(path, directory)
+                    files = _unpack_envelope(path, directory)
                     return self.installer.install_artifact(
-                        bundle, signature, package_id=package_id, clean_mode=clean_mode,
+                        files.bundle, files.signature, signer_key=files.signer_key,
+                        package_id=package_id, clean_mode=clean_mode,
                         expected_sha256=pkg["sha256"], expected_version=pkg["version"],
                     )
                 except OSError as exc:
@@ -223,7 +243,7 @@ class PluginDistribution:
                     transfer.connection.close()
                 transfer.finished.set()
 
-    def preview(self, stream: BinaryIO, length: int, owner: str) -> dict[str, Any]:
+    def preview(self, stream: BinaryIO, length: int, owner: str, *, developer_mode: bool = False) -> dict[str, Any]:
         if not 0 < length <= MAX_PACKAGE_BYTES:
             raise HubError("请选择 256 MiB 以内的插件包。", code="INVALID_PLUGIN_PACKAGE", status_code=413)
         ensure_private_dir(self.work)
@@ -238,29 +258,42 @@ class PluginDistribution:
                         raise HubError("插件包上传不完整。", code="INVALID_PLUGIN_PACKAGE", status_code=400)
                     output.write(chunk)
                     remaining -= len(chunk)
-            bundle, signature = _unpack_envelope(path, directory)
+            files = _unpack_envelope(path, directory)
+            signature_status, fingerprint = self.installer.verify_package_signer(
+                files.bundle, files.signature, files.signer_key, developer_mode=developer_mode,
+            )
             try:
-                verify_detached(bundle, signature, self.installer.public_key)
-                with zipfile.ZipFile(bundle) as package:
+                with zipfile.ZipFile(files.bundle) as package:
+                    validated_bundle_entries(package)
+                    if (package.getinfo("manifest.json").file_size > 1024 * 1024
+                            or package.getinfo("icon").file_size > 2 * 1024 * 1024):
+                        raise ValueError("Preview metadata exceeds size limit")
                     manifest = validate_manifest(json.loads(package.read("manifest.json")))
                     icon = base64.b64encode(package.read("icon")).decode("ascii")
-            except (KeyError, ValueError, zipfile.BadZipFile, SignatureError) as exc:
-                raise HubError("验签或包内容校验失败。仅支持本市场签发的插件包。",
+                    description = manifest.get("summary") or manifest["registry"].get("frontend", {}).get("desc", "")
+                    if not isinstance(description, str):
+                        raise ValueError("Invalid plugin description")
+            except (KeyError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError) as exc:
+                raise HubError("插件包内容校验失败，请检查清单和图标。",
                                code="INVALID_PLUGIN_PACKAGE", status_code=400) from exc
             pid, version = manifest["id"], manifest["version"]
-            installed = self.installer.installed().get(pid)
-            if installed and compare_semver(version, installed) < 0:
-                raise HubError(f"已安装 {installed}，请先卸载当前版本再安装 {version}。",
-                               code="PLUGIN_DOWNGRADE", status_code=409)
+            state = self.installer.check_install_identity(manifest, fingerprint)
+            installed_status = self.installer.installed_signer(state)[0] if state else None
+            installed_version = state["manifest"]["version"] if state else None
             token = secrets.token_urlsafe(24)
             timer = threading.Timer(PREVIEW_LIFETIME, self.discard, args=(token, owner))
             timer.daemon = True
             with self._lock:
-                self._previews[token] = (owner, directory, pid, timer)
+                self._previews[token] = PackagePreview(
+                    owner, files, pid, timer, installed_version if signature_status == installed_status == "unsigned" else None,
+                )
                 timer.start()
             return {"token": token, "id": pid, "name": manifest["name"], "version": version,
-                    "installedVersion": installed, "iconUrl": "data:image/png;base64," + icon,
-                    "description": manifest.get("summary") or manifest["registry"].get("frontend", {}).get("desc", "")}
+                    "installedVersion": installed_version,
+                    "signatureStatus": signature_status, "signerFingerprint": fingerprint,
+                    "installedSignatureStatus": installed_status,
+                    "iconUrl": "data:image/png;base64," + icon,
+                    "description": description}
         except OSError as exc:
             shutil.rmtree(directory)
             raise HubError("未能保存上传的插件包，请检查可用空间并重试。",
@@ -269,29 +302,35 @@ class PluginDistribution:
             shutil.rmtree(directory)
             raise
 
-    def _preview_record(self, token: str, owner: str, *, take: bool = False):
+    def _preview_record(self, token: str, owner: str, *, take: bool = False) -> PackagePreview:
         with self._lock:
             record = self._previews.get(token)
-            if not record or record[0] != owner:
+            if not record or record.owner != owner:
                 raise HubError("安装预览已过期，请重新选择插件包。", code="PREVIEW_EXPIRED", status_code=404)
             if take:
                 del self._previews[token]
-                record[3].cancel()
+                record.timer.cancel()
             return record
 
     def preview_id(self, token: str, owner: str) -> str:
-        return self._preview_record(token, owner)[2]
+        return self._preview_record(token, owner).plugin_id
 
     def discard(self, token: str, owner: str) -> None:
         try:
-            _, directory, _, _ = self._preview_record(token, owner, take=True)
+            record = self._preview_record(token, owner, take=True)
         except HubError:
             return
-        shutil.rmtree(directory)
+        shutil.rmtree(record.files.bundle.parent)
 
-    def install_preview(self, token: str, owner: str) -> dict[str, Any]:
-        _, directory, pid, _ = self._preview_record(token, owner, take=True)
+    def install_preview(self, token: str, owner: str, *, developer_mode: bool = False,
+                        confirm_unsigned_overwrite: bool = False) -> dict[str, Any]:
+        record = self._preview_record(token, owner, take=True)
+        files = record.files
         try:
-            return self.installer.install_artifact(directory / "package.zip", directory / "package.sig", package_id=pid)
+            return self.installer.install_artifact(
+                files.bundle, files.signature, signer_key=files.signer_key,
+                package_id=record.plugin_id, developer_mode=developer_mode,
+                confirmed_unsigned_version=record.unsigned_overwrite_version if confirm_unsigned_overwrite else None,
+            )
         finally:
-            shutil.rmtree(directory)
+            shutil.rmtree(files.bundle.parent)

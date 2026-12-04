@@ -960,7 +960,7 @@ const HubStoreScreen: React.FC = () => {
           channel: pkg.channel,
           installedAt: pkg.installedAt ?? null,
           installSource: pkg.status === 'external' ? '外部渠道安装（只读）' : '预览模式（未部署至 NAS）',
-          signatureVerified: pkg.status !== 'external',
+          signatureVerified: false,
           port: pkg.port,
           service: null,
           serviceStatus: 'preview',
@@ -1572,6 +1572,7 @@ const HubStoreScreen: React.FC = () => {
                         onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
                         onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
                         onOpenPlugin={(target) => void handleOpenPlugin(target)}
+                        onShowSignature={showToast}
                       />
                     );
                   })}
@@ -1731,10 +1732,11 @@ const HubStoreScreen: React.FC = () => {
                     </strong>
                   </div>
                   <div className="hg-plugin-info-row">
-                    <span>当前版本 / 仓库版本</span>
-                    <strong className="tabular-nums">
-                      {info.installedVersion || '未安装'} / {info.version}
-                    </strong>
+                    {info.marketPackageAvailable === false ? (
+                      <><span>当前版本</span><strong className="tabular-nums">{info.installedVersion}</strong></>
+                    ) : (
+                      <><span>当前版本 / 仓库版本</span><strong className="tabular-nums">{info.installedVersion || '未安装'} / {info.version}</strong></>
+                    )}
                   </div>
                   <div className="hg-plugin-info-row">
                     <span>安装时间</span>
@@ -1744,6 +1746,12 @@ const HubStoreScreen: React.FC = () => {
                     <span>安装来源</span>
                     <strong>{info.installSource}</strong>
                   </div>
+                  {info.signerFingerprint && (
+                    <div className="hg-plugin-info-row">
+                      <span>签名公钥指纹（SHA-256）</span>
+                      <code className="hg-info-code">{info.signerFingerprint}</code>
+                    </div>
+                  )}
                   <div className="hg-plugin-info-row">
                     <span>运行状态 / 端口</span>
                     <strong className="tabular-nums">

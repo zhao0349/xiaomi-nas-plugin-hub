@@ -154,6 +154,11 @@ def validate_manifest(data: Any) -> dict[str, Any]:
         raise SignatureError("Invalid manifest summary")
     if not isinstance(data["registry"], dict):
         raise SignatureError("Invalid manifest registry object")
+    for field in ("info", "frontend"):
+        if field in data["registry"] and not isinstance(data["registry"][field], dict):
+            raise SignatureError(f"Invalid manifest registry.{field} object")
+    if not isinstance(data["registry"].get("frontend", {}).get("desc", ""), str):
+        raise SignatureError("Invalid manifest registry.frontend.desc")
     return data
 
 

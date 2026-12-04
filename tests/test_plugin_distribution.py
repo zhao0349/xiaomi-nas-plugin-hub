@@ -9,15 +9,18 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from hub.developer_mode import DeveloperModeStore, main as approve_developer_mode
 from hub.distribution import RAW_CATALOG
 from hub.installer import HubInstaller
 from hub.server import HubWebServer
+from hub.signing import ensure_signing_key, sign_detached
 from hub.updater import _asset_url
-from tests._helpers import full_catalog_fixture, json_request, start_test_server
+from tests._helpers import FakeClock, build_sample_catalog, full_catalog_fixture, json_request, start_test_server
 
 
 class MarketInstallTest(unittest.TestCase):
@@ -75,6 +78,33 @@ class MarketInstallTest(unittest.TestCase):
         _, auth, _ = json_request(urllib.request.urlopen, self.base + "/api/auth/login",
                                   {"userId": "u10001", "password": "distribution-test-password"})
         self.headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+
+    def test_developer_mode_http_and_root_approval(self):
+        clock = FakeClock()
+        self.server.developer_mode.monotonic_clock = clock
+        base = "developer-mode"
+        self.assertEqual(self.api(base)[1]["developerMode"]["state"], "DISABLED")
+        _, init = self.api(base + "/request/init", {})
+        proof = {k: init["challenge"][k] for k in ("challengeId", "nonce", "issuedAtMs")}
+        self.assertEqual(self.api(base + "/request", proof)[1]["errorCode"], "DEVELOPER_MODE_CONFIRMATION_REQUIRED")
+        self.assertEqual(self.api(base + "/request/confirm", {**proof, "confirmed": True})[0], 200)
+        self.assertEqual(self.api(base + "/request", proof)[1]["errorCode"], "DEVELOPER_MODE_COUNTDOWN_NOT_ELAPSED")
+        clock.advance(3)
+        pending = self.api(base + "/request", proof)[1]["developerMode"]
+        self.assertEqual(pending["state"], "PENDING")
+        code = pending["pendingCode"]
+        self.assertIn(f"hub.developer_mode approve --code {code}", pending["sshApproveCommand"])
+        self.assertEqual(self.api(base + "/approve", {"code": code})[0], 404)
+        for uid, supplied_code, expected in ((1000, code, 1), (0, "WRONGCODE", 1), (0, code, 0)):
+            terminal = DeveloperModeStore(self.installer.security_state_dir, euid_getter=lambda: uid)
+            with patch("hub.developer_mode.DeveloperModeStore", return_value=terminal), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(approve_developer_mode(["approve", "--code", supplied_code]), expected)
+            self.assertEqual(self.api(base)[1]["developerMode"]["enabled"], expected == 0)
+        _, revoke = self.api(base + "/revoke/init", {})
+        clock.advance(revoke["challenge"]["minDelaySec"])
+        proof = {k: revoke["challenge"][k] for k in ("challengeId", "nonce", "issuedAtMs")}
+        self.assertEqual(self.api(base + "/revoke", proof)[1]["developerMode"]["state"], "DISABLED")
 
     def api(self, path, body=None):
         status, response, _ = json_request(urllib.request.urlopen, self.base + "/api/" + path, body, headers=self.headers)
@@ -144,7 +174,12 @@ class MarketInstallTest(unittest.TestCase):
         token = {"token": preview["token"]}
         self.assertEqual(self.api("install/discard", token)[0], 200)
         self.assertEqual(self.api("install/manual", token)[0], 404)
+        # The owner may explicitly trust a private market on a release with a different embedded author.
+        publisher = patch("hub.deploy.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", "0" * 64)
+        publisher.start()
+        self.addCleanup(publisher.stop)
         _, response = self.upload(self.asset)
+        self.assertEqual(response["preview"]["signatureStatus"], "thirdParty")
         orig_install = self.installer.install_artifact
         entered, finish = threading.Event(), threading.Event()
 
@@ -164,3 +199,127 @@ class MarketInstallTest(unittest.TestCase):
             self.wait_for(op["operationId"], lambda view: view["operationStatus"] == "succeeded")
         self.assertEqual(self.downloads, 0)
         self.assertEqual(list(self.server.distribution.work.iterdir()), [])
+        _, detail = self.api("plugin/info?id=" + self.pkg["id"])
+        self.assertEqual((detail["plugin"]["signatureStatus"], detail["plugin"]["marketPackageAvailable"]),
+                         ("thirdParty", True))
+
+    def developer_package(self, signer=None, version="9.0.0", plugin_id=None):
+        work = self.installer.root
+        bundle, signature = work / "test-bundle.zip", work / "test-bundle.sig"
+        with zipfile.ZipFile(io.BytesIO(self.asset)) as release:
+            original = release.read("package.zip")
+        with zipfile.ZipFile(io.BytesIO(original)) as source, zipfile.ZipFile(bundle, "w") as target:
+            for info in source.infolist():
+                contents = source.read(info)
+                if info.filename == "manifest.json":
+                    manifest = json.loads(contents)
+                    manifest.update(name="Modified device manager", version=version)
+                    if plugin_id:
+                        manifest["id"] = plugin_id
+                    contents = json.dumps(manifest).encode()
+                target.writestr(info, contents)
+        envelope = io.BytesIO()
+        with zipfile.ZipFile(envelope, "w") as package:
+            package.write(bundle, "package.zip")
+            if signer:
+                private, public = work / (signer + ".key"), work / (signer + ".pem")
+                ensure_signing_key(private, public, create=True)
+                sign_detached(bundle, private, signature)
+                package.write(signature, "package.sig")
+                package.write(public, "signer.pem")
+        return envelope.getvalue()
+
+    def preview_package(self, asset):
+        status, result = self.upload(asset)
+        self.assertEqual(status, 200, result)
+        return result["preview"]
+
+    def confirm_package(self, preview, **options):
+        return self.api("install/manual", {"token": preview["token"], **options})
+
+    def test_developer_signed_updates_and_replacement_after_uninstall(self):
+        third = self.developer_package("author-a")
+        self.assertEqual(self.upload(third)[1]["errorCode"], "DEVELOPER_MODE_REQUIRED")
+        official = self.preview_package(self.asset)
+        self.assertEqual(official["signatureStatus"], "official")
+        self.assertEqual(self.confirm_package(official)[0], 200)
+        # Old Hub versions only accepted the pinned release key and did not record a signer.
+        state_file = self.installer.state_dir / (official["id"] + ".json")
+        state = json.loads(state_file.read_bytes())
+        for key in ("signatureStatus", "signerFingerprint"):
+            del state[key]
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        with patch.object(self.server.developer_mode, "is_enabled", return_value=True) as mode:
+            same = self.preview_package(self.asset)
+            self.assertEqual(same["installedSignatureStatus"], "official")
+            self.assertEqual(self.confirm_package(same)[0], 200)
+            self.assertEqual(self.upload(third)[1]["errorCode"], "PLUGIN_SIGNER_MISMATCH")
+            self.assertEqual(self.upload(self.developer_package())[1]["errorCode"], "PLUGIN_SIGNER_MISMATCH")
+            conflicting = self.preview_package(self.developer_package("author-a", plugin_id="different-id"))
+            self.assertEqual(self.confirm_package(conflicting)[1]["errorCode"], "PLUGIN_RESOURCE_CONFLICT")
+            self.assertEqual(self.api("uninstall", {"id": official["id"]})[0], 200)
+            preview = self.preview_package(third)
+            self.assertEqual(preview["signatureStatus"], "thirdParty")
+            self.assertNotEqual(preview["signerFingerprint"], official["signerFingerprint"])
+            mode.return_value = False
+            self.assertEqual(self.confirm_package(preview)[1]["errorCode"], "DEVELOPER_MODE_REQUIRED")
+            mode.return_value = True
+            self.assertEqual(self.confirm_package(self.preview_package(third))[0], 200)
+            upgrade = self.preview_package(self.developer_package("author-a", version="9.0.1"))
+            self.assertEqual(upgrade["signerFingerprint"], preview["signerFingerprint"])
+            self.assertEqual(self.confirm_package(upgrade)[0], 200)
+            self.assertEqual(self.upload(self.developer_package("author-b"))[1]["errorCode"], "PLUGIN_SIGNER_MISMATCH")
+            self.assertEqual(self.api("install", {"id": preview["id"]})[1]["errorCode"], "PLUGIN_SIGNER_MISMATCH")
+            self.assertEqual(self.installer.installed()[preview["id"]], "9.0.1")
+            _, details = self.api("plugin/info?id=" + preview["id"])
+            self.assertEqual(details["plugin"]["name"], "Modified device manager")
+            self.assertEqual(details["plugin"]["signerFingerprint"], preview["signerFingerprint"])
+
+    def test_install_and_remove_a_plugin_outside_the_market(self):
+        catalog, key, fingerprint = build_sample_catalog(self.installer.root / "third-party", plugin_id="sample-app")
+        package = json.loads((catalog / "catalog.json").read_bytes())["packages"][0]
+        envelope = io.BytesIO()
+        with zipfile.ZipFile(envelope, "w") as archive:
+            archive.write(catalog / package["bundle"], "package.zip")
+            archive.write(catalog / package["signature"], "package.sig")
+            archive.write(key, "signer.pem")
+        with patch.object(self.server.developer_mode, "is_enabled", return_value=True):
+            preview = self.preview_package(envelope.getvalue())
+            self.assertEqual(self.confirm_package(preview)[0], 200)
+        _, market = self.api("catalog")
+        card = next(row for row in market["catalog"]["packages"] if row["id"] == "sample-app")
+        self.assertEqual((card["status"], card["signatureStatus"]), ("installed", "thirdParty"))
+        _, details = self.api("plugin/info?id=sample-app")
+        self.assertEqual(details["plugin"]["signerFingerprint"], fingerprint)
+        icon = urllib.request.Request(self.base + "/catalog/" + card["icon"], headers=self.headers)
+        with urllib.request.urlopen(icon) as response:
+            self.assertEqual(response.read(), (catalog / package["icon"]).read_bytes())
+        self.assertEqual(self.api("uninstall", {"id": "sample-app"})[0], 200)
+        self.assertEqual(self.api("plugin/info?id=sample-app")[0], 404)
+
+    def test_unsigned_install_and_explicit_confirmation_for_overwrite(self):
+        unsigned = self.developer_package()
+        self.assertEqual(self.upload(unsigned)[1]["errorCode"], "DEVELOPER_MODE_REQUIRED")
+        with patch.object(self.server.developer_mode, "is_enabled", return_value=True):
+            invalid = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(unsigned)) as package, zipfile.ZipFile(invalid, "w") as target:
+                target.writestr("package.zip", package.read("package.zip"))
+                target.writestr("package.sig", b"invalid")
+            self.assertEqual(self.upload(invalid.getvalue())[1]["errorCode"], "INVALID_PLUGIN_PACKAGE")
+            first = self.preview_package(unsigned)
+            stale = self.preview_package(unsigned)
+            self.assertEqual((first["signatureStatus"], first["installedSignatureStatus"], first["signerFingerprint"]),
+                             ("unsigned", None, None))
+            self.assertEqual(self.confirm_package(first)[0], 200)
+            denied = self.confirm_package(stale, confirmUnsignedOverwrite=True)
+            self.assertEqual((denied[0], denied[1]["errorCode"]), (409, "UNSIGNED_OVERWRITE_CONFIRM_REQUIRED"))
+            reinstall = self.preview_package(unsigned)
+            self.assertEqual(reinstall["installedSignatureStatus"], "unsigned")
+            self.assertEqual(self.confirm_package(reinstall)[1]["errorCode"], "UNSIGNED_OVERWRITE_CONFIRM_REQUIRED")
+            self.assertEqual(self.confirm_package(self.preview_package(unsigned), confirmUnsignedOverwrite=True)[0], 200)
+            later = self.preview_package(self.developer_package(version="9.0.2"))
+            upgrade = self.preview_package(self.developer_package(version="9.0.1"))
+            self.assertEqual(self.confirm_package(upgrade, confirmUnsignedOverwrite=True)[0], 200)
+            self.assertEqual(self.confirm_package(later, confirmUnsignedOverwrite=True)[1]["errorCode"],
+                             "UNSIGNED_OVERWRITE_CONFIRM_REQUIRED")
+            self.assertEqual(self.upload(self.asset)[1]["errorCode"], "PLUGIN_SIGNER_MISMATCH")
