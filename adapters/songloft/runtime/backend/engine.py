@@ -1,0 +1,195 @@
+"""Run the packaged Songloft and its MIoT extension as the NAS data owner."""
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+RUNTIME = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RUNTIME / "_vendor"))
+from hub.security import (atomic_write_private_bytes, atomic_write_private_json, ensure_private_dir,
+                          read_private_json, read_regular_file_bytes, resolve_data_owner_identity)
+
+ENGINE_PORT = 18126
+MIOT_VERSION = "2026.12.4.1"
+
+
+def _call(port, method, path, *, token=None, data=None, content_type="application/json", timeout=10):
+    """Internal calls never use system proxies or follow redirects with credentials."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    headers = {"Content-Type": content_type}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        conn.request(method, "/api/v1/" + path, body=data, headers=headers)
+        response = conn.getresponse()
+        if response.status >= 300:
+            raise RuntimeError(f"Songloft 接口 {path} 返回 HTTP {response.status}")
+        return json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def _activate_miot(port, password, package):
+    session = _call(port, "POST", "auth/login", data=json.dumps({
+        "username": "admin", "password": password,
+    }).encode())
+    token = session["access_token"]
+    try:
+        plugins = _call(port, "GET", "jsplugins/", token=token)["plugins"]
+        plugin = next((row for row in plugins if row["entry_path"] == "miot"), None)
+        if plugin is None or plugin["version"] != MIOT_VERSION:
+            boundary = secrets.token_hex(16)
+            head = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                    'filename="miot.jsplugin.zip"\r\nContent-Type: application/zip\r\n\r\n')
+            body = head.encode() + package.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+            result = _call(port, "POST", "jsplugins/upload", token=token, data=body,
+                           content_type="multipart/form-data; boundary=" + boundary, timeout=40)
+            if result.get("success") != 1:
+                raise RuntimeError("Songloft 未能安装随包的小爱音箱组件")
+            plugin = result["results"][0]["plugin"]
+        if plugin["status"] != "active":
+            _call(port, "POST", f"jsplugins/{int(plugin['id'])}/enable", token=token, timeout=40)
+    finally:
+        _call(port, "POST", "auth/logout", token=token)
+
+
+class Engine:
+    def __init__(self):
+        self.state_dir = Path("/data/backup/plugins/songloft/state")
+        self.child_dir = Path("/run/xiaomi-songloft-engine-state")
+        self.base_url = f"http://127.0.0.1:{ENGINE_PORT}"
+        self.process = None
+        self.error = ""
+        self.lock = threading.RLock()
+        self.closed = threading.Event()
+        self.monitor = None
+        self.enabled = True
+
+    @property
+    def login_password(self):
+        with self.lock:
+            path = self.state_dir / "admin-password"
+            try:
+                password = read_regular_file_bytes(path, 128).decode("ascii").strip()
+            except FileNotFoundError:
+                password = secrets.token_urlsafe(32)
+                atomic_write_private_bytes(path, password.encode("ascii"))
+            if len(password) < 24:
+                raise RuntimeError("Songloft 的本机管理员凭据不完整")
+            return password
+
+    def _alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def state(self):
+        with self.lock:
+            return {"running": self._alive(), "enabled": self.enabled, "error": self.error, "port": ENGINE_PORT}
+
+    def restore(self):
+        """Start after service launch and retry while waiting for the owner's pool."""
+        with self.lock:
+            if self.monitor is None:
+                ensure_private_dir(self.state_dir)
+                self.enabled = read_private_json(self.state_dir / "enabled.json", True) is True
+                self.monitor = threading.Thread(target=self._supervise, name="songloft-engine", daemon=True)
+                self.monitor.start()
+
+    def _supervise(self):
+        while not self.closed.is_set():
+            with self.lock:
+                if self.enabled and not self._alive():
+                    try:
+                        self._launch()
+                    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
+                        self.error = str(exc)
+            self.closed.wait(10)
+
+    def start(self):
+        with self.lock:
+            self.enabled = True
+            atomic_write_private_json(self.state_dir / "enabled.json", True)
+            try:
+                self._launch()
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
+                self.error = str(exc)
+                raise
+            return self.state()
+
+    def stop(self):
+        with self.lock:
+            self.enabled = False
+            atomic_write_private_json(self.state_dir / "enabled.json", False)
+            self._stop_child()
+            self.error = ""
+            return self.state()
+
+    def close(self):
+        self.closed.set()
+        with self.lock:
+            self._stop_child()
+
+    def _stop_child(self):
+        child = self.process
+        self.process = None
+        if child is None:
+            return
+        child.stdin.close()  # Songloft's documented parent-watch also handles a dead parent.
+        try:
+            child.wait(timeout=17)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    def _launch(self):
+        if self._alive() or self.closed.is_set():
+            return
+        self._stop_child()
+        owner = os.environ["NAS_USER_ID"]
+        data_root = Path("/nas/pool0") / ("u" + owner.removeprefix("u")) / "data"
+        identity = resolve_data_owner_identity(data_root)
+        if not identity:
+            raise RuntimeError("等待 NAS 机主的数据池挂载")
+        physical = self.state_dir / "engine"
+        if not self.child_dir.is_dir() or not self.child_dir.samefile(physical):
+            raise RuntimeError("Songloft 引擎状态目录尚未挂载")
+        uid, gid, groups = identity
+        os.chown(physical, uid, gid, follow_symlinks=False)
+        # Never send our admin password to another service already using this port.
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", ENGINE_PORT))
+            except OSError as exc:
+                raise RuntimeError(f"Songloft 媒体端口 {ENGINE_PORT} 已被占用") from exc
+        password = self.login_password
+        env = {"HOME": str(self.child_dir), "PATH": "/usr/bin:/bin", "TZ": "Asia/Shanghai",
+               "GOMEMLIMIT": "320MiB", "ADMIN_USERNAME": "admin", "ADMIN_PASSWORD": password}
+        self.process = subprocess.Popen(
+            [str(RUNTIME / "bin/songloft"), "-port", str(ENGINE_PORT),
+             "-db", str(self.child_dir / "songloft.db"), "-parent-watch-stdin"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=self.child_dir, env=env, user=uid, group=gid, extra_groups=groups, umask=0o077,
+        )
+        try:
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise RuntimeError("Songloft 引擎启动后退出，请检查状态目录和媒体端口")
+                try:
+                    _call(ENGINE_PORT, "GET", "health", timeout=1)
+                    break
+                except (OSError, http.client.HTTPException):
+                    time.sleep(0.25)
+            else:
+                raise RuntimeError("等待 Songloft 启动超时")
+            _activate_miot(ENGINE_PORT, password, RUNTIME / "miot.jsplugin.zip")
+            self.error = ""
+        except Exception:
+            self._stop_child()
+            raise

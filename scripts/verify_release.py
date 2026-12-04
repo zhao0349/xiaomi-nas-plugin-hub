@@ -72,6 +72,9 @@ EXCLUDED_DIRS = {
     ".ruff_cache",
 }
 UPSTREAM_WSGIDAV_EXAMPLE = b"/Users/" + b"martin/prj/git/wsgidav/wsgidav/dir_browser/htdocs"
+# Adjacent Go string constants in the pinned ARM64 executable, including the
+# platform names "android", "harmony", "windows" and the MIME type "image/*".
+SONGLOFT_RODATA = b"File.bundle/Users/" + b"androidharmonywindowsshufflesl_pat_writtenimage/*Unknown"
 
 
 class VerificationError(RuntimeError):
@@ -332,6 +335,7 @@ def verify_release_catalog(
     repo_root: Path | None = REPO_ROOT,
     *,
     allow_missing_mibee_nvr: bool = False,
+    allow_missing_songloft: bool = False,
 ) -> dict[str, Any]:
     integrity = verify_catalog_integrity(catalog_dir)
     catalog_dir = integrity["catalog_dir"]
@@ -364,6 +368,9 @@ def verify_release_catalog(
                     issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
                 is_rclone = entry.filename.endswith("/bin/rclone")
                 entry_bytes = zf.read(entry)
+                if pkg_id == "songloft" and entry.filename == "runtime/bin/songloft":
+                    # The original executable is hash-verified after extraction below.
+                    entry_bytes = entry_bytes.replace(SONGLOFT_RODATA, b"<upstream-string-table>")
                 if not is_rclone and (
                     re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes) or b"/data/plugin/plugin-hub" in entry_bytes
                 ):
@@ -398,6 +405,17 @@ def verify_release_catalog(
                 for name in required:
                     if not (stage / name).is_file():
                         raise VerificationError(f"First-party runtime missing {name} in {pkg['bundle']}")
+            if pkg_id == "songloft":
+                for name in ("sdk_http.py", "backend/app.py", "backend/engine.py", "backend/songloft_api.py"):
+                    if not (stage / "runtime" / name).is_file():
+                        raise VerificationError(f"Songloft runtime missing {name}")
+                assets = json.loads((REPO_ROOT / "upstreams.lock.json").read_bytes())["releaseAssets"]
+                for name, component in (("bin/songloft", "songloft"), ("miot.jsplugin.zip", "songloftMiot")):
+                    file = stage / "runtime" / name
+                    if not file.exists() and allow_missing_songloft:
+                        continue
+                    if not file.is_file() or sha256_digest(file) != assets[component]["sha256"]:
+                        raise VerificationError(f"Missing or incorrect pinned Songloft component {name}")
             if pkg_id == "nvr":
                 spec = json.loads((REPO_ROOT / "adapters/nvr/spec.json").read_text(encoding="utf-8"))["mibeeNvrBinary"]
                 binary = stage / "runtime" / spec["path"]
@@ -447,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--catalog-dir", type=Path, help="Built catalog directory")
     mode.add_argument("--scan-source-only", action="store_true", help="Run only the repository privacy scan")
     parser.add_argument("--allow-missing-mibee-nvr", action="store_true", help="Accept an offline contract-test bundle without MiBee NVR")
+    parser.add_argument("--allow-missing-songloft", action="store_true", help="Accept an offline contract-test bundle without Songloft or MIoT")
     parser.add_argument(
         "--no-repo-scan",
         action="store_true",
@@ -465,6 +484,7 @@ def main(argv: list[str] | None = None) -> int:
                 catalog_dir=args.catalog_dir,
                 repo_root=None if args.no_repo_scan else REPO_ROOT,
                 allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
+                allow_missing_songloft=args.allow_missing_songloft,
             )
     except VerificationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)

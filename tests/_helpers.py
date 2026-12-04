@@ -37,7 +37,8 @@ def full_catalog_fixture() -> tuple[Path, Path, Path]:
     base = Path(temp.name)
     catalog = base / "catalog"
     signing_key = base / "keys" / "signing.pem"
-    build_catalog(catalog, signing_key, create_key=True, allow_missing_rclone=True, allow_missing_mibee_nvr=True)
+    build_catalog(catalog, signing_key, create_key=True, allow_missing_rclone=True,
+                  allow_missing_mibee_nvr=True, allow_missing_songloft=True)
     return catalog, catalog / "repository-public.pem", signing_key
 
 

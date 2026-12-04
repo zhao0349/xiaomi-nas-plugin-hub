@@ -1,0 +1,30 @@
+.sl-workbench { display: grid; gap: 16px; margin: 0 auto 36px; max-width: 840px; }
+.sl-toolbar, .sl-heading, .sl-row, .sl-login { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.sl-toolbar, .sl-heading { justify-content: space-between; }
+.sl-card { min-width: 0; display: grid; gap: 16px; padding: clamp(17px, 4vw, 28px); border-radius: 22px; background: var(--surface-glass-2); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-card); }
+.sl-card h2, .sl-card h3, .sl-card p { margin: 0; }
+.sl-card h2 { font-size: 20px; }
+.sl-card p { color: var(--text-secondary); font-size: 14px; line-height: 1.6; }
+.sl-row .hg-input { flex: 1 1 150px; min-width: 0; }
+.sl-row > .hg-btn, .sl-heading > .hg-btn { flex-shrink: 0; }
+.sl-form { display: grid; gap: 10px; }
+.sl-field { font-size: 14px; font-weight: 600; margin-top: 4px; }
+.sl-player { background: linear-gradient(135deg, rgba(255, 156, 118, .10), transparent 50%), var(--surface-glass-2); }
+.sl-now { display: flex; align-items: center; gap: 16px; overflow-wrap: anywhere; }
+.sl-now h3 { font-size: clamp(19px, 4vw, 26px); }
+.sl-disc { flex: 0 0 60px; height: 60px; display: grid; place-items: center; border-radius: 50%; background: repeating-radial-gradient(circle, transparent 0 6px, #ffffff16 6px 7px), linear-gradient(145deg,#452c4b,#332635 36%,#735568 50%,#392b3c 75%); }
+.sl-disc span { width: 19px; height: 19px; border-radius: 50%; background: radial-gradient(circle,#432d3f 0 2px,#ffc3a1 3px 100%); }
+.sl-badge { color: var(--text-secondary); background: var(--surface-recessed); border-radius: 20px; padding: 5px 10px; font-size: 13px; }
+.sl-tracks { margin: 0; padding: 0; list-style: none; }
+.sl-tracks li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border-hairline); }
+.sl-number { text-align: center; min-width: 2ch; color: var(--text-muted); font-variant-numeric: tabular-nums; font-size: 13px; }
+.sl-song { display: grid; gap: 3px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sl-song small { color: var(--text-secondary); }
+.sl-tracks .hg-btn { flex-shrink: 0; }
+.sl-pages { justify-content: center; font-size: 14px; }
+.sl-login > div { flex: 1 1 145px; }
+.sl-login .hg-btn { margin-top: 8px; }
+.sl-qr { width: min(190px, 100%); height: auto; background: white; border-radius: 4px; }
+.sl-path { min-width: 0; overflow-wrap: anywhere; }
+.sl-directory { width: 100%; padding: 12px 2px; text-align: left; font: inherit; color: var(--text-primary); cursor: pointer; border: 0; border-bottom: 1px solid var(--border-hairline); background: transparent; overflow-wrap: anywhere; }
+.sl-directory span { float: right; }

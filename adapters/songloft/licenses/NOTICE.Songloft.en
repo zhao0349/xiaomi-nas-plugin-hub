@@ -1,0 +1,197 @@
+Songloft
+Copyright 2026 Songloft Team
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+================================================================================
+THIRD-PARTY COMPONENTS
+================================================================================
+
+This product includes software derived from or depending on the following
+third-party components. Their original copyright notices and license terms
+are reproduced below or referenced by path.
+
+--------------------------------------------------------------------------------
+1. github.com/dhowden/tag  (vendored as pkg/tag)
+--------------------------------------------------------------------------------
+License: BSD 2-Clause
+Copyright 2015 David Howden
+Notice : Songloft forks this library and adds MP3 (ID3v2.3) and FLAC
+         (Vorbis Comment + PICTURE) writers, plus encoding-detection
+         improvements. See pkg/tag/LICENSE for full text.
+
+--------------------------------------------------------------------------------
+2. Go module dependencies
+--------------------------------------------------------------------------------
+The Go backend bundles the following libraries. Each is distributed under
+its own permissive license (MIT / BSD / Apache-2.0). See `go.sum` for the
+complete list of indirect dependencies and the source repository of each
+module for the full license text.
+
+  - github.com/Masterminds/squirrel        (MIT)
+  - github.com/go-chi/chi/v5               (MIT)
+  - github.com/go-chi/cors                 (MIT)
+  - github.com/golang-jwt/jwt/v5           (MIT)
+  - github.com/mattn/go-sqlite3            (MIT, Android x86_64 Bundle)
+  - github.com/pressly/goose/v3            (MIT)
+  - github.com/saintfish/chardet            (MIT / ICU; full notices below)
+  - github.com/swaggo/http-swagger         (MIT)
+  - github.com/swaggo/swag                 (MIT)
+  - golang.org/x/sync                      (BSD-3-Clause)
+  - modernc.org/sqlite                     (BSD-3-Clause)
+  - modernc.org/libc                       (BSD-3-Clause)
+  - modernc.org/quickjs                    (BSD-3-Clause)
+  - modernc.org/libquickjs                 (BSD-3-Clause)
+  - github.com/gorilla/websocket             (BSD-2-Clause)
+  - github.com/hanxi/tracely/sdk/go/tracely (MIT)
+
+--------------------------------------------------------------------------------
+3. QuickJS  (bundled as modernc.org/libquickjs via cgo-free port)
+--------------------------------------------------------------------------------
+License: MIT
+Copyright (c) 2017-2024 Fabrice Bellard
+Copyright (c) 2017-2024 Charlie Gordon
+
+--------------------------------------------------------------------------------
+4. SQLite
+--------------------------------------------------------------------------------
+SQLite is in the Public Domain. The Go port modernc.org/sqlite is
+distributed under BSD-3-Clause. The Android x86_64 Bundle driver
+github.com/mattn/go-sqlite3 is distributed under MIT.
+
+--------------------------------------------------------------------------------
+5. Flutter Client  (songloft-org/songloft-player-flutter, separate repository)
+--------------------------------------------------------------------------------
+The client embeds `just_audio_media_kit`, which in turn depends on
+libmpv / FFmpeg. libmpv is distributed under LGPL-2.1+ and FFmpeg is
+distributed under LGPL-2.1+ (with optional GPL components); the builds we
+bundle deliberately exclude GPL-only FFmpeg components. See the client
+repository's NOTICE for the per-component breakdown and for the
+source-availability obligations under LGPL section 4 / GPL section 6.
+
+--------------------------------------------------------------------------------
+6. JS Plugin Toolchain  (songloft-org/plugin-toolchain, separate repository)
+--------------------------------------------------------------------------------
+The plugin SDK and builder bundle a number of TypeScript / Node.js
+libraries under MIT / BSD / Apache-2.0. See that repository's
+package.json and LICENSE files for details.
+
+--------------------------------------------------------------------------------
+7. Embedded Fonts  (internal/jsplugin/assets/fonts/)
+--------------------------------------------------------------------------------
+The following Google fonts are embedded in the Go binary for JS plugin
+pages:
+
+  Roboto (weights 400, 500, 700)
+    License: Apache License 2.0
+    Copyright 2011 Google Inc. All Rights Reserved.
+    Designer: Christian Robertson
+
+  Material Symbols Outlined
+    License: Apache License 2.0
+    Copyright 2016-2024 Google LLC
+
+See internal/jsplugin/assets/fonts/LICENSE for the full license text.
+
+--------------------------------------------------------------------------------
+8. github.com/saintfish/chardet (CUE character encoding detection)
+--------------------------------------------------------------------------------
+License: MIT and ICU
+The upstream license notices are reproduced below. The ICU notice applies
+only to the portions derived from ICU.
+
+Copyright (c) 2012 chardet Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Partial of the Software is derived from ICU project. See icu-license.html for
+license of the derivative portions.
+
+ICU License - ICU 1.8.1 and later
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright (c) 1995-2012 International Business Machines Corporation and others
+
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Software, and to permit persons
+to whom the Software is furnished to do so, provided that the above
+copyright notice(s) and this permission notice appear in all copies
+of the Software and that both the above copyright notice(s) and this
+permission notice appear in supporting documentation.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD PARTY RIGHTS. IN NO EVENT SHALL
+THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE LIABLE FOR ANY CLAIM,
+OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY DAMAGES WHATSOEVER
+RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE
+USE OR PERFORMANCE OF THIS SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall not be
+used in advertising or otherwise to promote the sale, use or other dealings in
+this Software without prior written authorization of the copyright holder.
+
+All trademarks and registered trademarks mentioned herein are the property of their respective owners.
+
+================================================================================
+TRADEMARK NOTICE
+================================================================================
+
+All product names, trademarks, and registered trademarks mentioned in
+Songloft and its bundled plugins (including but not limited to "Xiaomi",
+"MIoT", "Mi", "Mina", "MiHome", "Bluetooth", "Android", "iOS", "macOS",
+"Windows", "Linux", "Docker") are property of their respective owners.
+Their use in source code, documentation, or user interfaces is for
+identification and interoperability purposes only and does not imply
+endorsement, sponsorship, or affiliation.
+
+Songloft and its authors are not affiliated with, endorsed by, or
+sponsored by any of the trademark holders mentioned above.
+
+================================================================================
+NO-FEE / DONATION NOTICE
+================================================================================
+
+Songloft is a free, open-source project developed purely out of personal
+interest, with no commercial interest of any kind.
+
+  - Songloft is and always will be free of charge. There are no paid
+    features, in-app purchases, subscriptions, or advertisements.
+  - The project does NOT accept sponsorships or donations, and maintains
+    no payment channel whatsoever.
+  - The only official channels are the GitHub repository
+    (https://github.com/songloft-org/songloft), the documentation site
+    (https://songloft.hanxi.cc), the official WeChat group,
+    the Telegram group (https://t.me/songloft_dev), and the Telegram channel
+    (https://t.me/songloft). We never charge anyone, not even inside the group.
+
+Any party that charges fees, sells "paid versions", offers paid deployment,
+or solicits sponsorship/donations in the name of Songloft is unrelated to
+this project. Please stay alert to scams.

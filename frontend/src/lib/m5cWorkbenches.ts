@@ -1,4 +1,5 @@
 export type ManagedM5cPluginId =
+  | 'songloft'
   | 'nvr'
   | 'dockerctl'
   | 'pcbackup'
@@ -9,6 +10,7 @@ export type ManagedM5cPluginId =
   | 'aliyundrivesync';
 
 export const M5C_PLUGIN_IDS: readonly ManagedM5cPluginId[] = [
+  'songloft',
   'nvr',
   'dockerctl',
   'pcbackup',
