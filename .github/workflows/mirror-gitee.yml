@@ -3,7 +3,7 @@ run-name: Gitee release mirror ${{ inputs.tag || github.event.release.tag_name |
 
 on:
   workflow_run:
-    workflows: [Release, Publish signed release]
+    workflows: [Release, Publish signed release, Seed Hub stable manifest]
     branches: [main]
     types: [completed]
   release:
@@ -41,9 +41,11 @@ jobs:
         github.event.workflow_run.event == 'workflow_dispatch' &&
         github.event.workflow_run.head_repository.full_name == github.repository &&
         (github.event.workflow_run.name == 'Publish signed release' ||
+         github.event.workflow_run.name == 'Seed Hub stable manifest' ||
          startsWith(github.event.workflow_run.display_title, 'Release '))))
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     environment: gitee-mirror
+    timeout-minutes: 45
     concurrency:
       group: gitee-release-mirror
       queue: max
@@ -54,16 +56,16 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - name: Sync public release files and signed catalog
+      - name: Sync public release files and signed distribution branches
         env:
           GH_TOKEN: ${{ github.token }}
           GITEE_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          python scripts/mirror_gitee_repository.py --branch main
+          python scripts/mirror_gitee_repository.py --initialize-main
           if [[ -n "$RELEASE_TAG" ]]; then
             python scripts/mirror_gitee_release.py --tag "$RELEASE_TAG"
           else
             python scripts/mirror_gitee_release.py --all
           fi
-          python scripts/mirror_gitee_repository.py --branch catalog
+          python scripts/mirror_gitee_repository.py --branch all
