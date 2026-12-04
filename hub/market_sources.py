@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import hashlib
 import http.client
+import io
 import ipaddress
 from pathlib import Path
 import re
 import socket
 import ssl
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
+import zipfile
+import zlib
 
 from .installer import HubError
 from .manifest import load_verified_catalog
@@ -25,6 +29,8 @@ OFFICIAL = "official"
 OFFICIAL_NAME = "内置第一方源"
 RAW_CATALOG = "https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog"
 CATALOG_LIMIT = 2 * 1024 * 1024
+GITHUB_CATALOG = re.compile(r"https://raw\.githubusercontent\.com/([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)/catalog/catalog\.json")
+CATALOG_ARCHIVE_LIMIT = 4 * 1024 * 1024
 SOURCE_ERRORS = (OSError, http.client.HTTPException, ValueError, SignatureError, SecurityBoundaryError)
 
 
@@ -96,12 +102,14 @@ class Source:
 
 
 class MarketSources:
-    def __init__(self, installer, read_asset):
+    def __init__(self, installer, read_asset, read_github_archive):
         self.installer = installer
         self.read_asset = read_asset
+        self.read_github_archive = read_github_archive
         self.directory = installer.hub_root / "market-sources"
         self.settings = self.directory / "subscriptions.json"
         self.snapshots: dict[str, tuple[float, dict, str | None]] = {}
+        self.state_lock = threading.RLock()
 
     def list(self) -> list[Source]:
         subscriptions = read_private_json(self.settings, default=[])
@@ -112,6 +120,34 @@ class MarketSources:
     def save(self, sources: list[Source]) -> None:
         ensure_private_dir(self.directory)
         atomic_write_private_json(self.settings, [vars(s) for s in sources if s.id != OFFICIAL])
+
+    def _github_catalog_files(self, url: str, *, include_key: bool = False) -> dict[str, bytes]:
+        limits = {"source-public.pem": 16384} if include_key else {}
+        limits.update({"catalog.json": CATALOG_LIMIT, "catalog.json.sig": 16384})
+        match = GITHUB_CATALOG.fullmatch(url)
+        if match:
+            owner, repo = match.groups()
+            archive_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/catalog"
+            try:
+                data = self.read_github_archive(archive_url, CATALOG_ARCHIVE_LIMIT)
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    files = {}
+                    for name, limit in limits.items():
+                        member = archive.getinfo(f"{repo}-catalog/{name}")
+                        if not 0 < member.file_size <= limit:
+                            raise ValueError("Catalog archive member exceeds size limit")
+                        with archive.open(member) as stream:
+                            files[name] = stream.read(limit + 1)
+                    return files
+            except (*SOURCE_ERRORS, KeyError, zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
+                # A large or unavailable catalog branch can still serve its individual files.
+                pass
+        return {}
+
+    def _catalog_and_signature(self, url: str, archive: dict[str, bytes]) -> tuple[bytes, bytes]:
+        if archive:
+            return archive["catalog.json"], archive["catalog.json.sig"]
+        return self.read_asset(url, CATALOG_LIMIT), self.read_asset(url + ".sig", 16384)
 
     def _verify(self, directory, source, payload, signature):
         (directory / "catalog.json").write_bytes(payload)
@@ -135,36 +171,55 @@ class MarketSources:
         atomic_write_private_json(self.directory / (source_id + ".json"),
                                   [base64.b64encode(b).decode("ascii") for b in (payload, signature)])
 
+    def needs_refresh(self, source: Source) -> bool:
+        snapshot = self.snapshots.get(source.id)
+        return snapshot is None or time.monotonic() >= snapshot[0]
+
+    def cached_snapshot(self, source: Source) -> tuple[dict, str | None]:
+        with self.state_lock:
+            previous = self.snapshots.get(source.id)
+            if previous:
+                return previous[1], previous[2]
+            if source.id != OFFICIAL and source not in self.list():
+                return {"schemaVersion": 1, "packages": []}, None
+            catalog = None
+            with suppress(*SOURCE_ERRORS):
+                data = read_private_json(self.directory / (source.id + ".json"), max_bytes=3 * 1024 * 1024)
+                if data is not None:
+                    with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+                        catalog = self._verify(Path(tmp), source, *(base64.b64decode(s, validate=True) for s in data))
+            if catalog is None and source.id == OFFICIAL:
+                with suppress(*SOURCE_ERRORS):
+                    catalog = load_verified_catalog(self.installer.catalog_dir, self.installer.public_key)
+            if catalog is None:
+                catalog = {"schemaVersion": 1, "packages": []}
+            # Local signatures establish authenticity, not freshness.
+            self.snapshots[source.id] = (0, catalog, None)
+            return catalog, None
+
     def snapshot(self, source: Source, *, force: bool = False) -> tuple[dict, str | None]:
-        previous = self.snapshots.get(source.id)
-        if not force and previous and time.monotonic() < previous[0]:
-            return previous[1], previous[2]
+        if not force and not self.needs_refresh(source):
+            return self.cached_snapshot(source)
         ensure_private_dir(self.directory)
-        cache_file = self.directory / (source.id + ".json")
-        error = None
-        with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
-            directory = Path(tmp)
-            try:
-                payload = self.read_asset(source.url, CATALOG_LIMIT)
-                signature = self.read_asset(source.url + ".sig", 16384)
-                catalog = self._verify(directory, source, payload, signature)
+        try:
+            with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+                archive = self._github_catalog_files(source.url)
+                payload, signature = self._catalog_and_signature(source.url, archive)
+                catalog = self._verify(Path(tmp), source, payload, signature)
+            with self.state_lock:
+                if source.id != OFFICIAL and source not in self.list():
+                    return {"schemaVersion": 1, "packages": []}, None
                 self._cache(source.id, payload, signature)
-            except SOURCE_ERRORS:
+                self.snapshots[source.id] = (time.monotonic() + 120, catalog, None)
+            return catalog, None
+        except SOURCE_ERRORS:
+            with self.state_lock:
+                if source.id != OFFICIAL and source not in self.list():
+                    return {"schemaVersion": 1, "packages": []}, None
+                catalog, _ = self.cached_snapshot(source)
                 error = "暂时无法获取或验证清单，显示上次已验证的清单或本机安装记录。"
-                if previous:
-                    catalog = previous[1]
-                else:
-                    catalog = {"schemaVersion": 1, "packages": []}
-                    try:
-                        data = read_private_json(cache_file, max_bytes=3 * 1024 * 1024)
-                        if data is not None:
-                            catalog = self._verify(directory, source, *(base64.b64decode(s, validate=True) for s in data))
-                        elif source.id == OFFICIAL:
-                            catalog = load_verified_catalog(self.installer.catalog_dir, self.installer.public_key)
-                    except SOURCE_ERRORS:
-                        pass
-        self.snapshots[source.id] = (time.monotonic() + (30 if error else 120), catalog, error)
-        return catalog, error
+                self.snapshots[source.id] = (time.monotonic() + 30, catalog, error)
+                return catalog, error
 
     def inspect(self, raw_url: str, confirmed_fingerprint: str | None = None) -> Source:
         try:
@@ -177,7 +232,10 @@ class MarketSources:
             with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                 directory = Path(tmp)
                 key = directory / "source.pem"
-                pem = self.read_asset(url.rsplit("/", 1)[0] + "/source-public.pem", 16384).decode("ascii")
+                archive = self._github_catalog_files(url, include_key=True)
+                key_bytes = (archive["source-public.pem"] if archive else
+                             self.read_asset(url.rsplit("/", 1)[0] + "/source-public.pem", 16384))
+                pem = key_bytes.decode("ascii")
                 key.write_text(pem, encoding="ascii")
                 require_p256_public_key(key)
                 fingerprint = public_key_der_sha256(key)
@@ -185,14 +243,21 @@ class MarketSources:
                     raise HubError("软件源公钥已变化，请重新预览并核对指纹。", code="SOURCE_KEY_CHANGED", status_code=409)
                 source_id = hashlib.sha256((url + "\n" + fingerprint).encode()).hexdigest()
                 source = Source(source_id, "", url, fingerprint, pem)
-                payload, signature = self.read_asset(url, CATALOG_LIMIT), self.read_asset(url + ".sig", 16384)
+                payload, signature = self._catalog_and_signature(url, archive)
                 doc = self._verify(directory, source, payload, signature)
                 name = doc.get("name") or urlsplit(url).hostname
                 if not isinstance(name, str) or not name.strip() or len(name) > 160:
                     raise ValueError("软件源名称无效。")
+                source = Source(source_id, name.strip(), url, fingerprint, pem)
                 if confirmed_fingerprint is not None:
-                    self._cache(source_id, payload, signature)
-                    self.snapshots[source_id] = (time.monotonic() + 120, doc, None)
-                return Source(source_id, name.strip(), url, fingerprint, pem)
+                    with self.state_lock:
+                        subscriptions = self.list()
+                        if any(s.url == url for s in subscriptions):
+                            raise HubError("该软件源已添加。如需更换签名公钥，请先移除旧源。",
+                                           code="SOURCE_EXISTS", status_code=409)
+                        self._cache(source_id, payload, signature)
+                        self.save([*subscriptions, source])
+                        self.snapshots[source_id] = (time.monotonic() + 120, doc, None)
+                return source
         except SOURCE_ERRORS as exc:
             raise HubError("无法验证该 HTTPS 软件源的地址、公钥或签名清单。", code="SOURCE_INVALID", status_code=400) from exc

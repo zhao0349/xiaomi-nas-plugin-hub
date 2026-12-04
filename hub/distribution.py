@@ -11,16 +11,18 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 import zipfile
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 from urllib.parse import urlsplit
 
 from .installer import HubError, HubInstaller
 from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
-from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG, open_static_url
+from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG, Source, open_static_url
 from .security import SecurityBoundaryError, ensure_private_dir
 from .signing import MAX_BUNDLE_BYTES, SignatureError, validated_bundle_entries
 from .updater import _open_url
@@ -57,8 +59,8 @@ def _open_source_url(url: str):
     return open_static_url(url)
 
 
-def _read_asset(url: str, limit: int) -> bytes:
-    with _open_source_url(url) as response:
+def _read_asset(url: str, limit: int, *, opener=_open_source_url) -> bytes:
+    with opener(url) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
         raise ValueError("Release metadata exceeds size limit")
@@ -107,8 +109,10 @@ class PluginDistribution:
     def __init__(self, installer: HubInstaller, *, server: bool = False) -> None:
         self.installer = installer
         self.work = installer.hub_root / ("market-transfers" if server else "cli-transfers")
-        self._catalog_lock = threading.RLock()
-        self.sources = MarketSources(installer, _read_asset)
+        self._refresh_lock = threading.Lock()
+        self._refresh_thread: threading.Thread | None = None
+        self._next_refresh = 0.0
+        self.sources = MarketSources(installer, _read_asset, partial(_read_asset, opener=_open_url))
         self._icons: dict[str, tuple[str, bytes]] = {}
         self._lock = threading.Lock()
         self._previews: dict[str, PackagePreview] = {}
@@ -125,30 +129,22 @@ class PluginDistribution:
         return tempfile.TemporaryDirectory(prefix="transfer-", dir=self.work)
 
     def source_list(self) -> list[dict]:
-        with self._catalog_lock:
-            return [{**s.public(), "error": self.sources.snapshots.get(s.id, (0, {}, None))[2]}
-                    for s in self.sources.list()]
+        return [{**s.public(), "error": self.sources.snapshots.get(s.id, (0, {}, None))[2]}
+                for s in self.sources.list()]
 
     def inspect_source(self, url: str) -> dict:
-        with self._catalog_lock:
-            return self.sources.inspect(url).public()
+        return self.sources.inspect(url).public()
 
     def add_source(self, url: str, fingerprint: str) -> None:
-        with self._catalog_lock:
-            source = self.sources.inspect(url, fingerprint)
-            self.sources.save([*self.sources.list(), source])
+        self.sources.inspect(url, fingerprint)
 
     def change_source(self, source_id: str, action: str) -> None:
-        with self._catalog_lock:
+        with self.sources.state_lock:
             sources = self.sources.list()
             source = next((s for s in sources if s.id == source_id), None)
             if not source:
                 raise HubError("找不到此软件源。", code="SOURCE_NOT_FOUND", status_code=404)
-            if action == "refresh":
-                if source.enabled:
-                    self.sources.snapshot(source, force=True)
-                return
-            if source.id == OFFICIAL:
+            if source.id == OFFICIAL and action != "refresh":
                 raise HubError("内置第一方源始终启用。", code="SOURCE_BUILTIN", status_code=409)
             if action == "remove":
                 self.sources.save([s for s in sources if s.id != source_id])
@@ -156,51 +152,75 @@ class PluginDistribution:
                 (self.sources.directory / (source_id + ".json")).unlink(missing_ok=True)
             elif action in ("enable", "disable"):
                 self.sources.save([replace(s, enabled=action == "enable") if s.id == source_id else s for s in sources])
-            else:
+            elif action != "refresh":
                 raise HubError("无效的软件源操作。", code="INVALID_SOURCE_ACTION", status_code=400)
+        if action == "refresh" and source.enabled:
+            self.sources.snapshot(source, force=True)
 
-    def catalog(self) -> tuple[dict[str, Any], str | None]:
-        with self._catalog_lock:
-            offered: dict[str, list[dict]] = {}
-            catalog = {"schemaVersion": 1}
-            errors = []
-            for source in self.sources.list():
-                if not source.enabled:
-                    continue
-                snapshot, error = self.sources.snapshot(source)
-                if source.id == OFFICIAL:
-                    catalog = dict(snapshot)
-                if error:
-                    errors.append(f"{source.name}：{error}")
-                for pkg in snapshot["packages"]:
-                    # Only copy signed distribution metadata. Installation state and source attribution belong to the Hub.
-                    fields = ("id", "name", "version", "summary", "category", "categoryLabel", "port", "pluginId", "uiKey",
-                              "channel", "navigation", "bundle", "signature", "sha256", "releaseTag", "assetSize",
-                              "assetName", "iconSha256", "firstPartySocketBridge", "entry", "extension")
-                    entry = {field: pkg[field] for field in fields if field in pkg}
-                    entry.update(sourceId=source.id, sourceName=source.name, sourceFingerprint=source.fingerprint,
-                                 icon=f"icons/{pkg['id']}.png")
-                    offered.setdefault(pkg["id"], []).append(entry)
-            selected = []
-            for plugin_id, choices in offered.items():
-                entry = choices[0]
-                if len(choices) > 1:
-                    state_file = self.installer.state_dir / (plugin_id + ".json")
-                    bound = self.installer.installed_source(self.installer._read_state_file(state_file)) if state_file.is_file() else None
-                    matching = next((p for p in choices if p["sourceId"] == bound), None)
-                    if matching:
-                        entry = matching
-                    else:
-                        names = "、".join(f"{p['sourceName']} ({p['sourceId'][:8]})" for p in choices)
-                        entry["sourceIssue"] = "插件 ID 冲突，请停用冲突来源后再安装：" + names
-                selected.append(entry)
-            return {**catalog, "packages": selected}, " ".join(errors) or None
+    def _start_catalog_refresh(self, sources: list[Source]) -> bool:
+        with self._refresh_lock:
+            if self._refresh_thread is not None and self._refresh_thread.is_alive():
+                return True
+            stale = [source for source in sources if self.sources.needs_refresh(source)]
+            if not stale or time.monotonic() < self._next_refresh:
+                return False
+
+            def refresh() -> None:
+                try:
+                    for source in stale:
+                        self.sources.snapshot(source)
+                finally:
+                    # Give waiting clients a completed view even when a slow sweep outlasts a source's retry TTL.
+                    with self._refresh_lock:
+                        self._next_refresh = time.monotonic() + 30
+
+            self._refresh_thread = threading.Thread(target=refresh, name="market-catalog-refresh", daemon=True)
+            self._refresh_thread.start()
+            return True
+
+    def catalog(self, *, cached: bool = False) -> tuple[dict[str, Any], str | None]:
+        sources = [source for source in self.sources.list() if source.enabled]
+        refreshing = cached and self._start_catalog_refresh(sources)
+        offered: dict[str, list[dict]] = {}
+        catalog = {"schemaVersion": 1}
+        errors = []
+        for source in sources:
+            snapshot, error = self.sources.cached_snapshot(source) if cached else self.sources.snapshot(source)
+            if source.id == OFFICIAL:
+                catalog = dict(snapshot)
+            if error:
+                errors.append(f"{source.name}：{error}")
+            for pkg in snapshot["packages"]:
+                # Only copy signed distribution metadata. Installation state and source attribution belong to the Hub.
+                fields = ("id", "name", "version", "summary", "category", "categoryLabel", "port", "pluginId", "uiKey",
+                          "channel", "navigation", "bundle", "signature", "sha256", "releaseTag", "assetSize",
+                          "assetName", "iconSha256", "firstPartySocketBridge", "entry", "extension")
+                entry = {field: pkg[field] for field in fields if field in pkg}
+                entry.update(sourceId=source.id, sourceName=source.name, sourceFingerprint=source.fingerprint,
+                             icon=f"icons/{pkg['id']}.png")
+                offered.setdefault(pkg["id"], []).append(entry)
+        selected = []
+        for plugin_id, choices in offered.items():
+            entry = choices[0]
+            if len(choices) > 1:
+                state_file = self.installer.state_dir / (plugin_id + ".json")
+                bound = self.installer.installed_source(self.installer._read_state_file(state_file)) if state_file.is_file() else None
+                matching = next((p for p in choices if p["sourceId"] == bound), None)
+                if matching:
+                    entry = matching
+                else:
+                    names = "、".join(f"{p['sourceName']} ({p['sourceId'][:8]})" for p in choices)
+                    entry["sourceIssue"] = "插件 ID 冲突，请停用冲突来源后再安装：" + names
+            selected.append(entry)
+        if cached:
+            catalog["sourcesRefreshing"] = refreshing
+        return {**catalog, "packages": selected}, " ".join(errors) or None
 
     def icon(self, filename: str) -> bytes | None:
         plugin_id = filename.removesuffix(".png")
         if filename != plugin_id + ".png" or not PLUGIN_ID_RE.fullmatch(plugin_id):
             return None
-        catalog, _ = self.catalog()
+        catalog, _ = self.catalog(cached=True)
         pkg = next((p for p in catalog["packages"] if p["id"] == plugin_id), {})
         digest = pkg.get("iconSha256")
         if not digest:
@@ -291,7 +311,7 @@ class PluginDistribution:
                     if origin.id != OFFICIAL:
                         key = directory / "source-public.pem"
                         key.write_text(origin.pem, encoding="ascii")
-                    with self._catalog_lock:
+                    with self.sources.state_lock:
                         if origin not in self.sources.list():
                             raise HubError("下载期间软件源已停用或移除。", code="SOURCE_CHANGED", status_code=409)
                         return self.installer.install_artifact(

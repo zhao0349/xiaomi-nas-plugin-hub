@@ -976,6 +976,8 @@ def cgi_main() -> None:
         if not _is_valid_gateway_token(proxy_token):
             raise ValueError('Invalid gateway proxy token')
         status, headers, body = page_request(os.environ, sys.stdin.buffer, access, proxy_token=proxy_token)
+    except TimeoutError:
+        status, headers, body = 504, [], b'Community market request timed out'
     except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
         status, headers, body = 503, [], b'Community market unavailable'
     output = f'Status: {status}\r\nCache-Control: no-store\r\n'.encode()

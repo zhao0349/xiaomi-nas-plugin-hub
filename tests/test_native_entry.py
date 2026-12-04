@@ -748,6 +748,16 @@ class NativeEntryTest(unittest.TestCase):
             self.assertIn(b"Status: 503", out_503.getvalue())
 
             acc_file.write_text(json.dumps(access), encoding="utf-8")
+            out_timeout = io.BytesIO()
+            with (
+                patch("hub.native_entry.ACCESS_FILE", acc_file),
+                patch("hub.native_entry.PROXY_TOKEN_FILE", tok_file),
+                patch("hub.native_entry.page_request", side_effect=TimeoutError()),
+                patch("sys.stdout", SimpleNamespace(buffer=out_timeout)),
+            ):
+                cgi_main()
+            self.assertIn(b"Status: 504", out_timeout.getvalue())
+
             out_crlf = io.BytesIO()
             with (
                 patch("hub.native_entry.ACCESS_FILE", acc_file),

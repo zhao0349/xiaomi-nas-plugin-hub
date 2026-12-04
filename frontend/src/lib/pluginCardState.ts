@@ -186,6 +186,7 @@ export interface CatalogPayload {
   packages: CatalogPackage[];
   officialApps: OfficialAppItem[];
   sourceError?: string;
+  sourcesRefreshing?: boolean;
 }
 
 export type BadgeTone = 'ok' | 'warn' | 'standby' | 'danger' | 'neutral';
