@@ -1,6 +1,11 @@
 name: Publish signed plugin catalog
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   release:
     types: [published]
   workflow_dispatch:
@@ -21,7 +26,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +39,8 @@ jobs:
           gh release download "$TAG" --dir "$RUNNER_TEMP/assets" \
             --pattern 'catalog.json' --pattern 'catalog.json.sig' \
             --pattern 'repository-public.pem' --pattern '*.mihub'
+          openssl pkey -pubin -in "$RUNNER_TEMP/assets/repository-public.pem" -outform DER |
+            sha256sum | grep -q '^b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a '
           python scripts/prepare_catalog_branch.py --tag "$TAG" \
             --release "$RUNNER_TEMP/assets" --output "$RUNNER_TEMP/index"
       - name: Publish index and icons together
@@ -43,10 +50,16 @@ jobs:
           if test -s "$RUNNER_TEMP/catalog-ref"; then
             git fetch --depth=1 origin refs/heads/catalog
             git worktree add --detach "$branch_dir" FETCH_HEAD
-            if ! python -c 'import json,sys; old,new=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(new["generatedAt"] < old["generatedAt"])' \
-                "$branch_dir/catalog.json" "$RUNNER_TEMP/index/catalog.json"; then
-              echo 'A newer catalog has already been published.' >&2
-              exit 1
+            policy=$(python - "$branch_dir" "$RUNNER_TEMP/index" "$RUNNER_TEMP/assets/repository-public.pem" <<'PY'
+          import sys
+          from pathlib import Path
+          from scripts.prepare_catalog_branch import verify_catalog_update
+          print("publish" if verify_catalog_update(*map(Path, sys.argv[1:])) else "independent")
+          PY
+            )
+            if test "$policy" = independent; then
+              echo "The signed market catalog is managed by independent plugin releases. Keeping the published index."
+              exit 0
             fi
             git -C "$branch_dir" rm -r --ignore-unmatch -- icons catalog.json catalog.json.sig
           else

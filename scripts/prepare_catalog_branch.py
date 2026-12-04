@@ -11,8 +11,25 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import load_verified_catalog
+from hub.manifest import compare_semver, load_verified_catalog
 from hub.signing import sha256_digest, verify_detached
+
+
+def verify_catalog_update(current: Path, candidate: Path, key: Path) -> bool:
+    old = load_verified_catalog(current, key)
+    new = load_verified_catalog(candidate, key)
+    if any(p.get("releaseTag", "").startswith("plugin-") for p in old["packages"]):
+        return False  # Independent plugin releases now own this catalog.
+    packages = {p["id"]: p for p in new["packages"]}
+    if new["generatedAt"] < old["generatedAt"]:
+        raise ValueError("A newer catalog has already been published")
+    for previous in old["packages"]:
+        entry = packages.get(previous["id"])
+        if entry is None or compare_semver(entry["version"], previous["version"]) < 0:
+            raise ValueError(f"Refusing to remove or downgrade {previous['id']}")
+        if entry["version"] == previous["version"] and entry["sha256"] != previous["sha256"]:
+            raise ValueError(f"Refusing to replace published plugin version {previous['id']} {previous['version']}")
+    return True
 
 
 def prepare_catalog_branch(release: Path, tag: str, output: Path) -> None:

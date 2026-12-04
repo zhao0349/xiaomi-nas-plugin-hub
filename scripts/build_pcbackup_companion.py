@@ -133,21 +133,14 @@ def package_and_sign_companion_dir(
     if not onedir_path.is_dir():
         raise RuntimeError(f"Companion directory does not exist: {onedir_path}")
     folder_name = "xiaomi-pcbackup-companion"
-    gui_rel = f"{folder_name}/xiaomi-pcbackup-companion.exe"
-    cli_rel = f"{folder_name}/xiaomi-pcbackup-cli.exe"
     if not (onedir_path / "xiaomi-pcbackup-companion.exe").is_file():
         raise RuntimeError(f"Missing GUI executable in {onedir_path}")
     if not (onedir_path / "xiaomi-pcbackup-cli.exe").is_file():
         raise RuntimeError(f"Missing CLI executable in {onedir_path}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    pub_pem = output_dir / "companion-public.pem"
-    pub_fp = ensure_signing_key(signing_key, pub_pem, create=create_key)
-    atomic_write_bytes(output_dir / "companion-public.sha256", f"{pub_fp}\n".encode("utf-8"), mode=0o644)
-
     zip_filename = f"xiaomi-pcbackup-companion-{version}-{arch}.zip"
     zip_path = output_dir / zip_filename
-    zip_sig_path = output_dir / f"{zip_filename}.sig"
 
     with tempfile.TemporaryDirectory(prefix="pcbackup-zip-stage-") as stage_tmp:
         stage_root = Path(stage_tmp)
@@ -162,6 +155,28 @@ def package_and_sign_companion_dir(
             shutil.copyfile(REPO_ROOT / name, target_folder / name)
         pack_deterministic_zip(stage_root, zip_path)
 
+    return sign_companion_zip(
+        zip_path, signing_key=signing_key, create_key=create_key, version=version, arch=arch,
+        download_url=download_url, signing_mode=signing_mode, generated_at=generated_at,
+    )
+
+
+def sign_companion_zip(
+    zip_path: Path, *, signing_key: Path, create_key: bool = False,
+    version: str = DEFAULT_COMPANION_VERSION, arch: str = "win-x64",
+    download_url: str | None = None, signing_mode: str = "release-key",
+    generated_at: str | None = None,
+) -> dict[str, Any]:
+    """Sign the exact ZIP produced and smoke-tested on Windows."""
+    output_dir = zip_path.parent
+    zip_filename = f"xiaomi-pcbackup-companion-{version}-{arch}.zip"
+    if zip_path.name != zip_filename:
+        raise ValueError(f"Expected companion ZIP named {zip_filename}")
+    pub_pem = output_dir / "companion-public.pem"
+    pub_fp = ensure_signing_key(signing_key, pub_pem, create=create_key)
+    atomic_write_bytes(output_dir / "companion-public.sha256", f"{pub_fp}\n".encode("utf-8"), mode=0o644)
+
+    zip_sig_path = output_dir / f"{zip_filename}.sig"
     zip_sha256 = sha256_digest(zip_path)
     zip_size = zip_path.stat().st_size
     sign_detached(zip_path, signing_key, zip_sig_path)
@@ -188,8 +203,8 @@ def package_and_sign_companion_dir(
             "sha256": zip_sha256,
             "size": zip_size,
             "zipSignature": f"{zip_filename}.sig",
-            "guiExecutable": gui_rel,
-            "cliExecutable": cli_rel,
+            "guiExecutable": "xiaomi-pcbackup-companion/xiaomi-pcbackup-companion.exe",
+            "cliExecutable": "xiaomi-pcbackup-companion/xiaomi-pcbackup-cli.exe",
         },
     }
     manifest_path = output_dir / "companion-release.json"

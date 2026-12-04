@@ -39,7 +39,9 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS 上的索引包括签名清单和图标。业务插件按需下载，首次安装使用包内固定的发行公钥指纹，已有安装继续使用设备上固定的公钥。
 
-**维护者**从干净的待发版提交构建完整 `catalog/`，使用 `--signing-key` 指定长期 P-256 私钥，使用 `--release-tag` 指定实际发布标签（默认取 `v` 加上 `hub/VERSION`）。目录构建器会在 `bundles/` 生成每个插件的 `.mihub`。按上文运行正式目录校验，再在受控签名环境中使用同一把密钥和同一提交生成安装包。
+**Actions → Release → Run workflow** 提供演练和正式发布。选择 `main` 并保持默认选项，可构建并校验联合发行附件；勾选 `publish` 后，工作流使用受保护的发行环境签名、发布并匿名核对附件。已有独立插件发行清单时，联合发行会保留这份在线清单。[联合发版工作流](../.github/workflows/release.yml)
+
+**手动签名时**，从干净的待发版提交构建完整 `catalog/`，使用 `--signing-key` 指定长期 P-256 私钥，使用 `--release-tag` 指定实际发布标签（默认取 `v` 加上 `hub/VERSION`）。目录构建器会在 `bundles/` 生成每个插件的 `.mihub`。按上文运行正式目录校验，再在受控签名环境中使用同一把密钥和同一提交生成安装包。
 
 ```sh
 python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/catalog \
