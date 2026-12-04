@@ -1357,9 +1357,6 @@ export function sortDockerImages(
 // 5. PC Backup Workbench Pure Logic (pcbackup, TLS-pinned Windows Companion)
 // ============================================================================
 
-export const PC_BACKUP_BETA_NOTICE =
-  'PC 备份测试版：已通过离线及 Windows 发行产物自动化验证，待 RP05 真机与实际桌面客户端验收。';
-
 export const PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE =
   '单向非破坏增量备份：Windows 本机删文件、磁盘离线或撤销授权均不会删除 NAS 上已提交的历史备份。需恢复文件时，可直接通过小米 NAS 客户端或局域网 SMB 打开对应 NAS 目标目录按原目录结构复制取回。';
 

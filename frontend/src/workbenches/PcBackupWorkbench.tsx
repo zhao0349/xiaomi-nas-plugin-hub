@@ -17,7 +17,6 @@ import {
   getSelectableDevices,
   getSelectableSourcesForDevice,
   mergeDirectoryOptions,
-  PC_BACKUP_BETA_NOTICE,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   type PcBackupCompanionReleaseInfo,
   type PcBackupDeviceItem,
@@ -702,10 +701,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
 
   return (
     <div className="hg-workbench-stack" data-testid="pcbackup-workbench">
-      <div className="hg-modal-info-box" role="status" data-testid="pcbackup-wip-banner">
-        {PC_BACKUP_BETA_NOTICE}
-      </div>
-
       {notice ? (
         <div className="hg-modal-info-box" role="status" data-testid="pcbackup-notice">
           {notice}

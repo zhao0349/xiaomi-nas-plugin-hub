@@ -1,6 +1,6 @@
 # 部署、升级与回退指南
 
-本文说明发行目录的打包校验、NAS 上的一键部署/升级/修复/卸载命令，以及出错回退与数据保留规则。本文档仅作技术操作参考，**在真实 NAS 上执行任何变更或清理前必须得到机主明确授权**（详见 [`AGENTS.md`](../AGENTS.md)）。
+本文说明发行目录的打包校验、NAS 上的一键部署/升级/修复/卸载命令，以及出错回退与数据保留规则。执行部署、升级或清理前，建议先核对设备环境并备份重要配置。
 
 > 各固件的安装、重启及 OTA 验收范围见[验证基线](VALIDATION.md)。
 
@@ -45,7 +45,7 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS
 
 已有联合 Release 的签名附件仍可通过原标签下载。独立发布后，市场按在线清单中每项记录的标签获取插件。
 
-准备 Hub `1.3.2` 时，先发布 `pcbackup`，从公开签名清单核对 `pcbackup` 条目为 `1.7.1-hub.9` 且对应的 `.mihub` 可下载，再发布 `hub`。这样 Hub 安装包内的清单也包含新的 PC 备份版本。发行流程会在 Hub Release 中附上同一源码提交的[本版升级说明](releases/v1.3.2.md)。
+当新版 Hub 依赖某款第一方插件同步更新时，先发布对应插件并核对公开签名清单生效后再发布 Hub，以确保安装包内的清单同步包含新版插件；若同一源码提交附有 `docs/releases/v<版本>.md`，发行流程会自动将其附入 Hub Release 说明。
 
 在 GitHub 的 **Actions → Release → Run workflow** 选择 `main`，用 `target` 选择 `hub`、一个插件 ID 或 `windows-companion`。默认演练会用临时密钥构建并校验所选目标，签名产物可从该次运行下载。正式发布时勾选 `publish`，受保护的 `release` 环境提供 `XMHUB_RELEASE_SIGNING_KEY`，工作流公开附件后会匿名回读。Windows 伴侣使用 `companion-v<版本>` 标签，发布便携 ZIP、更新清单及各自的分离签名，共四项附件。GitHub 的 Latest 继续指向 Hub。[Actions 发版工作流](../.github/workflows/release.yml)
 
@@ -79,7 +79,7 @@ GitHub 正式发布成功后，[发行镜像工作流](../.github/workflows/mirr
 
 ## 部署前检查
 
-1. 确认操作范围已获机主授权，核对设备型号、固件版本、架构（RP05 为 ARM64/`aarch64`）、SSH、`docker` 与 `/data` 剩余空间。
+1. 核对设备型号、固件版本、架构（RP05 为 ARM64/`aarch64`）、SSH、`docker` 与 `/data` 剩余空间。
 2. 只读盘点当前已安装插件、占用端口、Nginx 与 systemd 配置及已有恢复脚本；在本地或私有位置留存配置备份，切勿放入 Git 仓库。
 3. 正式包按[分发与核对步骤](#正式安装包的分发与核对)验签后再执行安装器。自建时，将同一版本的 `hub/`、`scripts/deploy.sh`、`adapters/hub-store/`、`adapters/hub-restore/` 和已验签的 `catalog/` 按原目录结构传到 NAS 的部署目录。
 
@@ -115,7 +115,6 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 ```
 
 - **局域网管理密码设置**：在交互式 root SSH 终端正式安装时，脚本会隐藏提示输入两次至少 12 个字符的局域网管理密码；自动化无交互安装可通过 `--lan-password-stdin` 从标准输入传入单行密码（`--dry-run` 会跳过此步骤）。如果设备上已有有效密码，后续重复安装、升级或修复都会保留原密码不变。
-- 若已有信任锚，仍用**旧 `admin-token`** 登录且尚未设置局域网密码，请从新版部署目录运行 `sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"`。安装器复用已固定的公钥，提示机主设密，成功后移除旧令牌。已有管理密码的设备可按下节流程升级。
 - **登录、改密与异常重设**：安装后用同局域网浏览器访问 `https://<NAS-IP>:18443`，输入机主账号 ID 和密码登录；如需修改密码，可在已登录页面右上角菜单点「重置密码」（新写入的记录带校验和，保存后其余局域网会话自动失效）。万一密码文件损坏或缺失，首页会直接展示相同的设密表单，首位通过该表单成功设密的局域网访问者将取得机主访问权（若存储暂时只读不可写，系统会报错并保护既有文件不被覆盖）。
 
 ### 3. 升级、修复、换钥与受控卸载
@@ -128,7 +127,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
   cd /tmp/xmhub-deploy-new
   sh scripts/deploy.sh upgrade --user-id u10001 --catalog /tmp/xmhub-deploy-new/catalog
   ```
-  已有信任锚的设备会沿用本机公钥验签，即使新版安装器内置了另一枚官方指纹也可继续升级。同一自建目录重复 `install --trust-catalog-key` 会复用匹配的锚点，公钥变更则返回 `TRUST_ANCHOR_MISMATCH`。旧版安装若缺少信任锚，`upgrade` 会返回 `TRUST_ANCHOR_MISSING`，请按上面的首次安装步骤固定公钥（若是从废弃风控版跨越升级，建议先按下方「洁净重装边界」处理）。
+  已有信任锚的设备会沿用本机公钥验签，即使新版安装器内置了另一枚官方指纹也可继续升级。同一自建目录重复 `install --trust-catalog-key` 会复用匹配的锚点，公钥变更则返回 `TRUST_ANCHOR_MISMATCH`。旧版安装若缺少信任锚，`upgrade` 会返回 `TRUST_ANCHOR_MISSING`，请按上面的首次安装步骤固定公钥。
   Hub 升级保留已装插件运行版本。市场从本仓库 `catalog` 分支的 `catalog.json` 查询插件版本。点击卡片的安装或更新按钮后，Hub 从公开 Release 下载、验签并安装。下载期间可点取消并确认，进入安装阶段后须等待结果。命令行可从 Hub 的 `current/` 执行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件ID>`，随后核对运行版本和服务状态。
 
   无法从 NAS 访问 Release 时，可在另一台设备下载该插件的 `.mihub`，在市场右上角的「自定义安装 → 手动安装」中上传。第一方签名包在开发者模式关闭时也可安装。Hub 验签后显示名称、图标和版本，已安装时同时显示当前版本。确认后开始安装。如需装回旧版，须先卸载当前版本。
@@ -185,12 +184,13 @@ python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 | `devicemanager` | 持久状态位于 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`）。UPS 自动关机策略全新安装默认关闭。 |
 | `dockerctl` | 持久状态位于 `/data/backup/plugins/dockerctl/state/`，Compose 编排位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin/`。默认卸载保留 `state/`、`compose/` 与 `bin/`。`--clean-config` 删除 `state/`，`--clean-all` 连同删除 `compose/` 与 `bin/`。各档均保留用户的 Docker 容器、镜像、卷、网络及数据池文件。 |
 | `pcbackup` | 任务定义与增量断点固定位于 `/data/backup/plugins/pcbackup/state/`，升级、回退与默认卸载全保留。 |
-| `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。从旧文件属主版本升级时，建议先等运行中任务完成，升级插件后在各自下载工作台点一次**「重新部署受管容器」**，之后新建的下载文件与目录才会采用机主 UID/GID（历史文件保持原属主）。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
+| `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
+| `nvr` | 配置、私密凭据、受管引擎配置与 SQLite 索引位于 `/data/backup/plugins/nvr/state/`，默认卸载保留；数据池录像库及导出文件在任何卸载或清理档位下均保留。**需要在重装后继续使用原录像库和时间轴，请选择默认卸载**；清除配置后将删除索引和已登记录像库记录（重装无法直接复用非空旧目录），已有原片仍可通过文件管理器或 SMB 读取。 |
 | `webdav` / `115sync` / `aliyundrivesync` | 配置与任务状态位于各自持久化根目录（`/data/backup/plugins/<id>/state/` 等），卸载默认保留；重启后由开机恢复任务自动补齐 `/home/<user>/plugin/` 下的界面映射。 |
 
 ### 两档受控清理契约（`hub/installer.py` / CLI / Web 弹窗）
 1. **默认行为**：保留全部配置、状态与用户数据。
-2. **第一档（`config` / `--clean-config`）**：需后端收到 `confirmClean=true` 且逐级校验路径无符号链接越权，清理插件自身状态目录（`devicemanager` 清理其私有 `state/`；`qbittorrent`/`motrix` 额外清理 `engine-config/`，前提是受管容器已卸载）。
+2. **第一档（`config` / `--clean-config`）**：需后端收到 `confirmClean=true` 且逐级校验路径无符号链接越权，清理对应插件的状态目录（`devicemanager` 清理 `/data/plugin/xiaomi-device-manager/state/`，其余第一方插件清理各自的 `/data/backup/plugins/<id>/state/`；`qbittorrent`/`motrix` 额外清理 `engine-config/`，前提是受管容器已卸载）。
 3. **第二档（`all` / `--clean-all`，仅 `dockerctl`）**：在第一档基础上连带删除 `/data/backup/plugins/dockerctl/compose` 与 `/data/plugin/dockerctl/bin`。
 4. **永久红线**：无论选择哪一档，**永不删除 `/nas/pool0` 数据池文件、Docker 现有业务容器/镜像/卷/网络及小米原厂组件**。
 

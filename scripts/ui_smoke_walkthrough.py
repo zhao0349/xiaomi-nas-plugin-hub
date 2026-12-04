@@ -1148,7 +1148,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(app_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card"); set_theme("light")
             wait_for_brand_logo()
             snap("14_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full=True)
-            pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"pcbackup-wip-banner\"]')?.textContent?.includes('PC 备份测试版') && document.querySelector('[data-testid=\"pcbackup-devices-list\"]')?.textContent?.includes('Studio-PC') && !(document.body.innerText||'').includes('免填') && !(document.body.innerText||'').includes('19303'))"))
+            pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(!document.querySelector('[data-testid=\"pcbackup-wip-banner\"]') && document.querySelector('[data-testid=\"pcbackup-companion-release-box\"]')?.textContent?.includes('Windows 备份伴侣') && document.querySelector('[data-testid=\"pcbackup-devices-list\"]')?.textContent?.includes('Studio-PC') && !(document.body.innerText||'').includes('免填') && !(document.body.innerText||'').includes('19303'))"))
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-trigger\"]')?.click()")
             pcbackup_picker_fs_ok = picker_fills_viewport("pcbackup-schedule-picker")
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-cancel\"]')?.click()")

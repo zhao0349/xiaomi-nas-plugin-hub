@@ -307,7 +307,7 @@ class RootApprovalStore:
             if cur["state"] != "PENDING" or not cur["pendingCode"]:
                 raise SecurityBoundaryError(
                     f"{self.error_prefix}_NOT_PENDING",
-                    f"当前没有有效的{self.label}申请，请先在页面申请",
+                    f"当前没有有效的{self.label}申请，请先发起申请",
                     int(HTTPStatus.CONFLICT),
                 )
             provided = re.sub(r"[\s-]+", "", str(code or "")).upper()
