@@ -35,7 +35,7 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 正式版从[项目 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 按版本分发。从 [v1.1.0](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.1.0) 起，Hub 安装包、插件目录和 Windows 伴侣统一使用项目的长期 P-256 发行密钥签名。正式安装指南固定项目发行公钥的 DER SHA-256 指纹。首次安装信任提供该指南的正式渠道。需要额外核验时，机主可通过独立渠道与维护者核对指纹。
 
-**首次安装者**请按[首次安装指南](INSTALL.md#1-下载并核对签名)下载同一 Release 的三个附件，用 OpenSSL 核对公钥 DER 指纹和整包签名，再执行预检。指南中的命令可直接在 NAS 的 root SSH 终端运行。若在可信电脑上先完成验签和解包，将解出的完整 `xmhub-deploy` 目录传到 NAS，再从指南第 2 步继续。
+**首次安装者**请按[首次安装指南](INSTALL.md#1-下载并核对签名)从同一 Hub Release 下载安装包及其签名，从指南的固定入口获取长期发行公钥。用 OpenSSL 核对公钥 DER 指纹和整包签名后执行预检，已核对的公钥可留作以后使用。指南中的命令可直接在 NAS 的 root SSH 终端运行。若在可信电脑上先完成验签和解包，将解出的完整 `xmhub-deploy` 目录传到 NAS，再从指南第 2 步继续。
 
 Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS 上的索引包括签名清单和图标。业务插件按需下载，首次安装使用包内固定的发行公钥指纹，已有安装继续使用设备上固定的公钥。
 
@@ -47,7 +47,7 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS
 
 准备 Hub `1.3.2` 时，先发布 `pcbackup`，从公开签名清单核对 `pcbackup` 条目为 `1.7.1-hub.9` 且对应的 `.mihub` 可下载，再发布 `hub`。这样 Hub 安装包内的清单也包含新的 PC 备份版本。发行流程会在 Hub Release 中附上同一源码提交的[本版升级说明](releases/v1.3.2.md)。
 
-在 GitHub 的 **Actions → Release → Run workflow** 选择 `main`，用 `target` 选择 `hub`、一个插件 ID 或 `windows-companion`。默认演练会用临时密钥构建并校验所选目标，签名产物可从该次运行下载。正式发布时勾选 `publish`，受保护的 `release` 环境提供 `XMHUB_RELEASE_SIGNING_KEY`，工作流公开附件后会匿名回读。Windows 伴侣使用 `companion-v<版本>` 标签，提供便携 ZIP、签名与更新清单等七项附件，Latest 继续指向 Hub。[Actions 发版工作流](../.github/workflows/release.yml)
+在 GitHub 的 **Actions → Release → Run workflow** 选择 `main`，用 `target` 选择 `hub`、一个插件 ID 或 `windows-companion`。默认演练会用临时密钥构建并校验所选目标，签名产物可从该次运行下载。正式发布时勾选 `publish`，受保护的 `release` 环境提供 `XMHUB_RELEASE_SIGNING_KEY`，工作流公开附件后会匿名回读。Windows 伴侣使用 `companion-v<版本>` 标签，发布便携 ZIP、更新清单及各自的分离签名，共四项附件。GitHub 的 Latest 继续指向 Hub。[Actions 发版工作流](../.github/workflows/release.yml)
 
 在本地签名机上发布 Hub 或插件时，使用 Git 和已登录的 GitHub CLI。维护者需要能够推送标签和清单候选分支、上传草稿附件以及触发 Actions。构建环境见上文。将 `XMHUB_SIGNING_KEY` 设为仓库外的正式 P-256 私钥路径，或在命令末尾传入 `--signing-key <路径>`。默认分支上的工作流使用仓库内固定的发行公钥验签。
 
@@ -61,11 +61,11 @@ python -X utf8 scripts/publish_release.py plugin nvr
 
 两条命令默认构建当前 `HEAD` 的已提交内容，也可用 `--ref <提交>` 指定发行源码。脚本从源码生成标签，上传签名草稿并跟踪对应的 Actions 运行。中断后可以对同一提交重跑。已公开的附件按原始内容复用，修订已发版本应提升版本号。
 
-- **Hub** 使用 `vX.Y.Z` 标签。新发行版附带 `hub-release.json` 和分离签名，记录版本、精确标签、安装包文件名、字节数和 SHA-256。发布流程验签并匿名核对公开附件后，将这两个文件一起更新到 `hub-stable` 分支。GitHub 继续把 Hub 标为 **Latest**，供 v1.1.0 等旧更新器发现首次升级。NAS 安装附件仍为 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包带入已签名的市场清单和图标。若尚无 `catalog` 分支，安装包使用已签名的空清单，首个插件发布后即可在线获取。包含开发工具的版本还提供同标签的 SDK、元数据及其签名。[SDK 下载与验签](EXTENSION_DEVELOPMENT.md#获取-sdk)
+- **Hub** 使用 `vX.Y.Z` 标签。手动安装下载 `xmhub-bootstrap.tar.gz` 和 `xmhub-bootstrap.tar.gz.sig`。更新器使用 `hub-release.json` 和分离签名读取版本、精确标签、安装包文件名、字节数和 SHA-256。发布流程验签并匿名核对公开附件后，将这两个清单文件一起更新到 `hub-stable` 分支。GitHub 继续把 Hub 标为 **Latest**，供 v1.1.0 等旧更新器发现首次升级。安装包带入已签名的市场清单和图标。若尚无 `catalog` 分支，安装包使用已签名的空清单，首个插件发布后即可在线获取。包含开发工具的版本还提供同标签的 SDK、元数据及其签名。[SDK 下载与验签](EXTENSION_DEVELOPMENT.md#获取-sdk)
 - **插件** 使用 `plugin-<id>-v<version>` 标签，每个 Release 只提供该插件的已签名 `.mihub`。插件保留自己的稳定或预发行状态，Latest 留给 Hub。Actions 验签并确认附件可匿名下载后，才将该插件的清单条目与图标更新至 `catalog` 分支。NAS 从 [raw 插件清单](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog/catalog.json) 获取版本和下载位置。
 - **并行发布**时，Actions 只接受基于当前清单的更新。如果另一款插件先发布，本地命令会读取最新清单、合入自己的条目并重新签名。请让命令运行至结束，或在签名机上用同一命令续跑。[发布工作流](../.github/workflows/publish-catalog.yml)
 
-在同一 Release 下载页免费提供该版本的对应源码，包含用于生成随包前端、插件和 Windows 伴侣的输入文件、锁文件、构建脚本及本地补丁。仓库公开且 Release 标签指向实际发行提交时，可使用该标签的源码归档提供项目部分；仓库仍为私有时，另提供接收者可访问的源码附件。按组件列出上游固定源码、重建和重链接材料的获取位置，发布前从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
+GitHub Release 页面提供每个上传附件的 SHA-256，并为发行标签生成项目源码归档。镜像用户可通过发行说明里的 GitHub 源码链接取得同一版本的前端、插件、Windows 伴侣源码、锁文件、构建脚本和本地补丁。各组件的固定上游源码、重建和重链接材料见组件说明，发布前须从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
 启用签名更新清单时，若最新公开 Hub 是使用旧流程发布的版本，可在 **Actions → Seed Hub stable manifest** 选择 `main` 并填写该版本的精确标签（如 `v1.1.0`）。工作流验证已公开安装包和原签名，为该包签发清单并写入 `hub-stable`。原 Release 的附件、标签和发布时间保持不变。之后发布 Hub 时，正常发行流程会维护该分支。
 

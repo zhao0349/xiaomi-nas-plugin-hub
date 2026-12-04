@@ -28,7 +28,9 @@ class ReleaseCommandTest(unittest.TestCase):
             release.mkdir(parents=True)
             archive, metadata, signature = (release / name for name in cli.sdk.release_names(version))
             private = work / "signing.pem"
-            pin = ensure_signing_key(private, release / cli.PUBLIC_KEY_NAME, create=True)
+            public_key_release = releases / "v1.1.0"
+            public_key_release.mkdir()
+            pin = ensure_signing_key(private, public_key_release / "repository-public.pem", create=True)
             cli.sdk.build(archive)
             record = cli.sdk.release_metadata(archive, version, "a" * 40, version)
             metadata.write_text(json.dumps(record), encoding="utf-8")
@@ -57,12 +59,10 @@ class ReleaseCommandTest(unittest.TestCase):
     def test_partial_hub_draft_only_uploads_missing_matching_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            archive, signature, public = (work / name for name in (cli.ARCHIVE_NAME, cli.SIGNATURE_NAME, cli.PUBLIC_KEY_NAME))
+            archive, signature = work / cli.ARCHIVE_NAME, work / cli.SIGNATURE_NAME
             private = work / "key.pem"
-            ensure_signing_key(private, public, create=True)
             pinned = work / ".github/release-signing.pub"
-            pinned.parent.mkdir()
-            shutil.copyfile(public, pinned)
+            ensure_signing_key(private, pinned, create=True)
             archive.write_bytes(b"original compiled archive")
             sign_detached(archive, private, signature)
             retained = work / "retained"
@@ -79,14 +79,14 @@ class ReleaseCommandTest(unittest.TestCase):
                     uploaded.extend(args[6:])
 
             release = {"isDraft": True, "assets": [{"name": archive.name, "state": "uploaded"}]}
-            assets = [archive, signature, public]
+            assets = [archive, signature]
             with patch.object(cli, "REPO_ROOT", work), patch.object(cli, "output", side_effect=gh):
                 cli.stage_assets("v2.0.0", "commit", release, assets, "title", "notes")
-                self.assertEqual(uploaded, [signature, public])
+                self.assertEqual(uploaded, [signature])
                 (retained / archive.name).write_bytes(b"conflicting draft archive")
                 with self.assertRaisesRegex(ValueError, "does not match"):
                     cli.stage_assets("v2.0.0", "commit", release, assets, "title", "notes")
-                self.assertEqual(uploaded, [signature, public])
+                self.assertEqual(uploaded, [signature])
 
     def test_concurrent_plugin_commands_rebase_signed_index_and_reuse_public_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,7 +226,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 command("hub")
                 hub_tag = "v" + (source / "hub/VERSION").read_text().strip()
                 self.assertEqual({p.name for p in (work / hub_tag).iterdir()},
-                                 {cli.ARCHIVE_NAME, cli.SIGNATURE_NAME, cli.PUBLIC_KEY_NAME,
+                                 {cli.ARCHIVE_NAME, cli.SIGNATURE_NAME,
                                   *workflow.STABLE_FILES,
                                   *cli.sdk.release_names(hub_tag[1:])})
                 sdk_name = cli.sdk.release_names(hub_tag[1:])[0]

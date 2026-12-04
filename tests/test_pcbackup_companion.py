@@ -524,11 +524,19 @@ class PcBackupCompanionTest(unittest.TestCase):
             res = verify_companion_release(release_dir=rel_dir, expected_public_key_sha256=doc["publicKeySha256"])
             self.assertTrue(res["ok"])
 
+            # The public Release contains only the ZIP, manifest and detached signatures.
+            verifying_key = rel_dir.joinpath("companion-public.pem").rename(root / "trusted.pub")
+            (rel_dir / "companion-public.sha256").unlink()
+            (rel_dir / "SHA256SUMS.txt").unlink()
+            self.assertTrue(verify_companion_release(release_dir=rel_dir, public_key=verifying_key)["ok"])
+            with self.assertRaises(CompanionVerificationError):
+                verify_companion_release(release_dir=rel_dir)  # Project key rejects this temporary signer.
+
             # Tamper detection on ZIP
             zip_p = rel_dir / doc["artifact"]["filename"]
             zip_p.write_bytes(zip_p.read_bytes() + b"\x00")
             with self.assertRaises(CompanionVerificationError):
-                verify_companion_release(release_dir=rel_dir)
+                verify_companion_release(release_dir=rel_dir, public_key=verifying_key)
 
     def test_batch_partial_commit_avoids_reuploading_healthy_files(self) -> None:
         from companion.pcbackup import engine as companion_engine

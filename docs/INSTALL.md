@@ -16,9 +16,11 @@
 
 ## 1. 下载并核对签名
 
-打开 [GitHub 的 Hub 稳定版](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)，也可从 [Gitee 镜像首页](https://gitee.com/zhao0349/xiaomi-nas-plugin-hub)点「下载 Hub 稳定版」。确认发行标签是 `vX.Y.Z`，从同一版本下载 `xmhub-bootstrap.tar.gz`（安装包）、`xmhub-bootstrap.tar.gz.sig`（签名）和 `repository-public.pem`（发行公钥）。下方命令已固定项目发行公钥的 SHA-256 指纹。首次信任取决于获取这份指南的渠道；如需独立核验，可另向维护者确认该指纹。
+打开 [GitHub 的 Hub 稳定版](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)，也可从 [Gitee 镜像首页](https://gitee.com/zhao0349/xiaomi-nas-plugin-hub)点「下载 Hub 稳定版」。确认发行标签是 `vX.Y.Z`，从同一版本下载 `xmhub-bootstrap.tar.gz`（安装包）和 `xmhub-bootstrap.tar.gz.sig`（签名）。
 
-以下命令在 NAS 的同一个 root SSH 终端执行。在 `/data` 建立临时目录，用你平时的 SSH 文件传输工具将三个附件上传到打印出的目录。RP05 的 `/tmp` 位于内存中，安装包和解包文件均可放在 `/data`。
+首次验签还需要项目发行公钥 `repository-public.pem`。这份公钥下载一次即可保留复用，机上已安装的 Hub 会使用首次安装时固定的公钥升级。下方命令会核对公钥的 SHA-256 指纹，首次信任取决于取得本指南的渠道，也可另向维护者核实指纹。[从 GitHub 下载发行公钥](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/repository-public.pem) · [从 Gitee 下载同一公钥](https://gitee.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/repository-public.pem)
+
+以下命令在 NAS 的同一个 root SSH 终端执行。在 `/data` 建立临时目录，用你平时的 SSH 文件传输工具将安装包、签名和公钥上传到打印出的目录。RP05 的 `/tmp` 位于内存中，安装包和解包文件均可放在 `/data`。
 
 ```sh
 RELEASE_DIR=$(mktemp -d /data/xmhub-release.XXXXXX) && printf '%s\n' "$RELEASE_DIR"
@@ -77,7 +79,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog ./catalog
 
 | 遇到的情况 | 怎么处理 |
 | --- | --- |
-| 公钥指纹不符、签名验证失败，或安装器报告 `TRUST_ANCHOR_FINGERPRINT_MISMATCH` | 停在当前步骤。重新从同一 Release 下载三份附件，向维护者独立核实指纹，在新的空目录重新验签。正式包会自行复核内置指纹。 |
+| 公钥指纹不符、签名验证失败，或安装器报告 `TRUST_ANCHOR_FINGERPRINT_MISMATCH` | 停在当前步骤。向维护者核实发行公钥指纹，按第 1 步从固定入口取得公钥，再从同一版本下载安装包和签名，在新的空目录重新验签。正式包会自行复核内置指纹。 |
 | 安装器报告 `LAN_PASSWORD_REQUIRED` | 通过交互式 root SSH 登录 NAS，回到已验签的解包目录执行第 3 步，在终端提示输入密码时完成设置。 |
 | 浏览器提示证书不受信任 | 在已信任的 NAS SSH 终端运行 `openssl x509 -in /data/plugin/plugin-hub/tls/lan-cert.pem -noout -fingerprint -sha256`。与浏览器证书详情里的 SHA-256 证书指纹逐字节核对，一致后才继续。这枚指纹标识本机 HTTPS 服务，第 1 步的发行公钥指纹用于验证安装包。 |
 | 安装成功，但浏览器打不开登录页 | 确认电脑连在同一局域网，地址使用 HTTPS、NAS 当前 IP 和端口 `18443`。在 SSH 中用 `systemctl status xiaomi-plugin-hub.service` 查看服务状态和局域网监听错误。 |

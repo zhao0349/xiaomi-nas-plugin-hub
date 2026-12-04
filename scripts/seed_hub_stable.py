@@ -42,7 +42,7 @@ def read_public_bootstrap(tag: str, directory: Path) -> None:
             shutil.copyfileobj(response, out)
         if path.stat().st_size != asset["size"] or "sha256:" + sha256_digest(path) != asset["digest"]:
             raise ValueError(f"Public GitHub upload digest mismatch for {name}")
-    publication.verify_bootstrap(directory, tag[1:], public_key_der_sha256(OFFICIAL))
+    publication.verify_bootstrap(directory, tag[1:], OFFICIAL)
 
 
 def main() -> None:

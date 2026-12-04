@@ -52,6 +52,7 @@ def _ensure_regular(path: Path, label: str) -> Path:
 def verify_companion_release(
     *,
     release_dir: Path,
+    public_key: Path | None = None,
     expected_public_key_sha256: str | None = None,
 ) -> dict[str, Any]:
     if not release_dir.is_dir():
@@ -59,20 +60,19 @@ def verify_companion_release(
 
     manifest_path = _ensure_regular(release_dir / "companion-release.json", "companion-release.json")
     manifest_sig = _ensure_regular(release_dir / "companion-release.json.sig", "companion-release.json.sig")
-    pub_pem = _ensure_regular(release_dir / "companion-public.pem", "companion-public.pem")
-    pub_sha_file = _ensure_regular(release_dir / "companion-public.sha256", "companion-public.sha256")
-    sums_file = _ensure_regular(release_dir / "SHA256SUMS.txt", "SHA256SUMS.txt")
+    legacy_key = release_dir / "companion-public.pem"
+    if public_key is None:
+        # A caller-provided pin can also authenticate the key from an older bundle.
+        public_key = REPO_ROOT / ".github/release-signing.pub"
+        if expected_public_key_sha256 and legacy_key.exists():
+            public_key = legacy_key
+    pub_pem = _ensure_regular(public_key, "verifying public key")
 
     try:
         actual_pub_fp = public_key_der_sha256(pub_pem).lower()
     except SignatureError as exc:
         raise CompanionVerificationError(str(exc)) from exc
 
-    recorded_pub_fp = pub_sha_file.read_text(encoding="utf-8").strip().lower()
-    if actual_pub_fp != recorded_pub_fp:
-        raise CompanionVerificationError(
-            f"Public key fingerprint mismatch: companion-public.sha256={recorded_pub_fp}, DER={actual_pub_fp}"
-        )
     if expected_public_key_sha256:
         exp_fp = expected_public_key_sha256.strip().lower()
         if actual_pub_fp != exp_fp:
@@ -128,22 +128,24 @@ def verify_companion_release(
             f"ZIP size mismatch: manifest={art.get('size')}, actual={actual_zip_size}"
         )
 
-    # Verify SHA256SUMS.txt
-    sums_map: dict[str, str] = {}
-    for line in sums_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split()
-        if len(parts) != 2 or len(parts[0]) != 64:
-            raise CompanionVerificationError(f"Malformed SHA256SUMS.txt line: {line!r}")
-        sums_map[parts[1]] = parts[0].lower()
-    for required_sum in (zip_name, zip_sig_name, "companion-release.json", "companion-release.json.sig", "companion-public.pem"):
-        if required_sum not in sums_map:
-            raise CompanionVerificationError(f"SHA256SUMS.txt missing entry for {required_sum}")
-        file_sha = sha256_digest(_ensure_regular(release_dir / required_sum, required_sum))
-        if sums_map[required_sum] != file_sha:
-            raise CompanionVerificationError(f"SHA256SUMS mismatch for {required_sum}")
+    if (release_dir / "SHA256SUMS.txt").exists() or (release_dir / "companion-public.sha256").exists():
+        sums_file = _ensure_regular(release_dir / "SHA256SUMS.txt", "SHA256SUMS.txt")
+        pin_file = _ensure_regular(release_dir / "companion-public.sha256", "companion-public.sha256")
+        if (pin_file.read_text(encoding="utf-8").strip().lower() != actual_pub_fp
+                or public_key_der_sha256(_ensure_regular(legacy_key, legacy_key.name)) != actual_pub_fp):
+            raise CompanionVerificationError("Legacy companion-public.sha256 differs from the verifying key")
+        sums_map: dict[str, str] = {}
+        for line in sums_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) != 2 or len(parts[0]) != 64:
+                raise CompanionVerificationError(f"Malformed SHA256SUMS.txt line: {line!r}")
+            sums_map[parts[1]] = parts[0].lower()
+        for name in (zip_name, zip_sig_name, "companion-release.json", "companion-release.json.sig", legacy_key.name):
+            if sums_map.get(name) != sha256_digest(_ensure_regular(release_dir / name, name)):
+                raise CompanionVerificationError(f"SHA256SUMS.txt missing or incorrect checksum for {name}")
 
     # Inspect ZIP members for traversal, symlinks, required binaries, and forbidden server/secret files
     seen_members: set[str] = set()

@@ -435,6 +435,7 @@ jobs:
         run: |
           & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/e2e_pcbackup_windows_exe.py `
             --release-dir "${{ runner.temp }}/companion-dist" `
+            --public-key "${{ runner.temp }}/companion-dist/companion-public.pem" `
             --report-out "${{ runner.temp }}/companion-e2e-report.json"
 
       - name: Upload Windows companion artifact and E2E report

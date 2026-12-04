@@ -14,6 +14,7 @@ from urllib.request import urlopen
 
 
 RELEASES = "https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download"
+PUBLIC_KEY_TAG = "v1.1.0"
 PUBLIC_KEY_SHA256 = "b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a"
 
 
@@ -31,13 +32,14 @@ def download_sdk(version: str, output: Path) -> dict:
         signature = metadata.with_suffix(".json.sig")
         key = directory / "repository-public.pem"
         for asset in (metadata, signature, key, archive):
-            url = f"{RELEASES}/v{version}/{asset.name}"
+            tag = PUBLIC_KEY_TAG if asset == key else f"v{version}"
+            url = f"{RELEASES}/{tag}/{asset.name}"
             try:
                 with urlopen(url, timeout=30) as response, asset.open("wb") as target:
                     shutil.copyfileobj(response, target)
             except HTTPError as exc:
                 if exc.code == 404:
-                    raise ValueError(f"v{version} 尚未提供 {asset.name}，请核对发行页中的版本和附件。") from exc
+                    raise ValueError(f"{tag} 尚未提供 {asset.name}，请核对发行页中的版本和附件。") from exc
                 raise
 
         der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", key, "-outform", "DER"])
