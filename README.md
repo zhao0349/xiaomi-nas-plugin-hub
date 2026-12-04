@@ -32,7 +32,7 @@
 
 首次安装请从 **[RP05 首次安装指南](docs/INSTALL.md)** 开始。指南列出已测固件和客户端，带你下载正式附件、核对签名、设置局域网密码，并打开第一个插件。首次遇到浏览器证书提示、市场入口或固定图标未出现时，可直接查看[首次安装常见问题](docs/INSTALL.md#首次安装常见问题)。
 
-从 Hub 1.2.0 起，安装包包含市场、初始插件清单和图标。在线安装时，NAS 从本项目的 GitHub Release 下载选中的插件并验签。离线时，可在能联网的电脑下载对应的 `.mihub` 文件，在市场里选择手动安装。[项目 Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases)
+从 Hub 1.2.0 起，市场与插件独立发版。首次安装市场请下载标为 **Latest** 的 Hub 安装包。市场会读取在线签名清单，从对应插件的 Release 下载并验签。离线安装时，在能联网的电脑上找到 `plugin-<插件 ID>-v<版本>` 标签，下载其中的 `.mihub`，再到市场菜单选择「手动安装」。[项目 Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases)
 
 如需自行构建，请按[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)生成签名目录。使用 PC 增量备份时，先在 Windows 电脑解压并运行一次伴侣，之后可从该电脑的 PC 备份工作台一键打开。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
 

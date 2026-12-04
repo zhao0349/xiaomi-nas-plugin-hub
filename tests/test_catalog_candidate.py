@@ -1,0 +1,71 @@
+"""Independent plugin publication against the previously signed raw market catalog."""
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from hub.signing import SignatureError, ensure_signing_key, sign_detached
+from scripts.build_catalog import build_plugin_bundle
+from scripts.prepare_catalog_branch import make_candidate, verify_candidate
+from tests._helpers import REPO_ROOT, snapshot_tree
+
+
+class CatalogCandidateTest(unittest.TestCase):
+    def test_publish_one_plugin_preserves_other_release_and_rejects_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key, pub = work / "private.pem", work / "public.pem"
+            ensure_signing_key(key, pub, create=True)
+
+            def build(pid, version):
+                adapter = work / f"adapter-{pid}-{version}"
+                shutil.copytree(REPO_ROOT / "adapters" / pid, adapter)
+                spec = json.loads((adapter / "spec.json").read_bytes())
+                spec["version"] = version
+                (adapter / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+                tag = f"plugin-{pid}-v{version}"
+                built = work / f"build-{pid}-{version}"
+                entry = build_plugin_bundle(adapter, built, key, release_tag=tag)
+                return dict(tag=tag, asset=built / "bundles" / entry["assetName"], public_key=pub), entry
+
+            def publish(release, entry, parent, name):
+                candidate = work / name
+                make_candidate(**release, current=parent, entry=entry, signing_key=key, output=candidate)
+                verify_candidate(**release, current=parent, candidate=candidate)
+                return candidate
+
+            dm1, old = build("devicemanager", "1.0.0")
+            single = publish(dm1, old, None, "first")
+            docker, docker_entry = build("dockerctl", "2.0.0")
+            two = publish(docker, docker_entry, single, "two")
+            dm2, new = build("devicemanager", "1.1.0")
+            updated = publish(dm2, new, two, "updated")
+
+            self.assertEqual(json.loads((updated / "catalog.json").read_bytes())["packages"], [new, docker_entry])
+            self.assertEqual((updated / docker_entry["icon"]).read_bytes(), (two / docker_entry["icon"]).read_bytes())
+            retry = publish(dm2, new, updated, "retry")
+            self.assertEqual(snapshot_tree(retry), snapshot_tree(updated))
+            with self.assertRaisesRegex(ValueError, "newer version"):
+                publish(dm1, old, updated, "downgrade")
+            with self.assertRaisesRegex(ValueError, "newer version"):
+                publish(dm2, {**new, "channel": "candidate"}, updated, "replacement")
+
+            # Even a correctly signed candidate for this plugin may not remove another entry.
+            stale = publish(dm2, new, single, "built-before-docker")
+            with self.assertRaisesRegex(ValueError, "outside the published plugin"):
+                verify_candidate(**dm2, current=two, candidate=stale)
+            with self.assertRaisesRegex(ValueError, "release tag"):
+                verify_candidate(**{**dm2, "tag": "plugin-devicemanager-v0.9.0"}, current=two, candidate=updated)
+            with self.assertRaisesRegex(ValueError, "signed plugin package"):
+                publish(dm2, {**new, "name": "different signed display name"}, two, "wrong-package")
+
+            (updated / docker_entry["icon"]).write_bytes(b"replaced")
+            with self.assertRaisesRegex(ValueError, "icon"):
+                verify_candidate(**dm2, current=two, candidate=updated)
+            other_key, other_pub = work / "other-private.pem", work / "other-public.pem"
+            ensure_signing_key(other_key, other_pub, create=True)
+            sign_detached(stale / "catalog.json", other_key, stale / "catalog.json.sig")
+            with self.assertRaises(SignatureError):
+                verify_candidate(**dm2, current=single, candidate=stale)
