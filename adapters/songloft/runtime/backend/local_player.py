@@ -20,6 +20,7 @@ class LocalPlayer:
         self.playlist = ""
         self.uri = ""
         self.observed = False
+        self.pause_requested = False
         self.position = 0
         self.since = 0
 
@@ -38,6 +39,7 @@ class LocalPlayer:
         self.state = "playing"
         self.error = ""
         self.observed = False
+        self.pause_requested = False
         self.position = 0
         self.since = time.monotonic()
 
@@ -63,16 +65,29 @@ class LocalPlayer:
                 self.device.pause()
                 self.position += time.monotonic() - self.since
                 self.state = "paused"
+                self.pause_requested = True
             elif self.state == "paused":
+                status = self.device.state()
                 self.device.play()
+                if self.pause_requested and status["state"] == "STOPPED" and status["position"] > 0:
+                    # L06A reports PLAYING after Play, but the stream remains at
+                    # the paused offset until an explicit REL_TIME seek resumes it.
+                    try:
+                        self.device.seek(status["position"])
+                    except DlnaError:
+                        self.device.pause()
+                        raise
+                    self.position = status["position"]
                 self.since = time.monotonic()
+                self.observed = False
                 self.state = "playing"
+                self.pause_requested = False
             else:
                 raise DlnaError("请先在该音箱上播放一首歌")
 
-    def _advance(self, manual):
+    def _advance(self, stop_if_last):
         if self.index + 1 == len(self.tracks):
-            if manual:
+            if stop_if_last:
                 self.device.stop()
             self.state = "stopped"
             return
@@ -96,14 +111,26 @@ class LocalPlayer:
         current_uri = status.get("uri") or ""
         if current_uri.startswith(("http://", "https://")):
             actual, expected = urlsplit(current_uri), urlsplit(self.uri)
-            if (actual.netloc, actual.path) != (expected.netloc, expected.path):
+            if ((actual.netloc, actual.path) != (expected.netloc, expected.path)
+                    or (actual.query and actual.query != expected.query)):
                 self.state = "stopped"
                 return
         now = time.monotonic()
         if reported in ("PLAYING", "PAUSED_PLAYBACK"):
+            position = status.get("position", 0)
+            duration = status.get("duration") or self.tracks[self.index]["duration"]
+            # L06A fetches the same URI again at EOF without reporting STOPPED.
+            # Require an observed end, elapsed playback time and a return to the
+            # opening seconds. An ordinary backward seek must stay on this song.
+            if (reported == "PLAYING" and self.state == "playing" and self.observed
+                    and duration and self.position >= max(duration - 3, duration * 0.7)
+                    and self.position + now - self.since >= duration - 1
+                    and position <= min(3, duration * 0.25) and position < self.position):
+                self._advance(True)
+                return
             self.observed = True
-            if status.get("position", 0) > 0:
-                self.position = status["position"]
+            if position > 0 or self.position > 0:
+                self.position = position
                 self.since = now
             elif self.state == "paused" and reported == "PLAYING":
                 self.since = now
@@ -111,6 +138,11 @@ class LocalPlayer:
                 self.position += now - self.since
             self.state = "playing" if reported == "PLAYING" else "paused"
         elif reported in ("NO_MEDIA_PRESENT", "STOPPED"):
+            if self.pause_requested and reported == "STOPPED":
+                # L06A acknowledges Pause but reports STOPPED at the retained
+                # playback position. Keep the queue available for Play/resume.
+                self.state = "paused"
+                return
             if not self.observed and now - self.since < 10:
                 return  # Some renderers briefly report STOPPED during buffering.
             duration = status.get("duration") or self.tracks[self.index]["duration"]

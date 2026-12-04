@@ -117,6 +117,11 @@ class Device:
     def pause(self):
         self._soap("Pause")
 
+    def seek(self, seconds):
+        hours, remainder = divmod(max(0, int(seconds)), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        self._soap("Seek", Unit="REL_TIME", Target=f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+
     def stop(self):
         self._soap("Stop")
 
