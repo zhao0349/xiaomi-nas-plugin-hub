@@ -2598,15 +2598,15 @@ class HubInstaller:
                 pkg["installedVersion"] = installed_ver
                 pkg["managed"] = True
                 try:
-                    ver_cmp = compare_semver(str(pkg["version"]), installed_ver)
+                    has_update = compare_semver(str(pkg["version"]), installed_ver) > 0
                 except ValueError:
-                    ver_cmp = 0 if installed_ver == str(pkg["version"]) else 1
-                if ver_cmp <= 0:
-                    pkg["status"] = "installed"
-                    pkg["statusLabel"] = "已安装"
-                else:
+                    has_update = False
+                if has_update:
                     pkg["status"] = "update_available"
                     pkg["statusLabel"] = "可更新"
+                else:
+                    pkg["status"] = "installed"
+                    pkg["statusLabel"] = "已安装"
 
             proj_key = plugin_projection_key(pkg_id, bridge_manifest)
             proj_available = bool(

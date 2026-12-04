@@ -615,6 +615,13 @@ class HubInstallerTest(unittest.TestCase):
                 [(p["id"], p["status"], p["installedVersion"]) for p in offline["packages"]],
                 [("demoapp", "installed", "0.2.0")],
             )
+            unordered_catalog, _, _ = build_sample_catalog(
+                work / "unordered", version="0.3.0-rc..1", signing_key=work / "old/keys/test-signing.pem"
+            )
+            unordered = HubInstaller(unordered_catalog, key, user_id="10001", root=work / "nas", execute_system=False)
+            package = unordered.catalog_status()["packages"][0]
+            self.assertEqual((package["version"], package["status"]), ("0.3.0-rc..1", "installed"))
+            self.assertTrue(package["entryUrl"])
             legacy_catalog = inst.hub_root / "catalog"
             shutil.copytree(old_catalog, legacy_catalog)
             inst.uninstall("demoapp")
