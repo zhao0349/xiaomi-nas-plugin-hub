@@ -55,7 +55,7 @@
 | GET `/api/operations?id=<operationId>` | 单个任务的字段位于 JSON 顶层。成功详情可含 `result`，失败或中断含 `errorCode, error`，可带 `errorStatus` 及权限确认详情 | 提交得到 202，或冲突响应给出 `activeOperation` 时，按该 ID 跟踪到终态 |
 | GET `/api/operations` | `operations[]`，按新到旧列出后端保留的任务摘要 | 查看历史。运行时最多保留 64 条已结束任务，活动任务单独保留 |
 
-`pull_image`、`compose_up` 与 `compose_engine_install` 均支持以 `waitTimeoutSec` 指定本次 HTTP 同步等待上限（`0` 表示立即异步返回）：若任务在窗口内结束则直接返回结果或错误，超时未完则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}` 表示已受理；若提交前撞上同资源互斥锁，则会返回 `429`，并可在响应的 `activeOperation.operationId` 中继续接续跟踪已有任务。
+`pull_image`、`compose_up` 与 `compose_engine_install` 均支持以 `waitTimeoutSec` 指定本次 HTTP 同步等待上限（`0` 表示立即异步返回）：若任务在窗口内结束则直接返回结果或错误，超时未完则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}` 表示已受理；若提交前撞上同资源互斥锁，则会返回 `429`，若响应包含 `activeOperation.operationId`，可用该 ID 继续跟踪已有任务。
 
 任务快照字段包括 `operationId, kind, target, resourceKey, title, operationStatus, stage, progressMode, percent, detail, startedAtMs, updatedAtMs, finishedAtMs`，其中 `queued / running` 为进行态，`succeeded / failed / interrupted` 为终态（`progressMode: "indeterminate"` 时 `percent` 为 `null`）。读取失败任务详情时 HTTP 状态码仍为 200，调用方应以 `operationStatus` 判断业务成败。
 

@@ -58,7 +58,7 @@
 
 | 宿主现象 | 性质 | 适配边界 |
 | :--- | :--- | :--- |
-| Android 上传 `.mihub` 时，机主在小米智能存储 `1.0.10.531` 中遇到点击后未弹出系统文件选择器 | 该版 APK 的 Flutter WebView 会把扩展名转换为 Android MIME 类型；当系统无法识别扩展名时，`EXTRA_MIME_TYPES` 可能传入 `null`，宿主无法解析选择活动时会直接结束请求（未采集手机端运行日志）。 | 手动安装须让真实文件输入框直接接收触摸，且在 Android 下传 `application/*` 以兼容二进制与 ZIP 归档（同时避免拉起图片/视频拍摄）；选中文件后由 Hub 校验包内容与签名。 |
+| Android 上传 `.mihub` 时，机主在小米智能存储 `1.0.10.531` 中遇到点击后未弹出系统文件选择器 | 该版 APK 的 Flutter WebView 会把扩展名转换为 Android MIME 类型；当系统无法识别扩展名时，`EXTRA_MIME_TYPES` 筛选列表中可能包含 `null` 元素，宿主无法解析选择活动时也会直接结束请求（未采集故障手机运行日志）。 | 手动安装须让真实文件输入框直接接收触摸，且在 Android 下传 `application/*` 以兼容二进制与 ZIP 归档（同时避免拉起图片/视频拍摄）；选中文件后由 Hub 校验包内容与签名。 |
 | 桌面壳给页面路径前加盘符，导致相对请求变成 `/C:/plugin/...` | 已确认事实 | 从入口配置明确读取 `assetBase`，并同时处理有/无尾斜杠入口，不直接依赖 `window.location`。 |
 | `_self` 顶层跳转会直接把整个 Electron 宿主窗口替换掉，仅在 `<a>` 上调 `preventDefault()` 拦截不住 | 已确认事实 | 内嵌视图切换改用 `<button>` 且限定在自有容器内部跳转。 |
 | 桌面端打不开不带 hash 的裸 `/index.html` | 已确认事实 | 原生入口页面 URL 统一携带 hash（如 `/index.html#/`）并配套 `src/ui/config`。 |

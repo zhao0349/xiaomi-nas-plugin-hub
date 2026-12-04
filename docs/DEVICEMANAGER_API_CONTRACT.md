@@ -4,7 +4,7 @@
 
 ## 入口与认证
 
-前端从工作台 HTML 读取 `plugin-base-path`、`session-token` 和 `csrf-token`：局域网入口通常为 `/apps/devicemanager`，小米客户端则经社区市场或固定入口进入。下表路径均拼接在该前缀之后（仅跨页面只读采样接口使用独立地址）。工作台请求须携带 `X-DeviceManager-Session` 或 `xiaomi_devicemanager_session` Cookie，写请求还须以 JSON 对象提交并携带 `X-CSRF-Token` 供同源校验；配对状态与监控票据只向各自指定的入口开放。
+前端从工作台 HTML 读取 `plugin-base-path`、`session-token` 和 `csrf-token`：局域网入口通常为 `/apps/devicemanager`，小米客户端则经社区市场或固定入口进入。下表路径均拼接在该前缀之后（仅跨页面只读采样接口使用独立地址）。工作台请求须携带 `X-DeviceManager-Session` 或 `xiaomi_devicemanager_session` Cookie，写请求须通过同源检查、以 JSON 对象提交并携带有效的 `X-CSRF-Token`；配对状态与监控票据只向各自指定的入口开放。
 
 ## 插件工作台接口
 

@@ -66,7 +66,7 @@
 | `probed` | `probedAt, main, sub, error`。每路 `StreamProbe` 含 `available, videoCodec, width, height, fps, audioCodec, audioSampleRate, audioChannels, error`（采样率单位为 `Hz`，无音轨或尚无测量值时字段可为 `null`）。 |
 | `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥声明 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔标志，实际仍须由前端调用对应宿主或浏览器下载接口。 |
 
-- **录像库**：首次配置时须选择机主 `data/` 下的专用空目录（已登记的原有录像库可再次选回）。默认保留 `30` 天，数据池占用上限 `85%`，分别支持设为 `1–3650` 天和 `50–99` 的整数；保存前页面会显示服务端返回的 `diskThresholdNotice`，随后引擎按保留天数与磁盘阈值自动清理库内过期录像。切换录像库后，时间轴与媒体下载授权均同步切换至当前库；未选定目录或数据池未挂载时无法启动引擎。
+- **录像库**：首次配置时须选择机主 `data/` 下的专用空目录（已登记的原有录像库可再次选回）。录像默认保留 `30` 天，数据池占用上限默认 `85%`，分别支持设为 `1–3650` 天和 `50–99` 的整数；保存前页面会显示服务端返回的 `diskThresholdNotice`。录像超过保留天数，或数据池占用达到设定阈值时，引擎都会清理专用录像库内的录像；达到占用阈值时，仍在保留期内的录像也可能被清理。切换录像库后，时间轴与媒体下载授权均同步切换至当前库；未选定目录或数据池未挂载时无法启动引擎。
 
 ## 时间轴与下载
 

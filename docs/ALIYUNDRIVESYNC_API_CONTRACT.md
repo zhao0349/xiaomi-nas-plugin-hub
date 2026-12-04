@@ -16,7 +16,7 @@
 
 ## 阿里云盘的返回值与传输
 
-- `providerId` 固定为 `aliyundrivesync`，`activeAccount.accountId` 为稳定用户 ID，`accountName` 取自用户资料中的昵称或名称；当前适配器的 `quotaUsedText` 与 `quotaTotalText` 分别回退展示为「已授权」和「云端配额已连接」。
+- `providerId` 固定为 `aliyundrivesync`，`activeAccount.accountId` 为稳定用户 ID，`accountName` 取自用户资料中的昵称或名称；当前适配器的 `quotaUsedText` 与 `quotaTotalText` 分别固定返回「已授权」和「云端配额已连接」。
 - 普通 `qrUrl` 对应当次扫码会话的阿里云盘授权页（由前端本地渲染二维码），若供应商返回 `data:image/` 则直接展示图片；扫码确认（`pollStatus: "authorized"`）后，接口即返回已绑定的账号与对应任务列表。
 - 上传与下载前均会先查询账号的 `default_drive_id`：上传按路径定位或创建云端目录，并在新建文件时启用 `auto_rename` 应对重名（调用方应兼容供应商分配的新文件名），支持秒传、分片上传、远端合并确认以及已记录文件与实际云端条目的复核；
 - 下载会递归列举默认云盘下的目标目录，通过供应商签发直链执行按字节范围续传，在经大小与可用 SHA-1 校验无误后才发布到最终目标（当进度显示 `100` 且状态为 `confirming` 时，前端应继续等待后端确认）。
