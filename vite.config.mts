@@ -157,7 +157,7 @@ export default defineConfig({
         }
 
         // Add market-only styles after copying shared styles to each workbench.
-        for (const file of ["HubAboutDialog.css", "PluginInstall.css"]) {
+        for (const file of ["HubAboutDialog.css", "PluginInstall.css", "MarketSources.css"]) {
           const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
           fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
         }

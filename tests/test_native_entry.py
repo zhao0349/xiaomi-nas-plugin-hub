@@ -63,6 +63,54 @@ def _write_bridge_state(
 
 
 class NativeEntryTest(unittest.TestCase):
+    def test_external_entry_routes_only_to_its_installed_socket_and_uses_its_own_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as upstream:
+            root = Path(tmp)
+            pid = 'garden-log'
+            state_dir = root / 'data/plugin/plugin-hub/state'
+            state_dir.mkdir(parents=True)
+            manifest = {'id': pid, 'pluginId': 20481, 'entry': {'type': 'unix-http'},
+                        'paths': {'releaseRoot': f'/data/plugin/{pid}', 'uiKey': pid}}
+            state = {'managed': True, 'userId': 'u10001', 'nativeProjected': False, 'manifest': manifest}
+            state_file = state_dir / f'{pid}.json'
+            state_file.write_text(json.dumps(state))
+            descriptor = build_plugin_projection_descriptor(manifest)
+            key = descriptor['info']['plugin']
+            (state_dir.parent / 'native-projections.json').write_text(json.dumps({key: descriptor}))
+            plugin_token = 'plugin-specific-credential-only'
+            token_path = root / 'data/plugin' / pid / 'gateway-proxy-token'
+            token_path.parent.mkdir()
+            token_path.write_text(plugin_token)
+            req = {'USER': '10001', 'REQUEST_METHOD': 'GET', 'HTTP_X_HUB_SESSION': 'hub-session',
+                   'HTTP_COOKIE': 'xiaomi_plugin_hub_session=hub-session', 'HTTP_X_CSRF_TOKEN': 'hub-csrf'}
+            access = {'user_id': 'u10001', 'allowed_users': ['u10001'], 'proxy_token': 'market-credential-only'}
+            def request(route, **kwargs):
+                return page_request({**req, 'REQUEST_URI': '/plugin/10001/' + route}, io.BytesIO(), access,
+                                    state_dir=state_dir, nas_root=root, **kwargs)
+
+            response = upstream.return_value.getresponse.return_value
+            response.status = 200
+            response.getheaders.return_value = [('Content-Type', 'text/html'), ('Set-Cookie', 'unscoped=y; Path=/')]
+            response.read.return_value = b'<a href="__COMMUNITY_BASE_PATH__/index.html">open</a>'
+            self.assertEqual(request(key + '/index.html')[0], 404)
+            upstream.assert_not_called()
+            status, headers, body = request('pluginhub/apps/garden-log/index.html', lan_market_prefix='')
+            self.assertEqual(status, 200)
+            self.assertNotIn('Set-Cookie', dict(headers))
+            self.assertIn(b'/apps/garden-log/index.html', body)
+            self.assertEqual(upstream.call_args.kwargs['socket_path'], str(root / 'run/xmhub-garden-log/http.sock'))
+            _, url, _, forwarded = upstream.return_value.request.call_args.args
+            self.assertEqual(url, '/plugin/u10001/garden-log/index.html')
+            self.assertEqual(forwarded['X-Xiaomi-Authenticated-User'], 'u10001')
+            self.assertEqual(forwarded['X-Xiaomi-LAN-Proxy-Token'], plugin_token)
+            self.assertFalse({'X-Hub-Session', 'Cookie', 'X-CSRF-Token'} & forwarded.keys())
+            state_file.write_text(json.dumps({**state, 'nativeProjected': True}))
+            self.assertEqual(request(key + '/config')[0], 200)
+            self.assertEqual(request(key + '/index.html')[0], 200)
+            self.assertEqual(upstream.return_value.request.call_args.args[3]['X-Xiaomi-Proxy-Token'], plugin_token)
+            state_file.unlink()
+            self.assertEqual(request(key + '/index.html')[0], 404)
+
     def test_single_entry_install_withdraw_and_restrictive_umask_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

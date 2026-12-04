@@ -29,8 +29,10 @@ import {
   type PluginCleanMode,
   type PluginInfoDetail,
 } from './lib/pluginCardState';
+import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HubAboutDialog } from './components/HubAboutDialog';
+import { MarketSourcesDialog } from './components/MarketSourcesDialog';
 import { ManualInstallDialog } from './components/ManualInstallDialog';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
@@ -178,6 +180,7 @@ const HubStoreScreen: React.FC = () => {
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [manualInstallOpen, setManualInstallOpen] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
@@ -328,6 +331,7 @@ const HubStoreScreen: React.FC = () => {
       setCsrfToken('');
       setAboutOpen(false);
       setManualInstallOpen(false);
+      setSourcesOpen(false);
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
       setView('login');
@@ -801,6 +805,7 @@ const HubStoreScreen: React.FC = () => {
           headers: buildAuthedHeaders(true, true),
           body: JSON.stringify({
             ...buildPluginMutationPayload(pkg.id, effectiveCleanMode),
+            ...(action === 'install' && pkg.sourceId ? {sourceId: pkg.sourceId} : {}),
             waitTimeoutSec: action === 'install' ? 0 : 0.4,
           }),
         });
@@ -1352,6 +1357,10 @@ const HubStoreScreen: React.FC = () => {
                           <HyperGlassIcon name="download-install" size={15} />
                           <span>手动安装</span>
                         </button>
+                        <button type="button" role="menuitem" className="hg-card-menu-item"
+                          onClick={() => { setHubMenuOpen(false); setSourcesOpen(true); }}>
+                          <HyperGlassIcon name="download-install" size={15} /><span>软件源</span>
+                        </button>
                         <button
                           id="diagnosticsBtn"
                           type="button"
@@ -1583,6 +1592,9 @@ const HubStoreScreen: React.FC = () => {
         )}
       </main>
 
+      {marketVisible && sourcesOpen && <MarketSourcesDialog hubUrl={hubUrl} buildHeaders={buildAuthedHeaders}
+        onAuthExpired={clearAuthSession} refresh={() => void fetchCatalog(true)} isPreview={isPreview}
+        onClose={() => {setSourcesOpen(false); hubMenuWrapRef.current?.querySelector('button')?.focus();}} />}
       {marketVisible && manualInstallOpen && (
         <ManualInstallDialog
           hubUrl={hubUrl}
@@ -1725,6 +1737,7 @@ const HubStoreScreen: React.FC = () => {
             return (
               <div className="hg-plugin-info-wrap" data-testid={`hg-plugin-info-modal-${pkg.id}`}>
                 <div className="hg-plugin-info-list">
+                  <PluginRequirements id={pkg.id} official={pkg.sourceId === 'official' || (!pkg.sourceId && info.signatureStatus === 'official')} extension={info.extension || pkg.extension} />
                   <div className="hg-plugin-info-row">
                     <span>插件名称 / ID</span>
                     <strong className="tabular-nums">

@@ -197,6 +197,60 @@ def write_table(path, keys, rows):
         writer.writerows(rows)
 
 
+def merge_spans(spans):
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1] + 0.000001:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def recorded_coverage(probe, index, annotations):
+    """Measure actual decoded output on the source timeline (first frame of each file aligned by the caller)."""
+    media = []
+    with index.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.DictReader(stream)
+        if not {"file", "start_s"} <= set(rows.fieldnames or []):
+            raise ValueError("Expected file,start_s in the recording index CSV.")
+        for row in rows:
+            aligned = float(row["start_s"])
+            if not math.isfinite(aligned):
+                raise ValueError(f"Invalid recording alignment on line {rows.line_num}.")
+            clip = local_file(index.parent / row["file"])
+            info = json.loads(subprocess.check_output([probe, "-v", "error", "-protocol_whitelist", "file,pipe",
+                "-threads", "1", "-select_streams", "v:0", "-show_frames", "-show_entries",
+                "frame=best_effort_timestamp_time,duration_time,pkt_duration_time", "-of", "json", str(clip)]))
+            spans = []
+            for frame in info.get("frames", []):
+                pts = float(frame["best_effort_timestamp_time"])
+                duration = float(frame.get("duration_time", frame.get("pkt_duration_time", 0)))
+                if not math.isfinite(pts) or not math.isfinite(duration) or duration <= 0:
+                    raise ValueError(f"Missing presentation timestamp or duration in {clip.name}.")
+                spans.append((pts, pts + duration))
+            if not spans:
+                raise ValueError(f"No decoded video frames in {clip.name}.")
+            start_pts = min(start for start, _ in spans)
+            for start, end in merge_spans(spans):
+                media.append({"file": clip.name, "start_s": aligned + start - start_pts, "end_s": aligned + end - start_pts})
+    available = merge_spans((row["start_s"], row["end_s"]) for row in media)
+    events = []
+    for interval in annotations:
+        if interval.label == "ignore":
+            continue
+        covered = sum(max(0, min(interval.end, end) - max(interval.start, start)) for start, end in available)
+        events.append({"label": interval.label, "start_s": interval.start, "end_s": interval.end,
+                       "covered_s": covered, "coverage": covered / (interval.end - interval.start)})
+    totals = {}
+    for label in ("motion", "quiet"):
+        group = [event for event in events if event["label"] == label]
+        duration = sum(event["end_s"] - event["start_s"] for event in group)
+        covered = sum(event["covered_s"] for event in group)
+        totals[label] = {"annotated_s": duration, "covered_s": covered, "coverage": covered / duration if duration else None}
+    return media, events, totals
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -263,6 +317,11 @@ def evaluate(args):
         write_table(folder/"samples.csv", ["detector", "time_s", "compared", "changed", "detector_ns",
                     "raw_foreground_pixels", "largest_core", "light_step"], samples)
         write_table(folder/"events.csv", ["detector", "start_s", "end_s", "detected", "first_trigger_s", "latency_s"], events)
+        if args.recordings:
+            media, coverage, totals = recorded_coverage(probe, local_file(args.recordings), intervals)
+            write_table(folder/"recorded-spans.csv", ["file", "start_s", "end_s"], media)
+            write_table(folder/"recorded-coverage.csv", ["label", "start_s", "end_s", "covered_s", "coverage"], coverage)
+            summary["recorded_coverage"] = totals
         (folder/"summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
         folder.rename(out)
     print(json.dumps(metrics, indent=2))
@@ -272,6 +331,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", required=True)
     parser.add_argument("--annotations", required=True)
+    parser.add_argument("--recordings", help="Optional CSV of actual recording files and aligned first-frame times (file,start_s)")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--video-id", help="CSV identifier (default: filename stem)")
     parser.add_argument("--detector", help="Optional local Hub JSONL detector executable")

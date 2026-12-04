@@ -86,6 +86,8 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
         "DEVELOPER_MODE_REQUIRED",
         "UNSIGNED_OVERWRITE_CONFIRM_REQUIRED",
         "PLUGIN_SIGNER_MISMATCH",
+        "PLUGIN_SOURCE_MISMATCH",
+        "SOURCE_CHANGED",
         "PLUGIN_RESOURCE_CONFLICT",
         "INSTALL_CANCELLED",
         "INSTALL_NOT_CANCELLABLE",
@@ -1194,11 +1196,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
                 return
         bridge = MANAGED_APP_BRIDGES.get(app_id)
-        if bridge is None:
-            if self.command == "POST":
-                self._drain_small_request_body()
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "PLUGIN_NOT_FOUND"})
-            return
         if not companion_auth_mode and self.command == "POST" and not self._check_same_origin_headers():
             self._drain_small_request_body()
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
@@ -1223,7 +1220,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 "Content-Length",
                 "Transfer-Encoding",
                 "X-CSRF-Token",
-                bridge[2][1],
+                *((bridge[2][1],) if bridge else ()),
             )
         )
         for name in forward_headers:
@@ -1420,6 +1417,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         **self.hub_server.lan_auth.public_status(),
                     },
                 )
+                return
+            if req_path == "/api/sources":
+                if self._require_auth(mutate=False):
+                    self._send_json(HTTPStatus.OK, {"ok": True, "sources": self.hub_server.distribution.source_list()})
                 return
             if req_path == "/api/catalog":
                 session = self._require_auth(mutate=False)
@@ -1682,6 +1683,34 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(HTTPStatus.ACCEPTED if install else HTTPStatus.OK, {"ok": True, **result})
 
+    def _handle_sources(self, action: str) -> None:
+        if not self._require_auth(mutate=True):
+            return
+        if self.hub_server.dev or not self.hub_server.online_catalog:
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "当前市场未启用在线软件源。"})
+            return
+        dist = self.hub_server.distribution
+        try:
+            if action in ("preview", "add"):
+                keys = {"url", "fingerprint"} if action == "add" else {"url"}
+                body = self._read_strict_json_dict(max_bytes=4096, allowed_keys=keys)
+                url = self._require_str_field(body, "url")
+                if action == "preview":
+                    self._send_json(HTTPStatus.OK, {"ok": True, "source": dist.inspect_source(url)})
+                    return
+                dist.add_source(url, self._require_str_field(body, "fingerprint"))
+            elif action in ("enable", "disable", "remove", "refresh"):
+                body = self._read_strict_json_dict(max_bytes=1024, allowed_keys={"id"})
+                dist.change_source(self._require_str_field(body, "id"), action)
+            else:
+                raise HubError("无效的软件源操作。", status_code=404)
+            self._send_json(HTTPStatus.OK, {"ok": True, "sources": dist.source_list()})
+        except HubError as exc:
+            self._send_json(exc.status_code or 400, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+        except (SecurityBoundaryError, OSError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "无法读写 NAS 软件源设置。"})
+
     def _handle_developer_mode(self, route: str) -> None:
         if not self._require_auth(mutate=True):
             return
@@ -1884,6 +1913,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path in ("/api/hub-update/check", "/api/hub-update/install"):
             self._handle_hub_update(install=req_path == "/api/hub-update/install")
             return
+        if req_path.startswith("/api/sources/"):
+            self._handle_sources(req_path.removeprefix("/api/sources/"))
+            return
         if req_path.startswith("/api/developer-mode/"):
             self._handle_developer_mode(req_path.removeprefix("/api/developer-mode/"))
             return
@@ -1936,7 +1968,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 confirm_clean = False
             elif req_path in ("/api/install", "/api/uninstall"):
                 body = self._read_strict_json_dict(
-                    max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean", "waitTimeoutSec"}
+                    max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean", "waitTimeoutSec"} | ({"sourceId"} if req_path == "/api/install" else set())
                 )
                 if not isinstance(body.get("id"), str):
                     raise HubError("Request body must provide string field 'id'")
@@ -1970,6 +2002,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 clean_mode = "none"
                 confirm_clean = False
                 proj_enabled = False
+            source_id = self._require_str_field(body, "sourceId") if "sourceId" in body else "official"
             raw_wait = body.get("waitTimeoutSec")
             wait_sec: float | None = None
             if raw_wait is not None:
@@ -2014,7 +2047,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             elif self.hub_server.online_catalog:
                 op_stage = "queued"
                 op_runner = lambda op_id: distribution.install_online(
-                    pkg_id, clean_mode=clean_mode, operation_id=op_id,
+                    pkg_id, clean_mode=clean_mode, source_id=source_id, operation_id=op_id,
                     progress=self.hub_server.operation_coordinator.update_progress,
                 )
             else:

@@ -365,7 +365,7 @@ def verify_release_catalog(
                 is_rclone = entry.filename.endswith("/bin/rclone")
                 entry_bytes = zf.read(entry)
                 if not is_rclone and (
-                    b"plugin-hub/" in entry_bytes or b"/data/plugin/plugin-hub" in entry_bytes
+                    re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes) or b"/data/plugin/plugin-hub" in entry_bytes
                 ):
                     issues.append(
                         (

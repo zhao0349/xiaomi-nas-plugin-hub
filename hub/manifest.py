@@ -7,6 +7,7 @@ import re
 import shutil
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .signing import (
     SignatureError,
@@ -49,7 +50,7 @@ REQUIRED_MANIFEST_KEYS = {
     "healthPath",
     "registry",
 }
-OPTIONAL_MANIFEST_KEYS = {"requirements", "firstPartySocketBridge", "category", "summary"}
+OPTIONAL_MANIFEST_KEYS = {"requirements", "firstPartySocketBridge", "category", "summary", "entry", "extension"}
 
 
 def catalog_document(packages: list[dict[str, Any]], generated_at: int) -> dict[str, Any]:
@@ -141,6 +142,25 @@ def validate_manifest(data: Any) -> dict[str, Any]:
         raise SignatureError("Invalid paths.uiKey")
     if not isinstance(paths["iconName"], str) or not ICON_NAME_RE.fullmatch(paths["iconName"]):
         raise SignatureError("Invalid paths.iconName")
+
+    if "entry" in data or "extension" in data:
+        plugin_id = data["id"]
+        if (data.get("entry") != {"type": "unix-http"} or data.get("firstPartySocketBridge")
+                or paths["uiKey"] != plugin_id or paths["releaseRoot"] != f"/data/plugin/{plugin_id}"):
+            raise SignatureError("Invalid external plugin entry or paths")
+        extension = data.get("extension")
+        if not isinstance(extension, dict) or set(extension) != {"author", "source", "license", "minHubVersion", "architecture"}:
+            raise SignatureError("Invalid extension metadata")
+        if any(not isinstance(value, str) or not value.strip() for value in extension.values()):
+            raise SignatureError("Extension metadata fields must be nonempty strings")
+        try:
+            source = urlsplit(extension["source"])
+        except ValueError as exc:
+            raise SignatureError("Invalid extension source URL") from exc
+        if source.scheme != "https" or not source.hostname or source.username is not None or source.password is not None:
+            raise SignatureError("Extension source must be an HTTPS URL")
+        if not SEMVER_RE.fullmatch(extension["minHubVersion"]) or extension["architecture"] not in ("any", "linux-arm64"):
+            raise SignatureError("Invalid extension compatibility fields")
 
     if "requirements" in data:
         if not isinstance(data["requirements"], str) or not REQUIREMENTS_RE.fullmatch(data["requirements"]):

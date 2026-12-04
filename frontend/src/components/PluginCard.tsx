@@ -173,9 +173,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
             <span>{pkg.categoryLabel || pkg.category}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">ID {pkg.id}</span>
+            {pkg.sourceName && <span>{pkg.sourceName}</span>}
           </div>
 
           <p className="hg-plugin-summary">{pkg.summary}</p>
+          {pkg.sourceIssue && <p className="hg-source-issue">{pkg.sourceIssue}</p>}
         </div>
       </div>
 
@@ -206,7 +208,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
             label={vm.footer.primaryLabel}
             icon="download-install"
             busy={isInstalling}
-            locked={lifecycleLocked}
+            locked={lifecycleLocked || Boolean(pkg.sourceIssue)}
             operation={installOperation}
             onInstall={() => onInstallOrUpdate(pkg)}
             onCancel={onCancelDownload}

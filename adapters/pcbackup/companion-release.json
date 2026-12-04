@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "product": "xiaomi-pcbackup-companion",
+  "version": "0.2.0",
+  "protocolVersion": 1,
+  "arch": "win-x64",
+  "packaging": "pyinstaller-onedir-zip",
+  "authenticodeSigned": false,
+  "signatureType": "project-p256-detached",
+  "signingMode": "release-key",
+  "generatedAt": "2026-12-04T00:33:26Z",
+  "downloadUrl": "https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/xiaomi-pcbackup-companion-0.2.0-win-x64.zip",
+  "publicKeySha256": "b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a",
+  "artifact": {
+    "filename": "xiaomi-pcbackup-companion-0.2.0-win-x64.zip",
+    "sha256": "1102c2900bb0774c91d35a636a021e19d52c5eca1e2e5c46548fcf2d98c1ecb0",
+    "size": 24273171,
+    "zipSignature": "xiaomi-pcbackup-companion-0.2.0-win-x64.zip.sig",
+    "guiExecutable": "xiaomi-pcbackup-companion/xiaomi-pcbackup-companion.exe",
+    "cliExecutable": "xiaomi-pcbackup-companion/xiaomi-pcbackup-cli.exe"
+  }
+}

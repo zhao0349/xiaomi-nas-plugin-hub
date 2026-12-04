@@ -772,6 +772,16 @@ class PcBackupBackendTest(unittest.TestCase):
                 cli_manifest,
             )
 
+            from hub.signing import verify_detached
+
+            project = Path(__file__).resolve().parents[1]
+            bundled = project / "adapters/pcbackup/companion-release.json"
+            verify_detached(bundled, bundled.with_suffix(".json.sig"), project / ".github/release-signing.pub")
+            self.assertEqual(_resolve_companion_release_manifest_path(None, None, state_dir, bundled), bundled)
+            default_manifest.parent.mkdir(parents=True)
+            default_manifest.write_bytes(bundled.read_bytes())
+            self.assertEqual(_resolve_companion_release_manifest_path(None, None, state_dir, bundled), default_manifest)
+
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
             ui_dir = root / "ui"

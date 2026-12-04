@@ -111,7 +111,16 @@ export interface PluginStorageInfo {
   managedContainer: PluginManagedContainerInfo | null;
 }
 
+export interface ExtensionMetadata {
+  author: string;
+  source: string;
+  license: string;
+  minHubVersion: string;
+  architecture: string;
+}
+
 export interface PluginInfoDetail {
+  extension?: ExtensionMetadata | null;
   id: string;
   name: string;
   version: string;
@@ -146,6 +155,7 @@ export interface PluginInfoDetail {
 }
 
 export interface CatalogPackage {
+  extension?: ExtensionMetadata | null;
   id: string;
   name: string;
   version: string;
@@ -161,6 +171,9 @@ export interface CatalogPackage {
   channel?: string;
   signatureStatus?: PluginInfoDetail['signatureStatus'];
   marketPackageAvailable?: boolean;
+  sourceId?: string;
+  sourceName?: string;
+  sourceIssue?: string;
   entryUrl: string | null;
   installedAt?: number | null;
   nativeProjected?: boolean;

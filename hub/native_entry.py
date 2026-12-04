@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Mapping
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
-from .manifest import MAX_PACKAGE_BYTES
+from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes
 from .version import HUB_VERSION
@@ -101,8 +101,7 @@ def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> s
     ]
     return urlencode(safe_pairs)
 
-# Managed plugins activate their dedicated Unix socket bridge uniformly when their installed
-# package manifest sets `"firstPartySocketBridge": true` (zero plugin-specific hardcoding).
+# Existing first-party packages retain their original socket, session and native identities.
 MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
     'nvr': ('nvr', '/run/xiaomi-nvr/http.sock', ('HTTP_X_NVR_SESSION', 'X-Nvr-Session'), 'xiaomi_nvr_session'),
     'devicemanager': (
@@ -189,16 +188,40 @@ MANAGED_APP_PROJECTION_IDS: dict[str, int] = {
 }
 
 
-def plugin_projection_key(app_id: str) -> str | None:
-    return MANAGED_APP_PROJECTION_KEYS.get((app_id or '').strip())
+EXTERNAL_PROJECTION_PATTERN = r'xmhubapp[0-9]+'
+
+
+def socket_bridge_enabled(manifest: Mapping[str, Any]) -> bool:
+    pid = manifest.get('id')
+    if not isinstance(pid, str) or not PLUGIN_ID_RE.fullmatch(pid):
+        return False
+    if pid in MANAGED_APP_BRIDGES:
+        return manifest.get('firstPartySocketBridge') is True
+    return manifest.get('entry') == {'type': 'unix-http'}
+
+
+def plugin_socket_path(app_id: str) -> str:
+    if app_id in MANAGED_APP_BRIDGES:
+        return MANAGED_APP_BRIDGES[app_id][1]
+    if not PLUGIN_ID_RE.fullmatch(app_id):
+        raise ValueError('Invalid plugin ID for Unix socket')
+    return f'/run/xmhub-{app_id}/http.sock'
+
+
+def plugin_projection_key(app_id: str, manifest: Mapping[str, Any] | None = None) -> str | None:
+    if manifest and manifest.get('entry') == {'type': 'unix-http'} and manifest.get('id') == app_id:
+        numeric_id = manifest.get('pluginId')
+        if type(numeric_id) is int and numeric_id > 0:
+            return f'xmhubapp{numeric_id}'
+    return MANAGED_APP_PROJECTION_KEYS.get(app_id)
 
 
 def build_plugin_projection_descriptor(manifest: Mapping[str, Any]) -> dict[str, Any]:
     app_id = str(manifest.get('id') or '').strip()
-    proj_key = MANAGED_APP_PROJECTION_KEYS.get(app_id)
-    proj_id = MANAGED_APP_PROJECTION_IDS.get(app_id)
+    proj_key = plugin_projection_key(app_id, manifest)
+    proj_id = MANAGED_APP_PROJECTION_IDS.get(app_id, manifest.get('pluginId'))
     if not proj_key or proj_id is None:
-        raise ValueError(f'Unsupported first-party projection plugin id: {app_id!r}')
+        raise ValueError(f'Unsupported projection plugin id: {app_id!r}')
     name = str(manifest.get('name') or app_id).strip()[:40] or app_id
     version = str(manifest.get('version') or '1.0.0').strip()[:40] or '1.0.0'
     paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), Mapping) else {}
@@ -238,12 +261,12 @@ def build_plugin_projection_descriptor(manifest: Mapping[str, Any]) -> dict[str,
             'version': version,
             'tags': tags,
             'desc': desc_text[:200],
-            'developer': 'Xiaomi NAS Plugin Hub',
+            'developer': manifest.get('extension', {}).get('author', 'Xiaomi NAS Plugin Hub'),
             'publisher': 'community',
             'system': False,
             'port': port_str,
             'type': 'standard',
-            'ext': {'admin': True},
+            'ext': {'admin': True, **({'packageId': app_id} if manifest.get('entry') else {})},
         },
     }
 
@@ -429,7 +452,7 @@ def render_nginx(user_id: str) -> str:
     fastcgi_param NAS_SET_USER "0";
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
-    keys_alt = '|'.join(('pluginhub', *MANAGED_APP_PROJECTION_KEYS.values()))
+    keys_alt = '|'.join(('pluginhub', *MANAGED_APP_PROJECTION_KEYS.values(), EXTERNAL_PROJECTION_PATTERN))
     # This include lives in server context. Do not rely on an http-level map
     # being present in the firmware. Pass only headers needed for playback.
     blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/media/ {{
@@ -582,17 +605,18 @@ def _load_bridged_app_runtime(
     manifest = state.get('manifest') if isinstance(state.get('manifest'), dict) else {}
     if not state.get('managed') or _norm_uid(str(state.get('userId') or '')) != owner_u or manifest.get('id') != app_id:
         return None, None, (404, [], b'Plugin is not installed')
-    if manifest.get('firstPartySocketBridge') is not True:
+    if not socket_bridge_enabled(manifest):
         return None, None, (404, [], b'Plugin native socket bridge is not active')
     if require_projected and state.get('nativeProjected') is not True:
         return None, None, (404, [], b'Plugin native entry is not projected')
     paths_obj = manifest.get('paths') if isinstance(manifest.get('paths'), dict) else {}
     raw_rel_root = paths_obj.get('releaseRoot')
-    effective_release_root = (
-        str(raw_rel_root)
-        if isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root)
-        else MANAGED_APP_RELEASE_ROOTS.get(app_id, f'/data/plugin/{app_id}')
-    )
+    if manifest.get('entry'):
+        effective_release_root = f'/data/plugin/{app_id}'
+    elif isinstance(raw_rel_root, str) and re.fullmatch(r'/data/plugin/[a-z0-9-]+', raw_rel_root):
+        effective_release_root = raw_rel_root
+    else:
+        effective_release_root = MANAGED_APP_RELEASE_ROOTS[app_id]
     plugin_tok_file = _resolve_plugin_proxy_token_file(
         state_dir,
         effective_release_root,
@@ -613,7 +637,7 @@ def _load_bridged_app_runtime(
         ):
             return None, None, _gateway_token_missing_response()
         app_proxy_token = plugin_tok
-    elif hub_proxy_tok or lan_market_prefix is not None:
+    elif hub_proxy_tok or lan_market_prefix is not None or manifest.get('entry'):
         return None, None, _gateway_token_missing_response()
     return manifest, app_proxy_token, None
 
@@ -672,7 +696,7 @@ def page_request(
     owner = str(access['user_id'])
     owner_u = _norm_uid(owner)
     owner_num = owner_u.lstrip('u')
-    proj_alt = '|'.join(re.escape(k) for k in MANAGED_APP_PROJECTION_KEYS.values())
+    proj_alt = '|'.join((*MANAGED_APP_PROJECTION_KEYS.values(), EXTERNAL_PROJECTION_PATTERN))
     match = re.fullmatch(
         r'(/plugin/(' + re.escape(owner_u) + '|' + re.escape(owner_num) + r')/(pluginhub|' + proj_alt + r'))(/.*)?',
         path,
@@ -699,31 +723,22 @@ def page_request(
     is_direct_projection = entry_key != 'pluginhub'
     if is_direct_projection:
         app_id = PROJECTION_KEY_TO_APP_ID.get(entry_key)
-        if not app_id or app_id not in MANAGED_APP_BRIDGES:
-            return 404, [], b'Not found'
-        ui_key, app_sock, app_hdr, app_cookie = MANAGED_APP_BRIDGES[app_id]
-        app_manifest, app_proxy_token, err_resp = _load_bridged_app_runtime(
-            app_id,
-            owner_u,
-            state_dir,
-            access,
-            proxy_token=proxy_token,
-            nas_root=nas_root,
-            lan_market_prefix=lan_market_prefix,
-            require_projected=True,
-        )
-        if err_resp is not None or app_manifest is None:
-            return err_resp or (404, [], b'Plugin is not installed')
-        backend_prefix = f'/plugin/{owner_u}/{ui_key}'
-        socket_path = app_sock
-        session_header = app_hdr
-        cookie_name = app_cookie
+        if app_id is None:
+            try:
+                index = json.loads(read_regular_file_bytes(state_dir.parent / 'native-projections.json', max_bytes=1024 * 1024))
+                app_id = index[entry_key]['info']['ext']['packageId']
+            except (OSError, ValueError, KeyError, TypeError, SecurityBoundaryError):
+                return 404, [], b'Plugin native entry is not projected'
+            if not isinstance(app_id, str) or not PLUGIN_ID_RE.fullmatch(app_id):
+                return 404, [], b'Invalid plugin native entry'
     elif subpath.startswith('/apps/'):
-        child = re.fullmatch(r'/apps/([a-z0-9-]+)(/.*)?', subpath)
-        if not child or child[1] not in MANAGED_APP_BRIDGES:
+        child = re.fullmatch(r'/apps/([a-z0-9][a-z0-9-]{2,39})(/.*)?', subpath)
+        if not child:
             return 404, [], b'Not found'
         app_id = child[1]
-        ui_key, app_sock, app_hdr, app_cookie = MANAGED_APP_BRIDGES[app_id]
+        public_prefix += f'/apps/{app_id}'
+        subpath = child[2] or '/'
+    if app_id is not None:
         app_manifest, app_proxy_token, err_resp = _load_bridged_app_runtime(
             app_id,
             owner_u,
@@ -732,16 +747,21 @@ def page_request(
             proxy_token=proxy_token,
             nas_root=nas_root,
             lan_market_prefix=lan_market_prefix,
-            require_projected=False,
+            require_projected=is_direct_projection,
         )
         if err_resp is not None or app_manifest is None:
             return err_resp or (404, [], b'Plugin is not installed')
-        public_prefix += f'/apps/{app_id}'
+        if is_direct_projection and plugin_projection_key(app_id, app_manifest) != entry_key:
+            return 404, [], b'Plugin native entry changed'
+        ui_key = app_id
+        socket_path = plugin_socket_path(app_id)
+        if app_id in MANAGED_APP_BRIDGES:
+            ui_key, _, session_header, cookie_name = MANAGED_APP_BRIDGES[app_id]
+        else:
+            session_header = cookie_name = None
+            if nas_root is not None:
+                socket_path = str(nas_root / socket_path.lstrip('/'))
         backend_prefix = f'/plugin/{owner_u}/{ui_key}'
-        subpath = child[2] or '/'
-        socket_path = app_sock
-        session_header = app_hdr
-        cookie_name = app_cookie
     if subpath == '/' and not path.endswith('/'):
         safe_query = _sanitize_forwarded_query(query, app_id=app_id)
         loc = public_prefix + '/' + (f'?{safe_query}' if safe_query else '')
@@ -811,7 +831,8 @@ def page_request(
             ensure_ascii=False,
         ).encode('utf-8')
         return 200, [('Content-Type', 'application/json; charset=utf-8')], cfg_body
-    headers = {'X-Xiaomi-Authenticated-User': account, **verified_gateway_headers}
+    forwarded_account = _norm_uid(account) if app_manifest and app_manifest.get('entry') else account
+    headers = {'X-Xiaomi-Authenticated-User': forwarded_account, **verified_gateway_headers}
     if app_id == 'nvr':
         headers['X-Xiaomi-Nvr-Entry'] = 'lan' if lan_market_prefix is not None else ('projection' if is_direct_projection else 'market')
         headers['X-Xiaomi-Nvr-Prefix'] = public_prefix
@@ -847,10 +868,10 @@ def page_request(
             if cert_fp:
                 headers['X-Xiaomi-LAN-TLS-Cert-SHA256'] = cert_fp
                 headers['X-Xiaomi-LAN-TLS-Port'] = str(int(lan_tls_port))
-        cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name)
+        cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name) if cookie_name else None
         if cookie_val is not None:
             headers['Cookie'] = cookie_name + '=' + cookie_val
-        forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')]
+        forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')] if session_header else []
         if method == 'POST':
             forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
         for cgi_name, header in forward_header_map:
@@ -913,6 +934,8 @@ def page_request(
             if _has_control_chars(k) or _has_control_chars(v):
                 continue
             if kl == 'set-cookie':
+                if cookie_name is None:
+                    continue
                 v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
                 if app_id == 'nvr' and '; Secure' in v:
                     v = v.replace('SameSite=Strict', 'SameSite=None; Partitioned')

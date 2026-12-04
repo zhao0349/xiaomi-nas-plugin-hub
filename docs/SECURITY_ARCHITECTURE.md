@@ -50,7 +50,7 @@
 九款业务插件中，其余八款均有数据池操作。Docker 管家会为 Compose 创建机主目录下的绑定挂载源，Motrix 与 qBittorrent 的控制服务会删除任务对应的下载文件。115、阿里云盘、WebDAV、PC 备份和 NVR 均直接处理机主文件。WebDAV 下载和 NVR 录制已在子进程启动时使用机主 UID、GID 和附属组。[Docker 管家](../hub/services/dockerctl_service.py) · [下载服务](../hub/services/download_service.py) · [WebDAV 传输](../hub/services/webdav_service.py) · [NVR 引擎](../hub/services/nvr_engine.py)
 
 ### 2.6 包完整性、独立信任锚与诊断脱敏
-- **签名目录与本机信任锚**：安装器校验 ECDSA P-256 分离签名、SHA-256 摘要以及压缩包体积、文件数和路径边界，并拒绝包内符号链接。首次安装可用带外指纹或公钥核对发行方，也可由机主通过 `--trust-catalog-key` 显式采信自建目录公钥。省略信任参数时须匹配安装器内置的官方指纹（当前尚未配置）。完整校验后，公钥固定在 `/data/plugin/plugin-hub/trusted-repository-public.pem`。升级、修复与开机恢复沿用此锚点。换钥须显式指定新来源和 `--rotate-trust-anchor`，新目录校验通过后才原子替换锚点。
+- **签名目录与本机信任锚**：安装器校验 ECDSA P-256 分离签名、SHA-256 摘要以及压缩包体积、文件数和路径边界，并拒绝包内符号链接。首次安装可用带外指纹或公钥核对发行方，也可由机主通过 `--trust-catalog-key` 显式采信自建目录公钥。省略信任参数时须匹配安装器内置的官方指纹（正式安装包构建时固定）。完整校验后，公钥固定在 `/data/plugin/plugin-hub/trusted-repository-public.pem`。升级、修复与开机恢复沿用此锚点。换钥须显式指定新来源和 `--rotate-trust-anchor`，新目录校验通过后才原子替换锚点。
 - **凭据最小暴露**：私钥、网盘 Token、WebDAV 密码、Session 密钥等严禁写进源码、提交进仓库或随安装包分发，落盘文件设置最小可读权限（如 `0600`）。
 - **只读白名单诊断导出**：`hub/diagnostics.py`、CLI 及网页「诊断导出」仅采集允许字段白名单并受 `512 KiB` 全局大小限制；服务日志默认不导出，开启后仅取受管 unit 末尾报错行并经二次过滤与脱敏，排除凭据、完整环境变量及 `/nas/pool0` 用户文件路径，导出内容先纯文本预览再由机主手动下载。
 

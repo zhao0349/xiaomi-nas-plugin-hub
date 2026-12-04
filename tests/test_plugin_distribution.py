@@ -1,5 +1,6 @@
 """Installed-market HTTP flows with signed release assets and a real streaming connection."""
 
+import hashlib
 import io
 import json
 import tempfile
@@ -36,6 +37,7 @@ class MarketInstallTest(unittest.TestCase):
         urls = {f"{RAW_CATALOG}/{name}": (catalog / name).read_bytes()
                 for name in ("catalog.json", "catalog.json.sig", self.pkg["icon"])}
         urls[release_url] = self.asset
+        self.urls = urls
         fixture = self
 
         class Release(BaseHTTPRequestHandler):
@@ -274,6 +276,69 @@ class MarketInstallTest(unittest.TestCase):
             _, details = self.api("plugin/info?id=" + preview["id"])
             self.assertEqual(details["plugin"]["name"], "Modified device manager")
             self.assertEqual(details["plugin"]["signerFingerprint"], preview["signerFingerprint"])
+
+    def publish_sample_source(self, repo, version, signing_key=None):
+        base = f"https://raw.githubusercontent.com/example/{repo}/catalog"
+        work = self.installer.root / (repo + "-" + version)
+        key = signing_key or work / "keys/test-signing.pem"
+        catalog, pub, fingerprint = build_sample_catalog(work, plugin_id="sample-app", version=version, signing_key=key)
+        document = json.loads((catalog / "catalog.json").read_bytes())
+        document["name"] = repo
+        pkg = document["packages"][0]
+        asset = io.BytesIO()
+        with zipfile.ZipFile(asset, "w") as outer:
+            outer.write(catalog / pkg["bundle"], "package.zip")
+            outer.write(catalog / pkg["signature"], "package.sig")
+        icon = (catalog / pkg["icon"]).read_bytes()
+        pkg.update(assetName=f"sample-app-{version}.mihub", assetSize=len(asset.getvalue()),
+                   releaseTag=f"plugin-sample-app-v{version}", iconSha256=hashlib.sha256(icon).hexdigest())
+        (catalog / "catalog.json").write_text(json.dumps(document), encoding="utf-8")
+        sign_detached(catalog / "catalog.json", key, catalog / "catalog.json.sig")
+        self.urls.update({
+            base + "/source-public.pem": pub.read_bytes(), base + "/icons/sample-app.png": icon,
+            base + "/catalog.json": (catalog / "catalog.json").read_bytes(),
+            base + "/catalog.json.sig": (catalog / "catalog.json.sig").read_bytes(),
+            f"https://github.com/example/{repo}/releases/download/{pkg['releaseTag']}/{pkg['assetName']}": asset.getvalue(),
+        })
+        return base + "/catalog.json", key, fingerprint
+
+    def test_source_subscription_binding_cache_and_same_id_competitor(self):
+        url, key, fingerprint = self.publish_sample_source("author", "0.1.0")
+        status, result = self.api("sources/preview", {"url": url})
+        self.assertEqual(status, 200, result)
+        source = result["source"]
+        self.assertEqual(source["fingerprint"], fingerprint)
+        self.assertEqual(self.api("sources/add", {"url": url, "fingerprint": "0" * 64})[0], 409)
+        self.assertEqual(self.api("sources/add", {"url": url, "fingerprint": fingerprint})[0], 200)
+        self.assertEqual(self.api("sources/remove", {"id": "official"})[0], 409)
+        payload = {"id": "sample-app", "sourceId": source["id"]}
+        self.assertEqual(self.api("install", payload)[0], 200)
+        self.assertEqual(self.api("plugin/info?id=sample-app")[1]["plugin"]["installSource"], "author")
+        self.publish_sample_source("author", "0.1.1", key)
+        self.api("sources/refresh", {"id": source["id"]})
+        second_url, _, second_fp = self.publish_sample_source("another", "9.0.0", key)
+        second = self.api("sources/preview", {"url": second_url})[1]["source"]
+        self.api("sources/add", {"url": second_url, "fingerprint": second_fp})
+        def card():
+            return next(p for p in self.api("catalog")[1]["catalog"]["packages"] if p["id"] == "sample-app")
+        self.assertEqual((card()["sourceId"], card()["version"]), (source["id"], "0.1.1"))
+        self.assertEqual(self.api("install", {**payload, "sourceId": second["id"]})[0], 409)
+        self.assertEqual(self.api("install", payload)[0], 200)
+        self.urls[url + ".sig"] = b"changed signature"
+        self.server.distribution.sources.snapshots.clear()
+        self.assertEqual(card()["version"], "0.1.1")
+        self.assertTrue(next(s for s in self.api("sources")[1]["sources"] if s["id"] == source["id"])["error"])
+        self.api("sources/disable", {"id": source["id"]})
+        self.assertFalse(card()["marketPackageAvailable"])
+        self.assertEqual(self.api("install", {**payload, "sourceId": second["id"]})[1]["errorCode"], "PLUGIN_SOURCE_MISMATCH")
+        self.api("sources/enable", {"id": source["id"]})
+        self.api("uninstall", {"id": "sample-app"})
+        self.assertIn("ID 冲突", card()["sourceIssue"])
+        self.assertEqual(self.api("install", payload)[0], 409)
+        self.api("sources/remove", {"id": second["id"]})
+        self.assertEqual(self.api("install", payload)[0], 200)
+        self.api("sources/remove", {"id": source["id"]})
+        self.assertEqual((card()["installedVersion"], card()["marketPackageAvailable"]), ("0.1.1", False))
 
     def test_install_and_remove_a_plugin_outside_the_market(self):
         catalog, key, fingerprint = build_sample_catalog(self.installer.root / "third-party", plugin_id="sample-app")

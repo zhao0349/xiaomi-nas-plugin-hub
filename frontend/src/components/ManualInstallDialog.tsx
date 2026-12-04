@@ -1,10 +1,13 @@
 import React, { useCallback, useState } from 'react';
 import { extractActiveOperationFromPayload, isOperationActive, type OperationSnapshot } from '../lib/operationState';
+import type { ExtensionMetadata } from '../lib/pluginCardState';
+import { PluginRequirements } from './PluginRequirements';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { ModalStackHost } from './ModalStack';
 import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
 
 interface PackagePreview {
+  extension?: ExtensionMetadata;
   token: string;
   id: string;
   name: string;
@@ -67,6 +70,9 @@ export const ManualInstallDialog: React.FC<Props> = ({
     return result;
   }, [hubUrl, buildHeaders, observe, onAuthExpired]);
   const mode = useInstallDeveloperMode(request, isPreview);
+
+  const developerPackages = mode.status?.state === 'ENABLED';
+  const pickerTypes = /Android/i.test(navigator.userAgent) ? 'application/*' : developerPackages ? '.mihub,.zip' : '.mihub';
 
   async function upload(file: File) {
     setError('');
@@ -157,6 +163,8 @@ export const ManualInstallDialog: React.FC<Props> = ({
               {preview.description && <p className="hg-install-description">{preview.description}</p>}
               <div className="hg-install-description">
                 <p>插件 ID · {preview.id}</p>
+                <PluginRequirements id={preview.id} official={preview.signatureStatus === 'official'} extension={preview.extension} />
+                <p>安装后会登记程序、服务和访问入口。默认卸载保留配置和业务数据。</p>
                 {unsignedOverwrite && !complete
                   ? <div className="hg-modal-danger-box" role="alert"><strong>新旧版本均未签名，无法保证来自同一发布者，仍然安装吗？</strong></div>
                   : preview.signatureStatus === 'unsigned'
@@ -169,7 +177,7 @@ export const ManualInstallDialog: React.FC<Props> = ({
             </div>
           ) : (
             <>
-              <p>选择 .mihub 插件包，上传后可查看发布者签名和版本，再确认安装。</p>
+              <p>选择 .mihub 插件包{developerPackages ? '或相同包格式的 .zip 文件' : ''}，核对发布者签名和版本后确认安装。</p>
               <DeveloperModeControl mode={mode} disabled={busy} isPreview={isPreview} />
             </>
           )}
@@ -204,7 +212,7 @@ export const ManualInstallDialog: React.FC<Props> = ({
               {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
               {pending === 'upload' ? '正在校验' : '选择插件包'}
               <input type="file" aria-label="选择插件包" disabled={busy || isPreview}
-                accept={/Android/i.test(navigator.userAgent) ? 'application/*' : '.mihub'}
+                accept={pickerTypes}
                 onChange={event => {
                   const file = event.currentTarget.files?.[0];
                   event.currentTarget.value = '';
