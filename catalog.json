@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796377894,
+  "generatedAt": 1796402435,
   "categories": [
     {
       "id": "monitoring",
@@ -397,6 +397,41 @@
         ]
       },
       "firstPartySocketBridge": true
+    },
+    {
+      "id": "songloft",
+      "name": "小爱点歌台",
+      "version": "0.1.0",
+      "category": "media",
+      "categoryLabel": "影音与安防",
+      "summary": "用小爱音箱播放 NAS 曲库和歌单，退出点歌页面后继续播放",
+      "pluginId": 11006,
+      "port": 18127,
+      "uiKey": "songloft",
+      "bundle": "bundles/songloft-0.1.0.bundle.zip",
+      "signature": "bundles/songloft-0.1.0.bundle.zip.sig",
+      "releaseTag": "plugin-songloft-v0.1.0",
+      "assetName": "songloft-0.1.0.mihub",
+      "assetSize": 9929701,
+      "sha256": "6495105a6aba97ce80c398ed0fbae6e24f93b7c6e617f8d110944554275ef1c7",
+      "iconSha256": "3a07d7f2465444562658bf3080f9e17a6e223fc2e65210137096bb5b7e9cd762",
+      "icon": "icons/songloft.png",
+      "channel": "stable",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/songloft/",
+        "sortid": 11006,
+        "urls": []
+      },
+      "entry": {
+        "type": "unix-http"
+      },
+      "extension": {
+        "author": "Xiaomi NAS Plugin Hub",
+        "source": "https://github.com/zhao0349/xiaomi-nas-plugin-hub",
+        "license": "GPL-3.0-only",
+        "minHubVersion": "1.3.2",
+        "architecture": "linux-arm64"
+      }
     }
   ]
 }
