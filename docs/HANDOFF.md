@@ -9,7 +9,7 @@
 
 ## 下一步行动
 
-公开安装、兼容范围和首次排障已整理到[首次安装指南](INSTALL.md)。准备首个公开候选版时，从拟发行提交导出源码快照，并核对同版安装包、Windows 伴侣及对应源码能否由接收者下载。若要直接开放现有 Git 仓库，还须先处理旧提交中的真机原始采样。长期签名身份留到正式发版时绑定。[发行步骤](DEPLOYMENT.md#正式安装包的分发与核对) · [验收范围](VALIDATION.md#正式发行前的验证边界)
+[v1.1.0](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.1.0) 为首个公开稳定版。Hub、九插件目录和 Windows 伴侣均已正式签名，11 个发行附件已验证可匿名下载。当前可使用正式 Windows 包补测 SmartScreen、登录自启和 SMB 暂存目录可见性。[首次安装指南](INSTALL.md) · [发行步骤](DEPLOYMENT.md#正式安装包的分发与核对)
 
 ## 待补实测与发行条件
 
@@ -17,6 +17,5 @@
 - 外部 WebDAV 验收暂缓。待有可用服务器后，通过插件上传并下载测试文件，核对下载内容与原文件一致。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
 - 自定义 Compose 引擎的实机验收暂缓。待有使用非官方构建的实际需求时，再验证授权后的安装、版本探测及撤权后的停用行为。[Compose 引擎信任规则](../adapters/dockerctl/SECURITY.md)
 - 完整固件 OTA 后的自动恢复验收长期暂缓。待小米向这台 RP05 推送适用固件且机主决定升级时，记录升级前的插件安装与固定状态，升级后在手动修复前核对 Hub、原生入口和已安装插件能否自动恢复并正常使用。[验收基线](VALIDATION.md)
-- 正式发版时选定长期 P-256 发行身份，用同一把密钥签发完整目录和安装包，通过独立渠道提供公钥指纹，再以匹配 `hub/VERSION` 的稳定版标签发布三份安装附件。市场新增的「关于」可检查和安装更新，公开发行后的 RP05 在线升级仍待实测。[发行和核对步骤](DEPLOYMENT.md#正式安装包的分发与核对)
-- 随二进制发布同版对应源码、构建材料及第三方源码入口，核对接收者可免费下载与重建。[上游组件与授权](UPSTREAMS.md)
-- Windows 伴侣 `0.2.0` 的便携包已用临时密钥验签，RP05 上的 PC 备份 `1.7.0-hub.9` 已通过 Edge 网页冷启动伴侣的实测。正式发行时使用长期 ECDSA P-256 密钥签名，固定公钥指纹并向 NAS 发布 `companion-release.json`。SmartScreen 来源标记、HKCU 开机自启及 SMB 中隐藏暂存目录的可见性仍待实测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
+- RP05 已实测「关于」中的版本、检查更新和无新版提示。下一次发布高于 `1.1.0` 的稳定版时，再实测从公开 Release 下载、安装、重连以及新版生效。[发行和核对步骤](DEPLOYMENT.md#正式安装包的分发与核对)
+- Windows 伴侣 `0.2.0` 便携包和 `companion-release.json` 已随正式 Release 提供。RP05 的 PC 备份 `1.7.0-hub.9` 已通过 Edge 网页冷启动伴侣实测。在 NAS 网页提供正式伴侣下载时，还需按指南配置已签名清单及公钥指纹。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
