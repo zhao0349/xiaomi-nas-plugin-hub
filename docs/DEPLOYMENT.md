@@ -39,7 +39,9 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 外层签名覆盖安装器、Hub 运行时和 `catalog/`。首次安装时，包内固定的公钥指纹用于复核目录与插件签名。已有安装继续使用设备上固定的公钥。
 
-**维护者**从干净的待发版提交构建完整 `catalog/`，构建时用 `--signing-key` 指定长期 P-256 私钥，并按上文运行正式目录校验。在受控签名环境中使用同一把密钥和同一提交生成安装包：
+**通过 GitHub Actions 发版**。维护者在 **Actions → Release → Run workflow** 选择 `main`。默认演练会构建 ARM64 引擎、运行 Windows 伴侣可执行文件、核对发行公钥指纹，再用临时密钥签名并验证 11 个附件。准备发布时，先将新版本号写入 `hub/VERSION` 并合并到 `main`，再勾选 `publish` 运行。工作流使用 `release` 环境的 `XMHUB_RELEASE_SIGNING_KEY` 签名，按本次提交创建 `vX.Y.Z` Release，发布后匿名下载全部附件并复核。若上传中断，可从该次运行选择 **Re-run failed jobs** 继续使用同一批已签名附件。[发版工作流](../.github/workflows/release.yml)
+
+**在本地签名**时，从干净的待发版提交构建完整 `catalog/`，构建时用 `--signing-key` 指定长期 P-256 私钥，并按上文运行正式目录校验。在受控签名环境中使用同一把密钥和同一提交生成安装包：
 
 ```sh
 python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/catalog \
