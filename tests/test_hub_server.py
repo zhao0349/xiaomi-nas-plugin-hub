@@ -609,7 +609,9 @@ class HubServerTest(unittest.TestCase):
                     hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
                     update_url = f"{lbase}/api/hub-update"
                     self.assertEqual(json_request(open_fn, update_url, headers=hdrs)[1]["currentVersion"], HUB_VERSION)
-                    with patch("hub.updater._latest_release", return_value=("v99.0.0", "99.0.0")), patch.object(lan_srv.hub_updater, "_start_update_service") as start:
+                    anchor = inst.hub_root / "trusted-repository-public.pem"
+                    anchor.write_bytes(self._full_pub_key.read_bytes())
+                    with patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "fixture", "d" * 64)), patch.object(lan_srv.hub_updater, "_start_update_service") as start:
                         self.assertEqual(json_request(open_fn, f"{update_url}/check", {}, headers=hdrs)[1]["status"], "available")
                         self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
                         self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0", "url": "other"}, headers=hdrs)[0], 400)

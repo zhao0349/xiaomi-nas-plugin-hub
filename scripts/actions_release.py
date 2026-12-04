@@ -72,6 +72,8 @@ def assemble(args, commit: str, work: Path) -> None:
     # Reuse an uploaded signed set on a retry. ECDSA signatures can differ between builds.
     previous = None if args.rehearsal else maintainer.existing_release(tag)
     uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
+    if previous and not previous["isDraft"] and uploaded != set(names):
+        raise ValueError(f"Published release {tag} is immutable; seed a legacy Hub index separately or publish a new version")
     if uploaded == set(names):
         maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY, "--dir", assets)
     elif args.target == "hub":
@@ -83,6 +85,8 @@ def assemble(args, commit: str, work: Path) -> None:
         for name in sorted(uploaded.intersection(names)):
             maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY,
                               "--pattern", name, "--dir", assets, "--clobber")
+        publication.verify_bootstrap(assets, tag[1:], pin)
+        publication.prepare_stable_files(assets, tag[1:], key)
     elif args.target == COMPANION:
         if not args.companion_zip or args.companion_zip.name != ZIP:
             raise ValueError(f"Expected the Windows-tested {ZIP}")
@@ -98,6 +102,8 @@ def assemble(args, commit: str, work: Path) -> None:
         verify_companion(assets, tag, public_key, mode)
     elif args.target == "hub":
         publication.verify_bootstrap(assets, tag[1:], pin)
+        publication.verify_stable_files(tag[1:], assets / publication.BOOTSTRAP, assets / publication.MANIFEST_NAME,
+                                        assets / publication.SIGNATURE_NAME, public_key)
         if (ROOT / sdk.MIN_HUB_PATH).is_file():
             sdk.verify_release(assets, tag[1:], commit, (ROOT / sdk.MIN_HUB_PATH).read_text().strip(), public_key)
     else:
@@ -119,6 +125,8 @@ def publish(target: str, commit: str, staged: Path, work: Path) -> None:
     candidate = ""
     if target == "hub":
         publication.verify_bootstrap(assets, tag[1:], public_key_der_sha256(OFFICIAL))
+        publication.verify_stable_files(tag[1:], assets / publication.BOOTSTRAP, assets / publication.MANIFEST_NAME,
+                                        assets / publication.SIGNATURE_NAME, OFFICIAL)
         if (ROOT / sdk.MIN_HUB_PATH).is_file():
             sdk.verify_release(assets, tag[1:], commit, (ROOT / sdk.MIN_HUB_PATH).read_text().strip(), OFFICIAL)
     elif target == COMPANION:

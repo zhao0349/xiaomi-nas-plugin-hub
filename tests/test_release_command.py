@@ -127,7 +127,8 @@ class ReleaseCommandTest(unittest.TestCase):
 
             def public_url(url, **_):
                 if url.startswith("https://api.github.com/"):
-                    return io.BytesIO(b'{"tag_name":"v1.1.0"}')
+                    rows = [{"tag_name": k, "draft": v["isDraft"], "prerelease": False} for k, v in releases.items()]
+                    return io.BytesIO(json.dumps(rows).encode())
                 tag, name = url.rsplit("/", 2)[1:]
                 self.assertFalse(releases[tag]["isDraft"])
                 return (work / tag / name).open("rb")
@@ -226,6 +227,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 hub_tag = "v" + (source / "hub/VERSION").read_text().strip()
                 self.assertEqual({p.name for p in (work / hub_tag).iterdir()},
                                  {cli.ARCHIVE_NAME, cli.SIGNATURE_NAME, cli.PUBLIC_KEY_NAME,
+                                  *workflow.STABLE_FILES,
                                   *cli.sdk.release_names(hub_tag[1:])})
                 sdk_name = cli.sdk.release_names(hub_tag[1:])[0]
                 subprocess.run([sys.executable, str(work / hub_tag / sdk_name), "--help"],
@@ -236,6 +238,14 @@ class ReleaseCommandTest(unittest.TestCase):
                 # The protected Actions signer stages only public files for a separate publishing job.
                 with patch.object(actions_release, "ROOT", source), patch.object(actions_release, "OFFICIAL", public):
                     commit = git(source, "rev-parse", "HEAD")
+                    with patch("scripts.build_bootstrap.REPO_ROOT", source), tempfile.TemporaryDirectory(dir=work) as scratch:
+                        hub_stage = work / "rehearsed-hub"
+                        actions_release.assemble(argparse.Namespace(target="hub", output=hub_stage, signing_key=private,
+                                                                    rehearsal=True), commit, Path(scratch))
+                        record = workflow.verify_stable_files(hub_tag[1:], hub_stage / "assets" / cli.ARCHIVE_NAME,
+                                                              hub_stage / "assets" / workflow.MANIFEST_NAME,
+                                                              hub_stage / "assets" / workflow.SIGNATURE_NAME, public)
+                        self.assertEqual(record["releaseTag"], hub_tag)
                     for attempt in (1, 2):
                         staged = work / f"signed-{attempt}"
                         args = argparse.Namespace(target="pcbackup", output=staged, signing_key=private,

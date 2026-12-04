@@ -16,7 +16,7 @@
 
 ## 1. 下载并核对签名
 
-打开标为 **Latest** 的 [Hub 稳定版](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)，下载同一版本的 `xmhub-bootstrap.tar.gz`（安装包）、`xmhub-bootstrap.tar.gz.sig`（签名）和 `repository-public.pem`（发行公钥）。下方命令已固定项目发行公钥的 SHA-256 指纹。首次信任取决于获取这份指南的渠道；如需独立核验，可另向维护者确认该指纹。
+打开 [GitHub 的 Hub 稳定版](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)，也可从 [Gitee 镜像首页](https://gitee.com/zhao0349/xiaomi-nas-plugin-hub)点「下载 Hub 稳定版」。确认发行标签是 `vX.Y.Z`，从同一版本下载 `xmhub-bootstrap.tar.gz`（安装包）、`xmhub-bootstrap.tar.gz.sig`（签名）和 `repository-public.pem`（发行公钥）。下方命令已固定项目发行公钥的 SHA-256 指纹。首次信任取决于获取这份指南的渠道；如需独立核验，可另向维护者确认该指纹。
 
 以下命令在 NAS 的同一个 root SSH 终端执行。在 `/data` 建立临时目录，用你平时的 SSH 文件传输工具将三个附件上传到打印出的目录。RP05 的 `/tmp` 位于内存中，安装包和解包文件均可放在 `/data`。
 

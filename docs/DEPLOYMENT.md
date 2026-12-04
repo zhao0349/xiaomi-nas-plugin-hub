@@ -61,11 +61,13 @@ python -X utf8 scripts/publish_release.py plugin nvr
 
 两条命令默认构建当前 `HEAD` 的已提交内容，也可用 `--ref <提交>` 指定发行源码。脚本从源码生成标签，上传签名草稿并跟踪对应的 Actions 运行。中断后可以对同一提交重跑。已公开的附件按原始内容复用，修订已发版本应提升版本号。
 
-- **Hub** 使用 `vX.Y.Z` 标签，发布后标记为 **Latest**。NAS 安装所用附件为 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包带入当时已签名的市场清单和图标。如果仓库尚无 `catalog` 分支，安装包使用已签名的空清单，首个插件发布成功后即可在线获取。包含开发工具的版本还提供同标签的 SDK、元数据及其签名。[SDK 下载与验签](EXTENSION_DEVELOPMENT.md#获取-sdk)
+- **Hub** 使用 `vX.Y.Z` 标签。新发行版附带 `hub-release.json` 和分离签名，记录版本、精确标签、安装包文件名、字节数和 SHA-256。发布流程验签并匿名核对公开附件后，将这两个文件一起更新到 `hub-stable` 分支。GitHub 继续把 Hub 标为 **Latest**，供 v1.1.0 等旧更新器发现首次升级。NAS 安装附件仍为 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包带入已签名的市场清单和图标。若尚无 `catalog` 分支，安装包使用已签名的空清单，首个插件发布后即可在线获取。包含开发工具的版本还提供同标签的 SDK、元数据及其签名。[SDK 下载与验签](EXTENSION_DEVELOPMENT.md#获取-sdk)
 - **插件** 使用 `plugin-<id>-v<version>` 标签，每个 Release 只提供该插件的已签名 `.mihub`。插件保留自己的稳定或预发行状态，Latest 留给 Hub。Actions 验签并确认附件可匿名下载后，才将该插件的清单条目与图标更新至 `catalog` 分支。NAS 从 [raw 插件清单](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog/catalog.json) 获取版本和下载位置。
 - **并行发布**时，Actions 只接受基于当前清单的更新。如果另一款插件先发布，本地命令会读取最新清单、合入自己的条目并重新签名。请让命令运行至结束，或在签名机上用同一命令续跑。[发布工作流](../.github/workflows/publish-catalog.yml)
 
 在同一 Release 下载页免费提供该版本的对应源码，包含用于生成随包前端、插件和 Windows 伴侣的输入文件、锁文件、构建脚本及本地补丁。仓库公开且 Release 标签指向实际发行提交时，可使用该标签的源码归档提供项目部分；仓库仍为私有时，另提供接收者可访问的源码附件。按组件列出上游固定源码、重建和重链接材料的获取位置，发布前从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
+
+启用签名更新清单时，若最新公开 Hub 是使用旧流程发布的版本，可在 **Actions → Seed Hub stable manifest** 选择 `main` 并填写该版本的精确标签（如 `v1.1.0`）。工作流验证已公开安装包和原签名，为该包签发清单并写入 `hub-stable`。原 Release 的附件、标签和发布时间保持不变。之后发布 Hub 时，正常发行流程会维护该分支。
 
 ### 同步发行产物到 Gitee
 
@@ -73,7 +75,7 @@ GitHub 正式发布成功后，[发行镜像工作流](../.github/workflows/mirr
 
 维护者在 GitHub 的 `gitee-mirror` 环境配置密钥 `GITEE_MIRROR_TOKEN`，值为可写入目标 Gitee 仓库的 `projects` 私人令牌，并将环境部署分支限制为 `main`。令牌到期后在该环境更换。发布演练会跳过镜像。镜像传输失败时，可在 **Actions → Mirror releases to Gitee → Run workflow** 选择 `main` 重试，填写标签可补单个发行版，留空可补齐所有已公开发行版。同名附件内容冲突会保留现场并报告失败。
 
-Gitee 下载页可供手动下载。当前 Hub 市场仍使用原第一方渠道；将镜像清单当作独立订阅会造成插件来源冲突。
+镜像确认 Gitee 对应标签的安装包可用后，原样同步 `hub-stable` 中的清单和签名，并在镜像首页提供该标签的下载入口。新版 Hub 会自动尝试这个镜像。插件仍按各自绑定源的签名清单判断更新，内置第一方源只需保留一份。两个平台在下载页显示的 **Latest** 徽标均不参与新版客户端的版本判断。
 
 ## 部署前检查
 
@@ -119,7 +121,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 ### 3. 升级、修复、换钥与受控卸载
 
 - **日常升级**（保留所有已安装插件、配置、状态、原生投影与既有信任锚）：
-  从市场右上角菜单打开「关于」，点击「检查更新」。NAS 能访问项目的公开稳定版且版本更新时，会显示版本号和「一键安装」。设备用已固定的发行公钥验证安装包，并核对包内版本与发行标签后执行升级。服务重启后可在「关于」查看结果。仓库尚未公开或尚无公开稳定版时，页面会提示暂无可获取的版本。
+  从市场右上角菜单打开「关于」，点击「检查更新」。NAS 首先到 GitHub 读取 Hub 稳定版清单及签名，必要时再尝试 Gitee。设备用本机固定的发行公钥验签，清单版本高于本机时显示「一键安装」。安装前再次确认清单版本，按精确标签下载并核对大小、SHA-256、安装包签名和包内版本。服务重启后可在「关于」查看结果。两个站点都找不到清单时会提示暂无稳定版清单；联网或验签失败会提示重试。
 
   旧版市场首次获得此入口，或需要离线升级时，上传已核验的新版部署文件（`hub/`、`adapters/hub-store/`、`adapters/hub-restore/`、`scripts/deploy.sh`）与同版 `catalog/`，**从新版目录执行**：
   ```sh

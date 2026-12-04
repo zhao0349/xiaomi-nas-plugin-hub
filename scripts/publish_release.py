@@ -20,6 +20,7 @@ from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha25
 from hub.version import parse_version
 from scripts.build_bootstrap import ARCHIVE_NAME, PUBLIC_KEY_NAME, SIGNATURE_NAME
 from scripts import build_plugin_sdk as sdk
+from scripts import publish_signed_release as publication
 from scripts.prepare_catalog_branch import entry_from_asset, make_candidate
 
 REPOSITORY = "zhao0349/xiaomi-nas-plugin-hub"
@@ -106,6 +107,9 @@ def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path]
                     f"Draft {tag} contains an archive or signature that does not match the missing assets. "
                     "Recover the original signed set before retrying."
                 ) from exc
+            if publication.MANIFEST_NAME in expected:
+                publication.verify_stable_files(tag[1:], expected[ARCHIVE_NAME], expected[publication.MANIFEST_NAME],
+                                                expected[publication.SIGNATURE_NAME], expected[PUBLIC_KEY_NAME])
             if includes_sdk:
                 for path in missing:
                     if path.name in sdk_names:
@@ -181,7 +185,7 @@ def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str]
         version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
         parse_version(version)
         tag = "v" + version
-        names = [ARCHIVE_NAME, SIGNATURE_NAME, PUBLIC_KEY_NAME]
+        names = [ARCHIVE_NAME, SIGNATURE_NAME, PUBLIC_KEY_NAME, *publication.STABLE_FILES]
         if (source / sdk.MIN_HUB_PATH).is_file():
             names.extend(sdk.release_names(version))
         title = f"Xiaomi NAS Plugin Hub {version}"
@@ -238,7 +242,7 @@ def publish(args: argparse.Namespace) -> None:
         uploaded = {a["name"] for a in (release or {}).get("assets", []) if a["state"].lower() == "uploaded"}
         complete = set(names) <= uploaded
         if release and not release["isDraft"] and not complete:
-            raise ValueError(f"Published release {tag} is incomplete")
+            raise ValueError(f"Published release {tag} is immutable; seed a legacy Hub index separately or publish a new version")
         if not complete:
             command = [sys.executable]
             if args.kind == "hub":
@@ -256,6 +260,14 @@ def publish(args: argparse.Namespace) -> None:
             subprocess.run([*command, "--signing-key", str(key), "--output", str(release_dir)], cwd=source, check=True)
             if args.kind == "hub" and (source / sdk.MIN_HUB_PATH).is_file():
                 sdk.build_release(release_dir, source, tag[1:], commit, key)
+            if args.kind == "hub":
+                for name in sorted(uploaded.intersection(names)):
+                    output("gh", "release", "download", tag, "-R", REPOSITORY, "--pattern", name,
+                           "--dir", release_dir, "--clobber")
+                publication.verify_bootstrap(release_dir, tag[1:], public_key_der_sha256(public_key))
+                publication.prepare_stable_files(release_dir, tag[1:], key)
+                publication.verify_stable_files(tag[1:], release_dir / ARCHIVE_NAME, release_dir / publication.MANIFEST_NAME,
+                                                release_dir / publication.SIGNATURE_NAME, public_key)
         ensure_source_tag(source, tag, commit)
         if not complete:
             stage_assets(tag, commit, release, [release_dir / name for name in names], title, notes)
