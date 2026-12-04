@@ -1,10 +1,13 @@
 import React, { useCallback, useState } from 'react';
 import { extractActiveOperationFromPayload, isOperationActive, type OperationSnapshot } from '../lib/operationState';
+import type { ExtensionMetadata } from '../lib/pluginCardState';
+import { PluginRequirements } from './PluginRequirements';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { ModalStackHost } from './ModalStack';
 import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
 
 interface PackagePreview {
+  extension?: ExtensionMetadata;
   token: string;
   id: string;
   name: string;
@@ -157,6 +160,8 @@ export const ManualInstallDialog: React.FC<Props> = ({
               {preview.description && <p className="hg-install-description">{preview.description}</p>}
               <div className="hg-install-description">
                 <p>插件 ID · {preview.id}</p>
+                <PluginRequirements id={preview.id} official={preview.signatureStatus === 'official'} extension={preview.extension} />
+                <p>安装后会登记程序、服务和访问入口。默认卸载保留配置和业务数据。</p>
                 {unsignedOverwrite && !complete
                   ? <div className="hg-modal-danger-box" role="alert"><strong>新旧版本均未签名，无法保证来自同一发布者，仍然安装吗？</strong></div>
                   : preview.signatureStatus === 'unsigned'

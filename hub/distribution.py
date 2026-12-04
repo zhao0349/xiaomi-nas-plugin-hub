@@ -11,21 +11,21 @@ import shutil
 import socket
 import tempfile
 import threading
-import time
 import zipfile
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
+from urllib.parse import urlsplit
 
 from .installer import HubError, HubInstaller
-from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, load_verified_catalog, validate_manifest
+from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
+from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG, open_static_url
 from .security import SecurityBoundaryError, ensure_private_dir
 from .signing import MAX_BUNDLE_BYTES, SignatureError, validated_bundle_entries
-from .updater import _asset_url, _open_url
+from .updater import _open_url
 
 
-RAW_CATALOG = "https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog"
 CHUNK = 256 * 1024
 PREVIEW_LIFETIME = 15 * 60
 NETWORK_ERRORS = (OSError, http.client.HTTPException, SecurityBoundaryError)
@@ -51,8 +51,14 @@ class Download:
             borrowed.detach()
 
 
+def _open_source_url(url: str):
+    if urlsplit(url).hostname in {"github.com", "raw.githubusercontent.com"}:
+        return _open_url(url)
+    return open_static_url(url)
+
+
 def _read_asset(url: str, limit: int) -> bytes:
-    with _open_url(url) as response:
+    with _open_source_url(url) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
         raise ValueError("Release metadata exceeds size limit")
@@ -101,10 +107,8 @@ class PluginDistribution:
     def __init__(self, installer: HubInstaller, *, server: bool = False) -> None:
         self.installer = installer
         self.work = installer.hub_root / ("market-transfers" if server else "cli-transfers")
-        self._catalog_lock = threading.Lock()
-        self._catalog: dict[str, Any] | None = None
-        self._source_error: str | None = None
-        self._next_check = 0.0
+        self._catalog_lock = threading.RLock()
+        self.sources = MarketSources(installer, _read_asset)
         self._icons: dict[str, tuple[str, bytes]] = {}
         self._lock = threading.Lock()
         self._previews: dict[str, PackagePreview] = {}
@@ -120,26 +124,77 @@ class PluginDistribution:
         ensure_private_dir(self.work)
         return tempfile.TemporaryDirectory(prefix="transfer-", dir=self.work)
 
+    def source_list(self) -> list[dict]:
+        with self._catalog_lock:
+            return [{**s.public(), "error": self.sources.snapshots.get(s.id, (0, {}, None))[2]}
+                    for s in self.sources.list()]
+
+    def inspect_source(self, url: str) -> dict:
+        with self._catalog_lock:
+            return self.sources.inspect(url).public()
+
+    def add_source(self, url: str, fingerprint: str) -> None:
+        with self._catalog_lock:
+            source = self.sources.inspect(url, fingerprint)
+            self.sources.save([*self.sources.list(), source])
+
+    def change_source(self, source_id: str, action: str) -> None:
+        with self._catalog_lock:
+            sources = self.sources.list()
+            source = next((s for s in sources if s.id == source_id), None)
+            if not source:
+                raise HubError("找不到此软件源。", code="SOURCE_NOT_FOUND", status_code=404)
+            if action == "refresh":
+                if source.enabled:
+                    self.sources.snapshot(source, force=True)
+                return
+            if source.id == OFFICIAL:
+                raise HubError("内置第一方源始终启用。", code="SOURCE_BUILTIN", status_code=409)
+            if action == "remove":
+                self.sources.save([s for s in sources if s.id != source_id])
+                self.sources.snapshots.pop(source_id, None)
+                (self.sources.directory / (source_id + ".json")).unlink(missing_ok=True)
+            elif action in ("enable", "disable"):
+                self.sources.save([replace(s, enabled=action == "enable") if s.id == source_id else s for s in sources])
+            else:
+                raise HubError("无效的软件源操作。", code="INVALID_SOURCE_ACTION", status_code=400)
+
     def catalog(self) -> tuple[dict[str, Any], str | None]:
         with self._catalog_lock:
-            if time.monotonic() < self._next_check and self._catalog is not None:
-                return self._catalog, self._source_error
-            try:
-                with self._temp() as tmp:
-                    directory = Path(tmp)
-                    for name, limit in (("catalog.json", 2 * 1024 * 1024), ("catalog.json.sig", 16384)):
-                        (directory / name).write_bytes(_read_asset(f"{RAW_CATALOG}/{name}", limit))
-                    self._catalog = load_verified_catalog(directory, self.installer.public_key)
-                self._source_error = None
-            except CATALOG_ERRORS:
-                self._source_error = "暂时无法获取或验证在线插件清单，当前显示上次验证的清单或本机安装记录。"
-                if self._catalog is None:
-                    try:
-                        self._catalog = load_verified_catalog(self.installer.catalog_dir, self.installer.public_key)
-                    except (OSError, ValueError, SignatureError):
-                        self._catalog = {"schemaVersion": 1, "packages": []}
-            self._next_check = time.monotonic() + (30 if self._source_error else 120)
-            return self._catalog, self._source_error
+            offered: dict[str, list[dict]] = {}
+            catalog = {"schemaVersion": 1}
+            errors = []
+            for source in self.sources.list():
+                if not source.enabled:
+                    continue
+                snapshot, error = self.sources.snapshot(source)
+                if source.id == OFFICIAL:
+                    catalog = dict(snapshot)
+                if error:
+                    errors.append(f"{source.name}：{error}")
+                for pkg in snapshot["packages"]:
+                    # Only copy signed distribution metadata. Installation state and source attribution belong to the Hub.
+                    fields = ("id", "name", "version", "summary", "category", "categoryLabel", "port", "pluginId", "uiKey",
+                              "channel", "navigation", "bundle", "signature", "sha256", "releaseTag", "assetSize",
+                              "assetName", "iconSha256", "firstPartySocketBridge", "entry", "extension")
+                    entry = {field: pkg[field] for field in fields if field in pkg}
+                    entry.update(sourceId=source.id, sourceName=source.name, sourceFingerprint=source.fingerprint,
+                                 icon=f"icons/{pkg['id']}.png")
+                    offered.setdefault(pkg["id"], []).append(entry)
+            selected = []
+            for plugin_id, choices in offered.items():
+                entry = choices[0]
+                if len(choices) > 1:
+                    state_file = self.installer.state_dir / (plugin_id + ".json")
+                    bound = self.installer.installed_source(self.installer._read_state_file(state_file)) if state_file.is_file() else None
+                    matching = next((p for p in choices if p["sourceId"] == bound), None)
+                    if matching:
+                        entry = matching
+                    else:
+                        names = "、".join(f"{p['sourceName']} ({p['sourceId'][:8]})" for p in choices)
+                        entry["sourceIssue"] = "插件 ID 冲突，请停用冲突来源后再安装：" + names
+                selected.append(entry)
+            return {**catalog, "packages": selected}, " ".join(errors) or None
 
     def icon(self, filename: str) -> bytes | None:
         plugin_id = filename.removesuffix(".png")
@@ -157,7 +212,10 @@ class PluginDistribution:
             local = self.installer.catalog_dir / "icons" / filename
             data = local.read_bytes() if local.is_file() else b""
             if hashlib.sha256(data).hexdigest() != digest:
-                data = _read_asset(f"{RAW_CATALOG}/icons/{filename}", 2 * 1024 * 1024)
+                source = next((s for s in self.sources.list() if s.id == pkg["sourceId"] and s.enabled), None)
+                if source is None:
+                    return None
+                data = _read_asset(f"{source.base}/icons/{filename}", 2 * 1024 * 1024)
             if hashlib.sha256(data).hexdigest() == digest:
                 self._icons[plugin_id] = (digest, data)
                 return data
@@ -177,7 +235,7 @@ class PluginDistribution:
         # The worker closes its files and removes the temporary directory before acknowledging.
         transfer.finished.wait()
 
-    def install_online(self, package_id: str, *, clean_mode: str = "none", operation_id: str = "",
+    def install_online(self, package_id: str, *, source_id: str = OFFICIAL, clean_mode: str = "none", operation_id: str = "",
                        progress: Callable[..., None] | None = None) -> dict[str, Any]:
         transfer = Download()
         try:
@@ -185,6 +243,10 @@ class PluginDistribution:
             pkg = next((p for p in catalog["packages"] if p["id"] == package_id), None)
             if not pkg:
                 raise HubError("在线清单中没有此插件。", code="PLUGIN_NOT_FOUND", status_code=404)
+            origin = next((s for s in self.sources.list() if s.id == source_id and s.enabled), None)
+            if origin is None or pkg["sourceId"] != source_id or pkg.get("sourceIssue"):
+                raise HubError(pkg.get("sourceIssue") or "软件源或安装来源已更改，请刷新后重试。",
+                               code="PLUGIN_SOURCE_MISMATCH", status_code=409)
             tag, name, size = pkg.get("releaseTag"), pkg.get("assetName"), pkg.get("assetSize")
             # load_verified_catalog already validates the Release tag and exact asset name.
             if not tag or not name or not size:
@@ -198,7 +260,7 @@ class PluginDistribution:
                     if progress:
                         progress(operation_id, stage="downloading", progress_mode="determinate", percent=0,
                                  detail="正在从项目 Release 下载安装包")
-                with _open_url(_asset_url(tag, name)) as source, path.open("xb") as output:
+                with _open_source_url(origin.asset_url(pkg)) as source, path.open("xb") as output:
                     with self._lock:
                         transfer.check()
                         if operation_id:
@@ -225,11 +287,18 @@ class PluginDistribution:
                                  detail="正在校验签名并安装插件")
                 try:
                     files = _unpack_envelope(path, directory)
-                    return self.installer.install_artifact(
-                        files.bundle, files.signature, signer_key=files.signer_key,
-                        package_id=package_id, clean_mode=clean_mode,
-                        expected_sha256=pkg["sha256"], expected_version=pkg["version"],
-                    )
+                    key = self.installer.public_key
+                    if origin.id != OFFICIAL:
+                        key = directory / "source-public.pem"
+                        key.write_text(origin.pem, encoding="ascii")
+                    with self._catalog_lock:
+                        if origin not in self.sources.list():
+                            raise HubError("下载期间软件源已停用或移除。", code="SOURCE_CHANGED", status_code=409)
+                        return self.installer.install_artifact(
+                            files.bundle, files.signature, signer_key=files.signer_key, trusted_source_key=key,
+                            source_id=origin.id, source_name=origin.name, package_id=package_id, clean_mode=clean_mode,
+                            expected_sha256=pkg["sha256"], expected_version=pkg["version"],
+                        )
                 except OSError as exc:
                     raise HubError("无法展开或写入插件，请检查 NAS 存储空间和目录权限。",
                                    code="PLUGIN_INSTALL_FAILED", status_code=500) from exc
@@ -289,6 +358,7 @@ class PluginDistribution:
                 )
                 timer.start()
             return {"token": token, "id": pid, "name": manifest["name"], "version": version,
+                    "extension": manifest.get("extension"),
                     "installedVersion": installed_version,
                     "signatureStatus": signature_status, "signerFingerprint": fingerprint,
                     "installedSignatureStatus": installed_status,

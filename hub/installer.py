@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import json
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -28,11 +29,14 @@ from .manifest import (
     validate_manifest,
 )
 from .native_entry import (
-    MANAGED_APP_BRIDGES,
+    MANAGED_APP_PROJECTION_IDS,
     TRUSTED_PUBLIC_KEY_FILE,
     build_plugin_projection_descriptor,
     plugin_projection_key,
+    plugin_socket_path,
+    socket_bridge_enabled,
 )
+from .version import HUB_VERSION
 from .registry import RegistryCoordinator, RegistryError, atomic_write_json
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
@@ -425,17 +429,6 @@ def _is_same_dir(path_a: Path, path_b: Path) -> bool:
         return os.path.samefile(path_a, path_b)
     except OSError:
         return path_a.resolve() == path_b.resolve()
-
-
-def _is_first_party_socket_bridge(manifest: dict[str, Any]) -> bool:
-    """Return True when an installed manifest uses first-party per-plugin socket isolation."""
-    return manifest.get("firstPartySocketBridge") is True and manifest.get("id") in MANAGED_APP_BRIDGES
-
-
-def _is_native_projection_supported(manifest: dict[str, Any]) -> bool:
-    """Return True when a managed plugin manifest supports first-party native entry projection."""
-    plugin_id = str(manifest.get("id") or "")
-    return bool(plugin_projection_key(plugin_id) and _is_first_party_socket_bridge(manifest))
 
 
 VALID_CLEAN_MODES = ("none", "config", "all")
@@ -1157,6 +1150,9 @@ class HubInstaller:
                 if other["paths"][name] == paths[name]:
                     conflict(paths[name], other_id)
 
+        if manifest.get("entry") and previous_state and previous_state["manifest"]["pluginId"] != manifest["pluginId"]:
+            raise HubError("插件升级须保留原生入口数字 ID。", code="PLUGIN_RESOURCE_CONFLICT", status_code=409)
+
         if not developer_package:
             return
         if plugin_id in ("pluginhub", "communitystore") or (plugin_id in registry and not previous_state):
@@ -1194,7 +1190,7 @@ class HubInstaller:
             package_id=package_id,
             clean_mode=clean_mode,
             expected_version=pkg["version"],
-            expected_sha256=pkg["sha256"],
+            expected_sha256=pkg["sha256"], source_id="official",
         )
 
     def _key_fingerprint(self, key: Path) -> str | None:
@@ -1243,30 +1239,51 @@ class HubInstaller:
             return None, fingerprint
         return ("official" if fingerprint == publisher else "thirdParty"), fingerprint
 
+    def installed_source(self, state: dict[str, Any]) -> str:
+        if "sourceId" in state:
+            return state["sourceId"]
+        # Older releases stored only the signer. The original market used the local trust anchor.
+        _, signer = self.installed_signer(state)
+        return "official" if signer and signer == self._legacy_signer_fingerprint() else "manual"
+
     def verify_package_signer(
-        self, bundle: Path, signature: Path | None, signer_key: Path | None, *, developer_mode: bool,
+        self, bundle: Path, signature: Path | None, signer_key: Path | None, *, developer_mode: bool, trusted_source_key: Path | None = None,
     ) -> tuple[str, str | None]:
         if signature is None:
-            if developer_mode and signer_key is None:
+            if developer_mode and signer_key is None and trusted_source_key is None:
                 return "unsigned", None
             raise HubError("请先开启开发者模式，再安装未签名插件。",
                            code="DEVELOPER_MODE_REQUIRED", status_code=403)
         try:
-            key = signer_key if signer_key is not None else self.public_key
+            key = trusted_source_key or signer_key or self.public_key
             if signer_key is not None:
-                require_p256_public_key(key)
+                require_p256_public_key(signer_key)
+                if trusted_source_key is not None and public_key_der_sha256(signer_key) != public_key_der_sha256(key):
+                    raise SignatureError("包内公钥与软件源身份不一致")
             verify_detached(bundle, signature, key)
             fingerprint = public_key_der_sha256(key)
         except SignatureError as exc:
             raise HubError("安装包签名校验失败，请检查签名、公钥和包内容。",
                            code="INVALID_PLUGIN_PACKAGE", status_code=400) from exc
-        if signer_key is not None and not developer_mode and fingerprint != self._key_fingerprint(self.public_key):
+        if trusted_source_key is None and signer_key is not None and not developer_mode and fingerprint != self._key_fingerprint(self.public_key):
             raise HubError("请先开启开发者模式，再安装第三方签名插件。",
                            code="DEVELOPER_MODE_REQUIRED", status_code=403)
         return ("official" if fingerprint == self._publisher_fingerprint() else "thirdParty"), fingerprint
 
     def check_install_identity(self, manifest: dict[str, Any], fingerprint: str | None) -> dict[str, Any] | None:
         package_id = manifest["id"]
+        if extension := manifest.get("extension"):
+            if package_id in (*MANAGED_APP_PROJECTION_IDS, "pluginhub", "plugin-hub", "communitystore", "www") or (
+                manifest["pluginId"] in (11002, *MANAGED_APP_PROJECTION_IDS.values())
+            ):
+                raise HubError("插件与内置入口的标识冲突。", code="PLUGIN_RESOURCE_CONFLICT", status_code=409)
+            if compare_semver(HUB_VERSION, extension["minHubVersion"]) < 0:
+                raise HubError(f"此插件需要 Hub {extension['minHubVersion']} 或更高版本。",
+                               code="PLUGIN_INCOMPATIBLE", status_code=409)
+            if self.execute_system and extension["architecture"] == "linux-arm64" and (
+                sys.platform != "linux" or platform.machine().lower() not in ("aarch64", "arm64")
+            ):
+                raise HubError("此插件需要 Linux ARM64。", code="PLUGIN_INCOMPATIBLE", status_code=409)
         state_file = self.state_dir / f"{package_id}.json"
         if not state_file.exists() and not state_file.is_symlink():
             return None
@@ -1298,6 +1315,9 @@ class HubInstaller:
         signer_key: Path | None = None,
         developer_mode: bool = False,
         confirmed_unsigned_version: str | None = None,
+        source_id: str | None = None,
+        source_name: str | None = None,
+        trusted_source_key: Path | None = None,
     ) -> dict[str, Any]:
         """Verify and install a bundle under the caller's deployment lock."""
         if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
@@ -1305,7 +1325,7 @@ class HubInstaller:
         if expected_sha256 is not None and sha256_digest(bundle_path) != expected_sha256:
             raise HubError("Bundle SHA-256 mismatch")
         signature_status, signer_fingerprint = self.verify_package_signer(
-            bundle_path, signature_path, signer_key, developer_mode=developer_mode,
+            bundle_path, signature_path, signer_key, developer_mode=developer_mode, trusted_source_key=trusted_source_key,
         )
 
         op_id = f"{int(time.time() * 1000)}-{os.getpid()}"
@@ -1337,6 +1357,10 @@ class HubInstaller:
                 raise HubError("Catalog package identity does not match bundle manifest")
             state_file = self.state_dir / f"{package_id}.json"
             previous_state = self.check_install_identity(manifest, signer_fingerprint)
+            previous_source = self.installed_source(previous_state) if previous_state else None
+            manual_origin = "official" if signer_fingerprint and signer_fingerprint == self._key_fingerprint(self.public_key) else "manual"
+            if source_id and previous_source and previous_source != source_id:
+                raise HubError("此插件已绑定其他来源。如需切换，请先卸载当前版本。", code="PLUGIN_SOURCE_MISMATCH", status_code=409)
             if (signature_status == "unsigned" and previous_state is not None
                     and confirmed_unsigned_version != previous_state["manifest"]["version"]):
                 raise HubError("覆盖未签名插件前，须重新预览并确认覆盖风险。",
@@ -1398,6 +1422,8 @@ class HubInstaller:
             }
             if will_update_hub_current:
                 tracked["hub_current"] = hub_current
+            if manifest.get("entry"):
+                tracked["installed_icon"] = self.hub_root / "installed-icons" / f"{package_id}.png"
             had_existing: dict[str, bool] = {}
             prev_native_projected = bool(
                 clean_mode == "none"
@@ -1457,6 +1483,8 @@ class HubInstaller:
                 _replace_tree_or_file(staging_dir / "ui", ui_target)
                 _link_or_copy_dir(ui_target, www_link)
                 _replace_tree_or_file(staging_dir / "icon", icon_target)
+                if "installed_icon" in tracked:
+                    _replace_tree_or_file(staging_dir / "icon", tracked["installed_icon"])
                 if icon_target.is_file() and not icon_target.is_symlink():
                     try:
                         os.chmod(icon_target, 0o644)
@@ -1489,12 +1517,11 @@ class HubInstaller:
                 self._run_cmd(["systemctl", "restart", manifest["service"]])
                 self._run_cmd(["systemctl", "reload", "nginx"])
                 if self.execute_system:
-                    self._wait_health(f"http://127.0.0.1:{manifest['port']}{manifest['healthPath']}")
-                    if _is_first_party_socket_bridge(manifest):
-                        from .native_entry import MANAGED_APP_BRIDGES
-
+                    if not manifest.get("entry"):
+                        self._wait_health(f"http://127.0.0.1:{manifest['port']}{manifest['healthPath']}")
+                    if socket_bridge_enabled(manifest):
                         self._wait_unix_socket_health(
-                            self._host(MANAGED_APP_BRIDGES[manifest["id"]][1]), "/healthz"
+                            self._host(plugin_socket_path(package_id)), manifest['healthPath'] if manifest.get('entry') else '/healthz'
                         )
 
                 self._publish_plugin(manifest)
@@ -1503,6 +1530,8 @@ class HubInstaller:
                     "managed": True,
                     "signatureStatus": signature_status,
                     "signerFingerprint": signer_fingerprint,
+                    "sourceId": source_id or previous_source or manual_origin,
+                    "sourceName": source_name or (previous_state or {}).get("sourceName"),
                     "installedAt": int(time.time()),
                     "userId": self.user_id,
                     "manifest": manifest,
@@ -1685,6 +1714,7 @@ class HubInstaller:
             self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui"),
             self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}"),
             self.ui_cache_dir / manifest["id"],
+            self.hub_root / "installed-icons" / f"{package_id}.png",
             release_root / "current",
             release_root / "native-access.json",
             release_root / "gateway-proxy-token",
@@ -1771,13 +1801,13 @@ class HubInstaller:
                 if ui_target.is_dir() and not www_link.exists():
                     _link_or_copy_dir(ui_target, www_link)
                 _, fingerprint = self.installed_signer(state)
-                if fingerprint and fingerprint == self._key_fingerprint(self.public_key):
+                if manifest.get("entry") or (fingerprint and fingerprint == self._key_fingerprint(self.public_key)):
                     self._ensure_plugin_icon_present(manifest)
 
                 self._publish_plugin(manifest)
                 state_dirty = False
                 release_root = self._host(manifest["paths"]["releaseRoot"])
-                is_bridge = _is_first_party_socket_bridge(manifest)
+                is_bridge = socket_bridge_enabled(manifest)
                 will_change_token = is_bridge and self._needs_plugin_gateway_token_provision(release_root)
                 needs_restart = bool(state.get("pendingBridgeRestart")) or will_change_token
                 if needs_restart and state.get("pendingBridgeRestart") is not True:
@@ -1915,7 +1945,7 @@ class HubInstaller:
         icon_target = self._host(f"/data/plugin/www/icon/{icon_name}")
         if icon_target.is_symlink() or icon_target.exists():
             return
-        fallback_icon = self.catalog_dir / "icons" / f"{plugin_id}.png"
+        fallback_icon = (self.hub_root / "installed-icons" if manifest.get("entry") else self.catalog_dir / "icons") / f"{plugin_id}.png"
         if not fallback_icon.is_file() or fallback_icon.is_symlink():
             return
         _mkdir_traversable(icon_target.parent, 0o755)
@@ -1951,27 +1981,32 @@ class HubInstaller:
         return states
 
     def sync_native_projections(self) -> dict[str, Any]:
-        """Materialize active first-party plugin projection descriptors to native-projections.json."""
+        """Materialize pinned descriptors and cache installed external launchers for the PC client."""
         if self.native_projections_file.is_symlink():
             raise HubError(f"Refusing symlink native projections file: {self.native_projections_file}")
         projections: dict[str, Any] = {}
+        desktop_launchers = []
         for plugin_id, (state, manifest) in self._load_valid_managed_states().items():
-            proj_key = plugin_projection_key(plugin_id)
-            if not _is_native_projection_supported(manifest) or not proj_key:
+            proj_key = plugin_projection_key(plugin_id, manifest)
+            if not socket_bridge_enabled(manifest) or not proj_key:
                 continue
+            if manifest.get("entry"):
+                desktop_launchers.append({"id": manifest["pluginId"], "plugin": proj_key, "name": manifest["name"],
+                                         "icon": f"installed-icons/{plugin_id}.png"})
             if state.get("nativeProjected") is not True:
                 continue
             self._ensure_plugin_icon_present(manifest)
             projections[proj_key] = build_plugin_projection_descriptor(manifest)
         _mkdir_traversable(self.hub_root, 0o755)
-        atomic_write_json(self.native_projections_file, projections, mode=0o644)
+        document = {**projections, "desktopLaunchers": desktop_launchers} if desktop_launchers else projections
+        atomic_write_json(self.native_projections_file, document, mode=0o644)
         return projections
 
     def list_native_projections(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for plugin_id, (state, manifest) in self._load_valid_managed_states().items():
-            proj_key = plugin_projection_key(plugin_id)
-            supported = _is_native_projection_supported(manifest)
+            proj_key = plugin_projection_key(plugin_id, manifest)
+            supported = socket_bridge_enabled(manifest)
             projected = bool(supported and state.get("nativeProjected") is True)
             out[plugin_id] = {
                 "id": plugin_id,
@@ -2016,8 +2051,8 @@ class HubInstaller:
                 code="PLUGIN_NOT_INSTALLED",
                 status_code=404,
             )
-        proj_key = plugin_projection_key(package_id)
-        if not _is_native_projection_supported(manifest) or not proj_key:
+        proj_key = plugin_projection_key(package_id, manifest)
+        if not socket_bridge_enabled(manifest) or not proj_key:
             raise HubError(
                 f"插件 {package_id} 暂不支持独立原生入口投影",
                 code="NATIVE_PROJECTION_UNSUPPORTED",
@@ -2316,11 +2351,10 @@ class HubInstaller:
         states = self._load_valid_managed_states()
         if pkg["managed"] and package_id in states:
             state, manifest = states[package_id]
-            proj_key = plugin_projection_key(package_id)
+            proj_key = plugin_projection_key(package_id, manifest)
             projected = bool(
                 pkg.get("nativeProjectionAvailable") and state.get("nativeProjected") is True
             )
-            sock_entry = MANAGED_APP_BRIDGES.get(package_id) if _is_first_party_socket_bridge(manifest) else None
             service_unit = manifest["service"]
             storage = self._build_managed_storage_breakdown(manifest)
             signature_status = pkg["signatureStatus"]
@@ -2332,13 +2366,14 @@ class HubInstaller:
                 "category": pkg["category"],
                 "categoryLabel": pkg["categoryLabel"],
                 "summary": pkg.get("summary", ""),
+                "extension": manifest.get("extension"),
                 "icon": pkg.get("icon", ""),
                 "status": pkg["status"],
                 "statusLabel": pkg["statusLabel"],
                 "managed": True,
                 "channel": pkg.get("channel"),
                 "installedAt": state.get("installedAt") if isinstance(state.get("installedAt"), int) else None,
-                "installSource": {"official": "原作者签名（已验签）", "thirdParty": "第三方签名（已验签）",
+                "installSource": pkg.get("sourceName") or {"official": "原作者签名（已验签）", "thirdParty": "第三方签名（已验签）",
                                   "unsigned": "手动安装（未签名）"}.get(signature_status, "签名来源暂不可核实"),
                 "signatureStatus": signature_status,
                 "signatureVerified": bool(pkg["signerFingerprint"]),
@@ -2347,7 +2382,7 @@ class HubInstaller:
                 "port": manifest["port"],
                 "service": service_unit,
                 "serviceStatus": self._inspect_service_status(service_unit),
-                "unixSocket": sock_entry[1] if sock_entry else None,
+                "unixSocket": plugin_socket_path(package_id) if socket_bridge_enabled(manifest) else None,
                 "nativeProjected": projected,
                 "nativeProjectionAvailable": bool(pkg.get("nativeProjectionAvailable")),
                 "nativeProjectionKey": proj_key if projected else None,
@@ -2372,6 +2407,7 @@ class HubInstaller:
             "category": pkg["category"],
             "categoryLabel": pkg["categoryLabel"],
             "summary": pkg.get("summary", ""),
+            "extension": pkg.get("extension"),
             "icon": pkg.get("icon", ""),
             "status": pkg["status"],
             "statusLabel": pkg["statusLabel"],
@@ -2493,10 +2529,12 @@ class HubInstaller:
         reg = self.registry.load()
         managed_states = self._load_valid_managed_states()
         packages = {pkg["id"]: {**pkg, "marketPackageAvailable": True} for pkg in catalog["packages"]}
-        market_key = self._key_fingerprint(self.public_key) if managed_states else None
         for plugin_id, (state, manifest) in managed_states.items():
             signature_status, fingerprint = self.installed_signer(state)
-            if plugin_id not in packages or fingerprint is None or fingerprint != market_key:
+            bound = self.installed_source(state)
+            available = packages.get(plugin_id, {})
+            if (not available or available.get("sourceId", "official") != bound or not fingerprint
+                    or fingerprint != (available.get("sourceFingerprint") or self._key_fingerprint(self.public_key))):
                 packages[plugin_id] = {
                     "id": plugin_id,
                     "name": manifest["name"],
@@ -2506,8 +2544,12 @@ class HubInstaller:
                     "uiKey": manifest["paths"]["uiKey"],
                     "category": manifest.get("category", "monitoring"),
                     "summary": manifest.get("summary", ""),
+                    "extension": manifest.get("extension"),
                     "icon": f"installed-icons/{plugin_id}.png",
                     "marketPackageAvailable": False,
+                    "sourceId": bound,
+                    "sourceName": state.get("sourceName") or ("内置第一方源" if bound == "official" else "手动安装"),
+                    "sourceIssue": "此插件通过手动安装更新。" if bound == "manual" else "来源已停用、移除或下架了此插件。",
                 }
             packages[plugin_id]["signatureStatus"] = signature_status
             packages[plugin_id]["signerFingerprint"] = fingerprint
@@ -2524,8 +2566,9 @@ class HubInstaller:
             ui_key = str(pkg.get("uiKey") or pkg_id)
             pkg["uiKey"] = ui_key
             pkg["entryUrl"] = f"/plugin/{self.uid_num}/{ui_key}/"
-            bridge_active = _is_first_party_socket_bridge(state_entry[1]) if state_entry else _is_first_party_socket_bridge(raw_pkg)
-            if self.community_only or market_prefix is not None:
+            bridge_manifest = state_entry[1] if state_entry else raw_pkg
+            bridge_active = socket_bridge_enabled(bridge_manifest)
+            if self.community_only or market_prefix is not None or bridge_manifest.get("entry"):
                 if bridge_active:
                     prefix = market_prefix if market_prefix is not None else f"/plugin/{self.uid_num}/pluginhub"
                     pkg["entryUrl"] = f"{prefix}/apps/{pkg_id}/index.html#/"
@@ -2565,11 +2608,11 @@ class HubInstaller:
                     pkg["status"] = "update_available"
                     pkg["statusLabel"] = "可更新"
 
-            proj_key = plugin_projection_key(pkg_id)
+            proj_key = plugin_projection_key(pkg_id, bridge_manifest)
             proj_available = bool(
                 pkg["managed"]
                 and state_entry is not None
-                and _is_native_projection_supported(state_entry[1])
+                and socket_bridge_enabled(state_entry[1])
             )
             proj_enabled = bool(proj_available and state_entry is not None and state_entry[0].get("nativeProjected") is True)
             raw_inst_at = state_entry[0].get("installedAt") if state_entry else None

@@ -33,6 +33,12 @@ if type(descriptor) == 'table' then
     managed_entries['pluginhub'] = descriptor
 end
 if type(raw_projections) == 'table' then
+    if type(raw_projections.desktopLaunchers) == 'table' then
+        desktop_launchers = desktop_launchers or {}
+        for _, launcher in ipairs(raw_projections.desktopLaunchers) do
+            desktop_launchers[#desktop_launchers + 1] = launcher
+        end
+    end
     for key, entry in pairs(raw_projections) do
         if type(key) == 'string' and key:match('^xmhub[a-z0-9]+$') and type(entry) == 'table' and type(entry.info) == 'table' and entry.info.plugin == key then
             managed_entries[key] = entry

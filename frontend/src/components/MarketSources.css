@@ -1,0 +1,13 @@
+.hg-sources, .hg-sources form, .hg-source-item {
+  display: grid;
+  gap: .65rem;
+  min-width: 0;
+}
+.hg-sources { gap: 1.15rem; }
+.hg-source-item { border-bottom: 1px solid var(--border-soft, #8885); padding-bottom: 1rem; }
+.hg-source-item small, .hg-source-item code, .hg-source-issue { overflow-wrap: anywhere; }
+.hg-source-item small { line-height: 1.5; }
+.hg-source-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+.hg-sources form input { width: 100%; padding: .6rem; box-sizing: border-box; color: inherit; background: transparent; border: 1px solid var(--border-soft, #8888); border-radius: .55rem; }
+.hg-sources .hg-btn { justify-self: start; }
+.hg-source-issue { font-size: .82rem; }
