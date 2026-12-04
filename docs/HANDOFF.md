@@ -20,5 +20,5 @@
 - 外部 WebDAV 验收暂缓。待有可用服务器后，通过插件上传并下载测试文件，核对下载内容与原文件一致。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
 - 自定义 Compose 引擎的实机验收暂缓。待有使用非官方构建的实际需求时，再验证授权后的安装、版本探测及撤权后的停用行为。[Compose 引擎信任规则](../adapters/dockerctl/SECURITY.md)
 - 完整固件 OTA 后的自动恢复验收长期暂缓。待小米向这台 RP05 推送适用固件且机主决定升级时，记录升级前的插件安装与固定状态，升级后在手动修复前核对 Hub、原生入口和已安装插件能否自动恢复并正常使用。[验收基线](VALIDATION.md)
-- Windows 伴侣的登录自启开关已在当前用户注册表验证。SmartScreen 首次启动提示、重新登录后自动打开和 SMB 暂存目录跨客户端可见性仍待复核。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
+- Windows 伴侣的登录自启开关已在当前用户注册表验证。公开便携包的 SmartScreen 首次启动已在机主电脑复核。重新登录后自动打开和 SMB 暂存目录跨客户端可见性仍待复核。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
 - RP05 的 PC 备份候选包 `1.7.1-hub.9` 随包包含已签名的 Windows 伴侣清单，工作台提供正式 `0.2.0` 便携包的下载地址和摘要。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
