@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -173,6 +174,15 @@ class HubUpdateTest(unittest.TestCase):
                 f"{mirror}/{manifest.name}": manifest.read_bytes(),
                 f"{mirror}/{signature.name}": signature.read_bytes(),
             }
+            redirect = updater._ReleaseRedirect()
+            request = urllib.request.Request(f"{mirror}/{manifest.name}")
+            cdn = request.full_url.replace("https://gitee.com/", "https://raw.giteeusercontent.com/")
+            self.assertEqual(redirect.redirect_request(request, None, 302, "Found", {}, cdn).full_url, cdn)
+            for blocked in (cdn.replace("https:", "http:"),
+                            cdn.replace("raw.giteeusercontent.com", "raw.giteeusercontent.com.example.org"),
+                            cdn.replace("raw.giteeusercontent.com", "raw.githubusercontent.com")):
+                with self.subTest(blocked=blocked), self.assertRaises(updater.HubUpdateError):
+                    redirect.redirect_request(request, None, 302, "Found", {}, blocked)
             def open_fixture(url):
                 return io.BytesIO(responses[url])
 
