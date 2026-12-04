@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796353334,
+  "generatedAt": 1796353402,
   "categories": [
     {
       "id": "monitoring",
@@ -188,6 +188,47 @@
               4
             ],
             "url": "/index.html#/downloads/all"
+          }
+        ]
+      },
+      "firstPartySocketBridge": true
+    },
+    {
+      "id": "pcbackup",
+      "name": "PC 备份",
+      "version": "1.7.0-hub.9",
+      "category": "backup",
+      "categoryLabel": "备份与同步",
+      "summary": "把电脑目录增量备份到 NAS：只上传新增/修改的文件，未变更自动跳过，默认非破坏性保留历史备份",
+      "pluginId": 96,
+      "port": 9303,
+      "uiKey": "pcbackup",
+      "bundle": "bundles/pcbackup-1.7.0-hub.9.bundle.zip",
+      "signature": "bundles/pcbackup-1.7.0-hub.9.bundle.zip.sig",
+      "releaseTag": "plugin-pcbackup-v1.7.0-hub.9",
+      "assetName": "pcbackup-1.7.0-hub.9.mihub",
+      "assetSize": 351088,
+      "sha256": "2bc7ce2936071c5b5f48b94b0e806271ead04317944076ae0c2355aebc659d3a",
+      "iconSha256": "94bdd6269c5a38e6d04649e18739962720accae4a5e10af56efb6f83db8d6cee",
+      "icon": "icons/pcbackup.png",
+      "channel": "stable",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/pcbackup/",
+        "sortid": 32,
+        "urls": [
+          {
+            "dev_type": [
+              1
+            ],
+            "url": "/index.html#/"
+          },
+          {
+            "dev_type": [
+              2,
+              3,
+              4
+            ],
+            "url": "/index.html#/"
           }
         ]
       },
