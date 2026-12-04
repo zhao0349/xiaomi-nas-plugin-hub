@@ -44,3 +44,35 @@
 .hg-install-description { grid-column: 1 / -1; }
 .hg-manual-install-body .hg-install-error { color: var(--status-danger-text); }
 .hg-source-error { color: var(--text-secondary); font-size: 14px; }
+
+.hg-plugin-icon-badges {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+.hg-signature-badge {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--badge-bg);
+  border-color: color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 50%;
+  color: var(--status-ok-icon);
+  --badge-bg: var(--status-ok-bg);
+  background: var(--badge-bg);
+  cursor: help;
+}
+.hg-signature-badge::after { content: ""; position: absolute; inset: -2px; }
+.hg-signature-badge[data-signature="thirdParty"] {
+  color: var(--status-warn-icon);
+  --badge-bg: var(--status-warn-bg);
+}
+.hg-signature-badge[data-signature="unsigned"] {
+  color: var(--status-danger-icon);
+  --badge-bg: var(--status-danger-bg);
+}
+.hg-signature-badge:focus-visible { outline: 2px solid var(--accent-primary); }

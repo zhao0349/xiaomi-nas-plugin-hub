@@ -10,6 +10,8 @@
 
 ## 下一步行动
 
+Hub 1.3.0 的手动安装开发者模式已在本地浏览器和隔离安装环境中验证。RP05 上的 root SSH 批准、第三方服务实际启动，以及原生客户端内的风险弹窗和未签名覆盖确认仍待真机验收。[手动安装第三方插件](DEPLOYMENT.md#手动安装第三方插件)
+
 [v1.1.0](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.1.0) 为首个公开稳定版。Hub、九插件目录和 Windows 伴侣均已正式签名，11 个发行附件已验证可匿名下载。当前可使用正式 Windows 包补测 SmartScreen、登录自启和 SMB 暂存目录可见性。[首次安装指南](INSTALL.md) · [发行步骤](DEPLOYMENT.md#正式安装包的分发与核对)
 
 ## 待补实测与发行条件

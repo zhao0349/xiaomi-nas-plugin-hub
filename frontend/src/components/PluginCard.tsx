@@ -21,7 +21,14 @@ export interface PluginCardProps {
   onToggleProjection: (pkg: CatalogPackage, nextEnabled: boolean) => void;
   onOpenInfo: (pkg: CatalogPackage, triggerId: string) => void;
   onOpenPlugin: (pkg: CatalogPackage) => void;
+  onShowSignature: (message: string) => void;
 }
+
+const signatureLabels = {
+  official: '已验签·来自原作者一方分发',
+  thirdParty: '三方签名·来自其他作者，原作者不对其做任何担保',
+  unsigned: '无签名·无法验证其来源与完整性，仅建议临时测试使用',
+};
 
 function categoryFallbackIcon(category: string): HyperGlassIconName {
   switch (category) {
@@ -54,11 +61,13 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   onToggleProjection,
   onOpenInfo,
   onOpenPlugin,
+  onShowSignature,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const vm = derivePluginCardModel(pkg);
+  const signature = pkg.managed && pkg.installedVersion ? pkg.signatureStatus : undefined;
   const isInstalling = busyAction === 'install';
   const isUninstalling = busyAction === 'uninstall';
   const isMenuBusy = busyAction === 'projection' || busyAction === 'cache';
@@ -123,17 +132,33 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               </div>
             )}
           </div>
-          {pkg.nativeProjected && (
-            <span
-              className="hg-pinned-indicator"
-              data-testid={`hg-pinned-badge-${pkg.id}`}
-              role="img"
-              aria-label="已固定到官方市场"
-              title="已固定到官方市场"
-            >
-              <HyperGlassIcon name="pin" size={13} />
-            </span>
-          )}
+          {(signature || pkg.nativeProjected) && <div className="hg-plugin-icon-badges">
+            {signature && (
+              <button type="button" className="hg-signature-badge" data-signature={signature}
+                title={signatureLabels[signature]} aria-label={signatureLabels[signature]}
+                onClick={() => onShowSignature(signatureLabels[signature])}>
+                {signature === 'official' ? <HyperGlassIcon name="shield-check" size={16} /> : (
+                  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"
+                    stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" strokeLinecap="round">
+                    <path d="M12 3L4.5 6.2v5.3c0 5 3.2 8.8 7.5 10 4.3-1.2 7.5-5 7.5-10V6.2L12 3z"
+                      fill="currentColor" fillOpacity="var(--svg-duotone-opacity, 0.16)" />
+                    <path d="M12 7.8v5.1m0 3.15h.01" />
+                  </svg>
+                )}
+              </button>
+            )}
+            {pkg.nativeProjected && (
+              <span
+                className="hg-pinned-indicator"
+                data-testid={`hg-pinned-badge-${pkg.id}`}
+                role="img"
+                aria-label="已固定到官方市场"
+                title="已固定到官方市场"
+              >
+                <HyperGlassIcon name="pin" size={13} />
+              </span>
+            )}
+          </div>}
         </div>
 
         <div className="hg-plugin-head-meta">

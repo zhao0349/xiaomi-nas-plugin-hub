@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import build_diagnostics_filename, collect_diagnostics
+from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .installer import HubError, HubInstaller
 from .manifest import MAX_PACKAGE_BYTES
@@ -82,6 +83,10 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
         "PLUGIN_INSTALL_FAILED",
         "PLUGIN_RELEASE_UNAVAILABLE",
         "INVALID_PLUGIN_PACKAGE",
+        "DEVELOPER_MODE_REQUIRED",
+        "UNSIGNED_OVERWRITE_CONFIRM_REQUIRED",
+        "PLUGIN_SIGNER_MISMATCH",
+        "PLUGIN_RESOURCE_CONFLICT",
         "INSTALL_CANCELLED",
         "INSTALL_NOT_CANCELLABLE",
         "PREVIEW_EXPIRED",
@@ -427,6 +432,8 @@ class HubWebServer(ThreadingHTTPServer):
                 installer, "hub_state_root", None
             )
         self.state_dir = effective_state_dir
+        self.developer_mode = (shared_security_from.developer_mode if shared_security_from
+                               else DeveloperModeStore(installer.security_state_dir))
         self.ssl_context = ssl_context
         self.hub_updater = shared_security_from.hub_updater if shared_security_from else HubUpdater(installer)
         self.online_catalog = installer.catalog_dir == installer.hub_root / "catalog"
@@ -1399,6 +1406,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     else:
                         self._send_json(HTTPStatus.OK, {"ok": True, **update})
                 return
+            if req_path == "/api/developer-mode":
+                if self._require_auth(mutate=False):
+                    self._send_json(HTTPStatus.OK, {"ok": True, "developerMode": self.hub_server.developer_mode.get_status()})
+                return
             if req_path == "/api/auth/security":
                 if not self._require_auth(mutate=False):
                     return
@@ -1545,6 +1556,20 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if req_path.startswith("/catalog/installed-icons/"):
+                if not self._is_trusted_client() and not self._require_auth(mutate=False):
+                    return
+                match = re.fullmatch(r"/catalog/installed-icons/([a-z0-9][a-z0-9-]{2,39})\.png", req_path)
+                installer = self.hub_server.installer
+                entry = installer._load_valid_managed_states().get(match[1]) if match else None
+                if entry:
+                    icon_name = entry[1]["paths"]["iconName"]
+                    target = self._resolve_static(installer._host("/data/plugin/www/icon"), icon_name)
+                    if target and target.stat().st_size <= 2 * 1024 * 1024:
+                        self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
+                        return
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
             if req_path.startswith("/catalog/icons/"):
                 if self.hub_server.online_catalog:
                     icon = self.hub_server.distribution.icon(req_path.removeprefix("/catalog/icons/"))
@@ -1656,6 +1681,39 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": "更新请求参数无效"})
         else:
             self._send_json(HTTPStatus.ACCEPTED if install else HTTPStatus.OK, {"ok": True, **result})
+
+    def _handle_developer_mode(self, route: str) -> None:
+        if not self._require_auth(mutate=True):
+            return
+        if self.hub_server.dev:
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式无法修改开发者模式"})
+            return
+        store = self.hub_server.developer_mode
+        kind, _, action = route.partition("/")
+        try:
+            if route in ("request/init", "revoke/init"):
+                self._read_strict_json_dict(max_bytes=1024, allowed_keys=set())
+                result = {"challenge": store.init_challenge(kind)}
+            elif route == "pending/cancel":
+                self._read_strict_json_dict(max_bytes=1024, allowed_keys=set())
+                result = {"developerMode": store.cancel_pending()}
+            elif route in ("request", "revoke", "request/confirm", "request/cancel", "revoke/cancel"):
+                keys = {"challengeId", "nonce", "issuedAtMs"}
+                if action == "confirm":
+                    keys.add("confirmed")
+                body = self._read_strict_json_dict(max_bytes=1024, allowed_keys=keys)
+                result = store.respond_to_challenge(kind, action or "submit", body)
+            else:
+                self._drain_small_request_body()
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except HubError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": str(exc)})
+        else:
+            self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
     def _dispatch_post(self) -> None:
         if getattr(getattr(self, "server", None), "health_only", False):
@@ -1826,6 +1884,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path in ("/api/hub-update/check", "/api/hub-update/install"):
             self._handle_hub_update(install=req_path == "/api/hub-update/install")
             return
+        if req_path.startswith("/api/developer-mode/"):
+            self._handle_developer_mode(req_path.removeprefix("/api/developer-mode/"))
+            return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
                             "/api/install/preview", "/api/install/manual", "/api/install/discard", "/api/install/cancel"):
             self._drain_small_request_body()
@@ -1849,7 +1910,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 length = int(lengths[0])
                 if length > MAX_PACKAGE_BYTES:
                     self.close_connection = True
-                preview = distribution.preview(self.rfile, length, session["token"])
+                preview = distribution.preview(
+                    self.rfile, length, session["token"], developer_mode=self.hub_server.developer_mode.is_enabled()
+                )
                 self._send_json(HTTPStatus.OK, {"ok": True, "preview": preview})
                 return
             if req_path == "/api/install/cancel":
@@ -1863,7 +1926,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
             if req_path == "/api/install/manual":
-                body = self._read_strict_json_dict(allowed_keys={"token", "waitTimeoutSec"})
+                body = self._read_strict_json_dict(allowed_keys={"token", "waitTimeoutSec", "confirmUnsignedOverwrite"})
+                confirm_unsigned_overwrite = body.get("confirmUnsignedOverwrite", False)
+                if not isinstance(confirm_unsigned_overwrite, bool):
+                    raise HubError("Request body field 'confirmUnsignedOverwrite' must be a boolean")
                 preview_token = self._require_str_field(body, "token")
                 pkg_id = distribution.preview_id(preview_token, session["token"])
                 clean_mode = "none"
@@ -1941,7 +2007,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             op_title = f"安装 / 更新插件 {pkg_id}"
             op_stage = "installing"
             if req_path == "/api/install/manual":
-                op_runner = lambda _op_id: distribution.install_preview(preview_token, session["token"])
+                op_runner = lambda _op_id: distribution.install_preview(
+                    preview_token, session["token"], developer_mode=self.hub_server.developer_mode.is_enabled(),
+                    confirm_unsigned_overwrite=confirm_unsigned_overwrite,
+                )
             elif self.hub_server.online_catalog:
                 op_stage = "queued"
                 op_runner = lambda op_id: distribution.install_online(

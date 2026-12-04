@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - POSIX
 from . import native_entry
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
 from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
-from .registry import RegistryError
+from .registry import RegistryError, atomic_write_json
 from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_bytes
 from .signing import SignatureError, find_openssl, public_key_der_sha256
 
@@ -45,6 +45,7 @@ EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 = (
 
 HUB_BASE_POSIX = "/data/plugin/plugin-hub"
 TRUSTED_PUBLIC_KEY_POSIX = f"{HUB_BASE_POSIX}/{native_entry.TRUSTED_PUBLIC_KEY_FILE}"
+SOURCE_PUBLISHER_FILE = "initial-publisher.sha256"
 CATALOG_POSIX = f"{HUB_BASE_POSIX}/catalog"
 CURRENT_POSIX = f"{HUB_BASE_POSIX}/current"
 NGINX_CONF_POSIX = "/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf"
@@ -595,7 +596,7 @@ def _probe_hub_health(resolved_root: Path, *, timeout_sec: float = 5.0) -> None:
     raise DeployError("HEALTHCHECK_FAILED", f"Hub healthz probe failed after deploy: {last_err}")
 
 
-def _list_valid_managed_plugin_ids(resolved_root: Path, user_id: str) -> list[str]:
+def _list_valid_managed_plugin_ids(resolved_root: Path, user_id: str | None = None) -> list[str]:
     state_dir = _safe_target(resolved_root, f"{HUB_BASE_POSIX}/state")
     if not state_dir.is_dir():
         return []
@@ -610,7 +611,7 @@ def _list_valid_managed_plugin_ids(resolved_root: Path, user_id: str) -> list[st
                 continue
             raw_uid = str(state.get("userId") or "").strip()
             norm_uid = raw_uid if raw_uid.startswith("u") else (f"u{raw_uid}" if raw_uid else "")
-            if norm_uid != user_id:
+            if user_id is not None and norm_uid != user_id:
                 continue
             manifest = validate_manifest(state.get("manifest"))
             if manifest["id"] == state_file.stem:
@@ -618,6 +619,28 @@ def _list_valid_managed_plugin_ids(resolved_root: Path, user_id: str) -> list[st
         except Exception:
             continue
     return out
+
+
+def _record_legacy_plugin_signers(root: Path, managed_ids: list[str], fingerprint: str) -> None:
+    publisher = EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
+    if not publisher:
+        # A source deployment initially uses the owner's first pinned key as its publisher.
+        # Keep its identity when root changes or withdraws the active market key.
+        origin = _safe_target(root, f"{HUB_BASE_POSIX}/{SOURCE_PUBLISHER_FILE}")
+        if origin.exists():
+            publisher = read_regular_file_bytes(origin, max_bytes=128).decode("ascii").strip()
+        else:
+            _atomic_write_file_bytes(origin, (fingerprint + "\n").encode("ascii"))
+            publisher = fingerprint
+    # Older Hub versions recorded the verified manifest but omitted the signer's
+    # fingerprint. Preserve that identity before replacing or removing its only key.
+    for plugin_id in managed_ids:
+        path = _safe_target(root, f"{HUB_BASE_POSIX}/state/{plugin_id}.json")
+        state = HubInstaller._read_state_file(path)
+        if "signerFingerprint" not in state:
+            state.update(signatureStatus="official" if fingerprint == publisher else "thirdParty",
+                         signerFingerprint=fingerprint)
+            atomic_write_json(path, state, mode=0o600)
 
 
 def _sync_clean_catalog_dir(source_catalog: Path, dest_catalog: Path) -> None:
@@ -854,6 +877,9 @@ def _execute_hub_deploy(
                 _remove_path(tracked_targets["current"])
             _sync_clean_catalog_dir(staged_catalog, tracked_targets["catalog"])
             native_entry.install(uid, resolved_root, tracked_targets["catalog"])
+            if locked_anchor_res["action"] == "rotated":
+                _record_legacy_plugin_signers(resolved_root, _list_valid_managed_plugin_ids(resolved_root),
+                                              locked_anchor_res["previousSha256"])
             _atomic_write_file_bytes(tracked_targets["anchor"], locked_anchor_res["pemBytes"], mode=0o644)
             if initial_password is not None:
                 if effective_execute_system and existed_before["hub_service"]:

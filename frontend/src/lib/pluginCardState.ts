@@ -127,6 +127,9 @@ export interface PluginInfoDetail {
   installedAt: number | null;
   installSource: string;
   signatureVerified: boolean;
+  signatureStatus?: 'official' | 'thirdParty' | 'unsigned' | null;
+  signerFingerprint?: string | null;
+  marketPackageAvailable?: boolean;
   port: number | string;
   service: string | null;
   serviceStatus: string;
@@ -156,6 +159,8 @@ export interface CatalogPackage {
   summary: string;
   icon: string;
   channel?: string;
+  signatureStatus?: PluginInfoDetail['signatureStatus'];
+  marketPackageAvailable?: boolean;
   entryUrl: string | null;
   installedAt?: number | null;
   nativeProjected?: boolean;
@@ -287,7 +292,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
         badgeLabel: pkg.statusLabel || '入口已移除',
         badgeTone: 'warn',
         versionLineText: `当前 ${pkg.installedVersion ?? pkg.version} · 客户端入口已移除`,
-        versionInlineAction: {
+        versionInlineAction: pkg.marketPackageAvailable === false ? { kind: 'none' } : {
           kind: 'redeploy',
           label: '修复部署',
           targetVersion: pkg.version,

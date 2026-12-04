@@ -1,7 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { extractActiveOperationFromPayload, isOperationActive, type OperationSnapshot } from '../lib/operationState';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { ModalStackHost } from './ModalStack';
+import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
 
 interface PackagePreview {
   token: string;
@@ -11,6 +12,9 @@ interface PackagePreview {
   installedVersion: string | null;
   description: string;
   iconUrl: string;
+  signatureStatus: 'official' | 'thirdParty' | 'unsigned';
+  installedSignatureStatus: 'official' | 'thirdParty' | 'unsigned' | null;
+  signerFingerprint: string | null;
 }
 
 interface Props {
@@ -34,21 +38,24 @@ export const ManualInstallDialog: React.FC<Props> = ({
   const [operationId, setOperationId] = useState<string | null>(null);
   const [installed, setInstalled] = useState(false);
   const [error, setError] = useState('');
+  const unsignedOverwrite = preview?.signatureStatus === 'unsigned' && preview.installedSignatureStatus === 'unsigned';
   const operation = operations.find(op => op.operationId === operationId);
   const installing = Boolean(operationId && (!operation || isOperationActive(operation)));
   const complete = installed || operation?.operationStatus === 'succeeded';
   const operationFailed = Boolean(operation && !isOperationActive(operation) && !complete);
   const busy = Boolean(pending) || installing;
 
-  async function request(action: string, payload: File | Record<string, unknown>) {
+  const request = useCallback(async (path: string, payload?: object, signal?: AbortSignal) => {
     const file = payload instanceof File;
-    const headers = buildHeaders(!file, true);
+    const headers = buildHeaders(Boolean(payload) && !file, Boolean(payload));
     if (file) headers['Content-Type'] = 'application/octet-stream';
-    const response = await fetch(hubUrl(`api/install/${action}`), {
-      method: 'POST',
+    const response = await fetch(hubUrl(`api/${path}`), {
+      method: payload ? 'POST' : 'GET',
       credentials: 'same-origin',
+      cache: 'no-store',
       headers,
       body: file ? payload : JSON.stringify(payload),
+      signal,
     });
     const result = await response.json().catch(() => null);
     if (!response.ok || !result?.ok) {
@@ -59,16 +66,18 @@ export const ManualInstallDialog: React.FC<Props> = ({
       throw new Error(message);
     }
     return result;
-  }
+  }, [hubUrl, buildHeaders, observe, onAuthExpired]);
+  const mode = useInstallDeveloperMode(request, isPreview);
 
   async function upload(file: File) {
     setError('');
     setPending('upload');
     try {
-      const result = await request('preview', file);
+      const result = await request('install/preview', file);
       setPreview(result.preview);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '上传或验签失败');
+      setError(err instanceof Error ? err.message : '上传或校验安装包失败');
+      void mode.refresh();
     } finally {
       setPending(null);
     }
@@ -79,7 +88,11 @@ export const ManualInstallDialog: React.FC<Props> = ({
     setError('');
     setPending('install');
     try {
-      const result = await request('manual', { token: preview.token, waitTimeoutSec: 0 });
+      const result = await request('install/manual', {
+        token: preview.token,
+        waitTimeoutSec: 0,
+        ...(unsignedOverwrite ? { confirmUnsignedOverwrite: true } : {}),
+      });
       const op = extractActiveOperationFromPayload(result);
       if (op) {
         setOperationId(op.operationId);
@@ -100,7 +113,7 @@ export const ManualInstallDialog: React.FC<Props> = ({
     if (preview && !operationId && !complete) {
       setPending('discard');
       try {
-        await request('discard', { token: preview.token });
+        await request('install/discard', { token: preview.token });
       } catch (err) {
         setError(err instanceof Error ? err.message : '清理临时安装包失败');
         return;
@@ -112,13 +125,19 @@ export const ManualInstallDialog: React.FC<Props> = ({
   }
 
   const step = preview ? 'installer' : 'upload';
+  const stack = [{ id: step, title: preview ? '插件安装器' : '手动安装', triggerElementId: 'hubMoreMenuBtn', payload: step }];
+  if (mode.action) stack.push({
+    id: 'developer-mode', title: mode.action === 'request' ? '开启开发者模式' : '关闭开发者模式',
+    triggerElementId: 'install-developer-mode-switch', payload: 'developer-mode',
+  });
+  const submitLabel = mode.action === 'request' ? '确认申请' : '确认关闭';
   return (
     <ModalStackHost
-      stack={[{ id: step, title: preview ? '插件安装器' : '手动安装', triggerElementId: 'hubMoreMenuBtn', payload: step }]}
-      lastRestoredTriggerId={null}
-      onPopTop={() => void close()}
-      busy={busy}
-      renderBody={() => (
+      stack={stack}
+      lastRestoredTriggerId={mode.status?.state === 'PENDING' ? 'install-developer-mode-refresh' : 'install-developer-mode-switch'}
+      onPopTop={() => mode.action ? void mode.close() : void close()}
+      busy={mode.action ? mode.busy : busy}
+      renderBody={({ entry }) => entry.id === 'developer-mode' ? <DeveloperModeWarning mode={mode} /> : (
         <div className="hg-manual-install-body">
           {preview ? (
             <div className="hg-install-package">
@@ -128,14 +147,31 @@ export const ManualInstallDialog: React.FC<Props> = ({
               <div>
                 <h3>{preview.name}</h3>
                 <p className="tabular-nums" aria-label="插件版本">
-                  {preview.installedVersion ? `${preview.installedVersion} → ` : ''}{preview.version}
+                  {preview.installedVersion && <>{preview.installedVersion}
+                    {preview.installedSignatureStatus === 'unsigned' && <strong style={{ color: 'var(--status-danger-text)' }}>（未签名）</strong>}
+                    {' → '}
+                  </>}
+                  {preview.version}
+                  {preview.signatureStatus === 'unsigned' && <strong style={{ color: 'var(--status-danger-text)' }}>（未签名）</strong>}
                 </p>
               </div>
               {preview.description && <p className="hg-install-description">{preview.description}</p>}
+              <div className="hg-install-description">
+                <p>插件 ID · {preview.id}</p>
+                {unsignedOverwrite && !complete
+                  ? <div className="hg-modal-danger-box" role="alert"><strong>新旧版本均未签名，无法保证来自同一发布者，仍然安装吗？</strong></div>
+                  : preview.signatureStatus === 'unsigned'
+                  ? <div className="hg-modal-danger-box" role="alert">未签名 · 无法验证发布者身份。</div>
+                  : <p>{preview.signatureStatus === 'thirdParty' ? '第三方签名' : '本仓库签名'}</p>}
+                {preview.signerFingerprint && <p style={{ overflowWrap: 'anywhere' }}>
+                  公钥指纹（SHA-256）<br /><code>{preview.signerFingerprint}</code>
+                </p>}
+              </div>
             </div>
           ) : (
             <>
-              <p>选择本市场发布的第一方插件包（.mihub）。上传后将验证签名并显示插件信息。</p>
+              <p>选择 .mihub 插件包，上传后可查看发布者签名和版本，再确认安装。</p>
+              <DeveloperModeControl mode={mode} disabled={busy} isPreview={isPreview} />
               <input ref={fileInput} type="file" accept=".mihub" hidden
                 onChange={event => {
                   const file = event.currentTarget.files?.[0];
@@ -144,23 +180,30 @@ export const ManualInstallDialog: React.FC<Props> = ({
                 }} />
             </>
           )}
-          {pending === 'upload' && <p role="status">正在上传并验证签名…</p>}
+          {pending === 'upload' && <p role="status">正在上传并校验安装包…</p>}
           {complete && <p role="status">已安装「{preview?.name}」。</p>}
           {(error || operationFailed) && <p className="hg-install-error" role="alert">{error || operation?.error || '插件安装未完成'}</p>}
         </div>
       )}
-      renderFooter={() => (
+      renderFooter={({ entry }) => entry.id === 'developer-mode' ? (
+        <>
+          <button type="button" className="hg-btn hg-btn-glass" disabled={mode.busy} onClick={() => void mode.close()}>取消</button>
+          <button type="button" className="hg-btn hg-btn-danger" disabled={!mode.canSubmit} onClick={() => void mode.submit()}>
+            {mode.remaining > 0 ? `${submitLabel}（${mode.remaining}s）` : submitLabel}
+          </button>
+        </>
+      ) : (
         <>
           {!complete && !operationFailed && (
             <button type="button" className="hg-btn hg-btn-glass" disabled={busy}
               onClick={() => void close()}>取消</button>
           )}
-          <button type="button" className="hg-btn hg-btn-primary"
+          <button type="button" className={`hg-btn ${unsignedOverwrite && !complete ? 'hg-btn-danger' : 'hg-btn-primary'}`}
             disabled={busy || (!complete && !operationFailed && (isPreview || Boolean(preview && hostBusy)))}
             onClick={() => complete || operationFailed ? void close() : preview ? void install() : fileInput.current?.click()}>
             {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
             {complete ? '完成' : operationFailed ? '关闭' : installing || pending === 'install' ? '正在安装'
-              : pending === 'upload' ? '正在验签' : preview ? '安装' : '选择插件包'}
+              : pending === 'upload' ? '正在校验' : unsignedOverwrite ? '仍然安装' : preview ? '安装' : '选择插件包'}
           </button>
         </>
       )}

@@ -30,6 +30,7 @@ PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
 TRUSTED_PUBLIC_KEY_FILE = 'trusted-repository-public.pem'
 TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)
 HUB_CLEAN_SECURITY_FILES = (
+    'developer-mode.json',
     'lan-auth.json',
     'revoked-sessions.json',
     'trusted-login-sources.json',
@@ -1238,6 +1239,18 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
     trust_anchor_target: Path | None = None
     if remove_trust_anchor:
         trust_anchor_target = _assert_trust_anchor_target_safe(root)
+        if trust_anchor_target.is_file():
+            from .deploy import _list_valid_managed_plugin_ids, _record_legacy_plugin_signers
+            from .signing import SignatureError, public_key_der_sha256
+
+            managed_ids = _list_valid_managed_plugin_ids(root)
+            try:
+                previous_fingerprint = public_key_der_sha256(trust_anchor_target)
+            except SignatureError:
+                if managed_ids:
+                    raise
+            else:
+                _record_legacy_plugin_signers(root, managed_ids, previous_fingerprint)
 
     names = [
         '/etc/systemd/system/xiaomi-plugin-hub.service',

@@ -141,7 +141,7 @@ class NativeEntryTest(unittest.TestCase):
             trust_anchor.write_text("TRUSTED-PEM", encoding="utf-8")
             signing_key_file = hub_base / "session-signing.key"
             signing_key_file.write_bytes(b"k" * 32)
-            sec_names = ("lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json", "risk-freeze.json")
+            sec_names = ("developer-mode.json", "lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json", "risk-freeze.json")
             for name in sec_names:
                 (sec_dir / name).write_text("{}", encoding="utf-8")
 

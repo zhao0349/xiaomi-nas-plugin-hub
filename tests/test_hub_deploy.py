@@ -18,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hub import deploy as deploy_mod
-from hub.installer import HubInstaller
+from hub.installer import HubError, HubInstaller
 from hub.security import LanAuthManager
 from hub.signing import sha256_digest
 from tests._helpers import build_sample_catalog, snapshot_tree
@@ -182,12 +182,38 @@ class HubDeployTest(unittest.TestCase):
             self.assertEqual(bad_signature.exception.code, "CATALOG_VERIFICATION_FAILED")
             self.assertEqual(anchor.read_bytes(), self._pub_v2.read_bytes())
 
+            legacy = HubInstaller(self._cat_v2_newkey, anchor, "u10001", root, execute_system=False)
+            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
+                legacy.install("demoapp")  # Explicitly trusted market, distinct from the original author.
+                info = legacy.plugin_info("demoapp")
+                self.assertEqual((info["signatureStatus"], info["marketPackageAvailable"]), ("thirdParty", True))
+            state_file = legacy.state_dir / "demoapp.json"
+            state = json.loads(state_file.read_bytes())
+            del state["signerFingerprint"], state["signatureStatus"]
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            anchor.write_bytes(b"invalid key")
+            offline = legacy.plugin_info("demoapp", verified_catalog={"schemaVersion": 1, "packages": []})
+            self.assertEqual((offline["signatureStatus"], offline["signatureVerified"], offline["marketPackageAvailable"]),
+                             (None, False, False))
+            anchor.write_bytes(self._pub_v2.read_bytes())
             rotated = deploy_mod.deploy_upgrade(
                 user_id="u10001", catalog_dir=self._cat_v1, root=root, trust_catalog_key=True, rotate_trust_anchor=True,
             )
             self.assertEqual(rotated["trustAnchor"]["action"], "rotated")
             self.assertEqual(rotated["trustAnchor"]["previousSha256"], self._fp_v2)
             self.assertEqual(anchor.read_bytes(), self._pub_v1.read_bytes())
+            self.assertEqual(json.loads(state_file.read_bytes())["signerFingerprint"], self._fp_v2)
+            market = HubInstaller(self._cat_v1, anchor, "u10001", root, execute_system=False)
+            info = market.plugin_info("demoapp")
+            self.assertEqual((info["signatureStatus"], info["marketPackageAvailable"]), ("official", False))
+            with patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1):
+                self.assertEqual(market.plugin_info("demoapp")["signatureStatus"], "thirdParty")
+            with self.assertRaises(HubError) as mismatch:
+                market.install("demoapp")
+            self.assertEqual(mismatch.exception.code, "PLUGIN_SIGNER_MISMATCH")
+            market.uninstall("demoapp")
+            market.install("demoapp")
+            self.assertEqual(market.plugin_info("demoapp")["signatureStatus"], "thirdParty")
 
     def test_install_dry_run_idempotency_and_isolated_root_no_host_exec(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

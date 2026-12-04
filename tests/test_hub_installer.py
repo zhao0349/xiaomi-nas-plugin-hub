@@ -20,7 +20,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import hub.installer as installer_mod
 from hub import cli as hub_cli
@@ -481,13 +481,14 @@ class HubInstallerTest(unittest.TestCase):
             cmds_115: list[list[str]] = []
             inst_sys = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=Path(tmp) / "nas-115", execute_system=True)
             with (
-                patch("hub.installer.subprocess.run", return_value=MagicMock(returncode=0, stdout="pip 24.0", stderr="")),
+                patch("hub.installer.subprocess") as host_commands,
                 patch("hub.installer.urllib.request.urlopen", side_effect=OSError("offline")),
                 patch.object(inst_sys, "_run_cmd", side_effect=lambda c: cmds_115.append(c)),
                 patch.object(inst_sys, "_unit_query", return_value=False),
                 patch.object(inst_sys, "_wait_health", return_value=None),
                 patch.object(inst_sys, "_wait_unix_socket_health") as probe,
             ):
+                host_commands.run.return_value = subprocess.CompletedProcess(["pip", "--version"], 0, "pip 24.0", "")
                 self.assertTrue(inst_sys.install("115sync")["ok"])
             self.assertEqual([c for c in cmds_115 if "pip" in c], [])
             probe.assert_called_once()

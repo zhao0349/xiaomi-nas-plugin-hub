@@ -120,6 +120,15 @@ def sign_detached(payload: Path, private_key: Path, signature: Path) -> None:
         raise SignatureError(f"Cannot sign {payload.name}: {detail}")
 
 
+def require_p256_public_key(public_key: Path) -> None:
+    result = subprocess.run(
+        [find_openssl(), "ec", "-pubin", "-in", str(public_key), "-text", "-noout"],
+        capture_output=True, check=False,
+    )
+    if result.returncode != 0 or b"ASN1 OID: prime256v1" not in result.stdout.splitlines():
+        raise SignatureError("Plugin signing requires an ECDSA P-256 public key")
+
+
 def verify_detached(payload: Path, signature: Path, public_key: Path) -> None:
     if (
         payload.is_symlink()
@@ -191,6 +200,31 @@ def pack_deterministic_zip(source_dir: Path, target_zip: Path) -> None:
             zf.writestr(info, raw_bytes)
 
 
+def validated_bundle_entries(
+    archive: zipfile.ZipFile, max_expanded_bytes: int = MAX_EXPANDED_BYTES,
+) -> dict[PurePosixPath, zipfile.ZipInfo]:
+    entries = archive.infolist()
+    if len(entries) > MAX_BUNDLE_FILES:
+        raise SignatureError("Bundle exceeds maximum file count")
+    result: dict[PurePosixPath, zipfile.ZipInfo] = {}
+    declared_total = 0
+    for info in entries:
+        rel = validate_rel_posix_path(info.filename)
+        if rel in result:
+            raise SignatureError(f"Duplicate bundle entry: {info.filename}")
+        if info.file_size < 0:
+            raise SignatureError(f"Bundle contains invalid negative entry size: {info.filename}")
+        declared_total += info.file_size
+        if declared_total > max_expanded_bytes:
+            raise SignatureError("Bundle exceeds 192 MiB expanded limit")
+        mode = info.external_attr >> 16
+        if (stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode)
+                or stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+            raise SignatureError(f"Bundle contains disallowed special file: {info.filename}")
+        result[rel] = info
+    return result
+
+
 def extract_verified_bundle(
     bundle_zip: Path,
     dest_dir: Path,
@@ -199,7 +233,6 @@ def extract_verified_bundle(
 ) -> None:
     if bundle_zip.stat().st_size > MAX_BUNDLE_BYTES:
         raise SignatureError("Bundle exceeds 64 MiB compressed limit")
-    declared_total = 0
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_root = dest_dir.resolve()
     try:
@@ -207,30 +240,8 @@ def extract_verified_bundle(
     except OSError:
         pass
     with zipfile.ZipFile(bundle_zip) as zf:
-        entries = zf.infolist()
-        if len(entries) > MAX_BUNDLE_FILES:
-            raise SignatureError("Bundle exceeds maximum file count")
-        validated_entries: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
-        for info in entries:
-            rel = validate_rel_posix_path(info.filename)
-            if info.file_size < 0:
-                raise SignatureError(f"Bundle contains invalid negative entry size: {info.filename}")
-            declared_total += info.file_size
-            if declared_total > max_expanded_bytes:
-                raise SignatureError("Bundle exceeds 192 MiB expanded limit")
-            mode = info.external_attr >> 16
-            if (
-                stat.S_ISLNK(mode)
-                or stat.S_ISCHR(mode)
-                or stat.S_ISBLK(mode)
-                or stat.S_ISFIFO(mode)
-                or stat.S_ISSOCK(mode)
-            ):
-                raise SignatureError(f"Bundle contains disallowed special file: {info.filename}")
-            validated_entries.append((info, rel))
-
         actual_total = 0
-        for info, rel in validated_entries:
+        for rel, info in validated_bundle_entries(zf, max_expanded_bytes).items():
             target = dest_root.joinpath(*rel.parts)
             # Refuse any symlink along parent chain or target
             cur = dest_root
