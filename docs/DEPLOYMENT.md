@@ -67,6 +67,14 @@ python -X utf8 scripts/publish_release.py plugin nvr
 
 在同一 Release 下载页免费提供该版本的对应源码，包含用于生成随包前端、插件和 Windows 伴侣的输入文件、锁文件、构建脚本及本地补丁。仓库公开且 Release 标签指向实际发行提交时，可使用该标签的源码归档提供项目部分；仓库仍为私有时，另提供接收者可访问的源码附件。按组件列出上游固定源码、重建和重链接材料的获取位置，发布前从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
+### 同步发行产物到 Gitee
+
+GitHub 正式发布成功后，[发行镜像工作流](../.github/workflows/mirror-gitee.yml)会把已公开的 Release 附件按原名同步到 [Gitee 下载页](https://gitee.com/zhao0349/xiaomi-nas-plugin-hub/releases)，包括预发行插件。它保留原签名，上传后匿名读回附件，比对 GitHub 公布的大小和 SHA-256，再同步签名 `catalog` 分支。Gitee 首页、许可证和第三方声明随同步更新，源码、问题反馈和贡献入口指向 GitHub。项目的签名密钥仅用于原发行流程。
+
+维护者在 GitHub 的 `gitee-mirror` 环境配置密钥 `GITEE_MIRROR_TOKEN`，值为可写入目标 Gitee 仓库的 `projects` 私人令牌，并将环境部署分支限制为 `main`。令牌到期后在该环境更换。发布演练会跳过镜像。镜像传输失败时，可在 **Actions → Mirror releases to Gitee → Run workflow** 选择 `main` 重试，填写标签可补单个发行版，留空可补齐所有已公开发行版。同名附件内容冲突会保留现场并报告失败。
+
+Gitee 下载页可供手动下载。当前 Hub 市场仍使用原第一方渠道；将镜像清单当作独立订阅会造成插件来源冲突。
+
 ## 部署前检查
 
 1. 确认操作范围已获机主授权，核对设备型号、固件版本、架构（RP05 为 ARM64/`aarch64`）、SSH、`docker` 与 `/data` 剩余空间。
