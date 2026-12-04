@@ -32,11 +32,11 @@ ZIP = f"xiaomi-pcbackup-companion-{COMPANION_VERSION}-win-x64.zip"
 def release_info(target: str, commit: str):
     if target != COMPANION:
         return maintainer.release_info(ROOT, target, commit)
-    names = [ZIP, ZIP + ".sig", "companion-release.json", "companion-release.json.sig",
-             "companion-public.pem", "companion-public.sha256", "SHA256SUMS.txt"]
+    names = [ZIP, ZIP + ".sig", "companion-release.json", "companion-release.json.sig"]
     tag = "companion-v" + COMPANION_VERSION
     return tag, names, f"Windows PC Backup Companion {COMPANION_VERSION}", (
-        f"[Windows 伴侣安装与验签](https://github.com/{maintainer.REPOSITORY}/blob/{commit}/docs/PCBACKUP_COMPANION.md)"
+        f"[Windows 伴侣安装与验签](https://github.com/{maintainer.REPOSITORY}/blob/{commit}/docs/PCBACKUP_COMPANION.md) · "
+        f"[本版源码](https://github.com/{maintainer.REPOSITORY}/tree/{tag})"
     )
 
 
@@ -45,7 +45,7 @@ def companion_url(tag: str) -> str:
 
 
 def verify_companion(directory: Path, tag: str, key: Path, mode: str) -> None:
-    verify_companion_release(release_dir=directory, expected_public_key_sha256=public_key_der_sha256(key))
+    verify_companion_release(release_dir=directory, public_key=key)
     manifest = json.loads((directory / "companion-release.json").read_bytes())
     if (manifest["version"], manifest["signingMode"], manifest["downloadUrl"]) != (
             COMPANION_VERSION, mode, companion_url(tag)):
@@ -71,6 +71,8 @@ def assemble(args, commit: str, work: Path) -> None:
             current = publication.export_index(head, work / "raw")
     # Reuse an uploaded signed set on a retry. ECDSA signatures can differ between builds.
     previous = None if args.rehearsal else maintainer.existing_release(tag)
+    if args.target == "hub":
+        names.extend(publication.retained_hub_assets(previous))
     uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
     if previous and not previous["isDraft"] and uploaded != set(names):
         raise ValueError(f"Published release {tag} is immutable; seed a legacy Hub index separately or publish a new version")
@@ -78,6 +80,7 @@ def assemble(args, commit: str, work: Path) -> None:
         maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY, "--dir", assets)
     elif args.target == "hub":
         build_bootstrap(commit, key, current, assets)
+        (assets / publication.PUBLIC_KEY).unlink()
         if (ROOT / sdk.MIN_HUB_PATH).is_file():
             sdk.build_release(assets, ROOT, tag[1:], commit, key)
         # ECDSA signatures need not be byte-identical. Recheck the retained
@@ -85,13 +88,15 @@ def assemble(args, commit: str, work: Path) -> None:
         for name in sorted(uploaded.intersection(names)):
             maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY,
                               "--pattern", name, "--dir", assets, "--clobber")
-        publication.verify_bootstrap(assets, tag[1:], pin)
+        publication.verify_bootstrap(assets, tag[1:], public_key)
         publication.prepare_stable_files(assets, tag[1:], key)
     elif args.target == COMPANION:
         if not args.companion_zip or args.companion_zip.name != ZIP:
             raise ValueError(f"Expected the Windows-tested {ZIP}")
-        shutil.copyfile(args.companion_zip, assets / ZIP)
-        sign_companion_zip(assets / ZIP, signing_key=key, signing_mode=mode, download_url=companion_url(tag))
+        shutil.copyfile(args.companion_zip, work / ZIP)
+        sign_companion_zip(work / ZIP, signing_key=key, signing_mode=mode, download_url=companion_url(tag))
+        for name in names:
+            shutil.move(work / name, assets / name)
     else:
         built = work / "plugin"
         build_plugin_release(args.target, tag, key, built, rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
@@ -101,7 +106,7 @@ def assemble(args, commit: str, work: Path) -> None:
     if args.target == COMPANION:
         verify_companion(assets, tag, public_key, mode)
     elif args.target == "hub":
-        publication.verify_bootstrap(assets, tag[1:], pin)
+        publication.verify_bootstrap(assets, tag[1:], public_key)
         publication.verify_stable_files(tag[1:], assets / publication.BOOTSTRAP, assets / publication.MANIFEST_NAME,
                                         assets / publication.SIGNATURE_NAME, public_key)
         if (ROOT / sdk.MIN_HUB_PATH).is_file():
@@ -118,13 +123,15 @@ def assemble(args, commit: str, work: Path) -> None:
 def publish(target: str, commit: str, staged: Path, work: Path) -> None:
     tag, names, title, notes = release_info(target, commit)
     assets = staged / "assets"
+    release = maintainer.existing_release(tag)
+    if target == "hub":
+        names.extend(publication.retained_hub_assets(release))
     if {p.name for p in assets.iterdir()} != set(names):
         raise ValueError(f"Unexpected assets for {tag}")
-    release = maintainer.existing_release(tag)
     public = bool(release and not release["isDraft"])
     candidate = ""
     if target == "hub":
-        publication.verify_bootstrap(assets, tag[1:], public_key_der_sha256(OFFICIAL))
+        publication.verify_bootstrap(assets, tag[1:], OFFICIAL)
         publication.verify_stable_files(tag[1:], assets / publication.BOOTSTRAP, assets / publication.MANIFEST_NAME,
                                         assets / publication.SIGNATURE_NAME, OFFICIAL)
         if (ROOT / sdk.MIN_HUB_PATH).is_file():

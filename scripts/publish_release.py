@@ -18,7 +18,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from hub.manifest import PLUGIN_ID_RE, SEMVER_RE
 from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, verify_detached
 from hub.version import parse_version
-from scripts.build_bootstrap import ARCHIVE_NAME, PUBLIC_KEY_NAME, SIGNATURE_NAME
+from scripts.build_bootstrap import ARCHIVE_NAME, SIGNATURE_NAME
 from scripts import build_plugin_sdk as sdk
 from scripts import publish_signed_release as publication
 from scripts.prepare_catalog_branch import entry_from_asset, make_candidate
@@ -98,10 +98,9 @@ def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path]
             for name in existing:
                 output("gh", "release", "download", tag, "-R", REPOSITORY, "--pattern", name, "--dir", tmp)
                 expected[name] = Path(tmp) / name
-            if public_key_der_sha256(expected[PUBLIC_KEY_NAME]) != public_key_der_sha256(REPO_ROOT / ".github/release-signing.pub"):
-                raise ValueError(f"Draft {tag} contains a different public key")
+            public_key = REPO_ROOT / ".github/release-signing.pub"
             try:
-                verify_detached(expected[ARCHIVE_NAME], expected[SIGNATURE_NAME], expected[PUBLIC_KEY_NAME])
+                verify_detached(expected[ARCHIVE_NAME], expected[SIGNATURE_NAME], public_key)
             except SignatureError as exc:
                 raise ValueError(
                     f"Draft {tag} contains an archive or signature that does not match the missing assets. "
@@ -109,12 +108,12 @@ def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path]
                 ) from exc
             if publication.MANIFEST_NAME in expected:
                 publication.verify_stable_files(tag[1:], expected[ARCHIVE_NAME], expected[publication.MANIFEST_NAME],
-                                                expected[publication.SIGNATURE_NAME], expected[PUBLIC_KEY_NAME])
+                                                expected[publication.SIGNATURE_NAME], public_key)
             if includes_sdk:
                 for path in missing:
                     if path.name in sdk_names:
                         shutil.copyfile(path, Path(tmp) / path.name)
-                sdk.verify_release(Path(tmp), tag[1:], commit, minimum, expected[PUBLIC_KEY_NAME])
+                sdk.verify_release(Path(tmp), tag[1:], commit, minimum, public_key)
     output("gh", "release", "upload", tag, "-R", REPOSITORY, *missing)
 
 
@@ -185,11 +184,11 @@ def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str]
         version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
         parse_version(version)
         tag = "v" + version
-        names = [ARCHIVE_NAME, SIGNATURE_NAME, PUBLIC_KEY_NAME, *publication.STABLE_FILES]
+        names = [ARCHIVE_NAME, SIGNATURE_NAME, *publication.STABLE_FILES]
         if (source / sdk.MIN_HUB_PATH).is_file():
             names.extend(sdk.release_names(version))
         title = f"Xiaomi NAS Plugin Hub {version}"
-        notes = f"首次安装或更新市场，请下载下方的安装包、签名与公钥。[本版安装指南]({source_url}/docs/INSTALL.md)"
+        notes = f"首次安装请下载 `{ARCHIVE_NAME}` 和 `{SIGNATURE_NAME}`，再按[本版安装指南]({source_url}/docs/INSTALL.md)获取固定发行公钥并验签。"
         if (source / sdk.MIN_HUB_PATH).is_file():
             notes += f"\n\n插件作者可下载同版 SDK 和已签名元数据。[下载、验签与首次发布]({source_url}/docs/EXTENSION_DEVELOPMENT.md)"
         notes_file = source / "docs" / "releases" / (tag + ".md")
@@ -209,6 +208,7 @@ def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str]
         notes = "可在社区市场中安装或更新，也可下载 .mihub 附件后在市场菜单中选择「手动安装」。"
         if (source / "adapters" / pid / "licenses").is_dir():
             notes += f"\n\n[随包组件许可与源码说明](https://github.com/{REPOSITORY}/tree/{commit}/adapters/{pid}/licenses)"
+    notes += f"\n\n[下载本版对应的项目源码（GitHub ZIP）](https://github.com/{REPOSITORY}/archive/refs/tags/{tag}.zip)"
     return tag, names, title, notes
 
 
@@ -264,7 +264,7 @@ def publish(args: argparse.Namespace) -> None:
                 for name in sorted(uploaded.intersection(names)):
                     output("gh", "release", "download", tag, "-R", REPOSITORY, "--pattern", name,
                            "--dir", release_dir, "--clobber")
-                publication.verify_bootstrap(release_dir, tag[1:], public_key_der_sha256(public_key))
+                publication.verify_bootstrap(release_dir, tag[1:], public_key)
                 publication.prepare_stable_files(release_dir, tag[1:], key)
                 publication.verify_stable_files(tag[1:], release_dir / ARCHIVE_NAME, release_dir / publication.MANIFEST_NAME,
                                                 release_dir / publication.SIGNATURE_NAME, public_key)

@@ -52,7 +52,8 @@ jobs:
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP/venv/Scripts/python.exe" -X utf8 scripts/e2e_pcbackup_windows_exe.py `
-            --release-dir "$env:RUNNER_TEMP/companion" --report-out "$env:RUNNER_TEMP/e2e.json"
+            --release-dir "$env:RUNNER_TEMP/companion" --public-key "$env:RUNNER_TEMP/companion/companion-public.pem" `
+            --report-out "$env:RUNNER_TEMP/e2e.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-companion-${{ github.run_attempt }}

@@ -85,11 +85,11 @@ def _run_cli(cli_exe: Path, cwd: Path, env: dict[str, str], args: list[str], *, 
     return {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr, "json": parsed}
 
 
-def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None) -> dict[str, Any]:
+def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, public_key: Path | None = None) -> dict[str, Any]:
     if os.name != "nt":
         raise RuntimeError("e2e_pcbackup_windows_exe.py must run on Windows with built .exe artifacts")
 
-    verify_info = verify_companion_release(release_dir=release_dir)
+    verify_info = verify_companion_release(release_dir=release_dir, public_key=public_key)
     zip_path = release_dir / verify_info["artifact"]["filename"]
     clean_env = _clean_standalone_env()
 
@@ -423,9 +423,10 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True)
+    parser.add_argument("--public-key", type=Path, help="Use the signing key's public PEM for a local rehearsal")
     parser.add_argument("--report-out", type=Path, default=None)
     args = parser.parse_args(argv)
-    res = run_windows_exe_e2e(release_dir=args.release_dir, report_out=args.report_out)
+    res = run_windows_exe_e2e(release_dir=args.release_dir, report_out=args.report_out, public_key=args.public_key)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 

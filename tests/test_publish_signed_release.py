@@ -123,7 +123,7 @@ class PublishWorkflowTest(unittest.TestCase):
             release_key = base / workflow.PUBLIC_KEY
             shutil.copyfile(public, release_key)
             workflow.prepare_stable_files(base, hub_version, private)
-            drafts[hub_tag] = {"files": [archive, sig, release_key, *(base / n for n in workflow.STABLE_FILES)],
+            drafts[hub_tag] = {"files": [archive, sig, *(base / n for n in workflow.STABLE_FILES)],
                                "draft": True, "sha": ""}
             first, stale, _ = drafts
             original_command = workflow.command
@@ -172,6 +172,8 @@ class PublishWorkflowTest(unittest.TestCase):
                 published_hub = workflow.branch_head(workflow.STABLE_REF)
                 self.assertTrue(published_hub)
                 self.assertEqual(set(git(source, "ls-tree", "--name-only", published_hub).splitlines()), set(workflow.STABLE_FILES))
+                # A previously published layout may also carry the pinned public key.
+                drafts[hub_tag]["files"].append(release_key)
                 publish(hub_tag)
                 self.assertEqual(workflow.branch_head(workflow.STABLE_REF), published_hub)
                 other = base / "other-bootstrap"

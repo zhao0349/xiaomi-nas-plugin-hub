@@ -80,11 +80,19 @@ def source_version(tag: str, commit: str) -> tuple[str | None, str, bool]:
     return plugin_id, version, channel != "stable"
 
 
-def verify_bootstrap(directory: Path, version: str, fingerprint: str) -> None:
-    if public_key_der_sha256(directory / PUBLIC_KEY) != fingerprint:
+def retained_hub_assets(release: dict | None) -> tuple[str, ...]:
+    if release and not release["isDraft"] and any(asset["name"] == PUBLIC_KEY for asset in release["assets"]):
+        return (PUBLIC_KEY,)
+    return ()
+
+
+def verify_bootstrap(directory: Path, version: str, key: Path) -> None:
+    fingerprint = public_key_der_sha256(key)
+    legacy_key = directory / PUBLIC_KEY
+    if legacy_key.exists() and public_key_der_sha256(legacy_key) != fingerprint:
         raise ValueError("Hub public key differs from the repository release trust anchor")
     archive = directory / BOOTSTRAP
-    verify_detached(archive, directory / (BOOTSTRAP + ".sig"), directory / PUBLIC_KEY)
+    verify_detached(archive, directory / (BOOTSTRAP + ".sig"), key)
     with tarfile.open(archive, "r:gz") as package:
         for name, expected in (("hub/VERSION", version), ("hub/official-release-key.sha256", fingerprint)):
             member = package.getmember(name)
@@ -269,7 +277,7 @@ def publish(tag: str, sha: str, repo: str, key: Path, work: Path) -> None:
         raise ValueError("Release does not match its source tag")
     names = {asset["name"] for asset in info["assets"]}
     plugin_name = f"{plugin}-{version}.mihub"
-    expected = {plugin_name} if plugin else {BOOTSTRAP, BOOTSTRAP + ".sig", PUBLIC_KEY, *STABLE_FILES}
+    expected = {plugin_name} if plugin else {BOOTSTRAP, BOOTSTRAP + ".sig", *STABLE_FILES, *retained_hub_assets(info)}
     minimum = None
     if not plugin and command("git", "ls-tree", "--name-only", commit, "--", sdk.MIN_HUB_PATH):
         minimum = command("git", "show", f"{commit}:{sdk.MIN_HUB_PATH}")
@@ -286,7 +294,7 @@ def publish(tag: str, sha: str, repo: str, key: Path, work: Path) -> None:
     if plugin:
         base, advance = prepare_update(tag, sha, plugin, key, directory / plugin_name, work)
     else:
-        verify_bootstrap(directory, version, public_key_der_sha256(key))
+        verify_bootstrap(directory, version, key)
         verify_stable_files(version, directory / BOOTSTRAP, directory / MANIFEST_NAME, directory / SIGNATURE_NAME, key)
         if minimum is not None:
             sdk.verify_release(directory, version, commit, minimum, key)
