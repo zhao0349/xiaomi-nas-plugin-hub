@@ -31,10 +31,21 @@ export function MarketSourcesDialog({hubUrl, buildHeaders, onAuthExpired, refres
       credentials: 'same-origin', cache: 'no-store', signal,
       method: payload ? 'POST' : 'GET', headers: buildHeaders(!!payload, !!payload),
       body: JSON.stringify(payload),
+    }).catch(err => {
+      if (signal?.aborted) throw err;
+      throw new Error('无法连接社区市场。请检查手机与 NAS 的连接后重试。');
     });
-    const result = await response.json() as {ok: boolean; error?: string; source?: Source; sources?: Source[]};
-    if (response.status === 401) onAuthExpired(result.error || '会话已过期，请重新登录。');
-    if (!response.ok || !result.ok) throw new Error(result.error || '软件源操作失败。');
+    const result = await response.json().catch(() => null) as {ok: boolean; error?: string; source?: Source; sources?: Source[]} | null;
+    if (!response.ok || !result?.ok) {
+      const messages: Record<number, string> = {
+        401: '会话已过期，请重新登录。',
+        503: '社区市场服务暂时不可用，请稍后重新打开软件源。',
+        504: '社区市场响应超时，请重新打开软件源核对当前状态后再重试。',
+      };
+      const message = result?.error || messages[response.status] || `软件源请求失败（HTTP ${response.status}），请重新打开软件源后重试。`;
+      if (response.status === 401) onAuthExpired(message);
+      throw new Error(message);
+    }
     return result;
   }, [hubUrl, buildHeaders, onAuthExpired]);
 

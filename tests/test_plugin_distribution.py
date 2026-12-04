@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import threading
 import time
@@ -10,13 +11,14 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
-from contextlib import redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from hub.developer_mode import DeveloperModeStore, main as approve_developer_mode
-from hub.distribution import RAW_CATALOG
+from hub.distribution import PluginDistribution, RAW_CATALOG
 from hub.installer import HubInstaller
 from hub.server import HubWebServer
 from hub.signing import ensure_signing_key, sign_detached
@@ -42,6 +44,9 @@ class MarketInstallTest(unittest.TestCase):
 
         class Release(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path[1:] not in urls:
+                    self.send_error(404)
+                    return
                 payload = urls[self.path[1:]]
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(payload)))
@@ -112,6 +117,35 @@ class MarketInstallTest(unittest.TestCase):
         status, response, _ = json_request(urllib.request.urlopen, self.base + "/api/" + path, body, headers=self.headers)
         return status, response
 
+    @contextmanager
+    def stall_metadata(self, url):
+        entered, resume = threading.Event(), threading.Event()
+        sources = self.server.distribution.sources
+        original = sources.read_asset
+
+        def stalled(asset_url, limit):
+            if asset_url == url:
+                entered.set()
+                if not resume.wait(8):
+                    raise TimeoutError("source stalled")
+            return original(asset_url, limit)
+
+        with patch.object(sources, "read_asset", stalled):
+            try:
+                yield entered
+            finally:
+                resume.set()
+
+    def settled_catalog(self):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status, response = self.api("catalog")
+            self.assertEqual(status, 200, response)
+            if not response["catalog"]["sourcesRefreshing"]:
+                return response["catalog"]
+            time.sleep(0.025)
+        self.fail("catalog refresh did not finish")
+
     def upload(self, data):
         req = urllib.request.Request(self.base + "/api/install/preview", data=data,
                                      headers={**self.headers, "Content-Type": "application/octet-stream"})
@@ -132,9 +166,13 @@ class MarketInstallTest(unittest.TestCase):
         self.fail(f"Operation did not reach the expected state: {op}")
 
     def test_remote_catalog_cancel_stalled_download_install_uninstall_and_redownload(self):
-        status, catalog = self.api("catalog")
-        self.assertEqual(status, 200)
-        self.assertEqual(next(p for p in catalog["catalog"]["packages"] if p["id"] == self.pkg["id"])["status"],
+        with self.stall_metadata(RAW_CATALOG + "/catalog.json") as entered:
+            status, result = self.api("catalog")
+            self.assertEqual(status, 200)
+            self.assertTrue(result["catalog"]["sourcesRefreshing"])
+            self.assertEqual(result["catalog"]["packages"], [])
+            self.assertTrue(entered.wait(3))
+        self.assertEqual(next(p for p in self.settled_catalog()["packages"] if p["id"] == self.pkg["id"])["status"],
                          "not_installed")
         self.assertFalse(self.installer.catalog_dir.exists())
         self.stall = True
@@ -201,6 +239,7 @@ class MarketInstallTest(unittest.TestCase):
             self.wait_for(op["operationId"], lambda view: view["operationStatus"] == "succeeded")
         self.assertEqual(self.downloads, 0)
         self.assertEqual(list(self.server.distribution.work.iterdir()), [])
+        self.settled_catalog()
         _, detail = self.api("plugin/info?id=" + self.pkg["id"])
         self.assertEqual((detail["plugin"]["signatureStatus"], detail["plugin"]["marketPackageAvailable"]),
                          ("thirdParty", True))
@@ -325,8 +364,9 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual(self.api("install", {**payload, "sourceId": second["id"]})[0], 409)
         self.assertEqual(self.api("install", payload)[0], 200)
         self.urls[url + ".sig"] = b"changed signature"
-        self.server.distribution.sources.snapshots.clear()
+        self.server.distribution = PluginDistribution(self.installer, server=True)
         self.assertEqual(card()["version"], "0.1.1")
+        self.settled_catalog()
         self.assertTrue(next(s for s in self.api("sources")[1]["sources"] if s["id"] == source["id"])["error"])
         self.api("sources/disable", {"id": source["id"]})
         self.assertFalse(card()["marketPackageAvailable"])
@@ -339,6 +379,51 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual(self.api("install", payload)[0], 200)
         self.api("sources/remove", {"id": source["id"]})
         self.assertEqual((card()["installedVersion"], card()["marketPackageAvailable"]), ("0.1.1", False))
+
+    def test_offline_source_management_while_remote_refresh_is_pending(self):
+        url, _, fingerprint = self.publish_sample_source("author", "0.1.0")
+        _, result = self.api("sources/add", {"url": url, "fingerprint": fingerprint})
+        source = next(s for s in result["sources"] if s["url"] == url)
+        sources = self.server.distribution.sources
+        with ThreadPoolExecutor(2) as clients:
+            with self.stall_metadata(url) as entered:
+                refresh = clients.submit(self.api, "sources/refresh", {"id": source["id"]})
+                self.assertTrue(entered.wait(5))
+                _, listed = clients.submit(self.api, "sources").result(timeout=3)
+                self.assertIn(source["id"], [s["id"] for s in listed["sources"]])
+                _, removed = clients.submit(self.api, "sources/remove", {"id": source["id"]}).result(timeout=3)
+                self.assertNotIn(source["id"], [s["id"] for s in removed["sources"]])
+            self.assertEqual(refresh.result()[0], 200)
+        self.assertNotIn(source["id"], sources.snapshots)
+        self.assertFalse((sources.directory / (source["id"] + ".json")).exists())
+
+    def test_cold_home_shows_signed_local_packages_until_remote_update_finishes(self):
+        url, key, fingerprint = self.publish_sample_source("author", "0.1.0")
+        _, added = self.api("sources/add", {"url": url, "fingerprint": fingerprint})
+        source = next(s for s in added["sources"] if s["url"] == url)
+        self.assertEqual(self.api("install", {"id": "sample-app", "sourceId": source["id"]})[0], 200)
+        self.publish_sample_source("author", "0.1.1", key)
+
+        # Boot with the release's signed first-party index and the subscribed source's disk cache.
+        bundled, _, _ = full_catalog_fixture()
+        self.installer.catalog_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("catalog.json", "catalog.json.sig"):
+            shutil.copyfile(bundled / name, self.installer.catalog_dir / name)
+        (self.server.distribution.sources.directory / "official.json").unlink()
+        self.server.distribution = PluginDistribution(self.installer, server=True)
+        with self.stall_metadata(RAW_CATALOG + "/catalog.json") as entered:
+            status, response = self.api("catalog")
+            self.assertEqual(status, 200)
+            self.assertTrue(entered.wait(3))
+            home = response["catalog"]
+            self.assertTrue(home["sourcesRefreshing"])
+            cards = {p["id"]: p for p in home["packages"]}
+            self.assertEqual(cards[self.pkg["id"]]["version"], self.pkg["version"])
+            cached = cards["sample-app"]
+            self.assertEqual((cached["installedVersion"], cached["version"], cached["marketPackageAvailable"]),
+                             ("0.1.0", "0.1.0", True))
+        offered = next(p for p in self.settled_catalog()["packages"] if p["id"] == "sample-app")
+        self.assertEqual((offered["installedVersion"], offered["version"]), ("0.1.0", "0.1.1"))
 
     def test_install_and_remove_a_plugin_outside_the_market(self):
         catalog, key, fingerprint = build_sample_catalog(self.installer.root / "third-party", plugin_id="sample-app")

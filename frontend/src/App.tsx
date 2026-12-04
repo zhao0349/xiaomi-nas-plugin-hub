@@ -326,6 +326,11 @@ const HubStoreScreen: React.FC = () => {
       }
       sessionTokenRef.current = '';
       csrfTokenRef.current = '';
+      catalogSeqRef.current += 1;
+      catalogAbortRef.current?.abort();
+      catalogAbortRef.current = null;
+      setLoading(false);
+      setRefreshing(false);
       pluginInfoRequest.current?.abort();
       setSessionToken('');
       setCsrfToken('');
@@ -344,18 +349,18 @@ const HubStoreScreen: React.FC = () => {
   );
 
   const fetchCatalog = useCallback(
-    async (isBackgroundRefresh = false, overrideSessionToken?: string) => {
+    async (mode: 'load' | 'refresh' | 'background' = 'load', overrideSessionToken?: string) => {
       const reqSeq = ++catalogSeqRef.current;
       catalogAbortRef.current?.abort();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       catalogAbortRef.current = controller;
 
-      if (isBackgroundRefresh) {
+      if (mode === 'refresh') {
         setRefreshing(true);
-      } else {
+      } else if (mode === 'load') {
         setLoading(true);
       }
-      setErrorMessage(null);
+      if (mode !== 'background') setErrorMessage(null);
 
       try {
         const headers: Record<string, string> = {};
@@ -418,10 +423,8 @@ const HubStoreScreen: React.FC = () => {
           return;
         }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
-        setErrorMessage(msg);
-        if (isBackgroundRefresh) {
-          showToast(msg);
-        }
+        if (mode !== 'background') setErrorMessage(msg);
+        if (mode !== 'load') showToast(msg);
       } finally {
         if (catalogAbortRef.current === controller) {
           catalogAbortRef.current = null;
@@ -436,13 +439,21 @@ const HubStoreScreen: React.FC = () => {
   );
 
   useEffect(() => {
-    void fetchCatalog(false);
+    void fetchCatalog();
     return () => {
       catalogSeqRef.current += 1;
       catalogAbortRef.current?.abort();
       catalogAbortRef.current = null;
     };
   }, [fetchCatalog]);
+
+  useEffect(() => {
+    if (!marketVisible || !catalog.sourcesRefreshing || loading || refreshing) return;
+    const timer = window.setTimeout(() => {
+      if (!catalogAbortRef.current) void fetchCatalog('background');
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [catalog, marketVisible, loading, refreshing, fetchCatalog]);
 
   useEffect(() => {
     if (!hubMenuOpen) {
@@ -529,7 +540,7 @@ const HubStoreScreen: React.FC = () => {
 
       acceptSession(body.sessionToken, body.csrfToken);
       showToast('已通过局域网管理认证');
-      await fetchCatalog(false, body.sessionToken);
+      await fetchCatalog('load', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '认证请求失败');
     } finally {
@@ -636,7 +647,7 @@ const HubStoreScreen: React.FC = () => {
       }
       acceptSession(body.sessionToken, body.csrfToken);
       showToast('新密码已保存');
-      await fetchCatalog(true, body.sessionToken);
+      await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '重置密码失败');
     } finally {
@@ -747,7 +758,7 @@ const HubStoreScreen: React.FC = () => {
                 showToast(doneOp.error || `${doneOp.title} 未完成`);
               }
             }
-            void fetchCatalog(true);
+            void fetchCatalog('refresh');
           }
           if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
             timerId = window.setTimeout(() => {
@@ -849,7 +860,7 @@ const HubStoreScreen: React.FC = () => {
             ? `${pkg.name} 已部署完成`
             : formatUninstallSuccessToast(pkg.name, effectiveCleanMode),
         );
-        await fetchCatalog(true);
+        await fetchCatalog('refresh');
         return true;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '执行插件操作失败');
@@ -915,7 +926,7 @@ const HubStoreScreen: React.FC = () => {
           return;
         }
         showToast(formatProjectionSuccessToast(pkg.name, nextEnabled));
-        await fetchCatalog(true);
+        await fetchCatalog('refresh');
       } catch (err) {
         showToast(err instanceof Error ? err.message : '更新原生入口状态失败');
       } finally {
@@ -1308,7 +1319,7 @@ const HubStoreScreen: React.FC = () => {
                   className="hg-btn hg-btn-glass hg-btn-refresh"
                   aria-label={refreshing ? '正在刷新状态' : '刷新状态'}
                   disabled={loading || refreshing}
-                  onClick={() => void fetchCatalog(true)}
+                  onClick={() => void fetchCatalog('refresh')}
                 >
                   <HyperGlassIcon
                     name={refreshing ? 'spinner' : 'refresh'}
@@ -1540,7 +1551,7 @@ const HubStoreScreen: React.FC = () => {
                   type="button"
                   className="hg-btn hg-btn-primary"
                   style={{ marginTop: 12 }}
-                  onClick={() => void fetchCatalog(false)}
+                  onClick={() => void fetchCatalog()}
                 >
                   重试加载
                 </button>
@@ -1593,7 +1604,7 @@ const HubStoreScreen: React.FC = () => {
       </main>
 
       {marketVisible && sourcesOpen && <MarketSourcesDialog hubUrl={hubUrl} buildHeaders={buildAuthedHeaders}
-        onAuthExpired={clearAuthSession} refresh={() => void fetchCatalog(true)} isPreview={isPreview}
+        onAuthExpired={clearAuthSession} refresh={() => void fetchCatalog('refresh')} isPreview={isPreview}
         onClose={() => {setSourcesOpen(false); hubMenuWrapRef.current?.querySelector('button')?.focus();}} />}
       {marketVisible && manualInstallOpen && (
         <ManualInstallDialog
@@ -1601,7 +1612,7 @@ const HubStoreScreen: React.FC = () => {
           buildHeaders={buildAuthedHeaders}
           operations={hubOperations}
           observe={recordIncomingHubOperation}
-          refresh={() => void fetchCatalog(true)}
+          refresh={() => void fetchCatalog('refresh')}
           onAuthExpired={clearAuthSession}
           isPreview={isPreview}
           hostBusy={hasActiveHostLifecycleOp}

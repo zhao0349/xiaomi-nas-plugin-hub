@@ -1427,9 +1427,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if not session:
                     return
                 try:
-                    source, source_error = self.hub_server.distribution.catalog() if self.hub_server.online_catalog else (None, None)
+                    source, source_error = self.hub_server.distribution.catalog(cached=True) if self.hub_server.online_catalog else (None, None)
                     prefix = base_prefix if session["channel"] == "lan_direct" else None
                     status_data = self.hub_server.installer.catalog_status(market_prefix=prefix, verified_catalog=source)
+                    if source is not None:
+                        status_data["sourcesRefreshing"] = source["sourcesRefreshing"]
                     if source_error:
                         status_data["sourceError"] = source_error
                     self._send_json(
@@ -1459,7 +1461,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 pkg_id = raw_ids[0].strip() if raw_ids else ""
                 try:
                     market_prefix = base_prefix if session["channel"] == "lan_direct" else None
-                    source = self.hub_server.distribution.catalog()[0] if self.hub_server.online_catalog else None
+                    source = self.hub_server.distribution.catalog(cached=True)[0] if self.hub_server.online_catalog else None
                     info = self.hub_server.installer.plugin_info(pkg_id, market_prefix=market_prefix, verified_catalog=source)
                     self._send_json(
                         HTTPStatus.OK,
