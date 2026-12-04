@@ -196,4 +196,3 @@ class MarketSources:
                 return Source(source_id, name.strip(), url, fingerprint, pem)
         except SOURCE_ERRORS as exc:
             raise HubError("无法验证该 HTTPS 软件源的地址、公钥或签名清单。", code="SOURCE_INVALID", status_code=400) from exc
-

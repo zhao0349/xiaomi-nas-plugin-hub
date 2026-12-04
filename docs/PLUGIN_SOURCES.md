@@ -20,4 +20,3 @@
 | `assets/<assetName>` | 静态站点上的签名 `.mihub` 附件 |
 
 使用 `raw.githubusercontent.com/<作者>/<仓库>/<分支>/catalog.json` 时，把包上传到同一 GitHub 仓库的 Release。Hub 按清单的 `releaseTag` 和 `assetName` 组合附件地址。包内的 `package.zip` 和 `package.sig` 使用源公钥验证；如附带 `signer.pem`，其指纹也须与订阅时确认的公钥一致。
-
