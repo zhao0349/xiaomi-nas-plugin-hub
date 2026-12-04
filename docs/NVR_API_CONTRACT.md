@@ -8,7 +8,7 @@
 
 - 控制请求使用 `X-Nvr-Session` 或 `xiaomi_nvr_session` Cookie；所有 `POST` 请求均发送 JSON 对象并附带 `X-CSRF-Token`（无业务参数时传 `{}`），经由局域网访问时还需具备有效的 Hub 登录会话。
 - 成功 JSON 响应包含 `"ok": true`，业务错误通常返回 `{"ok":false,"errorCode":"…","error":"…"}`；列表为空、探测失败或能力字段缺失各有独立语义，前端应按接口返回值如实提示。
-- 播放媒体前须先调用 `POST /api/media/session` 获取授权，并在后续原生 `<video>`、HLS 播放器及 WebSocket 请求中统一携带 `credentials: "include"` 和当前 HTTP(S) 入口对应的媒体地址（HTTPS 对应 `wss:`）。播放前记得在 `expiresAt` 到期前续签；若收到 `403`，可从当前工作台尝试重新签发一次，仍未授权则停止播放。
+- 播放媒体前须先以 `credentials: "include"` 调用 `POST /api/media/session` 获取由浏览器托管的 HttpOnly Cookie 授权；后续 HLS 播放器的 XHR 需设置 `withCredentials = true`，原生 `<video>` 与 WebSocket 则直接使用当前 HTTP(S) 入口对应的媒体地址（HTTPS 对应 `wss:`），由浏览器按地址自动附带 Cookie。播放期间须在 `expiresAt` 到期前续签；若收到 `403`，可从当前工作台尝试重新签发一次，仍未授权则停止播放。
 
 ## 状态和控制
 
@@ -104,7 +104,7 @@
 
 ### 有限范围准备
 
-准备响应返回 `jobId,state,requestedRange`（状态依次流转为 `queued/running/ready/failed/cancelled`，失败附带 `error:{code,message}`）。只有进入 `ready` 后才会发布可用媒体资源，同时返回 `actualRange,entries,gaps,overlaps,durationSeconds`：每条 `entry` 含 `recordingId,startTime,endTime,mediaStartSec,mediaEndSec`，`gaps` 和 `overlaps` 均使用 `{startTime,endTime}` 数组（由于依赖关键帧起播，实际选区可能略微外扩；录像缺口不填充假画面，时间重叠也保留原始片段，且原片 ID 仅作界面高亮与操作定位，不因此逐片重建播放器）。
+准备响应返回 `jobId,state,requestedRange`（状态取值为 `queued`、`running`、`ready`、`failed` 或 `cancelled`，后三者为互斥终态；失败时附带 `error:{code,message}`）。只有进入 `ready` 后才会发布可用媒体资源，同时返回 `actualRange,entries,gaps,overlaps,durationSeconds`：每条 `entry` 含 `recordingId,startTime,endTime,mediaStartSec,mediaEndSec`，`gaps` 和 `overlaps` 均使用 `{startTime,endTime}` 数组（由于依赖关键帧起播，实际选区可能略微外扩；录像缺口不填充假画面，时间重叠也保留原始片段，且原片 ID 仅作界面高亮与操作定位，不因此逐片重建播放器）。
 
 时间轴回看时可传 `continuous: true`：若同一时间窗口跨越纯视频与音视频边界，当前清单会在交界处截止，`entries`、`actualRange` 与缺口统计均只涵盖已交付片段，同时通过可选字段 `resumeFrom` 指示下一段播放器的起点；若原片末片播完且索引结束晚于实际媒体画面，续播位置也会自动跳过空白并以下一段开头为上限。普通范围播放省略 `continuous` 时会一次准备整个请求范围，范围导出则始终完整处理整段选区。
 
@@ -118,7 +118,7 @@
 
 批量删除采用两级确认且始终限定当前摄像机：第一级按所选日期、小时与分钟统计匹配条数（不受分页限制），点击「删除」进入第二级确认卡核对 NAS 当地日期、时段及数量，勾选确认并等倒计时结束才可提交，且与单条删除一样只解除索引追踪、绝不删除磁盘原片。
 
-回放与导出共用同一个后台准备线程，最多允许 4 个排队任务，相同源身份与时间范围共享结果（取消仅释放当前调用方的引用）。单任务排队超过 30 秒、总耗时超过 180 秒或单个 FFmpeg 子进程超过 120 秒均会超时失败；单次范围最多包含 256 份原片，单次准备预算为 128 MiB，总缓存上限 512 MiB（超额时提示缩小范围）。命中缓存时不再等待 FFmpeg 长锁，活动资源按租约保护并在无引用后可回收；任务静置 20 分钟后过期，服务重启后也须重新发起准备。
+回放与导出共用同一个后台准备线程，最多允许 4 个排队任务，相同源身份与时间范围共享结果（取消仅释放当前调用方的引用）。任务出队时若已等待超过 30 秒即标记失败；进入 `running` 后另计 180 秒的处理时限，单个 FFmpeg 子进程超过 120 秒也会超时失败。单次范围最多包含 256 份原片，单次准备预算为 128 MiB，总缓存上限 512 MiB（超额时提示缩小范围）。命中缓存时不再等待 FFmpeg 长锁，活动资源按租约保护并在无引用后可回收；任务静置 20 分钟后过期，服务重启后也须重新发起准备。
 
 ### 全库失效记录清理
 

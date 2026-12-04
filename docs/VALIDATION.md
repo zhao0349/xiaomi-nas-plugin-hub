@@ -8,7 +8,7 @@
 
 `CI` 在创建/更新 PR、向 `main` 合入新提交以及手动触发 `workflow_dispatch` 时运行。PR 接收任意目标分支以支持叠加 PR，而功能分支的普通 `push` 不再重复触发整套检查；PR 会检查相对目标分支 `merge-base` 的完整差异（并检出 GitHub 默认的 PR 合并结果），`main` 则只检查当次推送差异。手动完整检查适合主动预检与发行前复核，但不能替代 PR 的必需门禁检查。
 
-若改动仅涉及文档（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余非纯文档改动的验证触发范围如下：
+在普通 PR 或 `main` 推送中，若改动仅涉及文档（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下：
 
 | 触发与变更范围 | Linux 综合验证 | Windows 伴侣构建与 `.exe` E2E |
 | --- | --- | --- |
@@ -20,7 +20,7 @@
 
 [CI 工作流](../.github/workflows/ci.yml) 显式列明了 Windows 伴侣不依赖的独立路径（涵盖 Docker 与 NVR 的独立适配器、列明的服务模块、对应工作台及专项测试）；凡涉及共享 Hub 代码（包括伴侣测试导入的 `hub/server.py` 及其依赖 `hub/nvr_transport.py`）、共享测试夹具、伴侣源码、打包依赖或未列明路径，均须触发 Windows 验证（跨范围重命名按新旧两个路径联合判定）。
 
-Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并从完整安装与恢复后的部署环境跑通 PC 备份端到端测试。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
+Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并在隔离的 Linux 根目录安装与修复后，使用安装产物完成 PC 备份端到端测试（以测试进程替代 `systemd`）。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
 
 并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E` 与 `Windows Companion PyInstaller Build & .exe E2E` 原名；路径分类失败会直接报错阻断，耗时步骤仅在前置检查成功且未取消时执行，末尾保护检查也会拒绝被取消或最终 E2E 未成功的结果（仅在范围判断明确许可时才跳过整项验证）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
 

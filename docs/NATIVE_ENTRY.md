@@ -24,7 +24,7 @@
 
 - **通配路由与 FCGI 认证**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 为 `pluginhub` 与全部预设 `xmhub<id>` 静态匹配前缀配置代理，请求经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走固件统一的 FCGI `NAS_AUTH_METHOD=3` 鉴权；因此机主固定或取消固定入口无需重载 Nginx。
 - **按投影状态实时放行**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）只信网关校验后的 `USER` 变量（忽略任何客户端自报账号头），核查通过后再决定转发：访问 `xmhub<id>` 时额外要求插件已安装且 `nativeProjected: true`，否则直接返回 `404`；`/config` 请求由网关直接按描述符响应，其余资源与 API 请求附带对应插件 `gateway-proxy-token` 经独立 Unix Socket 转发到业务后端。
-- **外部插件专用代理与会话隔离**：外部插件在市场通过 `/apps/<id>/`、在固定入口通过 `/plugin/<uid>/xmhubapp<pluginId>/` 访问；网关会把两条路径统一映射到 `/run/xmhub-<id>/http.sock`，让上游插件收到规范化的 `/plugin/u<uid>/<id>/` 路径和已认证的机主 ID。后端只需核对当前插件专用的网关凭据，Hub 自身的会话 Cookie、会话头与 CSRF 令牌均留在网关侧不透传。
+- **外部插件专用代理与会话隔离**：外部插件在市场通过 `/apps/<id>/`、在固定入口通过 `/plugin/<uid>/xmhubapp<pluginId>/` 访问；网关会把两条路径统一映射到 `/run/xmhub-<id>/http.sock`，让上游收到规范化的 `/plugin/u<uid>/<id>/` 路径和已认证的机主 ID。SDK 运行时适配器会同时核对机主身份和当前插件专用的网关凭据，验证通过后再剥离透传请求头并把 `REMOTE_USER` 交给插件的 WSGI 业务代码；Hub 自身的会话 Cookie、会话头与 CSRF 令牌均留在网关侧不透传。
 - **客户端分端导航适应**：Windows 桌面客户端原生微应用（`micro-app`）通过 `__MICRO_APP_PUBLIC_PATH__` 解析静态资源基址，同时隐藏各插件顶栏左上角「返回插件市场」按钮以避免 `_self` 跳转顶掉宿主框架；手机端 WebView、局域网面板与 Hub 内嵌跳转保持返回市场按钮可用。
 - **Windows 桌面端首击直开机制**：官方客户端 `1.0.9.212` 使用 `plugin_list` 渲染已固定图标，真正点击开窗时却用同一个数值 ID 去查询登录时拉取的 `get_app_list`。为此，Hub 会在机主的桌面启动清单中预先列齐内置签名目录中可固定的一方插件的 `id`、名称、图标和启动地址：未固定条目在启动清单里标为 `installed=false`，所以在桌面、市场和搜索里依然不可见；一旦机主从其他页面或终端点下固定，桌面上立刻出现图标并支持首次直接打开（独立页面与 API 访问仍在每次请求时核对实际固定状态）。
 - **升级后桌面旧会话的刷新限制**：升级前就已经一直开着的桌面客户端仍保留着旧启动清单，需要完整重开一次客户端或在当前会话里从官方「应用市场」进过任意插件以触发清单更新，之后新固定的插件才可支持首击直接打开。

@@ -14,7 +14,7 @@
    python ./xmhub-plugin.pyz dev ./garden-search --port 8000
    ```
 
-2. **在浏览器预览并打开发包**：在浏览器打开 `http://127.0.0.1:8000/`，输入 `PNG` 并点「查询」，界面应只显示「PNG · 图片」这一条（`static` 模板直接在浏览器端过滤，`wsgi` 模板则会把 `keyword=PNG` 交给 `backend/app.py` 处理）。按 `Ctrl+C` 停止预览后，即可先打一个未签名开发包供本机试装：
+2. **预览插件并生成开发包**：在浏览器打开 `http://127.0.0.1:8000/`，输入 `PNG` 并点「查询」，界面应只显示「PNG · 图片」这一条（`static` 模板直接在浏览器端过滤，`wsgi` 模板则会把 `keyword=PNG` 交给 `backend/app.py` 处理）。按 `Ctrl+C` 停止预览后，即可先生成一个未签名开发包供本机试装：
 
    ```sh
    python ./xmhub-plugin.pyz pack ./garden-search --unsigned --out ./garden-search/dist
@@ -93,4 +93,4 @@ python ../xmhub-plugin.pyz catalog dist/garden-search-0.1.0.mihub --key ../sourc
 - **基于其他 HTTPS 静态站点托管**：将上述输出文件置于同一目录下，并把安装包统一放进其子目录 `assets/<id>-<version>.mihub`。
 - **复用自动化发版工作流**：只发布单款插件的独立仓库，可以直接套用[发布插件工作流示例](https://github.com/zhao0349/xmhub-quicknote/blob/main/.github/workflows/release.yml)。该工作流会读取仓库内配置的 `PLUGIN_SOURCE_SIGNING_KEY` Secret，拉取对应固定提交的 SDK，按主分支 `plugin.json` 自动完成打包签名、发布单插件 Release、回读验证附件并同步更新清单分支；即使中途中断后重跑，也会直接复用已上传的合法附件。
 
-机主订阅你发布的软件源并安装插件后，卡片上会准确显示你的来源标识与公钥指纹；后续每当你发布同一插件的更高版本，机主便能从同一条插件条目直接在线升级。需要注意，Hub 本体、内置第一方源以及每位作者的外部源都各自维护独立的签名身份，彼此互不混用。
+机主订阅你发布的软件源并安装插件后，卡片会标注来源名称，从卡片打开「插件信息」即可核对安装来源与完整公钥指纹；后续每当你发布同一插件的更高版本，机主便能从同一条插件条目直接在线升级。需要注意，Hub 本体与内置第一方插件独立发版，但共用同一枚项目发行公钥；外部软件源则各自使用机主订阅时确认的发布者公钥，互不混用。
