@@ -1,10 +1,10 @@
 # 云盘同步工作台共用 API
 
-[115 网盘](115SYNC_API_CONTRACT.md) 和 [阿里云盘](ALIYUNDRIVESYNC_API_CONTRACT.md) 使用同一套路由，每个插件独立保存自己的 App ID、云账号和任务。下表的路径相对于所打开的插件工作台。以页面注入的 `plugin-base-path` 为准，LAN 从 Hub 的 `/apps/<插件 ID>` 进入，小米市场从 `/plugin/<uid>/pluginhub/apps/<插件 ID>` 进入，固定到客户端的插件从 `/plugin/<uid>/xmhub<插件 ID>` 进入。
+[115 网盘](115SYNC_API_CONTRACT.md)与[阿里云盘](ALIYUNDRIVESYNC_API_CONTRACT.md)共用同一套工作台路由，两款插件彼此独立保存各自的 App ID、云账号绑定与任务记录。下表所有路径均相对当前打开的插件工作台前缀（以页面注入的 `plugin-base-path` 为准）：局域网从 Hub `/apps/<插件 ID>` 进入，小米市场从 `/plugin/<uid>/pluginhub/apps/<插件 ID>` 进入，固定快捷入口则从 `/plugin/<uid>/xmhub<插件 ID>` 进入。
 
 ## 请求与响应
 
-业务 GET 需要对应插件的会话，POST 还需要页面提供的 `X-CSRF-Token`。两个插件各自的会话头和 Cookie 见其入口文档。带参数的 POST 提交 JSON 对象，使用表中列出的字段；二维码启动、轮询和健康检查也接受空请求体。下列成功响应均为 HTTP 200，包含 `ok: true`。表中的“状态快照”指下节列出的完整 `GET /api/status` 响应。
+所有业务 `GET` 均须携带对应插件会话，写请求还须同时携带页面提供的 `X-CSRF-Token`（两款插件的会话头和 Cookie 名见各自入口说明）。需要参数的 `POST` 请求提交 JSON 对象（二维码启动、轮询和健康检查也允许传 `{}`）。下列成功响应均为 HTTP 200 并包含 `ok: true`，其中“状态快照”指下文描述的完整 `GET /api/status` 返回体。
 
 | 方法与路径 | 查询参数或 JSON 字段 | 成功响应 |
 | --- | --- | --- |
@@ -36,11 +36,11 @@
 | `tasks` | 当前账号的任务列表；每项含 `id, accountId, name, direction, nasPath, cloudPath, schedule, percent, status, serverConfirmedCompleted, lastRunText, checkpointOffsetBytes`。偏移量单位为字节 |
 | `reconciliationStatus, cleanupIncomplete, tokenPersistPending` | 本机绑定状态为 `confirmed_connected / confirmed_logged_out`；后两项分别表示清理仍待完成、最新授权状态待写入。连接异常时仍可能保有账号绑定 |
 
-App ID 为 4–64 个 ASCII 字符，首位须为字母或数字，其余可用字母、数字、点、下划线和连字符。提交有效 App ID 时若有活动账号，后端先暂停任务、保存断点，再切换至扫码状态。扫码过期后重新调用 `qr/start`；收到 `stale` 表示原扫码结果已过时，按快照中的当前状态展示。授权成功后仅展示返回账号的任务。用户更换账号时原任务按账号保留，之后重新授权同一账号可取回。
+App ID 长度须为 4–64 个 ASCII 字符（首字符为字母或数字，其余可用字母、数字、点、下划线与连字符）。提交新的有效 App ID 时，若当前已绑定账号，后端会先暂停现有任务并保存断点，再切换至新账号扫码态；扫码过期后重新调用 `qr/start` 即可，若轮询返回 `stale` 表示旧扫码会话已过时，页面应以快照中的最新状态为准。授权成功后列表只展示当前绑定账号的任务；用户切换其他账号时原账号任务按账号隔离保留，日后重新扫码原账号即可找回。
 
-普通退出默认 `wipeLocalData=false`，会暂停任务、保存断点、清除当前云授权并保留任务配置与已完成文件。`wipeLocalData=true` 还清理该账号的任务、断点、缓存和受管临时文件。已完成的 NAS 和云端文件保留，`completedPaths[]` 返回去重的 `{side, path}` 目录摘要，`side` 为 `NAS` 或 `CLOUD`。两个退出入口都操作当前云账号，Hub 登录与插件工作台会话另行管理。
+普通退出默认 `wipeLocalData=false`，仅暂停任务、保存断点并清除当前云端授权，完整保留任务配置与已完成文件；若显式传入 `wipeLocalData=true`，则会一并清理该账号的任务、断点、缓存及受管临时文件（两端已经同步完成的文件始终保留，`completedPaths[]` 会返回去重后的 `{side, path}` 目录摘要，其中 `side` 为 `NAS` 或 `CLOUD`）。上述两个退出接口只操作云盘授权，不会影响 Hub 登录或工作台插件会话。
 
-清理未完成时返回 HTTP 409，字段为 `ok:false, logoutFailure:"cleanup_incomplete", error, completedPaths, remainingArtifactCount, sessionEpoch, activeAccountId`。客户端应保留账号展示并重新核对状态；继续清理时传当前账号校验字段和 `actionType:"continue_cleanup"`。该操作与显式 `wipeLocalData:false` 冲突。普通退出可省略 `actionType` 或用 `"logout"`。
+若退出时的清理步骤未完全成功，接口会返回 HTTP 409（含 `ok: false, logoutFailure: "cleanup_incomplete", error, completedPaths, remainingArtifactCount, sessionEpoch, activeAccountId`）。此时前端应保留原账号展示并先核实状态，选择继续清理时需带上当前账号校验字段和 `actionType: "continue_cleanup"`（该动作与 `wipeLocalData: false` 互斥；普通退出可省略 `actionType` 或传 `"logout"`）。
 
 ## 任务与文件
 
@@ -63,6 +63,6 @@ App ID 为 4–64 个 ASCII 字符，首位须为字母或数字，其余可用�
 | 409 `TASK_ALREADY_COMPLETED / TASK_IO_BUSY / CLEANUP_INCOMPLETE_LOCKED / pause_failed` | 已完成任务可重新运行；I/O 尚未停止或清理未完成时，按状态完成当前操作再重试 |
 | 503 `network_error / TOKEN_PERSIST_FAILED / DATA_POOL_NOT_READY` | 分别检查供应商连接、授权状态写入和 NAS 数据池，再刷新状态 |
 
-错误通常返回 `{ok:false, errorCode, error}`；清理未完成使用上述独立响应。健康检查可能返回 HTTP 200 和 `phase:"exception"`，需要读取业务状态。返回报文不包含供应商访问令牌或刷新令牌。
+常规错误统一返回 `{ok:false, errorCode, error}`，清理未完成则采用上文独立结构；另外健康检查在云端连通异常时也可能返回 HTTP 200 及 `phase: "exception"`，调用方应以业务字段为准（所有返回报文均绝不包含供应商访问令牌或刷新令牌）。
 
-路由与响应由 [CloudSyncRequestHandler 和 CloudSyncBackend](../hub/services/cloudsync_service.py) 实现。仓库中的[云盘后端测试](../tests/test_cloudsync_backend.py)使用本地服务及模拟供应商覆盖扫码、双账号隔离、退出清理、分片上传和断点下载；当前 RP05 验收记录覆盖状态展示与非法 App ID 拦截，真实云账号的授权与传输仍待验收。[验证范围](VALIDATION.md)
+路由与后台服务由 [`CloudSyncRequestHandler` 与 `CloudSyncBackend`](../hub/services/cloudsync_service.py) 实现，[云盘后端测试](../tests/test_cloudsync_backend.py)已通过本地服务与模拟供应商覆盖扫码、双账号隔离、退出清理、分片上传及断点下载；RP05 实机覆盖范围与真实账号待验边界见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。

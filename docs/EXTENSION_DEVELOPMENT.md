@@ -1,12 +1,12 @@
 # 独立插件开发与发布
 
-Hub 1.3.2 起可根据已安装插件的描述注册市场入口、原生固定入口和服务。作者在自己的仓库维护插件代码。机主信任发行源后，Hub 用该源的公钥同时验证目录和安装包。插件以 NAS 本地服务运行，安装前应核对来源、签名身份与用途。
+从 Hub `1.3.2` 起，市场支持根据第三方插件包内的描述自动注册市场条目、原生固定入口与本地服务；作者在自己的独立仓库维护和发版，机主核对并信任其软件源公钥后，Hub 就会用这枚公钥统一校验清单和安装包。由于插件最终作为 NAS 本地服务运行，部署前请务必核实来源、签名身份与具体用途。
 
 ## 创建、预览和首次安装
 
-开发机需要 Python 3.11 或更高版本，验签和签名需要 OpenSSL。按[获取 SDK](#获取-sdk)把工具放在开发目录，命名为 `xmhub-plugin.pyz`。下列命令在 Windows PowerShell、Linux 和 macOS 上均可执行。
+开发机只需准备好 Python 3.11+（用于签名/验签时另需 OpenSSL），并按[获取 SDK](#获取-sdk) 的方式把开发工具下载到本地工作目录、命名为 `xmhub-plugin.pyz`。下面命令在 Windows PowerShell、Linux 与 macOS 上均通用：
 
-1. 新建一个插件项目。示例使用带查询页面的 Python 服务，把作者、源码地址、ID、固件数字 ID 和端口替换为自己的值。纯网页项目选 `--template static`。
+1. **初始化模板并本地检查**：下面的示例创建一个带后端查询接口的 Python 插件项目，实际使用时请将作者名、源码仓库地址、插件 ID、固件数字 ID 与端口替换成自己的值；如果是纯静态网页插件，把 `--template wsgi` 换成 `--template static` 即可。
 
    ```sh
    python ./xmhub-plugin.pyz init ./garden-search --template wsgi --id garden-search --plugin-id 59013 --port 19883 --author Developer --source https://github.com/example/garden-search
@@ -14,70 +14,72 @@ Hub 1.3.2 起可根据已安装插件的描述注册市场入口、原生固定�
    python ./xmhub-plugin.pyz dev ./garden-search --port 8000
    ```
 
-2. 在浏览器打开 `http://127.0.0.1:8000/`，输入 `PNG` 并点击「查询」，应只看到「PNG · 图片」。静态模板在浏览器中筛选；WSGI 模板把 `keyword=PNG` 发给 `backend/app.py`。按 Ctrl+C 结束预览，再构建供机主手动安装的开发包。
+2. **在浏览器预览并打开发包**：在浏览器打开 `http://127.0.0.1:8000/`，输入 `PNG` 并点「查询」，界面应只显示「PNG · 图片」这一条（`static` 模板直接在浏览器端过滤，`wsgi` 模板则会把 `keyword=PNG` 交给 `backend/app.py` 处理）。按 `Ctrl+C` 停止预览后，即可先打一个未签名开发包供本机试装：
 
    ```sh
    python ./xmhub-plugin.pyz pack ./garden-search --unsigned --out ./garden-search/dist
    ```
 
-3. 在已授权开发者模式的 NAS 上，打开市场菜单的「自定义安装 → 手动安装」，选择生成的 `.mihub`。核对版本、身份和安装影响，确认后从市场卡片打开插件。
-4. 要建立公开源，将插件项目推送到 `--source` 指定的仓库，复制[样板发布工作流](https://github.com/zhao0349/xmhub-quicknote/blob/main/.github/workflows/release.yml)。按[签名并运行独立软件源](#签名并运行独立软件源)生成该源的密钥，把私钥保存在仓库的 Actions Secret `PLUGIN_SOURCE_SIGNING_KEY` 中，运行主分支的发布工作流。机主开启开发者模式后，在「自定义安装 → 自定义源」输入清单地址，核对公钥指纹并添加，再从该源安装。已用同 ID 侧载未签名包的设备须先默认卸载该包以切换发行身份。
+3. **上传到 NAS 试装**：在开启了开发者模式的 NAS 上打开市场右上角的「自定义安装 → 手动安装」，上传刚才生成的 `.mihub` 包；认真核对页面显示的插件名称、版本、签名状态和安装影响后确认安装，完成后直接从市场卡片点开插件验证效果。
+4. **准备对外发布独立源**：将插件代码推送到 `--source` 所指仓库并复用[样板发布工作流](https://github.com/zhao0349/xmhub-quicknote/blob/main/.github/workflows/release.yml)，接着按[签名并运行独立软件源](#签名并运行独立软件源)生成独立签名密钥，把私钥填入仓库的 Actions Secret `PLUGIN_SOURCE_SIGNING_KEY` 后在主分支触发工作流即可完成发版与清单更新。机主端只需开启开发者模式、在「自定义安装 → 自定义源」填入清单 URL 并核对公钥指纹，即可直接订阅和安装；若设备上此前曾用同一 ID 手动装过未签名开发包，须先执行一次默认卸载以清除未签名身份，再从新软件源安装。
 
-也可以从[录像容量计算器](https://github.com/zhao0349/xmhub-storage-calculator)或[NAS 便笺](https://github.com/zhao0349/xmhub-quicknote)复制完整项目，修改 `plugin.json` 的身份、版本和注册资源后，从第 1 步的 `check` 命令开始。
+如果想直接参考完整真实项目，也可以从[录像容量计算器](https://github.com/zhao0349/xmhub-storage-calculator)或[NAS 便笺](https://github.com/zhao0349/xmhub-quicknote)复制代码模板，修改 `plugin.json` 中的身份标识、版本号和注册资源后，直接从第 1 步的 `check` 开始。
 
 ## 获取 SDK
 
-**正式下载。** [Hub v1.3.3 发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.3.3) 提供已签名的 SDK 元数据和工具。将[该版本的下载脚本](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/v1.3.3/scripts/download_plugin_sdk.py)保存为 `download_plugin_sdk.py`，在开发目录执行以下命令。
+- **正式下载**：[Hub v1.3.3 发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.3.3) 随版提供了经过项目签名的 SDK 工具与元数据。将[该版本的下载脚本](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/v1.3.3/scripts/download_plugin_sdk.py)保存为 `download_plugin_sdk.py`，在你的开发目录运行即可：
 
-```sh
-python download_plugin_sdk.py 1.3.3 --output xmhub-plugin.pyz
-```
+  ```sh
+  python download_plugin_sdk.py 1.3.3 --output xmhub-plugin.pyz
+  ```
 
-发行流程从标签对应提交的 Git 对象读取 SDK 源码和模板，将两者打入工具。下载脚本从固定地址取得项目发行公钥，核对公钥指纹、元数据签名、文件名、版本和 SHA-256 后才写入指定位置，并显示来源提交和最低 Hub 版本。首次信任来自取得下载脚本的渠道。手动核验时，使用同一 Release 的 SDK、JSON 和分离签名，配合已核对指纹的 `repository-public.pem`。JSON 字段 `sourceCommit`、`minHubVersion` 和 `sha256` 分别记录来源提交、最低 Hub 版本和工具摘要。[发行公钥下载与指纹核对](INSTALL.md#1-下载并核对签名)
+  发行流程会直接读取标签对应提交的 Git 对象，把 SDK 源码和模板打包封入该工具。运行下载脚本时，它会从固定地址取得项目发行公钥，依次核对公钥指纹、元数据签名、文件名、版本号和 SHA-256 摘要，全部校验通过后才写入目标文件，并打印来源提交与最低 Hub 版本要求。首次信任取决于你获取下载脚本的渠道；若希望手工逐项核验，可从同一 Release 下载 SDK、JSON 元数据及分离签名，配合已核对过指纹的 `repository-public.pem` 检验——其中元数据字段 `sourceCommit`、`minHubVersion` 与 `sha256` 分别记录了源码提交、最低兼容 Hub 版本及工具包摘要。[发行公钥下载与指纹核对](INSTALL.md#1-下载并核对签名)
 
-**从源码构建。** 在开发目录克隆本项目，检出包含本页的提交（可使用完整 SHA 固定版本），再从仓库提供的脚本生成工具。这一步不需要维护者签名密钥。
+- **从源码构建**：不方便使用发行附件时，也可以克隆本仓库并检出到对应提交（建议使用完整 SHA 固定版本），再用仓库脚本直接打包生成工具，这一步无需任何维护者签名密钥：
 
-```sh
-git clone https://github.com/zhao0349/xiaomi-nas-plugin-hub.git hub-sdk-source
-python ./hub-sdk-source/scripts/build_plugin_sdk.py --output ./xmhub-plugin.pyz
-```
+  ```sh
+  git clone https://github.com/zhao0349/xiaomi-nas-plugin-hub.git hub-sdk-source
+  python ./hub-sdk-source/scripts/build_plugin_sdk.py --output ./xmhub-plugin.pyz
+  ```
 
 ## 项目布局
 
-插件根目录包含以下内容。
+每个独立插件的根目录结构保持简洁一致：
 
-| 路径 | 用途 |
+| 路径 | 用途说明 |
 | --- | --- |
-| `plugin.json` | 声明下表中的身份、版本、兼容性和注册资源 |
-| `ui/index.html` | 打开后显示的网页。样式、脚本与 API 请求使用相对 URL |
-| `backend/app.py` | 可选。导出 WSGI `application(environ, start_response)`，接收功能路径 `/api/…` |
-| `icon.png` | 正方形 PNG，最大 2 MiB |
-| `LICENSE` | 插件自身的许可证，随包分发。SDK 生成的模板代码和图标采用 GPL-3.0-only；完全替换为自己的实现和素材后，可按实际许可更新此文件以及 `plugin.json` 的 `license` |
+| `plugin.json` | 声明插件身份、版本号、兼容范围以及待注册的服务与入口资源（具体字段见下表） |
+| `ui/index.html` | 插件主界面入口；页面引用的样式、脚本与后端 API 请求均应使用相对 URL |
+| `backend/app.py` | 可选后端入口；导出标准 WSGI `application(environ, start_response)` 函数以承接 `/api/…` 路径请求 |
+| `icon.png` | 插件图标，须为正方形 PNG 图片，文件体积不超过 2 MiB |
+| `LICENSE` | 插件自身的许可协议文本，随包分发；SDK 模板内置代码与图标默认采用 `GPL-3.0-only`，当你将其完全替换为自己的代码与素材后，可按实际选用的协议同步更新本文件及 `plugin.json` 中的 `license` 字段 |
 
-| 字段 | 要求 |
+`plugin.json` 的关键字段规范如下：
+
+| 字段 | 规范要求 |
 | --- | --- |
-| `id`、`name`、`summary` | 稳定 ID 为 3 至 40 个小写字母、数字或连字符，首字符为字母或数字。显示名称最长 40 字符 |
-| `version`、`minHubVersion` | 组件版本和最低 Hub 版本。此契约从 `1.3.2` 开始 |
-| `architecture` | 纯网页和标准库 Python 使用 `any`，携带 RP05 原生二进制时用 `linux-arm64` |
-| `author`、`source`、`license` | 作者、公开 HTTPS 源码页和许可证标识（例如 `GPL-3.0-only`） |
-| `category` | `monitoring`、`container`、`backup`、`download`、`files` 或 `media` |
-| `pluginId`、`port` | 固件注册的正整数应用 ID 和 1024 至 65535 的端口号。与已装应用冲突时安装会提示错误；实际业务连接使用 Unix socket |
+| `id`、`name`、`summary` | `id` 需保持全局稳定，长度为 3–40 个小写字母、数字或连字符，且须以字母或数字开头；显示名称 `name` 最长 40 个字符 |
+| `version`、`minHubVersion` | 插件自身版本号与所需的最低 Hub 版本；本套外部扩展契约自 Hub `1.3.2` 起生效 |
+| `architecture` | 纯网页插件或仅依赖标准库 Python 的插件填 `any`；若随包携带 RP05 原生编译二进制，则填 `linux-arm64` |
+| `author`、`source`、`license` | 作者名称、公开 HTTPS 源码仓库页面及标准许可证标识（如 `GPL-3.0-only`） |
+| `category` | 归属分类，可选 `monitoring`、`container`、`backup`、`download`、`files` 或 `media` |
+| `pluginId`、`port` | 固件注册用的正整数应用 ID 与 `1024–65535` 范围内的端口号；若与设备上已安装插件冲突，安装器会明确报错拦截（实际业务通信统一走独立 Unix socket） |
 
 ## 运行、调试与升级
 
-SDK 生成 `entry.type = unix-http` 的 bundle-v1 包。安装器管理程序目录 `/data/plugin/<id>/current`、systemd 服务、Nginx 配置、图标和固件入口。SDK 适配器从该插件专属的 `/run/xmhub-<id>/http.sock` 接收已经 Hub 认证的请求，`GET /healthz` 用于探活。后端可读取 `environ["REMOTE_USER"]` 取得已核验身份。入口支持 GET 与 POST。包内可直接读取随附资源。需要的解释器、二进制或其他库须符合目标固件环境，额外依赖由作者随包提供。
+SDK 默认打包生成 `entry.type = unix-http` 的 `bundle-v1` 格式插件包。安装器负责托管程序目录 `/data/plugin/<id>/current`、systemd 服务单元、Nginx 反向代理、入口图标及固件注册投影；适配器会自动监听专属路径 `/run/xmhub-<id>/http.sock`，将已经过 Hub 认证的请求（含 `GET` 与 `POST`）转发给插件后端，并用 `GET /healthz` 探活。后端代码可直接读取 WSGI 环境变量 `environ["REMOTE_USER"]` 获取当前已认证的机主 ID，也能正常读取随包打包的资源文件；但若后端用到额外解释器、二进制程序或第三方库，作者必须确保其兼容目标 NAS 固件环境并将依赖随包附上。
 
-小米 Windows 客户端的微应用资源可能经本地 HTTPS 代理打开。需要调用后端的页面可在 HTML 中放置 `<meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__">`，让 Hub 注入实际入口路径。将该路径下的 API 地址相对于宿主提供的 HTTP(S) `window.__MICRO_APP_PUBLIC_PATH__` 解析，普通浏览器可使用 `document.baseURI`。向本插件入口发起 `fetch` 时使用 `credentials: 'include'` 以沿用客户端的访问凭据。更新静态脚本时更换其版本化 URL，可参照[便笺的请求实现](https://github.com/zhao0349/xmhub-quicknote/blob/main/ui/note.js)。
+需要注意，小米 Windows 客户端内的微应用资源有时会通过客户端本地 HTTPS 代理访问。因此需要请求后端接口的前端页面，应在 HTML `<head>` 中加入 `<meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__">`，交由 Hub 在渲染时注入真实入口前缀；构造接口请求地址时，Windows 微应用环境应相对于宿主提供的 HTTP(S) `window.__MICRO_APP_PUBLIC_PATH__` 解析，普通浏览器则可直接基于 `document.baseURI` 解析，并在调用 `fetch` 时统一携带 `credentials: 'include'` 以沿用客户端访问凭据。日后更新前端静态脚本时，建议更换带版本参数的 URL 以免客户端复用旧缓存（具体写法可参考[NAS 便笺的请求实现](https://github.com/zhao0349/xmhub-quicknote/blob/main/ui/note.js)）。
 
-例如，`GET /api/extensions?keyword=PNG` 会把 `keyword=PNG` 交给 WSGI 的 `environ["QUERY_STRING"]`。分页游标、重复参数和空值也可使用。原生和局域网入口保留固件的 `token`、`stok` 字段名，业务参数请另行命名；Hub 会滤除带控制字符的键值，并拒绝超过 8192 字节的查询串。
+在路由参数传递方面，例如请求 `GET /api/extensions?keyword=PNG` 时，Hub 会完整把 `keyword=PNG` 送入后端 WSGI 的 `environ["QUERY_STRING"]`，分页游标、重名参数及空值参数均可正常透传；但原生与局域网入口保留了固件自用的 `token`、`stok` 参数名，开发插件时请避开这两个字段名，同时 Hub 也会自动滤除包含控制字符的键值并拒绝总长度超过 8192 字节的查询串。
 
-用 `XMHUB_STATE_DIR` 保存可重建配置，用 `XMHUB_DATA_DIR` 保存需要留给机主的数据。默认位置分别为 `/data/backup/plugins/<id>/state` 和 `/data/backup/plugins/<id>/data`。普通升级、默认卸载和重装均保留这些内容。作者应将大型媒体等业务数据放在机主明确选择的目录，并在卸载时遵循插件的数据保留约定。
+状态与业务数据的存放请严格遵循目录分离约定：使用环境变量 `XMHUB_STATE_DIR`（默认指向 `/data/backup/plugins/<id>/state`）存放可重建的配置与状态，使用 `XMHUB_DATA_DIR`（默认指向 `/data/backup/plugins/<id>/data`）存放需要留给机主的数据；正常升级、默认卸载和重装都会完好保留这两个目录。至于大型媒体文件等业务产出，则应引导保存在机主明确选定的数据池目录中，并在卸载时遵守不误删用户数据的原则。
 
-`dev` 同时预览网页和后端，只监听开发机回环地址，使用项目内 `.xmhub-dev/` 保存开发样本。按 Ctrl+C 退出后即可打包。机主开启开发者模式后，在「自定义安装 → 手动安装」中上传并核对预览。开发模式的文件选择器也接受使用相同包结构的 `.zip` 文件；源代码目录应先用 `pack` 打包。开发时提高插件补丁号再打包；正式发布前用同一签名身份演练覆盖安装、读取已有数据、卸载和重装。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
+在本地开发阶段，`dev` 命令会同时拉起前端页面与后端服务，仅监听开发机回环地址，并使用项目内的 `.xmhub-dev/` 保存测试样本；按 `Ctrl+C` 结束调试即可执行打包。机主在开启开发者模式后，既可以在「自定义安装 → 手动安装」上传 `.mihub` 试装，也可以直接上传包结构相同的 `.zip` 开发压缩包（源码目录本身仍应先通过 `pack` 打好包再上传）。版本迭代时记得递增插件的补丁版本号再打包，正式发布前务必用同一签名身份完整演练一遍覆盖安装、沿用已有数据、卸载以及重装流程。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
 
 ## 签名并运行独立软件源
 
-每个发布者保管自己的长期 ECDSA P-256 私钥。在插件仓库目录执行以下命令，将密钥生成到仓库外。`catalog` 命令中的 `.mihub` 路径使用上一步 `pack` 实际输出的文件名，其中包含插件 ID 和版本。记录命令输出的公钥 DER SHA-256 指纹，让机主在添加源时能够独立核对。发布者可以将公钥和指纹放在独立发行说明中。
+每位发布者都应妥善保管自己独立的长期 ECDSA P-256 私钥，务必将密钥文件生成在插件仓库目录之外，切勿提交入库。在插件仓库目录下依次执行以下命令即可完成密钥生成、签名打包与索引生成（其中 `catalog` 命令传入的 `.mihub` 路径以 `pack` 实际输出的文件名为准，文件名里已自动带上插件 ID 和版本号）。同时记得记下输出中的公钥 DER SHA-256 指纹，并在独立的发行说明中公布，方便机主订阅软件源时进行核对。
 
 ```sh
 python ../xmhub-plugin.pyz keygen --private ../source-keys/private.pem --public ../source-keys/public.pem
@@ -85,10 +87,10 @@ python ../xmhub-plugin.pyz pack . --key ../source-keys/private.pem --out dist
 python ../xmhub-plugin.pyz catalog dist/garden-search-0.1.0.mihub --key ../source-keys/private.pem --out source-index
 ```
 
-`catalog` 接收希望上架的完整安装包列表，从实际附件恢复条目并校验签名。输出目录须为空，包含 `catalog.json`、`catalog.json.sig`、`source-public.pem` 和 `icons/<id>.png`。同一清单内插件 ID 唯一。将新包上传并确认可下载后，再公开相应签名清单和图标。
+运行 `catalog` 时需传入当前希望上架的全部安装包列表，工具会直接从这些实际附件解析条目并校验签名；输出目录必须事先为空，生成内容包括 `catalog.json`、`catalog.json.sig`、`source-public.pem` 与 `icons/<id>.png`（同一份清单内插件 ID 不得重复）。请先上传新包附件并确认匿名下载可达，再公开更新对应的签名清单和图标：
 
-- GitHub 源可将上述输出置于自己的 `catalog` 分支根目录。每个包放在 `plugin-<id>-v<version>` 对应 Release，名称为 `<id>-<version>.mihub`。用户添加 `https://raw.githubusercontent.com/<owner>/<repo>/catalog/catalog.json`。
-- 其他 HTTPS 静态站点可将上述输出放在同一目录，包放在其 `assets/<id>-<version>.mihub` 下。
-- 独立仓库可复用[发布插件工作流示例](https://github.com/zhao0349/xmhub-quicknote/blob/main/.github/workflows/release.yml)。它读取仓库的 `PLUGIN_SOURCE_SIGNING_KEY` Secret，从固定提交构建 SDK，根据主分支的 `plugin.json` 签名、发布单插件 Release 并回读附件，最后更新本仓库的签名清单。重跑时使用已上传的签名附件。该工作流用于每个来源只提供一款插件的仓库。
+- **基于 GitHub 托管软件源**：将 `catalog` 生成的输出文件放进自己仓库的 `catalog` 分支根目录，各版本的包则以 `<id>-<version>.mihub` 命名上传到对应的 `plugin-<id>-v<version>` Release；机主添加订阅时，填入 `https://raw.githubusercontent.com/<owner>/<repo>/catalog/catalog.json` 即可。
+- **基于其他 HTTPS 静态站点托管**：将上述输出文件置于同一目录下，并把安装包统一放进其子目录 `assets/<id>-<version>.mihub`。
+- **复用自动化发版工作流**：只发布单款插件的独立仓库，可以直接套用[发布插件工作流示例](https://github.com/zhao0349/xmhub-quicknote/blob/main/.github/workflows/release.yml)。该工作流会读取仓库内配置的 `PLUGIN_SOURCE_SIGNING_KEY` Secret，拉取对应固定提交的 SDK，按主分支 `plugin.json` 自动完成打包签名、发布单插件 Release、回读验证附件并同步更新清单分支；即使中途中断后重跑，也会直接复用已上传的合法附件。
 
-开启来源后，在市场安装插件，确认来源与签名指纹；发布同一插件更高版本后从同一条目更新。Hub 本体、内置源和外部源分别维护自己的签名身份。
+机主订阅你发布的软件源并安装插件后，卡片上会准确显示你的来源标识与公钥指纹；后续每当你发布同一插件的更高版本，机主便能从同一条插件条目直接在线升级。需要注意，Hub 本体、内置第一方源以及每位作者的外部源都各自维护独立的签名身份，彼此互不混用。

@@ -1,10 +1,10 @@
 # 阿里云盘同步插件 API
 
-`aliyundrivesync` 在 NAS 用户数据目录与当前阿里云盘账号的默认云盘之间执行单向同步。请求表、状态字段、调度及退出清理见[云盘同步工作台共用 API](CLOUDSYNC_API_CONTRACT.md)。
+`aliyundrivesync` 负责在 NAS 用户数据目录与当前阿里云盘账号的默认云盘之间执行单向同步；完整的公共路由、状态字段、定时调度与退出清理规则见[云盘同步工作台共用 API](CLOUDSYNC_API_CONTRACT.md)。
 
 ## 工作台入口
 
-从工作台 HTML 读取 `plugin-base-path`、`session-token`、`csrf-token`。LAN 前缀是 Hub 入口下的 `/apps/aliyundrivesync`，小米客户端的市场前缀为 `/plugin/<uid>/pluginhub/apps/aliyundrivesync`，固定入口为 `/plugin/<uid>/xmhubaliyundrivesync`。业务请求使用 `X-Aliyundrivesync-Session` 或 `xiaomi_aliyundrivesync_session` Cookie，POST 还需 `X-CSRF-Token`。
+前端从工作台 HTML 读取 `plugin-base-path`、`session-token` 和 `csrf-token`：局域网入口的前缀为 Hub 下的 `/apps/aliyundrivesync`，小米客户端市场入口为 `/plugin/<uid>/pluginhub/apps/aliyundrivesync`，固定快捷入口为 `/plugin/<uid>/xmhubaliyundrivesync`。业务请求统一使用 `X-Aliyundrivesync-Session` 或 `xiaomi_aliyundrivesync_session` Cookie，`POST` 请求同时需要附带 `X-CSRF-Token`。
 
 | 用户操作 | 接口 | 阿里云盘侧行为 |
 | --- | --- | --- |
@@ -16,11 +16,11 @@
 
 ## 阿里云盘的返回值与传输
 
-- `providerId` 固定为 `aliyundrivesync`。`activeAccount.accountId` 是稳定用户 ID，`accountName` 取用户资料中的昵称或名称。当前适配器的 `quotaUsedText` 和 `quotaTotalText` 分别返回“已授权”和“云端配额已连接”。
-- 普通 `qrUrl` 是针对当前扫码会话的阿里云盘授权页，前端用它在本地生成二维码。若供应商返回可直接显示的 `data:image/` 内容，则展示图片。接口在 `pollStatus:"authorized"` 后返回已绑定的账号和该账号的任务。
-- 上传和下载均先查询账号的 `default_drive_id`。上传按路径定位或建立云目录，创建云文件时使用 `auto_rename` 处理重名；调用方应允许供应商分配新名称。后端支持秒传、分片上传及远端合并确认，并核对已记录文件与实际云端条目。
-- 下载递归列举默认云盘下的目标目录，通过供应商签发的下载链接获取文件。后端支持按字节范围续传，在发布临时文件前核对大小和可用的 SHA-1。进度为 100 且状态为 `confirming` 时应继续等待后端确认。
+- `providerId` 固定为 `aliyundrivesync`，`activeAccount.accountId` 为稳定用户 ID，`accountName` 取自用户资料中的昵称或名称；当前适配器的 `quotaUsedText` 与 `quotaTotalText` 分别回退展示为「已授权」和「云端配额已连接」。
+- 普通 `qrUrl` 对应当次扫码会话的阿里云盘授权页（由前端本地渲染二维码），若供应商返回 `data:image/` 则直接展示图片；扫码确认（`pollStatus: "authorized"`）后，接口即返回已绑定的账号与对应任务列表。
+- 上传与下载前均会先查询账号的 `default_drive_id`：上传按路径定位或创建云端目录，并在新建文件时启用 `auto_rename` 应对重名（调用方应兼容供应商分配的新文件名），支持秒传、分片上传、远端合并确认以及已记录文件与实际云端条目的复核；
+- 下载会递归列举默认云盘下的目标目录，通过供应商签发直链执行按字节范围续传，在经大小与可用 SHA-1 校验无误后才发布到最终目标（当进度显示 `100` 且状态为 `confirming` 时，前端应继续等待后端确认）。
 
 ## 部署
 
-运行单元为 `xiaomi-aliyundrive-sync.service`，程序入口在 `/data/plugin/aliyundrive-sync/current`，默认状态目录为 `/data/backup/plugins/aliyundrivesync/state`。正式业务通过本机 Unix socket 提供，`127.0.0.1:18117` 为探活端口。此端口上的 `GET /healthz` 和 `GET /api/status` 仅返回 `ok, service`；账号、二维码和任务状态通过已认证的工作台查询。[插件配置](../adapters/aliyundrivesync/spec.json) · [服务单元](../adapters/aliyundrivesync/xiaomi-aliyundrive-sync.service)
+服务单元为 `xiaomi-aliyundrive-sync.service`，程序入口位于 `/data/plugin/aliyundrive-sync/current`，默认状态目录位于 `/data/backup/plugins/aliyundrivesync/state`。正式业务流量统一经本机 Unix socket 提供，`127.0.0.1:18117` 仅作探活端口（该端口上的 `GET /healthz` 与 `GET /api/status` 只返回 `ok, service`，账号、二维码和任务详情均须经已认证工作台查询）。[插件配置](../adapters/aliyundrivesync/spec.json) · [服务单元](../adapters/aliyundrivesync/xiaomi-aliyundrive-sync.service)

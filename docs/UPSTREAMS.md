@@ -1,8 +1,8 @@
 # 发行素材、许可与历史参考记录
 
-各插件的发行包由仓内适配目录生成。WebDAV 正式包嵌入经过 SHA-256 校验的官方 ARM64 `rclone`；摄像头录像正式包嵌入从固定官方源码与仓内补丁构建、同样固定 SHA-256 的 ARM64 `mibee-nvr`。发行素材记录见 [`upstreams.lock.json`](../upstreams.lock.json)，构建与验签方法见 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
+各插件发行包均由仓内适配目录生成，其中 WebDAV 正式包内嵌经过 SHA-256 校验的官方 ARM64 `rclone`，摄像头录像正式包则内嵌基于固定官方源码与仓内补丁构建、同样固定 SHA-256 的 ARM64 `mibee-nvr`；具体发行素材清单见 [`upstreams.lock.json`](../upstreams.lock.json)，构建与验签方法见 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
 
-项目原创部分使用 `GPL-3.0-only`。引导归档及 Windows 便携 ZIP 的顶层、各插件包的 `runtime/licenses/project/` 提供许可全文和适用范围。桌面运动评测工具中的 ViBe C 实现、标注页和基于 MiBee 的评测代码另有授权，源码分发时保留各自声明。[项目授权范围](../COPYING.md) · [评测工具来源](../scripts/nvr-motion-eval/README.md)
+本项目原创部分采用 `GPL-3.0-only` 授权，并在引导归档及 Windows 便携 ZIP 顶层以及各插件包的 `runtime/licenses/project/` 下附带许可全文与适用范围；桌面运动评测工具中的 ViBe C 核心、标注页以及基于 MiBee 的评测代码保留各自授权，分发源码时一并保留对应声明。[项目授权范围](../COPYING.md) · [评测工具来源](../scripts/nvr-motion-eval/README.md)
 
 ## 1. 市场与插件图标
 
@@ -39,17 +39,17 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 Hub 和插件工作台的前端资源目录含 `react.LICENSE.txt`，列出实际打包的 React、React DOM 和 Scheduler 版本与许可。录像工作台另附 hls.js、mpegts.js 及内嵌组件的来源和许可。[播放器声明](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt) · [前端依赖锁](../package-lock.json)
 
-摄像头录像插件随包提供 MiBee NVR `v0.15.0-hub.9` Linux ARM64 ELF：基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 和仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建。补丁实现原片友好目录与名称、无覆盖发布、墙钟切段和新旧归档恢复。引擎以独立进程提供 API 和录制，插件使用自己的前端；本构建不编译上游 Web 应用，管理器为已标记构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
+摄像头录像插件随包提供的 MiBee NVR `v0.15.0-hub.9` Linux ARM64 ELF，基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 与仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建，主要实现人类可读原片目录与命名、无覆盖发布、墙钟切段以及新旧归档恢复。引擎以独立进程提供 API 与录制服务，工作台则使用插件自带的前端页面，因此构建时不编译上游 Web 应用，并由管理器为带能力标记的构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
 
-二进制采用 AGPL-3.0-only，附上游针对 `pkg/` 的链接例外；对 `internal/` 的补丁沿用 AGPL-3.0-only。录像工作台「存储与引擎」提供固定的上游源码链接，以及本版补丁、构建脚本和许可证下载。发行方还需保证使用者可以取得该版本完整的对应源码，包括链接依赖所需的源码和重建材料。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
+该二进制采用 AGPL-3.0-only（附带上游针对 `pkg/` 的链接例外，对 `internal/` 的补丁同样沿用 AGPL-3.0-only）。录像工作台「存储与引擎」页面已给出固定的上游源码链接，以及本版补丁、构建脚本和许可证下载入口；对外分发时，发行方也须保证接收者能够取得该版本完整的对应源码（包括链接依赖所需的源码与重建材料）。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
 
-构建器默认调用[可复现源码构建脚本](../scripts/build_nvr_engine.py)，使用精确 Go 1.26.2、固定官方 commit、补丁摘要和 Go 模块校验和，校验最终 ARM64 摘要后才能打包。`--mibee-nvr-bin <path>` 可传入该构建的本地成品，两种方式均校验[发行清单](../adapters/nvr/spec.json)；旧官方发行二进制仅保留作来源记录，不能替代新引擎。正式验签还检查引擎能力记录和随包源码补丁。离线契约测试可在构建与验签时显式使用 `--allow-missing-mibee-nvr`，不代表完整引擎发行验证。
+构建器默认调用[可复现源码构建脚本](../scripts/build_nvr_engine.py)，严格锁定 Go 1.26.2、上述官方提交、补丁摘要与 Go 模块校验和，只有最终产出的 ARM64 二进制匹配预设摘要后才允许打包（也可通过 `--mibee-nvr-bin <path>` 复用同源构建缓存）；所有入口均会校验[发行清单](../adapters/nvr/spec.json)，旧版官方二进制仅作来源记录保留，不可替代新引擎。此外，正式验签还会一并核对引擎能力标记与随包源码补丁；离线契约测试虽可在构建与验签时显式传入 `--allow-missing-mibee-nvr`，但该产物不构成完整可发布的 NVR 发行包。
 
-该 ARM64 文件的 Go 构建信息列出 103 个链接模块。随包清单记录了精确版本、校验和与原始许可。MiBee 的随包说明列出了 go2rtc 的署名、替换 FSM 后的重建方法和 Paho 选用的 BSD-3-Clause 许可。[Go 依赖清单](../adapters/nvr/licenses/GO-DEPENDENCIES.txt) · [MiBee 发行说明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
+该 ARM64 可执行文件的 Go 构建信息共列出 103 个链接模块，随包清单已记录精确版本、校验和与原始许可，MiBee 随包说明也列出了 go2rtc 的署名、替换 FSM 后的重建方法以及 Paho 选用的 BSD-3-Clause 许可。[Go 依赖清单](../adapters/nvr/licenses/GO-DEPENDENCIES.txt) · [MiBee 发行说明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
 
 ## 4. Windows 备份伴侣
 
-便携 ZIP 的 `licenses/` 目录含构建所用 Windows CPython、Tcl/Tk、Pillow 及其图像库、six 与 PyInstaller 的声明。托盘库 pystray 使用 LGPL-3.0-or-later，随包提供库的原始 Python 源码、许可和使用修改后的库重建 EXE 的步骤。发布时同时提供该版伴侣的完整项目源码、依赖锁和 PyInstaller 构建文件。[随包说明](../companion/pcbackup/licenses/README.txt) · [PyInstaller 引导程序许可例外](https://pyinstaller.org/en/stable/license.html)
+便携 ZIP 的 `licenses/` 目录收录了构建所用 Windows CPython、Tcl/Tk、Pillow 及其图像库、`six` 与 PyInstaller 的许可声明；系统托盘库 `pystray` 采用 LGPL-3.0-or-later，包内同步提供该库的原始 Python 源码、许可证以及使用修改后库重建 EXE 的步骤说明。对外发布伴侣时，同时提供对应版本的完整项目源码、依赖锁文件与 PyInstaller 构建脚本。[随包说明](../companion/pcbackup/licenses/README.txt) · [PyInstaller 引导程序许可例外](https://pyinstaller.org/en/stable/license.html)
 
 ## 5. 早期参考仓库及许可核对（2026-11-29 复核）
 

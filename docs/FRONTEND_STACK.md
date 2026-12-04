@@ -23,7 +23,7 @@
    - `InteractiveChart`：24 小时历史趋势交互图，桌面支持悬停读数，触屏支持横向滑动预览与松手锁定（保留 `touch-action: pan-y`），后台 2 秒轮询刷新时不冲掉用户当前选中的采样点。
 3. **跨端选择与目录浏览**：
    - `AdaptivePicker`：桌面端渲染为支持键盘导航的锚定浮层，移动端渲染为 5 行滚轮抽屉（类别 II）或双行说明列表抽屉（类别 III），统一仅在抽屉顶栏放置「取消 / 标题 / 确定」。
-   - `TimePicker` 用于 24 小时时间输入，默认精确到分，传入 `showSeconds` 可精确到秒。点击数字会选中相应字段，支持直接键入。时钟按钮打开分列滚轮。桌面操作按钮位于滚轮下方。手机面板从可视区域底部向上弹出，左上角取消、右上角确定。滚动后按确定才写入新值。
+   - `TimePicker`：专用于 24 小时时间输入，默认精确到分，传入 `showSeconds` 后精确到秒。点击对应数字会直接选中该字段并支持键盘键入，点击时钟按钮则打开分列滚轮（桌面端操作按钮位于滚轮下方，手机端面板则从视口底部滑出、在左上角放「取消」右上角放「确定」，滑动后点击确定才写入新值）。
    - `FolderBrowserModal`：嵌套在父表单之上的单层分级目录浏览器，支持单层退出不丢失父表单已填内容。
 
 ## 2. 关键工程纪律与构建门禁
@@ -37,7 +37,7 @@
    - 服务端启用严格 `Content-Security-Policy`（`script-src 'self'; style-src 'self'`），禁止页面内联脚本；因此主题预初始化逻辑放进外部 `./theme-init.js` 在首次绘制前同步执行。
    - 注入了令牌的 `index.html` 响应始终带 `Cache-Control: no-store`；各插件只共享 `xiaomi_nas_ui_theme`，会话与 CSRF 令牌按入口独立签发校验。
 3. **固定构建环境与质量门禁**：
-   - `.nvmrc` 与 `package-lock.json` 锁定依赖与工具版本。`tests/test_frontend_build_gate.py` 运行 `npm run test:unit` 和 `npm run build`，并检查产物一致性。构建命令包含 TypeScript 类型检查。
+   - `.nvmrc` 与 `package-lock.json` 共同锁定 Node 与前端依赖版本；`tests/test_frontend_build_gate.py` 会依次执行 `npm run test:unit` 与 `npm run build`（内含 TypeScript 类型检查），并校验仓内构建产物与源码保持一致。
    - Vite 构建目标固定为 `build.target: "es2020"`；按 `CSS.supports()` / 能力检测和运行通道适配特性。
 4. **高频轮询请求防乱序**：
    - 设备管家 `2s` 实时快照（`/api/live`）与 `15s` 详情轮询（`/api/details`）分别维护递增请求序号（Request Sequence ID），只丢弃各通道内已被新请求超越的旧回包，不用易受 NTP 校时回拨影响的墙上时钟（`sampledAtMs`）做丢包依据。

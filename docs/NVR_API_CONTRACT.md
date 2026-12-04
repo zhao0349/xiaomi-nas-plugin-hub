@@ -1,14 +1,14 @@
 # 摄像头录像插件 API
 
-插件仅管理机主添加的 RTSP 摄像机。原厂 `ipc` 应用继续管理米家摄像机。工作台和已安装服务的验证范围见文末。
+本插件仅管理机主手动添加的 RTSP 摄像机，小米原厂 `ipc` 应用仍负责管理米家摄像机；工作台与已安装服务的实机验证边界见文末。
 
 ## 入口与认证
 
-从工作台 HTML 的 `plugin-base-path`、`session-token`、`csrf-token` 三个 meta 读取公开前缀及插件会话。下表中的控制路径均接在当前公开前缀后。市场入口为 `/plugin/<uid>/pluginhub/apps/nvr`，已固定投影为 `/plugin/<uid>/xmhubnvr`，LAN 入口为当前 Hub 前缀下的 `/apps/nvr`。固件可提供带或不带 `u` 的用户编号。Windows micro-app 需使用客户端提供的 HTTP(S) 基址解析公开路径，顶层窗口可能使用 `file:`。
+插件前端从工作台 HTML 的 `plugin-base-path`、`session-token` 和 `csrf-token` 三个 `<meta>` 读取公开前缀与会话凭据，下表控制路径均拼接在当前公开前缀之后：市场入口为 `/plugin/<uid>/pluginhub/apps/nvr`，已固定入口为 `/plugin/<uid>/xmhubnvr`，局域网入口则为当前 Hub 前缀下的 `/apps/nvr`（固件可能传入带或不带 `u` 前缀的用户编号）。由于 Windows `micro-app` 顶层窗口可能运行在 `file:` 协议下，前端须使用客户端提供的 HTTP(S) 基址构造公开路径。
 
-- 控制请求携带 `X-Nvr-Session` 或 `xiaomi_nvr_session` Cookie。所有 POST 使用 JSON 对象和 `X-CSRF-Token`。无业务参数时发送 `{}`。LAN 还需当前 Hub 登录会话。
-- 成功 JSON 包含 `"ok": true`。控制错误包含 `{"ok":false,"errorCode":"…","error":"…"}`。列表为空、探测失败或能力指标缺失各有独立含义，应显示接口给出的状态。
-- 播放前调用 `POST /api/media/session`。使用 `credentials: "include"` 获取授权和读取媒体。浏览器管理 HttpOnly Cookie，原生 video、HLS 播放器及 WebSocket 均使用当前 HTTP(S) 入口的媒体地址。HTTPS 对应 `wss:`。在 `expiresAt` 前续签，遇到 403 可以从当前工作台重新申请一次，未获授权则停止播放。
+- 控制请求使用 `X-Nvr-Session` 或 `xiaomi_nvr_session` Cookie；所有 `POST` 请求均发送 JSON 对象并附带 `X-CSRF-Token`（无业务参数时传 `{}`），经由局域网访问时还需具备有效的 Hub 登录会话。
+- 成功 JSON 响应包含 `"ok": true`，业务错误通常返回 `{"ok":false,"errorCode":"…","error":"…"}`；列表为空、探测失败或能力字段缺失各有独立语义，前端应按接口返回值如实提示。
+- 播放媒体前须先调用 `POST /api/media/session` 获取授权，并在后续原生 `<video>`、HLS 播放器及 WebSocket 请求中统一携带 `credentials: "include"` 和当前 HTTP(S) 入口对应的媒体地址（HTTPS 对应 `wss:`）。播放前记得在 `expiresAt` 到期前续签；若收到 `403`，可从当前工作台尝试重新签发一次，仍未授权则停止播放。
 
 ## 状态和控制
 
@@ -34,39 +34,39 @@
 | POST `/api/media/session` | `{}` | `expiresAt, ttlSec, mediaBasePath` 及响应头 `Set-Cookie` |
 | POST `/api/auth/logout` | `{}` | `ok`，同时撤销该插件会话派生的媒体授权 |
 
-在「存储与引擎」保存后，正在运行的引擎会重新载入设置，已停止的引擎在下次启动时使用新设置。原片按关键帧封段，实际片长可能偏离目标时长。修改插件时区会改变后续归档的日期与文件名，也会改变回看日历、筛选和导出的时间显示。历史原片保留原来的路径与文件名。
+在「存储与引擎」保存设置后，运行中的引擎会立即重新加载配置，已停止的引擎则会在下次启动时应用新设置。由于原片按关键帧切段封口，实际片长可能略偏离目标时长；修改插件时区后，新归档的日期目录与文件名以及回看日历、筛选和导出展示均采用新时区，历史原片则继续保留原有的路径与文件名。
 
-摄像机卡片中，「录像规则」列出该机的 `recordingRules`。规则名称去除首尾空格后为 1–32 个字符，可用字母、数字、普通空格、连字符和下划线。每条规则至少选择一个星期，`weekdays` 中 1 为周一、7 为周日。`start` 和 `end` 都使用两位小时和分钟，起点包含、终点不包含，只有终点可以为 `24:00`。跨日时分别在开始日和次日建立两条规则，例如每日夜间录像可设为每日 `23:00–24:00` 和 `00:00–06:00`。
+摄像机卡片中的「录像规则」列出了当前设备的 `recordingRules`。规则名称去除首尾空白后须为 1–32 个字符（允许字母、数字、普通空格、连字符与下划线）；每条规则至少勾选一天星期几（`weekdays` 中 `1` 代表周一、`7` 代表周日），`start` 与 `end` 均采用 `HH:MM` 格式，左闭右开且只有终点支持 `24:00`。若需跨午夜录像，按开始日与次日拆成两条规则即可（例如每日夜间录像可设为 `23:00–24:00` 与 `00:00–06:00`）。
 
-引擎按配置的录像时区匹配星期和时间。录像总开关开启时，无规则表示全天允许录像，有规则时命中任一条即可进入允许时段。总开关关闭时仍可编辑规则和模式。删除最后一条规则时，面板会提示该摄像机的录像模式将全天生效，确认后删除。已有原片保留。
+引擎会按配置时区匹配星期与时间段：当录像总开关开启时，无规则代表全天允许录像，配置了规则则命中任一条即进入允许时段；总开关关闭时仍可正常编辑规则与模式。若删除最后一条规则，面板会提前提示该摄像机的录像模式将恢复为全天生效，确认后才执行删除，磁盘上的已有原片始终保留。
 
-每台摄像机默认使用持续录像，灵敏度默认为中。在录像模式菜单选取灵敏度会同时选中画面变动录像。手机端点确定后应用，收起的菜单显示已保存档位。画面变动录像在允许时段内监听画面，触发时写入此前已缓冲的约 10 秒原始音视频。画面继续变动时持续录像，最后一次变动后保留 30 秒。音轨遵循摄像机的音频开关。刚启用、重新连接或刚进入录像时段时，可回溯的内容从该次开始监听起算。状态中的 `motionListening` 表示正在等待变动，`recording` 表示正在写入原片。
+每台摄像机默认处于持续录像模式，运动灵敏度默认为中；在录像模式菜单中选中灵敏度档位会同时切换为画面变动录像（手机端需点击确定才应用设置，收起菜单后展示已保存档位）。启用画面变动录像并在允许时段内时，引擎会持续监听画面：一旦触发，即写入此前已缓冲的约 10 秒原始音视频（音轨遵循该相机的音频开关），并在画面持续变动期间保持录制，直到最后一次变动后延录 30 秒。刚开启监听、流断线重连或刚进入允许时段时，可预录的历史内容从该时刻起算；状态字段中，`motionListening` 表示正在监听变动，`recording` 表示正在写入原片。
 
-检测复用主码流，把可独立解码的关键帧缩成 160 × 120 灰度图。引擎先补偿曝光和局部亮度变化。画面大范围变亮、变暗或偏色时，引擎从相隔较远的区域估计共同的灰度变化，抑制这类变化及曝光跳变时保持原亮度的时钟底板。它仍在同一帧检查经过的物体，四角也参与检测。
+变动检测直接复用主码流，将可独立解码的关键帧缩放到 160 × 120 灰度图后先做曝光与局部亮度变化补偿：当画面发生大范围变亮、变暗或偏色时，引擎会从相隔较远的区域估计全局灰度位移，借此抑制光线突变及走时不变的时钟底板带来的误触，同时仍在同一帧内检查包括四角在内的局部运动目标。
 
-低档要求较大的一片画面出现明显变化。高档还会匹配小目标在旧位置消失、新位置出现的一对亮斑或暗斑。两个位置都要有局部对比度，零散噪点和走时数字的细笔画较难触发录像。
+低档需要较大区域出现明显变化才会触发；高档则会进一步识别小目标在旧位置消失、新位置出现的成对亮暗变化（两处位置都须具备局部对比度），因此零散传感器噪点或时钟数字的细笔画较难误触发录像。
 
-每路摄像机在监听期间根据近期灰度图分区估计噪声。相邻帧已经能确认的运动立即触发；变化较弱时，引擎还会比较一小段时间内物体两侧边缘的移动趋势。稳定区域可以识别更弱的移动，噪声大的区域需要更明显的变化。三档灵敏度仍由机主选择。学习状态只存在当前监听会话的内存里。可在 Windows 或 Linux 电脑上用[运动检测评测工具](../scripts/nvr-motion-eval/README.md)将生产判定与 ViBe 对照。
+监听期间，引擎会依据近期灰度图分区域估计各处的背景噪声：相邻帧已可确认的明显运动会立即触发，较弱的变化则会继续比较一段短窗口内物体两侧边缘的移动趋势，从而在稳定区域识别更细微的动作、在噪点较多区域提高抗干扰门槛（三档灵敏度仍完全由机主决定，且自适应学习状态仅存于当前监听会话的内存中；开发机上可使用[运动检测评测工具](../scripts/nvr-motion-eval/README.md)将生产判定与 ViBe 算法横向对照）。
 
-高档最短取样间隔为 450 毫秒，中、低档为 900 毫秒。实际取样还取决于摄像机的关键帧间隔。目标若仅在两次采样之间短暂出现，或在缩图上小到难以辨认，仍可能漏录。原片从可解码的关键帧开始，码率很高或多路预录缓冲已满时，预录可能短于 10 秒。
+取样间隔方面，高档最短为 450 毫秒，中、低档为 900 毫秒，实际节奏仍受限于摄像机自身的关键帧间隔。若目标仅在两次采样之间短暂经过或在缩略图上过小，仍存在漏录可能；此外，原片必须从可独立解码的关键帧起步，在高码率或多路同时开启导致预录缓冲写满时，实际写入的预录长度也可能短于 10 秒。
 
 离线评测可通过解码实际写出的 MP4 并与标注区间对齐，核对录像覆盖率及亮度阶跃防误触表现；长 GOP 场景可能因关键帧间隔影响单次直接触发，但预录仍可覆盖动作区间。现场长期误报率及漏录率仍需按实际摄像机录像标注统计。[录像覆盖率测量方法](../scripts/nvr-motion-eval/README.md#实际录像覆盖率)
 
-受管引擎在原片封口后保留轻量的 MP4 结构和时长抽检。后台不会因本次事件结束而另起一次整段视频解码。
+受管引擎在原片封口后仅保留轻量的 MP4 结构与时长抽检，不会在每次录制事件结束时再对整段录像发起一次额外解码。
 
-**源与凭据。** 主流字段为 `mainUrl, mainUsername?, mainPassword?`，子流为 `subUrl?, subUsername?, subPassword?`。允许 `rtsp://` 和 `rtsps://`，包括 RFC1918 摄像机。回环、未指定和链路本地地址会被拦截。编辑时省略未变更的 URL，可使用 `keepMainPassword`、`keepSubPassword` 复用对应源凭据。清空 `subUrl` 可移除子流。脱敏 URL 仅供展示。每次变更摄像机画质、音频编码或子流后，可调用重测。
+- **源与凭据**：主流字段为 `mainUrl, mainUsername?, mainPassword?`，子流为 `subUrl?, subUsername?, subPassword?`（支持 `rtsp://` 与 `rtsps://` 及 RFC1918 内网摄像机，明确拦截回环、未指定和链路本地地址）。编辑摄像机时若省略未修改的 URL 或传 `keepMainPassword` / `keepSubPassword`，可沿用已存凭据；清空 `subUrl` 即可移除子流（前端仅展示脱敏后的 URL）。每次更改摄像机分辨率、音频编码或子流配置后，建议执行一次重测。
 
-**状态字段。**
+- **状态字段**：
 
 | 对象 | 字段与单位 |
 | --- | --- |
-| `engine` | `status` 为 `stopped / starting / running / failed`；`pid`、`uptimeSec`、`version`、`rssBytes`、`cpuPercent`、`lastError`、`poolReady`、`storageConfigured`、`recordingCount`、`activeCameraCount`。CPU 以单核为 100%。无进程或无采样时指标可为 null |
-| `storage` | `recordingDir, poolRoot, poolReady, poolTotalBytes, poolFreeBytes, recordingsBytes, retentionDays, diskThresholdPercent, diskThresholdNotice, deviceTimeZone, segmentSeconds, archiveLayoutAvailable, updatedAt`。路径为机主数据池逻辑路径，容量单位为字节；容量/计数缓存 30 秒，无法读取时可为 null |
-| `cameras[]` | `id, name, enabled, recordingEnabled, recordingMode, motionSensitivity, recordingRules, online, recording, motionListening, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed, archiveChannel, archiveDirectory, archiveLayoutAvailable`。档案通道编号稳定，历史目录映射不会因摄像头改名丢失 |
-| `probed` | `probedAt, main, sub, error`。每路 StreamProbe 含 `available, videoCodec, width, height, fps, audioCodec, audioSampleRate, audioChannels, error`。采样率单位为 Hz，无音轨或没有测量值时字段可为 null |
-| `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥声明 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔字段，客户端仍需调用各自的文件下载接口 |
+| `engine` | `status` 为 `stopped / starting / running / failed`；含 `pid`、`uptimeSec`、`version`、`rssBytes`、`cpuPercent`、`lastError`、`poolReady`、`storageConfigured`、`recordingCount`、`activeCameraCount`。CPU 以单核为 `100%`；进程未运行或尚无采样时指标可为 `null`。 |
+| `storage` | `recordingDir, poolRoot, poolReady, poolTotalBytes, poolFreeBytes, recordingsBytes, retentionDays, diskThresholdPercent, diskThresholdNotice, deviceTimeZone, segmentSeconds, archiveLayoutAvailable, updatedAt`。路径为机主数据池逻辑路径，容量单位为字节；容量与计数缓存 `30` 秒，不可读时可为 `null`。 |
+| `cameras[]` | `id, name, enabled, recordingEnabled, recordingMode, motionSensitivity, recordingRules, online, recording, motionListening, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed, archiveChannel, archiveDirectory, archiveLayoutAvailable`。档案通道编号保持稳定，重命名摄像头不会丢失既有历史目录映射。 |
+| `probed` | `probedAt, main, sub, error`。每路 `StreamProbe` 含 `available, videoCodec, width, height, fps, audioCodec, audioSampleRate, audioChannels, error`（采样率单位为 `Hz`，无音轨或尚无测量值时字段可为 `null`）。 |
+| `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥声明 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔标志，实际仍须由前端调用对应宿主或浏览器下载接口。 |
 
-**录像库。** 首次选择机主 `data/` 下的专用空目录。同一个已登记的录像库可以再次选择。默认保留 30 天，数据池使用阈值为 85%；可分别设置为 1–3650 天及 50–99 的整数。提交前显示服务返回的 `diskThresholdNotice`，引擎会按保留期和磁盘占用清理库内录像。切换录像库后，时间轴和下载授权只作用于当前库。目录未选择或数据池未挂载时无法启动引擎。
+- **录像库**：首次配置时须选择机主 `data/` 下的专用空目录（已登记的原有录像库可再次选回）。默认保留 `30` 天，数据池占用上限 `85%`，分别支持设为 `1–3650` 天和 `50–99` 的整数；保存前页面会显示服务端返回的 `diskThresholdNotice`，随后引擎按保留天数与磁盘阈值自动清理库内过期录像。切换录像库后，时间轴与媒体下载授权均同步切换至当前库；未选定目录或数据池未挂载时无法启动引擎。
 
 ## 时间轴与下载
 
@@ -87,38 +87,38 @@
 | GET `/api/recordings/missing-cleanup/status` | 无 | 获取后台清理任务 `job` 和待确认通知 `notice`。读取保留通知 |
 | POST `/api/recordings/missing-cleanup/start` | `{confirmed:true}` | 启动全库检查并立即返回 `job,notice`。已有任务运行时返回该任务，保留已有通知 |
 | POST `/api/recordings/missing-cleanup/dismiss` | `{jobId}` | 手动清除与编号匹配的通知或已结束任务，返回当前 `job,notice` |
-| GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认100，最多200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息 |
+| GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认 100，最多 200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息 |
 | POST `/api/recordings/prepare-download` | `{recordingId,mode:"original"}` 或 `{recordingId,mode:"compat_aac"}` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}` |
-| POST `/api/recordings/prepare-playback` | `{cameraId,from,to,continuous?}`，RFC3339，最多10分钟 | 准备任务，见下文 |
+| POST `/api/recordings/prepare-playback` | `{cameraId,from,to,continuous?}`，RFC3339，最多 10 分钟 | 准备任务，见下文 |
 | POST `/api/recordings/prepare-export` | `{cameraId,from,to}`，同上 | 准备独立 MP4；不改写原片 |
 | GET `/api/recordings/preparations/<jobId>` | 无 | 当前任务状态及可用结果。订阅编号不存在或已过期时返回 HTTP 404（`NVR_PREPARATION_MISSING`） |
 | POST `/api/recordings/cancel-preparation` | `{jobId}` | 释放本次调用的订阅，返回 `jobId,state:"cancelled"`。其他观看者仍可继续 |
 
-`date` 和 `month` 按配置的 NAS 时区解释，前端使用服务返回的真实日期范围。显式 `from`、`to` 使用带时区的 RFC3339，构造查询时使用 `URLSearchParams` 编码时区正号。返回区间左闭右开，包含跨过起点的已封口片段。单次时间轴范围最多48小时；概览覆盖完整查询范围，明细按起点及ID分页。下一页保持同一相机和范围，将不透明的 `nextCursor` 作为 `cursor` 或其别名 `seq` 传回。工作台使用 `seq`，可通过既有 Hub 原生入口翻页；该入口使用默认页长 100。新版 Hub 原生入口也透传 `limit` 和 `cursor`。
+`date` 和 `month` 均按配置的 NAS 时区解析，前端以服务返回的真实日期范围为准；显式 `from`、`to` 需使用带时区的 RFC3339 字符串，并通过 `URLSearchParams` 正确编码 `+` 号。返回区间左闭右开，会包含跨过起点的已封口片段；单次时间轴查询上限为 48 小时，其中概览覆盖完整范围，明细按起点及 ID 分页（下一页保持同一相机与范围，回传 `nextCursor` 作为 `cursor` 或别名 `seq`；旧工作台常用 `seq` 配默认页长 100 通过既有 Hub 原生入口翻页，新版入口同时也透传 `limit` 和 `cursor`）。
 
-每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历和列表只读索引，不逐片检查文件或解析音轨；未知音频为 `audioKnown:false` 及 null，不能解释为无声。在文件管理器移走原片后，列表可保留原记录，机主可通过失效记录清理解除追踪。播放及下载时仍检查库根、相机目录、文件身份、符号链接和大小。时间戳为 RFC3339，长度单位分别为秒和字节。媒体 URL 相对**工作台根目录**，例如 `media/recordings/<id>/file?download=0`。
+每个 `segments[]` 包含 `id, cameraId, startTime, endTime, durationSec, fileSize, videoCodec, audioCodec, audioKnown, audioSampleRate, audioChannels, finalized, displayName, playUrl, aacHlsUrl, downloadUrl`。日历与列表只读数据库索引，不逐片检查磁盘文件或解析音轨，其中 `audioKnown: false` 及 `null` 代表音频未知，不能等同于无声；若从文件管理器手动移走原片，列表会暂留旧记录，可由机主运行失效记录清理解除追踪（实际播放或下载时仍会严格核对库根、相机目录、文件身份、符号链接与大小）。时间字段均为 RFC3339，长度单位分别为秒和字节，媒体 URL 相对**工作台根目录**解析（例如 `media/recordings/<id>/file?download=0`）。
 
-单片下载请求只接受 `recordingId` 和 `mode` 两个字段，两者均为必填。`original` 返回原片，`compat_aac` 接受不超过 10 分钟的原片，生成的 MP4 保存在录像库的 `NVR-Exports/`。返回的 `fileServicePath` 以 `/pool0/data/` 开头，`mtime` 为 Unix 整秒。Android 将该路径传入 `normal_download` 的 `pathList`，Windows micro-app 向客户端文件服务 `/cgi-bin/luci/filemgr/get_pool_info` 发送经过认证的 JSON POST 请求（请求体为 `{}`），用返回的 `data.webDAV.alias_root` 拼接同一逻辑路径，再调用宿主下载。普通浏览器使用 `browserDownloadUrl`。重启后如需浏览器兼容下载，应重新调用准备接口。
+单片下载仅接受必填字段 `recordingId` 与 `mode`：`original` 直接取回原片，`compat_aac` 支持不超过 10 分钟的片段并把转码生成的 MP4 保存在录像库的 `NVR-Exports/` 下。返回的 `fileServicePath` 以 `/pool0/data/` 开头、`mtime` 为 Unix 整秒：Android 客户端可直接把该路径传给 `normal_download` 的 `pathList`，Windows `micro-app` 须先向 `/cgi-bin/luci/filemgr/get_pool_info` 发送已认证 JSON `POST`（请求体为 `{}`），用返回的 `data.webDAV.alias_root` 拼接同一逻辑路径再调用宿主下载，普通浏览器则直接使用 `browserDownloadUrl`（服务重启后如需浏览器兼容下载，须重新调用准备接口）。
 
-上述单原片接口保持不变；范围导出使用独立的 `prepare-export`。前端下载分派结果使用 `state:called/acknowledged/failed`，这些不是准备接口的任务状态。Android 1.2秒无回调为 `called`，表示“已调用，待客户端确认”，不会自动再次提交下载；收到未报告失败的回调为 `acknowledged`，只证明桥接方已响应，仍不能证明原生任务已创建或文件已完整保存。浏览器和Windows下载器调用也为 `called`。页面提示、桥回调和实际落盘须分别观察。已封口原片直接复制，无需为了友好名称再生成副本。
+上述单原片接口保持兼容不变，而多段范围导出使用独立的 `prepare-export`。前端派发下载的结果状态仅取 `called / acknowledged / failed`（与准备任务状态无关）：其中 Android 等待 1.2 秒无回调时记为 `called`（仅代表已调起客户端，不会自动重提），收到未报错回调则记为 `acknowledged`（只证明桥接方已应答，尚不能替代原生任务创建或落盘校验）；浏览器与 Windows 下载器调用也统一置为 `called`——页面提示、桥接回调与磁盘实际文件必须分开观察。此外，已封口原片会直接复制，不会为生成友好名称再做冗余副本。
 
 ### 有限范围准备
 
-准备响应含 `jobId,state,requestedRange`。状态为 `queued/running/ready/failed/cancelled`；失败携带 `error:{code,message}`。`ready` 才发布完整可取的媒体资源，并返回 `actualRange,entries,gaps,overlaps,durationSeconds`。每个 entry 有 `recordingId,startTime,endTime,mediaStartSec,mediaEndSec`；`gaps` 和 `overlaps` 均为 `{startTime,endTime}` 数组。关键帧可能扩展选区，录像缺口不填充假画面，时间戳重叠仍保留原有画面。原片ID仅用于高亮/操作，不驱动每片重建播放器。
+准备响应返回 `jobId,state,requestedRange`（状态依次流转为 `queued/running/ready/failed/cancelled`，失败附带 `error:{code,message}`）。只有进入 `ready` 后才会发布可用媒体资源，同时返回 `actualRange,entries,gaps,overlaps,durationSeconds`：每条 `entry` 含 `recordingId,startTime,endTime,mediaStartSec,mediaEndSec`，`gaps` 和 `overlaps` 均使用 `{startTime,endTime}` 数组（由于依赖关键帧起播，实际选区可能略微外扩；录像缺口不填充假画面，时间重叠也保留原始片段，且原片 ID 仅作界面高亮与操作定位，不因此逐片重建播放器）。
 
-时间轴传入 `continuous: true`。同一窗口可以包含多条录像。由纯视频切换为音视频或反向切换时，当前清单在交界前结束，`entries`、`actualRange` 和缺口统计只覆盖已交付的部分。响应中的可选字段 `resumeFrom` 是下一窗口的起始时间，客户端从此处准备新的播放器。原片最后一个分片播完后，若索引结束晚于实际画面，续播位置会跨过这段空白，并以期间下一条录像的开头为上限。普通范围回看省略 `continuous` 时仍准备整个请求，范围导出始终处理完整选区。
+时间轴回看时可传 `continuous: true`：若同一时间窗口跨越纯视频与音视频边界，当前清单会在交界处截止，`entries`、`actualRange` 与缺口统计均只涵盖已交付片段，同时通过可选字段 `resumeFrom` 指示下一段播放器的起点；若原片末片播完且索引结束晚于实际媒体画面，续播位置也会自动跳过空白并以下一段开头为上限。普通范围播放省略 `continuous` 时会一次准备整个请求范围，范围导出则始终完整处理整段选区。
 
-播放结果另含 `mediaUrl`，是静态 HLS VOD 清单；导出结果另含 `download`，字段与单原片准备一致。导出前实际核对各段编码、轨道与初始化参数，不能无条件把不同编码拼成一个 MP4。请求范围、实际范围、缺口、重叠和可播放时长是独立字段；`durationSeconds` 不是墙钟范围长度。当前界面提供起止选择，显示实际导出范围及空档提示；重叠至少1秒时还提示保留重叠画面，并未单独渲染 `durationSeconds`。
+播放结果另外提供静态 HLS VOD 清单地址 `mediaUrl`；导出结果则附带与单原片结构一致的 `download` 对象（导出前会实际校验各段编码、轨道与初始化参数，不会强行拼接不兼容编码）。需注意请求范围、实际范围、缺口、重叠与可播放总时长各自独立（`durationSeconds` 不等同于墙钟跨度）；前端导出页展示实际范围、空档与至少 1 秒的重叠提示，而不单独渲染 `durationSeconds`。
 
-历史回放要求引擎运行，首次打开保持暂停。播放器根据播放进度和倍速提前准备、缓冲下一个 HLS 范围，跨段后释放旧订阅。拖动时间轴时中心线固定，松手并停止操作 2 秒后按 NAS 时间定位，空档吸附到下一段开头。点按时间轴也可预选位置，预选跨午夜时日期栏随目标更新。等待期间可点「取消」或按 Esc 撤销，按 Enter 可立即定位。双指捏合只调节比例尺，松开一指后可继续拖动定位。手动定位、跨日和自动连播均保留播放或暂停状态、倍速和静音设置。日期条展示最近 30 个自然日，仅有录像的日期可点选，点选后定位当日首段。「最近一段」可直接定位末段开头。时间轴可跨午夜连续拖动，有效边界为这 30 个自然日内首个可播放时刻和末份录像的结束时刻。更早的录像可在录像管理中按日期查找和播放。
+历史回放须在引擎运行时进入，首次加载保持暂停。播放器会结合当前进度与倍速预缓冲下一段 HLS 范围，并在切换过去后释放旧订阅；拖动时间轴时中心线固定，松手停顿 2 秒后按 NAS 时区定位（落入空档时自动吸附至下一段开头），点按时间轴也可直接预选（跨午夜时日期栏同步切换），等待定位期间可点「取消」或按 `Esc` 撤销、按 `Enter` 立即触发；触屏双指捏合只调整比例尺，单指松开后仍可继续拖动。无论手动定位、跨日还是自动连播，均保留当前的播放/暂停、倍速与静音状态。日期栏展示最近 30 个自然日并仅允许点选有录像的日期（选定后定位至当日首段，「最近一段」则直达末段开头）；时间轴可跨午夜连续拖动，范围覆盖这 30 个自然日内首段起播至末段结束，更早期的录像可在「录像管理」中按日期查找回放。
 
-历史回放控制栏提供播放或暂停、倍速、声音、抓拍与全屏。抓拍保存当前可见画面的 PNG，暂停后也可使用。实时监控、历史回放和原片预览均可单独全屏观看画面。全屏时点按画面暂停或继续。全屏和普通视图的暂停画面共用中央播放图标，白色图形采用 70% 不透明度、1px 黑色描边和柔和光晕。全屏暂停时，右下角的退出图标有深色轮廓和轻微光晕。手机优先请求横屏，视口仍为竖向时将画面顺时针旋转 90°。退出全屏后保留播放状态和回放进度。
+回放控制栏提供播放/暂停、倍速、音量、抓拍与全屏功能：抓拍可保存当前画面 PNG（暂停态同样可用），实时监控、历史回放与原片预览各自支持独立全屏。全屏下点按画面切换暂停或播放，暂停态共用带 70% 不透明度、1 px 黑描边和轻光晕的中央播放图标（退出图标带有深色轮廓与微光晕）；手机端全屏会优先请求横屏，若视口仍保持竖向则把画面顺时针旋转 90°；退出全屏时继续保持原有的播放态与进度。
 
-录像管理独立提供单份原始 MP4 的播放、下载、范围导出和记录删除。桌面日期筛选支持直接键入，也可展开该字段的全部有效值，日的范围由所选年月决定。窄屏与触屏手机横屏通过滚轮选择。导出卡片与列表可就地选择同一 NAS 日期，切换日期后的在途导出继续使用提交时的范围。关闭小时筛选也会关闭分钟筛选，按整天查询。原片读取及列表查询可在引擎停止时使用。请求删除后，用户在该行确认才会执行。重新扫描时继续排除该文件，后续由机主通过 NAS 文件管理器处置原片。
+「录像管理」独立提供单段原片的播放、下载、范围导出与记录删除：桌面端日期筛选既支持键盘直输也可下拉展开该月全部有效日期（可选天数随年月变化），窄屏与手机端（含横屏）则弹出滚轮选择器；导出卡片与列表支持原地切选同一 NAS 日期（切走列表日期不会打断在途导出），关闭小时筛选时会联动清除分钟筛选并按整天查询；单原片读取与列表查询在引擎停止时依然可用。每行删除均需当场确认，确认后即标记排除（重扫时继续忽略，原始文件留待机主经文件管理器处置）。
 
-批量删除的两步都显示当前摄像机。第一级弹窗按所选日期、小时和分钟显示匹配数量，范围与列表分页无关。点「删除」进入第二级，核对 NAS 当地日期、时段及本次数量，勾选确认，倒计时结束后才可提交。批量处理与单条删除一样保留 NAS 上的原始文件。
+批量删除采用两级确认且始终限定当前摄像机：第一级按所选日期、小时与分钟统计匹配条数（不受分页限制），点击「删除」进入第二级确认卡核对 NAS 当地日期、时段及数量，勾选确认并等倒计时结束才可提交，且与单条删除一样只解除索引追踪、绝不删除磁盘原片。
 
-回放与导出共用一个准备工作线程，最多4个排队任务；相同源身份和范围共享准备，取消仅释放该调用的引用。排队超过30秒或处理超过180秒会失败，单个 FFmpeg 最多120秒。范围最多256份原片，单次准备预算128MiB，缓存总量512MiB；预算不足时要求缩短范围。命中的缓存不经过 FFmpeg 长锁，活动资源有租约，退出后的无引用资源可被回收。任务不访问20分钟后过期；进程重启后需重新准备。
+回放与导出共用同一个后台准备线程，最多允许 4 个排队任务，相同源身份与时间范围共享结果（取消仅释放当前调用方的引用）。单任务排队超过 30 秒、总耗时超过 180 秒或单个 FFmpeg 子进程超过 120 秒均会超时失败；单次范围最多包含 256 份原片，单次准备预算为 128 MiB，总缓存上限 512 MiB（超额时提示缩小范围）。命中缓存时不再等待 FFmpeg 长锁，活动资源按租约保护并在无引用后可回收；任务静置 20 分钟后过期，服务重启后也须重新发起准备。
 
 ### 全库失效记录清理
 
@@ -177,7 +177,7 @@
 ## 运行与验收边界
 
 - 程序位于 `/data/plugin/nvr/current`。状态、私有凭据、受管配置和 SQLite 索引位于 `/data/backup/plugins/nvr/state`。systemd 在服务自己的挂载命名空间中提供可遍历的状态目录入口。引擎以机主 UID、主 GID 和附属组运行，umask 为 0007。程序卸载和配置清理均保留数据池录像及导出的文件。
-- 网关监听专用 Unix socket；`127.0.0.1:18124` 仅探活，引擎内部 API 使用 `127.0.0.1:18125`。v0.15.0 还有独立的 `127.0.0.1:6060` pprof，网关不映射该端口。引擎由固定上游源码和随仓库补丁构建；能力标记与二进制一同打包。未带标记的旧二进制不会被宣称支持新档案布局。GOMEMLIMIT 为384MiB，服务内存上限640M。
+- 网关监听专用 Unix socket；`127.0.0.1:18124` 仅用于探活，引擎内部 API 使用 `127.0.0.1:18125`（`v0.15.0` 另自带独立的 `127.0.0.1:6060` pprof 端口，网关不对外映射）。受管引擎基于固定上游源码与仓内补丁构建，能力标记随二进制一同打包（不带标记的旧版二进制不会被识别为支持新档案布局）；服务设定 `GOMEMLIMIT` 为 `384 MiB`，内存硬上限为 `640M`。
 - `/usr/bin/ffprobe` 探测各路实际能力。兼容输出通过 `/usr/bin/ffmpeg` 复制视频并处理音频。VOD 缓存位于池内 `.xiaomi-plugin-hub-staging/<owner>/nvr-cache`，容量上限 512 MiB，按最近访问回收。AAC 直播最多并行两路，空闲 30 秒后回收。
 
 ### 已测设备与客户端条件
