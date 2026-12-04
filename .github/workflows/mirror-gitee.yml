@@ -1,0 +1,69 @@
+name: Mirror releases to Gitee
+run-name: Gitee release mirror ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.display_title }}
+
+on:
+  workflow_run:
+    workflows: [Release, Publish signed release]
+    branches: [main]
+    types: [completed]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub Release tag (leave empty to sync all)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # A Release event runs on its tag. Dispatch to main, the only branch
+  # allowed to use the Gitee environment credential.
+  dispatch:
+    if: github.event_name == 'release' && github.repository == 'zhao0349/xiaomi-nas-plugin-hub'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Request mirror on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh workflow run mirror-gitee.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$RELEASE_TAG"
+
+  mirror:
+    if: >-
+      github.repository == 'zhao0349/xiaomi-nas-plugin-hub' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.name == 'Publish signed release' ||
+         startsWith(github.event.workflow_run.display_title, 'Release '))))
+    runs-on: ubuntu-latest
+    environment: gitee-mirror
+    concurrency:
+      group: gitee-release-mirror
+      queue: max
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Sync public release files and signed catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python scripts/mirror_gitee_repository.py --branch main
+          if [[ -n "$RELEASE_TAG" ]]; then
+            python scripts/mirror_gitee_release.py --tag "$RELEASE_TAG"
+          else
+            python scripts/mirror_gitee_release.py --all
+          fi
+          python scripts/mirror_gitee_repository.py --branch catalog
