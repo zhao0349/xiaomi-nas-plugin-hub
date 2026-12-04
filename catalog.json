@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796353282,
+  "generatedAt": 1796353334,
   "categories": [
     {
       "id": "monitoring",
@@ -147,6 +147,47 @@
               4
             ],
             "url": "/index.html#/"
+          }
+        ]
+      },
+      "firstPartySocketBridge": true
+    },
+    {
+      "id": "motrix",
+      "name": "Motrix 下载",
+      "version": "0.3.30-hub.8",
+      "category": "download",
+      "categoryLabel": "下载管理",
+      "summary": "Motrix Server 下载管理器",
+      "pluginId": 95,
+      "port": 18123,
+      "uiKey": "motrix",
+      "bundle": "bundles/motrix-0.3.30-hub.8.bundle.zip",
+      "signature": "bundles/motrix-0.3.30-hub.8.bundle.zip.sig",
+      "releaseTag": "plugin-motrix-v0.3.30-hub.8",
+      "assetName": "motrix-0.3.30-hub.8.mihub",
+      "assetSize": 482833,
+      "sha256": "c6f4c078372ce9c8f436625f7174d6501d1b810a5f40dcf22d4408b8f16652d4",
+      "iconSha256": "fd69fcffb30cb1400572dfaea4f45802405b3bc1169ffb446cc0ea77bf5bcb05",
+      "icon": "icons/motrix.png",
+      "channel": "stable",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/motrix/",
+        "sortid": 41,
+        "urls": [
+          {
+            "dev_type": [
+              1
+            ],
+            "url": "/index.html#/downloads/all"
+          },
+          {
+            "dev_type": [
+              2,
+              3,
+              4
+            ],
+            "url": "/index.html#/downloads/all"
           }
         ]
       },
