@@ -1,6 +1,6 @@
 # 贡献指南
 
-欢迎提 Issue 反馈兼容问题或使用故障，也欢迎直接提 PR 修 Bug、完善文档或改进已有插件。本项目仍处于正式公开发布前的开发阶段，暂未确定对外的整体开源许可证，维护范围为仓内的第一方插件和底座。
+欢迎提 Issue 反馈兼容问题或使用故障，也欢迎直接提 PR 修 Bug、完善文档或改进已有插件。本项目以 GNU General Public License 第 3 版（`GPL-3.0-only`）公开发布，维护范围为仓内的第一方插件和底座；第三方组件与素材许可见 [`COPYING.md`](COPYING.md) 与 [`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)。
 
 ## 本地开发环境
 
