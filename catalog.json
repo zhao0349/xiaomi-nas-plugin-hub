@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "name": "Xiaomi NAS Plugin Hub",
+  "generatedAt": 1796349570,
+  "categories": [
+    {
+      "id": "monitoring",
+      "label": "系统监控"
+    },
+    {
+      "id": "container",
+      "label": "容器管理"
+    },
+    {
+      "id": "backup",
+      "label": "备份与同步"
+    },
+    {
+      "id": "download",
+      "label": "下载管理"
+    },
+    {
+      "id": "files",
+      "label": "文件共享"
+    },
+    {
+      "id": "media",
+      "label": "影音与安防"
+    }
+  ],
+  "packages": [
+    {
+      "id": "115sync",
+      "name": "115 云备份",
+      "version": "0.1.8",
+      "category": "backup",
+      "categoryLabel": "备份与同步",
+      "summary": "使用 115 官方 OpenAPI 同步与备份 NAS 文件",
+      "pluginId": 1000,
+      "port": 18115,
+      "uiKey": "115sync",
+      "bundle": "bundles/115sync-0.1.8.bundle.zip",
+      "signature": "bundles/115sync-0.1.8.bundle.zip.sig",
+      "releaseTag": "plugin-115sync-v0.1.8",
+      "assetName": "115sync-0.1.8.mihub",
+      "assetSize": 390873,
+      "sha256": "32879cdfd30ebdb03c371e07a735b3fd75691589b19e1264acd414cf8a5233b2",
+      "iconSha256": "de6bbacea8959fbb622cd6d9ea35dea2a0dc79e1f02fb75d47edbf407b60c7df",
+      "icon": "icons/115sync.png",
+      "channel": "stable",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/115sync/",
+        "sortid": 1000,
+        "urls": [
+          {
+            "dev_type": [
+              1
+            ],
+            "url": "/index.html#/115Sync_app"
+          },
+          {
+            "dev_type": [
+              2,
+              3,
+              4
+            ],
+            "url": "/index.html#/115Sync_pc"
+          }
+        ]
+      },
+      "firstPartySocketBridge": true
+    }
+  ]
+}
