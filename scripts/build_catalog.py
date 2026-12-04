@@ -19,15 +19,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
-from hub.version import HUB_VERSION
+from hub.manifest import catalog_document, load_verified_catalog, validate_manifest
 from hub.signing import (
     pack_deterministic_zip,
     prepare_signing_key,
+    require_p256_public_key,
     sha256_digest,
     sign_detached,
     validate_rel_posix_path,
 )
+from scripts.prepare_catalog_branch import package_entry
+from scripts.verify_release import verify_catalog_integrity, verify_release_catalog
 
 
 def _copy_entry(src: Path, dst: Path) -> None:
@@ -119,9 +121,11 @@ def build_plugin_bundle(
     allow_missing_rclone: bool = False,
     mibee_nvr_bin: Path | None = None,
     allow_missing_mibee_nvr: bool = False,
-    release_tag: str = "v" + HUB_VERSION,
+    release_tag: str | None = None,
 ) -> dict[str, Any]:
     spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
+    if release_tag is None:
+        release_tag = f"plugin-{spec['id']}-v{spec['version']}"
     icon = adapter_dir / spec["iconSource"]
 
     with tempfile.TemporaryDirectory(prefix=f"hub-bundle-{spec['id']}-") as tmp:
@@ -213,41 +217,8 @@ def build_plugin_bundle(
     icon_filename = f"{spec['id']}.png"
     _copy_entry(icon, catalog_dir / "icons" / icon_filename)
     channel = spec.get("channel") or ("candidate" if "-rc" in spec["version"] else "stable")
-    category = str(spec.get("category", "monitoring"))
-    if category not in CATEGORY_LABELS:
-        raise RuntimeError(f"Unknown category {category!r} for plugin {spec['id']!r}")
-    frontend = spec["registry"].get("frontend", {})
-
-    return {
-        "id": spec["id"],
-        "name": spec["name"],
-        "version": spec["version"],
-        "category": category,
-        "categoryLabel": CATEGORY_LABELS[category],
-        "summary": spec["summary"],
-        "pluginId": spec["pluginId"],
-        "port": spec["port"],
-        "uiKey": spec["uiKey"],
-        "bundle": f"bundles/{bundle_filename}",
-        "signature": f"bundles/{sig_path.name}",
-        "releaseTag": release_tag,
-        "assetName": asset_name,
-        "assetSize": asset_path.stat().st_size,
-        "sha256": sha256_digest(bundle_path),
-        "iconSha256": sha256_digest(icon),
-        "icon": f"icons/{icon_filename}",
-        "channel": channel,
-        "navigation": {
-            "entryPath": f"/plugin/__URL_USER_ID__/{spec['uiKey']}/",
-            "sortid": frontend.get("sortid", spec["pluginId"]),
-            "urls": frontend.get("url", []),
-        },
-        **(
-            {"firstPartySocketBridge": manifest["firstPartySocketBridge"]}
-            if "firstPartySocketBridge" in manifest
-            else {}
-        ),
-    }
+    return package_entry(manifest, tag=release_tag, asset_size=asset_path.stat().st_size,
+                         bundle_sha256=sha256_digest(bundle_path), icon_sha256=sha256_digest(icon), channel=channel)
 
 
 ALL_PLUGIN_IDS = ["devicemanager", "dockerctl", "pcbackup", "motrix", "webdav", "qbittorrent", "115sync", "aliyundrivesync", "nvr"]
@@ -271,8 +242,6 @@ def _is_verified_catalog_dir(catalog_dir: Path) -> bool:
         return False
     if any(entry.name not in MANAGED_CATALOG_ENTRIES for entry in entries):
         return False
-    from scripts.verify_release import verify_catalog_integrity
-
     try:
         verify_catalog_integrity(catalog_dir)
     except Exception:
@@ -323,7 +292,7 @@ def build_catalog(
     allow_missing_rclone: bool = False,
     mibee_nvr_bin: Path | None = None,
     allow_missing_mibee_nvr: bool = False,
-    release_tag: str = "v" + HUB_VERSION,
+    release_tag: str | None = None,
 ) -> dict[str, Any]:
     if output_dir.is_symlink():
         raise RuntimeError(f"Output path must not be a symlink: {output_dir}")
@@ -377,13 +346,7 @@ def build_catalog(
                     release_tag=release_tag,
                 )
             )
-        catalog = {
-            "schemaVersion": 1,
-            "name": "Xiaomi NAS Plugin Hub",
-            "generatedAt": int(time.time()),
-            "categories": [{"id": k, "label": v} for k, v in CATEGORY_LABELS.items()],
-            "packages": packages,
-        }
+        catalog = catalog_document(packages, int(time.time()))
         catalog_path = staging_dir / "catalog.json"
         catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         sign_detached(catalog_path, signing_key_resolved, staging_dir / "catalog.json.sig")
@@ -396,8 +359,6 @@ def build_catalog(
                 continue
             checksum_lines.append(f"{sha256_digest(artifact)}  {rel}\n")
         (staging_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="ascii")
-
-        from scripts.verify_release import verify_catalog_integrity
 
         verify_catalog_integrity(staging_dir)
 
@@ -425,6 +386,39 @@ def build_catalog(
     }
 
 
+def build_plugin_release(
+    plugin_id: str, release_tag: str, signing_key: Path, output_dir: Path, *,
+    rclone_bin: Path | None = None, mibee_nvr_bin: Path | None = None,
+) -> dict[str, Any]:
+    """Produce a single complete .mihub and its catalog entry from this checkout."""
+    if plugin_id not in ALL_PLUGIN_IDS:
+        raise ValueError(f"Unknown plugin adapter {plugin_id!r}")
+    spec = json.loads((REPO_ROOT / "adapters" / plugin_id / "spec.json").read_text(encoding="utf-8"))
+    expected_tag = f"plugin-{plugin_id}-v{spec['version']}"
+    if spec["id"] != plugin_id or release_tag != expected_tag:
+        raise ValueError(f"Expected release tag {expected_tag!r} for {plugin_id}")
+    if output_dir.is_symlink() or (output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir()))):
+        raise ValueError("Use a new or empty plugin release output directory")
+    output_dir = output_dir.resolve()
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".plugin-release-", dir=output_dir.parent) as tmp:
+        work = Path(tmp)
+        catalog = work / "catalog"
+        info = build_catalog(catalog, signing_key, plugin_ids=[plugin_id], release_tag=release_tag,
+                             rclone_bin=rclone_bin, mibee_nvr_bin=mibee_nvr_bin)
+        require_p256_public_key(catalog / "repository-public.pem")
+        verify_release_catalog(catalog, repo_root=None)
+        package = info["catalog"]["packages"][0]
+        stage = work / "release"
+        stage.mkdir()
+        (catalog / "bundles" / package["assetName"]).rename(stage / package["assetName"])
+        (stage / "package-entry.json").write_text(json.dumps(package, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if output_dir.exists():
+            output_dir.rmdir()
+        stage.rename(output_dir)
+        return package
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build signed bundle-v1 catalog for Xiaomi NAS Plugin Hub")
     parser.add_argument(
@@ -433,8 +427,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--create-key", action="store_true", help="Create signing key if missing")
     parser.add_argument("--output", type=Path, required=True, help="Output catalog directory")
-    parser.add_argument("--release-tag", default="v" + HUB_VERSION, help="GitHub Release containing the signed .mihub files")
-    parser.add_argument(
+    parser.add_argument("--release-tag", help="GitHub Release tag containing the signed .mihub")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--release-plugin", metavar="ID", help="Build one release attachment and package-entry.json")
+    selection.add_argument(
         "--plugins",
         type=str,
         default=None,
@@ -456,6 +452,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     signing_key = args.signing_key
     create_key = args.create_key
+    if args.release_plugin is not None:
+        if signing_key is None and os.environ.get("XMHUB_SIGNING_KEY"):
+            signing_key = Path(os.environ["XMHUB_SIGNING_KEY"])
+        if not args.release_tag or not signing_key:
+            parser.error("--release-plugin requires --release-tag and an existing --signing-key or XMHUB_SIGNING_KEY")
+        if create_key or args.allow_missing_rclone or args.allow_missing_mibee_nvr:
+            parser.error("Plugin releases require the existing issuer key and all declared dependencies")
+        package = build_plugin_release(args.release_plugin, args.release_tag, signing_key, args.output,
+                                       rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
+        print(f"Built {package['assetName']} for {package['releaseTag']} in {args.output}")
+        return 0
     if signing_key is None:
         env_key = os.environ.get("XMHUB_SIGNING_KEY")
         if env_key:

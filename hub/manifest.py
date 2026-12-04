@@ -52,6 +52,16 @@ REQUIRED_MANIFEST_KEYS = {
 OPTIONAL_MANIFEST_KEYS = {"requirements", "firstPartySocketBridge", "category", "summary"}
 
 
+def catalog_document(packages: list[dict[str, Any]], generated_at: int) -> dict[str, Any]:
+    return {
+        "schemaVersion": 1,
+        "name": "Xiaomi NAS Plugin Hub",
+        "generatedAt": generated_at,
+        "categories": [{"id": key, "label": label} for key, label in CATEGORY_LABELS.items()],
+        "packages": packages,
+    }
+
+
 def _parse_semver_key(version: str) -> tuple[tuple[int, int, int], int, tuple[tuple[int, int | str], ...]]:
     core_and_pre = version.strip().split("+", 1)[0]
     if "-" in core_and_pre:
@@ -278,9 +288,10 @@ def verify_signed_catalog_dir(catalog_dir: Path, trusted_public_key: Path) -> di
             raise SignatureError(f"Checksum mismatch for {rel_name}")
 
     catalog = load_verified_catalog(resolved_catalog, trusted_public_key)
-    packages = catalog.get("packages")
-    if not isinstance(packages, list) or not packages:
-        raise SignatureError("Signed catalog contains no packages")
+    packages = catalog["packages"]
+    includes_bundles = (resolved_catalog / "bundles").exists()
+    if not packages and includes_bundles:
+        raise SignatureError("A catalog with bundles must declare its packages")
 
     declared_artifacts = {
         "catalog.json",
@@ -288,7 +299,6 @@ def verify_signed_catalog_dir(catalog_dir: Path, trusted_public_key: Path) -> di
         "repository-public.pem",
         "repository-public.sha256",
     }
-    includes_bundles = (resolved_catalog / "bundles").exists()
     for pkg in packages:
         pkg_id = pkg["id"]
         if pkg.get("category") not in CATEGORY_LABELS:

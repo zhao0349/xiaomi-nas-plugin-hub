@@ -1,75 +1,42 @@
-name: Publish signed plugin catalog
+name: Publish signed release
+run-name: Publish ${{ inputs.tag }} ${{ inputs.candidate }}
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        required: true
-        type: string
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Published Release tag
+        description: Release tag pointing to the signed source version
         required: true
+        type: string
+      candidate:
+        description: Plugin catalog candidate commit (empty for a Hub release)
+        required: false
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: publish-signed-plugin-catalog
-  cancel-in-progress: false
+  group: publish-official-hub-market
+  queue: max
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ inputs.tag || github.event.release.tag_name }}
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Require the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - name: Fetch published index and plugin packages
-        run: |
-          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
-          gh release download "$TAG" --dir "$RUNNER_TEMP/assets" \
-            --pattern 'catalog.json' --pattern 'catalog.json.sig' \
-            --pattern 'repository-public.pem' --pattern '*.mihub'
-          openssl pkey -pubin -in "$RUNNER_TEMP/assets/repository-public.pem" -outform DER |
-            sha256sum | grep -q '^b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a '
-          python scripts/prepare_catalog_branch.py --tag "$TAG" \
-            --release "$RUNNER_TEMP/assets" --output "$RUNNER_TEMP/index"
-      - name: Publish index and icons together
-        run: |
-          branch_dir="$RUNNER_TEMP/catalog-branch"
-          git ls-remote --heads origin refs/heads/catalog > "$RUNNER_TEMP/catalog-ref"
-          if test -s "$RUNNER_TEMP/catalog-ref"; then
-            git fetch --depth=1 origin refs/heads/catalog
-            git worktree add --detach "$branch_dir" FETCH_HEAD
-            policy=$(python - "$branch_dir" "$RUNNER_TEMP/index" "$RUNNER_TEMP/assets/repository-public.pem" <<'PY'
-          import sys
-          from pathlib import Path
-          from scripts.prepare_catalog_branch import verify_catalog_update
-          print("publish" if verify_catalog_update(*map(Path, sys.argv[1:])) else "independent")
-          PY
-            )
-            if test "$policy" = independent; then
-              echo "The signed market catalog is managed by independent plugin releases. Keeping the published index."
-              exit 0
-            fi
-            git -C "$branch_dir" rm -r --ignore-unmatch -- icons catalog.json catalog.json.sig
-          else
-            git worktree add --detach "$branch_dir" HEAD
-            git -C "$branch_dir" switch --orphan publish-catalog
-          fi
-          cp -R "$RUNNER_TEMP/index/." "$branch_dir/"
-          git -C "$branch_dir" add -- catalog.json catalog.json.sig icons
-          if ! git -C "$branch_dir" diff --cached --quiet; then
-            git -C "$branch_dir" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
-              commit -m "Publish signed catalog for $TAG"
-            git -C "$branch_dir" push origin HEAD:refs/heads/catalog
-          fi
+      - name: Verify and publish the signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: python scripts/publish_signed_release.py --tag "$TAG" --candidate "$CANDIDATE"
