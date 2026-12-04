@@ -170,6 +170,15 @@ def publish_index(assets, output, key, name=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", help="Create a static or WSGI starter in a new or empty directory")
+    init.add_argument("project", type=Path)
+    init.add_argument("--template", choices=("static", "wsgi"), default="static")
+    init.add_argument("--id", required=True, help="Stable plugin ID")
+    init.add_argument("--name", help="Display name (defaults to the plugin ID)")
+    init.add_argument("--plugin-id", type=int, required=True, help="Numeric firmware ID unused on your NAS")
+    init.add_argument("--port", type=int, required=True, help="Plugin port unused on your NAS")
+    init.add_argument("--source", required=True, help="HTTPS URL of the project source")
+    init.add_argument("--author", required=True)
     check = commands.add_parser("check", help="Validate plugin.json and project inputs")
     build = commands.add_parser("pack", help="Build a .mihub package")
     dev = commands.add_parser("dev", help="Preview the UI and backend on 127.0.0.1")
@@ -193,7 +202,11 @@ def main():
     release.add_argument("--key", required=True, type=Path)
     args = parser.parse_args()
     try:
-        if args.command == "check":
+        if args.command == "init":
+            from .scaffold import init_project
+            init_project(args)
+            print(f"Created {args.template} project at {args.project}")
+        elif args.command == "check":
             m = project_manifest(args.project)
             print(m["id"], m["version"])
         elif args.command == "dev":

@@ -45,6 +45,8 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS
 
 已有联合 Release 的签名附件仍可通过原标签下载。独立发布后，市场按在线清单中每项记录的标签获取插件。
 
+准备 Hub `1.3.2` 时，先发布 `pcbackup`，从公开签名清单核对 `pcbackup` 条目为 `1.7.1-hub.9` 且对应的 `.mihub` 可下载，再发布 `hub`。这样 Hub 安装包内的清单也包含新的 PC 备份版本。发行流程会在 Hub Release 中附上同一源码提交的[本版升级说明](releases/v1.3.2.md)。
+
 在 GitHub 的 **Actions → Release → Run workflow** 选择 `main`，用 `target` 选择 `hub`、一个插件 ID 或 `windows-companion`。默认演练会用临时密钥构建并校验所选目标，签名产物可从该次运行下载。正式发布时勾选 `publish`，受保护的 `release` 环境提供 `XMHUB_RELEASE_SIGNING_KEY`，工作流公开附件后会匿名回读。Windows 伴侣使用 `companion-v<版本>` 标签，提供便携 ZIP、签名与更新清单等七项附件，Latest 继续指向 Hub。[Actions 发版工作流](../.github/workflows/release.yml)
 
 在本地签名机上发布 Hub 或插件时，使用 Git 和已登录的 GitHub CLI。维护者需要能够推送标签和清单候选分支、上传草稿附件以及触发 Actions。构建环境见上文。将 `XMHUB_SIGNING_KEY` 设为仓库外的正式 P-256 私钥路径，或在命令末尾传入 `--signing-key <路径>`。默认分支上的工作流使用仓库内固定的发行公钥验签。
@@ -59,7 +61,7 @@ python -X utf8 scripts/publish_release.py plugin nvr
 
 两条命令默认构建当前 `HEAD` 的已提交内容，也可用 `--ref <提交>` 指定发行源码。脚本从源码生成标签，上传签名草稿并跟踪对应的 Actions 运行。中断后可以对同一提交重跑。已公开的附件按原始内容复用，修订已发版本应提升版本号。
 
-- **Hub** 使用 `vX.Y.Z` 标签，发布后标记为 **Latest**。三个附件分别为 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包带入当时已签名的市场清单和图标。如果仓库尚无 `catalog` 分支，安装包使用已签名的空清单，首个插件发布成功后即可在线获取。
+- **Hub** 使用 `vX.Y.Z` 标签，发布后标记为 **Latest**。NAS 安装所用附件为 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包带入当时已签名的市场清单和图标。如果仓库尚无 `catalog` 分支，安装包使用已签名的空清单，首个插件发布成功后即可在线获取。包含开发工具的版本还提供同标签的 SDK、元数据及其签名。[SDK 下载与验签](EXTENSION_DEVELOPMENT.md#获取-sdk)
 - **插件** 使用 `plugin-<id>-v<version>` 标签，每个 Release 只提供该插件的已签名 `.mihub`。插件保留自己的稳定或预发行状态，Latest 留给 Hub。Actions 验签并确认附件可匿名下载后，才将该插件的清单条目与图标更新至 `catalog` 分支。NAS 从 [raw 插件清单](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog/catalog.json) 获取版本和下载位置。
 - **并行发布**时，Actions 只接受基于当前清单的更新。如果另一款插件先发布，本地命令会读取最新清单、合入自己的条目并重新签名。请让命令运行至结束，或在签名机上用同一命令续跑。[发布工作流](../.github/workflows/publish-catalog.yml)
 
