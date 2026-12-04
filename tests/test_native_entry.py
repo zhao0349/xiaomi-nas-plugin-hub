@@ -196,6 +196,7 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(json.loads((base / "native-access.json").read_text(encoding="utf-8")), {"user_id": "u10001", "allowed_users": ["u10001"]})
             self.assertEqual(json.loads((base / "native-projections.json").read_text(encoding="utf-8")), {})
             self.assertGreaterEqual(len((base / "gateway-proxy-token").read_text(encoding="utf-8").strip()), 32)
+            self.assertFalse((base / "admin-token").exists())
             nginx_conf = (root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").read_text(encoding="utf-8")
             self.assertIn("location = /cgi-bin/luci/plugincenter/plugin_control", nginx_conf)
             self.assertIn("xmhubdockerctl", nginx_conf)
@@ -234,11 +235,13 @@ class NativeEntryTest(unittest.TestCase):
             tls_dir.mkdir(parents=True)
             tls_cert = tls_dir / "lan-cert.pem"
             tls_cert.write_text("CERT", encoding="utf-8")
+            legacy_token = hub_base / "admin-token"
+            legacy_token.write_text("obsolete-lan-credential", encoding="utf-8")
             trust_anchor = hub_base / "trusted-repository-public.pem"
             trust_anchor.write_text("TRUSTED-PEM", encoding="utf-8")
             signing_key_file = hub_base / "session-signing.key"
             signing_key_file.write_bytes(b"k" * 32)
-            sec_names = ("developer-mode.json", "lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json")
+            sec_names = ("developer-mode.json", "lan-auth.json", "revoked-sessions.json", "trusted-login-sources.json", "risk-freeze.json")
             for name in sec_names:
                 (sec_dir / name).write_text("{}", encoding="utf-8")
 
@@ -254,6 +257,7 @@ class NativeEntryTest(unittest.TestCase):
                 for name in sec_names:
                     self.assertTrue((sec_dir / name).is_file())
                 self.assertTrue(signing_key_file.is_file())
+                self.assertFalse(legacy_token.exists())
                 with self.assertRaises(SystemExit) as cm:
                     with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--clean-security"]):
                         native_entry_main()

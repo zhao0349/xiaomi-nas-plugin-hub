@@ -185,7 +185,7 @@ python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 | `dockerctl` | 持久状态位于 `/data/backup/plugins/dockerctl/state/`，Compose 编排位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin/`。默认卸载保留 `state/`、`compose/` 与 `bin/`。`--clean-config` 删除 `state/`，`--clean-all` 连同删除 `compose/` 与 `bin/`。各档均保留用户的 Docker 容器、镜像、卷、网络及数据池文件。 |
 | `pcbackup` | 任务定义与增量断点固定位于 `/data/backup/plugins/pcbackup/state/`，升级、回退与默认卸载全保留。 |
 | `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
-| `nvr` | 配置、私密凭据、受管引擎配置与 SQLite 索引位于 `/data/backup/plugins/nvr/state/`，默认卸载保留；数据池录像库及导出文件在任何卸载或清理档位下均保留。 |
+| `nvr` | 配置、私密凭据、受管引擎配置与 SQLite 索引位于 `/data/backup/plugins/nvr/state/`，默认卸载保留；数据池录像库及导出文件在任何卸载或清理档位下均保留。**需要在重装后继续使用原录像库和时间轴，请选择默认卸载**；清除配置后将删除索引和已登记录像库记录（重装无法直接复用非空旧目录），已有原片仍可通过文件管理器或 SMB 读取。 |
 | `webdav` / `115sync` / `aliyundrivesync` | 配置与任务状态位于各自持久化根目录（`/data/backup/plugins/<id>/state/` 等），卸载默认保留；重启后由开机恢复任务自动补齐 `/home/<user>/plugin/` 下的界面映射。 |
 
 ### 两档受控清理契约（`hub/installer.py` / CLI / Web 弹窗）

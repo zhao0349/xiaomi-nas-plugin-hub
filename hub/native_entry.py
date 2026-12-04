@@ -34,6 +34,7 @@ HUB_CLEAN_SECURITY_FILES = (
     'lan-auth.json',
     'revoked-sessions.json',
     'trusted-login-sources.json',
+    'risk-freeze.json',
 )
 HUB_SESSION_SIGNING_KEY_FILE = 'session-signing.key'
 SOCKET = '/run/xiaomi-plugin-hub/http.sock'
@@ -1193,7 +1194,7 @@ def main() -> None:
     parser.add_argument(
         '--clean-security',
         action='store_true',
-        help='With --withdraw, remove Hub auth/revocation/rate-limit state files and session-signing.key while keeping tls/',
+        help='With --withdraw, remove Hub auth/revocation/legacy risk files and session-signing.key while keeping tls/',
     )
     parser.add_argument(
         '--remove-trust-anchor',
@@ -1291,6 +1292,7 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
         '/data/plugin/www/icon/pluginhub.svg',
         '/data/plugin/www/icon/pluginhub.icon',
         str(BASE / 'native-access.json'),
+        str(BASE / 'admin-token'),
         str(BASE / 'native-entry.json'),
         str(BASE / 'native-projections.json'),
     ]

@@ -254,6 +254,9 @@ class HubDeployTest(unittest.TestCase):
                 self.assertEqual(missing_password.exception.code, "LAN_PASSWORD_REQUIRED")
                 hub_base = root / deploy_mod.HUB_BASE_POSIX.lstrip("/")
                 self.assertFalse((hub_base / "current").exists())
+                legacy_credential = hub_base / "admin-token"
+                hub_base.mkdir(parents=True, exist_ok=True)
+                legacy_credential.write_text("retired-bootstrap-secret", encoding="ascii")
                 res1 = deploy_mod.deploy_install(
                     user_id="u10001",
                     catalog_dir=self._cat_v1,
@@ -266,8 +269,10 @@ class HubDeployTest(unittest.TestCase):
                 self.assertEqual(res1["trustAnchor"]["action"], "pinned")
                 self.assertFalse(res1["executeSystem"])
                 auth_file = hub_base / "security/lan-auth.json"
+                self.assertFalse(legacy_credential.exists())
                 auth = LanAuthManager(auth_file)
                 self.assertTrue(auth.authenticate_login(password)[0])
+                self.assertFalse(auth.authenticate_login("retired-bootstrap-secret")[0])
                 original_auth = auth_file.read_bytes()
 
                 # Subsequent install reuses pinned anchor automatically & is idempotent

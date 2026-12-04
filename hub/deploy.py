@@ -910,6 +910,8 @@ def _execute_hub_deploy(
                 _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
                 _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
                 _probe_hub_health(resolved_root)
+            # A rollback to the old runtime can still need its credential until this point.
+            (hub_base / "admin-token").unlink(missing_ok=True)
             succeeded = True
         except Exception as exc:
             if backup_ready:
