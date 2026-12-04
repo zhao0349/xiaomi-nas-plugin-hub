@@ -56,7 +56,7 @@
       "goToolchain": "go1.26.2",
       "distribution": "Patched Linux ARM64 lite build from scripts/stage_songloft.py",
       "patch": "adapters/songloft/patches/lan-media-only.patch",
-      "sha256": "8f035f1763d6c5d8264e29ed259dcc97da7b5b90c51e4026c343483692032659",
+      "sha256": "3adce39a5e6e1bab92f207e2fd9dcab563c8531b8788e3b8f2cec19177191c0a",
       "license": "Apache-2.0",
       "notices": "adapters/songloft/licenses"
     },

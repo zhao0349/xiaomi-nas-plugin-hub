@@ -29,8 +29,8 @@ function FolderPicker({ onSelect, close }: { onSelect: (path: string) => void; c
   </HyperGlassModal>;
 }
 
-export function SongloftSettings({ state, revision, refresh, openMusic }: {
-  state: EngineState; revision: number; refresh: () => void; openMusic: () => void;
+export function SongloftSettings({ state, local, revision, refresh, openMusic }: {
+  state: EngineState; local: boolean; revision: number; refresh: () => void; openMusic: () => void;
 }) {
   const [libraryPath, setLibraryPath] = useState(state.libraryPath || '');
   const suggestedAddress = state.serverUrl || state.suggestedUrls?.[0] || '';
@@ -61,10 +61,11 @@ export function SongloftSettings({ state, revision, refresh, openMusic }: {
       {state.engineError && <p role="alert" className="hg-modal-danger-box">{state.engineError}</p>}
     </section>
     <section className="sl-card">
-      <h2>曲库与播放地址</h2>
+      <h2>{local ? '曲库目录' : '曲库与播放地址'}</h2>
       <form className="sl-form" onSubmit={e => {
         e.preventDefault();
-        change('settings', { libraryPath, serverUrl: serverUrl.trim() }, '已保存设置。');
+        if (local) change('local/settings', { libraryPath }, '已保存曲库。');
+        else change('settings', { libraryPath, serverUrl: serverUrl.trim() }, '已保存设置。');
       }}>
         <label className="sl-field" htmlFor="songloft-folder">曲库目录</label>
         <div className="sl-row">
@@ -72,14 +73,14 @@ export function SongloftSettings({ state, revision, refresh, openMusic }: {
             placeholder="选择存放歌曲的文件夹" onChange={e => setLibraryPath(e.target.value)} />
           <button type="button" id="songloft-browse" className="hg-btn" onClick={() => setBrowsing(true)}>浏览</button>
         </div>
-        <label className="sl-field" htmlFor="songloft-address">音箱可访问的 NAS 地址</label>
+        {!local && <><label className="sl-field" htmlFor="songloft-address">音箱可访问的 NAS 地址</label>
         <input id="songloft-address" className="hg-input" type="url" required autoCapitalize="none" spellCheck={false}
           value={serverUrl} list="songloft-addresses" onChange={e => setServerUrl(e.target.value)}
           placeholder="http://192.168.1.20:18126" />
         <datalist id="songloft-addresses">{state.suggestedUrls?.map(url => <option key={url} value={url} />)}</datalist>
-        <p>请选择与音箱在同一局域网的 NAS 地址。播放指令经过小米云，音箱通过此地址从 NAS 读取歌曲。</p>
+        <p>请选择与音箱在同一局域网的 NAS 地址。播放指令经过小米云，音箱通过此地址从 NAS 读取歌曲。</p></>}
         <div className="sl-row">
-          <button type="submit" className="hg-btn hg-btn-primary" disabled={busy || !state.running || !libraryPath || !serverUrl}>保存设置</button>
+          <button type="submit" className="hg-btn hg-btn-primary" disabled={busy || !state.running || !libraryPath || (!local && !serverUrl)}>保存设置</button>
           {state.running && state.libraryPath && <button type="button" className="hg-btn" disabled={busy || Boolean(scanStep)}
             onClick={() => change('scan', {}, '已提交曲库扫描。')}>重新扫描</button>}
         </div>
@@ -91,7 +92,8 @@ export function SongloftSettings({ state, revision, refresh, openMusic }: {
       {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
       {notice && !error && <p role="status">{notice}</p>}
     </section>
-    {state.running && <SongloftAccounts revision={revision} openMusic={openMusic} />}
+    {state.running && !local && <SongloftAccounts revision={revision} openMusic={openMusic} />}
+    {state.running && local && state.libraryPath && <div><button className="hg-btn hg-btn-primary" onClick={openMusic}>去点歌</button></div>}
     {browsing && <FolderPicker close={() => setBrowsing(false)} onSelect={path => { setLibraryPath(path); setBrowsing(false); }} />}
   </>;
 }

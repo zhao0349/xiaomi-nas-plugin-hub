@@ -3,16 +3,17 @@ import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { post, useAction, useRead } from './client';
 
-interface Device { id: string; accountId: string; name: string }
+interface Device { id: string; accountId?: string; name: string }
 interface Song { id: number; title: string; artist: string }
 interface Playlist { id: number; name: string; count: number }
-interface Player { state: string; song: Song | null; playlistName: string }
+interface Player { state: string; song: Song | null; playlistName: string; error?: string }
 
-const deviceKey = (device: Device) => JSON.stringify([device.accountId, device.id]);
-const savedSpeaker = 'xmhub-songloft-speaker';
+const deviceKey = (device: Device) => device.accountId ? JSON.stringify([device.accountId, device.id]) : device.id;
 const playbackLabels: Record<string, string> = { playing: '正在播放', paused: '已暂停', stopped: '已停止', idle: '待播放', buffering: '正在缓冲' };
 
-export function SongloftLibrary({ revision, openSettings }: { revision: number; openSettings: () => void }) {
+export function SongloftLibrary({ local, revision, openSettings }: { local: boolean; revision: number; openSettings: () => void }) {
+  const prefix = local ? 'local/' : '';
+  const savedSpeaker = local ? 'xmhub-songloft-local-speaker' : 'xmhub-songloft-speaker';
   const [selectedDevice, setSelectedDevice] = useState(() => {
     try { return window.localStorage.getItem(savedSpeaker) || ''; } catch { return ''; }
   });
@@ -21,23 +22,25 @@ export function SongloftLibrary({ revision, openSettings }: { revision: number; 
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
   const [changes, setChanges] = useState(0);
-  const devices = useRead<{ devices: Device[] }>('devices', revision);
-  const lists = useRead<{ playlists: Playlist[] }>('playlists', revision);
+  const [discoveries, setDiscoveries] = useState(0);
+  const devices = useRead<{ devices: Device[] }>(prefix + 'devices' + (local && discoveries ? '?refresh=1' : ''), revision + discoveries);
+  const lists = useRead<{ playlists: Playlist[] }>(prefix + 'playlists', revision);
   const available = devices.data?.devices || [];
   const device = available.find(d => deviceKey(d) === selectedDevice) || available[0];
   const playlists = lists.data?.playlists || [];
   const playlist = playlists.find(p => String(p.id) === selectedList) || playlists[0];
-  const songs = useRead<{ songs: Song[]; total: number }>(playlist ? 'songs?' + new URLSearchParams({
+  const songs = useRead<{ songs: Song[]; total: number }>(playlist ? prefix + 'songs?' + new URLSearchParams({
     playlistId: String(playlist.id), offset: String(offset), q: query,
   }) : null, revision);
-  const target = device && { accountId: device.accountId, deviceId: device.id };
-  const current = useRead<Player>(target ? 'player?' + new URLSearchParams(target) : null, revision + changes, 5500);
+  const target: Record<string, string> | undefined = device && { deviceId: device.id };
+  if (target && device.accountId) target.accountId = device.accountId;
+  const current = useRead<Player>(target ? prefix + 'player?' + new URLSearchParams(target) : null, revision + changes, 5500);
   const { busy, error, run } = useAction();
   const state = current.data?.state || '';
   const active = state === 'playing' || state === 'paused';
   const control = (command: string, body = {}) => {
     if (!target) return;
-    void run(async () => { await post('player/' + command, { ...target, ...body }); setChanges(n => n + 1); });
+    void run(async () => { await post(prefix + 'player/' + command, { ...target, ...body }); setChanges(n => n + 1); });
   };
   const play = (songId?: number) => { if (playlist) control('play', { playlistId: playlist.id, songId }); };
 
@@ -46,13 +49,17 @@ export function SongloftLibrary({ revision, openSettings }: { revision: number; 
       <div className="sl-heading"><h2>音箱播放</h2>
         {device && <span className="sl-badge">{playbackLabels[state] || state || '正在读取状态…'}</span>}
       </div>
+      {local && <div className="sl-row"><p>NAS 通过局域网控制支持 DLNA 的音箱。</p>
+        <button className="hg-btn hg-btn-sm" disabled={!devices.data && !devices.error}
+          onClick={() => setDiscoveries(n => n + 1)}>重新查找音箱</button></div>}
       {devices.error && <p className="hg-modal-danger-box" role="alert">{devices.error}</p>}
-      {!devices.data && !devices.error && <p role="status">正在读取小爱音箱…</p>}
+      {!devices.data && !devices.error && <p role="status">{local ? '正在查找同一局域网中的 DLNA 音箱…' : '正在读取小爱音箱…'}</p>}
       {devices.data && !available.length && <div>
-        <p>未找到可用音箱。请确认已绑定音箱所属的小米账号，音箱在线后再刷新。</p>
-        <button className="hg-btn" onClick={openSettings}>打开账号设置</button>
+        {local ? <p>没有发现 DLNA 音箱。请确认音箱与 NAS 在同一局域网，并在小爱音箱 App 的设置里开启「DLNA 音乐播放」后重新查找。此选项取决于音箱型号和固件。</p>
+          : <><p>未找到可用音箱。请确认已绑定音箱所属的小米账号，音箱在线后再刷新。</p>
+            <button className="hg-btn" onClick={openSettings}>打开账号设置</button></>}
       </div>}
-      {available.length > 0 && <AdaptivePicker variant="dual-line" label="播放到" sheetTitle="选择小爱音箱"
+      {available.length > 0 && <AdaptivePicker variant="dual-line" label="播放到" sheetTitle={local ? '选择 DLNA 音箱' : '选择小爱音箱'}
         value={deviceKey(device)} disabled={busy} options={available.map(d => ({ value: deviceKey(d), label: d.name }))}
         onChange={value => { setSelectedDevice(value); try { window.localStorage.setItem(savedSpeaker, value); } catch { /* Optional host storage. */ } }} />}
       {device && <div className="sl-now">
@@ -67,7 +74,7 @@ export function SongloftLibrary({ revision, openSettings }: { revision: number; 
           <HyperGlassIcon name={state === 'paused' ? 'play' : 'pause'} size={16} />{state === 'paused' ? '继续播放' : '暂停'}</button>
         <button className="hg-btn" disabled={busy || !active} onClick={() => control('next')}>下一首</button>
       </div>}
-      {(error || current.error) && <p className="hg-modal-danger-box" role="alert">{error || current.error}</p>}
+      {(error || current.error || current.data?.error) && <p className="hg-modal-danger-box" role="alert">{error || current.error || current.data?.error}</p>}
     </section>
     <section className="sl-card">
       <div className="sl-heading"><h2>我的曲库</h2>
