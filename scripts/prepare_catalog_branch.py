@@ -17,7 +17,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from hub.manifest import (
     CATEGORY_LABELS, MAX_PACKAGE_BYTES, catalog_document, compare_semver, load_verified_catalog, validate_manifest,
 )
-from hub.signing import SignatureError, sha256_digest, sign_detached, verify_detached
+from hub.signing import SignatureError, public_key_der_sha256, sha256_digest, sign_detached, validated_bundle_entries, verify_detached
 
 
 def package_entry(manifest: dict, *, tag: str, asset_size: int, bundle_sha256: str,
@@ -40,33 +40,48 @@ def package_entry(manifest: dict, *, tag: str, asset_size: int, bundle_sha256: s
             "sortid": frontend.get("sortid", manifest["pluginId"]), "urls": frontend.get("url", []),
         },
         **({"firstPartySocketBridge": manifest["firstPartySocketBridge"]} if "firstPartySocketBridge" in manifest else {}),
+        **({"entry": manifest["entry"], "extension": manifest["extension"]} if "entry" in manifest else {}),
     }
 
 
-def entry_from_asset(asset: Path, tag: str, public_key: Path, channel: str) -> tuple[dict, bytes]:
+def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: str | None,
+                     *, external: bool = False) -> tuple[dict, bytes]:
     """Recover a signed plugin's catalog entry and icon from its stored Release attachment."""
     size = asset.stat().st_size
     if not 0 < size <= MAX_PACKAGE_BYTES:
         raise ValueError("Invalid Release attachment size")
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(asset) as envelope:
-        if sorted(envelope.namelist()) != ["package.sig", "package.zip"]:
+        expected = ["package.sig", "package.zip"]
+        if external and "signer.pem" in envelope.namelist():
+            expected.append("signer.pem")
+        if sorted(envelope.namelist()) != expected:
             raise ValueError("Unexpected .mihub contents")
         bundle = Path(tmp) / "package.zip"
         signature = Path(tmp) / "package.sig"
-        for path, limit in ((bundle, MAX_PACKAGE_BYTES), (signature, 16384)):
+        members = [(bundle, MAX_PACKAGE_BYTES), (signature, 16384)]
+        signer = Path(tmp) / "signer.pem"
+        if "signer.pem" in expected:
+            members.append((signer, 16384))
+        for path, limit in members:
             member = envelope.getinfo(path.name)
             if not 0 < member.file_size <= limit:
                 raise ValueError(f"Invalid {path.name} size in .mihub")
             with envelope.open(member) as source, path.open("wb") as target:
                 shutil.copyfileobj(source, target)
+        if signer.exists() and public_key_der_sha256(signer) != public_key_der_sha256(public_key):
+            raise ValueError("Package signer differs from source public key")
         verify_detached(bundle, signature, public_key)
         with zipfile.ZipFile(bundle) as archive:
+            if external:
+                validated_bundle_entries(archive)
             manifest = validate_manifest(json.loads(archive.read("manifest.json")))
             icon = archive.read("icon")
-        if tag != f"plugin-{manifest['id']}-v{manifest['version']}":
+        expected_tag = f"plugin-{manifest['id']}-v{manifest['version']}"
+        if tag is not None and tag != expected_tag:
             raise ValueError("Release tag differs from the signed plugin identity")
-        entry = package_entry(manifest, tag=tag, asset_size=size, bundle_sha256=sha256_digest(bundle),
-                              icon_sha256=hashlib.sha256(icon).hexdigest(), channel=channel)
+        entry = package_entry(manifest, tag=expected_tag, asset_size=size, bundle_sha256=sha256_digest(bundle),
+                              icon_sha256=hashlib.sha256(icon).hexdigest(),
+                              channel=channel or ("candidate" if "-" in manifest["version"] else "stable"))
         if asset.name != entry["assetName"]:
             raise ValueError("Release attachment name differs from the signed plugin identity")
         return entry, icon
