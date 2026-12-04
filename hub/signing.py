@@ -107,12 +107,12 @@ def ensure_signing_key(private_key: Path, public_key: Path, create: bool = False
 
 
 def require_p256_public_key(public_key: Path) -> None:
-    parameters = subprocess.check_output(
+    result = subprocess.run(
         [find_openssl(), "ec", "-pubin", "-in", str(public_key), "-text", "-noout"],
-        stderr=subprocess.PIPE,
+        capture_output=True, check=False,
     )
-    if b"ASN1 OID: prime256v1" not in parameters.splitlines():
-        raise SignatureError("Release signing requires an ECDSA P-256 key")
+    if result.returncode != 0 or b"ASN1 OID: prime256v1" not in result.stdout.splitlines():
+        raise SignatureError("Signing requires an ECDSA P-256 public key")
 
 
 def sign_detached(payload: Path, private_key: Path, signature: Path) -> None:
@@ -127,15 +127,6 @@ def sign_detached(payload: Path, private_key: Path, signature: Path) -> None:
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "openssl sign failed").strip()
         raise SignatureError(f"Cannot sign {payload.name}: {detail}")
-
-
-def require_p256_public_key(public_key: Path) -> None:
-    result = subprocess.run(
-        [find_openssl(), "ec", "-pubin", "-in", str(public_key), "-text", "-noout"],
-        capture_output=True, check=False,
-    )
-    if result.returncode != 0 or b"ASN1 OID: prime256v1" not in result.stdout.splitlines():
-        raise SignatureError("Plugin signing requires an ECDSA P-256 public key")
 
 
 def verify_detached(payload: Path, signature: Path, public_key: Path) -> None:
