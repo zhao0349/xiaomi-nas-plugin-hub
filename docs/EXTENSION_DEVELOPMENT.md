@@ -27,10 +27,10 @@ Hub 1.3.2 起可根据已安装插件的描述注册市场入口、原生固定�
 
 ## 获取 SDK
 
-**正式下载。** [Hub v1.3.2 发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.3.2) 提供已签名的 SDK 元数据和工具。将[该版本的下载脚本](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/v1.3.2/scripts/download_plugin_sdk.py)保存为 `download_plugin_sdk.py`，在开发目录执行以下命令。
+**正式下载。** [Hub v1.3.3 发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.3.3) 提供已签名的 SDK 元数据和工具。将[该版本的下载脚本](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/v1.3.3/scripts/download_plugin_sdk.py)保存为 `download_plugin_sdk.py`，在开发目录执行以下命令。
 
 ```sh
-python download_plugin_sdk.py 1.3.2 --output xmhub-plugin.pyz
+python download_plugin_sdk.py 1.3.3 --output xmhub-plugin.pyz
 ```
 
 发行流程从标签对应提交的 Git 对象读取 SDK 源码和模板，将两者打入工具。下载脚本从固定地址取得项目发行公钥，核对公钥指纹、元数据签名、文件名、版本和 SHA-256 后才写入指定位置，并显示来源提交和最低 Hub 版本。首次信任来自取得下载脚本的渠道。手动核验时，使用同一 Release 的 SDK、JSON 和分离签名，配合已核对指纹的 `repository-public.pem`。JSON 字段 `sourceCommit`、`minHubVersion` 和 `sha256` 分别记录来源提交、最低 Hub 版本和工具摘要。[发行公钥下载与指纹核对](INSTALL.md#1-下载并核对签名)
