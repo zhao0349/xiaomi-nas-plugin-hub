@@ -41,7 +41,7 @@ class HubUpdateError(SecurityBoundaryError):
 class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlsplit(newurl)
-        gitee = {"gitee.com", "foruda.gitee.com"}
+        gitee = {"gitee.com", "raw.giteeusercontent.com", "foruda.gitee.com"}
         allowed = gitee if urlsplit(req.full_url).netloc in gitee else {
             "github.com", "api.github.com", "raw.githubusercontent.com", "release-assets.githubusercontent.com",
             "objects.githubusercontent.com", "github-releases.githubusercontent.com",
