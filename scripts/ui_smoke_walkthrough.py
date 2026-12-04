@@ -953,11 +953,30 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             # Verify pin icon placement below plugin icon and toast-only feedback (no top dismissible card)
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-projection-toggle-dockerctl")
             wait_u("Boolean(document.querySelector('[data-testid=\"hg-pinned-badge-dockerctl\"]'))", 6.0)
-            pinned_ok = bool(cdp.eval_js("""(()=>{const card=document.querySelector('.hg-plugin-card[data-plugin-id="dockerctl"]');const iconWrap=card?.querySelector('.hg-plugin-icon-col .hg-plugin-icon-wrap');const badge=card?.querySelector('[data-testid="hg-pinned-badge-dockerctl"]');const toast=document.getElementById('toastBanner');if(!card||!iconWrap||!badge||!toast)return false;const ir=iconWrap.getBoundingClientRect(),br=badge.getBoundingClientRect();const centered=Math.abs((br.left+br.width/2)-(ir.left+ir.width/2))<=1.5 && br.top>=ir.bottom-1;const hasSvg=Boolean(badge.querySelector('svg'));const noTopCard=!document.querySelector('[data-testid="hub-operation-card-dockerctl"]') && !document.querySelector('[data-testid="hub-operations-strip"]');const toastOk=!toast.hidden && (toast.textContent||'').includes('已固定');return centered && hasSvg && noTopCard && toastOk && !(card.textContent||'').includes('原生入口已固定');})()"""))
+            pinned_ok = bool(cdp.eval_js("""(() => {
+                const card = document.querySelector('.hg-plugin-card[data-plugin-id="dockerctl"]');
+                const icon = card?.querySelector('.hg-plugin-icon-wrap')?.getBoundingClientRect();
+                const pin = card?.querySelector('[data-testid="hg-pinned-badge-dockerctl"]');
+                const shield = card?.querySelector('.hg-signature-badge');
+                const toast = document.getElementById('toastBanner');
+                if (!icon || !pin?.querySelector('svg') || !shield?.querySelector('svg') || !toast) return false;
+                const p = pin.getBoundingClientRect(), s = shield.getBoundingClientRect();
+                const centered = Math.abs((s.left + p.right) / 2 - (icon.left + icon.right) / 2) <= 1.5;
+                const sameRow = Math.abs(p.top - s.top) <= 1.5 && s.right <= p.left;
+                const belowIcon = Math.min(p.top, s.top) >= icon.bottom - 1;
+                const noTopCard = !document.querySelector('[data-testid="hub-operation-card-dockerctl"], [data-testid="hub-operations-strip"]');
+                const toastOk = !toast.hidden && toast.textContent.includes('已固定');
+                return centered && sameRow && belowIcon && noTopCard && toastOk && !card.textContent.includes('原生入口已固定');
+            })()"""))
             snap("08b_desktop_chromium_hub_pinned_light", "desktop_chromium")
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-projection-toggle-dockerctl")
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-pinned-badge-dockerctl\"]'))", 6.0)
-            unpinned_ok = bool(cdp.eval_js("""(()=>{const toast=document.getElementById('toastBanner');const noTopCard=!document.querySelector('[data-testid="hub-operation-card-dockerctl"]') && !document.querySelector('[data-testid="hub-operations-strip"]');return Boolean(toast && !toast.hidden && (toast.textContent||'').includes('已取消') && noTopCard);})()"""))
+            unpinned_ok = bool(cdp.eval_js("""(() => {
+                const shield = document.querySelector('[data-plugin-id="dockerctl"] .hg-signature-badge svg');
+                const toast = document.getElementById('toastBanner');
+                const noTopCard = !document.querySelector('[data-testid="hub-operation-card-dockerctl"], [data-testid="hub-operations-strip"]');
+                return Boolean(shield && toast && !toast.hidden && toast.textContent.includes('已取消') && noTopCard);
+            })()"""))
             pinned_indicator_toast_ok = bool(pinned_ok and unpinned_ok)
 
             nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
