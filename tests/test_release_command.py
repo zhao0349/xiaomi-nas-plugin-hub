@@ -1,6 +1,8 @@
 """Run the maintainer command and its Actions consumer with an isolated Git remote."""
 
+import argparse
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,8 +13,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hub.signing import ensure_signing_key, sign_detached
-from scripts import publish_release as cli, publish_signed_release as workflow
+from hub.signing import ensure_signing_key, sha256_digest, sign_detached
+from scripts import actions_release, publish_release as cli, publish_signed_release as workflow
 from tests._helpers import REPO_ROOT
 
 
@@ -56,7 +58,7 @@ class ReleaseCommandTest(unittest.TestCase):
             work = Path(tmp)
             source, remote = work / "src", work / "remote.git"
             source.mkdir()
-            for directory in ("scripts", "hub", "adapters/devicemanager", "adapters/dockerctl",
+            for directory in ("scripts", "hub", "adapters/devicemanager", "adapters/dockerctl", "adapters/pcbackup",
                               "adapters/hub-store", "adapters/hub-restore"):
                 shutil.copytree(REPO_ROOT / directory, source / directory,
                                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -89,6 +91,8 @@ class ReleaseCommandTest(unittest.TestCase):
                     self.assertEqual(cli.main(), 0)
 
             def public_url(url, **_):
+                if url.startswith("https://api.github.com/"):
+                    return io.BytesIO(b'{"tag_name":"v1.1.0"}')
                 tag, name = url.rsplit("/", 2)[1:]
                 self.assertFalse(releases[tag]["isDraft"])
                 return (work / tag / name).open("rb")
@@ -113,7 +117,8 @@ class ReleaseCommandTest(unittest.TestCase):
                             if isinstance(arg, Path):
                                 shutil.copyfile(arg, files / arg.name)
                         releases[tag] = {"tagName": tag, "targetCommitish": argv[argv.index("--target") + 1],
-                                         "isDraft": True, "assets": [{"name": p.name, "state": "uploaded"}
+                                         "isDraft": True, "assets": [{"name": p.name, "state": "uploaded",
+                                                                      "digest": "sha256:" + sha256_digest(p)}
                                                                     for p in files.iterdir()]}
                     elif verb == "view":
                         if tag in releases:
@@ -189,3 +194,18 @@ class ReleaseCommandTest(unittest.TestCase):
                 self.assertFalse(releases[hub_tag]["isDraft"])
                 self.assertEqual(git(remote, "rev-parse", "refs/heads/catalog"), current)
                 self.assertEqual(builds, ["scripts/build_catalog.py"] * 2 + ["scripts/build_bootstrap.py"])
+                # The protected Actions signer stages only public files for a separate publishing job.
+                with patch.object(actions_release, "ROOT", source), patch.object(actions_release, "OFFICIAL", public):
+                    commit = git(source, "rev-parse", "HEAD")
+                    for attempt in (1, 2):
+                        staged = work / f"signed-{attempt}"
+                        args = argparse.Namespace(target="pcbackup", output=staged, signing_key=private,
+                                                  rehearsal=False, rclone_bin=None, mibee_nvr_bin=None)
+                        with tempfile.TemporaryDirectory(dir=work) as sign, tempfile.TemporaryDirectory(dir=work) as post:
+                            actions_release.assemble(args, commit, Path(sign))
+                            actions_release.publish("pcbackup", commit, staged, Path(post))
+                        if attempt == 1:
+                            published = git(remote, "rev-parse", "refs/heads/catalog")
+                    self.assertEqual(git(remote, "rev-parse", "refs/heads/catalog"), published)
+                    catalog = json.loads(git(remote, "show", "refs/heads/catalog:catalog.json"))
+                    self.assertEqual([p["id"] for p in catalog["packages"]], ["dockerctl", "devicemanager", "pcbackup"])

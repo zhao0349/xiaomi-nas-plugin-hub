@@ -41,7 +41,9 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS
 
 ### 维护者发布 Hub 或单个插件
 
-将发布工作流合入默认分支后，在签名机上使用 Git 和已登录的 GitHub CLI。维护者需要能够推送标签和清单候选分支、上传草稿附件以及触发 Actions。构建环境见上文。将 `XMHUB_SIGNING_KEY` 设为仓库外的正式 P-256 私钥路径，或在命令末尾传入 `--signing-key <路径>`。Actions 使用仓库内固定的发行公钥验签。
+在 GitHub 的 **Actions → Release → Run workflow** 选择 `main`，用 `target` 选择 `hub`、一个插件 ID 或 `windows-companion`。默认演练会用临时密钥构建并校验所选目标，签名产物可从该次运行下载。正式发布时勾选 `publish`，受保护的 `release` 环境提供 `XMHUB_RELEASE_SIGNING_KEY`，工作流公开附件后会匿名回读。Windows 伴侣使用 `companion-v<版本>` 标签，提供便携 ZIP、签名与更新清单等七项附件，Latest 继续指向 Hub。[Actions 发版工作流](../.github/workflows/release.yml)
+
+在本地签名机上发布 Hub 或插件时，使用 Git 和已登录的 GitHub CLI。维护者需要能够推送标签和清单候选分支、上传草稿附件以及触发 Actions。构建环境见上文。将 `XMHUB_SIGNING_KEY` 设为仓库外的正式 P-256 私钥路径，或在命令末尾传入 `--signing-key <路径>`。默认分支上的工作流使用仓库内固定的发行公钥验签。
 
 ```powershell
 # 发布 hub/VERSION 中的稳定版

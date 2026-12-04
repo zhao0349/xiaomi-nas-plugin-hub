@@ -106,6 +106,8 @@ class PublishWorkflowTest(unittest.TestCase):
                 return ""
 
             def public_asset(url, **kwargs):
+                if url.startswith("https://api.github.com/"):
+                    return io.BytesIO(b'{"tag_name":"v1.1.0"}')
                 tag, name = url.rsplit("/", 2)[1:]
                 self.assertFalse(drafts[tag]["draft"])
                 return next(p for p in drafts[tag]["files"] if p.name == name).open("rb")

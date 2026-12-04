@@ -88,6 +88,18 @@ def verify_bootstrap(directory: Path, version: str, fingerprint: str) -> None:
                 raise ValueError(f"Unexpected {name} in signed bootstrap")
 
 
+def check_latest_hub(repo: str, version: str) -> None:
+    try:
+        with urllib.request.urlopen(f"https://api.github.com/repos/{repo}/releases/latest", timeout=30) as response:
+            latest = json.load(response)["tag_name"]
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return
+        raise
+    if parse_version(version) <= parse_version(latest.removeprefix("v")):
+        raise ValueError(f"Hub v{version} must be newer than the current Latest release {latest}")
+
+
 def confirm_public_assets(repo: str, tag: str, assets: Path) -> None:
     """The raw index must only advertise bytes available to an unauthenticated NAS."""
     for path in sorted(assets.iterdir()):
@@ -171,6 +183,8 @@ def publish(tag: str, sha: str, repo: str, key: Path, work: Path) -> None:
         verify_bootstrap(directory, version, public_key_der_sha256(key))
         advance = False
     if info["isDraft"]:
+        if not plugin:
+            check_latest_hub(repo, version)
         command("gh", "release", "edit", tag, "--repo", repo, "--verify-tag", "--draft=false",
                 "--latest=false" if plugin else "--latest=true",
                 "--prerelease=true" if prerelease else "--prerelease=false")

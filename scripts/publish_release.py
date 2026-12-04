@@ -120,10 +120,26 @@ def dispatch(tag: str, candidate: str, default_branch: str) -> bool:
     return False
 
 
+def push_candidate(base: Path, snapshot: Path, tag: str, already_public: bool) -> str | None:
+    candidate_ref = "refs/heads/catalog-candidates/" + tag
+    shutil.copytree(snapshot, base, dirs_exist_ok=True)
+    git(base, "add", "--", "catalog.json", "catalog.json.sig", "icons")
+    changed = bool(git(base, "diff", "--cached", "--name-only"))
+    if not changed and already_public:
+        return None
+    if changed:
+        git(base, "-c", "user.name=Plugin Hub Releases", "-c", "user.email=release@users.noreply.github.com",
+            "commit", "--quiet", "-m", f"Publish {tag}")
+    candidate = git(base, "rev-parse", "HEAD")
+    previous_candidate = remote_head(base, candidate_ref)
+    git(base, "push", f"--force-with-lease={candidate_ref}:{previous_candidate}",
+        "origin", f"{candidate}:{candidate_ref}")
+    return candidate
+
+
 def publish_plugin_index(origin: str, asset: Path, entry: dict, public_key: Path, signing_key: Path,
                          default_branch: str, *, already_public: bool) -> None:
     tag = entry["releaseTag"]
-    candidate_ref = "refs/heads/catalog-candidates/" + tag
     while True:
         with tempfile.TemporaryDirectory(prefix="xmhub-catalog-") as tmp:
             work = Path(tmp)
@@ -132,18 +148,9 @@ def publish_plugin_index(origin: str, asset: Path, entry: dict, public_key: Path
             snapshot = work / "signed"
             make_candidate(current=base if parent else None, entry=entry, asset=asset, tag=tag,
                            public_key=public_key, signing_key=signing_key, output=snapshot)
-            shutil.copytree(snapshot, base, dirs_exist_ok=True)
-            git(base, "add", "--", "catalog.json", "catalog.json.sig", "icons")
-            changed = bool(git(base, "diff", "--cached", "--name-only"))
-            if not changed and already_public:
+            candidate = push_candidate(base, snapshot, tag, already_public)
+            if candidate is None:
                 return
-            if changed:
-                git(base, "-c", "user.name=Plugin Hub Releases", "-c", "user.email=release@users.noreply.github.com",
-                    "commit", "--quiet", "-m", f"Publish {tag}")
-            candidate = git(base, "rev-parse", "HEAD")
-            previous_candidate = remote_head(base, candidate_ref)
-            git(base, "push", f"--force-with-lease={candidate_ref}:{previous_candidate}",
-                "origin", f"{candidate}:{candidate_ref}")
             if dispatch(tag, candidate, default_branch):
                 return
             if remote_head(base, CATALOG_REF) == parent:
@@ -151,6 +158,37 @@ def publish_plugin_index(origin: str, asset: Path, entry: dict, public_key: Path
             print("The catalog advanced during publication. Reapplying this plugin to the new catalog.", flush=True)
             latest = existing_release(tag)
             already_public = latest is not None and not latest["isDraft"]
+
+
+def plugin_channel(source: Path, pid: str) -> str:
+    spec = json.loads((source / "adapters" / pid / "spec.json").read_bytes())
+    return spec.get("channel") or ("candidate" if "-rc" in spec["version"] else "stable")
+
+
+def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str], str, str]:
+    source_url = f"https://github.com/{REPOSITORY}/blob/{commit}"
+    if target == "hub":
+        version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
+        parse_version(version)
+        tag = "v" + version
+        names = [ARCHIVE_NAME, SIGNATURE_NAME, PUBLIC_KEY_NAME]
+        title = f"Xiaomi NAS Plugin Hub {version}"
+        notes = f"首次安装或更新市场，请下载下方的安装包、签名与公钥。[本版安装指南]({source_url}/docs/INSTALL.md)"
+    else:
+        pid = target
+        if not PLUGIN_ID_RE.fullmatch(pid):
+            raise ValueError("Invalid plugin ID")
+        spec = json.loads((source / "adapters" / pid / "spec.json").read_bytes())
+        version = spec["version"]
+        if spec["id"] != pid or not SEMVER_RE.fullmatch(version):
+            raise ValueError("Invalid plugin identity or version in the release commit")
+        tag = f"plugin-{pid}-v{version}"
+        names = [f"{pid}-{version}.mihub"]
+        title = f"{spec['name']} {version}"
+        notes = "可在社区市场中安装或更新，也可下载 .mihub 附件后在市场菜单中选择「手动安装」。"
+        if (source / "adapters" / pid / "licenses").is_dir():
+            notes += f"\n\n[随包组件许可与源码说明](https://github.com/{REPOSITORY}/tree/{commit}/adapters/{pid}/licenses)"
+    return tag, names, title, notes
 
 
 def publish(args: argparse.Namespace) -> None:
@@ -177,28 +215,8 @@ def publish(args: argparse.Namespace) -> None:
         git(source, "checkout", "--quiet", "--detach", commit)
         release_dir = work / "assets"
         release_dir.mkdir()
-        source_url = f"https://github.com/{REPOSITORY}/blob/{commit}"
-        if args.kind == "hub":
-            version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
-            parse_version(version)
-            tag = "v" + version
-            names = [ARCHIVE_NAME, SIGNATURE_NAME, PUBLIC_KEY_NAME]
-            title = f"Xiaomi NAS Plugin Hub {version}"
-            notes = f"首次安装或更新市场，请下载下方的安装包、签名与公钥。[本版安装指南]({source_url}/docs/INSTALL.md)"
-        else:
-            pid = args.plugin_id
-            if not PLUGIN_ID_RE.fullmatch(pid):
-                raise ValueError("Invalid plugin ID")
-            spec = json.loads((source / "adapters" / pid / "spec.json").read_bytes())
-            version = spec["version"]
-            if spec["id"] != pid or not SEMVER_RE.fullmatch(version):
-                raise ValueError("Invalid plugin identity or version in the release commit")
-            tag = f"plugin-{pid}-v{version}"
-            names = [f"{pid}-{version}.mihub"]
-            title = f"{spec['name']} {version}"
-            notes = "可在社区市场中安装或更新，也可下载 .mihub 附件后在市场菜单中选择「手动安装」。"
-            if (source / "adapters" / pid / "licenses").is_dir():
-                notes += f"\n\n[随包组件许可与源码说明](https://github.com/{REPOSITORY}/tree/{commit}/adapters/{pid}/licenses)"
+        pid = None if args.kind == "hub" else args.plugin_id
+        tag, names, title, notes = release_info(source, pid or "hub", commit)
         release = existing_release(tag)
         uploaded = {a["name"] for a in (release or {}).get("assets", []) if a["state"].lower() == "uploaded"}
         complete = set(names) <= uploaded
@@ -229,7 +247,7 @@ def publish(args: argparse.Namespace) -> None:
             asset = release_dir / names[0]
             if complete:
                 output("gh", "release", "download", tag, "-R", REPOSITORY, "--pattern", asset.name, "--dir", str(release_dir))
-            channel = spec.get("channel") or ("candidate" if "-rc" in version else "stable")
+            channel = plugin_channel(source, pid)
             entry, _ = entry_from_asset(asset, tag, public_key, channel)
             publish_plugin_index(origin, asset, entry, public_key, key, default_branch,
                                  already_public=bool(release and not release["isDraft"]))
