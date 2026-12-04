@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ModalStackHost } from './ModalStack';
-import './MarketSources.css';
 
 interface Source {
   id: string;
