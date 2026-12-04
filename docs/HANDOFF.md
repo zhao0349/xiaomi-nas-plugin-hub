@@ -5,7 +5,7 @@
 ## 当前状态
 
 - 仓库提供 Hub、九款独立插件和 Windows 备份伴侣。RP05 上已验证签名目录更新、局域网密码登录，以及固件 `1.0.10.499` 普通重启后的恢复。按版本和入口划分的已测范围见 [验收基线](VALIDATION.md)。
-- 九款第一方插件均已列入[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)，每款都有可匿名下载的独立 `.mihub` 发行附件。已公开的 [Hub v1.3.2](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.3.2) 提供同版 SDK，包内清单已收录 [PC 备份 1.7.1-hub.9](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.1-hub.9)。[维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
+- 九款第一方插件均已列入[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)，每款都有可匿名下载的独立 `.mihub` 发行附件。Hub v1.3.3 将手动安装和软件源管理合并为「自定义安装」。同版 SDK 随 Hub 分发，包内清单包含 [PC 备份 1.7.1-hub.9](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.1-hub.9)。[本版发行说明](releases/v1.3.3.md) · [维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
 - NVR 已部署到 RP05，可按摄像机时段持续录制或监听画面变动，支持按时间轴回看及录像管理中的原片播放、导出和索引清理。各入口和移动网络的覆盖范围见 [NVR 契约](NVR_API_CONTRACT.md)。
 - Hub 1.3.2 支持订阅独立签名源。RP05 在发行前从公开源安装并更新了后台服务「NAS 便笺」和静态页面「录像存储计算器」，原有固定入口随升级保留。普通重启后，Hub 和 11 个插件服务自动恢复，四项固定入口、签名绑定、订阅源和局域网登录设置均保留。实机在接收部分发行附件后取消下载，临时文件已清理，九个第一方安装记录保持原样。[软件源管理](PLUGIN_SOURCES.md) · [插件开发指南](EXTENSION_DEVELOPMENT.md)
 - 实体手机已在 Hub 1.3.2 核对指纹并重新添加计算器软件源。通过 root SSH 批准开发者模式后，从手机文件选择器安装作者签名的计算器 `0.1.0`，手动升级至 `0.1.1` 后可从原固定图标打开。手机保存的便笺可在电脑的小米智能存储中读回。未签名 WSGI 模板的上传、预览、安装、固定与后端查询已在 RP05 隔离根验证。[手动安装第三方插件](DEPLOYMENT.md#手动安装第三方插件)
