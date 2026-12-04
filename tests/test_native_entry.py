@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -34,6 +35,7 @@ from hub.native_entry import (
 )
 from hub.security import LanAuthManager, load_native_access_and_proxy_token, load_or_create_plugin_secret
 from hub.server import HubRequestHandler, HubWebServer
+from plugin_sdk.runtime import Request, UnixServer, plugin_application
 from scripts.build_catalog import build_catalog
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests._helpers import REPO_ROOT, build_sample_catalog, json_request, start_test_server
@@ -63,6 +65,56 @@ def _write_bridge_state(
 
 
 class NativeEntryTest(unittest.TestCase):
+    @unittest.skipUnless(hasattr(socket, 'AF_UNIX'), 'the installed plugin uses a Unix socket')
+    def test_external_backend_receives_business_query_through_bridge_and_redirect(self) -> None:
+        class PluginServer(UnixServer):
+            address_family = socket.AF_UNIX
+
+        def backend(environ, start_response):
+            start_response('200 OK', [('Content-Type', 'text/plain')])
+            return [environ['QUERY_STRING'].encode('ascii')]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner, pid, token = 'u10001', 'garden-log', 'installed-plugin-test-credential'
+            state_dir = root / 'data/plugin/plugin-hub/state'
+            state_dir.mkdir(parents=True)
+            manifest = {'id': pid, 'pluginId': 20481, 'entry': {'type': 'unix-http'}}
+            state = {'managed': True, 'userId': owner, 'manifest': manifest, 'nativeProjected': True}
+            (state_dir / f'{pid}.json').write_text(json.dumps(state))
+            descriptor = build_plugin_projection_descriptor(manifest)
+            key = descriptor['info']['plugin']
+            (state_dir.parent / 'native-projections.json').write_text(json.dumps({key: descriptor}))
+            plugin_root = root / 'data/plugin' / pid
+            plugin_root.mkdir()
+            (plugin_root / 'gateway-proxy-token').write_text(token)
+            sock = root / 'run' / f'xmhub-{pid}' / 'http.sock'
+            sock.parent.mkdir(parents=True)
+            access = {'allowed_users': [owner], 'user_id': owner}
+
+            def request(path, **kwargs):
+                env = {'USER': owner, 'REQUEST_METHOD': 'GET', 'REQUEST_URI': path}
+                return page_request(env, io.BytesIO(), access, state_dir, nas_root=root, **kwargs)
+
+            business = 'q=kept&limit=10&cursor=next%2Bpage&noteId=42&tag=red&tag=blue&empty='
+            query = business + '&token=reserved&stok=reserved&bad%0Akey=value&badValue=%0D'
+            with PluginServer(str(sock), Request) as server:
+                server.set_app(plugin_application(pid, owner, token, plugin_root, backend))
+                start_test_server(server)
+                try:
+                    for entry, options in ((key, {}), ('pluginhub/apps/' + pid, {'lan_market_prefix': ''})):
+                        prefix = f'/plugin/{owner}/{entry}'
+                        status, headers, _ = request(prefix + '?' + query, **options)
+                        self.assertEqual(status, 302)
+                        public = f'/apps/{pid}' if options else prefix
+                        self.assertEqual(dict(headers)['Location'], public + '/?' + business)
+                        status, _, body = request(prefix + '/api/notes?' + query, **options)
+                        self.assertEqual(status, 200)
+                        self.assertEqual(body.decode(), business)
+                    self.assertEqual(request(prefix + '?q=' + 'a' * 8192, **options)[0], 414)
+                finally:
+                    server.shutdown()
+
     def test_external_entry_routes_only_to_its_installed_socket_and_uses_its_own_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch('hub.native_entry.UnixConnection') as upstream:
             root = Path(tmp)

@@ -83,6 +83,8 @@ ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'cameraId', 'month', 'date', 'from', 'to',
     'v',
 })
+MAX_EXTENSION_QUERY_BYTES = 8192
+FIRMWARE_QUERY_CREDENTIALS = frozenset({'token', 'stok'})
 
 
 def _is_valid_gateway_token(token: str) -> bool:
@@ -92,14 +94,18 @@ def _is_valid_gateway_token(token: str) -> bool:
 def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> str:
     if not raw_query:
         return ''
-    allowed = ALLOWED_BRIDGE_QUERY_KEYS | ({'limit', 'cursor', 'hour', 'minute', 'page', 'pageSize', 'at'}
-                                          if app_id == 'nvr' else set())
-    safe_pairs = [
-        (k, v)
-        for k, v in parse_qsl(raw_query, keep_blank_values=True)
-        if k in allowed and not _has_control_chars(v)
-    ]
-    return urlencode(safe_pairs)
+    pairs = parse_qsl(raw_query, keep_blank_values=True)
+    if app_id is not None and app_id not in MANAGED_APP_BRIDGES:
+        # page_request has already resolved this app from the installed Unix HTTP entry.
+        pairs = [
+            (k, v) for k, v in pairs
+            if k and not _has_control_chars(k) and k.lower() not in FIRMWARE_QUERY_CREDENTIALS
+        ]
+    else:
+        allowed = ALLOWED_BRIDGE_QUERY_KEYS | ({'limit', 'cursor', 'hour', 'minute', 'page', 'pageSize', 'at'}
+                                               if app_id == 'nvr' else set())
+        pairs = [(k, v) for k, v in pairs if k in allowed]
+    return urlencode([(k, v) for k, v in pairs if not _has_control_chars(v)])
 
 # Existing first-party packages retain their original socket, session and native identities.
 MANAGED_APP_BRIDGES: dict[str, tuple[str, str, tuple[str, str], str]] = {
@@ -758,6 +764,8 @@ def page_request(
         if app_id in MANAGED_APP_BRIDGES:
             ui_key, _, session_header, cookie_name = MANAGED_APP_BRIDGES[app_id]
         else:
+            if len(query.encode('utf-8')) > MAX_EXTENSION_QUERY_BYTES:
+                return 414, [], b'Query string too long'
             session_header = cookie_name = None
             if nas_root is not None:
                 socket_path = str(nas_root / socket_path.lstrip('/'))
