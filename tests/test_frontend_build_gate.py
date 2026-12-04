@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -12,6 +13,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 M5C_PLUGIN_IDS = (
+    "songloft",
     "nvr",
     "dockerctl",
     "pcbackup",
@@ -100,6 +102,7 @@ class FrontendBuildGateTest(unittest.TestCase):
 
     def test_m5c_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {
+            "songloft": ("standalone-workbench-", 'pluginId:"songloft"', "sl-workbench"),
             "nvr": ("standalone-workbench-", 'pluginId:"nvr"', "nvr-workbench"),
             "dockerctl": ("standalone-workbench-", 'pluginId:"dockerctl"', "docker-workbench"),
             "pcbackup": ("standalone-workbench-", 'pluginId:"pcbackup"', "pcbackup-workbench"),
@@ -114,6 +117,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             ),
         }
         forbidden_if_foreign = {
+            "songloft": ('pluginId:"songloft"', "sl-workbench"),
             "nvr": ('pluginId:"nvr"', "nvr-workbench"),
             "dockerctl": ('pluginId:"dockerctl"', "docker-workbench"),
             "pcbackup": ('pluginId:"pcbackup"', "pcbackup-workbench"),
@@ -140,8 +144,13 @@ class FrontendBuildGateTest(unittest.TestCase):
                 html = (ui_dir / "index.html").read_text(encoding="utf-8")
                 self.assertIn('name="plugin-base-path" content="__COMMUNITY_BASE_PATH__"', html)
                 self.assertIn('name="plugin-market-path" content="__PLUGIN_MARKET_PATH__"', html)
-                self.assertIn('name="csrf-token" content="__CSRF_TOKEN__"', html)
-                self.assertIn('name="session-token" content="__SESSION_TOKEN__"', html)
+                spec = json.loads((ui_dir.parent / "spec.json").read_text(encoding="utf-8"))
+                if spec.get("entry") == {"type": "unix-http"}:
+                    self.assertNotIn("__SESSION_TOKEN__", html)
+                    self.assertNotIn("__CSRF_TOKEN__", html)
+                else:
+                    self.assertIn('name="csrf-token" content="__CSRF_TOKEN__"', html)
+                    self.assertIn('name="session-token" content="__SESSION_TOKEN__"', html)
                 self.assertIn('name="m5c-ui-engine" content="react-hyperglass"', html)
                 self.assertIn("./theme-init.js", html)
                 self.assertIn("./styles.css", html)
