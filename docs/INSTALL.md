@@ -16,7 +16,7 @@
 
 ## 1. 下载并核对签名
 
-打开标为 **Latest** 的 [Hub 稳定版](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)，下载同一版本的 `xmhub-bootstrap.tar.gz`（安装包）、`xmhub-bootstrap.tar.gz.sig`（签名）和 `repository-public.pem`（发行公钥）。还需当面或通过已确认属于维护者、独立于该 GitHub 账号的联系方式，取得 **64 位小写十六进制公钥指纹**。附件或独立指纹尚未提供时，请等材料齐备再安装。
+打开标为 **Latest** 的 [Hub 稳定版](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)，下载同一版本的 `xmhub-bootstrap.tar.gz`（安装包）、`xmhub-bootstrap.tar.gz.sig`（签名）和 `repository-public.pem`（发行公钥）。下方命令已固定项目发行公钥的 SHA-256 指纹。首次信任取决于获取这份指南的渠道；如需独立核验，可另向维护者确认该指纹。
 
 以下命令在 NAS 的同一个 root SSH 终端执行。在 `/data` 建立临时目录，用你平时的 SSH 文件传输工具将三个附件上传到打印出的目录。RP05 的 `/tmp` 位于内存中，安装包和解包文件均可放在 `/data`。
 
@@ -24,14 +24,13 @@
 RELEASE_DIR=$(mktemp -d /data/xmhub-release.XXXXXX) && printf '%s\n' "$RELEASE_DIR"
 ```
 
-上传完成后，运行下面整段命令，看到提示时再粘贴独立取得的指纹。匹配后，OpenSSL 会核验整包签名。看到 `Verified OK` 且解包没有报错，再继续第 2 步。
+上传完成后，运行下面整段命令。OpenSSL 会先比对发行公钥，再核验整包签名。看到 `Verified OK` 且解包没有报错，再继续第 2 步。
 
 ```sh
 (
   set -eu
   cd "${RELEASE_DIR:?请先创建上传目录}"
-  printf '请粘贴发行公钥指纹并按回车：'
-  IFS= read -r expected
+  expected=b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a
   openssl pkey -pubin -in repository-public.pem -outform DER -out release-public.der
   digest=$(openssl dgst -sha256 release-public.der)
   if [ "${digest##* }" != "$expected" ]; then

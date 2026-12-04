@@ -33,7 +33,7 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 ## 正式安装包的分发与核对
 
-正式版从[项目 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 按版本分发。从 [v1.1.0](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.1.0) 起，Hub 安装包、插件目录和 Windows 伴侣统一使用项目的长期 P-256 发行密钥签名。首次使用时，向维护者当面索取发行公钥的 64 位小写十六进制 DER SHA-256 指纹，或通过此前已确认属于维护者、独立于该 GitHub 账号的联系方式取得。Release 页面、附件及附件里的校验文件共享同一发布来源。
+正式版从[项目 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 按版本分发。从 [v1.1.0](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.1.0) 起，Hub 安装包、插件目录和 Windows 伴侣统一使用项目的长期 P-256 发行密钥签名。正式安装指南固定项目发行公钥的 DER SHA-256 指纹。首次安装信任提供该指南的正式渠道。需要额外核验时，机主可通过独立渠道与维护者核对指纹。
 
 **首次安装者**请按[首次安装指南](INSTALL.md#1-下载并核对签名)下载同一 Release 的三个附件，用 OpenSSL 核对公钥 DER 指纹和整包签名，再执行预检。指南中的命令可直接在 NAS 的 root SSH 终端运行。若在可信电脑上先完成验签和解包，将解出的完整 `xmhub-deploy` 目录传到 NAS，再从指南第 2 步继续。
 

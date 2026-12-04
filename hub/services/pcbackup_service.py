@@ -4488,14 +4488,18 @@ def _resolve_companion_release_manifest_path(
     cli_path: Path | None,
     env_value: str | None,
     state_dir: Path,
+    bundled_manifest: Path | None = None,
 ) -> Path:
-    """Resolve companion release manifest path with CLI > env > plugin data default priority."""
+    """Prefer an operator-provisioned manifest to the signed plugin's bundled release."""
     if cli_path is not None:
         return cli_path
     cleaned_env = (env_value or "").strip()
     if cleaned_env:
         return Path(cleaned_env)
-    return state_dir.parent / "companion" / "companion-release.json"
+    provisioned = state_dir.parent / "companion" / "companion-release.json"
+    if bundled_manifest is not None and not provisioned.exists():
+        return bundled_manifest
+    return provisioned
 
 
 def run_pcbackup_cli(argv: list[str] | None = None) -> int:
@@ -4552,6 +4556,7 @@ def run_pcbackup_cli(argv: list[str] | None = None) -> int:
         args.companion_release_manifest,
         os.environ.get("COMPANION_RELEASE_MANIFEST"),
         args.state_dir,
+        args.ui_dir.parent / "companion-release.json",
     )
     admin_users, proxy_token = load_native_access_and_proxy_token(
         native_access_file=effective_na,
