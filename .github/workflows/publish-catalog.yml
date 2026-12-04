@@ -1,62 +1,38 @@
-name: Publish signed plugin catalog
+name: Publish signed release
+run-name: Publish ${{ inputs.tag }} ${{ inputs.candidate }}
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Published Release tag
+        description: Release tag pointing to the signed source version
         required: true
+        type: string
+      candidate:
+        description: Plugin catalog candidate commit (empty for a Hub release)
+        required: false
         type: string
 
 permissions:
   contents: write
 
-concurrency:
-  group: publish-signed-plugin-catalog
-  cancel-in-progress: false
-
 jobs:
   publish:
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Require the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Fetch published index and plugin packages
-        run: |
-          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
-          gh release download "$TAG" --dir "$RUNNER_TEMP/assets" \
-            --pattern 'catalog.json' --pattern 'catalog.json.sig' \
-            --pattern 'repository-public.pem' --pattern '*.mihub'
-          python scripts/prepare_catalog_branch.py --tag "$TAG" \
-            --release "$RUNNER_TEMP/assets" --output "$RUNNER_TEMP/index"
-      - name: Publish index and icons together
-        run: |
-          branch_dir="$RUNNER_TEMP/catalog-branch"
-          git ls-remote --heads origin refs/heads/catalog > "$RUNNER_TEMP/catalog-ref"
-          if test -s "$RUNNER_TEMP/catalog-ref"; then
-            git fetch --depth=1 origin refs/heads/catalog
-            git worktree add --detach "$branch_dir" FETCH_HEAD
-            if ! python -c 'import json,sys; old,new=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(new["generatedAt"] < old["generatedAt"])' \
-                "$branch_dir/catalog.json" "$RUNNER_TEMP/index/catalog.json"; then
-              echo 'A newer catalog has already been published.' >&2
-              exit 1
-            fi
-            git -C "$branch_dir" rm -r --ignore-unmatch -- icons catalog.json catalog.json.sig
-          else
-            git worktree add --detach "$branch_dir" HEAD
-            git -C "$branch_dir" switch --orphan publish-catalog
-          fi
-          cp -R "$RUNNER_TEMP/index/." "$branch_dir/"
-          git -C "$branch_dir" add -- catalog.json catalog.json.sig icons
-          if ! git -C "$branch_dir" diff --cached --quiet; then
-            git -C "$branch_dir" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
-              commit -m "Publish signed catalog for $TAG"
-            git -C "$branch_dir" push origin HEAD:refs/heads/catalog
-          fi
+      - name: Verify and publish the signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: python scripts/publish_signed_release.py --tag "$TAG" --candidate "$CANDIDATE"

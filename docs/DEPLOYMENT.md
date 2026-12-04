@@ -39,18 +39,23 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS 上的索引包括签名清单和图标。业务插件按需下载，首次安装使用包内固定的发行公钥指纹，已有安装继续使用设备上固定的公钥。
 
-**维护者**从干净的待发版提交构建完整 `catalog/`，使用 `--signing-key` 指定长期 P-256 私钥，使用 `--release-tag` 指定实际发布标签（默认取 `v` 加上 `hub/VERSION`）。目录构建器会在 `bundles/` 生成每个插件的 `.mihub`。按上文运行正式目录校验，再在受控签名环境中使用同一把密钥和同一提交生成安装包。
+### 维护者发布 Hub 或单个插件
 
-```sh
-python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/catalog \
-  --signing-key /path/to/offline/release-key.pem --output artifacts/bootstrap
+将发布工作流合入默认分支后，在签名机上使用 Git 和已登录的 GitHub CLI。维护者需要能够推送标签和清单候选分支、上传草稿附件以及触发 Actions。构建环境见上文。将 `XMHUB_SIGNING_KEY` 设为仓库外的正式 P-256 私钥路径，或在命令末尾传入 `--signing-key <路径>`。Actions 使用仓库内固定的发行公钥验签。
+
+```powershell
+# 发布 hub/VERSION 中的稳定版
+python -X utf8 scripts/publish_release.py hub
+
+# 只发布 NVR，版本取自 adapters/nvr/spec.json
+python -X utf8 scripts/publish_release.py plugin nvr
 ```
 
-使用新的输出目录。将其中的 Hub 安装包、分离签名、公钥、`catalog.json`、`catalog.json.sig` 和各个 `.mihub` 一并作为同一公开 Release 的附件发布。将打包命令输出的公钥指纹通过前述独立渠道提供给安装者。开发树中的指纹模板留空，打包时才将所选发行身份固定到安装包内。Release 说明中附上同版[首次安装指南](INSTALL.md)。
+两条命令默认构建当前 `HEAD` 的已提交内容，也可用 `--ref <提交>` 指定发行源码。脚本从源码生成标签，上传签名草稿并跟踪对应的 Actions 运行。中断后可以对同一提交重跑。已公开的附件按原始内容复用，修订已发版本应提升版本号。
 
-仅更新插件时，可将实际标签设为 `plugins-…`，发布为预发行版，保留上一版 Hub 的 Latest 标记。附件须包括完整签名清单及其分离签名、`repository-public.pem` 和清单中的全部 `.mihub`。Release 公开后，Actions 的 `Publish signed plugin catalog` 工作流验证附件，将清单、签名和图标一次提交至 `catalog` 分支。可手动选择已发布标签重试。私钥保留在签名机上。[清单发布工作流](../.github/workflows/publish-catalog.yml)
-
-稳定版标签用 `vX.Y.Z` 或 `X.Y.Z`，数字须与发行提交中的 `hub/VERSION` 一致。保留安装包名 `xmhub-bootstrap.tar.gz` 及签名名 `xmhub-bootstrap.tar.gz.sig`，市场按这两个名称识别更新。
+- **Hub** 使用 `vX.Y.Z` 标签，发布后标记为 **Latest**。三个附件分别为 `xmhub-bootstrap.tar.gz`、`xmhub-bootstrap.tar.gz.sig` 和 `repository-public.pem`。安装包带入当时已签名的市场清单和图标。如果仓库尚无 `catalog` 分支，安装包使用已签名的空清单，首个插件发布成功后即可在线获取。
+- **插件** 使用 `plugin-<id>-v<version>` 标签，每个 Release 只提供该插件的已签名 `.mihub`。插件保留自己的稳定或预发行状态，Latest 留给 Hub。Actions 验签并确认附件可匿名下载后，才将该插件的清单条目与图标更新至 `catalog` 分支。NAS 从 [raw 插件清单](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog/catalog.json) 获取版本和下载位置。
+- **并行发布**时，Actions 只接受基于当前清单的更新。如果另一款插件先发布，本地命令会读取最新清单、合入自己的条目并重新签名。请让命令运行至结束，或在签名机上用同一命令续跑。[发布工作流](../.github/workflows/publish-catalog.yml)
 
 在同一 Release 下载页免费提供该版本的对应源码，包含用于生成随包前端、插件和 Windows 伴侣的输入文件、锁文件、构建脚本及本地补丁。仓库公开且 Release 标签指向实际发行提交时，可使用该标签的源码归档提供项目部分；仓库仍为私有时，另提供接收者可访问的源码附件。按组件列出上游固定源码、重建和重链接材料的获取位置，发布前从接收者身份核实链接和下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
