@@ -57,7 +57,7 @@ class HubUpdateTest(unittest.TestCase):
                     archive.add(path if path.exists() else REPO_ROOT / name, arcname=name)
             package = work / updater.ARCHIVE_NAME
             signature = work / updater.SIGNATURE_NAME
-            build_archive(source, catalog, package, fingerprint)
+            build_archive(source, hub_root / "catalog", package, fingerprint)
             sign_detached(package, key, signature)
             valid_signature = signature.read_bytes()
             advertised_version = version

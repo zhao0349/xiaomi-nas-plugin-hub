@@ -4,6 +4,8 @@ import {
   type CatalogPackage,
 } from '../lib/pluginCardState';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
+import { PluginInstallButton } from './PluginInstallButton';
+import type { OperationSnapshot } from '../lib/operationState';
 
 export type PluginCardBusyAction = 'install' | 'uninstall' | 'projection' | 'cache' | null;
 
@@ -12,6 +14,8 @@ export interface PluginCardProps {
   iconUrl: string;
   busyAction: PluginCardBusyAction;
   hostLifecycleBusy?: boolean;
+  installOperation?: OperationSnapshot;
+  onCancelDownload: (operationId: string) => Promise<void>;
   onInstallOrUpdate: (pkg: CatalogPackage) => void;
   onRequestUninstall: (pkg: CatalogPackage, triggerId: string) => void;
   onToggleProjection: (pkg: CatalogPackage, nextEnabled: boolean) => void;
@@ -43,6 +47,8 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   iconUrl,
   busyAction,
   hostLifecycleBusy = false,
+  installOperation,
+  onCancelDownload,
   onInstallOrUpdate,
   onRequestUninstall,
   onToggleProjection,
@@ -152,95 +158,34 @@ export const PluginCard: React.FC<PluginCardProps> = ({
       <div className="hg-card-version-row">
         <span className="hg-version-text tabular-nums">{vm.versionLineText}</span>
 
-        {vm.versionInlineAction.kind === 'upgrade' && (
-          <button
-            type="button"
-            className="hg-btn hg-btn-accent hg-btn-inline-version"
-            disabled={lifecycleLocked}
-            aria-label={`升级 ${pkg.name} 至 ${vm.versionInlineAction.targetVersion}`}
-            onClick={() => onInstallOrUpdate(pkg)}
-          >
-            {isInstalling ? (
-              <>
-                <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
-                <span>正在升级…</span>
-              </>
-            ) : (
-              <>
-                <HyperGlassIcon name="upgrade-arrow" size={14} />
-                <span>{vm.versionInlineAction.label}</span>
-              </>
-            )}
-          </button>
-        )}
-
-        {vm.versionInlineAction.kind === 'rollback' && (
-          <button
-            type="button"
-            className="hg-btn hg-btn-glass hg-btn-inline-version"
-            disabled={lifecycleLocked}
-            aria-label={`回退 ${pkg.name} 至仓库版本 ${vm.versionInlineAction.targetVersion}`}
-            onClick={() => onInstallOrUpdate(pkg)}
-          >
-            {isInstalling ? (
-              <>
-                <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
-                <span>正在回退…</span>
-              </>
-            ) : (
-              <>
-                <HyperGlassIcon name="rollback" size={14} />
-                <span>{vm.versionInlineAction.label}</span>
-              </>
-            )}
-          </button>
-        )}
-
-        {vm.versionInlineAction.kind === 'redeploy' && (
-          <button
-            type="button"
-            className="hg-btn hg-btn-accent hg-btn-inline-version"
-            disabled={lifecycleLocked}
-            aria-label={`重新部署 ${pkg.name}`}
-            onClick={() => onInstallOrUpdate(pkg)}
-          >
-            {isInstalling ? (
-              <>
-                <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
-                <span>正在修复…</span>
-              </>
-            ) : (
-              <>
-                <HyperGlassIcon name="refresh" size={14} />
-                <span>{vm.versionInlineAction.label}</span>
-              </>
-            )}
-          </button>
+        {vm.versionInlineAction.kind !== 'none' && (
+          <PluginInstallButton
+            inline
+            pluginName={pkg.name}
+            label={vm.versionInlineAction.label}
+            icon={vm.versionInlineAction.kind === 'upgrade' ? 'upgrade-arrow' : 'refresh'}
+            busy={isInstalling}
+            locked={lifecycleLocked}
+            operation={installOperation}
+            onInstall={() => onInstallOrUpdate(pkg)}
+            onCancel={onCancelDownload}
+          />
         )}
       </div>
 
       {/* Bottom Action Bar: Strictly max 2 buttons on narrow screens */}
       <div className="hg-card-footer">
         {vm.footer.layout === 'install-only' && (
-          <button
-            type="button"
-            className="hg-btn hg-btn-primary hg-btn-full"
-            disabled={lifecycleLocked}
-            aria-label={`安装 ${pkg.name}`}
-            onClick={() => onInstallOrUpdate(pkg)}
-          >
-            {isInstalling ? (
-              <>
-                <HyperGlassIcon name="spinner" size={16} className="hg-spin" />
-                <span>正在安装…</span>
-              </>
-            ) : (
-              <>
-                <HyperGlassIcon name="download-install" size={16} />
-                <span>{vm.footer.primaryLabel}</span>
-              </>
-            )}
-          </button>
+          <PluginInstallButton
+            pluginName={pkg.name}
+            label={vm.footer.primaryLabel}
+            icon="download-install"
+            busy={isInstalling}
+            locked={lifecycleLocked}
+            operation={installOperation}
+            onInstall={() => onInstallOrUpdate(pkg)}
+            onCancel={onCancelDownload}
+          />
         )}
 
         {vm.footer.layout === 'managed-active' && (

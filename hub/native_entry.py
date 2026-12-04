@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Mapping
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
+from .manifest import MAX_PACKAGE_BYTES
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes
 from .version import HUB_VERSION
@@ -41,6 +42,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 
 DEFAULT_MAX_BODY_BYTES = 65536
 ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
+    (None, '/api/install/preview'): MAX_PACKAGE_BYTES,
     ('pcbackup', '/api/companion/exchange'): 16384,
     ('pcbackup', '/api/companion/heartbeat'): 262144,
     ('pcbackup', '/api/companion/job-state'): 131072,
@@ -450,7 +452,7 @@ def render_nginx(user_id: str) -> str:
     proxy_pass http://unix:/run/xiaomi-nvr/http.sock;
 }}
 location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
-    def page_location(pattern: str, timeout: int) -> str:
+    def page_location(pattern: str, timeout: int, body_limit: str = '12m') -> str:
         return f'''location ~ {pattern} {{
     include /etc/nginx/fastcgi_params;
     fastcgi_param SCRIPT_FILENAME {runtime}/native-page.cgi;
@@ -458,10 +460,11 @@ location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
     fastcgi_param NAS_SET_USER "0";
     fastcgi_read_timeout {timeout}s;
     fastcgi_request_buffering off;
-    client_max_body_size 12m;
+    client_max_body_size {body_limit};
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}'''
     # Audio-only MP4 export can outlast an ordinary control request.
+    blocks.append(page_location(f'^/plugin/u?{user_id[1:]}/pluginhub/api/install/preview$', 300, str(MAX_PACKAGE_BYTES)))
     blocks.append(page_location(f'^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/api/recordings/prepare-download$', 1830))
     blocks.append(page_location(f'^/plugin/(?:u?{user_id[1:]})/(?:{keys_alt})(?:/.*)?$', 90))
     return '\n\n'.join(blocks) + '\n'
@@ -861,10 +864,26 @@ def page_request(
     else:
         forwarded_query = _sanitize_forwarded_query(query, app_id=app_id)
     upstream_uri = backend_prefix + subpath + (f'?{forwarded_query}' if forwarded_query else '')
-    req_body: bytes | None = stream.read(length) if method == 'POST' else None
-    if method == 'POST' and (req_body is None or len(req_body) != length):
-        return 400, [], b'Incomplete request body'
-    if app_id == 'nvr' and subpath == '/api/recordings/prepare-download':
+    is_upload = app_id is None and method == 'POST' and subpath == '/api/install/preview'
+    if is_upload:
+        # FastCGI supplies a bounded stdin. Relay chunks without buffering a plugin in RAM.
+        def upload_chunks():
+            remaining = length
+            while remaining:
+                chunk = stream.read(min(256 * 1024, remaining))
+                if not chunk:
+                    raise OSError('Incomplete plugin upload')
+                remaining -= len(chunk)
+                yield chunk
+        req_body = upload_chunks()
+        headers['Content-Length'] = str(length)
+    else:
+        req_body = stream.read(length) if method == 'POST' else None
+        if method == 'POST' and (req_body is None or len(req_body) != length):
+            return 400, [], b'Incomplete request body'
+    if is_upload:
+        upstream_timeout = 300
+    elif app_id == 'nvr' and subpath == '/api/recordings/prepare-download':
         upstream_timeout = 1815
     elif app_id is None and subpath in ('/api/install', '/api/uninstall'):
         upstream_timeout = 85
@@ -993,7 +1012,8 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
         dst_dir = runtime / directory
         _mkdir_traversable(dst_dir.parent, 0o755)
         if source.resolve() != dst_dir.resolve():
-            shutil.copytree(source, dst_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
+            shutil.copytree(source, dst_dir, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns('services', '__pycache__', '*.pyc', '*.pyo'))
         _chmod_public_tree(dst_dir)
     if (runtime / 'adapters').is_dir() and not (runtime / 'adapters').is_symlink():
         try:
@@ -1013,8 +1033,8 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
         )
     catalog_dst = base / 'catalog'
     if catalog.resolve() != catalog_dst.resolve():
-        _mkdir_traversable(catalog_dst, 0o755)
-        shutil.copytree(catalog, catalog_dst, dirs_exist_ok=True)
+        from .deploy import _sync_clean_catalog_dir
+        _sync_clean_catalog_dir(catalog, catalog_dst)
     _chmod_public_tree(catalog_dst)
     atomic_write_json(base / 'native-access.json', {'user_id': user_id, 'allowed_users': [user_id]}, mode=0o600)
     # Keep desktop launch metadata for signed packages available before the owner

@@ -291,7 +291,7 @@ class HubDeployTest(unittest.TestCase):
             # Install managed plugin + secret + pool0 user file to verify preservation across upgrade
             anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"
             inst = HubInstaller(
-                catalog_dir=root / "data/plugin/plugin-hub/catalog",
+                catalog_dir=self._cat_v1,
                 public_key=anchor,
                 user_id="u10001",
                 root=root,
@@ -299,6 +299,10 @@ class HubDeployTest(unittest.TestCase):
             )
             inst.install("demoapp")
             self.assertTrue((root / "data/plugin/plugin-hub/current/scripts/deploy.sh").is_file())
+            self.assertFalse((root / "data/plugin/plugin-hub/current/hub/services").exists())
+            self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles").exists())
+            # An upgrade must also evict the package cache left by an earlier Hub.
+            shutil.copytree(self._cat_v1 / "bundles", root / "data/plugin/plugin-hub/catalog/bundles")
             user_data = root / "nas/pool0/u10001/data/keep.txt"
             user_data.parent.mkdir(parents=True, exist_ok=True)
             user_data.write_text("important", encoding="utf-8")
@@ -311,8 +315,9 @@ class HubDeployTest(unittest.TestCase):
             )
             self.assertEqual(up1["trustAnchor"]["action"], "reused")
             self.assertEqual(up1["trustAnchor"]["sha256"], self._fp_v1)
-            self.assertTrue((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-1.1.0.bundle.zip").is_file())
-            self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-1.0.0.bundle.zip").exists())
+            self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles").exists())
+            self.assertEqual((root / "data/plugin/plugin-hub/catalog/catalog.json").read_bytes(),
+                             (self._cat_v11 / "catalog.json").read_bytes())
             self.assertEqual(inst.installed(), {"demoapp": "1.0.0"})
             self.assertEqual(user_data.read_text(encoding="utf-8"), "important")
 
@@ -374,8 +379,9 @@ class HubDeployTest(unittest.TestCase):
             self.assertEqual(anchor.read_bytes(), self._pub_v1.read_bytes())
             self.assertEqual(access_file.read_bytes(), orig_access)
             self.assertEqual(proj_file.read_bytes(), orig_proj)
-            self.assertTrue((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-1.1.0.bundle.zip").is_file())
-            self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles/demoapp-2.0.0.bundle.zip").exists())
+            self.assertFalse((root / "data/plugin/plugin-hub/catalog/bundles").exists())
+            self.assertEqual((root / "data/plugin/plugin-hub/catalog/catalog.json").read_bytes(),
+                             (self._cat_v11 / "catalog.json").read_bytes())
 
             replace_path = deploy_mod._replace_tree_or_file
 
@@ -432,7 +438,7 @@ class HubDeployTest(unittest.TestCase):
             )
             anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"
             inst = HubInstaller(
-                catalog_dir=root / "data/plugin/plugin-hub/catalog",
+                catalog_dir=self._cat_v1,
                 public_key=anchor,
                 user_id="u10001",
                 root=root,

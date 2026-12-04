@@ -295,9 +295,11 @@ jobs:
           cmp hub/web/icon.png "${NAS_ROOT}/data/plugin/www/icon/pluginhub.icon"
 
           cd "${NAS_ROOT}/data/plugin/plugin-hub/current"
+          test ! -e hub/services
+          test ! -e "${NAS_ROOT}/data/plugin/plugin-hub/catalog/bundles"
           for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync nvr; do
             python3 -m hub.cli \
-              --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
+              --catalog-dir "${WORK_DIR}/catalog" \
               --public-key "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem" \
               --user-id u10001 \
               --root "${NAS_ROOT}" \

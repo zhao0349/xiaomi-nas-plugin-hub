@@ -62,7 +62,7 @@ class HubDiagnosticsTest(unittest.TestCase):
         hub_base = root / "data/plugin/plugin-hub"
         anchor = hub_base / "trusted-repository-public.pem"
         inst = HubInstaller(
-            catalog_dir=hub_base / "catalog",
+            catalog_dir=self._cat_dir,
             public_key=anchor,
             user_id="u10001",
             root=root,

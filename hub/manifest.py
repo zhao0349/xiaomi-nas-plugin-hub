@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ RELEASE_ROOT_RE = re.compile(r"^/data/plugin/[a-z0-9-]+$")
 ICON_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.icon$")
 REQUIREMENTS_RE = re.compile(r"^runtime/[A-Za-z0-9._/-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_PACKAGE_BYTES = 256 * 1024 * 1024
 
 CATEGORY_LABELS: dict[str, str] = {
     "monitoring": "系统监控",
@@ -47,7 +49,7 @@ REQUIRED_MANIFEST_KEYS = {
     "healthPath",
     "registry",
 }
-OPTIONAL_MANIFEST_KEYS = {"requirements", "firstPartySocketBridge"}
+OPTIONAL_MANIFEST_KEYS = {"requirements", "firstPartySocketBridge", "category", "summary"}
 
 
 def _parse_semver_key(version: str) -> tuple[tuple[int, int, int], int, tuple[tuple[int, int | str], ...]]:
@@ -136,6 +138,10 @@ def validate_manifest(data: Any) -> dict[str, Any]:
         validate_rel_posix_path(data["requirements"])
     if "firstPartySocketBridge" in data and type(data["firstPartySocketBridge"]) is not bool:
         raise SignatureError("Invalid manifest firstPartySocketBridge flag")
+    if "category" in data and (not isinstance(data["category"], str) or data["category"] not in CATEGORY_LABELS):
+        raise SignatureError("Invalid manifest category")
+    if "summary" in data and not isinstance(data["summary"], str):
+        raise SignatureError("Invalid manifest summary")
     if not isinstance(data["registry"], dict):
         raise SignatureError("Invalid manifest registry object")
     return data
@@ -164,6 +170,16 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
         seen_ids.add(pkg_id)
         if not SHA256_RE.fullmatch(str(pkg.get("sha256", ""))):
             raise SignatureError(f"Invalid package sha256 for {pkg_id}")
+        if "iconSha256" in pkg and not SHA256_RE.fullmatch(str(pkg["iconSha256"])):
+            raise SignatureError(f"Invalid icon sha256 for {pkg_id}")
+        if {"releaseTag", "assetName", "assetSize"} & pkg.keys():
+            version = pkg.get("version")
+            if (not isinstance(version, str) or not SEMVER_RE.fullmatch(version)
+                    or not isinstance(pkg.get("releaseTag"), str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", pkg["releaseTag"])
+                    or pkg.get("assetName") != f"{pkg_id}-{version}.mihub"
+                    or type(pkg.get("assetSize")) is not int or not 0 < pkg["assetSize"] <= MAX_PACKAGE_BYTES):
+                raise SignatureError(f"Invalid release asset for {pkg_id}")
         for rel_field in ("bundle", "signature", "icon"):
             validate_rel_posix_path(str(pkg.get(rel_field, "")))
         if "category" in pkg and pkg["category"] not in CATEGORY_LABELS:
@@ -173,6 +189,23 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
             if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
                 raise SignatureError(f"Invalid package navigation for {pkg_id}")
     return catalog
+
+
+def copy_catalog_index(source: Path, destination: Path) -> None:
+    """Stage the public catalog and icons without any installable payloads."""
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        return {"bundles", "SHA256SUMS.txt", "verification.json"} if Path(directory) == source else set()
+
+    shutil.copytree(source, destination, ignore=ignore, symlinks=True)
+    sums = source / "SHA256SUMS.txt"
+    if sums.is_symlink():
+        raise SignatureError("Refusing symlinked catalog checksums")
+    if sums.is_file():
+        lines = sums.read_text(encoding="utf-8").splitlines(keepends=True)
+        (destination / sums.name).write_text(
+            "".join(line for line in lines if not line.partition("  ")[2].startswith("bundles/")),
+            encoding="utf-8",
+        )
 
 
 def verify_signed_catalog_dir(catalog_dir: Path, trusted_public_key: Path) -> dict[str, Any]:
@@ -255,6 +288,7 @@ def verify_signed_catalog_dir(catalog_dir: Path, trusted_public_key: Path) -> di
         "repository-public.pem",
         "repository-public.sha256",
     }
+    includes_bundles = (resolved_catalog / "bundles").exists()
     for pkg in packages:
         pkg_id = pkg["id"]
         if pkg.get("category") not in CATEGORY_LABELS:
@@ -262,10 +296,16 @@ def verify_signed_catalog_dir(catalog_dir: Path, trusted_public_key: Path) -> di
         nav = pkg.get("navigation")
         if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
             raise SignatureError(f"Package {pkg_id} missing valid navigation metadata")
-        declared_artifacts.add(pkg["bundle"])
-        declared_artifacts.add(pkg["signature"])
         if pkg.get("icon"):
             declared_artifacts.add(pkg["icon"])
+            if "iconSha256" in pkg and sha256_digest(resolved_catalog / pkg["icon"]) != pkg["iconSha256"]:
+                raise SignatureError(f"Catalog icon sha256 mismatch for {pkg_id}")
+        if not includes_bundles:
+            continue
+        declared_artifacts.add(pkg["bundle"])
+        declared_artifacts.add(pkg["signature"])
+        if "assetName" in pkg:
+            declared_artifacts.add("bundles/" + pkg["assetName"])
         bundle_file = resolved_catalog / pkg["bundle"]
         sig_file = resolved_catalog / pkg["signature"]
         if sha256_digest(bundle_file) != pkg["sha256"]:

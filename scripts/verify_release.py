@@ -252,6 +252,8 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
     for pkg in packages:
         declared_artifacts.add(pkg["bundle"])
         declared_artifacts.add(pkg["signature"])
+        if "assetName" in pkg:
+            declared_artifacts.add("bundles/" + pkg["assetName"])
         if pkg.get("icon") != f"icons/{pkg['id']}.png":
             raise VerificationError(f"Missing or incorrect catalog icon path for {pkg['id']}")
         declared_artifacts.add(pkg["icon"])
@@ -275,6 +277,19 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
             raise VerificationError(f"Catalog sha256 mismatch for bundle {pkg['bundle']}")
         verify_detached(bundle_file, sig_file, pub_key)
         _verify_icon(catalog_dir / pkg["icon"], bundle_file)
+        if "iconSha256" in pkg and sha256_digest(catalog_dir / pkg["icon"]) != pkg["iconSha256"]:
+            raise VerificationError(f"Catalog icon sha256 mismatch for {pkg_id}")
+        if "assetName" in pkg:
+            asset = catalog_dir / "bundles" / pkg["assetName"]
+            if asset.stat().st_size != pkg["assetSize"]:
+                raise VerificationError(f"Release asset size mismatch: {asset.name}")
+            with zipfile.ZipFile(asset) as envelope:
+                if sorted(envelope.namelist()) != ["package.sig", "package.zip"]:
+                    raise VerificationError(f"Unexpected release asset contents: {asset.name}")
+                with envelope.open("package.zip") as member:
+                    digest = hashlib.file_digest(member, "sha256").hexdigest()
+                if digest != pkg["sha256"] or envelope.read("package.sig") != sig_file.read_bytes():
+                    raise VerificationError(f"Release asset differs from verified bundle: {asset.name}")
 
     return {
         "catalog_dir": catalog_dir,
@@ -330,7 +345,7 @@ def verify_release_catalog(
         source_files_scanned, issues = _scan_source(repo_root, catalog_dir)
 
     for rel_name in sorted(recorded_sums.keys()):
-        if not rel_name.endswith(".zip"):
+        if not rel_name.endswith((".zip", ".mihub")):
             target = catalog_dir / rel_name
             issues.extend(_scan_bytes(f"catalog/{rel_name}", target.read_bytes()))
 

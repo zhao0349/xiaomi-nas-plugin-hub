@@ -157,8 +157,10 @@ export default defineConfig({
         }
 
         // Add market-only styles after copying shared styles to each workbench.
-        const aboutCss = fs.readFileSync(path.resolve(__dirname, "frontend/src/components/HubAboutDialog.css"), "utf8");
-        fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + aboutCss.replace(/\r\n/g, "\n"));
+        for (const file of ["HubAboutDialog.css", "PluginInstall.css"]) {
+          const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
+          fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
+        }
         versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js", "styles.css"]);
       },
     },

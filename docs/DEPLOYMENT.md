@@ -37,16 +37,18 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 **首次安装者**请按[首次安装指南](INSTALL.md#1-下载并核对签名)下载同一 Release 的三个附件，用 OpenSSL 核对公钥 DER 指纹和整包签名，再执行预检。指南中的命令可直接在 NAS 的 root SSH 终端运行。若在可信电脑上先完成验签和解包，将解出的完整 `xmhub-deploy` 目录传到 NAS，再从指南第 2 步继续。
 
-外层签名覆盖安装器、Hub 运行时和 `catalog/`。首次安装时，包内固定的公钥指纹用于复核目录与插件签名。已有安装继续使用设备上固定的公钥。
+Hub 安装包的外层签名覆盖安装器、Hub 运行时和市场索引。NAS 上的索引包括签名清单和图标。业务插件按需下载，首次安装使用包内固定的发行公钥指纹，已有安装继续使用设备上固定的公钥。
 
-**维护者**从干净的待发版提交构建完整 `catalog/`，构建时用 `--signing-key` 指定长期 P-256 私钥，并按上文运行正式目录校验。在受控签名环境中使用同一把密钥和同一提交生成安装包：
+**维护者**从干净的待发版提交构建完整 `catalog/`，使用 `--signing-key` 指定长期 P-256 私钥，使用 `--release-tag` 指定实际发布标签（默认取 `v` 加上 `hub/VERSION`）。目录构建器会在 `bundles/` 生成每个插件的 `.mihub`。按上文运行正式目录校验，再在受控签名环境中使用同一把密钥和同一提交生成安装包。
 
 ```sh
 python -X utf8 scripts/build_bootstrap.py --ref HEAD --catalog-dir artifacts/catalog \
   --signing-key /path/to/offline/release-key.pem --output artifacts/bootstrap
 ```
 
-使用新的输出目录。将生成的安装包、分离签名和公钥作为同一 Release 的附件发布，将打包命令输出的公钥指纹通过前述独立渠道提供给安装者。Release 说明中提供接收者可访问的同版[首次安装指南](INSTALL.md)。开发树中的指纹模板留空，打包时才将所选发行身份固定到安装包内。
+使用新的输出目录。将其中的 Hub 安装包、分离签名、公钥、`catalog.json`、`catalog.json.sig` 和各个 `.mihub` 一并作为同一公开 Release 的附件发布。将打包命令输出的公钥指纹通过前述独立渠道提供给安装者。开发树中的指纹模板留空，打包时才将所选发行身份固定到安装包内。Release 说明中附上同版[首次安装指南](INSTALL.md)。
+
+仅更新插件时，可将实际标签设为 `plugins-…`，发布为预发行版，保留上一版 Hub 的 Latest 标记。附件须包括完整签名清单及其分离签名、`repository-public.pem` 和清单中的全部 `.mihub`。Release 公开后，Actions 的 `Publish signed plugin catalog` 工作流验证附件，将清单、签名和图标一次提交至 `catalog` 分支。可手动选择已发布标签重试。私钥保留在签名机上。[清单发布工作流](../.github/workflows/publish-catalog.yml)
 
 稳定版标签用 `vX.Y.Z` 或 `X.Y.Z`，数字须与发行提交中的 `hub/VERSION` 一致。保留安装包名 `xmhub-bootstrap.tar.gz` 及签名名 `xmhub-bootstrap.tar.gz.sig`，市场按这两个名称识别更新。
 
@@ -104,7 +106,9 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
   sh scripts/deploy.sh upgrade --user-id u10001 --catalog /tmp/xmhub-deploy-new/catalog
   ```
   已有信任锚的设备会沿用本机公钥验签，即使新版安装器内置了另一枚官方指纹也可继续升级。同一自建目录重复 `install --trust-catalog-key` 会复用匹配的锚点，公钥变更则返回 `TRUST_ANCHOR_MISMATCH`。旧版安装若缺少信任锚，`upgrade` 会返回 `TRUST_ANCHOR_MISSING`，请按上面的首次安装步骤固定公钥（若是从废弃风控版跨越升级，建议先按下方「洁净重装边界」处理）。
-  Hub 升级后，目录里列出的是新包，插件进程仍运行原有版本。需同步更新已装插件时，从已部署 Hub 的 `current/` 运行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件ID>`，随后核对插件运行版本和服务状态。同版本重新打包也需执行此步。
+  Hub 升级保留已装插件运行版本。市场从本仓库 `catalog` 分支的 `catalog.json` 查询插件版本。点击卡片的安装或更新按钮后，Hub 从公开 Release 下载、验签并安装。下载期间可点取消并确认，进入安装阶段后须等待结果。命令行可从 Hub 的 `current/` 执行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件ID>`，随后核对运行版本和服务状态。
+
+  无法从 NAS 访问 Release 时，可在另一台设备下载该插件的 `.mihub`，在市场右上角选择“手动安装”并上传。Hub 验签后显示名称、图标和版本，已安装时同时显示当前版本。确认后开始安装。如需装回旧版，须先卸载当前版本，再手动安装由相同受信密钥签发的旧版包。
   单独更新 NVR 的前提是既有 Hub 支持 NVR 原生入口。
 - **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，传入新目录与 `--rotate-trust-anchor`，并显式指定新公钥、指纹或 `--trust-catalog-key`。新目录通过完整校验后才轮换锚点，写入失败会回滚到旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。
 - **开机或意外损坏后的修复**：用本机已保留的模板重建入口、服务和易失文件（如果连运行时文件都已丢失，直接用完整源码/安装脚本对签名目录再执行一次 `upgrade`）：
@@ -134,12 +138,12 @@ python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 
 ## 各插件持久化边界与升级注意
 
-所有受管程序落盘于 `/data/plugin/<plugin-dir>/releases/` 与 `current` 软链；升级替换版本或默认卸载时只清理程序版本、专属服务与入口资源，**配置、状态和用户文件均按目录分离规则保留**：
+所有受管程序落盘于 `/data/plugin/<plugin-dir>/releases/`，由 `current` 链接指向运行版本。默认卸载移除程序版本、专属服务、入口和旧版市场目录中该插件的安装包。重装会重新下载，也可手动上传。**插件配置、状态和用户文件按下表保留**。
 
 | 插件 | 配置/状态及专属组件保留说明 |
 | :--- | :--- |
 | `devicemanager` | 持久状态位于 `/data/plugin/xiaomi-device-manager/state/`（`history.json`、`config.json`、`ups-timer.json`、`session.key`）。UPS 自动关机策略全新安装默认关闭。 |
-| `dockerctl` | 持久状态位于 `/data/backup/plugins/dockerctl/state/`，Compose 编排位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin/`。若新版本异常需要手动回退，务必先停服务再切换版本。默认卸载保留 `state/`、`compose/` 与 `bin/`；第一档 `--clean-config` 删除 `state/`，保留 `compose/` 与 `bin/`；第二档 `--clean-all` 连同删除 `compose/` 与 `bin/`；**任何档位绝不自动删除用户的 Docker 容器、镜像、卷、网络及数据池文件**。 |
+| `dockerctl` | 持久状态位于 `/data/backup/plugins/dockerctl/state/`，Compose 编排位于 `/data/backup/plugins/dockerctl/compose/*`，受管二进制位于 `/data/plugin/dockerctl/bin/`。默认卸载保留 `state/`、`compose/` 与 `bin/`。`--clean-config` 删除 `state/`，`--clean-all` 连同删除 `compose/` 与 `bin/`。各档均保留用户的 Docker 容器、镜像、卷、网络及数据池文件。 |
 | `pcbackup` | 任务定义与增量断点固定位于 `/data/backup/plugins/pcbackup/state/`，升级、回退与默认卸载全保留。 |
 | `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。从旧文件属主版本升级时，建议先等运行中任务完成，升级插件后在各自下载工作台点一次**「重新部署受管容器」**，之后新建的下载文件与目录才会采用机主 UID/GID（历史文件保持原属主）。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
 | `webdav` / `115sync` / `aliyundrivesync` | 配置与任务状态位于各自持久化根目录（`/data/backup/plugins/<id>/state/` 等），卸载默认保留；重启后由开机恢复任务自动补齐 `/home/<user>/plugin/` 下的界面映射。 |

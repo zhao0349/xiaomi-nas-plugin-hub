@@ -16,8 +16,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import verify_signed_catalog_dir
+from hub.manifest import copy_catalog_index, verify_signed_catalog_dir
 from hub.signing import SignatureError, ensure_signing_key, find_openssl, sign_detached, verify_detached
+from scripts.prepare_catalog_branch import prepare_catalog_branch
 
 ARCHIVE_NAME = "xmhub-bootstrap.tar.gz"
 SIGNATURE_NAME = ARCHIVE_NAME + ".sig"
@@ -27,6 +28,8 @@ PIN_PATH = "hub/official-release-key.sha256"
 
 
 def build_archive(source_tar: Path, catalog: Path, output: Path, fingerprint: str) -> None:
+    if (catalog / "bundles").exists():
+        raise ValueError("The Hub bootstrap requires a metadata-only catalog")
     with tarfile.open(source_tar, "r:") as source:
         try:
             pin = source.getmember(PIN_PATH)
@@ -43,6 +46,8 @@ def build_archive(source_tar: Path, catalog: Path, output: Path, fingerprint: st
         with output.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as compressed:
             with tarfile.open(fileobj=compressed, mode="w|") as archive:
                 for member in source:
+                    if member.name == "hub/services" or member.name.startswith("hub/services/"):
+                        continue
                     if member.name == PIN_PATH:
                         content = fingerprint_bytes + b"\n"
                         member.size = len(content)
@@ -97,8 +102,8 @@ def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path, output: Path
             raise ValueError("Bootstrap signing requires an ECDSA P-256 key")
 
         catalog = work / "catalog"
-        shutil.copytree(catalog_dir, catalog, symlinks=True)
-        verify_signed_catalog_dir(catalog, public_key)
+        copy_catalog_index(catalog_dir, catalog)
+        verified = verify_signed_catalog_dir(catalog, public_key)
         source_tar = work / "source.tar"
         subprocess.run(
             ["git", "-c", "core.autocrlf=false", "-c", "tar.umask=0022", "archive",
@@ -110,6 +115,14 @@ def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path, output: Path
         signature = stage / SIGNATURE_NAME
         sign_detached(archive, signing_key, signature)
         verify_detached(archive, signature, public_key)
+        for filename in ("catalog.json", "catalog.json.sig"):
+            shutil.copyfile(catalog / filename, stage / filename)
+        packages = verified["packages"]
+        for package in packages:
+            if "assetName" not in package:
+                raise ValueError("Rebuild the release catalog with build_catalog.py to generate .mihub attachments")
+            shutil.copyfile(catalog_dir / "bundles" / package["assetName"], stage / package["assetName"])
+        prepare_catalog_branch(stage, packages[0]["releaseTag"], work / "verified-public-index")
 
         if output.exists():
             output.rmdir()

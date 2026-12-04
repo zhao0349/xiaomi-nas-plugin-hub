@@ -11,14 +11,14 @@
 
 ## 2. 软件来源与分发边界
 
-Hub 只分发仓内第一方插件，使用项目的发行公钥验证签名目录。上游组件的来源与许可见 [UPSTREAMS.md](UPSTREAMS.md)。
+Hub 从本仓库 `catalog` 分支读取第一方插件的签名清单，依据清单中的版本与本机安装记录判定更新。在线安装从对应公开 Release 下载插件包，手动安装接收用户上传的同格式文件。两条路径均由 NAS 上的 Hub 使用已固定公钥验签，并在写入程序前检查版本。见[发行与安装流程](DEPLOYMENT.md#正式安装包的分发与核对)及[上游组件来源与许可](UPSTREAMS.md)。
 
 ## 3. 核心契约与宿主机布局
 
 | 维度 | 约束规则 |
 | :--- | :--- |
 | 插件标识 | 字符串键、`pluginId`（数值 ID）、systemd 服务名、内部端口与路由前缀均以 `adapters/<plugin>/spec.json` 为唯一声明源 |
-| 安装包结构 | 包含 `runtime/`、`ui/`、`icon`、`config/<service>`、`config/<nginx>`、`manifest.json`，部署时经 P-256 分离签名、SHA-256 摘要及压缩包体积/路径边界核验 |
+| 安装包结构 | Release 的 `.mihub` 文件封装 `package.zip` 和 P-256 分离签名 `package.sig`。内层 ZIP 包含 `runtime/`、`ui/`、`icon`、服务模板及 `manifest.json`。在线安装另核对签名清单中的 SHA-256 |
 | 持久化发布目录 | 插件程序落盘于持久分区 `/data/plugin/<plugin-dir>/releases/<ver>-<op>`，经 `current` 软链指向当前激活版本，与易失目录 `/home/<user>/plugin/` 解耦 |
 | 独立 Nginx 与服务 | 反代规则写入 `/etc/nginx/conf.d/luci/<nginx>.conf`（仅匹配 `^[a-z0-9-]+\.conf$`），不动原厂 `plugincenter.conf`；服务名满足 `^[a-z0-9-]+\.service$`，默认经本地 Unix Socket 通信，回环 TCP 端口仅保留最小健康检查用途 |
 | 生命周期与信任锚 | 每个插件只有一个明确的生命周期管理者。首次安装按显式公钥或指纹、机主显式采信的自建目录公钥、内置官方指纹（配置后）的顺序确定来源。目录验签通过后固定公钥至 `/data/plugin/plugin-hub/trusted-repository-public.pem`，供升级和恢复复用 |
@@ -54,7 +54,7 @@ NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因
 
 ### 三类目录分离原则
 为确保升级、回退、恢复和卸载永远不伤及个人文件，全仓严格区分三类目录：
-1. **程序安装目录**：插件可执行文件、前端静态资源与服务模板（`/data/plugin/<plugin-dir>/releases/` 与 `current`），随升级替换或卸载移除。
+1. **程序安装目录**：插件可执行文件、前端静态资源与服务模板（`/data/plugin/<plugin-dir>/releases/` 与 `current`），随升级替换或卸载移除。Hub 的本地市场目录只保存清单、图标及验签元数据。下载和上传的安装包仅用于本次安装，卸载后重装时重新取得插件包。
 2. **插件配置与状态目录**：配置、凭据、缓存与任务元数据（`/data/plugin/xiaomi-device-manager/state/` 或 `/data/backup/plugins/<id>/state/`），默认在卸载时保留，仅在用户确认 `--clean-config` / `--clean-all` 时按白名单前缀安全清理。
 3. **用户业务数据目录**：网盘同步文件、下载结果、PC 备份副本等用户个人文件，**禁止放在可被卸载器清理的插件目录内**，任何卸载或清理操作都绝不触碰。
 

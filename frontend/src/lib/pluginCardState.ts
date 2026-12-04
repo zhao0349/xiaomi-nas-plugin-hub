@@ -2,7 +2,6 @@ export type PluginLifecycleStatus =
   | 'not_installed'
   | 'installed'
   | 'update_available'
-  | 'rollback_available'
   | 'external'
   | 'entry_missing';
 
@@ -168,6 +167,7 @@ export interface CatalogPayload {
   categories: CatalogCategory[];
   packages: CatalogPackage[];
   officialApps: OfficialAppItem[];
+  sourceError?: string;
 }
 
 export type BadgeTone = 'ok' | 'warn' | 'standby' | 'danger' | 'neutral';
@@ -175,7 +175,6 @@ export type BadgeTone = 'ok' | 'warn' | 'standby' | 'danger' | 'neutral';
 export type VersionInlineAction =
   | { kind: 'none' }
   | { kind: 'upgrade'; label: string; targetVersion: string }
-  | { kind: 'rollback'; label: string; targetVersion: string }
   | { kind: 'redeploy'; label: string; targetVersion: string };
 
 export type FooterActionConfig =
@@ -210,10 +209,10 @@ export function assertNever(value: never): never {
 }
 
 /**
- * Exhaustively maps a CatalogPackage into its UI_UX_DESIGN.md §7.1 5-state (+ entry_missing) card representation.
+ * Maps the lifecycle states returned by the Hub to their market cards.
  * Guarantees that:
  * - `update_available` binds the `[↑ 升级]` button inline with the version row while keeping `[打开插件]` and `[卸载]` in the bottom bar.
- * - `rollback_available` binds `[↺ 回退至仓库版]` inline with the version row while keeping `[打开插件]` and `[卸载]` in the bottom bar.
+ * - A newer installed release remains manageable until the owner explicitly uninstalls it.
  * - `external` displays a `--status-standby` badge and read-only external attribution notice without install/upgrade/uninstall buttons.
  */
 export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel {
@@ -228,7 +227,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
         versionInlineAction: { kind: 'none' },
         footer: {
           layout: 'install-only',
-          primaryLabel: '安装插件',
+          primaryLabel: '安装',
         },
       };
 
@@ -257,26 +256,6 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
         versionInlineAction: {
           kind: 'upgrade',
           label: '升级',
-          targetVersion: pkg.version,
-        },
-        footer: {
-          layout: 'managed-active',
-          openLabel: '打开插件',
-          canOpen: Boolean(pkg.entryUrl),
-          moreMenuLabel: '更多操作',
-          uninstallLabel: '卸载',
-        },
-      };
-
-    case 'rollback_available':
-      return {
-        id: pkg.id,
-        badgeLabel: pkg.statusLabel || '可回退',
-        badgeTone: 'standby',
-        versionLineText: `当前 ${pkg.installedVersion ?? ''} → 仓库 ${pkg.version} · 端口 ${pkg.port}`,
-        versionInlineAction: {
-          kind: 'rollback',
-          label: '回退至仓库版',
           targetVersion: pkg.version,
         },
         footer: {
