@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796353228,
+  "generatedAt": 1796353282,
   "categories": [
     {
       "id": "monitoring",
@@ -106,6 +106,47 @@
               4
             ],
             "url": "/index.html#/deviceManager_pc"
+          }
+        ]
+      },
+      "firstPartySocketBridge": true
+    },
+    {
+      "id": "dockerctl",
+      "name": "Docker 控制台",
+      "version": "1.0.0-hub.8",
+      "category": "container",
+      "categoryLabel": "容器管理",
+      "summary": "管理容器与镜像，查看运行日志并部署 Compose 项目",
+      "pluginId": 97,
+      "port": 9302,
+      "uiKey": "dockerctl",
+      "bundle": "bundles/dockerctl-1.0.0-hub.8.bundle.zip",
+      "signature": "bundles/dockerctl-1.0.0-hub.8.bundle.zip.sig",
+      "releaseTag": "plugin-dockerctl-v1.0.0-hub.8",
+      "assetName": "dockerctl-1.0.0-hub.8.mihub",
+      "assetSize": 412512,
+      "sha256": "e633334cd3c7139d64ad6044f6086798467e991cd44f595fbe78108183b3e31e",
+      "iconSha256": "fa42de0bd45e630a214621688eb1e605a464f4056c8ebb46b4d5b81168eae01e",
+      "icon": "icons/dockerctl.png",
+      "channel": "stable",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/dockerctl/",
+        "sortid": 97,
+        "urls": [
+          {
+            "dev_type": [
+              1
+            ],
+            "url": "/index.html#/"
+          },
+          {
+            "dev_type": [
+              2,
+              3,
+              4
+            ],
+            "url": "/index.html#/"
           }
         ]
       },
