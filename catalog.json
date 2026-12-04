@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796353521,
+  "generatedAt": 1796353591,
   "categories": [
     {
       "id": "monitoring",
@@ -311,6 +311,47 @@
               4
             ],
             "url": "/index.html#/aliyunDriveSync_pc"
+          }
+        ]
+      },
+      "firstPartySocketBridge": true
+    },
+    {
+      "id": "webdav",
+      "name": "WebDAV 文件桥",
+      "version": "0.2.1-rc.4",
+      "category": "files",
+      "categoryLabel": "文件共享",
+      "summary": "管理远程 WebDAV 连接、文件传输和定时备份",
+      "pluginId": 11003,
+      "port": 18120,
+      "uiKey": "webdav",
+      "bundle": "bundles/webdav-0.2.1-rc.4.bundle.zip",
+      "signature": "bundles/webdav-0.2.1-rc.4.bundle.zip.sig",
+      "releaseTag": "plugin-webdav-v0.2.1-rc.4",
+      "assetName": "webdav-0.2.1-rc.4.mihub",
+      "assetSize": 26689793,
+      "sha256": "2632939fb6bec79a8d90d91968b1bdc3eb9fe467f1e005aecbff1dcd44a14896",
+      "iconSha256": "cb248b2b5a4c3cc3bd362623b4256b2e44630c90481cb86f7134b438a4dee544",
+      "icon": "icons/webdav.png",
+      "channel": "candidate",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/webdav/",
+        "sortid": 11003,
+        "urls": [
+          {
+            "dev_type": [
+              1
+            ],
+            "url": "/index.html#/webDavBridge_app"
+          },
+          {
+            "dev_type": [
+              2,
+              3,
+              4
+            ],
+            "url": "/index.html#/webDavBridge_pc"
           }
         ]
       },
