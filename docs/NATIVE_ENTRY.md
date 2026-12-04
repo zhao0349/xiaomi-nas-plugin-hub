@@ -12,7 +12,7 @@
 - **跨端元数据分类一致性**：接口详情（`info`）与列表共享同一份描述符，页面地址采用 hash 路由（`/index.html#/`）并配套对应 `src/ui/config`；针对桌面客户端（`DEV_TYPE` 2/3/4）和手机端（`DEV_TYPE` 1）区分列表分类属性，防止桌面端把 `get_app_list` 与 `plugin_list` 拼到首页时出现两个重复入口。
 - **受管插件按需原生投影**：
   - 除统一社区市场入口 `pluginhub` 外，`native-read.lua` 还会读取 `/data/plugin/plugin-hub/native-projections.json`（权限 `0644`），将机主主动固定的受管插件一并投射到官方应用列表；如果该文件丢失或无法解析，读写层自动降级为仅显示 `pluginhub`，不拖垮官方插件市场。
-  - **对外入口键只使用 ASCII 字母数字（`^[A-Za-z0-9]+$`）**：统一市场键名为 `pluginhub`，第一方业务插件固定为 `xmhub` 拼接内部 ID（例如 `xmhubpcbackup`），数值 `id` 与 `sortid` 为 `11101–11109`。RP05 `1.0.9.464` 的 HTTP 控制器会在进入读取扩展前校验键名正则，旧键中的下划线会导致 `info` 请求虽返回 `code=0` 却无 `data`，致使 Windows 桌面「打开」按钮误跳下载安装；Hub 在升级目录时会自动从现有固定状态重建新规范的描述与路由。
+  - **对外入口键只使用 ASCII 字母数字（`^[A-Za-z0-9]+$`）**：统一市场键名为 `pluginhub`，第一方业务插件固定为 `xmhub` 拼接内部 ID（例如 `xmhubpcbackup`），数值 `id` 与 `sortid` 为 `11101–11109`。RP05 `1.0.9.464` 的 HTTP 控制器会在进入读取扩展前校验键名正则，旧键中的下划线会导致 `info` 请求虽返回 `code=0` 却无 `data`，致使 Windows 桌面「打开」按钮误跳下载安装。
   - 外部插件在包内声明 `entry.type = unix-http`。Hub 从其数字 `pluginId` 生成固件键 `xmhubapp<pluginId>`，例如数字 ID `20481` 对应 `xmhubapp20481`。首次安装后 Windows 下次读取启动清单即可取得窗口信息，升级须沿用同一数字 ID。
   - **默认不固定与生命周期同步**：业务插件刚安装时默认关闭原生投影（`nativeProjected: false`），机主可通过 Hub 页面开关（`POST /api/native-projection`）或 CLI（`python3 -m hub.cli projection <list|enable|disable>`）按需固定；常规升级保留用户固定偏好，卸载或选择带配置清理（`clean_mode != "none"`）时同步清理投影状态；开机恢复（`boot-restore.sh`）会自动补全丢失图标并重写 `native-projections.json`。
 - **账号与管理隔离**：非白名单成员或家人账号看到的是原封不动的小米官方列表；受管入口均禁止走固件原生 `plugin_control` 发起卸载或升级，生命周期完全留在 Hub 内管理。
@@ -65,4 +65,4 @@ nginx -t && systemctl reload nginx
 修改读取层 Lua 扩展、Nginx 规则或网关代理逻辑时，须结合离线回归与实机场景核验：
 
 - **离线测试**：运行 [`tests/test_native_entry.py`](../tests/test_native_entry.py) 校验投影开关、通配路由鉴权、`allowed_users` 隔离与未固定返回 `404`；运行 [`tests/native_entry_firmware.lua`](../tests/native_entry_firmware.lua) 在仿真固件环境中验证 `plugin_control(info)`、`plugin_list` 与 `get_app_list` 的拼接去重与桌面客户端消费字段。
-- **实机回归**：部署更新后，在已登录的小米 Windows 客户端上新固定一款插件，分别验证从「官方市场 → 打开」与从「桌面新固定图标首击进入」均直达工作台；同时核对升级前已固定插件与取消固定后的行为，并由机主在手机 App 端补充回归直开与官方应用/家人账号隔离状态（历史已实机验证项见 [`VALIDATION.md`](VALIDATION.md)）。
+- **实机回归**：部署更新后，在已登录的小米 Windows 客户端上新固定一款插件，分别验证从「官方市场 → 打开」与从「桌面新固定图标首击进入」均直达工作台；同时核对升级前已固定插件与取消固定后的行为，并由机主在手机 App 端补充回归直开与官方应用/家人账号隔离状态（当前实机覆盖与边界见 [`VALIDATION.md`](VALIDATION.md#rp05-实机覆盖与边界)）。

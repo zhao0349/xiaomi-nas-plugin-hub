@@ -88,4 +88,4 @@
 
 `xiaomi-dockerctl.service` 通过 `/run/xiaomi-dockerctl/http.sock` 提供业务 API，回环端口 `9302` 用于探活。程序位于 `/data/plugin/dockerctl/current`，受管引擎位于 `/data/plugin/dockerctl/bin`，状态与栈配置分别位于 `/data/backup/plugins/dockerctl/state` 和 `/data/backup/plugins/dockerctl/compose`。
 
-接口行为见 [Docker 后端](../hub/services/dockerctl_service.py)和[后端测试](../tests/test_dockerctl_backend.py)。Windows 客户端拉取镜像与 Compose 选源的实测见 [PR #68](https://github.com/zhao0349/xiaomi-nas-plugin-hub/pull/68)，其他 RP05 场景见[验收基线](VALIDATION.md)。
+接口行为见 [Docker 后端](../hub/services/dockerctl_service.py)和[后端测试](../tests/test_dockerctl_backend.py)。RP05 实机覆盖与边界见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。

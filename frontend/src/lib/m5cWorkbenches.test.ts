@@ -65,7 +65,6 @@ import {
   openCloudLogoutModal,
   openMobilePickerDraft,
   parseHostPrivilegeConfirmPayload,
-  PC_BACKUP_BETA_NOTICE,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   pushTransientModalLayer,
   removeTransientModalLayer,
@@ -666,8 +665,6 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
 });
 
 test('PCBackup paired devices, authorized source selection, phase presentation, and zero 19303 leakage', () => {
-  assert.ok(PC_BACKUP_BETA_NOTICE.includes('测试版'));
-  assert.ok(PC_BACKUP_BETA_NOTICE.includes('RP05'));
   assert.ok(PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE.includes('SMB'));
 
   assert.equal(buildDefaultLanHttpsNasUrl('http://192.168.31.10:8080/apps/pcbackup', 18443), 'https://192.168.31.10:18443');
@@ -731,7 +728,8 @@ test('PCBackup paired devices, authorized source selection, phase presentation, 
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'live' }));
   assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
-  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-wip-banner"'));
+  assert.ok(!pcbLiveHtml.includes('data-testid="pcbackup-wip-banner"'));
+  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-companion-release-box"'));
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
   assert.ok(!pcbLiveHtml.includes('19303'));
   assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));

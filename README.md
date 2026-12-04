@@ -86,8 +86,8 @@
 └── upstreams.lock.json # 第三方随包组件版本、校验和与来源记录
 ```
 
-- **部署与使用参考**：[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)（完整部署/升级/回退手册）、[`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)（PC 备份伴侣安全与排查）、[`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)（随包依赖与素材来源许可）
-- **架构与开发文档**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（RP05 固件边界与已知坑点）、[`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)（小米原生入口投影机制）、[`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)、[`docs/VALIDATION.md`](docs/VALIDATION.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)、[`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)、[`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)
+- **部署与使用参考**：[`docs/INSTALL.md`](docs/INSTALL.md)（首次安装指南）、[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)（完整部署/升级/回退手册）、[`docs/PLUGIN_SOURCES.md`](docs/PLUGIN_SOURCES.md)（软件源订阅与发布）、[`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)（PC 备份伴侣安全与排查）、[`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)（随包依赖与素材来源许可）
+- **架构与开发文档**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（RP05 固件边界与已知坑点）、[`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)（小米原生入口投影机制）、[`docs/EXTENSION_DEVELOPMENT.md`](docs/EXTENSION_DEVELOPMENT.md)（独立插件开发与 SDK 发布）、[`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)、[`docs/VALIDATION.md`](docs/VALIDATION.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)、[`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)、[`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)
 - **维护交接与智能体规范**：[`docs/HANDOFF.md`](docs/HANDOFF.md)（当前有效状态快照）、[`AGENTS.md`](AGENTS.md)（Coding Agent 行为总纲）
 
 ## 许可证
