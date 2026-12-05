@@ -106,3 +106,138 @@
  			}
  
  			var tokenString string
+--- a/internal/handlers/music.go
++++ b/internal/handlers/music.go
+@@ -11,6 +11,7 @@
+ 	"io"
+ 	"log/slog"
+ 	"math"
++	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"os"
+@@ -1375,6 +1376,11 @@
+ 		h.serveLocalCover(w, r, song)
+ 		return
+ 	}
++	// Hub requests indexed local artwork without invoking network cover providers.
++	if r.URL.Query().Get("local_only") == "1" {
++		http.NotFound(w, r)
++		return
++	}
+ 
+ 	if song.CoverURL != "" {
+ 		proxyRemoteCover(w, r, h.urlResolver, song.CoverURL, false)
+@@ -2325,7 +2331,23 @@
+ 	}
+ 	targetFormat, bitrate, trackIndex, normalize := opts.targetFormat, opts.bitrate, opts.trackIndex, opts.normalize
+ 	srcPath := song.FilePath
+-	if song.CueSourcePath != "" {
++	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
++	lan := net.ParseIP(peer)
++	stereo := lan != nil && !lan.IsLoopback() && !opts.videoIntent && targetFormat == "" &&
++		services.IsMultichannelFLAC(srcPath)
++	if stereo {
++		// The L06A accepts surround FLAC but loses parts of the mix during playback.
++		// Both MIoT and DLNA fetch this route. Keep the scanner and downloads on the original.
++		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
++		defer cancel()
++		path, err := h.cacheService.GetOrTranscode(ctx, srcPath, song, services.HubStereoFLAC, 0, -1, false)
++		if err != nil {
++			slog.Warn("speaker stereo conversion failed", "songId", song.ID, "error", err)
++			respondError(w, http.StatusInternalServerError, "could not prepare stereo FLAC for speaker", nil)
++			return
++		}
++		srcPath = path
++	} else if song.CueSourcePath != "" {
+ 		// CUE track: FilePath 指向共享的整轨音频，必须经 ffmpeg 按需提取对应片段。
+ 		// APE 不支持 stream copy，自动转为 FLAC。
+ 		if targetFormat == "" || services.NormalizeFormat(targetFormat) == "ape" {
+@@ -2390,7 +2412,12 @@
+ 		return
+ 	}
+ 
+-	w.Header().Set("Cache-Control", "public, max-age=31536000")
++	if stereo {
++		w.Header().Set("Cache-Control", "private, no-cache")
++		w.Header().Set("Content-Type", "audio/flac")
++	} else {
++		w.Header().Set("Cache-Control", "public, max-age=31536000")
++	}
+ 	if opts.videoIntent {
+ 		// 视频画面播放:按容器真实类型给 Content-Type(如 video/mp4),供 Web <video> 与 DLNA 正确识别;
+ 		// videoIntent 下上游已禁用转码,srcPath 一定是原容器。未知扩展名交由 http.ServeFile 决定。
+--- a/internal/services/cache_service_transcode.go
++++ b/internal/services/cache_service_transcode.go
+@@ -5,6 +5,7 @@
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"log/slog"
+ 	"os"
+ 	"path/filepath"
+@@ -14,6 +15,28 @@
+ 	"songloft/internal/mediaexec"
+ 	"songloft/internal/models"
+ )
++
++// HubStereoFLAC identifies a seekable, two-channel rendition in the existing transcode cache.
++const HubStereoFLAC = "speaker-stereo.flac"
++
++// IsMultichannelFLAC reads the channel count in the mandatory first STREAMINFO
++// block (RFC 9639, section 8.2). Mono and stereo files remain byte-for-byte originals.
++func IsMultichannelFLAC(path string) bool {
++	if !strings.EqualFold(filepath.Ext(path), ".flac") {
++		return false
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return false
++	}
++	defer f.Close()
++	var b [42]byte
++	if _, err := io.ReadFull(f, b[:]); err != nil {
++		return false
++	}
++	return string(b[:4]) == "fLaC" && b[4]&0x7f == 0 && b[5] == 0 && b[6] == 0 && b[7] == 34 &&
++		(b[20]>>1)&7 >= 2
++}
+ 
+ var ErrUnsupportedTranscodeFormat = errors.New("unsupported transcode format")
+ 
+@@ -246,12 +269,12 @@
+ 	tmpPath := tmp.Name()
+ 	tmp.Close()
+ 
++	finalName := c.transcodedFileName(song, targetFormat, bitrate, trackIndex, normalize)
+ 	if err := c.runFFmpeg(ctx, srcPath, tmpPath, song, targetFormat, bitrate, trackIndex, normalize); err != nil {
+ 		os.Remove(tmpPath)
+ 		return "", fmt.Errorf("ffmpeg transcode: %w", err)
+ 	}
+ 
+-	finalName := c.transcodedFileName(song, targetFormat, bitrate, trackIndex, normalize)
+ 	finalPath := filepath.Join(dir, finalName)
+ 	if _, err := os.Stat(finalPath); err == nil {
+ 		os.Remove(finalPath)
+@@ -371,6 +394,11 @@
+ 		base += "." + key
+ 	}
+ 	base += transcodeCacheMarker
++	if targetFormat == HubStereoFLAC {
++		if info, err := os.Stat(song.FilePath); err == nil {
++			base += fmt.Sprintf("%x-%x.", info.Size(), info.ModTime().UnixNano())
++		}
++	}
+ 	if normalize {
+ 		base += c.normalizeLoudnessTag() + "."
+ 	}
+@@ -623,6 +651,8 @@
+ 			return "aac", []string{"-b:a", bitrateArg}, "ipod", nil
+ 		}
+ 		return "aac", []string{"-b:a", "256k"}, "ipod", nil
++	case HubStereoFLAC:
++		return "flac", []string{"-map", "0:a:0", "-ac", "2", "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "0"}, "flac", nil
+ 	case "flac":
+ 		return "flac", nil, "flac", nil
+ 	case "wav":

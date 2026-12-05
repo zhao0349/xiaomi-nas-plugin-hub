@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
+import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
 
 export interface EngineState {
   running: boolean;
@@ -14,6 +14,13 @@ function context() {
   const ctx = resolveWorkbenchRuntimeContext('songloft');
   if (!ctx) throw new Error('无法识别插件入口，请从插件市场重新打开小爱点歌台。');
   return { ...ctx, sessionToken: '', csrfToken: '' };
+}
+
+export async function readCover(songId: number, signal: AbortSignal) {
+  const ctx = context();
+  const url = buildEndpointUrl(ctx.basePath, `/api/cover?songId=${songId}`, ctx.assetBase);
+  const response = await fetch(url, { signal, credentials: 'include' });
+  return response.ok ? response.blob() : null;
 }
 
 export async function post<T = unknown>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {

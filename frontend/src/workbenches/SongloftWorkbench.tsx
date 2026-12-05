@@ -14,7 +14,7 @@ export function SongloftWorkbench() {
   const refresh = () => setRevision((r) => r + 1);
   const { data: state, error } = useRead<EngineState>(local ? 'local/state' : 'state', revision, 8000);
   const ready = Boolean(state?.running && state.libraryPath && (local || state.serverUrl));
-  const tab = selected || (ready ? 'music' : 'settings');
+  const tab = selected || (state ? (ready ? 'music' : 'settings') : '');
   useEffect(() => {
     if (state && !selected) setSelected(ready ? 'music' : 'settings');
   }, [state, selected, ready]);
@@ -35,7 +35,9 @@ export function SongloftWorkbench() {
       }} />
     </div>
     {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
-    {!state ? !error && <p role="status">正在读取点歌台状态…</p> : tab === 'settings' ? (
+    {!state ? !error && <section className="sl-card sl-loading" aria-busy="true">
+      <p role="status">正在读取点歌台状态…</p>
+    </section> : tab === 'settings' ? (
       <SongloftSettings state={state} local={local}
         revision={revision} refresh={refresh} openMusic={() => setSelected('music')} />
     ) : ready ? <SongloftLibrary key={local ? 'local' : 'cloud'} local={local} revision={revision} openSettings={() => setSelected('settings')} />

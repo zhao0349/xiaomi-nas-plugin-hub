@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import { post, useAction, useRead } from './client';
+import { post, readCover, useAction, useRead } from './client';
 
 interface Device { id: string; accountId?: string; name: string }
 interface Song { id: number; title: string; artist: string }
@@ -10,6 +10,24 @@ interface Player { state: string; song: Song | null; playlistName: string; error
 
 const deviceKey = (device: Device) => device.accountId ? JSON.stringify([device.accountId, device.id]) : device.id;
 const playbackLabels: Record<string, string> = { playing: '正在播放', paused: '已暂停', stopped: '已停止', idle: '待播放', buffering: '正在缓冲' };
+
+function AlbumCover({ songId }: { songId?: number }) {
+  const [src, setSrc] = useState('');
+  useEffect(() => {
+    if (!songId) return;
+    const controller = new AbortController();
+    // The host allows data images; a blob URL is blocked by its image policy.
+    const reader = new FileReader();
+    reader.onload = () => { if (!controller.signal.aborted) setSrc(String(reader.result)); };
+    void readCover(songId, controller.signal).then(blob => {
+      if (blob && !controller.signal.aborted) reader.readAsDataURL(blob);
+    }).catch(() => { /* Keep the record placeholder if this track has no readable cover. */ });
+    return () => { controller.abort(); reader.abort(); };
+  }, [songId]);
+  return src
+    ? <img className="sl-artwork" src={src} alt="专辑封面" onError={() => setSrc('')} />
+    : <div className="sl-artwork sl-disc" aria-hidden="true"><span /></div>;
+}
 
 export function SongloftLibrary({ local, revision, openSettings }: { local: boolean; revision: number; openSettings: () => void }) {
   const prefix = local ? 'local/' : '';
@@ -63,7 +81,7 @@ export function SongloftLibrary({ local, revision, openSettings }: { local: bool
         value={deviceKey(device)} disabled={busy} options={available.map(d => ({ value: deviceKey(d), label: d.name }))}
         onChange={value => { setSelectedDevice(value); try { window.localStorage.setItem(savedSpeaker, value); } catch { /* Optional host storage. */ } }} />}
       {device && <div className="sl-now">
-        <div className="sl-disc" aria-hidden="true"><span /></div>
+        <AlbumCover key={current.data?.song?.id} songId={current.data?.song?.id} />
         <div><h3>{current.data?.song?.title || (current.error ? '无法读取播放状态' : current.data ? '当前没有播放歌曲' : '正在读取曲目…')}</h3>
           {current.data?.song?.artist && <p>{current.data.song.artist}</p>}
           {current.data?.playlistName && <p>歌单 · {current.data.playlistName}</p>}
