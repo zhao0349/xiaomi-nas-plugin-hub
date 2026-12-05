@@ -92,8 +92,8 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, open
             <h2>{playing?.song?.title || (current.readError ? '无法读取播放状态' : playing ? '尚未选曲' : '正在读取曲目…')}</h2>
             {(playing?.song?.artist || playing?.playlistName) && <p>{[playing.song?.artist, playing.playlistName].filter(Boolean).join(' · ')}</p>}
           </div>
-          <TransportControls playback={playing} mode={mode} pending={current.pending} local={local} readFailed={Boolean(current.readError)}
-            awaitingConfirmation={awaitingConfirmation} canStart={Boolean(selectedList?.count)}
+          <TransportControls playback={playing} mode={mode} pending={current.pending} clock={current.clock} readFailed={Boolean(current.readError)}
+            canStart={Boolean(selectedList?.count)}
             start={() => { if (selectedList?.count) play(selectedList.id); }} control={control} />
         </div>
       </div>}

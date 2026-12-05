@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { post, read } from './client';
 import type { Playback } from './TransportControls';
+import { commandClock, confirmationMs, reportedClock, type PlaybackClock } from './playbackClock';
 
 export interface PlayerCommand { name: string; body: Record<string, unknown> }
 interface PlayerView {
   path: string | null;
   data: Playback | null;
+  clock: PlaybackClock | null;
   pending: PlayerCommand | null;
   confirmationUntil: number;
   readError: string;
   commandError: string;
 }
-const empty = (path: string | null): PlayerView => ({ path, data: null, pending: null, confirmationUntil: 0, readError: '', commandError: '' });
+const empty = (path: string | null): PlayerView => ({ path, data: null, clock: null, pending: null, confirmationUntil: 0, readError: '', commandError: '' });
 
 export function usePlayback(path: string | null, revision: number) {
   const [view, setView] = useState<PlayerView>(() => empty(path));
@@ -25,6 +27,7 @@ export function usePlayback(path: string | null, revision: number) {
     let request: AbortController | null = null;
     let sending = false;
     let closed = false;
+    let clock: PlaybackClock | null = null;
 
     function update(fields: Partial<PlayerView>) {
       if (!closed) setView(prev => ({ ...(prev.path === path ? prev : empty(path)), ...fields }));
@@ -38,8 +41,15 @@ export function usePlayback(path: string | null, revision: number) {
       request?.abort();
       request = controller;
       try {
-        const data = await read<Playback>(path!, controller.signal);
-        if (!controller.signal.aborted) update({ data, readError: '', ...(data.positionConfirmed === true ? { confirmationUntil: 0 } : {}) });
+        let data = await read<Playback>(path!, controller.signal);
+        if (!controller.signal.aborted) {
+          clock = reportedClock(clock, data, performance.now());
+          if (clock && (data.state === 'paused' || data.state === 'playing') && clock.running !== (data.state === 'playing')) {
+            data = { ...data, state: clock.running ? 'playing' : 'paused', seekPending: false,
+              positionConfirmed: false, positionEstimated: true, positionSampleAgeMs: null, positionSampledAtMs: null };
+          }
+          update({ data, clock, readError: '', ...(data.positionConfirmed === true ? { confirmationUntil: 0 } : {}) });
+        }
       } catch (error) {
         if (!controller.signal.aborted) update({ readError: error instanceof Error ? error.message : '无法读取音箱状态。' });
       } finally {
@@ -55,27 +65,31 @@ export function usePlayback(path: string | null, revision: number) {
       sending = true;
       window.clearTimeout(timer);
       request?.abort();
-      update({ pending: intent, commandError: '' });
+      const previousClock = clock;
+      clock = commandClock(clock, intent, performance.now());
+      update({ pending: intent, clock, commandError: '' });
       try {
         const result = await post<{ seekPending?: boolean; position?: number }>(
           path!.split('?')[0] + '/' + intent.name, intent.body);
         if (!closed) {
           if (intent.name === 'seek' && result.seekPending && typeof result.position === 'number') {
             const position = result.position;
+            if (clock) clock = { ...clock, position, at: performance.now(), running: false };
+            const savedClock = clock;
             setView(prev => prev.path === path && prev.data ? {
-              ...prev, confirmationUntil: 0, readError: '',
+              ...prev, clock: savedClock, confirmationUntil: 0, readError: '',
               data: { ...prev.data, state: 'paused', position, seekPending: true, positionConfirmed: false,
                 positionEstimated: false, positionSampleAgeMs: null },
             } : prev);
             return true;
           }
-          // Allow one five-second renderer sample and the following UI poll.
-          if (intent.name !== 'mode') update({ confirmationUntil: performance.now() + 8000 });
+          if (intent.name !== 'mode') update({ confirmationUntil: performance.now() + confirmationMs });
           await status();
         }
         return !closed;
       } catch (error) {
-        update({ commandError: error instanceof Error ? error.message : '音箱操作失败。' });
+        clock = previousClock;
+        update({ clock, commandError: error instanceof Error ? error.message : '音箱操作失败。' });
         return false;
       } finally {
         sending = false;

@@ -243,6 +243,7 @@ class Songloft:
                     "positionConfirmed": confirmed, "seekPending": seek_pending,
                     "positionEstimated": bool(not confirmed and song and state.get("positionEstimated")),
                     "seekTransport": state.get("seekTransport", "cloud"),
+                    "positionSampledAtMs": sample["sampledAt"] if confirmed else None,
                     "positionSampleAgeMs": max(0, time.time_ns() // 1000000 - sample["sampledAt"]) if confirmed else None,
                     "playlistName": state.get("playlist_name", "")}
         raise ApiError("接口不存在", 404)
