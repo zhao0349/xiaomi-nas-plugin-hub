@@ -27,19 +27,26 @@ class LocalPlayer:
         self.pause_requested = False
         self.resume_position = None
         self.position = 0
+        self.sampled_at_ms = None
         self.duration = 0
         self.since = 0
 
     def snapshot(self):
         with self.lock:
             song = self.tracks[self.index] if self.tracks else None
+            active = song is not None and self.state in ("playing", "paused") and self.resume_position is None
+            sampled = self.sampled_at_ms if active else None
             return {"state": self.state, "playlistName": self.playlist, "playlistId": self.playlist_id,
                     "mode": self.mode, "position": self.resume_position if self.resume_position is not None else int(self.position),
                     "seekPending": self.resume_position is not None, "duration": self.duration, "error": self.error,
+                    "positionConfirmed": sampled is not None, "positionEstimated": active and sampled is None,
+                    "positionSampledAtMs": sampled,
+                    "positionSampleAgeMs": max(0, time.time_ns() // 1000000 - sampled) if sampled is not None else None,
                     "song": {k: song[k] for k in ("id", "title", "artist")} if song else None}
 
     def _start_track(self):
         self.resume_position = None
+        self.sampled_at_ms = None
         song = self.tracks[self.index]
         self.uri = self.media_url(self.device, song)
         mime = song.get("media_mime") or mimetypes.guess_type(song["file_path"])[0] or "application/octet-stream"
@@ -84,6 +91,7 @@ class LocalPlayer:
 
     def toggle(self):
         with self.lock:
+            self.sampled_at_ms = None
             if self.state == "playing":
                 self.device.pause()
                 self.state = "paused"
@@ -101,7 +109,7 @@ class LocalPlayer:
                     self.device.play()
                     self.position = target
                     self.resume_position = None
-                elif self.pause_requested and status["state"] == "STOPPED" and status["position"] > 0:
+                elif self.pause_requested and status["state"] == "STOPPED" and (status["position"] or 0) > 0:
                     # L06A reports PLAYING after Play, but the stream remains at
                     # the paused offset until an explicit REL_TIME seek resumes it.
                     try:
@@ -130,6 +138,7 @@ class LocalPlayer:
             if self.state not in ("playing", "paused") or not self.duration:
                 raise DlnaError("当前歌曲无法调整进度")
             position = min(position, max(0, int(self.duration) - 3))
+            self.sampled_at_ms = None
             if self.state == "paused":
                 self.resume_position = position
                 return position
@@ -188,7 +197,7 @@ class LocalPlayer:
                 return
             if reported == "PLAYING":
                 self.resume_position = None
-            position = status.get("position", 0)
+            position = status.get("position")
             duration = status.get("duration") or self.tracks[self.index]["duration"]
             self.duration = duration
             # L06A fetches the same URI again at EOF without reporting STOPPED.
@@ -197,24 +206,31 @@ class LocalPlayer:
             if (reported == "PLAYING" and self.state == "playing" and self.observed
                     and duration and self.position >= max(duration - 3, duration * 0.7)
                     and self.position + now - self.since >= duration - 1
-                    and position <= min(3, duration * 0.25) and position < self.position):
+                    and position is not None and position <= min(3, duration * 0.25) and position < self.position):
                 self._advance(True)
                 return
             self.observed = True
-            if position > 0 or self.position > 0:
+            if position is not None:
+                self.sampled_at_ms = time.time_ns() // 1000000
+                if position > 0 or self.position > 0 or self.state == "paused" and reported == "PLAYING":
+                    self.since = now
                 self.position = position
-                self.since = now
-            elif self.state == "paused" and reported == "PLAYING":
-                self.since = now
-            elif self.state == "playing" and reported == "PAUSED_PLAYBACK":
-                self.position += now - self.since
+            else:
+                self.sampled_at_ms = None
+                if self.state == "playing" and reported == "PAUSED_PLAYBACK":
+                    self.position += now - self.since
+                elif self.state == "paused" and reported == "PLAYING":
+                    self.since = now
             self.state = "playing" if reported == "PLAYING" else "paused"
         elif reported in ("NO_MEDIA_PRESENT", "STOPPED"):
             if self.pause_requested and reported == "STOPPED":
                 # L06A acknowledges Pause but reports STOPPED at the retained
                 # playback position. Keep the queue available for Play/resume.
                 self.state = "paused"
-                self.position = status["position"]
+                self.sampled_at_ms = None
+                if status.get("position") is not None:
+                    self.position = status["position"]
+                    self.sampled_at_ms = time.time_ns() // 1000000
                 return
             if not self.observed and now - self.since < 10:
                 return  # Some renderers briefly report STOPPED during buffering.

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PlayerCommand } from './usePlayback';
+import { secondsAt, type PlaybackClock } from './playbackClock';
 
 export type PlayMode = 'order' | 'random' | 'single' | 'loop';
 type SymbolName = PlayMode | 'previous' | 'play' | 'pause' | 'next';
@@ -8,6 +9,7 @@ export interface Playback {
   position: number;
   positionConfirmed?: boolean;
   positionEstimated?: boolean;
+  positionSampledAtMs?: number | null;
   positionSampleAgeMs?: number | null;
   seekTransport?: string;
   seekPending?: boolean;
@@ -45,121 +47,66 @@ function timeLabel(seconds: number) {
     : `${minutes}:${String(s % 60).padStart(2, '0')}`;
 }
 
-// Xiaomi normally samples the renderer every five seconds. Re-reading its cached
-// response must leave the original sample time and extrapolation limit intact.
-function useSpeakerPosition(playback: Playback | null, interrupted: boolean, local: boolean) {
-  const reported = Math.max(0, Math.floor(playback?.position || 0));
-  const previous = useRef<{ seconds: number; at: number; moving: boolean } | null>(null);
-  const [display, setDisplay] = useState(reported);
-  useLayoutEffect(() => {
-    if (local && !interrupted && playback?.state === 'playing') {
-      const received = performance.now();
-      setDisplay(reported);
-      const timer = window.setInterval(() => {
-        const elapsed = Math.floor((performance.now() - received) / 1000);
-        setDisplay(Math.max(reported, Math.min(playback.duration - 1, reported + Math.min(elapsed, 3))));
-      }, 1000);
-      return () => window.clearInterval(timer);
-    }
-    const age = playback?.positionSampleAgeMs;
-    if (interrupted || playback?.state !== 'playing' || playback.positionConfirmed !== true ||
-      typeof age !== 'number' || !Number.isFinite(age) || age < 0) {
-      previous.current = null;
-      setDisplay(reported);
-      return;
-    }
-    const limit = 6000;
-    const at = performance.now() - age;
-    const prior = previous.current;
-    const interval = prior ? (at - prior.at) / 1000 : 0;
-    const advance = prior ? reported - prior.seconds : 0;
-    const cached = prior && advance === 0 && Math.abs(interval) <= 1;
-    const sample = cached ? prior : {
-      seconds: reported, at,
-      moving: age < limit && advance > 0 && interval > 0 && interval <= 10 && Math.abs(advance - interval) <= 1.5,
-    };
-    previous.current = sample;
-    if (!sample.moving) { setDisplay(reported); return; }
-    let timer: number;
-    function tick() {
-      const elapsed = Math.max(0, performance.now() - sample.at);
-      const ahead = Math.floor(Math.min(elapsed, limit) / 1000);
-      const estimate = Math.max(reported, Math.min(playback!.duration - 1, reported + ahead));
-      // A rounded reading may land just below the previous displayed second.
-      setDisplay(last => last === estimate + 1 ? last : estimate);
-      if (elapsed < limit) timer = window.setTimeout(tick, 1000 - elapsed % 1000 + 1);
-    }
-    tick();
-    return () => window.clearTimeout(timer);
-  }, [playback, interrupted, reported, local]);
-  return display;
-}
-
-function Progress({ playback, disabled, readFailed, awaitingConfirmation, local, seek }: {
-  playback: Playback | null; disabled: boolean; readFailed: boolean; awaitingConfirmation: boolean; local: boolean; seek: (seconds: number) => Promise<boolean>;
+function Progress({ playback, clock, disabled, readFailed, seek }: {
+  playback: Playback | null; clock: PlaybackClock | null; disabled: boolean; readFailed: boolean; seek: (seconds: number) => Promise<boolean>;
 }) {
   const duration = Math.max(0, Math.floor(playback?.duration || 0));
+  const [now, setNow] = useState(performance.now());
+  useLayoutEffect(() => {
+    const tick = () => { if (!document.hidden) setNow(performance.now()); };
+    tick();
+    if (!clock?.running) return;
+    const timer = window.setInterval(tick, 80);
+    document.addEventListener('visibilitychange', tick);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
+  }, [clock?.running]);
   const [draft, setDraft] = useState<number | null>(null);
-  const [requested, setRequested] = useState<number | null>(null);
   const pointer = useRef(false);
   const seekInFlight = useRef(false);
   const nextSeek = useRef<number | null>(null);
   useEffect(() => () => { nextSeek.current = null; }, []);
-  const confirmed = playback?.positionConfirmed !== false;
-  const lastMeasurement = useRef<{ seconds: number; at: number } | null>(null);
-  useLayoutEffect(() => {
-    if (playback?.positionConfirmed === true) lastMeasurement.current = {
-      seconds: playback.position, at: performance.now() - Math.max(0, playback.positionSampleAgeMs || 0),
-    };
-  }, [playback]);
-  const smoothPosition = useSpeakerPosition(playback, disabled || readFailed, local);
-  const last = lastMeasurement.current;
-  const recentMeasurement = last && performance.now() - last.at < 10000;
-  const estimate = !confirmed && playback?.positionEstimated && !awaitingConfirmation && (!recentMeasurement || requested !== null);
-  const saved = playback?.state === 'paused' && playback.seekPending;
-  const waiting = !saved && requested !== null && awaitingConfirmation && (!confirmed || readFailed);
-  useEffect(() => {
-    if (!waiting && requested !== null) setRequested(null);
-  }, [waiting, requested]);
-  const stale = readFailed || (playback?.positionSampleAgeMs ?? 0) > 10000;
-  const position = saved ? playback.position : confirmed ? (stale ? playback?.position || 0 : smoothPosition) : estimate ? playback.position : last?.seconds || 0;
-  const positionShown = Math.min(duration, draft ?? (waiting ? requested : position));
-  const label = draft !== null ? timeLabel(positionShown) : waiting ? timeLabel(positionShown) + ' · 待确认'
-    : saved ? timeLabel(positionShown) + ' · 续播位置' : !playback ? '–:–' : estimate ? timeLabel(positionShown) + ' · 估算'
-    : !confirmed && !last ? '等待音箱进度' : !confirmed || stale ? '上次上报 ' + timeLabel(positionShown) : timeLabel(positionShown);
+  const positionShown = Math.min(duration, draft ?? secondsAt(clock, now));
+  const saved = !clock?.running && playback?.state === 'paused' && playback.seekPending;
+  const estimated = clock?.running && (readFailed || !playback?.positionConfirmed ||
+    (playback.positionSampleAgeMs ?? 0) > 10000);
+  const label = !playback ? '–:–' : timeLabel(positionShown) +
+    (draft !== null ? '' : saved ? ' · 续播位置' : estimated ? ' · 估算' : '');
+
   const commit = async (value: number) => {
     if (disabled || !duration) return;
-    nextSeek.current = Math.max(0, Math.min(duration - 1, value));
-    setDraft(nextSeek.current);
-    if (seekInFlight.current) return;
+    nextSeek.current = Math.max(0, Math.min(duration - 1, Math.round(value)));
+    if (seekInFlight.current) { setDraft(nextSeek.current); return; }
     seekInFlight.current = true;
     try {
       while (nextSeek.current !== null) {
         const next = nextSeek.current;
         nextSeek.current = null;
-        const started = performance.now();
-        const accepted = await seek(next);
-        if (accepted && lastMeasurement.current && lastMeasurement.current.at < started) lastMeasurement.current = null;
-        setRequested(accepted ? next : null);
+        setDraft(null);
+        await seek(next);
       }
-    }
-    finally { seekInFlight.current = false; if (!pointer.current) setDraft(null); }
+    } finally { seekInFlight.current = false; }
   };
   return <div className="sl-timeline">
-    <input type="range" min="0" max={duration || 1} value={Math.floor(positionShown)} step="1"
+    <input type="range" min="0" max={duration || 1} value={positionShown} step="any"
       disabled={disabled || !duration} aria-label="播放进度" aria-valuetext={label + ' / ' + timeLabel(duration)}
       style={{ '--sl-progress': `${duration ? 100 * positionShown / duration : 0}%` } as React.CSSProperties}
-      onPointerDown={e => { pointer.current = true; e.currentTarget.setPointerCapture(e.pointerId); }}
+      onKeyDown={e => {
+        const step = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1, PageUp: 10, PageDown: -10 }[e.key];
+        if (step === undefined && e.key !== 'Home' && e.key !== 'End') return;
+        e.preventDefault();
+        void commit(e.key === 'Home' ? 0 : e.key === 'End' ? duration : Math.floor(positionShown) + (step ?? 0));
+      }}
+      onPointerDown={e => { pointer.current = true; setDraft(Math.round(positionShown)); e.currentTarget.setPointerCapture(e.pointerId); }}
       onPointerCancel={() => { pointer.current = false; setDraft(null); }}
-      onChange={e => { const value = e.currentTarget.valueAsNumber; if (pointer.current) setDraft(value); else void commit(value); }}
+      onChange={e => { const value = Math.round(e.currentTarget.valueAsNumber); if (pointer.current) setDraft(value); else void commit(value); }}
       onPointerUp={e => { if (pointer.current) { pointer.current = false; void commit(e.currentTarget.valueAsNumber); } }} />
     <div className="sl-times"><span>{label}</span><span>{timeLabel(duration)}</span></div>
     {playback?.seekTransport === 'cloud-slice' && <p>音箱显示剩余片段时长</p>}
   </div>;
 }
 
-export function TransportControls({ playback, mode, pending, readFailed, awaitingConfirmation, canStart, local, start, control }: {
-  playback: Playback | null; mode: PlayMode; pending: PlayerCommand | null; readFailed: boolean; awaitingConfirmation: boolean; canStart: boolean; local: boolean; start: () => void;
+export function TransportControls({ playback, mode, pending, clock, readFailed, canStart, start, control }: {
+  playback: Playback | null; mode: PlayMode; pending: PlayerCommand | null; clock: PlaybackClock | null; readFailed: boolean; canStart: boolean; start: () => void;
   control: (command: string, data?: Record<string, unknown>) => Promise<boolean>;
 }) {
   const active = playback?.state === 'paused' || playback?.state === 'playing';
@@ -168,7 +115,7 @@ export function TransportControls({ playback, mode, pending, readFailed, awaitin
   const visibleMode = pending?.name === 'mode' ? pending.body.mode as PlayMode : mode;
   return <div className="sl-transport">
     <Progress key={playback?.song?.id || 0} playback={playback} disabled={!active || (busy && !(pending?.name === 'seek' && playback?.state === 'paused'))} readFailed={readFailed}
-      awaitingConfirmation={awaitingConfirmation} local={local} seek={seconds => control('seek', {position: seconds})} />
+      clock={clock} seek={seconds => control('seek', {position: seconds})} />
     <div className="sl-buttons">
       <div className="sl-transport-group">
         <button className="sl-icon-button" type="button" title="上一首" aria-label="上一首" aria-busy={pending?.name === 'previous'} disabled={busy || !active} onClick={() => void control('previous')}><TransportIcon name="previous" /></button>

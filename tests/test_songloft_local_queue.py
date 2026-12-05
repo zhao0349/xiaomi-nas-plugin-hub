@@ -27,7 +27,12 @@ class LocalQueueTest(unittest.TestCase):
                 player._observe()
 
             report(4, 4)
+            sample = player.snapshot()
+            self.assertTrue(sample["positionConfirmed"])
+            self.assertIsNotNone(sample["positionSampledAtMs"])
+            self.assertEqual(player.snapshot()["positionSampledAtMs"], sample["positionSampledAtMs"])
             player.toggle()
+            self.assertIsNone(player.snapshot()["positionSampledAtMs"])
             report(5, 4, state="STOPPED")  # L06A retains the paused position under STOPPED.
             self.assertEqual(player.state, "paused")
             player.seek(14)
@@ -38,15 +43,23 @@ class LocalQueueTest(unittest.TestCase):
             report(6, 4, state="STOPPED")
             self.assertEqual(player.snapshot()["position"], 9)
             self.assertTrue(player.snapshot()["seekPending"])
+            self.assertFalse(player.snapshot()["positionEstimated"])
+            self.assertIsNone(player.snapshot()["positionSampledAtMs"])
             player.toggle()
             self.assertEqual(player.state, "playing")
             device.seek.assert_called_once_with(9)
             self.assertFalse(player.snapshot()["seekPending"])
             report(6.3, 9, state="STOPPED")  # Resume may momentarily report the previous state.
             self.assertEqual(player.state, "playing")
+            self.assertTrue(player.snapshot()["positionEstimated"])
+            self.assertIsNone(player.snapshot()["positionSampleAgeMs"])
+            report(7, None)  # A renderer can report PLAYING without a usable RelTime.
+            self.assertFalse(player.snapshot()["positionConfirmed"])
             report(12, 12)
             report(13, 0)  # Seek during the track.
             self.assertEqual(player.index, 0)
+            self.assertTrue(player.snapshot()["positionConfirmed"])
+            self.assertEqual(player.snapshot()["position"], 0)
             report(34, 21)
             report(35.5, 0)  # L06A repeats from the beginning with no STOPPED event.
             self.assertEqual(player.index, 1)

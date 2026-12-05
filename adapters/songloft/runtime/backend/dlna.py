@@ -69,12 +69,15 @@ def _xml_request(peer, local_ip, url, *, body=None, headers=None):
         conn.close()
 
 
-def _seconds(value):
+def _seconds(value, default=0):
     try:
         hours, minutes, seconds = value.split(":")
-        return max(0, int(hours) * 3600 + int(minutes) * 60 + int(float(seconds)))
+        hours, minutes, seconds = int(hours), int(minutes), float(seconds)
+        if hours >= 0 and 0 <= minutes < 60 and 0 <= seconds < 60:
+            return hours * 3600 + minutes * 60 + int(seconds)
     except (ValueError, AttributeError, OverflowError):
-        return 0
+        pass
+    return default
 
 
 @dataclass(frozen=True)
@@ -129,7 +132,7 @@ class Device:
         transport = self._soap("GetTransportInfo")
         position = self._soap("GetPositionInfo")
         return {"state": transport.get("CurrentTransportState", "UNKNOWN"),
-                "position": _seconds(position.get("RelTime")), "duration": _seconds(position.get("TrackDuration")),
+                "position": _seconds(position.get("RelTime"), None), "duration": _seconds(position.get("TrackDuration")),
                 "uri": position.get("TrackURI", "")}
 
 
