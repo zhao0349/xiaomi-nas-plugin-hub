@@ -1119,8 +1119,8 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       <HyperGlassModal
         isOpen={connModalOpen}
         modalId="webdav-connection-modal"
-        title={editingConn ? '编辑远程连接' : '添加网盘或 WebDAV 连接'}
-        subtitle="连接凭据保存在 NAS 上，保存后可通过浏览文件验证授权。"
+        title={editingConn ? `编辑远程 ${PROVIDERS[connProvider]} 连接` : '添加网盘或 WebDAV 连接'}
+        subtitle="凭据保存在 NAS 的专用文件中，文件权限为 0600。保存后可通过浏览文件验证授权。"
         triggerElementId={
           editingConn ? `webdav-edit-conn-${editingConn.id}` : 'webdav-open-conn-modal-btn'
         }
