@@ -18,7 +18,7 @@
 | Motrix | Motrix 下载管理与网关代理适配 | `motrix` | [直链、磁力链与下载引擎](docs/MOTRIX_API_CONTRACT.md) |
 | 115 网盘同步 | 115 网盘文件同步任务管理 | `115sync` | [115 授权与同步](docs/115SYNC_API_CONTRACT.md) |
 | 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` | [阿里云盘授权与同步](docs/ALIYUNDRIVESYNC_API_CONTRACT.md) |
-| WebDAV 传输 | 基于官方 `rclone` 的 WebDAV 远程文件传输与备份 | `webdav` | [连接与传输任务](docs/WEBDAV_API_CONTRACT.md) |
+| WebDAV 文件桥 | 将 NAS 目录通过 HTTPS 共享给播放器和电脑，支持 DDNS、frp、网盘下载与定时复制 | `webdav` | [共享、远程访问与文件传输](docs/WEBDAV_API_CONTRACT.md) |
 | 摄像头录像 | 管理 RTSP 摄像头和录像目录，查看直播、按日期回放和下载录像 | `nvr` | [录像、播放与下载](docs/NVR_API_CONTRACT.md) · [电脑端运动检测评测](scripts/nvr-motion-eval/README.md) |
 | 小爱点歌台 | 在小爱音箱上连续播放 NAS 歌单，支持小米云点歌和 DLNA 局域网播放 | `songloft` | [绑定音箱与点歌](adapters/songloft/README.md) |
 | PC 增量备份 | 搭配独立 Windows 绿色便携伴侣，纯出站单向增量备份本机文件夹到 NAS（见[伴侣指南](docs/PCBACKUP_COMPANION.md)） | `pcbackup` | [设备配对与增量传输](docs/PCBACKUP_API_CONTRACT.md) |

@@ -22,7 +22,7 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 ```
 
 - **构建密钥**：优先使用 `--signing-key <path>`，其次使用环境变量 `XMHUB_SIGNING_KEY`。指定的文件必须已存在，除非同时加 `--create-key`。两者均省略时，首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建 P-256 开发私钥，后续构建沿用该密钥。私钥须位于仓库和输出目录之外。构建结果会显示所用私钥路径及公钥的 DER SHA-256 指纹。
-- **离线构建与测试**：如果构建机无法联网拉取 `rclone`，正式构建可通过 `--rclone-bin <path>` 传入预先核对过 SHA-256 的 Linux ARM64 `rclone` 可执行文件；若仅用于离线测试或 CI，可加 `--allow-missing-rclone` 跳过该文件（产出的 WebDAV 包仅供测试，不能作正式分发）。
+- **离线构建与测试**：离线构建正式 WebDAV 包时，通过 `--rclone-bin <path>` 传入 Linux ARM64 的 `rclone` 可执行文件，并将环境变量 `WEBDAV_FRP_ARCHIVE` 指向官方 `frp_0.67.0_linux_arm64.tar.gz`。构建器会校验两个程序及 frp 压缩包的 SHA-256。离线契约测试可使用 `--allow-missing-rclone` 跳过这些外部程序，产物仅供测试。
 - **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制内置在插件的 `bin/rclone`，许可与源码声明文件随包置于插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
 
 NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py) 从固定官方源码与仓内补丁构建 `v0.15.0-hub.9`，要求精确 Go 1.26.2；编译结果必须匹配发行清单中的 SHA-256，也可复用已核对摘要的构建缓存。完整命令和源码范围见[引擎重建说明](../adapters/nvr/patches/README.md)。使用预先构建的 Linux ARM64 成品时传入 `--mibee-nvr-bin <path>`，仍会校验同一摘要；未修改的官方发行二进制不满足当前 pin。

@@ -282,12 +282,15 @@ export type WebdavSchedule = 'manual' | '15m' | '1h' | '6h' | '24h';
 
 export interface WebdavConnection {
   id: string;
+  provider?: WebdavProvider;
   name: string;
   url: string;
   username: string;
   hasPassword?: boolean;
   directories: string[];
 }
+
+export type WebdavProvider = 'webdav' | 'openlist' | 'onedrive' | 'drive' | 'pikpak' | 'huaweidrive';
 
 export const WEBDAV_SCHEDULE_OPTIONS: readonly AdaptivePickerOption<WebdavSchedule>[] = [
   { value: 'manual', label: '仅手动' },

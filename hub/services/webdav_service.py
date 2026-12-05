@@ -25,12 +25,20 @@ import re
 import secrets
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable
+
+from .webdav_cloud import (
+    CLOUD_SITES, DAV_PROVIDERS, OAUTH_OPTIONS, account_config, invalid_account, parse_account, refreshed_account,
+)
+
+from .webdav_remote import WebdavRemote
+from .webdav_share import WebdavShare
 
 from ..security import (
     DataPoolSandbox,
@@ -292,6 +300,8 @@ def _default_rclone_runner(
     dav_url: str,
     username: str,
     password: str,
+    provider: str = "webdav",
+    config_path: str = "",
     timeout_sec: float = 60.0,
     download_data_root: Path | None = None,
     stop_event: threading.Event | None = None,
@@ -303,15 +313,15 @@ def _default_rclone_runner(
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.upper().startswith(("RCLONE_CONFIG", "RCLONE_WEBDAV_"))
+        if not k.upper().startswith("RCLONE_")
     }
-    env["RCLONE_CONFIG"] = os.devnull
+    env["RCLONE_CONFIG"] = config_path
     # Obscure password via `rclone obscure -` over stdin so raw password NEVER appears in process argv!
     obscured = ""
     if password:
         try:
             obs = subprocess.run(
-                [rclone_bin, "--config", os.devnull, "obscure", "-"],
+                [rclone_bin, "--config", "", "obscure", "-"],
                 input=password,
                 env=env,
                 capture_output=True,
@@ -330,15 +340,18 @@ def _default_rclone_runner(
         obscured = obs.stdout.strip()
     if stop_event is not None and stop_event.is_set():
         return 130, "", "rclone aborted on service shutdown"
-    env["RCLONE_CONFIG_REMOTE_TYPE"] = "webdav"
-    env["RCLONE_CONFIG_REMOTE_URL"] = dav_url
-    env["RCLONE_CONFIG_REMOTE_VENDOR"] = "other"
+    if provider in DAV_PROVIDERS:
+        env["RCLONE_CONFIG_REMOTE_TYPE"] = "webdav"
+        env["RCLONE_CONFIG_REMOTE_URL"] = dav_url
+        env["RCLONE_CONFIG_REMOTE_VENDOR"] = "other"
+    elif provider == "pikpak":
+        env["RCLONE_CONFIG_REMOTE_TYPE"] = "pikpak"
     if username:
         env["RCLONE_CONFIG_REMOTE_USER"] = username
     if obscured:
         env["RCLONE_CONFIG_REMOTE_PASS"] = obscured
 
-    if args and args[0] == "copy":
+    if args and args[0] in ("copy", "copyto"):
         stall_sec = max(0.05, float(timeout_sec)) if timeout_sec and timeout_sec > 0 else 300.0
         copy_args = list(args)
         extra_flags: list[str] = []
@@ -354,8 +367,8 @@ def _default_rclone_runner(
             stats_interval = min(5.0, max(0.05, stall_sec / 3.0))
             extra_flags.extend(["--stats-log-level=NOTICE", f"--stats={stats_interval:.2f}s"])
         if extra_flags:
-            copy_args = ["copy", *extra_flags, *copy_args[1:]]
-        popen_args = [rclone_bin, "--config", os.devnull, *copy_args]
+            copy_args = [args[0], *extra_flags, *copy_args[1:]]
+        popen_args = [rclone_bin, "--config", config_path, *copy_args]
         popen_kwargs: dict[str, Any] = {
             "env": env,
             "stdin": subprocess.DEVNULL,
@@ -534,7 +547,7 @@ def _default_rclone_runner(
 
     try:
         proc = subprocess.Popen(
-            [rclone_bin, "--config", os.devnull, *args],
+            [rclone_bin, "--config", config_path, *args],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -630,6 +643,10 @@ class WebdavBackend:
         self._state = self._load_state()
         self._secrets, self._disk_secrets = self._load_secrets_for_state(self._state)
         self._scheduler_thread: threading.Thread | None = None
+        self._sharing_lock = threading.RLock()
+        self.share = WebdavShare(self.state_dir, self.sandbox, self.rclone_bin)
+        self.remote = WebdavRemote(self.state_dir, str(Path(self.rclone_bin).with_name("frpc")), self.share.status)
+        self.share.restore()
         if auto_start_scheduler:
             self._scheduler_thread = threading.Thread(
                 target=self._scheduler_loop,
@@ -640,6 +657,9 @@ class WebdavBackend:
 
     def close(self) -> None:
         self._stop_event.set()
+        with self._sharing_lock:
+            self.remote.close()
+            self.share.close()
         with self._active_procs_lock:
             procs = list(self._active_procs)
         for proc in procs:
@@ -669,8 +689,24 @@ class WebdavBackend:
         while not self._stop_event.wait(self.scheduler_poll_sec):
             try:
                 self.tick_scheduler()
+                with self._sharing_lock:
+                    if not self._stop_event.is_set():
+                        self.share.tick()
+                        self.remote.tick()
             except Exception:
                 pass
+
+    def configure_share(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self._sharing_lock:
+            self.remote.suspend()
+            try:
+                return self.share.configure(body)
+            finally:
+                self.remote.tick()
+
+    def configure_remote(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self._sharing_lock:
+            return self.remote.configure(body)
 
     def _load_state(self) -> dict[str, Any]:
         loaded = read_private_json(
@@ -843,6 +879,7 @@ class WebdavBackend:
         return {
             "id": conn["id"],
             "name": conn["name"],
+            "provider": conn.get("provider", "webdav"),
             "url": conn["url"],
             "username": conn.get("username", ""),
             "hasPassword": bool(self._resolve_connection_secret_locked(conn)),
@@ -892,6 +929,7 @@ class WebdavBackend:
 
     def _public_task_view_locked(self, task: dict[str, Any]) -> dict[str, Any]:
         view = copy.deepcopy(task)
+        view.setdefault("remoteKind", "directory")
         next_target = self._build_next_target_locked(task)
         view["nextTarget"] = next_target
         active_run = view.get("activeRunTarget")
@@ -945,7 +983,9 @@ class WebdavBackend:
         self,
         *,
         name: str,
-        url: str,
+        url: str = "",
+        provider: str = "webdav",
+        credential: str = "",
         username: str = "",
         password: str = "",
         connection_id: str | None = None,
@@ -973,7 +1013,22 @@ class WebdavBackend:
                 "远程 WebDAV 密码不得包含控制字符",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        valid_url = validate_remote_webdav_url(url)
+        if provider in DAV_PROVIDERS:
+            valid_url = validate_remote_webdav_url(url)
+        elif provider in CLOUD_SITES:
+            valid_url = CLOUD_SITES[provider]
+            if provider == "pikpak":
+                if not username.strip() or (not connection_id and not password):
+                    raise invalid_account("请填写 PikPak 用户名和密码")
+                if password:
+                    password = json.dumps({"password": password, "device_id": secrets.token_hex(16)})
+            else:
+                if not credential and not connection_id:
+                    raise invalid_account("请粘贴已经完成授权的 rclone 网盘配置")
+                username = ""
+                password = json.dumps(parse_account(provider, credential)) if credential else ""
+        else:
+            raise invalid_account("不支持所选网盘类型")
         cleaned_user = username.strip()
         if len(cleaned_user) > 128:
             raise SecurityBoundaryError(
@@ -993,10 +1048,14 @@ class WebdavBackend:
                         int(HTTPStatus.NOT_FOUND),
                     )
                 old_name = str(target.get("name") or "")
+                if target.get("provider", "webdav") != provider:
+                    raise invalid_account("更换网盘类型时请新建连接")
                 old_url = str(target.get("url") or "")
                 old_origin = _webdav_origin_id(old_url)
                 old_user = str(target.get("username") or "")
-                endpoint_changed = (old_url != valid_url) or (old_user != cleaned_user)
+                endpoint_changed = (old_url != valid_url) or (old_user != cleaned_user) or (
+                    provider in OAUTH_OPTIONS and bool(credential)
+                )
                 had_secret = bool(self._resolve_connection_secret_locked(target))
                 if old_origin != new_origin:
                     if (had_secret or cleaned_user) and not password:
@@ -1118,6 +1177,7 @@ class WebdavBackend:
             conn: dict[str, Any] = {
                 "id": cid,
                 "name": cleaned_name,
+                "provider": provider,
                 "url": valid_url,
                 "username": cleaned_user,
             }
@@ -1162,38 +1222,94 @@ class WebdavBackend:
                 raise
             return {"ok": True, "deletedConnectionId": connection_id}
 
+    def _connection_snapshot_locked(self, conn: dict[str, Any]) -> dict[str, str]:
+        return {**conn, "password": self._resolve_connection_secret_locked(conn)}
+
+    def _run_connection(self, conn: dict[str, str], args: list[str], **options: Any) -> tuple[int, str, str]:
+        provider = conn.get("provider", "webdav")
+        kwargs = {"dav_url": conn["url"], "username": conn.get("username", ""), "password": conn["password"], **options}
+        if provider in DAV_PROVIDERS:
+            return self.rclone_runner(self.rclone_bin, args, **kwargs)
+
+        # rclone rotates tokens in this account's config. The NAS-owner download
+        # process needs access to this file, but never to the shared secrets store.
+        with self._lock:
+            current = next((entry for entry in self._state["connections"] if entry["id"] == conn["id"]), None)
+            if current and current.get("secretRef") == conn.get("secretRef"):
+                conn["password"] = self._resolve_connection_secret_locked(current)
+        fields = json.loads(conn["password"])
+        profile = {"type": provider, **fields}
+        kwargs["password"] = profile.pop("password", "")
+        with tempfile.TemporaryDirectory(prefix="xiaomi-webdav-account-") as tmp:
+            config_path = Path(tmp) / "rclone.conf"
+            config_path.write_text(account_config(profile), encoding="utf-8")
+            config_path.chmod(0o600)
+            kwargs.update(provider=provider, config_path=str(config_path))
+            if provider == "pikpak" and not fields.get("token"):
+                result = self.rclone_runner(self.rclone_bin, [
+                    "config", "update", "remote", "config_refresh_token=true", "--no-output",
+                ], **{**kwargs, "timeout_sec": 30})
+                if result[0]:
+                    return result
+            download_root = options.get("download_data_root")
+            if download_root is not None and os.name == "posix" and os.geteuid() == 0:
+                owner_ids = resolve_data_owner_ids(download_root)
+                if owner_ids is None:
+                    return 1, "", "Cannot determine NAS file owner"
+                os.chown(config_path, *owner_ids)
+                os.chown(tmp, *owner_ids)
+            result = self.rclone_runner(self.rclone_bin, args, **kwargs)
+            rotated = refreshed_account(read_regular_file_bytes(config_path, max_bytes=131072).decode("utf-8"))
+        if any(fields.get(k) != v for k, v in rotated.items()):
+            with self._lock:
+                current = self._secrets.get(conn["id"])
+                # Do not overwrite credentials replaced while the operation was running.
+                if isinstance(current, dict) and current.get("password") == conn["password"]:
+                    previous = current["password"]
+                    current["password"] = json.dumps({**fields, **rotated})
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        current["password"] = previous
+                        raise
+        return result
+
     def list_remote_directories(
+        self, *, connection_id: str, parent_path: str = "/", max_entries: int = 500,
+    ) -> list[str]:
+        return [item["path"] for item in self.list_remote_entries(
+            connection_id=connection_id, parent_path=parent_path, directories_only=True, max_entries=max_entries,
+        )]
+
+    def list_remote_entries(
         self,
         *,
         connection_id: str,
         parent_path: str = "/",
         max_entries: int = 500,
-    ) -> list[str]:
+        directories_only: bool = False,
+    ) -> list[dict[str, Any]]:
         norm_parent = normalize_remote_dav_path(parent_path)
         bounded_limit = max(1, min(2000, int(max_entries)))
         with self._lock:
             conn = next((c for c in self._state["connections"] if c["id"] == connection_id), None)
             if conn is None:
                 raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "远程连接不存在", int(HTTPStatus.NOT_FOUND))
-            raw_url = str(conn["url"])
-            user = str(conn.get("username") or "")
-            pw = self._resolve_connection_secret_locked(conn)
-        dav_url = validate_remote_webdav_url(raw_url, resolve_dns=True)
+            snapshot = self._connection_snapshot_locked(conn)
+        if snapshot.get("provider", "webdav") in DAV_PROVIDERS:
+            snapshot["url"] = validate_remote_webdav_url(snapshot["url"], resolve_dns=True)
 
         # Use configured `remote:` env profile
         rclone_spec = f"remote:{norm_parent.lstrip('/')}"
-        rc, out, err = self.rclone_runner(
-            self.rclone_bin,
-            ["lsjson", "--dirs-only", "--no-modtime", "--no-mimetype", rclone_spec],
-            dav_url=dav_url,
-            username=user,
-            password=pw,
+        flags = ["--dirs-only"] if directories_only else []
+        rc, out, _ = self._run_connection(
+            snapshot, ["lsjson", *flags, "--no-modtime", "--no-mimetype", rclone_spec],
             timeout_sec=20.0,
         )
         if rc != 0:
             raise SecurityBoundaryError(
                 "REMOTE_WEBDAV_ERROR",
-                "连接远端 WebDAV 存储节点失败，请核对地址或凭据",
+                "读取远端文件列表失败，请检查地址、授权状态和读取权限",
                 int(HTTPStatus.BAD_GATEWAY),
             )
         try:
@@ -1210,12 +1326,13 @@ class WebdavBackend:
                 "远端 WebDAV 返回的目录数据格式无效",
                 int(HTTPStatus.BAD_GATEWAY),
             )
-        dirs: set[str] = set()
+        items: dict[str, dict[str, Any]] = {}
         base = "" if norm_parent == "/" else norm_parent
         for item in entries:
             if not isinstance(item, dict):
                 continue
-            if "IsDir" in item and not item.get("IsDir"):
+            is_dir = bool(item.get("IsDir", directories_only))
+            if directories_only and not is_dir:
                 continue
             d_name = item.get("Name")
             if d_name is None and isinstance(item.get("Path"), str):
@@ -1231,10 +1348,11 @@ class WebdavBackend:
                 or d_name in (".", "..")
             ):
                 continue
-            dirs.add(f"{base}/{d_name}")
-            if len(dirs) >= bounded_limit:
+            path = f"{base}/{d_name}"
+            items[path] = {"name": d_name, "path": path, "isDir": is_dir, "size": item.get("Size", -1)}
+            if len(items) >= bounded_limit:
                 break
-        return sorted(dirs)
+        return sorted(items.values(), key=lambda item: (not item["isDir"], item["path"]))
 
     def create_nas_subdirectory(self, *, parent_path: str, name: str) -> tuple[str, list[str]]:
         with self._lock:
@@ -1269,6 +1387,8 @@ class WebdavBackend:
             if conn is None:
                 raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "远程连接不存在", int(HTTPStatus.NOT_FOUND))
             raw_url = str(conn["url"])
+            if conn.get("provider", "webdav") not in DAV_PROVIDERS:
+                raise SecurityBoundaryError("CLOUD_DOWNLOAD_ONLY", "网盘连接仅用于浏览和下载")
             user = str(conn.get("username") or "")
             pw = self._resolve_connection_secret_locked(conn)
         dav_url = validate_remote_webdav_url(raw_url, resolve_dns=True)
@@ -1298,6 +1418,7 @@ class WebdavBackend:
         nas_path: str,
         remote_path: str,
         schedule: str = "6h",
+        remote_kind: str = "directory",
     ) -> dict[str, Any]:
         cleaned_name = (name or "").strip()
         if (
@@ -1318,6 +1439,10 @@ class WebdavBackend:
         self.sandbox.ensure_pool_ready()
         self.sandbox.normalize_logical_and_host_path(nas_path)
         norm_remote_path = normalize_remote_dav_path(remote_path)
+        if remote_kind not in ("file", "directory") or (
+            remote_kind == "file" and (direction != "download" or norm_remote_path == "/")
+        ):
+            raise SecurityBoundaryError("INVALID_REMOTE_KIND", "单文件下载需要指定远端文件路径", int(HTTPStatus.BAD_REQUEST))
 
         with self._lock:
             conn = next((c for c in self._state["connections"] if c["id"] == connection_id), None)
@@ -1328,6 +1453,8 @@ class WebdavBackend:
                     int(HTTPStatus.NOT_FOUND),
                 )
             created_host_dirs: list[Path] = []
+            if direction == "upload" and conn.get("provider", "webdav") not in DAV_PROVIDERS:
+                raise SecurityBoundaryError("CLOUD_DOWNLOAD_ONLY", "网盘连接仅用于浏览和下载")
             if direction == "upload":
                 norm_nas_path, _ = self.sandbox.require_existing_host_dir(nas_path)
             else:
@@ -1363,6 +1490,7 @@ class WebdavBackend:
                 "connectionId": connection_id,
                 "nasPath": norm_nas_path,
                 "remotePath": norm_remote_path,
+                "remoteKind": remote_kind,
                 "schedule": schedule,
                 "scheduleLabel": SCHEDULE_LABELS[schedule],
                 "nextRunAt": (now + interval) if interval else None,
@@ -1399,7 +1527,7 @@ class WebdavBackend:
         *,
         raise_on_error: bool,
         scheduled: bool = False,
-    ) -> tuple[dict[str, Any], Path, str, str, str, str, str] | None:
+    ) -> tuple[dict[str, Any], Path, str, dict[str, str]] | None:
         raw_url = ""
         dav_url = ""
         dns_err: SecurityBoundaryError | None = None
@@ -1442,11 +1570,12 @@ class WebdavBackend:
                         raise SecurityBoundaryError("CONNECTION_NOT_FOUND", "关联的远程连接已被移除", int(HTTPStatus.CONFLICT))
                     return None
                 raw_url = str(conn["url"])
+                provider = conn.get("provider", "webdav")
 
             dns_err = None
             dav_url = ""
             try:
-                dav_url = validate_remote_webdav_url(raw_url, resolve_dns=True)
+                dav_url = validate_remote_webdav_url(raw_url, resolve_dns=True) if provider in DAV_PROVIDERS else raw_url
             except SecurityBoundaryError as exc:
                 dns_err = exc
 
@@ -1497,6 +1626,11 @@ class WebdavBackend:
                         _, host_nas_dir = self.sandbox.require_existing_host_dir(task["nasPath"])
                     else:
                         _, host_nas_dir = self.sandbox.ensure_host_dir(task["nasPath"])
+                        if task.get("remoteKind") == "file":
+                            filename = task["remotePath"].rsplit("/", 1)[1]
+                            _, host_file = self.sandbox.normalize_logical_and_host_path(task["nasPath"] + "/" + filename)
+                            if host_file.is_dir():
+                                raise SecurityBoundaryError("TARGET_IS_DIRECTORY", "NAS 目标位置已有同名目录")
                         self.sandbox.assert_pool_space_available(0)
                 except SecurityBoundaryError as exc:
                     if scheduled:
@@ -1529,7 +1663,8 @@ class WebdavBackend:
                     return None
 
                 user = str(conn.get("username") or "")
-                pw = self._resolve_connection_secret_locked(conn)
+                snapshot = self._connection_snapshot_locked(conn)
+                snapshot["url"] = dav_url
                 remote_spec = f"remote:{task['remotePath'].lstrip('/')}"
                 direction = str(task["direction"])
                 prev_task = copy.deepcopy(task)
@@ -1563,7 +1698,7 @@ class WebdavBackend:
                     if raise_on_error:
                         raise
                     return None
-                return self._public_task_view_locked(task), host_nas_dir, remote_spec, direction, dav_url, user, pw
+                return self._public_task_view_locked(task), host_nas_dir, remote_spec, snapshot
 
         if raise_on_error:
             raise SecurityBoundaryError(
@@ -1579,13 +1714,14 @@ class WebdavBackend:
         task_id: str,
         host_nas_dir: Path,
         remote_spec: str,
-        direction: str,
-        dav_url: str,
-        user: str,
-        pw: str,
+        task_snapshot: dict[str, Any],
+        connection: dict[str, str],
         raise_on_error: bool,
         scheduled: bool,
     ) -> dict[str, Any] | None:
+        direction = task_snapshot["direction"]
+        dav_url = connection["url"]
+        user = connection.get("username", "")
         src, dst = (str(host_nas_dir), remote_spec) if direction == "upload" else (remote_spec, str(host_nas_dir))
 
         def _build_exec_record(
@@ -1616,6 +1752,8 @@ class WebdavBackend:
                 isinstance(cur_conn, dict)
                 and str(cur_conn.get("url") or "") == str(active_target.get("url") or "")
                 and str(cur_conn.get("username") or "") == str(active_target.get("username") or "")
+                and (connection.get("provider") not in OAUTH_OPTIONS
+                     or cur_conn.get("secretRef") == connection.get("secretRef"))
             )
             record = {
                 "connectionId": str(active_target.get("connectionId") or task_ref.get("connectionId") or ""),
@@ -1634,12 +1772,7 @@ class WebdavBackend:
             return record, target_matches
 
         try:
-            runner_kwargs: dict[str, Any] = {
-                "dav_url": dav_url,
-                "username": user,
-                "password": pw,
-                "timeout_sec": self.stall_timeout_sec,
-            }
+            runner_kwargs: dict[str, Any] = {"timeout_sec": self.stall_timeout_sec}
             if self.rclone_runner is _default_rclone_runner:
                 if direction == "download":
                     runner_kwargs["download_data_root"] = self.sandbox.data_root
@@ -1647,11 +1780,17 @@ class WebdavBackend:
                 runner_kwargs["active_procs"] = self._active_procs
                 runner_kwargs["active_procs_lock"] = self._active_procs_lock
             try:
-                rc, _, _ = self.rclone_runner(
-                    self.rclone_bin,
-                    ["copy", "--links=false", src, dst],
-                    **runner_kwargs,
-                )
+                if task_snapshot.get("remoteKind") == "file":
+                    rc, raw, _ = self._run_connection(connection, ["lsjson", "--stat", src], timeout_sec=20.0)
+                    if rc == 0 and json.loads(raw).get("IsDir") is False:
+                        filename = task_snapshot["remotePath"].rsplit("/", 1)[1]
+                        rc, _, _ = self._run_connection(connection, [
+                            "copyto", "--links=false", src, str(host_nas_dir / filename),
+                        ], **runner_kwargs)
+                    else:
+                        rc = 1
+                else:
+                    rc, _, _ = self._run_connection(connection, ["copy", "--links=false", src, dst], **runner_kwargs)
             except Exception:
                 if raise_on_error:
                     with self._lock:
@@ -1721,7 +1860,7 @@ class WebdavBackend:
                     exec_text = (
                         "同步中断 · 传输长时间无进展已中止"
                         if rc == 124
-                        else "同步失败 · 请核对远端 WebDAV 连通性或读写权限"
+                        else "传输失败 · 请检查远端路径、授权状态和目标目录权限"
                     )
                     exec_rec, target_matches = _build_exec_record(
                         task_ref,
@@ -1814,15 +1953,13 @@ class WebdavBackend:
         prepared = self._prepare_task_run(task_id, raise_on_error=raise_on_error, scheduled=scheduled)
         if prepared is None:
             return None
-        _, host_nas_dir, remote_spec, direction, dav_url, user, pw = prepared
+        task_snapshot, host_nas_dir, remote_spec, connection = prepared
         return self._finish_prepared_task(
             task_id=task_id,
             host_nas_dir=host_nas_dir,
             remote_spec=remote_spec,
-            direction=direction,
-            dav_url=dav_url,
-            user=user,
-            pw=pw,
+            task_snapshot=task_snapshot,
+            connection=connection,
             raise_on_error=raise_on_error,
             scheduled=scheduled,
         )
@@ -1831,7 +1968,7 @@ class WebdavBackend:
         prepared = self._prepare_task_run(task_id, raise_on_error=raise_on_error, scheduled=scheduled)
         if prepared is None:
             return None
-        task_snapshot, host_nas_dir, remote_spec, direction, dav_url, user, pw = prepared
+        task_snapshot, host_nas_dir, remote_spec, connection = prepared
 
         def _worker() -> None:
             try:
@@ -1839,10 +1976,8 @@ class WebdavBackend:
                     task_id=task_id,
                     host_nas_dir=host_nas_dir,
                     remote_spec=remote_spec,
-                    direction=direction,
-                    dav_url=dav_url,
-                    user=user,
-                    pw=pw,
+                    task_snapshot=task_snapshot,
+                    connection=connection,
                     raise_on_error=False,
                     scheduled=scheduled,
                 )
@@ -2011,6 +2146,15 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
 
     def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:
         params = urllib.parse.parse_qs(query)
+        if sub_path in ("/api/share", "/api/remote"):
+            if not self._require_auth(mutate=False):
+                return
+            backend = self.wd_server.backend
+            if sub_path == "/api/share":
+                self._send_json(HTTPStatus.OK, {"ok": True, "share": backend.share.status()})
+            else:
+                self._send_json(HTTPStatus.OK, {"ok": True, "remote": backend.remote.status()})
+            return
         if sub_path == "/api/status":
             if not self._require_auth(mutate=False):
                 return
@@ -2027,6 +2171,14 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             st = self.wd_server.backend.get_status()
             self._send_json(HTTPStatus.OK, {"ok": True, "tasks": st["tasks"]})
+            return
+        if sub_path == "/api/entries":
+            if not self._require_auth(mutate=False):
+                return
+            entries = self.wd_server.backend.list_remote_entries(
+                connection_id=params.get("connectionId", [""])[0], parent_path=params.get("parent", ["/"])[0],
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True, "entries": entries})
             return
         if sub_path == "/api/directories":
             if not self._require_auth(mutate=False):
@@ -2047,6 +2199,23 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
         super().handle_api_get(base_prefix, sub_path, query)
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
+        if sub_path in ("/api/share/configure", "/api/remote"):
+            if not self._require_auth(mutate=True):
+                return
+            backend = self.wd_server.backend
+            if sub_path == "/api/share/configure":
+                body = self._read_json_object(max_bytes=65536, allowed_keys={
+                    "enabled", "directory", "username", "password", "readOnly", "port",
+                    "certificateMode", "certificatePem", "privateKeyPem",
+                })
+                self._send_json(HTTPStatus.OK, {"ok": True, "share": backend.configure_share(body)})
+            else:
+                body = self._read_json_object(allowed_keys={
+                    "mode", "publicHost", "publicPort", "provider", "family", "zoneId",
+                    "serverHost", "serverPort", "token",
+                })
+                self._send_json(HTTPStatus.OK, {"ok": True, "remote": backend.configure_remote(body)})
+            return
         if sub_path == "/api/settings":
             if not self._require_auth(mutate=True):
                 return
@@ -2068,12 +2237,14 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
-                allowed_keys={"id", "name", "url", "username", "password"}
+                allowed_keys={"id", "name", "provider", "credential", "url", "username", "password"}
             )
             conn_id_raw = self._opt_str(body, "id").strip() or None
             conn = self.wd_server.backend.upsert_connection(
                 connection_id=conn_id_raw,
                 name=self._opt_str(body, "name"),
+                provider=self._opt_str(body, "provider", default="webdav"),
+                credential=self._opt_str(body, "credential"),
                 url=self._opt_str(body, "url"),
                 username=self._opt_str(body, "username"),
                 password=self._opt_str(body, "password"),
@@ -2126,7 +2297,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
-                allowed_keys={"name", "direction", "connectionId", "nasPath", "remotePath", "schedule"}
+                allowed_keys={"name", "direction", "connectionId", "nasPath", "remotePath", "remoteKind", "schedule"}
             )
             task = self.wd_server.backend.create_task(
                 name=self._opt_str(body, "name"),
@@ -2134,6 +2305,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                 connection_id=self._opt_str(body, "connectionId"),
                 nas_path=self._opt_str(body, "nasPath"),
                 remote_path=self._opt_str(body, "remotePath"),
+                remote_kind=self._opt_str(body, "remoteKind", default="directory"),
                 schedule=self._opt_str(body, "schedule", default="6h"),
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "task": task})

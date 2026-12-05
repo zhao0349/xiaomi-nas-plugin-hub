@@ -259,7 +259,7 @@ class HubInstallerTest(unittest.TestCase):
             spec = json.loads(spec_path.read_text(encoding="utf-8"))
             spec["rcloneBinary"]["sha256"] = sha256_digest(rclone_bin)
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
-            pkg_rc = build_plugin_bundle(**bundle_args, rclone_bin=rclone_bin)
+            pkg_rc = build_plugin_bundle(**bundle_args, rclone_bin=rclone_bin, allow_missing_rclone=True)
             with zipfile.ZipFile(rc_cat / pkg_rc["bundle"]) as zf:
                 self.assertEqual((zf.getinfo("runtime/bin/rclone").external_attr >> 16) & 0o777, 0o755)
 

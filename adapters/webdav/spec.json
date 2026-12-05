@@ -1,9 +1,9 @@
 {
   "id": "webdav",
   "name": "WebDAV 文件桥",
-  "version": "0.2.1-rc.4",
+  "version": "0.2.2",
   "category": "files",
-  "summary": "管理远程 WebDAV 连接、文件传输和定时备份",
+  "summary": "通过 HTTPS 共享 NAS 目录，配置远程访问，从 WebDAV 或网盘下载文件",
   "pluginId": 11003,
   "port": 18120,
   "releaseRoot": "/data/plugin/webdav",
@@ -16,6 +16,12 @@
     "path": "bin/rclone",
     "sha256": "a7094d6e48c6c26cb069175ae93ee221db7dabfa18f57cb6bf3d3d5e1fb1cf3a"
   },
+  "frpcBinary": {
+    "version": "0.67.0",
+    "archiveSha256": "0e9683226acdcbbb2ac8d073f35ba8be2a8b1e7584684d2073f39d337ebd6de7",
+    "path": "bin/frpc",
+    "sha256": "3cac9073e39f5c3044b291dcb9f96b4d4af4788db95ad763872dde4eb0a2f25b"
+  },
   "runtime": {
     "licenses": "licenses",
     "runtime/server.py": "server.py",
@@ -23,7 +29,10 @@
   },
   "vendorModules": [
     "hub/security.py",
-    "hub/services/webdav_service.py"
+    "hub/services/webdav_service.py",
+    "hub/services/webdav_share.py",
+    "hub/services/webdav_remote.py",
+    "hub/services/webdav_cloud.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-webdav.service",
@@ -33,7 +42,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/webdav-file-bridge.icon?v=0.2.1-rc.4",
+    "icon": "/icon/webdav-file-bridge.icon?v=0.2.2",
     "frontend": {
       "title": "WebDAV 文件桥",
       "desc": "文件共享与备份",

@@ -90,6 +90,49 @@ def _patched_public_dns():
 
 
 class WebdavBackendTest(unittest.TestCase):
+    def test_cloud_token_refresh_and_single_file_download(self) -> None:
+        token = '{"access_token":"first-token","refresh_token":"refresh"}'
+        credential = f"[personal]\ntype = onedrive\ndrive_id = my-drive\ndrive_type = personal\ntoken = {token}\n"
+        observed = []
+
+        def runner(_binary, args, *, config_path, provider, **kwargs):
+            self.assertEqual(provider, "onedrive")
+            config = Path(config_path)
+            current = config.read_text(encoding="utf-8")
+            self.assertNotIn("token", str(args))
+            observed.append(args[0])
+            if args[0] == "lsjson" and "--stat" not in args:
+                config.write_text(current.replace("first-token", "refreshed-token"), encoding="utf-8")
+                return 0, json.dumps([{"Name": "电影.mp4", "IsDir": False, "Size": 4}]), ""
+            self.assertIn("refreshed-token", current)
+            if "--stat" in args:
+                return 0, '{"IsDir":false}', ""
+            self.assertEqual(args[-2], "remote:电影.mp4")
+            self.assertEqual(Path(args[-1]).name, "电影.mp4")
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool"
+            (pool / "u10001/data/影视").mkdir(parents=True)
+            settings = dict(state_dir=root / "state", pool_mount=pool, rclone_runner=runner, auto_start_scheduler=False)
+            with contextlib.closing(WebdavBackend(**settings)) as backend:
+                conn = backend.upsert_connection(name="我的云盘", provider="onedrive", credential=credential)
+                with self.assertRaises(SecurityBoundaryError):
+                    backend.upsert_connection(name="不支持的选项", provider="onedrive",
+                                              credential=credential+"token_url = https://example.com")
+                entries = backend.list_remote_entries(connection_id=conn["id"])
+                self.assertEqual(entries, [{"path":"/电影.mp4", "name":"电影.mp4", "size":4, "isDir":False}])
+                self.assertNotIn("token", json.dumps(backend.get_status()))
+            with contextlib.closing(WebdavBackend(**settings)) as backend:
+                task = backend.create_task(
+                    name="下载", connection_id=conn["id"], direction="download", remote_kind="file",
+                    remote_path="/电影.mp4", nas_path="/nas/pool0/u10001/data/影视", schedule="manual",
+                )
+                result = backend._execute_task_sync(task["id"], raise_on_error=True)
+                self.assertTrue(result["task"]["serverConfirmedCompleted"])
+                self.assertEqual(observed, ["lsjson", "lsjson", "copyto"])
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX file ownership and permissions")
     def test_download_worker_creates_owner_deletable_files_and_directories(self) -> None:
         import pwd

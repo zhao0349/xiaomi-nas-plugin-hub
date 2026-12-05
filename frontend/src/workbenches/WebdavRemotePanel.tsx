@@ -1,0 +1,179 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
+import type { WorkbenchExecutionMode } from '../lib/m5cWorkbenches';
+
+interface Remote {
+  mode: 'off' | 'ddns' | 'frp';
+  publicHost: string;
+  publicPort: number;
+  provider: 'duckdns' | 'cloudflare';
+  family: 'ipv4' | 'ipv6';
+  zoneId: string;
+  serverHost: string;
+  serverPort: number;
+  hasToken: boolean;
+  status: string;
+  message: string;
+  url: string;
+  updatedAt: number;
+}
+
+const defaults: Remote = {
+  mode: 'off', publicHost: '', publicPort: 443, provider: 'duckdns', family: 'ipv4',
+  zoneId: '', serverHost: '', serverPort: 7000, hasToken: false, status: 'off', message: '', url: '', updatedAt: 0,
+};
+
+const labels: Record<string, string> = {
+  off: '已关闭', waiting: '等待共享', updating: '正在更新 DNS', published: 'DNS 已更新',
+  connecting: '连接中', connected: '隧道已连接', error: '需要处理',
+};
+
+export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchExecutionMode }) {
+  const [saved, setSaved] = useState<Remote | null>(null);
+  const [form, setForm] = useState<Remote>(defaults);
+  const [token, setToken] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [copyHint, setCopyHint] = useState('');
+  const sequence = useRef(0);
+  const addressRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (executionMode === 'demo') {
+      setSaved(defaults);
+      setForm(defaults);
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) {
+      setError('请从插件市场打开 WebDAV 工作台后重试。');
+      return;
+    }
+    const controller = new AbortController();
+    let first = true;
+    let inFlight = false;
+    const refresh = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      const request = sequence.current;
+      try {
+        const result = await workbenchApiGet<{ remote: Remote }>(ctx, '/api/remote', { signal: controller.signal });
+        if (controller.signal.aborted || request !== sequence.current) return;
+        if (!result.ok || !result.data?.remote) {
+          setError(result.error || '无法读取远程访问状态。');
+          return;
+        }
+        setSaved(result.data.remote);
+        if (first) {
+          setForm(result.data.remote);
+          setError('');
+          first = false;
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => void refresh(), 6000);
+    return () => { controller.abort(); window.clearInterval(interval); };
+  }, [executionMode, retry]);
+
+  const change = <K extends keyof Remote,>(key: K, value: Remote[K]) => {
+    setForm(current => ({ ...current, [key]: value }));
+    setError('');
+  };
+
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!saved || busy) return;
+    setError('');
+    setCopyHint('');
+    if (executionMode === 'demo') {
+      const preview = { ...form, status: form.mode === 'off' ? 'off' : 'waiting', url: '',
+        message: '当前为演示页面，实际连接状态将在 NAS 上显示。' };
+      setSaved(preview);
+      setToken('');
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('webdav');
+    if (!ctx) return;
+    sequence.current++;
+    setBusy(true);
+    try {
+      const { mode, publicHost, publicPort, provider, family, zoneId, serverHost, serverPort } = form;
+      const result = await workbenchApiPost<{ remote: Remote }>(ctx, '/api/remote',
+        { mode, publicHost, publicPort, provider, family, zoneId, serverHost, serverPort, token });
+      if (!result.ok || !result.data?.remote) {
+        setError(result.error || '保存远程访问设置失败。');
+        return;
+      }
+      sequence.current++;
+      setSaved(result.data.remote);
+      setForm(result.data.remote);
+      setToken('');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const field = (title: string, control: React.ReactNode) =>
+    <label style={{ display: 'grid', gap: 4, minWidth: 0 }}><span className="hg-field-label">{title}</span>{control}</label>;
+
+  return <section className="hg-dm-panel" aria-label="远程访问">
+    <div className="hg-dm-panel-head">
+      <h3 className="hg-dm-panel-title">远程访问</h3>
+      {saved && <span className="hg-dm-status-pill">{labels[saved.status] || saved.status}</span>}
+    </div>
+    <form onSubmit={save} style={{ display: 'grid', gap: 14 }}>
+      <fieldset disabled={!saved || busy} style={{ border: 0, padding: 0, margin: 0, display: 'grid', gap: 12, minWidth: 0 }}>
+        {field('连接方式', <select className="hg-input" value={form.mode} onChange={e => {
+          change('mode', e.target.value as Remote['mode']); setToken('');
+        }}><option value="off">关闭</option><option value="ddns">DDNS 域名直连</option><option value="frp">frp 内网穿透</option></select>)}
+        {form.mode === 'off' && <p className="hg-field-hint">关闭后会停止隧道和域名更新。若设置过路由器端口转发或 IPv6 入站规则，请在路由器上撤销规则以关闭公网直连。</p>}
+        {form.mode !== 'off' && <>
+          <p className="hg-field-hint">{form.mode === 'ddns'
+            ? '需有可入站的公网 IPv4，或 NAS 和客户端均支持公网 IPv6。IPv4 需在路由器上将对外端口转发至 HTTPS 共享端口；IPv6 需放行该端口并填写 NAS 实际监听的端口。运营商 CGNAT 用户可选择 frp。'
+            : '请先在公网服务器上运行 frps，允许 TCP 隧道使用指定的对外端口，并放行服务器防火墙。访问域名应解析到这台服务器。'}</p>
+          <p className="hg-field-hint">先在「局域网共享」导入匹配访问域名的 HTTPS 证书链和私钥，并启用共享。远程客户端使用同一组 WebDAV 账号和权限。</p>
+          <div style={{ display: 'grid', gap: 10, gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 180px), 1fr))' }}>
+            {field('访问域名', <input className="hg-input" required autoCapitalize="none" spellCheck={false}
+              placeholder={form.mode === 'ddns' && form.provider === 'duckdns' ? 'my-nas.duckdns.org' : 'dav.example.com'}
+              value={form.publicHost} onChange={e => change('publicHost', e.target.value)} />)}
+            {field('对外 HTTPS 端口', <input className="hg-input" type="number" min="1" max="65535" required
+              value={form.publicPort || ''} onChange={e => change('publicPort', Number(e.target.value))} />)}
+            {form.mode === 'ddns' ? <>
+              {field('DDNS 服务商', <select className="hg-input" value={form.provider} onChange={e => {
+                change('provider', e.target.value as Remote['provider']); setToken('');
+              }}><option value="duckdns">Duck DNS</option><option value="cloudflare">Cloudflare DNS</option></select>)}
+              {field('更新记录', <select className="hg-input" value={form.family} onChange={e => change('family', e.target.value as Remote['family'])}>
+                <option value="ipv4">IPv4（A）</option><option value="ipv6">IPv6（AAAA）</option></select>)}
+              {form.provider === 'cloudflare' && field('Cloudflare Zone ID', <input className="hg-input" required
+                value={form.zoneId} onChange={e => change('zoneId', e.target.value)} />)}
+            </> : <>
+              {field('frps 服务器地址', <input className="hg-input" required placeholder="frps.example.com"
+                value={form.serverHost} onChange={e => change('serverHost', e.target.value)} />)}
+              {field('frps 控制端口', <input className="hg-input" required type="number" min="1" max="65535"
+                value={form.serverPort || ''} onChange={e => change('serverPort', Number(e.target.value))} />)}
+            </>}
+          </div>
+          {field(form.mode === 'frp' ? 'frps 认证令牌' : 'DDNS 令牌', <input className="hg-input" type="password"
+            autoComplete="new-password" value={token} onChange={e => setToken(e.target.value)}
+            placeholder={saved?.hasToken ? '同一服务留空沿用；切换服务时请重新填写' : '输入令牌'} />)}
+          {form.mode === 'ddns' && form.provider === 'cloudflare' && <p className="hg-field-hint">令牌需要该区域的 DNS 编辑权限。请使用专用的 DNS only 域名。</p>}
+        </>}
+        <div><button type="submit" className="hg-btn hg-btn-primary">{busy ? '正在保存…' : '保存远程访问设置'}</button></div>
+      </fieldset>
+      {error && <div role="alert" className="hg-modal-info-box">{error}{!saved && <button type="button" className="hg-btn" onClick={() => setRetry(x => x + 1)}>重试</button>}</div>}
+      {saved?.message && <div role="status" className="hg-modal-info-box">{saved.message}</div>}
+      {saved?.url && <>
+        {field('客户端连接地址', <input className="hg-input" ref={addressRef} readOnly value={saved.url} onFocus={e => e.target.select()} />)}
+        <div><button type="button" className="hg-btn" onClick={async () => {
+          try { await navigator.clipboard.writeText(saved.url); setCopyHint('已复制连接地址。'); }
+          catch { addressRef.current?.focus(); addressRef.current?.select(); setCopyHint('已选中，请手动复制地址。'); }
+        }}>复制地址</button> <span role="status">{copyHint}</span></div>
+        <p className="hg-field-hint">用手机关闭 Wi-Fi，在 WebDAV 客户端打开该地址，登录后读取一个文件，即可确认外网访问。</p>
+      </>}
+    </form>
+  </section>;
+}
