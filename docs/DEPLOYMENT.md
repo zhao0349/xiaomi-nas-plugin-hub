@@ -71,15 +71,18 @@ GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为�
 
 ### 同步发行产物到 Gitee
 
-GitHub 正式发布完成后，[发行镜像工作流](../.github/workflows/mirror-gitee.yml) 默认只把轻量的触发清单与已签名分支载荷（`sync-payload`）以及 [Gitee Go 流水线定义](../scripts/gitee_go_pipeline.yml) 推送到 Gitee 的 `mirror-sync` 分支，由国内运行的 **Gitee Go** 自动拉取缺失的 GitHub Release 附件（多线程 `Range` 并发与断点续传，并支持可选镜像前缀回退）后在 Gitee 本地完成上传、匿名回读校验 SHA-256，再推进已签名的 `catalog`、`hub-stable` 与精简镜像首页 `main` 分支（源码浏览、问题反馈与贡献入口仍统一指向 GitHub，项目签名私钥不离开 GitHub 原发行环境）。
+GitHub 正式发布完成后，[发行镜像工作流](../.github/workflows/mirror-gitee.yml) 默认采用**免密 Gitee Go 拉取 + GitHub 验签推进**的混合方案：
 
-一次性环境配置如下：
+1. [触发与对账编排脚本](../scripts/prepare_gitee_mirror_trigger.py) 先用 GitHub `gitee-mirror` 环境中的 `GITEE_MIRROR_TOKEN` 预建缺失的 Gitee Release（始终指向 `main`），再将待补传清单、`scripts/gitee_go_fetch.py` 与动态生成的 `.workflow/mirror-sync.yml` 推送到 Gitee `mirror-sync` 分支（源码浏览、问题反馈与贡献入口仍统一指向 GitHub，项目签名私钥不离开 GitHub 原发行环境）。
+2. 国内运行的 **Gitee Go** 仅监听 `mirror-sync` 分支，无需在 Gitee 配置任何私人令牌或环境变量：先通过[Gitee Go 附件拉取脚本](../scripts/gitee_go_fetch.py)以多线程 `Range` 并发与断点续传从 GitHub 拉取缺失附件并严格核对 SHA-256，再调用 Gitee Go 内置的 `release@gitee` 插件在机房内直接上传附件。
+3. GitHub 工作流确认附件就绪后，匿名回读校验 SHA-256 并写入回执，再推送已签名的 `catalog`、`hub-stable` 与精简镜像首页 `main` 分支。
 
-1. **GitHub 侧（`gitee-mirror` 环境，限制仅 `main` 分支部署）**：配置拥有目标 Gitee 仓库 `projects` 写入权限的令牌 `GITEE_MIRROR_TOKEN`（可选配 `GITEE_GO_TRIGGER_URL` 用于推送后附加 HTTPS Webhook 通知）。
-2. **Gitee Go 侧（首次推送 `mirror-sync` 后确认流水线已绑定 `.workflow/mirror-sync.yml`）**：在仓库开启 Gitee Go，并添加机密变量 `XMHUB_MIRROR_TOKEN`（同款拥有 `projects` 权限的 Gitee 私人令牌；由于 Gitee Go 保留 `GITEE_` 变量前缀，不能命名为 `GITEE_TOKEN`）。
-3. **可选下载加速回退**：如需在 Gitee Go 拉取 GitHub Release 附件时配置 HTTPS 加速前缀兜底，可在 Gitee Go 环境变量添加逗号/换行分隔的 `XMHUB_GITHUB_MIRRORS`（直连 GitHub 始终优先，所有字节均强制核对 GitHub SHA-256，不匹配即拒绝并回退）。
+环境配置仅需在 GitHub 侧完成（**Gitee 侧无需配置任何环境变量、密钥或令牌**）：
 
-若需手动触发或应急直传，可在 **Actions → Mirror releases to Gitee → Run workflow** 选择 `main`：默认 `mode=trigger-gitee` 会推送新的 `mirror-sync` 触发提交唤醒 Gitee Go；若 Gitee Go 暂不可用，可改选 `mode=direct` 由 GitHub 运行器直接上传并同步全部分支（填写标签可优先同步指定版本，留空同步全部已公开发行版）。
+- **GitHub `gitee-mirror` 环境（限制仅 `main` 分支部署）**：配置拥有目标 Gitee 仓库 `projects` 写入权限的令牌 `GITEE_MIRROR_TOKEN`（可选配密钥 `GITEE_GO_TRIGGER_URL` 用于附加 HTTPS Webhook 通知，以及仓库/环境变量 `XMHUB_GITHUB_MIRRORS` 为 Gitee Go 拉取提供可选 HTTPS 下载加速前缀兜底，直连 GitHub 始终优先且所有字节均核对 SHA-256）。
+- **Gitee Go 仓库开关**：在目标 Gitee 仓库保持 Gitee Go 处于开启状态即可；若首次推送 `mirror-sync` 分支后尚未自动运行，可在 Gitee 仓库「流水线」页面确认已识别 `mirror-sync` 分支下的 `.workflow/mirror-sync.yml`。
+
+若需手动触发或应急直传，可在 **Actions → Mirror releases to Gitee → Run workflow** 选择 `main`：默认 `mode=trigger-gitee` 会由 Gitee Go 完成大附件传输；若 Gitee Go 暂不可用，可改选 `mode=direct` 由 GitHub 运行器直接上传并同步全部分支（填写标签可优先同步指定版本，留空同步全部已公开发行版）。
 
 确认 Gitee 对应标签的安装包校验无误后，镜像流程才会更新 `hub-stable` 清单与签名，并在镜像首页提供对应下载入口，供新版 Hub 在需要时自动回退使用；各业务插件仍按自身绑定源的签名清单判定更新（内置第一方源只需保留一份）。此外，GitHub 或 Gitee 下载页展示的 **Latest** 徽标均不参与新版 Hub 与插件的版本判断。
 

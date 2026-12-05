@@ -252,10 +252,16 @@ def check_public(url, asset, output=None):
         return
 
 
-def configured_github_mirrors():
-    raw = os.getenv("XMHUB_GITHUB_MIRRORS", "")
+def configured_github_mirrors(raw=None):
+    if raw is None:
+        source = os.getenv("XMHUB_GITHUB_MIRRORS", "")
+        items = re.split(r"[\s,]+", source.strip())
+    elif isinstance(raw, (list, tuple)):
+        items = [str(item).strip() for item in raw]
+    else:
+        items = re.split(r"[\s,]+", str(raw).strip())
     mirrors = []
-    for item in re.split(r"[\s,]+", raw.strip()):
+    for item in items:
         if not item:
             continue
         parsed = urlsplit(item)
@@ -389,8 +395,11 @@ def _open_range_probe(url):
             raise MirrorError(f"Public download failed: {url} ({type(exc).__name__})") from None
 
 
-def _download_candidate(url, asset, local, *, range_threshold=RANGE_THRESHOLD,
-                        chunk_size=RANGE_CHUNK, workers=RANGE_WORKERS):
+def _download_candidate(url, asset, local, *, range_threshold=None,
+                        chunk_size=None, workers=None):
+    range_threshold = RANGE_THRESHOLD if range_threshold is None else range_threshold
+    chunk_size = RANGE_CHUNK if chunk_size is None else chunk_size
+    workers = RANGE_WORKERS if workers is None else workers
     total = asset["size"]
     if total >= range_threshold and total > 0:
         response = _open_range_probe(url)
@@ -433,10 +442,11 @@ def _download_candidate(url, asset, local, *, range_threshold=RANGE_THRESHOLD,
         raise MirrorError(f"{url}: content differs from the GitHub size or SHA-256.")
 
 
-def download_source_asset(source_url, asset, local, *, range_threshold=RANGE_THRESHOLD,
-                          chunk_size=RANGE_CHUNK, workers=RANGE_WORKERS):
-    mirrors = configured_github_mirrors()
-    if asset["size"] < 64 * 1024 and range_threshold == RANGE_THRESHOLD and not mirrors:
+def download_source_asset(source_url, asset, local, *, range_threshold=None,
+                          chunk_size=None, workers=None, extra_mirrors=None):
+    effective_threshold = RANGE_THRESHOLD if range_threshold is None else range_threshold
+    mirrors = configured_github_mirrors(extra_mirrors) if extra_mirrors is not None else configured_github_mirrors()
+    if asset["size"] < 64 * 1024 and effective_threshold == RANGE_THRESHOLD and not mirrors:
         with local.open("wb") as file:
             check_public(source_url, asset, file)
         return
@@ -447,7 +457,7 @@ def download_source_asset(source_url, asset, local, *, range_threshold=RANGE_THR
         try:
             _download_candidate(
                 candidate, asset, local,
-                range_threshold=range_threshold, chunk_size=chunk_size, workers=workers,
+                range_threshold=effective_threshold, chunk_size=chunk_size, workers=workers,
             )
             return
         except MirrorError as exc:

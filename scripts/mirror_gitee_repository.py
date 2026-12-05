@@ -332,7 +332,7 @@ def _commit_and_push_branch(repo, branch, tree, parent, parent_tree, source_labe
     print(f"Updated Gitee {branch} to {commit} from GitHub {source_label}")
 
 
-def sync(repo, branch, *, check, verified_inventory=None, token=None):
+def sync(repo, branch, *, check, verified_inventory=None, source_releases=None, token=None):
     if branch == "hub-stable" and not head(repo, GITHUB + ".git", branch):
         print("GitHub hub-stable has not been initialized; stable Hub discovery is pending.")
         return
@@ -342,7 +342,8 @@ def sync(repo, branch, *, check, verified_inventory=None, token=None):
     source = fetch(repo, GITHUB + ".git", branch)
     parent_tree = git(repo, "rev-parse", f"{parent}^{{tree}}").decode().strip() if parent else None
     tree = _build_branch_tree(
-        repo, branch, source, parent_tree=parent_tree, verified_inventory=verified_inventory, token=token
+        repo, branch, source, parent_tree=parent_tree,
+        verified_inventory=verified_inventory, source_releases=source_releases, token=token,
     )
     if head(repo, GITHUB + ".git", branch) != source:
         raise RuntimeError(f"GitHub {branch} advanced during verification. Retry against the new head.")
