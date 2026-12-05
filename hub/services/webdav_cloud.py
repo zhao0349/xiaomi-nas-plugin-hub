@@ -3,6 +3,7 @@
 import configparser
 import io
 import json
+from datetime import datetime
 from http import HTTPStatus
 
 from ..security import SecurityBoundaryError
@@ -71,3 +72,11 @@ def refreshed_account(text: str) -> dict[str, str]:
     parser.read_string(text)
     return {key: parser["remote"][key] for key in ("token", "device_id", "captcha_token")
             if parser["remote"].get(key)}
+
+
+def token_expiry(raw: str) -> float:
+    try:
+        expiry = json.loads(raw)["expiry"]
+        return datetime.fromisoformat(expiry.replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, KeyError, OSError, OverflowError, AttributeError):
+        return 0

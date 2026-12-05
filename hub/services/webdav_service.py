@@ -35,6 +35,7 @@ from typing import Any, Callable
 
 from .webdav_cloud import (
     CLOUD_SITES, DAV_PROVIDERS, OAUTH_OPTIONS, account_config, invalid_account, parse_account, refreshed_account,
+    token_expiry,
 )
 
 from .webdav_remote import WebdavRemote
@@ -1262,15 +1263,22 @@ class WebdavBackend:
             rotated = refreshed_account(read_regular_file_bytes(config_path, max_bytes=131072).decode("utf-8"))
         if any(fields.get(k) != v for k, v in rotated.items()):
             with self._lock:
-                current = self._secrets.get(conn["id"])
-                # Do not overwrite credentials replaced while the operation was running.
-                if isinstance(current, dict) and current.get("password") == conn["password"]:
-                    previous = current["password"]
-                    current["password"] = json.dumps({**fields, **rotated})
+                entry = next((c for c in self._state["connections"] if c["id"] == conn["id"]), None)
+                if entry and entry.get("secretRef") == conn.get("secretRef"):
+                    secret = self._secrets[conn["id"]]
+                    previous = secret["password"]
+                    latest = json.loads(previous)
+                    # Browsing and downloading can independently renew the same token.
+                    for key, value in rotated.items():
+                        if latest.get(key) == fields.get(key) or (
+                            key == "token" and token_expiry(value) > token_expiry(latest.get(key, ""))
+                        ):
+                            latest[key] = value
+                    secret["password"] = json.dumps(latest)
                     try:
                         self._persist_locked()
                     except Exception:
-                        current["password"] = previous
+                        secret["password"] = previous
                         raise
         return result
 
@@ -2237,7 +2245,7 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
-                allowed_keys={"id", "name", "provider", "credential", "url", "username", "password"}
+                max_bytes=80 * 1024, allowed_keys={"id", "name", "provider", "credential", "url", "username", "password"}
             )
             conn_id_raw = self._opt_str(body, "id").strip() or None
             conn = self.wd_server.backend.upsert_connection(

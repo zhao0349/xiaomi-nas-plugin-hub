@@ -16,6 +16,6 @@
 - **出厂空白设备首装与外部作者首次使用**：待真实空白机与外部开发者独立验证。[首次安装指南](INSTALL.md) · [插件开发指南](EXTENSION_DEVELOPMENT.md)
 - **PC 备份上传期间的手机文件列表表现**：Windows 端已验，手机端待补测。[Windows 伴侣指南](PCBACKUP_COMPANION.md)
 - **115 与阿里云盘真实账号验收（暂缓）**：待取得对应开放平台 App ID 后补验扫码授权与断点传输。[云盘同步契约](CLOUDSYNC_API_CONTRACT.md)
-- **外部第三方 WebDAV 服务端（暂缓）**：待有外部可用服务后补验上传与下载一致性。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
+- **WebDAV 公网访问与网盘兼容**：有可用域名、证书和外网客户端时，验证 DDNS 更新、公网入站和播放器拖动。个人 OneDrive 下载已在 RP05 验证，其他网盘按可用账号补验。[WebDAV 契约](WEBDAV_API_CONTRACT.md)
 - **自定义非官方 Compose 引擎（暂缓）**：待有实际需求时补验授权安装、探测与撤权。[Compose 引擎信任规则](../adapters/dockerctl/SECURITY.md)
 - **完整固件 OTA 自动恢复（长期暂缓）**：待 RP05 收到适用固件且机主决定升级时，升级前记录状态并在手动修复前复核自动恢复。[验收基线](VALIDATION.md#rp05-实机覆盖与边界)

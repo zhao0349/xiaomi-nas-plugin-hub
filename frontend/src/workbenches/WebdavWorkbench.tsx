@@ -1105,7 +1105,12 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
       {downloadPickerOpen && activeConnection && <WebdavDownloadPicker connection={activeConnection}
         onClose={() => setDownloadPickerOpen(false)}
         onChoose={(path, kind) => {
-          setFormState((prev) => ({ ...prev, remotePath: path, name: kind === 'file' ? path.split('/').pop() || prev.name : prev.name }));
+          setFormState((prev) => ({
+            ...prev,
+            remotePath: path,
+            name: kind === 'file' && (!prev.name.trim() || prev.name === createInitialWebdavTaskForm([]).name)
+              ? path.slice(path.lastIndexOf('/') + 1) : prev.name,
+          }));
           setRemoteKind(kind);
           setDownloadPickerOpen(false);
         }} />}
