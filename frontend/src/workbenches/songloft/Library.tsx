@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { LibraryManager, type Playlists } from './LibraryManager';
-import { TransportControls, type Playback, type PlayMode } from './TransportControls';
-import { post, readCover, useAction, useRead } from './client';
+import { TransportControls, type PlayMode } from './TransportControls';
+import { readCover, useRead } from './client';
+import { usePlayback } from './usePlayback';
 
 interface Device { id: string; accountId?: string; name: string }
 
@@ -35,7 +36,6 @@ export function SongloftLibrary({ local, revision, openSettings, refresh }: { lo
   });
   const [playlistId, setPlaylistId] = useState<number | null>(null);
   const [choice, setChoice] = useState<PlayMode>('order');
-  const [changes, setChanges] = useState(0);
   const [discoveries, setDiscoveries] = useState(0);
   const devices = useRead<{ devices: Device[] }>(prefix + 'devices' + (local && discoveries ? '?refresh=1' : ''), local ? discoveries : revision);
   const lists = useRead<Playlists>('library/playlists', revision);
@@ -44,21 +44,28 @@ export function SongloftLibrary({ local, revision, openSettings, refresh }: { lo
   const device = available.find(d => deviceKey(d) === selectedDevice) || available[0];
   const target: Record<string, string> | undefined = device && { deviceId: device.id };
   if (target && device.accountId) target.accountId = device.accountId;
-  const current = useRead<Playback>(target ? prefix + 'player?' + new URLSearchParams(target) : null, revision + changes, 3500);
-  const { busy, error, run } = useAction();
+  const current = usePlayback(target ? prefix + 'player?' + new URLSearchParams(target) : null, revision);
+  const busy = Boolean(current.pending);
   const playing = current.data;
   const active = playing?.state === 'playing' || playing?.state === 'paused';
+  const awaitingConfirmation = performance.now() < current.confirmationUntil;
   const mode = (active ? playing?.mode : null) || choice;
   const control = async (command: string, body: Record<string, unknown> = {}) => {
-    if (!target) return;
-    if (command === 'mode' && !active) { setChoice(body.mode as PlayMode); return; }
-    await run(async () => {
-      await post(prefix + 'player/' + command, { ...target, ...body });
-      if (command === 'mode') setChoice(body.mode as PlayMode);
-      setChanges(n => n + 1);
-    });
+    if (!target) return false;
+    if (command === 'mode' && !active) { setChoice(body.mode as PlayMode); return true; }
+    const accepted = await current.send(command, { ...target, ...body });
+    if (accepted && command === 'mode') setChoice(body.mode as PlayMode);
+    return accepted;
   };
   const play = (id: number, songId?: number) => { void control('play', { playlistId: id, songId, mode }); };
+  const pendingLabels: Record<string, string> = {
+    play: '正在点播…', next: '正在切到下一首…', previous: '正在切到上一首…', seek: '正在定位…', mode: '正在切换播放模式…',
+    toggle: playing?.state === 'playing' ? '正在暂停…' : '正在继续播放…',
+  };
+  const statusLabel = current.pending ? pendingLabels[current.pending.name]
+    : current.readError ? '音箱状态待刷新'
+    : active && playing?.positionConfirmed === false && (awaitingConfirmation || !playing.positionEstimated) ? '等待音箱确认'
+    : playbackLabels[playing?.state || ''] || '正在读取状态…';
   return <>
     <section className="sl-card sl-player">
       <div className="sl-output"><div className="sl-output-selector">
@@ -76,17 +83,19 @@ export function SongloftLibrary({ local, revision, openSettings, refresh }: { lo
       {device && <div className="sl-deck">
         <AlbumCover key={playing?.song?.id} songId={playing?.song?.id} />
         <div className="sl-deck-body">
-          <div className="sl-metadata"><span className="sl-play-state">{playbackLabels[playing?.state || ''] || '正在读取状态…'}</span>
-            <h2>{playing?.song?.title || (current.error ? '无法读取播放状态' : playing ? '尚未选曲' : '正在读取曲目…')}</h2>
+          <div className="sl-metadata"><span className="sl-play-state" role="status">{statusLabel}</span>
+            <h2>{playing?.song?.title || (current.readError ? '无法读取播放状态' : playing ? '尚未选曲' : '正在读取曲目…')}</h2>
             {(playing?.song?.artist || playing?.playlistName) && <p>{[playing.song?.artist, playing.playlistName].filter(Boolean).join(' · ')}</p>}
           </div>
-          <TransportControls playback={playing} mode={mode} busy={busy} canStart={Boolean(selectedList?.count)}
+          <TransportControls playback={playing} mode={mode} pending={current.pending} local={local} readFailed={Boolean(current.readError)}
+            awaitingConfirmation={awaitingConfirmation} canStart={Boolean(selectedList?.count)}
             start={() => { if (selectedList?.count) play(selectedList.id); }} control={control} />
         </div>
       </div>}
-      {(error || current.error || playing?.error) && <p role="alert" className="hg-modal-danger-box">{error || current.error || playing?.error}</p>}
+      {(current.commandError || current.readError || playing?.error) && <p role="alert" className="hg-modal-danger-box">{current.commandError || current.readError || playing?.error}</p>}
     </section>
     <LibraryManager revision={revision} onChanged={refresh} current={selectedList} data={lists.data} error={lists.error}
-      onSelectPlaylist={setPlaylistId} onPlay={play} canPlay={Boolean(device) && !busy} />
+      onSelectPlaylist={setPlaylistId} onPlay={play} canPlay={Boolean(device) && !busy}
+      starting={current.pending?.name === 'play' ? current.pending.body : undefined} />
   </>;
 }

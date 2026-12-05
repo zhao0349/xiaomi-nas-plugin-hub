@@ -5,6 +5,7 @@ import ipaddress
 import json
 import socket
 import threading
+import time
 from urllib.parse import urlencode, urlsplit
 
 
@@ -166,6 +167,10 @@ class Songloft:
             raise ApiError("MIoT 插件未能完成请求，请确认引擎已启动后重试", 502)
         return result
 
+    def cloud_settings(self):
+        config = self.miot("/config")["data"]
+        return {"serverUrl": config["server_host"], "suggestedUrls": config["suggested_addresses"]}
+
     def state(self, *, local=False):
         engine = self.engine.state()
         view = {"running": engine["running"], "engineError": engine.get("error", ""),
@@ -177,8 +182,7 @@ class Songloft:
                 scan = self.library.get("/api/library/scan/progress", {})
                 view["scan"] = {key: scan.get(key) for key in ("status", "scanned_files", "total_files", "local_song_count", "failed_files")}
                 if not local:
-                    config = self.miot("/config")["data"]
-                    view.update(serverUrl=config["server_host"], suggestedUrls=config["suggested_addresses"])
+                    view.update(self.cloud_settings())
             except ApiError as exc:
                 view["engineError"] = str(exc)
         return view
@@ -209,6 +213,8 @@ class Songloft:
             return self.local.get(path[len("/api/local/"):], query)
         if path == "/api/state":
             return self.state()
+        if path == "/api/cloud/settings":
+            return self.cloud_settings()
         if path == "/api/storage/dirs":
             self.sandbox.ensure_pool_ready()
             return {"directories": self.sandbox.list_directories(query.get("parent", ""))}
@@ -227,9 +233,16 @@ class Songloft:
             device = {"account_id": field(query, "accountId"), "device_id": field(query, "deviceId")}
             state = self.miot("/player/status?" + urlencode(device))["data"]
             song = state.get("current_song")
-            return {"state": state["state"], "song": song_fields(song) if song else None,
+            sample = state.get("measurement")
+            confirmed = bool(song and sample and sample["songId"] == song["id"])
+            position = sample["position"] if confirmed else state.get("position")
+            return {"state": sample["state"] if confirmed else state["state"], "song": song_fields(song) if song else None,
                     "playlistId": state.get("playlist_id"), "mode": state.get("play_mode") or "order",
-                    "position": max(0, int(state.get("position") or 0)), "duration": max(0, int(state.get("duration") or 0)),
+                    "position": max(0, int(position or 0)), "duration": max(0, int(state.get("duration") or 0)),
+                    "positionConfirmed": confirmed,
+                    "positionEstimated": bool(not confirmed and song and state.get("positionEstimated")),
+                    "seekTransport": state.get("seekTransport", "cloud"),
+                    "positionSampleAgeMs": max(0, time.time_ns() // 1000000 - sample["sampledAt"]) if confirmed else None,
                     "playlistName": state.get("playlist_name", "")}
         raise ApiError("接口不存在", 404)
 
@@ -263,15 +276,11 @@ class Songloft:
                     "/api/player/seek", "/api/player/mode"):
             command = {"account_id": field(data, "accountId"), "device_id": field(data, "deviceId")}
             if path.endswith("/play"):
-                playlist = self.library.playlist_id(number(data, "playlistId"))
-                command["playlist_id"] = playlist
+                selected = number(data, "songId") if data.get("songId") is not None else None
+                command["playlist_id"] = self.library.playlist_id(number(data, "playlistId"), selected)
                 if "mode" in data:
                     command["play_mode"] = play_mode(data)
-                if data.get("songId") is not None:
-                    selected = number(data, "songId")
-                    _, tracks = self.library.playback(playlist)
-                    if not any(t["id"] == selected for t in tracks):
-                        raise ApiError("选中的歌曲已不在此歌单，请刷新后重试", 409)
+                if selected is not None:
                     command["song_id"] = selected
             elif path.endswith("/mode"):
                 command["play_mode"] = play_mode(data)

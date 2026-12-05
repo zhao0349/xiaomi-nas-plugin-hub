@@ -60,15 +60,16 @@
         "adapters/songloft/patches/speaker-seek.patch",
         "adapters/songloft/patches/library-scan.patch"
       ],
-      "sha256": "e58fd2e493106b2eff5c63f88452375cba4bbf7449db0f77fbe322cf38d8cb95",
+      "sha256": "ea47cec871da2352ada8a3c70d5249045238ad776d7ac63a3f87da15e728629c",
       "license": "Apache-2.0",
       "notices": "adapters/songloft/licenses"
     },
     "songloftMiot": {
       "version": "v2026.12.4.1",
-      "hubVersion": "2026.12.4.1-hub.1",
-      "hubSha256": "0e326ad787867759d0ecd7985e1839864a932dcc4494fe492e6634e2bd85933d",
+      "hubVersion": "2026.12.4.1-hub.2",
+      "hubSha256": "f599adb73d154b7a2c467026f09155e9d49b432dd4b0659d1e95f69ecd9bb394",
       "patch": "adapters/songloft/patches/miot-short-track.js",
+      "additionalPatches": ["adapters/songloft/patches/miot-observed-position.js", "adapters/songloft/patches/miot-l06a-offset.js"],
       "source": "https://github.com/songloft-org/songloft-plugin-miot/tree/aefb17e47b88c41f37c180c66ecad6ec364c9686",
       "distribution": "https://github.com/songloft-org/songloft-plugin-miot/releases/download/v2026.12.4.1/miot.jsplugin.zip",
       "sha256": "6ad0e5ee04f58f12d15e328ca101ac67a2d0d67fa226af06fe8539c3f3edd6d8",

@@ -5,45 +5,51 @@ import { SongloftLibrary } from './songloft/Library';
 import { useRead, type EngineState } from './songloft/client';
 import './songloft/songloft.css';
 
+type Mode = 'cloud' | 'local';
+type Page = Mode | 'settings';
+
 export function SongloftWorkbench() {
-  const [local, setLocal] = useState(() => {
-    try { return localStorage.getItem('xmhub-songloft-mode') === 'local'; } catch { return false; }
+  const [lastMode, setLastMode] = useState<Mode | null>(() => {
+    try {
+      const saved = localStorage.getItem('xmhub-songloft-mode');
+      return saved === 'local' || saved === 'cloud' ? saved : null;
+    } catch { return null; }
   });
+  const [page, setPage] = useState<Page | null>(null);
+  const [accountSetup, setAccountSetup] = useState(false);
   const [revision, setRevision] = useState(0);
-  const [selected, setSelected] = useState('');
-  const refresh = () => setRevision((r) => r + 1);
-  const { data: state, error } = useRead<EngineState>(local ? 'local/state' : 'state', revision, 8000);
-  const ready = Boolean(state?.running && state.libraryPath);
-  const tab = selected || (state ? (ready ? 'music' : 'settings') : '');
+  const refresh = () => setRevision(r => r + 1);
+  const { data: state, error } = useRead<EngineState>('local/state', revision, 8000);
+  const mode = lastMode || 'cloud';
+  const selected = page || (!lastMode && state && (!state.running || !state.libraryPath) ? 'settings' : mode);
   useEffect(() => {
-    if (state && !selected) setSelected(ready ? 'music' : 'settings');
-  }, [state, selected, ready]);
+    if (state && !page) setPage(selected);
+  }, [state, page, selected]);
+  const navigate = (tab: Page, showAccount = false) => {
+    setAccountSetup(showAccount);
+    setPage(tab);
+    if (tab !== 'settings') {
+      setLastMode(tab);
+      try { localStorage.setItem('xmhub-songloft-mode', tab); } catch { /* Storage is optional. */ }
+    }
+  };
 
   return <div className="sl-workbench">
     <div className="sl-toolbar">
-      <SegmentedControl options={[{ id: 'music', label: '音乐' }, { id: 'settings', label: '设置' }]}
-        value={tab} onChange={setSelected} ariaLabel="点歌台页面" />
+      <SegmentedControl options={[
+        { id: 'cloud', label: '小米云播放' }, { id: 'local', label: 'DLNA播放' }, { id: 'settings', label: '设置' },
+      ]} value={selected} onChange={id => navigate(id as Page)} ariaLabel="点歌台页面" />
       <button type="button" className="hg-btn hg-btn-sm" onClick={refresh}>刷新</button>
     </div>
-    <div className="sl-row">
-      <span className="sl-field">播放方式</span>
-      <SegmentedControl role="radiogroup" ariaLabel="播放方式" options={[
-        { id: 'cloud', label: '小米云' }, { id: 'local', label: '局域网（DLNA）' },
-      ]} value={local ? 'local' : 'cloud'} onChange={id => {
-        setLocal(id === 'local');
-        try { localStorage.setItem('xmhub-songloft-mode', id); } catch { /* Optional host storage. */ }
-      }} />
-    </div>
     {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
-    {!state ? !error && <section className="sl-card sl-loading" aria-busy="true">
-      <p role="status">正在读取点歌台状态…</p>
-    </section> : tab === 'settings' ? (
-      <SongloftSettings state={state} local={local}
-        revision={revision} refresh={refresh} openMusic={() => setSelected('music')} />
-    ) : state.running ? <SongloftLibrary key={local ? 'local' : 'cloud'} local={local} revision={revision} refresh={refresh} openSettings={() => setSelected('settings')} />
+    {!state ? !error && <section className="sl-card sl-loading" aria-busy="true"><p role="status">正在读取点歌台状态…</p></section>
+      : selected === 'settings' ? <SongloftSettings state={state} mode={mode} accountSetup={accountSetup} revision={revision}
+          refresh={refresh} openMusic={() => navigate(mode)} />
+      : state.running ? <SongloftLibrary key={selected} local={selected === 'local'} revision={revision}
+          refresh={refresh} openSettings={() => navigate('settings', true)} />
       : <section className="sl-card"><h2>音乐引擎已停止</h2>
           <p>在设置中启动音乐引擎，即可打开曲库和歌单。</p>
-          <button type="button" className="hg-btn hg-btn-primary" onClick={() => setSelected('settings')}>打开设置</button>
+          <button type="button" className="hg-btn hg-btn-primary" onClick={() => navigate('settings')}>去设置</button>
         </section>}
   </div>;
 }

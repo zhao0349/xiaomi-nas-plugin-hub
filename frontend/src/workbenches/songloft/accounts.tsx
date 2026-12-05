@@ -21,7 +21,7 @@ function LoginCode({ login }: { login: Login }) {
   </div>;
 }
 
-export function SongloftAccounts({ revision, openMusic }: { revision: number; openMusic: () => void }) {
+export function SongloftAccounts({ revision }: { revision: number }) {
   const [changes, setChanges] = useState(0);
   const { data, error: readError } = useRead<{ accounts: { id: string; name: string; loggedIn: boolean }[] }>('accounts', revision + changes);
   const [login, setLogin] = useState<Login | null>(null);
@@ -54,15 +54,14 @@ export function SongloftAccounts({ revision, openMusic }: { revision: number; op
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [login]);
 
-  return <section className="sl-card">
-    <h2>小米账号</h2>
+  return <div className="sl-form">
+    <h3>小米账号</h3>
     <p>{accounts.length ? `已绑定 · ${accounts.map(account => account.name).join('、')}`
-      : data ? '使用音箱所属的小米账号扫码，完成后即可在点歌页选择音箱。' : '正在读取绑定状态…'}</p>
+      : data ? '使用音箱所属的小米账号扫码，完成后即可在小米云播放页选择音箱。' : readError ? '暂时无法读取绑定状态。' : '正在读取绑定状态…'}</p>
     {login ? <LoginCode login={login} /> : null}
     {progress && <p role="status">{progress}</p>}
     {(error || readError || pollError) && <p role="alert" className="hg-modal-danger-box">{error || pollError || readError}</p>}
     <div className="sl-row">
-      {accounts.length > 0 && <button className="hg-btn hg-btn-primary" type="button" onClick={openMusic}>去点歌</button>}
       <button className="hg-btn" type="button" disabled={busy} onClick={() => {
         if (login) { setLogin(null); setProgress(''); return; }
         void run(async () => {
@@ -72,5 +71,5 @@ export function SongloftAccounts({ revision, openMusic }: { revision: number; op
         });
       }}>{login ? '取消绑定流程' : busy ? '正在获取二维码…' : accounts.length ? '绑定其他账号' : '绑定小米账号'}</button>
     </div>
-  </section>;
+  </div>;
 }
