@@ -1,0 +1,37 @@
+.sl-library, .sl-library-dialog { min-width: 0; }
+.sl-library-dialog { display: grid; gap: 14px; }
+.sl-library-dialog p, .sl-library-dialog fieldset { margin: 0; }
+.sl-library-controls { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+.sl-library-controls .hg-adaptive-picker { flex: 1 1 115px; min-width: 0; }
+.sl-library-controls .sl-row { gap: 8px; padding-bottom: 3px; }
+.sl-edit-tools { gap: 8px; }
+.sl-library input[type="checkbox"], .sl-library-dialog input[type="checkbox"],
+.sl-source-options input { width: 18px; height: 18px; flex: 0 0 18px; margin: 0; accent-color: var(--accent-primary); }
+.sl-select-tracks li { padding: 0; }
+.sl-select-tracks label, .sl-source-options label {
+  display: flex; flex: 1; gap: 12px; align-items: center; padding: 10px 2px; overflow-wrap: anywhere; cursor: pointer;
+}
+.sl-source-options { border: 0; padding: 0; min-width: 0; }
+.sl-source-options legend { font-weight: 600; margin-bottom: 6px; }
+.sl-sortable { isolation: isolate; }
+.sl-sortable li { min-height: 54px; }
+.sl-grip {
+  display: grid; place-items: center; flex: 0 0 44px; width: 44px; height: 44px; padding: 0; border: 0;
+  border-radius: 10px; color: var(--text-secondary); background: transparent; cursor: grab; touch-action: none; user-select: none;
+}
+.sl-grip:hover, .sl-grip:focus-visible { color: var(--accent-primary); background: var(--surface-recessed); }
+.sl-grip:disabled { cursor: default; opacity: .45; }
+.sl-reordering { user-select: none; overflow-anchor: none; }
+.sl-reordering > li { transition: transform 210ms cubic-bezier(.2,.8,.25,1); }
+.sl-reordering > .sl-dragging {
+  position: relative; z-index: 1; border-radius: 10px; background: var(--surface-glass-2-fallback);
+  box-shadow: var(--shadow-card); transition: none;
+}
+.sl-dragging .sl-grip { cursor: grabbing; color: var(--accent-primary); }
+@media (prefers-reduced-motion: reduce) { .sl-reordering > li { transition: none; } }
+@media (max-width: 480px) {
+  .sl-library .sl-tracks li { gap: 8px; }
+  .sl-library-controls, .sl-library-controls .sl-row { gap: 6px; }
+  .sl-library-controls .hg-picker-trigger { min-width: 0; }
+  .sl-library-dialog .hg-segmented-item { padding-inline: 8px; }
+}

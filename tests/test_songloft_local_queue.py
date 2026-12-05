@@ -30,10 +30,17 @@ class LocalQueueTest(unittest.TestCase):
             player.toggle()
             report(5, 4, state="STOPPED")  # L06A retains the paused position under STOPPED.
             self.assertEqual(player.state, "paused")
+            device.state.side_effect = [{"state": "PLAYING", "position": 9}, *[{"state": "STOPPED", "position": 9}] * 3]
+            with patch("local_player.time.sleep"):
+                player.seek(9)
+            device.state.side_effect = None
+            self.assertEqual(device.pause.call_count, 2)  # A paused L06A starts playing on REL_TIME Seek.
+            report(6, 9, state="STOPPED")
+            self.assertEqual(player.snapshot()["position"], 9)
             player.toggle()
             self.assertEqual(player.state, "playing")
-            device.seek.assert_called_once_with(4)
-            report(5.3, 4, state="STOPPED")  # Resume may momentarily report the previous state.
+            device.seek.assert_called_with(9)
+            report(6.3, 9, state="STOPPED")  # Resume may momentarily report the previous state.
             self.assertEqual(player.state, "playing")
             report(12, 12)
             report(13, 0)  # Seek during the track.
@@ -52,3 +59,27 @@ class LocalQueueTest(unittest.TestCase):
             self.assertEqual(player.state, "stopped")
             self.assertEqual(player.index, 0)
             device.stop.assert_called_once()  # Leave the other controller's track alone.
+
+    def test_repeat_and_shuffle_apply_to_the_nas_queue(self):
+        device = Mock()
+        tracks = [{"id": i, "title": str(i), "artist": "", "duration": 30, "file_path": f"/{i}.mp3"}
+                  for i in (3, 2, 1)]
+        player = LocalPlayer(device, lambda _, song: f"http://nas/{song['id']}")
+        with patch("local_player.threading.Thread.start"):
+            player.play("custom", tracks, 1, playlist_id=24, mode="single")
+            player._advance(False)
+            self.assertEqual(player.snapshot()["song"]["id"], 2)
+            player.step(1)
+            self.assertEqual(player.snapshot()["song"]["id"], 1)
+            player.set_mode("loop")
+            player._advance(False)
+            self.assertEqual(player.snapshot()["song"]["id"], 3)
+            player.step(-1)
+            self.assertEqual(player.snapshot()["song"]["id"], 1)
+            player.set_mode("random")
+            seen = {player.index}
+            for _ in range(2):
+                player._advance(False)
+                seen.add(player.index)
+            self.assertEqual(seen, {0, 1, 2})
+            self.assertEqual(player.snapshot()["playlistId"], 24)

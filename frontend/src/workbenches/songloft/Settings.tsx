@@ -10,10 +10,10 @@ function FolderPicker({ onSelect, close }: { onSelect: (path: string) => void; c
   const { data, error } = useRead<{ directories: string[] }>('storage/dirs?parent=' + encodeURIComponent(parent), revision);
   const children = data?.directories.filter(path => path !== parent);
   return <HyperGlassModal isOpen modalId="songloft-folders" triggerElementId="songloft-browse"
-    title="选择曲库目录" onClose={close} footer={<>
+    title="选择音乐源文件夹" onClose={close} footer={<>
       <button type="button" className="hg-btn" onClick={close}>取消</button>
       <button type="button" className="hg-btn hg-btn-primary" disabled={!parent || !data}
-        onClick={() => onSelect(parent)}>使用当前目录</button>
+        onClick={() => onSelect(parent)}>添加此文件夹</button>
     </>}>
     <div className="sl-row">
       {trail.length > 0 && <button className="hg-btn hg-btn-sm" type="button"
@@ -29,71 +29,85 @@ function FolderPicker({ onSelect, close }: { onSelect: (path: string) => void; c
   </HyperGlassModal>;
 }
 
-export function SongloftSettings({ state, local, revision, refresh, openMusic }: {
-  state: EngineState; local: boolean; revision: number; refresh: () => void; openMusic: () => void;
-}) {
-  const [libraryPath, setLibraryPath] = useState(state.libraryPath || '');
-  const suggestedAddress = state.serverUrl || state.suggestedUrls?.[0] || '';
-  const [serverUrl, setServerUrl] = useState(suggestedAddress);
+interface Sources { sources: string[]; includeVideo: boolean }
+interface ScanProgress { status: string; scanned_files?: number; total_files?: number; local_song_count?: number; error?: string }
+
+function MusicSources({ config, revision, refresh }: { config: Sources; revision: number; refresh: () => void }) {
+  const [folders, setFolders] = useState(config.sources);
+  const [video, setVideo] = useState(config.includeVideo);
+  const [path, setPath] = useState('');
   const [browsing, setBrowsing] = useState(false);
   const [notice, setNotice] = useState('');
   const { busy, error, run } = useAction();
-  useEffect(() => setLibraryPath(state.libraryPath || ''), [state.libraryPath]);
+  const scan = useRead<ScanProgress>('library/scan/progress', revision, 4500);
+  const scanning = ['scanning','importing','splitting_cue','creating_playlists','cancelling'].includes(scan.data?.status || '');
+  const changed = video !== config.includeVideo || JSON.stringify(folders) !== JSON.stringify(config.sources);
+  const add = (value: string) => {
+    const newPath = value.trim().replace(/\/+$/, '');
+    if (!newPath) return;
+    setNotice(folders.includes(newPath) ? '该文件夹已在列表中。' : '');
+    if (!folders.includes(newPath)) setFolders([...folders, newPath]);
+    setPath(''); setBrowsing(false);
+  };
+  const save = () => void run(async () => {
+    await post('library/sources', { sources: folders, includeVideo: video });
+    setNotice('音乐源已保存。'); refresh();
+  });
+  return <section className="sl-card">
+    <div className="sl-heading"><h2>音乐源</h2><span className="sl-source-count">{folders.length} 个文件夹</span></div>
+    <p>扫描这些文件夹及子目录，发现的音乐会加入曲库。</p>
+    {folders.length > 0 && <ul className="sl-sources">{folders.map(folder => <li key={folder}>
+      <span className="sl-source-path">{folder}</span><button type="button" className="hg-btn hg-btn-sm" disabled={busy} aria-label={'移除音乐源 ' + folder} onClick={() => setFolders(folders.filter(p => p !== folder))}>移除</button>
+    </li>)}</ul>}
+    <form className="sl-row" onSubmit={e => { e.preventDefault(); add(path); }}>
+      <input className="hg-input" aria-label="音乐源文件夹路径" placeholder="输入文件夹路径，或浏览 NAS" value={path} onChange={e => setPath(e.target.value)} />
+      <button className="hg-btn" type="button" id="songloft-browse" onClick={() => setBrowsing(true)}>浏览</button>
+      {path.trim() && <button type="submit" className="hg-btn" disabled={busy}>添加</button>}
+    </form>
+    <label className="sl-video-setting"><span><strong>收录视频音轨</strong><small>将音乐源中带音轨的视频加入曲库，通过音箱播放声音。</small></span>
+      <input type="checkbox" role="switch" checked={video} onChange={e => setVideo(e.target.checked)} /></label>
+    <div className="sl-row"><button className="hg-btn hg-btn-primary" type="button" disabled={busy || !changed}
+      onClick={save}>保存音乐源</button>
+      <button className="hg-btn" type="button" disabled={busy || scanning || !config.sources.length || changed} onClick={() => void run(async () => { await post('library/scan', {}); setNotice('已提交扫描。'); refresh(); })}>重新扫描</button></div>
+    {(error || scan.error || scan.data?.error) && <p role="alert" className="hg-modal-danger-box">{error || scan.error || scan.data?.error}</p>}
+    {notice && !error && <p role="status">{notice}</p>}
+    {scan.data && <p role="status">{scanning ? `正在扫描 · ${scan.data.scanned_files || 0} / ${scan.data.total_files || 0}` : `曲库共 ${scan.data.local_song_count || 0} 首`}</p>}
+    {browsing && <FolderPicker close={() => setBrowsing(false)} onSelect={add} />}
+  </section>;
+}
+
+export function SongloftSettings({ state, local, revision, refresh, openMusic }: {
+  state: EngineState; local: boolean; revision: number; refresh: () => void; openMusic: () => void;
+}) {
+  const suggestedAddress = state.serverUrl || state.suggestedUrls?.[0] || '';
+  const [serverUrl, setServerUrl] = useState(suggestedAddress);
+  const [notice, setNotice] = useState('');
+  const sources = useRead<Sources>(state.running ? 'library/sources' : null, revision);
+  const { busy, error, run } = useAction();
   useEffect(() => setServerUrl(suggestedAddress), [suggestedAddress]);
   const change = (path: string, body: unknown, message: string) => {
     setNotice('');
     void run(async () => { await post(path, body); setNotice(message); refresh(); });
   };
-  const scan = state.scan;
-  const scanSteps: Record<string, string> = {
-    scanning: '正在扫描曲库', importing: '正在导入歌曲', splitting_cue: '正在处理曲目索引',
-    creating_playlists: '正在整理歌单', cancelling: '正在取消扫描',
-  };
-  const scanStep = scan && scanSteps[scan.status];
   return <>
-    <section className="sl-card">
-      <div className="sl-heading">
-        <div><h2>音乐引擎</h2><p>Songloft · {state.running ? '运行中' : '已停止'}</p></div>
-        <button type="button" disabled={busy} className="hg-btn" onClick={() => change(
-          state.running ? 'engine/stop' : 'engine/start', {}, state.running ? '已停止音乐引擎。' : '已启动音乐引擎。'
-        )}>{state.running ? '停止引擎' : '启动引擎'}</button>
-      </div>
-      {state.engineError && <p role="alert" className="hg-modal-danger-box">{state.engineError}</p>}
-    </section>
-    <section className="sl-card">
-      <h2>{local ? '曲库目录' : '曲库与播放地址'}</h2>
-      <form className="sl-form" onSubmit={e => {
-        e.preventDefault();
-        if (local) change('local/settings', { libraryPath }, '已保存曲库。');
-        else change('settings', { libraryPath, serverUrl: serverUrl.trim() }, '已保存设置。');
-      }}>
-        <label className="sl-field" htmlFor="songloft-folder">曲库目录</label>
-        <div className="sl-row">
-          <input id="songloft-folder" className="hg-input" required value={libraryPath}
-            placeholder="选择存放歌曲的文件夹" onChange={e => setLibraryPath(e.target.value)} />
-          <button type="button" id="songloft-browse" className="hg-btn" onClick={() => setBrowsing(true)}>浏览</button>
-        </div>
-        {!local && <><label className="sl-field" htmlFor="songloft-address">音箱可访问的 NAS 地址</label>
+    {state.running && (sources.data ? <MusicSources key={JSON.stringify(sources.data)} config={sources.data} revision={revision} refresh={refresh} />
+      : <section className="sl-card sl-loading"><p role={sources.error ? 'alert' : 'status'}>{sources.error || '正在读取音乐源…'}</p></section>)}
+    {!local && state.running && <section className="sl-card"><h2>音箱连接</h2>
+      <form className="sl-form" onSubmit={e => { e.preventDefault(); change('settings', {serverUrl: serverUrl.trim()}, '已保存播放地址。'); }}>
+        <label className="sl-field" htmlFor="songloft-address">音箱可访问的 NAS 地址</label>
         <input id="songloft-address" className="hg-input" type="url" required autoCapitalize="none" spellCheck={false}
-          value={serverUrl} list="songloft-addresses" onChange={e => setServerUrl(e.target.value)}
-          placeholder="http://192.168.1.20:18126" />
+          value={serverUrl} list="songloft-addresses" onChange={e => setServerUrl(e.target.value)} placeholder="http://192.168.1.20:18126" />
         <datalist id="songloft-addresses">{state.suggestedUrls?.map(url => <option key={url} value={url} />)}</datalist>
-        <p>请选择与音箱在同一局域网的 NAS 地址。播放指令经过小米云，音箱通过此地址从 NAS 读取歌曲。</p></>}
-        <div className="sl-row">
-          <button type="submit" className="hg-btn hg-btn-primary" disabled={busy || !state.running || !libraryPath || (!local && !serverUrl)}>保存设置</button>
-          {state.running && state.libraryPath && <button type="button" className="hg-btn" disabled={busy || Boolean(scanStep)}
-            onClick={() => change('scan', {}, '已提交曲库扫描。')}>重新扫描</button>}
-        </div>
-        {state.running && scan && state.libraryPath && <p role="status">{scan.status === 'failed'
-          ? `曲库扫描失败。${scan.error || '请确认目录可读取后重试。'}`
-          : scanStep ? `${scanStep} · ${scan.scanned_files || 0} / ${scan.total_files || 0}`
-          : `曲库已收录 ${scan.local_song_count || 0} 首歌曲`}</p>}
+        <div><button type="submit" className="hg-btn" disabled={busy || !serverUrl.trim()}>保存播放地址</button></div>
       </form>
-      {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
-      {notice && !error && <p role="status">{notice}</p>}
-    </section>
+    </section>}
     {state.running && !local && <SongloftAccounts revision={revision} openMusic={openMusic} />}
-    {state.running && local && state.libraryPath && <div><button className="hg-btn hg-btn-primary" onClick={openMusic}>去点歌</button></div>}
-    {browsing && <FolderPicker close={() => setBrowsing(false)} onSelect={path => { setLibraryPath(path); setBrowsing(false); }} />}
+    <section className="sl-card"><div className="sl-heading">
+      <div><h2>音乐引擎</h2><p>Songloft · {state.running ? '运行中' : '已停止'}</p></div>
+      <button type="button" disabled={busy} className="hg-btn" onClick={() => change(state.running ? 'engine/stop' : 'engine/start', {}, state.running ? '已停止音乐引擎。' : '已启动音乐引擎。')}>{state.running ? '停止引擎' : '启动引擎'}</button>
+    </div>
+    {(error || state.engineError) && <p role="alert" className="hg-modal-danger-box">{error || state.engineError}</p>}
+    {notice && !error && <p role="status">{notice}</p>}</section>
+    {state.running && local && state.libraryPath && <div><button className="hg-btn" onClick={openMusic}>去点歌</button></div>}
   </>;
 }

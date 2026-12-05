@@ -410,11 +410,12 @@ def verify_release_catalog(
                     if not (stage / "runtime" / name).is_file():
                         raise VerificationError(f"Songloft runtime missing {name}")
                 assets = json.loads((REPO_ROOT / "upstreams.lock.json").read_bytes())["releaseAssets"]
-                for name, component in (("bin/songloft", "songloft"), ("miot.jsplugin.zip", "songloftMiot")):
+                for name, digest in (("bin/songloft", assets["songloft"]["sha256"]),
+                                     ("miot.jsplugin.zip", assets["songloftMiot"]["hubSha256"])):
                     file = stage / "runtime" / name
                     if not file.exists() and allow_missing_songloft:
                         continue
-                    if not file.is_file() or sha256_digest(file) != assets[component]["sha256"]:
+                    if not file.is_file() or sha256_digest(file) != digest:
                         raise VerificationError(f"Missing or incorrect pinned Songloft component {name}")
             if pkg_id == "nvr":
                 spec = json.loads((REPO_ROOT / "adapters/nvr/spec.json").read_text(encoding="utf-8"))["mibeeNvrBinary"]
