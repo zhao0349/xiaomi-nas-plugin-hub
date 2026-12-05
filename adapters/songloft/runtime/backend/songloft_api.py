@@ -10,9 +10,21 @@ from urllib.parse import urlencode, urlsplit
 
 
 class ApiError(Exception):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, *, code=None, extra=None):
         super().__init__(message)
         self.status = status
+        self.code = code
+        self.extra = dict(extra) if extra else {}
+
+
+def other_mode_conflict(other):
+    label = "小米云" if other["mode"] == "cloud" else "DLNA"
+    raise ApiError(
+        f"该音箱当前正通过{label}播放，确认后将切换并接管播放",
+        409,
+        code="OTHER_MODE_PLAYING",
+        extra={"otherPlayback": other},
+    )
 
 
 def field(data, key):
@@ -167,6 +179,15 @@ class Songloft:
             raise ApiError("MIoT 插件未能完成请求，请确认引擎已启动后重试", 502)
         return result
 
+    def _cloud_renderer_mac(self, device):
+        try:
+            return self.miot("/player/renderer", {
+                "account_id": device["account_id"],
+                "device_id": device["device_id"],
+            }).get("data") or ""
+        except ApiError:
+            return ""
+
     def cloud_settings(self):
         config = self.miot("/config")["data"]
         return {"serverUrl": config["server_host"], "suggestedUrls": config["suggested_addresses"]}
@@ -237,7 +258,13 @@ class Songloft:
             seek_pending = bool(song and state["state"] == "paused" and state.get("seekPending"))
             confirmed = bool(not seek_pending and song and sample and sample["songId"] == song["id"])
             position = sample["position"] if confirmed else state.get("position")
-            return {"state": sample["state"] if confirmed else state["state"], "song": song_fields(song) if song else None,
+            view_state = sample["state"] if confirmed else state["state"]
+            other = None
+            if view_state != "playing":
+                mac = self._cloud_renderer_mac(device)
+                if mac:
+                    other = self.local.active_for_mac(mac)
+            return {"state": view_state, "song": song_fields(song) if song else None,
                     "playlistId": state.get("playlist_id"), "mode": state.get("play_mode") or "order",
                     "position": max(0, int(position or 0)), "duration": max(0, int(state.get("duration") or 0)),
                     "positionConfirmed": confirmed, "seekPending": seek_pending,
@@ -245,7 +272,8 @@ class Songloft:
                     "seekTransport": state.get("seekTransport", "cloud"),
                     "positionSampledAtMs": sample["sampledAt"] if confirmed else None,
                     "positionSampleAgeMs": max(0, time.time_ns() // 1000000 - sample["sampledAt"]) if confirmed else None,
-                    "playlistName": state.get("playlist_name", "")}
+                    "playlistName": state.get("playlist_name", ""),
+                    "otherPlayback": other}
         raise ApiError("接口不存在", 404)
 
     def post(self, path, data):
@@ -277,6 +305,8 @@ class Songloft:
         if path in ("/api/player/play", "/api/player/toggle", "/api/player/previous", "/api/player/next",
                     "/api/player/seek", "/api/player/mode"):
             command = {"account_id": field(data, "accountId"), "device_id": field(data, "deviceId")}
+            confirm = data.get("confirmTakeover") is True
+            takes_over = False
             if path.endswith("/play"):
                 selected = number(data, "songId") if data.get("songId") is not None else None
                 command["playlist_id"] = self.library.playlist_id(number(data, "playlistId"), selected)
@@ -284,11 +314,18 @@ class Songloft:
                     command["play_mode"] = play_mode(data)
                 if selected is not None:
                     command["song_id"] = selected
+                takes_over = True
             elif path.endswith("/mode"):
                 command["play_mode"] = play_mode(data)
             elif path.endswith("/seek"):
                 command["position"] = seek_position(data)
+                status = self.miot("/player/status?" + urlencode(command))["data"]
+                takes_over = status.get("state") == "playing"
+            elif path.endswith("/toggle"):
+                status = self.miot("/player/status?" + urlencode(command))["data"]
+                takes_over = status.get("state") != "playing"
             elif path.endswith(("/next", "/previous")):
+                takes_over = True
                 status = self.miot("/player/status?" + urlencode(command))["data"]
                 if status.get("play_mode") == "single" and status.get("current_song"):
                     # Upstream repeats on manual skip in single mode. Keep repeat
@@ -304,6 +341,20 @@ class Songloft:
                     direction = 1 if path.endswith("/next") else -1
                     command.update(playlist_id=playlist, play_mode="single", song_id=tracks[(index + direction) % len(tracks)]["id"])
                     path = "/api/player/play"
+            if takes_over:
+                mac = self._cloud_renderer_mac(command)
+                with self.local.start_lock(mac):
+                    if mac and not confirm:
+                        other = self.local.active_for_mac(mac)
+                        if other:
+                            other_mode_conflict(other)
+                    result = self.miot(path[len("/api"):], command)
+                    if path.endswith("/seek") and result.get("seekPending") is True:
+                        return {"seekPending": True, "position": result["position"]}
+                    if path.endswith("/toggle") and (result.get("data") or {}).get("state") == "paused":
+                        return {}
+                    self.local.release_to_cloud(mac)
+                return {}
             result = self.miot(path[len("/api"):], command)
             if path.endswith("/seek") and result.get("seekPending") is True:
                 return {"seekPending": True, "position": result["position"]}

@@ -55,7 +55,8 @@ function SongloftPages() {
     {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
     {(musicVisible || (state?.running && lastMusicRevision.current !== null)) && <div className="sl-music-pages" hidden={!musicVisible}>
       <SongloftLibrary local={mode === 'local'} visible={musicVisible} revision={musicVisible ? revision : lastMusicRevision.current!}
-        deviceRevision={deviceRevision} refresh={refresh} openSettings={() => navigate('settings', true)} />
+        deviceRevision={deviceRevision} refresh={refresh} openSettings={() => navigate('settings', true)}
+        switchMode={targetMode => navigate(targetMode)} />
     </div>}
     {!state ? !musicVisible && !error && <section className="sl-card sl-loading" aria-busy="true"><p role="status">正在读取点歌台状态…</p></section>
       : selected === 'settings' ? <SongloftSettings state={state} mode={mode} accountSetup={accountSetup} revision={revision}

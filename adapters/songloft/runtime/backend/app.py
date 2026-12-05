@@ -51,7 +51,12 @@ def create_application(api):
                 raise ApiError("此接口仅支持 GET 或 POST", 405)
             status = 200
             payload = {"ok": True, **result}
-        except (ApiError, SecurityBoundaryError) as exc:
+        except ApiError as exc:
+            status = exc.status
+            payload = {"ok": False, "error": str(exc), **exc.extra}
+            if exc.code:
+                payload["errorCode"] = exc.code
+        except SecurityBoundaryError as exc:
             status = exc.status
             payload = {"ok": False, "error": str(exc)}
         except DlnaError as exc:

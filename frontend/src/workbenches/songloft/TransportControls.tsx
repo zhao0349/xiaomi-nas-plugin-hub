@@ -4,6 +4,13 @@ import { secondsAt, type PlaybackClock } from './playbackClock';
 
 export type PlayMode = 'order' | 'random' | 'single' | 'loop';
 type SymbolName = PlayMode | 'previous' | 'play' | 'pause' | 'next';
+export interface OtherPlayback {
+  mode: 'cloud' | 'local';
+  state: 'playing';
+  songTitle?: string;
+  deviceId?: string;
+  accountId?: string;
+}
 export interface Playback {
   state: string;
   position: number;
@@ -18,6 +25,7 @@ export interface Playback {
   song: { id: number; title: string; artist: string } | null;
   playlistId?: number;
   playlistName: string;
+  otherPlayback?: OtherPlayback | null;
   error?: string;
 }
 

@@ -75,10 +75,10 @@
     },
     "songloftMiot": {
       "version": "v2026.12.4.1",
-      "hubVersion": "2026.12.4.1-hub.3",
-      "hubSha256": "f30089a6dccbb841f425f83465a1c89e4512acc94f676c84f12d981d89bdf31c",
+      "hubVersion": "2026.12.4.1-hub.4",
+      "hubSha256": "cfb1f7e6f37daa25fc2237776e1d8feb9d6500a6d17c66a2c0789a4d62ec8f99",
       "patch": "adapters/songloft/patches/miot-short-track.js",
-      "additionalPatches": ["adapters/songloft/patches/miot-observed-position.js", "adapters/songloft/patches/miot-l06a-offset.js", "adapters/songloft/patches/miot-paused-seek.js"],
+      "additionalPatches": ["adapters/songloft/patches/miot-observed-position.js", "adapters/songloft/patches/miot-l06a-offset.js", "adapters/songloft/patches/miot-paused-seek.js", "adapters/songloft/patches/miot-renderer-handoff.js"],
       "source": "https://github.com/songloft-org/songloft-plugin-miot/tree/aefb17e47b88c41f37c180c66ecad6ec364c9686",
       "distribution": "https://github.com/songloft-org/songloft-plugin-miot/releases/download/v2026.12.4.1/miot.jsplugin.zip",
       "sha256": "6ad0e5ee04f58f12d15e328ca101ac67a2d0d67fa226af06fe8539c3f3edd6d8",

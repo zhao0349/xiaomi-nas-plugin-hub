@@ -1,11 +1,12 @@
 """Offline library and renderer controls. All song information comes from Songloft on loopback."""
 import socket
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 from dlna import Controller, DlnaError
 from local_player import LocalPlayer
-from songloft_api import ApiError, field, number, play_mode, seek_position
+from songloft_api import ApiError, field, number, other_mode_conflict, play_mode, seek_position
 
 
 class LocalMusic:
@@ -17,6 +18,63 @@ class LocalMusic:
         self.discovery_lock = threading.Lock()
         self.players = {}
         self.players_lock = threading.Lock()
+        self.start_locks = {}
+
+    def start_lock(self, mac):
+        if not mac:
+            return nullcontext()
+        with self.players_lock:
+            return self.start_locks.setdefault(mac, threading.Lock())
+
+    def release_to_cloud(self, mac):
+        if not mac:
+            return
+        with self.players_lock:
+            players = [player for player in self.players.values() if player.device.renderer_mac() == mac]
+        for player in players:
+            player.close()
+
+    def active_for_mac(self, mac):
+        if not mac:
+            return None
+        with self.players_lock:
+            players = [player for player in self.players.values() if player.device.renderer_mac() == mac]
+        for player in players:
+            snap = player.snapshot()
+            if snap["state"] == "playing":
+                song = snap.get("song") or {}
+                return {
+                    "mode": "local",
+                    "state": "playing",
+                    "songTitle": song.get("title") or "",
+                    "deviceId": player.device.id,
+                }
+        return None
+
+    def _cloud_active(self, mac):
+        if not mac:
+            return None
+        try:
+            data = self.api.miot("/player/active-by-mac", {"mac": mac}).get("data")
+        except ApiError:
+            return None
+        if isinstance(data, dict) and data.get("active") is True and data.get("state") == "playing":
+            return {
+                "mode": "cloud",
+                "state": "playing",
+                "songTitle": data.get("songTitle") or "",
+                "deviceId": data.get("deviceId") or "",
+                "accountId": data.get("accountId") or "",
+            }
+        return None
+
+    def _release_cloud(self, mac):
+        if not mac:
+            return
+        try:
+            self.api.miot("/player/release-to-dlna", {"mac": mac})
+        except ApiError:
+            pass
 
     def discover(self, refresh):
         with self.discovery_lock:
@@ -54,11 +112,20 @@ class LocalMusic:
         if path in ("playlists", "songs"):
             return self.api.library.get("/api/library/" + path, params)
         if path == "player":
-            return self._player(field(params, "deviceId")).snapshot()
+            player = self._player(field(params, "deviceId"))
+            snap = player.snapshot()
+            other = None
+            if snap["state"] != "playing":
+                mac = player.device.renderer_mac()
+                if mac:
+                    other = self._cloud_active(mac)
+            snap["otherPlayback"] = other
+            return snap
         raise ApiError("接口不存在", 404)
 
     def post(self, path, body):
         player = self._player(field(body, "deviceId"))
+        confirm = body.get("confirmTakeover") is True
         if path == "player/play":
             playlist_id = self.api.library.playlist_id(number(body, "playlistId"))
             # Keep the playlist order and metadata as they were when the owner pressed Play.
@@ -76,20 +143,60 @@ class LocalMusic:
                 index = next((i for i, song in enumerate(tracks) if song["id"] == selected), -1)
                 if index < 0:
                     raise ApiError("选定的歌曲已不在此歌单中，请刷新后重试", 409)
-            player.play(name, tracks, index, playlist_id=playlist_id, mode=play_mode(body) if "mode" in body else None)
+            mode = play_mode(body) if "mode" in body else None
+            def execute():
+                player.play(name, tracks, index, playlist_id=playlist_id, mode=mode)
+                return {}
+            takes_over = True
         elif path == "player/toggle":
-            player.toggle()
+            takes_over = player.snapshot()["state"] == "paused"
+            execute = lambda: (player.toggle(), {})[1]
         elif path in ("player/next", "player/previous"):
-            player.step(1 if path == "player/next" else -1)
+            if player.snapshot()["state"] not in ("playing", "paused"):
+                player.step(1 if path == "player/next" else -1)
+                return {}
+            direction = 1 if path == "player/next" else -1
+            takes_over = True
+            execute = lambda: (player.step(direction), {})[1]
         elif path == "player/mode":
             player.set_mode(play_mode(body))
+            return {}
         elif path == "player/seek":
-            resume_position = player.seek(seek_position(body))
-            if resume_position is not None:
-                return {"seekPending": True, "position": resume_position}
+            position = seek_position(body)
+            if player.snapshot()["state"] != "playing":
+                resume_position = player.seek(position)
+                if resume_position is not None:
+                    return {"seekPending": True, "position": resume_position}
+                return {}
+            takes_over = True
+            def execute():
+                resume_position = player.seek(position)
+                if resume_position is not None:
+                    return {"seekPending": True, "position": resume_position}
+                return {}
         else:
             raise ApiError("接口不存在", 404)
-        return {}
+
+        if not takes_over:
+            return execute()
+
+        mac = player.device.renderer_mac()
+        with self.start_lock(mac):
+            if mac and not confirm:
+                other = self._cloud_active(mac)
+                if other:
+                    other_mode_conflict(other)
+            result = execute()
+            if result.get("seekPending") is True:
+                return result
+            if mac:
+                self._release_cloud(mac)
+        if not mac:
+            resolved = player.device.renderer_mac()
+            if resolved:
+                with self.start_lock(resolved):
+                    self._release_cloud(resolved)
+        return result
 
     def close(self):
         with self.players_lock:

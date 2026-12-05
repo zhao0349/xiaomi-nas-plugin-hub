@@ -1,5 +1,15 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
+import type { OtherPlayback } from './TransportControls';
+
+export class TakeoverRequiredError extends Error {
+  readonly otherPlayback: OtherPlayback;
+  constructor(message: string, otherPlayback: OtherPlayback) {
+    super(message);
+    this.name = 'TakeoverRequiredError';
+    this.otherPlayback = otherPlayback;
+  }
+}
 
 export interface EngineState {
   running: boolean;
@@ -25,7 +35,14 @@ export async function readCover(songId: number, signal: AbortSignal) {
 
 export async function post<T = unknown>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
   const result = await workbenchApiPost<T>(context(), '/api/' + path, body, { credentials: 'include', timeoutMs: 60000, signal });
-  if (!result.ok || !result.data) throw new Error(result.error || '请求失败，请重试。');
+  if (!result.ok || !result.data) {
+    const other = result.data && typeof result.data === 'object' && 'otherPlayback' in result.data
+      ? (result.data as { otherPlayback?: OtherPlayback }).otherPlayback : undefined;
+    if (result.status === 409 && result.errorCode === 'OTHER_MODE_PLAYING' && other) {
+      throw new TakeoverRequiredError(result.error || '另一播放方式正在播放，确认后将切换并接管播放。', other);
+    }
+    throw new Error(result.error || '请求失败，请重试。');
+  }
   return result.data;
 }
 

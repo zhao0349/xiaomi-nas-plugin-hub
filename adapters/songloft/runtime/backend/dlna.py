@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import hashlib
 import http.client
 import ipaddress
+from pathlib import Path
 import socket
 import struct
 import threading
@@ -88,6 +89,27 @@ class Device:
     local_ip: str
     control: str
     service: str
+
+    def renderer_mac(self):
+        try:
+            rows = Path("/proc/net/arp").read_text().splitlines()[1:]
+        except OSError:
+            return ""
+        for row in rows:
+            fields = row.split()
+            if len(fields) != 6 or fields[0] != self.peer:
+                continue
+            try:
+                flags = int(fields[2], 16)
+            except ValueError:
+                continue
+            if not (flags & 2):
+                continue
+            mac = fields[3].replace(":", "").replace("-", "").lower()
+            if (len(mac) == 12 and all(ch in "0123456789abcdef" for ch in mac)
+                    and mac not in ("000000000000", "ffffffffffff")):
+                return mac
+        return ""
 
     def _soap(self, action, **args):
         envelope = ET.Element("s:Envelope", {"xmlns:s": SOAP,

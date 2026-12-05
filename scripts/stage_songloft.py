@@ -169,7 +169,20 @@ def _adapt_miot(spec: dict, original: Path, dest: Path):
          'this.state="paused",this.pausedPositionSec=e.positionSec,e.hubSeekPending&&hubRememberPausedSeek(this,e.positionSec),'
          'songloft.log.info(`[PlaylistManager] Restored paused state'),
     )
-    for original_hook, replacement in (*status_hooks, *transport_hooks, *pause_hooks):
+    handoff_hooks = (
+        ('deviceID:i.deviceID,name:i.name,miotDID:i.miotDID',
+         'deviceID:i.deviceID,name:i.name,hubMac:hubRendererMac(i.mac),miotDID:i.miotDID'),
+        ('device_id:o.deviceID,device_name:o.name,model:o.model',
+         'device_id:o.deviceID,device_name:o.name,hub_renderer_mac:o.hubMac||r?.hub_renderer_mac||"",model:o.model'),
+        ('a.post("/player/stop",', 'a.post("/player/release-to-dlna",async n=>{'
+         'await hubReleaseToDlna(e,i,t,Le(n).mac,dt,Da,Ea);return m({success:true})}),'
+         'a.post("/player/renderer",async n=>{const {account_id,device_id}=Le(n);'
+         'return m({success:true,data:await hubRendererForDevice(e,i,t,account_id,device_id)})}),'
+         'a.post("/player/active-by-mac",async n=>{'
+         'return m({success:true,data:await hubCloudActiveForMac(e,i,t,Le(n).mac)})}),'
+         'a.post("/player/stop",'),
+    )
+    for original_hook, replacement in (*status_hooks, *transport_hooks, *pause_hooks, *handoff_hooks):
         if script.count(original_hook) != 1:
             raise ValueError("Pinned MIoT player source does not match: " + original_hook)
         script = script.replace(original_hook, replacement)
