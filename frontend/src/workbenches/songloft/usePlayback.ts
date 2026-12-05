@@ -19,10 +19,11 @@ export function usePlayback(path: string | null, revision: number) {
   const previousRevision = useRef(revision);
 
   useEffect(() => {
+    setView(empty(path));
     if (!path) return;
     let timer: number;
     let request: AbortController | null = null;
-    let command: AbortController | null = null;
+    let sending = false;
     let closed = false;
 
     function update(fields: Partial<PlayerView>) {
@@ -30,7 +31,7 @@ export function usePlayback(path: string | null, revision: number) {
     }
     function schedule() {
       window.clearTimeout(timer);
-      if (!closed && !document.hidden && !command) timer = window.setTimeout(refresh, 2000);
+      if (!closed && !document.hidden && !sending) timer = window.setTimeout(refresh, 2000);
     }
     async function status() {
       const controller = new AbortController();
@@ -47,28 +48,37 @@ export function usePlayback(path: string | null, revision: number) {
     }
     function refresh() {
       window.clearTimeout(timer);
-      if (!document.hidden && !command) void status();
+      if (!document.hidden && !sending) void status();
     }
     async function send(intent: PlayerCommand) {
-      if (command || closed) return false;
-      const controller = new AbortController();
-      command = controller;
+      if (sending || closed) return false;
+      sending = true;
       window.clearTimeout(timer);
       request?.abort();
       update({ pending: intent, commandError: '' });
       try {
-        await post(path!.split('?')[0] + '/' + intent.name, intent.body, controller.signal);
+        const result = await post<{ seekPending?: boolean; position?: number }>(
+          path!.split('?')[0] + '/' + intent.name, intent.body);
         if (!closed) {
+          if (intent.name === 'seek' && result.seekPending && typeof result.position === 'number') {
+            const position = result.position;
+            setView(prev => prev.path === path && prev.data ? {
+              ...prev, confirmationUntil: 0, readError: '',
+              data: { ...prev.data, state: 'paused', position, seekPending: true, positionConfirmed: false,
+                positionEstimated: false, positionSampleAgeMs: null },
+            } : prev);
+            return true;
+          }
           // Allow one five-second renderer sample and the following UI poll.
           if (intent.name !== 'mode') update({ confirmationUntil: performance.now() + 8000 });
           await status();
         }
         return !closed;
       } catch (error) {
-        if (!controller.signal.aborted) update({ commandError: error instanceof Error ? error.message : '音箱操作失败。' });
+        update({ commandError: error instanceof Error ? error.message : '音箱操作失败。' });
         return false;
       } finally {
-        command = null;
+        sending = false;
         update({ pending: null });
         schedule();
       }
@@ -81,7 +91,6 @@ export function usePlayback(path: string | null, revision: number) {
       controls.current = null;
       window.clearTimeout(timer);
       request?.abort();
-      command?.abort();
       document.removeEventListener('visibilitychange', refresh);
     };
   }, [path]);

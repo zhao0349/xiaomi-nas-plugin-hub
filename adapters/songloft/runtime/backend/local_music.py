@@ -84,7 +84,9 @@ class LocalMusic:
         elif path == "player/mode":
             player.set_mode(play_mode(body))
         elif path == "player/seek":
-            player.seek(seek_position(body))
+            resume_position = player.seek(seek_position(body))
+            if resume_position is not None:
+                return {"seekPending": True, "position": resume_position}
         else:
             raise ApiError("接口不存在", 404)
         return {}

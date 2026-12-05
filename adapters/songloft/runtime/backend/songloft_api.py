@@ -234,12 +234,13 @@ class Songloft:
             state = self.miot("/player/status?" + urlencode(device))["data"]
             song = state.get("current_song")
             sample = state.get("measurement")
-            confirmed = bool(song and sample and sample["songId"] == song["id"])
+            seek_pending = bool(song and state["state"] == "paused" and state.get("seekPending"))
+            confirmed = bool(not seek_pending and song and sample and sample["songId"] == song["id"])
             position = sample["position"] if confirmed else state.get("position")
             return {"state": sample["state"] if confirmed else state["state"], "song": song_fields(song) if song else None,
                     "playlistId": state.get("playlist_id"), "mode": state.get("play_mode") or "order",
                     "position": max(0, int(position or 0)), "duration": max(0, int(state.get("duration") or 0)),
-                    "positionConfirmed": confirmed,
+                    "positionConfirmed": confirmed, "seekPending": seek_pending,
                     "positionEstimated": bool(not confirmed and song and state.get("positionEstimated")),
                     "seekTransport": state.get("seekTransport", "cloud"),
                     "positionSampleAgeMs": max(0, time.time_ns() // 1000000 - sample["sampledAt"]) if confirmed else None,
@@ -302,6 +303,8 @@ class Songloft:
                     direction = 1 if path.endswith("/next") else -1
                     command.update(playlist_id=playlist, play_mode="single", song_id=tracks[(index + direction) % len(tracks)]["id"])
                     path = "/api/player/play"
-            self.miot(path[len("/api"):], command)
+            result = self.miot(path[len("/api"):], command)
+            if path.endswith("/seek") and result.get("seekPending") is True:
+                return {"seekPending": True, "position": result["position"]}
             return {}
         raise ApiError("接口不存在", 404)

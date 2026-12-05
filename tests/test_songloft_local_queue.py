@@ -30,16 +30,18 @@ class LocalQueueTest(unittest.TestCase):
             player.toggle()
             report(5, 4, state="STOPPED")  # L06A retains the paused position under STOPPED.
             self.assertEqual(player.state, "paused")
-            device.state.side_effect = [{"state": "PLAYING", "position": 9}, *[{"state": "STOPPED", "position": 9}] * 3]
-            with patch("local_player.time.sleep"):
-                player.seek(9)
-            device.state.side_effect = None
-            self.assertEqual(device.pause.call_count, 2)  # A paused L06A starts playing on REL_TIME Seek.
-            report(6, 9, state="STOPPED")
+            player.seek(14)
+            player.seek(9)
+            device.seek.assert_not_called()
+            device.pause.assert_called_once()
+            device.play.assert_called_once()
+            report(6, 4, state="STOPPED")
             self.assertEqual(player.snapshot()["position"], 9)
+            self.assertTrue(player.snapshot()["seekPending"])
             player.toggle()
             self.assertEqual(player.state, "playing")
-            device.seek.assert_called_with(9)
+            device.seek.assert_called_once_with(9)
+            self.assertFalse(player.snapshot()["seekPending"])
             report(6.3, 9, state="STOPPED")  # Resume may momentarily report the previous state.
             self.assertEqual(player.state, "playing")
             report(12, 12)

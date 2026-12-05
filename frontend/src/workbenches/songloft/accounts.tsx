@@ -21,7 +21,7 @@ function LoginCode({ login }: { login: Login }) {
   </div>;
 }
 
-export function SongloftAccounts({ revision }: { revision: number }) {
+export function SongloftAccounts({ revision, onBound }: { revision: number; onBound: () => void }) {
   const [changes, setChanges] = useState(0);
   const { data, error: readError } = useRead<{ accounts: { id: string; name: string; loggedIn: boolean }[] }>('accounts', revision + changes);
   const [login, setLogin] = useState<Login | null>(null);
@@ -39,7 +39,7 @@ export function SongloftAccounts({ revision }: { revision: number }) {
         const result = await post<{ state: string; message: string }>('auth/poll', { accountId: login.accountId }, controller.signal);
         if (controller.signal.aborted) return;
         if (result.state === 'success') {
-          setLogin(null); setProgress('小米账号已绑定。'); setChanges(n => n + 1);
+          setLogin(null); setProgress('小米账号已绑定。'); setChanges(n => n + 1); onBound();
         } else if (result.state === 'waiting' || result.state === 'scanned') {
           setProgress(result.message || (result.state === 'scanned' ? '已扫码，请在手机上确认。' : '等待扫码…'));
           timer = window.setTimeout(poll, 1800);

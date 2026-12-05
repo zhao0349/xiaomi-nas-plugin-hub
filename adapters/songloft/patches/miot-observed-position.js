@@ -15,6 +15,17 @@ async function hubReadPlayerStatus(managers, service, account, device, cached, i
   const key = account + ":" + device;
   const status = manager.getStatus();
   const song = status.current_song;
+  let pendingSeek = hubPendingSeek(manager);
+  if (pendingSeek) {
+    // The MiNA client coalesces in-flight reads and throttles its cache to
+    // five seconds. Pending UI updates never wait for a device round-trip.
+    void hubObservePausedSeek(manager, pendingSeek).catch(() => {});
+    return hubPausedStatus(manager, pendingSeek, cached.get(key)?.volume);
+  }
+  if (manager.hubSeekYielded && status.state === "idle") {
+    return { ...status, current_song: undefined, duration: 0, position: 0, measurement: null,
+      positionEstimated: false, volume: cached.get(key)?.volume ?? -1 };
+  }
   const started = manager.streamStartedAtMs;
   const previous = hubStatusContexts.get(key);
   if (!previous || previous.started !== started || previous.songId !== song?.id || previous.state !== status.state) {
@@ -40,6 +51,8 @@ async function hubReadPlayerStatus(managers, service, account, device, cached, i
   }
   const result = await read(managers, service, account, device);
   const sample = cached.get(key);
+  pendingSeek = hubPendingSeek(manager);
+  if (pendingSeek) return hubPausedStatus(manager, pendingSeek, sample?.volume);
   const active = manager.getCurrentSong();
   result.measurement = null;
   const estimated = manager.getStatus();

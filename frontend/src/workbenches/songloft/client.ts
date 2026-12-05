@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
 
 export interface EngineState {
@@ -41,8 +41,59 @@ interface ReadResult<T> {
   error: string;
 }
 
+interface CachedRead {
+  data?: unknown;
+  checked: number;
+  revision: number;
+  pending?: { controller: AbortController; promise: Promise<ReadResult<unknown>> };
+}
+export function createSongloftReads() { return new Map<string, CachedRead>(); }
+export const SongloftReads = createContext<ReturnType<typeof createSongloftReads> | null>(null);
+
+function cacheKey(path: string | null) {
+  if (path?.startsWith('library/songs?') || path === 'library/playlists' || path === 'library/sources' || path === 'devices') return path;
+  if (path === 'local/devices' || path === 'local/devices?refresh=1') return 'local/devices';
+  return null;
+}
+
+async function fetchView<T>(path: string, signal: AbortSignal): Promise<ReadResult<T>> {
+  const res = await workbenchApiGet<T>(context(), '/api/' + path, { signal, credentials: 'include' });
+  return { path, data: res.ok ? res.data : null, error: res.error || '' };
+}
+
+function retainedRead<T>(cache: Map<string, CachedRead>, key: string, path: string, revision: number): Promise<ReadResult<T>> {
+  const entry = cache.get(key);
+  if (entry?.revision === revision) {
+    if (entry.pending) return entry.pending.promise as Promise<ReadResult<T>>;
+    if (entry.data !== undefined && Date.now() - entry.checked < 15000) {
+      return Promise.resolve({ path, data: entry.data as T, error: '' });
+    }
+  }
+  entry?.pending?.controller.abort();
+  const controller = new AbortController();
+  const next: CachedRead = { data: entry?.revision === revision ? entry.data : undefined, checked: 0, revision };
+  const url = key === 'local/devices' && entry?.revision === revision ? key : path;
+  const promise = fetchView<T>(url, controller.signal).then(result => {
+    if (result.data !== null) { next.data = result.data; next.checked = Date.now(); }
+    return result;
+  }).finally(() => { next.pending = undefined; });
+  next.pending = { controller, promise };
+  cache.delete(key);
+  cache.set(key, next);
+  // Keep recent track searches and pages within this mounted workbench.
+  if (cache.size > 40) {
+    const oldest = [...cache].find(([, value]) => !value.pending);
+    if (oldest) cache.delete(oldest[0]);
+  }
+  return promise;
+}
+
 export function useRead<T>(path: string | null, revision: number, pollMs = 0) {
-  const empty = { path, data: null, error: '' };
+  const cache = useContext(SongloftReads);
+  const key = cacheKey(path);
+  const entry = key && cache ? cache.get(key) : undefined;
+  const retained = entry?.revision === revision ? entry.data as T | undefined : undefined;
+  const empty = { path, data: retained ?? null, error: '' };
   const [result, setResult] = useState<ReadResult<T>>(empty);
   useEffect(() => {
     if (!path) return;
@@ -50,20 +101,20 @@ export function useRead<T>(path: string | null, revision: number, pollMs = 0) {
     let timer: number;
     const read = async () => {
       try {
-        const res = await workbenchApiGet<T>(context(), '/api/' + path, { signal: controller.signal, credentials: 'include' });
+        const res = key && cache ? await retainedRead<T>(cache, key, path, revision) : await fetchView<T>(path, controller.signal);
         if (!controller.signal.aborted) setResult(prev => ({
-          path, data: res.ok ? res.data : (prev.path === path ? prev.data : null), error: res.error || '',
+          path, data: res.data ?? (prev.path === path ? prev.data : null), error: res.error,
         }));
       } catch (error) {
-        if (!controller.signal.aborted) setResult({ path, data: null, error: String(error instanceof Error ? error.message : error) });
+        if (!controller.signal.aborted) setResult(prev => ({ path, data: prev.path === path ? prev.data : null, error: error instanceof Error ? error.message : '读取失败，请重试。' }));
       }
       if (pollMs && !controller.signal.aborted) schedule();
     };
     const schedule = () => { timer = window.setTimeout(() => { if (document.hidden) schedule(); else void read(); }, pollMs); };
     void read();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [path, revision, pollMs]);
-  return result.path === path ? result : empty;
+  }, [path, revision, pollMs, cache, key]);
+  return result.path === path ? { ...result, data: result.data ?? retained ?? null } : empty;
 }
 
 export function useAction() {
