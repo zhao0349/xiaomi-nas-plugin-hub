@@ -60,6 +60,7 @@ def _lan_certificate(previous: dict, host: str, state_dir: Path) -> dict:
             _openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                       "-nodes", "-days", "3650", "-subj", "/CN=Xiaomi NAS WebDAV Local CA",
                       "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                      "-addext", "subjectKeyIdentifier=hash",
                       "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem",
                       "-keyout", "ca.key"], work)
         entries = ["DNS:localhost", "IP:127.0.0.1", "IP:::1"]
@@ -71,6 +72,7 @@ def _lan_certificate(previous: dict, host: str, state_dir: Path) -> dict:
                     entries.append("DNS:" + candidate)
         (work / "extensions").write_text(
             "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
             "extendedKeyUsage=serverAuth\nsubjectAltName=" + ",".join(dict.fromkeys(entries)) + "\n",
             encoding="ascii",
         )
@@ -238,7 +240,7 @@ class WebdavShare:
                 target = f"/proc/self/fd/{root_fd}"
                 kwargs.update(user=uid, group=gid, extra_groups=groups, umask=0o007,
                               pass_fds=(*descriptors, root_fd))
-            args = [self.rclone_bin, "--config", os.devnull, "serve", "webdav", target,
+            args = [self.rclone_bin, "--config", "" if os.name == "nt" else os.devnull, "serve", "webdav", target,
                     "--addr", f":{c['port']}", "--cert", args_paths[0], "--key", args_paths[1],
                     "--min-tls-version", "tls1.2", "--dir-cache-time", "2s", "--disable-zip"]
             if c["readOnly"]:
