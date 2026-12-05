@@ -116,7 +116,7 @@
  			r.Get("/settings/scan-playlist-mode", scanHandler.GetPlaylistModeSetting)
 --- /dev/null
 +++ b/internal/database/hub_library.go
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,405 @@
 +package database
 +
 +import (
@@ -469,6 +469,9 @@
 +		pid = rows[0]["id"].(int64)
 +		switch r.Route {
 +		case "id":
++			if r.SongID != 0 && h.scalar("SELECT EXISTS(SELECT 1 FROM playlist_songs WHERE playlist_id=? AND song_id=?)", pid, r.SongID) == 0 {
++				h.reject("选中的歌曲已不在此歌单，请刷新后重试", 409)
++			}
 +			return pid
 +		case "playback":
 +			return []any{rows[0]["name"], h.songs(pid, r, false)}

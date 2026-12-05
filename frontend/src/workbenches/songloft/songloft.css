@@ -82,3 +82,7 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: s
   .sl-deck .sl-disc { border-radius: 50%; }
 }
 @media (prefers-reduced-motion: reduce) { .sl-video-setting input::before { transition: none; } }
+.sl-icon-button[aria-busy="true"] > svg { display: none; }
+.sl-icon-button[aria-busy="true"]::after { content: ""; width: 15px; height: 15px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sl-await-speaker .8s linear infinite; }
+@keyframes sl-await-speaker { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .sl-icon-button[aria-busy="true"]::after { animation: none; } }

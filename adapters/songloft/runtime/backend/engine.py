@@ -18,7 +18,7 @@ from hub.security import (atomic_write_private_bytes, atomic_write_private_json,
                           read_private_json, read_regular_file_bytes, resolve_data_owner_identity)
 
 ENGINE_PORT = 18126
-MIOT_VERSION = "2026.12.4.1-hub.1"
+MIOT_VERSION = "2026.12.4.1-hub.2"
 
 
 def _call(port, method, path, *, token=None, data=None, content_type="application/json", timeout=10):

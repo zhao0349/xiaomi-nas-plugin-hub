@@ -49,8 +49,13 @@ class Library:
                 raise ApiError(reply["error"], reply["status"])
             return reply["result"]
 
-    def playlist_id(self, pid):
-        return self._store("id", {"playlistId": pid})
+    def playlist_id(self, pid, song_id=None):
+        selection = {"playlistId": pid}
+        if song_id is not None:
+            if song_id <= 0:
+                raise ApiError("选中的歌曲已不在此歌单，请刷新后重试", 409)
+            selection["songId"] = song_id
+        return self._store("id", selection)
 
     def playback(self, pid):
         return self._store("playback", {"playlistId": pid})

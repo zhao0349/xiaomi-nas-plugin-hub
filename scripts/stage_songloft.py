@@ -79,16 +79,77 @@ def _adapt_miot(spec: dict, original: Path, dest: Path):
         members = {name: source.read(name) for name in source.namelist()}
     manifest = json.loads(members["plugin.json"])
     script = members[manifest["main"]].decode("utf-8")
-    patch = (ROOT / spec["patch"]).read_text(encoding="utf-8")
+    patches = [ROOT / name for name in (spec["patch"], *spec.get("additionalPatches", []))]
+    patch = "\n".join(path.read_text(encoding="utf-8") for path in patches)
     # Pinned upstream minifier names: i = previous, e = current, n = song, s = elapsed.
     # Add one branch to observeTailLoop; the remaining upstream algorithm is unchanged.
     prefix = '"use strict";(()=>{'
     anchor = "let s=(t-i.sampledAt)/1e3;if(s<=0||s>(wa+xa)/1e3||i.position-e.position<li"
     if not script.startswith(prefix) or script.count(anchor) != 1:
         raise ValueError("Pinned MIoT observeTailLoop source does not match")
-    branch = "if(hubShortTrackWrapped(i,e,(n.duration-this.streamSeekOffsetSec)/this.playbackSpeed,s))return true;"
+    branch = ("if(hubNativeTailWrapped(this.hubStream,i,e,s)||"
+              "hubShortTrackWrapped(i,e,(n.duration-this.streamSeekOffsetSec)/this.playbackSpeed,s))return true;")
     script = prefix + "\n" + patch + "\n" + script[len(prefix):].replace(
         anchor, anchor.replace(";if(s<=0", ";" + branch + "if(s<=0"))
+    # Upstream handlers/playlist.ts. Route only a new playback context through
+    # one fresh physical query, leaving normal five-second cache sharing intact.
+    status_hooks = (
+        ("async function sn(a,e,t,i){",
+         "async function sn(a,e,t,i){return hubReadPlayerStatus(a,e,t,i,dt,Da,Ea,hubBaseStatus,rm)}"
+         "async function hubBaseStatus(a,e,t,i){"),
+        ('function B(a,e,t){let i=a+":"+e,n=dt.get(i);',
+         'function B(a,e,t){let i=a+":"+e,n=dt.get(i);'
+         'if(t.state!==undefined||t.position!==undefined)hubStatusContexts.delete(i);'),
+        ("async function rm(a,e,t,i){let n=a.getStatus(),",
+         "async function rm(a,e,t,i,hubVerify=false){let hubSongId=0,hubContext=hubStatusContexts.get(t+':'+i),n=a.getStatus(),"),
+        ("await fo(t,i,()=>e.getPlayerStatus(t,i));if(a.getPlaybackRevision()!==s",
+         "await fo(t,i,()=>e.getPlayerStatus(t,i,{verify:hubVerify}));"
+         "if(hubContext!==hubStatusContexts.get(o)||a.getPlaybackRevision()!==s"),
+        ('let S=w.play_song_detail;typeof S.position==',
+         'let S=w.play_song_detail;hubSongId=hubReportedSongId(S);typeof S.position=='),
+        ("let w=JSON.parse(x);if(typeof w.volume",
+         "let w=JSON.parse(x);if(a.hubStream?.native&&!hubAudioIdMatches(w.play_song_detail?.audio_id,a.hubStream.audioId))return;"
+         "if(typeof w.volume"),
+        ("positionFromDevice:f>=0,streamDuration:p}", "positionFromDevice:f>=0,streamDuration:p,hubSongId}"),
+    )
+    # Preserve the upstream transport as the fallback. Only the verified L06A
+    # path may mark the dispatched stream as absolute-positioned.
+    transport_hooks = (
+        ('s=-1,o=0,r=0,u=!1,l=n?.data?.info;', 's=-1,o=0,r=0,u=!1,hubAudioId,l=n?.data?.info;'),
+        ('let c=JSON.parse(l);typeof c.status=="number"&&(s=c.status),c.play_song_detail',
+         'let c=JSON.parse(l);hubAudioId=c.play_song_detail?.audio_id;typeof c.status=="number"&&(s=c.status),c.play_song_detail'),
+        ('return{status:s,position:o,duration:r,hasPosition:u,...typeof n?.sampledAt',
+         'return{status:s,position:o,duration:r,hasPosition:u,hubAudioId,...typeof n?.sampledAt'),
+        ('{verify:e,tail:s}).finally(()=>{this.tailProbeQuery===o',
+         '{verify:e,tail:s||!!(this.hubStream?.offset>0&&this.checkTimerDeadlineMs-Date.now()<=2500)})'
+         '.then(sample=>hubNativeTailState(this,sample)).finally(()=>{this.tailProbeQuery===o'),
+        ("let h=(await this.minaService.playURLs(this.targets,d,{title:s.title,artist:s.artist},n)).some(Boolean)",
+         "let hubStream=hubStreamRequest(s,u,e?.hubRequestedSeek??r,this.targets);"
+         "let h=(await this.minaService.playURLs(this.targets,d,{title:s.title,artist:s.artist,hubStream},n)).some(Boolean)"),
+        ("this.pausedPositionSec=0,this.streamSeekOffsetSec=r,this.playbackSpeed=u;let p=f>0?r+f*u:r",
+         "this.pausedPositionSec=0,this.hubStream=hubStream?.native?hubStream:null,"
+         "this.streamSeekOffsetSec=this.hubStream?0:r,this.playbackSpeed=u;"
+         "let p=f>0?this.streamSeekOffsetSec+f*u:(this.hubStream?this.hubStream.offset/1000:r)"),
+        ("async replayCurrent(e=0,t){return t?.()===!1?!1:(t||this.endExternalPlayback(),"
+         "this.playCurrent({seekSeconds:e,skipAnnouncement:!0,isCurrent:t}))}",
+         "async replayCurrent(e=0,t,hubRequestedSeek){return t?.()===!1?!1:(t||this.endExternalPlayback(),"
+         "this.playCurrent({seekSeconds:e,skipAnnouncement:!0,isCurrent:t,hubRequestedSeek}))}"),
+        ('let g=Math.min(Math.floor(l),Math.max(0,d.duration-3)),h=c.getStatus().state==="paused";if(!await c.replayCurrent(g))',
+         'let hubGoal=Math.min(Math.floor(l),Math.max(0,Math.ceil(d.duration)-1)),'
+         'g=Math.min(Math.floor(l),Math.max(0,Math.ceil(d.duration-3)-1)),h=c.getStatus().state==="paused";'
+         'if(!await c.replayCurrent(g,undefined,hubGoal))'),
+        ('error:"failed to seek current song"});h&&await c.pause();', 'error:"failed to seek current song"});'
+         'if(c.hubStream?.native)g=c.hubStream.offset/1000;h&&await c.pause();'),
+        ("{enabled:!!l.touchscreen_lyrics_enabled,metadata:n},r);return r()?{reserve:",
+         "{enabled:!!l.touchscreen_lyrics_enabled,metadata:n},r);"
+         "d=hubL06APlayback(o,t,i,u,l,n?.hubStream,r,wf,d);return r()?{reserve:"),
+        ('async playByMusicURL(e,t,i=!1,n,s="play-music",o){', 'async playByMusicURL(e,t,i=!1,n,s="play-music",o,hubStream){'),
+        ('name:"xiaowei"}},stream:{url:t}}],list_params:', 'name:"xiaowei"}},stream:hubStream||{url:t}}],list_params:'),
+    )
+    for original_hook, replacement in (*status_hooks, *transport_hooks):
+        if script.count(original_hook) != 1:
+            raise ValueError("Pinned MIoT player source does not match: " + original_hook)
+        script = script.replace(original_hook, replacement)
     members[manifest["main"]] = script.encode("utf-8")
     manifest["version"] = spec["hubVersion"]
     manifest["entryHash"] = hashlib.sha256(members[manifest["main"]]).hexdigest()
@@ -129,5 +190,6 @@ def stage_songloft(runtime: Path, asset_dir: Path | None = None):
     shutil.copytree(ROOT / "adapters/songloft/licenses", licenses, dirs_exist_ok=True)
     rebuild = licenses / "rebuild"
     rebuild.mkdir(parents=True, exist_ok=True)
-    for source in (LOCK, *engine_patches(engine), ROOT / plugin["patch"], Path(__file__)):
+    plugin_patches = [ROOT / name for name in (plugin["patch"], *plugin.get("additionalPatches", []))]
+    for source in (LOCK, *engine_patches(engine), *plugin_patches, Path(__file__)):
         shutil.copyfile(source, rebuild / source.name)

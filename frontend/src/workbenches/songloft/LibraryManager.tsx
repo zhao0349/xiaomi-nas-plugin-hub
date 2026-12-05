@@ -17,6 +17,7 @@ interface Props {
   onSelectPlaylist: (id: number) => void;
   onPlay: (playlistId: number, songId?: number) => void;
   canPlay: boolean;
+  starting?: Record<string, unknown>;
 }
 type Dialog = 'create' | 'add' | 'rename' | 'delete' | 'remove';
 type AddMode = 'empty' | 'pick' | 'source';
@@ -170,7 +171,7 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
   </HyperGlassModal>;
 }
 
-function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlaylist, onPlay, canPlay }: Props & { list: Playlist; libraryId: number; playlists: Playlist[] }) {
+function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlaylist, onPlay, canPlay, starting }: Props & { list: Playlist; libraryId: number; playlists: Playlist[] }) {
   const [editing, setEditing] = useState(false);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [chosen, setChosen] = useState<number[]>([]);
@@ -178,6 +179,7 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
   const tracks = useTracks(list.id, revision, false, editing);
   const { busy, error, run } = useAction();
   const songs = preview && preview.original === tracks.data ? preview.songs : tracks.data?.songs;
+  const startingHere = starting?.playlistId === list.id;
 
   function reorder(move: Move) {
     if (!tracks.data || !songs) return;
@@ -207,7 +209,7 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
         <button className="hg-btn" disabled={busy} aria-pressed={editing} onClick={() => { setEditing(!editing); setChosen([]); }}>
           {editing ? '完成编辑' : '编辑列表'}</button>
         <button className="hg-btn hg-btn-primary" disabled={!canPlay || !list.count} onClick={() => onPlay(list.id)}>
-          <HyperGlassIcon name="play" size={16} />播放全部</button>
+          <HyperGlassIcon name="play" size={16} />{startingHere && !starting?.songId ? '正在点播…' : '播放全部'}</button>
       </div>
     </div>
     {editing && <div className="sl-row sl-edit-tools">
@@ -224,7 +226,7 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
         onChange={() => setChosen(ids => toggleId(ids, track.id))} /> : <span className="sl-number" aria-hidden="true">{tracks.offset + index + 1}</span>}
       <TrackTitle track={track} />
       <button className="hg-btn hg-btn-sm" disabled={!canPlay} aria-label={`从《${track.title}》开始播放`}
-        onClick={() => onPlay(list.id, track.id)}><HyperGlassIcon name="play" size={16} /></button>
+        onClick={() => onPlay(list.id, track.id)}>{startingHere && starting?.songId === track.id ? '正在点播…' : <HyperGlassIcon name="play" size={16} />}</button>
     </>} /> : tracks.data ? <p>{tracks.query ? '没有找到匹配的歌曲。' : '列表中还没有歌曲。'}</p>
       : !tracks.error && <p role="status">正在读取歌曲…</p>}
     {!editing && <Pages tracks={tracks} disabled={busy} />}

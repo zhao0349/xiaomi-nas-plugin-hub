@@ -12,7 +12,9 @@ Songloft 使用 Apache-2.0 许可证。本插件通过 Go 1.26.2 编译 Linux AR
 
 `speaker-seek.patch` 为音箱提取视频里的音轨，并用固件 FFmpeg 从小米云请求的跳转位置生成双声道 FLAC。不同起点使用独立的缓存项，支持 HTTP 分段读取；原生 DLNA 的音箱跳转使用 AVTransport 的相对时间指令。
 
-小米云模式基于上游发布的 `miot.jsplugin.zip`。构建脚本核对原包 SHA-256，再将 `miot-short-track.js` 加入上游播放器的 `observeTailLoop`。对不超过 12 秒的流，播放器会比对进度回退量、采样间隔和音箱报告的时长，判断音箱是否已经从头重播。派生版本为 `2026.12.4.1-hub.1`，保留同一插件标识和账号存储。构建时按 Songloft 的算法重算入口与包内容摘要，再核对派生 ZIP 的 SHA-256。离线构建的 `--songloft-assets` 使用上游原包。MIoT 的许可证、前端和字体声明随包保留。
+小米云模式基于上游发布的 `miot.jsplugin.zip`。构建脚本核对原包 SHA-256，再应用清单中列出的 MIoT 补丁。`miot-short-track.js` 让播放器依据进度回退量、采样间隔和音箱报告的时长，识别不超过 12 秒的流是否从头重播。`miot-l06a-offset.js` 使用 L06A 音乐播放接口传递整曲地址、毫秒起点与时长，并给此次播放分配标识。`miot-observed-position.js` 读取设备回报，校验它是否对应当前播放，将实际采样时间和位置交给页面。
+
+派生版本为 `2026.12.4.1-hub.2`，保留同一插件标识和账号存储。构建时按 Songloft 的算法重算入口与包内容摘要，再核对派生 ZIP 的 SHA-256。离线构建的 `--songloft-assets` 使用上游原包。MIoT 的许可证、前端和字体声明随包保留。
 
 要复现引擎和安装包，在对应版本的 Hub 源码根目录运行以下命令。需要 Git、Python 3.11 或更高版本、OpenSSL、Go 1.26.2，以及项目构建的前端文件。
 
