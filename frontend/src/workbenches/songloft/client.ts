@@ -29,6 +29,12 @@ export async function post<T = unknown>(path: string, body: unknown = {}, signal
   return result.data;
 }
 
+export async function read<T>(path: string, signal: AbortSignal): Promise<T> {
+  const result = await workbenchApiGet<T>(context(), '/api/' + path, { credentials: 'include', signal });
+  if (!result.ok || !result.data) throw new Error(result.error || '读取失败，请重试。');
+  return result.data;
+}
+
 interface ReadResult<T> {
   path: string | null;
   data: T | null;

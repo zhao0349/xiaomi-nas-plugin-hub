@@ -1,0 +1,563 @@
+--- a/internal/handlers/scan.go
++++ b/internal/handlers/scan.go
+@@ -339,6 +339,8 @@
+ // MusicPathSetting /settings/music-path 的请求与响应体。
+ // 与 config 表 music_path 行的 JSON value 结构完全一致，便于 admin 工具与业务端点互通。
+ type MusicPathSetting struct {
++	HubSources            []string `json:"hub_sources"`
++	HubIncludeVideo       bool     `json:"hub_include_video"`
+ 	Path                  string   `json:"path"`
+ 	ExcludeDirs           []string `json:"exclude_dirs"`
+ 	ExcludePaths          []string `json:"exclude_paths"`
+@@ -413,7 +415,11 @@
+ 	}
+ 	// 副作用与通用 PUT /configs/music_path 完全一致（onConfigChanged 回调），异步触发不阻塞 PUT 响应。
+ 	if h.onMusicPathChanged != nil {
+-		go h.onMusicPathChanged()
++		if req.HubSources != nil {
++			h.onMusicPathChanged()
++		} else {
++			go h.onMusicPathChanged()
++		}
+ 	}
+ 	respondJSON(w, http.StatusOK, req)
+ }
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -221,6 +221,7 @@
+ 		Path         string   `json:"path"`
+ 		ExcludeDirs  []string `json:"exclude_dirs"`
+ 		ExcludePaths []string `json:"exclude_paths"`
++		HubSources   []string `json:"hub_sources"`
+ 	}
+ 	if err := a.configService.GetJSON("music_path", &musicPathConfig); err != nil {
+ 		slog.Warn("读取音乐路径配置失败，使用默认值", "error", err)
+@@ -562,6 +563,7 @@
+ 		Path         string   `json:"path"`
+ 		ExcludeDirs  []string `json:"exclude_dirs"`
+ 		ExcludePaths []string `json:"exclude_paths"`
++		HubSources   []string `json:"hub_sources"`
+ 	}
+ 	if err := a.configService.GetJSON("music_path", &musicPathConfig); err != nil {
+ 		slog.Error("配置变更回调：读取 music_path 配置失败", "error", err)
+@@ -600,6 +602,11 @@
+ 		"excludeDirs", musicPathConfig.ExcludeDirs,
+ 		"excludePaths", musicPathConfig.ExcludePaths,
+ 	)
++
++	// Missing source mounts must not discard the owner's saved playlist entries.
++	if musicPathConfig.HubSources != nil {
++		return
++	}
+ 
+ 	// 异步清理排除目录中的歌曲
+ 	go func() {
+--- a/internal/services/song_service.go
++++ b/internal/services/song_service.go
+@@ -626,6 +626,20 @@
+ }
+ 
+ func (s *SongService) scanAndImport(ctx context.Context, reimport bool, scopeRoots []string, resetBefore int64) {
++	// Hub reads and writes one ordered set of roots for manual and scheduled scans.
++	var hub struct {
++		Sources []string `json:"hub_sources"`
++	}
++	if s.configService != nil {
++		_ = s.configService.GetJSON("music_path", &hub)
++	}
++	if hub.Sources != nil {
++		scopeRoots = hub.Sources
++		if len(scopeRoots) == 0 {
++			s.scanProgressManager.Complete()
++			return
++		}
++	}
+ 	cancelCh := s.scanProgressManager.GetCancelChannel()
+ 
+ 	// flushCtx 刻意保留取消前的 ctx，专供 flushScanBatch 写库使用。
+@@ -739,7 +753,7 @@
+ 			return
+ 		default:
+ 		}
+-		if s.configService != nil && s.configService.GetBool("scan_auto_create_playlists", true) {
++		if hub.Sources == nil && s.configService != nil && s.configService.GetBool("scan_auto_create_playlists", true) {
+ 			s.runAutoCreatePlaylists(ctx)
+ 		} else {
+ 			slog.Info("auto-create playlists disabled, skipping")
+@@ -897,7 +911,7 @@
+ 	default:
+ 	}
+ 
+-	if s.configService != nil && s.configService.GetBool("scan_auto_create_playlists", true) {
++	if hub.Sources == nil && s.configService != nil && s.configService.GetBool("scan_auto_create_playlists", true) {
+ 		s.runAutoCreatePlaylists(ctx)
+ 	} else {
+ 		slog.Info("auto-create playlists disabled, skipping")
+--- a/internal/services/scanner.go
++++ b/internal/services/scanner.go
+@@ -89,6 +89,8 @@
+ // 补齐类型，等价于原行为。
+ func resolveEntry(entryPath string, entry os.DirEntry) (isDir bool, skip bool) {
+ 	switch mode := entry.Type(); {
++	case mode&os.ModeSymlink != 0:
++		return false, true
+ 	case mode.IsDir():
+ 		return true, false
+ 	case mode.IsRegular():
+--- a/internal/app/routers.go
++++ b/internal/app/routers.go
+@@ -267,6 +267,7 @@
+ 			r.Put("/settings/hls-proxy", hlsHandler.UpdateProxySetting)
+ 			r.Get("/settings/proxy-private-allowlist", proxyHandler.GetProxyAllowlistSetting)
+ 			r.Put("/settings/proxy-private-allowlist", proxyHandler.UpdateProxyAllowlistSetting)
++			r.With(app_middleware.RequireLoginSession).Post("/hub/library", handlers.HubLibrary(a.db))
+ 			r.Get("/settings/music-path", scanHandler.GetMusicPathSetting)
+ 			r.Put("/settings/music-path", scanHandler.UpdateMusicPathSetting)
+ 			r.Get("/settings/scan-playlist-mode", scanHandler.GetPlaylistModeSetting)
+--- /dev/null
++++ b/internal/database/hub_library.go
+@@ -0,0 +1,402 @@
++package database
++
++import (
++	"context"
++	"strings"
++	"unicode/utf8"
++
++	"songloft/internal/database/sqlc"
++)
++
++type HubLibraryRequest struct {
++	Route      string  `json:"route"`
++	PlaylistID int64   `json:"playlistId"`
++	SongID     int64   `json:"songId"`
++	SongIDs    []int64 `json:"songIds"`
++	BeforeID   *int64  `json:"beforeId"`
++	AfterID    *int64  `json:"afterId"`
++	SourcePath *string `json:"sourcePath"`
++	Name       string  `json:"name"`
++	View       string  `json:"view"`
++	Q          string  `json:"q"`
++	Limit      int     `json:"limit"`
++	Offset     int     `json:"offset"`
++}
++
++type HubLibraryError struct {
++	Message string
++	Status  int
++}
++
++func (e *HubLibraryError) Error() string { return e.Message }
++
++// Each call executes inside the engine's transaction. Capture the first error and
++// skip subsequent statements so the transaction manager can roll back the whole edit.
++type hubLibraryTx struct {
++	ctx    context.Context
++	db     sqlc.DBTX
++	err    error
++	fixed  int64
++	videos bool
++}
++
++func (h *hubLibraryTx) reject(message string, status int) {
++	if h.err == nil {
++		h.err = &HubLibraryError{message, status}
++	}
++}
++func (h *hubLibraryTx) exec(query string, args ...any) {
++	if h.err == nil {
++		_, h.err = h.db.ExecContext(h.ctx, query, args...)
++	}
++}
++func (h *hubLibraryTx) scalar(query string, args ...any) int64 {
++	var n int64
++	if h.err == nil {
++		h.err = h.db.QueryRowContext(h.ctx, query, args...).Scan(&n)
++	}
++	return n
++}
++func (h *hubLibraryTx) rows(query string, args ...any) []map[string]any {
++	result := []map[string]any{}
++	if h.err != nil {
++		return result
++	}
++	rows, err := h.db.QueryContext(h.ctx, query, args...)
++	if err != nil {
++		h.err = err
++		return result
++	}
++	defer rows.Close()
++	names, err := rows.Columns()
++	if err != nil {
++		h.err = err
++		return result
++	}
++	for rows.Next() {
++		values := make([]any, len(names))
++		targets := make([]any, len(names))
++		for i := range values {
++			targets[i] = &values[i]
++		}
++		if err = rows.Scan(targets...); err != nil {
++			h.err = err
++			return result
++		}
++		row := make(map[string]any, len(names))
++		for i, col := range names {
++			row[col] = values[i]
++		}
++		result = append(result, row)
++	}
++	h.err = rows.Err()
++	return result
++}
++func (h *hubLibraryTx) create(name, origin string) int64 {
++	h.exec(`INSERT INTO playlists(type,name,position) VALUES ('normal',?,(SELECT COALESCE(MAX(position),0)+1 FROM playlists))`, name)
++	pid := h.scalar("SELECT last_insert_rowid()")
++	h.exec("INSERT INTO xmhub_playlists VALUES (?,?)", pid, origin)
++	return pid
++}
++
++func (h *hubLibraryTx) migrate() {
++	h.exec(`CREATE TABLE IF NOT EXISTS xmhub_playlists (
++        id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE, origin TEXT NOT NULL)`)
++	h.exec(`CREATE TABLE IF NOT EXISTS xmhub_playlist_order (
++        playlist_id INTEGER REFERENCES xmhub_playlists(id) ON DELETE CASCADE,
++        song_id INTEGER REFERENCES songs(id) ON DELETE CASCADE,
++        position INTEGER NOT NULL, PRIMARY KEY(playlist_id,song_id))`)
++	h.exec("CREATE TABLE IF NOT EXISTS xmhub_removed (file_path TEXT PRIMARY KEY)")
++	h.exec(`CREATE TABLE IF NOT EXISTS xmhub_legacy_playlists (
++        old_id INTEGER PRIMARY KEY, managed_id INTEGER REFERENCES xmhub_playlists(id) ON DELETE CASCADE)`)
++	h.exec("UPDATE xmhub_playlists SET origin=origin WHERE 0")
++	h.fixed = h.scalar("SELECT COALESCE(MAX(id),0) FROM xmhub_playlists WHERE origin='library'")
++	if h.fixed != 0 || h.err != nil {
++		return
++	}
++	old := h.rows(`SELECT id,name,labels,sort_by,sort_order,
++        EXISTS(SELECT 1 FROM json_each(labels) WHERE value='built_in') builtin,
++        EXISTS(SELECT 1 FROM json_each(labels) WHERE value='auto_created') folder
++        FROM playlists WHERE type='normal' ORDER BY position,id`)
++	h.fixed = h.create("曲库", "library")
++	for _, p := range old {
++		pid := p["id"].(int64)
++		target := pid
++		mixed := h.scalar(`SELECT EXISTS(SELECT 1 FROM playlist_songs ps JOIN songs s ON s.id=ps.song_id
++            WHERE ps.playlist_id=? AND s.type<>'local')`, pid)
++		if p["builtin"] == int64(1) || mixed != 0 {
++			if h.scalar("SELECT COUNT(*) FROM playlist_songs WHERE playlist_id=?", pid) == 0 {
++				continue
++			}
++			target = h.create(p["name"].(string), "user")
++			h.exec("INSERT INTO xmhub_legacy_playlists VALUES (?,?)", pid, target)
++		} else {
++			origin := "user"
++			if p["folder"] == int64(1) {
++				origin = "folderSnapshot"
++			}
++			h.exec("INSERT INTO xmhub_playlists VALUES (?,?)", pid, origin)
++			h.exec(`UPDATE playlists SET labels=(SELECT json_group_array(value) FROM json_each(labels)
++                WHERE value<>'auto_created'),sort_by='position',sort_order='asc' WHERE id=?`, pid)
++		}
++		// Preserve the old upstream preference, including its locale-aware title sort.
++		sort := playlistSongOrderColumn[p["sort_by"].(string)]
++		if sort == "" {
++			sort = "ps.position"
++		}
++		if sort == "s.title" || sort == "s.album" || sort == "s.artist" {
++			sort = "songloft_text_sort_key(" + sort + ")"
++		}
++		dir := " ASC"
++		if strings.EqualFold(p["sort_order"].(string), "desc") {
++			dir = " DESC"
++		}
++		h.exec(`INSERT INTO xmhub_playlist_order SELECT ?,s.id,ROW_NUMBER() OVER(ORDER BY `+sort+dir+",ps.position"+dir+`)
++            FROM playlist_songs ps JOIN songs s ON s.id=ps.song_id WHERE ps.playlist_id=? AND s.type='local'`, target, pid)
++	}
++}
++
++func (h *hubLibraryTx) prepare() {
++	h.migrate()
++	h.exec("CREATE TEMP TABLE xmhub_roots (path TEXT PRIMARY KEY)")
++	h.exec(`INSERT INTO xmhub_roots SELECT j.value FROM configs c,json_each(c.value,'$.hub_sources') j WHERE c.key='music_path'`)
++	h.videos = h.scalar(`SELECT COALESCE((SELECT json_extract(value,'$.hub_include_video') FROM configs WHERE key='music_path'),0)`) != 0
++	h.exec("CREATE TEMP TABLE xmhub_tracks (id INTEGER PRIMARY KEY,file_path TEXT,is_video INTEGER)")
++	h.exec(`INSERT INTO xmhub_tracks SELECT id,file_path,is_video FROM songs s WHERE type='local'
++        AND EXISTS(SELECT 1 FROM xmhub_roots r WHERE substr(s.file_path,1,length(r.path)+1)=r.path||'/')`)
++	h.exec("CREATE TEMP TABLE xmhub_visible (id INTEGER PRIMARY KEY)")
++	h.exec(`INSERT INTO xmhub_visible SELECT t.id FROM xmhub_tracks t WHERE (? OR NOT t.is_video)
++        AND NOT EXISTS(SELECT 1 FROM xmhub_removed x WHERE x.file_path=t.file_path)`, h.videos)
++	h.sync()
++}
++
++func (h *hubLibraryTx) sync() {
++	h.exec(`INSERT INTO xmhub_playlist_order
++        SELECT ?,t.id,(SELECT COALESCE(MAX(position),0) FROM xmhub_playlist_order WHERE playlist_id=?)
++                      +ROW_NUMBER() OVER(ORDER BY t.file_path,t.id)
++        FROM xmhub_tracks t WHERE NOT EXISTS(SELECT 1 FROM xmhub_removed x WHERE x.file_path=t.file_path)
++          AND NOT EXISTS(SELECT 1 FROM xmhub_playlist_order o WHERE o.playlist_id=? AND o.song_id=t.id)`, h.fixed, h.fixed, h.fixed)
++	h.exec(`DELETE FROM playlist_songs AS ps WHERE playlist_id IN (SELECT id FROM xmhub_playlists)
++        AND (NOT EXISTS(SELECT 1 FROM xmhub_visible v WHERE v.id=ps.song_id)
++          OR NOT EXISTS(SELECT 1 FROM xmhub_playlist_order o WHERE o.playlist_id=ps.playlist_id AND o.song_id=ps.song_id))`)
++	h.exec(`UPDATE playlist_songs AS ps SET position=o.position FROM xmhub_playlist_order o
++        WHERE ps.playlist_id=o.playlist_id AND ps.song_id=o.song_id AND ps.position<>o.position`)
++	h.exec(`INSERT INTO playlist_songs(playlist_id,song_id,position)
++        SELECT o.playlist_id,o.song_id,o.position FROM xmhub_playlist_order o JOIN xmhub_visible v ON v.id=o.song_id
++        WHERE NOT EXISTS(SELECT 1 FROM playlist_songs ps WHERE ps.playlist_id=o.playlist_id AND ps.song_id=o.song_id)`)
++}
++
++func (h *hubLibraryTx) add(pid int64, req HubLibraryRequest) {
++	ids := req.SongIDs
++	if req.SourcePath != nil {
++		source := *req.SourcePath
++		if h.scalar("SELECT COUNT(*) FROM xmhub_roots WHERE path=?", source) == 0 {
++			h.reject("请选择已添加的音乐源目录", 400)
++			return
++		}
++		rows := h.rows(`SELECT t.id FROM xmhub_tracks t LEFT JOIN xmhub_playlist_order o ON o.song_id=t.id AND o.playlist_id=?
++            WHERE substr(t.file_path,1,length(?)+1)=?||'/' AND (? OR NOT t.is_video)
++            AND (? OR EXISTS(SELECT 1 FROM xmhub_visible v WHERE v.id=t.id))
++            ORDER BY o.position IS NULL,o.position,t.file_path,t.id`, h.fixed, source, source, h.videos, pid == h.fixed)
++		for _, r := range rows {
++			ids = append(ids, r["id"].(int64))
++		}
++	}
++	pos := h.scalar("SELECT COALESCE(MAX(position),0) FROM xmhub_playlist_order WHERE playlist_id=?", pid)
++	for _, id := range ids {
++		if h.scalar(`SELECT COUNT(*) FROM xmhub_tracks t WHERE id=? AND (? OR NOT is_video)
++            AND (? OR EXISTS(SELECT 1 FROM xmhub_visible v WHERE v.id=t.id))`, id, h.videos, pid == h.fixed) == 0 {
++			h.reject("有歌曲已不在曲库中，请刷新后重选", 409)
++			return
++		}
++		if pid == h.fixed {
++			h.exec("DELETE FROM xmhub_removed WHERE file_path=(SELECT file_path FROM xmhub_tracks WHERE id=?)", id)
++			h.exec("INSERT OR IGNORE INTO xmhub_visible VALUES (?)", id)
++		}
++		pos++
++		h.exec("INSERT OR IGNORE INTO xmhub_playlist_order VALUES (?,?,?)", pid, id, pos)
++	}
++}
++
++func (h *hubLibraryTx) move(pid int64, req HubLibraryRequest) {
++	if (req.BeforeID == nil) == (req.AfterID == nil) {
++		h.reject("请选择一首相邻歌曲", 400)
++		return
++	}
++	var neighbor int64
++	if req.BeforeID != nil {
++		neighbor = *req.BeforeID
++	} else {
++		neighbor = *req.AfterID
++	}
++	rows := h.rows(`SELECT o.song_id,v.id IS NOT NULL shown FROM xmhub_playlist_order o LEFT JOIN xmhub_visible v ON v.id=o.song_id
++        WHERE o.playlist_id=? ORDER BY o.position,o.song_id`, pid)
++	found, anchor := false, false
++	for _, r := range rows {
++		if r["shown"] == int64(1) {
++			if r["song_id"] == req.SongID {
++				found = true
++			}
++			if r["song_id"] == neighbor {
++				anchor = true
++			}
++		}
++	}
++	if !found || !anchor {
++		h.reject("歌曲已移出歌单，请刷新后重试", 409)
++		return
++	}
++	if req.SongID == neighbor {
++		return
++	}
++	ordered := make([]int64, 0, len(rows))
++	for _, r := range rows {
++		id := r["song_id"].(int64)
++		if id == req.SongID {
++			continue
++		}
++		if id == neighbor && req.BeforeID != nil {
++			ordered = append(ordered, req.SongID)
++		}
++		ordered = append(ordered, id)
++		if id == neighbor && req.AfterID != nil {
++			ordered = append(ordered, req.SongID)
++		}
++	}
++	for i, id := range ordered {
++		h.exec("UPDATE xmhub_playlist_order SET position=? WHERE playlist_id=? AND song_id=?", i+1, pid, id)
++	}
++}
++
++func (h *hubLibraryTx) songs(pid int64, req HubLibraryRequest, paginate bool) any {
++	source := "playlist_songs ps JOIN songs s ON s.id=ps.song_id WHERE ps.playlist_id=?"
++	args := []any{pid}
++	order := "ps.position,ps.id"
++	if req.View == "candidates" {
++		if pid != h.fixed {
++			h.reject("仅曲库提供已移出曲目的列表", 400)
++			return nil
++		}
++		source = "xmhub_tracks t JOIN songs s ON s.id=t.id JOIN xmhub_removed x ON x.file_path=t.file_path WHERE (? OR NOT s.is_video)"
++		order = "s.file_path,s.id"
++		args = []any{h.videos}
++	}
++	if q := strings.TrimSpace(req.Q); q != "" {
++		source += " AND (instr(lower(s.title),lower(?)) OR instr(lower(s.artist),lower(?)) OR instr(lower(s.album),lower(?)))"
++		args = append(args, q, q, q)
++	}
++	query := "SELECT s.id,s.title,s.artist,s.album,s.file_path,s.duration,s.format,CAST(s.is_video AS INTEGER) is_video FROM " + source + " ORDER BY " + order
++	var total int64
++	if paginate {
++		total = h.scalar("SELECT COUNT(*) FROM "+source, args...)
++		limit := req.Limit
++		if limit <= 0 {
++			limit = 50
++		}
++		if limit > 250 {
++			limit = 250
++		}
++		query += " LIMIT ? OFFSET ?"
++		args = append(args, limit, max(0, req.Offset))
++	}
++	result := h.rows(query, args...)
++	for _, row := range result {
++		row["filePath"] = row["file_path"]
++		row["isVideo"] = row["is_video"] == int64(1)
++	}
++	if paginate {
++		return map[string]any{"songs": result, "total": total}
++	}
++	return result
++}
++
++func (h *hubLibraryTx) run(r HubLibraryRequest) any {
++	if r.Route == "count" {
++		return h.scalar("SELECT COUNT(*) FROM playlist_songs WHERE playlist_id=?", h.fixed)
++	}
++	if r.Route == "playlists" {
++		rows := h.rows(`SELECT p.id,p.name,x.origin,(SELECT COUNT(*) FROM playlist_songs ps WHERE ps.playlist_id=p.id) count
++            FROM xmhub_playlists x JOIN playlists p ON p.id=x.id ORDER BY p.id<>?,p.position,p.id`, h.fixed)
++		for _, p := range rows {
++			fixed := p["id"] == h.fixed
++			p["isLibrary"] = fixed
++			p["kind"] = "user"
++			if fixed {
++				p["kind"] = "library"
++			}
++		}
++		return map[string]any{"libraryId": h.fixed, "playlists": rows}
++	}
++	name := strings.TrimSpace(r.Name)
++	if r.Route == "playlists/create" || r.Route == "playlists/rename" {
++		if name == "" || utf8.RuneCountInString(name) > 200 {
++			h.reject("请输入 1 至 200 个字符的歌单名称", 400)
++			return nil
++		}
++	}
++	pid := r.PlaylistID
++	if r.Route == "playlists/create" {
++		pid = h.create(name, "user")
++	} else {
++		if pid == 9007199254740991 {
++			pid = h.fixed
++		}
++		rows := h.rows(`SELECT p.id,p.name FROM xmhub_playlists x JOIN playlists p ON p.id=x.id
++            WHERE p.id=COALESCE((SELECT managed_id FROM xmhub_legacy_playlists WHERE old_id=?),?)`, pid, pid)
++		if len(rows) == 0 {
++			h.reject("歌单不存在，请刷新", 404)
++			return nil
++		}
++		pid = rows[0]["id"].(int64)
++		switch r.Route {
++		case "id":
++			return pid
++		case "playback":
++			return []any{rows[0]["name"], h.songs(pid, r, false)}
++		case "songs":
++			return h.songs(pid, r, true)
++		}
++	}
++	switch r.Route {
++	case "playlists/delete", "playlists/rename":
++		if pid == h.fixed {
++			h.reject("曲库由插件管理，不能删除或改名", 400)
++			return nil
++		}
++		if r.Route == "playlists/delete" {
++			h.exec("DELETE FROM playlists WHERE id=?", pid)
++		} else {
++			h.exec("UPDATE playlists SET name=? WHERE id=?", name, pid)
++		}
++	case "playlists/create", "songs/add":
++		h.add(pid, r)
++	case "songs/remove":
++		for _, id := range r.SongIDs {
++			if pid == h.fixed {
++				h.exec(`INSERT OR IGNORE INTO xmhub_removed SELECT t.file_path FROM xmhub_tracks t
++                    JOIN xmhub_visible v ON v.id=t.id WHERE t.id=?`, id)
++				h.exec("DELETE FROM xmhub_visible WHERE id=?", id)
++			}
++			h.exec("DELETE FROM xmhub_playlist_order WHERE playlist_id=? AND song_id=?", pid, id)
++		}
++	case "songs/move":
++		h.move(pid, r)
++	default:
++		h.reject("接口不存在", 404)
++		return nil
++	}
++	h.sync()
++	return map[string]any{"id": pid, "playlistId": pid}
++}
++
++func (u *UnitOfWork) HubLibrary(ctx context.Context, req HubLibraryRequest) (any, error) {
++	h := hubLibraryTx{ctx: ctx, db: u.Playlists.db}
++	h.prepare()
++	result := h.run(req)
++	// Connections return to the shared pool. On error RunInTx rolls back temp
++	// schema changes as well as the persistent playlist edit.
++	for _, name := range []string{"xmhub_visible", "xmhub_tracks", "xmhub_roots"} {
++		h.exec("DROP TABLE temp." + name)
++	}
++	return result, h.err
++}
+--- /dev/null
++++ b/internal/handlers/hub_library.go
+@@ -0,0 +1,39 @@
++package handlers
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log/slog"
++	"net/http"
++
++	"songloft/internal/database"
++)
++
++// HubLibrary shares Songloft's database driver, connection pool and transaction manager with MIoT.
++func HubLibrary(db database.DB) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		var req database.HubLibraryRequest
++		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++			respondError(w, http.StatusBadRequest, "曲库请求格式无效", err)
++			return
++		}
++		var result any
++		err := db.RunInTx(r.Context(), func(ctx context.Context, u *database.UnitOfWork) error {
++			var e error
++			result, e = u.HubLibrary(ctx, req)
++			return e
++		})
++		if err != nil {
++			var invalid *database.HubLibraryError
++			if errors.As(err, &invalid) {
++				respondJSON(w, http.StatusOK, map[string]any{"error": invalid.Error(), "status": invalid.Status})
++				return
++			}
++			slog.Error("Hub 曲库事务失败", "error", err)
++			respondError(w, http.StatusServiceUnavailable, "Songloft 曲库暂时无法读写", nil)
++			return
++		}
++		respondJSON(w, http.StatusOK, map[string]any{"result": result})
++	}
++}

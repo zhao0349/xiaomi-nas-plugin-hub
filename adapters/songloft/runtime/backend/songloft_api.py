@@ -5,7 +5,6 @@ import ipaddress
 import json
 import socket
 import threading
-import time
 from urllib.parse import urlencode, urlsplit
 
 
@@ -34,6 +33,20 @@ def number(data, key, default=None):
 
 def song_fields(row):
     return {key: row.get(key) for key in ("id", "title", "artist")}
+
+
+def play_mode(data):
+    mode = field(data, "mode")
+    if mode not in ("order", "random", "single", "loop"):
+        raise ApiError("无效的播放模式")
+    return mode
+
+
+def seek_position(data):
+    position = number(data, "position")
+    if position < 0:
+        raise ApiError("播放进度必须为非负秒数")
+    return position
 
 
 def server_url(value, port):
@@ -77,6 +90,7 @@ def qr_image(url):
 class Songloft:
     def __init__(self, engine, sandbox):
         from local_music import LocalMusic
+        from library import Library
 
         self.engine = engine
         self.sandbox = sandbox
@@ -84,6 +98,7 @@ class Songloft:
         self.token = ""
         self.login_lock = threading.Lock()
         self.settings_lock = threading.Lock()
+        self.library = Library(self)
         self.local = LocalMusic(self)
 
     def _request(self, method, path, data, token, image=False):
@@ -157,10 +172,9 @@ class Songloft:
                 "libraryPath": "", "serverUrl": "", "suggestedUrls": [], "scan": {}}
         if engine["running"]:
             try:
-                path = self.call("/settings/music-path")["path"]
-                if path.startswith(self.sandbox.default_logical_root + "/") or path == self.sandbox.default_logical_root:
-                    view["libraryPath"] = path
-                scan = self.call("/scan/progress")
+                sources = self.library.sources()["sources"]
+                view["libraryPath"] = sources[0] if sources else ""
+                scan = self.library.get("/api/library/scan/progress", {})
                 view["scan"] = {key: scan.get(key) for key in ("status", "scanned_files", "total_files", "local_song_count", "failed_files")}
                 if not local:
                     config = self.miot("/config")["data"]
@@ -169,32 +183,26 @@ class Songloft:
                 view["engineError"] = str(exc)
         return view
 
-    def scan(self, path):
-        self.sandbox.require_existing_host_dir(path)
-        # The scanner updates asynchronously after music-path was saved.
-        # Validate against its actual active root before starting a full scan.
-        for _ in range(10):
-            if self.call("/scan/directories")["root"] == path:
-                break
-            time.sleep(0.1)
-        else:
-            raise ApiError("曲库目录正在切换，请稍后重新扫描", 409)
-        self.call("/scan", method="POST", data={})
-        return {}
-
     def settings(self, data, *, local=False):
-        logical, _ = self.sandbox.require_existing_host_dir(field(data, "libraryPath"))
+        logical = None
+        if local or "libraryPath" in data:
+            logical, _ = self.sandbox.require_existing_host_dir(field(data, "libraryPath"))
         with self.settings_lock:
-            current = self.call("/settings/music-path")
             if not local:
                 self.miot("/config", {"server_host": server_url(field(data, "serverUrl"), self.port)})
-            if current["path"] != logical:
-                current["path"] = logical
-                self.call("/settings/music-path", method="PUT", data=current)
-                self.scan(logical)
+            if logical:
+                settings = self.library.sources()
+                sources = settings["sources"]
+                if not sources or sources[0] != logical:
+                    self.library.post("/api/library/sources", {
+                        "sources": [logical, *(p for p in sources[1:] if p != logical)],
+                        "includeVideo": settings["includeVideo"],
+                    })
         return {}
 
     def get(self, path, query):
+        if path.startswith("/api/library/"):
+            return self.library.get(path, query)
         if path == "/api/local/state":
             return self.state(local=True)
         if path.startswith("/api/local/"):
@@ -213,23 +221,21 @@ class Songloft:
             return {"devices": [{"id": d["deviceID"], "name": d.get("alias") or d.get("name") or d["deviceID"],
                                  "accountId": group["account_id"]}
                                 for group in groups for d in group.get("devices") or []]}
-        if path == "/api/playlists":
-            rows = self.miot("/playlists")["data"]
-            return {"playlists": [{"id": r["id"], "name": r["name"], "count": r.get("song_count", 0)} for r in rows]}
-        if path == "/api/songs":
-            playlist = number(query, "playlistId")
-            page = urlencode({"limit": 50, "offset": max(0, number(query, "offset", 0)), "keyword": query.get("q", "")})
-            rows = self.miot(f"/playlists/{playlist}/songs?{page}")["data"]
-            return {"songs": [song_fields(s) for s in rows["songs"]], "total": rows["total"]}
+        if path in ("/api/playlists", "/api/songs"):
+            return self.library.get("/api/library/" + path.rsplit("/", 1)[-1], query)
         if path == "/api/player":
             device = {"account_id": field(query, "accountId"), "device_id": field(query, "deviceId")}
             state = self.miot("/player/status?" + urlencode(device))["data"]
             song = state.get("current_song")
             return {"state": state["state"], "song": song_fields(song) if song else None,
+                    "playlistId": state.get("playlist_id"), "mode": state.get("play_mode") or "order",
+                    "position": max(0, int(state.get("position") or 0)), "duration": max(0, int(state.get("duration") or 0)),
                     "playlistName": state.get("playlist_name", "")}
         raise ApiError("接口不存在", 404)
 
     def post(self, path, data):
+        if path.startswith("/api/library/"):
+            return self.library.post(path, data)
         if path == "/api/local/settings":
             return self.settings(data, local=True)
         if path.startswith("/api/local/"):
@@ -238,7 +244,7 @@ class Songloft:
             return self.settings(data)
         if path == "/api/scan":
             with self.settings_lock:
-                return self.scan(self.call("/settings/music-path")["path"])
+                return self.library.post("/api/library/scan", {})
         if path in ("/api/engine/start", "/api/engine/stop"):
             if path.endswith("/start"):
                 self.engine.start()
@@ -253,13 +259,40 @@ class Songloft:
         if path == "/api/auth/poll":
             result = self.miot("/auth/qrcode/poll", {"account_id": field(data, "accountId")})
             return {"state": result["state"], "message": result.get("message", "")}
-        if path in ("/api/player/play", "/api/player/toggle", "/api/player/next"):
+        if path in ("/api/player/play", "/api/player/toggle", "/api/player/previous", "/api/player/next",
+                    "/api/player/seek", "/api/player/mode"):
             command = {"account_id": field(data, "accountId"), "device_id": field(data, "deviceId")}
             if path.endswith("/play"):
-                self.sandbox.require_existing_host_dir(self.call("/settings/music-path")["path"])
-                command.update(playlist_id=number(data, "playlistId"), play_mode="order")
+                playlist = self.library.playlist_id(number(data, "playlistId"))
+                command["playlist_id"] = playlist
+                if "mode" in data:
+                    command["play_mode"] = play_mode(data)
                 if data.get("songId") is not None:
-                    command["song_id"] = number(data, "songId")
+                    selected = number(data, "songId")
+                    _, tracks = self.library.playback(playlist)
+                    if not any(t["id"] == selected for t in tracks):
+                        raise ApiError("选中的歌曲已不在此歌单，请刷新后重试", 409)
+                    command["song_id"] = selected
+            elif path.endswith("/mode"):
+                command["play_mode"] = play_mode(data)
+            elif path.endswith("/seek"):
+                command["position"] = seek_position(data)
+            elif path.endswith(("/next", "/previous")):
+                status = self.miot("/player/status?" + urlencode(command))["data"]
+                if status.get("play_mode") == "single" and status.get("current_song"):
+                    # Upstream repeats on manual skip in single mode. Keep repeat
+                    # for natural ends and explicitly select the requested neighbour.
+                    playlist = status["playlist_id"]
+                    _, tracks = self.library.playback(playlist)
+                    if not tracks:
+                        raise ApiError("该歌单没有可播放的歌曲", 409)
+                    selected = status["current_song"]["id"]
+                    index = next((i for i, song in enumerate(tracks) if song["id"] == selected), None)
+                    if index is None:
+                        raise ApiError("当前歌曲已从歌单移除，请重新选择", 409)
+                    direction = 1 if path.endswith("/next") else -1
+                    command.update(playlist_id=playlist, play_mode="single", song_id=tracks[(index + direction) % len(tracks)]["id"])
+                    path = "/api/player/play"
             self.miot(path[len("/api"):], command)
             return {}
         raise ApiError("接口不存在", 404)

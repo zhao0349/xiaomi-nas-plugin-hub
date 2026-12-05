@@ -1,5 +1,6 @@
 """Keep a renderer's current Songloft playlist running after the Hub page closes."""
 import mimetypes
+import random
 import threading
 import time
 from urllib.parse import urlsplit
@@ -18,22 +19,27 @@ class LocalPlayer:
         self.tracks = []
         self.index = 0
         self.playlist = ""
+        self.playlist_id = None
+        self.mode = "order"
+        self.random_played = set()
         self.uri = ""
         self.observed = False
         self.pause_requested = False
         self.position = 0
+        self.duration = 0
         self.since = 0
 
     def snapshot(self):
         with self.lock:
             song = self.tracks[self.index] if self.tracks else None
-            return {"state": self.state, "playlistName": self.playlist, "error": self.error,
+            return {"state": self.state, "playlistName": self.playlist, "playlistId": self.playlist_id,
+                    "mode": self.mode, "position": int(self.position), "duration": self.duration, "error": self.error,
                     "song": {k: song[k] for k in ("id", "title", "artist")} if song else None}
 
     def _start_track(self):
         song = self.tracks[self.index]
         self.uri = self.media_url(self.device, song)
-        mime = mimetypes.guess_type(song["file_path"])[0] or "application/octet-stream"
+        mime = song.get("media_mime") or mimetypes.guess_type(song["file_path"])[0] or "application/octet-stream"
         self.device.set_uri(self.uri, song["title"], mime)
         self.device.play()
         self.state = "playing"
@@ -41,15 +47,20 @@ class LocalPlayer:
         self.observed = False
         self.pause_requested = False
         self.position = 0
+        self.duration = song["duration"]
         self.since = time.monotonic()
 
     def _fail(self, message):
         self.state = "stopped"
         self.error = message
 
-    def play(self, playlist, tracks, index):
+    def play(self, playlist, tracks, index, *, playlist_id=None, mode=None):
         with self.lock:
             self.playlist, self.tracks, self.index = playlist, tracks, index
+            self.playlist_id = playlist_id
+            if mode:
+                self.mode = mode
+            self.random_played.clear()
             try:
                 self._start_track()
             except Exception:
@@ -63,9 +74,9 @@ class LocalPlayer:
         with self.lock:
             if self.state == "playing":
                 self.device.pause()
-                self.position += time.monotonic() - self.since
                 self.state = "paused"
                 self.pause_requested = True
+                self.since = time.monotonic()
             elif self.state == "paused":
                 status = self.device.state()
                 self.device.play()
@@ -85,24 +96,76 @@ class LocalPlayer:
             else:
                 raise DlnaError("请先在该音箱上播放一首歌")
 
-    def _advance(self, stop_if_last):
-        if self.index + 1 == len(self.tracks):
+    def set_mode(self, mode):
+        with self.lock:
+            self.mode = mode
+            self.random_played.clear()
+
+    def seek(self, position):
+        with self.lock:
+            if self.state not in ("playing", "paused") or not self.duration:
+                raise DlnaError("当前歌曲无法调整进度")
+            position = min(position, max(0, int(self.duration) - 3))
+            self.device.seek(position)
+            if self.state == "paused":
+                # A standard renderer stays paused. L06A asynchronously starts
+                # playing the new position, even after a successful Pause reply.
+                stable, last_pause = 0, -6
+                for attempt in range(16):
+                    status = self.device.state()
+                    close = abs(status["position"] - position) <= 3
+                    if close and status["state"] in ("PAUSED_PLAYBACK", "STOPPED"):
+                        stable += 1
+                        if stable >= 3:
+                            break
+                    else:
+                        stable = 0
+                    if close and status["state"] == "PLAYING" and attempt - last_pause >= 6:
+                        self.device.pause()
+                        last_pause = attempt
+                    time.sleep(0.2)
+                else:
+                    if status["state"] == "PLAYING":
+                        self.device.pause()
+                    raise DlnaError("音箱未确认在指定位置暂停，请刷新播放状态")
+            self.position = position
+            self.since = time.monotonic()
+            self.observed = False
+
+    def _advance(self, stop_if_last, direction=1, manual=False):
+        count = len(self.tracks)
+        if self.mode == "random" and direction > 0:
+            self.random_played.add(self.index)
+            remaining = [i for i in range(count) if i not in self.random_played]
+            if not remaining:
+                self.random_played = {self.index} if count > 1 else set()
+                remaining = [i for i in range(count) if i not in self.random_played]
+            index = random.choice(remaining)
+        elif self.mode == "single" and not manual:
+            index = self.index
+        elif self.mode in ("single", "loop", "random"):
+            index = (self.index + direction) % count
+        else:
+            index = self.index + direction
+        if index < 0:
+            raise DlnaError("已经是歌单的第一首")
+        if index == count:
             if stop_if_last:
                 self.device.stop()
             self.state = "stopped"
             return
-        self.index += 1
+        self.index = index
         try:
             self._start_track()
         except Exception:
             self._fail("音箱未能播放下一首，请检查连接和文件格式")
             raise
 
-    def next(self):
+    def step(self, direction):
         with self.lock:
             if self.state not in ("playing", "paused"):
                 raise DlnaError("请先在该音箱上播放一首歌")
-            self._advance(True)
+            self._advance(True, direction, manual=True)
 
     def _observe(self):
         status = self.device.state()
@@ -117,8 +180,11 @@ class LocalPlayer:
                 return
         now = time.monotonic()
         if reported in ("PLAYING", "PAUSED_PLAYBACK"):
+            if self.pause_requested and reported == "PLAYING" and now - self.since < 2:
+                return
             position = status.get("position", 0)
             duration = status.get("duration") or self.tracks[self.index]["duration"]
+            self.duration = duration
             # L06A fetches the same URI again at EOF without reporting STOPPED.
             # Require an observed end, elapsed playback time and a return to the
             # opening seconds. An ordinary backward seek must stay on this song.
@@ -142,6 +208,7 @@ class LocalPlayer:
                 # L06A acknowledges Pause but reports STOPPED at the retained
                 # playback position. Keep the queue available for Play/resume.
                 self.state = "paused"
+                self.position = status["position"]
                 return
             if not self.observed and now - self.since < 10:
                 return  # Some renderers briefly report STOPPED during buffering.

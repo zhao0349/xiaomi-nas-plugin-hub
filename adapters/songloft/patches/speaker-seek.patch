@@ -1,0 +1,122 @@
+--- a/internal/handlers/music.go
++++ b/internal/handlers/music.go
+@@ -2333,20 +2333,31 @@
+ 	srcPath := song.FilePath
+ 	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
+ 	lan := net.ParseIP(peer)
+-	stereo := lan != nil && !lan.IsLoopback() && !opts.videoIntent && targetFormat == "" &&
+-		services.IsMultichannelFLAC(srcPath)
++	speaker := lan != nil && !lan.IsLoopback() && !opts.videoIntent
++	// MIoT restarts the URI with an absolute seek in seconds. HEAD and Range
++	// must describe exactly the same audio segment as GET.
++	offset := 0
++	if speaker {
++		value, err := strconv.Atoi(r.URL.Query().Get("seek"))
++		if err == nil && value > 0 && float64(value) < math.Ceil(song.Duration) {
++			offset = value
++		}
++	}
++	stereo := speaker && (offset > 0 || song.IsVideo ||
++		(targetFormat == "" && services.IsMultichannelFLAC(srcPath)))
+ 	if stereo {
+ 		// The L06A accepts surround FLAC but loses parts of the mix during playback.
+ 		// Both MIoT and DLNA fetch this route. Keep the scanner and downloads on the original.
+ 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+ 		defer cancel()
+-		path, err := h.cacheService.GetOrTranscode(ctx, srcPath, song, services.HubStereoFLAC, 0, -1, false)
++		path, err := h.cacheService.GetOrTranscode(ctx, srcPath, song, services.HubSpeakerFormat(offset), 0, -1, false)
+ 		if err != nil {
+ 			slog.Warn("speaker stereo conversion failed", "songId", song.ID, "error", err)
+ 			respondError(w, http.StatusInternalServerError, "could not prepare stereo FLAC for speaker", nil)
+ 			return
+ 		}
+ 		srcPath = path
++		opts.seekSeconds = 0 // The prepared file already starts at the requested position.
+ 	} else if song.CueSourcePath != "" {
+ 		// CUE track: FilePath 指向共享的整轨音频，必须经 ffmpeg 按需提取对应片段。
+ 		// APE 不支持 stream copy，自动转为 FLAC。
+--- a/internal/services/cache_service_transcode.go
++++ b/internal/services/cache_service_transcode.go
+@@ -18,6 +18,26 @@
+ 
+ // HubStereoFLAC identifies a seekable, two-channel rendition in the existing transcode cache.
+ const HubStereoFLAC = "speaker-stereo.flac"
++
++// HubSpeakerFormat gives each offset its own cache and in-flight request key.
++func HubSpeakerFormat(offset int) string {
++	if offset == 0 {
++		return HubStereoFLAC
++	}
++	return "speaker-from-" + strconv.Itoa(offset) + ".flac"
++}
++
++func hubSpeakerOffset(format string) (int, bool) {
++	if format == HubStereoFLAC {
++		return 0, true
++	}
++	text, ok := strings.CutPrefix(format, "speaker-from-")
++	if !ok {
++		return 0, false
++	}
++	offset, err := strconv.Atoi(strings.TrimSuffix(text, ".flac"))
++	return offset, err == nil && offset > 0 && HubSpeakerFormat(offset) == format
++}
+ 
+ // IsMultichannelFLAC reads the channel count in the mandatory first STREAMINFO
+ // block (RFC 9639, section 8.2). Mono and stereo files remain byte-for-byte originals.
+@@ -300,14 +320,15 @@
+ 	var args []string
+ 
+ 	// CUE track: -ss 放在 -i 之前使用 input seek（O(1) 性能）
+-	if hasCueTiming {
+-		args = append(args, "-ss", fmt.Sprintf("%.3f", song.CueStartSeconds))
++	offset, speakerFormat := hubSpeakerOffset(targetFormat)
++	if hasCueTiming || (speakerFormat && offset > 0) {
++		args = append(args, "-ss", fmt.Sprintf("%.3f", song.CueStartSeconds+float64(offset)))
+ 	}
+ 
+ 	if trackIndex >= 0 && NormalizeFormat(targetFormat) == "m4a" && !normalize {
+ 		args = append(args, "-i", srcPath)
+ 		if hasCueTiming && song.CueEndSeconds > song.CueStartSeconds {
+-			args = append(args, "-t", fmt.Sprintf("%.3f", song.CueEndSeconds-song.CueStartSeconds))
++			args = append(args, "-t", fmt.Sprintf("%.3f", song.CueEndSeconds-song.CueStartSeconds-float64(offset)))
+ 		}
+ 		args = append(args, "-map", fmt.Sprintf("0:a:%d", trackIndex), "-c:a", "copy", "-f", "ipod", "-y", dstPath)
+ 	} else {
+@@ -345,7 +366,7 @@
+ 
+ 		args = append(args, "-i", srcPath)
+ 		if hasCueTiming && song.CueEndSeconds > song.CueStartSeconds {
+-			args = append(args, "-t", fmt.Sprintf("%.3f", song.CueEndSeconds-song.CueStartSeconds))
++			args = append(args, "-t", fmt.Sprintf("%.3f", song.CueEndSeconds-song.CueStartSeconds-float64(offset)))
+ 		}
+ 		if trackIndex >= 0 {
+ 			args = append(args, "-map", fmt.Sprintf("0:a:%d", trackIndex))
+@@ -394,7 +415,7 @@
+ 		base += "." + key
+ 	}
+ 	base += transcodeCacheMarker
+-	if targetFormat == HubStereoFLAC {
++	if _, speaker := hubSpeakerOffset(targetFormat); speaker {
+ 		if info, err := os.Stat(song.FilePath); err == nil {
+ 			base += fmt.Sprintf("%x-%x.", info.Size(), info.ModTime().UnixNano())
+ 		}
+@@ -634,6 +655,9 @@
+ // bitrate > 0 时有损格式使用 CBR（-b:a Nk），bitrate == 0 时使用默认 VBR 最高质量。
+ // 无损格式（flac/wav）忽略 bitrate。
+ func ffmpegArgs(targetFormat string, bitrate int) (encoder string, qualityArgs []string, muxer string, err error) {
++	if _, speaker := hubSpeakerOffset(targetFormat); speaker {
++		return "flac", []string{"-map", "0:a:0", "-ac", "2", "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "0"}, "flac", nil
++	}
+ 	bitrateArg := strconv.Itoa(bitrate) + "k"
+ 	switch NormalizeFormat(targetFormat) {
+ 	case "mp3":
+@@ -651,8 +675,6 @@
+ 			return "aac", []string{"-b:a", bitrateArg}, "ipod", nil
+ 		}
+ 		return "aac", []string{"-b:a", "256k"}, "ipod", nil
+-	case HubStereoFLAC:
+-		return "flac", []string{"-map", "0:a:0", "-ac", "2", "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "0"}, "flac", nil
+ 	case "flac":
+ 		return "flac", nil, "flac", nil
+ 	case "wav":
