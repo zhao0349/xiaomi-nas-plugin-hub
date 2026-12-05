@@ -1,0 +1,29 @@
+version: "1.0"
+name: mirror-sync
+displayName: Gitee Release Mirror Sync
+triggers:
+  trigger: auto
+  push:
+    branches:
+      prefix: []
+      precise:
+        - mirror-sync
+      include: []
+stages:
+  - name: sync
+    displayName: 拉取 GitHub 附件并同步签名分支
+    strategy: naturally
+    trigger: auto
+    executor:
+      - gitee
+    steps:
+      - step: build@python
+        name: mirror_sync
+        displayName: 同步 Release 附件与签名分支
+        pythonVersion: "3.9"
+        commands:
+          - python3 -u scripts/gitee_go_sync.py
+strategy:
+  retry: "0"
+  timeout: 15
+  cloneDepth: 1

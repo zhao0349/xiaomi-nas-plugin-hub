@@ -187,6 +187,119 @@ class RepositoryMirrorTest(unittest.TestCase):
                     mirror.sync(work, "catalog", check=False)
                 self.assertEqual(first, mirror.git(target, "rev-parse", "catalog"))
 
+    def test_legacy_git_credential_helper_fallback_scopes_to_gitee_host(self):
+        cmd = ("push", mirror.GITEE + ".git", "HEAD:refs/heads/main")
+        captured = {}
+
+        def fake_check_output(argv, **kwargs):
+            helper_args = [a for a in argv if a.startswith("credential.helper=") and len(a) > len("credential.helper=")]
+            self.assertEqual(len(helper_args), 1)
+            helper_path = Path(helper_args[0].split("=", 1)[1])
+            self.assertTrue(helper_path.is_file())
+            captured["helper_path"] = helper_path
+            env = kwargs["env"]
+            self.assertNotIn("XMHUB_MIRROR_TOKEN", env)
+            self.assertNotIn("GITEE_TOKEN", env)
+            self.assertNotIn("GIT_TRACE", env)
+            self.assertNotIn("legacy-fixture", " ".join(argv))
+            self.assertIn("http.followRedirects=false", argv)
+            ok = subprocess.run(
+                [str(helper_path), "get"],
+                input="protocol=https\nhost=gitee.com\n\n",
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(ok.stdout, "username=zhao0349\npassword=legacy-fixture\n")
+            other = subprocess.run(
+                [str(helper_path), "get"],
+                input="protocol=https\nhost=other.example\n\n",
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(other.stdout, "")
+            return b"done"
+
+        with (patch.dict("os.environ", {"XMHUB_MIRROR_TOKEN": "legacy-fixture", "GIT_TRACE": "1"}),
+              patch.object(mirror, "git_supports_config_env", return_value=False),
+              patch.object(mirror.subprocess, "check_output", side_effect=fake_check_output)):
+            self.assertEqual(mirror.git(".", *cmd, push=True), b"done")
+        self.assertFalse(captured["helper_path"].exists())
+
+    def test_sync_from_payload_promotes_branches_without_contacting_github(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            target = base / "target.git"
+            work = base / "work"
+            payload = base / "sync-payload"
+            for repo in (target, work):
+                repo.mkdir()
+                mirror.git(repo, "init", "-q", "-b", "main", "--bare")
+
+            private, public = base / "test.key", base / "test.pub"
+            ensure_signing_key(private, public, create=True)
+
+            main_dir = payload / "branches" / "main"
+            main_dir.mkdir(parents=True)
+            (main_dir / "README.md").write_text("# Hub\n\n[Guide](docs/INSTALL.md)\n", encoding="utf-8")
+            (main_dir / "LICENSE").write_bytes(b"License\n")
+
+            cat_dir = payload / "branches" / "catalog"
+            (cat_dir / "icons").mkdir(parents=True)
+            icon = cat_dir / "icons" / "demo.png"
+            icon.write_bytes(b"icon-bytes")
+            asset_name = "demo-1.0.0.mihub"
+            entry = dict(
+                id="demo", version="1.0.0", icon="icons/demo.png", sha256="1" * 64,
+                iconSha256=hashlib.sha256(icon.read_bytes()).hexdigest(),
+                bundle="bundles/demo.zip", signature="bundles/demo.sig",
+                releaseTag="plugin-demo-v1.0.0", assetName=asset_name, assetSize=123,
+            )
+            (cat_dir / "catalog.json").write_text(json.dumps({"schemaVersion": 1, "packages": [entry]}), encoding="utf-8")
+            sign_detached(cat_dir / "catalog.json", private, cat_dir / "catalog.json.sig")
+
+            stable_dir = payload / "branches" / "hub-stable"
+            stable_dir.mkdir(parents=True)
+            archive = base / stable_release.ARCHIVE_NAME
+            archive.write_bytes(b"bootstrap-archive")
+            manifest_file = stable_dir / stable_release.MANIFEST_NAME
+            sig_file = stable_dir / stable_release.SIGNATURE_NAME
+            manifest_file.write_bytes(stable_release.build_stable_release("1.3.3", archive))
+            sign_detached(manifest_file, private, sig_file)
+
+            def asset_meta(path):
+                return {"name": path.name, "size": path.stat().st_size,
+                        "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                        "state": "uploaded",
+                        "browser_download_url": f"https://github.com/{mirror.REPOSITORY}/releases/download/v1.3.3/{path.name}"}
+
+            hub_rel = {"tag_name": "v1.3.3", "prerelease": False,
+                       "assets": [asset_meta(archive), asset_meta(manifest_file), asset_meta(sig_file)]}
+            request = {
+                "schemaVersion": 1,
+                "repository": mirror.REPOSITORY,
+                "requestId": "req-payload-1",
+                "branches": {"main": "1" * 40, "catalog": "2" * 40, "hub-stable": "3" * 40},
+                "releases": [hub_rel],
+            }
+            (payload / "sync-request.json").write_text(json.dumps(request), encoding="utf-8")
+            verified = {"plugin-demo-v1.0.0": {asset_name: 123},
+                        "v1.3.3": {a["name"]: a["size"] for a in hub_rel["assets"]}}
+
+            with (patch.object(mirror, "GITHUB", str(base / "nonexistent-github")),
+                  patch.object(mirror, "GITEE", str(target.with_suffix(""))),
+                  patch.object(mirror, "PUBLIC_KEY", public),
+                  patch.dict("os.environ", {"XMHUB_MIRROR_TOKEN": "fixture"}),
+                  patch.object(mirror, "github_release", side_effect=AssertionError("Must not call GitHub API")),
+                  patch.object(mirror, "check_public") as cp):
+                mirror.sync_from_payload(work, "catalog", payload, verified_inventory=verified, token="fixture")
+                mirror.sync_from_payload(work, "hub-stable", payload, verified_inventory=verified, token="fixture")
+                mirror.sync_from_payload(work, "main", payload, verified_inventory=verified, token="fixture")
+                self.assertEqual(cp.call_count, 3)
+                readme = mirror.git(target, "show", "main:README.md").decode("utf-8")
+                self.assertIn(f"{mirror.GITEE}/releases/tag/v1.3.3", readme)
+                self.assertIn(f"{mirror.GITHUB}/blob/main/docs/INSTALL.md", readme)
+                (cat_dir / "catalog.json.sig").write_bytes(b"corrupt")
+                with self.assertRaises(SignatureError):
+                    mirror.sync_from_payload(work, "catalog", payload, verified_inventory=verified, token="fixture")
+
 
 if __name__ == "__main__":
     unittest.main()
