@@ -24,7 +24,7 @@ async function hubReadPlayerStatus(managers, service, account, device, cached, i
     if (last) cached.set(key, { ...last, timestamp: 0, observedAt: undefined,
       positionFromDevice: false, playbackRevision: -1 });
     rawInflight.delete(key);
-    if (song && (status.state === "playing" || status.state === "paused")) {
+    if (song && started > 0 && (status.state === "playing" || status.state === "paused")) {
       const pending = refresh(manager, service, account, device, true).finally(() => {
         if (inflight.get(key) === pending) inflight.delete(key);
       });
@@ -43,12 +43,14 @@ async function hubReadPlayerStatus(managers, service, account, device, cached, i
   const active = manager.getCurrentSong();
   result.measurement = null;
   const estimated = manager.getStatus();
-  result.positionEstimated = !!active && manager.streamStartedAtMs > 0 &&
+  const dispatched = !!active && manager.streamStartedAtMs > 0 &&
+    (!manager.hubStream?.native || manager.hubStream.songId === active.id);
+  result.positionEstimated = dispatched &&
     (estimated.state === "playing" || estimated.state === "paused") && Number.isFinite(estimated.position);
-  if (result.positionEstimated) result.position = estimated.position;
+  result.position = result.positionEstimated ? estimated.position : 0;
   result.seekTransport = manager.hubStream?.native ? "cloud-offset" :
     (manager.getStreamSeekOffsetSec() > 0 ? "cloud-slice" : "cloud");
-  if (!active || result.current_song?.id !== active.id) return result;
+  if (!dispatched || result.current_song?.id !== active.id) return result;
   if (sample?.positionFromDevice && sample.playbackRevision === manager.getPlaybackRevision() &&
       Number.isFinite(sample.observedAt) && sample.observedAt >= manager.streamStartedAtMs &&
       Date.now() - sample.observedAt <= 10000 && (!sample.hubSongId || sample.hubSongId === active.id) &&

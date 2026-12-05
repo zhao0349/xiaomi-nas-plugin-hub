@@ -7,7 +7,7 @@ function hubStreamRequest(song, speed, offset, targets) {
   // Keep this string out of JS number arithmetic. Even adjacent streams dispatched
   // at the same instant remain distinguishable if firmware serializes IDs as numbers.
   const suffix = ((++hubStreamSequence % 1024) * 512).toString().padStart(6, "0");
-  return { audioId: Date.now().toString() + suffix, offset: Math.floor(offset * 1000),
+  return { songId: song.id, audioId: Date.now().toString() + suffix, offset: Math.floor(offset * 1000),
     duration: Math.round(song.duration * 1000), native: false };
 }
 
@@ -15,15 +15,35 @@ function hubAudioIdMatches(observed, expected) {
   return typeof observed === "number" ? observed === Number(expected) : observed === expected;
 }
 
+function hubNativePositionMatches(stream, audioId, seconds) {
+  return hubAudioIdMatches(audioId, stream.audioId) &&
+    Number.isFinite(seconds) && seconds >= Math.max(0, stream.offset / 1000 - 0.15);
+}
+
 function hubNativeTailState(manager, sample) {
   const stream = manager.hubStream;
   if (!stream?.native || !sample.hasPosition || sample.status !== 1) return sample;
-  if (!hubAudioIdMatches(sample.hubAudioId, stream.audioId) || sample.sampledAt < manager.streamStartedAtMs) {
+  if (!manager.streamStartedAtMs || stream.songId !== manager.getCurrentSong()?.id ||
+      !hubNativePositionMatches(stream, sample.hubAudioId, sample.position) || sample.sampledAt < manager.streamStartedAtMs) {
     return { status: -1, position: 0, duration: 0, hasPosition: false };
   }
   if (sample.duration > 0 && sample.sampledAt > (stream.observation?.sampledAt || 0)) {
-    stream.observation = { songId: manager.getCurrentSong()?.id, position: sample.position,
+    stream.observation = { songId: stream.songId, position: sample.position,
       duration: sample.duration, sampledAt: sample.sampledAt, state: "playing", source: "mina" };
+  }
+  const span = sample.duration - stream.offset / 1000;
+  if (stream.offset > 0 && span > 0 && span <= 2 && sample.position <= sample.duration &&
+      manager.state === "playing" && !manager.isVoiceSuspended() && manager.transitionOffset === 0) {
+    const anchor = stream.tailAnchor;
+    if (!anchor || anchor.generation !== manager.checkTimerGeneration || sample.sampledAt - anchor.at > 8000) {
+      // For a final one- or two-second seek the firmware can replay the entire
+      // tail between real polls. Anchor its end only after the speaker has
+      // reported this exact stream playing at the requested part of the song.
+      stream.tailAnchor = { at: sample.sampledAt, generation: manager.checkTimerGeneration,
+        endAt: sample.sampledAt + Math.max(0, sample.duration - sample.position) * 1000 };
+    } else if (sample.sampledAt > anchor.at && sample.sampledAt >= anchor.endAt + 150) {
+      return { ...sample, hubTailEnded: true };
+    }
   }
   return sample;
 }
@@ -43,13 +63,7 @@ function hubNativeTailWrapped(stream, previous, current, elapsed) {
   if (current.position >= end && advance > 0) return true;
   if (advance < -0.04 && end - previous.position <= elapsed + 0.8 &&
       current.position - start <= elapsed + 0.8) return true;
-  // One last second can loop entirely between probes, leaving even the next
-  // reported position slightly ahead. Match complete periods in the measured
-  // phase change only for these short tails, and require actual movement.
-  if (span > 2 || Math.abs(advance) < 0.04) return false;
-  const missing = elapsed - advance;
-  const loops = Math.round(missing / span);
-  return loops >= 1 && Math.abs(missing - loops * span) <= Math.min(0.2, span / 4);
+  return false;
 }
 
 function hubL06APlayback(client, device, url, hardware, config, request, isCurrent, encode, fallback) {

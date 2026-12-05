@@ -167,6 +167,10 @@ class Songloft:
             raise ApiError("MIoT 插件未能完成请求，请确认引擎已启动后重试", 502)
         return result
 
+    def cloud_settings(self):
+        config = self.miot("/config")["data"]
+        return {"serverUrl": config["server_host"], "suggestedUrls": config["suggested_addresses"]}
+
     def state(self, *, local=False):
         engine = self.engine.state()
         view = {"running": engine["running"], "engineError": engine.get("error", ""),
@@ -178,8 +182,7 @@ class Songloft:
                 scan = self.library.get("/api/library/scan/progress", {})
                 view["scan"] = {key: scan.get(key) for key in ("status", "scanned_files", "total_files", "local_song_count", "failed_files")}
                 if not local:
-                    config = self.miot("/config")["data"]
-                    view.update(serverUrl=config["server_host"], suggestedUrls=config["suggested_addresses"])
+                    view.update(self.cloud_settings())
             except ApiError as exc:
                 view["engineError"] = str(exc)
         return view
@@ -210,6 +213,8 @@ class Songloft:
             return self.local.get(path[len("/api/local/"):], query)
         if path == "/api/state":
             return self.state()
+        if path == "/api/cloud/settings":
+            return self.cloud_settings()
         if path == "/api/storage/dirs":
             self.sandbox.ensure_pool_ready()
             return {"directories": self.sandbox.list_directories(query.get("parent", ""))}

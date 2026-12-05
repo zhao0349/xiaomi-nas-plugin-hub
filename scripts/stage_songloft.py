@@ -108,13 +108,15 @@ def _adapt_miot(spec: dict, original: Path, dest: Path):
         ('let S=w.play_song_detail;typeof S.position==',
          'let S=w.play_song_detail;hubSongId=hubReportedSongId(S);typeof S.position=='),
         ("let w=JSON.parse(x);if(typeof w.volume",
-         "let w=JSON.parse(x);if(a.hubStream?.native&&!hubAudioIdMatches(w.play_song_detail?.audio_id,a.hubStream.audioId))return;"
+         "let w=JSON.parse(x);if(a.hubStream?.native&&(!a.streamStartedAtMs||a.hubStream.songId!==n.current_song?.id||"
+         "!hubNativePositionMatches(a.hubStream,w.play_song_detail?.audio_id,w.play_song_detail?.position/1000)))return;"
          "if(typeof w.volume"),
         ("positionFromDevice:f>=0,streamDuration:p}", "positionFromDevice:f>=0,streamDuration:p,hubSongId}"),
     )
     # Preserve the upstream transport as the fallback. Only the verified L06A
     # path may mark the dispatched stream as absolute-positioned.
     transport_hooks = (
+        ('observeTailLoop(e){let t=e.sampledAt??Date.now()', 'observeTailLoop(e){if(e.hubTailEnded)return true;let t=e.sampledAt??Date.now()'),
         ('s=-1,o=0,r=0,u=!1,l=n?.data?.info;', 's=-1,o=0,r=0,u=!1,hubAudioId,l=n?.data?.info;'),
         ('let c=JSON.parse(l);typeof c.status=="number"&&(s=c.status),c.play_song_detail',
          'let c=JSON.parse(l);hubAudioId=c.play_song_detail?.audio_id;typeof c.status=="number"&&(s=c.status),c.play_song_detail'),
