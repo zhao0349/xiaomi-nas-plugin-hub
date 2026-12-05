@@ -267,5 +267,13 @@ class LocalPlayer:
             self.resume_position = None
             self.state = "stopped"
             self.tracks = []
+            self.index = 0
             self.playlist = ""
+            self.playlist_id = None
+            self.position = 0
+            self.duration = 0
+            self.sampled_at_ms = None
+            self.uri = ""
+            self.observed = False
+            self.pause_requested = False
             self.error = ""

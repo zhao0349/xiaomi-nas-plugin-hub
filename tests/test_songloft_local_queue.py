@@ -1,12 +1,76 @@
-"""Regression for L06A replaying its current URI instead of reporting STOPPED."""
+"""Regression for L06A DLNA queue state, cross-mode renderer handoff, and MIoT status guards."""
+from io import BytesIO
+import json
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-BACKEND = Path(__file__).resolve().parents[1] / "adapters/songloft/runtime/backend"
-with patch.object(sys, "path", [str(BACKEND), *sys.path]):
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BACKEND = REPO_ROOT / "adapters/songloft/runtime/backend"
+PATCHES = REPO_ROOT / "adapters/songloft/patches"
+with patch.object(sys, "path", [str(BACKEND), str(REPO_ROOT), *sys.path]):
+    import app as songloft_app
+    import library as _songloft_library  # noqa: F401
+    import local_music as _songloft_local_music  # noqa: F401
+    from dlna import Device
     from local_player import LocalPlayer
+    from songloft_api import ApiError, Songloft
+
+
+def _find_node() -> str:
+    node = shutil.which("node")
+    if node:
+        return node
+    toolcache = Path("/opt/hostedtoolcache/node")
+    if toolcache.is_dir():
+        for cand in sorted(toolcache.glob("*/*/bin/node"), reverse=True):
+            if cand.is_file():
+                return str(cand)
+    raise AssertionError("node executable is required for MIoT patch tests")
+
+
+def _wsgi_call(application, method: str, path: str, *, query: str = "", body: dict | None = None):
+    raw = json.dumps(body).encode("utf-8") if body is not None else b""
+    captured = {}
+
+    def start_response(status, headers):
+        captured["status"] = int(status.split(" ", 1)[0])
+        captured["headers"] = dict(headers)
+
+    environ = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": path,
+        "QUERY_STRING": query,
+        "REMOTE_USER": "u10001",
+        "CONTENT_TYPE": "application/json" if body is not None else "",
+        "CONTENT_LENGTH": str(len(raw)) if body is not None else "",
+        "wsgi.input": BytesIO(raw),
+    }
+    chunks = b"".join(application(environ, start_response))
+    return captured["status"], json.loads(chunks.decode("utf-8"))
+
+
+class _FakeEngine:
+    base_url = "http://127.0.0.1:18126"
+
+    @staticmethod
+    def state():
+        return {"running": True}
+
+    @staticmethod
+    def local_media_url(base, song_id, peer):
+        return f"{base}/api/v1/songs/{song_id}/play?hub_ticket=test"
+
+
+class _FakeSandbox:
+    owner_id = "u10001"
+
+    @staticmethod
+    def normalize_logical_and_host_path(path):
+        return path, Path(path)
 
 
 class LocalQueueTest(unittest.TestCase):
@@ -75,6 +139,13 @@ class LocalQueueTest(unittest.TestCase):
             self.assertEqual(player.index, 0)
             device.stop.assert_called_once()  # Leave the other controller's track alone.
 
+            player.close()
+            closed = player.snapshot()
+            self.assertEqual(closed["state"], "stopped")
+            self.assertIsNone(closed["song"])
+            self.assertIsNone(closed["playlistId"])
+            self.assertEqual((closed["position"], closed["duration"], closed["positionConfirmed"]), (0, 0, False))
+
     def test_repeat_and_shuffle_apply_to_the_nas_queue(self):
         device = Mock()
         tracks = [{"id": i, "title": str(i), "artist": "", "duration": 30, "file_path": f"/{i}.mp3"}
@@ -98,3 +169,297 @@ class LocalQueueTest(unittest.TestCase):
                 seen.add(player.index)
             self.assertEqual(seen, {0, 1, 2})
             self.assertEqual(player.snapshot()["playlistId"], 24)
+
+    def test_renderer_mac_validates_arp_flags_and_format(self):
+        device = Device("dlna:1", "Speaker", "192.168.31.20", "192.168.31.70",
+                        "http://192.168.31.20/ctl", "urn:schemas-upnp-org:service:AVTransport:1")
+        header = "IP address       HW type     Flags       HW address            Mask     Device\n"
+        with patch("dlna.Path.read_text", return_value=header + "192.168.31.20 0x1 0x2 AA:BB:CC:DD:EE:FF * br-lan\n"):
+            self.assertEqual(device.renderer_mac(), "aabbccddeeff")
+        with patch("dlna.Path.read_text", return_value=header + "192.168.31.20 0x1 0x0 AA:BB:CC:DD:EE:FF * br-lan\n"):
+            self.assertEqual(device.renderer_mac(), "")
+        with patch("dlna.Path.read_text", return_value=header + "192.168.31.20 0x1 bad 00:00:00:00:00:00 * br-lan\n"):
+            self.assertEqual(device.renderer_mac(), "")
+        with patch("dlna.Path.read_text", return_value=header + "192.168.31.20 0x1 0x2 ff:ff:ff:ff:ff:ff * br-lan\n"):
+            self.assertEqual(device.renderer_mac(), "")
+        with patch("dlna.Path.read_text", side_effect=OSError):
+            self.assertEqual(device.renderer_mac(), "")
+
+    def test_bidirectional_handoff_confirmations_and_offline_resilience(self):
+        api = Songloft(_FakeEngine(), _FakeSandbox())
+        wsgi = songloft_app.create_application(api)
+        tracks = [
+            {"id": 101, "title": "Song One", "artist": "Artist", "duration": 200, "file_path": "/music/1.mp3"},
+            {"id": 102, "title": "Song Two", "artist": "Artist", "duration": 180, "file_path": "/music/2.mp3"},
+        ]
+        api.library.playlist_id = lambda pid, song_id=None: pid
+        api.library.playback = lambda pid: ("Demo", [dict(t) for t in tracks])
+
+        arp = ["aabbccddeeff"]
+        dlna_dev = Mock()
+        dlna_dev.id = "dlna:speaker"
+        dlna_dev.name = "L06A"
+        dlna_dev.peer = "192.168.31.20"
+        dlna_dev.local_ip = "192.168.31.70"
+        dlna_dev.renderer_mac.side_effect = lambda: arp[0]
+        dlna_dev.state.return_value = {"state": "PLAYING", "position": 5, "duration": 200, "uri": ""}
+        api.local.controller.get = lambda did: dlna_dev
+
+        cloud = {"state": "idle", "song": None, "play_mode": "order", "playlist_id": 1}
+        calls = []
+        offline_miot = [False]
+
+        def fake_miot(path, data=None):
+            calls.append((path, data))
+            if offline_miot[0]:
+                raise ApiError("MIoT offline", 502)
+            if path == "/player/renderer":
+                return {"success": True, "data": "aabbccddeeff"}
+            if path.startswith("/player/status"):
+                return {
+                    "success": True,
+                    "data": {
+                        "state": cloud["state"],
+                        "current_song": cloud["song"],
+                        "playlist_id": cloud["playlist_id"],
+                        "play_mode": cloud["play_mode"],
+                        "position": 12 if cloud["state"] != "idle" else 0,
+                        "duration": 200 if cloud["song"] else 0,
+                        "playlist_name": "Demo" if cloud["song"] else "",
+                    },
+                }
+            if path == "/player/active-by-mac":
+                if cloud["state"] == "playing":
+                    return {
+                        "success": True,
+                        "data": {
+                            "active": True, "mode": "cloud", "state": "playing",
+                            "songTitle": cloud["song"]["title"], "accountId": "acc1", "deviceId": "dev1",
+                        },
+                    }
+                return {"success": True, "data": {"active": False}}
+            if path == "/player/release-to-dlna":
+                cloud["state"] = "idle"
+                cloud["song"] = None
+                return {"success": True}
+            if path == "/player/play":
+                sid = (data or {}).get("song_id") or 101
+                cloud["state"] = "playing"
+                cloud["song"] = next(t for t in tracks if t["id"] == sid)
+                return {"success": True}
+            if path == "/player/toggle":
+                cloud["state"] = "paused" if cloud["state"] == "playing" else "playing"
+                return {"success": True, "data": {"state": cloud["state"]}}
+            if path in ("/player/next", "/player/previous"):
+                cloud["state"] = "playing"
+                cloud["song"] = tracks[1]
+                return {"success": True}
+            if path == "/player/seek":
+                if cloud["state"] == "paused":
+                    return {"success": True, "seekPending": True, "position": data["position"]}
+                return {"success": True}
+            raise AssertionError(f"Unexpected miot path: {path}")
+
+        api.miot = fake_miot
+
+        with patch("local_player.threading.Thread.start"):
+            try:
+                # 1. Cloud playing -> DLNA GET shows hint; DLNA playback requests require confirmation.
+                cloud["state"] = "playing"
+                cloud["song"] = tracks[0]
+                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query="deviceId=dlna:speaker")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["otherPlayback"]["mode"], "cloud")
+                self.assertEqual(body["otherPlayback"]["songTitle"], "Song One")
+
+                st, body = _wsgi_call(wsgi, "POST", "/api/local/player/play",
+                                      body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101})
+                self.assertEqual((st, body.get("errorCode")), (409, "OTHER_MODE_PLAYING"))
+                self.assertEqual(body["otherPlayback"]["mode"], "cloud")
+                dlna_dev.play.assert_not_called()
+
+                st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/play",
+                                   body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101,
+                                         "confirmTakeover": True})
+                self.assertEqual(st, 200)
+                self.assertEqual(cloud["state"], "idle")
+
+                # 2. DLNA playing -> Cloud GET shows hint; Cloud play/next/previous/seek blocked until confirmed.
+                st, body = _wsgi_call(wsgi, "GET", "/api/player", query="accountId=acc1&deviceId=dev1")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["otherPlayback"], {
+                    "mode": "local", "state": "playing", "songTitle": "Song One", "deviceId": "dlna:speaker",
+                })
+
+                for route, payload in (
+                    ("/api/player/play", {"accountId": "acc1", "deviceId": "dev1", "playlistId": 1, "songId": 102}),
+                    ("/api/player/next", {"accountId": "acc1", "deviceId": "dev1"}),
+                    ("/api/player/toggle", {"accountId": "acc1", "deviceId": "dev1"}),
+                ):
+                    st, body = _wsgi_call(wsgi, "POST", route, body=payload)
+                    self.assertEqual((st, body.get("errorCode")), (409, "OTHER_MODE_PLAYING"), route)
+                    self.assertEqual(api.local.active_for_mac("aabbccddeeff")["mode"], "local")
+
+                st, _ = _wsgi_call(wsgi, "POST", "/api/player/play",
+                                   body={"accountId": "acc1", "deviceId": "dev1", "playlistId": 1, "songId": 102,
+                                         "confirmTakeover": True})
+                self.assertEqual(st, 200)
+                self.assertIsNone(api.local.active_for_mac("aabbccddeeff"))
+
+                # 3. Cloud paused -> DLNA takes over silently without confirmation; DLNA pause/paused-seek stay silent.
+                st, _ = _wsgi_call(wsgi, "POST", "/api/player/toggle", body={"accountId": "acc1", "deviceId": "dev1"})
+                self.assertEqual((st, cloud["state"]), (200, "paused"))
+                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query="deviceId=dlna:speaker")
+                self.assertIsNone(body["otherPlayback"])
+                st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/play",
+                                   body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101})
+                self.assertEqual((st, cloud["state"]), (200, "idle"))
+
+                # Pause DLNA, perform paused seek -> must NOT check or release Cloud even if Cloud starts later.
+                st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/toggle", body={"deviceId": "dlna:speaker"})
+                self.assertEqual(st, 200)
+                calls.clear()
+                st, body = _wsgi_call(wsgi, "POST", "/api/local/player/seek",
+                                      body={"deviceId": "dlna:speaker", "position": 42})
+                self.assertEqual((st, body.get("seekPending")), (200, True))
+                self.assertEqual(calls, [])
+
+                # Resume DLNA via toggle when Cloud is playing -> 409 without confirm, releases Cloud with confirm.
+                cloud["state"] = "playing"
+                cloud["song"] = tracks[1]
+                st, body = _wsgi_call(wsgi, "POST", "/api/local/player/toggle", body={"deviceId": "dlna:speaker"})
+                self.assertEqual((st, body.get("errorCode")), (409, "OTHER_MODE_PLAYING"))
+                st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/toggle",
+                                   body={"deviceId": "dlna:speaker", "confirmTakeover": True})
+                self.assertEqual((st, cloud["state"]), (200, "idle"))
+
+                # 4. Offline MIoT error and cold ARP resolution never break DLNA playback.
+                offline_miot[0] = True
+                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query="deviceId=dlna:speaker")
+                self.assertEqual(st, 200)
+                self.assertIsNone(body["otherPlayback"])
+                arp[0] = ""
+                def resolve_arp_on_play(*_args, **_kwargs):
+                    arp[0] = "aabbccddeeff"
+                dlna_dev.play.side_effect = resolve_arp_on_play
+                offline_miot[0] = False
+                calls.clear()
+                st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/play",
+                                   body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101})
+                self.assertEqual(st, 200)
+                self.assertIn(("/player/release-to-dlna", {"mac": "aabbccddeeff"}), calls)
+            finally:
+                api.local.close()
+
+    def test_miot_patches_idle_guard_and_lazy_mac_release(self):
+        script = "\n".join([
+            (PATCHES / "miot-paused-seek.js").read_text(encoding="utf-8"),
+            (PATCHES / "miot-observed-position.js").read_text(encoding="utf-8"),
+            (PATCHES / "miot-renderer-handoff.js").read_text(encoding="utf-8"),
+            r"""
+            const assert = require("node:assert/strict");
+            async function run() {
+              // 1. An idle Cloud manager never reports playing even if MiNA cache has a foreign playing sample.
+              const idleManager = {
+                state: "idle",
+                hubSeekYielded: false,
+                streamStartedAtMs: 0,
+                getStatus: () => ({
+                  state: "idle", play_mode: "order", playlist_id: 9, playlist_name: "Old",
+                  current_song: { id: 1, title: "Old Track", artist: "A" }, position: 33, duration: 180,
+                }),
+                getCurrentSong: () => ({ id: 1, title: "Old Track" }),
+                getStreamSeekOffsetSec: () => 0,
+                getPlaybackSpeed: () => 1,
+                getPlaybackRevision: () => 1,
+                matchDeviceStream: () => "foreign",
+              };
+              const cached = new Map([["acc:dev", { state: "playing", position: 44, positionFromDevice: true, volume: 35 }]]);
+              const inflight = new Map();
+              const rawInflight = new Map();
+              let readCalled = 0;
+              hubStatusContexts.set("acc:dev", { started: 0, songId: 1, state: "playing" });
+              const idleRes = await hubReadPlayerStatus(
+                { getOrCreate: async () => idleManager }, {}, "acc", "dev", cached, inflight, rawInflight,
+                async () => { readCalled++; return {}; }, async () => {}
+              );
+              assert.equal(readCalled, 0);
+              assert.equal(idleRes.state, "idle");
+              assert.equal(idleRes.current_song, undefined);
+              assert.equal(idleRes.playlist_name, "");
+              assert.equal(idleRes.volume, 35);
+              assert.equal(hubStatusContexts.has("acc:dev"), false);
+
+              // 2. Lazy MAC sync on release-to-dlna + clearing persisted anchor when manager is unloaded.
+              const accounts = [{ id: "acc", devices: [{ device_id: "dev", hub_renderer_mac: "", resume_state: "paused" }] }];
+              const updated = [];
+              let persisted = 0;
+              let prepared = 0;
+              const singleManager = {
+                state: "playing",
+                playbackEpoch: 3,
+                hubPausedSeek: { position: 10 },
+                hubStream: { native: true },
+                streamStartedAtMs: 123,
+                hubSeekYielded: false,
+                getTargets: () => [{ account_id: "acc", device_id: "dev" }],
+                getStatus: () => ({
+                  state: singleManager.state,
+                  current_song: singleManager.state === "idle" ? undefined : { id: 5, title: "Cloud Track" },
+                }),
+                prepareForNewPlayback: () => { prepared++; singleManager.state = "idle"; },
+                persistState: async () => { persisted++; },
+              };
+              // Multi-speaker groups must never match or be retired as a single renderer.
+              accounts.push({ id: "acc2", devices: [{ device_id: "dev2", hub_renderer_mac: "112233445566", resume_state: "playing" }] });
+              let groupPrepared = 0;
+              const groupManager = {
+                getTargets: () => [{ account_id: "acc2", device_id: "dev2" }, { account_id: "acc2", device_id: "dev3" }],
+                getStatus: () => ({ state: "playing", current_song: { id: 6, title: "Group Track" } }),
+                prepareForNewPlayback: () => { groupPrepared++; },
+              };
+              let loaded = { "acc:dev": singleManager, "acc2:dev2": groupManager };
+              const managers = {
+                get: (a, d) => loaded[a + ":" + d] || null,
+                resolveTargetSync: (a, d) => ({ targets: d === "dev" ? [{ account_id: a, device_id: d }] : [{}, {}] }),
+              };
+              const config = {
+                getAccounts: async () => accounts,
+                getDevices: async (a) => accounts.find(x => x.id === a)?.devices || [],
+                updateDevice: async (a, d, patch) => updated.push([a, d, patch]),
+              };
+              let deviceSyncs = 0;
+              const service = {
+                getClient: (a) => a === "acc" ? {} : null,
+                getDevices: async () => { deviceSyncs++; accounts[0].devices[0].hub_renderer_mac = "aabbccddeeff"; return accounts[0].devices; },
+              };
+              assert.equal((await hubCloudActiveForMac(managers, config, service, "112233445566")).active, false);
+              await hubReleaseToDlna(managers, config, service, "112233445566", cached, inflight, rawInflight);
+              assert.equal(groupPrepared, 0);
+              const activeBefore = await hubCloudActiveForMac(managers, config, service, "AA:BB:CC:DD:EE:FF");
+              assert.equal(deviceSyncs, 1);
+              assert.equal(activeBefore.active, true);
+              assert.equal(activeBefore.songTitle, "Cloud Track");
+
+              inflight.set("acc:dev", Promise.resolve());
+              rawInflight.set("acc:dev", Promise.resolve());
+              await hubReleaseToDlna(managers, config, service, "aabbccddeeff", cached, inflight, rawInflight);
+              assert.equal(prepared, 1);
+              assert.equal(persisted, 1);
+              assert.equal(singleManager.playbackEpoch, 4);
+              assert.equal(singleManager.hubSeekYielded, true);
+              assert.equal(cached.has("acc:dev"), false);
+              assert.equal(inflight.has("acc:dev"), false);
+              assert.equal(rawInflight.has("acc:dev"), false);
+              assert.equal((await hubCloudActiveForMac(managers, config, service, "aabbccddeeff")).active, false);
+
+              // Unloaded manager still clears persisted resume anchor on disk.
+              loaded = {};
+              await hubReleaseToDlna(managers, config, service, "aabbccddeeff", cached, inflight, rawInflight);
+              assert.equal(updated.length, 1);
+              assert.equal(updated[0][2].resume_state, "");
+            }
+            run().catch(err => { console.error(err); process.exit(1); });
+            """,
+        ])
+        subprocess.run([_find_node(), "-e", script], check=True)

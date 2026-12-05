@@ -22,9 +22,9 @@ async function hubReadPlayerStatus(managers, service, account, device, cached, i
     void hubObservePausedSeek(manager, pendingSeek).catch(() => {});
     return hubPausedStatus(manager, pendingSeek, cached.get(key)?.volume);
   }
-  if (manager.hubSeekYielded && status.state === "idle") {
-    return { ...status, current_song: undefined, duration: 0, position: 0, measurement: null,
-      positionEstimated: false, volume: cached.get(key)?.volume ?? -1 };
+  if (status.state === "idle") {
+    hubStatusContexts.delete(key);
+    return hubYieldedStatus(manager, cached.get(key)?.volume);
   }
   const started = manager.streamStartedAtMs;
   const previous = hubStatusContexts.get(key);
@@ -51,6 +51,10 @@ async function hubReadPlayerStatus(managers, service, account, device, cached, i
   }
   const result = await read(managers, service, account, device);
   const sample = cached.get(key);
+  if (manager.state === "idle") {
+    hubStatusContexts.delete(key);
+    return hubYieldedStatus(manager, sample?.volume);
+  }
   pendingSeek = hubPendingSeek(manager);
   if (pendingSeek) return hubPausedStatus(manager, pendingSeek, sample?.volume);
   const active = manager.getCurrentSong();

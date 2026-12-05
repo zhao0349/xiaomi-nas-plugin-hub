@@ -1,23 +1,33 @@
 import { useEffect, useRef, useState } from 'react';
-import { post, read } from './client';
-import type { Playback } from './TransportControls';
+import { post, read, TakeoverRequiredError } from './client';
+import type { OtherPlayback, Playback } from './TransportControls';
 import { commandClock, confirmationMs, reportedClock, type PlaybackClock } from './playbackClock';
 
 export interface PlayerCommand { name: string; body: Record<string, unknown> }
+export interface TakeoverPrompt { command: PlayerCommand; otherPlayback: OtherPlayback }
 interface PlayerView {
   path: string | null;
   data: Playback | null;
   clock: PlaybackClock | null;
   pending: PlayerCommand | null;
   confirmationUntil: number;
+  takeoverPrompt: TakeoverPrompt | null;
   readError: string;
   commandError: string;
 }
-const empty = (path: string | null): PlayerView => ({ path, data: null, clock: null, pending: null, confirmationUntil: 0, readError: '', commandError: '' });
+const empty = (path: string | null): PlayerView => ({
+  path, data: null, clock: null, pending: null, confirmationUntil: 0, takeoverPrompt: null, readError: '', commandError: '',
+});
 
 export function usePlayback(path: string | null, revision: number) {
   const [view, setView] = useState<PlayerView>(() => empty(path));
-  const controls = useRef<{ path: string; refresh: () => void; send: (command: PlayerCommand) => Promise<boolean> } | null>(null);
+  const controls = useRef<{
+    path: string;
+    refresh: () => void;
+    send: (command: PlayerCommand) => Promise<boolean>;
+    dismissTakeover: () => void;
+    confirmTakeover: () => Promise<boolean>;
+  } | null>(null);
   const previousRevision = useRef(revision);
 
   useEffect(() => {
@@ -28,6 +38,7 @@ export function usePlayback(path: string | null, revision: number) {
     let sending = false;
     let closed = false;
     let clock: PlaybackClock | null = null;
+    let currentPrompt: TakeoverPrompt | null = null;
 
     function update(fields: Partial<PlayerView>) {
       if (!closed) setView(prev => ({ ...(prev.path === path ? prev : empty(path)), ...fields }));
@@ -63,11 +74,12 @@ export function usePlayback(path: string | null, revision: number) {
     async function send(intent: PlayerCommand) {
       if (sending || closed) return false;
       sending = true;
+      currentPrompt = null;
       window.clearTimeout(timer);
       request?.abort();
       const previousClock = clock;
       clock = commandClock(clock, intent, performance.now());
-      update({ pending: intent, clock, commandError: '' });
+      update({ pending: intent, clock, commandError: '', takeoverPrompt: null });
       try {
         const result = await post<{ seekPending?: boolean; position?: number }>(
           path!.split('?')[0] + '/' + intent.name, intent.body);
@@ -89,7 +101,12 @@ export function usePlayback(path: string | null, revision: number) {
         return !closed;
       } catch (error) {
         clock = previousClock;
-        update({ clock, commandError: error instanceof Error ? error.message : '音箱操作失败。' });
+        if (error instanceof TakeoverRequiredError) {
+          currentPrompt = { command: intent, otherPlayback: error.otherPlayback };
+          update({ clock, takeoverPrompt: currentPrompt, commandError: '' });
+        } else {
+          update({ clock, commandError: error instanceof Error ? error.message : '音箱操作失败。' });
+        }
         return false;
       } finally {
         sending = false;
@@ -97,11 +114,24 @@ export function usePlayback(path: string | null, revision: number) {
         schedule();
       }
     }
-    controls.current = { path, send, refresh };
+    function dismissTakeover() {
+      if (!closed && !sending) {
+        currentPrompt = null;
+        update({ takeoverPrompt: null });
+      }
+    }
+    function confirmTakeover() {
+      if (!currentPrompt || sending || closed) return Promise.resolve(false);
+      const command = currentPrompt.command;
+      currentPrompt = null;
+      return send({ name: command.name, body: { ...command.body, confirmTakeover: true } });
+    }
+    controls.current = { path, send, refresh, dismissTakeover, confirmTakeover };
     refresh();
     document.addEventListener('visibilitychange', refresh);
     return () => {
       closed = true;
+      currentPrompt = null;
       controls.current = null;
       window.clearTimeout(timer);
       request?.abort();
@@ -114,8 +144,19 @@ export function usePlayback(path: string | null, revision: number) {
     previousRevision.current = revision;
   }, [revision]);
 
-  return { ...(view.path === path ? view : empty(path)), send: (name: string, body: Record<string, unknown>) => {
-    const active = controls.current;
-    return active && active.path === path ? active.send({ name, body }) : Promise.resolve(false);
-  } };
+  return {
+    ...(view.path === path ? view : empty(path)),
+    send: (name: string, body: Record<string, unknown>) => {
+      const active = controls.current;
+      return active && active.path === path ? active.send({ name, body }) : Promise.resolve(false);
+    },
+    dismissTakeover: () => {
+      const active = controls.current;
+      if (active && active.path === path) active.dismissTakeover();
+    },
+    confirmTakeover: () => {
+      const active = controls.current;
+      return active && active.path === path ? active.confirmTakeover() : Promise.resolve(false);
+    },
+  };
 }

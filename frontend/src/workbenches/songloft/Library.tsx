@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { LibraryManager, type Playlists } from './LibraryManager';
-import { TransportControls, type PlayMode } from './TransportControls';
+import { TransportControls, type OtherPlayback, type PlayMode } from './TransportControls';
 import { readCover, useRead } from './client';
 import { usePlayback } from './usePlayback';
 
@@ -9,6 +10,8 @@ interface Device { id: string; accountId?: string; name: string }
 
 const deviceKey = (device: Device) => device.accountId ? JSON.stringify([device.accountId, device.id]) : device.id;
 const playbackLabels: Record<string, string> = { playing: '正在播放', paused: '已暂停', stopped: '已停止', idle: '待播放', buffering: '正在缓冲' };
+const otherModeSummary = (other: OtherPlayback) =>
+  `该音箱当前正通过${other.mode === 'cloud' ? '小米云' : ' DLNA '}播放${other.songTitle ? `《${other.songTitle}》` : ''}`;
 
 function AlbumCover({ songId }: { songId?: number }) {
   const [src, setSrc] = useState('');
@@ -28,8 +31,9 @@ function AlbumCover({ songId }: { songId?: number }) {
     : <div className="sl-artwork sl-disc" aria-hidden="true"><span /></div>;
 }
 
-export function SongloftLibrary({ local, visible, revision, deviceRevision, openSettings, refresh }: {
-  local: boolean; visible: boolean; revision: number; deviceRevision: number; openSettings: () => void; refresh: () => void;
+export function SongloftLibrary({ local, visible, revision, deviceRevision, openSettings, refresh, switchMode }: {
+  local: boolean; visible: boolean; revision: number; deviceRevision: number;
+  openSettings: () => void; refresh: () => void; switchMode: (mode: 'cloud' | 'local') => void;
 }) {
   const prefix = local ? 'local/' : '';
   const output = local ? 'local' : 'cloud';
@@ -52,6 +56,19 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, open
   const current = usePlayback(target ? prefix + 'player?' + new URLSearchParams(target) : null, revision);
   const busy = Boolean(current.pending);
   const playing = current.data;
+  const other = playing?.otherPlayback;
+  const openOtherMode = (targetOther: OtherPlayback) => {
+    const nextKey = targetOther.mode === 'cloud' && targetOther.accountId && targetOther.deviceId
+      ? JSON.stringify([targetOther.accountId, targetOther.deviceId])
+      : targetOther.mode === 'local' && targetOther.deviceId ? targetOther.deviceId : '';
+    if (nextKey) {
+      setSpeakers(prev => ({ ...prev, [targetOther.mode]: nextKey }));
+      try {
+        localStorage.setItem(targetOther.mode === 'local' ? 'xmhub-songloft-local-speaker' : 'xmhub-songloft-speaker', nextKey);
+      } catch { /* Storage is optional. */ }
+    }
+    switchMode(targetOther.mode);
+  };
   const active = playing?.state === 'playing' || playing?.state === 'paused';
   const awaitingConfirmation = performance.now() < current.confirmationUntil;
   const mode = (active ? playing?.mode : null) || choices[output];
@@ -97,10 +114,29 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, open
             start={() => { if (selectedList?.count) play(selectedList.id); }} control={control} />
         </div>
       </div>}
+      {other && playing?.state !== 'playing' && <div className="sl-other-mode-hint" role="status">
+        <span>{otherModeSummary(other)}</span>
+        <button type="button" className="hg-btn hg-btn-sm" disabled={busy} onClick={() => openOtherMode(other)}>
+          {other.mode === 'cloud' ? '去小米云查看' : '去 DLNA 查看'}
+        </button>
+      </div>}
       {(current.commandError || current.readError || playing?.error) && <p role="alert" className="hg-modal-danger-box">{current.commandError || current.readError || playing?.error}</p>}
     </section>
     <LibraryManager revision={revision} onChanged={refresh} current={selectedList} data={lists.data} error={lists.error}
       onSelectPlaylist={setPlaylistId} onPlay={play} canPlay={Boolean(device) && !busy}
       starting={current.pending?.name === 'play' ? current.pending.body : undefined} />
+    {current.takeoverPrompt && (() => {
+      const promptOther = current.takeoverPrompt.otherPlayback;
+      return <HyperGlassModal isOpen modalId="sl-takeover-confirm" title="切换播放方式"
+        closeDisabled={busy} onClose={current.dismissTakeover}
+        footer={<>
+          <button type="button" className="hg-btn" disabled={busy} onClick={current.dismissTakeover}>取消</button>
+          <button type="button" className="hg-btn hg-btn-primary" disabled={busy} onClick={() => { void current.confirmTakeover(); }}>
+            {busy ? '正在切换…' : '切换并接管'}
+          </button>
+        </>}>
+        <p>{otherModeSummary(promptOther)}。继续操作将切换为{local ? ' DLNA 播放' : '小米云播放'}并退出原有播放队列。</p>
+      </HyperGlassModal>;
+    })()}
   </>;
 }

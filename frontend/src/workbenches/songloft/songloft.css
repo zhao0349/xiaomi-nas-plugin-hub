@@ -89,3 +89,6 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: s
 .sl-workbench .sl-form[hidden] { display: none; }
 .sl-music-pages { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .sl-music-pages[hidden] { display: none; }
+.sl-other-mode-hint { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--border-hairline); font-size: 13px; color: var(--text-secondary); }
+.sl-other-mode-hint span { min-width: 0; overflow-wrap: anywhere; flex: 1 1 180px; }
+.sl-other-mode-hint .hg-btn { flex-shrink: 0; }
