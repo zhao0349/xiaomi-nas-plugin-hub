@@ -36,6 +36,8 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 - **依赖声明**：根据二进制内 Go 1.26.5 构建信息梳理了 244 个模块的版本、下载地址、校验和与许可全文，及嵌入式 `rclone-web v1.1.11` 与标准库声明，完整存放在 [`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)。日后升级 `rclone` 版本时必须用新文件的 `go version -m` 重新核对更新。
 - **LGPLv3 / MPL-2.0 静态链接说明**：`rclone` 本体使用 MIT 许可，官方二进制静态链接了 LGPLv3 的 `cloudsoda/sddl` 和 MPL-2.0 组件。随包清单列出与二进制相符的模块版本、源码入口和重新链接步骤。对外提供二进制时，在同一下载页给出对应源码与重链接材料的免费获取入口，并在分发期间维持可用；上游地址失效时由发布方提供镜像。[随包说明](../adapters/webdav/licenses/RCLONE-NOTICE.txt)
 
+远程访问随包提供 frp 官方 Linux ARM64 发行包中的 `frpc v0.67.0`。构建器校验压缩包和客户端的 SHA-256，仅将客户端写入插件。frp 使用 Apache-2.0 许可，链接模块的版本、版权和许可见[随包声明](../adapters/webdav/licenses/FRPC-NOTICES.txt)。[上游发行包](https://github.com/fatedier/frp/releases/tag/v0.67.0)
+
 ## 3. 摄像头录像引擎 MiBee NVR
 
 Hub 和插件工作台的前端资源目录含 `react.LICENSE.txt`，列出实际打包的 React、React DOM 和 Scheduler 版本与许可。录像工作台另附 hls.js、mpegts.js 及内嵌组件的来源和许可。[播放器声明](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt) · [前端依赖锁](../package-lock.json)

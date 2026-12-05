@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -80,6 +81,29 @@ def _stage_rclone(spec: dict[str, str], runtime: Path, binary: Path | None) -> N
         )
 
 
+def _stage_frpc(spec: dict[str, str], runtime: Path) -> None:
+    version = spec["version"]
+    name = f"frp_{version}_linux_arm64"
+    url = f"https://github.com/fatedier/frp/releases/download/v{version}/{name}.tar.gz"
+    destination = runtime / spec["path"]
+    with tempfile.TemporaryDirectory(prefix="hub-frpc-") as tmp:
+        cached = os.environ.get("WEBDAV_FRP_ARCHIVE")
+        archive = Path(cached) if cached else Path(tmp) / "frp.tar.gz"
+        if not cached:
+            request = urllib.request.Request(url, headers={"User-Agent": "Xiaomi-NAS-Plugin-Hub/catalog-builder"})
+            with urllib.request.urlopen(request, timeout=120) as source, archive.open("wb") as target:
+                shutil.copyfileobj(source, target)
+        if sha256_digest(archive) != spec["archiveSha256"]:
+            raise RuntimeError("frp archive SHA-256 mismatch")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "r:gz") as tar:
+            with tar.extractfile(f"{name}/frpc") as source, destination.open("wb") as target:
+                shutil.copyfileobj(source, target)
+        if sha256_digest(destination) != spec["sha256"]:
+            raise RuntimeError("frpc binary SHA-256 mismatch")
+        destination.chmod(0o755)
+
+
 def _stage_mibee_nvr(spec: dict[str, Any], runtime: Path, binary: Path | None) -> None:
     destination = runtime / spec["path"]
     profile = spec["sourceBuild"]
@@ -144,6 +168,8 @@ def build_plugin_bundle(
             _copy_entry(REPO_ROOT / filename, stage / "runtime" / "licenses" / "project" / filename)
         if "rcloneBinary" in spec and (rclone_bin is not None or not allow_missing_rclone):
             _stage_rclone(spec["rcloneBinary"], stage / "runtime", rclone_bin)
+        if "frpcBinary" in spec and not allow_missing_rclone:
+            _stage_frpc(spec["frpcBinary"], stage / "runtime")
         if "mibeeNvrBinary" in spec:
             _stage_mibee_sources(spec["mibeeNvrBinary"]["sourceBuild"], stage)
             if mibee_nvr_bin is not None or not allow_missing_mibee_nvr:
@@ -458,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     rclone_options.add_argument(
         "--allow-missing-rclone",
         action="store_true",
-        help="Omit the WebDAV rclone binary for offline contract testing only",
+        help="Omit WebDAV runtime binaries for offline contract testing only",
     )
     nvr_options = parser.add_mutually_exclusive_group()
     nvr_options.add_argument("--mibee-nvr-bin", type=Path, help="Use the local hash-pinned patched Linux ARM64 MiBee NVR build")

@@ -4,7 +4,7 @@ import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
 mountStandaloneWorkbench(
   {
     pluginId: 'webdav',
-    label: 'WebDAV 同步',
+    label: 'WebDAV 文件桥',
     icon: 'webdav-lock',
     port: 18120,
   },
