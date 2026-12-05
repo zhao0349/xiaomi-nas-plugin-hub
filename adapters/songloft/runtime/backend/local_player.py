@@ -25,6 +25,7 @@ class LocalPlayer:
         self.uri = ""
         self.observed = False
         self.pause_requested = False
+        self.resume_position = None
         self.position = 0
         self.duration = 0
         self.since = 0
@@ -33,10 +34,12 @@ class LocalPlayer:
         with self.lock:
             song = self.tracks[self.index] if self.tracks else None
             return {"state": self.state, "playlistName": self.playlist, "playlistId": self.playlist_id,
-                    "mode": self.mode, "position": int(self.position), "duration": self.duration, "error": self.error,
+                    "mode": self.mode, "position": self.resume_position if self.resume_position is not None else int(self.position),
+                    "seekPending": self.resume_position is not None, "duration": self.duration, "error": self.error,
                     "song": {k: song[k] for k in ("id", "title", "artist")} if song else None}
 
     def _start_track(self):
+        self.resume_position = None
         song = self.tracks[self.index]
         self.uri = self.media_url(self.device, song)
         mime = song.get("media_mime") or mimetypes.guess_type(song["file_path"])[0] or "application/octet-stream"
@@ -51,8 +54,17 @@ class LocalPlayer:
         self.since = time.monotonic()
 
     def _fail(self, message):
+        self.resume_position = None
         self.state = "stopped"
         self.error = message
+
+    def _another_stream(self, status):
+        uri = status.get("uri") or ""
+        if not uri.startswith(("http://", "https://")):
+            return False
+        actual, expected = urlsplit(uri), urlsplit(self.uri)
+        return ((actual.netloc, actual.path) != (expected.netloc, expected.path)
+                or bool(actual.query and actual.query != expected.query))
 
     def play(self, playlist, tracks, index, *, playlist_id=None, mode=None):
         with self.lock:
@@ -79,16 +91,28 @@ class LocalPlayer:
                 self.since = time.monotonic()
             elif self.state == "paused":
                 status = self.device.state()
-                self.device.play()
-                if self.pause_requested and status["state"] == "STOPPED" and status["position"] > 0:
+                if self._another_stream(status):
+                    self._fail("音箱正在播放其他内容，请重新点歌")
+                    raise DlnaError(self.error)
+                if self.resume_position is not None:
+                    # Seek can start a paused L06A. Issue it only on explicit resume.
+                    target = self.resume_position
+                    self.device.seek(target)
+                    self.device.play()
+                    self.position = target
+                    self.resume_position = None
+                elif self.pause_requested and status["state"] == "STOPPED" and status["position"] > 0:
                     # L06A reports PLAYING after Play, but the stream remains at
                     # the paused offset until an explicit REL_TIME seek resumes it.
                     try:
+                        self.device.play()
                         self.device.seek(status["position"])
                     except DlnaError:
                         self.device.pause()
                         raise
                     self.position = status["position"]
+                else:
+                    self.device.play()
                 self.since = time.monotonic()
                 self.observed = False
                 self.state = "playing"
@@ -106,28 +130,10 @@ class LocalPlayer:
             if self.state not in ("playing", "paused") or not self.duration:
                 raise DlnaError("当前歌曲无法调整进度")
             position = min(position, max(0, int(self.duration) - 3))
-            self.device.seek(position)
             if self.state == "paused":
-                # A standard renderer stays paused. L06A asynchronously starts
-                # playing the new position, even after a successful Pause reply.
-                stable, last_pause = 0, -6
-                for attempt in range(16):
-                    status = self.device.state()
-                    close = abs(status["position"] - position) <= 3
-                    if close and status["state"] in ("PAUSED_PLAYBACK", "STOPPED"):
-                        stable += 1
-                        if stable >= 3:
-                            break
-                    else:
-                        stable = 0
-                    if close and status["state"] == "PLAYING" and attempt - last_pause >= 6:
-                        self.device.pause()
-                        last_pause = attempt
-                    time.sleep(0.2)
-                else:
-                    if status["state"] == "PLAYING":
-                        self.device.pause()
-                    raise DlnaError("音箱未确认在指定位置暂停，请刷新播放状态")
+                self.resume_position = position
+                return position
+            self.device.seek(position)
             self.position = position
             self.since = time.monotonic()
             self.observed = False
@@ -153,6 +159,7 @@ class LocalPlayer:
             if stop_if_last:
                 self.device.stop()
             self.state = "stopped"
+            self.resume_position = None
             return
         self.index = index
         try:
@@ -171,17 +178,16 @@ class LocalPlayer:
         status = self.device.state()
         reported = status["state"]
         # A different controller took over the renderer. Leave its playback alone.
-        current_uri = status.get("uri") or ""
-        if current_uri.startswith(("http://", "https://")):
-            actual, expected = urlsplit(current_uri), urlsplit(self.uri)
-            if ((actual.netloc, actual.path) != (expected.netloc, expected.path)
-                    or (actual.query and actual.query != expected.query)):
-                self.state = "stopped"
-                return
+        if self._another_stream(status):
+            self.state = "stopped"
+            self.resume_position = None
+            return
         now = time.monotonic()
         if reported in ("PLAYING", "PAUSED_PLAYBACK"):
             if self.pause_requested and reported == "PLAYING" and now - self.since < 2:
                 return
+            if reported == "PLAYING":
+                self.resume_position = None
             position = status.get("position", 0)
             duration = status.get("duration") or self.tracks[self.index]["duration"]
             self.duration = duration
@@ -220,6 +226,7 @@ class LocalPlayer:
                 self._fail("音箱未报告播放成功，请检查它是否支持该音频格式")
             else:
                 self.state = "stopped"
+                self.resume_position = None
 
     def _monitor(self):
         failures = 0
@@ -241,6 +248,7 @@ class LocalPlayer:
 
     def close(self):
         with self.lock:
+            self.resume_position = None
             self.state = "stopped"
             self.tracks = []
             self.playlist = ""

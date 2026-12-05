@@ -28,20 +28,25 @@ function AlbumCover({ songId }: { songId?: number }) {
     : <div className="sl-artwork sl-disc" aria-hidden="true"><span /></div>;
 }
 
-export function SongloftLibrary({ local, revision, openSettings, refresh }: { local: boolean; revision: number; openSettings: () => void; refresh: () => void }) {
+export function SongloftLibrary({ local, visible, revision, deviceRevision, openSettings, refresh }: {
+  local: boolean; visible: boolean; revision: number; deviceRevision: number; openSettings: () => void; refresh: () => void;
+}) {
   const prefix = local ? 'local/' : '';
+  const output = local ? 'local' : 'cloud';
   const savedSpeaker = local ? 'xmhub-songloft-local-speaker' : 'xmhub-songloft-speaker';
-  const [selectedDevice, setSelectedDevice] = useState(() => {
-    try { return window.localStorage.getItem(savedSpeaker) || ''; } catch { return ''; }
+  const [speakers, setSpeakers] = useState(() => {
+    try { return { cloud: localStorage.getItem('xmhub-songloft-speaker'), local: localStorage.getItem('xmhub-songloft-local-speaker') }; }
+    catch { return { cloud: '', local: '' }; }
   });
   const [playlistId, setPlaylistId] = useState<number | null>(null);
-  const [choice, setChoice] = useState<PlayMode>('order');
+  const [choices, setChoices] = useState<{ cloud: PlayMode; local: PlayMode }>({ cloud: 'order', local: 'order' });
+  const setChoice = (choice: PlayMode) => setChoices(previous => ({ ...previous, [output]: choice }));
   const [discoveries, setDiscoveries] = useState(0);
-  const devices = useRead<{ devices: Device[] }>(prefix + 'devices' + (local && discoveries ? '?refresh=1' : ''), local ? discoveries : revision);
+  const devices = useRead<{ devices: Device[] }>(visible ? prefix + 'devices' + (local && discoveries ? '?refresh=1' : '') : null, deviceRevision + (local ? discoveries : 0));
   const lists = useRead<Playlists>('library/playlists', revision);
   const selectedList = lists.data?.playlists.find(list => list.id === playlistId) || lists.data?.playlists.find(list => list.isLibrary);
   const available = devices.data?.devices || [];
-  const device = available.find(d => deviceKey(d) === selectedDevice) || available[0];
+  const device = available.find(d => deviceKey(d) === speakers[output]) || available[0];
   const target: Record<string, string> | undefined = device && { deviceId: device.id };
   if (target && device.accountId) target.accountId = device.accountId;
   const current = usePlayback(target ? prefix + 'player?' + new URLSearchParams(target) : null, revision);
@@ -49,7 +54,7 @@ export function SongloftLibrary({ local, revision, openSettings, refresh }: { lo
   const playing = current.data;
   const active = playing?.state === 'playing' || playing?.state === 'paused';
   const awaitingConfirmation = performance.now() < current.confirmationUntil;
-  const mode = (active ? playing?.mode : null) || choice;
+  const mode = (active ? playing?.mode : null) || choices[output];
   const control = async (command: string, body: Record<string, unknown> = {}) => {
     if (!target) return false;
     if (command === 'mode' && !active) { setChoice(body.mode as PlayMode); return true; }
@@ -64,14 +69,14 @@ export function SongloftLibrary({ local, revision, openSettings, refresh }: { lo
   };
   const statusLabel = current.pending ? pendingLabels[current.pending.name]
     : current.readError ? '音箱状态待刷新'
-    : active && playing?.positionConfirmed === false && (awaitingConfirmation || !playing.positionEstimated) ? '等待音箱确认'
+    : active && !playing?.seekPending && playing?.positionConfirmed === false && (awaitingConfirmation || !playing.positionEstimated) ? '等待音箱确认'
     : playbackLabels[playing?.state || ''] || '正在读取状态…';
   return <>
     <section className="sl-card sl-player">
       <div className="sl-output"><div className="sl-output-selector">
         {available.length > 0 && <AdaptivePicker variant="dual-line" label="播放到" sheetTitle={local ? '选择 DLNA 音箱' : '选择小爱音箱'}
           value={deviceKey(device)} disabled={busy} options={available.map(d => ({ value: deviceKey(d), label: d.name }))}
-          onChange={value => { setSelectedDevice(value); try { localStorage.setItem(savedSpeaker, value); } catch { /* Storage is optional. */ } }} />}
+          onChange={value => { setSpeakers(prev => ({ ...prev, [output]: value })); try { localStorage.setItem(savedSpeaker, value); } catch { /* Storage is optional. */ } }} />}
       </div>
       {local && <button className="hg-btn hg-btn-sm" disabled={!devices.data && !devices.error} onClick={() => setDiscoveries(n => n + 1)}>重新查找音箱</button>}</div>
       {devices.error && <p role="alert" className="hg-modal-danger-box">{devices.error}</p>}

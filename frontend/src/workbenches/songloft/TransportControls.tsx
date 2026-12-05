@@ -10,6 +10,7 @@ export interface Playback {
   positionEstimated?: boolean;
   positionSampleAgeMs?: number | null;
   seekTransport?: string;
+  seekPending?: boolean;
   duration: number;
   mode: PlayMode;
   song: { id: number; title: string; artist: string } | null;
@@ -102,6 +103,8 @@ function Progress({ playback, disabled, readFailed, awaitingConfirmation, local,
   const [requested, setRequested] = useState<number | null>(null);
   const pointer = useRef(false);
   const seekInFlight = useRef(false);
+  const nextSeek = useRef<number | null>(null);
+  useEffect(() => () => { nextSeek.current = null; }, []);
   const confirmed = playback?.positionConfirmed !== false;
   const lastMeasurement = useRef<{ seconds: number; at: number } | null>(null);
   useLayoutEffect(() => {
@@ -113,28 +116,34 @@ function Progress({ playback, disabled, readFailed, awaitingConfirmation, local,
   const last = lastMeasurement.current;
   const recentMeasurement = last && performance.now() - last.at < 10000;
   const estimate = !confirmed && playback?.positionEstimated && !awaitingConfirmation && (!recentMeasurement || requested !== null);
-  const waiting = requested !== null && awaitingConfirmation && (!confirmed || readFailed);
+  const saved = playback?.state === 'paused' && playback.seekPending;
+  const waiting = !saved && requested !== null && awaitingConfirmation && (!confirmed || readFailed);
   useEffect(() => {
     if (!waiting && requested !== null) setRequested(null);
   }, [waiting, requested]);
   const stale = readFailed || (playback?.positionSampleAgeMs ?? 0) > 10000;
-  const position = confirmed ? (stale ? playback?.position || 0 : smoothPosition) : estimate ? playback.position : last?.seconds || 0;
+  const position = saved ? playback.position : confirmed ? (stale ? playback?.position || 0 : smoothPosition) : estimate ? playback.position : last?.seconds || 0;
   const positionShown = Math.min(duration, draft ?? (waiting ? requested : position));
   const label = draft !== null ? timeLabel(positionShown) : waiting ? timeLabel(positionShown) + ' · 待确认'
-    : !playback ? '—:—' : estimate ? timeLabel(positionShown) + ' · 估算'
+    : saved ? timeLabel(positionShown) + ' · 续播位置' : !playback ? '–:–' : estimate ? timeLabel(positionShown) + ' · 估算'
     : !confirmed && !last ? '等待音箱进度' : !confirmed || stale ? '上次上报 ' + timeLabel(positionShown) : timeLabel(positionShown);
   const commit = async (value: number) => {
-    if (disabled || !duration || seekInFlight.current) return;
-    const next = Math.max(0, Math.min(duration - 1, value));
-    const started = performance.now();
+    if (disabled || !duration) return;
+    nextSeek.current = Math.max(0, Math.min(duration - 1, value));
+    setDraft(nextSeek.current);
+    if (seekInFlight.current) return;
     seekInFlight.current = true;
-    setDraft(next);
     try {
-      const accepted = await seek(next);
-      if (accepted && lastMeasurement.current && lastMeasurement.current.at < started) lastMeasurement.current = null;
-      setRequested(accepted ? next : null);
+      while (nextSeek.current !== null) {
+        const next = nextSeek.current;
+        nextSeek.current = null;
+        const started = performance.now();
+        const accepted = await seek(next);
+        if (accepted && lastMeasurement.current && lastMeasurement.current.at < started) lastMeasurement.current = null;
+        setRequested(accepted ? next : null);
+      }
     }
-    finally { seekInFlight.current = false; setDraft(null); }
+    finally { seekInFlight.current = false; if (!pointer.current) setDraft(null); }
   };
   return <div className="sl-timeline">
     <input type="range" min="0" max={duration || 1} value={Math.floor(positionShown)} step="1"
@@ -158,7 +167,7 @@ export function TransportControls({ playback, mode, pending, readFailed, awaitin
   const busy = Boolean(pending);
   const visibleMode = pending?.name === 'mode' ? pending.body.mode as PlayMode : mode;
   return <div className="sl-transport">
-    <Progress key={playback?.song?.id || 0} playback={playback} disabled={busy || !active} readFailed={readFailed}
+    <Progress key={playback?.song?.id || 0} playback={playback} disabled={!active || (busy && !(pending?.name === 'seek' && playback?.state === 'paused'))} readFailed={readFailed}
       awaitingConfirmation={awaitingConfirmation} local={local} seek={seconds => control('seek', {position: seconds})} />
     <div className="sl-buttons">
       <div className="sl-transport-group">

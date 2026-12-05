@@ -108,7 +108,7 @@ def _adapt_miot(spec: dict, original: Path, dest: Path):
         ('let S=w.play_song_detail;typeof S.position==',
          'let S=w.play_song_detail;hubSongId=hubReportedSongId(S);typeof S.position=='),
         ("let w=JSON.parse(x);if(typeof w.volume",
-         "let w=JSON.parse(x);if(a.hubStream?.native&&(!a.streamStartedAtMs||a.hubStream.songId!==n.current_song?.id||"
+         "let w=JSON.parse(x);if(hubPendingSeek(a))return;if(a.hubStream?.native&&(!a.streamStartedAtMs||a.hubStream.songId!==n.current_song?.id||"
          "!hubNativePositionMatches(a.hubStream,w.play_song_detail?.audio_id,w.play_song_detail?.position/1000)))return;"
          "if(typeof w.volume"),
         ("positionFromDevice:f>=0,streamDuration:p}", "positionFromDevice:f>=0,streamDuration:p,hubSongId}"),
@@ -139,16 +139,37 @@ def _adapt_miot(spec: dict, original: Path, dest: Path):
         ('let g=Math.min(Math.floor(l),Math.max(0,d.duration-3)),h=c.getStatus().state==="paused";if(!await c.replayCurrent(g))',
          'let hubGoal=Math.min(Math.floor(l),Math.max(0,Math.ceil(d.duration)-1)),'
          'g=Math.min(Math.floor(l),Math.max(0,Math.ceil(d.duration-3)-1)),h=c.getStatus().state==="paused";'
+         'if(h){let previous=hubPendingSeek(c);c.stopCheckTimer();hubRememberPausedSeek(c,hubGoal,previous);B(r,u,{state:"paused",position:hubGoal});'
+         'await c.persistState();return m({success:true,seekPending:true,position:hubGoal,data:{state:"paused",position:hubGoal}})}'
          'if(!await c.replayCurrent(g,undefined,hubGoal))'),
         ('error:"failed to seek current song"});h&&await c.pause();', 'error:"failed to seek current song"});'
-         'if(c.hubStream?.native)g=c.hubStream.offset/1000;h&&await c.pause();'),
+         'if(c.hubStream?.native)g=c.hubStream.offset/1000;'),
         ("{enabled:!!l.touchscreen_lyrics_enabled,metadata:n},r);return r()?{reserve:",
          "{enabled:!!l.touchscreen_lyrics_enabled,metadata:n},r);"
          "d=hubL06APlayback(o,t,i,u,l,n?.hubStream,r,wf,d);return r()?{reserve:"),
         ('async playByMusicURL(e,t,i=!1,n,s="play-music",o){', 'async playByMusicURL(e,t,i=!1,n,s="play-music",o,hubStream){'),
         ('name:"xiaowei"}},stream:{url:t}}],list_params:', 'name:"xiaowei"}},stream:hubStream||{url:t}}],list_params:'),
     )
-    for original_hook, replacement in (*status_hooks, *transport_hooks):
+    pause_hooks = (
+        ('if(this.hardStopped)return songloft.log.info(`[PlaylistManager] Resume after hard stop',
+         'let hubPending=hubPendingSeek(this);if(hubPending)return hubResumePausedSeek(this,hubPending,e);'
+         'if(this.hardStopped)return songloft.log.info(`[PlaylistManager] Resume after hard stop'),
+        ('this.stopCheckTimer(e?.isCurrent),this.resetStreamEvidence(),this.confirmedTailStream=null',
+         'this.stopCheckTimer(e?.isCurrent);this.hubSeekYielded=false;if(e?.hubResumePending&&e.hubResumePending===this.hubPausedSeek)'
+         'this.hubPausedSeek.generation=this.getPlaybackRevision();else this.hubPausedSeek=null;'
+         'this.resetStreamEvidence(),this.confirmedTailStream=null'),
+        ('current_song:l.getCurrentSong()}});let d=await i.getConfig();',
+         'current_song:l.getCurrentSong()}});if(hubPendingSeek(l)||l.hubSeekYielded)return m({success:false,error:"failed to resume at requested position"});'
+         'let d=await i.getConfig();'),
+        ('resume_seek_offset_sec:this.streamSeekOffsetSec}}async persistState',
+         'resume_seek_offset_sec:this.streamSeekOffsetSec,hub_resume_seek_pending:!!hubPendingSeek(this)}}async persistState'),
+        ('seekOffsetSec:s.resume_seek_offset_sec||0}}}catch', 'seekOffsetSec:s.resume_seek_offset_sec||0,'
+         'hubSeekPending:s.hub_resume_seek_pending===true}}}catch'),
+        ('this.state="paused",this.pausedPositionSec=e.positionSec,songloft.log.info(`[PlaylistManager] Restored paused state',
+         'this.state="paused",this.pausedPositionSec=e.positionSec,e.hubSeekPending&&hubRememberPausedSeek(this,e.positionSec),'
+         'songloft.log.info(`[PlaylistManager] Restored paused state'),
+    )
+    for original_hook, replacement in (*status_hooks, *transport_hooks, *pause_hooks):
         if script.count(original_hook) != 1:
             raise ValueError("Pinned MIoT player source does not match: " + original_hook)
         script = script.replace(original_hook, replacement)

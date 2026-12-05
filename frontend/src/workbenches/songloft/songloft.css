@@ -87,3 +87,5 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: s
 @keyframes sl-await-speaker { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .sl-icon-button[aria-busy="true"]::after { animation: none; } }
 .sl-workbench .sl-form[hidden] { display: none; }
+.sl-music-pages { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.sl-music-pages[hidden] { display: none; }
