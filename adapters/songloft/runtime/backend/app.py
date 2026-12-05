@@ -38,6 +38,12 @@ def create_application(api):
             method = environ["REQUEST_METHOD"]
             if method == "GET":
                 query = {k: v[0] for k, v in parse_qs(environ.get("QUERY_STRING", "")).items()}
+                if path == "/api/cover":
+                    mime, body = api.cover(query)
+                    start_response("200 OK", [("Content-Type", mime), ("Content-Length", str(len(body))),
+                                              ("X-Content-Type-Options", "nosniff"),
+                                              ("Cache-Control", "private, max-age=60")])
+                    return [body]
                 result = api.get(path, query)
             elif method == "POST":
                 result = api.post(path, read_body(environ))

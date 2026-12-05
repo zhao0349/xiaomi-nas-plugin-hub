@@ -86,10 +86,10 @@ class Songloft:
         self.settings_lock = threading.Lock()
         self.local = LocalMusic(self)
 
-    def _request(self, method, path, data, token):
+    def _request(self, method, path, data, token, image=False):
         if not self.engine.state()["running"]:
             raise ApiError("请先启动 Songloft 引擎", 503)
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "image/*" if image else "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
         body = None
@@ -102,6 +102,14 @@ class Songloft:
             resp = conn.getresponse()
             if resp.status >= 400:
                 raise ApiError(f"Songloft 请求失败（HTTP {resp.status}）", resp.status)
+            if image:
+                mime = resp.headers.get_content_type()
+                if mime not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
+                    raise ApiError("歌曲没有可显示的本地封面", 404)
+                cover = resp.read(4 * 1024 * 1024 + 1)
+                if len(cover) > 4 * 1024 * 1024:
+                    raise ApiError("歌曲封面超过缩略图大小限制", 413)
+                return mime, cover
             return json.load(resp)
         except (OSError, http.client.HTTPException, ValueError):
             raise ApiError("无法取得 Songloft 响应，请检查引擎状态后重试", 503) from None
@@ -117,14 +125,20 @@ class Songloft:
                 self.token = session["access_token"]
             return self.token
 
-    def call(self, path, *, method="GET", data=None):
+    def call(self, path, *, method="GET", data=None, image=False):
         token = self.token or self._login("")
         try:
-            return self._request(method, path, data, token)
+            return self._request(method, path, data, token, image)
         except ApiError as exc:
             if exc.status != 401:
                 raise
-        return self._request(method, path, data, self._login(token))
+        return self._request(method, path, data, self._login(token), image)
+
+    def cover(self, query):
+        song_id = number(query, "songId")
+        if not 0 < song_id <= 2**63 - 1:
+            raise ApiError("无效的歌曲 ID")
+        return self.call(f"/songs/{song_id}/cover?local_only=1&w=192", image=True)
 
     def miot(self, path, data=None):
         result = self.call("/jsplugin/miot" + path, method="POST" if data is not None else "GET", data=data)

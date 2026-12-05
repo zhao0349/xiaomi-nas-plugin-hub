@@ -1,4 +1,7 @@
-.sl-workbench { display: grid; gap: 16px; margin: 0 auto 36px; max-width: 840px; }
+/* Both the standalone document and the desktop workbench scroll inside this plugin. */
+html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: stable; }
+.sl-workbench { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; min-width: 0; gap: 16px; }
+.sl-loading { min-height: 180px; align-content: center; }
 .sl-toolbar, .sl-heading, .sl-row, .sl-login { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .sl-toolbar, .sl-heading { justify-content: space-between; }
 .sl-card { min-width: 0; display: grid; gap: 16px; padding: clamp(17px, 4vw, 28px); border-radius: 22px; background: var(--surface-glass-2); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-card); }
@@ -12,7 +15,8 @@
 .sl-player { background: linear-gradient(135deg, rgba(255, 156, 118, .10), transparent 50%), var(--surface-glass-2); }
 .sl-now { display: flex; align-items: center; gap: 16px; overflow-wrap: anywhere; }
 .sl-now h3 { font-size: clamp(19px, 4vw, 26px); }
-.sl-disc { flex: 0 0 60px; height: 60px; display: grid; place-items: center; border-radius: 50%; background: repeating-radial-gradient(circle, transparent 0 6px, #ffffff16 6px 7px), linear-gradient(145deg,#452c4b,#332635 36%,#735568 50%,#392b3c 75%); }
+.sl-artwork { width: 72px; height: 72px; flex: 0 0 72px; object-fit: cover; border-radius: 10px; }
+.sl-disc { display: grid; place-items: center; border-radius: 50%; background: repeating-radial-gradient(circle, transparent 0 6px, #ffffff16 6px 7px), linear-gradient(145deg,#452c4b,#332635 36%,#735568 50%,#392b3c 75%); }
 .sl-disc span { width: 19px; height: 19px; border-radius: 50%; background: radial-gradient(circle,#432d3f 0 2px,#ffc3a1 3px 100%); }
 .sl-badge { color: var(--text-secondary); background: var(--surface-recessed); border-radius: 20px; padding: 5px 10px; font-size: 13px; }
 .sl-tracks { margin: 0; padding: 0; list-style: none; }
