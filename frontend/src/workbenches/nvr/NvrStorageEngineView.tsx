@@ -239,6 +239,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 </label>
                 <HyperGlassNumberInput
                   id="nvr-retention-days"
+                  stepperLabel="保留天数"
                   min={1}
                   max={3650}
                   unit="天"
@@ -252,6 +253,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 </label>
                 <HyperGlassNumberInput
                   id="nvr-disk-threshold"
+                  stepperLabel="容量上限"
                   min={50}
                   max={99}
                   unit="%"
@@ -264,7 +266,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             <div className="hg-wb-grid-2">
               <div>
                 <label className="hg-field-label" htmlFor="nvr-segment-seconds">原片目标时长（30–600 秒）</label>
-                <HyperGlassNumberInput id="nvr-segment-seconds" min={30} max={600} step={1} unit="秒"
+                <HyperGlassNumberInput id="nvr-segment-seconds" stepperLabel="原片时长" min={30} max={600} step={1} unit="秒"
                   value={segmentSeconds} onChange={setSegmentSeconds} />
               </div>
               <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} demo={executionMode === 'demo'} ctx={runtimeCtx} />

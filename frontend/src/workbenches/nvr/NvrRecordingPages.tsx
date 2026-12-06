@@ -58,8 +58,8 @@ export function RecordingPages({ page, totalPages, total, pageSize, onPage, onSi
         <SegmentedControl role="radiogroup" ariaLabel="每页条数" options={pageSizes}
           value={String(pageSize)} onChange={size => onSize(Number(size))} /></div>
       <form onSubmit={e => { e.preventDefault(); const n = Number(jump); if (Number.isInteger(n) && n >= 1 && n <= last) onPage(n); }}>
-        <label>跳至 <HyperGlassNumberInput required min={1} max={last} stepper={false}
-          value={jump} onChange={setJump} /> 页</label> <button className="hg-btn hg-btn-sm" type="submit">跳转</button>
+        <span>跳至 <HyperGlassNumberInput aria-label="跳转页码" required min={1} max={last} stepper={false}
+          value={jump} onChange={setJump} /> 页</span> <button className="hg-btn hg-btn-sm" type="submit">跳转</button>
       </form></div>
   </nav>;
 }

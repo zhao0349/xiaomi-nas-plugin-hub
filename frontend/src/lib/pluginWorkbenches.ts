@@ -213,6 +213,12 @@ function clampNumber(value: number, { min, max }: NumberStepBounds): number {
   return next;
 }
 
+/** Decimal places of a finite number, including exponent forms such as `1e-7`. */
+function fractionDigits(value: number): number {
+  const [mantissa, exponent = '0'] = String(Math.abs(value)).split('e');
+  return Math.max(0, (mantissa.split('.')[1] ?? '').length - Number(exponent));
+}
+
 /** Applies one `- / +` press of HyperGlassNumberInput, keeping the result inside bounds and on the step's precision. */
 export function stepNumberInputValue(value: string, direction: 1 | -1, bounds: NumberStepBounds): string {
   const step = bounds.step && bounds.step > 0 ? bounds.step : 1;
@@ -220,13 +226,7 @@ export function stepNumberInputValue(value: string, direction: 1 | -1, bounds: N
   if (value.trim() === '' || !Number.isFinite(current)) {
     return String(clampNumber(bounds.min ?? 0, bounds));
   }
-  const decimals = Math.min(
-    10,
-    Math.max(
-      (String(step).split('.')[1] ?? '').length,
-      (value.trim().split('.')[1] ?? '').length,
-    ),
-  );
+  const decimals = Math.min(10, Math.max(fractionDigits(step), fractionDigits(current)));
   const next = Number((current + direction * step).toFixed(decimals));
   return String(clampNumber(next, bounds));
 }
