@@ -34,7 +34,7 @@ import {
   resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
   type WorkbenchExecutionMode,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,

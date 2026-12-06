@@ -1,3 +1,5 @@
+"""Tests for zero-token verification, batched sync, and mirror fallback of Gitee release assets."""
+
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io

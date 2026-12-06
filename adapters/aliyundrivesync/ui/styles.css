@@ -3191,7 +3191,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 /* ============================================================================
- * M5c Primitives: AdaptivePicker (§3.2), Nested FolderBrowserModal (§3.3),
+ * Workbench Primitives: AdaptivePicker (§3.2), Nested FolderBrowserModal (§3.3),
  * Super-Ellipse Checkbox, and Workbench Layouts (§7.3)
  * ============================================================================ */
 
@@ -4031,7 +4031,7 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--text-primary);
 }
 
-/* M5c Workbench Shared Layout & Cards */
+/* Plugin Workbench Shared Layout & Cards */
 .hg-workbench-stack {
   display: flex;
   flex-direction: column;
@@ -4382,6 +4382,8 @@ html {
   outline-offset: 2px;
 }
 
+/* Keep legacy .m5c-workbench-mount selector alongside .plugin-workbench-mount for pre-upgrade bundles. */
+.plugin-workbench-mount,
 .m5c-workbench-mount {
   display: block;
   width: 100%;

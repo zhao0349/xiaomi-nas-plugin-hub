@@ -62,7 +62,7 @@ import {
   type DockerHostPrivilegeStatus,
   type DockerUnconfirmedComposeDeploymentItem,
   type WorkbenchExecutionMode,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 
 interface HostPrivChallengeModalState {
   open: boolean;

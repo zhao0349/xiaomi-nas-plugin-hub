@@ -797,7 +797,7 @@ class NativeEntryTest(unittest.TestCase):
         subprocess.run(["node", "tests/hub_bridge.cjs"], check=True, capture_output=True, text=True)
 
     def test_per_plugin_gateway_token_isolation_and_fail_closed_missing_token(self) -> None:
-        for pid in ("115sync", "aliyundrivesync", "dockerctl", "motrix", "pcbackup", "qbittorrent", "webdav"):
+        for pid in ("115sync", "aliyundrivesync", "dockerctl", "motrix", "nvr", "pcbackup", "qbittorrent", "webdav"):
             srv_src = (REPO_ROOT / "adapters" / pid / "runtime" / "server.py").read_text(encoding="utf-8")
             self.assertNotIn("plugin-hub/", srv_src, msg=pid)
             self.assertIn("_vendor", srv_src, msg=pid)

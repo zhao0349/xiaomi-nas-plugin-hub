@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
-import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
+import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
 import {
   createDemoTimeline, extractLocalCalendarDate, recordingLocalTimeToIso,

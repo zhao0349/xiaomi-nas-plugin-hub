@@ -481,12 +481,17 @@ class GiteeGoMirrorTriggerTests(unittest.TestCase):
                                     mirror_repo.git(target, "show", f"mirror-sync:{py_rel}").decode("utf-8"),
                                     py_rel,
                                 )
+                            sub_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(checkout)}
+                            if os.name == "nt":
+                                for win_var in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"):
+                                    if win_var in os.environ:
+                                        sub_env[win_var] = os.environ[win_var]
                             subprocess.run(
                                 [sys.executable, "-I", "-c",
                                  "import sys; sys.path.insert(0, sys.argv[1]); import scripts.gitee_go_fetch",
                                  str(checkout)],
                                 cwd=checkout,
-                                env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(checkout)},
+                                env=sub_env,
                                 check=True,
                             )
                             staged_out = checkout / "release-assets"

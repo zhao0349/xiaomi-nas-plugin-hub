@@ -2,7 +2,7 @@ import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type Mou
 import { createPortal } from 'react-dom';
 import { resolvePickerPortalTarget } from './AdaptivePicker';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
-import { stepWheelIndex } from '../lib/m5cWorkbenches';
+import { stepWheelIndex } from '../lib/pluginWorkbenches';
 
 const units = ['小时', '分钟', '秒钟'];
 const counts = [24, 60, 60];

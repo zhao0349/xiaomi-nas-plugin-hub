@@ -4,7 +4,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
-import { DEFAULT_NAS_DIRECTORIES, type AdaptivePickerOption, type WorkbenchExecutionMode } from '../lib/m5cWorkbenches';
+import { DEFAULT_NAS_DIRECTORIES, type AdaptivePickerOption, type WorkbenchExecutionMode } from '../lib/pluginWorkbenches';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
 
 type CertificateMode = 'selfSigned' | 'custom';

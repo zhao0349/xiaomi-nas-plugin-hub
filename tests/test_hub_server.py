@@ -858,7 +858,7 @@ class HubServerTest(unittest.TestCase):
             (pool_mount / "u10001/data/Photos").mkdir(parents=True, exist_ok=True)
             cloud_gw = _LoopbackCloudGateway()
 
-            with self.subTest("in_process_7_plugins_ui_closures"):
+            with self.subTest("in_process_session_token_plugins_ui_closures"):
                 servers = [
                     ("dockerctl", DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", "")), ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
                     ("pcbackup", PcBackupHTTPServer(("127.0.0.1", 0), backend=PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Pcbackup-Session", "/api/status", "/api/jobs"),

@@ -108,7 +108,7 @@ class DownloadBackendTest(unittest.TestCase):
                 run_download_cli("motrix", 18123, str(Path(tmp) / "mx.sock"), ["--host", "127.0.0.1", "--port", "8080", "--state-dir", tmp])
             self.assertIn("collides", str(ctx_collide.exception))
 
-    def test_ssrf_guard_sandbox_type_b_confirming_filters_and_safe_delete(self) -> None:
+    def test_ssrf_guard_sandbox_confirming_progress_filters_and_safe_delete(self) -> None:
         for provider_id in ("qbittorrent", "motrix"):
             with self.subTest(provider=provider_id), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -647,7 +647,7 @@ class DownloadBackendTest(unittest.TestCase):
             with self.assertRaises(SecurityBoundaryError):
                 validate_rfc1918_bridge_cidr(bad_c)
 
-    def test_hw06_managed_engine_lifecycle_credentials_mounts_and_bridge_nat(self) -> None:
+    def test_managed_engine_lifecycle_credentials_mounts_and_bridge_nat(self) -> None:
         DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

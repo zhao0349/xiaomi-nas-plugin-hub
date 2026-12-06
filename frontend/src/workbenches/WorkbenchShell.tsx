@@ -5,10 +5,10 @@ import { ThemeProvider } from '../components/ThemeProvider';
 import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
 import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
 import {
-  type ManagedM5cPluginId,
+  type StandaloneWorkbenchPluginId,
   resolveInitialWorkbenchExecutionMode,
   type WorkbenchExecutionMode,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 import {
   PLUGIN_SESSION_HEADER_MAP,
   buildEndpointUrl,
@@ -17,7 +17,7 @@ import {
 } from '../lib/workbenchClient';
 
 export interface StandaloneWorkbenchMeta {
-  pluginId: ManagedM5cPluginId;
+  pluginId: StandaloneWorkbenchPluginId;
   label: string;
   subtitle?: string;
   icon: HyperGlassIconName;
@@ -26,7 +26,7 @@ export interface StandaloneWorkbenchMeta {
 }
 
 export function resolveWorkbenchBrandIconUrl(
-  pluginId: ManagedM5cPluginId,
+  pluginId: StandaloneWorkbenchPluginId,
   iconFile?: string,
 ): string {
   const file = iconFile ?? (pluginId === 'motrix' ? 'icon.png' : 'icon.svg');
@@ -37,7 +37,7 @@ export function resolveWorkbenchBrandIconUrl(
   return `./${file}`;
 }
 
-export interface M5cInlineMountContext {
+export interface PluginInlineMountContext {
   basePath?: string;
   marketPath?: string;
   session?: string;
@@ -120,7 +120,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
                   aria-label="返回插件市场"
                   onClick={handleReturnToMarket}
                   data-return-to-market="true"
-                  data-testid="m5c-return-market-btn"
+                  data-testid="workbench-return-market-btn"
                 >
                   <HyperGlassIcon name="arrow-left" size={15} />
                   <span>
@@ -129,7 +129,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
                 </button>
               ) : null}
               <img className="hg-brand-logo" src={brandIconUrl} alt="" />
-              <h1 className="hg-brand-title" data-testid="m5c-workbench-title">
+              <h1 className="hg-brand-title" data-testid="workbench-title">
                 {meta.label}
               </h1>
             </div>
@@ -141,7 +141,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
             <span className="hg-status-chip hg-tabular-nums">受管端口：{meta.port}</span>
             <span className="hg-status-chip">通道：{formatHostChannelLabel(hostChannel)}</span>
             {executionMode === 'demo' ? (
-              <span className="hg-status-chip" data-testid="m5c-topbar-mode-label">
+              <span className="hg-status-chip" data-testid="workbench-topbar-mode-label">
                 交互演示沙箱
               </span>
             ) : null}
@@ -151,7 +151,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               className="hg-modal-danger-box"
               role="region"
               aria-label="工作台演示模式说明"
-              data-testid="m5c-execution-mode-banner"
+              data-testid="workbench-execution-mode-banner"
               style={{
                 display: 'flex',
                 flexWrap: 'wrap',
@@ -162,7 +162,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               }}
             >
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <strong data-testid="m5c-execution-mode-heading">
+                <strong data-testid="workbench-execution-mode-heading">
                   交互演示模式 · 非真实 NAS 设备状态
                 </strong>
                 <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
@@ -174,7 +174,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-glass"
                   onClick={() => onExecutionModeChange('live')}
-                  data-testid="m5c-toggle-execution-mode-btn"
+                  data-testid="workbench-toggle-execution-mode-btn"
                 >
                   切换至真实设备模式
                 </button>
@@ -224,7 +224,7 @@ const StandaloneEntryRoot: React.FC<StandaloneEntryRootProps> = ({
 
 type PluginUiMountFn = (
   root: Document | ShadowRoot | HTMLElement,
-  context?: M5cInlineMountContext,
+  context?: PluginInlineMountContext,
 ) => () => void;
 
 type GlobalWithRegistry = {
@@ -234,7 +234,7 @@ type GlobalWithRegistry = {
 };
 
 export function registerGlobalWorkbenchMount(
-  pluginId: ManagedM5cPluginId,
+  pluginId: StandaloneWorkbenchPluginId,
   mountFn: PluginUiMountFn,
 ): void {
   const targets: Array<GlobalWithRegistry | undefined> = [];
@@ -270,21 +270,25 @@ export function registerGlobalWorkbenchMount(
   }
 }
 
-export function isStandaloneM5cDocument(doc?: Document | null): boolean {
+export function isStandaloneWorkbenchDocument(doc?: Document | null): boolean {
   if (!doc || typeof doc.querySelector !== 'function') {
     return false;
   }
   if (doc.querySelector('meta[name="hub-ui-engine"]')) {
     return false;
   }
-  const engine = doc
-    .querySelector<HTMLMetaElement>('meta[name="m5c-ui-engine"]')
-    ?.content?.trim();
+  // Accept both current plugin-ui-engine and legacy m5c-ui-engine tags across version skew.
+  const engine = (
+    doc.querySelector<HTMLMetaElement>('meta[name="plugin-ui-engine"]') ??
+    doc.querySelector<HTMLMetaElement>('meta[name="m5c-ui-engine"]')
+  )?.content?.trim();
   if (engine !== 'react-hyperglass') {
     return false;
   }
   return Boolean(
-    doc.querySelector('[data-m5c-workbench-root]') || doc.getElementById?.('root'),
+    doc.querySelector('[data-workbench-root]') ??
+      doc.querySelector('[data-m5c-workbench-root]') ??
+      doc.getElementById?.('root'),
   );
 }
 
@@ -294,12 +298,13 @@ export function createInlineWorkbenchMount(
 ): PluginUiMountFn {
   return (
     root: Document | ShadowRoot | HTMLElement,
-    context: M5cInlineMountContext = {},
+    context: PluginInlineMountContext = {},
   ): (() => void) => {
     const container =
       root instanceof HTMLElement
         ? root
-        : ((root.querySelector('[data-m5c-workbench-root]') ??
+        : ((root.querySelector('[data-workbench-root]') ??
+            root.querySelector('[data-m5c-workbench-root]') ??
             root.querySelector('#root')) as HTMLElement | null);
 
     if (!container) {
@@ -350,10 +355,11 @@ export function mountStandaloneWorkbench(
   const inlineMount = createInlineWorkbenchMount(meta, renderWorkbench);
   registerGlobalWorkbenchMount(meta.pluginId, inlineMount);
 
-  if (typeof document === 'undefined' || !isStandaloneM5cDocument(document)) {
+  if (typeof document === 'undefined' || !isStandaloneWorkbenchDocument(document)) {
     return;
   }
   const container =
+    (document.querySelector('[data-workbench-root]') as HTMLElement | null) ??
     (document.querySelector('[data-m5c-workbench-root]') as HTMLElement | null) ??
     document.getElementById('root');
   if (!container) {

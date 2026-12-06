@@ -52,7 +52,9 @@ from tests._helpers import (
     json_request,
 )
 
-M5C_PLUGIN_IDS = (
+STANDALONE_WORKBENCH_PLUGIN_IDS = (
+    "songloft",
+    "nvr",
     "dockerctl",
     "pcbackup",
     "webdav",
@@ -194,7 +196,7 @@ class HubInstallerTest(unittest.TestCase):
                     verify_release_catalog(self._full_catalog_dir, repo_root=None)
                 by_id = {p["id"]: p for p in json.loads((self._full_catalog_dir / "catalog.json").read_text(encoding="utf-8"))["packages"]}
                 self.assertCountEqual(by_id, ALL_PLUGIN_IDS)
-                for pid in M5C_PLUGIN_IDS:
+                for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
                     with zipfile.ZipFile(self._full_catalog_dir / by_id[pid]["bundle"]) as zf:
                         names = set(zf.namelist())
                     for rel in ("ui/index.html", "ui/styles.css", "ui/theme-init.js", f"ui/assets/{pid}.js"):

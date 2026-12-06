@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
-import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
+import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import {
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,

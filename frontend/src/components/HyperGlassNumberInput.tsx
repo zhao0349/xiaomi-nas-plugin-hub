@@ -1,5 +1,5 @@
 import React from 'react';
-import { stepNumberInputValue } from '../lib/m5cWorkbenches';
+import { stepNumberInputValue } from '../lib/pluginWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
 
 type NativeNumberProps = Omit<

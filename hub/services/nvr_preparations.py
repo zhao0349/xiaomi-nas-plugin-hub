@@ -29,6 +29,7 @@ from .nvr_media_process import limited_command
 from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, _size, open_regular
 
+FFPROBE = "/usr/bin/ffprobe" if os.name == "posix" else (shutil.which("ffprobe") or "ffprobe")
 MAX_SECONDS = 600
 MAX_RECORDINGS = 256
 MAX_FRAGMENTS = 4096
@@ -460,7 +461,7 @@ class Preparations:
                             '-threads:a', '1', '-b:a', '64k', '-f', 'mp4', f'part{index}.mp4']
                         renditions._run(args, work, VOD_LIMIT, 120, inherited, cancel=job.cancel)
                     fields = 'codec_name,codec_type,width,height,sample_rate,channels,time_base,extradata_hash'
-                    command = ['/usr/bin/ffprobe', '-v', 'error', *MOV_INPUT_OPTIONS, '-show_entries',
+                    command = [FFPROBE, '-v', 'error', *MOV_INPUT_OPTIONS, '-show_entries',
                                'stream=' + fields, '-show_data_hash', 'sha256', '-of', 'json', str(work / f'part{index}.mp4')]
                     probe = subprocess.run(limited_command(command), check=True, stdout=subprocess.PIPE,
                                            stderr=subprocess.DEVNULL, timeout=15)

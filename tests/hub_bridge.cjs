@@ -3,9 +3,11 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 function makeElement(tagName) {
+  const classes = new Set();
   return {
     tagName: tagName.toUpperCase(),
     style: { removeProperty(name) { delete this[name]; } },
+    classList: { add(c) { classes.add(c); }, contains(c) { return classes.has(c); } },
     children: [],
     events: {},
     attributes: {},
@@ -297,13 +299,13 @@ async function verifyHubBridge() {
       parseFromString() {
         return {
           querySelector(sel) {
-            if (sel === '[data-m5c-workbench-root]') return makeElement('div');
+            if (sel === '[data-workbench-root]') return makeElement('div');
             const name = (sel.match(/name="([^"]+)"/) || [])[1];
             return {
               content: {
                 'plugin-base-path': '/plugin/10001/pluginhub/apps/dockerctl',
                 'plugin-market-path': '/plugin/10001/pluginhub/',
-                'plugin-inline-selector': '[data-m5c-workbench-root]',
+                'plugin-inline-selector': '[data-workbench-root]',
                 'session-token': 'docker-sess',
                 'csrf-token': 'docker-csrf',
               }[name],
@@ -339,6 +341,49 @@ async function verifyHubBridge() {
   vm.runInContext(hubAppSource, lanCtx);
   await lanCtx.openManagedPlugin({ id: 'dockerctl', name: 'Docker', installedVersion: '1.0.0', entryUrl: '/apps/dockerctl/index.html#/' });
   assert.deepEqual(lanAssigned, ['https://nas.local:18443/apps/dockerctl/index.html#/']);
+
+  // 7. Backward-compatible HTML contract: current & legacy engine meta tags hide redundant iframe topbar
+  // and legacy [data-m5c-workbench-root] still mounts inline in desktop Shadow DOM.
+  for (const engineMeta of ['plugin-ui-engine', 'm5c-ui-engine']) {
+    modShadow.children = [];
+    await modCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', installedVersion: '1.0.0', entryUrl: '/plugin/10001/pcbackup/index.html#/' });
+    const wrapper = modShadow.children[1];
+    const bar = wrapper.children[0];
+    const frame = wrapper.children[1];
+    frame.contentDocument = {
+      documentElement: makeElement('html'),
+      querySelector(sel) {
+        return sel === `meta[name="${engineMeta}"][content="react-hyperglass"]` ? { content: 'react-hyperglass' } : null;
+      },
+      addEventListener() {},
+    };
+    frame.events.load();
+    assert.equal(bar.hidden, true, engineMeta);
+    assert.equal(wrapper.classList.contains('has-embedded-topbar'), true, engineMeta);
+  }
+  deskCtx.DOMParser = class {
+    parseFromString() {
+      return {
+        querySelector(sel) {
+          if (sel === '[data-m5c-workbench-root]') return makeElement('div');
+          const name = (sel.match(/name="([^"]+)"/) || [])[1];
+          return {
+            content: {
+              'plugin-base-path': '/plugin/10001/pluginhub/apps/dockerctl',
+              'plugin-market-path': '/plugin/10001/pluginhub/',
+              'plugin-inline-selector': '[data-m5c-workbench-root]',
+              'session-token': 'docker-sess',
+              'csrf-token': 'docker-csrf',
+            }[name],
+          };
+        },
+        querySelectorAll() { return [{ getAttribute: () => './assets/dockerctl.js' }]; },
+      };
+    }
+  };
+  await deskCtx.openManagedPlugin({ id: 'dockerctl', name: 'Docker', installedVersion: '1.0.0', entryUrl: '/plugin/10001/pluginhub/apps/dockerctl/index.html#/' });
+  assert.equal(desktopCalls.length, 2, 'legacy [data-m5c-workbench-root] must still mount inline');
+  desktopCalls[1].onReturn();
 
   console.log('Hub bridge & navigation checks passed');
 }

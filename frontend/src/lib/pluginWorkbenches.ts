@@ -1,4 +1,4 @@
-export type ManagedM5cPluginId =
+export type StandaloneWorkbenchPluginId =
   | 'songloft'
   | 'nvr'
   | 'dockerctl'
@@ -9,7 +9,7 @@ export type ManagedM5cPluginId =
   | '115sync'
   | 'aliyundrivesync';
 
-export const M5C_PLUGIN_IDS: readonly ManagedM5cPluginId[] = [
+export const STANDALONE_WORKBENCH_PLUGIN_IDS: readonly StandaloneWorkbenchPluginId[] = [
   'songloft',
   'nvr',
   'dockerctl',
@@ -21,8 +21,10 @@ export const M5C_PLUGIN_IDS: readonly ManagedM5cPluginId[] = [
   'aliyundrivesync',
 ] as const;
 
-export function isM5cPluginId(id: string | null | undefined): id is ManagedM5cPluginId {
-  return Boolean(id && (M5C_PLUGIN_IDS as readonly string[]).includes(id));
+export function isStandaloneWorkbenchPluginId(
+  id: string | null | undefined,
+): id is StandaloneWorkbenchPluginId {
+  return Boolean(id && (STANDALONE_WORKBENCH_PLUGIN_IDS as readonly string[]).includes(id));
 }
 
 export type WorkbenchExecutionMode = 'live' | 'demo';
@@ -49,7 +51,7 @@ export function resolveInitialWorkbenchExecutionMode(options: {
 }
 
 export type PluginOpenRouteDecision =
-  | { target: 'm5c_workbench'; pluginId: ManagedM5cPluginId; executionMode: WorkbenchExecutionMode }
+  | { target: 'plugin_workbench'; pluginId: StandaloneWorkbenchPluginId; executionMode: WorkbenchExecutionMode }
   | { target: 'host_bridge' }
   | { target: 'toast_fallback' }
   | { target: 'noop' };
@@ -64,12 +66,12 @@ export function resolvePluginOpenRoute(options: {
   const explicitDemo = isExplicitDemoSearch(options.search);
   const hasEntryUrl = Boolean(options.entryUrl && options.entryUrl.trim());
 
-  if (isM5cPluginId(options.pluginId)) {
+  if (isStandaloneWorkbenchPluginId(options.pluginId)) {
     if (!options.isPreview && !explicitDemo && options.hasHostBridge && hasEntryUrl) {
       return { target: 'host_bridge' };
     }
     return {
-      target: 'm5c_workbench',
+      target: 'plugin_workbench',
       pluginId: options.pluginId,
       executionMode: options.isPreview || explicitDemo ? 'demo' : 'live',
     };

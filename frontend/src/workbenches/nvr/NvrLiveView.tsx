@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
+import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import { detectFrontendHostChannel } from '../../lib/navigation';
 import { NvrWsAudioPlayer } from '../../lib/nvrAudioDecoder';
 import {

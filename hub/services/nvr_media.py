@@ -10,6 +10,7 @@ import http.client
 from itertools import islice
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -258,7 +259,7 @@ class NvrMedia:
     def _index_scope(self, camera_id):
         self._camera(camera_id)
         root = self.engine.recording_root()
-        prefixes = [str(root / name) + "/" for name in self._directories(camera_id)]
+        prefixes = [str(root / name) + os.sep for name in self._directories(camera_id)]
         if not prefixes:
             raise _denied()
         # These are string predicates over the index, not filesystem probes.

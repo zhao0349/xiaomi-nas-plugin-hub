@@ -70,6 +70,7 @@ def _legacy_credential_helper(env, gitee_url, login, token):
             '  printf "username=%s\\npassword=%s\\n" "$XMHUB_GIT_LOGIN" "$XMHUB_GIT_TOKEN"\n'
             'fi\n',
             encoding="ascii",
+            newline="\n",
         )
         helper.chmod(0o700)
         yield str(helper)

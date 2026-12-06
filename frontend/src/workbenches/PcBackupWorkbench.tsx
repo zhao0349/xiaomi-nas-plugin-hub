@@ -27,7 +27,7 @@ import {
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
   type WorkbenchExecutionMode,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 
 export interface PcBackupWorkbenchProps {
   executionMode?: WorkbenchExecutionMode;

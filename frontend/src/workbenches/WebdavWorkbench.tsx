@@ -33,7 +33,7 @@ import {
   type WebdavProvider,
   type WebdavTaskFormState,
   type WorkbenchExecutionMode,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 
 export interface WebdavWorkbenchProps {
   executionMode?: WorkbenchExecutionMode;

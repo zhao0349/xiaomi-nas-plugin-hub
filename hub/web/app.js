@@ -366,13 +366,16 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
     openPluginSeq++;
     stop();
   });
-  // Independent M5c React HyperGlass pages embed their own topbar + return control.
+  // Standalone React HyperGlass workbench pages embed their own topbar + return control.
   // Hide the redundant outer bar once loaded and bridge return clicks / messages cleanly.
   frame.addEventListener('load', () => {
     syncIframeTheme();
     try {
       const fDoc = frame.contentDocument;
-      if (fDoc?.querySelector('meta[name="m5c-ui-engine"][content="react-hyperglass"]')) {
+      if (
+        fDoc?.querySelector('meta[name="plugin-ui-engine"][content="react-hyperglass"]') ||
+        fDoc?.querySelector('meta[name="m5c-ui-engine"][content="react-hyperglass"]')
+      ) {
         bar.hidden = true;
         wrapper.classList.add('has-embedded-topbar');
       }

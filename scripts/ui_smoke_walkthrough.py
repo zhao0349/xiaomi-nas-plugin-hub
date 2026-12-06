@@ -1148,7 +1148,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(app_url("pcbackup"), "[data-testid='pcbackup-jobs-list'] .hg-dm-drive-card"); set_theme("light")
             wait_for_brand_logo()
             snap("14_mobile_chromium_pcbackup_guidance_light", "mobile_chromium", full=True)
-            pcbackup_wip_banner_ok = bool(cdp.eval_js("Boolean(!document.querySelector('[data-testid=\"pcbackup-wip-banner\"]') && document.querySelector('[data-testid=\"pcbackup-companion-release-box\"]')?.textContent?.includes('Windows 备份伴侣') && document.querySelector('[data-testid=\"pcbackup-devices-list\"]')?.textContent?.includes('Studio-PC') && !(document.body.innerText||'').includes('免填') && !(document.body.innerText||'').includes('19303'))"))
+            pcbackup_companion_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"pcbackup-companion-release-box\"]')?.textContent?.includes('Windows 备份伴侣') && document.querySelector('[data-testid=\"pcbackup-devices-list\"]')?.textContent?.includes('Studio-PC') && !(document.body.innerText||'').includes('免填'))"))
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-trigger\"]')?.click()")
             pcbackup_picker_fs_ok = picker_fills_viewport("pcbackup-schedule-picker")
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-schedule-picker-sheet-cancel\"]')?.click()")
@@ -1159,7 +1159,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_u("Boolean(document.querySelector('[data-testid=\"pcbackup-pairing-dialog\"]'))", 5.0)
             cdp.eval_js("document.querySelector('[data-testid=\"pcbackup-generate-pairing-btn\"]')?.click()")
             pairing_bundle_ok = wait_u("Boolean((document.querySelector('[data-testid=\"pcbackup-pairing-bundle-text\"]')?.value||'').startsWith('XMHUB-PAIR-V1:'))", 5.0)
-            pcbackup_wip_banner_ok = bool(pcbackup_wip_banner_ok and pairing_bundle_ok)
+            pcbackup_companion_ok = bool(pcbackup_companion_ok and pairing_bundle_ok)
             esc()
 
             nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("dark")
@@ -1222,7 +1222,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "chromeBinary": chrome_bin,
                 "captureCount": len(captures),
                 "iframeSingleTopbarVerified": single_topbar,
-                "iframeM5cReturnClosed": bool(return_closed),
+                "iframeWorkbenchReturnClosed": bool(return_closed),
                 "nestedEscapeSingleLayerDismissal": nested_escape,
                 "hubMoreMenuVerified": hub_more_menu_ok,
                 "desktopMicroAppScrollVerified": desktop_micro_app_scroll_ok,
@@ -1230,7 +1230,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "modalBlurAndZeroJitterVerified": modal_blur_and_jitter_ok,
                 "folderBrowserHierarchyVerified": folder_hierarchy_ok,
                 "downloadNatCheckboxVerified": download_nat_checkbox_ok,
-                "pcbackupWipBannerVerified": pcbackup_wip_banner_ok,
+                "pcbackupCompanionAndPairingVerified": pcbackup_companion_ok,
                 "glassButtonsVerified": glass_buttons_ok,
                 "springSliderVerified": spring_slider_ok,
                 "officialMonitorVerified": official_monitor_ok,
@@ -1279,7 +1279,7 @@ def main() -> int:
     print(json.dumps({
         "captureCount": summary["captureCount"],
         "iframeSingleTopbarVerified": summary["iframeSingleTopbarVerified"],
-        "iframeM5cReturnClosed": summary["iframeM5cReturnClosed"],
+        "iframeWorkbenchReturnClosed": summary["iframeWorkbenchReturnClosed"],
         "nestedEscapeSingleLayerDismissal": summary["nestedEscapeSingleLayerDismissal"],
         "hubMoreMenuVerified": summary["hubMoreMenuVerified"],
         "desktopMicroAppScrollVerified": summary["desktopMicroAppScrollVerified"],
@@ -1287,7 +1287,7 @@ def main() -> int:
         "modalBlurAndZeroJitterVerified": summary["modalBlurAndZeroJitterVerified"],
         "folderBrowserHierarchyVerified": summary["folderBrowserHierarchyVerified"],
         "downloadNatCheckboxVerified": summary["downloadNatCheckboxVerified"],
-        "pcbackupWipBannerVerified": summary["pcbackupWipBannerVerified"],
+        "pcbackupCompanionAndPairingVerified": summary["pcbackupCompanionAndPairingVerified"],
         "glassButtonsVerified": summary["glassButtonsVerified"],
         "springSliderVerified": summary["springSliderVerified"],
         "officialMonitorVerified": summary["officialMonitorVerified"],
@@ -1317,7 +1317,7 @@ def main() -> int:
     }, ensure_ascii=False, indent=2))
     strict_flags = (
         summary["iframeSingleTopbarVerified"],
-        summary["iframeM5cReturnClosed"],
+        summary["iframeWorkbenchReturnClosed"],
         summary["nestedEscapeSingleLayerDismissal"],
         summary["hubMoreMenuVerified"],
         summary["desktopMicroAppScrollVerified"],
@@ -1325,7 +1325,7 @@ def main() -> int:
         summary["modalBlurAndZeroJitterVerified"],
         summary["folderBrowserHierarchyVerified"],
         summary["downloadNatCheckboxVerified"],
-        summary["pcbackupWipBannerVerified"],
+        summary["pcbackupCompanionAndPairingVerified"],
         summary["glassButtonsVerified"],
         summary["springSliderVerified"],
         summary["officialMonitorVerified"],

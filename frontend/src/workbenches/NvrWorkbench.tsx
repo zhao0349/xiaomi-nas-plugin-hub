@@ -8,7 +8,7 @@ import {
   EMPTY_NAS_DIRECTORIES,
   mergeDirectoryOptions,
   type WorkbenchExecutionMode,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 import { NvrMediaSessionManager } from '../lib/nvrSession';
 import {
   createDemoNvrState,

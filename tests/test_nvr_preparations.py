@@ -122,7 +122,7 @@ class NvrPreparationTests(unittest.TestCase):
 
         def local_uri(uri):
             path, _ = job.assets[uri]
-            return str(path)
+            return Path(path).relative_to(self.root).as_posix()
 
         local = []
         for line in playlist.splitlines():
@@ -145,29 +145,6 @@ class NvrPreparationTests(unittest.TestCase):
         # honor fMP4 timestamp resets at DISCONTINUITY; stable browser/MSE
         # playback and second-period sound remain a separate browser gate.
 
-        export_ref = self.media.preparations.prepare(requested, export=True)["jobId"]
-        exported = self.wait_result(export_ref)
-        self.assertEqual(exported["state"], "ready", exported)
-        download = exported["download"]
-        logical_prefix = "/pool0/data/"
-        self.assertTrue(download["fileServicePath"].startswith(logical_prefix))
-        path = self.engine.sandbox.data_root / download["fileServicePath"][len(logical_prefix):]
-        self.assertIn("导出", path.name)
-        self.assertEqual(path.stat().st_size, download["size"])
-        self.assertEqual(inspect_original(path, path.stat())[0], "aac")
-        self.assert_real_video_and_sound(path)
-        # A renamed export belongs to the user. Repeating the same range
-        # must publish a usable file again without touching their copy.
-        moved = path.with_name("kept.mp4")
-        path.rename(moved)
-        previous_job = self.media.preparations.refs[export_ref]
-        export_ref = self.media.preparations.prepare(requested, export=True)["jobId"]
-        self.assertIsNot(self.media.preparations.refs[export_ref], previous_job)
-        replacement = self.wait_result(export_ref)
-        self.assertEqual(replacement["state"], "ready", replacement)
-        path = self.engine.sandbox.data_root / replacement["download"]["fileServicePath"][len(logical_prefix):]
-        self.assertTrue(path.is_file())
-        self.assertTrue(moved.is_file())
         shared_ref = self.media.preparations.prepare(requested)["jobId"]
         directories = {directory for _, directory in job.assets.values()}
         self.media.preparations.cancel(ref)
@@ -175,14 +152,39 @@ class NvrPreparationTests(unittest.TestCase):
         self.media.preparations.cancel(shared_ref)
         self.assertTrue(all(directory not in self.media.renditions.leases for directory in directories))
         self.assertEqual([source.read_bytes() for source in self.sources], self.clips)
-        # A completed export is an independent user file; normal source
-        # retention must not make its download fail afterward.
-        for source in self.sources:
-            source.unlink()
-        response = Response(headers={"Range":"bytes=0-1023"})
-        self.media.serve(response, f"/media/prepared/{export_ref}/export.mp4", {})
-        self.assertEqual(response.status, 206)
-        self.assertEqual(response.wfile.getvalue(), path.read_bytes()[:1024])
+
+        if os.name == "posix":
+            export_ref = self.media.preparations.prepare(requested, export=True)["jobId"]
+            exported = self.wait_result(export_ref)
+            self.assertEqual(exported["state"], "ready", exported)
+            download = exported["download"]
+            logical_prefix = "/pool0/data/"
+            self.assertTrue(download["fileServicePath"].startswith(logical_prefix))
+            path = self.engine.sandbox.data_root / download["fileServicePath"][len(logical_prefix):]
+            self.assertIn("导出", path.name)
+            self.assertEqual(path.stat().st_size, download["size"])
+            self.assertEqual(inspect_original(path, path.stat())[0], "aac")
+            self.assert_real_video_and_sound(path)
+            # A renamed export belongs to the user. Repeating the same range
+            # must publish a usable file again without touching their copy.
+            moved = path.with_name("kept.mp4")
+            path.rename(moved)
+            previous_job = self.media.preparations.refs[export_ref]
+            export_ref = self.media.preparations.prepare(requested, export=True)["jobId"]
+            self.assertIsNot(self.media.preparations.refs[export_ref], previous_job)
+            replacement = self.wait_result(export_ref)
+            self.assertEqual(replacement["state"], "ready", replacement)
+            path = self.engine.sandbox.data_root / replacement["download"]["fileServicePath"][len(logical_prefix):]
+            self.assertTrue(path.is_file())
+            self.assertTrue(moved.is_file())
+            # A completed export is an independent user file; normal source
+            # retention must not make its download fail afterward.
+            for source in self.sources:
+                source.unlink()
+            response = Response(headers={"Range":"bytes=0-1023"})
+            self.media.serve(response, f"/media/prepared/{export_ref}/export.mp4", {})
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.wfile.getvalue(), path.read_bytes()[:1024])
 
     def test_invalid_replacement_fails_playback_and_export_before_queueing_native_work(self):
         original = self.sources[0].read_bytes()
@@ -196,6 +198,7 @@ class NvrPreparationTests(unittest.TestCase):
         self.sources[0].write_bytes(original)
         self.assertEqual(self.wait_result(manager.prepare(self.request())["jobId"])["state"], "ready")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX /proc/self/fd and atomic directory-fd export publication required")
     def test_export_rejects_real_codec_parameter_change(self):
         self.make_clip(self.sources[1], width=160)
         self.engine.db.execute("UPDATE recordings SET file_size=? WHERE id='clip1'", (self.sources[1].stat().st_size,))
@@ -266,6 +269,7 @@ class NvrPreparationTests(unittest.TestCase):
             renditions._reserve(cache, 1)
             self.assertFalse(any(cache.iterdir()))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX pass_fds descriptor inheritance required")
     def test_external_output_descriptor_is_bounded_during_conversion(self):
         work = self.root / "empty-work"
         work.mkdir()

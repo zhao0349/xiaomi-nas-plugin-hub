@@ -20,7 +20,7 @@ from .nvr_media_process import limited_command
 from .nvr_mp4 import inspect_mp4, media_identity
 
 
-FFMPEG = "/usr/bin/ffmpeg"
+FFMPEG = "/usr/bin/ffmpeg" if os.name == "posix" else (shutil.which("ffmpeg") or "ffmpeg")
 MOV_INPUT_OPTIONS = ["-max_alloc", "33554432", "-probesize", "2097152", "-analyzeduration", "2000000",
                      "-max_streams", "8", "-protocol_whitelist", "file", "-f", "mov"]
 CACHE_LIMIT = 512 * 1024 * 1024
