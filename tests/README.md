@@ -71,4 +71,4 @@
 
 - **`tests/_helpers.py`**：完整离线签名目录缓存、样例 `.mihub` 构造、本地 HTTP 服务器启停与 JSON 请求辅助。
 - **`tests/_pcbackup_tls.py`**：带 LAN TLS 证书的 live Hub + PC 备份后端夹具，供伴侣端源码与 `.exe` 端到端测试复用。
-- **`frontend/src/**/*.test.ts`**：涵盖路由前缀与通道判定（`navigation.test.ts`）、工作台纯状态与组件 SSR/HTML 契约（`pluginWorkbenches.test.ts`）、设备管家控制器与图表（`deviceManagerState.test.ts`）、NVR 状态与连续播放（`nvrState.test.ts`）、公共表单原语（`diagnosticsClient.test.ts`）、弹窗栈/滚动锁（`modalStack.test.ts`、`modalScrollLock.test.ts`）、目录浏览（`folderBrowserState.test.ts`）、插件卡片与任务操作（`pluginCardState.test.ts`、`operationState.test.ts`）、弹簧物理与点歌台时钟（`springPhysics.test.ts`、`playbackClock.test.ts`），清单在 `package.json` 的 `test:unit` 脚本中维护。
+- **`frontend/src/**/*.test.ts`**：涵盖路由前缀与通道判定（`navigation.test.ts`）、工作台纯状态、公共表单原语与组件 SSR/HTML 契约（`pluginWorkbenches.test.ts`）、设备管家控制器与图表（`deviceManagerState.test.ts`）、NVR 状态与连续播放（`nvrState.test.ts`）、诊断接口与主题/溢出菜单（`diagnosticsClient.test.ts`）、弹窗栈/滚动锁（`modalStack.test.ts`、`modalScrollLock.test.ts`）、目录浏览（`folderBrowserState.test.ts`）、插件卡片与任务操作（`pluginCardState.test.ts`、`operationState.test.ts`）、弹簧物理与点歌台时钟（`springPhysics.test.ts`、`playbackClock.test.ts`），清单在 `package.json` 的 `test:unit` 脚本中维护。

@@ -145,14 +145,6 @@ class NvrPreparationTests(unittest.TestCase):
         # honor fMP4 timestamp resets at DISCONTINUITY; stable browser/MSE
         # playback and second-period sound remain a separate browser gate.
 
-        shared_ref = self.media.preparations.prepare(requested)["jobId"]
-        directories = {directory for _, directory in job.assets.values()}
-        self.media.preparations.cancel(ref)
-        self.assertTrue(all(directory in self.media.renditions.leases for directory in directories))
-        self.media.preparations.cancel(shared_ref)
-        self.assertTrue(all(directory not in self.media.renditions.leases for directory in directories))
-        self.assertEqual([source.read_bytes() for source in self.sources], self.clips)
-
         if os.name == "posix":
             export_ref = self.media.preparations.prepare(requested, export=True)["jobId"]
             exported = self.wait_result(export_ref)
@@ -177,6 +169,14 @@ class NvrPreparationTests(unittest.TestCase):
             path = self.engine.sandbox.data_root / replacement["download"]["fileServicePath"][len(logical_prefix):]
             self.assertTrue(path.is_file())
             self.assertTrue(moved.is_file())
+        shared_ref = self.media.preparations.prepare(requested)["jobId"]
+        directories = {directory for _, directory in job.assets.values()}
+        self.media.preparations.cancel(ref)
+        self.assertTrue(all(directory in self.media.renditions.leases for directory in directories))
+        self.media.preparations.cancel(shared_ref)
+        self.assertTrue(all(directory not in self.media.renditions.leases for directory in directories))
+        self.assertEqual([source.read_bytes() for source in self.sources], self.clips)
+        if os.name == "posix":
             # A completed export is an independent user file; normal source
             # retention must not make its download fail afterward.
             for source in self.sources:
