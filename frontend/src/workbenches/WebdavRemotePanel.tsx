@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { AdaptivePicker } from '../components/AdaptivePicker';
+import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
-import type { WorkbenchExecutionMode } from '../lib/m5cWorkbenches';
+import type { AdaptivePickerOption, WorkbenchExecutionMode } from '../lib/m5cWorkbenches';
 
 interface Remote {
   mode: 'off' | 'ddns' | 'frp';
@@ -22,6 +24,20 @@ const defaults: Remote = {
   mode: 'off', publicHost: '', publicPort: 443, provider: 'duckdns', family: 'ipv4',
   zoneId: '', serverHost: '', serverPort: 7000, hasToken: false, status: 'off', message: '', url: '', updatedAt: 0,
 };
+
+const modeOptions: readonly AdaptivePickerOption<Remote['mode']>[] = [
+  { value: 'off', label: '关闭' },
+  { value: 'ddns', label: 'DDNS 域名直连' },
+  { value: 'frp', label: 'frp 内网穿透' },
+];
+const providerOptions: readonly AdaptivePickerOption<Remote['provider']>[] = [
+  { value: 'duckdns', label: 'Duck DNS' },
+  { value: 'cloudflare', label: 'Cloudflare DNS' },
+];
+const familyOptions: readonly AdaptivePickerOption<Remote['family']>[] = [
+  { value: 'ipv4', label: 'IPv4（A）' },
+  { value: 'ipv6', label: 'IPv6（AAAA）' },
+];
 
 const labels: Record<string, string> = {
   off: '已关闭', waiting: '等待共享', updating: '正在更新 DNS', published: 'DNS 已更新',
@@ -119,6 +135,8 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
 
   const field = (title: string, control: React.ReactNode) =>
     <label style={{ display: 'grid', gap: 4, minWidth: 0 }}><span className="hg-field-label">{title}</span>{control}</label>;
+  const pickerField = (title: string, id: string, picker: React.ReactNode) =>
+    <div style={{ display: 'grid', gap: 4, minWidth: 0 }}><label className="hg-field-label" htmlFor={id}>{title}</label>{picker}</div>;
 
   return <section className="hg-dm-panel" aria-label="远程访问">
     <div className="hg-dm-panel-head">
@@ -127,9 +145,9 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
     </div>
     <form onSubmit={save} style={{ display: 'grid', gap: 14 }}>
       <fieldset disabled={!saved || busy} style={{ border: 0, padding: 0, margin: 0, display: 'grid', gap: 12, minWidth: 0 }}>
-        {field('连接方式', <select className="hg-input" value={form.mode} onChange={e => {
-          change('mode', e.target.value as Remote['mode']); setToken('');
-        }}><option value="off">关闭</option><option value="ddns">DDNS 域名直连</option><option value="frp">frp 内网穿透</option></select>)}
+        {pickerField('连接方式', 'dav-remote-mode', <AdaptivePicker<Remote['mode']> id="dav-remote-mode"
+          sheetTitle="选择连接方式" variant="dual-line" options={modeOptions} value={form.mode}
+          onChange={mode => { change('mode', mode); setToken(''); }} />)}
         {form.mode === 'off' && <p className="hg-field-hint">关闭后会停止隧道和域名更新。若设置过路由器端口转发或 IPv6 入站规则，请在路由器上撤销规则以关闭公网直连。</p>}
         {form.mode !== 'off' && <>
           <p className="hg-field-hint">{form.mode === 'ddns'
@@ -140,21 +158,22 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
             {field('访问域名', <input className="hg-input" required autoCapitalize="none" spellCheck={false}
               placeholder={form.mode === 'ddns' && form.provider === 'duckdns' ? 'my-nas.duckdns.org' : 'dav.example.com'}
               value={form.publicHost} onChange={e => change('publicHost', e.target.value)} />)}
-            {field('对外 HTTPS 端口', <input className="hg-input" type="number" min="1" max="65535" required
-              value={form.publicPort || ''} onChange={e => change('publicPort', Number(e.target.value))} />)}
+            {field('对外 HTTPS 端口', <HyperGlassNumberInput min={1} max={65535} required stepper={false}
+              value={form.publicPort || ''} onChange={v => change('publicPort', Number(v))} />)}
             {form.mode === 'ddns' ? <>
-              {field('DDNS 服务商', <select className="hg-input" value={form.provider} onChange={e => {
-                change('provider', e.target.value as Remote['provider']); setToken('');
-              }}><option value="duckdns">Duck DNS</option><option value="cloudflare">Cloudflare DNS</option></select>)}
-              {field('更新记录', <select className="hg-input" value={form.family} onChange={e => change('family', e.target.value as Remote['family'])}>
-                <option value="ipv4">IPv4（A）</option><option value="ipv6">IPv6（AAAA）</option></select>)}
+              {pickerField('DDNS 服务商', 'dav-remote-provider', <AdaptivePicker<Remote['provider']> id="dav-remote-provider"
+                sheetTitle="选择 DDNS 服务商" variant="dual-line" options={providerOptions} value={form.provider}
+                onChange={provider => { change('provider', provider); setToken(''); }} />)}
+              {pickerField('更新记录', 'dav-remote-family', <AdaptivePicker<Remote['family']> id="dav-remote-family"
+                sheetTitle="选择更新记录" variant="dual-line" options={familyOptions} value={form.family}
+                onChange={family => change('family', family)} />)}
               {form.provider === 'cloudflare' && field('Cloudflare Zone ID', <input className="hg-input" required
                 value={form.zoneId} onChange={e => change('zoneId', e.target.value)} />)}
             </> : <>
               {field('frps 服务器地址', <input className="hg-input" required placeholder="frps.example.com"
                 value={form.serverHost} onChange={e => change('serverHost', e.target.value)} />)}
-              {field('frps 控制端口', <input className="hg-input" required type="number" min="1" max="65535"
-                value={form.serverPort || ''} onChange={e => change('serverPort', Number(e.target.value))} />)}
+              {field('frps 控制端口', <HyperGlassNumberInput required min={1} max={65535} stepper={false}
+                value={form.serverPort || ''} onChange={v => change('serverPort', Number(v))} />)}
             </>}
           </div>
           {field(form.mode === 'frp' ? 'frps 认证令牌' : 'DDNS 令牌', <input className="hg-input" type="password"

@@ -5,7 +5,8 @@ export interface HyperGlassCheckboxProps {
   checked: boolean;
   disabled?: boolean;
   onChange: (checked: boolean) => void;
-  label: React.ReactNode;
+  label?: React.ReactNode;
+  ariaLabel?: string;
   testId?: string;
   className?: string;
 }
@@ -16,6 +17,7 @@ export const HyperGlassCheckbox: React.FC<HyperGlassCheckboxProps> = ({
   disabled = false,
   onChange,
   label,
+  ariaLabel,
   testId,
   className = '',
 }) => {
@@ -30,13 +32,16 @@ export const HyperGlassCheckbox: React.FC<HyperGlassCheckboxProps> = ({
         className="hg-check-input"
         checked={checked}
         disabled={disabled}
+        aria-label={ariaLabel}
         onChange={(event) => onChange(event.target.checked)}
         data-testid={testId}
       />
       <span className="hg-check-box" aria-hidden="true">
         {checked ? '✓' : ''}
       </span>
-      <span className="hg-check-copy">{label}</span>
+      {label !== undefined && label !== null ? (
+        <span className="hg-check-copy">{label}</span>
+      ) : null}
     </label>
   );
 };

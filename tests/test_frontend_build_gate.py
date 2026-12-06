@@ -100,6 +100,67 @@ class FrontendBuildGateTest(unittest.TestCase):
                 f"{rel} is out of sync with frontend/src; run 'npm run build'",
             )
 
+    def test_form_controls_use_shared_primitives(self) -> None:
+        """Native select/number/textarea/checkbox/radio break HyperGlass appearance (docs/UI_UX_DESIGN.md §2.3, §2.5)."""
+        src = REPO_ROOT / "frontend" / "src"
+
+        def iter_jsx_input_tags(text: str) -> list[tuple[int, str]]:
+            tags: list[tuple[int, str]] = []
+            length = len(text)
+            for match in re.finditer(r"<input(?=\s|/|>)", text):
+                start = match.start()
+                i = match.end()
+                brace_depth = 0
+                quote: str | None = None
+                while i < length:
+                    ch = text[i]
+                    if quote is not None:
+                        if ch == "\\" and i + 1 < length:
+                            i += 2
+                            continue
+                        if ch == quote:
+                            quote = None
+                    elif ch in ("'", '"', "`"):
+                        quote = ch
+                    elif ch == "{":
+                        brace_depth += 1
+                    elif ch == "}" and brace_depth > 0:
+                        brace_depth -= 1
+                    elif ch == ">" and brace_depth == 0:
+                        tags.append((text.count("\n", 0, start) + 1, text[start : i + 1]))
+                        break
+                    i += 1
+            return tags
+
+        def type_attr(kind: str) -> re.Pattern[str]:
+            return re.compile(rf"""\btype\s*=\s*(?:\{{\s*["']{kind}["']\s*\}}|["']{kind}["'])""")
+
+        switch_role = re.compile(r"""\brole\s*=\s*(?:\{\s*["']switch["']\s*\}|["']switch["'])""")
+
+        violations = []
+        for path in sorted(src.rglob("*.tsx")):
+            rel = path.relative_to(src).as_posix()
+            text = path.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            for lineno, line in enumerate(lines, 1):
+                if re.search(r"<select\b", line):
+                    violations.append(f"frontend/src/{rel}:{lineno} use AdaptivePicker: {line.strip()}")
+                if rel != "components/HyperGlassTextarea.tsx" and re.search(r"<textarea\b", line):
+                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassTextarea: {line.strip()}")
+            for lineno, tag in iter_jsx_input_tags(text):
+                snippet = " ".join(tag.split())
+                if rel != "components/HyperGlassNumberInput.tsx" and type_attr("number").search(tag):
+                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassNumberInput: {snippet}")
+                elif rel != "components/HyperGlassRadio.tsx" and type_attr("radio").search(tag):
+                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassRadio: {snippet}")
+                elif (
+                    rel != "components/HyperGlassCheckbox.tsx"
+                    and type_attr("checkbox").search(tag)
+                    and not switch_role.search(tag)
+                ):
+                    violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
+        self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
+
     def test_m5c_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {
             "songloft": ("standalone-workbench-", 'pluginId:"songloft"', "sl-workbench"),

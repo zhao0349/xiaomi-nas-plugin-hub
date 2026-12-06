@@ -4,6 +4,7 @@ import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -18,6 +19,7 @@ import {
   getSelectableSourcesForDevice,
   mergeDirectoryOptions,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
+  type AdaptivePickerOption,
   type PcBackupCompanionReleaseInfo,
   type PcBackupDeviceItem,
   type PcBackupJobItem,
@@ -253,6 +255,22 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   const selectableSources = useMemo(
     () => getSelectableSourcesForDevice(selectedDeviceObj),
     [selectedDeviceObj],
+  );
+  const deviceOptions = useMemo<AdaptivePickerOption[]>(
+    () => selectableDevices.map((dev) => ({
+      value: dev.deviceId,
+      label: dev.deviceName,
+      description: `${dev.deviceId} · ${dev.online ? '在线' : '离线'}`,
+    })),
+    [selectableDevices],
+  );
+  const sourceOptions = useMemo<AdaptivePickerOption[]>(
+    () => selectableSources.map((src) => ({
+      value: src.sourceId,
+      label: src.displayName,
+      description: src.displayPath,
+    })),
+    [selectableSources],
   );
 
   // Sync device/source selection defaults whenever devices list updates
@@ -884,8 +902,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
       </section>
 
       {/* Panel 2: Cross-Client Backup Job Creation Wizard */}
-      <section className="hg-dm-panel" data-testid="pcbackup-wizard-panel"
-        style={schedulePicker.open ? { zIndex: 1 } : undefined}>
+      <section className="hg-dm-panel" data-testid="pcbackup-wizard-panel">
         <div className="hg-dm-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div className="hg-dm-panel-title-wrap">
             <span className="hg-dm-section-icon">
@@ -903,50 +920,34 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
             <label className="hg-field-label" htmlFor="pcbackup-device-select">
               1 · 选择已配对 Windows 电脑
             </label>
-            <select
+            <AdaptivePicker
               id="pcbackup-device-select"
-              className="hg-input"
-              style={{ minWidth: 0, maxWidth: '100%' }}
+              sheetTitle="选择已配对 Windows 电脑"
+              variant="dual-line"
+              options={deviceOptions}
               value={selectedDeviceId}
-              disabled={selectableDevices.length === 0}
-              onChange={(e) => setSelectedDeviceId(e.target.value)}
-              data-testid="pcbackup-device-select"
-            >
-              {selectableDevices.length === 0 ? (
-                <option value="">暂无可用已配对设备（请先完成配对）</option>
-              ) : (
-                selectableDevices.map((dev) => (
-                  <option key={dev.deviceId} value={dev.deviceId}>
-                    {dev.deviceName} ({dev.deviceId}){dev.online ? ' · 在线' : ' · 离线'}
-                  </option>
-                ))
-              )}
-            </select>
+              disabled={deviceOptions.length === 0}
+              triggerLabel={deviceOptions.length === 0 ? '暂无可用已配对设备（请先完成配对）' : undefined}
+              onChange={setSelectedDeviceId}
+              testId="pcbackup-device-select"
+            />
           </div>
 
           <div style={{ minWidth: 0 }}>
             <label className="hg-field-label" htmlFor="pcbackup-source-select">
               2 · 选择该电脑在本机已授权的目录
             </label>
-            <select
+            <AdaptivePicker
               id="pcbackup-source-select"
-              className="hg-input"
-              style={{ minWidth: 0, maxWidth: '100%' }}
+              sheetTitle="选择已授权目录"
+              variant="dual-line"
+              options={sourceOptions}
               value={selectedSourceId}
-              disabled={selectableSources.length === 0}
-              onChange={(e) => setSelectedSourceId(e.target.value)}
-              data-testid="pcbackup-source-select"
-            >
-              {selectableSources.length === 0 ? (
-                <option value="">该设备暂无本机已授权目录</option>
-              ) : (
-                selectableSources.map((src) => (
-                  <option key={src.sourceId} value={src.sourceId}>
-                    {src.displayName} — {src.displayPath}
-                  </option>
-                ))
-              )}
-            </select>
+              disabled={sourceOptions.length === 0}
+              triggerLabel={sourceOptions.length === 0 ? '该设备暂无本机已授权目录' : undefined}
+              onChange={setSelectedSourceId}
+              testId="pcbackup-source-select"
+            />
           </div>
         </div>
 
@@ -1294,12 +1295,12 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
               <label className="hg-field-label" htmlFor="pcbackup-pairing-bundle-text">
                 复制下方完整字符串并粘贴至 Windows 伴侣客户端：
               </label>
-              <textarea
+              <HyperGlassTextarea
                 id="pcbackup-pairing-bundle-text"
+                variant="code"
                 readOnly
                 rows={4}
-                className="hg-recessed-code"
-                style={{ minHeight: 88, overflowWrap: 'anywhere', wordBreak: 'break-all' }}
+                style={{ wordBreak: 'break-all' }}
                 value={pairingBundleResult.pairingBundle}
                 data-testid="pcbackup-pairing-bundle-text"
               />

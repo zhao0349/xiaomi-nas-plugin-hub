@@ -1205,6 +1205,7 @@ export const DeviceManagerWorkbench: React.FC<{
               <input
                 id="upsPolicyToggle"
                 type="checkbox"
+                role="switch"
                 className="hg-ups-checkbox"
                 checked={upsModel.toggleChecked}
                 disabled={upsModel.toggleDisabled || upsMutating || Boolean(liveError)}

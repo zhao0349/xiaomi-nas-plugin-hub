@@ -53,7 +53,8 @@ export interface AdaptivePickerProps<T extends string = string> {
   disabled?: boolean;
   className?: string;
   testId?: string;
-  triggerLabel?: string;
+  triggerLabel?: React.ReactNode;
+  ariaLabel?: string;
   optionAccessory?: (value: T, selectMobileDraft?: () => void) => React.ReactNode;
   onOpen?: (event: React.SyntheticEvent<HTMLButtonElement>, mobile: boolean) => void;
   onClose?: () => void;
@@ -90,6 +91,7 @@ export function AdaptivePicker<T extends string = string>({
   testId,
   optionAccessory,
   triggerLabel,
+  ariaLabel,
   onOpen,
   onClose,
   mobileLayer,
@@ -446,7 +448,7 @@ export function AdaptivePicker<T extends string = string>({
   return (
     <div
       ref={containerRef}
-      className={`hg-adaptive-picker ${variant === 'dual-line' ? 'is-dual-line' : 'is-wheel'} ${className}`}
+      className={`hg-adaptive-picker ${variant === 'dual-line' ? 'is-dual-line' : 'is-wheel'}${isOpen ? ' is-open' : ''}${className ? ` ${className}` : ''}`}
       data-testid={testId}
     >
       {label ? (
@@ -463,6 +465,7 @@ export function AdaptivePicker<T extends string = string>({
         className={`hg-picker-trigger ${desktopOpen || mobileDraft.isOpen ? 'is-open' : ''}`}
         aria-haspopup={optionAccessory ? (isMobile ? 'dialog' : undefined) : 'listbox'}
         aria-expanded={desktopOpen || mobileDraft.isOpen}
+        aria-label={ariaLabel}
         onClick={handleTriggerClick}
         onKeyDown={handleDesktopKeyDown}
         data-testid={testId ? `${testId}-trigger` : undefined}

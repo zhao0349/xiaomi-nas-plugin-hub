@@ -195,16 +195,20 @@ def run(root: Path, companion: Path, work: Path, install_password: str):
                       for name in sources]
         cli("status", "--refresh")
         browser.call("Page.reload", {"ignoreCache": True})
-        expect("document.querySelector('#pcbackup-source-select')?.options.length === 2")
+        source_options = "document.querySelectorAll('[data-testid^=pcbackup-source-select-option-]').length"
+        click("#pcbackup-source-select")
+        expect(f"{source_options} === 2")
+        click("#pcbackup-source-select")
+        expect(f"{source_options} === 0")
         target = element("#pcbackup-nas-target-input")
         create = element('[data-testid="pcbackup-create-job-btn"]')
         assert browser.eval_js(f"{target}.value === '' && {create}.disabled"), "A NAS target must be chosen explicitly"
 
         job_ids = []
         for index, name in enumerate(sources):
-            source = element("#pcbackup-source-select")
-            browser.eval_js(f"{source}.value = {json.dumps(source_ids[index])}; "
-                            f"{source}.dispatchEvent(new Event('change', {{bubbles:true}}))")
+            click("#pcbackup-source-select")
+            click(f'[data-testid="pcbackup-source-select-option-{source_ids[index]}"]')
+            expect(f"{source_options} === 0")
             click("#pcbackup-choose-nas-btn")
             if index:
                 click('[data-testid="folder-browser-up-btn"]')

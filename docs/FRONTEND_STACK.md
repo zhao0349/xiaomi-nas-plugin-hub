@@ -22,7 +22,8 @@
    - `ProgressBar`：严格区分容量占用（A）、任务完成度（B，分离 `100% · 正在确认` 与 `已完成`）与 UPS 300s 复核倒计时（C）。
    - `InteractiveChart`：24 小时历史趋势交互图，桌面支持悬停读数，触屏支持横向滑动预览与松手锁定（保留 `touch-action: pan-y`），后台 2 秒轮询刷新时不冲掉用户当前选中的采样点。
 3. **跨端选择与目录浏览**：
-   - `AdaptivePicker`：桌面端渲染为支持键盘导航的锚定浮层，移动端渲染为 5 行滚轮抽屉（类别 II）或双行说明列表抽屉（类别 III），统一仅在抽屉顶栏放置「取消 / 标题 / 确定」。
+   - `AdaptivePicker`：桌面端渲染为支持键盘导航的锚定浮层，移动端渲染为 5 行滚轮抽屉（类别 II）或双行说明列表抽屉（类别 III），统一仅在抽屉顶栏放置「取消 / 标题 / 确定」。它是唯一的下拉选择实现，业务代码不得直接使用原生 `<select>`。
+   - `HyperGlassNumberInput` / `HyperGlassTextarea` / `HyperGlassCheckbox` / `HyperGlassRadio`：分别替代原生数字框、多行文本框、普通复选框（拨动开关 `role="switch"` 除外）和单选框，提供单位后缀、`- / +` 步进钮、代码等宽显示及统一的聚焦与热区样式（见 [`UI_UX_DESIGN.md`](UI_UX_DESIGN.md) §2.3、§2.5）。`tests/test_frontend_build_gate.py` 会扫描 `frontend/src` 下的 `.tsx` 文件，拦截上述五类原生控件。
    - `TimePicker`：专用于 24 小时时间输入，默认精确到分，传入 `showSeconds` 后精确到秒。点击对应数字会直接选中该字段并支持键盘键入，点击时钟按钮则打开分列滚轮（桌面端操作按钮位于滚轮下方，手机端面板则从视口底部滑出、在左上角放「取消」右上角放「确定」，滑动后点击确定才写入新值）。
    - `FolderBrowserModal`：嵌套在父表单之上的单层分级目录浏览器，支持单层退出不丢失父表单已填内容。
 

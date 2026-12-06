@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
+import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { ProgressBar } from '../../components/ProgressBar';
 import { mibeeNvrBinary } from '../../../../adapters/nvr/spec.json';
 import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
@@ -236,28 +237,26 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 <label className="hg-field-label" htmlFor="nvr-retention-days">
                   最长保留天数（1–3650）
                 </label>
-                <input
+                <HyperGlassNumberInput
                   id="nvr-retention-days"
-                  type="number"
                   min={1}
                   max={3650}
-                  className="hg-text-input hg-tabular"
+                  unit="天"
                   value={retentionDays}
-                  onChange={(e) => setRetentionDays(e.target.value)}
+                  onChange={setRetentionDays}
                 />
               </div>
               <div>
                 <label className="hg-field-label" htmlFor="nvr-disk-threshold">
                   存储池容量上限（50–99%）
                 </label>
-                <input
+                <HyperGlassNumberInput
                   id="nvr-disk-threshold"
-                  type="number"
                   min={50}
                   max={99}
-                  className="hg-text-input hg-tabular"
+                  unit="%"
                   value={diskThreshold}
-                  onChange={(e) => setDiskThreshold(e.target.value)}
+                  onChange={setDiskThreshold}
                 />
               </div>
             </div>
@@ -265,8 +264,8 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             <div className="hg-wb-grid-2">
               <div>
                 <label className="hg-field-label" htmlFor="nvr-segment-seconds">原片目标时长（30–600 秒）</label>
-                <input id="nvr-segment-seconds" className="hg-text-input hg-tabular" type="number" inputMode="numeric"
-                  min={30} max={600} step={1} value={segmentSeconds} onChange={e => setSegmentSeconds(e.target.value)} />
+                <HyperGlassNumberInput id="nvr-segment-seconds" min={30} max={600} step={1} unit="秒"
+                  value={segmentSeconds} onChange={setSegmentSeconds} />
               </div>
               <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} demo={executionMode === 'demo'} ctx={runtimeCtx} />
             </div>

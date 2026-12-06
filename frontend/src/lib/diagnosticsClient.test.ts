@@ -48,5 +48,5 @@ test('ThemeSwitch renders compact icon-only controls and Hub overflow menu house
   assert.ok(appSrc.includes('hg-menu-theme-section'));
   assert.ok(appSrc.includes('主题切换'));
   assert.ok(appSrc.includes('id="diagnosticsBtn"') && appSrc.includes('role="menuitem"'));
-  assert.ok(appSrc.includes('className="hg-check-label hg-diagnostics-toggle"'));
+  assert.ok(appSrc.includes('id="hg-diag-include-logs"') && appSrc.includes('hg-diagnostics-toggle'));
 });

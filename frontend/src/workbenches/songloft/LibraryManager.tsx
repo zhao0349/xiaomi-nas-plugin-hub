@@ -1,7 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { HyperGlassRadio } from '../../components/HyperGlassRadio';
 import { SegmentedControl } from '../../components/SegmentedControl';
 import { post, read, useAction, useRead } from './client';
 import { ReorderList, type Move } from './ReorderList';
@@ -148,8 +150,12 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
           <p role="status">已选 {chosen.length} 首</p>
           {tracks.error && <p className="hg-modal-danger-box" role="alert">{tracks.error}</p>}
           {tracks.data ? tracks.data.songs.length ? <ul className="sl-tracks sl-select-tracks">{tracks.data.songs.map(track => <li key={track.id}>
-            <label><input type="checkbox" checked={chosen.includes(track.id)} disabled={busy} onChange={() => setChosen(ids => toggleId(ids, track.id))} />
-              <TrackTitle track={track} /></label>
+            <HyperGlassCheckbox
+              checked={chosen.includes(track.id)}
+              disabled={busy}
+              onChange={() => setChosen(ids => toggleId(ids, track.id))}
+              label={<TrackTitle track={track} />}
+            />
           </li>)}</ul> : <p>{tracks.query ? '没有找到匹配的歌曲。' : restoring ? '已扫描的歌曲均已在曲库中。' : '曲库中还没有歌曲。'}</p>
             : !tracks.error && <p role="status">正在读取歌曲…</p>}
           <Pages tracks={tracks} disabled={busy} />
@@ -158,8 +164,17 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
           {sources.error && <p className="hg-modal-danger-box" role="alert">{sources.error}</p>}
           {sources.data ? sources.data.sources.length ? <fieldset className="sl-source-options" disabled={busy}>
             <legend>选择一个音乐源，加入其中全部歌曲</legend>
-            {sources.data.sources.map(path => <label key={path}><input type="radio" name="sl-source" checked={source === path}
-              onChange={() => setSource(path)} /><span>{path}</span></label>)}
+            {sources.data.sources.map(path => (
+              <HyperGlassRadio
+                key={path}
+                name="sl-source"
+                value={path}
+                checked={source === path}
+                disabled={busy}
+                onChange={() => setSource(path)}
+                label={path}
+              />
+            ))}
           </fieldset> : <p>尚未添加音乐源，请先在设置中选择音乐目录。</p> : !sources.error && <p role="status">正在读取音乐源…</p>}
         </>}
       </>}
@@ -222,8 +237,14 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
     <TrackSearch tracks={tracks} disabled={busy} />
     {(error || tracks.error) && <p className="hg-modal-danger-box" role="alert">{error || tracks.error}</p>}
     {songs?.length ? <ReorderList items={songs} editing={editing} disabled={busy} onMove={reorder} render={(track, index) => <>
-      {editing ? <input type="checkbox" aria-label={`选择《${track.title}》`} checked={chosen.includes(track.id)} disabled={busy}
-        onChange={() => setChosen(ids => toggleId(ids, track.id))} /> : <span className="sl-number" aria-hidden="true">{tracks.offset + index + 1}</span>}
+      {editing ? (
+        <HyperGlassCheckbox
+          ariaLabel={`选择《${track.title}》`}
+          checked={chosen.includes(track.id)}
+          disabled={busy}
+          onChange={() => setChosen(ids => toggleId(ids, track.id))}
+        />
+      ) : <span className="sl-number" aria-hidden="true">{tracks.offset + index + 1}</span>}
       <TrackTitle track={track} />
       <button className="hg-btn hg-btn-sm" disabled={!canPlay} aria-label={`从《${track.title}》开始播放`}
         onClick={() => onPlay(list.id, track.id)}>{startingHere && starting?.songId === track.id ? '正在点播…' : <HyperGlassIcon name="play" size={16} />}</button>

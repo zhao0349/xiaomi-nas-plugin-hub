@@ -6,6 +6,7 @@ import { AdaptivePicker } from '../components/AdaptivePicker';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
   resolveWorkbenchRuntimeContext,
@@ -55,6 +56,8 @@ const PROVIDERS: Record<WebdavProvider, string> = {
   webdav: 'WebDAV', openlist: 'OpenList', onedrive: 'OneDrive', drive: 'Google Drive',
   pikpak: 'PikPak', huaweidrive: '华为云空间',
 };
+const PROVIDER_OPTIONS = (Object.keys(PROVIDERS) as WebdavProvider[])
+  .map((value): AdaptivePickerOption<WebdavProvider> => ({ value, label: PROVIDERS[value] }));
 
 function usesDav(provider?: WebdavProvider) {
   return !provider || provider === 'webdav' || provider === 'openlist';
@@ -1147,12 +1150,19 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
         )}
       >
               <div className="hg-workbench-stack" style={{ gap: 12 }}>
-                <label className="hg-field-label">服务类型
-                  <select className="hg-input" disabled={mutationBusy || !!editingConn} value={connProvider}
-                    onChange={(e) => { setConnProvider(e.target.value as WebdavProvider); setCredential(''); setConnPassInput(''); setConnUserInput(''); setConnUrlInput(''); setConnModalError(null); }}>
-                    {Object.entries(PROVIDERS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-                  </select>
-                </label>
+                <div>
+                  <label className="hg-field-label" htmlFor="webdav-conn-provider">服务类型</label>
+                  <AdaptivePicker<WebdavProvider>
+                    id="webdav-conn-provider"
+                    sheetTitle="选择服务类型"
+                    variant="dual-line"
+                    options={PROVIDER_OPTIONS}
+                    value={connProvider}
+                    disabled={mutationBusy || !!editingConn}
+                    onChange={(next) => { setConnProvider(next); setCredential(''); setConnPassInput(''); setConnUserInput(''); setConnUrlInput(''); setConnModalError(null); }}
+                    testId="webdav-conn-provider-picker"
+                  />
+                </div>
                 {connModalError ? (
                   <div
                     className="hg-modal-danger-box"
@@ -1256,10 +1266,22 @@ export const WebdavWorkbench: React.FC<WebdavWorkbenchProps> = ({
                     {dav ? editPasswordPolicy.hintText : '用 PikPak 账号和密码登录。'}
                   </div>
                 </div></>}
-                {oauth && <label className="hg-field-label">授权配置{editingConn ? '（留空沿用原授权）' : ''}
-                  <textarea className="hg-input" rows={5} value={credential} autoComplete="off" spellCheck={false} onChange={(e) => setCredential(e.target.value)} />
-                  <span className="hg-field-hint">在电脑运行 rclone config，新建 {PROVIDERS[connProvider]} 连接并按提示授权。运行 rclone config show 连接名称，将该连接的配置粘贴到这里。</span>
-                </label>}
+                {oauth && <div>
+                  <label className="hg-field-label" htmlFor="webdav-conn-credential-input">
+                    授权配置{editingConn ? '（留空沿用原授权）' : ''}
+                  </label>
+                  <HyperGlassTextarea
+                    id="webdav-conn-credential-input"
+                    variant="code"
+                    rows={5}
+                    value={credential}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={mutationBusy}
+                    onChange={(e) => setCredential(e.target.value)}
+                  />
+                  <div className="hg-field-hint">在电脑运行 rclone config，新建 {PROVIDERS[connProvider]} 连接并按提示授权。运行 rclone config show 连接名称，将该连接的配置粘贴到这里。</div>
+                </div>}
               </div>
       </HyperGlassModal>
 

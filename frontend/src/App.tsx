@@ -30,7 +30,9 @@ import {
   type PluginInfoDetail,
 } from './lib/pluginCardState';
 import { PluginRequirements } from './components/PluginRequirements';
+import { HyperGlassCheckbox } from './components/HyperGlassCheckbox';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
+import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
@@ -1642,27 +1644,17 @@ const HubStoreScreen: React.FC = () => {
                 </div>
 
                 <div className="hg-diagnostics-controls">
-                  <label
-                    className="hg-check-label hg-diagnostics-toggle"
-                    htmlFor="hg-diag-include-logs"
-                  >
-                    <input
-                      id="hg-diag-include-logs"
-                      type="checkbox"
-                      className="hg-check-input"
-                      checked={diagnosticsIncludeLogs}
-                      disabled={diagnosticsLoading}
-                      onChange={(e) => {
-                        const next = e.target.checked;
-                        setDiagnosticsIncludeLogs(next);
-                        void loadDiagnosticsSnapshot(next);
-                      }}
-                    />
-                    <span className="hg-check-box" aria-hidden="true">
-                      {diagnosticsIncludeLogs ? '✓' : ''}
-                    </span>
-                    <span>附带受管服务最近 60 分钟警告/错误日志（默认关闭，导出前二次脱敏）</span>
-                  </label>
+                  <HyperGlassCheckbox
+                    id="hg-diag-include-logs"
+                    className="hg-diagnostics-toggle"
+                    checked={diagnosticsIncludeLogs}
+                    disabled={diagnosticsLoading}
+                    onChange={(next) => {
+                      setDiagnosticsIncludeLogs(next);
+                      void loadDiagnosticsSnapshot(next);
+                    }}
+                    label="附带受管服务最近 60 分钟警告/错误日志（默认关闭，导出前二次脱敏）"
+                  />
                   <button
                     type="button"
                     className="hg-btn hg-btn-glass hg-btn-sm"
@@ -1906,11 +1898,15 @@ const HubStoreScreen: React.FC = () => {
                   const selected = uninstallCleanMode === opt.mode;
                   const radioId = `uninstall-clean-${pkg.id}-${opt.mode}`;
                   return (
-                    <label
+                    <HyperGlassRadio
                       key={opt.mode}
-                      htmlFor={radioId}
+                      id={radioId}
+                      name={`uninstall-clean-mode-${pkg.id}`}
+                      value={opt.mode}
+                      checked={selected}
+                      disabled={isModalBusy}
+                      onChange={() => setUninstallCleanMode(opt.mode)}
                       style={{
-                        position: 'relative',
                         display: 'flex',
                         alignItems: 'flex-start',
                         gap: 8,
@@ -1926,48 +1922,35 @@ const HubStoreScreen: React.FC = () => {
                             ? 'var(--status-danger-bg)'
                             : 'var(--surface-recessed)'
                           : 'transparent',
-                        cursor: isModalBusy ? 'not-allowed' : 'pointer',
                         fontSize: 13,
                         lineHeight: 1.45,
                       }}
-                    >
-                      <input
-                        id={radioId}
-                        type="radio"
-                        name={`uninstall-clean-mode-${pkg.id}`}
-                        value={opt.mode}
-                        checked={selected}
-                        disabled={isModalBusy}
-                        onChange={() => setUninstallCleanMode(opt.mode)}
-                        className="hg-check-input"
-                      />
-                      <span className="hg-radio-box" aria-hidden="true">
-                        <span className="hg-radio-dot" />
-                      </span>
-                      <span>
-                        <strong
-                          style={{
-                            display: 'block',
-                            color:
-                              selected && opt.destructive
-                                ? 'var(--status-danger-text)'
-                                : 'var(--text-primary)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {opt.label}
-                        </strong>
-                        <span
-                          style={{
-                            display: 'block',
-                            fontSize: 12,
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          {opt.description}
+                      label={
+                        <span>
+                          <strong
+                            style={{
+                              display: 'block',
+                              color:
+                                selected && opt.destructive
+                                  ? 'var(--status-danger-text)'
+                                  : 'var(--text-primary)',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {opt.label}
+                          </strong>
+                          <span
+                            style={{
+                              display: 'block',
+                              fontSize: 12,
+                              color: 'var(--text-secondary)',
+                            }}
+                          >
+                            {opt.description}
+                          </span>
                         </span>
-                      </span>
-                    </label>
+                      }
+                    />
                   );
                 })}
               </div>
