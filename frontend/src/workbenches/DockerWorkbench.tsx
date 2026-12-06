@@ -4,6 +4,7 @@ import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { OperationProgressCard } from '../components/OperationProgressCard';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
@@ -2554,19 +2555,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <div className="hg-docker-container-col-main">
                     <div className="hg-dm-docker-main">
                       <div className="hg-dm-docker-title-row">
-                        <label className="hg-check-label">
-                          <input
-                            type="checkbox"
-                            className="hg-check-input"
-                            checked={isChecked}
-                            disabled={isProtected}
-                            onChange={() => toggleSelectContainer(container.id)}
-                            aria-label={`选择容器 ${container.name}`}
-                          />
-                          <span className="hg-check-box" aria-hidden="true">
-                            {isChecked ? '✓' : ''}
-                          </span>
-                        </label>
+                        <HyperGlassCheckbox
+                          checked={isChecked}
+                          disabled={isProtected}
+                          onChange={() => toggleSelectContainer(container.id)}
+                          ariaLabel={`选择容器 ${container.name}`}
+                        />
                         <span className="hg-dm-docker-name">{container.name}</span>
                         <span
                           className={`hg-dm-status-pill ${
@@ -3083,8 +3077,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                         .join('、')}
                 </div>
               ) : null}
-              <textarea
-                className="hg-recessed-code"
+              <HyperGlassTextarea
+                variant="code"
                 value={composeYaml}
                 onChange={(e) => setComposeYaml(e.target.value)}
                 placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}

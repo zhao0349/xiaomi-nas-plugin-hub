@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { SegmentedControl } from '../../components/SegmentedControl';
 
 const pageSizes = [20, 50, 100].map(n => ({ id: String(n), label: String(n) }));
@@ -57,8 +58,8 @@ export function RecordingPages({ page, totalPages, total, pageSize, onPage, onSi
         <SegmentedControl role="radiogroup" ariaLabel="每页条数" options={pageSizes}
           value={String(pageSize)} onChange={size => onSize(Number(size))} /></div>
       <form onSubmit={e => { e.preventDefault(); const n = Number(jump); if (Number.isInteger(n) && n >= 1 && n <= last) onPage(n); }}>
-        <label>跳至 <input className="hg-text-input" required type="number" min={1} max={last}
-          value={jump} onChange={e => setJump(e.target.value)} /> 页</label> <button className="hg-btn hg-btn-sm" type="submit">跳转</button>
+        <span>跳至 <HyperGlassNumberInput aria-label="跳转页码" required min={1} max={last} stepper={false}
+          value={jump} onChange={setJump} /> 页</span> <button className="hg-btn hg-btn-sm" type="submit">跳转</button>
       </form></div>
   </nav>;
 }

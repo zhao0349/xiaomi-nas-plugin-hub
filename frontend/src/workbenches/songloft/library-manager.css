@@ -5,12 +5,11 @@
 .sl-library-controls .hg-adaptive-picker { flex: 1 1 115px; min-width: 0; }
 .sl-library-controls .sl-row { gap: 8px; padding-bottom: 3px; }
 .sl-edit-tools { gap: 8px; }
-.sl-library input[type="checkbox"], .sl-library-dialog input[type="checkbox"],
-.sl-source-options input { width: 18px; height: 18px; flex: 0 0 18px; margin: 0; accent-color: var(--accent-primary); }
 .sl-select-tracks li { padding: 0; }
 .sl-select-tracks label, .sl-source-options label {
-  display: flex; flex: 1; gap: 12px; align-items: center; padding: 10px 2px; overflow-wrap: anywhere; cursor: pointer;
+  display: flex; flex: 1; gap: 12px; align-items: center; padding: 10px 2px; overflow-wrap: anywhere;
 }
+.sl-library .hg-check-box, .sl-library-dialog .hg-check-box, .sl-source-options .hg-radio-box { margin-top: 0; }
 .sl-source-options { border: 0; padding: 0; min-width: 0; }
 .sl-source-options legend { font-weight: 600; margin-bottom: 6px; }
 .sl-sortable { isolation: isolate; }

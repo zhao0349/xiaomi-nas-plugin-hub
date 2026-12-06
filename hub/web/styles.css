@@ -327,6 +327,18 @@ input[type="radio"] {
   accent-color: var(--accent-primary);
 }
 
+/* `appearance: none` alone keeps Chromium's number spin buttons; HyperGlassNumberInput supplies its own steppers. */
+input[type="number"] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
 .tabular-nums,
 .hg-tabular-nums {
   font-variant-numeric: tabular-nums;
@@ -3191,6 +3203,15 @@ input[type="radio"] {
   min-width: 170px;
 }
 
+.hg-adaptive-picker.is-open {
+  z-index: 20;
+}
+
+.hg-dm-panel:has(.hg-picker-popover) {
+  position: relative;
+  z-index: 25;
+}
+
 .hg-picker-label {
   font-size: 12.5px;
   font-weight: 600;
@@ -3713,8 +3734,151 @@ input[type="radio"] {
   box-shadow: var(--focus-ring);
 }
 
+/* Shared form primitives (§2.5): HyperGlassNumberInput & HyperGlassTextarea */
+.hg-number-field {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+  overflow: hidden;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.hg-number-field:focus-within {
+  border-color: var(--accent-primary);
+  box-shadow: var(--focus-ring);
+}
+
+.hg-number-field.is-disabled,
+.hg-number-field:has(.hg-number-input:disabled) {
+  opacity: 0.55;
+}
+
+.hg-number-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.hg-number-input:focus {
+  outline: none;
+}
+
+.hg-number-input:disabled {
+  cursor: not-allowed;
+}
+
+.hg-number-unit {
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding-right: 10px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 400;
+  white-space: nowrap;
+  user-select: none;
+  cursor: text;
+}
+
+.hg-number-field.is-disabled .hg-number-unit,
+.hg-number-field:has(.hg-number-input:disabled) .hg-number-unit {
+  cursor: not-allowed;
+}
+
+.hg-number-stepper {
+  display: flex;
+  flex: none;
+  border-left: 1px solid var(--border-hairline);
+}
+
+.hg-number-step {
+  width: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.hg-number-step + .hg-number-step {
+  border-left: 1px solid var(--border-hairline);
+}
+
+.hg-number-step:hover:not(:disabled) {
+  background: var(--surface-glass-2);
+  color: var(--accent-primary);
+}
+
+.hg-number-step:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.hg-textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 76px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.55;
+  resize: vertical;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.hg-textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.hg-textarea:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+  box-shadow: var(--focus-ring);
+}
+
+.hg-textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.hg-textarea.is-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Custom Super-Ellipse Checkbox (§3.2: 18x18px desktop / 22x22px mobile) */
 .hg-check-label {
+  position: relative;
   display: inline-flex;
   align-items: flex-start;
   gap: 10px;
@@ -3757,7 +3921,8 @@ input[type="radio"] {
   box-shadow: var(--focus-ring);
 }
 
-.hg-check-label.is-disabled {
+.hg-check-label.is-disabled,
+.hg-check-label:has(.hg-check-input:disabled) {
   opacity: 0.56;
   cursor: not-allowed;
 }
@@ -4135,10 +4300,29 @@ input[type="radio"] {
     border-radius: 6px;
   }
 
+  .hg-radio-box {
+    width: 22px;
+    height: 22px;
+  }
+
   .hg-picker-trigger,
   .hg-input {
     min-height: 44px;
     font-size: 16px;
+  }
+
+  .hg-number-field {
+    height: 44px;
+  }
+
+  .hg-number-input,
+  .hg-textarea,
+  .hg-textarea.is-code {
+    font-size: 16px;
+  }
+
+  .hg-number-step {
+    width: 44px;
   }
 
   .hg-modal-overlay {

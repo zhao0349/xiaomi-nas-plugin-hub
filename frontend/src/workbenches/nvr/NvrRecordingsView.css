@@ -1,10 +1,3 @@
-.hg-nvr-workbench input[type="number"] { appearance: textfield; }
-.hg-nvr-workbench input[type="number"]::-webkit-inner-spin-button,
-.hg-nvr-workbench input[type="number"]::-webkit-outer-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-
 .nvr-recordings-root { display: grid; gap: 16px; min-width: 0; }
 .nvr-recordings-root > section { min-width: 0; }
 .nvr-export-panel { gap: 10px; padding-block: 14px; }
@@ -50,7 +43,7 @@
 .nvr-page-options { justify-content: flex-end; }
 .nvr-page-size { display: inline-flex; align-items: center; gap: 8px; }
 .nvr-page-options > span { margin-inline-end: auto; }
-.nvr-page-options .hg-text-input { width: 76px; }
+.nvr-page-options .hg-number-field { display: inline-flex; width: 76px; vertical-align: middle; }
 @media (max-width: 639px) {
   .nvr-recordings-root .hg-nvr-segment-row { flex-wrap: wrap; }
   .nvr-recordings-root .hg-nvr-segment-meta { flex-basis: 100%; }

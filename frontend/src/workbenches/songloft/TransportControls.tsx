@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AdaptivePicker } from '../../components/AdaptivePicker';
 import type { PlayerCommand } from './usePlayback';
 import { secondsAt, type PlaybackClock } from './playbackClock';
 
@@ -32,6 +33,7 @@ export interface Playback {
 const modes: Record<PlayMode, string> = {
   order: '顺序播放', random: '随机播放', single: '单曲循环', loop: '列表循环',
 };
+const modeOptions = (Object.keys(modes) as PlayMode[]).map(value => ({ value, label: modes[value] }));
 
 function TransportIcon({ name }: { name: SymbolName }) {
   const paths: Record<SymbolName, React.ReactNode> = {
@@ -132,11 +134,9 @@ export function TransportControls({ playback, mode, pending, clock, readFailed, 
           onClick={() => active ? void control('toggle') : start()}><TransportIcon name={playing ? 'pause' : 'play'} /></button>
         <button className="sl-icon-button" type="button" title="下一首" aria-label="下一首" aria-busy={pending?.name === 'next'} disabled={busy || !active} onClick={() => void control('next')}><TransportIcon name="next" /></button>
       </div>
-      <label className="sl-mode" title={modes[visibleMode]}><TransportIcon name={visibleMode} /><span>{modes[visibleMode]}</span>
-        <select aria-label="播放模式" value={visibleMode} disabled={busy} onChange={e => void control('mode', {mode:e.target.value})}>
-          {(Object.keys(modes) as PlayMode[]).map(m => <option key={m} value={m}>{modes[m]}</option>)}
-        </select>
-      </label>
+      <AdaptivePicker<PlayMode> className="sl-mode-picker" sheetTitle="播放模式" variant="dual-line" ariaLabel={`播放模式：${modes[visibleMode]}`}
+        options={modeOptions} value={visibleMode} disabled={busy} onChange={next => void control('mode', {mode: next})}
+        triggerLabel={<><TransportIcon name={visibleMode} /><span>{modes[visibleMode]}</span></>} />
     </div>
   </div>;
 }

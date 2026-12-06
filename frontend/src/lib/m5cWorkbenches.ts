@@ -198,6 +198,37 @@ export function confirmMobilePickerDraft<T extends string>(
   };
 }
 
+export interface NumberStepBounds {
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+function clampNumber(value: number, { min, max }: NumberStepBounds): number {
+  let next = value;
+  if (min !== undefined && next < min) next = min;
+  if (max !== undefined && next > max) next = max;
+  return next;
+}
+
+/** Decimal places of a finite number, including exponent forms such as `1e-7`. */
+function fractionDigits(value: number): number {
+  const [mantissa, exponent = '0'] = String(Math.abs(value)).split('e');
+  return Math.max(0, (mantissa.split('.')[1] ?? '').length - Number(exponent));
+}
+
+/** Applies one `- / +` press of HyperGlassNumberInput, keeping the result inside bounds and on the step's precision. */
+export function stepNumberInputValue(value: string, direction: 1 | -1, bounds: NumberStepBounds): string {
+  const step = bounds.step && bounds.step > 0 ? bounds.step : 1;
+  const current = Number(value);
+  if (value.trim() === '' || !Number.isFinite(current)) {
+    return String(clampNumber(bounds.min ?? 0, bounds));
+  }
+  const decimals = Math.min(10, Math.max(fractionDigits(step), fractionDigits(current)));
+  const next = Number((current + direction * step).toFixed(decimals));
+  return String(clampNumber(next, bounds));
+}
+
 // ============================================================================
 // 2. Type B Task Completion ProgressBar Pure Logic (UI_UX_DESIGN.md §4.4)
 // ============================================================================

@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
-import { DEFAULT_NAS_DIRECTORIES, type WorkbenchExecutionMode } from '../lib/m5cWorkbenches';
+import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
+import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { DEFAULT_NAS_DIRECTORIES, type AdaptivePickerOption, type WorkbenchExecutionMode } from '../lib/m5cWorkbenches';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
 
 type CertificateMode = 'selfSigned' | 'custom';
@@ -26,6 +29,14 @@ const emptyShare: Share = {
   address: '', sandboxRoot: '', certificateMode: 'selfSigned', certificatePem: '', trustCertificatePem: '', hasPassword: false,
 };
 const field = 'hg-input';
+const accessOptions: readonly AdaptivePickerOption<'ro' | 'rw'>[] = [
+  { value: 'ro', label: '只读，可浏览与播放' },
+  { value: 'rw', label: '读写，可上传、改名与删除' },
+];
+const certificateOptions: readonly AdaptivePickerOption<CertificateMode>[] = [
+  { value: 'selfSigned', label: '自动签发局域网证书' },
+  { value: 'custom', label: '导入域名证书' },
+];
 
 export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchExecutionMode }) {
   const [share, setShare] = useState(emptyShare);
@@ -187,24 +198,28 @@ export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchEx
                 onChange={e => setPassword(e.target.value)} /></label>
           </div>
           <div className="hg-wb-grid-2">
-            <label><span className="hg-field-label">访问权限</span>
-              <select className={field} value={readOnly ? 'ro' : 'rw'} onChange={e => setReadOnly(e.target.value === 'ro')}>
-                <option value="ro">只读，可浏览与播放</option><option value="rw">读写，可上传、改名与删除</option>
-              </select></label>
-            <label><span className="hg-field-label">HTTPS 端口</span>
-              <input className={field} type="number" required min="1024" max="65535" value={port}
-                onChange={e => setPort(e.target.value)} /></label>
+            <div>
+              <label className="hg-field-label" htmlFor="dav-share-access">访问权限</label>
+              <AdaptivePicker id="dav-share-access" sheetTitle="选择访问权限" variant="dual-line"
+                options={accessOptions} value={readOnly ? 'ro' : 'rw'} onChange={v => setReadOnly(v === 'ro')} />
+            </div>
+            <div>
+              <label className="hg-field-label" htmlFor="dav-share-port">HTTPS 端口</label>
+              <HyperGlassNumberInput id="dav-share-port" required min={1024} max={65535} stepper={false} value={port}
+                onChange={setPort} />
+            </div>
           </div>
-          <label><span className="hg-field-label">HTTPS 证书</span>
-            <select className={field} value={mode} onChange={e => setMode(e.target.value as CertificateMode)}>
-              <option value="selfSigned">自动签发局域网证书</option><option value="custom">导入域名证书</option>
-            </select></label>
+          <div>
+            <label className="hg-field-label" htmlFor="dav-share-cert-mode">HTTPS 证书</label>
+            <AdaptivePicker<CertificateMode> id="dav-share-cert-mode" sheetTitle="选择 HTTPS 证书" variant="dual-line"
+              options={certificateOptions} value={mode} onChange={setMode} />
+          </div>
           {mode === 'custom' && <div className="hg-wb-grid-2">
             <label><span className="hg-field-label">PEM 证书链</span>
-              <textarea className={field} rows={4} autoComplete="off" spellCheck={false}
+              <HyperGlassTextarea variant="code" rows={4} autoComplete="off" spellCheck={false}
                 placeholder="已有证书时可留空" value={cert} onChange={e => setCert(e.target.value)} /></label>
             <label><span className="hg-field-label">PEM 私钥</span>
-              <textarea className={field} rows={4} autoComplete="off" spellCheck={false}
+              <HyperGlassTextarea variant="code" rows={4} autoComplete="off" spellCheck={false}
                 placeholder="更换证书时一并填入未加密的私钥" value={key} onChange={e => setKey(e.target.value)} /></label>
           </div>}
           <div className="hg-wb-actions" style={{flexWrap: 'wrap'}}>
@@ -222,7 +237,7 @@ export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchEx
           <a className="hg-btn" download="xiaomi-webdav-ca.cer"
             href={'data:application/x-x509-ca-cert;base64,' + trustPem.replace(/-----[^-]+-----|\s/g, '')}>下载根证书</a>
           <details><summary>查看并复制 PEM</summary>
-            <textarea className={field} aria-label="局域网根证书 PEM" readOnly rows={5} value={trustPem}
+            <HyperGlassTextarea variant="code" aria-label="局域网根证书 PEM" readOnly rows={5} value={trustPem}
               onFocus={e => e.target.select()} />
           </details>
         </details>}

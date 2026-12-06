@@ -7,6 +7,10 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { resolvePickerPortalTarget } from '../components/AdaptivePicker.tsx';
 import { FolderBrowserModal } from '../components/FolderBrowserModal.tsx';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox.tsx';
+import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput.tsx';
+import { HyperGlassRadio } from '../components/HyperGlassRadio.tsx';
+import { HyperGlassTextarea } from '../components/HyperGlassTextarea.tsx';
 import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
@@ -87,6 +91,7 @@ import {
   setWebdavDirectoryPath,
   sortDockerImages,
   startVerifyAppId,
+  stepNumberInputValue,
   stepWheelIndex,
   updateMobilePickerDraft,
   validateDockerNetworkCreateInput,
@@ -106,6 +111,48 @@ test('AdaptivePicker wheel viewport, mobile draft, and Type B confirming Progres
   let draft = updateMobilePickerDraft(openMobilePickerDraft<string>('1h'), '24h');
   assert.equal(cancelMobilePickerDraft(draft).committedValue, '1h');
   assert.equal(confirmMobilePickerDraft(draft).committedValue, '24h');
+
+  assert.equal(stepNumberInputValue('', 1, { min: 3, max: 90 }), '3');
+  assert.equal(stepNumberInputValue('abc', -1, { max: 10 }), '0');
+  assert.equal(stepNumberInputValue('90', 1, { min: 3, max: 90 }), '90');
+  assert.equal(stepNumberInputValue('3', -1, { min: 3, max: 90 }), '3');
+  assert.equal(stepNumberInputValue('120', -1, { min: 3, max: 90 }), '90');
+  assert.equal(stepNumberInputValue('0.1', 1, { step: 0.2 }), '0.3');
+  assert.equal(stepNumberInputValue('1.25', 1, { step: 1 }), '2.25');
+  assert.equal(stepNumberInputValue(`1.${'0'.repeat(120)}`, 1, { step: 1 }), '2');
+  assert.equal(stepNumberInputValue('1e-3', 1, { step: 0.1 }), '0.101');
+  assert.equal(stepNumberInputValue('0', 1, { step: 1e-7 }), '1e-7');
+
+  const numberWithUnitHtml = renderToStaticMarkup(
+    React.createElement(HyperGlassNumberInput, { value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
+  );
+  assert.ok(numberWithUnitHtml.includes('aria-label="减少 时长"') && numberWithUnitHtml.includes('aria-label="增加 时长"'));
+  assert.ok(!numberWithUnitHtml.includes('stepperLabel'));
+  assert.ok(numberWithUnitHtml.includes('hg-number-field') && numberWithUnitHtml.includes('type="number"'));
+  assert.ok(numberWithUnitHtml.includes('hg-number-unit') && numberWithUnitHtml.includes('>秒<'));
+  assert.equal((numberWithUnitHtml.match(/class="hg-number-step"/g) ?? []).length, 2);
+
+  const numberNoStepperHtml = renderToStaticMarkup(
+    React.createElement(HyperGlassNumberInput, { value: '443', onChange: () => {}, stepper: false }),
+  );
+  assert.ok(!numberNoStepperHtml.includes('hg-number-stepper'));
+
+  const codeTextareaHtml = renderToStaticMarkup(
+    React.createElement(HyperGlassTextarea, { variant: 'code', value: 'pem', onChange: () => {} }),
+  );
+  assert.ok(codeTextareaHtml.includes('<textarea') && codeTextareaHtml.includes('hg-textarea is-code'));
+
+  const iconOnlyCheckboxHtml = renderToStaticMarkup(
+    React.createElement(HyperGlassCheckbox, { checked: true, ariaLabel: '选择', onChange: () => {} }),
+  );
+  assert.ok(iconOnlyCheckboxHtml.includes('type="checkbox"') && iconOnlyCheckboxHtml.includes('aria-label="选择"'));
+  assert.ok(iconOnlyCheckboxHtml.includes('hg-check-box') && !iconOnlyCheckboxHtml.includes('hg-check-copy'));
+
+  const radioHtml = renderToStaticMarkup(
+    React.createElement(HyperGlassRadio, { name: 'mode', value: 'keep', checked: true, label: '保留配置', onChange: () => {} }),
+  );
+  assert.ok(radioHtml.includes('type="radio"') && radioHtml.includes('hg-radio-box') && radioHtml.includes('hg-radio-dot'));
+  assert.ok(radioHtml.includes('hg-check-copy') && radioHtml.includes('保留配置'));
 
   assert.equal(resolveTaskProgressPresentation(95, false, 'transferring').tone, 'primary');
   const unconfirmed = resolveTaskProgressPresentation(100, false, 'completed');
