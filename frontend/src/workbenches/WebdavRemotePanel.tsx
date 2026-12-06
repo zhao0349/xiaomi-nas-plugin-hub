@@ -158,7 +158,8 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
             {field('访问域名', <input className="hg-input" required autoCapitalize="none" spellCheck={false}
               placeholder={form.mode === 'ddns' && form.provider === 'duckdns' ? 'my-nas.duckdns.org' : 'dav.example.com'}
               value={form.publicHost} onChange={e => change('publicHost', e.target.value)} />)}
-            {field('对外 HTTPS 端口', <HyperGlassNumberInput min={1} max={65535} required stepper={false}
+            {pickerField('对外 HTTPS 端口', 'dav-remote-public-port', <HyperGlassNumberInput id="dav-remote-public-port"
+              min={1} max={65535} required stepper={false}
               value={form.publicPort || ''} onChange={v => change('publicPort', Number(v))} />)}
             {form.mode === 'ddns' ? <>
               {pickerField('DDNS 服务商', 'dav-remote-provider', <AdaptivePicker<Remote['provider']> id="dav-remote-provider"
@@ -172,7 +173,8 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
             </> : <>
               {field('frps 服务器地址', <input className="hg-input" required placeholder="frps.example.com"
                 value={form.serverHost} onChange={e => change('serverHost', e.target.value)} />)}
-              {field('frps 控制端口', <HyperGlassNumberInput required min={1} max={65535} stepper={false}
+              {pickerField('frps 控制端口', 'dav-remote-server-port', <HyperGlassNumberInput id="dav-remote-server-port"
+                required min={1} max={65535} stepper={false}
                 value={form.serverPort || ''} onChange={v => change('serverPort', Number(v))} />)}
             </>}
           </div>

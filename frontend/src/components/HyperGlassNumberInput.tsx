@@ -17,6 +17,8 @@ export interface HyperGlassNumberInputProps extends NativeNumberProps {
   unit?: string;
   /** Integrated `- / +` buttons; turn off only where width is tight (e.g. page jump). */
   stepper?: boolean;
+  /** Field name appended to the stepper buttons' accessible names; defaults to `aria-label`. */
+  stepperLabel?: string;
   className?: string;
   inputClassName?: string;
 }
@@ -35,6 +37,7 @@ export const HyperGlassNumberInput = React.forwardRef<HTMLInputElement, HyperGla
       step,
       unit,
       stepper = true,
+      stepperLabel,
       disabled,
       readOnly,
       className = '',
@@ -65,6 +68,8 @@ export const HyperGlassNumberInput = React.forwardRef<HTMLInputElement, HyperGla
       if (!locked) onChange(stepNumberInputValue(text, direction, bounds));
     };
     const integerStep = step === undefined || Number.isInteger(step);
+    const fieldName = stepperLabel ?? rest['aria-label'];
+    const stepSuffix = fieldName ? ` ${fieldName}` : '';
     return (
       <div className={`hg-number-field${disabled ? ' is-disabled' : ''}${className ? ` ${className}` : ''}`}>
         <input
@@ -101,7 +106,7 @@ export const HyperGlassNumberInput = React.forwardRef<HTMLInputElement, HyperGla
               type="button"
               className="hg-number-step"
               tabIndex={-1}
-              aria-label="减少"
+              aria-label={`减少${stepSuffix}`}
               disabled={locked || (min !== undefined && current <= min)}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => nudge(-1)}
@@ -112,7 +117,7 @@ export const HyperGlassNumberInput = React.forwardRef<HTMLInputElement, HyperGla
               type="button"
               className="hg-number-step"
               tabIndex={-1}
-              aria-label="增加"
+              aria-label={`增加${stepSuffix}`}
               disabled={locked || (max !== undefined && current >= max)}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => nudge(1)}

@@ -120,10 +120,14 @@ test('AdaptivePicker wheel viewport, mobile draft, and Type B confirming Progres
   assert.equal(stepNumberInputValue('0.1', 1, { step: 0.2 }), '0.3');
   assert.equal(stepNumberInputValue('1.25', 1, { step: 1 }), '2.25');
   assert.equal(stepNumberInputValue(`1.${'0'.repeat(120)}`, 1, { step: 1 }), '2');
+  assert.equal(stepNumberInputValue('1e-3', 1, { step: 0.1 }), '0.101');
+  assert.equal(stepNumberInputValue('0', 1, { step: 1e-7 }), '1e-7');
 
   const numberWithUnitHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒' }),
+    React.createElement(HyperGlassNumberInput, { value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
   );
+  assert.ok(numberWithUnitHtml.includes('aria-label="减少 时长"') && numberWithUnitHtml.includes('aria-label="增加 时长"'));
+  assert.ok(!numberWithUnitHtml.includes('stepperLabel'));
   assert.ok(numberWithUnitHtml.includes('hg-number-field') && numberWithUnitHtml.includes('type="number"'));
   assert.ok(numberWithUnitHtml.includes('hg-number-unit') && numberWithUnitHtml.includes('>秒<'));
   assert.equal((numberWithUnitHtml.match(/class="hg-number-step"/g) ?? []).length, 2);

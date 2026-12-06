@@ -203,9 +203,11 @@ export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchEx
               <AdaptivePicker id="dav-share-access" sheetTitle="选择访问权限" variant="dual-line"
                 options={accessOptions} value={readOnly ? 'ro' : 'rw'} onChange={v => setReadOnly(v === 'ro')} />
             </div>
-            <label><span className="hg-field-label">HTTPS 端口</span>
-              <HyperGlassNumberInput required min={1024} max={65535} stepper={false} value={port}
-                onChange={setPort} /></label>
+            <div>
+              <label className="hg-field-label" htmlFor="dav-share-port">HTTPS 端口</label>
+              <HyperGlassNumberInput id="dav-share-port" required min={1024} max={65535} stepper={false} value={port}
+                onChange={setPort} />
+            </div>
           </div>
           <div>
             <label className="hg-field-label" htmlFor="dav-share-cert-mode">HTTPS 证书</label>
