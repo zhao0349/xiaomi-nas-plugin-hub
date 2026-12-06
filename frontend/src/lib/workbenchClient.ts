@@ -1,7 +1,7 @@
-import type { ManagedM5cPluginId } from './m5cWorkbenches';
+import type { StandaloneWorkbenchPluginId } from './pluginWorkbenches';
 
 // SDK unix-http plugins use the Hub session. Only the legacy bridges issue plugin-specific tokens.
-export const PLUGIN_SESSION_HEADER_MAP: Record<string, string> & Record<Exclude<ManagedM5cPluginId, 'songloft'>, string> = {
+export const PLUGIN_SESSION_HEADER_MAP: Record<string, string> & Record<Exclude<StandaloneWorkbenchPluginId, 'songloft'>, string> = {
   nvr: 'X-Nvr-Session',
   dockerctl: 'X-Dockerctl-Session',
   pcbackup: 'X-Pcbackup-Session',
@@ -13,7 +13,7 @@ export const PLUGIN_SESSION_HEADER_MAP: Record<string, string> & Record<Exclude<
 };
 
 export interface WorkbenchRuntimeContext {
-  pluginId: ManagedM5cPluginId;
+  pluginId: StandaloneWorkbenchPluginId;
   basePath: string;
   marketPath: string;
   sessionToken: string;
@@ -22,7 +22,7 @@ export interface WorkbenchRuntimeContext {
   assetBase?: string;
 }
 
-const inlineRuntimeContextMap = new Map<ManagedM5cPluginId, WorkbenchRuntimeContext>();
+const inlineRuntimeContextMap = new Map<StandaloneWorkbenchPluginId, WorkbenchRuntimeContext>();
 
 export function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
   const trimmed = (rawAssetBase ?? '').trim();
@@ -41,7 +41,7 @@ export function normalizeSafeAssetBase(rawAssetBase?: string | null): string {
 }
 
 export function setInlineWorkbenchRuntimeContext(
-  pluginId: ManagedM5cPluginId,
+  pluginId: StandaloneWorkbenchPluginId,
   ctx: WorkbenchRuntimeContext | null,
 ): void {
   if (!ctx) {
@@ -71,7 +71,7 @@ export function setInlineWorkbenchRuntimeContext(
 }
 
 export function getInlineWorkbenchRuntimeContext(
-  pluginId: ManagedM5cPluginId,
+  pluginId: StandaloneWorkbenchPluginId,
 ): WorkbenchRuntimeContext | null {
   return inlineRuntimeContextMap.get(pluginId) ?? null;
 }
@@ -154,7 +154,7 @@ export function readMicroAppPublicPath(): string {
 }
 
 export function resolveWorkbenchRuntimeContext(
-  pluginId: ManagedM5cPluginId,
+  pluginId: StandaloneWorkbenchPluginId,
   doc?: Document | null,
   loc?: { pathname?: string } | null,
 ): WorkbenchRuntimeContext | null {

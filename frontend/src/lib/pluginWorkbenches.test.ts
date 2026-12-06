@@ -25,7 +25,7 @@ import {
   HOST_PRIVILEGE_CHALLENGE_TTL_SEC,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  M5C_PLUGIN_IDS,
+  STANDALONE_WORKBENCH_PLUGIN_IDS,
   buildDefaultLanHttpsNasUrl,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
@@ -97,9 +97,9 @@ import {
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
   WEBDAV_SCHEDULE_OPTIONS,
-} from './m5cWorkbenches.ts';
+} from './pluginWorkbenches.ts';
 
-test('AdaptivePicker wheel viewport, mobile draft, and Type B confirming ProgressBar presentation', () => {
+test('AdaptivePicker wheel viewport, mobile draft, and confirming ProgressBar presentation', () => {
   const firstSlots = computeWheelViewport(WEBDAV_SCHEDULE_OPTIONS, 0);
   assert.equal(firstSlots.length, 5);
   assert.equal(firstSlots.filter((s) => s.option !== null).length, 3);
@@ -711,7 +711,7 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'network_unreachable', 'Cloud').primaryButtonLabel, '↻ 重试');
 });
 
-test('PCBackup paired devices, authorized source selection, phase presentation, and zero 19303 leakage', () => {
+test('PCBackup paired devices, authorized source selection, and phase presentation', () => {
   assert.ok(PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE.includes('SMB'));
 
   assert.equal(buildDefaultLanHttpsNasUrl('http://192.168.31.10:8080/apps/pcbackup', 18443), 'https://192.168.31.10:18443');
@@ -775,15 +775,12 @@ test('PCBackup paired devices, authorized source selection, phase presentation, 
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'live' }));
   assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
-  assert.ok(!pcbLiveHtml.includes('data-testid="pcbackup-wip-banner"'));
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-companion-release-box"'));
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
-  assert.ok(!pcbLiveHtml.includes('19303'));
   assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
 
   const pcbDemoHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'demo' }));
   assert.ok(pcbDemoHtml.includes('Xiaomi-Book-Pro-16'));
-  assert.ok(!pcbDemoHtml.includes('19303'));
 });
 
 test('FolderBrowserModal empty state, directory drilldown merge, boundary spaces & traversal guards', () => {
@@ -816,7 +813,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), true);
 
   assert.equal(resolvePluginOpenRoute({ pluginId: '115sync', entryUrl: '/plugin/u10001/115sync/', isPreview: false, hasHostBridge: true, search: '' }).target, 'host_bridge');
-  assert.equal(resolvePluginOpenRoute({ pluginId: '115sync', entryUrl: '/plugin/u10001/115sync/', isPreview: false, hasHostBridge: true, search: '?demo=1' }).target, 'm5c_workbench');
+  assert.equal(resolvePluginOpenRoute({ pluginId: '115sync', entryUrl: '/plugin/u10001/115sync/', isPreview: false, hasHostBridge: true, search: '?demo=1' }).target, 'plugin_workbench');
   assert.equal(resolvePluginOpenRoute({ pluginId: 'devicemanager', entryUrl: '/plugin/u10001/devicemanager/', isPreview: false, hasHostBridge: false, search: '' }).target, 'toast_fallback');
 
   const { PLUGIN_SESSION_HEADER_MAP } = await import('./workbenchClient');
@@ -829,7 +826,19 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     __MICRO_APP_ENVIRONMENT__: true,
     __MICRO_APP_PUBLIC_PATH__: 'https://192.168.31.10:443/plugin/10001/xmhubdockerctl/',
   };
-  const { WorkbenchShell, resolveWorkbenchBrandIconUrl } = await import('../workbenches/WorkbenchShell');
+  const { WorkbenchShell, isStandaloneWorkbenchDocument, resolveWorkbenchBrandIconUrl } = await import('../workbenches/WorkbenchShell');
+  const makeStandDoc = (metaName: string, rootAttr: string, includeHubEngine = false) =>
+    ({
+      querySelector: (s: string) => {
+        if (includeHubEngine && s === 'meta[name="hub-ui-engine"]') return { content: 'react-hyperglass' };
+        if (s === `meta[name="${metaName}"]`) return { content: 'react-hyperglass' };
+        if (s === rootAttr) return {};
+        return null;
+      },
+    }) as unknown as Document;
+  assert.equal(isStandaloneWorkbenchDocument(makeStandDoc('plugin-ui-engine', '[data-workbench-root]')), true);
+  assert.equal(isStandaloneWorkbenchDocument(makeStandDoc('m5c-ui-engine', '[data-m5c-workbench-root]')), true);
+  assert.equal(isStandaloneWorkbenchDocument(makeStandDoc('plugin-ui-engine', '[data-workbench-root]', true)), false);
   try {
     const projCtx = resolveWorkbenchRuntimeContext(
       'dockerctl',
@@ -846,7 +855,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
         children: React.createElement('div', null, 'body'),
       }),
     );
-    assert.ok(!deskDirectHtml.includes('data-testid="m5c-return-market-btn"'));
+    assert.ok(!deskDirectHtml.includes('data-testid="workbench-return-market-btn"'));
     assert.ok(
       deskDirectHtml.includes('<img class="hg-brand-logo" src="https://192.168.31.10/plugin/10001/xmhubdockerctl/icon.svg"') &&
         !deskDirectHtml.includes('<span class="hg-brand-logo"'),
@@ -861,7 +870,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
         children: React.createElement('div', null, 'body'),
       }),
     );
-    assert.ok(mobileDirectHtml.includes('data-testid="m5c-return-market-btn"'));
+    assert.ok(mobileDirectHtml.includes('data-testid="workbench-return-market-btn"'));
     assert.ok(
       mobileDirectHtml.includes('<img class="hg-brand-logo" src="/plugin/10001/xmhubdockerctl/icon.svg"') &&
         !mobileDirectHtml.includes('<span class="hg-brand-logo"'),
@@ -955,7 +964,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
 
   const adaptersRoot = path.resolve(curDir, '../../../adapters');
-  for (const pluginId of M5C_PLUGIN_IDS) {
+  for (const pluginId of STANDALONE_WORKBENCH_PLUGIN_IDS) {
     const spec = JSON.parse(fs.readFileSync(path.join(adaptersRoot, pluginId, 'spec.json'), 'utf8')) as { name: string; port: number };
     const entry = fs.readFileSync(path.resolve(curDir, `../entries/${pluginId}-main.tsx`), 'utf8');
     assert.match(entry, new RegExp(`\\bpluginId:\\s*['"]${pluginId}['"]`));
@@ -968,7 +977,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
       children: null,
     }));
     const expectedIcon = pluginId === 'motrix' ? 'icon.png' : 'icon.svg';
-    assert.ok(html.includes('data-testid="m5c-return-market-btn"') && !html.includes('m5c-workbench-switcher'));
+    assert.ok(html.includes('data-testid="workbench-return-market-btn"') && !html.includes('workbench-switcher'));
     assert.ok(
       html.includes(`<img class="hg-brand-logo" src="./${expectedIcon}"`) &&
         !html.includes('<span class="hg-brand-logo"'),

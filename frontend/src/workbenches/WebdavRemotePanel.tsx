@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
-import type { AdaptivePickerOption, WorkbenchExecutionMode } from '../lib/m5cWorkbenches';
+import type { AdaptivePickerOption, WorkbenchExecutionMode } from '../lib/pluginWorkbenches';
 
 interface Remote {
   mode: 'off' | 'ddns' | 'frp';

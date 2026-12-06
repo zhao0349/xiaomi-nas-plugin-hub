@@ -39,7 +39,7 @@ import {
   type WebdavDirection,
   type WebdavSchedule,
   type WorkbenchExecutionMode,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 import { encodeQrMatrix } from '../lib/qrSvg';
 import {
   resolveWorkbenchRuntimeContext,

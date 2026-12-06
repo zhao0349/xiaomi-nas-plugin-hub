@@ -8,7 +8,7 @@ import {
   openMobilePickerDraft,
   stepWheelIndex,
   updateMobilePickerDraft,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import {

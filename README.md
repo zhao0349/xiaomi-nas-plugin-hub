@@ -82,13 +82,13 @@
 ├── companion/          # 独立桌面伴侣客户端源码（companion/pcbackup/ Windows 增量备份伴侣）
 ├── assets/             # 原创矢量图标源（SVG）
 ├── scripts/            # 目录打包、伴侣端构建验签、发布扫描与 UI 走查脚本
-├── tests/              # Python 单元/集成测试与构建校验门禁
+├── tests/              # Python 单元/集成测试与构建校验门禁（导览见 tests/README.md）
 ├── docs/               # 部署手册、架构安全规范、固件约束与交付标准
 └── upstreams.lock.json # 第三方随包组件版本、校验和与来源记录
 ```
 
 - **部署与使用参考**：[`docs/INSTALL.md`](docs/INSTALL.md)（首次安装指南）、[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)（完整部署/升级/回退手册）、[`docs/PLUGIN_SOURCES.md`](docs/PLUGIN_SOURCES.md)（软件源订阅与发布）、[`docs/PCBACKUP_COMPANION.md`](docs/PCBACKUP_COMPANION.md)（PC 备份伴侣安全与排查）、[`docs/UPSTREAMS.md`](docs/UPSTREAMS.md)（随包依赖与素材来源许可）
-- **架构与开发文档**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（RP05 固件边界与已知坑点）、[`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)（小米原生入口投影机制）、[`docs/EXTENSION_DEVELOPMENT.md`](docs/EXTENSION_DEVELOPMENT.md)（独立插件开发与 SDK 发布）、[`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)、[`docs/VALIDATION.md`](docs/VALIDATION.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)、[`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)、[`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)
+- **架构与开发文档**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md)、[`docs/RUNTIME_CONSTRAINTS.md`](docs/RUNTIME_CONSTRAINTS.md)（RP05 固件边界与已知坑点）、[`docs/NATIVE_ENTRY.md`](docs/NATIVE_ENTRY.md)（小米原生入口投影机制）、[`docs/EXTENSION_DEVELOPMENT.md`](docs/EXTENSION_DEVELOPMENT.md)（独立插件开发与 SDK 发布）、[`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md)、[`docs/UI_UX_DESIGN.md`](docs/UI_UX_DESIGN.md)、[`docs/VALIDATION.md`](docs/VALIDATION.md)、[`docs/ROADMAP.md`](docs/ROADMAP.md)、[`tests/README.md`](tests/README.md)（测试目录导览）、[`adapters/devicemanager/DESIGN.md`](adapters/devicemanager/DESIGN.md)、[`adapters/dockerctl/SECURITY.md`](adapters/dockerctl/SECURITY.md)
 - **维护交接与智能体规范**：[`docs/HANDOFF.md`](docs/HANDOFF.md)（当前有效状态快照）、[`AGENTS.md`](AGENTS.md)（Coding Agent 行为总纲）
 
 ## 许可证

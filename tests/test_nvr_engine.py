@@ -1,3 +1,5 @@
+"""Tests for managed NVR engine configuration, recording rules, timezone handling, and supervision."""
+
 import json
 import io
 import os

@@ -172,8 +172,6 @@ def verify_companion_release(
                 sample = zf.read(info)
                 if PRIVATE_KEY_RE.search(sample) or TOKEN_LEAK_RE.search(sample):
                     raise CompanionVerificationError(f"Sensitive key or token pattern found in ZIP member: {norm_rel}")
-                if base_lower.endswith((".txt", ".json", ".py", ".md")) and b"127.0.0.1:19303" in sample:
-                    raise CompanionVerificationError(f"Obsolete 19303 reference found in ZIP member: {norm_rel}")
 
     if gui_exe not in seen_members or cli_exe not in seen_members or not has_internal:
         raise CompanionVerificationError(

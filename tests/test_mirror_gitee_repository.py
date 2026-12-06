@@ -3,7 +3,9 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -188,6 +190,9 @@ class RepositoryMirrorTest(unittest.TestCase):
                 self.assertEqual(first, mirror.git(target, "rev-parse", "catalog"))
 
     def test_legacy_git_credential_helper_fallback_scopes_to_gitee_host(self):
+        sh_bin = shutil.which("sh") if os.name != "posix" else None
+        if os.name != "posix" and not sh_bin:
+            self.skipTest("POSIX sh required for legacy git credential helper fallback")
         cmd = ("push", mirror.GITEE + ".git", "HEAD:refs/heads/main")
         captured = {}
 
@@ -197,6 +202,7 @@ class RepositoryMirrorTest(unittest.TestCase):
             helper_path = Path(helper_args[0].split("=", 1)[1])
             self.assertTrue(helper_path.is_file())
             captured["helper_path"] = helper_path
+            helper_prefix = [str(helper_path)] if os.name == "posix" else [sh_bin, str(helper_path)]
             env = kwargs["env"]
             self.assertNotIn("XMHUB_MIRROR_TOKEN", env)
             self.assertNotIn("GITEE_TOKEN", env)
@@ -204,17 +210,17 @@ class RepositoryMirrorTest(unittest.TestCase):
             self.assertNotIn("legacy-fixture", " ".join(argv))
             self.assertIn("http.followRedirects=false", argv)
             ok = subprocess.run(
-                [str(helper_path), "get"],
-                input="protocol=https\nhost=gitee.com\n\n",
-                env=env, capture_output=True, text=True, check=True,
+                [*helper_prefix, "get"],
+                input=b"protocol=https\nhost=gitee.com\n\n",
+                env=env, capture_output=True, check=True,
             )
-            self.assertEqual(ok.stdout, "username=zhao0349\npassword=legacy-fixture\n")
+            self.assertEqual(ok.stdout.decode("utf-8").replace("\r\n", "\n"), "username=zhao0349\npassword=legacy-fixture\n")
             other = subprocess.run(
-                [str(helper_path), "get"],
-                input="protocol=https\nhost=other.example\n\n",
-                env=env, capture_output=True, text=True, check=True,
+                [*helper_prefix, "get"],
+                input=b"protocol=https\nhost=other.example\n\n",
+                env=env, capture_output=True, check=True,
             )
-            self.assertEqual(other.stdout, "")
+            self.assertEqual(other.stdout, b"")
             return b"done"
 
         with (patch.dict("os.environ", {"XMHUB_MIRROR_TOKEN": "legacy-fixture", "GIT_TRACE": "1"}),

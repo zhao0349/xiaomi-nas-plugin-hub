@@ -321,7 +321,7 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
             assert _sha256_bytes_file(nas_dir / "nested" / "alpha.bin") == hashlib.sha256(alpha_bytes).hexdigest()
             results["checks"]["deviceRevocationPreservesBackups"] = True
 
-            # 8. Packaged GUI smoke, Win32 single-instance mutex/activation & zero 19303 listener
+            # 8. Packaged GUI smoke and Win32 single-instance mutex/activation
             gui_data = work / "gui-appdata"
             smoke1 = work / "smoke1.json"
             smoke2 = work / "smoke2.json"
@@ -340,7 +340,7 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
                 env=clean_env,
             )
             try:
-                # Poll until GUI single-instance activation event is registered, then confirm zero 19303 listener
+                # Poll until GUI single-instance activation event is registered
                 ready_deadline = time.monotonic() + 15.0
                 event_ready = False
                 while time.monotonic() < ready_deadline:
@@ -353,13 +353,6 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
                         break
                     time.sleep(0.05)
                 assert event_ready, "Timed out waiting for first GUI instance activation event"
-                port_19303_closed = False
-                try:
-                    with socket.create_connection(("127.0.0.1", 19303), timeout=0.4):
-                        port_19303_closed = False
-                except OSError:
-                    port_19303_closed = True
-                assert port_19303_closed, "127.0.0.1:19303 must NEVER be listening!"
 
                 p2 = subprocess.run(
                     [

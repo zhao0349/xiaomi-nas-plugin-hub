@@ -1207,10 +1207,10 @@ class CloudSyncBackendTest(unittest.TestCase):
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
             flash_st = root / "data-emmc" / "115-state"
-            gw_m5d = StubCloudGateway()
-            bm = CloudSyncBackend(provider_id="115sync", state_dir=flash_st, pool_mount=pool_mount, owner_id="u10001", gateway=gw_m5d, start_workers=False)
+            stub_gateway = StubCloudGateway()
+            bm = CloudSyncBackend(provider_id="115sync", state_dir=flash_st, pool_mount=pool_mount, owner_id="u10001", gateway=stub_gateway, start_workers=False)
             try:
-                ep = _connect_stub(bm, gw_m5d, account_id="uid-100")["sessionEpoch"]
+                ep = _connect_stub(bm, stub_gateway, account_id="uid-100")["sessionEpoch"]
                 tm = bm.create_task(name="PoolStage", direction="download", nas_path="/nas/pool0/u10001/data/MediaLibrary", cloud_path="/Archive", schedule="manual")
                 part_p = bm.create_tracked_partial_artifact(task_id=tm["id"], filename="large.iso", content=b"partial-iso-payload", in_nas_dir=False)
                 self.assertTrue(str(part_p.resolve()).startswith(str((pool_mount / ".xiaomi-plugin-hub-staging" / "u10001").resolve())))

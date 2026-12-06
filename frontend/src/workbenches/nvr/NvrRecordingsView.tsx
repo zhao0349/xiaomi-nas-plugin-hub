@@ -11,7 +11,7 @@ import { createDemoTimeline, formatClockTime, formatAudioCodecLabel, formatDurat
   type NvrTimelineSegment, type NvrDownloadMode, type NvrPrepareDownloadResponse, type NvrPreparation,
   type NvrCameraItem, type NvrCapabilities } from '../../lib/nvrState';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
-import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
+import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import { RecordingFilters, initialRecordingFilter, filterDate, pad } from './NvrRecordingFilters';
 import { RecordingPages } from './NvrRecordingPages';
 import { ForgetRecording } from './NvrForgetRecording';

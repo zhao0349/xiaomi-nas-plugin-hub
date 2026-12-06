@@ -1,3 +1,5 @@
+"""Tests for cleanup notifications and index preservation when NVR recording pools go offline or change."""
+
 from contextlib import closing
 from pathlib import Path
 import sqlite3

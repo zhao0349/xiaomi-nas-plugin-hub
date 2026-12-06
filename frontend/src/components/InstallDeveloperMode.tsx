@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   buildHostPrivilegeChallengeTriplet, computeChallengeRemainingSec,
   normalizeDockerHostPrivilegeChallenge, type DockerHostPrivilegeChallenge,
-} from '../lib/m5cWorkbenches';
+} from '../lib/pluginWorkbenches';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
 
 type Action = 'request' | 'revoke';

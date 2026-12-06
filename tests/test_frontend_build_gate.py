@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-M5C_PLUGIN_IDS = (
+STANDALONE_WORKBENCH_PLUGIN_IDS = (
     "songloft",
     "nvr",
     "dockerctl",
@@ -73,7 +73,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             REPO_ROOT / "adapters" / "devicemanager" / "ui" / "theme-init.js",
             REPO_ROOT / "adapters" / "devicemanager" / "ui" / "icon.svg",
         ]
-        for pid in M5C_PLUGIN_IDS:
+        for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
             tracked_bundles.extend(
                 [
                     REPO_ROOT / "adapters" / pid / "ui" / "index.html",
@@ -161,7 +161,7 @@ class FrontendBuildGateTest(unittest.TestCase):
                     violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
 
-    def test_m5c_independent_closures_isolation_and_csp_html(self) -> None:
+    def test_plugin_workbenches_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {
             "songloft": ("standalone-workbench-", 'pluginId:"songloft"', "sl-workbench"),
             "nvr": ("standalone-workbench-", 'pluginId:"nvr"', "nvr-workbench"),
@@ -199,7 +199,7 @@ class FrontendBuildGateTest(unittest.TestCase):
                     f"Hub Store bundle leaked plugin workbench marker {marker!r}",
                 )
 
-        for pid in M5C_PLUGIN_IDS:
+        for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
             with self.subTest(plugin=pid):
                 ui_dir = REPO_ROOT / "adapters" / pid / "ui"
                 html = (ui_dir / "index.html").read_text(encoding="utf-8")
@@ -212,7 +212,11 @@ class FrontendBuildGateTest(unittest.TestCase):
                 else:
                     self.assertIn('name="csrf-token" content="__CSRF_TOKEN__"', html)
                     self.assertIn('name="session-token" content="__SESSION_TOKEN__"', html)
+                self.assertIn('name="plugin-inline-selector" content="[data-workbench-root]"', html)
+                self.assertIn('name="plugin-ui-engine" content="react-hyperglass"', html)
                 self.assertIn('name="m5c-ui-engine" content="react-hyperglass"', html)
+                self.assertIn('data-workbench-root="true"', html)
+                self.assertIn('data-m5c-workbench-root="true"', html)
                 self.assertIn("./theme-init.js", html)
                 self.assertIn("./styles.css", html)
                 self.assertIn(f"./assets/{pid}.js", html)

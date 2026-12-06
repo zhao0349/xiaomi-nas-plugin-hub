@@ -3,7 +3,7 @@ import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { ProgressBar } from '../../components/ProgressBar';
 import { mibeeNvrBinary } from '../../../../adapters/nvr/spec.json';
-import type { WorkbenchExecutionMode } from '../../lib/m5cWorkbenches';
+import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import {
   formatDurationHms,
   formatStorageCapacity,

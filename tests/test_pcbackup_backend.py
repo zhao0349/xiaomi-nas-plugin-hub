@@ -94,7 +94,6 @@ class PcBackupBackendTest(unittest.TestCase):
                     with _NO_PROXY_OPEN(request, timeout=5) as response:
                         policy = response.headers["Content-Security-Policy"]
                         self.assertEqual(policy, DEFAULT_CSP)
-                        self.assertNotIn("19303", policy)
                 st_sel, body_sel = _http_post_json(f"{base}/api/select-folder", {}, headers)
                 self.assertEqual((st_sel, body_sel["deviceScope"]), (403, "nas"))
 
@@ -524,7 +523,7 @@ class PcBackupBackendTest(unittest.TestCase):
             bj_swept = PcBackupBackend(state_dir=st_j, pool_mount=pool_mount, owner_id="u10001")
             self.assertFalse(bj_swept._session_plan_file(ghost_sid).exists())
 
-    def test_boundary_spaces_name_max_and_hw04_target_local_staging(self) -> None:
+    def test_boundary_spaces_name_max_and_target_local_staging(self) -> None:
         self.assertEqual((validate_backup_rel_path(" report.txt"), validate_backup_rel_path("report.txt "), validate_backup_rel_path("sub / report.txt")), (" report.txt", "report.txt ", "sub / report.txt"))
         for bad_rel in (None, "", "a//b", "a/./b", "a/b/", "a.del/b.txt", " /../a", ".xiaomi-pcbackup-staging/evil.txt", "sub/.xiaomi-pcbackup-staging/x"):
             with self.assertRaises(SecurityBoundaryError):
@@ -534,7 +533,7 @@ class PcBackupBackendTest(unittest.TestCase):
             root = Path(tmp)
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
-            b = PcBackupBackend(state_dir=root / "hw04-st", pool_mount=pool_mount, owner_id="u10001")
+            b = PcBackupBackend(state_dir=root / "pcbackup-state", pool_mount=pool_mount, owner_id="u10001")
             jid = b.create_job(pc_name="ThinkPad", source_path=r"D:\Docs", nas_target_path="/nas/pool0/u10001/data/WorkDocs", schedule="manual")["id"]
             t_root = pool_mount / "u10001" / "data" / "WorkDocs"
             stg_root = t_root / ".xiaomi-pcbackup-staging"

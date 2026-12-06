@@ -251,7 +251,15 @@ class WebdavBackendTest(unittest.TestCase):
                     st_s, body_s, _ = _http_req_json(f"{toks['base']}/api/connections", post_h, {"id": cid, "name": "家庭异地备份盘", "url": "https://dav.family-cloud.example:5006/webdav", "username": "backup_admin", "password": ""})
                     self.assertEqual((st_s, body_s["connection"]["hasPassword"]), (200, True))
 
-                with self.subTest("settings_remote_dirs_and_singleflight_rclone_sync"):
+                real_getaddrinfo = socket.getaddrinfo
+
+                def _stub_remote_dav_dns(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+                    if host == "dav.family-cloud.example":
+                        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 5006)))]
+                    return real_getaddrinfo(host, port, *args, **kwargs)
+
+                with self.subTest("settings_remote_dirs_and_singleflight_rclone_sync"), \
+                        mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_stub_remote_dav_dns):
                     self.assertEqual(_http_req_json(f"{toks['base']}/api/settings", post_h, {"httpsEnabled": True, "readOnlyGuest": True})[1]["settings"]["readOnlyGuest"], True)
                     self.assertEqual(_http_req_json(f"{toks['base']}/api/directories?target=remote&connectionId={cid}&parent=/", get_h)[1]["directories"], ["/Archive", "/Backup"])
                     _, body_t, _ = _http_req_json(f"{toks['base']}/api/tasks", post_h, {
