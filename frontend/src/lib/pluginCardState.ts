@@ -340,12 +340,13 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
         },
       };
 
-    case 'entry_missing':
+    case 'entry_missing': {
+      const missingReason = pkg.statusLabel || '入口已移除';
       return {
         id: pkg.id,
-        badgeLabel: pkg.statusLabel || '入口已移除',
+        badgeLabel: missingReason,
         badgeTone: 'warn',
-        versionLineText: `当前 ${pkg.installedVersion ?? pkg.version} · 客户端入口已移除`,
+        versionLineText: `当前 ${pkg.installedVersion ?? pkg.version} · ${missingReason}`,
         versionInlineAction: pkg.marketPackageAvailable === false ? { kind: 'none' } : {
           kind: 'redeploy',
           label: '修复部署',
@@ -359,6 +360,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           uninstallLabel: '卸载',
         },
       };
+    }
 
     default:
       return assertNever(status);

@@ -1397,10 +1397,15 @@ class HubInstaller:
         if manifest.get("entry") and previous_state and previous_state["manifest"]["pluginId"] != manifest["pluginId"]:
             raise HubError("插件升级须保留原生入口数字 ID。", code="PLUGIN_RESOURCE_CONFLICT", status_code=409)
 
+        if plugin_id in ("pluginhub", "communitystore"):
+            conflict(plugin_id, "已有应用")
+        if plugin_id in registry and not previous_state:
+            existing_rec = registry.get(plugin_id)
+            if not isinstance(existing_rec, dict) or _is_official_app_installed(existing_rec):
+                conflict(plugin_id, "已有应用")
+
         if not developer_package:
             return
-        if plugin_id in ("pluginhub", "communitystore") or (plugin_id in registry and not previous_state):
-            conflict(plugin_id, "已有应用")
         if paths["releaseRoot"] in ("/data/plugin/plugin-hub", "/data/plugin/www"):
             conflict(paths["releaseRoot"], "插件市场")
         if previous_state:
@@ -3009,7 +3014,7 @@ class HubInstaller:
             "signatureVerified": False if is_external else bool(signer_fp),
             "signerFingerprint": signer_fp,
             "marketPackageAvailable": pkg["marketPackageAvailable"],
-            "port": pkg["port"],
+            "port": pkg.get("port"),
             "service": None,
             "serviceStatus": "external" if is_external else "not_installed",
             "unixSocket": None,
@@ -3084,10 +3089,44 @@ class HubInstaller:
             for plugin_id, (_state, manifest) in self._load_valid_managed_states().items()
         }
 
+    def _external_entry_url(
+        self, ui_key: str, reg_record: Any, *, market_prefix: str | None
+    ) -> str | None:
+        if market_prefix is not None:
+            return None
+        raw_url = None
+        if isinstance(reg_record, dict):
+            frontend = reg_record.get("frontend")
+            if isinstance(frontend, dict) and isinstance(frontend.get("url"), str):
+                raw_url = frontend["url"].strip()
+        if raw_url:
+            candidate = raw_url.replace("{uid}", self.uid_num).replace("__NAS_UID__", self.uid_num)
+            path_only = candidate.split("?", 1)[0].split("#", 1)[0]
+            if (
+                candidate.startswith("/")
+                and not candidate.startswith("//")
+                and "\\" not in candidate
+                and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate)
+                and ".." not in path_only.split("/")
+            ):
+                return candidate
+        return f"/plugin/{self.uid_num}/{ui_key}/"
+
+    def _missing_managed_deployment(self, manifest: dict[str, Any]) -> bool:
+        release_root = self._host(manifest["paths"]["releaseRoot"])
+        current_link = release_root / "current"
+        service_target = self._host(f"/etc/systemd/system/{manifest['service']}")
+        return (
+            release_root.is_symlink()
+            or not current_link.is_dir()
+            or service_target.is_symlink()
+            or not service_target.is_file()
+        )
+
     def inventory(self) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         for key, record in self.registry.load().items():
-            if not isinstance(record, dict):
+            if not isinstance(record, dict) or not _is_official_app_installed(record):
                 continue
             info = record.get("info")
             if not isinstance(info, dict):
@@ -3217,6 +3256,9 @@ class HubInstaller:
             elif not item_inv.get("managed"):
                 pkg["installedVersion"] = item_inv.get("version")
                 pkg["managed"] = False
+                pkg["entryUrl"] = self._external_entry_url(
+                    ui_key, reg.get(pkg_id), market_prefix=market_prefix
+                )
                 pkg["status"] = "external"
                 pkg["statusLabel"] = "外部安装"
             elif pkg_id not in reg and not self.community_only:
@@ -3225,6 +3267,12 @@ class HubInstaller:
                 pkg["entryUrl"] = None
                 pkg["status"] = "entry_missing"
                 pkg["statusLabel"] = "客户端入口已移除"
+            elif self.community_only and state_entry is not None and self._missing_managed_deployment(state_entry[1]):
+                pkg["installedVersion"] = item_inv["version"]
+                pkg["managed"] = True
+                pkg["entryUrl"] = None
+                pkg["status"] = "entry_missing"
+                pkg["statusLabel"] = "部署文件缺失"
             else:
                 installed_ver = str(item_inv.get("version") or "")
                 pkg["installedVersion"] = installed_ver
