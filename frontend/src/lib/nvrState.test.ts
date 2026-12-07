@@ -30,6 +30,8 @@ import {
   dispatchNvrPreparedDownload,
   extractWebdavAliasRoot,
   joinAliasRootAndFileServicePath,
+  type NvrFlutterInAppWebViewLike,
+  type NvrWindowBridgeEnv,
 } from './nvrDownloadBridge';
 import { NvrMediaSessionManager, attachNvrVideoPlayer } from './nvrPlayer';
 import { prepareNvrRange } from './nvrPreparation';
@@ -465,6 +467,7 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
   assert.equal(androidRes.ok, true);
   assert.equal(androidRes.state, 'acknowledged');
   assert.equal(androidRes.dispatchedVia, 'android_normal_download');
+  assert.equal(androidRes.fallbackBrowserUrl, null);
   assert.deepEqual(androidCalls, [{ name: 'normal_download', data: { pathList: [prepared.fileServicePath] } }]);
 
   // Windows micro-app bridge
@@ -681,6 +684,7 @@ test('Android callback timeout reports an unconfirmed call without dispatching a
   assert.equal(calls, 1);
   assert.equal(result.state, 'called');
   assert.equal(result.dispatchedVia, 'android_normal_download');
+  assert.equal(result.fallbackBrowserUrl, null);
   assert.match(result.message, /尚未收到确认/);
   assert.doesNotMatch(result.message, /下载成功|已提交至/);
 });
@@ -794,4 +798,188 @@ test('range preparation releases a cancelled subscription and reports the backen
     await assert.rejects(prepareNvrRange(ctx, 'export', body, new AbortController().signal), /请选择更短的录像范围/);
     assert.equal(calls.filter((path) => path.endsWith('/cancel-preparation')).length, 2);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Android Flutter/WebView download bridges handle parent iframe chaining, _callHandler, JSON errors, and block unsafe browser fallback', async () => {
+  const prepared = {
+    fileServicePath: '/pool0/data/CameraRecordings/cam-1/clip.mp4',
+    filename: 'clip.mp4',
+    size: 4096,
+    mtime: 1732900000,
+    mimeType: 'video/mp4',
+    browserDownloadUrl: 'media/recordings/rec-1/file?download=1&mode=original',
+  };
+
+  // 1. flutter_inappwebview.callHandler hosted on parent WebView window (iframe market case)
+  const unrelatedCallbacks: Array<{ response: unknown; requestId: unknown }> = [];
+  const flutterCalls: Array<unknown[]> = [];
+  const parentWin: NvrWindowBridgeEnv = {
+    hs_appCallBackToWeb(response, requestId) {
+      unrelatedCallbacks.push({ response, requestId });
+    },
+    flutter_inappwebview: {
+      callHandler(name: string, ...args: unknown[]) {
+        flutterCalls.push([name, ...args]);
+        const reqId = String(args[2] ?? '');
+        queueMicrotask(() => {
+          if (flutterCalls.length === 1) {
+            parentWin.hs_appCallBackToWeb?.('{"code":0}', reqId);
+          } else if (flutterCalls.length === 2) {
+            parentWin.hs_appCallBackToWeb?.('{"code":-1,"msg":"denied"}', reqId);
+          }
+        });
+        return flutterCalls.length === 3 ? -1 : 0;
+      },
+    },
+  };
+  const childWin: NvrWindowBridgeEnv = { parent: parentWin };
+  assert.equal(detectNvrClientPlatform(childWin), 'mobile_app_webview');
+
+  const okRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/u10001/pluginhub/apps/nvr' },
+    win: childWin,
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.state, 'acknowledged');
+  assert.equal(okRes.dispatchedVia, 'android_normal_download');
+  assert.equal(okRes.fallbackBrowserUrl, null);
+  assert.deepEqual(flutterCalls[0], [
+    'hs_webCallAppHandler',
+    'normal_download',
+    { pathList: [prepared.fileServicePath] },
+    '1',
+  ]);
+
+  // Chained callback still forwards unrelated request IDs to the prior handler.
+  parentWin.hs_appCallBackToWeb?.({ code: 0 }, 'other-99');
+  assert.deepEqual(unrelatedCallbacks, [{ response: { code: 0 }, requestId: 'other-99' }]);
+
+  const jsonErrRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/u10001/pluginhub/apps/nvr' },
+    win: childWin,
+  });
+  assert.equal(jsonErrRes.ok, false);
+  assert.equal(jsonErrRes.state, 'failed');
+  assert.equal(jsonErrRes.dispatchedVia, 'none');
+  assert.equal(jsonErrRes.fallbackBrowserUrl, null);
+
+  const rejectStartMs = Date.now();
+  const rejectRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/u10001/pluginhub/apps/nvr' },
+    win: childWin,
+  });
+  assert.equal(rejectRes.ok, false);
+  assert.equal(rejectRes.state, 'failed');
+  assert.equal(rejectRes.fallbackBrowserUrl, null);
+  assert.equal(Date.now() - rejectStartMs < 500, true);
+
+  // 2. flutter_inappwebview._callHandler fallback cleans up temporary callback slots
+  let rawSlotPresentDuringCall = false;
+  let capturedRawCallId = -1;
+  let capturedArgsJson = '';
+  const rawBridge: NvrFlutterInAppWebViewLike = {
+    _callHandler(handlerName: string, callHandlerId: number, argsJson: string) {
+      assert.equal(handlerName, 'hs_webCallAppHandler');
+      capturedRawCallId = callHandlerId;
+      capturedArgsJson = argsJson;
+      rawSlotPresentDuringCall = typeof rawBridge[callHandlerId] === 'function';
+      queueMicrotask(() => {
+        rawBridge[callHandlerId]?.(0);
+        rawEnv.hs_appCallBackToWeb?.({ code: 0 }, '1');
+      });
+    },
+  };
+  const rawEnv: NvrWindowBridgeEnv = { flutter_inappwebview: rawBridge };
+  const rawRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/u10001/xmhubnvr' },
+    win: rawEnv,
+  });
+  assert.equal(rawSlotPresentDuringCall, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(rawBridge, capturedRawCallId), false);
+  assert.deepEqual(JSON.parse(capturedArgsJson), ['normal_download', { pathList: [prepared.fileServicePath] }, '1']);
+  assert.equal(rawRes.ok, true);
+  assert.equal(rawRes.state, 'acknowledged');
+  assert.equal(rawRes.fallbackBrowserUrl, null);
+
+  // 3. android_webview legacy transport stringifies the payload argument
+  const awCalls: Array<unknown[]> = [];
+  const awEnv: NvrWindowBridgeEnv = {
+    android_webview: {
+      callHandler(name: string, ...args: unknown[]) {
+        awCalls.push([name, ...args]);
+        queueMicrotask(() => awEnv.hs_appCallBackToWeb?.({ code: 0 }, String(args[2] ?? '')));
+        return 0;
+      },
+    },
+  };
+  const awRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/u10001/xmhubnvr' },
+    win: awEnv,
+  });
+  assert.equal(awRes.ok, true);
+  assert.equal(awRes.state, 'acknowledged');
+  assert.deepEqual(awCalls[0], [
+    'hs_webCallAppHandler',
+    'normal_download',
+    JSON.stringify({ pathList: [prepared.fileServicePath] }),
+    '1',
+  ]);
+
+  // 4. Mobile App WebView without any native bridge blocks <a download> jump to external browser
+  let anchorClicks = 0;
+  const noBridgeDoc = {
+    createElement: () => ({ href: '', download: '', rel: '', style: { display: '' }, click() { anchorClicks += 1; }, remove() {} }),
+    body: { appendChild: () => {} },
+  } as unknown as Document;
+  for (const mobileEnv of [
+    { location: { pathname: '/plugin/u10001/xmhubnvr/' }, document: noBridgeDoc },
+    { navigator: { userAgent: 'Mozilla/5.0 (Linux; Android 14; wv) AppleWebKit/537.36 XiaomiSmartStorage' }, document: noBridgeDoc },
+  ] satisfies NvrWindowBridgeEnv[]) {
+    const blockedRes = await dispatchNvrPreparedDownload({
+      prepared,
+      ctx: { basePath: '/plugin/u10001/xmhubnvr' },
+      win: mobileEnv,
+    });
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.state, 'failed');
+    assert.equal(blockedRes.platform, 'mobile_app_webview');
+    assert.equal(blockedRes.dispatchedVia, 'none');
+    assert.equal(blockedRes.fallbackBrowserUrl, null);
+  }
+  assert.equal(anchorClicks, 0);
+
+  // 5. Desktop micro-app finds microApp.dispatch and __MICRO_APP_PUBLIC_PATH__ on proxyWindow
+  const desktopDispatched: Array<Record<string, unknown>> = [];
+  const desktopEnv: NvrWindowBridgeEnv = {
+    __MICRO_APP_ENVIRONMENT__: true,
+    proxyWindow: {
+      __MICRO_APP_PUBLIC_PATH__: 'http://192.168.31.10/plugin/10001/pluginhub/',
+      microApp: {
+        dispatch(payload: Record<string, unknown>) {
+          desktopDispatched.push(payload);
+        },
+      },
+    },
+  };
+  assert.equal(detectNvrClientPlatform(desktopEnv), 'desktop_micro_app');
+  const desktopRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
+    win: desktopEnv,
+    fetchImpl: async (url) => {
+      assert.equal(url, 'http://192.168.31.10/cgi-bin/luci/filemgr/get_pool_info');
+      return new Response(JSON.stringify({ data: { webDAV: { alias_root: '/dav/sata0' } } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(desktopRes.ok, true);
+  assert.equal(desktopRes.dispatchedVia, 'windows_micro_app');
+  assert.equal(desktopDispatched.length, 1);
 });
