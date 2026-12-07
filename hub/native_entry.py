@@ -914,7 +914,7 @@ def page_request(
         upstream_timeout = 300
     elif app_id == 'nvr' and subpath == '/api/recordings/prepare-download':
         upstream_timeout = 1815
-    elif app_id is None and subpath in ('/api/install', '/api/uninstall'):
+    elif app_id is None and subpath in ('/api/install', '/api/uninstall', '/api/plugin/clean-data'):
         upstream_timeout = 85
     elif app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up'):
         upstream_timeout = 75

@@ -432,6 +432,20 @@ def _is_same_dir(path_a: Path, path_b: Path) -> bool:
 
 
 VALID_CLEAN_MODES = ("none", "config", "all")
+FIRST_PARTY_PLUGIN_IDS = frozenset(
+    {
+        "devicemanager",
+        "dockerctl",
+        "pcbackup",
+        "motrix",
+        "webdav",
+        "qbittorrent",
+        "115sync",
+        "aliyundrivesync",
+        "nvr",
+        "songloft",
+    }
+)
 
 
 class HubInstaller:
@@ -464,13 +478,15 @@ class HubInstaller:
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
         self.state_dir = self.hub_root / "state"
+        self.retained_dir = self.hub_root / "retained-data"
         self.security_state_dir = self.hub_root / "security"
         self.ui_cache_dir = self.hub_root / "ui-cache"
         self.native_projections_file = self.hub_root / "native-projections.json"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.retained_dir.mkdir(parents=True, exist_ok=True)
         self.security_state_dir.mkdir(parents=True, exist_ok=True)
         self.ui_cache_dir.mkdir(parents=True, exist_ok=True)
-        for priv_dir in (self.state_dir, self.security_state_dir, self.ui_cache_dir):
+        for priv_dir in (self.state_dir, self.retained_dir, self.security_state_dir, self.ui_cache_dir):
             try:
                 os.chmod(priv_dir, 0o700)
             except OSError:
@@ -509,14 +525,242 @@ class HubInstaller:
         )
         if plugin_id in ("motrix", "qbittorrent"):
             targets.append(f"/data/plugin/{plugin_id}/engine-config")
-        if clean_mode == "all" and plugin_id == "dockerctl":
-            targets.extend(
-                [
-                    "/data/backup/plugins/dockerctl/compose",
-                    "/data/plugin/dockerctl/bin",
-                ]
-            )
+        if clean_mode == "all":
+            if plugin_id == "dockerctl":
+                targets.extend(
+                    [
+                        "/data/backup/plugins/dockerctl/compose",
+                        "/data/plugin/dockerctl/bin",
+                    ]
+                )
+            elif plugin_id not in FIRST_PARTY_PLUGIN_IDS:
+                targets.append(f"/data/backup/plugins/{plugin_id}/data")
         return targets
+
+    @staticmethod
+    def _is_external_plugin(plugin_id: str) -> bool:
+        return plugin_id not in FIRST_PARTY_PLUGIN_IDS
+
+    @staticmethod
+    def _path_has_content(host_path: Path) -> bool:
+        if any(p.is_symlink() for p in (host_path, *host_path.parents)):
+            return False
+        try:
+            st = host_path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        if stat.S_ISREG(st.st_mode):
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        for cur_root, dirnames, filenames in os.walk(host_path, followlinks=False):
+            for fname in filenames:
+                fpath = Path(cur_root) / fname
+                try:
+                    if not fpath.is_symlink():
+                        return True
+                except OSError:
+                    continue
+            dirnames[:] = [d for d in dirnames if not (Path(cur_root) / d).is_symlink()]
+        return False
+
+    def _watermark_reset_clean_mode(self, plugin_id: str) -> str:
+        if plugin_id in FIRST_PARTY_PLUGIN_IDS:
+            return "config"
+        if self._path_has_content(self._host(f"/data/backup/plugins/{plugin_id}/data")):
+            return "all"
+        return "config"
+
+    def _has_watermark_scoped_content(self, plugin_id: str) -> bool:
+        scope_mode = "config" if plugin_id in FIRST_PARTY_PLUGIN_IDS else "all"
+        return any(
+            self._path_has_content(self._host(posix_p))
+            for posix_p in self._resolve_clean_targets(plugin_id, scope_mode)
+        )
+
+    def _read_retained_record(self, package_id: str) -> dict[str, Any] | None:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            return None
+        path = self.retained_dir / f"{package_id}.json"
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            parsed = self._read_state_file(path)
+        except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
+            return None
+        if parsed.get("id") != package_id:
+            return None
+        raw_uid = str(parsed.get("userId") or "").strip()
+        if raw_uid:
+            norm_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+            if norm_uid != self.user_id:
+                return None
+        highest = parsed.get("highestVersion")
+        if highest is not None and (not isinstance(highest, str) or not SEMVER_RE.fullmatch(highest)):
+            return None
+        dv = parsed.get("dataVersion")
+        if dv is not None and (type(dv) is not int or dv < 1):
+            return None
+        return parsed
+
+    def _load_retained_records(self) -> dict[str, dict[str, Any]]:
+        records: dict[str, dict[str, Any]] = {}
+        if self.retained_dir.is_symlink() or not self.retained_dir.is_dir():
+            return records
+        for rec_file in sorted(self.retained_dir.glob("*.json")):
+            rec = self._read_retained_record(rec_file.stem)
+            if rec is not None:
+                records[rec_file.stem] = rec
+        return records
+
+    def _remove_retained_files(self, package_id: str) -> None:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            return
+        for ext in (".json", ".png"):
+            target = self.retained_dir / f"{package_id}{ext}"
+            if target.is_symlink() or target.is_file():
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+
+    def _write_retained_record(
+        self,
+        package_id: str,
+        manifest: dict[str, Any],
+        *,
+        source_id: str | None,
+        source_name: str | None,
+        signature_status: str | None = None,
+        signer_fingerprint: str | None = None,
+        reset_watermark: bool = False,
+        clear_watermark: bool = False,
+        existing_retained: dict[str, Any] | None = None,
+        icon_bytes: bytes | None = None,
+    ) -> None:
+        prev = None if reset_watermark else (
+            existing_retained if existing_retained is not None else self._read_retained_record(package_id)
+        )
+        cur_ver = manifest["version"]
+        cur_dv = manifest.get("dataVersion")
+        cur_exp = type(cur_dv) is int and cur_dv >= 1
+
+        if clear_watermark:
+            highest_ver = None
+            new_dv = None
+            new_exp = False
+        elif reset_watermark or not prev or not prev.get("highestVersion"):
+            highest_ver = cur_ver
+            new_dv = cur_dv if cur_exp else None
+            new_exp = cur_exp
+        else:
+            prev_ver = str(prev["highestVersion"])
+            prev_dv = prev.get("dataVersion") if type(prev.get("dataVersion")) is int else None
+            prev_exp = bool(prev.get("dataVersionExplicit"))
+            try:
+                cmp = compare_semver(cur_ver, prev_ver)
+            except ValueError:
+                cmp = 0
+            highest_ver = cur_ver if cmp >= 0 else prev_ver
+            if cur_exp:
+                new_dv = max(prev_dv or 1, cur_dv)
+                new_exp = True if cmp >= 0 else prev_exp
+            else:
+                new_dv = prev_dv
+                new_exp = False if cmp >= 0 else prev_exp
+
+        frontend_desc = manifest.get("registry", {}).get("frontend", {}).get("desc", "")
+        summary = manifest.get("summary") or (frontend_desc if isinstance(frontend_desc, str) else "")
+        prev_meta = prev.get("metadata") if isinstance(prev, dict) and isinstance(prev.get("metadata"), dict) else {}
+        eff_sig_status = signature_status if signature_status is not None else prev_meta.get("signatureStatus")
+        eff_signer_fp = (
+            None
+            if eff_sig_status == "unsigned"
+            else (signer_fingerprint if signer_fingerprint is not None else prev_meta.get("signerFingerprint"))
+        )
+        payload = {
+            "schemaVersion": 1,
+            "id": package_id,
+            "userId": self.user_id,
+            "highestVersion": highest_ver,
+            "dataVersion": new_dv,
+            "dataVersionExplicit": bool(new_exp),
+            "updatedAt": int(time.time()),
+            "metadata": {
+                "name": manifest["name"],
+                "version": cur_ver,
+                "summary": summary,
+                "category": manifest.get("category", "monitoring"),
+                "port": manifest["port"],
+                "pluginId": manifest["pluginId"],
+                "uiKey": manifest["paths"]["uiKey"],
+                "extension": manifest.get("extension"),
+                "sourceId": source_id if source_id is not None else prev_meta.get("sourceId"),
+                "sourceName": source_name if source_name is not None else prev_meta.get("sourceName"),
+                "signatureStatus": eff_sig_status,
+                "signerFingerprint": eff_signer_fp,
+                **({"dataVersion": cur_dv} if cur_exp else {}),
+                **({"minDataVersion": manifest["minDataVersion"]} if isinstance(manifest.get("minDataVersion"), int) else {}),
+            },
+        }
+        atomic_write_json(self.retained_dir / f"{package_id}.json", payload, mode=0o600)
+        if icon_bytes is not None and len(icon_bytes) <= 2 * 1024 * 1024:
+            _atomic_write_file_bytes(self.retained_dir / f"{package_id}.png", icon_bytes, mode=0o644)
+
+    def _prune_or_update_retained_after_clean(self, package_id: str) -> None:
+        all_targets = self._resolve_clean_targets(package_id, "all")
+        if not any(self._path_has_content(self._host(p)) for p in all_targets):
+            self._remove_retained_files(package_id)
+            return
+        if not self._has_watermark_scoped_content(package_id):
+            rec = self._read_retained_record(package_id)
+            if rec is not None:
+                updated = {
+                    **rec,
+                    "highestVersion": None,
+                    "dataVersion": None,
+                    "dataVersionExplicit": False,
+                    "updatedAt": int(time.time()),
+                }
+                atomic_write_json(self.retained_dir / f"{package_id}.json", updated, mode=0o600)
+
+    def _inspect_residual_data(
+        self,
+        plugin_id: str,
+        *,
+        retained: dict[str, Any] | None = None,
+        prune_if_empty: bool = False,
+    ) -> dict[str, Any]:
+        config_targets = self._resolve_clean_targets(plugin_id, "config")
+        all_targets = self._resolve_clean_targets(plugin_id, "all")
+        extra_targets = [p for p in all_targets if p not in config_targets]
+        present_config = [p for p in config_targets if self._path_has_content(self._host(p))]
+        present_extra = [p for p in extra_targets if self._path_has_content(self._host(p))]
+        present = bool(present_config or present_extra)
+        rec = retained if retained is not None else self._read_retained_record(plugin_id)
+        if prune_if_empty and rec is not None and not present:
+            self._remove_retained_files(plugin_id)
+            rec = None
+        scoped_content = self._has_watermark_scoped_content(plugin_id)
+        watermark_active = bool(
+            scoped_content
+            and rec is not None
+            and (rec.get("highestVersion") is not None or rec.get("dataVersion") is not None)
+        )
+        return {
+            "present": present,
+            "hasConfig": bool(present_config),
+            "hasAllOnly": bool(present_extra),
+            "configPaths": present_config,
+            "extraAllPaths": present_extra,
+            "storedDataVersion": rec.get("dataVersion") if watermark_active else None,
+            "dataVersionExplicit": bool(rec.get("dataVersionExplicit")) if watermark_active else False,
+            "highestVersion": rec.get("highestVersion") if watermark_active else None,
+            "requiredCleanModeForReset": self._watermark_reset_clean_mode(plugin_id),
+            "isExternal": self._is_external_plugin(plugin_id),
+        }
 
     def _verify_safe_clean_target(self, posix_path: str) -> Path:
         if not isinstance(posix_path, str) or not posix_path.startswith("/"):
@@ -1190,7 +1434,9 @@ class HubInstaller:
             package_id=package_id,
             clean_mode=clean_mode,
             expected_version=pkg["version"],
-            expected_sha256=pkg["sha256"], source_id="official",
+            expected_sha256=pkg["sha256"],
+            source_id="official",
+            channel="online",
         )
 
     def _key_fingerprint(self, key: Path) -> str | None:
@@ -1270,7 +1516,7 @@ class HubInstaller:
                            code="DEVELOPER_MODE_REQUIRED", status_code=403)
         return ("official" if fingerprint == self._publisher_fingerprint() else "thirdParty"), fingerprint
 
-    def check_install_identity(self, manifest: dict[str, Any], fingerprint: str | None) -> dict[str, Any] | None:
+    def _check_install_target_requirements(self, manifest: dict[str, Any]) -> None:
         package_id = manifest["id"]
         if extension := manifest.get("extension"):
             if package_id in (*MANAGED_APP_PROJECTION_IDS, "pluginhub", "plugin-hub", "communitystore", "www") or (
@@ -1284,6 +1530,9 @@ class HubInstaller:
                 sys.platform != "linux" or platform.machine().lower() not in ("aarch64", "arm64")
             ):
                 raise HubError("此插件需要 Linux ARM64。", code="PLUGIN_INCOMPATIBLE", status_code=409)
+
+    def _load_installed_state_checked(self, manifest: dict[str, Any], fingerprint: str | None) -> dict[str, Any] | None:
+        package_id = manifest["id"]
         state_file = self.state_dir / f"{package_id}.json"
         if not state_file.exists() and not state_file.is_symlink():
             return None
@@ -1295,13 +1544,163 @@ class HubInstaller:
         if fingerprint != installed_fingerprint or (fingerprint is None and installed_status != "unsigned"):
             raise HubError("无法确认与已安装插件的签名一致。如需更换，请先卸载当前插件。",
                            code="PLUGIN_SIGNER_MISMATCH", status_code=409)
-        installed_version = previous_manifest["version"]
-        if compare_semver(manifest["version"], installed_version) < 0:
-            raise HubError(
-                f"已安装版本 {installed_version} 高于待安装版本 {manifest['version']}，请先卸载当前版本",
-                code="PLUGIN_DOWNGRADE", status_code=409,
-            )
         return state
+
+    @staticmethod
+    def _combine_baseline(
+        previous_state: dict[str, Any] | None,
+        retained: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        pm = previous_state["manifest"] if previous_state else None
+        ret_ver = retained.get("highestVersion") if retained else None
+        if pm and ret_ver:
+            pm_ver = pm["version"]
+            pm_dv = pm.get("dataVersion")
+            ret_dv = retained.get("dataVersion") if retained else None
+            cmp = compare_semver(pm_ver, ret_ver)
+            highest_ver = pm_ver if cmp >= 0 else ret_ver
+            dv_candidates = [v for v in (pm_dv, ret_dv) if type(v) is int and v >= 1]
+            eff_dv = max(dv_candidates) if dv_candidates else None
+            if cmp > 0:
+                explicit = type(pm_dv) is int and pm_dv >= 1
+            elif cmp < 0:
+                explicit = bool(retained.get("dataVersionExplicit")) if retained else False
+            else:
+                explicit = (type(pm_dv) is int and pm_dv >= 1) or bool(retained and retained.get("dataVersionExplicit"))
+            return {"highestVersion": highest_ver, "dataVersion": eff_dv, "dataVersionExplicit": explicit}
+        if pm:
+            pm_dv = pm.get("dataVersion")
+            return {
+                "highestVersion": pm["version"],
+                "dataVersion": pm_dv if type(pm_dv) is int and pm_dv >= 1 else None,
+                "dataVersionExplicit": type(pm_dv) is int and pm_dv >= 1,
+            }
+        if retained and ret_ver:
+            ret_dv = retained.get("dataVersion")
+            return {
+                "highestVersion": ret_ver,
+                "dataVersion": ret_dv if type(ret_dv) is int and ret_dv >= 1 else None,
+                "dataVersionExplicit": bool(retained.get("dataVersionExplicit")),
+            }
+        return None
+
+    def evaluate_install_compatibility(
+        self,
+        manifest: dict[str, Any],
+        fingerprint: str | None,
+        *,
+        channel: str = "manual",
+        source_id: str | None = None,
+        clean_mode: str = "none",
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}")
+        self._check_install_target_requirements(manifest)
+        package_id = manifest["id"]
+        previous_state = self._load_installed_state_checked(manifest, fingerprint)
+        previous_source = self.installed_source(previous_state) if previous_state else None
+        if source_id and previous_source and previous_source != source_id:
+            raise HubError("此插件已绑定其他来源。如需切换，请先卸载当前版本。",
+                           code="PLUGIN_SOURCE_MISMATCH", status_code=409)
+
+        installed_version = previous_state["manifest"]["version"] if previous_state else None
+        if channel == "online" and installed_version is not None:
+            if compare_semver(manifest["version"], installed_version) < 0:
+                raise HubError(
+                    f"已安装版本 {installed_version} 高于待安装版本 {manifest['version']}，在线软件源不允许降级。",
+                    code="PLUGIN_DOWNGRADE", status_code=409,
+                )
+
+        required_clean_mode = self._watermark_reset_clean_mode(package_id)
+        clean_resets = clean_mode == "all" or (clean_mode == "config" and required_clean_mode == "config")
+
+        if clean_resets:
+            baseline = None
+        else:
+            retained = self._read_retained_record(package_id)
+            if previous_state is None and retained is not None and not self._has_watermark_scoped_content(package_id):
+                self._prune_or_update_retained_after_clean(package_id)
+                retained = None
+            baseline = self._combine_baseline(previous_state, retained)
+
+        target_ver = manifest["version"]
+        target_dv = manifest.get("dataVersion")
+        target_explicit = type(target_dv) is int and target_dv >= 1
+        target_eff_dv = target_dv if target_explicit else 1
+        target_min_dv = manifest.get("minDataVersion", 1) if target_explicit else 1
+
+        is_downgrade = False
+        if baseline is None:
+            status = "compatible"
+            message = ""
+        else:
+            is_downgrade = compare_semver(target_ver, baseline["highestVersion"]) < 0
+            stored_dv = baseline["dataVersion"]
+            stored_explicit = bool(baseline["dataVersionExplicit"])
+            from_ver = installed_version or baseline["highestVersion"]
+            if not is_downgrade:
+                stored_eff = stored_dv if stored_dv is not None else 1
+                if stored_eff > target_eff_dv:
+                    status = "incompatible_data_newer"
+                    message = (
+                        f"设备留存数据版本（v{stored_eff}）高于插件 {target_ver} 支持的最高版本（v{target_eff_dv}），"
+                        "请先清理对应插件数据后再安装。"
+                    )
+                elif stored_eff < target_min_dv:
+                    status = "incompatible_data_too_old"
+                    message = (
+                        f"设备留存数据版本（v{stored_eff}）低于插件 {target_ver} 要求的最早兼容版本（v{target_min_dv}），"
+                        "请先安装过渡版本升级数据，或清理对应插件数据后重装。"
+                    )
+                else:
+                    status = "compatible"
+                    message = ""
+            else:
+                if not stored_explicit or not target_explicit:
+                    status = "incompatible_undeclared_downgrade"
+                    message = (
+                        f"当前数据来源版本（{from_ver}）或待安装版本（{target_ver}）未声明数据格式版本，"
+                        "无法确认降级兼容性。请先清理对应插件数据后再安装。"
+                    )
+                elif (stored_dv or 1) > target_eff_dv:
+                    status = "incompatible_data_newer"
+                    message = (
+                        f"设备留存数据版本（v{stored_dv}）高于插件 {target_ver} 支持的最高版本（v{target_eff_dv}），"
+                        "请先清理对应插件数据后再安装。"
+                    )
+                elif (stored_dv or 1) < target_min_dv:
+                    status = "incompatible_data_too_old"
+                    message = (
+                        f"设备留存数据版本（v{stored_dv}）低于插件 {target_ver} 要求的最早兼容版本（v{target_min_dv}），"
+                        "请先清理对应插件数据后重装。"
+                    )
+                else:
+                    status = "compatible_downgrade"
+                    message = (
+                        f"将从 {from_ver} 降级至 {target_ver}；数据格式版本兼容（v{target_eff_dv}），将保留当前配置与数据。"
+                    )
+
+        incompatible = status.startswith("incompatible_")
+        compat = {
+            "status": status,
+            "isDowngrade": is_downgrade,
+            "installedVersion": installed_version,
+            "highestRecordedVersion": baseline["highestVersion"] if baseline else None,
+            "storedDataVersion": baseline["dataVersion"] if baseline else None,
+            "storedDataVersionExplicit": bool(baseline["dataVersionExplicit"]) if baseline else False,
+            "targetDataVersion": target_dv if target_explicit else None,
+            "targetMinDataVersion": target_min_dv if target_explicit else None,
+            "requiredCleanMode": required_clean_mode if incompatible else "none",
+            "cleanTargetPaths": self._resolve_clean_targets(package_id, required_clean_mode) if incompatible else [],
+            "message": message,
+        }
+        return previous_state, compat
+
+    def check_install_identity(self, manifest: dict[str, Any], fingerprint: str | None) -> dict[str, Any] | None:
+        previous_state, compat = self.evaluate_install_compatibility(manifest, fingerprint, channel="manual")
+        if compat["status"].startswith("incompatible_"):
+            raise HubError(compat["message"], code="PLUGIN_DATA_INCOMPATIBLE", status_code=409)
+        return previous_state
 
     def install_artifact(
         self,
@@ -1318,10 +1717,25 @@ class HubInstaller:
         source_id: str | None = None,
         source_name: str | None = None,
         trusted_source_key: Path | None = None,
+        channel: str = "manual",
+        force_data_incompatible: bool = False,
     ) -> dict[str, Any]:
         """Verify and install a bundle under the caller's deployment lock."""
         if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
             raise HubError(f"Invalid cleanMode: {clean_mode!r}")
+        if force_data_incompatible:
+            if channel != "manual" or not developer_mode:
+                raise HubError(
+                    "仅在开启开发者模式的手动安装下，才允许忽略数据版本不兼容。",
+                    code="DEVELOPER_MODE_REQUIRED",
+                    status_code=403,
+                )
+            if clean_mode != "none":
+                raise HubError(
+                    "不能同时选择清理数据与强制保留数据安装。",
+                    code="INVALID_REQUEST",
+                    status_code=400,
+                )
         if expected_sha256 is not None and sha256_digest(bundle_path) != expected_sha256:
             raise HubError("Bundle SHA-256 mismatch")
         signature_status, signer_fingerprint = self.verify_package_signer(
@@ -1356,11 +1770,19 @@ class HubInstaller:
             if manifest["id"] != package_id or (expected_version is not None and manifest["version"] != expected_version):
                 raise HubError("Catalog package identity does not match bundle manifest")
             state_file = self.state_dir / f"{package_id}.json"
-            previous_state = self.check_install_identity(manifest, signer_fingerprint)
+            required_clean_mode = self._watermark_reset_clean_mode(package_id)
+            clean_resets = clean_mode == "all" or (clean_mode == "config" and required_clean_mode == "config")
+            previous_state, compat = self.evaluate_install_compatibility(
+                manifest,
+                signer_fingerprint,
+                channel=channel,
+                source_id=source_id,
+                clean_mode=clean_mode,
+            )
+            if compat["status"].startswith("incompatible_") and not force_data_incompatible:
+                raise HubError(compat["message"], code="PLUGIN_DATA_INCOMPATIBLE", status_code=409)
             previous_source = self.installed_source(previous_state) if previous_state else None
             manual_origin = "official" if signer_fingerprint and signer_fingerprint == self._key_fingerprint(self.public_key) else "manual"
-            if source_id and previous_source and previous_source != source_id:
-                raise HubError("此插件已绑定其他来源。如需切换，请先卸载当前版本。", code="PLUGIN_SOURCE_MISMATCH", status_code=409)
             if (signature_status == "unsigned" and previous_state is not None
                     and confirmed_unsigned_version != previous_state["manifest"]["version"]):
                 raise HubError("覆盖未签名插件前，须重新预览并确认覆盖风险。",
@@ -1418,6 +1840,8 @@ class HubInstaller:
                 "nginx": nginx_target,
                 "current": current_link,
                 "state": state_file,
+                "retained_state": self.retained_dir / f"{package_id}.json",
+                "retained_icon": self.retained_dir / f"{package_id}.png",
                 "hub_restore_unit": hub_restore_unit,
             }
             if will_update_hub_current:
@@ -1539,6 +1963,25 @@ class HubInstaller:
                     "nativeProjected": prev_native_projected,
                 }
                 atomic_write_json(state_file, state_payload, mode=0o600)
+                icon_file = staging_dir / "icon"
+                icon_bytes = (
+                    icon_file.read_bytes()
+                    if icon_file.is_file() and not icon_file.is_symlink()
+                    else None
+                )
+                reset_wm = clean_resets or (
+                    previous_state is None and not self._has_watermark_scoped_content(package_id)
+                )
+                self._write_retained_record(
+                    package_id,
+                    manifest,
+                    source_id=state_payload["sourceId"],
+                    source_name=state_payload["sourceName"],
+                    signature_status=signature_status,
+                    signer_fingerprint=signer_fingerprint,
+                    reset_watermark=reset_wm,
+                    icon_bytes=icon_bytes,
+                )
                 self.sync_native_projections()
                 # Prune superseded release directories now that the new release is active and recorded.
                 releases_root = release_root / "releases"
@@ -1704,6 +2147,22 @@ class HubInstaller:
                     self._run_cmd_best_effort(["systemctl", "restart", manifest["service"]])
                 raise
 
+        required_clean_mode = self._watermark_reset_clean_mode(package_id)
+        clean_resets = clean_mode == "all" or (clean_mode == "config" and required_clean_mode == "config")
+        existing_retained = self._read_retained_record(package_id)
+        installed_icon = self.hub_root / "installed-icons" / f"{package_id}.png"
+        www_icon = self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}")
+        icon_bytes: bytes | None = None
+        for cand_icon in (installed_icon, www_icon):
+            if cand_icon.is_file() and not cand_icon.is_symlink():
+                try:
+                    raw_icon = cand_icon.read_bytes()
+                    if len(raw_icon) <= 2 * 1024 * 1024:
+                        icon_bytes = raw_icon
+                        break
+                except OSError:
+                    pass
+
         self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
 
         ui_key = manifest["paths"]["uiKey"]
@@ -1752,6 +2211,22 @@ class HubInstaller:
         _remove_path(state_file)
         if package_id == "nvr":
             state_file.with_suffix(".media-epoch").unlink(missing_ok=True)
+        residual_after = self._inspect_residual_data(package_id, retained=existing_retained)
+        if residual_after["present"]:
+            sig_status, sig_fp = self.installed_signer(state)
+            self._write_retained_record(
+                package_id,
+                manifest,
+                source_id=self.installed_source(state),
+                source_name=state.get("sourceName"),
+                signature_status=sig_status,
+                signer_fingerprint=sig_fp,
+                clear_watermark=clean_resets,
+                existing_retained=existing_retained,
+                icon_bytes=icon_bytes,
+            )
+        else:
+            self._remove_retained_files(package_id)
         self.sync_native_projections()
 
         self._run_cmd(["systemctl", "daemon-reload"])
@@ -1763,6 +2238,47 @@ class HubInstaller:
             "cleanMode": clean_mode,
             "cleanedPaths": cleaned_posix,
             "dataPreserved": True,
+        }
+
+    def clean_uninstalled_data(self, package_id: str, *, clean_mode: str = "config") -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
+        if not isinstance(clean_mode, str) or clean_mode not in ("config", "all"):
+            raise HubError(f"Invalid cleanMode: {clean_mode!r}", code="INVALID_REQUEST", status_code=400)
+        state_file = self.state_dir / f"{package_id}.json"
+        if state_file.is_symlink() or state_file.is_file():
+            raise HubError(
+                f"插件 {package_id} 当前仍处于已安装状态，请通过卸载弹窗执行清理。",
+                code="PLUGIN_INSTALLED",
+                status_code=409,
+            )
+        inv = self.inventory()
+        if package_id in inv and not inv[package_id].get("managed"):
+            raise HubError(
+                f"插件 {package_id} 由外部渠道安装，暂不支持在本中心清理数据。",
+                code="PLUGIN_NOT_MANAGED",
+                status_code=409,
+            )
+        clean_targets = [
+            (posix_p, self._verify_safe_clean_target(posix_p))
+            for posix_p in self._resolve_clean_targets(package_id, clean_mode)
+        ]
+        self._ensure_clean_targets_not_in_use(package_id, clean_mode)
+        cleaned_posix: list[str] = []
+        for posix_p, host_p in clean_targets:
+            if host_p.is_symlink():
+                raise HubError(f"Refusing symlink in clean target path: {posix_p}")
+            if host_p.exists():
+                _remove_path(host_p)
+                cleaned_posix.append(posix_p)
+        self._prune_or_update_retained_after_clean(package_id)
+        return {
+            "ok": True,
+            "id": package_id,
+            "cleanMode": clean_mode,
+            "cleanedPaths": cleaned_posix,
+            "dataPreserved": True,
+            "residualData": self._inspect_residual_data(package_id),
         }
 
     def restore_managed(self) -> dict[str, Any]:
@@ -2276,6 +2792,29 @@ class HubInstaller:
         val = (res.stdout or res.stderr or "").strip().splitlines()
         return val[0].strip() if val else ("active" if res.returncode == 0 else "inactive")
 
+    def _measure_data_paths(
+        self,
+        plugin_id: str,
+        *,
+        exclude_paths: set[Path] | frozenset[Path] = frozenset(),
+    ) -> tuple[int, list[str], bool]:
+        data_bytes = 0
+        data_paths: list[str] = []
+        truncated = False
+        for posix_p in self._resolve_clean_targets(plugin_id, "all"):
+            host_p = self._host(posix_p)
+            if not self._storage_path_exists(host_p):
+                continue
+            data_paths.append(posix_p)
+            sz, trunc = self._measure_safe_tree(host_p, exclude_paths=exclude_paths)
+            data_bytes += sz
+            truncated = truncated or trunc
+        return data_bytes, data_paths, truncated
+
+    _EXTERNAL_USER_DATA_NOTE = (
+        "存储在 /nas/pool0 数据池的用户业务文件（云盘同步、下载、备份）及用户自建 Docker 容器不计入此插件存储，卸载亦不删除。"
+    )
+
     def _build_managed_storage_breakdown(self, manifest: dict[str, Any]) -> dict[str, Any]:
         plugin_id = manifest["id"]
         release_posix = manifest["paths"]["releaseRoot"]
@@ -2301,16 +2840,8 @@ class HubInstaller:
             app_bytes += sz
             truncated = truncated or trunc
 
-        data_bytes = 0
-        data_paths: list[str] = []
-        for posix_p in self._resolve_clean_targets(plugin_id, "all"):
-            host_p = self._host(posix_p)
-            if not self._storage_path_exists(host_p):
-                continue
-            data_paths.append(posix_p)
-            sz, trunc = self._measure_safe_tree(host_p, exclude_paths=cache_set)
-            data_bytes += sz
-            truncated = truncated or trunc
+        data_bytes, data_paths, data_truncated = self._measure_data_paths(plugin_id, exclude_paths=cache_set)
+        truncated = truncated or data_truncated
 
         cache_bytes = 0
         cache_paths: list[str] = []
@@ -2330,8 +2861,33 @@ class HubInstaller:
             "dataPaths": data_paths,
             "cachePaths": cache_paths,
             "externalUserDataExcluded": True,
-            "externalUserDataNote": "存储在 /nas/pool0 数据池的用户业务文件（云盘同步、下载、备份）及用户自建 Docker 容器不计入此插件存储，卸载亦不删除。",
+            "externalUserDataNote": self._EXTERNAL_USER_DATA_NOTE,
             "managedContainer": self._inspect_managed_container_storage(plugin_id),
+        }
+
+    def _build_uninstalled_storage_breakdown(
+        self,
+        plugin_id: str,
+        *,
+        residual: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        residual_info = residual if residual is not None else self._inspect_residual_data(plugin_id)
+        managed_container = self._inspect_managed_container_storage(plugin_id)
+        if not residual_info["present"] and not (managed_container and managed_container.get("present")):
+            return None
+        data_bytes, data_paths, truncated = self._measure_data_paths(plugin_id)
+        return {
+            "totalBytes": data_bytes,
+            "appBytes": 0,
+            "dataBytes": data_bytes,
+            "cacheBytes": 0,
+            "truncated": truncated,
+            "appPaths": [],
+            "dataPaths": data_paths,
+            "cachePaths": [],
+            "externalUserDataExcluded": True,
+            "externalUserDataNote": self._EXTERNAL_USER_DATA_NOTE,
+            "managedContainer": managed_container,
         }
 
     def plugin_info(
@@ -2349,6 +2905,7 @@ class HubInstaller:
             raise HubError(f"未在目录中找到插件 {package_id}", code="PLUGIN_NOT_FOUND", status_code=404)
 
         states = self._load_valid_managed_states()
+        residual = pkg.get("residualData") or self._inspect_residual_data(package_id)
         if pkg["managed"] and package_id in states:
             state, manifest = states[package_id]
             proj_key = plugin_projection_key(package_id, manifest)
@@ -2358,11 +2915,19 @@ class HubInstaller:
             service_unit = manifest["service"]
             storage = self._build_managed_storage_breakdown(manifest)
             signature_status = pkg["signatureStatus"]
+            stored_dv = pkg.get("storedDataVersion")
+            stored_explicit = bool(pkg.get("storedDataVersionExplicit"))
             return {
                 "id": package_id,
                 "name": pkg["name"],
                 "version": pkg["version"],
                 "installedVersion": pkg["installedVersion"],
+                "dataVersion": manifest.get("dataVersion"),
+                "minDataVersion": manifest.get("minDataVersion"),
+                "storedDataVersion": stored_dv,
+                "storedDataVersionExplicit": stored_explicit,
+                "residualData": residual,
+                "retainedOnly": False,
                 "category": pkg["category"],
                 "categoryLabel": pkg["categoryLabel"],
                 "summary": pkg.get("summary", ""),
@@ -2399,11 +2964,35 @@ class HubInstaller:
             }
 
         is_external = pkg["status"] == "external"
+        storage = None if is_external else self._build_uninstalled_storage_breakdown(package_id, residual=residual)
+        sig_status = None if is_external else pkg.get("signatureStatus")
+        signer_fp = None if is_external else pkg.get("signerFingerprint")
+        if is_external:
+            install_source = "外部渠道安装（只读）"
+            ext_note = "该插件由外部渠道安装（非本中心托管），仅提供只读信息与安全入口，不统计占用或执行清理/升级。"
+        elif pkg.get("retainedOnly"):
+            src_label = pkg.get("sourceName") or ("内置第一方源" if pkg.get("sourceId") == "official" else "手动安装")
+            install_source = "手动安装（未签名 · 已卸载保留数据）" if sig_status == "unsigned" else f"{src_label}（已卸载 · 保留数据）"
+            ext_note = self._EXTERNAL_USER_DATA_NOTE
+        else:
+            src_label = pkg.get("sourceName") or "社区签名仓库"
+            install_source = f"{src_label}（未安装）"
+            ext_note = (
+                self._EXTERNAL_USER_DATA_NOTE
+                if storage is not None
+                else "该插件尚未安装；下载与用户数据将与程序目录隔离存放。"
+            )
         return {
             "id": package_id,
             "name": pkg["name"],
             "version": pkg["version"],
             "installedVersion": pkg["installedVersion"],
+            "dataVersion": pkg.get("dataVersion"),
+            "minDataVersion": pkg.get("minDataVersion"),
+            "storedDataVersion": pkg.get("storedDataVersion"),
+            "storedDataVersionExplicit": bool(pkg.get("storedDataVersionExplicit")),
+            "residualData": residual,
+            "retainedOnly": bool(pkg.get("retainedOnly")),
             "category": pkg["category"],
             "categoryLabel": pkg["categoryLabel"],
             "summary": pkg.get("summary", ""),
@@ -2414,8 +3003,10 @@ class HubInstaller:
             "managed": False,
             "channel": pkg.get("channel"),
             "installedAt": None,
-            "installSource": "外部渠道安装（只读）" if is_external else "尚未安装（社区签名仓库）",
-            "signatureVerified": False,
+            "installSource": install_source,
+            "signatureStatus": sig_status,
+            "signatureVerified": False if is_external else bool(signer_fp),
+            "signerFingerprint": signer_fp,
             "marketPackageAvailable": pkg["marketPackageAvailable"],
             "port": pkg["port"],
             "service": None,
@@ -2426,14 +3017,10 @@ class HubInstaller:
             "nativeProjectionKey": None,
             "nativeProjectionUrl": None,
             "installDir": None,
-            "dataDirs": [],
-            "externalUserDataNote": (
-                "该插件由外部渠道安装（非本中心托管），仅提供只读信息与安全入口，不统计占用或执行清理/升级。"
-                if is_external
-                else "该插件尚未安装；下载与用户数据将与程序目录隔离存放。"
-            ),
+            "dataDirs": storage["dataPaths"] if storage else [],
+            "externalUserDataNote": ext_note,
             "canClearCache": False,
-            "storage": None,
+            "storage": storage,
         }
 
     def clear_plugin_cache(self, package_id: str) -> dict[str, Any]:
@@ -2550,9 +3137,42 @@ class HubInstaller:
                     "sourceId": bound,
                     "sourceName": state.get("sourceName") or ("内置第一方源" if bound == "official" else "手动安装"),
                     "sourceIssue": "此插件通过手动安装更新。" if bound == "manual" else "来源已停用、移除或下架了此插件。",
+                    **({"dataVersion": manifest["dataVersion"]} if "dataVersion" in manifest else {}),
+                    **({"minDataVersion": manifest["minDataVersion"]} if "minDataVersion" in manifest else {}),
                 }
             packages[plugin_id]["signatureStatus"] = signature_status
             packages[plugin_id]["signerFingerprint"] = fingerprint
+        retained_records = self._load_retained_records()
+        for retained_id, rec in retained_records.items():
+            if retained_id in managed_states:
+                continue
+            residual_rec = self._inspect_residual_data(retained_id, retained=rec, prune_if_empty=True)
+            if not residual_rec["present"]:
+                continue
+            if retained_id not in packages and retained_id not in inv:
+                meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+                retained_icon = self.retained_dir / f"{retained_id}.png"
+                has_icon = retained_icon.is_file() and not retained_icon.is_symlink()
+                packages[retained_id] = {
+                    "id": retained_id,
+                    "name": str(meta.get("name") or retained_id),
+                    "version": str(meta.get("version") or rec.get("highestVersion") or "0.0.0"),
+                    "pluginId": meta.get("pluginId") or 0,
+                    "port": meta.get("port") or 0,
+                    "uiKey": str(meta.get("uiKey") or retained_id),
+                    "category": str(meta.get("category") or "monitoring"),
+                    "summary": str(meta.get("summary") or "已卸载 · 本地保留配置与数据"),
+                    "extension": meta.get("extension") if isinstance(meta.get("extension"), dict) else None,
+                    "icon": f"retained-icons/{retained_id}.png" if has_icon else "",
+                    "marketPackageAvailable": False,
+                    "retainedOnly": True,
+                    "sourceId": meta.get("sourceId"),
+                    "sourceName": meta.get("sourceName") or "手动安装",
+                    "signerFingerprint": meta.get("signerFingerprint"),
+                    "signatureStatus": meta.get("signatureStatus"),
+                    **({"dataVersion": meta["dataVersion"]} if type(meta.get("dataVersion")) is int else {}),
+                    **({"minDataVersion": meta["minDataVersion"]} if type(meta.get("minDataVersion")) is int else {}),
+                }
         enriched: list[dict[str, Any]] = []
 
         for raw_pkg in packages.values():
@@ -2581,7 +3201,18 @@ class HubInstaller:
                 pkg["installedVersion"] = None
                 pkg["managed"] = False
                 pkg["status"] = "not_installed"
-                pkg["statusLabel"] = "未安装"
+                pkg["retainedOnly"] = bool(pkg.get("retainedOnly"))
+                pkg["statusLabel"] = "已卸载 · 保留数据" if pkg["retainedOnly"] else "未安装"
+                source_id = pkg.get("sourceId") or ("official" if not pkg["retainedOnly"] else None)
+                if not pkg.get("signerFingerprint"):
+                    if pkg.get("sourceFingerprint"):
+                        pkg["signerFingerprint"] = pkg["sourceFingerprint"]
+                    elif source_id == "official" and not pkg["retainedOnly"]:
+                        pkg["signerFingerprint"] = self._key_fingerprint(self.public_key)
+                if not pkg.get("signatureStatus") and not pkg["retainedOnly"] and source_id:
+                    pkg["signatureStatus"] = (
+                        "official" if source_id == "official" else ("thirdParty" if pkg.get("signerFingerprint") else None)
+                    )
             elif not item_inv.get("managed"):
                 pkg["installedVersion"] = item_inv.get("version")
                 pkg["managed"] = False
@@ -2607,6 +3238,22 @@ class HubInstaller:
                 else:
                     pkg["status"] = "installed"
                     pkg["statusLabel"] = "已安装"
+
+            residual = self._inspect_residual_data(
+                pkg_id,
+                retained=retained_records.get(pkg_id),
+                prune_if_empty=(not item_inv),
+            )
+            pkg["residualData"] = residual
+            stored_dv = residual["storedDataVersion"]
+            stored_exp = residual["dataVersionExplicit"]
+            if stored_dv is None and state_entry is not None:
+                inst_dv = state_entry[1].get("dataVersion")
+                if type(inst_dv) is int and inst_dv >= 1:
+                    stored_dv = inst_dv
+                    stored_exp = True
+            pkg["storedDataVersion"] = stored_dv
+            pkg["storedDataVersionExplicit"] = stored_exp
 
             proj_key = plugin_projection_key(pkg_id, bridge_manifest)
             proj_available = bool(

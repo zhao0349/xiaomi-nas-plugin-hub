@@ -119,12 +119,31 @@ export interface ExtensionMetadata {
   architecture: string;
 }
 
+export interface ResidualDataInfo {
+  present: boolean;
+  hasConfig: boolean;
+  hasAllOnly: boolean;
+  configPaths: string[];
+  extraAllPaths: string[];
+  storedDataVersion: number | null;
+  dataVersionExplicit: boolean;
+  highestVersion: string | null;
+  requiredCleanModeForReset: 'config' | 'all';
+  isExternal: boolean;
+}
+
 export interface PluginInfoDetail {
   extension?: ExtensionMetadata | null;
   id: string;
   name: string;
   version: string;
   installedVersion: string | null;
+  dataVersion?: number | null;
+  minDataVersion?: number | null;
+  storedDataVersion?: number | null;
+  storedDataVersionExplicit?: boolean;
+  retainedOnly?: boolean;
+  residualData?: ResidualDataInfo | null;
   category: PluginCategoryId | string;
   categoryLabel: string;
   summary: string;
@@ -160,6 +179,12 @@ export interface CatalogPackage {
   name: string;
   version: string;
   installedVersion: string | null;
+  dataVersion?: number | null;
+  minDataVersion?: number | null;
+  storedDataVersion?: number | null;
+  storedDataVersionExplicit?: boolean;
+  retainedOnly?: boolean;
+  residualData?: ResidualDataInfo | null;
   category: PluginCategoryId | string;
   categoryLabel: string;
   status: PluginLifecycleStatus;
@@ -170,6 +195,7 @@ export interface CatalogPackage {
   icon: string;
   channel?: string;
   signatureStatus?: PluginInfoDetail['signatureStatus'];
+  signerFingerprint?: string | null;
   marketPackageAvailable?: boolean;
   sourceId?: string;
   sourceName?: string;
@@ -198,8 +224,11 @@ export type VersionInlineAction =
 
 export type FooterActionConfig =
   | {
-      layout: 'install-only';
+      layout: 'not-installed';
       primaryLabel: string;
+      canInstall: boolean;
+      moreMenuLabel: string;
+      canCleanData: boolean;
     }
   | {
       layout: 'managed-active';
@@ -237,18 +266,29 @@ export function assertNever(value: never): never {
 export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel {
   const status = pkg.status;
   switch (status) {
-    case 'not_installed':
+    case 'not_installed': {
+      const retainedOnly = Boolean(pkg.retainedOnly);
+      const canInstall = pkg.marketPackageAvailable !== false && !retainedOnly;
+      const canCleanData = Boolean(pkg.residualData?.present);
       return {
         id: pkg.id,
-        badgeLabel: pkg.statusLabel || '未安装',
-        badgeTone: 'neutral',
-        versionLineText: `仓库版本 ${pkg.version} · 端口 ${pkg.port}`,
+        badgeLabel: pkg.statusLabel || (retainedOnly ? '已卸载 · 保留数据' : '未安装'),
+        badgeTone: retainedOnly ? 'standby' : 'neutral',
+        versionLineText: retainedOnly
+          ? pkg.residualData?.highestVersion
+            ? `留存数据来源 ${pkg.residualData.highestVersion}`
+            : '已卸载 · 保留本地数据'
+          : `仓库版本 ${pkg.version} · 端口 ${pkg.port}`,
         versionInlineAction: { kind: 'none' },
         footer: {
-          layout: 'install-only',
+          layout: 'not-installed',
           primaryLabel: '安装',
+          canInstall,
+          moreMenuLabel: '更多操作',
+          canCleanData,
         },
       };
+    }
 
     case 'installed':
       return {
@@ -363,7 +403,7 @@ export interface PluginMutationPayload {
   confirmClean?: true;
 }
 
-export function getUninstallCleanOptions(pluginId: string): UninstallCleanOption[] {
+export function getUninstallCleanOptions(pluginId: string, isExternal = false): UninstallCleanOption[] {
   const options: UninstallCleanOption[] = [
     {
       mode: 'none',
@@ -397,9 +437,71 @@ export function getUninstallCleanOptions(pluginId: string): UninstallCleanOption
         '额外清除 /data/backup/plugins/dockerctl/compose 与 /data/plugin/dockerctl/bin；仍保留现有 Docker 容器、镜像与存储卷。',
       destructive: true,
     });
+  } else if (isExternal) {
+    options.push({
+      mode: 'all',
+      label: '彻底清理全部插件目录（含状态与持久化数据）',
+      description: `额外清除 /data/backup/plugins/${pluginId}/data；不删除 /nas/pool0 中的用户文件。`,
+      destructive: true,
+    });
   }
 
   return options;
+}
+
+export function getResidualCleanOptions(
+  pluginId: string,
+  residual: ResidualDataInfo | null | undefined,
+  isExternal = false,
+): Array<UninstallCleanOption & { mode: 'config' | 'all' }> {
+  const effectiveExternal = Boolean(residual?.isExternal ?? isExternal);
+  const onlyTier2Left = Boolean(residual && !residual.hasConfig && residual.hasAllOnly);
+  const configDesc =
+    pluginId === 'devicemanager'
+      ? '清除 /data/plugin/xiaomi-device-manager/state；不修改硬盘休眠、UPS 或官方应用。'
+      : pluginId === 'motrix' || pluginId === 'qbittorrent'
+        ? `清除持久状态与 /data/plugin/${pluginId}/engine-config；不删除 /nas/pool0 用户文件。`
+        : pluginId === 'dockerctl'
+          ? '清除 /data/backup/plugins/dockerctl/state；保留 Compose 工程目录与现有容器/卷。'
+          : `清除 /data/backup/plugins/${pluginId}/state；不删除 /nas/pool0 中的用户文件。`;
+  const options: Array<UninstallCleanOption & { mode: 'config' | 'all' }> = [
+    {
+      mode: 'config',
+      label:
+        pluginId === 'motrix' || pluginId === 'qbittorrent'
+          ? '清理配置、状态与引擎配置'
+          : '清理配置与运行状态',
+      description: configDesc,
+      destructive: true,
+    },
+  ];
+  if (pluginId === 'dockerctl') {
+    options.push({
+      mode: 'all',
+      label: onlyTier2Left
+        ? '清理剩余受管目录（Compose 工程与受管二进制）'
+        : '彻底清理全部受管目录（含 Compose 工程与受管二进制）',
+      description: onlyTier2Left
+        ? '清除 /data/backup/plugins/dockerctl/compose 与 /data/plugin/dockerctl/bin；仍保留现有 Docker 容器、镜像与存储卷。'
+        : '同时清除 /data/backup/plugins/dockerctl/state、compose 与 /data/plugin/dockerctl/bin；仍保留现有 Docker 容器、镜像与存储卷。',
+      destructive: true,
+    });
+  } else if (effectiveExternal) {
+    options.push({
+      mode: 'all',
+      label: onlyTier2Left
+        ? '清理剩余持久化数据目录'
+        : '彻底清理全部插件目录（含状态与持久化数据）',
+      description: onlyTier2Left
+        ? `清除 /data/backup/plugins/${pluginId}/data；不删除 /nas/pool0 中的用户文件。`
+        : `同时清除 /data/backup/plugins/${pluginId}/state 与 /data/backup/plugins/${pluginId}/data；不删除 /nas/pool0 中的用户文件。`,
+      destructive: true,
+    });
+  }
+  if (!residual) {
+    return options;
+  }
+  return options.filter((opt) => (opt.mode === 'config' ? residual.hasConfig : residual.hasAllOnly));
 }
 
 export function buildPluginMutationPayload(
@@ -432,6 +534,15 @@ export function formatUninstallSuccessToast(
   }
 }
 
+export function formatCleanDataSuccessToast(
+  pluginName: string,
+  cleanMode: 'config' | 'all',
+): string {
+  return cleanMode === 'all'
+    ? `已彻底清理「${pluginName}」残留受管目录（容器与 /nas/pool0 数据未删除）`
+    : `已清理「${pluginName}」残留配置与运行状态（/nas/pool0 用户数据已保留）`;
+}
+
 export function formatProjectionSuccessToast(pluginName: string, enabled: boolean): string {
   return enabled
     ? `已固定「${pluginName}」`
@@ -444,6 +555,13 @@ export function formatHubOperationSuccessToast(
 ): string {
   if (op.kind === 'plugin_projection' && opts?.projectionEnabled !== undefined) {
     return formatProjectionSuccessToast(opts.pluginName || op.target, opts.projectionEnabled);
+  }
+  if (op.kind === 'plugin_clean_data') {
+    const name = opts?.pluginName?.trim() || op.target;
+    const detail = op.detail ?? '';
+    const mode: 'config' | 'all' =
+      opts?.cleanMode === 'all' || detail.includes('彻底清理') ? 'all' : 'config';
+    return formatCleanDataSuccessToast(name, mode);
   }
   if (op.kind === 'plugin_uninstall') {
     const name = opts?.pluginName?.trim() || op.target;

@@ -231,6 +231,9 @@ def build_plugin_bundle(
                     f"spec.json firstPartySocketBridge for {spec['id']!r} must be a JSON boolean"
                 )
             manifest["firstPartySocketBridge"] = spec["firstPartySocketBridge"]
+        for key in ("dataVersion", "minDataVersion"):
+            if key in spec:
+                manifest[key] = spec[key]
         validate_manifest(manifest)
         (stage / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",

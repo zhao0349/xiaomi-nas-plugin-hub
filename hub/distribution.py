@@ -198,7 +198,8 @@ class PluginDistribution:
                 # Only copy signed distribution metadata. Installation state and source attribution belong to the Hub.
                 fields = ("id", "name", "version", "summary", "category", "categoryLabel", "port", "pluginId", "uiKey",
                           "channel", "navigation", "bundle", "signature", "sha256", "releaseTag", "assetSize",
-                          "assetName", "iconSha256", "firstPartySocketBridge", "entry", "extension")
+                          "assetName", "iconSha256", "firstPartySocketBridge", "entry", "extension",
+                          "dataVersion", "minDataVersion")
                 entry = {field: pkg[field] for field in fields if field in pkg}
                 entry.update(sourceId=source.id, sourceName=source.name, sourceFingerprint=source.fingerprint,
                              icon=f"icons/{pkg['id']}.png")
@@ -321,7 +322,7 @@ class PluginDistribution:
                         return self.installer.install_artifact(
                             files.bundle, files.signature, signer_key=files.signer_key, trusted_source_key=key,
                             source_id=origin.id, source_name=origin.name, package_id=package_id, clean_mode=clean_mode,
-                            expected_sha256=pkg["sha256"], expected_version=pkg["version"],
+                            expected_sha256=pkg["sha256"], expected_version=pkg["version"], channel="online",
                         )
                 except OSError as exc:
                     raise HubError("无法展开或写入插件，请检查 NAS 存储空间和目录权限。",
@@ -370,7 +371,9 @@ class PluginDistribution:
                 raise HubError("插件包内容校验失败，请检查清单和图标。",
                                code="INVALID_PLUGIN_PACKAGE", status_code=400) from exc
             pid, version = manifest["id"], manifest["version"]
-            state = self.installer.check_install_identity(manifest, fingerprint)
+            state, compatibility = self.installer.evaluate_install_compatibility(
+                manifest, fingerprint, channel="manual"
+            )
             installed_status = self.installer.installed_signer(state)[0] if state else None
             installed_version = state["manifest"]["version"] if state else None
             token = secrets.token_urlsafe(24)
@@ -382,6 +385,9 @@ class PluginDistribution:
                 )
                 timer.start()
             return {"token": token, "id": pid, "name": manifest["name"], "version": version,
+                    "dataVersion": manifest.get("dataVersion"),
+                    "minDataVersion": manifest.get("minDataVersion"),
+                    "compatibility": compatibility,
                     "extension": manifest.get("extension"),
                     "installedVersion": installed_version,
                     "signatureStatus": signature_status, "signerFingerprint": fingerprint,
@@ -417,14 +423,16 @@ class PluginDistribution:
         shutil.rmtree(record.files.bundle.parent)
 
     def install_preview(self, token: str, owner: str, *, developer_mode: bool = False,
-                        confirm_unsigned_overwrite: bool = False) -> dict[str, Any]:
+                        confirm_unsigned_overwrite: bool = False, clean_mode: str = "none",
+                        force_data_incompatible: bool = False) -> dict[str, Any]:
         record = self._preview_record(token, owner, take=True)
         files = record.files
         try:
             return self.installer.install_artifact(
                 files.bundle, files.signature, signer_key=files.signer_key,
-                package_id=record.plugin_id, developer_mode=developer_mode,
+                package_id=record.plugin_id, clean_mode=clean_mode, developer_mode=developer_mode,
                 confirmed_unsigned_version=record.unsigned_overwrite_version if confirm_unsigned_overwrite else None,
+                channel="manual", force_data_incompatible=force_data_incompatible,
             )
         finally:
             shutil.rmtree(files.bundle.parent)

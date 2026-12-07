@@ -55,7 +55,7 @@ NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因
 ### 三类目录分离原则
 为确保升级、回退、恢复和卸载永远不伤及个人文件，全仓严格区分三类目录：
 1. **程序安装目录**：存放插件可执行文件、前端静态资源与服务模板（`/data/plugin/<plugin-dir>/releases/` 与 `current`），随升级替换或卸载移除。Hub 本地的 `catalog` 目录只保存签名清单、图标与验签元数据；下载或上传的安装包仅用于当次安装，卸载后若需重装则重新获取。
-2. **插件配置与状态目录**：配置、凭据、缓存与任务元数据（`/data/plugin/xiaomi-device-manager/state/` 或 `/data/backup/plugins/<id>/state/`），默认在卸载时保留，仅在用户确认 `--clean-config` / `--clean-all` 时按白名单前缀安全清理。
+2. **插件配置与状态目录**：配置、凭据、缓存与任务元数据（`/data/plugin/xiaomi-device-manager/state/`、`/data/backup/plugins/<id>/state/` 及外部插件的 `/data/backup/plugins/<id>/data/`），默认在卸载时保留，仅在用户确认 `--clean-config` / `--clean-all`（含针对已卸载残留数据的独立清理）时按白名单前缀安全清理。对应的留存数据版本水位元数据由 Hub 独立维护在 `/data/plugin/plugin-hub/retained-data/`，与已安装清单 `/data/plugin/plugin-hub/state/` 隔离，确保开机恢复与安装/降级兼容校验互不干扰。
 3. **用户业务数据目录**：网盘同步文件、下载结果、PC 备份副本等用户个人文件，**禁止放在可被卸载器清理的插件目录内**，任何卸载或清理操作都绝不触碰。
 
 ### 小米 NAS 数据池边界（`/nas/pool0/<owner>`）

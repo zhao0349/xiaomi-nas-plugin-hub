@@ -50,7 +50,31 @@ REQUIRED_MANIFEST_KEYS = {
     "healthPath",
     "registry",
 }
-OPTIONAL_MANIFEST_KEYS = {"requirements", "firstPartySocketBridge", "category", "summary", "entry", "extension"}
+OPTIONAL_MANIFEST_KEYS = {
+    "requirements",
+    "firstPartySocketBridge",
+    "category",
+    "summary",
+    "entry",
+    "extension",
+    "dataVersion",
+    "minDataVersion",
+}
+DATA_VERSION_MIN_HUB_VERSION = "1.3.4"
+
+
+def _validate_data_version_fields(mapping: dict[str, Any], *, context: str) -> None:
+    if "minDataVersion" in mapping and "dataVersion" not in mapping:
+        raise SignatureError(f"{context} minDataVersion requires dataVersion")
+    if "dataVersion" not in mapping:
+        return
+    data_ver = mapping["dataVersion"]
+    if type(data_ver) is not int or data_ver < 1:
+        raise SignatureError(f"Invalid {context} dataVersion")
+    if "minDataVersion" in mapping:
+        min_data_ver = mapping["minDataVersion"]
+        if type(min_data_ver) is not int or not (1 <= min_data_ver <= data_ver):
+            raise SignatureError(f"Invalid {context} minDataVersion")
 
 
 def catalog_document(packages: list[dict[str, Any]], generated_at: int) -> dict[str, Any]:
@@ -162,6 +186,13 @@ def validate_manifest(data: Any) -> dict[str, Any]:
         if not SEMVER_RE.fullmatch(extension["minHubVersion"]) or extension["architecture"] not in ("any", "linux-arm64"):
             raise SignatureError("Invalid extension compatibility fields")
 
+    _validate_data_version_fields(data, context="manifest")
+    if "extension" in data and "dataVersion" in data:
+        if compare_semver(data["extension"]["minHubVersion"], DATA_VERSION_MIN_HUB_VERSION) < 0:
+            raise SignatureError(
+                f"Declaring dataVersion requires extension.minHubVersion >= {DATA_VERSION_MIN_HUB_VERSION}"
+            )
+
     if "requirements" in data:
         if not isinstance(data["requirements"], str) or not REQUIREMENTS_RE.fullmatch(data["requirements"]):
             raise SignatureError("Invalid manifest requirements path")
@@ -223,6 +254,7 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
             nav = pkg["navigation"]
             if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
                 raise SignatureError(f"Invalid package navigation for {pkg_id}")
+        _validate_data_version_fields(pkg, context=f"catalog package {pkg_id}")
     return catalog
 
 

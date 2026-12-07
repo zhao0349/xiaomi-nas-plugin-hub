@@ -131,6 +131,8 @@ def build_sample_catalog(
     *,
     signing_key: Path | None = None,
     first_party_socket_bridge: bool = False,
+    data_version: int | None = None,
+    min_data_version: int | None = None,
 ) -> tuple[Path, Path, str]:
     """Return a signed single-plugin catalog, an external trust anchor, and its fingerprint."""
     key_path = signing_key or work_dir / "keys" / "test-signing.pem"
@@ -169,6 +171,10 @@ def build_sample_catalog(
     }
     if first_party_socket_bridge:
         manifest["firstPartySocketBridge"] = True
+    if data_version is not None:
+        manifest["dataVersion"] = data_version
+    if min_data_version is not None:
+        manifest["minDataVersion"] = min_data_version
     validate_manifest(manifest)
     (src_bundle / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -196,6 +202,10 @@ def build_sample_catalog(
     }
     if first_party_socket_bridge:
         catalog["packages"][0]["firstPartySocketBridge"] = True
+    if data_version is not None:
+        catalog["packages"][0]["dataVersion"] = data_version
+    if min_data_version is not None:
+        catalog["packages"][0]["minDataVersion"] = min_data_version
     catalog_path = catalog_dir / "catalog.json"
     catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sign_detached(catalog_path, key_path, catalog_dir / "catalog.json.sig")

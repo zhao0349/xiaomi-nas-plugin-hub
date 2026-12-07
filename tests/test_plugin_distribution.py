@@ -256,7 +256,7 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual((detail["plugin"]["signatureStatus"], detail["plugin"]["marketPackageAvailable"]),
                          ("thirdParty", True))
 
-    def developer_package(self, signer=None, version="9.0.0", plugin_id=None):
+    def developer_package(self, signer=None, version="9.0.0", plugin_id=None, data_version=None, min_data_version=None):
         work = self.installer.root
         bundle, signature = work / "test-bundle.zip", work / "test-bundle.sig"
         with zipfile.ZipFile(io.BytesIO(self.asset)) as release:
@@ -269,6 +269,14 @@ class MarketInstallTest(unittest.TestCase):
                     manifest.update(name="Modified device manager", version=version)
                     if plugin_id:
                         manifest["id"] = plugin_id
+                    if data_version is not None:
+                        manifest["dataVersion"] = data_version
+                    else:
+                        manifest.pop("dataVersion", None)
+                    if min_data_version is not None:
+                        manifest["minDataVersion"] = min_data_version
+                    else:
+                        manifest.pop("minDataVersion", None)
                     contents = json.dumps(manifest).encode()
                 target.writestr(info, contents)
         envelope = io.BytesIO()
@@ -492,3 +500,77 @@ class MarketInstallTest(unittest.TestCase):
             self.assertEqual(self.confirm_package(later, confirmUnsignedOverwrite=True)[1]["errorCode"],
                              "UNSIGNED_OVERWRITE_CONFIRM_REQUIRED")
             self.assertEqual(self.upload(self.asset)[1]["errorCode"], "PLUGIN_SIGNER_MISMATCH")
+
+    def test_manual_data_version_preview_downgrade_force_and_clean_data_http_flows(self):
+        with patch.object(self.server.developer_mode, "is_enabled", return_value=True) as dev_mode:
+            key = self.installer.root / "ext-author.key"
+            # 1. Install v2.0.0 (dataVersion=2, minDataVersion=1) with residual state on disk
+            pkg_v2 = self.developer_package("ext-author", version="2.0.0", plugin_id="ext-demo", data_version=2, min_data_version=1)
+            prev_v2 = self.preview_package(pkg_v2)
+            self.assertEqual((prev_v2["dataVersion"], prev_v2["minDataVersion"], prev_v2["compatibility"]["status"]),
+                             (2, 1, "compatible"))
+            self.assertEqual(self.confirm_package(prev_v2)[0], 200)
+            state_dir = self.installer.root / "data/backup/plugins/ext-demo/state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "settings.json").write_text('{"v":2}', encoding="utf-8")
+
+            # 2. Preview v1.9.0 (dataVersion=2) -> compatible_downgrade, one-step install succeeds preserving data
+            pkg_v19 = self.developer_package("ext-author", version="1.9.0", plugin_id="ext-demo", data_version=2, min_data_version=1)
+            prev_v19 = self.preview_package(pkg_v19)
+            self.assertEqual((prev_v19["compatibility"]["status"], prev_v19["compatibility"]["isDowngrade"]),
+                             ("compatible_downgrade", True))
+            self.assertEqual(self.confirm_package(prev_v19)[0], 200)
+            self.assertEqual(self.installer.installed()["ext-demo"], "1.9.0")
+            self.assertEqual((state_dir / "settings.json").read_text(encoding="utf-8"), '{"v":2}')
+
+            # 3. Preview v1.0.0 (dataVersion=1) -> incompatible_data_newer (HTTP 200 preview, 409 on raw confirm)
+            pkg_v1 = self.developer_package("ext-author", version="1.0.0", plugin_id="ext-demo", data_version=1)
+            prev_v1 = self.preview_package(pkg_v1)
+            self.assertEqual(prev_v1["compatibility"]["status"], "incompatible_data_newer")
+            self.assertEqual(prev_v1["compatibility"]["requiredCleanMode"], "config")
+            self.assertEqual(self.confirm_package(prev_v1)[1]["errorCode"], "PLUGIN_DATA_INCOMPATIBLE")
+
+            # 4. Developer-mode confirmDataIncompatible=True: 403 when disabled, 200 when enabled (keeps high watermark 2)
+            prev_v1_b = self.preview_package(pkg_v1)
+            dev_mode.return_value = False
+            self.assertEqual(self.confirm_package(prev_v1_b, confirmDataIncompatible=True)[1]["errorCode"], "DEVELOPER_MODE_REQUIRED")
+            dev_mode.return_value = True
+            self.assertEqual(self.confirm_package(prev_v1_b, confirmDataIncompatible=True)[0], 200)
+            self.assertEqual(self.installer.plugin_info("ext-demo")["storedDataVersion"], 2)
+
+            # 5. Clean-and-install via manual install requires confirmClean=True
+            prev_v1_c = self.preview_package(pkg_v1)
+            self.assertEqual(self.confirm_package(prev_v1_c, cleanMode="config")[1]["errorCode"], "CLEAN_CONFIRM_REQUIRED")
+            self.assertEqual(self.confirm_package(prev_v1_c, cleanMode="config", confirmClean=True)[0], 200)
+            self.assertFalse((state_dir / "settings.json").exists())
+            self.assertEqual(self.installer.plugin_info("ext-demo")["storedDataVersion"], 1)
+
+            # 6. /api/plugin/clean-data rejects installed plugins, cleans uninstalled retained data & serves retained icon
+            self.assertEqual(
+                self.api("plugin/clean-data", {"id": "ext-demo", "cleanMode": "config", "confirmClean": True})[1]["errorCode"],
+                "PLUGIN_INSTALLED",
+            )
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "saved.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(self.api("uninstall", {"id": "ext-demo"})[0], 200)
+            _, cat = self.api("catalog")
+            retained_card = next(p for p in cat["catalog"]["packages"] if p["id"] == "ext-demo")
+            self.assertTrue(retained_card["retainedOnly"])
+            self.assertTrue(retained_card["residualData"]["present"])
+            icon_req = urllib.request.Request(self.base + "/catalog/" + retained_card["icon"], headers=self.headers)
+            with urllib.request.urlopen(icon_req) as icon_resp:
+                self.assertEqual(icon_resp.status, 200)
+
+            self.assertEqual(
+                self.api("plugin/clean-data", {"id": "ext-demo", "cleanMode": "config"})[1]["errorCode"],
+                "CLEAN_CONFIRM_REQUIRED",
+            )
+            st_clean, clean_res = self.api("plugin/clean-data", {"id": "ext-demo", "cleanMode": "config", "confirmClean": True})
+            self.assertEqual((st_clean, clean_res["ok"], clean_res["residualData"]["present"]), (200, True, False))
+            self.assertFalse(any(p["id"] == "ext-demo" for p in self.api("catalog")[1]["catalog"]["packages"]))
+            try:
+                urllib.request.urlopen(icon_req)
+                self.fail("Expected 404 after retained icon cleanup")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 404)
+                exc.close()

@@ -6,6 +6,26 @@ import { HyperGlassIcon } from './HyperGlassIcon';
 import { ModalStackHost } from './ModalStack';
 import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
 import { MarketSourcesPanel, type SourceConfirmation } from './MarketSourcesPanel';
+import { HyperGlassCheckbox } from './HyperGlassCheckbox';
+
+interface PackageCompatibility {
+  status:
+    | 'compatible'
+    | 'compatible_downgrade'
+    | 'incompatible_data_newer'
+    | 'incompatible_data_too_old'
+    | 'incompatible_undeclared_downgrade';
+  isDowngrade: boolean;
+  installedVersion: string | null;
+  highestRecordedVersion: string | null;
+  storedDataVersion: number | null;
+  storedDataVersionExplicit: boolean;
+  targetDataVersion: number | null;
+  targetMinDataVersion: number | null;
+  requiredCleanMode: 'none' | 'config' | 'all';
+  cleanTargetPaths: string[];
+  message: string;
+}
 
 interface PackagePreview {
   extension?: ExtensionMetadata;
@@ -13,6 +33,9 @@ interface PackagePreview {
   id: string;
   name: string;
   version: string;
+  dataVersion?: number | null;
+  minDataVersion?: number | null;
+  compatibility?: PackageCompatibility;
   installedVersion: string | null;
   description: string;
   iconUrl: string;
@@ -42,7 +65,12 @@ export const CustomInstallDialog: React.FC<Props> = ({
   const [error, setError] = useState('');
   const [sourceAction, setSourceAction] = useState('');
   const [sourceConfirmation, setSourceConfirmation] = useState<SourceConfirmation | null>(null);
+  const [cleanBeforeInstall, setCleanBeforeInstall] = useState(false);
+  const [forceDataIncompatible, setForceDataIncompatible] = useState(false);
   const unsignedOverwrite = preview?.signatureStatus === 'unsigned' && preview.installedSignatureStatus === 'unsigned';
+  const compat = preview?.compatibility;
+  const isCompatibleDowngrade = compat?.status === 'compatible_downgrade';
+  const isDataIncompatible = Boolean(compat && compat.status.startsWith('incompatible_'));
   const operation = operations.find(op => op.operationId === operationId);
   const installing = Boolean(operationId && (!operation || isOperationActive(operation)));
   const complete = installed || operation?.operationStatus === 'succeeded';
@@ -74,10 +102,14 @@ export const CustomInstallDialog: React.FC<Props> = ({
   const mode = useInstallDeveloperMode(request);
 
   const developerEnabled = mode.status?.state === 'ENABLED';
+  const canSubmitDataCompat =
+    !isDataIncompatible || cleanBeforeInstall || (developerEnabled && forceDataIncompatible);
   const pickerTypes = /Android/i.test(navigator.userAgent) ? 'application/*' : developerEnabled ? '.mihub,.zip' : '.mihub';
 
   async function upload(file: File) {
     setError('');
+    setCleanBeforeInstall(false);
+    setForceDataIncompatible(false);
     setPending('upload');
     try {
       const result = await request('install/preview', file);
@@ -91,14 +123,20 @@ export const CustomInstallDialog: React.FC<Props> = ({
   }
 
   async function install() {
-    if (!preview) return;
+    if (!preview || !canSubmitDataCompat) return;
     setError('');
     setPending('install');
+    const reqCleanMode =
+      isDataIncompatible && cleanBeforeInstall ? compat?.requiredCleanMode || 'config' : 'none';
     try {
       const result = await request('install/manual', {
         token: preview.token,
         waitTimeoutSec: 0,
         ...(unsignedOverwrite ? { confirmUnsignedOverwrite: true } : {}),
+        ...(reqCleanMode !== 'none' ? { cleanMode: reqCleanMode, confirmClean: true } : {}),
+        ...(isDataIncompatible && !cleanBeforeInstall && developerEnabled && forceDataIncompatible
+          ? { confirmDataIncompatible: true }
+          : {}),
       });
       const op = extractActiveOperationFromPayload(result);
       if (op) {
@@ -170,8 +208,68 @@ export const CustomInstallDialog: React.FC<Props> = ({
               {preview.description && <p className="hg-install-description">{preview.description}</p>}
               <div className="hg-install-description">
                 <p>插件 ID · {preview.id}</p>
+                {preview.dataVersion != null ? (
+                  <p className="tabular-nums">
+                    数据格式版本 · v{preview.dataVersion}（兼容 v{preview.minDataVersion ?? 1}–v{preview.dataVersion}）
+                    {compat?.storedDataVersion != null ? ` · 设备留存 v${compat.storedDataVersion}` : ''}
+                  </p>
+                ) : compat?.storedDataVersion != null ? (
+                  <p className="tabular-nums">
+                    设备留存数据版本 · v{compat.storedDataVersion}（本安装包未声明数据格式版本）
+                  </p>
+                ) : null}
                 <PluginRequirements id={preview.id} official={preview.signatureStatus === 'official'} extension={preview.extension} />
                 <p>安装后会登记程序、服务和访问入口。默认卸载保留配置和业务数据。</p>
+                {isCompatibleDowngrade && !complete && (
+                  <div className="hg-modal-info-box" role="status">
+                    <strong>版本降级（数据格式兼容，保留配置）</strong>
+                    <br />
+                    {compat?.message}
+                  </div>
+                )}
+                {isDataIncompatible && !complete && (
+                  <div className="hg-modal-danger-box" role="alert">
+                    <strong>数据版本不兼容，无法直接保留数据安装</strong>
+                    <br />
+                    {compat?.message}
+                    {compat?.cleanTargetPaths && compat.cleanTargetPaths.length > 0 && (
+                      <>
+                        <br />
+                        <span>将清理目录：{compat.cleanTargetPaths.join('、')}</span>
+                      </>
+                    )}
+                    <div style={{ display: 'grid', gap: 8, marginTop: 10 }}>
+                      <HyperGlassCheckbox
+                        id="hg-manual-clean-before-install"
+                        testId="hg-manual-clean-before-install"
+                        checked={cleanBeforeInstall}
+                        disabled={busy}
+                        onChange={(checked) => {
+                          setCleanBeforeInstall(checked);
+                          if (checked) setForceDataIncompatible(false);
+                        }}
+                        label={
+                          compat?.requiredCleanMode === 'all'
+                            ? '清理该插件的全部残留配置与数据后安装此版本（保留 /nas/pool0 用户文件）'
+                            : '清理该插件的配置与运行状态后安装此版本（保留 /nas/pool0 用户文件）'
+                        }
+                      />
+                      {developerEnabled && (
+                        <HyperGlassCheckbox
+                          id="hg-manual-force-data-incompatible"
+                          testId="hg-manual-force-data-incompatible"
+                          checked={forceDataIncompatible}
+                          disabled={busy}
+                          onChange={(checked) => {
+                            setForceDataIncompatible(checked);
+                            if (checked) setCleanBeforeInstall(false);
+                          }}
+                          label="开发者模式：忽略数据版本不兼容，风险自担保留现有数据继续安装"
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
                 {unsignedOverwrite && !complete
                   ? <div className="hg-modal-danger-box" role="alert"><strong>新旧版本均未签名，无法保证来自同一发布者，仍然安装吗？</strong></div>
                   : preview.signatureStatus === 'unsigned'
@@ -227,12 +325,15 @@ export const CustomInstallDialog: React.FC<Props> = ({
               onClick={() => void close()}>{preview ? '取消' : '关闭'}</button>
           )}
           {preview && (
-            <button type="button" className={`hg-btn ${unsignedOverwrite && !complete ? 'hg-btn-danger' : 'hg-btn-primary'}`}
-              disabled={busy || (!complete && !operationFailed && hostBusy)}
+            <button type="button" className={`hg-btn ${(unsignedOverwrite || isDataIncompatible) && !complete ? 'hg-btn-danger' : 'hg-btn-primary'}`}
+              disabled={busy || (!complete && !operationFailed && (hostBusy || !canSubmitDataCompat))}
               onClick={() => complete || operationFailed ? void close() : void install()}>
               {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
               {complete ? '完成' : operationFailed ? '关闭' : installing || pending === 'install' ? '正在安装'
-                : unsignedOverwrite ? '仍然安装' : '安装'}
+                : cleanBeforeInstall ? '清理并安装'
+                : unsignedOverwrite || forceDataIncompatible ? '仍然安装'
+                : isCompatibleDowngrade ? '确认降级'
+                : '安装'}
             </button>
           )}
         </>

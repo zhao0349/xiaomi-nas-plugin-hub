@@ -140,7 +140,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 
   Hub 升级本身不会改动已装插件的运行版本；第一方业务插件由市场从本仓库 `catalog` 分支的 `catalog.json` 查询版本（外部源插件则按各自绑定的软件源查询），并在卡片点击「安装」或「更新」后从对应发布源下载、验签并部署（下载阶段支持确认取消，进入安装后须等待完成）。命令行也可在 `/data/plugin/plugin-hub/current/` 下运行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件 ID>`，装完后核对版本号与服务状态即可。
 
-  若 NAS 暂无法直接连通 Release，可在联网设备上下载对应插件的 `.mihub`，到市场右上角的「自定义安装 → 手动安装」上传；仓内第一方签名包即使关闭开发者模式也可直接安装。Hub 验签后会在确认卡展示名称、图标与版本（已安装时同时对照当前版本），确认即可部署；如需降级回装旧版，则需先卸载当前版本。另外，单独安装或更新 NVR 插件时，前提是当前已装的 Hub 本身支持 NVR 原生入口。
+  若 NAS 暂无法直接连通 Release，可在联网设备上下载对应插件的 `.mihub`，到市场右上角的「自定义安装 → 手动安装」上传；仓内第一方签名包即使关闭开发者模式也可直接安装。Hub 验签后会在确认卡展示名称、图标、版本与数据格式版本信息（已安装或存在留存数据时同时对照当前记录），确认即可部署。另外，单独安装或更新 NVR 插件时，前提是当前已装的 Hub 本身支持 NVR 原生入口。
 - **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，传入新目录与 `--rotate-trust-anchor`，并显式指定新公钥、指纹或 `--trust-catalog-key`。新目录通过完整校验后才轮换锚点，写入失败会回滚到旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。
 - **开机或意外损坏后的修复**：用本机已保留的模板重建入口、服务和易失文件（如果连运行时文件都已丢失，直接用完整源码/安装脚本对签名目录再执行一次 `upgrade`）：
   ```sh
@@ -171,7 +171,10 @@ python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 
 1. **开启开发者模式**：在市场右上角打开 **自定义安装**（依次包含 **开发者模式**、**手动安装** 和 **自定义源** 三栏）。在第一栏发起开启开发者模式申请，弹窗取得凭证后开始 3 秒倒计时，阅读风险提示、勾选确认且倒计时结束后即可提交申请。由于插件包可以注册系统服务并以 `root` 权限运行，请务必自行确认安装包来源可信。
 2. **SSH 批准并上传安装**：通过 `root SSH` 登录 NAS，在 10 分钟有效期内执行弹窗给出的批准命令。页面刷新显示已开启后，再到 **手动安装** 栏选择 `.mihub` 文件，核对展示的名称、ID、版本、签名状态与公钥指纹后确认安装。装好后即可在第一栏关闭开发者模式——已安装的插件仍可正常打开和卸载，已启用的第三方软件源也会继续保留在线安装与更新能力。[管理第三方软件源](PLUGIN_SOURCES.md)
-3. **升级、降级与换签规则**：升级和同版本重装均需满足目标版本不低于已装版本，并按下表校验发布身份；卸载会同时移除该插件 ID 的安装记录与签名绑定，之后即可重新安装同 ID 的其他签名包或修改版（默认卸载保留下的配置与数据可能会由新版继续沿用）。
+3. **升级、降级、数据格式版本与换签规则**：
+   - **在线软件源**：严格禁止任何程序版本（SemVer）降级，并校验磁盘留存数据的整数格式版本（`storedDataVersion`）是否落在新版支持的 `[minDataVersion, dataVersion]` 范围内。
+   - **手动安装与保留数据校验**：Hub 会在独立元数据目录记录各插件磁盘留存数据的版本水位。在签名身份一致的前提下，如果程序版本回退但目标包与留存记录均显式声明了 `dataVersion` 且满足兼容范围，确认卡会提示「版本降级（数据格式兼容，保留配置）」，确认即可一步保留数据降级，无需先卸载；若跨 `dataVersion` 不兼容，或任一方为未声明 `dataVersion` 的旧版且设备上留有配置数据，无论直接覆盖还是先留数据卸载后再装，安装器均会拦截，并可在确认卡内勾选对应档位清理数据后再继续安装（开启开发者模式时还可额外勾选风险确认以强行保留数据安装）。未声明 `dataVersion` 的存量旧版按 `1` 参与向上升级。
+   - **换签与卸载**：升级、降级或同版本重装均需按下表校验发布身份。卸载会移除该插件 ID 的安装记录与签名绑定，之后即可重装同 ID 的其他签名包或修改版（默认卸载留下的配置与数据仍受 `storedDataVersion` 保护）。若插件在默认卸载后仍有残留数据，市场卡片的 `...` 菜单会继续提供「插件信息」和「清理数据」（对于纯手动安装或源已移除的插件，列表会保留只读的「已卸载 · 保留数据」卡片，清完数据后自动消失）；也可在 SSH 执行 `python3 -m hub.cli --user-id "$OWNER_ID" clean-data <插件 ID> --clean-config` 或 `--clean-all` 清理。
 
 | 已安装的包 | 本次上传 | 安装器行为 |
 | --- | --- | --- |
@@ -196,11 +199,12 @@ python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 | `motrix` / `qbittorrent` | 任务状态位于 `/data/backup/plugins/<id>/state/`，受管下载引擎配置位于 `/data/plugin/<id>/engine-config/`。若宿主机仍运行着 `xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent` 或挂着 `engine-config` 的容器，请求 `--clean-config` 清理会被安装器拦截（`409 ENGINE_CONTAINER_EXISTS`；Docker 异常无法核查时 fail-closed 返回 `409 ENGINE_CONTAINER_CHECK_FAILED`），需先在下载工作台卸载引擎容器。 |
 | `nvr` | 配置、私密凭据、受管引擎配置与 SQLite 索引位于 `/data/backup/plugins/nvr/state/`，默认卸载保留；数据池录像库及导出文件在任何卸载或清理档位下均保留。**需要在重装后继续使用原录像库和时间轴，请选择默认卸载**；清除配置后将删除索引和已登记录像库记录（重装无法直接复用非空旧目录），已有原片仍可通过文件管理器或 SMB 读取。 |
 | `webdav` / `115sync` / `aliyundrivesync` | 配置与任务状态位于各自持久化根目录（`/data/backup/plugins/<id>/state/` 等），卸载默认保留；重启后由开机恢复任务自动补齐 `/home/<user>/plugin/` 下的界面映射。 |
+| 独立外部扩展插件 | 配置与状态位于 `/data/backup/plugins/<id>/state/`（`XMHUB_STATE_DIR`），持久化数据位于 `/data/backup/plugins/<id>/data/`（`XMHUB_DATA_DIR`），默认卸载均保留。`--clean-config` 仅清 `state/`；`--clean-all` 连同清除 `data/`。当 `data/` 非空时，须清理至 `--clean-all` 才会重置该插件的 `storedDataVersion` 水位。 |
 
 ### 两档受控清理契约（`hub/installer.py` / CLI / Web 弹窗）
 1. **默认行为**：保留全部配置、状态与用户数据。
-2. **第一档（`config` / `--clean-config`）**：需后端收到 `confirmClean=true` 且逐级校验路径无符号链接越权，清理对应插件的状态目录（`devicemanager` 清理 `/data/plugin/xiaomi-device-manager/state/`，其余第一方插件清理各自的 `/data/backup/plugins/<id>/state/`；`qbittorrent`/`motrix` 额外清理 `engine-config/`，前提是受管容器已卸载）。
-3. **第二档（`all` / `--clean-all`，仅 `dockerctl`）**：在第一档基础上连带删除 `/data/backup/plugins/dockerctl/compose` 与 `/data/plugin/dockerctl/bin`。
+2. **第一档（`config` / `--clean-config`）**：需后端收到 `confirmClean=true` 且逐级校验路径无符号链接越权，清理对应插件的状态目录（`devicemanager` 清理 `/data/plugin/xiaomi-device-manager/state/`，其余插件清理各自的 `/data/backup/plugins/<id>/state/`；`qbittorrent`/`motrix` 额外清理 `engine-config/`，前提是受管容器已卸载）。对第一方插件（含 `dockerctl`）及尚无 `data/` 内容的外部插件，清完本档即重置 `storedDataVersion`。
+3. **第二档（`all` / `--clean-all`，适用 `dockerctl` 及外部扩展插件）**：在第一档基础上，`dockerctl` 连带删除 `/data/backup/plugins/dockerctl/compose` 与 `/data/plugin/dockerctl/bin`；外部扩展插件连带删除 `/data/backup/plugins/<id>/data`。清理第一档后若仍有本档残留目录，可通过已卸载卡片 `...` 菜单的「清理数据」或 `clean-data --clean-all` 二次进入清理。
 4. **永久红线**：无论选择哪一档，**永不删除 `/nas/pool0` 数据池文件、Docker 现有业务容器/镜像/卷/网络及小米原厂组件**。
 
 ## 失败回退原则
