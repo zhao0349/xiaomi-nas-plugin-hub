@@ -1017,6 +1017,28 @@ class NativeEntryTest(unittest.TestCase):
             withdraw(nas_root)
             self.assertFalse(proj_path.exists())
             self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["nativeProjected"])
+
+            # After Hub withdraw removes native-access.json, boot restore must not write managed plugins back to .list.
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            official_entry = {"status": "running", "info": {"plugin": "baidupan", "id": 1, "port": "9000"}}
+            reg_path.write_text(json.dumps({"baidupan": official_entry}), encoding="utf-8")
+            self.assertFalse(inst.community_only)
+            res_restore = inst.restore_managed()
+            self.assertTrue(res_restore["ok"])
+            self.assertIn("devicemanager", res_restore["restored"])
+            self.assertEqual(set(json.loads(reg_path.read_text(encoding="utf-8"))), {"baidupan"})
+
+            reg_path.write_text(
+                json.dumps({
+                    "baidupan": official_entry,
+                    "devicemanager": {"status": "running", "info": {"plugin": "devicemanager", "id": 9001, "port": "18991"}},
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(inst.restore_managed()["ok"])
+            self.assertEqual(set(json.loads(reg_path.read_text(encoding="utf-8"))), {"baidupan"})
+
             icon_path.unlink()
 
             install("u10001", nas_root, catalog)
