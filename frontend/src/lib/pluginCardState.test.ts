@@ -120,6 +120,68 @@ test('derivePluginCardModel renders external package as standby read-only withou
     assert.equal(vm.footer.openLabel, '打开插件');
     assert.match(vm.footer.readonlyNotice, /由外部渠道安装/);
   }
+
+  const lanExternalVm = derivePluginCardModel({
+    ...samplePackages[3],
+    entryUrl: null,
+  });
+  assert.equal(lanExternalVm.badgeTone, 'standby');
+  assert.equal(lanExternalVm.footer.layout, 'external-readonly');
+  if (lanExternalVm.footer.layout === 'external-readonly') {
+    assert.equal(lanExternalVm.footer.openLabel, null);
+    assert.match(lanExternalVm.footer.readonlyNotice, /由外部渠道安装/);
+  }
+});
+
+test('derivePluginCardModel renders entry_missing statusLabel dynamically and gates redeploy by catalog availability', () => {
+  const missingDeployVm = derivePluginCardModel({
+    id: '115sync',
+    name: '115 云备份',
+    version: '0.1.8',
+    installedVersion: '0.1.8',
+    category: 'backup',
+    categoryLabel: '备份同步',
+    status: 'entry_missing',
+    statusLabel: '部署文件缺失',
+    managed: true,
+    port: 18115,
+    summary: '115 云备份',
+    icon: 'icons/115sync.png',
+    entryUrl: null,
+    marketPackageAvailable: true,
+  });
+  assert.equal(missingDeployVm.badgeLabel, '部署文件缺失');
+  assert.equal(missingDeployVm.badgeTone, 'warn');
+  assert.match(missingDeployVm.versionLineText, /部署文件缺失/);
+  assert.deepEqual(missingDeployVm.versionInlineAction, {
+    kind: 'redeploy',
+    label: '修复部署',
+    targetVersion: '0.1.8',
+  });
+  assert.equal(missingDeployVm.footer.layout, 'managed-active');
+  if (missingDeployVm.footer.layout === 'managed-active') {
+    assert.equal(missingDeployVm.footer.canOpen, false);
+    assert.equal(missingDeployVm.footer.openLabel, '入口不可用');
+  }
+
+  const unavailableVm = derivePluginCardModel({
+    id: 'custom',
+    name: '手动插件',
+    version: '1.0.0',
+    installedVersion: '1.0.0',
+    category: 'files',
+    categoryLabel: '文件共享',
+    status: 'entry_missing',
+    statusLabel: '客户端入口已移除',
+    managed: true,
+    port: 18999,
+    summary: '手动插件',
+    icon: 'icons/custom.png',
+    entryUrl: null,
+    marketPackageAvailable: false,
+  });
+  assert.equal(unavailableVm.badgeLabel, '客户端入口已移除');
+  assert.deepEqual(unavailableVm.versionInlineAction, { kind: 'none' });
 });
 
 test('newer installed versions remain manageable without an in-place downgrade', () => {

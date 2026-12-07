@@ -422,10 +422,16 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual(by_id["pcbackup"]["status"], "installed")
                 self.assertEqual(by_id["pcbackup"]["installedVersion"], "2.0.0")
                 self.assertEqual(by_id["webdav"]["status"], "external")
+                self.assertEqual(by_id["webdav"]["entryUrl"], "/plugin/10001/webdav/")
+                with self.assertRaises(HubError) as ctx_ext_install:
+                    inst.install("webdav")
+                self.assertEqual((ctx_ext_install.exception.code, ctx_ext_install.exception.status_code), ("PLUGIN_RESOURCE_CONFLICT", 409))
+                self.assertIn("webdav", inst.registry.load())
                 self.assertEqual(by_id["motrix"]["status"], "not_installed")
                 inst.registry.remove_plugin("devicemanager")
                 self.assertEqual(next(p for p in inst.catalog_status()["packages"] if p["id"] == "devicemanager")["status"], "entry_missing")
             inst.install("devicemanager")
+            inst.registry.remove_plugin("webdav")
 
             for pid in ALL_PLUGIN_IDS:
                 if pid in ("devicemanager", "dockerctl", "pcbackup", "aliyundrivesync"):
@@ -1459,6 +1465,153 @@ class HubInstallerTest(unittest.TestCase):
             self.assertEqual((official["baidupan"]["healthy"], official["baidupan"]["status"]), (False, "stopped"))
             self.assertEqual((official["photo_sync"]["healthy"], official["photo_sync"]["status"]), (False, "unknown"))
             self.assertEqual((official["disabled_tool"]["healthy"], official["disabled_tool"]["status"]), (False, "disabled"))
+
+
+class HubExternalAndEntryMissingTest(unittest.TestCase):
+    """Pillow-free tests for external overwrite protection, entryUrl safety, and community_only repair detection."""
+
+    def test_external_entry_url_sanitization_lan_hiding_and_install_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir, pub_key, _ = build_sample_catalog(
+                work, "webdav", "0.1.0", 12011, 19011, first_party_socket_bridge=True
+            )
+            nas_root = work / "nas"
+            inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            inst.hub_root.mkdir(parents=True, exist_ok=True)
+            (inst.hub_root / "native-access.json").write_text(
+                json.dumps({"user_id": "u10001", "allowed_users": ["u10001"]}), encoding="utf-8"
+            )
+            self.assertTrue(inst.community_only)
+
+            reg_path = nas_root / "data/plugin/u10001.list"
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            original_entry = {
+                "status": "running",
+                "install": True,
+                "enable": True,
+                "info": {"plugin": "webdav", "name": "External Bridge App", "id": 12011, "version": "0.0.9"},
+                "frontend": {"url": "/plugin/{uid}/webdav/custom/"},
+            }
+            reg_path.write_text(json.dumps({"webdav": original_entry}, ensure_ascii=False), encoding="utf-8")
+
+            native_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "webdav")
+            self.assertEqual(native_pkg["status"], "external")
+            self.assertFalse(native_pkg["managed"])
+            self.assertEqual(native_pkg["entryUrl"], "/plugin/10001/webdav/custom/")
+            self.assertNotIn("/pluginhub/apps/", native_pkg["entryUrl"])
+
+            for prefix in ("", "/"):
+                lan_pkg = next(p for p in inst.catalog_status(market_prefix=prefix)["packages"] if p["id"] == "webdav")
+                self.assertEqual(lan_pkg["status"], "external")
+                self.assertIsNone(lan_pkg["entryUrl"])
+
+            info = inst.plugin_info("webdav")
+            self.assertEqual((info["status"], info["managed"]), ("external", False))
+
+            with self.assertRaises(HubError) as ctx:
+                inst.install("webdav")
+            self.assertEqual((ctx.exception.code, ctx.exception.status_code), ("PLUGIN_RESOURCE_CONFLICT", 409))
+            self.assertEqual(inst.registry.load()["webdav"], original_entry)
+
+            for unsafe_url in (
+                "https://evil.example/webdav",
+                "//evil.example/webdav",
+                "/plugin/../etc/passwd",
+                "javascript:alert(1)",
+                "/\\evil",
+            ):
+                bad_entry = json.loads(json.dumps(original_entry))
+                bad_entry["frontend"] = {"url": unsafe_url}
+                reg_path.write_text(json.dumps({"webdav": bad_entry}, ensure_ascii=False), encoding="utf-8")
+                pkg_fallback = next(p for p in inst.catalog_status()["packages"] if p["id"] == "webdav")
+                self.assertEqual(pkg_fallback["status"], "external")
+                self.assertEqual(pkg_fallback["entryUrl"], "/plugin/10001/webdav/", unsafe_url)
+
+            # A registry record explicitly flagged uninstalled must not block installation as external.
+            uninstalled_entry = json.loads(json.dumps(original_entry))
+            uninstalled_entry["status"] = "not_installed"
+            uninstalled_entry["install"] = False
+            reg_path.write_text(json.dumps({"webdav": uninstalled_entry}, ensure_ascii=False), encoding="utf-8")
+            pkg_not_installed = next(p for p in inst.catalog_status()["packages"] if p["id"] == "webdav")
+            self.assertEqual(pkg_not_installed["status"], "not_installed")
+            self.assertTrue(inst.install("webdav")["ok"])
+            pkg_after = next(p for p in inst.catalog_status()["packages"] if p["id"] == "webdav")
+            self.assertEqual(pkg_after["status"], "installed")
+
+    def test_community_only_missing_deployment_files_and_redeploy_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir, pub_key, _ = build_sample_catalog(
+                work, "dockerctl", "0.1.0", 12012, 19012, first_party_socket_bridge=True
+            )
+            nas_root = work / "nas"
+            inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            self.assertFalse(inst.community_only)
+
+            # Legacy non-community_only mode preserves registry-missing entry_missing behavior.
+            self.assertTrue(inst.install("dockerctl")["ok"])
+            self.assertEqual(next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")["status"], "installed")
+            inst.registry.remove_plugin("dockerctl")
+            legacy_em = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+            self.assertEqual(
+                (legacy_em["status"], legacy_em["statusLabel"], legacy_em["entryUrl"]),
+                ("entry_missing", "客户端入口已移除", None),
+            )
+            self.assertEqual(inst.plugin_info("dockerctl")["statusLabel"], "客户端入口已移除")
+            self.assertTrue(inst.install("dockerctl")["ok"])
+
+            # Modern community_only mode detects missing current dir (or broken symlink) and systemd unit.
+            inst.registry.remove_plugin("dockerctl")
+            inst.hub_root.mkdir(parents=True, exist_ok=True)
+            (inst.hub_root / "native-access.json").write_text(
+                json.dumps({"user_id": "u10001", "allowed_users": ["u10001"]}), encoding="utf-8"
+            )
+            self.assertTrue(inst.community_only)
+
+            ok_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+            self.assertEqual(ok_pkg["status"], "installed")
+            self.assertEqual(ok_pkg["entryUrl"], "/plugin/10001/pluginhub/apps/dockerctl/index.html#/")
+
+            current_path = nas_root / "data/plugin/dockerctl/current"
+            installer_mod._remove_path(current_path)
+            missing_dir_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+            self.assertEqual(
+                (missing_dir_pkg["status"], missing_dir_pkg["statusLabel"], missing_dir_pkg["entryUrl"], missing_dir_pkg["managed"]),
+                ("entry_missing", "部署文件缺失", None, True),
+            )
+            self.assertEqual(
+                (inst.plugin_info("dockerctl")["status"], inst.plugin_info("dockerctl")["statusLabel"]),
+                ("entry_missing", "部署文件缺失"),
+            )
+            self.assertTrue(inst.install("dockerctl")["ok"])
+            repaired_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+            self.assertEqual(
+                (repaired_pkg["status"], repaired_pkg["entryUrl"]),
+                ("installed", "/plugin/10001/pluginhub/apps/dockerctl/index.html#/"),
+            )
+
+            if os.name == "posix":
+                installer_mod._remove_path(current_path)
+                current_path.symlink_to(work / "non-existent-release-target")
+                broken_sym_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+                self.assertEqual(
+                    (broken_sym_pkg["status"], broken_sym_pkg["statusLabel"], broken_sym_pkg["entryUrl"]),
+                    ("entry_missing", "部署文件缺失", None),
+                )
+                self.assertTrue(inst.install("dockerctl")["ok"])
+                self.assertEqual(next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")["status"], "installed")
+
+            service_path = nas_root / "etc/systemd/system/xiaomi-dockerctl.service"
+            installer_mod._remove_path(service_path)
+            missing_svc_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+            self.assertEqual(
+                (missing_svc_pkg["status"], missing_svc_pkg["statusLabel"], missing_svc_pkg["entryUrl"]),
+                ("entry_missing", "部署文件缺失", None),
+            )
+            self.assertTrue(inst.install("dockerctl")["ok"])
+            self.assertTrue(service_path.is_file())
+            self.assertEqual(next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")["status"], "installed")
 
 
 if __name__ == "__main__":
