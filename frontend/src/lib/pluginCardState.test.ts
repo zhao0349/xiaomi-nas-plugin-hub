@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PluginCard } from '../components/PluginCard.tsx';
 import {
+  buildPluginMetadataRows,
   buildPluginMutationPayload,
   derivePluginCardModel,
   filterCatalogPackages,
@@ -378,4 +379,44 @@ test('PluginCard and residual clean options handle uninstalled, retained-only, a
     ),
     /已彻底清理「Docker 控制台」残留受管目录/,
   );
+});
+
+test('buildPluginMetadataRows shows factual author/license/source metadata without hardcoded usage/tested-scope rows', () => {
+  const armExt = buildPluginMetadataRows({
+    author: 'Xiaomi NAS Plugin Hub',
+    license: 'GPL-3.0-only',
+    minHubVersion: '1.3.2',
+    architecture: 'linux-arm64',
+    source: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
+  });
+  assert.deepEqual(armExt.fields, [
+    ['作者', 'Xiaomi NAS Plugin Hub'],
+    ['许可', 'GPL-3.0-only'],
+    ['运行条件', 'Hub 1.3.2 或更高版本 · linux-arm64'],
+  ]);
+  assert.equal(armExt.sourceUrl, 'https://github.com/zhao0349/xiaomi-nas-plugin-hub');
+
+  const anyExtBadSource = buildPluginMetadataRows({
+    author: 'Third Party',
+    license: 'MIT',
+    minHubVersion: '1.3.2',
+    architecture: 'any',
+    source: 'http://insecure.example.com/repo',
+  });
+  assert.deepEqual(anyExtBadSource.fields, [
+    ['作者', 'Third Party'],
+    ['许可', 'MIT'],
+    ['运行条件', 'Hub 1.3.2 或更高版本 · 架构无关'],
+  ]);
+  assert.equal(anyExtBadSource.sourceUrl, null);
+
+  const officialFallback = buildPluginMetadataRows(null, true);
+  assert.deepEqual(officialFallback.fields, [
+    ['作者', 'Xiaomi NAS Plugin Hub'],
+    ['许可', 'GPL-3.0-only'],
+  ]);
+  assert.equal(officialFallback.sourceUrl, 'https://github.com/zhao0349/xiaomi-nas-plugin-hub');
+  assert.equal(officialFallback.fields.some(([label]) => label === '使用条件' || label === '已测范围' || label === '运行条件'), false);
+
+  assert.deepEqual(buildPluginMetadataRows(null, false), { fields: [], sourceUrl: null });
 });
