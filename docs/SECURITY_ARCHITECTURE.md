@@ -47,7 +47,7 @@
 | 原生入口 | Nginx 的代理用户为 `www-data`。原生页面和市场 API 由固件 FastCGI 调用，项目没有单独的网关服务单元。页面 CGI 每次请求读取权限为 `0600` 的准入配置和代理令牌。[原生入口实现](../hub/native_entry.py) |
 | 设备管家 | 容量采样只查挂载信息和文件系统统计。同一进程还通过 `smartctl` 访问原始磁盘、向 Docker 查询容器统计，并在启用 UPS 策略且满足条件时请求系统关机。改用普通账号仍需授予这些宿主权限。[采样与 UPS 实现](../adapters/devicemanager/runtime/server.py) |
 
-九款业务插件中，其余八款均有数据池操作。Docker 管家会为 Compose 创建机主目录下的绑定挂载源，Motrix 与 qBittorrent 的控制服务会删除任务对应的下载文件。115、阿里云盘、WebDAV、PC 备份和 NVR 均直接处理机主文件。WebDAV 下载和 NVR 录制已在子进程启动时使用机主 UID、GID 和附属组。[Docker 管家](../hub/services/dockerctl_service.py) · [下载服务](../hub/services/download_service.py) · [WebDAV 传输](../hub/services/webdav_service.py) · [NVR 引擎](../hub/services/nvr_engine.py)
+十款业务插件中，其余九款均有数据池操作。Docker 管家会为 Compose 创建机主目录下的绑定挂载源，Motrix 与 qBittorrent 的控制服务会删除任务对应的下载文件。115、阿里云盘、WebDAV、PC 备份、NVR 和小爱点歌台均直接读取或处理机主文件。WebDAV 下载和 NVR 录制已在子进程启动时使用机主 UID、GID 和附属组。[Docker 管家](../hub/services/dockerctl_service.py) · [下载服务](../hub/services/download_service.py) · [WebDAV 传输](../hub/services/webdav_service.py) · [NVR 引擎](../hub/services/nvr_engine.py)
 
 ### 2.6 包完整性、独立信任锚与诊断脱敏
 - **签名目录与本机信任锚**：安装器校验 ECDSA P-256 分离签名、SHA-256 摘要以及压缩包体积、文件数和路径边界，并拒绝包内符号链接。首次安装可用带外指纹或公钥核对发行方，也可由机主通过 `--trust-catalog-key` 显式采信自建目录公钥。省略信任参数时须匹配安装器内置的官方指纹（正式安装包构建时固定）。完整校验后，公钥固定在 `/data/plugin/plugin-hub/trusted-repository-public.pem`。升级、修复与开机恢复沿用此锚点。换钥须显式指定新来源和 `--rotate-trust-anchor`，新目录校验通过后才原子替换锚点。
