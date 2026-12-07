@@ -8,19 +8,19 @@
 
 `CI` 在创建/更新 PR、向 `main` 合入新提交以及手动触发 `workflow_dispatch` 时运行。PR 接收任意目标分支以支持叠加 PR，而功能分支的普通 `push` 不再重复触发整套检查；PR 会检查相对目标分支 `merge-base` 的完整差异（并检出 GitHub 默认的 PR 合并结果），`main` 则只检查当次推送差异。手动完整检查适合主动预检与发行前复核，但不能替代 PR 的必需门禁检查。
 
-在普通 PR 或 `main` 推送中，若改动仅涉及文档（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下：
+在普通 PR 或 `main` 推送中，若改动仅涉及文档、`demo/**` 或独立部署工作流 `.github/workflows/deploy-demo-pages.yml`（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下：
 
-| 触发与变更范围 | Linux 综合验证 | Windows 伴侣构建与 `.exe` E2E |
-| --- | --- | --- |
-| PR，仅修改已审查的 Docker、NVR 独立路径或 Linux 专项测试（可同时修改文档） | 完整运行 | 跳过 |
-| PR，涉及其他代码、公共模块、构建依赖、工作流或未知路径 | 完整运行 | 完整运行 |
-| `main` 的非文档变更 | 完整运行 | 完整运行 |
-| 手动 `workflow_dispatch`（无论变更范围） | 完整运行 | 完整运行 |
-| 无法可靠确定变更范围 | 完整运行 | 完整运行 |
+| 触发与变更范围 | Linux 单测与离线目录 E2E | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
+| --- | --- | --- | --- |
+| PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 |
+| PR 或 `main` 推送，改动仅涉及非 UI 且非 Windows 路径（如 `adapters/songloft/`、镜像/发版脚本、`plugin_sdk/` 或其他后端单测） | 完整运行 | 跳过 | 跳过 |
+| PR 或 `main` 推送，改动涉及前端、构建配置、图标、`hub/`（仅 `hub/web/` 或非 PC 备份插件服务）、其他 `adapters/`（含仅重生成的 `adapters/pcbackup/ui/styles.css`）或浏览器走查脚本 | 完整运行 | 完整运行 | 跳过 |
+| PR 或 `main` 推送，改动命中伴侣源码/打包依赖（`companion/`）、PC 备份适配器本体及 `adapters/pcbackup/ui/index.html`、`hub/services/pcbackup_service.py`、共享 Hub 核心（`hub/` 顶层模块）、相关打包/测试夹具、`LICENSE` / `.gitattributes` / `.github/release-signing.pub` 或 `.github/workflows/ci.yml` | 完整运行 | 按上行 UI 规则判定 | 完整运行 |
+| 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 |
 
-[CI 工作流](../.github/workflows/ci.yml) 显式列明了 Windows 伴侣不依赖的独立路径（涵盖 Docker 与 NVR 的独立适配器、列明的服务模块、对应工作台及专项测试）；凡涉及共享 Hub 代码（包括伴侣测试导入的 `hub/server.py` 及其依赖 `hub/nvr_transport.py`）、共享测试夹具、伴侣源码、打包依赖或未列明路径，均须触发 Windows 验证（跨范围重命名按新旧两个路径联合判定）。
+[CI 工作流](../.github/workflows/ci.yml) 通过正向路径清单分别判定是否需要执行 Windows 伴侣验证与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定），`main` 推送与 PR 共用同一套路径分类逻辑：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
 
-Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并在隔离的 Linux 根目录安装与修复后，使用安装产物完成 PC 备份端到端测试（以测试进程替代 `systemd`）。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
+Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；当变更命中 UI 巡检范围或强制全量运行时，运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查并上传巡检证据，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并在隔离的 Linux 根目录安装与修复后，使用安装产物完成 PC 备份端到端测试（以测试进程替代 `systemd`）。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
 
 并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E` 与 `Windows Companion PyInstaller Build & .exe E2E` 原名；路径分类失败会直接报错阻断，耗时步骤仅在前置检查成功且未取消时执行，末尾保护检查也会拒绝被取消或最终 E2E 未成功的结果（仅在范围判断明确许可时才跳过整项验证）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
 

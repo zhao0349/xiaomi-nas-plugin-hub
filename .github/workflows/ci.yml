@@ -21,8 +21,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
-      windows_needed: ${{ steps.windows_scope.outputs.windows_needed }}
-      force_full: ${{ steps.windows_scope.outputs.force_full }}
+      windows_needed: ${{ steps.validation_scope.outputs.windows_needed }}
+      ui_smoke_needed: ${{ steps.validation_scope.outputs.ui_smoke_needed }}
+      force_full: ${{ steps.validation_scope.outputs.force_full }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -63,8 +64,8 @@ jobs:
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Decide whether Windows validation is required
-        id: windows_scope
+      - name: Decide whether Windows validation and UI smoke checks are required
+        id: validation_scope
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
@@ -82,65 +83,103 @@ jobs:
           )
           path_file = Path(os.environ["RUNNER_TEMP"]) / "non-doc-paths"
 
-          # Audited against the Windows tests, packaging scripts and fixtures.
-          # All other paths, including shared Hub code and dependencies, run Windows.
-          independent_files = {
-              "hub/services/dockerctl_service.py",
-              "hub/services/nvr_engine.py",
-              "hub/services/nvr_history.py",
-              "hub/services/nvr_media.py",
-              "hub/services/nvr_media_process.py",
-              "hub/services/nvr_missing_cleanup.py",
-              "hub/services/nvr_mp4.py",
-              "hub/services/nvr_preparations.py",
-              "hub/services/nvr_recording_rules.py",
-              "hub/services/nvr_renditions.py",
-              "hub/services/nvr_service.py",
-              "frontend/src/entries/nvr-main.tsx",
-              "frontend/src/lib/dockerOperationState.ts",
-              "frontend/src/lib/nvrAudioDecoder.ts",
-              "frontend/src/lib/nvrContinuousPlayback.ts",
-              "frontend/src/lib/nvrDownloadBridge.ts",
-              "frontend/src/lib/nvrPlayer.ts",
-              "frontend/src/lib/nvrPreparation.ts",
-              "frontend/src/lib/nvrSession.ts",
-              "frontend/src/lib/nvrState.ts",
-              "frontend/src/lib/nvrState.test.ts",
-              "frontend/src/lib/operationState.test.ts",
-              "frontend/src/workbenches/DockerWorkbench.tsx",
-              "frontend/src/workbenches/NvrWorkbench.tsx",
-              "scripts/build_nvr_engine.py",
-              "tests/test_dockerctl_backend.py",
-              "tests/test_hub_server.py",
-              "tests/test_nvr_backend.py",
-              "tests/test_nvr_engine.py",
-              "tests/test_nvr_media.py",
-              "tests/test_nvr_missing_cleanup.py",
-              "tests/test_nvr_preparations.py",
+          # Positive trigger rules audited against the Windows companion build/E2E
+          # closure and scripts/ui_smoke_walkthrough.py. Missing or empty diff info
+          # safely falls back to running both checks.
+          windows_files = {
+              ".gitattributes",
+              ".github/release-signing.pub",
+              ".github/workflows/ci.yml",
+              "LICENSE",
+              "adapters/devicemanager/assets/devicemanager.png",
+              "hub/services/__init__.py",
+              "hub/services/pcbackup_service.py",
+              "scripts/build_pcbackup_companion.py",
+              "scripts/e2e_pcbackup_windows_exe.py",
+              "scripts/verify_pcbackup_companion.py",
+              "tests/_helpers.py",
+              "tests/_pcbackup_tls.py",
+              "tests/test_pcbackup_backend.py",
+              "tests/test_pcbackup_companion.py",
           }
-          independent_dirs = ("adapters/dockerctl/", "adapters/nvr/", "frontend/src/workbenches/nvr/")
+
+          ui_smoke_files = {
+              ".github/workflows/ci.yml",
+              ".nvmrc",
+              "package.json",
+              "package-lock.json",
+              "scripts/chromium_cdp.py",
+              "scripts/ui_smoke_walkthrough.py",
+              "tsconfig.json",
+              "vite.config.mts",
+          }
+          ui_smoke_dirs = (
+              "frontend/",
+              "assets/icons/",
+              "hub/",
+              "adapters/",
+          )
+          # Songloft is not mounted in scripts/ui_smoke_walkthrough.py. If it is
+          # added later, editing scripts/ui_smoke_walkthrough.py triggers UI smoke
+          # and this exclusion should be removed in the same change.
+          ui_smoke_excluded_dirs = (
+              "adapters/songloft/",
+          )
+
+          def needs_windows(path: str) -> bool:
+              if path in windows_files or path.startswith("companion/"):
+                  return True
+              if path.startswith("adapters/pcbackup/"):
+                  # tests/_pcbackup_tls.py reads adapters/pcbackup/ui/index.html
+                  # (for the CSRF meta tag) and does not load styles.css or JS bundles.
+                  return (
+                      not path.startswith("adapters/pcbackup/ui/")
+                      or path == "adapters/pcbackup/ui/index.html"
+                  )
+              # Shared Hub core modules & metadata under hub/ (excluding hub/web/
+              # and unrelated plugin services under hub/services/).
+              if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
+                  return True
+              return False
+
+          def needs_ui_smoke(path: str) -> bool:
+              if path in ui_smoke_files:
+                  return True
+              if path.startswith(ui_smoke_excluded_dirs):
+                  return False
+              return path.startswith(ui_smoke_dirs)
+
           if force_full:
-              needed = True
+              windows_needed = True
+              ui_smoke_needed = True
           elif docs_only:
-              needed = False
-          elif event != "pull_request" or not path_file.is_file():
-              needed = True
+              windows_needed = False
+              ui_smoke_needed = False
+          elif not path_file.is_file():
+              windows_needed = True
+              ui_smoke_needed = True
           else:
               paths = [
                   os.fsdecode(path)
                   for path in path_file.read_bytes().split(b"\0")
                   if path
               ]
-              needed = not paths or any(
-                  path not in independent_files
-                  and not path.startswith(independent_dirs)
-                  for path in paths
-              )
+              if not paths:
+                  windows_needed = True
+                  ui_smoke_needed = True
+              else:
+                  windows_needed = any(needs_windows(path) for path in paths)
+                  ui_smoke_needed = any(needs_ui_smoke(path) for path in paths)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"windows_needed={str(needed).lower()}\n")
+              output.write(f"windows_needed={str(windows_needed).lower()}\n")
+              output.write(f"ui_smoke_needed={str(ui_smoke_needed).lower()}\n")
               output.write(f"force_full={str(force_full).lower()}\n")
-          print(f"Windows required: {needed}; force full: {force_full}")
+          print(
+              f"Windows required: {windows_needed}; "
+              f"UI smoke required: {ui_smoke_needed}; "
+              f"force full: {force_full}"
+          )
           PY
 
       - name: Validate Markdown links
@@ -224,30 +263,53 @@ jobs:
 
       - name: Run unit tests and prepare fonts for browser checks
         if: ${{ success() && !cancelled() }}
+        env:
+          UI_SMOKE_NEEDED: ${{ needs.changes.outputs.force_full == 'true' || needs.changes.outputs.ui_smoke_needed != 'false' }}
         run: |
-          (
-            if ! fc-list :lang=zh | grep . >/dev/null; then
-              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
-                sudo apt-get update -qq
-                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
-              }
-            fi
-          ) &
-          font_job=$!
+          font_job=""
+          if [[ "${UI_SMOKE_NEEDED}" == "true" ]]; then
+            (
+              if ! fc-list :lang=zh | grep . >/dev/null; then
+                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
+                  sudo apt-get update -qq
+                  sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+                }
+              fi
+            ) &
+            font_job=$!
+          fi
           test_status=0
           python3 -X utf8 -m unittest discover -s tests -v || test_status=$?
-          wait "$font_job"
+          if [[ -n "$font_job" ]]; then
+            wait "$font_job"
+          fi
           exit "$test_status"
 
       - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
-        if: ${{ success() && !cancelled() }}
+        if: >-
+          ${{
+            success() &&
+            !cancelled() &&
+            (
+              needs.changes.outputs.force_full == 'true' ||
+              needs.changes.outputs.ui_smoke_needed != 'false'
+            )
+          }}
         run: |
           python3 -X utf8 scripts/ui_smoke_walkthrough.py \
             --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
             --strict
 
       - name: Upload UI smoke walkthrough & accessibility evidence
-        if: ${{ !cancelled() && needs.changes.result == 'success' }}
+        if: >-
+          ${{
+            !cancelled() &&
+            needs.changes.result == 'success' &&
+            (
+              needs.changes.outputs.force_full == 'true' ||
+              needs.changes.outputs.ui_smoke_needed != 'false'
+            )
+          }}
         uses: actions/upload-artifact@v4
         with:
           name: ui-smoke-walkthrough-evidence
