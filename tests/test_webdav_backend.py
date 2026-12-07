@@ -392,14 +392,25 @@ class WebdavBackendTest(unittest.TestCase):
                     tt = threading.Thread(target=lambda: tick_box.append(b_race.tick_scheduler()), daemon=True)
                     tt.start()
                     self.assertTrue(entered_t1.wait(timeout=3.0))
+                    def _wait_settled(task_id: str) -> dict[str, Any]:
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            item = next(t for t in b_race.get_status()["tasks"] if t["id"] == task_id)
+                            with b_race._lock:
+                                settled = task_id not in b_race._running_task_ids and not b_race._worker_threads
+                            if item["status"] == "completed" and settled:
+                                return item
+                            time.sleep(0.02)
+                        self.fail(f"Timed out waiting for task {task_id} worker to settle")
+
                     b_race.run_or_delete_task(task_id=t2["id"], action="run_now")
-                    deadline = time.monotonic() + 3.0
-                    while time.monotonic() < deadline:
-                        if next(t for t in b_race.get_status()["tasks"] if t["id"] == t2["id"])["status"] == "completed":
-                            break
-                        time.sleep(0.02)
+                    t2_done = _wait_settled(t2["id"])
+                    self.assertEqual((t2_done["status"], t2_done["nextRunAt"]), ("completed", 2900))
                     release_t1.set(); tt.join(timeout=3.0)
+                    self.assertFalse(tt.is_alive())
                     self.assertEqual(tick_box, [[t1["id"]]])
+                    t1_done = _wait_settled(t1["id"])
+                    self.assertEqual((t1_done["status"], t1_done["nextRunAt"]), ("completed", 2900))
 
                     cur_t[0] = 5000.0
                     with mock.patch("hub.services.webdav_service.threading.Thread.start", autospec=True, side_effect=RuntimeError("no thread")):
