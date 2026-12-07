@@ -1762,7 +1762,13 @@ const HubStoreScreen: React.FC = () => {
             return (
               <div className="hg-plugin-info-wrap" data-testid={`hg-plugin-info-modal-${pkg.id}`}>
                 <div className="hg-plugin-info-list">
-                  <PluginRequirements id={pkg.id} official={pkg.sourceId === 'official' || (!pkg.sourceId && info.signatureStatus === 'official')} extension={info.extension || pkg.extension} />
+                  <PluginRequirements
+                    official={
+                      info.status !== 'external' &&
+                      (info.signatureStatus === 'official' || (!info.signatureStatus && pkg.sourceId === 'official'))
+                    }
+                    extension={info.extension || pkg.extension}
+                  />
                   <div className="hg-plugin-info-row">
                     <span>插件名称 / ID</span>
                     <strong className="tabular-nums">

@@ -613,3 +613,37 @@ export function formatInstalledTime(epochSec?: number | null): string {
     return '未记录';
   }
 }
+
+const OFFICIAL_FIRST_PARTY_METADATA = {
+  author: 'Xiaomi NAS Plugin Hub',
+  license: 'GPL-3.0-only',
+  source: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
+} as const;
+
+/** Format factual author/license/compatibility/source rows for plugin info and manual install dialogs. */
+export function buildPluginMetadataRows(
+  extension?: ExtensionMetadata | null,
+  official = false,
+): { fields: [string, string][]; sourceUrl: string | null } {
+  if (extension) {
+    const arch = extension.architecture === 'any' ? '架构无关' : extension.architecture;
+    return {
+      fields: [
+        ['作者', extension.author],
+        ['许可', extension.license],
+        ['运行条件', `Hub ${extension.minHubVersion} 或更高版本 · ${arch}`],
+      ],
+      sourceUrl: extension.source?.startsWith('https://') ? extension.source : null,
+    };
+  }
+  if (official) {
+    return {
+      fields: [
+        ['作者', OFFICIAL_FIRST_PARTY_METADATA.author],
+        ['许可', OFFICIAL_FIRST_PARTY_METADATA.license],
+      ],
+      sourceUrl: OFFICIAL_FIRST_PARTY_METADATA.source,
+    };
+  }
+  return { fields: [], sourceUrl: null };
+}

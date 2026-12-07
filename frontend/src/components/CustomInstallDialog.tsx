@@ -218,7 +218,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
                     设备留存数据版本 · v{compat.storedDataVersion}（本安装包未声明数据格式版本）
                   </p>
                 ) : null}
-                <PluginRequirements id={preview.id} official={preview.signatureStatus === 'official'} extension={preview.extension} />
+                <PluginRequirements official={preview.signatureStatus === 'official'} extension={preview.extension} />
                 <p>安装后会登记程序、服务和访问入口。默认卸载保留配置和业务数据。</p>
                 {isCompatibleDowngrade && !complete && (
                   <div className="hg-modal-info-box" role="status">
