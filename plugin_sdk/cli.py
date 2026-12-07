@@ -30,6 +30,9 @@ def project_manifest(project):
                                   "permission": ["admin"], "dev_type": [1, 2, 3, 4], "sortid": meta["pluginId"]},
                      "info": {"publisher": meta["author"], "desc": meta["summary"], "ext": {"admin": True}}},
     })
+    for key in ("dataVersion", "minDataVersion"):
+        if key in meta:
+            manifest[key] = meta[key]
     validate_manifest(manifest)
     for name in ("LICENSE", "ui/index.html", "icon.png"):
         item = project / name

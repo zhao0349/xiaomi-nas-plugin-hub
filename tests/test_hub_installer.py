@@ -604,14 +604,18 @@ class HubInstallerTest(unittest.TestCase):
             inst = HubInstaller(new_catalog, key, user_id="10001", root=work / "nas", execute_system=False)
             inst.install("demoapp")
             old = load_verified_catalog(old_catalog, key)["packages"][0]
-            def install_old() -> dict[str, Any]:
+            def install_old(**kwargs: Any) -> dict[str, Any]:
                 return inst.install_artifact(
-                    old_catalog / old["bundle"], old_catalog / old["signature"], package_id="demoapp"
+                    old_catalog / old["bundle"], old_catalog / old["signature"], package_id="demoapp", **kwargs
                 )
 
             with self.assertRaises(HubError) as blocked:
                 install_old()
-            self.assertEqual(blocked.exception.code, "PLUGIN_DOWNGRADE")
+            self.assertEqual(blocked.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
+            online_inst = HubInstaller(old_catalog, key, user_id="10001", root=work / "nas", execute_system=False)
+            with self.assertRaises(HubError) as online_blocked:
+                online_inst.install("demoapp")
+            self.assertEqual(online_blocked.exception.code, "PLUGIN_DOWNGRADE")
             offline = inst.catalog_status(verified_catalog={"schemaVersion": 1, "packages": []})
             self.assertEqual(
                 [(p["id"], p["status"], p["installedVersion"]) for p in offline["packages"]],
@@ -631,6 +635,174 @@ class HubInstallerTest(unittest.TestCase):
             self.assertFalse((legacy_catalog / old["signature"]).exists())
             self.assertTrue((legacy_catalog / "catalog.json").exists())
             self.assertEqual(install_old()["version"], "0.1.0")
+
+    def test_data_version_manifest_validation_and_compatibility_lifecycle(self) -> None:
+        base_manifest = {
+            "schemaVersion": 1,
+            "id": "demoapp",
+            "name": "示例插件",
+            "version": "1.0.0",
+            "pluginId": 12001,
+            "port": 19001,
+            "paths": {"releaseRoot": "/data/plugin/demoapp", "uiKey": "demoapp", "iconName": "demoapp.icon"},
+            "service": "xiaomi-demoapp.service",
+            "nginx": "xiaomi-demoapp.conf",
+            "healthPath": "/healthz",
+            "registry": {"frontend": {"title": "示例插件", "type": "url", "sortid": 12001}},
+        }
+        with self.subTest("manifest_data_version_validation"):
+            self.assertEqual(validate_manifest({**base_manifest, "dataVersion": 2, "minDataVersion": 1})["dataVersion"], 2)
+            for bad_fields in (
+                {"minDataVersion": 1},
+                {"dataVersion": 0},
+                {"dataVersion": -1},
+                {"dataVersion": True},
+                {"dataVersion": "2"},
+                {"dataVersion": 2, "minDataVersion": 3},
+                {"dataVersion": 2, "minDataVersion": 0},
+                {"dataVersion": 2, "minDataVersion": False},
+            ):
+                with self.assertRaises(SignatureError, msg=str(bad_fields)):
+                    validate_manifest({**base_manifest, **bad_fields})
+            ext_meta = {
+                "entry": {"type": "unix-http"},
+                "extension": {
+                    "author": "Dev",
+                    "source": "https://github.com/example/demoapp",
+                    "license": "GPL-3.0-only",
+                    "minHubVersion": "1.3.3",
+                    "architecture": "any",
+                },
+            }
+            with self.assertRaises(SignatureError):
+                validate_manifest({**base_manifest, **ext_meta, "dataVersion": 1})
+            ext_meta["extension"] = {**ext_meta["extension"], "minHubVersion": "1.3.4"}
+            self.assertEqual(validate_manifest({**base_manifest, **ext_meta, "dataVersion": 1})["dataVersion"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key = work / "keys/test-signing.pem"
+            cat_legacy, pub, _ = build_sample_catalog(work / "legacy", version="0.1.0", signing_key=key)
+            cat_v1, _, _ = build_sample_catalog(work / "v1", version="1.0.0", signing_key=key, data_version=1)
+            cat_v1_patch, _, _ = build_sample_catalog(work / "v1_patch", version="1.1.0", signing_key=key, data_version=1)
+            cat_v2, _, _ = build_sample_catalog(work / "v2", version="2.0.0", signing_key=key, data_version=2, min_data_version=1)
+            cat_v3_min2, _, _ = build_sample_catalog(work / "v3", version="3.0.0", signing_key=key, data_version=3, min_data_version=2)
+
+            def bundle_sig(cat: Path) -> tuple[Path, Path]:
+                pkg = load_verified_catalog(cat, pub)["packages"][0]
+                return cat / pkg["bundle"], cat / pkg["signature"]
+
+            nas = work / "nas"
+            inst = HubInstaller(cat_v1, pub, "u10001", root=nas, execute_system=False)
+
+            with self.subTest("upgrade_legacy_to_explicit_and_compatible_one_step_downgrade"):
+                inst.install("demoapp")  # 1.0.0 dv=1
+                inst.install_artifact(*bundle_sig(cat_v1_patch), package_id="demoapp")  # 1.1.0 dv=1
+                state_file = nas / "data/backup/plugins/demoapp/state/settings.json"
+                state_file.parent.mkdir(parents=True, exist_ok=True)
+                state_file.write_text('{"keep":true}', encoding="utf-8")
+
+                # Online channel strictly rejects SemVer downgrade even when dataVersion matches.
+                with self.assertRaises(HubError) as online_dg:
+                    HubInstaller(cat_v1, pub, "u10001", root=nas, execute_system=False).install("demoapp")
+                self.assertEqual(online_dg.exception.code, "PLUGIN_DOWNGRADE")
+
+                # Manual channel allows one-step downgrade preserving data when dataVersion matches.
+                res = inst.install_artifact(*bundle_sig(cat_v1), package_id="demoapp")
+                self.assertEqual((res["version"], inst.installed()["demoapp"]), ("1.0.0", "1.0.0"))
+                self.assertEqual(state_file.read_text(encoding="utf-8"), '{"keep":true}')
+
+                # Uninstalling keeping data preserves highestVersion=1.1.0, dv=1; upgrading to 2.0.0 works.
+                inst.uninstall("demoapp")
+                retained = [p for p in inst.catalog_status(verified_catalog={"schemaVersion": 1, "packages": []})["packages"] if p["id"] == "demoapp"]
+                self.assertEqual((retained[0]["retainedOnly"], retained[0]["storedDataVersion"]), (True, 1))
+                inst.install_artifact(*bundle_sig(cat_v2), package_id="demoapp")  # 2.0.0 dv=2
+                self.assertEqual(inst.plugin_info("demoapp")["storedDataVersion"], 2)
+
+            with self.subTest("cross_data_version_blocked_and_developer_force_preserves_high_watermark"):
+                # Direct downgrade dv=2 -> dv=1 blocked
+                with self.assertRaises(HubError) as blocked_inst:
+                    inst.install_artifact(*bundle_sig(cat_v1), package_id="demoapp")
+                self.assertEqual(blocked_inst.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
+
+                # Keep-data uninstall preserves dv=2 watermark and still blocks dv=1 install
+                inst.uninstall("demoapp")
+                with self.assertRaises(HubError) as blocked_uninst:
+                    inst.install_artifact(*bundle_sig(cat_v1), package_id="demoapp")
+                self.assertEqual(blocked_uninst.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
+
+                # Developer force bypass allowed only with developer_mode=True, keeps watermark at 2
+                with self.assertRaises(HubError) as denied_force:
+                    inst.install_artifact(*bundle_sig(cat_v1), package_id="demoapp", developer_mode=False, force_data_incompatible=True)
+                self.assertEqual(denied_force.exception.code, "DEVELOPER_MODE_REQUIRED")
+                inst.install_artifact(*bundle_sig(cat_v1), package_id="demoapp", developer_mode=True, force_data_incompatible=True)
+                self.assertEqual(inst.installed()["demoapp"], "1.0.0")
+                self.assertEqual(inst.plugin_info("demoapp")["storedDataVersion"], 2)
+
+            with self.subTest("external_plugin_two_tier_cleanup_and_forward_min_data_version"):
+                # Clean all resets external plugin watermark (state + data)
+                inst.uninstall("demoapp", clean_mode="none")
+                state_f = nas / "data/backup/plugins/demoapp/state/cfg.json"
+                data_f = nas / "data/backup/plugins/demoapp/data/records.db"
+                state_f.parent.mkdir(parents=True, exist_ok=True)
+                data_f.parent.mkdir(parents=True, exist_ok=True)
+                state_f.write_text("{}", encoding="utf-8")
+                data_f.write_bytes(b"db")
+
+                # Cleaning only tier-1 config while data/ has content does NOT reset external watermark
+                res_c1 = inst.clean_uninstalled_data("demoapp", clean_mode="config")
+                self.assertEqual(res_c1["cleanedPaths"], ["/data/backup/plugins/demoapp/state"])
+                self.assertEqual(res_c1["residualData"]["storedDataVersion"], 2)
+                self.assertEqual(res_c1["residualData"]["requiredCleanModeForReset"], "all")
+                with self.assertRaises(HubError) as still_blocked:
+                    inst.install_artifact(*bundle_sig(cat_v1), package_id="demoapp")
+                self.assertEqual(still_blocked.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
+
+                # Cleaning tier-2 resets watermark and removes retained-only card
+                res_c2 = inst.clean_uninstalled_data("demoapp", clean_mode="all")
+                self.assertEqual(res_c2["cleanedPaths"], ["/data/backup/plugins/demoapp/data"])
+                self.assertIsNone(res_c2["residualData"]["storedDataVersion"])
+                self.assertEqual(inst.catalog_status(verified_catalog={"schemaVersion": 1, "packages": []})["packages"], [])
+
+                # Now 1.0.0 installs cleanly, and jumping 1.0.0 (dv=1) -> 3.0.0 (minDataVersion=2) is blocked
+                inst.install_artifact(*bundle_sig(cat_v1), package_id="demoapp")
+                demo_state_dir = nas / "data/backup/plugins/demoapp/state"
+                demo_state_dir.mkdir(parents=True, exist_ok=True)
+                (demo_state_dir / "v1.json").write_text("{}", encoding="utf-8")
+                with self.assertRaises(HubError) as too_old:
+                    inst.install_artifact(*bundle_sig(cat_v3_min2), package_id="demoapp")
+                self.assertEqual(too_old.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
+
+                # Clean-install unlocks jumping to 3.0.0, and deleting files via SSH clears stale watermark
+                inst.install_artifact(*bundle_sig(cat_v3_min2), package_id="demoapp", clean_mode="config")
+                self.assertEqual(inst.installed()["demoapp"], "3.0.0")
+                demo_state_dir.mkdir(parents=True, exist_ok=True)
+                (demo_state_dir / "v3.json").write_text("{}", encoding="utf-8")
+                inst.uninstall("demoapp")
+                shutil.rmtree(demo_state_dir)
+                self.assertEqual(inst.install_artifact(*bundle_sig(cat_legacy), package_id="demoapp")["version"], "0.1.0")
+
+            with self.subTest("dockerctl_config_clean_resets_watermark_leaving_tier2_and_uninstalled_info"):
+                dk_inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "nas-dk", execute_system=False)
+                dk_info_before = dk_inst.plugin_info("dockerctl")
+                self.assertFalse(dk_info_before["managed"])
+                self.assertIsNone(dk_info_before["storage"])
+                self.assertFalse(dk_info_before["residualData"]["present"])
+
+                dk_inst.install("dockerctl")
+                self._seed_docker_clean_fixtures(work / "nas-dk")
+                dk_inst.uninstall("dockerctl", clean_mode="config")
+                dk_info_after = dk_inst.plugin_info("dockerctl")
+                self.assertTrue(dk_info_after["residualData"]["present"])
+                self.assertFalse(dk_info_after["residualData"]["hasConfig"])
+                self.assertTrue(dk_info_after["residualData"]["hasAllOnly"])
+                self.assertIsNone(dk_info_after["storedDataVersion"])
+                self.assertGreater(dk_info_after["storage"]["dataBytes"], 0)
+                self.assertEqual(
+                    hub_cli.main(["--user-id", "u10001", "--root", str(work / "nas-dk"), "--no-system", "clean-data", "dockerctl", "--clean-all"]),
+                    0,
+                )
+                self.assertFalse(dk_inst.plugin_info("dockerctl")["residualData"]["present"])
 
     def test_uninstall_rejects_invalid_ids_manifest_mismatch_and_symlink_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

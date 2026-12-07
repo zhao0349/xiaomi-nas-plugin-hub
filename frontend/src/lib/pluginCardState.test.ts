@@ -7,11 +7,13 @@ import {
   buildPluginMutationPayload,
   derivePluginCardModel,
   filterCatalogPackages,
+  formatCleanDataSuccessToast,
   formatHubOperationSuccessToast,
   formatInstalledTime,
   formatOfficialAppStatus,
   formatStorageBytes,
   formatUninstallSuccessToast,
+  getResidualCleanOptions,
   getUninstallCleanOptions,
   partitionOfficialApps,
   type CatalogPackage,
@@ -125,7 +127,11 @@ test('newer installed versions remain manageable without an in-place downgrade',
   assert.equal(newerVm.footer.layout, 'managed-active');
 
   const notInstalledVm = derivePluginCardModel(samplePackages[4]);
-  assert.equal(notInstalledVm.footer.layout, 'install-only');
+  assert.equal(notInstalledVm.footer.layout, 'not-installed');
+  if (notInstalledVm.footer.layout === 'not-installed') {
+    assert.equal(notInstalledVm.footer.canInstall, true);
+    assert.equal(notInstalledVm.footer.canCleanData, false);
+  }
   assert.equal(notInstalledVm.badgeTone, 'neutral');
 });
 
@@ -304,4 +310,72 @@ test('installed signature shields use the recorded signer and the corresponding 
   for (const pkg of [samplePackages[0], samplePackages[3], samplePackages[4]]) {
     assert.ok(!renderCard(pkg).includes('data-signature='));
   }
+});
+
+test('PluginCard and residual clean options handle uninstalled, retained-only, and two-tier cleanup states', () => {
+  const retainedCard = renderCard({
+    ...samplePackages[4],
+    id: 'custom-note',
+    name: '自定义便笺',
+    marketPackageAvailable: false,
+    retainedOnly: true,
+    statusLabel: '已卸载 · 保留数据',
+    residualData: {
+      present: true,
+      hasConfig: true,
+      hasAllOnly: false,
+      configPaths: ['/data/backup/plugins/custom-note/state'],
+      extraAllPaths: [],
+      storedDataVersion: 2,
+      dataVersionExplicit: true,
+      highestVersion: '1.2.0',
+      requiredCleanModeForReset: 'config',
+      isExternal: true,
+    },
+  });
+  assert.ok(retainedCard.includes('仅保留本地数据'));
+  assert.ok(retainedCard.includes('留存数据来源 1.2.0'));
+  assert.ok(retainedCard.includes('hg-card-menu-trigger-custom-note'));
+
+  const notInstalledNoResidual = renderCard(samplePackages[4]);
+  assert.ok(notInstalledNoResidual.includes('hg-card-menu-trigger-motrix'));
+  assert.ok(!notInstalledNoResidual.includes('hg-projection-toggle-motrix'));
+
+  const dockerResidualOpts = getResidualCleanOptions('dockerctl', {
+    present: true,
+    hasConfig: false,
+    hasAllOnly: true,
+    configPaths: [],
+    extraAllPaths: ['/data/backup/plugins/dockerctl/compose'],
+    storedDataVersion: null,
+    dataVersionExplicit: false,
+    highestVersion: null,
+    requiredCleanModeForReset: 'config',
+    isExternal: false,
+  });
+  assert.deepEqual(dockerResidualOpts.map((o) => o.mode), ['all']);
+  assert.match(dockerResidualOpts[0].label, /清理剩余受管目录/);
+
+  const extResidualOpts = getResidualCleanOptions('myext', {
+    present: true,
+    hasConfig: true,
+    hasAllOnly: true,
+    configPaths: ['/data/backup/plugins/myext/state'],
+    extraAllPaths: ['/data/backup/plugins/myext/data'],
+    storedDataVersion: 2,
+    dataVersionExplicit: true,
+    highestVersion: '0.2.0',
+    requiredCleanModeForReset: 'all',
+    isExternal: true,
+  }, true);
+  assert.deepEqual(extResidualOpts.map((o) => o.mode), ['config', 'all']);
+  assert.match(extResidualOpts[1].description, /\/data\/backup\/plugins\/myext\/data/);
+  assert.match(formatCleanDataSuccessToast('Motrix', 'config'), /已清理「Motrix」残留配置/);
+  assert.match(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_clean_data', target: 'dockerctl', title: '清理插件残留数据 dockerctl', detail: '正在彻底清理受管残留目录' },
+      { pluginName: 'Docker 控制台' },
+    ),
+    /已彻底清理「Docker 控制台」残留受管目录/,
+  );
 });

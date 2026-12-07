@@ -60,6 +60,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Clean all plugin-owned config/state/managed directories while uninstalling",
     )
 
+    clean_data_p = sub.add_parser("clean-data")
+    clean_data_p.add_argument("package_id")
+    clean_data_tier = clean_data_p.add_mutually_exclusive_group(required=True)
+    clean_data_tier.add_argument(
+        "--clean-config",
+        action="store_true",
+        help="Clean retained config/state directories for an uninstalled plugin",
+    )
+    clean_data_tier.add_argument(
+        "--clean-all",
+        action="store_true",
+        help="Clean all plugin-owned retained directories for an uninstalled plugin",
+    )
+
     sub.add_parser("restore")
     sub.add_parser("inventory")
     sub.add_parser("status")
@@ -141,6 +155,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "uninstall":
             with _deploy_lock(installer.root):
                 result = installer.uninstall(args.package_id, clean_mode=clean_mode)
+        elif args.command == "clean-data":
+            with _deploy_lock(installer.root):
+                result = installer.clean_uninstalled_data(args.package_id, clean_mode=clean_mode)
         elif args.command == "restore":
             result = installer.restore_managed()
         elif args.command in ("status", "info"):

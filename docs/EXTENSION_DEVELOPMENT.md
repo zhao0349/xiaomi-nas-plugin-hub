@@ -59,7 +59,8 @@
 | 字段 | 规范要求 |
 | --- | --- |
 | `id`、`name`、`summary` | `id` 需保持全局稳定，长度为 3–40 个小写字母、数字或连字符，且须以字母或数字开头；显示名称 `name` 最长 40 个字符 |
-| `version`、`minHubVersion` | 插件自身版本号与所需的最低 Hub 版本；本套外部扩展契约自 Hub `1.3.2` 起生效 |
+| `version`、`minHubVersion` | 插件自身版本号与所需的最低 Hub 版本；本套外部扩展契约自 Hub `1.3.2` 起生效（若声明 `dataVersion` 则 `minHubVersion` 须不低于 `1.3.4`） |
+| `dataVersion`、`minDataVersion` | 可选整数（`>= 1`），用于声明插件读写与迁移的数据格式版本区间（`1 <= minDataVersion <= dataVersion`，省略 `minDataVersion` 时默认为 `1`）。省略两字段时打包清单不写入对应键，以兼容 Hub `1.3.2`–`1.3.3`；声明后 Hub 会在同 `dataVersion` 区间内允许手动一步降级并继续沿用数据，跨版本不兼容时则默认拦截 |
 | `architecture` | 纯网页插件或仅依赖标准库 Python 的插件填 `any`；若随包携带 RP05 原生编译二进制，则填 `linux-arm64` |
 | `author`、`source`、`license` | 作者名称、公开 HTTPS 源码仓库页面及标准许可证标识（如 `GPL-3.0-only`） |
 | `category` | 归属分类，可选 `monitoring`、`container`、`backup`、`download`、`files` 或 `media` |
@@ -73,7 +74,7 @@ SDK 默认打包生成 `entry.type = unix-http` 的 `bundle-v1` 格式插件包�
 
 在路由参数传递方面，例如请求 `GET /api/extensions?keyword=PNG` 时，Hub 会完整把 `keyword=PNG` 送入后端 WSGI 的 `environ["QUERY_STRING"]`，分页游标、重名参数及空值参数均可正常透传；但原生与局域网入口保留了固件自用的 `token`、`stok` 参数名，开发插件时请避开这两个字段名，同时 Hub 也会自动滤除包含控制字符的键值并拒绝总长度超过 8192 字节的查询串。
 
-状态与业务数据的存放请严格遵循目录分离约定：使用环境变量 `XMHUB_STATE_DIR`（默认指向 `/data/backup/plugins/<id>/state`）存放可重建的配置与状态，使用 `XMHUB_DATA_DIR`（默认指向 `/data/backup/plugins/<id>/data`）存放需要留给机主的数据；正常升级、默认卸载和重装都会完好保留这两个目录。至于大型媒体文件等业务产出，则应引导保存在机主明确选定的数据池目录中，并在卸载时遵守不误删用户数据的原则。
+状态与业务数据的存放请严格遵循目录分离约定：使用环境变量 `XMHUB_STATE_DIR`（默认指向 `/data/backup/plugins/<id>/state`）存放可重建的配置与状态，使用 `XMHUB_DATA_DIR`（默认指向 `/data/backup/plugins/<id>/data`）存放需要留给机主的数据；正常升级、同 `dataVersion` 降级、默认卸载和重装都会完好保留这两个目录。其中 `--clean-config` 仅清理 `XMHUB_STATE_DIR`，`--clean-all` 会一并清理 `XMHUB_DATA_DIR`（当 `data/` 非空时须清至 `--clean-all` 才会重置数据版本水位）。至于大型媒体文件等业务产出，则应引导保存在机主明确选定的数据池目录中，并在卸载时遵守不误删用户数据的原则。
 
 在本地开发阶段，`dev` 命令会同时拉起前端页面与后端服务，仅监听开发机回环地址，并使用项目内的 `.xmhub-dev/` 保存测试样本；按 `Ctrl+C` 结束调试即可执行打包。机主在开启开发者模式后，既可以在「自定义安装 → 手动安装」上传 `.mihub` 试装，也可以直接上传包结构相同的 `.zip` 开发压缩包（源码目录本身仍应先通过 `pack` 打好包再上传）。版本迭代时记得递增插件的补丁版本号再打包，正式发布前务必用同一签名身份完整演练一遍覆盖安装、沿用已有数据、卸载以及重装流程。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
 

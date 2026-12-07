@@ -1239,6 +1239,18 @@ input[type="number"]::-webkit-outer-spin-button {
   gap: 10px;
 }
 
+.hg-card-btn-pair > .hg-install-action {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hg-retained-notice {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
 .hg-btn-open-main {
   flex: 1 1 auto;
   min-width: 0;

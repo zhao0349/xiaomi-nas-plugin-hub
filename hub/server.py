@@ -79,6 +79,8 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
         "PLUGIN_NOT_MANAGED",
         "INVALID_PLUGIN_ID",
         "PLUGIN_DOWNGRADE",
+        "PLUGIN_DATA_INCOMPATIBLE",
+        "PLUGIN_INSTALLED",
         "PLUGIN_DOWNLOAD_FAILED",
         "PLUGIN_INSTALL_FAILED",
         "PLUGIN_RELEASE_UNAVAILABLE",
@@ -1552,6 +1554,22 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
+            if req_path.startswith("/catalog/retained-icons/"):
+                if not self._is_trusted_client() and not self._require_auth(mutate=False):
+                    return
+                match = re.fullmatch(r"/catalog/retained-icons/([a-z0-9][a-z0-9-]{2,39})\.png", req_path)
+                if match:
+                    raw_icon = self.hub_server.installer.retained_dir / f"{match[1]}.png"
+                    target = (
+                        None
+                        if raw_icon.is_symlink()
+                        else self._resolve_static(self.hub_server.installer.retained_dir, f"{match[1]}.png")
+                    )
+                    if target and target.stat().st_size <= 2 * 1024 * 1024:
+                        self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
+                        return
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
             if req_path.startswith("/catalog/icons/"):
                 if self.hub_server.online_catalog:
                     icon = self.hub_server.distribution.icon(req_path.removeprefix("/catalog/icons/"))
@@ -1892,7 +1910,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._handle_developer_mode(req_path.removeprefix("/api/developer-mode/"))
             return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
-                            "/api/install/preview", "/api/install/manual", "/api/install/discard", "/api/install/cancel"):
+                            "/api/plugin/clean-data", "/api/install/preview", "/api/install/manual",
+                            "/api/install/discard", "/api/install/cancel"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
@@ -1925,15 +1944,45 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 distribution.discard(self._require_str_field(body, "token"), session["token"])
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
+            confirm_data_incompatible = False
             if req_path == "/api/install/manual":
-                body = self._read_strict_json_dict(allowed_keys={"token", "waitTimeoutSec", "confirmUnsignedOverwrite"})
+                body = self._read_strict_json_dict(
+                    allowed_keys={
+                        "token",
+                        "waitTimeoutSec",
+                        "confirmUnsignedOverwrite",
+                        "cleanMode",
+                        "confirmClean",
+                        "confirmDataIncompatible",
+                    }
+                )
                 confirm_unsigned_overwrite = body.get("confirmUnsignedOverwrite", False)
                 if not isinstance(confirm_unsigned_overwrite, bool):
                     raise HubError("Request body field 'confirmUnsignedOverwrite' must be a boolean")
+                clean_mode = body.get("cleanMode", "none")
+                if not isinstance(clean_mode, str) or clean_mode not in ("none", "config", "all"):
+                    raise HubError("Request body field 'cleanMode' must be none, config, or all")
+                confirm_clean = body.get("confirmClean", False)
+                if not isinstance(confirm_clean, bool):
+                    raise HubError("Request body field 'confirmClean' must be a boolean")
+                confirm_data_incompatible = body.get("confirmDataIncompatible", False)
+                if not isinstance(confirm_data_incompatible, bool):
+                    raise HubError("Request body field 'confirmDataIncompatible' must be a boolean")
+                if confirm_data_incompatible and clean_mode != "none":
+                    raise HubError(
+                        "不能同时选择清理数据与强制保留数据安装。",
+                        code="INVALID_REQUEST",
+                        status_code=400,
+                    )
+                if confirm_data_incompatible and not self.hub_server.developer_mode.is_enabled():
+                    raise HubError(
+                        "仅在开启开发者模式时才允许忽略数据版本不兼容。",
+                        code="DEVELOPER_MODE_REQUIRED",
+                        status_code=403,
+                    )
                 preview_token = self._require_str_field(body, "token")
                 pkg_id = distribution.preview_id(preview_token, session["token"])
-                clean_mode = "none"
-                confirm_clean = False
+                proj_enabled = False
             elif req_path in ("/api/install", "/api/uninstall"):
                 body = self._read_strict_json_dict(
                     max_bytes=4096, allowed_keys={"id", "cleanMode", "confirmClean", "waitTimeoutSec"} | ({"sourceId"} if req_path == "/api/install" else set())
@@ -1944,6 +1993,20 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 clean_mode = body.get("cleanMode", "none")
                 if not isinstance(clean_mode, str) or clean_mode not in ("none", "config", "all"):
                     raise HubError("Request body field 'cleanMode' must be none, config, or all")
+                confirm_clean = body.get("confirmClean", False)
+                if not isinstance(confirm_clean, bool):
+                    raise HubError("Request body field 'confirmClean' must be a boolean")
+                proj_enabled = False
+            elif req_path == "/api/plugin/clean-data":
+                body = self._read_strict_json_dict(
+                    max_bytes=2048, allowed_keys={"id", "cleanMode", "confirmClean", "waitTimeoutSec"}
+                )
+                if not isinstance(body.get("id"), str):
+                    raise HubError("Request body must provide string field 'id'")
+                pkg_id = body["id"].strip()
+                clean_mode = body.get("cleanMode")
+                if not isinstance(clean_mode, str) or clean_mode not in ("config", "all"):
+                    raise HubError("Request body field 'cleanMode' must be config or all")
                 confirm_clean = body.get("confirmClean", False)
                 if not isinstance(confirm_clean, bool):
                     raise HubError("Request body field 'confirmClean' must be a boolean")
@@ -1991,7 +2054,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INVALID_REQUEST", "error": "插件请求参数无效"},
             )
             return
-        if req_path in ("/api/install", "/api/uninstall") and clean_mode != "none" and confirm_clean is not True:
+        if req_path in ("/api/install", "/api/uninstall", "/api/install/manual", "/api/plugin/clean-data") and clean_mode != "none" and confirm_clean is not True:
             self._send_json(
                 HTTPStatus.CONFLICT,
                 {
@@ -2011,6 +2074,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 op_runner = lambda _op_id: distribution.install_preview(
                     preview_token, session["token"], developer_mode=self.hub_server.developer_mode.is_enabled(),
                     confirm_unsigned_overwrite=confirm_unsigned_overwrite,
+                    clean_mode=clean_mode,
+                    force_data_incompatible=confirm_data_incompatible,
                 )
             elif self.hub_server.online_catalog:
                 op_stage = "queued"
@@ -2031,6 +2096,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             else:
                 op_stage = "停止服务并卸载插件（保留用户数据）"
             op_runner = lambda _op_id: self.hub_server.installer.uninstall(pkg_id, clean_mode=clean_mode)
+        elif req_path == "/api/plugin/clean-data":
+            op_kind = "plugin_clean_data"
+            op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]
+            op_title = f"清理插件残留数据 {pkg_id}"
+            op_stage = (
+                "正在彻底清理受管残留目录"
+                if clean_mode == "all"
+                else "正在清理配置与运行状态残留目录"
+            )
+            op_runner = lambda _op_id: self.hub_server.installer.clean_uninstalled_data(pkg_id, clean_mode=clean_mode)
         elif req_path == "/api/native-projection":
             op_kind = "plugin_projection"
             op_scopes = [f"plugin:{pkg_id}", "host:lifecycle"]

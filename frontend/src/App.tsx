@@ -16,13 +16,16 @@ import {
   type ModalStackState,
 } from './lib/modalStack';
 import {
+  assertNever,
   buildPluginMutationPayload,
   filterCatalogPackages,
+  formatCleanDataSuccessToast,
   formatHubOperationSuccessToast,
   formatProjectionSuccessToast,
   formatInstalledTime,
   formatStorageBytes,
   formatUninstallSuccessToast,
+  getResidualCleanOptions,
   getUninstallCleanOptions,
   type CatalogPackage,
   type CatalogPayload,
@@ -62,6 +65,7 @@ import {
 
 type HubModalPayload =
   | { kind: 'uninstall'; pkg: CatalogPackage }
+  | { kind: 'clean-data'; pkg: CatalogPackage }
   | { kind: 'info'; pkg: CatalogPackage }
   | { kind: 'diagnostics' };
 
@@ -167,6 +171,7 @@ const HubStoreScreen: React.FC = () => {
     () => createModalStackState<HubModalPayload>(),
   );
   const [uninstallCleanMode, setUninstallCleanMode] = useState<PluginCleanMode>('none');
+  const [residualCleanMode, setResidualCleanMode] = useState<'config' | 'all'>('config');
   const [pluginInfoDetail, setPluginInfoDetail] = useState<PluginInfoDetail | null>(null);
   const pluginInfoRequest = useRef<AbortController | null>(null);
   const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
@@ -869,6 +874,83 @@ const HubStoreScreen: React.FC = () => {
     ],
   );
 
+  const resolveIsExternalPlugin = useCallback(
+    (pkg: CatalogPackage) =>
+      Boolean(pkg.residualData?.isExternal ?? (pkg.extension && pkg.sourceId !== 'official')),
+    [],
+  );
+
+  const runCleanPluginData = useCallback(
+    async (pkg: CatalogPackage, cleanMode: 'config' | 'all') => {
+      setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: 'clean_data' }));
+      try {
+        const resp = await fetch(hubUrl('api/plugin/clean-data'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: buildAuthedHeaders(true, true),
+          body: JSON.stringify({
+            id: pkg.id,
+            cleanMode,
+            confirmClean: true,
+            waitTimeoutSec: 0.4,
+          }),
+        });
+
+        const body = (await resp.json().catch(() => null)) as Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          error?: string;
+        } | null;
+
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          showToast(authMsg);
+          return false;
+        }
+
+        if (!resp.ok || !body?.ok) {
+          const conflictOp = extractActiveOperationFromPayload(body);
+          if (conflictOp) {
+            recordIncomingHubOperation(conflictOp);
+          }
+          throw new Error(body?.error || '清理残留数据失败，请稍后重试');
+        }
+
+        if (resp.status === 202 || body.accepted) {
+          const acceptedOp = extractActiveOperationFromPayload(body);
+          if (acceptedOp) {
+            pendingHubOpMetaRef.current.set(acceptedOp.operationId, {
+              pluginName: pkg.name,
+              cleanMode,
+            });
+            recordIncomingHubOperation(acceptedOp);
+          }
+          showToast(`${pkg.name} 残留数据清理已转入后台执行`);
+          return true;
+        }
+
+        showToast(formatCleanDataSuccessToast(pkg.name, cleanMode));
+        await fetchCatalog('refresh');
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '清理残留数据失败');
+        return false;
+      } finally {
+        clearPluginBusy(pkg.id);
+      }
+    },
+    [
+      buildAuthedHeaders,
+      clearAuthSession,
+      clearPluginBusy,
+      fetchCatalog,
+      hubUrl,
+      recordIncomingHubOperation,
+      showToast,
+    ],
+  );
+
   const handleToggleProjection = useCallback(
     async (pkg: CatalogPackage, nextEnabled: boolean) => {
       setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: 'projection' }));
@@ -1059,6 +1141,22 @@ const HubStoreScreen: React.FC = () => {
     );
   }, []);
 
+  const handleRequestCleanData = useCallback(
+    (pkg: CatalogPackage, triggerId: string) => {
+      const opts = getResidualCleanOptions(pkg.id, pkg.residualData, resolveIsExternalPlugin(pkg));
+      setResidualCleanMode(opts[0]?.mode ?? 'config');
+      setModalState((prev) =>
+        pushModal(prev, {
+          id: `clean-data-${pkg.id}`,
+          title: `清理「${pkg.name}」的残留数据？`,
+          triggerElementId: triggerId,
+          payload: { kind: 'clean-data', pkg },
+        }),
+      );
+    },
+    [resolveIsExternalPlugin],
+  );
+
   const cancelDownload = async (operationId: string) => {
     try {
       const response = await fetch(hubUrl('api/install/cancel'), {
@@ -1214,6 +1312,7 @@ const HubStoreScreen: React.FC = () => {
       }
       if (active.kind === 'plugin_install') return 'install';
       if (active.kind === 'plugin_uninstall') return 'uninstall';
+      if (active.kind === 'plugin_clean_data') return 'clean_data';
       if (active.kind === 'plugin_projection') return 'projection';
       if (active.kind === 'plugin_clear_cache') return 'cache';
       return null;
@@ -1518,6 +1617,7 @@ const HubStoreScreen: React.FC = () => {
                         hostLifecycleBusy={hasActiveHostLifecycleOp && effectiveBusy === null}
                         onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
                         onRequestUninstall={handleRequestUninstall}
+                        onRequestCleanData={handleRequestCleanData}
                         onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
                         onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
                         onOpenPlugin={(target) => void handleOpenPlugin(target)}
@@ -1671,11 +1771,24 @@ const HubStoreScreen: React.FC = () => {
                   </div>
                   <div className="hg-plugin-info-row">
                     {info.marketPackageAvailable === false ? (
-                      <><span>当前版本</span><strong className="tabular-nums">{info.installedVersion}</strong></>
+                      <><span>{info.installedVersion ? '当前版本' : '记录版本'}</span><strong className="tabular-nums">{info.installedVersion || info.version}</strong></>
                     ) : (
                       <><span>当前版本 / 仓库版本</span><strong className="tabular-nums">{info.installedVersion || '未安装'} / {info.version}</strong></>
                     )}
                   </div>
+                  {(info.dataVersion != null || info.storedDataVersion != null) && (
+                    <div className="hg-plugin-info-row">
+                      <span>数据格式版本</span>
+                      <strong className="tabular-nums">
+                        {info.dataVersion != null
+                          ? `v${info.dataVersion}（兼容 v${info.minDataVersion ?? 1}–v${info.dataVersion}）`
+                          : '未声明'}
+                        {info.storedDataVersion != null
+                          ? ` · 设备留存 v${info.storedDataVersion}`
+                          : ''}
+                      </strong>
+                    </div>
+                  )}
                   <div className="hg-plugin-info-row">
                     <span>安装时间</span>
                     <strong className="tabular-nums">{formatInstalledTime(info.installedAt)}</strong>
@@ -1726,7 +1839,7 @@ const HubStoreScreen: React.FC = () => {
                   )}
                 </div>
 
-                {info.managed && st ? (
+                {st && (info.managed || st.dataBytes > 0 || st.managedContainer?.present) ? (
                   <div className="hg-storage-accordion">
                     <button
                       type="button"
@@ -1736,7 +1849,7 @@ const HubStoreScreen: React.FC = () => {
                       onClick={() => setStorageExpanded((prev) => !prev)}
                     >
                       <span>
-                        <strong>存储占用</strong>
+                        <strong>{info.managed ? '存储占用' : '残留数据占用'}</strong>
                         <span className="hg-storage-sub">点击查看明细</span>
                       </span>
                       <span className="hg-storage-total tabular-nums">
@@ -1751,45 +1864,51 @@ const HubStoreScreen: React.FC = () => {
 
                     {storageExpanded && (
                       <div className="hg-storage-breakdown">
-                        <div className="hg-storage-item">
-                          <div>
-                            <strong>插件本体</strong>
+                        {info.managed && (
+                          <div className="hg-storage-item">
+                            <div>
+                              <strong>插件本体</strong>
+                            </div>
+                            <span className="tabular-nums">{formatStorageBytes(st.appBytes)}</span>
                           </div>
-                          <span className="tabular-nums">{formatStorageBytes(st.appBytes)}</span>
-                        </div>
+                        )}
                         <div className="hg-storage-item">
                           <div>
                             <strong>用户数据（配置与状态）</strong>
                           </div>
                           <span className="tabular-nums">{formatStorageBytes(st.dataBytes)}</span>
                         </div>
-                        <div className="hg-storage-item">
-                          <div>
-                            <strong>缓存</strong>
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <span className="tabular-nums">{formatStorageBytes(st.cacheBytes)}</span>
-                            <button
-                              type="button"
-                              className="hg-btn hg-btn-glass hg-btn-sm"
-                              data-testid={`hg-clear-cache-btn-${pkg.id}`}
-                              disabled={!info.canClearCache || clearingCache || st.cacheBytes <= 0}
-                              onClick={() => void handleClearPluginCache(pkg)}
-                            >
-                              {clearingCache ? (
-                                <>
-                                  <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
-                                  <span>清理中…</span>
-                                </>
-                              ) : (
-                                <>
-                                  <HyperGlassIcon name="broom" size={14} />
-                                  <span>清理缓存</span>
-                                </>
+                        {(info.managed || st.cacheBytes > 0) && (
+                          <div className="hg-storage-item">
+                            <div>
+                              <strong>缓存</strong>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <span className="tabular-nums">{formatStorageBytes(st.cacheBytes)}</span>
+                              {info.canClearCache && (
+                                <button
+                                  type="button"
+                                  className="hg-btn hg-btn-glass hg-btn-sm"
+                                  data-testid={`hg-clear-cache-btn-${pkg.id}`}
+                                  disabled={!info.canClearCache || clearingCache || st.cacheBytes <= 0}
+                                  onClick={() => void handleClearPluginCache(pkg)}
+                                >
+                                  {clearingCache ? (
+                                    <>
+                                      <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                                      <span>清理中…</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <HyperGlassIcon name="broom" size={14} />
+                                      <span>清理缓存</span>
+                                    </>
+                                  )}
+                                </button>
                               )}
-                            </button>
+                            </div>
                           </div>
-                        </div>
+                        )}
                         {st.managedContainer && st.managedContainer.present && (
                           <div className="hg-storage-item">
                             <div>
@@ -1812,7 +1931,99 @@ const HubStoreScreen: React.FC = () => {
             );
           }
 
-          const cleanOptions = getUninstallCleanOptions(pkg.id);
+          if (payload.kind === 'clean-data') {
+            const cleanOpts = getResidualCleanOptions(
+              pkg.id,
+              pkg.residualData,
+              resolveIsExternalPlugin(pkg),
+            );
+            return (
+              <div>
+                <p style={{ margin: 0, color: 'var(--text-primary)', fontWeight: 500 }}>
+                  确认清理已卸载插件「{pkg.name}」留在当前 NAS 上的受管目录吗？
+                </p>
+                {cleanOpts.length === 0 ? (
+                  <div className="hg-modal-info-box" style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}>
+                    未检测到可清理的残留受管目录。
+                  </div>
+                ) : (
+                  <>
+                    <div
+                      role="radiogroup"
+                      aria-label="残留数据清理选项"
+                      style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}
+                    >
+                      {cleanOpts.map((opt) => {
+                        const selected = residualCleanMode === opt.mode;
+                        const radioId = `clean-data-${pkg.id}-${opt.mode}`;
+                        return (
+                          <HyperGlassRadio
+                            key={opt.mode}
+                            id={radioId}
+                            name={`clean-data-mode-${pkg.id}`}
+                            value={opt.mode}
+                            checked={selected}
+                            disabled={isModalBusy}
+                            onChange={() => setResidualCleanMode(opt.mode)}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'flex-start',
+                              gap: 8,
+                              padding: '8px 10px',
+                              borderRadius: 10,
+                              border: selected
+                                ? '1px solid rgba(220, 38, 38, 0.55)'
+                                : '1px solid var(--border-hairline)',
+                              background: selected ? 'var(--status-danger-bg)' : 'transparent',
+                              fontSize: 13,
+                              lineHeight: 1.45,
+                            }}
+                            label={
+                              <span>
+                                <strong
+                                  style={{
+                                    display: 'block',
+                                    color: selected ? 'var(--status-danger-text)' : 'var(--text-primary)',
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {opt.label}
+                                </strong>
+                                <span
+                                  style={{
+                                    display: 'block',
+                                    fontSize: 12,
+                                    color: 'var(--text-secondary)',
+                                  }}
+                                >
+                                  {opt.description}
+                                </span>
+                              </span>
+                            }
+                          />
+                        );
+                      })}
+                    </div>
+                    <div className="hg-modal-danger-box" style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}>
+                      <div style={{ fontWeight: 600, color: 'var(--status-danger-text)', marginBottom: 2 }}>
+                        不可逆清理提示（用户存储池与容器仍受保护）
+                      </div>
+                      <div>
+                        将移除所选残留受管目录且不可恢复；
+                        <strong>/nas/pool0 中的用户文件、现有 Docker 容器/镜像/存储卷及官方小米应用均不受影响</strong>
+                        。
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          }
+
+          if (payload.kind !== 'uninstall') {
+            return assertNever(payload);
+          }
+          const cleanOptions = getUninstallCleanOptions(pkg.id, resolveIsExternalPlugin(pkg));
           const isDestructiveClean = uninstallCleanMode !== 'none';
           return (
             <div>
@@ -1977,6 +2188,50 @@ const HubStoreScreen: React.FC = () => {
               >
                 关闭
               </button>
+            );
+          }
+          if (payload.kind === 'clean-data') {
+            const cleaning = busyByPluginId[pkg.id] === 'clean_data';
+            const cleanOpts = getResidualCleanOptions(
+              pkg.id,
+              pkg.residualData,
+              resolveIsExternalPlugin(pkg),
+            );
+            return (
+              <>
+                <button
+                  type="button"
+                  data-autofocus="true"
+                  className="hg-btn hg-btn-glass"
+                  disabled={cleaning}
+                  onClick={onRequestClose}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-danger-solid"
+                  disabled={cleaning || cleanOpts.length === 0}
+                  onClick={async () => {
+                    const ok = await runCleanPluginData(pkg, residualCleanMode);
+                    if (ok) {
+                      setModalState((prev) => closeModalById(prev, entry.id));
+                    }
+                  }}
+                >
+                  {cleaning ? (
+                    <>
+                      <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+                      <span>正在清理…</span>
+                    </>
+                  ) : (
+                    <>
+                      <HyperGlassIcon name="trash-uninstall" size={15} />
+                      <span>确认清理</span>
+                    </>
+                  )}
+                </button>
+              </>
             );
           }
           const uninstalling = busyByPluginId[pkg.id] === 'uninstall';
