@@ -40,7 +40,6 @@ export interface DiagnosticsReport {
 
 export interface DiagnosticsApiResponse {
   ok?: boolean;
-  preview?: boolean;
   filename?: string;
   diagnostics?: DiagnosticsReport;
   error?: string;
@@ -84,53 +83,4 @@ export function formatDiagnosticsBytes(bytes: number): string {
     return `${Math.round(bytes)} B`;
   }
   return `${(bytes / 1024).toFixed(1)} KiB`;
-}
-
-export function createPreviewDiagnosticsReport(includeLogs: boolean): DiagnosticsReport {
-  return {
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-    reviewNotice:
-      '本诊断快照仅按允许字段白名单采集摘要（预览模式示例）；实际 NAS 部署后将从宿主机实时只读采集。公开分享前请先预览并复核。',
-    options: {
-      includeLogs,
-      windowMinutes: 60,
-      maxBytes: 512 * 1024,
-    },
-    truncated: false,
-    truncationReasons: [],
-    sectionStatus: {
-      host: 'ok',
-      preflight: 'ok',
-      hub: 'ok',
-      plugins: 'ok',
-      logs: includeLogs ? 'skipped_offline' : 'skipped',
-    },
-    host: {
-      architecture: 'preview',
-      isolatedRoot: true,
-    },
-    preflight: {
-      ok: true,
-      summary: { pass: 5, warn: 0, fail: 0, info: 2 },
-      checks: [],
-    },
-    hub: {
-      trustAnchor: { present: false, valid: false, sha256: null, error: null },
-      nativeProjectionKeys: [],
-    },
-    plugins: {
-      catalogAvailable: true,
-      officialAppCount: 0,
-      packages: [],
-    },
-    logs: {
-      enabled: includeLogs,
-      windowMinutes: 60,
-      unitsQueried: [],
-      entries: [],
-      droppedUnsafeCount: 0,
-      omittedUnits: [],
-    },
-  };
 }

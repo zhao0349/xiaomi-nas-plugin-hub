@@ -3,14 +3,6 @@ import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { usePickerPosition } from '../../components/usePickerPosition';
 
-function demoZones() {
-  const intl = Intl as typeof Intl & { supportedValuesOf?: (key: 'timeZone') => string[] };
-  const fixed = Array.from({ length: 27 }, (_, i) => i - 14)
-    .map(n => n === 0 ? 'Etc/GMT' : 'Etc/GMT' + (n > 0 ? '+' : '') + n);
-  return [...new Set([...(intl.supportedValuesOf?.('timeZone') ?? ['Asia/Shanghai', 'Europe/London', 'America/New_York']),
-    'UTC', 'Etc/UTC', ...fixed])].sort();
-}
-
 function zoneOffset(zone: string) {
   if (!zone) return '';
   try {
@@ -21,8 +13,8 @@ function zoneOffset(zone: string) {
   } catch { return ''; }
 }
 
-export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
-  value: string; onChange: (zone: string) => void; demo: boolean; ctx: WorkbenchRuntimeContext | null;
+export function NvrTimeZonePicker({ value, onChange, ctx }: {
+  value: string; onChange: (zone: string) => void; ctx: WorkbenchRuntimeContext | null;
 }) {
   const [zones, setZones] = useState<string[]>([]);
   const [error, setError] = useState('');
@@ -62,7 +54,6 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
     };
   }, [anchor, hide, open]);
   useEffect(() => {
-    if (demo) { setZones(demoZones()); return; }
     if (!ctx) return;
     const request = new AbortController();
     setError('');
@@ -72,7 +63,7 @@ export function NvrTimeZonePicker({ value, onChange, demo, ctx }: {
       else setError(r.error || '读取录像时区列表失败');
     });
     return () => request.abort();
-  }, [ctx, demo, attempt]);
+  }, [ctx, attempt]);
   useLayoutEffect(() => {
     if (open && list.current) {
       const box = list.current;

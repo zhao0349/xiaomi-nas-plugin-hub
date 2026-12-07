@@ -64,7 +64,6 @@ def start_live_tls_nas(work: Path) -> Iterator[dict[str, Any]]:
     hub_srv = HubWebServer(
         ("127.0.0.1", 0),
         installer=inst,
-        dev=False,
         trusted_proxy=False,
         cgi_proxy_token="hub-cgi-secret-token-2026",
         ssl_context=ssl_ctx,

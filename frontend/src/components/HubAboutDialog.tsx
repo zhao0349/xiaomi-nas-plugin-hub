@@ -14,7 +14,6 @@ interface Props {
   apiUrl: string;
   buildHeaders: (json?: boolean, csrf?: boolean) => Record<string, string>;
   onAuthExpired: (message: string) => void;
-  isPreview: boolean;
   onClose: () => void;
 }
 
@@ -35,7 +34,7 @@ function updateMessage(update: HubUpdate | null): string {
   }
 }
 
-export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, isPreview, onClose }: Props) {
+export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, onClose }: Props) {
   const [update, setUpdate] = useState<HubUpdate | null>(null);
   const [busy, setBusy] = useState<Action | null>('status');
   const [error, setError] = useState('');
@@ -169,10 +168,9 @@ export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, isPreview,
           <div role="status" className={(!watching && error) || update?.status === 'failed' ? 'hub-about-error' : undefined}>
             {busy !== 'check' && message}
           </div>
-          {canInstall && isPreview && <small>请在 NAS 上安装更新</small>}
         </div>
         <button type="button" className={`hg-btn ${canInstall ? 'hg-btn-primary' : 'hg-btn-glass'}`}
-          disabled={active || (canInstall && isPreview)} onClick={() => void runAction()}>
+          disabled={active} onClick={() => void runAction()}>
           <HyperGlassIcon name={active ? 'spinner' : canInstall ? 'download-install' : 'refresh'} size={15} className={active ? 'hg-spin' : undefined} />
           {watching || busy === 'install' ? '安装中…' : busy === 'check' ? '检查中…' : canInstall ? '一键安装' : '检查更新'}
         </button>

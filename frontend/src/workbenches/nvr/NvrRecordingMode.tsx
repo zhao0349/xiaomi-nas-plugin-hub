@@ -51,8 +51,8 @@ function Sensitivity({ value, onChange, busy }: {
   </div>;
 }
 
-export function NvrRecordingModePicker({ camera, demo, ctx, disabled, onUpdated }: {
-  camera: NvrCameraItem; demo: boolean; ctx: WorkbenchRuntimeContext | null; disabled: boolean; onUpdated: (cam: NvrCameraItem) => void;
+export function NvrRecordingModePicker({ camera, ctx, disabled, onUpdated }: {
+  camera: NvrCameraItem; ctx: WorkbenchRuntimeContext | null; disabled: boolean; onUpdated: (cam: NvrCameraItem) => void;
 }) {
   const mode = camera.recordingMode ?? 'continuous', sensitivity = camera.motionSensitivity ?? 'medium';
   const position = usePickerPosition(220);
@@ -68,13 +68,10 @@ export function NvrRecordingModePicker({ camera, demo, ctx, disabled, onUpdated 
     if (mode === setting.recordingMode && sensitivity === setting.motionSensitivity) { setError(null); return; }
     pending.current = true; setBusy(true); setError(null);
     try {
-      if (demo) onUpdated({ ...camera, ...setting });
-      else {
-        if (!ctx) throw new Error('录像服务不可用');
-        const res = await workbenchApiPost<{ camera: NvrCameraItem }>(ctx, '/api/cameras/recording-mode', { cameraId: camera.id, ...setting });
-        if (!res.ok || !res.data?.camera) throw new Error(res.error || '保存录像模式失败');
-        onUpdated(res.data.camera);
-      }
+      if (!ctx) throw new Error('录像服务不可用');
+      const res = await workbenchApiPost<{ camera: NvrCameraItem }>(ctx, '/api/cameras/recording-mode', { cameraId: camera.id, ...setting });
+      if (!res.ok || !res.data?.camera) throw new Error(res.error || '保存录像模式失败');
+      onUpdated(res.data.camera);
     } catch (err) {
       setError({ text: err instanceof Error ? err.message : '保存录像模式失败', setting });
     } finally { pending.current = false; setBusy(false); }

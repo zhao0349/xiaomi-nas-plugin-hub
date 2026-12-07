@@ -6,12 +6,11 @@ import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { dispatchNvrPreparedDownload } from '../../lib/nvrDownloadBridge';
 import { prepareNvrRange } from '../../lib/nvrPreparation';
 import { attachNvrVideoPlayer } from '../../lib/nvrPlayer';
-import { createDemoTimeline, formatClockTime, formatAudioCodecLabel, formatDurationHms, formatStorageCapacity,
+import { formatClockTime, formatAudioCodecLabel, formatDurationHms, formatStorageCapacity,
   isG711AudioCodec, recordingLocalTimeToIso, resolveNvrMediaUrl,
   type NvrTimelineSegment, type NvrDownloadMode, type NvrPrepareDownloadResponse, type NvrPreparation,
   type NvrCameraItem, type NvrCapabilities } from '../../lib/nvrState';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
-import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import { RecordingFilters, initialRecordingFilter, filterDate, pad } from './NvrRecordingFilters';
 import { RecordingPages } from './NvrRecordingPages';
 import { ForgetRecording } from './NvrForgetRecording';
@@ -34,7 +33,6 @@ function DownloadFeedback({ notice }: { notice: DownloadNotice }) {
 }
 interface NvrRecordingsProps {
   missingCleanup?: MissingCleanup;
-  executionMode: WorkbenchExecutionMode;
   cameras: NvrCameraItem[];
   capabilities: NvrCapabilities;
   runtimeCtx: WorkbenchRuntimeContext | null;
@@ -55,7 +53,7 @@ function exportTimestamp(iso: string, zone: string | null | undefined, offset: s
   return new Date(local).toISOString().slice(0, 19).replace('T', ' ');
 }
 
-export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cameras, ensureMediaSession, deviceTimeZone, missingCleanup }: NvrRecordingsProps) {
+export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMediaSession, deviceTimeZone, missingCleanup }: NvrRecordingsProps) {
   const [camera, setCamera] = useState('');
   const selectedCameraId = cameras.some(c => c.id === camera) ? camera : cameras[0]?.id ?? '';
   const [filter, setFilter] = useState(() => initialRecordingFilter(deviceTimeZone));
@@ -65,7 +63,6 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   const [revision, refresh] = useState(0);
   const [result, setResult] = useState<{ key: string; data: RecordingsPage } | null>(null);
   const [listError, setListError] = useState('');
-  const [hiddenDemo, setHiddenDemo] = useState<string[]>([]);
   const [selected, setSelected] = useState<NvrTimelineSegment | null>(null);
   const playingDate = useRef('');
   const [playError, setPlayError] = useState('');
@@ -97,23 +94,10 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     const request = new AbortController();
     setListError('');
     const load = async () => {
-      let data: RecordingsPage;
-      if (executionMode === 'demo') {
-        const day = createDemoTimeline(selectedCameraId, selectedDate);
-        const segments = day.segments.filter(seg => {
-          const time = formatClockTime(seg.startTime, day.deviceTimeZone);
-          return !hiddenDemo.includes(selectedDate + '/' + seg.id) && (!hour || time.slice(0, 2) === hour)
-            && (!minute || time.slice(3, 5) === minute);
-        });
-        data = { ...day, deviceTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          total: segments.length, totalPages: Math.ceil(segments.length / pageSize), page,
-          segments: segments.slice((page - 1) * pageSize, page * pageSize) };
-      } else {
-        if (!runtimeCtx) throw new Error('录像服务不可用');
-        const res = await workbenchApiGet<RecordingsPage>(runtimeCtx, '/api/recordings/list?' + query, { signal: request.signal });
-        if (!res.ok || !res.data) throw new Error(res.error || '读取录像列表失败');
-        data = res.data;
-      }
+      if (!runtimeCtx) throw new Error('录像服务不可用');
+      const res = await workbenchApiGet<RecordingsPage>(runtimeCtx, '/api/recordings/list?' + query, { signal: request.signal });
+      if (!res.ok || !res.data) throw new Error(res.error || '读取录像列表失败');
+      const data = res.data;
       if (request.signal.aborted) return;
       const last = Math.max(1, data.totalPages);
       if (page > last) { setPage(last); return; }
@@ -123,7 +107,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       if (!request.signal.aborted) { setResult(null); setListError(e instanceof Error ? e.message : '读取录像列表失败'); }
     });
     return () => request.abort();
-  }, [query, revision, selectedCameraId, selectedDate, pageSize, page, hour, minute, hiddenDemo, runtimeCtx, executionMode,
+  }, [query, revision, selectedCameraId, selectedDate, pageSize, page, hour, minute, runtimeCtx,
     missingCleanup?.job?.id, missingCleanup?.job?.status]);
 
   useEffect(() => () => exportRequestRef.current?.abort(), []);
@@ -135,7 +119,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
   }, [selectedCameraId]);
   useEffect(() => {
     setOriginalPaused(true);
-    if (!selected || !video.current || !runtimeCtx || executionMode === 'demo') return;
+    if (!selected || !video.current || !runtimeCtx) return;
     const url = resolveNvrMediaUrl(runtimeCtx, selected.playUrl, capabilities.mediaBasePath);
     let active = true;
     let handle: ReturnType<typeof attachNvrVideoPlayer> | undefined;
@@ -147,7 +131,7 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
         ensureSession: ensureMediaSession, onMediaError: reason => { if (active) setPlayError(reason); } });
     })().catch(e => { if (active) setPlayError(e instanceof Error ? e.message : '播放失败'); });
     return () => { active = false; handle?.destroy(); };
-  }, [selected, runtimeCtx, ensureMediaSession, executionMode, capabilities.mediaBasePath]);
+  }, [selected, runtimeCtx, ensureMediaSession, capabilities.mediaBasePath]);
 
   function toggleOriginalPlayback() {
     const player = video.current;
@@ -167,10 +151,6 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
 
   const executeDownload = async (seg: NvrTimelineSegment, mode: NvrDownloadMode) => {
     setSegmentNotice(null);
-    if (executionMode === 'demo') {
-      setSegmentNotice({ id: seg.id, notice: { tone: 'info', text: '演示沙箱：真实设备将准备文件并交给当前客户端保存。' } });
-      return;
-    }
     if (!runtimeCtx || preparingDownloadId !== null) return;
     setPreparingDownloadId(seg.id);
     try {
@@ -204,7 +184,6 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
     if (toMs - fromMs > 600_000) {
       setDownloadNotice({ tone: 'error', text: '单次范围导出最长 10 分钟，请缩小起止范围。大量原片可直接从录像库复制。' }); return;
     }
-    if (executionMode === 'demo') { setDownloadNotice({ tone: 'info', text: '演示沙箱：真实设备会按所选范围准备独立导出文件。' }); return; }
     if (!runtimeCtx) return;
     const request = new AbortController();
     exportRequestRef.current?.abort();
@@ -251,16 +230,16 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
             onChange={id => { setCamera(id); setSelected(null); setPlayError(''); setPage(1); }} />
         ) : <span className="hg-field-hint">{cameras[0]?.name ?? '暂无摄像机'}</span>}</div>
       <NvrFullscreenStage controls={fs} className="nvr-original-stage" paused={originalPaused || !!playError}
-        showInlinePlay={!!selected && executionMode !== 'demo' && !playError}
+        showInlinePlay={!!selected && !playError}
         onTogglePlayback={toggleOriginalPlayback}>
-        {selected && executionMode !== 'demo' ? <video ref={video} controls={!fs.fullscreen} controlsList="nofullscreen"
+        {selected ? <video ref={video} controls={!fs.fullscreen} controlsList="nofullscreen"
           playsInline preload="metadata" aria-label="录像原片"
           onPlaying={() => { setOriginalPaused(false); setPlayError(''); }}
           onPause={() => setOriginalPaused(true)} onEnded={() => setOriginalPaused(true)}
           onEmptied={() => setOriginalPaused(true)} onError={() => setOriginalPaused(true)} />
-          : !fs.fullscreen && <span>{selected ? '演示模式不提供录像文件' : '选择下方录像即可播放'}</span>}
+          : !fs.fullscreen && <span>选择下方录像即可播放</span>}
       </NvrFullscreenStage>
-      {selected && executionMode !== 'demo' && <div className="hg-nvr-controls-group">
+      {selected && <div className="hg-nvr-controls-group">
         <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fs.fullscreen}
           data-testid="nvr-original-fullscreen-btn" onClick={() => void fs.toggleFullscreen()}>
           <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={16} />
@@ -294,8 +273,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
       <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">当日原始录像</h3>
         <BulkDeleteRecordings key={selectedCameraId} cameraId={selectedCameraId} cameraName={cameras.find(c => c.id === selectedCameraId)?.name || selectedCameraId}
           filter={filter} missingCleanup={missingCleanup}
-          ctx={runtimeCtx} demo={executionMode === 'demo'} hiddenDemo={hiddenDemo}
-          onDeleted={(range, count, ids) => {
+          ctx={runtimeCtx}
+          onDeleted={(range, count) => {
             const date = filterDate(range);
             if (selected && playingDate.current === date) {
               const time = clock(selected.startTime);
@@ -304,7 +283,6 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
                 setSelected(null); setPlayError('');
               }
             }
-            if (ids.length) setHiddenDemo(prev => [...prev, ...ids.map(id => date + '/' + id)]);
             setResult(null); refresh(n => n + 1); setActionTip(`已删除 ${count} 条录像记录。`);
           }} /></div>
       <RecordingFilters value={filter} onChange={next => { setPage(1); setFilter(next); }} />
@@ -329,9 +307,8 @@ export function NvrRecordingsView({ executionMode, runtimeCtx, capabilities, cam
             <button className="hg-btn hg-btn-sm" disabled={preparingDownloadId !== null}
               data-testid={`nvr-download-seg-${seg.id}`} onClick={() => handleClickSegmentDownload(seg)}>
               <HyperGlassIcon name="download-install" size={14} />{preparingDownloadId === seg.id ? '准备中…' : '下载'}</button>
-            <ForgetRecording segment={seg} ctx={runtimeCtx} demo={executionMode === 'demo'} onDeleted={() => {
+            <ForgetRecording segment={seg} ctx={runtimeCtx} onDeleted={() => {
               if (selected?.id === seg.id) { setSelected(null); setPlayError(''); }
-              if (executionMode === 'demo') setHiddenDemo(prev => [...prev, selectedDate + '/' + seg.id]);
               setResult(null); refresh(n => n + 1);
             }} />
           </div>

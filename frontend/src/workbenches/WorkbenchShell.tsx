@@ -1,14 +1,10 @@
-import React, { StrictMode, useMemo, useRef, useState } from 'react';
+import React, { StrictMode, useMemo, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
 import { ThemeProvider } from '../components/ThemeProvider';
 import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
 import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
-import {
-  type StandaloneWorkbenchPluginId,
-  resolveInitialWorkbenchExecutionMode,
-  type WorkbenchExecutionMode,
-} from '../lib/pluginWorkbenches';
+import type { StandaloneWorkbenchPluginId } from '../lib/pluginWorkbenches';
 import {
   PLUGIN_SESSION_HEADER_MAP,
   buildEndpointUrl,
@@ -49,8 +45,6 @@ export interface PluginInlineMountContext {
 
 export interface WorkbenchShellProps {
   meta: StandaloneWorkbenchMeta;
-  executionMode: WorkbenchExecutionMode;
-  onExecutionModeChange?: (nextMode: WorkbenchExecutionMode) => void;
   onReturn?: (() => void) | null;
   themeTarget?: HTMLElement | ShadowRoot | null;
   children: React.ReactNode;
@@ -58,8 +52,6 @@ export interface WorkbenchShellProps {
 
 export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   meta,
-  executionMode,
-  onExecutionModeChange,
   onReturn,
   themeTarget,
   children,
@@ -108,7 +100,6 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         data-host-channel={hostChannel}
         data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
         data-testid={`standalone-workbench-${meta.pluginId}`}
-        data-execution-mode={executionMode}
       >
         <header className="hg-topbar">
           <div className="hg-topbar-inner">
@@ -140,47 +131,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
           <div className="hg-status-strip" role="status" data-testid="workbench-status-strip">
             <span className="hg-status-chip hg-tabular-nums">受管端口：{meta.port}</span>
             <span className="hg-status-chip">通道：{formatHostChannelLabel(hostChannel)}</span>
-            {executionMode === 'demo' ? (
-              <span className="hg-status-chip" data-testid="workbench-topbar-mode-label">
-                交互演示沙箱
-              </span>
-            ) : null}
           </div>
-          {executionMode === 'demo' ? (
-            <div
-              className="hg-modal-danger-box"
-              role="region"
-              aria-label="工作台演示模式说明"
-              data-testid="workbench-execution-mode-banner"
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                marginBottom: 14,
-              }}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <strong data-testid="workbench-execution-mode-heading">
-                  交互演示模式 · 非真实 NAS 设备状态
-                </strong>
-                <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  当前界面处于前端状态机演示沙箱，所有操作仅在浏览器内存中模拟流转，不会实际写入 NAS 后端状态。
-                </span>
-              </div>
-              {onExecutionModeChange ? (
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-sm hg-btn-glass"
-                  onClick={() => onExecutionModeChange('live')}
-                  data-testid="workbench-toggle-execution-mode-btn"
-                >
-                  切换至真实设备模式
-                </button>
-              ) : null}
-            </div>
-          ) : null}
 
           {children}
         </main>
@@ -191,7 +142,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
 interface StandaloneEntryRootProps {
   meta: StandaloneWorkbenchMeta;
-  renderWorkbench: (executionMode: WorkbenchExecutionMode) => React.ReactNode;
+  renderWorkbench: () => React.ReactNode;
   onReturn?: (() => void) | null;
   themeTarget?: HTMLElement | ShadowRoot | null;
 }
@@ -201,26 +152,11 @@ const StandaloneEntryRoot: React.FC<StandaloneEntryRootProps> = ({
   renderWorkbench,
   onReturn,
   themeTarget,
-}) => {
-  const [executionMode, setExecutionMode] = useState<WorkbenchExecutionMode>(() =>
-    resolveInitialWorkbenchExecutionMode({
-      isHubPreview: false,
-      search: typeof window !== 'undefined' ? window.location.search : '',
-    }),
-  );
-
-  return (
-    <WorkbenchShell
-      meta={meta}
-      executionMode={executionMode}
-      onExecutionModeChange={setExecutionMode}
-      onReturn={onReturn}
-      themeTarget={themeTarget}
-    >
-      {renderWorkbench(executionMode)}
-    </WorkbenchShell>
-  );
-};
+}) => (
+  <WorkbenchShell meta={meta} onReturn={onReturn} themeTarget={themeTarget}>
+    {renderWorkbench()}
+  </WorkbenchShell>
+);
 
 type PluginUiMountFn = (
   root: Document | ShadowRoot | HTMLElement,
@@ -294,7 +230,7 @@ export function isStandaloneWorkbenchDocument(doc?: Document | null): boolean {
 
 export function createInlineWorkbenchMount(
   meta: StandaloneWorkbenchMeta,
-  renderWorkbench: (executionMode: WorkbenchExecutionMode) => React.ReactNode,
+  renderWorkbench: () => React.ReactNode,
 ): PluginUiMountFn {
   return (
     root: Document | ShadowRoot | HTMLElement,
@@ -350,7 +286,7 @@ export function createInlineWorkbenchMount(
 
 export function mountStandaloneWorkbench(
   meta: StandaloneWorkbenchMeta,
-  renderWorkbench: (executionMode: WorkbenchExecutionMode) => React.ReactNode,
+  renderWorkbench: () => React.ReactNode,
 ): void {
   const inlineMount = createInlineWorkbenchMount(meta, renderWorkbench);
   registerGlobalWorkbenchMount(meta.pluginId, inlineMount);

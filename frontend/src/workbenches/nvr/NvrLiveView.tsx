@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import { detectFrontendHostChannel } from '../../lib/navigation';
 import { NvrWsAudioPlayer } from '../../lib/nvrAudioDecoder';
 import {
@@ -12,7 +11,6 @@ import {
 import {
   buildNvrWebSocketUrl,
   detectBrowserHevcSupport,
-  formatStreamProbeSummary,
   hasConfiguredSubStream,
   isStreamAudioAvailable,
   resolveLiveStreamPlan,
@@ -27,7 +25,6 @@ import type { WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
 
 export interface NvrLiveViewProps {
-  executionMode: WorkbenchExecutionMode;
   cameras: NvrCameraItem[];
   engineStatus: NvrEngineStatus;
   hasFfmpeg: boolean;
@@ -49,7 +46,6 @@ const STATUS_BADGE_MAP: Record<NvrVideoPlayerStatus, { label: string; cls: strin
 
 interface LiveGridTileProps {
   camera: NvrCameraItem;
-  executionMode: WorkbenchExecutionMode;
   engineStatus: NvrEngineStatus;
   mediaBasePath: string;
   runtimeCtx: WorkbenchRuntimeContext | null;
@@ -60,7 +56,6 @@ interface LiveGridTileProps {
 
 const LiveGridTile: React.FC<LiveGridTileProps> = ({
   camera,
-  executionMode,
   engineStatus,
   mediaBasePath,
   runtimeCtx,
@@ -77,7 +72,6 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
   useEffect(() => {
     const videoEl = videoRef.current;
     if (
-      executionMode !== 'live' ||
       !videoEl ||
       !runtimeCtx ||
       engineStatus !== 'running' ||
@@ -119,21 +113,14 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
       cancelled = true;
       handle?.destroy();
     };
-  }, [executionMode, runtimeCtx, engineStatus, camera.enabled, isVisible, relPath, mediaBasePath, ensureMediaSession]);
+  }, [runtimeCtx, engineStatus, camera.enabled, isVisible, relPath, mediaBasePath, ensureMediaSession]);
 
   const badge = STATUS_BADGE_MAP[status];
 
   return (
     <div className="hg-nvr-grid-tile">
       <div className="hg-nvr-stage-box is-grid">
-        {executionMode === 'live' ? (
-          <video ref={videoRef} className="hg-nvr-video" muted playsInline />
-        ) : (
-          <div className="hg-nvr-demo-canvas">
-            <HyperGlassIcon name="camera-video" size={28} />
-            <span>{camera.name} · 沙箱子码流预览</span>
-          </div>
-        )}
+        <video ref={videoRef} className="hg-nvr-video" muted playsInline />
         <div className="hg-nvr-grid-overlay">
           <span className="hg-nvr-tile-name">{camera.name}</span>
           <span className={`hg-dm-status-pill ${badge.cls}`}>{badge.label}</span>
@@ -156,7 +143,6 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
 };
 
 export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
-  executionMode,
   cameras,
   engineStatus,
   hasFfmpeg,
@@ -170,7 +156,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   const playerHandleRef = useRef<NvrVideoPlayerHandle | null>(null);
   const wsAudioRef = useRef<NvrWsAudioPlayer | null>(null);
   const wantsPlayback = useRef(true);
-  const [paused, setPaused] = useState(executionMode === 'live');
+  const [paused, setPaused] = useState(true);
 
   const [selectedCameraId, setSelectedCameraId] = useState<string>(
     () => cameras.find((c) => c.enabled)?.id ?? cameras[0]?.id ?? '',
@@ -227,8 +213,8 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
 
   useEffect(() => {
     wantsPlayback.current = true;
-    setPaused(executionMode === 'live');
-  }, [activeCamera?.id, executionMode, viewMode]);
+    setPaused(true);
+  }, [activeCamera?.id, viewMode]);
 
   const plan = useMemo(() => {
     if (!activeCamera) {
@@ -262,11 +248,10 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     playerHandleRef.current?.destroy();
     playerHandleRef.current = null;
     setErrorBanner(null);
-    if (executionMode === 'live') setPaused(true);
+    setPaused(true);
 
     const videoEl = videoRef.current;
     if (
-      executionMode !== 'live' ||
       viewMode !== 'single' ||
       !videoEl ||
       !runtimeCtx ||
@@ -324,7 +309,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       playerHandleRef.current = null;
     };
   }, [
-    executionMode,
     viewMode,
     runtimeCtx,
     activeCamera?.id,
@@ -351,7 +335,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     setWsAudioNotice(null);
 
     if (
-      executionMode !== 'live' ||
       viewMode !== 'single' ||
       !runtimeCtx ||
       !activeCamera?.enabled ||
@@ -399,7 +382,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       wsAudioRef.current = null;
     };
   }, [
-    executionMode,
     viewMode,
     runtimeCtx,
     activeCamera?.id,
@@ -416,11 +398,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   ]);
 
   const togglePlayback = () => {
-    if (executionMode === 'demo') {
-      wantsPlayback.current = paused;
-      setPaused(!paused);
-      return;
-    }
     const video = videoRef.current;
     if (!paused) {
       wantsPlayback.current = false;
@@ -439,13 +416,9 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
 
   const handleSnapshot = useCallback(() => {
     setActionTip(null);
-    if (executionMode === 'demo') {
-      setActionTip(`演示沙箱：已模拟抓拍 ${activeCamera?.name ?? '摄像头'} 当前画面`);
-      return;
-    }
     const res = captureVideoFramePng(videoRef.current, activeCamera?.name || 'nvr-live');
     setActionTip(res.ok ? `已抓拍并保存 ${res.filename}` : res.error || '抓拍失败');
-  }, [executionMode, activeCamera?.name]);
+  }, [activeCamera?.name]);
 
   if (!activeCamera) {
     return (
@@ -496,7 +469,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         ) : null}
       </div>
 
-      {engineStatus !== 'running' && executionMode === 'live' ? (
+      {engineStatus !== 'running' ? (
         <div className="hg-nvr-banner is-warn">
           <span>
             录像引擎当前处于「{engineStatus === 'starting' ? '启动恢复中' : engineStatus === 'failed' ? '异常' : '已停止'}」，实时流暂不可用。
@@ -518,7 +491,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               <LiveGridTile
                 key={cam.id}
                 camera={cam}
-                executionMode={executionMode}
                 engineStatus={engineStatus}
                 mediaBasePath={mediaBasePath}
                 runtimeCtx={runtimeCtx}
@@ -540,7 +512,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
             <div className="hg-nvr-stage-title-group">
               <strong className="hg-nvr-stage-title">{activeCamera.name}</strong>
               <span className={`hg-dm-status-pill ${badge.cls}`} data-testid="nvr-live-status-pill">
-                {executionMode === 'demo' && !userPaused ? '沙箱模拟' : badge.label}
+                {badge.label}
               </span>
               {plan ? (
                 <span className="hg-dm-status-pill hg-pill-neutral">
@@ -573,36 +545,20 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
           </div>
 
           <NvrFullscreenStage controls={fs} paused={paused} showInlinePlay={userPaused} onTogglePlayback={togglePlayback}>
-            {executionMode === 'live' ? (
-              <video
-                ref={videoRef}
-                className="hg-nvr-video"
-                muted
-                playsInline
-                onPlaying={(event) => {
-                  if (wantsPlayback.current) setPaused(false);
-                  else event.currentTarget.pause();
-                }}
-                onPause={(event) => { if (event.currentTarget.paused) setPaused(true); }}
-                onEmptied={() => setPaused(true)}
-                onError={() => setPaused(true)}
-                data-testid="nvr-live-video"
-              />
-            ) : (
-              <div className="hg-nvr-demo-canvas" data-testid="nvr-live-demo-stage">
-                {!fs.fullscreen && (
-                  <>
-                    <HyperGlassIcon name="camera-video" size={44} />
-                    <strong>{activeCamera.name} · 演示沙箱画面（非真实视频流）</strong>
-                    <span>
-                      {formatStreamProbeSummary(
-                        plan?.effectiveQuality === 'sub' ? activeCamera.probed?.sub : activeCamera.probed?.main,
-                      )}
-                    </span>
-                  </>
-                )}
-              </div>
-            )}
+            <video
+              ref={videoRef}
+              className="hg-nvr-video"
+              muted
+              playsInline
+              onPlaying={(event) => {
+                if (wantsPlayback.current) setPaused(false);
+                else event.currentTarget.pause();
+              }}
+              onPause={(event) => { if (event.currentTarget.paused) setPaused(true); }}
+              onEmptied={() => setPaused(true)}
+              onError={() => setPaused(true)}
+              data-testid="nvr-live-video"
+            />
           </NvrFullscreenStage>
 
           {statusDetail && playerStatus !== 'playing' && playerStatus !== 'idle' ? (

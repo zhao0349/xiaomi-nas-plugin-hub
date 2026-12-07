@@ -27,80 +27,8 @@ export function isStandaloneWorkbenchPluginId(
   return Boolean(id && (STANDALONE_WORKBENCH_PLUGIN_IDS as readonly string[]).includes(id));
 }
 
-export type WorkbenchExecutionMode = 'live' | 'demo';
-
-export function isExplicitDemoSearch(search?: string): boolean {
-  const rawSearch = (search ?? '').trim();
-  if (!rawSearch) {
-    return false;
-  }
-  const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch : `?${rawSearch}`);
-  const demoFlag = params.get('demo')?.trim().toLowerCase();
-  const modeFlag = (params.get('mode') ?? params.get('workbench_mode') ?? '').trim().toLowerCase();
-  return demoFlag === '1' || demoFlag === 'true' || modeFlag === 'demo';
-}
-
-export function resolveInitialWorkbenchExecutionMode(options: {
-  isHubPreview?: boolean;
-  search?: string;
-}): WorkbenchExecutionMode {
-  if (options.isHubPreview || isExplicitDemoSearch(options.search)) {
-    return 'demo';
-  }
-  return 'live';
-}
-
-export type PluginOpenRouteDecision =
-  | { target: 'plugin_workbench'; pluginId: StandaloneWorkbenchPluginId; executionMode: WorkbenchExecutionMode }
-  | { target: 'host_bridge' }
-  | { target: 'toast_fallback' }
-  | { target: 'noop' };
-
-export function resolvePluginOpenRoute(options: {
-  pluginId: string;
-  entryUrl?: string | null;
-  isPreview: boolean;
-  hasHostBridge: boolean;
-  search?: string;
-}): PluginOpenRouteDecision {
-  const explicitDemo = isExplicitDemoSearch(options.search);
-  const hasEntryUrl = Boolean(options.entryUrl && options.entryUrl.trim());
-
-  if (isStandaloneWorkbenchPluginId(options.pluginId)) {
-    if (!options.isPreview && !explicitDemo && options.hasHostBridge && hasEntryUrl) {
-      return { target: 'host_bridge' };
-    }
-    return {
-      target: 'plugin_workbench',
-      pluginId: options.pluginId,
-      executionMode: options.isPreview || explicitDemo ? 'demo' : 'live',
-    };
-  }
-
-  if (!hasEntryUrl) {
-    return { target: 'noop' };
-  }
-  if (options.hasHostBridge) {
-    return { target: 'host_bridge' };
-  }
-  return { target: 'toast_fallback' };
-}
-
-export function formatWorkbenchMutationFeedback(
-  mode: WorkbenchExecutionMode,
-  actionLabel: string,
-  demoSuccessDetail: string,
-): { allowedInFrontend: boolean; message: string } {
-  if (mode === 'live') {
-    return {
-      allowedInFrontend: false,
-      message: `无法执行「${actionLabel}」：NAS 后端服务当前不可达或尚未就绪，请稍后重试。`,
-    };
-  }
-  return {
-    allowedInFrontend: true,
-    message: `[演示模拟] ${demoSuccessDetail}（仅前端交互沙箱演示，未修改真实 NAS 或云端数据）`,
-  };
+export function formatBackendUnavailableMessage(actionLabel: string): string {
+  return `无法执行「${actionLabel}」：NAS 后端服务当前不可达或尚未就绪，请稍后重试。`;
 }
 
 // ============================================================================
@@ -335,43 +263,6 @@ export const WEBDAV_SCHEDULE_OPTIONS: readonly AdaptivePickerOption<WebdavSchedu
 
 export const EMPTY_NAS_DIRECTORIES: readonly string[] = [] as const;
 
-export const DEFAULT_NAS_DIRECTORIES: readonly string[] = [
-  '/nas/pool0/u10001/data',
-  '/nas/pool0/u10001/data/Photos',
-  '/nas/pool0/u10001/data/Photos/2026',
-  '/nas/pool0/u10001/data/FamilyVideo',
-  '/nas/pool0/u10001/data/Documents',
-  '/nas/pool0/u10001/data/WorkArchive',
-  '/nas/pool0/u10001/data/MediaLibrary',
-] as const;
-
-export const SEED_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
-  {
-    id: 'conn-home',
-    name: '家庭备份盘',
-    url: 'https://dav.home.example.com/dav',
-    username: 'xiaomi-family',
-    hasPassword: true,
-    directories: ['/Backup/Photos', '/Backup/FamilyVideo', '/Backup/SystemSnapshots'],
-  },
-  {
-    id: 'conn-work',
-    name: '工作盘',
-    url: 'https://dav.work.example.com/dav',
-    username: 'studio-archive',
-    hasPassword: true,
-    directories: ['/Projects/2026', '/Projects/DesignAssets', '/Archive/Releases'],
-  },
-  {
-    id: 'conn-offsite',
-    name: '异地灾备节点',
-    url: 'https://vault.offsite.example.net/webdav',
-    username: 'nas-replicator',
-    hasPassword: true,
-    directories: ['/ColdVault/Daily', '/ColdVault/Monthly'],
-  },
-] as const;
-
 export interface WebdavTaskFormState {
   name: string;
   direction: WebdavDirection;
@@ -390,15 +281,15 @@ export interface WebdavRouteSummary {
 }
 
 export function createInitialWebdavTaskForm(
-  connections: readonly WebdavConnection[] = SEED_WEBDAV_CONNECTIONS,
+  connections: readonly WebdavConnection[] = [],
 ): WebdavTaskFormState {
   const firstConn = connections[0];
   return {
-    name: '家庭相册夜间同步',
+    name: '',
     direction: 'upload',
     connectionId: firstConn ? firstConn.id : '',
-    nasPath: firstConn ? '/nas/pool0/u10001/data/Photos' : '',
-    remotePath: firstConn?.directories[0] ?? '',
+    nasPath: '',
+    remotePath: '',
     remotePlaceholder: firstConn ? `请选择${firstConn.name}中的目录` : '请选择远程目录',
     schedule: '6h',
   };
@@ -1357,10 +1248,9 @@ export interface DockerContainersEmptyStatePresentation {
 }
 
 export function resolveDockerContainersEmptyState(
-  executionMode: WorkbenchExecutionMode,
   liveSnapshotLoaded: boolean,
 ): DockerContainersEmptyStatePresentation {
-  if (executionMode === 'demo' || liveSnapshotLoaded) {
+  if (liveSnapshotLoaded) {
     return {
       state: 'verified_empty',
       testId: 'docker-live-verified-empty-containers',
@@ -2038,102 +1928,19 @@ export interface CloudSyncState {
 
 export function createInitialCloudSyncState(
   providerId: CloudSyncProviderId,
-  executionMode: WorkbenchExecutionMode = 'demo',
 ): CloudSyncState {
-  if (executionMode === 'live') {
-    return {
-      providerId,
-      phase: 'unconfigured',
-      savedAppId: '',
-      appIdInput: '',
-      isVerifyingAppId: false,
-      appIdVerifyError: null,
-      qrExpired: false,
-      qrCodeToken: '',
-      activeAccount: null,
-      knownAccounts: {},
-      tasksByAccountId: {},
-      exceptionType: null,
-      logoutModalOpen: false,
-      logoutWipeLocalData: false,
-      logoutBusy: false,
-      logoutFailure: null,
-    };
-  }
-  const is115 = providerId === '115sync';
-  const defaultAccountId = is115 ? '115-acct-main' : 'ali-acct-main';
-  const secondaryAccountId = is115 ? '115-acct-studio' : 'ali-acct-studio';
-  const providerLabel = is115 ? '115' : '阿里云盘';
-
-  const mainAccount: CloudSyncAccountProfile = {
-    accountId: defaultAccountId,
-    accountName: is115 ? '极客家庭主账号 (138****6620)' : '小米家庭云盘 (186****0921)',
-    quotaUsedText: is115 ? '3.82 TB' : '1.46 TB',
-    quotaTotalText: is115 ? '15.00 TB' : '8.00 TB',
-    completedPaths: [
-      { side: 'NAS', path: '/nas/pool0/u10001/data/Photos' },
-      { side: 'CLOUD', path: '/Backup/MiNAS_Photos' },
-      { side: 'NAS', path: '/nas/pool0/u10001/data/FamilyVideo' },
-      { side: 'CLOUD', path: '/Backup/MiNAS_Video' },
-    ],
-  };
-
-  const secondaryAccount: CloudSyncAccountProfile = {
-    accountId: secondaryAccountId,
-    accountName: is115 ? '工作室冷备号 (159****3310)' : '工作室素材盘 (139****7742)',
-    quotaUsedText: '420 GB',
-    quotaTotalText: '5.00 TB',
-    completedPaths: [
-      { side: 'NAS', path: '/nas/pool0/u10001/data/WorkArchive' },
-      { side: 'CLOUD', path: '/StudioBackup/Archive' },
-    ],
-  };
-
   return {
     providerId,
-    phase: 'connected',
-    savedAppId: is115 ? '115-open-884210' : 'aliyun-open-992031',
-    appIdInput: is115 ? '115-open-884210' : 'aliyun-open-992031',
+    phase: 'unconfigured',
+    savedAppId: '',
+    appIdInput: '',
     isVerifyingAppId: false,
     appIdVerifyError: null,
     qrExpired: false,
-    qrCodeToken: `${providerId}-qr-session-2026`,
-    activeAccount: mainAccount,
-    knownAccounts: {
-      [defaultAccountId]: mainAccount,
-      [secondaryAccountId]: secondaryAccount,
-    },
-    tasksByAccountId: {
-      [defaultAccountId]: [
-        {
-          id: `${providerId}-task-1`,
-          accountId: defaultAccountId,
-          name: `${providerLabel}相册增量备份`,
-          direction: 'upload',
-          nasPath: '/nas/pool0/u10001/data/Photos',
-          cloudPath: '/Backup/MiNAS_Photos',
-          schedule: '6h',
-          percent: 100,
-          serverConfirmedCompleted: true,
-          status: 'completed',
-          lastRunText: '12 分钟前完成 · 校验通过',
-        },
-        {
-          id: `${providerId}-task-2`,
-          accountId: defaultAccountId,
-          name: `${providerLabel}家庭视频归档`,
-          direction: 'upload',
-          nasPath: '/nas/pool0/u10001/data/FamilyVideo',
-          cloudPath: '/Backup/MiNAS_Video',
-          schedule: '24h',
-          percent: 100,
-          serverConfirmedCompleted: false,
-          status: 'confirming',
-          lastRunText: '分块上传已完成 · 等待远端合并确认',
-        },
-      ],
-      [secondaryAccountId]: [],
-    },
+    qrCodeToken: '',
+    activeAccount: null,
+    knownAccounts: {},
+    tasksByAccountId: {},
     exceptionType: null,
     logoutModalOpen: false,
     logoutWipeLocalData: false,
@@ -2443,8 +2250,8 @@ export interface CloudLogoutRecoveryExecutionResult {
     | 'reconciled_still_connected'
     | 'reconciled_logged_out'
     | 'reconciliation_unavailable'
-    | 'cleanup_completed_demo'
-    | 'logout_completed_demo'
+    | 'cleanup_completed'
+    | 'logout_completed'
     | 'blocked_backend_unconfirmed';
 }
 
@@ -2458,21 +2265,16 @@ export function executeCloudLogoutRecoveryAction(
   state: CloudSyncState,
   actionType: CloudLogoutRecoveryActionType,
   options: {
-    executionMode: WorkbenchExecutionMode;
     reconciliationStatus?: CloudLogoutReconciliationStatus;
     serverConfirmedLoggedOut?: boolean;
-  },
+  } = {},
 ): CloudLogoutRecoveryExecutionResult {
   const providerMeta = CLOUD_SYNC_PROVIDERS[state.providerId];
 
   if (actionType === 'refresh_status') {
     const effectiveStatus: CloudLogoutReconciliationStatus =
       options.reconciliationStatus ??
-      (options.serverConfirmedLoggedOut === true
-        ? 'confirmed_logged_out'
-        : options.executionMode === 'demo'
-          ? 'confirmed_connected'
-          : 'unavailable');
+      (options.serverConfirmedLoggedOut === true ? 'confirmed_logged_out' : 'unavailable');
 
     if (effectiveStatus === 'confirmed_logged_out') {
       return {
@@ -2502,16 +2304,13 @@ export function executeCloudLogoutRecoveryAction(
         logoutBusy: false,
         logoutFailure: null,
       },
-      notice:
-        options.executionMode === 'demo'
-          ? `[演示模拟] 已刷新${providerMeta.providerName}账号状态：确认上次超时请求未生效，账号仍保持已连接，原同步任务与断点完整保留。`
-          : `已向服务端完成状态对账：确认${providerMeta.providerName}账号仍保持已连接，本地任务与断点完整保留。`,
+      notice: `已向服务端完成状态对账：确认${providerMeta.providerName}账号仍保持已连接，本地任务与断点完整保留。`,
       outcome: 'reconciled_still_connected',
     };
   }
 
   if (actionType === 'continue_cleanup') {
-    if (options.executionMode === 'live' && options.serverConfirmedLoggedOut !== true) {
+    if (options.serverConfirmedLoggedOut !== true) {
       return {
         state: {
           ...state,
@@ -2528,13 +2327,13 @@ export function executeCloudLogoutRecoveryAction(
         ...state,
         logoutWipeLocalData: true,
       }),
-      notice: `[演示模拟] 已继续清理此账号的残留缓存与未完成分片，并退出${providerMeta.providerName}账号（非真实设备状态）。`,
-      outcome: 'cleanup_completed_demo',
+      notice: `已清理此账号的残留缓存与未完成分片，并完成${providerMeta.providerName}账号退出。`,
+      outcome: 'cleanup_completed',
     };
   }
 
   // actionType === 'retry_logout' (from pause_failed)
-  if (options.executionMode === 'live' && options.serverConfirmedLoggedOut !== true) {
+  if (options.serverConfirmedLoggedOut !== true) {
     return {
       state: {
         ...state,
@@ -2551,8 +2350,8 @@ export function executeCloudLogoutRecoveryAction(
       ...state,
       logoutWipeLocalData: false,
     }),
-    notice: `[演示模拟] 已重试暂停同步任务并保存断点进度，${providerMeta.providerName}账号已退出（非真实设备状态）。`,
-    outcome: 'logout_completed_demo',
+    notice: `已暂停同步任务并保存断点进度，${providerMeta.providerName}账号已完成退出。`,
+    outcome: 'logout_completed',
   };
 }
 
@@ -2582,80 +2381,45 @@ export function isTopTransientModalLayer(
   return stack.length > 0 && stack[stack.length - 1] === layerId;
 }
 
-export interface CreateSubfolderAttemptResult {
-  allowed: boolean;
+export interface CreateSubfolderValidationResult {
+  valid: boolean;
   nextPath: string | null;
-  nextDirectories: string[];
-  selectedPath: string;
-  message: string | null;
+  error: string | null;
 }
 
-export function resolveCreateSubfolderAttempt(options: {
-  executionMode: WorkbenchExecutionMode;
-  currentPath: string;
-  customSubfolder: string;
-  availableDirs: readonly string[];
-}): CreateSubfolderAttemptResult {
-  const rawSubfolder = options.customSubfolder;
-  if (!rawSubfolder || !rawSubfolder.trim()) {
-    return {
-      allowed: false,
-      nextPath: null,
-      nextDirectories: [...options.availableDirs],
-      selectedPath: options.currentPath,
-      message: null,
-    };
+export function validateCreateSubfolderInput(
+  currentPath: string,
+  customSubfolder: string,
+): CreateSubfolderValidationResult {
+  if (!customSubfolder || !customSubfolder.trim()) {
+    return { valid: false, nextPath: null, error: null };
   }
-  if (!options.currentPath || !options.currentPath.trim()) {
+  if (!currentPath || !currentPath.trim()) {
     return {
-      allowed: false,
+      valid: false,
       nextPath: null,
-      nextDirectories: [...options.availableDirs],
-      selectedPath: options.currentPath,
-      message: '请先选择父级目录后再新建子目录',
+      error: '请先选择父级目录后再新建子目录',
     };
   }
   if (
-    rawSubfolder.includes('/') ||
-    rawSubfolder.includes('\\') ||
-    rawSubfolder === '.' ||
-    rawSubfolder === '..' ||
-    rawSubfolder.length > 120 ||
-    /[\x00-\x1f\x7f]/.test(rawSubfolder)
+    customSubfolder.includes('/') ||
+    customSubfolder.includes('\\') ||
+    customSubfolder === '.' ||
+    customSubfolder === '..' ||
+    customSubfolder.length > 120 ||
+    /[\x00-\x1f\x7f]/.test(customSubfolder)
   ) {
     return {
-      allowed: false,
+      valid: false,
       nextPath: null,
-      nextDirectories: [...options.availableDirs],
-      selectedPath: options.currentPath,
-      message: '子目录名称格式非法（禁止路径分隔符、.. 或控制字符）',
+      error: '子目录名称格式非法（禁止路径分隔符、.. 或控制字符）',
     };
   }
-  const base = options.currentPath.replace(/\/+$/, '') || '';
-  const nextPath = `${base}/${rawSubfolder}`;
-  const feedback = formatWorkbenchMutationFeedback(
-    options.executionMode,
-    `新建子目录「${nextPath}」`,
-    `已在沙箱目录列表中创建子目录：${nextPath}`,
-  );
-  if (!feedback.allowedInFrontend) {
-    return {
-      allowed: false,
-      nextPath,
-      nextDirectories: [...options.availableDirs],
-      selectedPath: options.currentPath,
-      message: feedback.message,
-    };
-  }
-  const nextDirectories = options.availableDirs.includes(nextPath)
-    ? [...options.availableDirs]
-    : [...options.availableDirs, nextPath];
+  const base = currentPath.replace(/\/+$/, '') || '';
   return {
-    allowed: true,
-    nextPath,
-    nextDirectories,
-    selectedPath: nextPath,
-    message: feedback.message,
+    valid: true,
+    nextPath: `${base}/${customSubfolder}`,
+    error: null,
   };
 }
 

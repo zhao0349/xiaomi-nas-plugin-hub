@@ -8,5 +8,5 @@ mountStandaloneWorkbench(
     icon: 'docker-box',
     port: 9302,
   },
-  (executionMode) => <DockerWorkbench key={`dockerctl-${executionMode}`} executionMode={executionMode} />,
+  () => <DockerWorkbench />,
 );

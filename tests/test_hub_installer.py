@@ -809,7 +809,7 @@ class HubInstallerTest(unittest.TestCase):
                 engine_container_checker=lambda pid: (pid == "qbittorrent", "The managed qBittorrent container exists"),
             )
             password = "installer-test-password"
-            srv = HubWebServer(("127.0.0.1", 0), installer=installer, dev=False, trusted_proxy=False)
+            srv = HubWebServer(("127.0.0.1", 0), installer=installer, trusted_proxy=False)
             srv.lan_auth.reset_password(password)
             start_test_server(srv)
             try:

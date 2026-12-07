@@ -4,18 +4,13 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
-  DEFAULT_NAS_DIRECTORIES,
   EMPTY_NAS_DIRECTORIES,
   mergeDirectoryOptions,
-  type WorkbenchExecutionMode,
 } from '../lib/pluginWorkbenches';
 import { NvrMediaSessionManager } from '../lib/nvrSession';
 import {
-  createDemoNvrState,
   formatStreamProbeSummary,
-  type NvrCameraDraft,
   type NvrCameraItem,
-  type NvrCameraProbed,
   type NvrEngineState,
   type NvrStatePayload,
   type NvrStorageState,
@@ -35,12 +30,6 @@ import { NvrPlaybackView } from './nvr/NvrPlaybackView';
 import { NvrRecordingsView } from './nvr/NvrRecordingsView';
 import { MissingCleanupNotice, useMissingCleanup } from './nvr/NvrMissingCleanup';
 import { NvrStorageEngineView } from './nvr/NvrStorageEngineView';
-
-export interface NvrWorkbenchProps {
-  executionMode?: WorkbenchExecutionMode;
-}
-
-const DEMO_STORAGE_KEY = 'nvr.demo.storage-config';
 
 const EMPTY_LIVE_STATE: NvrStatePayload = {
   engine: {
@@ -81,51 +70,19 @@ const EMPTY_LIVE_STATE: NvrStatePayload = {
   },
 };
 
-export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'live' }) => {
-  const runtimeCtx = useMemo(
-    () => (executionMode === 'live' ? resolveWorkbenchRuntimeContext('nvr') : null),
-    [executionMode],
-  );
+export const NvrWorkbench: React.FC = () => {
+  const runtimeCtx = useMemo(() => resolveWorkbenchRuntimeContext('nvr'), []);
 
   const sessionMgrRef = useRef<NvrMediaSessionManager | null>(null);
   if (!sessionMgrRef.current) {
     sessionMgrRef.current = new NvrMediaSessionManager();
   }
 
-  const [liveState, setLiveState] = useState<NvrStatePayload>(EMPTY_LIVE_STATE);
-  const [demoState, setDemoState] = useState<NvrStatePayload>(() => {
-    const initial = createDemoNvrState();
-    if (executionMode === 'demo') {
-      try {
-        const saved = localStorage.getItem(DEMO_STORAGE_KEY);
-        if (saved) {
-          initial.storage = { ...initial.storage, ...JSON.parse(saved) };
-          initial.deviceTimeZone = initial.storage.deviceTimeZone;
-        }
-      } catch { /* Use the demo defaults if browser storage is unavailable. */ }
-    }
-    return initial;
-  });
-  const state = useMemo(() => {
-    if (executionMode !== 'demo') return liveState;
-    const time = new Intl.DateTimeFormat('en-GB', { timeZone: demoState.deviceTimeZone || undefined,
-      weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
-    const parts = Object.fromEntries(time.map(part => [part.type, part.value]));
-    const today = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(parts.weekday) + 1;
-    const clock = parts.hour + ':' + parts.minute;
-    return { ...demoState, cameras: demoState.cameras.map(camera => {
-      const rules = camera.recordingRules;
-      const active = demoState.engine.status === 'running' && camera.enabled && camera.online && camera.recordingEnabled &&
-        (!rules?.length || rules.some(rule => rule.weekdays.includes(today) && rule.start <= clock && clock < rule.end));
-      const motion = camera.recordingMode === 'motion';
-      return { ...camera, recording: active && !motion, motionListening: active && motion };
-    }) };
-  }, [executionMode, demoState, liveState]);
-
-  const [loadingState, setLoadingState] = useState<boolean>(executionMode === 'live');
+  const [state, setState] = useState<NvrStatePayload>(EMPTY_LIVE_STATE);
+  const [loadingState, setLoadingState] = useState<boolean>(true);
   const [stateError, setStateError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<NvrWorkbenchTab>('live');
-  const missingCleanup = useMissingCleanup(runtimeCtx, executionMode === 'demo');
+  const missingCleanup = useMissingCleanup(runtimeCtx);
   const refreshCleanup = missingCleanup.refresh;
 
   // Camera CRUD modals & actions
@@ -140,24 +97,22 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
     () => state.storage.recordingDir || '',
   );
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
-  const [directories, setDirectories] = useState<string[]>(() =>
-    executionMode === 'demo' ? [...DEFAULT_NAS_DIRECTORIES] : [...EMPTY_NAS_DIRECTORIES],
-  );
+  const [directories, setDirectories] = useState<string[]>(() => [...EMPTY_NAS_DIRECTORIES]);
   const [loadingDirs, setLoadingDirs] = useState<boolean>(false);
   const [dirError, setDirError] = useState<string | null>(null);
 
   const stateRequestRef = useRef<{ ctx: WorkbenchRuntimeContext; request: AbortController; promise: Promise<void> } | null>(null);
   const applyStateMutation = (mutate: (previous: NvrStatePayload) => NvrStatePayload) => {
-    if (executionMode === 'live') stateRequestRef.current?.request.abort();
-    (executionMode === 'demo' ? setDemoState : setLiveState)(mutate);
+    stateRequestRef.current?.request.abort();
+    setState(mutate);
   };
   const updateCamera = (updated: NvrCameraItem) => {
     applyStateMutation(prev => ({ ...prev, cameras: prev.cameras.map(item => item.id === updated.id ? updated : item) }));
   };
   const fetchState = useCallback(async () => {
-    if (executionMode !== 'live' || !runtimeCtx) {
+    if (!runtimeCtx) {
       setLoadingState(false);
-      if (executionMode === 'live') setStateError('未获取到 NVR 工作台上下文，请重新打开插件');
+      setStateError('未获取到 NVR 工作台上下文，请重新打开插件');
       return;
     }
     const pending = stateRequestRef.current;
@@ -175,13 +130,13 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
         return;
       }
       setStateError(null);
-      setLiveState(res.data);
+      setState(res.data);
     })().finally(() => {
       if (stateRequestRef.current?.request === request) stateRequestRef.current = null;
     });
     stateRequestRef.current = { ctx: runtimeCtx, request, promise };
     return promise;
-  }, [executionMode, runtimeCtx]);
+  }, [runtimeCtx]);
 
   useEffect(() => {
     let cancelled = false;
@@ -208,21 +163,18 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
 
   const ensureMediaSession = useCallback(
     async (force = false): Promise<boolean> => {
-      if (executionMode === 'demo') {
-        return true;
-      }
       if (!runtimeCtx || !sessionMgrRef.current) {
         return false;
       }
       const res = await sessionMgrRef.current.ensureSession(runtimeCtx, force);
       return res.ok;
     },
-    [executionMode, runtimeCtx],
+    [runtimeCtx],
   );
 
   // Periodic background renewal while media session is active
   useEffect(() => {
-    if (executionMode !== 'live' || !runtimeCtx) {
+    if (!runtimeCtx) {
       return undefined;
     }
     const renew = () => {
@@ -241,10 +193,10 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
       window.removeEventListener('pageshow', renew);
       document.removeEventListener('visibilitychange', renew);
     };
-  }, [executionMode, runtimeCtx]);
+  }, [runtimeCtx]);
 
   const handleBrowseDirectories = async (parentPath?: string) => {
-    if (executionMode !== 'live' || !runtimeCtx) {
+    if (!runtimeCtx) {
       return;
     }
     setLoadingDirs(true);
@@ -271,11 +223,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
     parentPath: string,
     name: string,
   ): Promise<FolderCreateSubfolderResponse> => {
-    if (executionMode === 'demo') {
-      const created = `${parentPath.replace(/\/+$/, '')}/${name.trim()}`;
-      setDirectories((prev) => mergeDirectoryOptions(prev, [created]));
-      return { ok: true, path: created };
-    }
     if (!runtimeCtx) {
       return { ok: false, error: '未获取到 NVR 服务上下文' };
     }
@@ -298,22 +245,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
     patch: { recordingEnabled?: boolean; audioEnabled?: boolean },
   ) => {
     setCameraNotice(null);
-    if (executionMode === 'demo') {
-      setDemoState((prev) => ({
-        ...prev,
-        cameras: prev.cameras.map((item) =>
-          item.id === cam.id
-            ? {
-                ...item,
-                ...patch,
-                recording: prev.engine.status === 'running' && item.online && item.enabled &&
-                  (patch.recordingEnabled ?? item.recordingEnabled),
-              }
-            : item,
-        ),
-      }));
-      return;
-    }
     if (!runtimeCtx) return;
     setCameraBusyId(cam.id);
     try {
@@ -335,10 +266,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
 
   const handleReprobeCamera = async (cam: NvrCameraItem) => {
     setCameraNotice(null);
-    if (executionMode === 'demo') {
-      setCameraNotice({ tone: 'ok', text: `演示沙箱：已刷新 ${cam.name} 码流探测信息` });
-      return;
-    }
     if (!runtimeCtx) return;
     setCameraBusyId(cam.id);
     try {
@@ -364,14 +291,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
     if (!cam) return;
     setDeletingCamera(null);
     setCameraNotice(null);
-    if (executionMode === 'demo') {
-      setDemoState((prev) => ({
-        ...prev,
-        cameras: prev.cameras.filter((c) => c.id !== cam.id),
-      }));
-      setCameraNotice({ tone: 'ok', text: `演示沙箱：已移除摄像机「${cam.name}」` });
-      return;
-    }
     if (!runtimeCtx) return;
     setCameraBusyId(cam.id);
     try {
@@ -395,74 +314,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
     }
   };
 
-  const handleDemoCameraSave = (
-    draft: NvrCameraDraft,
-    editing: NvrCameraItem | null,
-    probed: NvrCameraProbed | null,
-  ) => {
-    setDemoState((prev) => {
-      if (editing) {
-        return {
-          ...prev,
-          cameras: prev.cameras.map((item) =>
-            item.id === editing.id
-              ? {
-                  ...item,
-                  name: draft.name.trim(),
-                  enabled: draft.enabled,
-                  recordingEnabled: draft.recordingEnabled,
-                  audioEnabled: draft.audioEnabled,
-                  recording: prev.engine.status === 'running' && item.online && draft.enabled && draft.recordingEnabled,
-                  probed: probed ?? item.probed,
-                }
-              : item,
-          ),
-        };
-      }
-      const nextCam: NvrCameraItem = {
-        id: `cam-demo-${Date.now()}`,
-        name: draft.name.trim(),
-        enabled: draft.enabled,
-        recordingEnabled: draft.recordingEnabled,
-        audioEnabled: draft.audioEnabled,
-        online: draft.enabled && prev.engine.status === 'running',
-        recording: draft.enabled && draft.recordingEnabled && prev.engine.status === 'running',
-        mainUrlMasked: draft.mainUrl.trim() || 'rtsp://192.168.31.188:554/***',
-        subUrlMasked: draft.subUrl.trim(),
-        hasMainCredentials: Boolean(draft.mainUsername.trim()),
-        hasSubCredentials: Boolean(draft.subUsername.trim()),
-        probed: probed ?? {
-          probedAt: null,
-          main: {
-            available: false,
-            videoCodec: null,
-            width: null,
-            height: null,
-            fps: null,
-            audioCodec: null,
-            audioSampleRate: null,
-            audioChannels: null,
-            error: null,
-          },
-          sub: {
-            available: false,
-            videoCodec: null,
-            width: null,
-            height: null,
-            fps: null,
-            audioCodec: null,
-            audioSampleRate: null,
-            audioChannels: null,
-            error: null,
-          },
-          error: null,
-        },
-      };
-      return { ...prev, cameras: [...prev.cameras, nextCam] };
-    });
-  };
-
-  const needsStorageGuide = executionMode === 'live' && !state.storage.recordingDir;
+  const needsStorageGuide = !state.storage.recordingDir;
   const needsCameraGuide = state.cameras.length === 0;
 
   return (
@@ -484,18 +336,16 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           ]}
         />
         <div className="hg-wb-actions">
-          {executionMode === 'live' ? (
-            <button
-              type="button"
-              className="hg-btn hg-btn-sm"
-              onClick={() => void Promise.all([fetchState(), refreshCleanup()])}
-              disabled={loadingState}
-              data-testid="nvr-refresh-state-btn"
-            >
-              <HyperGlassIcon name="refresh" size={14} className={loadingState ? 'hg-spin' : ''} />
-              <span>{loadingState ? '刷新中…' : '刷新状态'}</span>
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm"
+            onClick={() => void Promise.all([fetchState(), refreshCleanup()])}
+            disabled={loadingState}
+            data-testid="nvr-refresh-state-btn"
+          >
+            <HyperGlassIcon name="refresh" size={14} className={loadingState ? 'hg-spin' : ''} />
+            <span>{loadingState ? '刷新中…' : '刷新状态'}</span>
+          </button>
           <button
             id="nvr-top-add-camera-btn"
             type="button"
@@ -577,7 +427,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           </div>
         ) : (
           <NvrLiveView
-            executionMode={executionMode}
             cameras={state.cameras}
             engineStatus={state.engine.status}
             hasFfmpeg={state.capabilities.hasFfmpeg}
@@ -595,7 +444,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           engineStatus={state.engine.status}
           onOpenStorage={() => setActiveTab('storage')}
           onOpenRecordings={() => setActiveTab('recordings')}
-          executionMode={executionMode}
           cameras={state.cameras}
           capabilities={state.capabilities}
           runtimeCtx={runtimeCtx}
@@ -606,7 +454,7 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
 
       {/* Cameras Management Tab */}
       {activeTab === 'recordings' && (
-        <NvrRecordingsView executionMode={executionMode} cameras={state.cameras} missingCleanup={missingCleanup}
+        <NvrRecordingsView cameras={state.cameras} missingCleanup={missingCleanup}
           capabilities={state.capabilities} runtimeCtx={runtimeCtx} ensureMediaSession={ensureMediaSession}
           deviceTimeZone={state.deviceTimeZone} />
       )}
@@ -693,10 +541,10 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
                           <HyperGlassIcon name={cam.audioEnabled ? 'volume-on' : 'volume-off'} size={14} />
                           <span>{cam.audioEnabled ? '音频已开启' : '音频已关闭'}</span>
                         </button>
-                        <NvrRecordingRules camera={cam} demo={executionMode === 'demo'} ctx={runtimeCtx} onUpdated={updateCamera} />
+                        <NvrRecordingRules camera={cam} ctx={runtimeCtx} onUpdated={updateCamera} />
                       </div>
 
-                      <NvrRecordingModePicker camera={cam} ctx={runtimeCtx} demo={executionMode === 'demo'} disabled={busy} onUpdated={updateCamera} />
+                      <NvrRecordingModePicker camera={cam} ctx={runtimeCtx} disabled={busy} onUpdated={updateCamera} />
                       <div className="hg-nvr-controls-group nvr-camera-management-controls">
                         <button
                           type="button"
@@ -739,7 +587,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
       {activeTab === 'storage' ? (
         <NvrStorageEngineView
           state={state}
-          executionMode={executionMode}
           runtimeCtx={runtimeCtx}
           selectedRecordingDir={selectedRecordingDir}
           onSelectFolderClick={() => {
@@ -747,10 +594,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
             void handleBrowseDirectories();
           }}
           onStorageSaved={(nextStorage: NvrStorageState) => {
-            if (executionMode === 'demo') {
-              const { recordingDir, retentionDays, diskThresholdPercent, segmentSeconds, deviceTimeZone } = nextStorage;
-              localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify({ recordingDir, retentionDays, diskThresholdPercent, segmentSeconds, deviceTimeZone }));
-            }
             setSelectedRecordingDir(nextStorage.recordingDir);
             applyStateMutation((prev) => ({
               ...prev,
@@ -762,7 +605,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           onEngineUpdated={(nextEngine: NvrEngineState) => {
             applyStateMutation((prev) => ({ ...prev, engine: nextEngine }));
           }}
-          onDemoUpdateState={setDemoState}
         />
       ) : null}
 
@@ -770,7 +612,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
       <NvrCameraModal
         isOpen={cameraModalOpen}
         editingCamera={editingCamera}
-        executionMode={executionMode}
         runtimeCtx={runtimeCtx}
         triggerElementId="nvr-top-add-camera-btn"
         onClose={() => setCameraModalOpen(false)}
@@ -786,7 +627,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           });
           setCameraNotice({ tone: 'ok', text: `已保存摄像机「${savedCam.name}」` });
         }}
-        onDemoSave={handleDemoCameraSave}
       />
 
       {/* Confirm Delete Camera Modal */}
@@ -827,7 +667,6 @@ export const NvrWorkbench: React.FC<NvrWorkbenchProps> = ({ executionMode = 'liv
           initialPath={selectedRecordingDir || state.storage.poolRoot}
           rootPath={state.storage.poolRoot || undefined}
           triggerElementId="nvr-browse-storage-dir-btn"
-          executionMode={executionMode}
           loadingDirectories={loadingDirs}
           loadError={dirError}
           onBrowseDirectory={(dir) => handleBrowseDirectories(dir)}

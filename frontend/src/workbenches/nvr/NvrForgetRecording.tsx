@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import type { NvrTimelineSegment } from '../../lib/nvrState';
 
-export function ForgetRecording({ segment, ctx, demo, onDeleted }: {
-  segment: NvrTimelineSegment; ctx: WorkbenchRuntimeContext | null; demo: boolean; onDeleted: () => void;
+export function ForgetRecording({ segment, ctx, onDeleted }: {
+  segment: NvrTimelineSegment; ctx: WorkbenchRuntimeContext | null; onDeleted: () => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -22,9 +22,9 @@ export function ForgetRecording({ segment, ctx, demo, onDeleted }: {
         if (!abort.signal.aborted) setConfirmationId(r.data.confirmationId);
       } catch (e) { if (!abort.signal.aborted) setError(e instanceof Error ? e.message : '获取删除确认失败'); }
     };
-    if (demo) setConfirmationId('demo'); else void request();
+    void request();
     return () => abort.abort();
-  }, [ctx, demo, open, segment.cameraId, segment.id]);
+  }, [ctx, open, segment.cameraId, segment.id]);
   useEffect(() => {
     const container = host.current;
     if (!open || sending || !container) return;
@@ -37,11 +37,9 @@ export function ForgetRecording({ segment, ctx, demo, onDeleted }: {
     if (!confirmationId || sending) return;
     setSending(true);
     try {
-      if (!demo) {
-        if (!ctx) throw new Error('录像服务不可用');
-        const r = await workbenchApiPost<{ deleted: boolean }>(ctx, '/api/recordings/delete-confirm', { confirmationId });
-        if (!r.ok || !r.data?.deleted) throw new Error(r.error || '删除记录失败');
-      }
+      if (!ctx) throw new Error('录像服务不可用');
+      const r = await workbenchApiPost<{ deleted: boolean }>(ctx, '/api/recordings/delete-confirm', { confirmationId });
+      if (!r.ok || !r.data?.deleted) throw new Error(r.error || '删除记录失败');
       onDeleted();
     } catch (e) {
       setConfirmationId(''); setError(e instanceof Error ? e.message : '删除记录失败');

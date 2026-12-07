@@ -75,7 +75,6 @@ ALLOWED_BRIDGE_QUERY_KEYS: frozenset[str] = frozenset({
     'category',
     'q',
     'workbench',
-    'demo',
     'mode',
     'tab',
     'seq',

@@ -1,0 +1,86 @@
+name: Demo Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'frontend/**'
+      - 'demo/**'
+      - 'assets/icons/**'
+      - 'hub/web/icon.png'
+      - 'adapters/qbittorrent/licenses/qbittorrent-tray.svg'
+      - 'adapters/motrix/assets/motrix.png'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.nvmrc'
+      - '.github/workflows/deploy-demo-pages.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'frontend/**'
+      - 'demo/**'
+      - 'assets/icons/**'
+      - 'hub/web/icon.png'
+      - 'adapters/qbittorrent/licenses/qbittorrent-tray.svg'
+      - 'adapters/motrix/assets/motrix.png'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.nvmrc'
+      - '.github/workflows/deploy-demo-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  verify-demo:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node and npm cache
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck and build interactive demo
+        run: npm run typecheck:demo && npm run build:demo
+
+      - name: Run demo runtime and artifact checks
+        run: npm run test:demo
+
+      - name: Configure GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: demo/dist/site
+
+  deploy-pages:
+    if: github.event_name != 'pull_request'
+    needs: verify-demo
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

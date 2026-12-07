@@ -19,7 +19,6 @@ import {
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
-  DEFAULT_NAS_DIRECTORIES,
   DOWNLOAD_FILTER_OPTIONS,
   DOWNLOAD_TASK_POLL_INTERVAL_MS,
   EMPTY_NAS_DIRECTORIES,
@@ -27,13 +26,12 @@ import {
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
-  formatWorkbenchMutationFeedback,
+  formatBackendUnavailableMessage,
   hasActiveDownloadTasks,
   inferDownloadTaskName,
   normalizeDownloadEngineStatusPayload,
   resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
-  type WorkbenchExecutionMode,
 } from '../lib/pluginWorkbenches';
 import {
   resolveWorkbenchRuntimeContext,
@@ -74,221 +72,25 @@ interface LiveDownloadActionPayload {
 
 export interface DownloadWorkbenchProps {
   providerId: 'qbittorrent' | 'motrix';
-  executionMode?: WorkbenchExecutionMode;
 }
-
-const SEED_QBITTORRENT_TASKS: DownloadTaskItem[] = [
-  {
-    id: 'qb-task-1',
-    name: 'Ubuntu-24.04.2-live-server-arm64.iso',
-    sourceUri:
-      'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.2-live-server-arm64.iso&tr=https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce',
-    sizeText: '2.64 GiB',
-    downloadedBytes: 2610131927,
-    totalBytes: 2834678415,
-    downloadedSizeText: '2.43 GiB',
-    downloadSpeedText: '38.4 MiB/s',
-    uploadSpeedText: '4.2 MiB/s',
-    etaText: '剩余 12 秒',
-    percent: 92,
-    serverConfirmedCompleted: false,
-    status: 'transferring',
-    category: 'downloading',
-    savePath: '/nas/pool0/u10001/data/MediaLibrary',
-    peersText: '种子 64 · 用户 18',
-  },
-  {
-    id: 'qb-task-2',
-    name: 'Xiaomi-NAS-4K-HDR-Demo-Reel-2026.mkv',
-    sourceUri:
-      'magnet:?xt=urn:btih:4c1d9e02aa7182f53a440d2109b8d47c9987a01b&dn=Xiaomi-NAS-4K-HDR-Demo-Reel-2026.mkv',
-    sizeText: '18.50 GiB',
-    downloadedSizeText: '18.50 GiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '1.8 MiB/s',
-    etaText: '正在校验分片哈希',
-    percent: 100,
-    serverConfirmedCompleted: false,
-    status: 'confirming',
-    category: 'downloading',
-    savePath: '/nas/pool0/u10001/data/FamilyVideo',
-    peersText: '种子 42 · 用户 9',
-  },
-  {
-    id: 'qb-task-3',
-    name: 'OpenWrt-24.10-SDK-aarch64_cortex-a53.tar.zst',
-    sourceUri:
-      'magnet:?xt=urn:btih:91c22f10bb7e54308c9d7a2f1e08446c88a1c309&dn=OpenWrt-24.10-SDK-aarch64_cortex-a53.tar.zst',
-    sizeText: '842 MiB',
-    downloadedSizeText: '842 MiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '6.1 MiB/s',
-    etaText: '分享率 2.40',
-    percent: 100,
-    serverConfirmedCompleted: true,
-    status: 'completed',
-    category: 'completed',
-    engineStatus: 'uploading',
-    savePath: '/nas/pool0/u10001/data/WorkArchive',
-    peersText: '种子 19 · 用户 5',
-  },
-  {
-    id: 'qb-task-4',
-    name: 'Blender-4.4-Studio-Assets-Bundle.zip',
-    sourceUri:
-      'https://mirrors.xiaomi.example.com/assets/blender/Blender-4.4-Studio-Assets-Bundle.zip.torrent',
-    sizeText: '6.10 GiB',
-    downloadedSizeText: '2.81 GiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '0 B/s',
-    etaText: '已手动暂停',
-    percent: 46,
-    serverConfirmedCompleted: false,
-    status: 'paused',
-    category: 'stopped',
-    savePath: '/nas/pool0/u10001/data/Documents',
-    peersText: '种子 0 · 用户 0',
-  },
-  {
-    id: 'qb-task-5',
-    name: 'ArchLinux-2026.11.01-aarch64-rootfs.tar.gz',
-    sourceUri:
-      'https://mirrors.xiaomi.example.com/archlinux/ArchLinux-2026.11.01-aarch64-rootfs.tar.gz.torrent',
-    sizeText: '780 MiB',
-    downloadedSizeText: '132 MiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '0 B/s',
-    etaText: '文件缺失',
-    errorMessage: '文件缺失',
-    percent: 17,
-    serverConfirmedCompleted: false,
-    status: 'error',
-    category: 'stopped',
-    engineStatus: 'missingfiles',
-    savePath: '/nas/pool0/u10001/data/Documents',
-    peersText: '',
-  },
-];
-
-const SEED_MOTRIX_TASKS: DownloadTaskItem[] = [
-  {
-    id: 'mx-task-1',
-    name: 'Debian-13-Trixie-arm64-netinst.iso',
-    sourceUri:
-      'https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/Debian-13-Trixie-arm64-netinst.iso',
-    sizeText: '648 MiB',
-    downloadedSizeText: '622 MiB',
-    downloadSpeedText: '52.0 MiB/s',
-    uploadSpeedText: '0 B/s',
-    etaText: '剩余 4 秒 (16 线程 RPC)',
-    percent: 96,
-    serverConfirmedCompleted: false,
-    status: 'transferring',
-    category: 'downloading',
-    savePath: '/nas/pool0/u10001/data/WorkArchive',
-    peersText: 'HTTP/2 多连接并发 · 16 通道',
-  },
-  {
-    id: 'mx-task-2',
-    name: 'MiHome-Local-Firmware-Archive-2026Q1.tar.gz',
-    sourceUri:
-      'https://mirrors.xiaomi.example.com/firmware/MiHome-Local-Firmware-Archive-2026Q1.tar.gz',
-    sizeText: '4.12 GiB',
-    downloadedSizeText: '4.12 GiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '0 B/s',
-    etaText: '正在合并 Aria2 分片文件',
-    percent: 100,
-    serverConfirmedCompleted: false,
-    status: 'confirming',
-    category: 'downloading',
-    savePath: '/nas/pool0/u10001/data/Documents',
-    peersText: 'Aria2 RPC · 校验阶段',
-  },
-  {
-    id: 'mx-task-3',
-    name: 'DaVinci-Resolve-Studio-Sample-LUTs.7z',
-    sourceUri:
-      'https://mirrors.xiaomi.example.com/media/DaVinci-Resolve-Studio-Sample-LUTs.7z',
-    sizeText: '1.28 GiB',
-    downloadedSizeText: '1.28 GiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '0 B/s',
-    etaText: '已完成落盘校验',
-    percent: 100,
-    serverConfirmedCompleted: true,
-    status: 'completed',
-    category: 'completed',
-    savePath: '/nas/pool0/u10001/data/MediaLibrary',
-    peersText: 'SHA-256 一致',
-  },
-  {
-    id: 'mx-task-4',
-    name: 'Lossless-Classical-Symphony-Collection.flac.tar',
-    sourceUri:
-      'https://mirrors.xiaomi.example.com/audio/Lossless-Classical-Symphony-Collection.flac.tar',
-    sizeText: '9.40 GiB',
-    downloadedSizeText: '2.91 GiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '0 B/s',
-    etaText: '队列已停止',
-    percent: 31,
-    serverConfirmedCompleted: false,
-    status: 'paused',
-    category: 'stopped',
-    savePath: '/nas/pool0/u10001/data/MediaLibrary',
-    peersText: '保留断点会话',
-  },
-  {
-    id: 'mx-task-5',
-    name: 'Fedora-42-Server-aarch64-dvd.iso',
-    sourceUri: 'https://mirrors.xiaomi.example.com/fedora/Fedora-42-Server-aarch64-dvd.iso',
-    sizeText: '2.40 GiB',
-    downloadedSizeText: '590 MiB',
-    downloadSpeedText: '0 B/s',
-    uploadSpeedText: '0 B/s',
-    etaText: '下载引擎异常',
-    errorMessage: '下载引擎异常',
-    percent: 24,
-    serverConfirmedCompleted: false,
-    status: 'error',
-    category: 'stopped',
-    engineStatus: 'error',
-    savePath: '/nas/pool0/u10001/data/Documents',
-    peersText: '',
-  },
-];
 
 export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   providerId,
-  executionMode = 'live',
 }) => {
   const isQb = providerId === 'qbittorrent';
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
-  const [tasks, setTasks] = useState<DownloadTaskItem[]>(() =>
-    executionMode === 'demo' ? (isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS) : [],
-  );
+  const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
-  const [magnetOrUrl, setMagnetOrUrl] = useState<string>(() =>
-    executionMode === 'demo'
-      ? isQb
-        ? 'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Xiaomi-NAS-Linux-Image.iso'
-        : 'https://mirrors.xiaomi.example.com/images/Xiaomi-NAS-SDK-2026.tar.zst'
-      : '',
-  );
-  const [savePath, setSavePath] = useState<string>(() =>
-    executionMode === 'demo' ? '/nas/pool0/u10001/data/MediaLibrary' : '',
-  );
+  const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
+  const [savePath, setSavePath] = useState<string>('');
   const [notice, setNotice] = useState<string | null>(null);
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
   const [poolReady, setPoolReady] = useState<boolean>(false);
-  const [nasDirectories, setNasDirectories] = useState<readonly string[]>(() =>
-    executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES,
-  );
+  const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
@@ -317,9 +119,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
-    if (executionMode !== 'live') {
-      return false;
-    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       return false;
@@ -397,28 +196,22 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setLoadingStatus(false);
       }
     }
-  }, [executionMode, isQb, providerId]);
+  }, [isQb, providerId]);
 
   useEffect(() => {
     setFilter('all');
-    setTasks(executionMode === 'demo' ? (isQb ? SEED_QBITTORRENT_TASKS : SEED_MOTRIX_TASKS) : []);
+    setTasks([]);
     setDownloadLimitMib(isQb ? 80 : 120);
     setUploadLimitMib(isQb ? 20 : 30);
     setNewTaskModalOpen(false);
     setNewTaskError(null);
     setFolderModalOpen(false);
-    setMagnetOrUrl(
-      executionMode === 'demo'
-        ? isQb
-          ? 'magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Xiaomi-NAS-Linux-Image.iso'
-          : 'https://mirrors.xiaomi.example.com/images/Xiaomi-NAS-SDK-2026.tar.zst'
-        : '',
-    );
-    setSavePath(executionMode === 'demo' ? '/nas/pool0/u10001/data/MediaLibrary' : '');
+    setMagnetOrUrl('');
+    setSavePath('');
     setNotice(null);
     setLiveLoaded(false);
     setPoolReady(false);
-    setNasDirectories(executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES);
+    setNasDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
     setEngineSnapshot(null);
     setEngineImageInput(
@@ -434,11 +227,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setDismissedOpIds([]);
     sessionOpIdsRef.current.clear();
     prevActiveOpsRef.current.clear();
-    if (executionMode === 'live') {
-      void fetchLiveStatus();
-    }
+    void fetchLiveStatus();
     return () => statusRequestRef.current?.abort();
-  }, [executionMode, fetchLiveStatus, isQb]);
+  }, [fetchLiveStatus, isQb]);
 
   const handleCloseNewTaskModal = () => {
     if (folderModalOpen) {
@@ -472,11 +263,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     prevActiveOpsRef.current = nextMap;
   }, [operations]);
 
-  const hasActiveOperations =
-    executionMode === 'live' && operations.some((op) => isOperationActive(op));
+  const hasActiveOperations = operations.some((op) => isOperationActive(op));
 
   useEffect(() => {
-    if (!hasActiveOperations || executionMode !== 'live' || typeof window === 'undefined') {
+    if (!hasActiveOperations || typeof window === 'undefined') {
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
@@ -556,9 +346,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [executionMode, fetchLiveStatus, hasActiveOperations, isQb, providerId]);
+  }, [fetchLiveStatus, hasActiveOperations, isQb, providerId]);
 
-  const hasActiveTasks = executionMode === 'live' && hasActiveDownloadTasks(tasks);
+  const hasActiveTasks = hasActiveDownloadTasks(tasks);
 
   // Lightweight background polling while live tasks are actively transferring/confirming/queued
   useEffect(() => {
@@ -688,19 +478,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const handleDeployManagedEngine = async () => {
     const actionLabel = `部署受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器`;
-    if (executionMode === 'demo') {
-      setNotice(
-        formatWorkbenchMutationFeedback(
-          'demo',
-          actionLabel,
-          '演示模式下不拉取真实容器；真实设备将校验 /data >= 768 MiB 可用空间，按最小权限配置启动回环绑定容器。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      setNotice(formatBackendUnavailableMessage(actionLabel));
       return;
     }
     beginMutation();
@@ -750,13 +530,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const handleManagedEngineAction = async (action: 'start' | 'stop') => {
     const actionLabel = `${action === 'start' ? '启动' : '停止'}受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
-    if (executionMode === 'demo') {
-      setNotice(formatWorkbenchMutationFeedback('demo', actionLabel, '演示模式预览。').message);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      setNotice(formatBackendUnavailableMessage(actionLabel));
       return;
     }
     beginMutation();
@@ -785,19 +561,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const handleUninstallManagedEngine = async () => {
     const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
-    if (executionMode === 'demo') {
-      setNotice(
-        formatWorkbenchMutationFeedback(
-          'demo',
-          actionLabel,
-          '真实设备仅移除带所有权标签的受管容器，完整保留已下载文件与配置目录。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      setNotice(formatBackendUnavailableMessage(actionLabel));
       return;
     }
     beginMutation();
@@ -831,21 +597,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
     const targetEnabled = natModalAction === 'enable';
     const actionLabel = targetEnabled ? '开启宿主机 docker0 出网 NAT' : '撤销宿主机 docker0 出网 NAT';
-    if (executionMode === 'demo') {
-      handleCloseNatModal();
-      setNotice(
-        formatWorkbenchMutationFeedback(
-          'demo',
-          actionLabel,
-          '演示模式下不会修改宿主机 iptables；真实设备仅操作单条 POSTROUTING MASQUERADE 规则且绝不改动 FORWARD 链。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       handleCloseNatModal();
-      setNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      setNotice(formatBackendUnavailableMessage(actionLabel));
       return;
     }
     beginMutation();
@@ -871,9 +626,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   };
 
   const handleBrowseNasDirectory = async (dirPath: string) => {
-    if (executionMode !== 'live') {
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       return;
@@ -897,9 +649,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     parentPath: string,
     name: string,
   ): Promise<FolderCreateSubfolderResponse> => {
-    if (executionMode !== 'live') {
-      return { ok: false, error: '当前非真实环境模式。' };
-    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       return { ok: false, error: '缺少真实下载后端会话上下文。' };
@@ -926,81 +675,53 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const visibleTasks = filterDownloadTasks(tasks, filter);
 
   const handleStepDownloadLimit = async (delta: number) => {
-    if (executionMode === 'live') {
-      if (!liveLoaded) {
-        setNotice('尚未读取到真实下载引擎限速状态，请先刷新状态。');
-        return;
-      }
-      const ctx = resolveWorkbenchRuntimeContext(providerId);
-      if (!ctx) {
-        setNotice('缺少下载后端会话上下文，无法保存全局下载限速。');
-        return;
-      }
-      const nextVal = stepSpeedLimitValue(downloadLimitMib, delta, 5, 500);
-      beginMutation();
-      const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/limits', {
-        downloadLimitMib: nextVal,
-      });
-      setMutationBusy(false);
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? '调整全局下载限速失败。');
-        return;
-      }
-      const confirmed = res.data.speedLimits?.downloadLimitMib ?? nextVal;
-      setDownloadLimitMib(confirmed);
-      setNotice(`已将全局下载限速调整为 ${confirmed} MiB/s`);
+    if (!liveLoaded) {
+      setNotice('尚未读取到真实下载引擎限速状态，请先刷新状态。');
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice('缺少下载后端会话上下文，无法保存全局下载限速。');
       return;
     }
     const nextVal = stepSpeedLimitValue(downloadLimitMib, delta, 5, 500);
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `调整全局下载限速至 ${nextVal} MiB/s`,
-      `已将全局下载限速调整为 ${nextVal} MiB/s`,
-    );
-    setNotice(feedback.message);
-    if (!feedback.allowedInFrontend) {
+    beginMutation();
+    const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/limits', {
+      downloadLimitMib: nextVal,
+    });
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? '调整全局下载限速失败。');
       return;
     }
-    setDownloadLimitMib(nextVal);
+    const confirmed = res.data.speedLimits?.downloadLimitMib ?? nextVal;
+    setDownloadLimitMib(confirmed);
+    setNotice(`已将全局下载限速调整为 ${confirmed} MiB/s`);
   };
 
   const handleStepUploadLimit = async (delta: number) => {
-    if (executionMode === 'live') {
-      if (!liveLoaded) {
-        setNotice('尚未读取到真实下载引擎限速状态，请先刷新状态。');
-        return;
-      }
-      const ctx = resolveWorkbenchRuntimeContext(providerId);
-      if (!ctx) {
-        setNotice('缺少下载后端会话上下文，无法保存全局上传限速。');
-        return;
-      }
-      const nextVal = stepSpeedLimitValue(uploadLimitMib, delta, 1, 200);
-      beginMutation();
-      const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/limits', {
-        uploadLimitMib: nextVal,
-      });
-      setMutationBusy(false);
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? '调整全局上传限速失败。');
-        return;
-      }
-      const confirmed = res.data.speedLimits?.uploadLimitMib ?? nextVal;
-      setUploadLimitMib(confirmed);
-      setNotice(`已将全局上传限速调整为 ${confirmed} MiB/s`);
+    if (!liveLoaded) {
+      setNotice('尚未读取到真实下载引擎限速状态，请先刷新状态。');
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice('缺少下载后端会话上下文，无法保存全局上传限速。');
       return;
     }
     const nextVal = stepSpeedLimitValue(uploadLimitMib, delta, 1, 200);
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `调整全局上传限速至 ${nextVal} MiB/s`,
-      `已将全局上传限速调整为 ${nextVal} MiB/s`,
-    );
-    setNotice(feedback.message);
-    if (!feedback.allowedInFrontend) {
+    beginMutation();
+    const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/limits', {
+      uploadLimitMib: nextVal,
+    });
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? '调整全局上传限速失败。');
       return;
     }
-    setUploadLimitMib(nextVal);
+    const confirmed = res.data.speedLimits?.uploadLimitMib ?? nextVal;
+    setUploadLimitMib(confirmed);
+    setNotice(`已将全局上传限速调整为 ${confirmed} MiB/s`);
   };
 
   const handleTogglePauseResume = async (taskId: string) => {
@@ -1011,65 +732,27 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     const { primaryToggleAction, primaryToggleLabel } = resolveDownloadTaskCardModel(target, providerId);
     if (!primaryToggleAction) return;
     const actionText = `${primaryToggleLabel}任务`;
-    if (executionMode === 'live') {
-      const ctx = resolveWorkbenchRuntimeContext(providerId);
-      if (!ctx) {
-        setNotice('缺少下载后端会话上下文，无法操作下载任务。');
-        return;
-      }
-      beginMutation();
-      const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks/action', {
-        taskId,
-        action: primaryToggleAction,
-        deleteWithFiles: false,
-      });
-      setMutationBusy(false);
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? `${actionText}失败。`);
-        return;
-      }
-      const updated = res.data.task;
-      if (updated) {
-        setTasks((prev) => prev.map((item) => (item.id === taskId ? updated : item)));
-      }
-      setNotice(`已${actionText}「${target.name}」`);
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice('缺少下载后端会话上下文，无法操作下载任务。');
       return;
     }
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `${actionText}「${target.name}」`,
-      `已${actionText}「${target.name}」`,
-    );
-    if (!feedback.allowedInFrontend) {
-      setNotice(feedback.message);
+    beginMutation();
+    const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks/action', {
+      taskId,
+      action: primaryToggleAction,
+      deleteWithFiles: false,
+    });
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? `${actionText}失败。`);
       return;
     }
-    setTasks((prev) =>
-      prev.map((item) => {
-        if (item.id !== taskId) {
-          return item;
-        }
-        if (primaryToggleAction === 'resume') {
-          return {
-            ...item,
-            category: 'downloading',
-            status: 'transferring',
-            errorMessage: '',
-            downloadSpeedText: '24.6 MiB/s',
-            etaText: '已恢复传输',
-          };
-        }
-        return {
-          ...item,
-          category: 'stopped',
-          status: 'paused',
-          downloadSpeedText: '0 B/s',
-          uploadSpeedText: '0 B/s',
-          etaText: '已手动暂停',
-        };
-      }),
-    );
-    setNotice(feedback.message);
+    const updated = res.data.task;
+    if (updated) {
+      setTasks((prev) => prev.map((item) => (item.id === taskId ? updated : item)));
+    }
+    setNotice(`已${actionText}「${target.name}」`);
   };
 
   const handleDeleteTask = async (taskId: string) => {
@@ -1077,58 +760,24 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     if (!target) {
       return;
     }
-    if (executionMode === 'live') {
-      const ctx = resolveWorkbenchRuntimeContext(providerId);
-      if (!ctx) {
-        setNotice('缺少下载后端会话上下文，无法删除下载任务。');
-        return;
-      }
-      beginMutation();
-      const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks/action', {
-        taskId,
-        action: 'delete',
-        deleteWithFiles: false,
-      });
-      setMutationBusy(false);
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? '删除下载任务失败。');
-        return;
-      }
-      setTasks((prev) => prev.filter((item) => item.id !== taskId));
-      setNotice(`已从下载队列移除「${target.name}」（保留已下载文件）。`);
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice('缺少下载后端会话上下文，无法删除下载任务。');
+      return;
+    }
+    beginMutation();
+    const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks/action', {
+      taskId,
+      action: 'delete',
+      deleteWithFiles: false,
+    });
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? '删除下载任务失败。');
       return;
     }
     setTasks((prev) => prev.filter((item) => item.id !== taskId));
-    setNotice(`已移除任务「${target.name}」`);
-  };
-
-  const handleConfirmVerify = (taskId: string) => {
-    const target = tasks.find((t) => t.id === taskId);
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `确认任务「${target?.name ?? taskId}」服务端落盘校验`,
-      '已模拟服务端分片落盘校验完成，任务状态已更新为已完成。',
-    );
-    if (!feedback.allowedInFrontend) {
-      setNotice(feedback.message);
-      return;
-    }
-    setTasks((prev) =>
-      prev.map((item) =>
-        item.id === taskId
-          ? {
-              ...item,
-              percent: 100,
-              serverConfirmedCompleted: true,
-              status: 'completed',
-              category: 'completed',
-              downloadSpeedText: '0 B/s',
-              etaText: '服务端校验已完成',
-            }
-          : item,
-      ),
-    );
-    setNotice(feedback.message);
+    setNotice(`已从下载队列移除「${target.name}」（保留已下载文件）。`);
   };
 
   const handleCopyTaskLink = async (
@@ -1178,65 +827,32 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     const safeName = inferDownloadTaskName(trimmed, tasks.length + 1);
-    if (executionMode === 'live') {
-      if (!savePath.trim()) {
-        setNewTaskError('请先选择 NAS 落盘保存目录。');
-        return;
-      }
-      const ctx = resolveWorkbenchRuntimeContext(providerId);
-      if (!ctx) {
-        setNewTaskError('缺少下载后端会话上下文，无法创建下载任务。');
-        return;
-      }
-      beginMutation();
-      const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks', {
-        sourceUri: trimmed,
-        savePath,
-      });
-      setMutationBusy(false);
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNewTaskError(res.error ?? '添加下载任务失败。');
-        return;
-      }
-      setNewTaskModalOpen(false);
-      setMagnetOrUrl('');
-      const created = res.data.task;
-      if (created) {
-        setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
-      }
-      setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
+    if (!savePath.trim()) {
+      setNewTaskError('请先选择 NAS 落盘保存目录。');
       return;
     }
-    const feedback = formatWorkbenchMutationFeedback(
-      executionMode,
-      `新建下载任务「${safeName}」`,
-      `已添加下载任务「${safeName}」至 ${savePath}`,
-    );
-    if (!feedback.allowedInFrontend) {
-      setNewTaskModalOpen(false);
-      setNotice(feedback.message);
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNewTaskError('缺少下载后端会话上下文，无法创建下载任务。');
       return;
     }
-
-    const created: DownloadTaskItem = {
-      id: `${providerId}-task-${Date.now()}`,
-      name: safeName,
+    beginMutation();
+    const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks', {
       sourceUri: trimmed,
-      sizeText: '1.92 GiB',
-      downloadedSizeText: '354 MiB',
-      downloadSpeedText: '31.5 MiB/s',
-      uploadSpeedText: isQb ? '2.4 MiB/s' : '0 B/s',
-      etaText: '剩余 48 秒',
-      percent: 18,
-      serverConfirmedCompleted: false,
-      status: 'transferring',
-      category: 'downloading',
       savePath,
-      peersText: isQb ? '种子 28 · 用户 11' : 'Aria2 RPC · 16 线程并发',
-    };
-    setTasks((prev) => [created, ...prev]);
+    });
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNewTaskError(res.error ?? '添加下载任务失败。');
+      return;
+    }
     setNewTaskModalOpen(false);
-    setNotice(feedback.message);
+    setMagnetOrUrl('');
+    const created = res.data.task;
+    if (created) {
+      setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+    }
+    setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
   };
 
   return (
@@ -1262,17 +878,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            {executionMode === 'live' ? (
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={loadingStatus || mutationBusy}
-                onClick={() => void fetchLiveStatus()}
-                data-testid="download-refresh-btn"
-              >
-                {loadingStatus ? '刷新中…' : '刷新状态'}
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={loadingStatus || mutationBusy}
+              onClick={() => void fetchLiveStatus()}
+              data-testid="download-refresh-btn"
+            >
+              {loadingStatus ? '刷新中…' : '刷新状态'}
+            </button>
             <button
               id="download-open-new-task-btn"
               type="button"
@@ -1289,7 +903,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
         </div>
 
-        {executionMode === 'live' && liveLoaded && !poolReady ? (
+        {liveLoaded && !poolReady ? (
           <div className="hg-modal-info-box" style={{ marginBottom: 12 }} data-testid="download-pool-warning">
             数据池 `/nas/pool0/&lt;owner&gt;/data` 当前未就绪，创建目录或下载落盘可能受限。
           </div>
@@ -1304,19 +918,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           <div className="hg-wb-toolbar">
             <div>
               <h4 className="hg-dm-panel-title">
-                {executionMode === 'demo'
-                  ? `受管下载引擎 · 演示预览（${isQb ? 'qBittorrent ARM64' : 'Motrix Server ARM64'}）`
-                  : !engineSnapshot
-                    ? '受管下载引擎 · 正在探测本地容器与网络环境'
-                    : engineSnapshot.managedEngine.status === 'external_conflict'
-                      ? `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
-                      : engineSnapshot.managedEngine.running
-                        ? `受管下载引擎 · 运行中（${engineSnapshot.managedEngine.loopbackBind}）`
-                        : engineSnapshot.managedEngine.exists
-                          ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
-                          : '受管下载引擎 · 尚未部署受管容器'}
+                {!engineSnapshot
+                  ? '受管下载引擎 · 正在探测本地容器与网络环境'
+                  : engineSnapshot.managedEngine.status === 'external_conflict'
+                    ? `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
+                    : engineSnapshot.managedEngine.running
+                      ? `受管下载引擎 · 运行中（${engineSnapshot.managedEngine.loopbackBind}）`
+                      : engineSnapshot.managedEngine.exists
+                        ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
+                        : '受管下载引擎 · 尚未部署受管容器'}
               </h4>
-              {executionMode === 'live' && engineSnapshot ? (
+              {engineSnapshot ? (
                 <div
                   className="hg-status-strip hg-tabular-nums"
                   style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
@@ -1346,8 +958,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 disabled={
                   Boolean(activeEngineOp) ||
                   mutationBusy ||
-                  (executionMode === 'live' &&
-                    engineSnapshot !== null &&
+                  (engineSnapshot !== null &&
                     !engineSnapshot.diskSpace.sufficient)
                 }
                 onClick={() => void handleDeployManagedEngine()}
@@ -1499,7 +1110,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 −
               </button>
               <span className="hg-stepper-val" data-testid="download-limit-value">
-                {executionMode === 'demo' || liveLoaded ? `${downloadLimitMib} MiB/s` : '未读取'}
+                {liveLoaded ? `${downloadLimitMib} MiB/s` : '未读取'}
               </span>
               <button
                 type="button"
@@ -1528,7 +1139,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 −
               </button>
               <span className="hg-stepper-val" data-testid="upload-limit-value">
-                {executionMode === 'demo' || liveLoaded ? `${uploadLimitMib} MiB/s` : '未读取'}
+                {liveLoaded ? `${uploadLimitMib} MiB/s` : '未读取'}
               </span>
               <button
                 type="button"
@@ -1548,7 +1159,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         <div className="hg-dm-docker-list" data-testid="download-task-list">
           {visibleTasks.length === 0 ? (
             <div className="hg-modal-info-box" data-testid="download-live-empty-state">
-              {executionMode === 'live' && !liveLoaded
+              {!liveLoaded
                 ? '尚未获取到下载引擎任务列表，请刷新重试。'
                 : '当前筛选条件下暂无下载任务。'}
             </div>
@@ -1629,16 +1240,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
                   <div className="hg-dl-task-side">
                     <div className="hg-dl-task-actions">
-                      {model.isIndeterminateConfirm && executionMode === 'demo' ? (
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm"
-                          onClick={() => handleConfirmVerify(task.id)}
-                          data-testid={`download-confirm-verify-${task.id}`}
-                        >
-                          模拟服务端确认
-                        </button>
-                      ) : null}
                       <button
                         type="button"
                         className="hg-btn hg-btn-sm"
@@ -1792,14 +1393,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           modalId="download-save-folder-modal"
           title="选择下载任务保存目录"
           storageLabel="小米 NAS 本地存储池"
-          directories={executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : nasDirectories}
+          directories={nasDirectories}
           initialPath={savePath}
           triggerElementId="download-choose-folder-btn"
-          executionMode={executionMode}
-          loadingDirectories={executionMode === 'live' ? loadingDirectories : false}
-          loadError={executionMode === 'live' ? dirLoadError : null}
-          onBrowseDirectory={executionMode === 'live' ? handleBrowseNasDirectory : undefined}
-          onCreateSubfolder={executionMode === 'live' ? handleCreateNasSubfolder : undefined}
+          loadingDirectories={loadingDirectories}
+          loadError={dirLoadError}
+          onBrowseDirectory={handleBrowseNasDirectory}
+          onCreateSubfolder={handleCreateNasSubfolder}
           onCancel={() => setFolderModalOpen(false)}
           onConfirm={(selected) => {
             setSavePath(selected);

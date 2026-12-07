@@ -29,12 +29,11 @@ interface Props {
   refresh: () => void;
   onAuthExpired: (message: string) => void;
   onClose: () => void;
-  isPreview: boolean;
   hostBusy: boolean;
 }
 
 export const CustomInstallDialog: React.FC<Props> = ({
-  hubUrl, buildHeaders, operations, observe, refresh, onAuthExpired, onClose, isPreview, hostBusy,
+  hubUrl, buildHeaders, operations, observe, refresh, onAuthExpired, onClose, hostBusy,
 }) => {
   const [preview, setPreview] = useState<PackagePreview | null>(null);
   const [pending, setPending] = useState<'upload' | 'install' | 'discard' | null>(null);
@@ -72,7 +71,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
     }
     return result;
   }, [hubUrl, buildHeaders, observe, onAuthExpired]);
-  const mode = useInstallDeveloperMode(request, isPreview);
+  const mode = useInstallDeveloperMode(request);
 
   const developerEnabled = mode.status?.state === 'ENABLED';
   const pickerTypes = /Android/i.test(navigator.userAgent) ? 'application/*' : developerEnabled ? '.mihub,.zip' : '.mihub';
@@ -185,15 +184,15 @@ export const CustomInstallDialog: React.FC<Props> = ({
             </div>
           ) : <>
             <section aria-label="开发者模式" className="hg-custom-install-section">
-              <DeveloperModeControl mode={mode} disabled={busy} isPreview={isPreview} />
+              <DeveloperModeControl mode={mode} disabled={busy} />
             </section>
             <section aria-labelledby="hg-manual-install-title" className="hg-custom-install-section">
               <h3 id="hg-manual-install-title">手动安装</h3>
               <p>选择 .mihub 插件包{developerEnabled ? '或相同包格式的 .zip 文件' : ''}，核对发布者签名和版本后确认安装。</p>
-              <label className="hg-btn hg-btn-primary hg-package-picker" aria-disabled={busy || isPreview}>
+              <label className="hg-btn hg-btn-primary hg-package-picker" aria-disabled={busy}>
                 {pending === 'upload' && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
                 {pending === 'upload' ? '正在校验' : '选择插件包'}
-                <input type="file" aria-label="选择插件包" disabled={busy || isPreview}
+                <input type="file" aria-label="选择插件包" disabled={busy}
                   accept={pickerTypes}
                   onChange={event => {
                     const file = event.currentTarget.files?.[0];
@@ -205,7 +204,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
               {error && <p className="hg-install-error" role="alert">{error}</p>}
             </section>
             <MarketSourcesPanel hubUrl={hubUrl} buildHeaders={buildHeaders}
-              onAuthExpired={onAuthExpired} refresh={refresh} isPreview={isPreview}
+              onAuthExpired={onAuthExpired} refresh={refresh}
               developerEnabled={developerEnabled} refreshMode={mode.refresh}
               confirmation={sourceConfirmation} setConfirmation={setSourceConfirmation}
               disabled={busy || mode.busy} action={sourceAction} setAction={setSourceAction} />
@@ -229,7 +228,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
           )}
           {preview && (
             <button type="button" className={`hg-btn ${unsignedOverwrite && !complete ? 'hg-btn-danger' : 'hg-btn-primary'}`}
-              disabled={busy || (!complete && !operationFailed && (isPreview || hostBusy))}
+              disabled={busy || (!complete && !operationFailed && hostBusy)}
               onClick={() => complete || operationFailed ? void close() : void install()}>
               {busy && <HyperGlassIcon name="spinner" className="hg-spin" size={15} />}
               {complete ? '完成' : operationFailed ? '关闭' : installing || pending === 'install' ? '正在安装'

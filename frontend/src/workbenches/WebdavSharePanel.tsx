@@ -4,7 +4,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
-import { DEFAULT_NAS_DIRECTORIES, type AdaptivePickerOption, type WorkbenchExecutionMode } from '../lib/pluginWorkbenches';
+import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
 
 type CertificateMode = 'selfSigned' | 'custom';
@@ -38,7 +38,7 @@ const certificateOptions: readonly AdaptivePickerOption<CertificateMode>[] = [
   { value: 'custom', label: '导入域名证书' },
 ];
 
-export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchExecutionMode }) {
+export function WebdavSharePanel() {
   const [share, setShare] = useState(emptyShare);
   const [directory, setDirectory] = useState('');
   const [username, setUsername] = useState('');
@@ -72,10 +72,6 @@ export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchEx
   }, []);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
-    if (executionMode === 'demo') {
-      apply({ ...emptyShare, sandboxRoot: '/nas/pool0/u10001/data' });
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
       setNotice('无法连接插件，请从 Hub 或小米智能存储中打开工作台。');
@@ -91,7 +87,7 @@ export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchEx
     } else {
       setNotice(res.error || '读取共享状态失败，请重试。');
     }
-  }, [executionMode, apply]);
+  }, [apply]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -104,10 +100,6 @@ export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchEx
     setBrowse(path);
     setChildren([]);
     setBrowseError('');
-    if (executionMode === 'demo') {
-      setChildren(DEFAULT_NAS_DIRECTORIES.filter(p => p !== path && p.slice(0, p.lastIndexOf('/')) === path));
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) return;
     setLoadingDirs(true);
@@ -124,10 +116,6 @@ export function WebdavSharePanel({ executionMode }: { executionMode: WorkbenchEx
   };
 
   const configure = async (enabled: boolean) => {
-    if (executionMode === 'demo') {
-      setNotice('请在已安装插件的工作台中保存设置并启用共享。');
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) return;
     setBusy(true);

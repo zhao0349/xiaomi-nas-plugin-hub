@@ -9,11 +9,5 @@ mountStandaloneWorkbench(
     iconFile: 'icon.png',
     port: 18123,
   },
-  (executionMode) => (
-    <DownloadWorkbench
-      key={`motrix-${executionMode}`}
-      providerId="motrix"
-      executionMode={executionMode}
-    />
-  ),
+  () => <DownloadWorkbench providerId="motrix" />,
 );

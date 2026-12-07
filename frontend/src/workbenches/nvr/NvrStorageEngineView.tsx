@@ -3,7 +3,6 @@ import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { ProgressBar } from '../../components/ProgressBar';
 import { mibeeNvrBinary } from '../../../../adapters/nvr/spec.json';
-import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import {
   formatDurationHms,
   formatStorageCapacity,
@@ -19,24 +18,20 @@ const upstreamSourceUrl = `${engineSource.repository.replace(/\.git$/, '')}/arch
 
 export interface NvrStorageEngineViewProps {
   state: NvrStatePayload;
-  executionMode: WorkbenchExecutionMode;
   runtimeCtx: WorkbenchRuntimeContext | null;
   selectedRecordingDir: string;
   onSelectFolderClick: () => void;
   onStorageSaved: (storage: NvrStorageState) => void;
   onEngineUpdated: (engine: NvrEngineState) => void;
-  onDemoUpdateState: (updater: (prev: NvrStatePayload) => NvrStatePayload) => void;
 }
 
 export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   state,
-  executionMode,
   runtimeCtx,
   selectedRecordingDir,
   onSelectFolderClick,
   onStorageSaved,
   onEngineUpdated,
-  onDemoUpdateState,
 }) => {
   const [retentionDays, setRetentionDays] = useState<string>(() =>
     String(state.storage.retentionDays || 30),
@@ -90,12 +85,6 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
     }
     if (!deviceTimeZone) { setFeedback({ tone: 'error', text: '请选择录像时区' }); return; }
     const config = { recordingDir: dir, retentionDays: ret, diskThresholdPercent: thr, segmentSeconds: seconds, deviceTimeZone };
-    if (executionMode === 'demo') {
-      try { onStorageSaved({ ...state.storage, ...config }); }
-      catch { setFeedback({ tone: 'error', text: '无法将演示设置保存到此浏览器' }); return; }
-      setFeedback({ tone: 'ok', text: '演示沙箱：存储策略已更新' });
-      return;
-    }
     if (!runtimeCtx) {
       setFeedback({ tone: 'error', text: '未获取到服务端上下文' });
       return;
@@ -121,26 +110,6 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   const handleEngineAction = async (action: 'start' | 'restart' | 'stop') => {
     setFeedback(null);
-    if (executionMode === 'demo') {
-      onDemoUpdateState((prev) => ({
-        ...prev,
-        cameras: prev.cameras.map((camera) => {
-          const online = action !== 'stop' && camera.enabled;
-          return { ...camera, online, recording: online && camera.recordingEnabled };
-        }),
-        engine: {
-          ...prev.engine,
-          status: action === 'stop' ? 'stopped' : 'running',
-          pid: action === 'stop' ? null : 24810,
-          activeCameraCount: action === 'stop' ? 0 : prev.cameras.filter((c) => c.enabled).length,
-        },
-      }));
-      setFeedback({
-        tone: 'ok',
-        text: `演示沙箱：引擎已${action === 'stop' ? '停止' : action === 'restart' ? '重启' : '启动'}`,
-      });
-      return;
-    }
     if (!runtimeCtx) {
       setFeedback({ tone: 'error', text: '未获取到服务端上下文' });
       return;
@@ -269,7 +238,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 <HyperGlassNumberInput id="nvr-segment-seconds" stepperLabel="原片时长" min={30} max={600} step={1} unit="秒"
                   value={segmentSeconds} onChange={setSegmentSeconds} />
               </div>
-              <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} demo={executionMode === 'demo'} ctx={runtimeCtx} />
+              <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} ctx={runtimeCtx} />
             </div>
             {poolTotal > 0 ? (
               <div>
@@ -366,7 +335,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             <a className="hg-btn hg-btn-sm" href={upstreamSourceUrl} target="_blank" rel="noopener noreferrer">
               下载引擎原版源码
             </a>
-            {runtimeCtx && executionMode === 'live' && (
+            {runtimeCtx && (
               <a className="hg-btn hg-btn-sm"
                 href={buildEndpointUrl(runtimeCtx.basePath, '/assets/mibee-source-and-licenses.zip', runtimeCtx.assetBase)}
                 download="mibee-source-and-licenses.zip">

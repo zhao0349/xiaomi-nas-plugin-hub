@@ -8,21 +8,8 @@ interface CleanupJob {
 interface CleanupNotice { id: string; removed: number; runs: number }
 type Result = { job: CleanupJob | null; notice: CleanupNotice | null };
 const base = '/api/recordings/missing-cleanup/';
-const demoKey = 'nvr.demo.missing-cleanup';
 
-function readDemo(): Result {
-  const saved = localStorage.getItem(demoKey);
-  const result: Result = saved ? JSON.parse(saved) : { job: null, notice: null };
-  const job = result.job;
-  if (job?.status === 'running' && Date.now() >= Number(job.id) + 2000) {
-    job.status = 'completed';
-    result.notice = { id: job.id, removed: (result.notice?.removed ?? 0) + job.removed, runs: (result.notice?.runs ?? 0) + 1 };
-    localStorage.setItem(demoKey, JSON.stringify(result));
-  }
-  return result;
-}
-
-export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null, demo: boolean) {
+export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
   const [job, setJob] = useState<CleanupJob | null>(null);
   const [notice, setNotice] = useState<CleanupNotice | null>(null);
   const [ready, setReady] = useState(false);
@@ -33,37 +20,27 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null, demo: boo
   const refresh = useCallback(async () => {
     if (pending.current) return;
     const request = ++version.current;
-    if (!demo && !ctx) return;
+    if (!ctx) return;
     try {
-      const r = demo ? { ok: true, data: readDemo(), error: '' } :
-        await workbenchApiGet<Result>(ctx!, base + 'status');
+      const r = await workbenchApiGet<Result>(ctx, base + 'status');
       if (request !== version.current) return;
       if (!r.ok || !r.data) throw new Error(r.error || '无法读取失效记录清理状态');
       setJob(r.data.job); setNotice(r.data.notice); setReady(true); setError('');
     } catch (e) {
       if (request === version.current) { setReady(false); setError(e instanceof Error ? e.message : '读取清理状态失败'); }
     }
-  }, [ctx, demo]);
+  }, [ctx]);
   useEffect(() => () => { version.current++; }, [refresh]);
 
   async function change(action: 'start' | 'dismiss', jobId?: string) {
-    if (pending.current || !ready || (action === 'start' && job?.status === 'running') || (!demo && !ctx)) return false;
+    if (pending.current || !ready || (action === 'start' && job?.status === 'running') || !ctx) return false;
     const request = ++version.current;
     pending.current = true; setBusy(true); setError('');
     try {
-      let next: Result;
-      if (demo) {
-        next = readDemo();
-        if (action === 'start') next.job = { id: String(Date.now()), status: 'running', scanned: 0, removed: 0 };
-        else if (next.notice?.id === jobId) next.notice = null;
-        else if (next.job?.status === 'failed' && next.job.id === jobId) next.job = null;
-        localStorage.setItem(demoKey, JSON.stringify(next));
-      } else {
-        const body = action === 'start' ? { confirmed: true } : { jobId };
-        const r = await workbenchApiPost<Result>(ctx!, base + action, body);
-        if (!r.ok || !r.data) throw new Error(r.error || '失效记录清理请求失败');
-        next = r.data;
-      }
+      const body = action === 'start' ? { confirmed: true } : { jobId };
+      const r = await workbenchApiPost<Result>(ctx, base + action, body);
+      if (!r.ok || !r.data) throw new Error(r.error || '失效记录清理请求失败');
+      const next = r.data;
       if (request !== version.current) return false;
       setJob(next.job); setNotice(next.notice);
       return true;

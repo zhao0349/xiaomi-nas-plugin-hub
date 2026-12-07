@@ -7,8 +7,8 @@ import {
   parseDirectoryBreadcrumbs,
 } from '../lib/folderBrowserState';
 import {
-  resolveCreateSubfolderAttempt,
-  type WorkbenchExecutionMode,
+  formatBackendUnavailableMessage,
+  validateCreateSubfolderInput,
 } from '../lib/pluginWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
@@ -29,7 +29,6 @@ export interface FolderBrowserModalProps {
   rootPath?: string;
   triggerElementId?: string;
   isTopModal?: boolean;
-  executionMode?: WorkbenchExecutionMode;
   loadingDirectories?: boolean;
   loadError?: string | null;
   onBrowseDirectory?: (dirPath: string) => Promise<void> | void;
@@ -47,7 +46,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   rootPath,
   triggerElementId,
   isTopModal = true,
-  executionMode = 'demo',
   loadingDirectories = false,
   loadError = null,
   onBrowseDirectory,
@@ -94,7 +92,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   useEffect(() => {
     if (
       initialBrowseTriggeredRef.current ||
-      executionMode !== 'live' ||
       !onBrowseDirectory ||
       !currentDir
     ) {
@@ -102,7 +99,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     }
     initialBrowseTriggeredRef.current = true;
     void onBrowseDirectory(currentDir);
-  }, [currentDir, executionMode, onBrowseDirectory]);
+  }, [currentDir, onBrowseDirectory]);
 
   const resolvedRoot = useMemo(
     () => inferStorageRootPath(availableDirs, currentDir || initialPath, rootPath),
@@ -138,78 +135,46 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   };
 
   const handleAddSubfolder = async () => {
-    if (executionMode === 'live' && onCreateSubfolder) {
-      if (!customSubfolder || !customSubfolder.trim()) {
-        return;
-      }
-      if (!currentDir.trim()) {
-        setSubfolderNotice('请先选择父级目录后再新建子目录');
-        setSubfolderNoticeIsError(true);
-        return;
-      }
-      if (
-        customSubfolder.includes('/') ||
-        customSubfolder.includes('\\') ||
-        customSubfolder === '.' ||
-        customSubfolder === '..' ||
-        customSubfolder.length > 120 ||
-        /[\x00-\x1f\x7f]/.test(customSubfolder)
-      ) {
-        setSubfolderNotice('子目录名称格式非法（禁止路径分隔符、.. 或控制字符）');
-        setSubfolderNoticeIsError(true);
-        return;
-      }
-      setCreatingSubfolder(true);
-      setSubfolderNotice(null);
-      setSubfolderNoticeIsError(false);
-      try {
-        const res = await onCreateSubfolder(currentDir, customSubfolder);
-        if (!res.ok || !res.path) {
-          setSubfolderNotice(res.error || '新建子目录失败');
-          setSubfolderNoticeIsError(true);
-          return;
-        }
-        const nextList =
-          Array.isArray(res.directories) && res.directories.length > 0
-            ? res.directories.includes(res.path)
-              ? res.directories
-              : [...res.directories, res.path]
-            : availableDirs.includes(res.path)
-              ? availableDirs
-              : [...availableDirs, res.path];
-        setAvailableDirs(nextList);
-        setCurrentDir(res.path);
-        setCustomSubfolder('');
-        setSubfolderNotice(`已创建子目录：${res.path}`);
-        setSubfolderNoticeIsError(false);
-      } catch (err) {
-        setSubfolderNotice(err instanceof Error && err.message ? err.message : '新建子目录请求失败');
-        setSubfolderNoticeIsError(true);
-      } finally {
-        setCreatingSubfolder(false);
-      }
+    const check = validateCreateSubfolderInput(currentDir, customSubfolder);
+    if (!check.valid || !check.nextPath) {
+      setSubfolderNotice(check.error);
+      setSubfolderNoticeIsError(Boolean(check.error));
       return;
     }
-
-    const attempt = resolveCreateSubfolderAttempt({
-      executionMode,
-      currentPath: currentDir,
-      customSubfolder,
-      availableDirs,
-    });
-    if (attempt.message) {
-      setSubfolderNotice(attempt.message);
-      setSubfolderNoticeIsError(!attempt.allowed);
-    } else {
-      setSubfolderNotice(null);
-      setSubfolderNoticeIsError(false);
-    }
-    if (!attempt.allowed) {
+    if (!onCreateSubfolder) {
+      setSubfolderNotice(formatBackendUnavailableMessage(`新建子目录「${check.nextPath}」`));
+      setSubfolderNoticeIsError(true);
       return;
     }
-    setAvailableDirs(attempt.nextDirectories);
-    setCurrentDir(attempt.selectedPath);
-    setCustomSubfolder('');
+    setCreatingSubfolder(true);
+    setSubfolderNotice(null);
+    setSubfolderNoticeIsError(false);
+    try {
+      const res = await onCreateSubfolder(currentDir, customSubfolder);
+      if (!res.ok || !res.path) {
+        setSubfolderNotice(res.error || '新建子目录失败');
+        setSubfolderNoticeIsError(true);
+        return;
+      }
+      const nextList =
+        Array.isArray(res.directories) && res.directories.length > 0
+          ? res.directories.includes(res.path)
+            ? res.directories
+            : [...res.directories, res.path]
+          : availableDirs.includes(res.path)
+            ? availableDirs
+            : [...availableDirs, res.path];
+      setAvailableDirs(nextList);
+      setCurrentDir(res.path);
+      setCustomSubfolder('');
+      setSubfolderNotice(`已创建子目录：${res.path}`);
+      setSubfolderNoticeIsError(false);
+    } catch (err) {
+      setSubfolderNotice(err instanceof Error && err.message ? err.message : '新建子目录请求失败');
+      setSubfolderNoticeIsError(true);
+    } finally {
+      setCreatingSubfolder(false);
+    }
   };
 
   return (
@@ -332,7 +297,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           </div>
         ) : immediateChildren.length === 0 ? (
           <div className="hg-modal-info-box" data-testid="folder-browser-empty-list">
-            {executionMode === 'live' && availableDirs.length === 0
+            {availableDirs.length === 0
               ? '尚未从服务端读取可用目录列表，请点击“刷新”重试。'
               : '当前目录下暂无子文件夹（可直接点击下方“选择当前目录”使用，或在下方新建子目录）。'}
           </div>
