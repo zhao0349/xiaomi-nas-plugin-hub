@@ -42,8 +42,8 @@ function RecordingOffNotice() {
   return <p className="hg-nvr-banner is-warn" role="status">该摄像机的录像开关已关闭。可以编辑规则，开启录像后生效。</p>;
 }
 
-export function NvrRecordingRules({ camera, demo, ctx, onUpdated }: {
-  camera: NvrCameraItem; demo: boolean; ctx: WorkbenchRuntimeContext | null; onUpdated: (camera: NvrCameraItem) => void;
+export function NvrRecordingRules({ camera, ctx, onUpdated }: {
+  camera: NvrCameraItem; ctx: WorkbenchRuntimeContext | null; onUpdated: (camera: NvrCameraItem) => void;
 }) {
   const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
   const [draft, setDraft] = useState<RuleDraft | null>(null);
@@ -67,20 +67,11 @@ export function NvrRecordingRules({ camera, demo, ctx, onUpdated }: {
     }
     setError(''); setBusy(true);
     try {
-      let next: NvrCameraItem;
-      if (demo) {
-        const saved = { ...rule, name, id: rule.id ?? 'rule-' + Date.now() };
-        const updated = action === 'delete' ? rules.filter(item => item.id !== rule.id)
-          : rule.id ? rules.map(item => item.id === rule.id ? saved : item) : [...rules, saved];
-        next = { ...camera, recordingRules: updated };
-      } else {
-        if (!ctx) throw new Error('录像服务不可用');
-        const body = action === 'delete' ? { cameraId: camera.id, id: rule.id } : { ...rule, name, cameraId: camera.id };
-        const result = await workbenchApiPost<{ camera: NvrCameraItem }>(ctx, '/api/cameras/recording-rules/' + action, body);
-        if (!result.ok || !result.data?.camera) throw new Error(result.error || '更新录像规则失败');
-        next = result.data.camera;
-      }
-      onUpdated(next);
+      if (!ctx) throw new Error('录像服务不可用');
+      const body = action === 'delete' ? { cameraId: camera.id, id: rule.id } : { ...rule, name, cameraId: camera.id };
+      const result = await workbenchApiPost<{ camera: NvrCameraItem }>(ctx, '/api/cameras/recording-rules/' + action, body);
+      if (!result.ok || !result.data?.camera) throw new Error(result.error || '更新录像规则失败');
+      onUpdated(result.data.camera);
       onDone?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '更新录像规则失败');

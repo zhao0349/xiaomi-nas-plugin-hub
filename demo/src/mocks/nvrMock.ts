@@ -1,0 +1,543 @@
+import type {
+  NvrCameraItem,
+  NvrEngineState,
+  NvrRecordingRule,
+  NvrStatePayload,
+  NvrTimelineSegment,
+} from '../../../frontend/src/lib/nvrState';
+import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+
+function okJson(payload: Record<string, unknown> = {}): Response {
+  return jsonResponse({ ok: true, ...payload });
+}
+
+function shanghaiTodayDate(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function shiftCalendarDate(dateStr: string, deltaDays: number): string {
+  return new Date(Date.parse(`${dateStr}T00:00:00Z`) + deltaDays * 86_400_000).toISOString().slice(0, 10);
+}
+
+function makeDaySegments(cameraId: string, date: string, audioCodec: string): NvrTimelineSegment[] {
+  const slots: Array<[string, string, number]> = [
+    ['08:00:00', '08:30:00', 268 * 1024 * 1024],
+    ['08:30:00', '09:00:00', 252 * 1024 * 1024],
+    ['12:00:00', '12:30:00', 240 * 1024 * 1024],
+    ['18:00:00', '18:30:00', 290 * 1024 * 1024],
+    ['21:30:00', '22:00:00', 274 * 1024 * 1024],
+  ];
+  return slots.map(([s, e, size], idx) => ({
+    id: `${cameraId}-${date}-seg-${idx + 1}`,
+    cameraId,
+    startTime: `${date}T${s}+08:00`,
+    endTime: `${date}T${e}+08:00`,
+    durationSec: 1800,
+    fileSize: size,
+    videoCodec: cameraId === 'cam-entrance' ? 'hevc' : 'h264',
+    audioCodec,
+    audioSampleRate: audioCodec === 'aac' ? 16000 : 8000,
+    audioChannels: 1,
+    finalized: true,
+    displayName: `${s.replace(/:/g, '').slice(0, 4)}_${e.replace(/:/g, '').slice(0, 4)}.mp4`,
+    playUrl: `recordings/${cameraId}-${date}-seg-${idx + 1}/file?download=0`,
+    aacHlsUrl: `recordings/${cameraId}-${date}-seg-${idx + 1}/aac/index.m3u8`,
+    downloadUrl: `recordings/${cameraId}-${date}-seg-${idx + 1}/file?download=1`,
+  }));
+}
+
+export class NvrMock implements DemoEndpointHandler {
+  private state!: NvrStatePayload;
+  private segmentsByKey = new Map<string, NvrTimelineSegment[]>();
+  private removedCount = 2;
+  private cleanupNotice: { id: string; removed: number; runs: number } | null = null;
+  private pendingDeleteConfirmation: { cameraId: string; id: string } | null = null;
+  private bulkDeletePreviewCount = 0;
+
+  constructor() {
+    this.reset();
+  }
+
+  reset(): void {
+    const today = shanghaiTodayDate();
+    const yesterday = shiftCalendarDate(today, -1);
+    const cameras: NvrCameraItem[] = [
+      {
+        id: 'cam-entrance',
+        name: '玄关门口',
+        enabled: true,
+        recordingEnabled: true,
+        recordingMode: 'continuous',
+        motionSensitivity: 'medium',
+        recordingRules: [{ id: 'rule-day', name: '全天看护', weekdays: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '24:00' }],
+        online: true,
+        recording: true,
+        archiveChannel: 1,
+        archiveDirectory: '/nas/pool0/u10001/data/NVR_Recordings/ch01_玄关门口',
+        archiveLayoutAvailable: true,
+        mainUrlMasked: 'rtsp://192.168.31.120:554/***',
+        subUrlMasked: 'rtsp://192.168.31.120:554/***',
+        hasMainCredentials: true,
+        hasSubCredentials: true,
+        audioEnabled: true,
+        probed: {
+          probedAt: '2026-12-01T08:00:00Z',
+          main: { available: true, videoCodec: 'hevc', width: 2560, height: 1440, fps: 20, audioCodec: 'pcm_alaw', audioSampleRate: 8000, audioChannels: 1, error: null },
+          sub: { available: true, videoCodec: 'h264', width: 640, height: 360, fps: 15, audioCodec: 'pcm_alaw', audioSampleRate: 8000, audioChannels: 1, error: null },
+          error: null,
+        },
+      },
+      {
+        id: 'cam-living',
+        name: '客厅全景',
+        enabled: true,
+        recordingEnabled: true,
+        recordingMode: 'motion',
+        motionSensitivity: 'high',
+        motionListening: true,
+        online: true,
+        recording: false,
+        archiveChannel: 2,
+        archiveDirectory: '/nas/pool0/u10001/data/NVR_Recordings/ch02_客厅全景',
+        archiveLayoutAvailable: true,
+        mainUrlMasked: 'rtsp://192.168.31.121:554/***',
+        subUrlMasked: 'rtsp://192.168.31.121:554/***',
+        hasMainCredentials: true,
+        hasSubCredentials: true,
+        audioEnabled: true,
+        probed: {
+          probedAt: '2026-12-01T08:00:00Z',
+          main: { available: true, videoCodec: 'h264', width: 1920, height: 1080, fps: 25, audioCodec: 'aac', audioSampleRate: 16000, audioChannels: 1, error: null },
+          sub: { available: true, videoCodec: 'h264', width: 640, height: 360, fps: 15, audioCodec: 'aac', audioSampleRate: 16000, audioChannels: 1, error: null },
+          error: null,
+        },
+      },
+      {
+        id: 'cam-yard',
+        name: '车库北院',
+        enabled: true,
+        recordingEnabled: true,
+        recordingMode: 'continuous',
+        online: true,
+        recording: true,
+        archiveChannel: 3,
+        archiveDirectory: '/nas/pool0/u10001/data/NVR_Recordings/ch03_车库北院',
+        archiveLayoutAvailable: true,
+        mainUrlMasked: 'rtsp://192.168.31.122:554/***',
+        subUrlMasked: '',
+        hasMainCredentials: true,
+        hasSubCredentials: false,
+        audioEnabled: false,
+        probed: {
+          probedAt: '2026-12-01T08:00:00Z',
+          main: { available: true, videoCodec: 'h264', width: 2560, height: 1440, fps: 20, audioCodec: null, audioSampleRate: null, audioChannels: null, error: null },
+          sub: { available: false, videoCodec: null, width: null, height: null, fps: null, audioCodec: null, audioSampleRate: null, audioChannels: null, error: null },
+          error: null,
+        },
+      },
+    ];
+
+    this.state = {
+      deviceTimeZone: 'Asia/Shanghai',
+      engine: {
+        status: 'running',
+        pid: 24810,
+        uptimeSec: 5 * 86400 + 3600 * 4,
+        version: 'v0.15.0-xmhub',
+        rssBytes: 68 * 1024 * 1024,
+        cpuPercent: 4.6,
+        lastError: '',
+        poolReady: true,
+        storageConfigured: true,
+        recordingCount: 30,
+        activeCameraCount: 3,
+      },
+      storage: {
+        recordingDir: '/nas/pool0/u10001/data/NVR_Recordings',
+        poolRoot: '/nas/pool0/u10001/data',
+        poolReady: true,
+        poolTotalBytes: 16 * 1024 * 1024 * 1024 * 1024,
+        poolFreeBytes: 8.2 * 1024 * 1024 * 1024 * 1024,
+        recordingsBytes: 412 * 1024 * 1024 * 1024,
+        retentionDays: 30,
+        diskThresholdPercent: 85,
+        diskThresholdNotice: '录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。',
+        deviceTimeZone: 'Asia/Shanghai',
+        segmentSeconds: 60,
+        archiveLayoutAvailable: true,
+      },
+      cameras,
+      capabilities: {
+        hasFfmpeg: true,
+        ffmpegVersion: '6.1.1',
+        mediaBasePath: '/demo/nvr/media/',
+        downloadBridge: {
+          androidNormalDownload: false,
+          windowsMicroApp: false,
+          browserHttp: true,
+        },
+        officialIpcNotice: '仅管理机主添加的 RTSP 摄像机，米家摄像机由原厂应用管理。',
+      },
+    };
+
+    this.segmentsByKey.clear();
+    for (const cam of cameras) {
+      const codec = cam.id === 'cam-entrance' ? 'pcm_alaw' : 'aac';
+      this.segmentsByKey.set(`${cam.id}|${today}`, makeDaySegments(cam.id, today, codec));
+      this.segmentsByKey.set(`${cam.id}|${yesterday}`, makeDaySegments(cam.id, yesterday, codec));
+    }
+    this.removedCount = 2;
+    this.cleanupNotice = null;
+    this.pendingDeleteConfirmation = null;
+    this.bulkDeletePreviewCount = 0;
+  }
+
+  private getCameraSegments(cameraId: string): NvrTimelineSegment[] {
+    const all: NvrTimelineSegment[] = [];
+    for (const [key, segs] of this.segmentsByKey.entries()) {
+      if (key.startsWith(`${cameraId}|`)) {
+        all.push(...segs);
+      }
+    }
+    return all.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+  }
+
+  handle(req: DemoRequestContext): Response {
+    const p = req.path;
+    if (p === '/api/state' && req.method === 'GET') {
+      return okJson({ ...this.state });
+    }
+    if (p === '/api/media/session' && req.method === 'POST') {
+      return okJson({
+        expiresAt: Math.floor(Date.now() / 1000) + 900,
+        ttlSec: 900,
+        mediaBasePath: '/demo/nvr/media/',
+      });
+    }
+    if (p === '/api/storage/time-zones' && req.method === 'GET') {
+      return okJson({
+        timeZones: ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Tokyo', 'Europe/London', 'America/New_York', 'UTC'],
+      });
+    }
+    if (p === '/api/storage/dirs') {
+      const dirs = [
+        '/nas/pool0/u10001/data/NVR_Recordings',
+        '/nas/pool0/u10001/data/Media',
+        '/nas/pool0/u10001/data/Backups',
+      ];
+      if (req.method === 'GET') {
+        return okJson({ directories: dirs });
+      }
+      if (req.method === 'POST') {
+        const body = req.bodyJson<{ parent?: string; name?: string }>();
+        const created = `${String(body.parent || '/nas/pool0/u10001/data').replace(/\/+$/, '')}/${String(body.name || 'new').trim()}`;
+        return okJson({ path: created, directories: [created, ...dirs] });
+      }
+    }
+    if (p === '/api/storage/config' && req.method === 'POST') {
+      const body = req.bodyJson<Record<string, unknown>>();
+      this.state.storage = {
+        ...this.state.storage,
+        recordingDir: String(body.recordingDir ?? this.state.storage.recordingDir),
+        retentionDays: Number(body.retentionDays ?? this.state.storage.retentionDays),
+        diskThresholdPercent: Number(body.diskThresholdPercent ?? this.state.storage.diskThresholdPercent),
+        segmentSeconds: Number(body.segmentSeconds ?? this.state.storage.segmentSeconds),
+        deviceTimeZone: String(body.deviceTimeZone ?? this.state.storage.deviceTimeZone),
+      };
+      this.state.deviceTimeZone = this.state.storage.deviceTimeZone;
+      return okJson({ storage: this.state.storage });
+    }
+    if (p === '/api/engine/action' && req.method === 'POST') {
+      const body = req.bodyJson<{ action?: 'start' | 'restart' | 'stop' }>();
+      const action = body.action ?? 'restart';
+      const nextEngine: NvrEngineState = {
+        ...this.state.engine,
+        status: action === 'stop' ? 'stopped' : 'running',
+        pid: action === 'stop' ? null : 24810,
+        activeCameraCount: action === 'stop' ? 0 : this.state.cameras.filter((c) => c.enabled).length,
+      };
+      this.state.engine = nextEngine;
+      this.state.cameras = this.state.cameras.map((cam) => {
+        const online = action !== 'stop' && cam.enabled;
+        return { ...cam, online, recording: online && cam.recordingEnabled && cam.recordingMode !== 'motion' };
+      });
+      return okJson({ engine: this.state.engine });
+    }
+    if (p === '/api/cameras/probe' && req.method === 'POST') {
+      return okJson({
+        probed: {
+          probedAt: new Date().toISOString(),
+          main: { available: true, videoCodec: 'h264', width: 2560, height: 1440, fps: 20, audioCodec: 'aac', audioSampleRate: 16000, audioChannels: 1, error: null },
+          sub: { available: true, videoCodec: 'h264', width: 640, height: 360, fps: 15, audioCodec: 'aac', audioSampleRate: 16000, audioChannels: 1, error: null },
+          error: null,
+        },
+      });
+    }
+    if (p === '/api/cameras/save' && req.method === 'POST') {
+      const body = req.bodyJson<Record<string, unknown>>();
+      const existing = body.id ? this.state.cameras.find((c) => c.id === body.id) : undefined;
+      const saved: NvrCameraItem = existing
+        ? {
+            ...existing,
+            name: String(body.name ?? existing.name),
+            enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
+            recordingEnabled: body.recordingEnabled !== undefined ? Boolean(body.recordingEnabled) : existing.recordingEnabled,
+            audioEnabled: body.audioEnabled !== undefined ? Boolean(body.audioEnabled) : existing.audioEnabled,
+          }
+        : {
+            id: `cam-${Date.now()}`,
+            name: String(body.name || '新添摄像机'),
+            enabled: body.enabled !== false,
+            recordingEnabled: body.recordingEnabled !== false,
+            audioEnabled: body.audioEnabled !== false,
+            online: this.state.engine.status === 'running' && body.enabled !== false,
+            recording: this.state.engine.status === 'running' && body.recordingEnabled !== false,
+            mainUrlMasked: 'rtsp://192.168.31.188:554/***',
+            subUrlMasked: body.subUrl ? 'rtsp://192.168.31.188:554/***' : '',
+            hasMainCredentials: true,
+            hasSubCredentials: false,
+            probed: {
+              probedAt: new Date().toISOString(),
+              main: { available: true, videoCodec: 'h264', width: 1920, height: 1080, fps: 20, audioCodec: 'aac', audioSampleRate: 16000, audioChannels: 1, error: null },
+              sub: { available: false, videoCodec: null, width: null, height: null, fps: null, audioCodec: null, audioSampleRate: null, audioChannels: null, error: null },
+              error: null,
+            },
+          };
+      if (existing) {
+        this.state.cameras = this.state.cameras.map((c) => (c.id === saved.id ? saved : c));
+      } else {
+        this.state.cameras.push(saved);
+      }
+      return okJson({ camera: saved });
+    }
+    if (p === '/api/cameras/toggle' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; recordingEnabled?: boolean; audioEnabled?: boolean }>();
+      const cam = this.state.cameras.find((c) => c.id === body.id);
+      if (!cam) return errorResponse('摄像机不存在', 404);
+      if (body.recordingEnabled !== undefined) cam.recordingEnabled = body.recordingEnabled;
+      if (body.audioEnabled !== undefined) cam.audioEnabled = body.audioEnabled;
+      cam.recording = this.state.engine.status === 'running' && cam.online && cam.recordingEnabled;
+      return okJson({ camera: cam });
+    }
+    if (p === '/api/cameras/reprobe' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string }>();
+      const cam = this.state.cameras.find((c) => c.id === body.id);
+      if (!cam) return errorResponse('摄像机不存在', 404);
+      cam.probed = { ...cam.probed, probedAt: new Date().toISOString() };
+      return okJson({ camera: cam });
+    }
+    if (p === '/api/cameras/delete' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string }>();
+      this.state.cameras = this.state.cameras.filter((c) => c.id !== body.id);
+      return okJson({ id: body.id });
+    }
+    if (p === '/api/cameras/recording-mode' && req.method === 'POST') {
+      const body = req.bodyJson<{ cameraId?: string; recordingMode?: 'continuous' | 'motion'; motionSensitivity?: 'low' | 'medium' | 'high' }>();
+      const cam = this.state.cameras.find((c) => c.id === body.cameraId);
+      if (!cam) return errorResponse('摄像机不存在', 404);
+      if (body.recordingMode) cam.recordingMode = body.recordingMode;
+      if (body.motionSensitivity) cam.motionSensitivity = body.motionSensitivity;
+      return okJson({ camera: cam });
+    }
+    if (p.startsWith('/api/cameras/recording-rules/') && req.method === 'POST') {
+      const action = p.endsWith('/delete') ? 'delete' : 'save';
+      const body = req.bodyJson<{ cameraId?: string; id?: string; name?: string; weekdays?: number[]; start?: string; end?: string }>();
+      const cam = this.state.cameras.find((c) => c.id === body.cameraId);
+      if (!cam) return errorResponse('摄像机不存在', 404);
+      const existing = cam.recordingRules ?? [];
+      if (action === 'delete') {
+        cam.recordingRules = existing.filter((r) => r.id !== body.id);
+      } else {
+        const nextRule: NvrRecordingRule = {
+          id: body.id || `rule-${Date.now()}`,
+          name: String(body.name || '规则'),
+          weekdays: Array.isArray(body.weekdays) ? body.weekdays : [1, 2, 3, 4, 5],
+          start: String(body.start || '00:00'),
+          end: String(body.end || '24:00'),
+        };
+        cam.recordingRules = body.id ? existing.map((r) => (r.id === body.id ? nextRule : r)) : [...existing, nextRule];
+      }
+      return okJson({ camera: cam });
+    }
+    if (p === '/api/recordings/bounds' && req.method === 'GET') {
+      const cameraId = req.searchParams.get('cameraId') ?? '';
+      const segs = this.getCameraSegments(cameraId);
+      const today = shanghaiTodayDate();
+      return okJson({
+        firstStart: segs[0]?.startTime ?? null,
+        lastEnd: segs.at(-1)?.endTime ?? null,
+        deviceToday: today,
+        deviceTimeZone: this.state.deviceTimeZone || 'Asia/Shanghai',
+        deviceUtcOffsetMinutes: 480,
+      });
+    }
+    if (p === '/api/recordings/days' && req.method === 'GET') {
+      const cameraId = req.searchParams.get('cameraId') ?? '';
+      const month = req.searchParams.get('month') ?? '';
+      const today = shanghaiTodayDate();
+      const days: string[] = [];
+      for (const [key, segs] of this.segmentsByKey.entries()) {
+        if (!segs.length || !key.startsWith(`${cameraId}|`)) continue;
+        const day = key.split('|')[1];
+        if (!month || day.startsWith(month)) days.push(day);
+      }
+      return okJson({
+        cameraId,
+        month,
+        days: days.sort(),
+        deviceToday: today,
+        deviceTimeZone: 'Asia/Shanghai',
+        deviceUtcOffsetMinutes: 480,
+      });
+    }
+    if (p === '/api/recordings/coverage' && req.method === 'GET') {
+      const cameraId = req.searchParams.get('cameraId') ?? '';
+      const fromMs = Date.parse(req.searchParams.get('from') ?? '') || 0;
+      const toMs = Date.parse(req.searchParams.get('to') ?? '') || Number.MAX_SAFE_INTEGER;
+      const segs = this.getCameraSegments(cameraId).filter(
+        (s) => Date.parse(s.endTime) > fromMs && Date.parse(s.startTime) < toMs,
+      );
+      return okJson({
+        coverage: segs.map((s) => ({ startTime: s.startTime, endTime: s.endTime })),
+      });
+    }
+    if (p === '/api/recordings/locate' && req.method === 'GET') {
+      const cameraId = req.searchParams.get('cameraId') ?? '';
+      const fromMs = Date.parse(req.searchParams.get('from') ?? '') || 0;
+      const hit = this.getCameraSegments(cameraId).find((s) => Date.parse(s.endTime) > fromMs) ?? null;
+      return okJson({ segment: hit });
+    }
+    if (p === '/api/recordings/list' && req.method === 'GET') {
+      const cameraId = req.searchParams.get('cameraId') ?? '';
+      const date = req.searchParams.get('date') || shanghaiTodayDate();
+      const page = Math.max(1, Number(req.searchParams.get('page') ?? '1'));
+      const pageSize = Math.max(1, Number(req.searchParams.get('pageSize') ?? '20'));
+      const hour = req.searchParams.get('hour');
+      const minute = req.searchParams.get('minute');
+      const raw = this.segmentsByKey.get(`${cameraId}|${date}`) ?? [];
+      const filtered = raw.filter((seg) => {
+        const hhmm = seg.startTime.slice(11, 16);
+        if (hour && hhmm.slice(0, 2) !== hour.padStart(2, '0')) return false;
+        if (minute && hhmm.slice(3, 5) !== minute.padStart(2, '0')) return false;
+        return true;
+      });
+      return okJson({
+        segments: filtered.slice((page - 1) * pageSize, page * pageSize),
+        total: filtered.length,
+        page,
+        totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)),
+        from: `${date}T00:00:00+08:00`,
+        to: `${date}T23:59:59+08:00`,
+        deviceTimeZone: 'Asia/Shanghai',
+      });
+    }
+    if (p === '/api/recordings/prepare-playback' && req.method === 'POST') {
+      const body = req.bodyJson<{ cameraId?: string; from?: string }>();
+      const cameraId = body.cameraId ?? 'cam-entrance';
+      const fromMs = Date.parse(body.from ?? '') || 0;
+      const seg = this.getCameraSegments(cameraId).find((s) => Date.parse(s.endTime) > fromMs);
+      if (!seg) return errorResponse('该时段无录像', 404);
+      const jobId = `vod-${Date.now()}`;
+      return okJson({
+        jobId,
+        state: 'ready',
+        mediaUrl: seg.aacHlsUrl || seg.playUrl,
+        entries: [{ recordingId: seg.id, startTime: seg.startTime, endTime: seg.endTime, mediaStartSec: 0, mediaEndSec: seg.durationSec }],
+        resumeFrom: seg.endTime,
+      });
+    }
+    if (p === '/api/recordings/prepare-export' && req.method === 'POST') {
+      const body = req.bodyJson<{ from?: string; to?: string }>();
+      return okJson({
+        jobId: `exp-${Date.now()}`,
+        state: 'ready',
+        actualRange: { from: body.from ?? '', to: body.to ?? '' },
+        gaps: [],
+        overlaps: [],
+        download: {
+          fileServicePath: '/nas/pool0/u10001/data/NVR_Recordings/export.mp4',
+          filename: `nvr-export-${shanghaiTodayDate()}.mp4`,
+          size: 48_000_000,
+          mtime: Date.now(),
+          mimeType: 'video/mp4',
+          browserDownloadUrl: '/demo/nvr/media/export.mp4',
+        },
+      });
+    }
+    if (p === '/api/recordings/prepare-download' && req.method === 'POST') {
+      const body = req.bodyJson<{ recordingId?: string }>();
+      return okJson({
+        fileServicePath: `/nas/pool0/u10001/data/NVR_Recordings/${body.recordingId ?? 'rec'}.mp4`,
+        filename: `${body.recordingId ?? 'recording'}.mp4`,
+        size: 256_000_000,
+        mtime: Date.now(),
+        mimeType: 'video/mp4',
+        browserDownloadUrl: `/demo/nvr/media/recordings/${encodeURIComponent(body.recordingId ?? 'rec')}/file?download=1`,
+      });
+    }
+    if (p === '/api/recordings/cancel-preparation' && req.method === 'POST') {
+      return okJson();
+    }
+    if (p === '/api/recordings/delete-request' && req.method === 'POST') {
+      const body = req.bodyJson<{ cameraId?: string; recordingId?: string }>();
+      this.pendingDeleteConfirmation = { cameraId: body.cameraId ?? '', id: body.recordingId ?? '' };
+      return okJson({ confirmationId: `del-${Date.now()}` });
+    }
+    if (p === '/api/recordings/delete-confirm' && req.method === 'POST') {
+      const target = this.pendingDeleteConfirmation;
+      if (target) {
+        for (const [k, segs] of this.segmentsByKey.entries()) {
+          if (k.startsWith(`${target.cameraId}|`)) {
+            this.segmentsByKey.set(
+              k,
+              segs.filter((s) => s.id !== target.id),
+            );
+          }
+        }
+        this.pendingDeleteConfirmation = null;
+      }
+      return okJson({ deleted: true });
+    }
+    if (p === '/api/recordings/bulk-delete/count' || p === '/api/recordings/bulk-delete/init') {
+      const body = req.bodyJson<{ cameraId?: string; date?: string }>();
+      const list = this.segmentsByKey.get(`${body.cameraId ?? ''}|${body.date ?? ''}`) ?? [];
+      this.bulkDeletePreviewCount = list.length;
+      return okJson({
+        count: list.length,
+        challenge: p.endsWith('/init')
+          ? { challengeId: `bulk-${Date.now()}`, nonce: 'n', issuedAtMs: Date.now(), minDelaySec: 3, ttlSec: 300 }
+          : undefined,
+      });
+    }
+    if (p === '/api/recordings/bulk-delete/confirm') {
+      return okJson({ confirmed: true });
+    }
+    if (p === '/api/recordings/bulk-delete/submit') {
+      return okJson({ count: this.bulkDeletePreviewCount });
+    }
+    if (p === '/api/recordings/bulk-delete/cancel') {
+      return okJson();
+    }
+    if (p === '/api/recordings/missing-cleanup/status' && req.method === 'GET') {
+      return okJson({ job: null, notice: this.cleanupNotice });
+    }
+    if (p === '/api/recordings/missing-cleanup/start' && req.method === 'POST') {
+      this.cleanupNotice = { id: `cl-${Date.now()}`, removed: this.removedCount, runs: 1 };
+      return okJson({ job: null, notice: this.cleanupNotice });
+    }
+    if (p === '/api/recordings/missing-cleanup/dismiss' && req.method === 'POST') {
+      this.cleanupNotice = null;
+      return okJson({ job: null, notice: null });
+    }
+    return errorResponse(`Unsupported nvr endpoint: ${req.method} ${p}`, 404);
+  }
+}

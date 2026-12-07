@@ -12,7 +12,6 @@ import {
 } from '../lib/workbenchClient';
 import {
   buildDefaultLanHttpsNasUrl,
-  DEFAULT_NAS_DIRECTORIES,
   EMPTY_NAS_DIRECTORIES,
   formatRemainingPairingSeconds,
   getSelectableDevices,
@@ -26,113 +25,9 @@ import {
   resolvePcBackupJobPresentation,
   WEBDAV_SCHEDULE_OPTIONS,
   type WebdavSchedule,
-  type WorkbenchExecutionMode,
 } from '../lib/pluginWorkbenches';
 
-export interface PcBackupWorkbenchProps {
-  executionMode?: WorkbenchExecutionMode;
-}
-
-const SEED_DEVICES: PcBackupDeviceItem[] = [
-  {
-    deviceId: 'pc-demo-studio',
-    deviceName: 'Xiaomi-Book-Pro-16',
-    clientVersion: '0.1.0',
-    protocolVersion: 1,
-    createdAt: 1764200000,
-    lastSeenAt: 1764205000,
-    online: true,
-    revoked: false,
-    revokedAt: null,
-    authorizedSources: [
-      {
-        sourceId: 'src-demo-projects',
-        displayName: 'StudioProjects',
-        displayPath: 'D:\\Workspace\\StudioProjects',
-        available: true,
-        revoked: false,
-      },
-      {
-        sourceId: 'src-demo-raw',
-        displayName: '2026_RAW',
-        displayPath: 'D:\\LightroomCatalog\\2026_RAW',
-        available: true,
-        revoked: false,
-      },
-    ],
-  },
-];
-
-const SEED_PC_JOBS: PcBackupJobItem[] = [
-  {
-    id: 'pc-job-1',
-    deviceId: 'pc-demo-studio',
-    sourceId: 'src-demo-projects',
-    sourceName: 'StudioProjects',
-    pcName: 'Xiaomi-Book-Pro-16',
-    sourcePath: 'D:\\Workspace\\StudioProjects',
-    nasTargetPath: '/nas/pool0/u10001/data/WorkArchive/StudioProjects',
-    schedule: '6h',
-    scheduleLabel: '每 6 小时增量同步',
-    addedFiles: 42,
-    modifiedFiles: 18,
-    unchangedFiles: 3810,
-    transferredBytesText: '1.84 GB / 1.84 GB',
-    percent: 100,
-    serverConfirmedCompleted: false,
-    status: 'confirming',
-    phase: 'confirming',
-    localPaused: false,
-    pendingCommand: null,
-    reportSummary: {
-      backedUp: 60,
-      unchanged: 3810,
-      filtered: 4,
-      skipped: 1,
-      failed: 0,
-      issues: [
-        {
-          path: 'build/cache.del',
-          kind: 'skipped',
-          reason: '文件名以保留墓碑后缀 .del 结尾，暂不支持直接上传',
-        },
-      ],
-    },
-    lastSyncAt: '正在校验远端 SHA-256 并原子提交落盘…',
-  },
-  {
-    id: 'pc-job-2',
-    deviceId: 'pc-demo-studio',
-    sourceId: 'src-demo-raw',
-    sourceName: '2026_RAW',
-    pcName: 'Xiaomi-Book-Pro-16',
-    sourcePath: 'D:\\LightroomCatalog\\2026_RAW',
-    nasTargetPath: '/nas/pool0/u10001/data/Photos/Lightroom_RAW',
-    schedule: '24h',
-    scheduleLabel: '每 24 小时增量同步',
-    addedFiles: 128,
-    modifiedFiles: 6,
-    unchangedFiles: 12450,
-    transferredBytesText: '14.20 GB / 14.20 GB',
-    percent: 100,
-    serverConfirmedCompleted: true,
-    status: 'completed',
-    phase: 'completed',
-    localPaused: false,
-    pendingCommand: null,
-    reportSummary: {
-      backedUp: 134,
-      unchanged: 12450,
-      filtered: 2,
-      skipped: 0,
-      failed: 0,
-      issues: [],
-    },
-    lastSyncAt: '同步完成 · 新增/更新 134 个文件，未变化 12450 个',
-  },
-];
-
-const SEED_RELEASE_INFO: PcBackupCompanionReleaseInfo = {
+const DEFAULT_RELEASE_INFO: PcBackupCompanionReleaseInfo = {
   available: false,
   version: '0.1.0',
   protocolVersion: 1,
@@ -177,36 +72,18 @@ function OpenCompanionLink() {
   );
 }
 
-export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
-  executionMode = 'live',
-}) => {
-  const [devices, setDevices] = useState<PcBackupDeviceItem[]>(() =>
-    executionMode === 'demo' ? SEED_DEVICES : [],
-  );
-  const [jobs, setJobs] = useState<PcBackupJobItem[]>(() =>
-    executionMode === 'demo' ? SEED_PC_JOBS : [],
-  );
-  const [nasDirectories, setNasDirectories] = useState<readonly string[]>(() =>
-    executionMode === 'demo' ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES,
-  );
-  const [poolReady, setPoolReady] = useState<boolean>(() => executionMode === 'demo');
-  const [lanTlsCertSha256, setLanTlsCertSha256] = useState<string>(() =>
-    executionMode === 'demo' ? 'a'.repeat(64) : '',
-  );
+export const PcBackupWorkbench: React.FC = () => {
+  const [devices, setDevices] = useState<PcBackupDeviceItem[]>([]);
+  const [jobs, setJobs] = useState<PcBackupJobItem[]>([]);
+  const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
+  const [poolReady, setPoolReady] = useState<boolean>(false);
+  const [lanTlsCertSha256, setLanTlsCertSha256] = useState<string>('');
   const [lanTlsPort, setLanTlsPort] = useState<number>(18443);
-  const [companionRelease, setCompanionRelease] = useState<PcBackupCompanionReleaseInfo>(() =>
-    executionMode === 'demo' ? SEED_RELEASE_INFO : SEED_RELEASE_INFO,
-  );
+  const [companionRelease, setCompanionRelease] = useState<PcBackupCompanionReleaseInfo>(DEFAULT_RELEASE_INFO);
 
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() =>
-    executionMode === 'demo' ? SEED_DEVICES[0].deviceId : '',
-  );
-  const [selectedSourceId, setSelectedSourceId] = useState<string>(() =>
-    executionMode === 'demo' ? SEED_DEVICES[0].authorizedSources[0].sourceId : '',
-  );
-  const [nasTargetPath, setNasTargetPath] = useState<string>(() =>
-    executionMode === 'demo' ? '/nas/pool0/u10001/data/Photos' : '',
-  );
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [selectedSourceId, setSelectedSourceId] = useState<string>('');
+  const [nasTargetPath, setNasTargetPath] = useState<string>('');
   const [schedule, setSchedule] = useState<WebdavSchedule>('6h');
   const [topbarHeight, setTopbarHeight] = useState(0);
   const maxMenuHeight = 240;
@@ -306,7 +183,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
 
   const fetchLiveStatus = useCallback(
     async (opts?: { signal?: AbortSignal; clearNotice?: boolean }) => {
-      if (executionMode !== 'live' || typeof window === 'undefined') {
+      if (typeof window === 'undefined') {
         return false;
       }
       const ctx = resolveWorkbenchRuntimeContext('pcbackup');
@@ -365,35 +242,11 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
         }
       }
     },
-    [executionMode],
+    [],
   );
 
   useEffect(() => {
-    const isDemo = executionMode === 'demo';
-    setDevices(isDemo ? SEED_DEVICES : []);
-    setJobs(isDemo ? SEED_PC_JOBS : []);
-    setNasDirectories(isDemo ? DEFAULT_NAS_DIRECTORIES : EMPTY_NAS_DIRECTORIES);
-    setPoolReady(isDemo);
-    setLanTlsCertSha256(isDemo ? 'a'.repeat(64) : '');
-    setLanTlsPort(18443);
-    setCompanionRelease(SEED_RELEASE_INFO);
-    setSelectedDeviceId(isDemo ? SEED_DEVICES[0].deviceId : '');
-    setSelectedSourceId(isDemo ? SEED_DEVICES[0].authorizedSources[0].sourceId : '');
-    setNasTargetPath(isDemo ? '/nas/pool0/u10001/data/Photos' : '');
-    setSchedule('6h');
-    setFolderModalOpen(false);
-    setPairingModalOpen(false);
-    setPairingBundleResult(null);
-    setRevokeTargetDevice(null);
-    setLiveLoaded(false);
-    setDirLoadError(null);
-    setActionError(null);
-    setNotice(null);
-    setMutationBusy(false);
-  }, [executionMode]);
-
-  useEffect(() => {
-    if (executionMode !== 'live' || typeof window === 'undefined') {
+    if (typeof window === 'undefined') {
       return;
     }
     const controller = new AbortController();
@@ -401,7 +254,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     return () => {
       controller.abort();
     };
-  }, [executionMode, fetchLiveStatus]);
+  }, [fetchLiveStatus]);
 
   const handleOpenPairingModal = () => {
     setActionError(null);
@@ -416,25 +269,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   };
 
   const handleGeneratePairing = async () => {
-    if (executionMode !== 'live') {
-      const expiresAt = Math.floor(Date.now() / 1000) + 600;
-      const samplePayload = {
-        v: 1,
-        nasUrl: pairingNasUrl.trim() || 'https://192.168.31.10:18443',
-        certSha256: lanTlsCertSha256 || 'a'.repeat(64),
-        pairCode: 'demo-pair-code-only-for-sandbox',
-        expiresAt,
-      };
-      setPairingBundleResult({
-        pairingId: 'pair-demo',
-        nasUrl: samplePayload.nasUrl,
-        certSha256: samplePayload.certSha256,
-        expiresAt,
-        pairingBundle: `XMHUB-PAIR-V1:${btoa(JSON.stringify(samplePayload)).replace(/=+$/g, '')}`,
-      });
-      setNotice('[演示模拟] 已生成示例配对串，真实配对请在真实 NAS 设备模式中生成。');
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
       setActionError('当前未连接到 PC 备份服务端接口');
@@ -492,16 +326,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
       return;
     }
     const target = revokeTargetDevice;
-    if (executionMode !== 'live') {
-      setDevices((prev) =>
-        prev.map((d) =>
-          d.deviceId === target.deviceId ? { ...d, revoked: true, online: false } : d,
-        ),
-      );
-      setRevokeTargetDevice(null);
-      setNotice(`[演示模拟] 已吊销电脑「${target.deviceName}」授权（已提交的历史 NAS 备份完整保留）`);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
       return;
@@ -528,32 +352,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     const dev = selectedDeviceObj;
     const src = selectableSources.find((s) => s.sourceId === selectedSourceId);
     if (!dev || !src || !nasTargetPath.trim()) {
-      return;
-    }
-    if (executionMode !== 'live') {
-      const scheduleOption = WEBDAV_SCHEDULE_OPTIONS.find((o) => o.value === schedule);
-      const demoJob: PcBackupJobItem = {
-        id: `pc-job-${Date.now()}`,
-        deviceId: dev.deviceId,
-        sourceId: src.sourceId,
-        sourceName: src.displayName,
-        pcName: dev.deviceName,
-        sourcePath: src.displayPath,
-        nasTargetPath,
-        schedule,
-        scheduleLabel: `${scheduleOption?.label ?? '每 6 小时'}增量同步`,
-        addedFiles: 0,
-        modifiedFiles: 0,
-        unchangedFiles: 0,
-        transferredBytesText: '0 B / 0 B',
-        percent: 0,
-        serverConfirmedCompleted: false,
-        status: 'transferring',
-        phase: 'queued',
-        lastSyncAt: '[演示模拟] 已创建任务 · 等待 Windows 伴侣扫描',
-      };
-      setJobs((prev) => [demoJob, ...prev]);
-      setNotice(`[演示模拟] 已创建单向增量备份任务：${dev.deviceName} (${src.displayPath}) → NAS (${nasTargetPath})`);
       return;
     }
 
@@ -588,49 +386,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
     jobId: string,
     action: 'trigger' | 'full_verify' | 'pause' | 'resume' | 'delete',
   ) => {
-    if (executionMode !== 'live') {
-      if (action === 'delete') {
-        setJobs((prev) => prev.filter((j) => j.id !== jobId));
-        setNotice('[演示模拟] 已删除任务（NAS 数据目录下的历史备份文件完整保留）');
-      } else if (action === 'trigger' || action === 'full_verify') {
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.id === jobId
-              ? {
-                  ...j,
-                  pendingCommand: {
-                    id: `cmd-demo-${Date.now()}`,
-                    type: action,
-                    requestedAt: Math.floor(Date.now() / 1000),
-                    status: 'dispatched',
-                  },
-                  lastSyncAt:
-                    action === 'full_verify'
-                      ? '[演示模拟] 已下发完整校验指令 · 等待伴侣确认'
-                      : '[演示模拟] 已下发立即备份指令 · 等待伴侣确认',
-                }
-              : j,
-          ),
-        );
-        setNotice('[演示模拟] 已记录同步指令（非真实 NAS 写入）');
-      } else {
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.id === jobId
-              ? {
-                  ...j,
-                  status: action === 'pause' ? 'paused' : 'transferring',
-                  phase: action === 'pause' ? 'paused' : 'queued',
-                  lastSyncAt: action === 'pause' ? '已在 NAS 端暂停 · 保留断点' : '已恢复 · 等待伴侣扫描',
-                }
-              : j,
-          ),
-        );
-        setNotice(`[演示模拟] 已${action === 'pause' ? '暂停' : '恢复'}备份任务`);
-      }
-      return;
-    }
-
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
       return;
@@ -661,9 +416,6 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
   };
 
   const handleBrowseDirectories = async (parentPath?: string) => {
-    if (executionMode !== 'live') {
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
       return;
@@ -753,18 +505,16 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
               <HyperGlassIcon name="plus" size={14} />
               <span>生成配对串</span>
             </button>
-            {executionMode === 'live' ? (
-              <button
-                type="button"
-                className="hg-btn hg-btn-sm"
-                disabled={loadingStatus || mutationBusy}
-                onClick={() => void fetchLiveStatus()}
-                data-testid="pcbackup-refresh-btn"
-              >
-                <HyperGlassIcon name="refresh" size={14} className={loadingStatus ? 'hg-spin' : ''} />
-                <span>{loadingStatus ? '刷新中…' : '刷新'}</span>
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={loadingStatus || mutationBusy}
+              onClick={() => void fetchLiveStatus()}
+              data-testid="pcbackup-refresh-btn"
+            >
+              <HyperGlassIcon name="refresh" size={14} className={loadingStatus ? 'hg-spin' : ''} />
+              <span>{loadingStatus ? '刷新中…' : '刷新'}</span>
+            </button>
           </div>
         </div>
 
@@ -971,9 +721,7 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
               className="hg-btn"
               onClick={() => {
                 setFolderModalOpen(true);
-                if (executionMode === 'live') {
-                  void handleBrowseDirectories();
-                }
+                void handleBrowseDirectories();
               }}
               data-testid="pcbackup-choose-nas-btn"
             >
@@ -1368,11 +1116,10 @@ export const PcBackupWorkbench: React.FC<PcBackupWorkbenchProps> = ({
           directories={nasDirectories}
           initialPath={nasTargetPath}
           triggerElementId="pcbackup-choose-nas-btn"
-          executionMode={executionMode}
           loadingDirectories={loadingDirectories}
           loadError={dirLoadError}
-          onBrowseDirectory={executionMode === 'live' ? (dir) => void handleBrowseDirectories(dir) : undefined}
-          onCreateSubfolder={executionMode === 'live' ? handleCreateSubfolder : undefined}
+          onBrowseDirectory={(dir) => void handleBrowseDirectories(dir)}
+          onCreateSubfolder={handleCreateSubfolder}
           onCancel={() => setFolderModalOpen(false)}
           onConfirm={(selected) => {
             setNasTargetPath(selected);

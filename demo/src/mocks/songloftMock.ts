@@ -1,0 +1,443 @@
+import { SONGLOFT_COVER_SVGS } from '../shims/songloftCovers';
+import { errorResponse, jsonResponse, svgResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+
+function okJson(payload: Record<string, unknown> = {}): Response {
+  return jsonResponse({ ok: true, ...payload });
+}
+
+interface SongRecord {
+  id: number;
+  title: string;
+  artist: string;
+  album: string;
+  duration: number;
+}
+
+interface PlaylistRecord {
+  id: number;
+  name: string;
+  isLibrary: boolean;
+  songIds: number[];
+}
+
+interface PlaybackState {
+  state: 'playing' | 'paused' | 'stopped';
+  position: number;
+  startedAtMs: number;
+  mode: 'order' | 'random' | 'single' | 'loop';
+  songId: number;
+  playlistId: number;
+  deviceId: string;
+  accountId?: string;
+}
+
+const INITIAL_SONGS: SongRecord[] = [
+  { id: 101, title: '夜曲（Studio Master）', artist: '林深 · Chamber Ensemble', album: 'Midnight Studio', duration: 248 },
+  { id: 102, title: '晨光微露', artist: '苏禾', album: 'Morning Breeze', duration: 215 },
+  { id: 103, title: '旧磁带里的夏天', artist: '白屿乐队', album: 'Acoustic Session', duration: 274 },
+  { id: 104, title: '霓虹雨夜 FM', artist: 'Clockwork Trio', album: 'City Lights FM', duration: 196 },
+  { id: 105, title: '松风与月', artist: '沈舟', album: 'Midnight Studio', duration: 263 },
+  { id: 106, title: '海平面以北', artist: '远航电台', album: 'Morning Breeze', duration: 231 },
+  { id: 107, title: '木吉他即兴 No.3', artist: '白屿乐队', album: 'Acoustic Session', duration: 184 },
+  { id: 108, title: '午夜末班车', artist: 'Clockwork Trio', album: 'City Lights FM', duration: 222 },
+];
+
+export class SongloftMock implements DemoEndpointHandler {
+  private running = true;
+  private sources: string[] = ['/nas/pool0/u10001/data/Music/HiRes', '/nas/pool0/u10001/data/Music/Lossless'];
+  private includeVideo = false;
+  private serverUrl = 'http://192.168.31.10:18123';
+  private scanStatus = 'idle';
+  private songs: SongRecord[] = [];
+  private playlists: PlaylistRecord[] = [];
+  private nextPlaylistId = 10;
+  private accounts: Array<{ id: string; name: string; loggedIn: boolean }> = [];
+  private qrPollCount = 0;
+  private cloudPlayback!: PlaybackState;
+  private localPlayback!: PlaybackState;
+
+  constructor() {
+    this.reset();
+  }
+
+  reset(): void {
+    this.running = true;
+    this.sources = ['/nas/pool0/u10001/data/Music/HiRes', '/nas/pool0/u10001/data/Music/Lossless'];
+    this.includeVideo = false;
+    this.serverUrl = 'http://192.168.31.10:18123';
+    this.scanStatus = 'idle';
+    this.songs = INITIAL_SONGS.map((s) => ({ ...s }));
+    this.playlists = [
+      { id: 1, name: '全部曲库', isLibrary: true, songIds: INITIAL_SONGS.map((s) => s.id) },
+      { id: 2, name: '客厅晚安歌单', isLibrary: false, songIds: [101, 102, 105, 107] },
+      { id: 3, name: '周末宅家氛围', isLibrary: false, songIds: [103, 104, 106, 108] },
+    ];
+    this.nextPlaylistId = 10;
+    this.accounts = [{ id: 'mi-10001', name: '机主小米账号 (188****8820)', loggedIn: true }];
+    this.qrPollCount = 0;
+    this.cloudPlayback = {
+      state: 'playing',
+      position: 54,
+      startedAtMs: Date.now(),
+      mode: 'loop',
+      songId: 101,
+      playlistId: 2,
+      deviceId: 'xiaoai-pro-living',
+      accountId: 'mi-10001',
+    };
+    this.localPlayback = {
+      state: 'stopped',
+      position: 0,
+      startedAtMs: Date.now(),
+      mode: 'order',
+      songId: 103,
+      playlistId: 3,
+      deviceId: 'dlna-kef-lsx',
+    };
+  }
+
+  private livePosition(pb: PlaybackState): { position: number; song: SongRecord | null; duration: number } {
+    const song = this.songs.find((s) => s.id === pb.songId) ?? this.songs[0] ?? null;
+    const duration = song?.duration ?? 240;
+    if (pb.state !== 'playing') {
+      return { position: Math.min(duration, Math.max(0, pb.position)), song, duration };
+    }
+    const elapsed = (Date.now() - pb.startedAtMs) / 1000;
+    const nextPos = pb.position + elapsed;
+    if (nextPos >= duration) {
+      pb.position = 0;
+      pb.startedAtMs = Date.now();
+      return { position: 0, song, duration };
+    }
+    return { position: Number(nextPos.toFixed(1)), song, duration };
+  }
+
+  private buildPlaybackPayload(isLocal: boolean) {
+    const pb = isLocal ? this.localPlayback : this.cloudPlayback;
+    const peer = isLocal ? this.cloudPlayback : this.localPlayback;
+    const { position, song, duration } = this.livePosition(pb);
+    const playlist = this.playlists.find((p) => p.id === pb.playlistId);
+    const peerSong = this.songs.find((s) => s.id === peer.songId);
+    return {
+      ok: true,
+      state: pb.state,
+      position,
+      positionConfirmed: true,
+      positionEstimated: false,
+      positionSampledAtMs: Date.now(),
+      positionSampleAgeMs: 45,
+      duration,
+      mode: pb.mode,
+      song: song ? { id: song.id, title: song.title, artist: song.artist } : null,
+      playlistId: pb.playlistId,
+      playlistName: playlist?.name ?? '',
+      otherPlayback:
+        peer.state === 'playing'
+          ? {
+              mode: isLocal ? ('cloud' as const) : ('local' as const),
+              state: 'playing' as const,
+              songTitle: peerSong?.title,
+              deviceId: peer.deviceId,
+              accountId: peer.accountId,
+            }
+          : null,
+    };
+  }
+
+  private mutatePlayer(isLocal: boolean, cmd: string, body: Record<string, unknown>): Response {
+    const pb = isLocal ? this.localPlayback : this.cloudPlayback;
+    const peer = isLocal ? this.cloudPlayback : this.localPlayback;
+    if ((cmd === 'play' || cmd === 'toggle') && peer.state === 'playing' && !body.confirmTakeover) {
+      const peerSong = this.songs.find((s) => s.id === peer.songId);
+      return errorResponse(
+        `另一播放方式正在通过${isLocal ? '小米云' : ' DLNA '}播放，确认后将切换并接管播放。`,
+        409,
+        {
+          errorCode: 'OTHER_MODE_PLAYING',
+          otherPlayback: {
+            mode: isLocal ? 'cloud' : 'local',
+            state: 'playing',
+            songTitle: peerSong?.title,
+            deviceId: peer.deviceId,
+            accountId: peer.accountId,
+          },
+        },
+      );
+    }
+    if (body.confirmTakeover && peer.state === 'playing') {
+      peer.position = this.livePosition(peer).position;
+      peer.state = 'paused';
+    }
+    if (body.deviceId) pb.deviceId = String(body.deviceId);
+    if (body.accountId) pb.accountId = String(body.accountId);
+
+    if (cmd === 'play') {
+      const plId = Number(body.playlistId ?? pb.playlistId);
+      const pl = this.playlists.find((p) => p.id === plId) ?? this.playlists[0];
+      pb.playlistId = pl.id;
+      const requestedSongId = Number(body.songId ?? 0);
+      pb.songId = pl.songIds.includes(requestedSongId) ? requestedSongId : (pl.songIds[0] ?? this.songs[0].id);
+      pb.position = 0;
+      pb.startedAtMs = Date.now();
+      pb.state = 'playing';
+      if (body.mode) pb.mode = body.mode as PlaybackState['mode'];
+      return jsonResponse({ ok: true });
+    }
+    if (cmd === 'toggle') {
+      const snap = this.livePosition(pb);
+      if (pb.state === 'playing') {
+        pb.position = snap.position;
+        pb.state = 'paused';
+      } else {
+        pb.position = snap.position;
+        pb.startedAtMs = Date.now();
+        pb.state = 'playing';
+      }
+      return jsonResponse({ ok: true });
+    }
+    if (cmd === 'next' || cmd === 'previous') {
+      const pl = this.playlists.find((p) => p.id === pb.playlistId) ?? this.playlists[0];
+      const idx = Math.max(0, pl.songIds.indexOf(pb.songId));
+      const delta = cmd === 'next' ? 1 : -1;
+      const nextIdx = (idx + delta + pl.songIds.length) % Math.max(1, pl.songIds.length);
+      pb.songId = pl.songIds[nextIdx] ?? pb.songId;
+      pb.position = 0;
+      pb.startedAtMs = Date.now();
+      pb.state = 'playing';
+      return jsonResponse({ ok: true });
+    }
+    if (cmd === 'seek') {
+      const pos = Math.max(0, Number(body.position ?? 0));
+      pb.position = pos;
+      pb.startedAtMs = Date.now();
+      return jsonResponse({ ok: true, seekPending: false, position: pos });
+    }
+    if (cmd === 'mode') {
+      if (body.mode) pb.mode = body.mode as PlaybackState['mode'];
+      return jsonResponse({ ok: true });
+    }
+    return errorResponse(`Unsupported player command: ${cmd}`, 404);
+  }
+
+  handle(req: DemoRequestContext): Response {
+    const p = req.path;
+    if (p === '/api/local/state' && req.method === 'GET') {
+      return okJson({
+        running: this.running,
+        libraryPath: this.sources[0] ?? '/nas/pool0/u10001/data/Music',
+        serverUrl: this.serverUrl,
+        suggestedUrls: ['http://192.168.31.10:18123', 'https://nas.local:18443/apps/songloft'],
+        scan: {
+          status: this.scanStatus,
+          scanned_files: this.songs.length,
+          total_files: this.songs.length,
+          local_song_count: this.songs.length,
+        },
+      });
+    }
+    if (p === '/api/engine/start' && req.method === 'POST') {
+      this.running = true;
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/engine/stop' && req.method === 'POST') {
+      this.running = false;
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/cover' && req.method === 'GET') {
+      const songId = Number(req.searchParams.get('songId') ?? '0') || 0;
+      return svgResponse(SONGLOFT_COVER_SVGS[Math.abs(songId) % SONGLOFT_COVER_SVGS.length]);
+    }
+    if (p === '/api/accounts' && req.method === 'GET') {
+      return okJson({ accounts: this.accounts });
+    }
+    if (p === '/api/auth/qrcode' && req.method === 'POST') {
+      this.qrPollCount = 0;
+      const acctId = `mi-demo-${Date.now()}`;
+      return okJson({
+        accountId: acctId,
+        loginUrl: `https://account.xiaomi.com/pass/serviceLogin?demo=${acctId}`,
+        qrUrl: '',
+      });
+    }
+    if (p === '/api/auth/poll' && req.method === 'POST') {
+      this.qrPollCount += 1;
+      if (this.qrPollCount === 1) {
+        return okJson({ state: 'waiting', message: '等待扫码（演示模式将于下一轮自动确认）…' });
+      }
+      if (this.qrPollCount === 2) {
+        return okJson({ state: 'scanned', message: '已扫码，正在完成演示授权…' });
+      }
+      const body = req.bodyJson<{ accountId?: string }>();
+      const id = body.accountId || 'mi-10002';
+      if (!this.accounts.some((a) => a.id === id)) {
+        this.accounts.push({ id, name: '书房小米账号 (Demo)', loggedIn: true });
+      }
+      return okJson({ state: 'success', message: '小米账号已绑定。' });
+    }
+    if (p === '/api/devices' && req.method === 'GET') {
+      return okJson({
+        devices: [
+          { id: 'xiaoai-pro-living', accountId: 'mi-10001', name: 'Xiaomi Sound Pro · 客厅' },
+          { id: 'xiaoai-study', accountId: 'mi-10001', name: '小爱音箱 Play 增强版 · 书房' },
+        ],
+      });
+    }
+    if (p === '/api/local/devices' && req.method === 'GET') {
+      return okJson({
+        devices: [
+          { id: 'dlna-kef-lsx', name: 'KEF LSX II · 书桌 Hi-Fi (DLNA)' },
+          { id: 'dlna-sonos-era', name: 'Sonos Era 300 · 卧室 (DLNA)' },
+        ],
+      });
+    }
+    if (p === '/api/player' && req.method === 'GET') {
+      return jsonResponse(this.buildPlaybackPayload(false));
+    }
+    if (p === '/api/local/player' && req.method === 'GET') {
+      return jsonResponse(this.buildPlaybackPayload(true));
+    }
+    if (p.startsWith('/api/player/') && req.method === 'POST') {
+      return this.mutatePlayer(false, p.slice('/api/player/'.length), req.bodyJson());
+    }
+    if (p.startsWith('/api/local/player/') && req.method === 'POST') {
+      return this.mutatePlayer(true, p.slice('/api/local/player/'.length), req.bodyJson());
+    }
+    if (p === '/api/library/playlists' && req.method === 'GET') {
+      return okJson({
+        libraryId: 1,
+        playlists: this.playlists.map((pl) => ({
+          id: pl.id,
+          name: pl.name,
+          count: pl.songIds.length,
+          isLibrary: pl.isLibrary,
+        })),
+      });
+    }
+    if (p === '/api/library/songs' && req.method === 'GET') {
+      const playlistId = Number(req.searchParams.get('playlistId') ?? '1');
+      const q = (req.searchParams.get('q') ?? '').trim().toLowerCase();
+      const view = req.searchParams.get('view') ?? '';
+      const offset = Math.max(0, Number(req.searchParams.get('offset') ?? '0'));
+      const limit = Math.max(1, Number(req.searchParams.get('limit') ?? '50'));
+      const pl = this.playlists.find((item) => item.id === playlistId);
+      const pool =
+        view === 'candidates' && pl
+          ? this.songs.filter((s) => !pl.songIds.includes(s.id))
+          : pl
+            ? (pl.songIds.map((id) => this.songs.find((s) => s.id === id)).filter(Boolean) as SongRecord[])
+            : [];
+      const filtered = q
+        ? pool.filter(
+            (s) =>
+              s.title.toLowerCase().includes(q) ||
+              s.artist.toLowerCase().includes(q) ||
+              s.album.toLowerCase().includes(q),
+          )
+        : pool;
+      return okJson({
+        songs: filtered.slice(offset, offset + limit),
+        total: filtered.length,
+      });
+    }
+    if (p === '/api/library/playlists/create' && req.method === 'POST') {
+      const body = req.bodyJson<{ name?: string; songIds?: number[] }>();
+      const id = this.nextPlaylistId++;
+      this.playlists.push({
+        id,
+        name: String(body.name || '新建歌单').trim(),
+        isLibrary: false,
+        songIds: Array.isArray(body.songIds) ? body.songIds.map(Number) : [],
+      });
+      return jsonResponse({ ok: true, id });
+    }
+    if (p === '/api/library/playlists/rename' && req.method === 'POST') {
+      const body = req.bodyJson<{ playlistId?: number; name?: string }>();
+      const pl = this.playlists.find((x) => x.id === Number(body.playlistId) && !x.isLibrary);
+      if (!pl) return errorResponse('歌单不存在', 404);
+      pl.name = String(body.name || pl.name).trim();
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/library/playlists/delete' && req.method === 'POST') {
+      const body = req.bodyJson<{ playlistId?: number }>();
+      this.playlists = this.playlists.filter((x) => x.isLibrary || x.id !== Number(body.playlistId));
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/library/songs/add' && req.method === 'POST') {
+      const body = req.bodyJson<{ playlistId?: number; songIds?: number[] }>();
+      const pl = this.playlists.find((x) => x.id === Number(body.playlistId));
+      if (!pl) return errorResponse('歌单不存在', 404);
+      for (const id of Array.isArray(body.songIds) ? body.songIds.map(Number) : []) {
+        if (!pl.songIds.includes(id)) pl.songIds.push(id);
+      }
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/library/songs/remove' && req.method === 'POST') {
+      const body = req.bodyJson<{ playlistId?: number; songIds?: number[] }>();
+      const pl = this.playlists.find((x) => x.id === Number(body.playlistId));
+      if (!pl) return errorResponse('歌单不存在', 404);
+      const rm = new Set((body.songIds ?? []).map(Number));
+      pl.songIds = pl.songIds.filter((id) => !rm.has(id));
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/library/songs/move' && req.method === 'POST') {
+      const body = req.bodyJson<{ playlistId?: number; fromIndex?: number; toIndex?: number }>();
+      const pl = this.playlists.find((x) => x.id === Number(body.playlistId));
+      if (!pl) return errorResponse('歌单不存在', 404);
+      const from = Number(body.fromIndex ?? -1);
+      const to = Number(body.toIndex ?? -1);
+      if (from >= 0 && from < pl.songIds.length && to >= 0 && to < pl.songIds.length) {
+        const [item] = pl.songIds.splice(from, 1);
+        pl.songIds.splice(to, 0, item);
+      }
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/library/sources') {
+      if (req.method === 'GET') {
+        return okJson({ sources: this.sources, includeVideo: this.includeVideo });
+      }
+      if (req.method === 'POST') {
+        const body = req.bodyJson<{ sources?: string[]; includeVideo?: boolean }>();
+        if (Array.isArray(body.sources)) this.sources = body.sources.map(String);
+        this.includeVideo = Boolean(body.includeVideo);
+        return jsonResponse({ ok: true });
+      }
+    }
+    if (p === '/api/library/scan' && req.method === 'POST') {
+      this.scanStatus = 'idle';
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/library/scan/progress' && req.method === 'GET') {
+      return okJson({
+        status: this.scanStatus,
+        scanned_files: this.songs.length,
+        total_files: this.songs.length,
+        local_song_count: this.songs.length,
+      });
+    }
+    if (p === '/api/cloud/settings' && req.method === 'GET') {
+      return okJson({
+        serverUrl: this.serverUrl,
+        suggestedUrls: ['http://192.168.31.10:18123', 'https://nas.local:18443/apps/songloft'],
+      });
+    }
+    if (p === '/api/settings' && req.method === 'POST') {
+      const body = req.bodyJson<{ serverUrl?: string }>();
+      if (body.serverUrl) this.serverUrl = String(body.serverUrl).trim();
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/storage/dirs' && req.method === 'GET') {
+      const parent = req.searchParams.get('parent') ?? '';
+      const dirsByParent: Record<string, string[]> = {
+        '': ['/nas/pool0/u10001/data/Music', '/nas/pool0/u10001/data/Downloads', '/nas/pool0/u10001/data/Media'],
+        '/nas/pool0/u10001/data/Music': [
+          '/nas/pool0/u10001/data/Music/HiRes',
+          '/nas/pool0/u10001/data/Music/Lossless',
+          '/nas/pool0/u10001/data/Music/Podcasts',
+        ],
+      };
+      const children = dirsByParent[parent] ?? [];
+      return okJson({ directories: parent ? [parent, ...children] : children });
+    }
+    return errorResponse(`Unsupported songloft endpoint: ${req.method} ${p}`, 404);
+  }
+}

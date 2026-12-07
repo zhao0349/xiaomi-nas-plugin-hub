@@ -392,7 +392,6 @@ class HubWebServer(ThreadingHTTPServer):
         address: tuple[str, int] | str | Path,
         installer: HubInstaller,
         *,
-        dev: bool = False,
         base_path: str = "/",
         admin_users: set[str] | None = None,
         trusted_proxy: bool | None = None,
@@ -415,7 +414,6 @@ class HubWebServer(ThreadingHTTPServer):
         self.user_id = installer.user_id
         self.uid_num = installer.uid_num
         self.admin_users = normalize_admin_users(admin_users, self.user_id)
-        self.dev = dev
         self.require_account_header = require_account_header
         self.health_only = health_only
         self.base_path = base_path
@@ -492,14 +490,14 @@ class HubWebServer(ThreadingHTTPServer):
             self.is_unix_socket = False
             self.socket_path = None
             self.trusted_proxy = (
-                (bool(dev) or bool(proxy_token))
+                bool(proxy_token)
                 if trusted_proxy is None
                 else bool(trusted_proxy)
             )
             bind_addr = address
         super().__init__(bind_addr, HubRequestHandler)
         self.distribution = (shared_security_from.distribution if shared_security_from
-                             else PluginDistribution(installer, server=not (health_only or dev)))
+                             else PluginDistribution(installer, server=not health_only))
         self.lan_tls_cert_path = Path(lan_tls_cert_path) if lan_tls_cert_path is not None else None
         if lan_tls_port is not None:
             self.lan_tls_port = int(lan_tls_port)
@@ -599,7 +597,6 @@ class HubUnixWebServer(HubWebServer):
         socket_path: str | Path,
         installer: HubInstaller,
         *,
-        dev: bool = False,
         base_path: str = "/",
         admin_users: set[str] | None = None,
         proxy_token: str | None = None,
@@ -614,7 +611,6 @@ class HubUnixWebServer(HubWebServer):
         super().__init__(
             Path(socket_path),
             installer=installer,
-            dev=dev,
             base_path=base_path,
             admin_users=admin_users,
             trusted_proxy=True,
@@ -685,8 +681,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return hmac.new(self.hub_server.secret_key, value.encode("ascii"), hashlib.sha256).hexdigest()
 
     def _current_entrypoint_channel(self) -> str:
-        if getattr(self.hub_server, "dev", False):
-            return "dev"
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
     def _issue_session(self, channel: str | None = None, *, epoch: int | None = None) -> tuple[str, str]:
@@ -749,7 +743,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _is_lan_panel(self) -> bool:
         srv = self.hub_server
-        return not (srv.dev or srv.is_unix_socket or srv.trusted_proxy or srv.health_only)
+        return not (srv.is_unix_socket or srv.trusted_proxy or srv.health_only)
 
     def _is_trusted_proxy(self) -> bool:
         if not self.hub_server.trusted_proxy:
@@ -800,10 +794,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         if not secrets.compare_digest(self._sign_text(body).encode("utf-8"), sig.encode("utf-8")):
             return None
-        if self.hub_server.dev:
-            if channel not in ("dev", "lan_direct"):
-                return None
-        elif channel == "app_proxy":
+        if channel == "app_proxy":
             if not (self._is_trusted_proxy() and not self._has_conflicting_client_identity()):
                 return None
         elif channel in ("lan_direct", "lan_setup"):
@@ -833,8 +824,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _is_trusted_client(self) -> bool:
         if not self._is_matching_route_user():
             return False
-        if self.hub_server.dev:
-            return True
         if not self.hub_server.trusted_proxy:
             return False
         role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
@@ -862,8 +851,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _has_conflicting_client_identity(self) -> bool:
         if not self._is_matching_route_user():
             return True
-        if self.hub_server.dev:
-            return False
         has_proxy_hdr = (
             self.headers.get("X-Xiaomi-Proxy-Token") is not None
             or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
@@ -905,7 +892,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         srv = getattr(self, "server", None)
         if (
             srv is not None
-            and not getattr(srv, "dev", False)
             and self._is_trusted_proxy()
             and not self._has_conflicting_client_identity()
         ):
@@ -1035,11 +1021,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _session_cookie(self, token: str, base_prefix: str) -> str:
-        secure = "" if self.hub_server.dev else "; Secure"
-        return f"{COOKIE_NAME}={token}; Path={self._cookie_path_for(base_prefix)}; HttpOnly; SameSite=Strict{secure}; Max-Age={SESSION_TTL_SECONDS}"
+        return f"{COOKIE_NAME}={token}; Path={self._cookie_path_for(base_prefix)}; HttpOnly; SameSite=Strict; Secure; Max-Age={SESSION_TTL_SECONDS}"
 
     def _send_lan_session(self, base_prefix: str, epoch: int) -> None:
-        session, csrf = self._issue_session(channel="dev" if self.hub_server.dev else "lan_direct", epoch=epoch)
+        session, csrf = self._issue_session(channel="lan_direct", epoch=epoch)
         self._send_json(
             HTTPStatus.OK,
             {"ok": True, "userId": self.hub_server.user_id, "sessionToken": session, "csrfToken": csrf},
@@ -1047,11 +1032,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _cookie_path_for(self, base_prefix: str) -> str:
-        return (
-            "/"
-            if self.hub_server.dev
-            else ((base_prefix + "/") if base_prefix else self.hub_server.base_path)
-        )
+        return (base_prefix + "/") if base_prefix else self.hub_server.base_path
 
     def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
         try:
@@ -1390,7 +1371,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "service": "xiaomi-nas-plugin-hub",
                         "version": HUB_VERSION,
-                        "mode": "preview" if self.hub_server.dev else "active",
+                        "mode": "active",
                     },
                 )
                 return
@@ -1438,7 +1419,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         HTTPStatus.OK,
                         {
                             "ok": True,
-                            "preview": self.hub_server.dev,
                             "catalog": status_data,
                             "operations": self.hub_server.operation_coordinator.list_operations(),
                         },
@@ -1465,7 +1445,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     info = self.hub_server.installer.plugin_info(pkg_id, market_prefix=market_prefix, verified_catalog=source)
                     self._send_json(
                         HTTPStatus.OK,
-                        {"ok": True, "preview": self.hub_server.dev, "plugin": info},
+                        {"ok": True, "plugin": info},
                     )
                 except HubError as exc:
                     self._send_json(
@@ -1552,7 +1532,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {
                         "ok": True,
-                        "preview": self.hub_server.dev,
                         "filename": build_diagnostics_filename(report.get("generatedAt")),
                         "diagnostics": report,
                     },
@@ -1665,10 +1644,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _handle_hub_update(self, *, install: bool) -> None:
         if not self._require_auth(mutate=True):
             return
-        if install and self.hub_server.dev:
-            self._drain_small_request_body()
-            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式下无法安装 Hub 更新"})
-            return
         try:
             body = self._read_strict_json_dict(max_bytes=1024, allowed_keys={"version"} if install else set())
             if install:
@@ -1688,7 +1663,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _handle_sources(self, action: str) -> None:
         if not self._require_auth(mutate=True):
             return
-        if self.hub_server.dev or not self.hub_server.online_catalog:
+        if not self.hub_server.online_catalog:
             self._drain_small_request_body()
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "当前市场未启用在线软件源。"})
             return
@@ -1715,10 +1690,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_developer_mode(self, route: str) -> None:
         if not self._require_auth(mutate=True):
-            return
-        if self.hub_server.dev:
-            self._drain_small_request_body()
-            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式无法修改开发者模式"})
             return
         store = self.hub_server.developer_mode
         kind, _, action = route.partition("/")
@@ -1766,7 +1737,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED", "error": "拒绝跨源登录请求"},
                 )
                 return
-            if (not self._is_lan_panel() and not self.hub_server.dev) or self._has_conflicting_client_identity():
+            if not self._is_lan_panel() or self._has_conflicting_client_identity():
                 self._drain_small_request_body()
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -1866,10 +1837,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             self._drain_small_request_body()
             now = int(time.time())
-            secure_flag = "" if self.hub_server.dev else "; Secure"
             cookie_path = self._cookie_path_for(base_prefix)
             cookie_hdr = (
-                f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"
+                f"{COOKIE_NAME}=; Path={cookie_path}; HttpOnly; SameSite=Strict; Secure; Max-Age=0"
             )
             try:
                 if sess["channel"] == "app_proxy":
@@ -1928,10 +1898,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         session = self._require_auth(mutate=True)
         if not session:
-            return
-        if self.hub_server.dev:
-            self._drain_small_request_body()
-            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "预览模式不执行宿主机变更操作"})
             return
         distribution = self.hub_server.distribution
         try:
@@ -2144,7 +2110,6 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("NAS_ROOT", "").strip() or "/"))
-    parser.add_argument("--dev", action="store_true", help="Run in local read-only preview mode")
     _raw_native_access = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
     parser.add_argument(
         "--native-access-file",
@@ -2233,12 +2198,12 @@ def main(argv: list[str] | None = None) -> int:
         public_key=args.public_key,
         user_id=owner_uid,
         root=args.root,
-        execute_system=not args.dev,
+        execute_system=True,
     )
-    session_signing_key = None if args.dev else load_or_create_plugin_secret(installer.hub_root / "session-signing.key")
+    session_signing_key = load_or_create_plugin_secret(installer.hub_root / "session-signing.key")
 
     with sigterm_shutdown_context() as (stop_requested, register_active_server, dispatched_box):
-        if not args.dev and args.unix_socket and hasattr(socket, "AF_UNIX"):
+        if args.unix_socket and hasattr(socket, "AF_UNIX"):
             unix_srv: HubUnixWebServer | None = None
             health_srv: HubWebServer | None = None
             health_thread: threading.Thread | None = None
@@ -2267,7 +2232,6 @@ def main(argv: list[str] | None = None) -> int:
                 unix_srv = HubUnixWebServer(
                     args.unix_socket,
                     installer=installer,
-                    dev=False,
                     proxy_token=None,
                     cgi_proxy_token=proxy_token,
                     socket_group=args.socket_group,
@@ -2280,7 +2244,6 @@ def main(argv: list[str] | None = None) -> int:
                 health_srv = HubWebServer(
                     (args.host, args.port),
                     installer=installer,
-                    dev=False,
                     trusted_proxy=False,
                     health_only=True,
                     session_signing_key=session_signing_key,
@@ -2298,7 +2261,6 @@ def main(argv: list[str] | None = None) -> int:
                         lan_tls_srv = HubWebServer(
                             (args.lan_tls_host, int(args.lan_tls_port)),
                             installer=installer,
-                            dev=False,
                             admin_users=admin_users,
                             trusted_proxy=False,
                             proxy_token=None,
@@ -2368,9 +2330,8 @@ def main(argv: list[str] | None = None) -> int:
             srv = HubWebServer(
                 (args.host, args.port),
                 installer=installer,
-                dev=args.dev,
                 admin_users=admin_users,
-                trusted_proxy=bool(args.dev),
+                trusted_proxy=False,
                 proxy_token=None,
                 cgi_proxy_token=None,
                 session_signing_key=session_signing_key,

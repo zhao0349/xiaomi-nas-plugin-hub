@@ -8,11 +8,5 @@ mountStandaloneWorkbench(
     icon: 'plugin-download',
     port: 18122,
   },
-  (executionMode) => (
-    <DownloadWorkbench
-      key={`qbittorrent-${executionMode}`}
-      providerId="qbittorrent"
-      executionMode={executionMode}
-    />
-  ),
+  () => <DownloadWorkbench providerId="qbittorrent" />,
 );

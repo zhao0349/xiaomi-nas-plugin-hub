@@ -543,8 +543,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             (pool_mount / "u10001" / "data" / d).mkdir(parents=True, exist_ok=True)
 
         kw_proxy = {"user_id": "u10001", "admin_users": {"u10001", "10001"}, "dev": False, "trusted_proxy": True, "proxy_token": proxy_tok, "require_account_header": True}
-        hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app")
-        hub_lan = HubWebServer(("127.0.0.1", 0), installer=installer, dev=False, admin_users={"u10001", "10001"}, trusted_proxy=False, shared_security_from=hub_app)
+        hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app")
+        hub_lan = HubWebServer(("127.0.0.1", 0), installer=installer, admin_users={"u10001", "10001"}, trusted_proxy=False, shared_security_from=hub_app)
         password = "walkthrough-owner-password"
         hub_lan.lan_auth.reset_password(password)
         dm_b = MockDeviceMonitorBackend(root / "dm_st", dm_mod.UpsMonitorPairing(root / "dm_st"))

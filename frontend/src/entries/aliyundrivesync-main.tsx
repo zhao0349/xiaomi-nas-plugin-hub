@@ -8,11 +8,5 @@ mountStandaloneWorkbench(
     icon: 'plugin-backup',
     port: 18117,
   },
-  (executionMode) => (
-    <CloudSyncWorkbench
-      key={`aliyundrivesync-${executionMode}`}
-      providerId="aliyundrivesync"
-      executionMode={executionMode}
-    />
-  ),
+  () => <CloudSyncWorkbench providerId="aliyundrivesync" />,
 );

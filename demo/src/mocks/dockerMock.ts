@@ -1,0 +1,453 @@
+import {
+  buildHostPrivilegeChallengeTriplet,
+  isProtectedDockerContainer,
+  type DockerComposeEngineStatus,
+  type DockerComposeStackItem,
+  type DockerContainerItem,
+  type DockerHostPrivilegeStatus,
+  type DockerImageItem,
+  type DockerNetworkItem,
+  type DockerVolumeItem,
+} from '../../../frontend/src/lib/pluginWorkbenches';
+import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+
+export class DockerMock implements DemoEndpointHandler {
+  private containers: DockerContainerItem[] = [];
+  private images: DockerImageItem[] = [];
+  private volumes: DockerVolumeItem[] = [];
+  private networks: DockerNetworkItem[] = [];
+  private composeStacks: DockerComposeStackItem[] = [];
+  private composeEngine!: DockerComposeEngineStatus;
+  private hostPrivilege!: DockerHostPrivilegeStatus;
+  private pendingChallengeNonce = '';
+
+  constructor() {
+    this.reset();
+  }
+
+  reset(): void {
+    this.containers = [
+      {
+        id: 'c-miot-central',
+        name: 'miot_central',
+        image: 'registry.mi.com/nas/miot-central:2.4.1',
+        state: 'running',
+        statusText: '运行中 · 已持续 18 天',
+        ports: '127.0.0.1:8123->8123/tcp',
+        cpuPercent: 1.8,
+        memoryText: '148 MB',
+        restartPolicy: 'always',
+        protectedSystem: true,
+      },
+      {
+        id: 'c-jellyfin',
+        name: 'jellyfin-hw',
+        image: 'jellyfin/jellyfin:10.9.11',
+        state: 'running',
+        statusText: '运行中 · 已持续 6 天',
+        ports: '0.0.0.0:8096->8096/tcp',
+        cpuPercent: 14.2,
+        memoryText: '920 MB',
+        restartPolicy: 'unless-stopped',
+      },
+      {
+        id: 'c-immich',
+        name: 'immich-server',
+        image: 'ghcr.io/immich-app/immich-server:release',
+        state: 'running',
+        statusText: '运行中 · 已持续 4 天',
+        ports: '0.0.0.0:2283->3001/tcp',
+        cpuPercent: 6.4,
+        memoryText: '1.24 GB',
+        restartPolicy: 'unless-stopped',
+      },
+      {
+        id: 'c-watchtower',
+        name: 'watchtower-once',
+        image: 'containrrr/watchtower:latest',
+        state: 'exited',
+        statusText: '已停止 (Exit 0) · 9 小时前',
+        ports: '无端口映射',
+        cpuPercent: 0,
+        memoryText: '0 MB',
+        restartPolicy: 'no',
+      },
+    ];
+    this.images = [
+      {
+        id: 'sha256:9f82a1',
+        repository: 'ghcr.io/immich-app/immich-server',
+        tag: 'release',
+        sizeText: '1.38 GB',
+        pulledAtMs: 1762600000000,
+        createdAtMs: 1762100000000,
+        pulledAtLabel: '2 小时前拉取',
+        createdAtLabel: '2026-11-02 创建',
+        inUse: true,
+      },
+      {
+        id: 'sha256:7d31b8',
+        repository: 'jellyfin/jellyfin',
+        tag: '10.9.11',
+        sizeText: '1.06 GB',
+        pulledAtMs: 1762200000000,
+        createdAtMs: 1762400000000,
+        pulledAtLabel: '5 天前拉取',
+        createdAtLabel: '2026-11-05 创建',
+        inUse: true,
+      },
+      {
+        id: 'sha256:3c09e4',
+        repository: 'containrrr/watchtower',
+        tag: 'latest',
+        sizeText: '28.4 MB',
+        pulledAtMs: 1761500000000,
+        createdAtMs: 1761800000000,
+        pulledAtLabel: '14 天前拉取',
+        createdAtLabel: '2026-10-28 创建',
+        inUse: false,
+      },
+    ];
+    this.volumes = [
+      {
+        name: 'miot_data',
+        driver: 'local',
+        mountpoint: '/var/lib/docker/volumes/miot_data/_data',
+        scope: 'local',
+        createdAt: '2026-10-01T08:00:00Z',
+        labels: {},
+        inUse: true,
+        containers: ['miot_central'],
+        protected: true,
+        protectedReason: '原厂容器 miot_central 使用此卷',
+      },
+      {
+        name: 'jellyfin_config',
+        driver: 'local',
+        mountpoint: '/var/lib/docker/volumes/jellyfin_config/_data',
+        scope: 'local',
+        createdAt: '2026-10-18T12:30:00Z',
+        labels: {},
+        inUse: true,
+        containers: ['jellyfin-hw'],
+        protected: false,
+        protectedReason: '',
+      },
+      {
+        name: 'immich_pgdata',
+        driver: 'local',
+        mountpoint: '/var/lib/docker/volumes/immich_pgdata/_data',
+        scope: 'local',
+        createdAt: '2026-10-20T09:15:00Z',
+        labels: {},
+        inUse: false,
+        containers: [],
+        protected: false,
+        protectedReason: '',
+      },
+    ];
+    this.networks = [
+      {
+        id: 'a'.repeat(64),
+        name: 'bridge',
+        driver: 'bridge',
+        scope: 'local',
+        subnet: '172.17.0.0/16',
+        gateway: '172.17.0.1',
+        internal: false,
+        containers: ['jellyfin-hw'],
+        inUse: true,
+        protected: true,
+        protectedReason: 'Docker 或 NAS 系统网络',
+      },
+      {
+        id: 'b'.repeat(64),
+        name: 'miot_internal',
+        driver: 'bridge',
+        scope: 'local',
+        subnet: '172.18.0.0/24',
+        gateway: '172.18.0.1',
+        internal: true,
+        containers: ['miot_central'],
+        inUse: true,
+        protected: true,
+        protectedReason: 'Docker 或 NAS 系统网络',
+      },
+      {
+        id: 'c'.repeat(64),
+        name: 'media_net',
+        driver: 'bridge',
+        scope: 'local',
+        subnet: '172.28.0.0/16',
+        gateway: '172.28.0.1',
+        internal: false,
+        containers: [],
+        inUse: false,
+        protected: false,
+        protectedReason: '',
+      },
+    ];
+    this.composeStacks = [
+      { name: 'media-stack', updatedAt: Date.now() - 86_400_000 },
+      { name: 'home-automation', updatedAt: Date.now() - 172_800_000 },
+    ];
+    this.composeEngine = {
+      available: true,
+      source: 'managed_binary',
+      version: 'v2.40.3',
+      binaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+      managedInstalled: true,
+      managedBinaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+      managedTrusted: true,
+      managedDigestTrustSource: 'official_trusted',
+      managedSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      canUninstallManaged: true,
+      defaultRelease: {
+        version: 'v2.40.3',
+        url: 'https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64',
+        sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      },
+    };
+    this.hostPrivilege = {
+      state: 'DISABLED',
+      enabled: false,
+      pendingCode: '',
+      pendingExpiresAtMs: null,
+      pendingRemainingSec: 0,
+      enabledAtMs: null,
+      expiresAtMs: null,
+      enabledVia: null,
+      updatedAtMs: Date.now(),
+      sshApproveCommand: '',
+      sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
+      sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+    };
+    this.pendingChallengeNonce = '';
+  }
+
+  private overviewPayload() {
+    return {
+      ok: true,
+      containers: this.containers,
+      images: this.images,
+      volumes: this.volumes,
+      networks: this.networks,
+      composeStacks: this.composeStacks,
+      unconfirmedComposeDeployments: [],
+      composeEngine: this.composeEngine,
+      hostPrivilege: this.hostPrivilege,
+      operations: [],
+    };
+  }
+
+  handle(req: DemoRequestContext): Response {
+    const p = req.path;
+    if (p === '/api/overview' && req.method === 'GET') {
+      return jsonResponse(this.overviewPayload());
+    }
+    if (p === '/api/operations' && req.method === 'GET') {
+      return jsonResponse({ ok: true, operations: [] });
+    }
+    if (p === '/api/containers/logs' && req.method === 'GET') {
+      const cid = req.searchParams.get('id') ?? 'c-jellyfin';
+      const c = this.containers.find((x) => x.id === cid || x.name === cid) ?? this.containers[0];
+      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+      return jsonResponse({
+        ok: true,
+        logs: `[${now}] INFO  Container ${c.name} (${c.id}) image=${c.image}\n[${now}] INFO  Bound ports: ${c.ports}\n[${now}] INFO  RestartPolicy=${c.restartPolicy} Status=${c.statusText}\n[${now}] INFO  Memory footprint ${c.memoryText} · Healthcheck passing`,
+      });
+    }
+    if (p === '/api/containers/restart-policy' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; restartPolicy?: DockerContainerItem['restartPolicy'] }>();
+      this.containers = this.containers.map((c) =>
+        c.id === body.id ? { ...c, restartPolicy: body.restartPolicy ?? c.restartPolicy } : c,
+      );
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/containers/action' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; ids?: string[]; action?: 'start' | 'stop' | 'restart' }>();
+      const ids = body.ids ?? (body.id ? [body.id] : []);
+      for (const id of ids) {
+        const target = this.containers.find((c) => c.id === id);
+        if (!target) continue;
+        if (target.protectedSystem || isProtectedDockerContainer(target.name)) {
+          return errorResponse('miot_central 为小米 NAS 系统核心容器，禁止停止或删除', 403);
+        }
+        const start = body.action === 'start' || body.action === 'restart';
+        target.state = start ? 'running' : 'exited';
+        target.statusText = start ? '运行中 · 刚刚操作' : '已停止 · 刚刚操作';
+        target.cpuPercent = start ? 2.8 : 0;
+      }
+      return jsonResponse({ ok: true, containers: this.containers });
+    }
+    if (p === '/api/images/pull' && req.method === 'POST') {
+      const body = req.bodyJson<{ image?: string }>();
+      const ref = String(body.image ?? '').trim();
+      const [repository, tag = 'latest'] = ref.split(':');
+      const now = Date.now();
+      this.images.unshift({
+        id: `sha256:${now.toString(16).slice(-6)}`,
+        repository,
+        tag,
+        sizeText: '286 MB',
+        pulledAtMs: now,
+        createdAtMs: now - 3600_000,
+        pulledAtLabel: '刚刚拉取',
+        createdAtLabel: '今日创建',
+        inUse: false,
+      });
+      return jsonResponse({ ok: true, pulledImage: `${repository}:${tag}` });
+    }
+    if (p === '/api/images/remove' && req.method === 'POST') {
+      const body = req.bodyJson<{ image?: string }>();
+      this.images = this.images.filter((img) => {
+        const ref = img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
+        return ref !== body.image && img.id !== body.image;
+      });
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/compose/up' && req.method === 'POST') {
+      const body = req.bodyJson<{ stackName?: string }>();
+      const stackName = String(body.stackName || 'media-stack').trim().toLowerCase();
+      if (!this.composeStacks.some((s) => s.name === stackName)) {
+        this.composeStacks.unshift({ name: stackName, updatedAt: Date.now() });
+      }
+      return jsonResponse({ ok: true, accepted: false, stackName });
+    }
+    if (p === '/api/compose/engine/install' && req.method === 'POST') {
+      this.composeEngine = {
+        ...this.composeEngine,
+        available: true,
+        source: 'managed_binary',
+        managedInstalled: true,
+        canUninstallManaged: true,
+      };
+      return jsonResponse({ ok: true, accepted: false, composeEngine: this.composeEngine });
+    }
+    if (p === '/api/compose/engine/uninstall' && req.method === 'POST') {
+      this.composeEngine = {
+        ...this.composeEngine,
+        available: false,
+        source: 'missing',
+        managedInstalled: false,
+        canUninstallManaged: false,
+      };
+      return jsonResponse({ ok: true, composeEngine: this.composeEngine });
+    }
+    if (p === '/api/volumes/create' && req.method === 'POST') {
+      const body = req.bodyJson<{ name?: string }>();
+      const name = String(body.name ?? '').trim();
+      if (this.volumes.some((v) => v.name === name)) {
+        return errorResponse('同名存储卷已存在', 409, { errorCode: 'VOLUME_ALREADY_EXISTS' });
+      }
+      this.volumes.push({
+        name,
+        driver: 'local',
+        mountpoint: `/var/lib/docker/volumes/${name}/_data`,
+        scope: 'local',
+        createdAt: new Date().toISOString(),
+        labels: {},
+        inUse: false,
+        containers: [],
+        protected: false,
+        protectedReason: '',
+      });
+      return jsonResponse({ ok: true, volumes: this.volumes });
+    }
+    if (p === '/api/volumes/remove' && req.method === 'POST') {
+      const body = req.bodyJson<{ name?: string }>();
+      this.volumes = this.volumes.filter((v) => v.name !== body.name);
+      return jsonResponse({ ok: true, volumes: this.volumes });
+    }
+    if (p === '/api/networks/create' && req.method === 'POST') {
+      const body = req.bodyJson<{ name?: string; subnet?: string; gateway?: string; internal?: boolean }>();
+      const name = String(body.name ?? '').trim();
+      if (this.networks.some((n) => n.name === name)) {
+        return errorResponse('同名网络已存在', 409, { errorCode: 'NETWORK_ALREADY_EXISTS' });
+      }
+      this.networks.push({
+        id: Date.now().toString(16).padStart(64, '0').slice(-64),
+        name,
+        driver: 'bridge',
+        scope: 'local',
+        subnet: body.subnet?.trim() || '172.29.0.0/16',
+        gateway: body.gateway?.trim() || '172.29.0.1',
+        internal: Boolean(body.internal),
+        containers: [],
+        inUse: false,
+        protected: false,
+        protectedReason: '',
+      });
+      return jsonResponse({ ok: true, networks: this.networks });
+    }
+    if (p === '/api/networks/remove' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; name?: string }>();
+      this.networks = this.networks.filter((n) => (body.id ? n.id !== body.id : n.name !== body.name));
+      return jsonResponse({ ok: true, networks: this.networks });
+    }
+    if (p === '/api/host-privilege/request/init' || p === '/api/host-privilege/revoke/init') {
+      const kind = p.includes('/request/') ? ('request' as const) : ('revoke' as const);
+      this.pendingChallengeNonce = `nonce-${Date.now()}`;
+      const challenge = buildHostPrivilegeChallengeTriplet({
+        challengeId: `hp-${Date.now()}`,
+        kind,
+        nonce: this.pendingChallengeNonce,
+        issuedAtMs: Date.now(),
+        expiresAtMs: Date.now() + 300_000,
+        ttlSec: 300,
+        minDelaySec: kind === 'request' ? 3 : 1,
+      });
+      return jsonResponse({
+        ok: true,
+        challenge: {
+          ...challenge,
+          kind,
+          expiresAtMs: Date.now() + 300_000,
+          ttlSec: 300,
+          minDelaySec: kind === 'request' ? 3 : 1,
+        },
+      });
+    }
+    if (p === '/api/host-privilege/request/confirm') {
+      return jsonResponse({ ok: true, confirmed: true });
+    }
+    if (p === '/api/host-privilege/request/cancel' || p === '/api/host-privilege/revoke/cancel') {
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/host-privilege/request') {
+      this.hostPrivilege = {
+        state: 'PENDING',
+        enabled: false,
+        pendingCode: 'XMHUB-7A9C',
+        pendingExpiresAtMs: Date.now() + 600_000,
+        pendingRemainingSec: 600,
+        enabledAtMs: null,
+        expiresAtMs: null,
+        enabledVia: null,
+        updatedAtMs: Date.now(),
+        sshApproveCommand: 'sudo xmhub-dockerctl-hostpriv approve XMHUB-7A9C',
+        sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
+        sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+      };
+      return jsonResponse({ ok: true, hostPrivilege: this.hostPrivilege });
+    }
+    if (p === '/api/host-privilege/revoke' || p === '/api/host-privilege/pending/cancel') {
+      this.hostPrivilege = {
+        state: 'DISABLED',
+        enabled: false,
+        pendingCode: '',
+        pendingExpiresAtMs: null,
+        pendingRemainingSec: 0,
+        enabledAtMs: null,
+        expiresAtMs: null,
+        enabledVia: null,
+        updatedAtMs: Date.now(),
+        sshApproveCommand: '',
+        sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
+        sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+      };
+      return jsonResponse({ ok: true, hostPrivilege: this.hostPrivilege });
+    }
+    return errorResponse(`Unsupported dockerctl endpoint: ${req.method} ${p}`, 404);
+  }
+}

@@ -8,5 +8,5 @@ mountStandaloneWorkbench(
     icon: 'webdav-lock',
     port: 18120,
   },
-  (executionMode) => <WebdavWorkbench key={`webdav-${executionMode}`} executionMode={executionMode} />,
+  () => <WebdavWorkbench />,
 );

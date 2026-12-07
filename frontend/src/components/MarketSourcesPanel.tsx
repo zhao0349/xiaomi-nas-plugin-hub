@@ -26,12 +26,11 @@ interface Props {
   refreshMode: () => Promise<'DISABLED' | 'PENDING' | 'ENABLED' | null>;
   confirmation: SourceConfirmation | null;
   setConfirmation: (confirmation: SourceConfirmation | null) => void;
-  isPreview: boolean;
 }
 
 export function MarketSourcesPanel({
   hubUrl, buildHeaders, onAuthExpired, refresh, action, setAction, disabled, developerEnabled, refreshMode,
-  confirmation, setConfirmation, isPreview,
+  confirmation, setConfirmation,
 }: Props) {
   const [sources, setSources] = useState<Source[]>([]);
   const [url, setUrl] = useState('');
@@ -42,7 +41,7 @@ export function MarketSourcesPanel({
   const cardRef = useRef<HTMLDivElement>(null);
   const removeTrigger = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const busy = loading || disabled || isPreview;
+  const busy = loading || disabled;
 
   const request = useCallback(async (action: string, payload?: object, signal?: AbortSignal) => {
     const response = await fetch(hubUrl('api/sources' + (action ? '/' + action : '')), {
@@ -69,7 +68,6 @@ export function MarketSourcesPanel({
   }, [hubUrl, buildHeaders, onAuthExpired, refreshMode]);
 
   useEffect(() => {
-    if (isPreview) return;
     const controller = new AbortController();
     setLoading(true);
     request('', undefined, controller.signal).then(result => {
@@ -78,7 +76,7 @@ export function MarketSourcesPanel({
       if (!controller.signal.aborted) setError(String(err.message || err));
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [request, isPreview]);
+  }, [request]);
 
   useEffect(() => {
     if (!confirmation || action) return;
@@ -137,8 +135,7 @@ export function MarketSourcesPanel({
 
   return <section aria-labelledby="hg-custom-sources-title" className="hg-custom-install-section hg-sources">
       <h3 id="hg-custom-sources-title" ref={heading} tabIndex={-1}>自定义源</h3>
-      {isPreview ? <p>连接 NAS 后可查看和管理软件源。</p>
-        : !developerEnabled && <p>添加或重新启用软件源需要开启开发者模式。已启用的源可继续使用，也可停用或移除。</p>}
+      {!developerEnabled && <p>添加或重新启用软件源需要开启开发者模式。已启用的源可继续使用，也可停用或移除。</p>}
       {sources.map(source => <section key={source.id} className="hg-source-item">
         <strong>{source.name}</strong>
         <small>{source.url}</small>

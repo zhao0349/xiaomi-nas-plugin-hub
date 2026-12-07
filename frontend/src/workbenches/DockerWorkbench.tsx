@@ -39,7 +39,7 @@ import {
   type DockerNetworkItem,
   type DockerRestartPolicy,
   type DockerVolumeItem,
-  formatWorkbenchMutationFeedback,
+  formatBackendUnavailableMessage,
   isHostPrivilegeChallengeInvalidatedError,
   isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
@@ -61,7 +61,6 @@ import {
   type DockerHostPrivilegeConfirmPayload,
   type DockerHostPrivilegeStatus,
   type DockerUnconfirmedComposeDeploymentItem,
-  type WorkbenchExecutionMode,
 } from '../lib/pluginWorkbenches';
 
 interface HostPrivChallengeModalState {
@@ -130,221 +129,29 @@ export interface DockerLiveSnapshotSeed {
 }
 
 export interface DockerWorkbenchProps {
-  executionMode?: WorkbenchExecutionMode;
   initialLiveSnapshot?: DockerLiveSnapshotSeed | null;
 }
 
-const SEED_CONTAINERS: DockerContainerItem[] = [
-  {
-    id: 'c-miot-central',
-    name: 'miot_central',
-    image: 'registry.mi.com/nas/miot-central:2.4.1',
-    state: 'running',
-    statusText: '运行中 · 已持续 18 天',
-    ports: '127.0.0.1:8123->8123/tcp',
-    cpuPercent: 1.8,
-    memoryText: '148 MB',
-    restartPolicy: 'always',
-    protectedSystem: true,
-  },
-  {
-    id: 'c-jellyfin',
-    name: 'jellyfin-hw',
-    image: 'jellyfin/jellyfin:10.9.11',
-    state: 'running',
-    statusText: '运行中 · 已持续 6 天',
-    ports: '0.0.0.0:8096->8096/tcp',
-    cpuPercent: 14.2,
-    memoryText: '920 MB',
-    restartPolicy: 'unless-stopped',
-  },
-  {
-    id: 'c-immich',
-    name: 'immich-server',
-    image: 'ghcr.io/immich-app/immich-server:release',
-    state: 'running',
-    statusText: '运行中 · 已持续 4 天',
-    ports: '0.0.0.0:2283->3001/tcp',
-    cpuPercent: 6.4,
-    memoryText: '1.24 GB',
-    restartPolicy: 'unless-stopped',
-  },
-  {
-    id: 'c-watchtower',
-    name: 'watchtower-once',
-    image: 'containrrr/watchtower:latest',
-    state: 'exited',
-    statusText: '已停止 (Exit 0) · 9 小时前',
-    ports: '无端口映射',
-    cpuPercent: 0,
-    memoryText: '0 MB',
-    restartPolicy: 'no',
-  },
-];
-
-const SEED_IMAGES: DockerImageItem[] = [
-  {
-    id: 'sha256:9f82a1',
-    repository: 'ghcr.io/immich-app/immich-server',
-    tag: 'release',
-    sizeText: '1.38 GB',
-    pulledAtMs: 1762600000000,
-    createdAtMs: 1762100000000,
-    pulledAtLabel: '2 小时前拉取',
-    createdAtLabel: '2026-11-02 创建',
-    inUse: true,
-  },
-  {
-    id: 'sha256:7d31b8',
-    repository: 'jellyfin/jellyfin',
-    tag: '10.9.11',
-    sizeText: '1.06 GB',
-    pulledAtMs: 1762200000000,
-    createdAtMs: 1762400000000,
-    pulledAtLabel: '5 天前拉取',
-    createdAtLabel: '2026-11-05 创建',
-    inUse: true,
-  },
-  {
-    id: 'sha256:3c09e4',
-    repository: 'containrrr/watchtower',
-    tag: 'latest',
-    sizeText: '28.4 MB',
-    pulledAtMs: 1761500000000,
-    createdAtMs: 1761800000000,
-    pulledAtLabel: '14 天前拉取',
-    createdAtLabel: '2026-10-28 创建',
-    inUse: false,
-  },
-];
-
-const SEED_VOLUMES: DockerVolumeItem[] = [
-  {
-    name: 'miot_data',
-    driver: 'local',
-    mountpoint: '/var/lib/docker/volumes/miot_data/_data',
-    scope: 'local',
-    createdAt: '2026-10-01T08:00:00Z',
-    labels: {},
-    inUse: true,
-    containers: ['miot_central'],
-    protected: true,
-    protectedReason: '原厂容器 miot_central 使用此卷',
-  },
-  {
-    name: 'jellyfin_config',
-    driver: 'local',
-    mountpoint: '/var/lib/docker/volumes/jellyfin_config/_data',
-    scope: 'local',
-    createdAt: '2026-10-18T12:30:00Z',
-    labels: {},
-    inUse: true,
-    containers: ['jellyfin-hw'],
-    protected: false,
-    protectedReason: '',
-  },
-  {
-    name: 'immich_pgdata',
-    driver: 'local',
-    mountpoint: '/var/lib/docker/volumes/immich_pgdata/_data',
-    scope: 'local',
-    createdAt: '2026-10-20T09:15:00Z',
-    labels: {},
-    inUse: false,
-    containers: [],
-    protected: false,
-    protectedReason: '',
-  },
-];
-
-const SEED_NETWORKS: DockerNetworkItem[] = [
-  {
-    id: 'a'.repeat(64),
-    name: 'bridge',
-    driver: 'bridge',
-    scope: 'local',
-    subnet: '172.17.0.0/16',
-    gateway: '172.17.0.1',
-    internal: false,
-    containers: ['jellyfin-hw'],
-    inUse: true,
-    protected: true,
-    protectedReason: 'Docker 或 NAS 系统网络',
-  },
-  {
-    id: 'b'.repeat(64),
-    name: 'miot_internal',
-    driver: 'bridge',
-    scope: 'local',
-    subnet: '172.18.0.0/24',
-    gateway: '172.18.0.1',
-    internal: true,
-    containers: ['miot_central'],
-    inUse: true,
-    protected: true,
-    protectedReason: 'Docker 或 NAS 系统网络',
-  },
-  {
-    id: 'c'.repeat(64),
-    name: 'media_net',
-    driver: 'bridge',
-    scope: 'local',
-    subnet: '172.28.0.0/16',
-    gateway: '172.28.0.1',
-    internal: false,
-    containers: [],
-    inUse: false,
-    protected: false,
-    protectedReason: '',
-  },
-];
-
-const DEFAULT_COMPOSE_YAML = `name: media-stack
-services:
-  jellyfin:
-    image: jellyfin/jellyfin:10.9.11
-    container_name: jellyfin-hw
-    restart: unless-stopped
-    ports:
-      - "8096:8096"
-    volumes:
-      - /nas/pool0/u10001/data/docker/jellyfin/config:/config
-      - /nas/pool0/u10001/data/media:/media:ro
-`;
-
 export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
-  executionMode = 'live',
   initialLiveSnapshot = null,
 }) => {
   const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
     'containers',
   );
-  const [containers, setContainers] = useState<DockerContainerItem[]>(() => {
-    if (executionMode === 'demo') {
-      return SEED_CONTAINERS;
-    }
-    return initialLiveSnapshot ? initialLiveSnapshot.containers : [];
-  });
+  const [containers, setContainers] = useState<DockerContainerItem[]>(() =>
+    initialLiveSnapshot ? initialLiveSnapshot.containers : [],
+  );
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [imageSort, setImageSort] = useState<DockerImageSortOrder>('pulled_desc');
-  const [images, setImages] = useState<DockerImageItem[]>(() => {
-    if (executionMode === 'demo') {
-      return SEED_IMAGES;
-    }
-    return initialLiveSnapshot?.images ?? [];
-  });
-  const [volumes, setVolumes] = useState<DockerVolumeItem[]>(() => {
-    if (executionMode === 'demo') {
-      return SEED_VOLUMES;
-    }
-    return initialLiveSnapshot?.volumes ?? [];
-  });
-  const [networks, setNetworks] = useState<DockerNetworkItem[]>(() => {
-    if (executionMode === 'demo') {
-      return SEED_NETWORKS;
-    }
-    return initialLiveSnapshot?.networks ?? [];
-  });
+  const [images, setImages] = useState<DockerImageItem[]>(
+    () => initialLiveSnapshot?.images ?? [],
+  );
+  const [volumes, setVolumes] = useState<DockerVolumeItem[]>(
+    () => initialLiveSnapshot?.volumes ?? [],
+  );
+  const [networks, setNetworks] = useState<DockerNetworkItem[]>(
+    () => initialLiveSnapshot?.networks ?? [],
+  );
   const [createVolumeModalOpen, setCreateVolumeModalOpen] = useState(false);
   const [newVolumeName, setNewVolumeName] = useState('');
   const [volumeModalError, setVolumeModalError] = useState<string | null>(null);
@@ -360,25 +167,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     | null
   >(null);
   const [removeTopologyError, setRemoveTopologyError] = useState<string | null>(null);
-  const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(() => {
-    if (executionMode === 'demo') {
-      return [
-        { name: 'media-stack', updatedAt: 0 },
-        { name: 'home-automation', updatedAt: 0 },
-      ];
-    }
-    return initialLiveSnapshot?.composeStacks ?? [];
-  });
+  const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(
+    () => initialLiveSnapshot?.composeStacks ?? [],
+  );
   const [unconfirmedComposeDeployments, setUnconfirmedComposeDeployments] = useState<
     DockerUnconfirmedComposeDeploymentItem[]
-  >(() =>
-    executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
+  >(() => initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
+  const [composeEngine, setComposeEngine] = useState<DockerComposeEngineStatus | null>(
+    () => initialLiveSnapshot?.composeEngine ?? null,
   );
-  const [composeEngine, setComposeEngine] = useState<DockerComposeEngineStatus | null>(() =>
-    executionMode === 'demo' ? null : (initialLiveSnapshot?.composeEngine ?? null),
-  );
-  const [hostPrivilege, setHostPrivilege] = useState<DockerHostPrivilegeStatus | null>(() =>
-    executionMode === 'demo' ? null : (initialLiveSnapshot?.hostPrivilege ?? null),
+  const [hostPrivilege, setHostPrivilege] = useState<DockerHostPrivilegeStatus | null>(
+    () => initialLiveSnapshot?.hostPrivilege ?? null,
   );
   const [hostPrivPanelOpen, setHostPrivPanelOpen] = useState(false);
   const [hostPrivRequestModal, setHostPrivRequestModal] = useState<HostPrivRequestModalState>(() =>
@@ -400,16 +199,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [composeCustomOpen, setComposeCustomOpen] = useState(false);
   const [composeCustomUrl, setComposeCustomUrl] = useState('');
   const [composeCustomSha256, setComposeCustomSha256] = useState('');
-  const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(() =>
-    executionMode === 'live' && initialLiveSnapshot !== null,
+  const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
+    () => initialLiveSnapshot !== null,
   );
   const [pullInput, setPullInput] = useState('');
-  const [composeStackName, setComposeStackName] = useState(() =>
-    executionMode === 'demo' ? 'media-stack' : '',
-  );
-  const [composeYaml, setComposeYaml] = useState(() =>
-    executionMode === 'demo' ? DEFAULT_COMPOSE_YAML : '',
-  );
+  const [composeStackName, setComposeStackName] = useState('');
+  const [composeYaml, setComposeYaml] = useState('');
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
   const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
@@ -445,28 +240,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   useEffect(() => {
-    setContainers(
-      executionMode === 'demo'
-        ? SEED_CONTAINERS
-        : initialLiveSnapshot
-          ? initialLiveSnapshot.containers
-          : [],
-    );
-    setImages(
-      executionMode === 'demo'
-        ? SEED_IMAGES
-        : (initialLiveSnapshot?.images ?? []),
-    );
-    setVolumes(
-      executionMode === 'demo'
-        ? SEED_VOLUMES
-        : (initialLiveSnapshot?.volumes ?? []),
-    );
-    setNetworks(
-      executionMode === 'demo'
-        ? SEED_NETWORKS
-        : (initialLiveSnapshot?.networks ?? []),
-    );
+    setContainers(initialLiveSnapshot ? initialLiveSnapshot.containers : []);
+    setImages(initialLiveSnapshot?.images ?? []);
+    setVolumes(initialLiveSnapshot?.volumes ?? []);
+    setNetworks(initialLiveSnapshot?.networks ?? []);
     setCreateVolumeModalOpen(false);
     setNewVolumeName('');
     setVolumeModalError(null);
@@ -478,33 +255,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setNetworkModalError(null);
     setRemoveTopologyTarget(null);
     setRemoveTopologyError(null);
-    setComposeStacks(
-      executionMode === 'demo'
-        ? [
-            { name: 'media-stack', updatedAt: 0 },
-            { name: 'home-automation', updatedAt: 0 },
-          ]
-        : (initialLiveSnapshot?.composeStacks ?? []),
-    );
-    setUnconfirmedComposeDeployments(
-      executionMode === 'demo' ? [] : (initialLiveSnapshot?.unconfirmedComposeDeployments ?? []),
-    );
-    setComposeEngine(
-      executionMode === 'demo' ? null : (initialLiveSnapshot?.composeEngine ?? null),
-    );
-    setHostPrivilege(
-      executionMode === 'demo' ? null : (initialLiveSnapshot?.hostPrivilege ?? null),
-    );
+    setComposeStacks(initialLiveSnapshot?.composeStacks ?? []);
+    setUnconfirmedComposeDeployments(initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
+    setComposeEngine(initialLiveSnapshot?.composeEngine ?? null);
+    setHostPrivilege(initialLiveSnapshot?.hostPrivilege ?? null);
     setHostPrivPanelOpen(false);
     setHostPrivConfirm(null);
     setComposeCustomOpen(false);
     setComposeCustomUrl('');
     setComposeCustomSha256('');
-    setLiveSnapshotLoaded(executionMode === 'live' && initialLiveSnapshot !== null);
+    setLiveSnapshotLoaded(initialLiveSnapshot !== null);
     setSelectedIds([]);
     setPullInput('');
-    setComposeStackName(executionMode === 'demo' ? 'media-stack' : '');
-    setComposeYaml(executionMode === 'demo' ? DEFAULT_COMPOSE_YAML : '');
+    setComposeStackName('');
+    setComposeYaml('');
     setLogContainer(null);
     setLiveLogsText(null);
     setLiveLogsLoading(false);
@@ -516,7 +280,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     trackedOpIdsRef.current.clear();
     setHasTrackedOperations(false);
     pendingOpContextRef.current.clear();
-  }, [executionMode, initialLiveSnapshot]);
+  }, [initialLiveSnapshot]);
 
   const trackActiveOperation = useCallback((op: OperationSnapshot) => {
     if (isOperationActive(op) && !sessionOpIdsRef.current.has(op.operationId)) {
@@ -532,7 +296,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       signal?: AbortSignal;
       clearNoticeOnSuccess?: boolean;
     }) => {
-      if (executionMode !== 'live' || typeof window === 'undefined') {
+      if (typeof window === 'undefined') {
         return false;
       }
       const ctx = resolveWorkbenchRuntimeContext('dockerctl');
@@ -607,11 +371,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
       }
     },
-    [executionMode, imageSort, trackActiveOperation],
+    [imageSort, trackActiveOperation],
   );
 
   useEffect(() => {
-    if (!logContainer || executionMode !== 'live') {
+    if (!logContainer) {
       setLiveLogsText(null);
       setLiveLogsLoading(false);
       return;
@@ -656,11 +420,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     return () => {
       controller.abort();
     };
-  }, [executionMode, logContainer]);
+  }, [logContainer]);
 
-  // Probe live backend /api/overview in live mode when mounted under valid standalone/gateway route
+  // Probe live backend /api/overview when mounted under valid standalone/gateway route
   useEffect(() => {
-    if (executionMode !== 'live' || typeof window === 'undefined') {
+    if (typeof window === 'undefined') {
       return;
     }
     const controller = new AbortController();
@@ -668,7 +432,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     return () => {
       controller.abort();
     };
-  }, [executionMode, fetchLiveOverview]);
+  }, [fetchLiveOverview]);
 
   const sortedImages = useMemo(
     () => sortDockerImages(images, imageSort),
@@ -707,7 +471,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!hasTrackedOperations || executionMode !== 'live' || typeof window === 'undefined') {
+    if (!hasTrackedOperations || typeof window === 'undefined') {
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
@@ -825,7 +589,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [executionMode, fetchLiveOverview, hasTrackedOperations]);
+  }, [fetchLiveOverview, hasTrackedOperations]);
 
   const activePullOrComposeOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['pull_image', 'compose_up'] }),
@@ -1001,19 +765,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   const handleOpenHostPrivilegeRequestModal = async () => {
-    if (executionMode !== 'live') {
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          executionMode,
-          '申请开启宿主级权限模式',
-          '演示模式下不会写入宿主机授权文件。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', '申请开启宿主级权限模式', '').message);
+      setStatusNotice(formatBackendUnavailableMessage('申请开启宿主级权限模式'));
       return;
     }
     const seq = ++hpRequestSeqRef.current;
@@ -1211,19 +965,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   const handleOpenHostPrivilegeRevokeModal = async (triggerElementId?: string) => {
-    if (executionMode !== 'live') {
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          executionMode,
-          '关闭宿主级权限模式',
-          '演示模式下已模拟恢复普通编排模式。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', '关闭宿主级权限模式', '').message);
+      setStatusNotice(formatBackendUnavailableMessage('关闭宿主级权限模式'));
       return;
     }
     const seq = ++hpRevokeSeqRef.current;
@@ -1352,19 +1096,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   const handleCancelPendingHostPrivilege = async () => {
-    if (executionMode !== 'live') {
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          executionMode,
-          '取消宿主级权限申请',
-          '演示模式下已恢复普通编排模式。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', '取消宿主级权限申请', '').message);
+      setStatusNotice(formatBackendUnavailableMessage('取消宿主级权限申请'));
       return;
     }
     setMutationBusy(true);
@@ -1391,26 +1125,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handleRestartPolicyChange = async (id: string, nextPolicy: DockerRestartPolicy) => {
     const target = containers.find((c) => c.id === id);
-    if (executionMode !== 'live') {
-      const feedback = formatWorkbenchMutationFeedback(
-        executionMode,
-        `更新容器「${target?.name ?? id}」重启策略`,
-        `已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`,
-      );
-      setContainers((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, restartPolicy: nextPolicy } : item)),
-      );
-      setStatusNotice(feedback.message);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          'live',
-          `更新容器「${target?.name ?? id}」重启策略`,
-          '',
-        ).message,
+        formatBackendUnavailableMessage(`更新容器「${target?.name ?? id}」重启策略`),
       );
       return;
     }
@@ -1437,34 +1155,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     const action = container.state === 'running' || container.state === 'restarting' ? 'stop' : 'start';
-    const nextState = action === 'start' ? 'running' : 'exited';
     const actionVerb = action === 'start' ? '启动' : '停止';
-    if (executionMode !== 'live') {
-      const feedback = formatWorkbenchMutationFeedback(
-        executionMode,
-        `${actionVerb}容器「${container.name}」`,
-        `已${actionVerb}容器「${container.name}」`,
-      );
-      setContainers((prev) =>
-        prev.map((item) =>
-          item.id === container.id
-            ? {
-                ...item,
-                state: nextState,
-                statusText: nextState === 'running' ? '运行中 · 刚刚启动' : '已停止 · 刚刚操作',
-                cpuPercent: nextState === 'running' ? 2.4 : 0,
-              }
-            : item,
-        ),
-      );
-      setStatusNotice(feedback.message);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(
-        formatWorkbenchMutationFeedback('live', `${actionVerb}容器「${container.name}」`, '').message,
-      );
+      setStatusNotice(formatBackendUnavailableMessage(`${actionVerb}容器「${container.name}」`));
       return;
     }
     setMutationBusy(true);
@@ -1490,18 +1184,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     const label = action === 'start' ? '批量启动' : action === 'stop' ? '批量停止' : '批量重启';
-    if (executionMode !== 'live') {
-      const feedback = formatWorkbenchMutationFeedback(
-        executionMode,
-        `${label} ${selectedIds.length} 个容器`,
-        `已${label} ${selectedIds.length} 个选中容器`,
-      );
-      setStatusNotice(feedback.message);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', `${label}容器`, '').message);
+      setStatusNotice(formatBackendUnavailableMessage(`${label}容器`));
       return;
     }
     setMutationBusy(true);
@@ -1527,35 +1212,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     if (!trimmed) {
       return;
     }
-    if (executionMode !== 'live') {
-      const [repo, tag = 'latest'] = trimmed.split(':');
-      const feedback = formatWorkbenchMutationFeedback(
-        executionMode,
-        `拉取镜像 ${repo}:${tag}`,
-        `已加入镜像拉取队列并就绪：${repo}:${tag}`,
-      );
-      const now = Date.now();
-      const newImg: DockerImageItem = {
-        id: `sha256:${now.toString(16).slice(-6)}`,
-        repository: repo,
-        tag,
-        sizeText: '312 MB',
-        pulledAtMs: now,
-        createdAtMs: now - 3600_000,
-        pulledAtLabel: '刚刚拉取',
-        createdAtLabel: '今日创建',
-        inUse: false,
-      };
-      setImages((prev) => [newImg, ...prev]);
-      setPullInput('');
-      setStatusNotice(feedback.message);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(
-        formatWorkbenchMutationFeedback('live', `拉取镜像 ${trimmed}`, '').message,
-      );
+      setStatusNotice(formatBackendUnavailableMessage(`拉取镜像 ${trimmed}`));
       return;
     }
     setMutationBusy(true);
@@ -1597,19 +1256,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handleRemoveImage = async (img: DockerImageItem) => {
     const ref = img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
-    if (executionMode !== 'live') {
-      const feedback = formatWorkbenchMutationFeedback(
-        executionMode,
-        `删除镜像 ${ref}`,
-        `已删除镜像 ${ref}`,
-      );
-      setImages((prev) => prev.filter((item) => item.id !== img.id));
-      setStatusNotice(feedback.message);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', `删除镜像 ${ref}`, '').message);
+      setStatusNotice(formatBackendUnavailableMessage(`删除镜像 ${ref}`));
       return;
     }
     setMutationBusy(true);
@@ -1660,20 +1309,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   ) => {
     const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
-    if (executionMode !== 'live') {
-      const feedback = formatWorkbenchMutationFeedback(
-        executionMode,
-        `验证并部署 Compose 编排栈 ${resolvedStack || 'media-stack'}`,
-        `已验证 Compose 语法并下发 docker compose up -d (${resolvedStack || 'media-stack'})`,
-      );
-      setStatusNotice(feedback.message);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(
-        formatWorkbenchMutationFeedback('live', `验证并部署 Compose 编排栈 ${resolvedStack || ''}`, '')
-          .message,
+        formatBackendUnavailableMessage(`验证并部署 Compose 编排栈 ${resolvedStack || ''}`),
       );
       return;
     }
@@ -1751,19 +1390,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       sourceMode === 'official'
         ? `安装官方受管 Compose 引擎 (${defaultVer})`
         : '从自定义 HTTPS 镜像源安装受管 Compose 引擎';
-    if (executionMode === 'demo') {
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          'demo',
-          actionLabel,
-          '演示模式下不执行真实网络下载；真实设备将在后台异步拉取、校验 SHA-256 与 ELF64 ARM64 头并原子落盘至受管目录。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      setStatusNotice(formatBackendUnavailableMessage(actionLabel));
       return;
     }
     const trimmedUrl = (opts?.urlOverride ?? composeCustomUrl).trim();
@@ -1884,19 +1513,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handleUninstallComposeEngine = async () => {
     const actionLabel = '卸载受管 Compose 引擎';
-    if (executionMode === 'demo') {
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          'demo',
-          actionLabel,
-          '演示模式下未安装真实二进制；真实设备仅移除受管二进制并保留全部 Compose 栈与 YAML。',
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatWorkbenchMutationFeedback('live', actionLabel, '').message);
+      setStatusNotice(formatBackendUnavailableMessage(actionLabel));
       return;
     }
     setMutationBusy(true);
@@ -1942,41 +1561,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     const trimmedName = newVolumeName.trim();
-    if (executionMode !== 'live') {
-      if (volumes.some((v) => v.name === trimmedName)) {
-        setVolumeModalError('同名存储卷已存在');
-        return;
-      }
-      const created: DockerVolumeItem = {
-        name: trimmedName,
-        driver: 'local',
-        mountpoint: `/var/lib/docker/volumes/${trimmedName}/_data`,
-        scope: 'local',
-        createdAt: new Date().toISOString(),
-        labels: {},
-        inUse: false,
-        containers: [],
-        protected: false,
-        protectedReason: '',
-      };
-      setVolumes((prev) => [...prev, created]);
-      setCreateVolumeModalOpen(false);
-      setNewVolumeName('');
-      setVolumeModalError(null);
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          executionMode,
-          `新建存储卷 ${trimmedName}`,
-          `已创建持久化存储卷：${trimmedName}`,
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setVolumeModalError(
-        formatWorkbenchMutationFeedback('live', `新建存储卷 ${trimmedName}`, '').message,
-      );
+      setVolumeModalError(formatBackendUnavailableMessage(`新建存储卷 ${trimmedName}`));
       return;
     }
     setMutationBusy(true);
@@ -2039,45 +1626,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     const trimmedName = newNetworkName.trim();
     const trimmedSubnet = newNetworkSubnet.trim();
     const trimmedGateway = newNetworkGateway.trim();
-    if (executionMode !== 'live') {
-      if (networks.some((n) => n.name === trimmedName)) {
-        setNetworkModalError('同名网络已存在');
-        return;
-      }
-      const created: DockerNetworkItem = {
-        id: Date.now().toString(16).padStart(64, '0').slice(-64),
-        name: trimmedName,
-        driver: 'bridge',
-        scope: 'local',
-        subnet: trimmedSubnet || '172.29.0.0/16',
-        gateway: trimmedGateway || (trimmedSubnet ? '' : '172.29.0.1'),
-        internal: newNetworkInternal,
-        containers: [],
-        inUse: false,
-        protected: false,
-        protectedReason: '',
-      };
-      setNetworks((prev) => [...prev, created]);
-      setCreateNetworkModalOpen(false);
-      setNewNetworkName('');
-      setNewNetworkSubnet('');
-      setNewNetworkGateway('');
-      setNewNetworkInternal(false);
-      setNetworkModalError(null);
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          executionMode,
-          `新建 Docker 网络 ${trimmedName}`,
-          `已创建 Docker bridge 网络：${trimmedName}`,
-        ).message,
-      );
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setNetworkModalError(
-        formatWorkbenchMutationFeedback('live', `新建 Docker 网络 ${trimmedName}`, '').message,
-      );
+      setNetworkModalError(formatBackendUnavailableMessage(`新建 Docker 网络 ${trimmedName}`));
       return;
     }
     setMutationBusy(true);
@@ -2156,34 +1707,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
 
-    if (executionMode !== 'live') {
-      if (isVolume) {
-        setVolumes((prev) => prev.filter((v) => v.name !== target.volume.name));
-      } else {
-        setNetworks((prev) =>
-          prev.filter((n) => (n.id ? n.id !== target.network.id : n.name !== target.network.name)),
-        );
-      }
-      setRemoveTopologyTarget(null);
-      setRemoveTopologyError(null);
-      setStatusNotice(
-        formatWorkbenchMutationFeedback(
-          executionMode,
-          `删除${isVolume ? '存储卷' : '网络'} ${item.name}`,
-          `已移除${isVolume ? '存储卷' : '网络'}：${item.name}`,
-        ).message,
-      );
-      return;
-    }
-
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setRemoveTopologyError(
-        formatWorkbenchMutationFeedback(
-          'live',
-          `删除${isVolume ? '存储卷' : '网络'} ${item.name}`,
-          '',
-        ).message,
+        formatBackendUnavailableMessage(`删除${isVolume ? '存储卷' : '网络'} ${item.name}`),
       );
       return;
     }
@@ -2245,12 +1772,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-containers-val">
-            {executionMode === 'demo' || liveSnapshotLoaded
+            {liveSnapshotLoaded
               ? `${containers.filter((c) => c.state === 'running').length} / ${containers.length}`
               : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
-            {executionMode === 'demo' || liveSnapshotLoaded
+            {liveSnapshotLoaded
               ? '受保护核心容器 miot_central 禁停保护已启用'
               : '尚未获取守护进程容器快照'}
           </div>
@@ -2264,14 +1791,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-images-val">
-            {executionMode === 'demo' || liveSnapshotLoaded ? `${images.length} 个` : '未获取'}
+            {liveSnapshotLoaded ? `${images.length} 个` : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
-            {executionMode === 'demo'
-              ? '演示占用空间 2.47 GB · 支持增量复用'
-              : liveSnapshotLoaded
-                ? `已同步真实镜像快照 · ${images.filter((i) => i.inUse).length} 个使用中`
-                : '尚未获取本地镜像层快照'}
+            {liveSnapshotLoaded
+              ? `已同步真实镜像快照 · ${images.filter((i) => i.inUse).length} 个使用中`
+              : '尚未获取本地镜像层快照'}
           </div>
         </article>
 
@@ -2283,7 +1808,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </span>
           </div>
           <div className="hg-dm-card-value hg-tabular-nums" data-testid="docker-bento-compose-val">
-            {executionMode === 'demo' || liveSnapshotLoaded
+            {liveSnapshotLoaded
               ? `${composeStacks.length} 栈 · ${networks.length} 网络${
                   unconfirmedComposeDeployments.length > 0
                     ? ` · ${unconfirmedComposeDeployments.length} 待确认`
@@ -2292,31 +1817,28 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               : '未获取'}
           </div>
           <div className="hg-dm-card-sub">
-            {executionMode === 'demo'
-              ? '演示沙箱拓扑状态'
-              : liveSnapshotLoaded
-                ? (() => {
-                    const stackSummary =
-                      composeStacks.length > 0
-                        ? `已部署栈：${composeStacks
-                            .map((s) => `${s.name}${s.pendingUpdate ? '（有待确认更新）' : ''}`)
-                            .join('、')}`
-                        : '当前尚未通过本面板部署 Compose 栈';
-                    if (unconfirmedComposeDeployments.length === 0) {
-                      return stackSummary;
-                    }
-                    const unconfirmedText = unconfirmedComposeDeployments
-                      .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
-                      .join('、');
-                    return `${stackSummary} · 待核对部署：${unconfirmedText}`;
-                  })()
-                : '尚未连接 Docker 守护进程接口'}
+            {liveSnapshotLoaded
+              ? (() => {
+                  const stackSummary =
+                    composeStacks.length > 0
+                      ? `已部署栈：${composeStacks
+                          .map((s) => `${s.name}${s.pendingUpdate ? '（有待确认更新）' : ''}`)
+                          .join('、')}`
+                      : '当前尚未通过本面板部署 Compose 栈';
+                  if (unconfirmedComposeDeployments.length === 0) {
+                    return stackSummary;
+                  }
+                  const unconfirmedText = unconfirmedComposeDeployments
+                    .map((u) => `${u.name}（${u.kind === 'update' ? '更新待确认' : '新建待确认'}）`)
+                    .join('、');
+                  return `${stackSummary} · 待核对部署：${unconfirmedText}`;
+                })()
+              : '尚未连接 Docker 守护进程接口'}
           </div>
         </article>
       </section>
 
-      {executionMode === 'live' &&
-      hostPrivilege &&
+      {hostPrivilege &&
       (hostPrivilege.state === 'PENDING' || hostPrivilege.state === 'ENABLED') ? (
         <div
           className={
@@ -2420,7 +1942,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         </div>
       ) : null}
 
-      {executionMode === 'live' && unconfirmedComposeDeployments.length > 0 ? (
+      {unconfirmedComposeDeployments.length > 0 ? (
         <div
           className="hg-modal-info-box"
           role="status"
@@ -2440,7 +1962,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         </div>
       ) : null}
 
-      {executionMode === 'live' && backgroundActiveOpsOutsideTab.length > 0 ? (
+      {backgroundActiveOpsOutsideTab.length > 0 ? (
         <div className="hg-workbench-stack" data-testid="docker-background-ops-banner">
           {backgroundActiveOpsOutsideTab.map((op) => (
             <OperationProgressCard
@@ -2471,18 +1993,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           />
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            {executionMode === 'live' ? (
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={refreshingOverview || mutationBusy}
-                onClick={() => void fetchLiveOverview()}
-                data-testid="docker-refresh-btn"
-              >
-                <HyperGlassIcon name="refresh" size={14} className={refreshingOverview ? 'hg-spin' : ''} />
-                <span>{refreshingOverview ? '正在刷新…' : '刷新状态'}</span>
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={refreshingOverview || mutationBusy}
+              onClick={() => void fetchLiveOverview()}
+              data-testid="docker-refresh-btn"
+            >
+              <HyperGlassIcon name="refresh" size={14} className={refreshingOverview ? 'hg-spin' : ''} />
+              <span>{refreshingOverview ? '正在刷新…' : '刷新状态'}</span>
+            </button>
 
             {activeTab === 'containers' && selectedIds.length > 0 ? (
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -2531,10 +2051,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {activeTab === 'containers' ? (
           <div className="hg-dm-docker-list" data-testid="docker-containers-list">
             {containers.length === 0 ? (() => {
-              const emptyPresentation = resolveDockerContainersEmptyState(
-                executionMode,
-                liveSnapshotLoaded,
-              );
+              const emptyPresentation = resolveDockerContainersEmptyState(liveSnapshotLoaded);
               return (
                 <div className="hg-modal-info-box" data-testid={emptyPresentation.testId}>
                   {emptyPresentation.message}
@@ -2704,7 +2221,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <div className="hg-dm-docker-list">
               {sortedImages.length === 0 ? (
                 <div className="hg-modal-info-box" data-testid="docker-images-live-empty-state">
-                  {executionMode === 'live' && !liveSnapshotLoaded
+                  {!liveSnapshotLoaded
                     ? '尚未获取到 Docker 本地镜像列表，请刷新重试。'
                     : '当前暂无本地 Docker 镜像。'}
                 </div>
@@ -2860,9 +2377,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <div className="hg-wb-toolbar">
                 <div>
                   <h4 className="hg-dm-panel-title">
-                      {executionMode === 'demo'
-                      ? 'Compose 引擎 · 演示预览（v2.40.3）'
-                      : !liveSnapshotLoaded || !composeEngine
+                      {!liveSnapshotLoaded || !composeEngine
                         ? 'Compose 引擎 · 正在探测本地运行环境'
                         : composeEngine.source === 'native_plugin'
                           ? `Compose 引擎 · 原生插件已就绪${composeEngine.version ? ` (${composeEngine.version})` : ''}`
@@ -2880,7 +2395,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       ? '本次安装只使用下方指定的 HTTPS 地址。'
                       : 'NAS 将同时测速 GitHub 官方源和 DaoCloud，自动选择下载源，下载失败时切换。'}
                   </div>
-                  {executionMode === 'live' && composeEngine ? (
+                  {composeEngine ? (
                     <div
                       className="hg-status-strip"
                       style={{ marginTop: 8, marginBottom: 0, padding: '6px 10px' }}
@@ -3017,18 +2532,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <div className="hg-wb-toolbar">
                 <div>
                   <h4 className="hg-dm-panel-title">
-                    {executionMode === 'demo'
-                      ? 'media-stack · docker-compose.yml'
-                      : composeStackName.trim()
-                        ? `${composeStackName.trim()} · docker-compose.yml`
-                        : 'Compose 编排配置 · docker-compose.yml'}
+                    {composeStackName.trim()
+                      ? `${composeStackName.trim()} · docker-compose.yml`
+                      : 'Compose 编排配置 · docker-compose.yml'}
                   </h4>
                 </div>
                 <div className="hg-wb-actions">
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary"
-                    disabled={(executionMode === 'live' && !composeYaml.trim()) || Boolean(activePullOrComposeOp) || mutationBusy}
+                    disabled={!composeYaml.trim() || Boolean(activePullOrComposeOp) || mutationBusy}
                     onClick={() => void handleDeployCompose()}
                     data-testid="docker-compose-deploy-btn"
                   >
@@ -3063,8 +2576,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   data-testid="docker-compose-stack-name-input"
                 />
               </div>
-              {executionMode === 'live' &&
-              (composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0) ? (
+              {composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0 ? (
                 <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
                   待核对 Compose 候选更新/未提交部署：
                   {unconfirmedComposeDeployments.length > 0
@@ -3081,7 +2593,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 variant="code"
                 value={composeYaml}
                 onChange={(e) => setComposeYaml(e.target.value)}
-                placeholder={executionMode === 'live' ? '粘贴或输入 docker-compose.yml 配置内容…' : undefined}
+                placeholder="粘贴或输入 docker-compose.yml 配置内容…"
                 aria-label="Docker Compose YAML 编辑器"
                 rows={11}
               />
@@ -3104,14 +2616,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
                     data-testid="docker-volumes-count"
                   >
-                    {executionMode === 'live' && !liveSnapshotLoaded ? '未获取' : `${volumes.length} 个`}
+                    {!liveSnapshotLoaded ? '未获取' : `${volumes.length} 个`}
                   </span>
                 </div>
                 <button
                   id="docker-open-create-volume-btn"
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-primary"
-                  disabled={mutationBusy || (executionMode === 'live' && !liveSnapshotLoaded)}
+                  disabled={mutationBusy || !liveSnapshotLoaded}
                   onClick={handleOpenCreateVolumeModal}
                   data-testid="docker-open-create-volume-btn"
                 >
@@ -3121,7 +2633,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </div>
 
               {volumes.length === 0 ? (
-                executionMode === 'live' && !liveSnapshotLoaded ? (
+                !liveSnapshotLoaded ? (
                   <div className="hg-modal-info-box" data-testid="docker-volumes-live-empty-state">
                     尚未获取到真实 Docker 存储卷快照（Docker 守护进程不可用或未加载）。
                   </div>
@@ -3222,14 +2734,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
                     data-testid="docker-networks-count"
                   >
-                    {executionMode === 'live' && !liveSnapshotLoaded ? '未获取' : `${networks.length} 个`}
+                    {!liveSnapshotLoaded ? '未获取' : `${networks.length} 个`}
                   </span>
                 </div>
                 <button
                   id="docker-open-create-network-btn"
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-primary"
-                  disabled={mutationBusy || (executionMode === 'live' && !liveSnapshotLoaded)}
+                  disabled={mutationBusy || !liveSnapshotLoaded}
                   onClick={handleOpenCreateNetworkModal}
                   data-testid="docker-open-create-network-btn"
                 >
@@ -3239,7 +2751,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </div>
 
               {networks.length === 0 ? (
-                executionMode === 'live' && !liveSnapshotLoaded ? (
+                !liveSnapshotLoaded ? (
                   <div className="hg-modal-info-box" data-testid="docker-networks-live-empty-state">
                     尚未获取到真实 Docker 网络拓扑快照（Docker 守护进程不可用或未加载）。
                   </div>
@@ -3355,11 +2867,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       >
         {logContainer ? (
           <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
-            {executionMode === 'demo'
-              ? `[2026-11-09 08:15:02] INFO  Starting container ${logContainer.name} (${logContainer.id})\n[2026-11-09 08:15:03] INFO  Listening on ${logContainer.ports}\n[2026-11-09 08:16:10] INFO  Healthcheck passed (restartPolicy=${logContainer.restartPolicy})\n[2026-11-09 08:20:00] INFO  Memory footprint stable at ${logContainer.memoryText}`
-              : liveLogsLoading
-                ? '正在读取容器实时日志…'
-                : (liveLogsText ?? '尚未连接到容器实时日志接口，暂无法读取容器日志。')}
+            {liveLogsLoading
+              ? '正在读取容器实时日志…'
+              : (liveLogsText ?? '尚未连接到容器实时日志接口，暂无法读取容器日志。')}
           </pre>
         ) : null}
       </HyperGlassModal>

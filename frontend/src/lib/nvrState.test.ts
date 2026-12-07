@@ -4,8 +4,6 @@ import {
   buildNvrWebSocketUrl,
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
-  createDemoNvrState,
-  createDemoTimeline,
   findNextSegmentAfter,
   formatClockTime,
   recordingLocalTimeToIso,
@@ -18,6 +16,7 @@ import {
   resolveRtspEditPasswordPolicy,
   type NvrCameraDraft,
   type NvrCameraItem,
+  type NvrTimelinePayload,
 } from './nvrState';
 import {
   WS_AUDIO_CODEC_ALAW,
@@ -37,8 +36,109 @@ import { prepareNvrRange } from './nvrPreparation';
 import { exclusiveEndMs, loadPlaybackClip, playbackLeadSeconds, recentPlaybackBounds, seekInPlaybackClip } from './nvrContinuousPlayback';
 
 function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
-  const demo = createDemoNvrState().cameras[0];
-  return { ...demo, ...overrides };
+  return {
+    id: 'cam-entrance',
+    name: '玄关门口',
+    enabled: true,
+    recordingEnabled: true,
+    online: true,
+    recording: true,
+    mainUrlMasked: 'rtsp://192.168.31.120:554/***',
+    subUrlMasked: 'rtsp://192.168.31.120:554/***',
+    hasMainCredentials: true,
+    hasSubCredentials: true,
+    audioEnabled: true,
+    probed: {
+      probedAt: '2026-11-30T08:00:00Z',
+      main: {
+        available: true,
+        videoCodec: 'hevc',
+        width: 2560,
+        height: 1440,
+        fps: 20,
+        audioCodec: 'pcm_alaw',
+        audioSampleRate: 8000,
+        audioChannels: 1,
+        error: null,
+      },
+      sub: {
+        available: true,
+        videoCodec: 'h264',
+        width: 640,
+        height: 360,
+        fps: 15,
+        audioCodec: 'pcm_alaw',
+        audioSampleRate: 8000,
+        audioChannels: 1,
+        error: null,
+      },
+      error: null,
+    },
+    ...overrides,
+  };
+}
+
+function makeTimeline(cameraId: string, date: string, audioCodec: string): NvrTimelinePayload {
+  const from = `${date}T00:00:00+08:00`;
+  const to = `${date}T23:59:59+08:00`;
+  return {
+    cameraId,
+    from,
+    to,
+    deviceTimeZone: 'Asia/Shanghai',
+    deviceUtcOffsetMinutes: 480,
+    segments: [
+      {
+        id: 'seg-1',
+        cameraId,
+        startTime: `${date}T08:00:00+08:00`,
+        endTime: `${date}T08:30:00+08:00`,
+        durationSec: 1800,
+        fileSize: 240 * 1024 * 1024,
+        videoCodec: 'h264',
+        audioCodec,
+        audioSampleRate: 8000,
+        audioChannels: 1,
+        finalized: true,
+        playUrl: `media/recordings/seg-1/file?download=0`,
+        aacHlsUrl: `recordings/seg-1/aac/index.m3u8`,
+        downloadUrl: `media/recordings/seg-1/file?download=1`,
+      },
+      {
+        id: 'seg-2',
+        cameraId,
+        startTime: `${date}T08:30:00+08:00`,
+        endTime: `${date}T09:00:00+08:00`,
+        durationSec: 1800,
+        fileSize: 220 * 1024 * 1024,
+        videoCodec: 'h264',
+        audioCodec,
+        audioSampleRate: 8000,
+        audioChannels: 1,
+        finalized: true,
+        playUrl: `media/recordings/seg-2/file?download=0`,
+        aacHlsUrl: `recordings/seg-2/aac/index.m3u8`,
+        downloadUrl: `media/recordings/seg-2/file?download=1`,
+      },
+      {
+        id: 'seg-3',
+        cameraId,
+        startTime: `${date}T13:00:00+08:00`,
+        endTime: `${date}T13:30:00+08:00`,
+        durationSec: 1800,
+        fileSize: 210 * 1024 * 1024,
+        videoCodec: 'h264',
+        audioCodec,
+        audioSampleRate: 8000,
+        audioChannels: 1,
+        finalized: true,
+        playUrl: `media/recordings/seg-3/file?download=0`,
+        aacHlsUrl: `recordings/seg-3/aac/index.m3u8`,
+        downloadUrl: `media/recordings/seg-3/file?download=1`,
+      },
+    ],
+    gaps: [{ startTime: `${date}T09:00:00+08:00`, endTime: `${date}T13:00:00+08:00` }],
+  };
 }
 
 test('resolveNvrMediaUrl and buildNvrWebSocketUrl handle LAN, Market, Projection, assetBase and reject unsafe paths', () => {
@@ -88,7 +188,7 @@ test('resolveLiveStreamPlan chooses quality, HEVC fallback, and audio transport 
   });
   assert.equal(mobilePlan.effectiveQuality, 'sub');
   assert.equal(mobilePlan.audioChannel, 'none');
-  assert.equal(mobilePlan.videoMediaPath, 'live/cam-demo-entrance/hls/index.m3u8?quality=sub&audio=none');
+  assert.equal(mobilePlan.videoMediaPath, 'live/cam-entrance/hls/index.m3u8?quality=sub&audio=none');
 
   // Desktop defaults to main, falls back to sub when HEVC is unsupported cleanly
   const hevcFallback = resolveLiveStreamPlan({
@@ -122,9 +222,9 @@ test('resolveLiveStreamPlan chooses quality, HEVC fallback, and audio transport 
   });
   assert.equal(wsSubPlan.effectiveQuality, 'sub');
   assert.equal(wsSubPlan.transport, 'flv');
-  assert.equal(wsSubPlan.videoMediaPath, 'live/cam-demo-entrance/flv?quality=sub');
+  assert.equal(wsSubPlan.videoMediaPath, 'live/cam-entrance/flv?quality=sub');
   assert.equal(wsSubPlan.audioChannel, 'ws_audio');
-  assert.equal(wsSubPlan.audioWsMediaPath, 'live/cam-demo-entrance/ws?quality=main&audio_only=1');
+  assert.equal(wsSubPlan.audioWsMediaPath, 'live/cam-entrance/ws?quality=main&audio_only=1');
 
   // Sub stream missing audio falls back to main WS audio even if preferred mode is hls_aac
   const subNoAudioCam = makeCamera({
@@ -145,7 +245,7 @@ test('resolveLiveStreamPlan chooses quality, HEVC fallback, and audio transport 
     hasFfmpeg: true,
   });
   assert.equal(subFallbackAudio.audioChannel, 'ws_audio');
-  assert.equal(subFallbackAudio.audioWsMediaPath, 'live/cam-demo-entrance/ws?quality=main&audio_only=1');
+  assert.equal(subFallbackAudio.audioWsMediaPath, 'live/cam-entrance/ws?quality=main&audio_only=1');
 
   // HEVC disables FLV; audioEnabled=false suppresses audio channels
   const hevcNoFlv = resolveLiveStreamPlan({
@@ -165,8 +265,8 @@ test('resolveLiveStreamPlan chooses quality, HEVC fallback, and audio transport 
 });
 
 test('resolvePlaybackSegmentSource & timeline helpers handle G.711 vs AAC/Opus and scrubbing', () => {
-  const tlG711 = createDemoTimeline('cam-demo-entrance', '2026-11-30');
-  const tlAac = createDemoTimeline('cam-demo-yard', '2026-11-30');
+  const tlG711 = makeTimeline('cam-entrance', '2026-11-30', 'pcm_alaw');
+  const tlAac = makeTimeline('cam-yard', '2026-11-30', 'aac');
 
   const g711Source = resolvePlaybackSegmentSource(tlG711.segments[0], true);
   assert.equal(g711Source.kind, 'hls');

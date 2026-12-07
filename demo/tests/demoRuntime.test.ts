@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { parseHashRoute } from '../src/routes.ts';
+import { DemoBackendRouter } from '../src/mocks/router.ts';
+import { resolveDemoImageDataUrl, syncDemoWorkbenchContexts, type DemoAssetIconMap } from '../src/runtime/installDemoRuntime.ts';
+import { resolveWorkbenchRuntimeContext } from '../../frontend/src/lib/workbenchClient.ts';
+import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/pluginWorkbenches.ts';
+
+const DEMO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics, and reset', async () => {
+  const router = new DemoBackendRouter();
+
+  const catRes = await router.handleFetch('./api/catalog');
+  assert.equal(catRes.status, 200);
+  const catData = (await catRes.json()) as {
+    ok: boolean;
+    catalog: {
+      categories: Array<{ id: string; label: string }>;
+      packages: Array<{ id: string; status: string; icon: string }>;
+      officialApps: Array<{ id: string; status: string; healthy?: boolean }>;
+    };
+  };
+  assert.equal(catData.ok, true);
+  assert.equal(catData.catalog.packages.length, 10);
+
+  const byId = new Map(catData.catalog.packages.map((p) => [p.id, p]));
+  assert.equal(byId.get('devicemanager')?.status, 'installed');
+  assert.equal(byId.get('dockerctl')?.status, 'update_available');
+  assert.equal(byId.get('aliyundrivesync')?.status, 'not_installed');
+  assert.equal(byId.get('115sync')?.status, 'entry_missing');
+  assert.equal(byId.get('qbittorrent')?.status, 'external');
+  assert.ok(catData.catalog.officialApps.some((a) => a.healthy === false));
+
+  // Install aliyundrivesync
+  const installRes = await router.handleFetch('./api/install', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'aliyundrivesync' }),
+  });
+  assert.equal(installRes.status, 200);
+  const afterInstall = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(afterInstall.catalog.packages.find((p) => p.id === 'aliyundrivesync')?.status, 'installed');
+
+  // Plugin info & clear cache
+  const infoRes = await router.handleFetch('./api/plugin/info?id=dockerctl');
+  assert.equal(infoRes.status, 200);
+  const infoBody = (await infoRes.json()) as { ok: boolean; plugin: { id: string; canClearCache: boolean } };
+  assert.equal(infoBody.plugin.canClearCache, true);
+  await router.handleFetch('./api/plugin/clear-cache', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  const infoCleared = (await (await router.handleFetch('./api/plugin/info?id=dockerctl')).json()) as typeof infoBody;
+  assert.equal(infoCleared.plugin.canClearCache, false);
+
+  // Diagnostics & Hub Update
+  const diagRes = await router.handleFetch('./api/diagnostics?includeLogs=0');
+  assert.equal(diagRes.status, 200);
+  const updRes = await router.handleFetch('./api/hub-update/check', { method: 'POST', bodyText: '{}' });
+  assert.equal(((await updRes.json()) as { status: string }).status, 'available');
+
+  // Reset restores initial state
+  router.reset();
+  const afterReset = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(afterReset.catalog.packages.find((p) => p.id === 'aliyundrivesync')?.status, 'not_installed');
+});
+
+test('All 10 plugin mocks answer interactive read/write APIs and honor abort/guards', async () => {
+  const router = new DemoBackendRouter();
+
+  // 1. DeviceManager: live telemetry, details, policy toggle & ups/watch abort safety
+  const dmLive = (await (await router.handleFetch('/demo/devicemanager/api/live')).json()) as { ok: boolean; ups: { policyEnabled: boolean } };
+  assert.equal(dmLive.ok, true);
+  assert.equal(dmLive.ups.policyEnabled, true);
+  const dmDetails = (await (await router.handleFetch('/demo/devicemanager/api/details')).json()) as {
+    drives: { items: Array<{ standby: boolean }> };
+    history: { points: unknown[] };
+  };
+  assert.ok(dmDetails.drives.items.some((d) => d.standby === true));
+  assert.ok(dmDetails.history.points.length >= 24);
+  const dmAbort = new AbortController();
+  const watchPromise = router.handleFetch('/demo/devicemanager/api/ups/watch?mode=ADAPTER', {
+    signal: dmAbort.signal,
+  });
+  setTimeout(() => dmAbort.abort(), 25);
+  await assert.rejects(() => watchPromise, /abort/i);
+
+  // 2. Songloft: SVG cover, ok:true envelope on APIs, playlists, playback control
+  const coverRes = await router.handleFetch('/demo/songloft/api/cover?songId=101');
+  assert.equal(coverRes.status, 200);
+  assert.match(coverRes.headers.get('content-type') || '', /image\/svg\+xml/);
+  assert.ok((await coverRes.text()).includes('<svg'));
+  for (const slUrl of [
+    '/demo/songloft/api/local/state',
+    '/demo/songloft/api/player',
+    '/demo/songloft/api/library/playlists',
+    '/demo/songloft/api/library/songs?playlistId=1',
+    '/demo/songloft/api/accounts',
+    '/demo/songloft/api/devices',
+    '/demo/songloft/api/local/devices',
+  ]) {
+    const slPayload = (await (await router.handleFetch(slUrl)).json()) as { ok?: boolean; total?: number };
+    assert.equal(slPayload.ok, true, `${slUrl} missing ok:true`);
+    if (slUrl.includes('/library/songs')) {
+      assert.ok((slPayload.total ?? 0) >= 6);
+    }
+  }
+  const slNext = await router.handleFetch('/demo/songloft/api/player/next', { method: 'POST', bodyText: '{}' });
+  assert.equal(slNext.status, 200);
+  assert.equal(((await slNext.json()) as { ok?: boolean }).ok, true);
+
+  // 3. Docker: protected container guard & volume creation
+  const dkOverview = (await (await router.handleFetch('/demo/dockerctl/api/overview')).json()) as { ok: boolean; containers: Array<{ name: string }> };
+  assert.equal(dkOverview.ok, true);
+  assert.ok(dkOverview.containers.some((c) => c.name === 'miot_central'));
+  const dkStopMiot = await router.handleFetch('/demo/dockerctl/api/containers/action', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'c-miot-central', action: 'stop' }),
+  });
+  assert.equal(dkStopMiot.status, 403);
+  const dkVol = await router.handleFetch('/demo/dockerctl/api/volumes/create', {
+    method: 'POST',
+    bodyText: JSON.stringify({ name: 'test_vol' }),
+  });
+  assert.equal(dkVol.status, 200);
+
+  // 4. NVR: ok:true envelope, Unix-seconds media session, bounds, days, list, prepare-playback
+  const nvrState = (await (await router.handleFetch('/demo/nvr/api/state')).json()) as {
+    ok: boolean;
+    cameras: Array<{ id: string }>;
+    deviceTimeZone: string;
+  };
+  assert.equal(nvrState.ok, true);
+  assert.ok(nvrState.cameras.length >= 2);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mediaSess = (await (
+    await router.handleFetch('/demo/nvr/api/media/session', { method: 'POST', bodyText: '{}' })
+  ).json()) as { ok: boolean; expiresAt: number };
+  assert.equal(mediaSess.ok, true);
+  assert.ok(mediaSess.expiresAt > nowSec && mediaSess.expiresAt < nowSec + 7200, 'media session expiresAt must be unix seconds');
+  const bounds = (await (
+    await router.handleFetch(`/demo/nvr/api/recordings/bounds?cameraId=${nvrState.cameras[0].id}`)
+  ).json()) as { ok: boolean; firstStart: string | null };
+  assert.equal(bounds.ok, true);
+  assert.ok(bounds.firstStart);
+  const days = (await (
+    await router.handleFetch(`/demo/nvr/api/recordings/days?cameraId=${nvrState.cameras[0].id}`)
+  ).json()) as { ok: boolean; days: string[] };
+  assert.equal(days.ok, true);
+  assert.ok(days.days.length >= 1);
+  const recList = (await (
+    await router.handleFetch(`/demo/nvr/api/recordings/list?cameraId=${nvrState.cameras[0].id}`)
+  ).json()) as { ok: boolean; segments: unknown[] };
+  assert.equal(recList.ok, true);
+  assert.ok(recList.segments.length >= 1);
+  const prep = (await (
+    await router.handleFetch('/demo/nvr/api/recordings/prepare-playback', {
+      method: 'POST',
+      bodyText: JSON.stringify({ cameraId: nvrState.cameras[0].id, from: bounds.firstStart }),
+    })
+  ).json()) as { ok: boolean; state: string; mediaUrl: string };
+  assert.equal(prep.ok, true);
+  assert.equal(prep.state, 'ready');
+  assert.ok(prep.mediaUrl.length > 0);
+
+  // 5-10: pcbackup, webdav, qbittorrent, motrix, 115sync, aliyundrivesync
+  for (const pid of ['pcbackup', 'webdav', 'qbittorrent', 'motrix', '115sync', 'aliyundrivesync']) {
+    const st = await router.handleFetch(`/demo/${pid}/api/status`);
+    assert.equal(st.status, 200, `${pid} status failed`);
+    const body = (await st.json()) as { ok: boolean };
+    assert.equal(body.ok, true, `${pid} payload ok!==true`);
+  }
+
+  // Pairing bundle & webdav remote
+  const pairRes = (await (
+    await router.handleFetch('/demo/pcbackup/api/companion/pairings', {
+      method: 'POST',
+      bodyText: JSON.stringify({ nasUrl: 'https://192.168.31.10:18443', label: 'DemoPC' }),
+    })
+  ).json()) as { pairingBundle: string };
+  assert.ok(pairRes.pairingBundle.includes('demo-one-time-pair-token'));
+});
+
+test('Hash routing, image data URL rewriting, inline contexts, and built dist invariants', () => {
+  assert.equal(parseHashRoute('#/dockerctl'), 'dockerctl');
+  assert.equal(parseHashRoute('#/unknown-plugin'), 'market');
+  assert.equal(parseHashRoute(''), 'market');
+
+  const testIcons: DemoAssetIconMap = {
+    hubIconDataUrl: 'data:image/png;base64,HUB',
+    pluginIconDataUrls: {
+      nvr: 'data:image/svg+xml;base64,NVR',
+      motrix: 'data:image/png;base64,MOTRIX',
+      devicemanager: 'data:image/svg+xml;base64,DM',
+    },
+  };
+  assert.equal(resolveDemoImageDataUrl('./icon.png', testIcons), 'data:image/png;base64,HUB');
+  assert.equal(resolveDemoImageDataUrl('./catalog/icons/nvr.png', testIcons), 'data:image/svg+xml;base64,NVR');
+  assert.equal(resolveDemoImageDataUrl('/demo/motrix/icon.png', testIcons), 'data:image/png;base64,MOTRIX');
+  assert.equal(resolveDemoImageDataUrl('/demo/devicemanager/icon.svg', testIcons), 'data:image/svg+xml;base64,DM');
+
+  syncDemoWorkbenchContexts();
+  for (const pid of STANDALONE_WORKBENCH_PLUGIN_IDS) {
+    assert.equal(resolveWorkbenchRuntimeContext(pid)?.basePath, `/demo/${pid}`);
+  }
+
+  const offlineHtmlPath = path.join(DEMO_ROOT, 'dist', 'offline', 'index.html');
+  const zipPath = path.join(DEMO_ROOT, 'dist', 'site', 'xiaomi-nas-plugin-hub-demo-offline.zip');
+  if (fs.existsSync(offlineHtmlPath)) {
+    const offlineHtml = fs.readFileSync(offlineHtmlPath, 'utf8');
+    assert.ok(offlineHtml.includes('data-demo-mode="offline"'));
+    assert.ok(!/type=["']module["']/i.test(offlineHtml));
+    assert.ok(offlineHtml.includes('<style>') && offlineHtml.includes('<script>'));
+  }
+  if (fs.existsSync(zipPath)) {
+    const zipBuf = fs.readFileSync(zipPath);
+    assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+    assert.ok(zipBuf.toString('utf8').includes('xiaomi-nas-plugin-hub-demo/index.html'));
+  }
+});

@@ -54,7 +54,6 @@ import {
 } from './lib/operationState';
 import {
   buildDiagnosticsEndpoint,
-  createPreviewDiagnosticsReport,
   formatDiagnosticsBytes,
   serializeDiagnosticsSnapshot,
   type DiagnosticsApiResponse,
@@ -150,7 +149,6 @@ const HubStoreScreen: React.FC = () => {
     packages: [],
     officialApps: [],
   });
-  const [isPreview, setIsPreview] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -378,7 +376,6 @@ const HubStoreScreen: React.FC = () => {
 
         const body = (await resp.json().catch(() => null)) as {
           ok?: boolean;
-          preview?: boolean;
           catalog?: CatalogPayload;
           operations?: unknown[];
           error?: string;
@@ -407,7 +404,6 @@ const HubStoreScreen: React.FC = () => {
 
         setView((current) => current === 'reset' ? current : 'market');
         setCatalog(body.catalog);
-        setIsPreview(Boolean(body.preview));
         if (Array.isArray(body.operations)) {
           const ops = normalizeOperationList(body.operations);
           for (const op of ops) {
@@ -683,7 +679,7 @@ const HubStoreScreen: React.FC = () => {
   }, [hubOperations]);
 
   const hasActiveHubOperations =
-    !isPreview && marketVisible && hubOperations.some((op) => isOperationActive(op));
+    marketVisible && hubOperations.some((op) => isOperationActive(op));
 
   useEffect(() => {
     if (!hasActiveHubOperations || typeof window === 'undefined') {
@@ -795,17 +791,11 @@ const HubStoreScreen: React.FC = () => {
     fetchCatalog,
     hasActiveHubOperations,
     hubUrl,
-    isPreview,
     showToast,
   ]);
 
   const runPluginMutation = useCallback(
     async (action: 'install' | 'uninstall', pkg: CatalogPackage, cleanMode: PluginCleanMode = 'none') => {
-      if (isPreview) {
-        showToast('预览模式不会修改真实 NAS 系统');
-        return false;
-      }
-
       setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: action }));
       try {
         const effectiveCleanMode: PluginCleanMode = action === 'uninstall' ? cleanMode : 'none';
@@ -874,7 +864,6 @@ const HubStoreScreen: React.FC = () => {
       clearPluginBusy,
       fetchCatalog,
       hubUrl,
-      isPreview,
       recordIncomingHubOperation,
       showToast,
     ],
@@ -882,10 +871,6 @@ const HubStoreScreen: React.FC = () => {
 
   const handleToggleProjection = useCallback(
     async (pkg: CatalogPackage, nextEnabled: boolean) => {
-      if (isPreview) {
-        showToast('预览模式不会修改原生入口配置');
-        return;
-      }
       setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: 'projection' }));
       try {
         const resp = await fetch(hubUrl('api/native-projection'), {
@@ -938,7 +923,6 @@ const HubStoreScreen: React.FC = () => {
       clearPluginBusy,
       fetchCatalog,
       hubUrl,
-      isPreview,
       recordIncomingHubOperation,
       showToast,
     ],
@@ -958,40 +942,6 @@ const HubStoreScreen: React.FC = () => {
           payload: { kind: 'info', pkg },
         }),
       );
-      if (isPreview) {
-        setPluginInfoLoading(false);
-        setPluginInfoDetail({
-          id: pkg.id,
-          name: pkg.name,
-          version: pkg.version,
-          installedVersion: pkg.installedVersion,
-          category: pkg.category,
-          categoryLabel: pkg.categoryLabel,
-          summary: pkg.summary,
-          icon: pkg.icon,
-          status: pkg.status,
-          statusLabel: pkg.statusLabel,
-          managed: pkg.managed,
-          channel: pkg.channel,
-          installedAt: pkg.installedAt ?? null,
-          installSource: pkg.status === 'external' ? '外部渠道安装（只读）' : '预览模式（未部署至 NAS）',
-          signatureVerified: false,
-          port: pkg.port,
-          service: null,
-          serviceStatus: 'preview',
-          unixSocket: null,
-          nativeProjected: Boolean(pkg.nativeProjected),
-          nativeProjectionAvailable: Boolean(pkg.nativeProjectionAvailable),
-          nativeProjectionKey: pkg.nativeProjectionKey ?? null,
-          nativeProjectionUrl: null,
-          installDir: null,
-          dataDirs: [],
-          externalUserDataNote: '/nas/pool0 数据池的用户业务文件及用户自建 Docker 容器不计入插件存储，卸载亦不删除。',
-          canClearCache: false,
-          storage: null,
-        });
-        return;
-      }
 
       const request = new AbortController();
       pluginInfoRequest.current = request;
@@ -1027,15 +977,11 @@ const HubStoreScreen: React.FC = () => {
         if (!request.signal.aborted) setPluginInfoLoading(false);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, hubUrl, isPreview],
+    [buildAuthedHeaders, clearAuthSession, hubUrl],
   );
 
   const handleClearPluginCache = useCallback(
     async (pkg: CatalogPackage) => {
-      if (isPreview) {
-        showToast('预览模式不会执行缓存清理');
-        return;
-      }
       setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: 'cache' }));
       try {
         const resp = await fetch(hubUrl('api/plugin/clear-cache'), {
@@ -1084,16 +1030,12 @@ const HubStoreScreen: React.FC = () => {
         clearPluginBusy(pkg.id);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, isPreview, recordIncomingHubOperation, showToast],
+    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, recordIncomingHubOperation, showToast],
   );
 
   const handleOpenPlugin = useCallback(
     async (pkg: CatalogPackage) => {
       if (!pkg.entryUrl || !pkg.entryUrl.trim()) {
-        return;
-      }
-      if (isPreview) {
-        showToast('预览模式请部署至 NAS 后安装并打开对应独立插件');
         return;
       }
       if (typeof window !== 'undefined' && typeof window.openManagedPlugin === 'function') {
@@ -1102,7 +1044,7 @@ const HubStoreScreen: React.FC = () => {
       }
       showToast(`正在打开 ${pkg.name}`);
     },
-    [isPreview, showToast],
+    [showToast],
   );
 
   const handleRequestUninstall = useCallback((pkg: CatalogPackage, triggerId: string) => {
@@ -1145,12 +1087,6 @@ const HubStoreScreen: React.FC = () => {
       setDiagnosticsLoading(true);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
-      if (isPreview) {
-        const previewReport = createPreviewDiagnosticsReport(includeLogs);
-        setDiagnosticsSnapshot(serializeDiagnosticsSnapshot(previewReport));
-        setDiagnosticsLoading(false);
-        return;
-      }
       try {
         const resp = await fetch(hubUrl(buildDiagnosticsEndpoint(includeLogs)), {
           cache: 'no-store',
@@ -1174,7 +1110,7 @@ const HubStoreScreen: React.FC = () => {
         setDiagnosticsLoading(false);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, hubUrl, isPreview],
+    [buildAuthedHeaders, clearAuthSession, hubUrl],
   );
 
   const handleOpenDiagnostics = useCallback(
@@ -1395,7 +1331,7 @@ const HubStoreScreen: React.FC = () => {
                       </>
                     )}
 
-                    {marketVisible && capabilities.entryMode === 'lan-direct' && sessionToken && !isPreview && (
+                    {marketVisible && capabilities.entryMode === 'lan-direct' && sessionToken && (
                       <button
                         id="changeLanPasswordBtn"
                         type="button"
@@ -1414,8 +1350,7 @@ const HubStoreScreen: React.FC = () => {
 
                     {capabilities.entryMode === 'lan-direct' &&
                       marketVisible &&
-                      Boolean(sessionToken) &&
-                      !isPreview && (
+                      Boolean(sessionToken) && (
                         <>
                           <div className="hg-card-menu-divider" role="separator" />
                           <button
@@ -1460,7 +1395,6 @@ const HubStoreScreen: React.FC = () => {
               {capabilities.entryMode === 'lan-direct' ? (
                 <span className="hg-status-chip">已通过管理员会话认证</span>
               ) : null}
-              {isPreview ? <span className="hg-status-chip">只读预览模式</span> : null}
             </section>
 
             {catalog.sourceError && <p className="hg-source-error" role="status">{catalog.sourceError}</p>}
@@ -1606,7 +1540,6 @@ const HubStoreScreen: React.FC = () => {
           observe={recordIncomingHubOperation}
           refresh={() => void fetchCatalog('refresh')}
           onAuthExpired={clearAuthSession}
-          isPreview={isPreview}
           hostBusy={hasActiveHostLifecycleOp}
           onClose={() => {
             setCustomInstallOpen(false);
@@ -1619,7 +1552,6 @@ const HubStoreScreen: React.FC = () => {
           apiUrl={hubUrl('api/hub-update')}
           buildHeaders={buildAuthedHeaders}
           onAuthExpired={clearAuthSession}
-          isPreview={isPreview}
           onClose={() => setAboutOpen(false)}
         />
       )}
@@ -1841,7 +1773,7 @@ const HubStoreScreen: React.FC = () => {
                               type="button"
                               className="hg-btn hg-btn-glass hg-btn-sm"
                               data-testid={`hg-clear-cache-btn-${pkg.id}`}
-                              disabled={!info.canClearCache || clearingCache || st.cacheBytes <= 0 || isPreview}
+                              disabled={!info.canClearCache || clearingCache || st.cacheBytes <= 0}
                               onClick={() => void handleClearPluginCache(pkg)}
                             >
                               {clearingCache ? (

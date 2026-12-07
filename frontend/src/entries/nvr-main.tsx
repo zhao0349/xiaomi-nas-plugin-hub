@@ -15,5 +15,5 @@ mountStandaloneWorkbench(
     icon: 'camera-video',
     port: 18124,
   },
-  (executionMode) => <NvrWorkbench key={`nvr-${executionMode}`} executionMode={executionMode} />,
+  () => <NvrWorkbench />,
 );

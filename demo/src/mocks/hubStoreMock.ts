@@ -1,0 +1,690 @@
+import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/pluginWorkbenches';
+import type {
+  CatalogCategory,
+  CatalogPackage,
+  OfficialAppItem,
+  PluginInfoDetail,
+} from '../../../frontend/src/lib/pluginCardState';
+import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+
+interface DemoSourceItem {
+  id: string;
+  name: string;
+  url: string;
+  fingerprint: string;
+  enabled: boolean;
+  error?: string;
+}
+
+const CATEGORIES: CatalogCategory[] = [
+  { id: 'monitoring', label: '监控运维' },
+  { id: 'container', label: '容器服务' },
+  { id: 'media', label: '影音录像' },
+  { id: 'backup', label: '备份同步' },
+  { id: 'files', label: '文件共享' },
+  { id: 'download', label: '离线下载' },
+];
+
+const OFFICIAL_SIGNER = 'SHA256:9f2c8e1a44d7b0e2196f3a8d10c5e2b79f4a8d3c1e7b905a2d6c8e4b1a3f5d70';
+
+function buildInitialPackages(nowMs: number): CatalogPackage[] {
+  const mkExt = (license = 'GPL-3.0-only') => ({
+    author: 'zhao0349',
+    source: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
+    license,
+    minHubVersion: '0.1.40',
+    architecture: 'aarch64',
+  });
+  return [
+    {
+      id: 'devicemanager',
+      name: '设备管家',
+      version: '1.0.0-hub.18',
+      installedVersion: '1.0.0-hub.18',
+      category: 'monitoring',
+      categoryLabel: '监控运维',
+      status: 'installed',
+      statusLabel: '已安装',
+      managed: true,
+      port: 18080,
+      summary: '实时监测 CPU、内存、存储池、温度风扇与 24 小时历史趋势；支持 SMART 休眠保护与外接 UPS 联动关机。',
+      icon: 'icons/devicemanager.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: '/demo/devicemanager/',
+      installedAt: nowMs - 86400_000 * 14,
+      nativeProjected: true,
+      nativeProjectionKey: 'xmhub_devicemanager',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'dockerctl',
+      name: 'Docker 控制台',
+      version: '1.0.0-hub.9',
+      installedVersion: '1.0.0-hub.7',
+      category: 'container',
+      categoryLabel: '容器服务',
+      status: 'update_available',
+      statusLabel: '有新版本可用',
+      managed: true,
+      port: 9302,
+      summary: '容器启停、重启策略、镜像仓库管理、Docker Compose YAML 编排、受管卷网络与核心系统容器保护。',
+      icon: 'icons/dockerctl.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: '/demo/dockerctl/',
+      installedAt: nowMs - 86400_000 * 12,
+      nativeProjected: true,
+      nativeProjectionKey: 'xmhub_dockerctl',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'nvr',
+      name: '摄像头录像',
+      version: '0.1.1-rc.15',
+      installedVersion: '0.1.1-rc.15',
+      category: 'media',
+      categoryLabel: '影音录像',
+      status: 'installed',
+      statusLabel: '已安装',
+      managed: true,
+      port: 18124,
+      summary: '支持标准 RTSP/RTSPS 监控拉流、移动侦测与定时录像规则、时间轴连续回放及 MP4 片段导出。',
+      icon: 'icons/nvr.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: '/demo/nvr/',
+      installedAt: nowMs - 86400_000 * 9,
+      nativeProjected: false,
+      nativeProjectionKey: 'xmhub_nvr',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'songloft',
+      name: '小爱点歌台',
+      version: '0.1.7',
+      installedVersion: '0.1.7',
+      category: 'media',
+      categoryLabel: '影音录像',
+      status: 'installed',
+      statusLabel: '已安装',
+      managed: true,
+      port: 18127,
+      summary: '将 NAS 无损音乐库直接推送到小米小爱音箱与局域网 DLNA 设备，支持歌单编排与实时进度同步。',
+      icon: 'icons/songloft.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: '/demo/songloft/',
+      installedAt: nowMs - 86400_000 * 7,
+      nativeProjected: false,
+      nativeProjectionKey: 'xmhub_songloft',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'pcbackup',
+      name: 'PC 备份',
+      version: '1.7.1-hub.9',
+      installedVersion: '1.7.1-hub.9',
+      category: 'backup',
+      categoryLabel: '备份同步',
+      status: 'installed',
+      statusLabel: '已安装',
+      managed: true,
+      port: 9303,
+      summary: '搭配 Windows 伴侣客户端，基于局域网 HTTPS TLS 配对自动同步工作区与照片目录到 NAS。',
+      icon: 'icons/pcbackup.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: '/demo/pcbackup/',
+      installedAt: nowMs - 86400_000 * 6,
+      nativeProjected: false,
+      nativeProjectionKey: 'xmhub_pcbackup',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'webdav',
+      name: 'WebDAV 文件桥',
+      version: '0.2.2',
+      installedVersion: '0.2.2',
+      category: 'files',
+      categoryLabel: '文件共享',
+      status: 'installed',
+      statusLabel: '已安装',
+      managed: true,
+      port: 18120,
+      summary: '支持 OpenList/WebDAV 双向定时同步、NAS 沙箱 HTTPS 共享发布以及 DDNS / frp 远程访问配置。',
+      icon: 'icons/webdav.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: '/demo/webdav/',
+      installedAt: nowMs - 86400_000 * 5,
+      nativeProjected: false,
+      nativeProjectionKey: 'xmhub_webdav',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'motrix',
+      name: 'Motrix 下载',
+      version: '0.3.30-hub.8',
+      installedVersion: '0.3.30-hub.8',
+      category: 'download',
+      categoryLabel: '离线下载',
+      status: 'installed',
+      statusLabel: '已安装',
+      managed: true,
+      port: 18123,
+      summary: '基于受管容器运行高性能 aria2/Motrix 下载引擎，隔离网络与目录权限并提供全局限速调度。',
+      icon: 'icons/motrix.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: '/demo/motrix/',
+      installedAt: nowMs - 86400_000 * 4,
+      nativeProjected: false,
+      nativeProjectionKey: 'xmhub_motrix',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'aliyundrivesync',
+      name: '阿里云盘备份',
+      version: '0.1.8',
+      installedVersion: null,
+      category: 'backup',
+      categoryLabel: '备份同步',
+      status: 'not_installed',
+      statusLabel: '未安装',
+      managed: true,
+      port: 18117,
+      summary: '通过阿里云盘开放平台扫码授权，实现 NAS 相册/文档与云端目录的增量同步及双级安全退出。',
+      icon: 'icons/aliyundrivesync.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: null,
+      installedAt: null,
+      nativeProjected: false,
+      nativeProjectionKey: 'xmhub_aliyundrivesync',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: '115sync',
+      name: '115 云备份',
+      version: '0.1.8',
+      installedVersion: '0.1.8',
+      category: 'backup',
+      categoryLabel: '备份同步',
+      status: 'entry_missing',
+      statusLabel: '入口已移除',
+      managed: true,
+      port: 18115,
+      summary: '支持 115 开放平台设备扫码授权、多账号任务数据隔离与断点续传，演示一键“修复部署”恢复入口。',
+      icon: 'icons/115sync.png',
+      signatureStatus: 'official',
+      marketPackageAvailable: true,
+      sourceId: 'official',
+      sourceName: '内置第一方源',
+      entryUrl: null,
+      installedAt: nowMs - 86400_000 * 3,
+      nativeProjected: false,
+      nativeProjectionKey: 'xmhub_115sync',
+      nativeProjectionAvailable: true,
+      extension: mkExt(),
+    },
+    {
+      id: 'qbittorrent',
+      name: 'qB 下载',
+      version: '0.1.0-rc8',
+      installedVersion: '0.1.0-rc8',
+      category: 'download',
+      categoryLabel: '离线下载',
+      status: 'external',
+      statusLabel: '外部安装',
+      managed: false,
+      port: 18122,
+      summary: '面向 PT/BT 场景的 qBittorrent 控制台，提供受管容器管理、出网 NAT 引导、做种统计与限速控制。',
+      icon: 'icons/qbittorrent.png',
+      signatureStatus: 'thirdParty',
+      marketPackageAvailable: true,
+      sourceId: 'community',
+      sourceName: '外部渠道',
+      entryUrl: '/demo/qbittorrent/',
+      installedAt: nowMs - 86400_000 * 8,
+      nativeProjected: false,
+      nativeProjectionKey: null,
+      nativeProjectionAvailable: false,
+      extension: mkExt(),
+    },
+  ];
+}
+
+export class HubStoreMock implements DemoEndpointHandler {
+  private packages: CatalogPackage[] = [];
+  private officialApps: OfficialAppItem[] = [];
+  private cacheClearedByPlugin = new Set<string>();
+  private hubVersion = '0.1.58';
+  private developerState: 'DISABLED' | 'PENDING' | 'ENABLED' = 'DISABLED';
+  private sources: DemoSourceItem[] = [];
+  private pendingPreviewCandidate: DemoSourceItem | null = null;
+  private manualUploadPreview: {
+    token: string;
+    id: string;
+    name: string;
+    version: string;
+  } | null = null;
+
+  constructor() {
+    this.reset();
+  }
+
+  reset(): void {
+    const nowMs = Date.now();
+    this.packages = buildInitialPackages(nowMs);
+    this.officialApps = [
+      { id: 'mi-photos', name: '小米相册', status: 'running', healthy: true, installed: true, version: '3.2.1' },
+      { id: 'mi-samba', name: '文件共享 (SMB)', status: 'running', healthy: true, installed: true, version: '2.8.0' },
+      { id: 'mi-docker', name: '官方容器', status: 'running', healthy: true, installed: true, version: '24.0.9' },
+      { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4' },
+    ];
+    this.cacheClearedByPlugin.clear();
+    this.hubVersion = '0.1.58';
+    this.developerState = 'DISABLED';
+    this.sources = [
+      {
+        id: 'official',
+        name: '内置第一方源 (GitHub Releases)',
+        url: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases',
+        fingerprint: OFFICIAL_SIGNER,
+        enabled: true,
+      },
+    ];
+    this.pendingPreviewCandidate = null;
+    this.manualUploadPreview = null;
+  }
+
+  getCatalogPackages(): readonly CatalogPackage[] {
+    return this.packages;
+  }
+
+  private buildPluginInfo(pkg: CatalogPackage): PluginInfoDetail {
+    const cacheCleared = this.cacheClearedByPlugin.has(pkg.id);
+    return {
+      extension: pkg.extension ?? null,
+      id: pkg.id,
+      name: pkg.name,
+      version: pkg.version,
+      installedVersion: pkg.installedVersion,
+      category: pkg.category,
+      categoryLabel: pkg.categoryLabel,
+      summary: pkg.summary,
+      icon: pkg.icon,
+      status: pkg.status,
+      statusLabel: pkg.statusLabel,
+      managed: pkg.managed,
+      channel: 'stable',
+      installedAt: pkg.installedAt ?? null,
+      installSource: pkg.managed ? pkg.sourceName || '内置第一方源' : '手动 / 外部安装',
+      signatureVerified: pkg.signatureStatus === 'official',
+      signatureStatus: pkg.signatureStatus ?? null,
+      signerFingerprint: OFFICIAL_SIGNER,
+      marketPackageAvailable: pkg.marketPackageAvailable ?? true,
+      port: pkg.port,
+      service: `xmhub-${pkg.id}.service`,
+      serviceStatus:
+        pkg.status === 'not_installed' ? '未部署' : pkg.status === 'entry_missing' ? '运行中（入口待修复）' : 'running (active)',
+      unixSocket: pkg.id === 'songloft' || pkg.id === 'webdav' ? `/run/xmhub/${pkg.id}.sock` : null,
+      nativeProjected: Boolean(pkg.nativeProjected),
+      nativeProjectionAvailable: Boolean(pkg.nativeProjectionAvailable),
+      nativeProjectionKey: pkg.nativeProjectionKey ?? null,
+      nativeProjectionUrl: pkg.nativeProjected ? `/plugin/10001/pluginhub/apps/${pkg.id}/` : null,
+      installDir: pkg.status === 'not_installed' ? null : `/data/plugin/${pkg.id}/src`,
+      dataDirs: [`/data/plugin/${pkg.id}/state`, `/nas/pool0/u10001/data`],
+      externalUserDataNote: '用户媒体/备份目录位于数据池 /nas/pool0/u10001/data，卸载插件时默认完整保留。',
+      canClearCache: pkg.status !== 'not_installed' && !cacheCleared,
+      storage: {
+        totalBytes: cacheCleared ? 86_400_000 : 124_800_000,
+        appBytes: 62_400_000,
+        dataBytes: 24_000_000,
+        cacheBytes: cacheCleared ? 0 : 38_400_000,
+        truncated: false,
+        appPaths: [`/data/plugin/${pkg.id}/src`],
+        dataPaths: [`/data/plugin/${pkg.id}/state`],
+        cachePaths: [`/data/plugin/${pkg.id}/cache`],
+        externalUserDataExcluded: true,
+        externalUserDataNote: '不包含 /nas/pool0/u10001/data 中的用户个人数据。',
+        managedContainer:
+          pkg.id === 'qbittorrent' || pkg.id === 'motrix'
+            ? {
+                present: true,
+                name: `xiaomi-hub-${pkg.id}`,
+                state: 'running',
+                status: 'Up 4 days',
+                sizeText: '312 MB',
+                note: '仅访问指定数据池下载目录，已限制内存上限与 PID 配额。',
+              }
+            : null,
+      },
+    };
+  }
+
+  private developerModePayload() {
+    return {
+      state: this.developerState,
+      sshApproveCommand:
+        this.developerState === 'PENDING' ? 'sudo xmhub-developer approve DEMO-DEV-9012' : '',
+      pendingExpiresAtMs: this.developerState === 'PENDING' ? Date.now() + 600_000 : null,
+    };
+  }
+
+  handle(req: DemoRequestContext): Response {
+    const p = req.path;
+
+    if (p === '/api/auth/session' && req.method === 'GET') {
+      return jsonResponse({ ok: true, authenticated: true, userId: '10001' });
+    }
+    if (p === '/api/auth/logout' && req.method === 'POST') {
+      return jsonResponse({ ok: true, loggedOut: false, note: '演示模式已保持免登录预览会话。' });
+    }
+    if (p === '/api/catalog' && req.method === 'GET') {
+      return jsonResponse({
+        ok: true,
+        catalog: {
+          categories: CATEGORIES,
+          packages: this.packages,
+          officialApps: this.officialApps,
+        },
+        operations: [],
+      });
+    }
+    if (p === '/api/operations' && req.method === 'GET') {
+      return jsonResponse({ ok: true, operations: [] });
+    }
+    if (p === '/api/install' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; pluginId?: string }>();
+      const id = String(body.id ?? body.pluginId ?? '');
+      const pkg = this.packages.find((x) => x.id === id);
+      if (!pkg) return errorResponse('未找到目标插件包', 404);
+      pkg.status = 'installed';
+      pkg.statusLabel = '已安装';
+      pkg.installedVersion = pkg.version;
+      pkg.entryUrl = `/demo/${pkg.id}/`;
+      pkg.installedAt = pkg.installedAt ?? Date.now();
+      return jsonResponse({ ok: true, package: pkg });
+    }
+    if (p === '/api/uninstall' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; pluginId?: string }>();
+      const id = String(body.id ?? body.pluginId ?? '');
+      const pkg = this.packages.find((x) => x.id === id);
+      if (!pkg) return errorResponse('未找到目标插件', 404);
+      if (!pkg.managed) return errorResponse('外部安装插件需由原安装渠道卸载', 400);
+      pkg.status = 'not_installed';
+      pkg.statusLabel = '未安装';
+      pkg.installedVersion = null;
+      pkg.entryUrl = null;
+      pkg.installedAt = null;
+      pkg.nativeProjected = false;
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/install/cancel' && req.method === 'POST') {
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/native-projection' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; enabled?: boolean }>();
+      const pkg = this.packages.find((x) => x.id === body.id);
+      if (!pkg) return errorResponse('未找到目标插件', 404);
+      pkg.nativeProjected = Boolean(body.enabled);
+      pkg.nativeProjectionKey = `xmhub_${pkg.id}`;
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/plugin/info' && req.method === 'GET') {
+      const id = req.searchParams.get('id') ?? '';
+      const pkg = this.packages.find((x) => x.id === id);
+      if (!pkg) return errorResponse('未找到插件元信息', 404);
+      return jsonResponse({ ok: true, plugin: this.buildPluginInfo(pkg) });
+    }
+    if (p === '/api/plugin/clear-cache' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string }>();
+      const pkg = this.packages.find((x) => x.id === body.id);
+      if (!pkg) return errorResponse('未找到目标插件', 404);
+      this.cacheClearedByPlugin.add(pkg.id);
+      return jsonResponse({
+        ok: true,
+        freedBytes: 38_400_000,
+        plugin: this.buildPluginInfo(pkg),
+      });
+    }
+    if (p === '/api/diagnostics' && req.method === 'GET') {
+      const includeLogs = req.searchParams.get('includeLogs') === '1';
+      return jsonResponse({
+        ok: true,
+        filename: 'xiaomi-nas-plugin-hub-demo-diagnostics.json',
+        diagnostics: {
+          schemaVersion: 1,
+          generatedAt: new Date().toISOString(),
+          reviewNotice: '浏览器离线/在线交互演示生成的脱敏诊断快照，不包含任何真实设备凭据。',
+          options: { includeLogs, windowMinutes: 30, maxBytes: 512 * 1024 },
+          truncated: false,
+          truncationReasons: [],
+          sectionStatus: {
+            host: 'ok',
+            preflight: 'ok',
+            hub: 'ok',
+            plugins: 'ok',
+            logs: includeLogs ? 'ok' : 'skipped',
+          },
+          host: {
+            model: 'Xiaomi NAS (RP05 Demo)',
+            kernel: '5.15.78-mi-nas',
+            architecture: 'aarch64',
+            poolPath: '/nas/pool0/u10001/data',
+          },
+          preflight: { ok: true, dockerReady: true, poolReady: true },
+          hub: { version: this.hubVersion, port: 18443, developerMode: this.developerState },
+          plugins: {
+            total: this.packages.length,
+            installed: this.packages.filter((x) => x.status !== 'not_installed').map((x) => x.id),
+          },
+          logs: {
+            enabled: includeLogs,
+            windowMinutes: 30,
+            unitsQueried: includeLogs ? ['xiaomi-plugin-hub.service', 'xmhub-dockerctl.service'] : [],
+            entries: includeLogs
+              ? [
+                  {
+                    timestamp: new Date().toISOString(),
+                    unit: 'xiaomi-plugin-hub.service',
+                    priority: 'info',
+                    message: 'Hub catalog reconciled in demo runtime.',
+                  },
+                ]
+              : [],
+            droppedUnsafeCount: 0,
+            omittedUnits: [],
+          },
+        },
+      });
+    }
+    if (p === '/api/hub-update' && req.method === 'GET') {
+      return jsonResponse({ ok: true, currentVersion: this.hubVersion, status: 'idle' });
+    }
+    if (p === '/api/hub-update/check' && req.method === 'POST') {
+      return jsonResponse({
+        ok: true,
+        currentVersion: this.hubVersion,
+        latestVersion: '0.1.59',
+        status: 'available',
+      });
+    }
+    if (p === '/api/hub-update/install' && req.method === 'POST') {
+      this.hubVersion = '0.1.59';
+      return jsonResponse({
+        ok: true,
+        currentVersion: this.hubVersion,
+        latestVersion: '0.1.59',
+        status: 'succeeded',
+      });
+    }
+    if (p === '/api/sources' && req.method === 'GET') {
+      return jsonResponse({ ok: true, sources: this.sources });
+    }
+    if (p === '/api/sources/preview' && req.method === 'POST') {
+      const body = req.bodyJson<{ url?: string }>();
+      const url = String(body.url || '').trim();
+      const candidate: DemoSourceItem = {
+        id: `src-${Date.now()}`,
+        name: '第三方签名社区源 (Demo)',
+        url,
+        fingerprint: 'SHA256:4a91f0c8e7b2d1650f3a9e8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d',
+        enabled: true,
+      };
+      this.pendingPreviewCandidate = candidate;
+      return jsonResponse({ ok: true, source: candidate });
+    }
+    if (p === '/api/sources/add' && req.method === 'POST') {
+      const body = req.bodyJson<{ url?: string; fingerprint?: string }>();
+      const item = this.pendingPreviewCandidate ?? {
+        id: `src-${Date.now()}`,
+        name: '第三方软件源',
+        url: String(body.url || 'https://example.com/catalog.json'),
+        fingerprint: String(body.fingerprint || 'SHA256:demo'),
+        enabled: true,
+      };
+      if (!this.sources.some((s) => s.url === item.url)) {
+        this.sources.push(item);
+      }
+      this.pendingPreviewCandidate = null;
+      return jsonResponse({ ok: true, sources: this.sources });
+    }
+    if ((p === '/api/sources/enable' || p === '/api/sources/disable') && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string }>();
+      const enabled = p.endsWith('/enable');
+      this.sources = this.sources.map((s) => (s.id === body.id ? { ...s, enabled } : s));
+      return jsonResponse({ ok: true, sources: this.sources });
+    }
+    if (p === '/api/sources/remove' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string }>();
+      this.sources = this.sources.filter((s) => s.id !== body.id || s.id === 'official');
+      return jsonResponse({ ok: true, sources: this.sources });
+    }
+    if (p === '/api/sources/refresh' && req.method === 'POST') {
+      return jsonResponse({ ok: true, sources: this.sources });
+    }
+    if (p === '/api/developer-mode' && req.method === 'GET') {
+      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
+    }
+    if (
+      (p === '/api/developer-mode/request/init' || p === '/api/developer-mode/revoke/init') &&
+      req.method === 'POST'
+    ) {
+      const kind = p.includes('/request/') ? ('request' as const) : ('revoke' as const);
+      const triplet = buildHostPrivilegeChallengeTriplet({
+        challengeId: `dev-${Date.now()}`,
+        kind,
+        nonce: `dev-nonce-${Date.now()}`,
+        issuedAtMs: Date.now(),
+        expiresAtMs: Date.now() + 300_000,
+        ttlSec: 300,
+        minDelaySec: kind === 'request' ? 3 : 1,
+      });
+      return jsonResponse({
+        ok: true,
+        challenge: {
+          ...triplet,
+          kind,
+          expiresAtMs: Date.now() + 300_000,
+          ttlSec: 300,
+          minDelaySec: kind === 'request' ? 3 : 1,
+        },
+      });
+    }
+    if (p === '/api/developer-mode/request/confirm' && req.method === 'POST') {
+      return jsonResponse({ ok: true, confirmed: true });
+    }
+    if (p === '/api/developer-mode/request' && req.method === 'POST') {
+      this.developerState = 'ENABLED'; // Immediately showcase unlocked state after waiting challenge in demo
+      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
+    }
+    if (
+      (p === '/api/developer-mode/revoke' ||
+        p === '/api/developer-mode/pending/cancel' ||
+        p === '/api/developer-mode/request/cancel' ||
+        p === '/api/developer-mode/revoke/cancel') &&
+      req.method === 'POST'
+    ) {
+      if (p === '/api/developer-mode/revoke' || p === '/api/developer-mode/pending/cancel') {
+        this.developerState = 'DISABLED';
+      }
+      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
+    }
+    if (p === '/api/install/preview' && req.method === 'POST') {
+      const token = `prev-${Date.now()}`;
+      this.manualUploadPreview = {
+        token,
+        id: 'aliyundrivesync',
+        name: '阿里云盘备份 (手动包预览)',
+        version: '0.1.8',
+      };
+      return jsonResponse({
+        ok: true,
+        preview: {
+          token,
+          id: 'aliyundrivesync',
+          name: '阿里云盘备份',
+          version: '0.1.8',
+          installedVersion: null,
+          description: '通过手动上传预览的 .mihub 安装包。',
+          iconUrl: '/demo/aliyundrivesync/icon.png',
+          signatureStatus: 'official',
+          installedSignatureStatus: null,
+          signerFingerprint: OFFICIAL_SIGNER,
+          extension: {
+            author: 'zhao0349',
+            source: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
+            license: 'GPL-3.0-only',
+            minHubVersion: '0.1.40',
+            architecture: 'aarch64',
+          },
+        },
+      });
+    }
+    if (p === '/api/install/manual' && req.method === 'POST') {
+      const targetId = this.manualUploadPreview?.id ?? 'aliyundrivesync';
+      const pkg = this.packages.find((x) => x.id === targetId);
+      if (pkg) {
+        pkg.status = 'installed';
+        pkg.statusLabel = '已安装';
+        pkg.installedVersion = pkg.version;
+        pkg.entryUrl = `/demo/${pkg.id}/`;
+        pkg.installedAt = Date.now();
+      }
+      this.manualUploadPreview = null;
+      return jsonResponse({ ok: true });
+    }
+    if (p === '/api/install/discard' && req.method === 'POST') {
+      this.manualUploadPreview = null;
+      return jsonResponse({ ok: true });
+    }
+    return errorResponse(`Unsupported hub endpoint: ${req.method} ${p}`, 404);
+  }
+}

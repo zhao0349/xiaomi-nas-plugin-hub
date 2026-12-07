@@ -8,5 +8,5 @@ mountStandaloneWorkbench(
     icon: 'pc-sync',
     port: 9303,
   },
-  (executionMode) => <PcBackupWorkbench key={`pcbackup-${executionMode}`} executionMode={executionMode} />,
+  () => <PcBackupWorkbench />,
 );

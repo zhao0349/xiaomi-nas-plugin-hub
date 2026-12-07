@@ -354,7 +354,7 @@ class HubServerTest(unittest.TestCase):
             boot_secret = "bootstrap-secret-token-long-enough"
             nas_root = Path(tmp) / "nas"
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
-            srv1 = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
+            srv1 = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
             try:
                 srv1.lan_auth.reset_password("  OwnerPass#2026!  ")
                 srv1.revocation_store.revoke("rev-jti-1", 2_000_000_000)
@@ -363,7 +363,7 @@ class HubServerTest(unittest.TestCase):
 
             inst2 = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
             self.assertEqual(inst2.restore_managed()["restored"], [])
-            srv2 = HubWebServer(("127.0.0.1", 0), installer=inst2, dev=False, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
+            srv2 = HubWebServer(("127.0.0.1", 0), installer=inst2, trusted_proxy=False, session_signing_key=b"fixed-32-byte-session-signing-key!!")
             try:
                 self.assertFalse(srv2.lan_auth.authenticate_login(boot_secret)[0])
                 self.assertFalse(srv2.lan_auth.authenticate_login("OwnerPass#2026!")[0])
@@ -472,7 +472,7 @@ class HubServerTest(unittest.TestCase):
     def test_health_only_hub_server_isolates_api_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp) / "nas", execute_system=False)
-            health_hub = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, health_only=True)
+            health_hub = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False, health_only=True)
             start_test_server(health_hub)
             try:
                 self.assertEqual(_raw_http_get(health_hub.server_address[1], "/healthz", []), 200)
@@ -525,7 +525,7 @@ class HubServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=Path(tmp) / "nas", execute_system=False)
             secret = "rate-limiter-password-2026"
-            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False)
+            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False)
             lan_srv.login_limiter = LoginRateLimiter(max_failures=5, window_sec=60.0, clock=FakeClock(1000.0))
             start_test_server(lan_srv)
             try:
@@ -589,9 +589,9 @@ class HubServerTest(unittest.TestCase):
             nas_root = Path(tmp) / "nas-root"
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=False)
             secret = "owner-password-999-long"
-            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"})
+            lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_users={"u10001"})
             lan_srv.lan_auth.reset_password(secret)
-            app_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, admin_users={"u10001"}, trusted_proxy=True, cgi_proxy_token="hub-cgi-tok")
+            app_srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_users={"u10001"}, trusted_proxy=True, cgi_proxy_token="hub-cgi-tok")
             start_test_server(lan_srv)
             start_test_server(app_srv)
             try:
@@ -692,9 +692,9 @@ class HubServerTest(unittest.TestCase):
             ssl_ctx = create_lan_ssl_context(cert_path, key_path)
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "nas", execute_system=False)
             secret = "test-admin-secret-for-lan-https-12345"
-            primary_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=True, proxy_token="proxy-tok")
+            primary_srv = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=True, proxy_token="proxy-tok")
             primary_srv.lan_auth.reset_password(secret)
-            tls_srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, ssl_context=ssl_ctx, shared_security_from=primary_srv)
+            tls_srv = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False, ssl_context=ssl_ctx, shared_security_from=primary_srv)
             start_test_server(tls_srv)
             try:
                 port = tls_srv.server_address[1]
@@ -816,7 +816,7 @@ class HubServerTest(unittest.TestCase):
                 target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
                 expected_gid = resolve_socket_gid(target_group)
                 proxy_sock = shared_run / "hub-proxy" / "http.sock"
-                srv = HubUnixWebServer(proxy_sock, installer=inst, dev=False, socket_group=target_group)
+                srv = HubUnixWebServer(proxy_sock, installer=inst, socket_group=target_group)
                 start_test_server(srv)
                 try:
                     self.assertEqual(stat.S_IMODE(proxy_sock.stat().st_mode), 0o660)
@@ -939,7 +939,7 @@ class HubServerTest(unittest.TestCase):
             pc_dir.mkdir(parents=True, exist_ok=True)
             (pc_dir / "c.tmp").write_bytes(b"Z" * 256)
 
-            srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False)
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False)
             srv.lan_auth.reset_password("test-owner-password")
             start_test_server(srv)
             try:
@@ -981,7 +981,7 @@ class HubServerTest(unittest.TestCase):
                     release.wait(timeout=5.0)
                 return orig_install(pkg_id, clean_mode=clean_mode)
 
-            srv = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, state_dir=work / "hub_state")
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False, state_dir=work / "hub_state")
             srv.lan_auth.reset_password("test-owner-password")
             start_test_server(srv)
             try:
@@ -1101,7 +1101,7 @@ class HubServerTest(unittest.TestCase):
                 },
                 mode=0o600,
             )
-            srv_rec = HubWebServer(("127.0.0.1", 0), installer=inst, dev=False, trusted_proxy=False, state_dir=rec_state)
+            srv_rec = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False, state_dir=rec_state)
             try:
                 ops_rec = srv_rec.operation_coordinator.list_operations()
                 self.assertEqual(len(ops_rec), 1)

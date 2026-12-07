@@ -199,6 +199,21 @@ class FrontendBuildGateTest(unittest.TestCase):
                     f"Hub Store bundle leaked plugin workbench marker {marker!r}",
                 )
 
+        forbidden_demo_markers = (
+            "交互演示模式",
+            "演示沙箱",
+            "[演示模拟]",
+            "只读预览模式",
+            "cam-demo-entrance",
+            "nvr.demo.storage-config",
+        )
+        for marker in forbidden_demo_markers:
+            self.assertNotIn(
+                marker,
+                hub_store_js,
+                f"Hub Store production bundle leaked demo/preview marker {marker!r}",
+            )
+
         for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
             with self.subTest(plugin=pid):
                 ui_dir = REPO_ROOT / "adapters" / pid / "ui"
@@ -229,6 +244,12 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertRegex(tag, r'\bsrc=["\']', f"Inline script violates CSP in {pid}: {tag}")
 
                 bundle_js = (ui_dir / "assets" / f"{pid}.js").read_text(encoding="utf-8")
+                for marker in forbidden_demo_markers:
+                    self.assertNotIn(
+                        marker,
+                        bundle_js,
+                        f"{pid}.js production bundle leaked demo/preview marker {marker!r}",
+                    )
                 for own_marker in required_by_plugin[pid]:
                     self.assertIn(own_marker, bundle_js)
                 self.assertNotIn("dm-shell", bundle_js)

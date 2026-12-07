@@ -54,7 +54,9 @@ jobs:
           git diff --name-only --no-renames -z "$base" "$head" -- . \
             ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' \
             ':(exclude,glob)adapters/*/DESIGN.md' ':(exclude,glob)adapters/*/SECURITY.md' \
-            ':(exclude).github/pull_request_template.md' > "$RUNNER_TEMP/non-doc-paths"
+            ':(exclude).github/pull_request_template.md' \
+            ':(exclude)demo/**' \
+            ':(exclude).github/workflows/deploy-demo-pages.yml' > "$RUNNER_TEMP/non-doc-paths"
           if [[ -s "$RUNNER_TEMP/non-doc-paths" ]]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
           else

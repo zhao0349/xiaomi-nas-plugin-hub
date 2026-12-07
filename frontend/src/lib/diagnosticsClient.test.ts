@@ -8,9 +8,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider.tsx';
 import {
   buildDiagnosticsEndpoint,
-  createPreviewDiagnosticsReport,
   formatDiagnosticsBytes,
   serializeDiagnosticsSnapshot,
+  type DiagnosticsReport,
 } from './diagnosticsClient.ts';
 
 test('buildDiagnosticsEndpoint keeps logs disabled by default and toggles cleanly', () => {
@@ -18,14 +18,34 @@ test('buildDiagnosticsEndpoint keeps logs disabled by default and toggles cleanl
   assert.equal(buildDiagnosticsEndpoint(true), 'api/diagnostics?includeLogs=1');
 });
 
-test('serializeDiagnosticsSnapshot produces deterministic preview text matching UTF-8 byte count', () => {
-  const report = createPreviewDiagnosticsReport(false);
+test('serializeDiagnosticsSnapshot produces deterministic JSON text matching UTF-8 byte count', () => {
+  const report: DiagnosticsReport = {
+    schemaVersion: 1,
+    generatedAt: '2026-04-12T00:00:00Z',
+    reviewNotice: 'Sanitized diagnostics test fixture',
+    options: { includeLogs: false, windowMinutes: 30, maxBytes: 512 * 1024 },
+    truncated: false,
+    truncationReasons: [],
+    sectionStatus: { host: 'ok', preflight: 'ok', hub: 'ok', plugins: 'ok', logs: 'skipped' },
+    host: { kernel: 'Linux 5.15' },
+    preflight: { ok: true },
+    hub: { version: '0.1.58' },
+    plugins: { installedCount: 1 },
+    logs: {
+      enabled: false,
+      windowMinutes: 30,
+      unitsQueried: [],
+      entries: [],
+      droppedUnsafeCount: 0,
+      omittedUnits: [],
+    },
+  };
   assert.equal(report.options.includeLogs, false);
   assert.equal(report.logs.enabled, false);
   assert.equal(report.sectionStatus.logs, 'skipped');
 
-  const snapshot = serializeDiagnosticsSnapshot(report, 'diag-preview.json');
-  assert.equal(snapshot.filename, 'diag-preview.json');
+  const snapshot = serializeDiagnosticsSnapshot(report, 'diag-sample.json');
+  assert.equal(snapshot.filename, 'diag-sample.json');
   assert.equal(snapshot.text, `${JSON.stringify(report, null, 2)}\n`);
   assert.equal(snapshot.bytes, new TextEncoder().encode(snapshot.text).length);
   assert.equal(snapshot.bytes <= 512 * 1024, true);

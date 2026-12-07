@@ -319,7 +319,6 @@ class NativeEntryTest(unittest.TestCase):
                 srv1 = HubWebServer(
                     ("127.0.0.1", 0),
                     installer=HubInstaller(cat_dir, pub_key, "u10001", root=reinstall_root, execute_system=False),
-                    dev=False,
                     trusted_proxy=False,
                     session_signing_key=old_signing_key,
                 )
@@ -348,7 +347,6 @@ class NativeEntryTest(unittest.TestCase):
                 srv2 = HubWebServer(
                     ("127.0.0.1", 0),
                     installer=HubInstaller(cat_dir, pub_key, "u10001", root=reinstall_root, execute_system=False),
-                    dev=False,
                     trusted_proxy=False,
                     session_signing_key=new_signing_key,
                 )
@@ -779,7 +777,7 @@ class NativeEntryTest(unittest.TestCase):
         handler.path = "/plugin/u10001/pluginhub/index.html"
         handler.server = SimpleNamespace(
             user_id="u10001", uid_num="10001", admin_users={"u10001"},
-            dev=False, trusted_proxy=True, proxy_token=None, cgi_proxy_token=None, require_account_header=True,
+            trusted_proxy=True, proxy_token=None, cgi_proxy_token=None, require_account_header=True,
         )
         for headers, denied in (
             ({"X-Xiaomi-Authenticated-User": "u10001"}, True),

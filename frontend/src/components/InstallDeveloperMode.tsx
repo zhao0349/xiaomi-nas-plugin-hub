@@ -18,7 +18,7 @@ interface Response {
 }
 type Request = (path: string, payload?: object, signal?: AbortSignal) => Promise<Response>;
 
-export function useInstallDeveloperMode(request: Request, isPreview: boolean) {
+export function useInstallDeveloperMode(request: Request) {
   const [status, setStatus] = useState<ModeStatus | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [challenge, setChallenge] = useState<DockerHostPrivilegeChallenge | null>(null);
@@ -52,11 +52,10 @@ export function useInstallDeveloperMode(request: Request, isPreview: boolean) {
   }, [request]);
 
   useEffect(() => {
-    if (isPreview) return;
     const controller = new AbortController();
     void refresh(controller.signal);
     return () => controller.abort();
-  }, [isPreview, refresh]);
+  }, [refresh]);
 
   const delay = challenge ? Math.max(challenge.minDelaySec, action === 'request' ? 3 : 1) : 0;
   const remaining = computeChallengeRemainingSec(now, receivedAt + delay * 1000);
@@ -158,7 +157,7 @@ export function useInstallDeveloperMode(request: Request, isPreview: boolean) {
 
 type Mode = ReturnType<typeof useInstallDeveloperMode>;
 
-export function DeveloperModeControl({ mode, disabled, isPreview }: { mode: Mode; disabled: boolean; isPreview: boolean }) {
+export function DeveloperModeControl({ mode, disabled }: { mode: Mode; disabled: boolean }) {
   const state = mode.status?.state;
   const enabled = state === 'ENABLED';
   return (
@@ -167,7 +166,7 @@ export function DeveloperModeControl({ mode, disabled, isPreview }: { mode: Mode
         <span className="hg-ups-switch-copy">
           <span className="hg-ups-switch-title">开发者模式</span>
           <span className="hg-ups-switch-note">
-            {isPreview ? '连接 NAS 后可申请开启。' : enabled ? '已开启，可手动安装第三方插件，也可添加或启用软件源。'
+            {enabled ? '已开启，可手动安装第三方插件，也可添加或启用软件源。'
               : state === 'PENDING' ? '等待 NAS 机主通过 root SSH 授权。'
               : state === 'DISABLED' ? '已关闭，手动安装仅接受本仓库签名的插件包。'
               : mode.busy ? '正在读取授权状态…' : '授权状态暂不可用。'}
@@ -176,7 +175,7 @@ export function DeveloperModeControl({ mode, disabled, isPreview }: { mode: Mode
         <span className="hg-ups-switch-control">
           <input id="install-developer-mode-switch" type="checkbox" role="switch" aria-label="开发者模式"
             className="hg-ups-checkbox" checked={enabled}
-            disabled={disabled || mode.busy || !state || state === 'PENDING' || isPreview}
+            disabled={disabled || mode.busy || !state || state === 'PENDING'}
             onChange={() => void mode.open()} />
           <span className="hg-ups-slider" aria-hidden="true" />
         </span>

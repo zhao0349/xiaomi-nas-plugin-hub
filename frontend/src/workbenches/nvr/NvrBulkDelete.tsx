@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { createDemoTimeline, formatClockTime } from '../../lib/nvrState';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { RecordingFilters, filterDate, pad, type RecordingFilter } from './NvrRecordingFilters';
 import { MissingCleanupAction, type MissingCleanup } from './NvrMissingCleanup';
@@ -17,23 +16,14 @@ function rangeBody(cameraId: string, filter: RecordingFilter) {
   return { cameraId, date: filterDate(filter), ...(filter.useHour && { hour: filter.hour }),
     ...(filter.useHour && filter.useMinute && { minute: filter.minute }) };
 }
-function demoIds(camera: string, filter: RecordingFilter, hidden: string[]) {
-  const date = filterDate(filter);
-  const day = createDemoTimeline(camera, date);
-  return day.segments.filter(seg => {
-    const clock = formatClockTime(seg.startTime, day.deviceTimeZone);
-    return !hidden.includes(date + '/' + seg.id) && (!filter.useHour || clock.slice(0, 2) === pad(filter.hour))
-      && (!filter.useMinute || clock.slice(3, 5) === pad(filter.minute));
-  }).map(seg => seg.id);
-}
 
 interface RangeProps {
-  cameraId: string; cameraName: string; ctx: WorkbenchRuntimeContext | null; demo: boolean; hiddenDemo: string[];
+  cameraId: string; cameraName: string; ctx: WorkbenchRuntimeContext | null;
   filter: RecordingFilter; onClose: () => void;
-  onDeleted: (filter: RecordingFilter, count: number, demoIds: string[]) => void;
+  onDeleted: (filter: RecordingFilter, count: number) => void;
 }
 
-function ConfirmBulkDelete({ cameraId, cameraName, ctx, demo, hiddenDemo, filter, onClose, onDeleted }: RangeProps) {
+function ConfirmBulkDelete({ cameraId, cameraName, ctx, filter, onClose, onDeleted }: RangeProps) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [checked, setChecked] = useState(false);
   const [acked, setAcked] = useState(false);
@@ -46,21 +36,15 @@ function ConfirmBulkDelete({ cameraId, cameraName, ctx, demo, hiddenDemo, filter
     let challenge: Challenge | null = null;
     let timer: ReturnType<typeof setInterval>;
     const cancel = () => {
-      if (!demo && ctx && challenge && !consumed.current) {
+      if (ctx && challenge && !consumed.current) {
         void workbenchApiPost(ctx, endpoint + 'cancel', identity(challenge));
       }
     };
     async function init() {
-      let value: Snapshot;
-      if (demo) {
-        value = { count: demoIds(cameraId, filter, hiddenDemo).length, challenge: {
-          challengeId: 'demo', nonce: '', issuedAtMs: Date.now(), minDelaySec: 3, ttlSec: 300 } };
-      } else {
-        if (!ctx) throw new Error('录像服务不可用');
-        const r = await workbenchApiPost<Snapshot>(ctx, endpoint + 'init', rangeBody(cameraId, filter));
-        if (!r.ok || !r.data) throw new Error(r.error || '获取删除确认失败');
-        value = r.data;
-      }
+      if (!ctx) throw new Error('录像服务不可用');
+      const r = await workbenchApiPost<Snapshot>(ctx, endpoint + 'init', rangeBody(cameraId, filter));
+      if (!r.ok || !r.data) throw new Error(r.error || '获取删除确认失败');
+      const value = r.data;
       challenge = value.challenge;
       if (!active) { cancel(); return; }
       setSnapshot(value);
@@ -80,14 +64,13 @@ function ConfirmBulkDelete({ cameraId, cameraName, ctx, demo, hiddenDemo, filter
     }
     void init().catch(e => { if (active) setError(e instanceof Error ? e.message : '获取删除确认失败'); });
     return () => { active = false; clearInterval(timer); cancel(); };
-  }, [cameraId, ctx, demo, hiddenDemo, filter]);
+  }, [cameraId, ctx, filter]);
 
   const challenge = snapshot?.challenge;
   const canSelect = Boolean(challenge && snapshot?.count && !error);
   async function acknowledge(next: boolean) {
     if (!challenge || !canSelect || busy) return;
     if (!next || acked) { setChecked(next); return; }
-    if (demo) { setAcked(true); setChecked(true); return; }
     if (!ctx) return;
     setBusy('ack');
     const r = await workbenchApiPost<{ confirmed: boolean }>(ctx, endpoint + 'confirm',
@@ -98,19 +81,14 @@ function ConfirmBulkDelete({ cameraId, cameraName, ctx, demo, hiddenDemo, filter
   }
   const canSubmit = canSelect && checked && acked && !busy && remaining === 0;
   async function submit() {
-    if (!canSubmit || !challenge || !snapshot || consumed.current) return;
+    if (!canSubmit || !challenge || !snapshot || consumed.current || !ctx) return;
     setBusy('submit');
-    let count = snapshot.count;
-    if (!demo) {
-      if (!ctx) return;
-      const r = await workbenchApiPost<{ count: number }>(ctx, endpoint + 'submit', identity(challenge));
-      if (!r.ok || !r.data) {
-        setError(r.error || '删除未完成，请返回重新核对数量。'); setBusy(''); return;
-      }
-      count = r.data.count;
+    const r = await workbenchApiPost<{ count: number }>(ctx, endpoint + 'submit', identity(challenge));
+    if (!r.ok || !r.data) {
+      setError(r.error || '删除未完成，请返回重新核对数量。'); setBusy(''); return;
     }
     consumed.current = true;
-    onDeleted(filter, count, demo ? demoIds(cameraId, filter, hiddenDemo) : []);
+    onDeleted(filter, r.data.count);
   }
   const period = !filter.useHour ? '全天' : filter.useMinute
     ? `${pad(filter.hour)}:${pad(filter.minute)} 这一分钟` : `${pad(filter.hour)}:00–${pad(filter.hour)}:59`;
@@ -134,7 +112,7 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
   const [range, setRange] = useState<RecordingFilter | null>(null);
   const [confirmCamera, setConfirmCamera] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ cameraId: string; filter: RecordingFilter; count?: number; error?: string } | null>(null);
-  const { cameraId, ctx, demo, hiddenDemo } = props;
+  const { cameraId, ctx } = props;
   const confirming = confirmCamera === cameraId;
   useEffect(() => { setConfirmCamera(null); }, [cameraId]);
   useEffect(() => {
@@ -143,7 +121,6 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
     async function load(filter: RecordingFilter) {
       const scope = { cameraId, filter };
       if (!cameraId) { setPreview({ ...scope, count: 0 }); return; }
-      if (demo) { setPreview({ ...scope, count: demoIds(cameraId, filter, hiddenDemo).length }); return; }
       if (!ctx) { setPreview({ ...scope, error: '录像服务不可用' }); return; }
       const r = await workbenchApiPost<{ count: number }>(ctx, endpoint + 'count', rangeBody(cameraId, filter),
         { signal: request.signal });
@@ -152,7 +129,7 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
     }
     void load(range);
     return () => request.abort();
-  }, [range, confirming, cameraId, ctx, demo, hiddenDemo]);
+  }, [range, confirming, cameraId, ctx]);
   const match = preview?.cameraId === cameraId && preview.filter === range ? preview : null;
   return <>
     <button type="button" className="hg-btn hg-btn-sm" id="nvr-bulk-open" disabled={!cameraId && !props.missingCleanup}
@@ -176,8 +153,8 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
     </HyperGlassModal>
     {confirming && <ConfirmBulkDelete {...props} filter={range} onClose={() => {
       setPreview(null); setConfirmCamera(null);
-    }} onDeleted={(filter, count, ids) => {
-      setConfirmCamera(null); setRange(null); props.onDeleted(filter, count, ids);
+    }} onDeleted={(filter, count) => {
+      setConfirmCamera(null); setRange(null); props.onDeleted(filter, count);
     }} />}</NvrDialogLayer>}
   </>;
 }

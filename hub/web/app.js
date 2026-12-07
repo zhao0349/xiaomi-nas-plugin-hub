@@ -23,7 +23,6 @@ function readHubToken(metaName, storageKind) {
 
 let catalogState = { categories: [], packages: [], officialApps: [] };
 let activeCategory = 'all';
-let isPreview = false;
 let closeManagedView = null;
 let openPluginSeq = 0;
 const loadedPluginAdapters = new Map();
@@ -809,9 +808,8 @@ async function refreshCatalog() {
       throw new Error(body.error || '无法加载插件目录');
     }
     catalogState = body.catalog;
-    isPreview = Boolean(body.preview);
     const installedCount = catalogState.packages.filter(p => p.installedVersion).length;
-    summaryBadge.textContent = `${installedCount}/${catalogState.packages.length} 已安装${isPreview ? ' · 预览模式' : ''}`;
+    summaryBadge.textContent = `${installedCount}/${catalogState.packages.length} 已安装`;
     renderOfficialApps();
     renderCategoryBar();
     renderPluginGrid();
@@ -821,10 +819,6 @@ async function refreshCatalog() {
 }
 
 async function runMutation(action, pkg, btn) {
-  if (isPreview) {
-    showToast('预览模式不会修改 NAS');
-    return;
-  }
   const prevText = btn.textContent;
   btn.disabled = true;
   btn.textContent = action === 'install' ? '处理中…' : '卸载中…';

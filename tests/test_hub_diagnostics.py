@@ -329,7 +329,6 @@ class HubDiagnosticsTest(unittest.TestCase):
             srv = HubWebServer(
                 ("127.0.0.1", 0),
                 installer=inst,
-                dev=False,
                 trusted_proxy=False,
             )
             start_test_server(srv)

@@ -45,8 +45,8 @@ import {
   executeCloudLogoutSuccess,
   extractWebdavUrlOrigin,
   filterDownloadTasks,
+  formatBackendUnavailableMessage,
   formatRemainingPairingSeconds,
-  formatWorkbenchMutationFeedback,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
@@ -54,7 +54,6 @@ import {
   getSelectableSourcesForDevice,
   hasActiveDownloadTasks,
   inferDownloadTaskName,
-  isExplicitDemoSearch,
   isHostPrivilegeChallengeInvalidatedError,
   isProtectedDockerContainer,
   isTopTransientModalLayer,
@@ -72,19 +71,15 @@ import {
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   pushTransientModalLayer,
   removeTransientModalLayer,
-  resolveCreateSubfolderAttempt,
   resolveDockerContainersEmptyState,
   resolveDockerctlOverviewRequestTarget,
   resolveDownloadTaskCardModel,
-  resolveInitialWorkbenchExecutionMode,
   resolvePcBackupJobPresentation,
-  resolvePluginOpenRoute,
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   resolveVerifyAppIdSuccess,
   resolveWebdavEditPasswordPolicy,
   safeDecodeUriComponent,
-  SEED_WEBDAV_CONNECTIONS,
   setCloudLogoutWipeOption,
   setWebdavConnection,
   setWebdavDirection,
@@ -94,8 +89,10 @@ import {
   stepNumberInputValue,
   stepWheelIndex,
   updateMobilePickerDraft,
+  validateCreateSubfolderInput,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
+  type WebdavConnection,
   WEBDAV_SCHEDULE_OPTIONS,
 } from './pluginWorkbenches.ts';
 
@@ -168,24 +165,48 @@ function assertNoDemoComparisonCopy(html: string, label: string) {
   }
 }
 
+const SAMPLE_WEBDAV_CONNECTIONS: readonly WebdavConnection[] = [
+  {
+    id: 'conn-home',
+    provider: 'webdav',
+    name: '家庭备份盘',
+    url: 'https://dav.home.example.com/dav',
+    username: 'alice',
+    hasPassword: true,
+    directories: ['/Backup', '/Backup/Photos'],
+  },
+  {
+    id: 'conn-work',
+    provider: 'webdav',
+    name: '工作盘',
+    url: 'https://dav.work.example.com/dav',
+    username: 'bob',
+    hasPassword: true,
+    directories: ['/Archive'],
+  },
+];
+
 test('WebDAV route form, boundary spaces, and live SSR empty state without seed connections', () => {
-  let form = setWebdavDirectoryPath(createInitialWebdavTaskForm(SEED_WEBDAV_CONNECTIONS), 'nas', '/nas/pool0/u10001/data/Photos');
+  let form = setWebdavDirectoryPath(createInitialWebdavTaskForm(SAMPLE_WEBDAV_CONNECTIONS), 'nas', '/nas/pool0/u10001/data/Photos');
   form = setWebdavDirectoryPath(form, 'remote', '/Backup/Photos');
+  assert.equal(form.name, '');
+  assert.equal(canSaveWebdavTask(form), false);
+  form = { ...form, name: '家庭相册备份' };
   assert.equal(canSaveWebdavTask(form), true);
   const dlForm = setWebdavDirection(form, 'download');
-  assert.equal(computeWebdavRouteSummary(dlForm, SEED_WEBDAV_CONNECTIONS).source, '家庭备份盘 (/Backup/Photos)');
+  assert.equal(computeWebdavRouteSummary(dlForm, SAMPLE_WEBDAV_CONNECTIONS).source, '家庭备份盘 (/Backup/Photos)');
 
-  const switched = setWebdavConnection(form, 'conn-work', SEED_WEBDAV_CONNECTIONS);
+  const switched = setWebdavConnection(form, 'conn-work', SAMPLE_WEBDAV_CONNECTIONS);
   assert.equal(switched.remotePath, '');
   assert.equal(canSaveWebdavTask(switched), false);
   const trail = setWebdavDirectoryPath(switched, 'remote', '/Archive ');
-  assert.equal(computeWebdavRouteSummary(trail, SEED_WEBDAV_CONNECTIONS).destination, '工作盘 (/Archive )');
+  assert.equal(computeWebdavRouteSummary(trail, SAMPLE_WEBDAV_CONNECTIONS).destination, '工作盘 (/Archive )');
 
   const liveForm = createInitialWebdavTaskForm([]);
   assert.equal(liveForm.connectionId, '');
   assert.equal(canSaveWebdavTask(liveForm), false);
 
-  const webdavLiveHtml = renderToStaticMarkup(React.createElement(WebdavWorkbench, { executionMode: 'live' }));
+  const webdavLiveHtml = renderToStaticMarkup(React.createElement(WebdavWorkbench));
   assertNoDemoComparisonCopy(webdavLiveHtml, 'WebdavWorkbench');
   assert.ok(webdavLiveHtml.includes('data-testid="webdav-live-empty-state"'));
   assert.ok(webdavLiveHtml.includes('未读取 · 待连接'));
@@ -242,7 +263,7 @@ test('WebDAV route form, boundary spaces, and live SSR empty state without seed 
   );
 });
 
-test('Docker workbench protected aliases, Compose trust normalization, non-finite clamp, and live/demo SSR', () => {
+test('Docker workbench protected aliases, Compose trust normalization, non-finite clamp, and SSR', () => {
   assert.equal(isProtectedDockerContainer('miot_central'), true);
   assert.equal(isProtectedDockerContainer('sidecar, MIOT_CENTRAL '), true);
   assert.equal(isProtectedDockerContainer('helper, jellyfin'), false);
@@ -415,27 +436,46 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.equal(parsedConfirm?.actualSha256, 'a'.repeat(64));
   assert.equal(parsedConfirm?.findings.length, 1);
 
-  const liveEmpty = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live' }));
+  const liveEmpty = renderToStaticMarkup(React.createElement(DockerWorkbench));
   assertNoDemoComparisonCopy(liveEmpty, 'DockerWorkbench');
   assert.ok(liveEmpty.includes('data-testid="docker-live-empty-state"'));
   assert.ok(!liveEmpty.includes('jellyfin-hw'));
   assert.ok(!liveEmpty.includes('data-testid="docker-host-privilege-banner"'));
-  assert.equal(resolveDockerContainersEmptyState('live', true).state, 'verified_empty');
-  assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('0 / 0'));
-  assert.ok(!renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('data-testid="docker-host-privilege-banner"'));
-  const pendingHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpPending } }));
+  assert.equal(resolveDockerContainersEmptyState(true).state, 'verified_empty');
+  assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('0 / 0'));
+  assert.ok(!renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('data-testid="docker-host-privilege-banner"'));
+  const pendingHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpPending } }));
   assert.ok(pendingHtml.includes('data-testid="docker-host-privilege-banner"'));
   assert.ok(pendingHtml.includes('ABCD1234'));
-  const enabledHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: { containers: [], hostPrivilege: hpEnabled } }));
+  const enabledHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpEnabled } }));
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-banner"'));
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-revoke-btn"'));
-  assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'live', initialLiveSnapshot: clamped })).includes('data-testid="docker-unconfirmed-compose-banner"'));
-  const dockerDemoHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { executionMode: 'demo' }));
-  assert.ok(dockerDemoHtml.includes('data-testid="docker-container-row-miot_central"'));
-  assert.ok(dockerDemoHtml.includes('data-testid="docker-miot-protected-badge"'));
-  assert.ok(dockerDemoHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
-  assert.ok(dockerDemoHtml.includes('>系统核心<'));
-  assert.ok(!dockerDemoHtml.includes('系统核心容器 · 禁止停止或删除'));
+  assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: clamped })).includes('data-testid="docker-unconfirmed-compose-banner"'));
+  const dockerProtectedHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      initialLiveSnapshot: {
+        containers: [
+          {
+            id: 'c-miot-central',
+            name: 'miot_central',
+            image: 'registry.mi.com/nas/miot-central:2.4.1',
+            state: 'running',
+            statusText: '运行中 · 已持续 18 天',
+            ports: '127.0.0.1:8123->8123/tcp',
+            cpuPercent: 1.8,
+            memoryText: '148 MB',
+            restartPolicy: 'always',
+            protectedSystem: true,
+          },
+        ],
+      },
+    }),
+  );
+  assert.ok(dockerProtectedHtml.includes('data-testid="docker-container-row-miot_central"'));
+  assert.ok(dockerProtectedHtml.includes('data-testid="docker-miot-protected-badge"'));
+  assert.ok(dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
+  assert.ok(dockerProtectedHtml.includes('>系统核心<'));
+  assert.ok(!dockerProtectedHtml.includes('系统核心容器 · 禁止停止或删除'));
 
   assert.deepEqual(
     resolveDockerctlOverviewRequestTarget('/index.html', '/C:/plugin/10001/pluginhub/apps/dockerctl/', 'dk-s'),
@@ -476,28 +516,10 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
   assert.equal(inferDownloadTaskName('https://example.org/releases/Ubuntu%2024.04%20100%-ready%ZZ.iso?mirror=cn', 4), 'Ubuntu 24.04 100%-ready%ZZ.iso');
   assert.equal(safeDecodeUriComponent('100%-complete%20build%E0%A4%A.tar.gz'), '100%-complete build%E0%A4%A.tar.gz');
 
-  const qbLiveHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'live' }));
+  const qbLiveHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent' }));
   assertNoDemoComparisonCopy(qbLiveHtml, 'DownloadWorkbench');
   assert.ok(qbLiveHtml.includes('data-testid="download-live-empty-state"'));
   assert.ok(!qbLiveHtml.includes('80 MiB/s'));
-  const qbDemoHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent', executionMode: 'demo' }));
-  assert.ok(qbDemoHtml.includes('80 MiB/s'));
-  assert.ok(qbDemoHtml.includes('data-testid="download-copy-link-qb-task-1"'));
-  assert.ok(qbDemoHtml.includes('data-testid="download-task-badge-qb-task-1"'));
-  assert.ok(qbDemoHtml.includes('data-testid="download-task-uri-qb-task-1"'));
-  assert.ok(qbDemoHtml.includes('data-testid="download-task-savepath-qb-task-1"'));
-  assert.ok(qbDemoHtml.includes('>下载中<'));
-  assert.ok(qbDemoHtml.includes('>做种中<'));
-  assert.ok(qbDemoHtml.includes('>暂停中<'));
-  assert.ok(qbDemoHtml.includes('>92%<'));
-  assert.ok(qbDemoHtml.includes('2.43 GiB / 2.64 GiB'));
-  assert.equal((qbDemoHtml.match(/>92%</g) ?? []).length, 1);
-  assert.ok(!qbDemoHtml.includes('体积 2.64 GiB · 存储于'));
-
-  const mxDemoHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'motrix', executionMode: 'demo' }));
-  assert.ok(mxDemoHtml.includes('>已完成<'));
-  assert.ok(mxDemoHtml.includes('622 MiB / 648 MiB'));
-  assert.equal((mxDemoHtml.match(/>96%</g) ?? []).length, 1);
 
   const downloadingModel = resolveDownloadTaskCardModel(
     {
@@ -670,11 +692,11 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
 });
 
 test('CloudSync App ID verify, live isolation, dual-level logout recovery, and exception routing', () => {
-  const live115 = createInitialCloudSyncState('115sync', 'live');
+  const live115 = createInitialCloudSyncState('115sync');
   assert.equal(live115.phase, 'unconfigured');
   assert.equal(live115.activeAccount, null);
   assert.deepEqual(getActiveAccountTasks(live115), []);
-  const cloudLiveHtml = renderToStaticMarkup(React.createElement(CloudSyncWorkbench, { providerId: '115sync', executionMode: 'live' }));
+  const cloudLiveHtml = renderToStaticMarkup(React.createElement(CloudSyncWorkbench, { providerId: '115sync' }));
   assert.ok(cloudLiveHtml.includes('data-testid="cloudsync-workbench-115sync"'));
   assertNoDemoComparisonCopy(cloudLiveHtml, 'CloudSyncWorkbench');
 
@@ -687,7 +709,66 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(state.phase, 'qr_connecting');
 
   // Dual-level logout modal & multi-account isolation
-  let sLog = openCloudLogoutModal(createInitialCloudSyncState('115sync'));
+  const populatedBase = {
+    ...createInitialCloudSyncState('115sync'),
+    phase: 'connected' as const,
+    savedAppId: '115-open-999999',
+    activeAccount: {
+      accountId: '115-acct-main',
+      accountName: '主账号',
+      quotaUsedText: '1.20 TB',
+      quotaTotalText: '5.00 TB',
+      completedPaths: [{ side: 'NAS' as const, path: '/nas/pool0/u10001/data/Photos' }],
+    },
+    knownAccounts: {
+      '115-acct-main': {
+        accountId: '115-acct-main',
+        accountName: '主账号',
+        quotaUsedText: '1.20 TB',
+        quotaTotalText: '5.00 TB',
+        completedPaths: [{ side: 'NAS' as const, path: '/nas/pool0/u10001/data/Photos' }],
+      },
+      '115-acct-studio': {
+        accountId: '115-acct-studio',
+        accountName: '工作室账号',
+        quotaUsedText: '200 GB',
+        quotaTotalText: '5.00 TB',
+        completedPaths: [],
+      },
+    },
+    tasksByAccountId: {
+      '115-acct-main': [
+        {
+          id: 'cs-1',
+          accountId: '115-acct-main',
+          name: '家庭相册上云',
+          direction: 'upload' as const,
+          nasPath: '/nas/pool0/u10001/data/Photos',
+          cloudPath: '/Photos',
+          schedule: '6h' as const,
+          percent: 100,
+          serverConfirmedCompleted: true,
+          status: 'completed' as const,
+          lastRunText: '已完成',
+        },
+        {
+          id: 'cs-2',
+          accountId: '115-acct-main',
+          name: '影视归档',
+          direction: 'upload' as const,
+          nasPath: '/nas/pool0/u10001/data/Media',
+          cloudPath: '/Media',
+          schedule: '24h' as const,
+          percent: 60,
+          serverConfirmedCompleted: false,
+          status: 'transferring' as const,
+          lastRunText: '进行中',
+        },
+      ],
+      '115-acct-studio': [],
+    },
+  };
+  let sLog = openCloudLogoutModal(populatedBase);
   assert.equal(getCloudLogoutModalPresentation(sLog).primaryButtonLabel, '退出账号');
   const lv2 = getCloudLogoutModalPresentation(setCloudLogoutWipeOption(sLog, true));
   assert.equal(lv2.primaryButtonLabel, '清理并退出');
@@ -698,13 +779,13 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(getActiveAccountTasks(sLog).length, 0);
   assert.equal(getActiveAccountTasks(connectCloudSyncAccount(sLog, '115-acct-main')).length, 2);
 
-  // Recovery actions in live vs demo mode (timeout_unknown, cleanup_incomplete, pause_failed)
-  const unkState = { ...setCloudLogoutWipeOption(openCloudLogoutModal(createInitialCloudSyncState('115sync')), true), logoutFailure: 'timeout_unknown' as const };
-  assert.equal(executeCloudLogoutRecoveryAction(unkState, 'refresh_status', { executionMode: 'live' }).outcome, 'reconciliation_unavailable');
-  assert.equal(executeCloudLogoutRecoveryAction(unkState, 'refresh_status', { executionMode: 'live', reconciliationStatus: 'confirmed_connected' }).state.logoutFailure, null);
-  assert.equal(executeCloudLogoutRecoveryAction(unkState, 'refresh_status', { executionMode: 'live', reconciliationStatus: 'confirmed_logged_out' }).state.phase, 'qr_connecting');
-  assert.equal(executeCloudLogoutRecoveryAction({ ...unkState, logoutFailure: 'cleanup_incomplete' }, 'continue_cleanup', { executionMode: 'live' }).outcome, 'blocked_backend_unconfirmed');
-  assert.equal(executeCloudLogoutRecoveryAction({ ...unkState, logoutFailure: 'cleanup_incomplete' }, 'continue_cleanup', { executionMode: 'demo' }).outcome, 'cleanup_completed_demo');
+  // Recovery actions (timeout_unknown, cleanup_incomplete, pause_failed)
+  const unkState = { ...setCloudLogoutWipeOption(openCloudLogoutModal(populatedBase), true), logoutFailure: 'timeout_unknown' as const };
+  assert.equal(executeCloudLogoutRecoveryAction(unkState, 'refresh_status').outcome, 'reconciliation_unavailable');
+  assert.equal(executeCloudLogoutRecoveryAction(unkState, 'refresh_status', { reconciliationStatus: 'confirmed_connected' }).state.logoutFailure, null);
+  assert.equal(executeCloudLogoutRecoveryAction(unkState, 'refresh_status', { reconciliationStatus: 'confirmed_logged_out' }).state.phase, 'qr_connecting');
+  assert.equal(executeCloudLogoutRecoveryAction({ ...unkState, logoutFailure: 'cleanup_incomplete' }, 'continue_cleanup').outcome, 'blocked_backend_unconfirmed');
+  assert.equal(executeCloudLogoutRecoveryAction({ ...unkState, logoutFailure: 'cleanup_incomplete' }, 'continue_cleanup', { serverConfirmedLoggedOut: true }).outcome, 'cleanup_completed');
 
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'app_id_invalid', 'Cloud').primaryButtonLabel, '更换 App ID');
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'auth_expired', 'Cloud').primaryButtonLabel, '重新扫码');
@@ -773,48 +854,38 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
 
-  const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'live' }));
+  const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
   assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-companion-release-box"'));
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
   assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
-
-  const pcbDemoHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench, { executionMode: 'demo' }));
-  assert.ok(pcbDemoHtml.includes('Xiaomi-Book-Pro-16'));
 });
 
 test('FolderBrowserModal empty state, directory drilldown merge, boundary spaces & traversal guards', () => {
   const dirs = ['/nas/pool0/u10001/data/Photos'];
-  assert.equal(resolveCreateSubfolderAttempt({ executionMode: 'live', currentPath: dirs[0], customSubfolder: 'New', availableDirs: dirs }).allowed, false);
-  assert.equal(resolveCreateSubfolderAttempt({ executionMode: 'demo', currentPath: dirs[0], customSubfolder: '2026 ', availableDirs: dirs }).nextPath, '/nas/pool0/u10001/data/Photos/2026 ');
-  assert.equal(resolveCreateSubfolderAttempt({ executionMode: 'demo', currentPath: dirs[0], customSubfolder: ' 2026', availableDirs: dirs }).nextPath, '/nas/pool0/u10001/data/Photos/ 2026');
+  assert.equal(validateCreateSubfolderInput('', 'New').valid, false);
+  assert.equal(validateCreateSubfolderInput(dirs[0], '2026 ').nextPath, '/nas/pool0/u10001/data/Photos/2026 ');
+  assert.equal(validateCreateSubfolderInput(dirs[0], ' 2026').nextPath, '/nas/pool0/u10001/data/Photos/ 2026');
   for (const bad of ['../../etc', 'a/b', 'a\\b', '.', '..', 'bad\x7fname']) {
-    assert.equal(resolveCreateSubfolderAttempt({ executionMode: 'demo', currentPath: dirs[0], customSubfolder: bad, availableDirs: dirs }).allowed, false);
+    assert.equal(validateCreateSubfolderInput(dirs[0], bad).valid, false);
   }
   const merged = mergeDirectoryOptions(['/data/share', '/data/share/Backups'], ['/data/share/Backups'], { preservePaths: ['/data/share/Backups/z_new'] });
   assert.equal(merged.includes('/data/share/Backups/z_new'), true);
   const folderHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
-    modalId: 'empty', title: '选择', storageLabel: 'NAS', directories: [], initialPath: '', executionMode: 'live', onCancel: () => undefined, onConfirm: () => undefined,
+    modalId: 'empty', title: '选择', storageLabel: 'NAS', directories: [], initialPath: '', onCancel: () => undefined, onConfirm: () => undefined,
   }));
   assert.ok(folderHtml.includes('data-testid="folder-browser-empty-list"'));
   assertNoDemoComparisonCopy(folderHtml, 'FolderBrowserModal');
 });
 
 test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and independent plugin closures', async () => {
-  assert.equal(resolveInitialWorkbenchExecutionMode({ isHubPreview: false, search: '?workbench=dockerctl' }), 'live');
-  assert.equal(resolveInitialWorkbenchExecutionMode({ isHubPreview: true, search: '' }), 'demo');
-  assert.equal(isExplicitDemoSearch('?demo=1'), true);
-  assert.equal(formatWorkbenchMutationFeedback('live', 'A', 'B').allowedInFrontend, false);
+  assert.equal(formatBackendUnavailableMessage('拉取镜像').includes('无法执行'), true);
 
   let stack = pushTransientModalLayer([], 'webdav-task-modal');
   stack = pushTransientModalLayer(stack, 'webdav-nested');
   assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), false);
   stack = removeTransientModalLayer(stack, 'webdav-nested');
   assert.equal(isTopTransientModalLayer(stack, 'webdav-task-modal'), true);
-
-  assert.equal(resolvePluginOpenRoute({ pluginId: '115sync', entryUrl: '/plugin/u10001/115sync/', isPreview: false, hasHostBridge: true, search: '' }).target, 'host_bridge');
-  assert.equal(resolvePluginOpenRoute({ pluginId: '115sync', entryUrl: '/plugin/u10001/115sync/', isPreview: false, hasHostBridge: true, search: '?demo=1' }).target, 'plugin_workbench');
-  assert.equal(resolvePluginOpenRoute({ pluginId: 'devicemanager', entryUrl: '/plugin/u10001/devicemanager/', isPreview: false, hasHostBridge: false, search: '' }).target, 'toast_fallback');
 
   const { PLUGIN_SESSION_HEADER_MAP } = await import('./workbenchClient');
   const makeDoc = (tags: Record<string, string>) => ({ querySelector: (s: string) => { const m = s.match(/meta\[name="([^"]+)"\]/); return m && m[1] in tags ? { content: tags[m[1]] } : null; } }) as unknown as Document;
@@ -851,7 +922,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     const deskDirectHtml = renderToStaticMarkup(
       React.createElement(WorkbenchShell, {
         meta: { pluginId: 'dockerctl', label: 'Docker 容器管理', subtitle: '测试', icon: 'docker-box', port: 9302 },
-        executionMode: 'live',
         children: React.createElement('div', null, 'body'),
       }),
     );
@@ -866,7 +936,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     const mobileDirectHtml = renderToStaticMarkup(
       React.createElement(WorkbenchShell, {
         meta: { pluginId: 'dockerctl', label: 'Docker 容器管理', subtitle: '测试', icon: 'docker-box', port: 9302 },
-        executionMode: 'live',
         children: React.createElement('div', null, 'body'),
       }),
     );
@@ -972,7 +1041,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     const iconFile = entry.match(/\biconFile:\s*['"]([^'"]+)['"]/)?.[1];
     const html = renderToStaticMarkup(React.createElement(WorkbenchShell, {
       meta: { pluginId, label: spec.name, icon: 'plugin-backup', port: spec.port, iconFile },
-      executionMode: 'live',
       onReturn: () => undefined,
       children: null,
     }));

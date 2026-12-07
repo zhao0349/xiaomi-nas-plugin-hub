@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
-import type { WorkbenchExecutionMode } from '../../lib/pluginWorkbenches';
 import {
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
@@ -16,12 +15,10 @@ import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbe
 export interface NvrCameraModalProps {
   isOpen: boolean;
   editingCamera: NvrCameraItem | null;
-  executionMode: WorkbenchExecutionMode;
   runtimeCtx: WorkbenchRuntimeContext | null;
   triggerElementId?: string;
   onClose: () => void;
   onSaved: (camera: NvrCameraItem) => void;
-  onDemoSave: (draft: NvrCameraDraft, editing: NvrCameraItem | null, probed: NvrCameraProbed | null) => void;
 }
 
 function makeInitialDraft(cam: NvrCameraItem | null): NvrCameraDraft {
@@ -63,12 +60,10 @@ function makeInitialDraft(cam: NvrCameraItem | null): NvrCameraDraft {
 export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   isOpen,
   editingCamera,
-  executionMode,
   runtimeCtx,
   triggerElementId,
   onClose,
   onSaved,
-  onDemoSave,
 }) => {
   const [draft, setDraft] = useState<NvrCameraDraft>(() => makeInitialDraft(editingCamera));
   const [probing, setProbing] = useState(false);
@@ -118,51 +113,6 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       setErrorMsg('请先填写主码流 RTSP 地址后再探测');
       return;
     }
-    if (executionMode === 'demo') {
-      setProbing(true);
-      setTimeout(() => {
-        setProbing(false);
-        setProbeResult({
-          probedAt: new Date().toISOString(),
-          main: {
-            available: true,
-            videoCodec: 'h264',
-            width: 2560,
-            height: 1440,
-            fps: 20,
-            audioCodec: 'pcm_alaw',
-            audioSampleRate: 8000,
-            audioChannels: 1,
-            error: null,
-          },
-          sub: !draft.subCleared && (draft.subUrl.trim() || editingCamera?.subUrlMasked)
-            ? {
-                available: true,
-                videoCodec: 'h264',
-                width: 640,
-                height: 360,
-                fps: 15,
-                audioCodec: 'pcm_alaw',
-                audioSampleRate: 8000,
-                audioChannels: 1,
-                error: null,
-              }
-            : {
-                available: false,
-                videoCodec: null,
-                width: null,
-                height: null,
-                fps: null,
-                audioCodec: null,
-                audioSampleRate: null,
-                audioChannels: null,
-                error: null,
-              },
-          error: null,
-        });
-      }, 250);
-      return;
-    }
     if (!runtimeCtx) {
       setErrorMsg('未获取到 NVR 服务上下文，无法发起探测');
       return;
@@ -205,11 +155,6 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       return;
     }
 
-    if (executionMode === 'demo') {
-      onDemoSave(draft, editingCamera, probeResult);
-      onClose();
-      return;
-    }
     if (!runtimeCtx) {
       setErrorMsg('未获取到 NVR 服务上下文，无法保存');
       return;

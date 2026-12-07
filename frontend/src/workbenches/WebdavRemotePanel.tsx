@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
-import type { AdaptivePickerOption, WorkbenchExecutionMode } from '../lib/pluginWorkbenches';
+import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 
 interface Remote {
   mode: 'off' | 'ddns' | 'frp';
@@ -44,7 +44,7 @@ const labels: Record<string, string> = {
   connecting: '连接中', connected: '隧道已连接', error: '需要处理',
 };
 
-export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchExecutionMode }) {
+export function WebdavRemotePanel() {
   const [saved, setSaved] = useState<Remote | null>(null);
   const [form, setForm] = useState<Remote>(defaults);
   const [token, setToken] = useState('');
@@ -56,11 +56,6 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
   const addressRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (executionMode === 'demo') {
-      setSaved(defaults);
-      setForm(defaults);
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
       setError('请从插件市场打开 WebDAV 工作台后重试。');
@@ -93,7 +88,7 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
     void refresh();
     const interval = window.setInterval(() => void refresh(), 6000);
     return () => { controller.abort(); window.clearInterval(interval); };
-  }, [executionMode, retry]);
+  }, [retry]);
 
   const change = <K extends keyof Remote,>(key: K, value: Remote[K]) => {
     setForm(current => ({ ...current, [key]: value }));
@@ -105,13 +100,6 @@ export function WebdavRemotePanel({ executionMode }: { executionMode: WorkbenchE
     if (!saved || busy) return;
     setError('');
     setCopyHint('');
-    if (executionMode === 'demo') {
-      const preview = { ...form, status: form.mode === 'off' ? 'off' : 'waiting', url: '',
-        message: '当前为演示页面，实际连接状态将在 NAS 上显示。' };
-      setSaved(preview);
-      setToken('');
-      return;
-    }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) return;
     sequence.current++;

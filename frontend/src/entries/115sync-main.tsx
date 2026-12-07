@@ -8,11 +8,5 @@ mountStandaloneWorkbench(
     icon: 'plugin-backup',
     port: 18115,
   },
-  (executionMode) => (
-    <CloudSyncWorkbench
-      key={`115sync-${executionMode}`}
-      providerId="115sync"
-      executionMode={executionMode}
-    />
-  ),
+  () => <CloudSyncWorkbench providerId="115sync" />,
 );
