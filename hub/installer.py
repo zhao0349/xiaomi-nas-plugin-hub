@@ -2282,7 +2282,7 @@ class HubInstaller:
         }
 
     def restore_managed(self) -> dict[str, Any]:
-        """Re-materialize volatile UI directories, www links, and .list entries after NAS reboot."""
+        """Re-materialize volatile UI directories, www links, and managed services after NAS reboot without writing .list entries."""
         restored: list[str] = []
         failed: list[dict[str, str]] = []
         state_files = sorted(self.state_dir.glob("*.json")) if self.state_dir.is_dir() else []
@@ -2320,7 +2320,8 @@ class HubInstaller:
                 if manifest.get("entry") or (fingerprint and fingerprint == self._key_fingerprint(self.public_key)):
                     self._ensure_plugin_icon_present(manifest)
 
-                self._publish_plugin(manifest)
+                # Never upsert managed plugins back into <uid>.list on reboot (even after Hub withdraw removes native-access.json).
+                self.registry.restore_plugin_entry(manifest["id"], None)
                 state_dirty = False
                 release_root = self._host(manifest["paths"]["releaseRoot"])
                 is_bridge = socket_bridge_enabled(manifest)
