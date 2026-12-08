@@ -624,7 +624,10 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                             dk_networks.pop(rm_id, None)
                         return 0, target + "\n", ""
             if v == "images":
-                images = [{"ID": "sha256:aa", "Repository": "jellyfin/jellyfin", "Tag": "10", "Size": "1GB", "CreatedAt": "2026-11-05 10:00:00 +0000 UTC"}]
+                images = [
+                    {"ID": "sha256:aa", "Repository": "jellyfin/jellyfin", "Tag": "10", "Size": "1GB", "CreatedAt": "2026-11-05 10:00:00 +0000 UTC"},
+                    {"ID": "sha256:cc", "Repository": "registry.cn-hangzhou.aliyuncs.com/example_namespace/very_long_service_image_name_for_mobile", "Tag": "2026.12.08-arm64-release", "Size": "256MB", "CreatedAt": "2026-11-04 09:00:00 +0000 UTC"},
+                ]
                 if finish_pull.is_set():
                     images.append({"ID": "sha256:bb", "Repository": "alpine", "Tag": "latest", "Size": "8MB"})
                 return 0, "\n".join(map(json.dumps, images)), ""
@@ -1126,7 +1129,20 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             # ENV 4: Mobile Chromium (Wheel Picker + Mobile PCBackup)
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("dockerctl"), "[data-testid='docker-tab-images']"); set_theme("light")
-            cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-images\"]')?.click()"); time.sleep(0.18)
+            cdp.eval_js("document.querySelector('[data-testid=\"docker-tab-images\"]')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"docker-images-view\"] .hg-dm-docker-row'))", 5.0)
+            mobile_docker_images_wrap_ok = bool(cdp.eval_js("""(() => {
+                const panel = document.querySelector('.hg-dm-panel');
+                const view = document.querySelector('[data-testid="docker-images-view"]');
+                if (!panel || !view) return false;
+                const pr = panel.getBoundingClientRect();
+                const rows = [...view.querySelectorAll('.hg-dm-docker-row')];
+                const names = [...view.querySelectorAll('.hg-dm-docker-name')];
+                const metas = [...view.querySelectorAll('.hg-dm-docker-meta')];
+                const hasLong = names.some((n) => (n.textContent || '').includes('registry.cn-hangzhou.aliyuncs.com/'));
+                const fits = (el) => { const r = el.getBoundingClientRect(); return r.right <= pr.right + 1 && r.left >= pr.left - 1; };
+                return window.innerWidth <= 390 && document.documentElement.scrollWidth <= 390 && rows.length >= 2 && hasLong && rows.every(fits) && names.every(fits) && metas.every(fits);
+            })()"""))
             cdp.eval_js("document.querySelector('[data-testid=\"docker-image-sort-picker-trigger\"]')?.click()")
             sort_picker_fs_ok = picker_fills_viewport("docker-image-sort-picker")
             snap("13_mobile_chromium_wheel_picker_light", "mobile_chromium")
@@ -1246,6 +1262,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "sliderNoOverflowVerified": slider_no_overflow_ok,
                 "pluginInfoStorageVerified": plugin_info_storage_ok,
                 "pinnedIndicatorAndToastVerified": pinned_indicator_toast_ok,
+                "mobileDockerImagesWrapVerified": mobile_docker_images_wrap_ok,
                 "mobileDownloadWrapVerified": mobile_download_wrap_ok,
                 "mobilePickerFullscreenVerified": mobile_picker_fullscreen_ok,
                 "consoleErrors": cdp.console_errors,
@@ -1303,6 +1320,7 @@ def main() -> int:
         "sliderNoOverflowVerified": summary["sliderNoOverflowVerified"],
         "pluginInfoStorageVerified": summary["pluginInfoStorageVerified"],
         "pinnedIndicatorAndToastVerified": summary["pinnedIndicatorAndToastVerified"],
+        "mobileDockerImagesWrapVerified": summary["mobileDockerImagesWrapVerified"],
         "mobileDownloadWrapVerified": summary["mobileDownloadWrapVerified"],
         "mobilePickerFullscreenVerified": summary["mobilePickerFullscreenVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
@@ -1341,6 +1359,7 @@ def main() -> int:
         summary["sliderNoOverflowVerified"],
         summary["pluginInfoStorageVerified"],
         summary["pinnedIndicatorAndToastVerified"],
+        summary["mobileDockerImagesWrapVerified"],
         summary["mobileDownloadWrapVerified"],
         summary["mobilePickerFullscreenVerified"],
     )
