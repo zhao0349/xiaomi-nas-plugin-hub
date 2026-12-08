@@ -506,6 +506,7 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
   assert.equal(winRes.ok, true);
   assert.equal(winRes.state, 'called');
   assert.equal(winRes.dispatchedVia, 'windows_micro_app');
+  assert.equal(winRes.fallbackBrowserUrl, null);
   assert.deepEqual(dispatched, [{ params: { cmd: 'download', spath: [{
     name: prepared.filename, size: prepared.size, mtime: prepared.mtime,
     sPath: '/dav/sata0/pool0/data/CameraRecordings/cam-1/clip.mp4',
@@ -981,5 +982,98 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
   });
   assert.equal(desktopRes.ok, true);
   assert.equal(desktopRes.dispatchedVia, 'windows_micro_app');
+  assert.equal(desktopRes.fallbackBrowserUrl, null);
   assert.equal(desktopDispatched.length, 1);
+
+  // 6. Desktop micro-app hides direct HTTP fallback on pool-info/bridge failures and enforces App-only capabilities
+  let blockedDesktopClicks = 0;
+  const desktopDoc = {
+    createElement: () => ({ href: '', download: '', rel: '', style: { display: '' }, click() { blockedDesktopClicks += 1; }, remove() {} }),
+    body: { appendChild: () => {} },
+  } as unknown as Document;
+
+  const missingAliasRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
+    capabilities: {
+      downloadBridge: { androidNormalDownload: true, windowsMicroApp: true, browserHttp: false },
+    },
+    win: { ...desktopEnv, document: desktopDoc },
+    fetchImpl: async () => new Response(JSON.stringify({ data: {} }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  });
+  assert.equal(missingAliasRes.ok, false);
+  assert.equal(missingAliasRes.platform, 'desktop_micro_app');
+  assert.equal(missingAliasRes.dispatchedVia, 'none');
+  assert.equal(missingAliasRes.fallbackBrowserUrl, null);
+
+  const failedFetchRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
+    capabilities: {
+      downloadBridge: { androidNormalDownload: true, windowsMicroApp: true, browserHttp: false },
+    },
+    win: { ...desktopEnv, document: desktopDoc },
+    fetchImpl: async () => {
+      throw new Error('network error');
+    },
+  });
+  assert.equal(failedFetchRes.ok, false);
+  assert.equal(failedFetchRes.platform, 'desktop_micro_app');
+  assert.equal(failedFetchRes.dispatchedVia, 'none');
+  assert.equal(failedFetchRes.fallbackBrowserUrl, null);
+
+  const electronNoBridgeEnv: NvrWindowBridgeEnv = {
+    navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Electron/35.7.2 Chrome/134.0.0.0' },
+    location: { protocol: 'file:', pathname: '/C:/plugin/10001/pluginhub/apps/nvr/' },
+    document: desktopDoc,
+  };
+  assert.equal(detectNvrClientPlatform(electronNoBridgeEnv, '/plugin/10001/pluginhub/apps/nvr'), 'desktop_micro_app');
+  const electronBlockedRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
+    capabilities: {
+      downloadBridge: { androidNormalDownload: true, windowsMicroApp: true, browserHttp: false },
+    },
+    win: electronNoBridgeEnv,
+  });
+  assert.equal(electronBlockedRes.ok, false);
+  assert.equal(electronBlockedRes.platform, 'desktop_micro_app');
+  assert.equal(electronBlockedRes.dispatchedVia, 'none');
+  assert.equal(electronBlockedRes.fallbackBrowserUrl, null);
+
+  const appGatewayDeniedRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/apps/nvr' },
+    capabilities: {
+      downloadBridge: { androidNormalDownload: true, windowsMicroApp: true, browserHttp: false },
+    },
+    win: { document: desktopDoc },
+  });
+  assert.equal(appGatewayDeniedRes.ok, false);
+  assert.equal(appGatewayDeniedRes.dispatchedVia, 'none');
+  assert.equal(appGatewayDeniedRes.fallbackBrowserUrl, null);
+  assert.equal(blockedDesktopClicks, 0);
+
+  // 7. Server-confirmed LAN panel session allows browser HTTP download even under /plugin/.../pluginhub prefix
+  let lanPanelHref = '';
+  const lanPanelDoc = {
+    createElement: () => ({ href: '', download: '', rel: '', style: { display: '' }, click() { lanPanelHref = this.href; }, remove() {} }),
+    body: { appendChild: () => {} },
+  } as unknown as Document;
+  const lanPanelRes = await dispatchNvrPreparedDownload({
+    prepared,
+    ctx: { basePath: '/plugin/u10001/pluginhub/apps/nvr' },
+    capabilities: {
+      downloadBridge: { androidNormalDownload: false, windowsMicroApp: false, browserHttp: true },
+    },
+    win: { document: lanPanelDoc },
+  });
+  assert.equal(lanPanelRes.ok, true);
+  assert.equal(lanPanelRes.platform, 'lan_browser');
+  assert.equal(lanPanelRes.dispatchedVia, 'browser_http');
+  assert.equal(lanPanelRes.fallbackBrowserUrl, '/plugin/u10001/pluginhub/apps/nvr/media/recordings/rec-1/file?download=1&mode=original');
+  assert.equal(lanPanelHref, '/plugin/u10001/pluginhub/apps/nvr/media/recordings/rec-1/file?download=1&mode=original');
 });
