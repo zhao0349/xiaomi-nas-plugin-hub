@@ -298,6 +298,8 @@ class HubReleasePolicyTests(unittest.TestCase):
                     tag = f"v{next_ver}"
                     files[updater._asset_url(tag, package.name, repo)] = package
                     files[updater._asset_url(tag, signature.name, repo)] = signature
+                if url not in files:
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
                 return files[url].open("rb")
 
             # Case 1: autoUpdate: false blocks trigger="auto" fail-closed, while manual check/install still works.
@@ -349,10 +351,10 @@ class HubReleasePolicyTests(unittest.TestCase):
             archive = work / updater.ARCHIVE_NAME
             archive.write_bytes(b"mirror-race-archive")
 
-            gitee_manifest = work / "gitee.json"
-            gitee_sig = work / "gitee.json.sig"
-            gitee_manifest.write_bytes(stable_release.build_stable_release("99.0.0", archive))
-            sign_detached(gitee_manifest, priv, gitee_sig)
+            cnb_manifest = work / "cnb.json"
+            cnb_sig = work / "cnb.json.sig"
+            cnb_manifest.write_bytes(stable_release.build_stable_release("99.0.0", archive))
+            sign_detached(cnb_manifest, priv, cnb_sig)
 
             github_manifest = work / "github.json"
             github_sig = work / "github.json.sig"
@@ -360,10 +362,10 @@ class HubReleasePolicyTests(unittest.TestCase):
             sign_detached(github_manifest, priv, github_sig)
 
             gh_base = updater.STABLE_CHANNELS[updater.REPOSITORY_URL]
-            gt_base = updater.STABLE_CHANNELS[updater.GITEE_URL]
+            cnb_base = updater.STABLE_CHANNELS[updater.CNB_URL]
             payloads = {
-                f"{gt_base}/{stable_release.MANIFEST_NAME}": gitee_manifest.read_bytes(),
-                f"{gt_base}/{stable_release.SIGNATURE_NAME}": gitee_sig.read_bytes(),
+                f"{cnb_base}/{stable_release.MANIFEST_NAME}": cnb_manifest.read_bytes(),
+                f"{cnb_base}/{stable_release.SIGNATURE_NAME}": cnb_sig.read_bytes(),
                 f"{gh_base}/{stable_release.MANIFEST_NAME}": github_manifest.read_bytes(),
                 f"{gh_base}/{stable_release.SIGNATURE_NAME}": github_sig.read_bytes(),
             }
@@ -374,7 +376,7 @@ class HubReleasePolicyTests(unittest.TestCase):
                 return io.BytesIO(payloads[url])
 
             with patch.object(updater, "_open_url", side_effect=open_mirror):
-                picked, source, _digest = updater._stable_release(pub)
+                picked, source, _digest = updater._stable_release(pub, github_mirrors=[])
             self.assertEqual(source, updater.REPOSITORY_URL)
             self.assertTrue(stable_release.is_update_suppressed(picked))
 

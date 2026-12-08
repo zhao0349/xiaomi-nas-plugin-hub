@@ -31,7 +31,7 @@
 | `test_native_entry.py` | 小米原生入口投影、`hub_bridge` / CGI 路由隔离、每插件网关令牌、`systemd` 开机恢复与 bridge NAT 边界 |
 | `test_plugin_distribution.py` | 市场在线/离线软件源绑定、开发者模式审批、第三方签名覆盖与未签名安装确认流 |
 | `test_market_sources_transport.py` | GitHub 签名软件源分支归档拉取与单文件回退 |
-| `test_mirror_transport.py` | 官方源 GitHub / Gitee 并发测速选源、低速/错包自动回退与下载取消 |
+| `test_mirror_transport.py` | 官方源 CNB / 动态 GitHub 加速前缀 / GitHub 并发测速选源、SSRF 防护、低速/错包自动回退与下载取消 |
 | `hub_bridge.cjs` | `hub/web/navigation.js` 与 `hub/web/app.js` 的桌面 Shadow DOM 内联、移动端 iframe 顶栏与新旧 HTML 契约兼容测试 |
 | `native_entry_firmware.lua` | 用于在 RP05 真实 Lua 与 `NasPluginCenter` 环境下验证原生投影行为的固件侧测试脚本 |
 
@@ -64,9 +64,9 @@
 | `test_catalog_candidate.py` | 单插件候选发布与跨版本签名目录兼容校验 |
 | `test_publish_signed_release.py` | 基于本地裸 Git 仓库的签名发版晋级、冲突重试与稳定版 `seed_hub_stable` 流程 |
 | `test_release_command.py` | 维护者发版 CLI、SDK 下载回退保护、草稿断点续传与并发目录变基 |
-| `test_mirror_gitee_repository.py` | Gitee 镜像仓库独立历史同步、签名门控、旧版 `askpass.sh` 凭据回退与离线 payload 晋级 |
-| `test_mirror_gitee_release.py` | Gitee Release 附件零令牌校验、断点续传、防篡改镜像回退与批量同步 |
-| `test_gitee_go_mirror_trigger.py` | Gitee Go 无密工作流模板渲染、Python 3.9 语法兼容校验、零令牌拉取与回执核验晋级 |
+| `test_cnb_mirror_sync.py` | CNB 云原生构建自包含同步脚本、腾讯云内网 OpenAPI 直传、Range 分片回退、验签门控与精简 `main` 镜像 |
+| `test_trigger_cnb_mirror.py` | GitHub Actions 轻触发信号、gzip 紧凑清单编解码、`api_trigger_mirror` 触发与构建状态轮询 |
+| `test_update_catalog_mirrors.py` | 签名 `catalog.json` 顶层 `githubMirrors` 动态加速前缀热更新、只改加速源防篡改校验与并发变基保护 |
 
 ### 4. 共用测试夹具与前端单元测试
 

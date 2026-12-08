@@ -10,12 +10,20 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from hub.manifest import (
-    CATEGORY_LABELS, MAX_PACKAGE_BYTES, catalog_document, compare_semver, load_verified_catalog, validate_manifest,
+    CATEGORY_LABELS,
+    DEFAULT_GITHUB_MIRROR_PREFIXES,
+    MAX_PACKAGE_BYTES,
+    catalog_document,
+    compare_semver,
+    load_verified_catalog,
+    validate_github_mirrors,
+    validate_manifest,
 )
 from hub.signing import SignatureError, public_key_der_sha256, sha256_digest, sign_detached, validated_bundle_entries, verify_detached
 
@@ -110,7 +118,7 @@ def _verified_icon(entry: dict, asset: Path, tag: str, public_key: Path) -> byte
 
 def _read_index(directory: Path | None, public_key: Path) -> dict:
     if directory is None:
-        return catalog_document([], 0)
+        return catalog_document([], 0, github_mirrors=DEFAULT_GITHUB_MIRROR_PREFIXES)
     catalog = load_verified_catalog(directory, public_key)
     if type(catalog.get("generatedAt")) is not int:
         raise ValueError("Catalog is missing its generation timestamp")
@@ -192,6 +200,63 @@ def make_candidate(*, current: Path | None, entry: dict, asset: Path, tag: str, 
         if output.exists():
             output.rmdir()  # Reuse an empty output directory, preserving any existing files.
         stage.rename(output)
+
+
+def verify_mirrors_candidate(
+    *,
+    current: Path,
+    candidate: Path,
+    expected_mirrors: Sequence[str],
+    public_key: Path,
+) -> None:
+    """Verify that a catalog update changes only githubMirrors (and generatedAt) with identical plugins/icons."""
+    mirrors = validate_github_mirrors(expected_mirrors)
+    previous = _read_index(current, public_key)
+    proposed = _read_index(candidate, public_key)
+    if previous.get("githubMirrors") == mirrors:
+        if proposed != previous:
+            raise ValueError("An idempotent mirror update must preserve the current catalog")
+        return
+    timestamp = proposed["generatedAt"]
+    expected = {**previous, "githubMirrors": mirrors, "generatedAt": timestamp}
+    if timestamp < previous["generatedAt"] or proposed != expected:
+        raise ValueError("Candidate changes entries or catalog metadata outside githubMirrors")
+
+
+def make_mirrors_candidate(
+    *,
+    current: Path,
+    github_mirrors: Sequence[str],
+    public_key: Path,
+    signing_key: Path,
+    output: Path,
+) -> dict:
+    """Re-sign the current catalog with an updated githubMirrors prefix list."""
+    mirrors = validate_github_mirrors(github_mirrors)
+    previous = _read_index(current, public_key)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        stage = Path(tmp) / "catalog"
+        (stage / "icons").mkdir(parents=True)
+        shutil.copytree(current / "icons", stage / "icons", dirs_exist_ok=True)
+        if previous.get("githubMirrors") == mirrors:
+            for name in ("catalog.json", "catalog.json.sig"):
+                shutil.copyfile(current / name, stage / name)
+            proposed = previous
+        else:
+            proposed = {
+                **previous,
+                "githubMirrors": mirrors,
+                "generatedAt": max(int(time.time()), previous["generatedAt"] + 1),
+            }
+            payload = stage / "catalog.json"
+            payload.write_bytes((json.dumps(proposed, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            sign_detached(payload, signing_key, stage / "catalog.json.sig")
+        _read_index(stage, public_key)
+        if output.exists():
+            output.rmdir()
+        stage.rename(output)
+        return proposed
 
 
 def main(argv: list[str] | None = None) -> int:

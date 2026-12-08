@@ -6,9 +6,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from hub.manifest import load_verified_catalog
 from hub.signing import SignatureError, ensure_signing_key, sign_detached
 from scripts.build_catalog import build_plugin_bundle
-from scripts.prepare_catalog_branch import make_candidate, verify_candidate
+from scripts.prepare_catalog_branch import make_candidate, make_mirrors_candidate, verify_candidate, verify_mirrors_candidate
 from tests._helpers import REPO_ROOT, snapshot_tree
 
 
@@ -69,3 +70,45 @@ class CatalogCandidateTest(unittest.TestCase):
             sign_detached(stale / "catalog.json", other_key, stale / "catalog.json.sig")
             with self.assertRaises(SignatureError):
                 verify_candidate(**dm2, current=single, candidate=stale)
+
+    def test_plugin_candidate_preserves_custom_github_mirrors_and_validates_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key, pub = work / "private.pem", work / "public.pem"
+            ensure_signing_key(key, pub, create=True)
+
+            def build(pid, version):
+                adapter = work / f"adapter-{pid}-{version}"
+                shutil.copytree(REPO_ROOT / "adapters" / pid, adapter)
+                spec = json.loads((adapter / "spec.json").read_bytes())
+                spec["version"] = version
+                (adapter / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+                tag = f"plugin-{pid}-v{version}"
+                built = work / f"build-{pid}-{version}"
+                entry = build_plugin_bundle(adapter, built, key, release_tag=tag)
+                return dict(tag=tag, asset=built / "bundles" / entry["assetName"], public_key=pub), entry
+
+            dm1, old = build("devicemanager", "1.0.0")
+            first = work / "first"
+            make_candidate(**dm1, current=None, entry=old, signing_key=key, output=first)
+            custom_mirrors = ["https://custom-proxy.example", "https://backup-proxy.example"]
+            updated_mirrors = work / "updated-mirrors"
+            make_mirrors_candidate(
+                current=first, github_mirrors=custom_mirrors, public_key=pub, signing_key=key, output=updated_mirrors
+            )
+            verify_mirrors_candidate(
+                current=first, candidate=updated_mirrors, expected_mirrors=custom_mirrors, public_key=pub
+            )
+            dm2, new = build("devicemanager", "1.1.0")
+            next_cat = work / "next"
+            make_candidate(**dm2, current=updated_mirrors, entry=new, signing_key=key, output=next_cat)
+            verify_candidate(**dm2, current=updated_mirrors, candidate=next_cat)
+            self.assertEqual(load_verified_catalog(next_cat, pub)["githubMirrors"], custom_mirrors)
+
+            # Invalid githubMirrors inside signed catalog.json must be rejected.
+            bad_doc = json.loads((next_cat / "catalog.json").read_bytes())
+            bad_doc["githubMirrors"] = ["http://insecure.example"]
+            (next_cat / "catalog.json").write_text(json.dumps(bad_doc), encoding="utf-8")
+            sign_detached(next_cat / "catalog.json", key, next_cat / "catalog.json.sig")
+            with self.assertRaisesRegex(SignatureError, "githubMirrors"):
+                load_verified_catalog(next_cat, pub)

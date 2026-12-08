@@ -16,6 +16,7 @@ import ssl
 import tempfile
 import threading
 import time
+from typing import Sequence
 from urllib.parse import urlsplit
 import zipfile
 import zlib
@@ -24,11 +25,16 @@ from .developer_mode import DeveloperModeStore
 from .installer import HubError
 from .manifest import load_verified_catalog
 from .mirror_transport import (
-    GITEE_RAW_CATALOG,
-    GITEE_REPOSITORY_URL,
+    CNB_RAW_CATALOG,
+    CNB_REPOSITORY_URL,
+    DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_RAW_CATALOG,
     GITHUB_REPOSITORY_URL,
+    _accepts_kw,
+    official_raw_candidates,
+    official_release_candidates,
     race_verified_metadata,
+    validate_github_mirrors,
 )
 from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
@@ -85,6 +91,34 @@ def open_static_url(url: str):
         sock.close()
 
 
+def load_verified_official_github_mirrors(
+    hub_root: Path,
+    catalog_dir: Path,
+    public_key: Path,
+) -> list[str]:
+    """Read signed official githubMirrors from local cache/catalog, falling back to defaults."""
+    official_cache = hub_root / "market-sources" / f"{OFFICIAL}.json"
+    with suppress(*SOURCE_ERRORS):
+        data = read_private_json(official_cache, max_bytes=3 * 1024 * 1024)
+        if isinstance(data, list) and len(data) == 2 and all(isinstance(item, str) for item in data):
+            payload, signature = (base64.b64decode(item, validate=True) for item in data)
+            with tempfile.TemporaryDirectory() as tmp:
+                temp_dir = Path(tmp)
+                (temp_dir / "catalog.json").write_bytes(payload)
+                (temp_dir / "catalog.json.sig").write_bytes(signature)
+                catalog = load_verified_catalog(temp_dir, public_key)
+            if "githubMirrors" in catalog:
+                return validate_github_mirrors(catalog["githubMirrors"])
+            return list(DEFAULT_GITHUB_MIRROR_PREFIXES)
+    with suppress(*SOURCE_ERRORS):
+        if (catalog_dir / "catalog.json").is_file() and (catalog_dir / "catalog.json.sig").is_file():
+            catalog = load_verified_catalog(catalog_dir, public_key)
+            if "githubMirrors" in catalog:
+                return validate_github_mirrors(catalog["githubMirrors"])
+            return list(DEFAULT_GITHUB_MIRROR_PREFIXES)
+    return list(DEFAULT_GITHUB_MIRROR_PREFIXES)
+
+
 @dataclass(frozen=True)
 class Source:
     id: str
@@ -105,21 +139,22 @@ class Source:
             return f"https://github.com/{owner}/{repo}/releases/download/{package['releaseTag']}/{package['assetName']}"
         return f"{self.base}/assets/{package['assetName']}"
 
-    def asset_urls(self, package: dict) -> list[tuple[str, str]]:
+    def asset_urls(self, package: dict, *, github_mirrors: Sequence[str] | None = None) -> list[tuple[str, str]]:
         if self.id == OFFICIAL:
-            path = f"releases/download/{package['releaseTag']}/{package['assetName']}"
-            return [
-                ("GitHub", f"{GITHUB_REPOSITORY_URL}/{path}"),
-                ("Gitee", f"{GITEE_REPOSITORY_URL}/{path}"),
-            ]
+            return official_release_candidates(
+                package["releaseTag"],
+                package["assetName"],
+                github_mirrors=github_mirrors,
+            )
         return [(self.name or "软件源", self.asset_url(package))]
 
-    def icon_urls(self, filename: str) -> list[tuple[str, str]]:
+    def icon_urls(self, filename: str, *, github_mirrors: Sequence[str] | None = None) -> list[tuple[str, str]]:
         if self.id == OFFICIAL:
-            return [
-                ("GitHub", f"{self.base}/icons/{filename}"),
-                ("Gitee", f"{GITEE_RAW_CATALOG}/icons/{filename}"),
-            ]
+            return official_raw_candidates(
+                "catalog",
+                f"icons/{filename}",
+                github_mirrors=github_mirrors,
+            )
         return [(self.name or "软件源", f"{self.base}/icons/{filename}")]
 
     def public(self) -> dict:
@@ -170,10 +205,33 @@ class MarketSources:
                 pass
         return {}
 
-    def _catalog_and_signature(self, url: str, archive: dict[str, bytes]) -> tuple[bytes, bytes]:
+    def _read_with_mirrors(self, url: str, limit: int, allowed_proxy_prefixes: Sequence[str] = ()) -> bytes:
+        if allowed_proxy_prefixes and _accepts_kw(self.read_asset, "allowed_proxy_prefixes"):
+            return self.read_asset(url, limit, allowed_proxy_prefixes=allowed_proxy_prefixes)
+        return self.read_asset(url, limit)
+
+    def _catalog_and_signature(
+        self,
+        url: str,
+        archive: dict[str, bytes],
+        *,
+        allowed_proxy_prefixes: Sequence[str] = (),
+    ) -> tuple[bytes, bytes]:
         if archive:
             return archive["catalog.json"], archive["catalog.json.sig"]
-        return self.read_asset(url, CATALOG_LIMIT), self.read_asset(url + ".sig", 16384)
+        return (
+            self._read_with_mirrors(url, CATALOG_LIMIT, allowed_proxy_prefixes),
+            self._read_with_mirrors(url + ".sig", 16384, allowed_proxy_prefixes),
+        )
+
+    def official_github_mirrors(self, catalog: dict | None = None) -> list[str]:
+        if catalog is None:
+            official = next((s for s in self.list() if s.id == OFFICIAL), None)
+            catalog = self.cached_snapshot(official)[0] if official is not None else {}
+        if isinstance(catalog, dict) and "githubMirrors" in catalog:
+            with suppress(ValueError):
+                return validate_github_mirrors(catalog["githubMirrors"])
+        return list(DEFAULT_GITHUB_MIRROR_PREFIXES)
 
     def _verify(self, directory, source, payload, signature):
         (directory / "catalog.json").write_bytes(payload)
@@ -229,24 +287,28 @@ class MarketSources:
         ensure_private_dir(self.directory)
         try:
             if source.id == OFFICIAL:
-                def fetch_official_mirror(mirror_name: str, _target: str) -> tuple[bytes, bytes, dict]:
+                mirrors = self.official_github_mirrors()
+                candidates = official_raw_candidates("catalog", "catalog.json", github_mirrors=mirrors)
+
+                def fetch_official_mirror(mirror_name: str, target_url: str) -> tuple[bytes, bytes, dict]:
                     with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                         if mirror_name == "GitHub":
                             archive = self._github_catalog_files(source.url)
                             payload, signature = self._catalog_and_signature(source.url, archive)
                         else:
-                            gitee_url = f"{GITEE_RAW_CATALOG}/catalog.json"
-                            payload, signature = self._catalog_and_signature(gitee_url, {})
+                            payload, signature = self._catalog_and_signature(
+                                target_url, {}, allowed_proxy_prefixes=mirrors
+                            )
                         catalog = self._verify(Path(tmp), source, payload, signature)
                         return payload, signature, catalog
 
                 _, winner, _ = race_verified_metadata(
-                    [("GitHub", source.url), ("Gitee", f"{GITEE_RAW_CATALOG}/catalog.json")],
+                    candidates,
                     fetch_official_mirror,
                     freshness_key=lambda item: int(item[2].get("generatedAt", 0)),
                 )
                 if winner is None:
-                    raise ValueError("无法从 GitHub 或 Gitee 获取并验证官方清单")
+                    raise ValueError("无法从 CNB、GitHub 加速源或 GitHub 获取并验证官方清单")
                 payload, signature, catalog = winner
             else:
                 with tempfile.TemporaryDirectory(dir=self.directory) as tmp:

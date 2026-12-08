@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from hub.manifest import catalog_document, load_verified_catalog, verify_signed_catalog_dir
+from hub.mirror_transport import DEFAULT_GITHUB_MIRROR_PREFIXES
 from hub.signing import SignatureError, ensure_signing_key, require_p256_public_key, sha256_digest, sign_detached, verify_detached
 
 ARCHIVE_NAME = "xmhub-bootstrap.tar.gz"
@@ -72,7 +73,7 @@ def build_archive(source_tar: Path, catalog: Path, output: Path, fingerprint: st
 def _stage_bootstrap_index(source: Path | None, staged: Path, signing_key: Path, public_key: Path, fingerprint: str) -> None:
     staged.mkdir()
     if source is None:
-        initial = catalog_document([], 0)
+        initial = catalog_document([], 0, github_mirrors=DEFAULT_GITHUB_MIRROR_PREFIXES)
         (staged / "catalog.json").write_text(json.dumps(initial, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         sign_detached(staged / "catalog.json", signing_key, staged / "catalog.json.sig")
     else:

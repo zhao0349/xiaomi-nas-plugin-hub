@@ -20,7 +20,12 @@ from unittest.mock import patch
 from hub.developer_mode import DeveloperModeStore, main as approve_developer_mode
 from hub.distribution import PluginDistribution, RAW_CATALOG
 from hub.installer import HubInstaller
-from hub.mirror_transport import GITEE_RAW_CATALOG, GITEE_REPOSITORY_URL
+from hub.mirror_transport import (
+    CNB_RAW_CATALOG,
+    CNB_REPOSITORY_URL,
+    apply_github_mirror_prefix,
+    cnb_release_asset_url,
+)
 from hub.server import HubWebServer
 from hub.signing import ensure_signing_key, sign_detached
 from hub.updater import _asset_url
@@ -576,16 +581,17 @@ class MarketInstallTest(unittest.TestCase):
                 self.assertEqual(exc.code, 404)
                 exc.close()
 
-    def test_official_source_auto_selects_fast_gitee_and_falls_back_on_corruption(self):
-        # Populate Gitee URLs for the official catalog, icon, and devicemanager .mihub asset.
-        gitee_release_url = f"{GITEE_REPOSITORY_URL}/releases/download/{self.pkg['releaseTag']}/{self.pkg['assetName']}"
+    def test_official_source_auto_selects_fast_cnb_and_dynamic_proxies_with_fallback(self):
+        # Populate CNB URLs for the official catalog, icon, and devicemanager .mihub asset.
+        cnb_release_url = cnb_release_asset_url(self.pkg["releaseTag"], self.pkg["assetName"])
         github_release_url = _asset_url(self.pkg["releaseTag"], self.pkg["assetName"])
-        self.urls[f"{GITEE_RAW_CATALOG}/catalog.json"] = self.urls[f"{RAW_CATALOG}/catalog.json"]
-        self.urls[f"{GITEE_RAW_CATALOG}/catalog.json.sig"] = self.urls[f"{RAW_CATALOG}/catalog.json.sig"]
-        self.urls[f"{GITEE_RAW_CATALOG}/{self.pkg['icon']}"] = self.urls[f"{RAW_CATALOG}/{self.pkg['icon']}"]
-        self.urls[gitee_release_url] = self.asset
+        proxy_release_url = apply_github_mirror_prefix("https://ghfast.top", github_release_url)
+        self.urls[f"{CNB_RAW_CATALOG}/catalog.json"] = self.urls[f"{RAW_CATALOG}/catalog.json"]
+        self.urls[f"{CNB_RAW_CATALOG}/catalog.json.sig"] = self.urls[f"{RAW_CATALOG}/catalog.json.sig"]
+        self.urls[f"{CNB_RAW_CATALOG}/{self.pkg['icon']}"] = self.urls[f"{RAW_CATALOG}/{self.pkg['icon']}"]
+        self.urls[cnb_release_url] = self.asset
 
-        # 1. Slow GitHub vs fast Gitee: catalog, icon, and .mihub download automatically pick Gitee.
+        # 1. Slow GitHub vs fast CNB: catalog, icon, and .mihub download automatically pick CNB.
         github_hold = threading.Event()
         seen_urls = []
         import hub.distribution as dist_mod
@@ -598,24 +604,46 @@ class MarketInstallTest(unittest.TestCase):
             try:
                 catalog, err = self.server.distribution.catalog()
                 self.assertIsNone(err)
+                self.assertIn("githubMirrors", catalog)
                 self.assertTrue(any(p["id"] == self.pkg["id"] for p in catalog["packages"]))
                 icon_bytes = self.server.distribution.icon(f"{self.pkg['id']}.png")
                 self.assertIsNotNone(icon_bytes)
                 progress_details = []
                 res = self.server.distribution.install_online(
                     self.pkg["id"],
-                    operation_id="op-auto-gitee",
+                    operation_id="op-auto-cnb",
                     progress=lambda _op, **kw: progress_details.append(kw.get("detail")) if kw.get("detail") else None,
                 )
                 self.assertEqual(res["id"], self.pkg["id"])
-                self.assertIn("正在从 Gitee 下载安装包", progress_details)
-                self.assertIn(gitee_release_url, seen_urls)
+                self.assertIn("正在从 CNB 下载安装包", progress_details)
+                self.assertIn(cnb_release_url, seen_urls)
             finally:
                 github_hold.set()
 
-        # 2. If Gitee serves corrupted bytes matching length, install_online falls back to GitHub seamlessly.
+        # 2. If CNB serves corrupted bytes matching length and ghfast.top proxy is fast, pick proxy.
         self.assertEqual(self.api("uninstall", {"id": self.pkg["id"]})[0], 200)
-        self.urls[gitee_release_url] = b"PK\x03\x04" + b"\x00" * (len(self.asset) - 4)
+        self.urls[cnb_release_url] = b"PK\x03\x04" + b"\x00" * (len(self.asset) - 4)
+        self.urls[proxy_release_url] = self.asset
+        proxy_hold = threading.Event()
+        proxy_details = []
+        with patch.object(dist_mod, "_open_url", side_effect=lambda url: (
+            proxy_hold.wait(0.8) if url == github_release_url else None,
+            base_open(url),
+        )[-1]):
+            try:
+                res_proxy = self.server.distribution.install_online(
+                    self.pkg["id"],
+                    operation_id="op-auto-proxy",
+                    progress=lambda _op, **kw: proxy_details.append(kw.get("detail")) if kw.get("detail") else None,
+                )
+            finally:
+                proxy_hold.set()
+        self.assertEqual(res_proxy["id"], self.pkg["id"])
+        self.assertTrue(any("ghfast.top" in d for d in proxy_details), proxy_details)
+
+        # 3. If both CNB and proxy serve corrupted bytes matching length, install_online falls back to GitHub seamlessly.
+        self.assertEqual(self.api("uninstall", {"id": self.pkg["id"]})[0], 200)
+        self.urls[proxy_release_url] = b"PK\x03\x04" + b"\x00" * (len(self.asset) - 4)
         fallback_details = []
         res_fb = self.server.distribution.install_online(
             self.pkg["id"],
@@ -625,7 +653,7 @@ class MarketInstallTest(unittest.TestCase):
         self.assertEqual(res_fb["id"], self.pkg["id"])
         self.assertTrue(any("已切换至 GitHub" in d or "GitHub" in d for d in fallback_details), fallback_details)
 
-        # 3. Third-party subscribed source must only query its own URL, never Gitee.
+        # 4. Third-party subscribed source must only query its own URL, never CNB or public GitHub proxies.
         third_url, _, third_fp = self.publish_sample_source("third", "0.1.0")
         with patch.object(DeveloperModeStore, "is_enabled", return_value=True):
             _, added = self.api("sources/add", {"url": third_url, "fingerprint": third_fp})
@@ -634,4 +662,4 @@ class MarketInstallTest(unittest.TestCase):
         with patch.object(dist_mod, "_open_url", side_effect=lambda url: (seen_third.append(url), base_open(url))[-1]):
             res_third = self.server.distribution.install_online("sample-app", source_id=third_id)
         self.assertEqual(res_third["id"], "sample-app")
-        self.assertTrue(all("gitee.com" not in u for u in seen_third), seen_third)
+        self.assertTrue(all("cnb.cool" not in u and "ghfast.top" not in u and "gh-proxy.org" not in u for u in seen_third), seen_third)

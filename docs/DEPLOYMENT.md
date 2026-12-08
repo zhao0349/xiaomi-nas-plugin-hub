@@ -69,22 +69,25 @@ GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为�
 
 启用签名更新清单时，若当前最新的公开稳定版 Hub 属于旧流程发布、且对应 Release 尚未附带稳定版清单或其签名，可在 **Actions → Seed Hub stable manifest** 选择 `main` 并填入该最新稳定版的精确标签：工作流会自动校验既有的公开安装包与原签名，为其补签更新清单并写入 `hub-stable` 分支，原 Release 的附件、标签与发布时间均维持不变；此后发布新版 Hub 时，常规发布流就会自动接续维护该分支。
 
-### 同步发行产物到 Gitee
+### 同步发行产物到 CNB 与动态加速源维护
 
-GitHub 正式发布完成后，[发行镜像工作流](../.github/workflows/mirror-gitee.yml) 默认采用**免密 Gitee Go 拉取 + GitHub 验签推进**的混合方案：
+GitHub 正式发布完成后，[CNB 镜像触发工作流](../.github/workflows/mirror-cnb.yml) 采用**GitHub 轻量触发 → CNB 云原生构建主动拉取 → 腾讯云内网直传附件与分支推进**的全闭环架构：
 
-1. [触发与对账编排脚本](../scripts/prepare_gitee_mirror_trigger.py) 先用 GitHub `gitee-mirror` 环境中的 `GITEE_MIRROR_TOKEN` 预建缺失的 Gitee Release（始终指向 `main`），再将待补传清单、`scripts/gitee_go_fetch.py` 与动态生成的 `.workflow/mirror-sync.yml` 推送到 Gitee `mirror-sync` 分支（源码浏览、问题反馈与贡献入口仍统一指向 GitHub，项目签名私钥不离开 GitHub 原发行环境）。
-2. 国内运行的 **Gitee Go** 仅监听 `mirror-sync` 分支，无需在 Gitee 配置任何私人令牌或环境变量：先通过[Gitee Go 附件拉取脚本](../scripts/gitee_go_fetch.py)以多线程 `Range` 并发与断点续传从 GitHub 拉取缺失附件并严格核对 SHA-256，再调用 Gitee Go 内置的 `release@gitee` 插件在机房内直接上传附件。
-3. GitHub 工作流确认附件就绪后，匿名回读校验 SHA-256 并写入回执，再推送已签名的 `catalog`、`hub-stable` 与精简镜像首页 `main` 分支。
+1. **轻量触发与清单传递**：当 `Release`、`Publish signed release`、`Seed Hub stable manifest` 或加速前缀热更新工作流成功完成时，[CNB 构建触发脚本](../scripts/trigger_cnb_mirror.py) 使用 GitHub `cnb-mirror` 环境中的 `CNB_TRIGGER_TOKEN` 调用 `POST /-/build/start`（事件为 `api_trigger_mirror`）拉起 CNB 流水线，并通过 gzip 压缩环境变量传递精简 Release 元数据清单以避开匿名 API 限流，随后轻轮询构建状态（项目签名私钥始终不离开 GitHub 原发行环境）。
+2. **CNB 云原生构建主动拉取与内网直传**：运行在腾讯云内网的 [`.cnb.yml`](../.cnb.yml) 流水线使用 CNB 自动注入的 `CNB_TOKEN`，执行自包含的[CNB 镜像同步脚本](../scripts/cnb_mirror_sync.py)（不依赖 `hub/` 模块）：先按「GitHub 原链直连优先，失败时回退公共 GitHub 加速前缀」的方式并发分片拉取缺失的 Release 附件并核验精确字节数与 SHA-256，再经 CNB OpenAPI 预签名 URL 与腾讯云内网直传并确认永久落库（`ttl=0`）。
+3. **离线验签与精简镜像推送**：同步脚本使用 CNB 仓库内固定的发行公钥 `.github/release-signing.pub`（按指纹校验）离线验证 `catalog` 与 `hub-stable` 分支签名及图标摘要，在确认 CNB Release 附件全部就绪后，按 `catalog` → `hub-stable` → `main` 的顺序推送分支；其中 CNB `main` 为精简镜像，仅保留带下载提示的 `README.md`、许可证文件、`.cnb.yml`、发行公钥与同步脚本，源码浏览与问题反馈仍统一指回 GitHub。
 
-环境配置仅需在 GitHub 侧完成（**Gitee 侧无需配置任何环境变量、密钥或令牌**）：
+环境配置与首次初始化说明：
 
-- **GitHub `gitee-mirror` 环境（限制仅 `main` 分支部署）**：配置拥有目标 Gitee 仓库 `projects` 写入权限的令牌 `GITEE_MIRROR_TOKEN`（可选配密钥 `GITEE_GO_TRIGGER_URL` 用于附加 HTTPS Webhook 通知，以及仓库/环境变量 `XMHUB_GITHUB_MIRRORS` 为 Gitee Go 拉取提供可选 HTTPS 下载加速前缀兜底，直连 GitHub 始终优先且所有字节均核对 SHA-256）。
-- **Gitee Go 仓库开关**：在目标 Gitee 仓库保持 Gitee Go 处于开启状态即可；若首次推送 `mirror-sync` 分支后尚未自动运行，可在 Gitee 仓库「流水线」页面确认已识别 `mirror-sync` 分支下的 `.workflow/mirror-sync.yml`。
+- **GitHub `cnb-mirror` 环境（限制仅 `main` 分支部署）**：配置拥有目标 CNB 仓库 `repo-cnb-trigger:rw`（及等待结果所需的 `repo-cnb-detail:r`）权限的访问令牌 `CNB_TRIGGER_TOKEN`，以及可选环境变量 `XMHUB_GITHUB_MIRRORS` 为 CNB 拉取 GitHub 提供额外 HTTPS 加速前缀兜底。CNB 侧无需额外配置私人密钥。
+- **首次冷启动初始化 CNB 仓库**：如果目标 CNB 仓库（`zhao0349/xiaomi-nas-plugin-hub`）尚为空仓库且尚未建立 `main` 分支，可先在本地带 Git 检出目录运行一次初始化命令推送精简 `main`，使 CNB 识别 `.cnb.yml`：
+  ```sh
+  CNB_TOKEN=<拥有仓库写权限的令牌> python3 scripts/cnb_mirror_sync.py bootstrap-main
+  ```
+- **手动触发镜像同步**：可在 **Actions → Mirror releases to CNB → Run workflow** 选择 `main`，按需填写目标标签（留空同步全部已公开发行版）、是否等待构建完成（`wait`）及是否强制重传校验（`force`）；也可直接在 CNB 仓库界面通过 `web_trigger` 手动拉起同步。
+- **动态更新备用 GitHub 加速前缀**：内置第一方源会在已签名的 `catalog.json` 顶层 `githubMirrors` 字段下发 0 至 3 个公共 HTTPS 加速前缀（默认预置 `https://ghfast.top`、`https://gh-proxy.org`、`https://hk.gh-proxy.org`），供 NAS 并发探测插件 `.mihub`、图标、清单以及 Hub 本体更新包与签名（`hub-release.json` 保持字段白名单不变，以兼容 `1.3.4` 及更早存量设备）。当某个公益前缀失效或需要增删时，无需发布新版插件，只需在 **Actions → Update catalog mirrors → Run workflow** 选择 `main` 并输入逗号或空格分隔的前缀列表即可热更新重签 `catalog` 并自动同步至 CNB（留空则清空备用加速列表）。
 
-若需手动触发或应急直传，可在 **Actions → Mirror releases to Gitee → Run workflow** 选择 `main`：默认 `mode=trigger-gitee` 会由 Gitee Go 完成大附件传输；若 Gitee Go 暂不可用，可改选 `mode=direct` 由 GitHub 运行器直接上传并同步全部分支（填写标签可优先同步指定版本，留空同步全部已公开发行版）。
-
-确认 Gitee 对应标签的安装包校验无误后，镜像流程才会更新 `hub-stable` 清单与签名，并在镜像首页提供对应下载入口，供新版 Hub 在需要时自动回退使用；各业务插件仍按自身绑定源的签名清单判定更新（内置第一方源只需保留一份）。此外，GitHub 或 Gitee 下载页展示的 **Latest** 徽标均不参与新版 Hub 与插件的版本判断。
+此外，GitHub 或 CNB 下载页展示的 **Latest** 徽标均不参与新版 Hub 与插件的版本判断；第一方业务插件只以已验签 `catalog.json` 为准，Hub 本体更新只以已验签 `hub-release.json` 为准。
 
 ## 部署前检查
 
@@ -129,7 +132,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 ### 3. 升级、修复、换钥与受控卸载
 
 - **日常升级**（保留所有已安装插件、配置、状态、原生投影与既有信任锚）：
-  从市场右上角菜单打开「关于」点击「检查更新」，NAS 会并发向 GitHub 与项目维护的 Gitee 镜像拉取 Hub 稳定版清单与签名，并用本机固定的发行公钥核验，优先采用版本更新（版本相同时采用响应更快）的源。只要清单版本高于本机当前版本且未被标记为暂停在线推送，界面就会提供「一键安装」：开始更新前系统会再次核对清单版本与精确标签下载地址，下载时并发试读两个源的前段样本并自动切到更快的下载源，如遇网络异常、持续低速卡顿或大小、SHA-256 摘要及分离签名校验失败，则自动回退到另一候选源完成更新，并在重启服务后在「关于」页面核对新版本；若两个镜像都暂无稳定版清单会明确提示，联网或验签异常则会提示重试。
+  从市场右上角菜单打开「关于」点击「检查更新」，NAS 会并发向 CNB 镜像、已签名的动态 GitHub 加速前缀以及 GitHub 原链拉取 Hub 稳定版清单与签名，并用本机固定的发行公钥核验，优先采用版本更新（版本相同时采用响应更快）的源。只要清单版本高于本机当前版本且未被标记为暂停在线推送，界面就会提供「一键安装」：开始更新前系统会再次核对清单版本与精确标签下载地址，下载时并发试读各候选源的前段样本并自动切到更快的下载源，如遇网络异常、持续低速卡顿或大小、SHA-256 摘要及分离签名校验失败，则自动回退到其余候选源完成更新，并在重启服务后在「关于」页面核对新版本；若所有官方源都暂无稳定版清单会明确提示，联网或验签异常则会提示重试。
 
   在「关于」弹窗的更新区域下方还可以按需开启「自动更新 Hub」或「自动更新插件」（两个开关均默认关闭）。开启后，系统会每隔 12 至 24 小时随机检查一次签名清单，并结合历史使用习惯与系统及各插件 `/healthz` 的实时空闲状态，在不打断机主浏览、播放或传输的前提下自动完成更新；同时可在底部展开详细信息，查看识别到的偏好空闲时段及最近自动更新记录。如果同时发现 Hub 与插件更新，Hub 会优先完成自身升级后再于空闲窗口内逐个更新插件；对同一版本连续失败 3 次后会自动暂停重试，待上游发布新版或机主手动检查更新后恢复。
 
@@ -140,7 +143,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
   ```
   已有信任锚的设备会沿用本机保存的公钥验签，即使新版安装器内置了另一枚官方指纹也可平滑升级；使用自建目录重复 `install --trust-catalog-key` 时，公钥一致会直接复用锚点，不一致则返回 `TRUST_ANCHOR_MISMATCH`；若旧设备尚未记录任何信任锚，`upgrade` 会提示 `TRUST_ANCHOR_MISSING`，需先按上面的首次安装流程固定公钥。
 
-  Hub 升级本身不会改动已装插件的运行版本；第一方业务插件由市场并发核对 GitHub `catalog` 分支与 Gitee 镜像上的签名清单（优先采用较新版本，外部源插件仍只按各自绑定的软件源查询），并在卡片点击「安装」或「更新」后对第一方插件并发试读 GitHub Release 与 Gitee 镜像以自动选用更快的源下载、在断流、持续低速或校验异常时自动回退，最后完成验签并部署（下载阶段支持确认取消，进入安装后须等待完成）。命令行也可在 `/data/plugin/plugin-hub/current/` 下运行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件 ID>`，装完后核对版本号与服务状态即可。
+  Hub 升级本身不会改动已装插件的运行版本；第一方业务插件由市场并发核对 CNB 镜像、动态下发的 GitHub 加速前缀与 GitHub `catalog` 分支上的签名清单（优先采用较新版本，外部源插件仍只按各自绑定的软件源查询），并在卡片点击「安装」或「更新」后对第一方插件并发试读 CNB 镜像、动态加速前缀与 GitHub Release 以自动选用更快的源下载、在断流、持续低速或校验异常时自动回退，最后完成验签并部署（下载阶段支持确认取消，进入安装后须等待完成）。命令行也可在 `/data/plugin/plugin-hub/current/` 下运行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件 ID>`，装完后核对版本号与服务状态即可。
 
   若 NAS 暂无法直接连通 Release，可在联网设备上下载对应插件的 `.mihub`，到市场右上角的「自定义安装 → 手动安装」上传；仓内第一方签名包即使关闭开发者模式也可直接安装。Hub 验签后会在确认卡展示名称、图标、版本与数据格式版本信息（已安装或存在留存数据时同时对照当前记录），确认即可部署。另外，单独安装或更新 NVR 插件时，前提是当前已装的 Hub 本身支持 NVR 原生入口。
 - **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，传入新目录与 `--rotate-trust-anchor`，并显式指定新公钥、指纹或 `--trust-catalog-key`。新目录通过完整校验后才轮换锚点，写入失败会回滚到旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。

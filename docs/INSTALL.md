@@ -16,9 +16,9 @@
 
 ## 1. 下载并核对签名
 
-先前往 [GitHub 稳定版页面](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)（国内访问不便也可在 [Gitee 镜像首页](https://gitee.com/zhao0349/xiaomi-nas-plugin-hub)点「下载 Hub 稳定版」），确认发布标签为 `vX.Y.Z` 后，从同一版本下成对下载安装包 `xmhub-bootstrap.tar.gz` 与分离签名 `xmhub-bootstrap.tar.gz.sig`。
+先前往 [GitHub 稳定版页面](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/latest)（国内访问不便也可在 [CNB 镜像首页](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub)点「下载 Hub 稳定版」），确认发布标签为 `vX.Y.Z` 后，从同一版本下成对下载安装包 `xmhub-bootstrap.tar.gz` 与分离签名 `xmhub-bootstrap.tar.gz.sig`。
 
-首次验签还需额外下载项目的长期发行公钥 `repository-public.pem`。这枚公钥只需下载核对一次即可保留复用——Hub 装好后会将它固定在本机，后续在线升级都会沿用这枚公钥校验。下面提供的命令会自动比对公钥的 SHA-256 指纹；当然，初次信任仍取决于你获取本指南与公钥的渠道，如有需要也可另行向维护者核对指纹。[从 GitHub 下载发行公钥](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/repository-public.pem) · [从 Gitee 下载同一公钥](https://gitee.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/repository-public.pem)
+首次验签还需额外下载项目的长期发行公钥 `repository-public.pem`。这枚公钥只需下载核对一次即可保留复用——Hub 装好后会将它固定在本机，后续在线升级都会沿用这枚公钥校验。下面提供的命令会自动比对公钥的 SHA-256 指纹；当然，初次信任仍取决于你获取本指南与公钥的渠道，如有需要也可另行向维护者核对指纹。[从 GitHub 下载发行公钥](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/repository-public.pem) · [从 CNB 下载同一公钥](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/releases/download/v1.1.0/repository-public.pem)
 
 接下来请在 NAS 的同一个 root SSH 终端里操作。因为 RP05 的 `/tmp` 位于内存中、空间有限，建议直接在 `/data` 下创建临时目录存放安装包和解包文件，并通过你习惯的 SFTP/SCP 工具将下载好的安装包、签名和公钥上传到打印出的目录路径：
 

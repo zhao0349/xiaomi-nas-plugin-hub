@@ -56,7 +56,7 @@ class MirrorTransportTest(unittest.TestCase):
     def test_download_picks_faster_mirror_reuses_stream_and_closes_loser(self):
         payload = b"PK\x03\x04" + b"X" * (200 * 1024)
         github_url = f"{mt.GITHUB_REPOSITORY_URL}/releases/download/v1.0.0/demo.mihub"
-        gitee_url = f"{mt.GITEE_REPOSITORY_URL}/releases/download/v1.0.0/demo.mihub"
+        cnb_url = f"{mt.CNB_REPOSITORY_URL}/-/releases/download/v1.0.0/demo.mihub"
         gate = threading.Event()
         loser_sock = mock.Mock(spec=socket.socket)
         winner_sock = mock.Mock(spec=socket.socket)
@@ -66,12 +66,12 @@ class MirrorTransportTest(unittest.TestCase):
             gate=gate,
             content_length=len(payload),
         )
-        gitee_stream = _BlockingChunkStream(
+        cnb_stream = _BlockingChunkStream(
             [payload[:65536], payload[65536:131072], payload[131072:]],
             content_length=len(payload),
         )
-        open_counts = {github_url: 0, gitee_url: 0}
-        streams = {github_url: github_stream, gitee_url: gitee_stream}
+        open_counts = {github_url: 0, cnb_url: 0}
+        streams = {github_url: github_stream, cnb_url: cnb_stream}
 
         def opener(url, timeout=15):
             open_counts[url] += 1
@@ -87,7 +87,7 @@ class MirrorTransportTest(unittest.TestCase):
                 side_effect=lambda resp: loser_sock if resp is github_stream else winner_sock,
             ):
                 label, url, size, _ = mt.download_with_auto_source(
-                    [("GitHub", github_url), ("Gitee", gitee_url)],
+                    [("GitHub", github_url), ("CNB", cnb_url)],
                     dest,
                     expected_size=len(payload),
                     opener=opener,
@@ -97,20 +97,20 @@ class MirrorTransportTest(unittest.TestCase):
                     on_progress=lambda cur, tot: progress.append((cur, tot)),
                 )
             gate.set()
-            self.assertEqual((label, url, size), ("Gitee", gitee_url, len(payload)))
+            self.assertEqual((label, url, size), ("CNB", cnb_url, len(payload)))
             self.assertEqual(dest.read_bytes(), payload)
-            self.assertEqual(open_counts, {github_url: 1, gitee_url: 1})
+            self.assertEqual(open_counts, {github_url: 1, cnb_url: 1})
             self.assertEqual(stages[0][0], "probing")
-            self.assertEqual(stages[1], ("downloading", "正在从 Gitee 下载…"))
+            self.assertEqual(stages[1], ("downloading", "正在从 CNB 下载…"))
             self.assertEqual(progress[-1], (len(payload), len(payload)))
             loser_sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
 
     def test_download_short_circuits_immediately_when_other_mirror_404s(self):
         payload = b"\x1f\x8b" + b"H" * 16000
         github_url = f"{mt.GITHUB_REPOSITORY_URL}/releases/download/v1.3.5/hub.tar.gz"
-        gitee_url = f"{mt.GITEE_REPOSITORY_URL}/releases/download/v1.3.5/hub.tar.gz"
+        cnb_url = f"{mt.CNB_REPOSITORY_URL}/-/releases/download/v1.3.5/hub.tar.gz"
         gate = threading.Event()
-        # GitHub stalls after 1024 bytes; because Gitee 404s immediately, solo survivor wins without probe_timeout.
+        # GitHub stalls after 1024 bytes; because CNB 404s immediately, solo survivor wins without probe_timeout.
         github_stream = _BlockingChunkStream(
             [payload[:1024], payload[1024:]],
             release_after=1024,
@@ -120,14 +120,14 @@ class MirrorTransportTest(unittest.TestCase):
         threading.Timer(0.05, gate.set).start()
 
         def opener(url, timeout=15):
-            if url == gitee_url:
+            if url == cnb_url:
                 raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
             return github_stream
 
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "hub.tar.gz"
             label, url, size, _ = mt.download_with_auto_source(
-                [("GitHub", github_url), ("Gitee", gitee_url)],
+                [("GitHub", github_url), ("CNB", cnb_url)],
                 dest,
                 expected_size=len(payload),
                 opener=opener,
@@ -140,17 +140,17 @@ class MirrorTransportTest(unittest.TestCase):
     def test_probe_rejects_html_and_bad_magic_while_valid_mirror_wins(self):
         payload = b"PK\x03\x04" + b"Z" * 8000
         github_url = f"{mt.GITHUB_REPOSITORY_URL}/a.mihub"
-        gitee_url = f"{mt.GITEE_REPOSITORY_URL}/a.mihub"
+        cnb_url = f"{mt.CNB_REPOSITORY_URL}/a.mihub"
         html = b"<!DOCTYPE html><html><body>blocked</body></html>".ljust(len(payload), b" ")
 
         def opener(url, timeout=15):
-            data = html if url == gitee_url else payload
+            data = html if url == cnb_url else payload
             return _BlockingChunkStream([data], content_length=len(payload))
 
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "a.mihub"
             label, url, _, _ = mt.download_with_auto_source(
-                [("Gitee", gitee_url), ("GitHub", github_url)],
+                [("CNB", cnb_url), ("GitHub", github_url)],
                 dest,
                 expected_size=len(payload),
                 opener=opener,
@@ -162,16 +162,16 @@ class MirrorTransportTest(unittest.TestCase):
     def test_low_speed_stall_falls_back_deterministically_and_last_source_never_aborts_for_speed(self):
         payload = b"PK\x03\x04" + b"B" * (200 * 1024)
         github_url = f"{mt.GITHUB_REPOSITORY_URL}/b.mihub"
-        gitee_url = f"{mt.GITEE_REPOSITORY_URL}/b.mihub"
+        cnb_url = f"{mt.CNB_REPOSITORY_URL}/b.mihub"
         clock = FakeClock()
         probe_gate = threading.Event()
         github_stall_gate = threading.Event()
-        gitee_slow_gate = threading.Event()
-        gitee_calls = 0
+        cnb_slow_gate = threading.Event()
+        cnb_calls = 0
         lock = threading.Lock()
 
         def opener(url, timeout=15):
-            nonlocal gitee_calls
+            nonlocal cnb_calls
             if url == github_url:
                 # GitHub wins probe cleanly (>= 128 KiB), then stalls silent so FakeClock exceeds stall_window_sec.
                 return _BlockingChunkStream(
@@ -181,8 +181,8 @@ class MirrorTransportTest(unittest.TestCase):
                     content_length=len(payload),
                 )
             with lock:
-                gitee_calls += 1
-                call_num = gitee_calls
+                cnb_calls += 1
+                call_num = cnb_calls
             if call_num == 1:
                 probe_gate.wait(2.0)
                 return _BlockingChunkStream([payload], content_length=len(payload))
@@ -191,7 +191,7 @@ class MirrorTransportTest(unittest.TestCase):
             return _BlockingChunkStream(
                 [payload[:4096], payload[4096:]],
                 release_after=4096,
-                gate=gitee_slow_gate,
+                gate=cnb_slow_gate,
                 content_length=len(payload),
             )
 
@@ -203,7 +203,7 @@ class MirrorTransportTest(unittest.TestCase):
             stages.append((kind, msg))
             if kind == "fallback":
                 probe_gate.set()
-                fallback_timer = threading.Timer(0.3, gitee_slow_gate.set)
+                fallback_timer = threading.Timer(0.3, cnb_slow_gate.set)
                 fallback_timer.start()
 
         def fake_monotonic():
@@ -215,7 +215,7 @@ class MirrorTransportTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp) / "b.mihub"
                 label, url, size, _ = mt.download_with_auto_source(
-                    [("GitHub", github_url), ("Gitee", gitee_url)],
+                    [("GitHub", github_url), ("CNB", cnb_url)],
                     dest,
                     expected_size=len(payload),
                     opener=opener,
@@ -226,20 +226,20 @@ class MirrorTransportTest(unittest.TestCase):
                     monotonic=fake_monotonic,
                     on_stage=on_stage,
                 )
-                self.assertEqual((label, url, size), ("Gitee", gitee_url, len(payload)))
-                self.assertTrue(any(k == "fallback" and "GitHub" in m and "Gitee" in m for k, m in stages), stages)
+                self.assertEqual((label, url, size), ("CNB", cnb_url, len(payload)))
+                self.assertTrue(any(k == "fallback" and "GitHub" in m and "CNB" in m for k, m in stages), stages)
                 self.assertEqual(dest.read_bytes(), payload)
         finally:
             if fallback_timer is not None:
                 fallback_timer.cancel()
             probe_gate.set()
             github_stall_gate.set()
-            gitee_slow_gate.set()
+            cnb_slow_gate.set()
 
     def test_midstream_network_error_and_post_download_verify_failure_fall_back(self):
         payload = b"PK\x03\x04" + b"C" * (160 * 1024)
         github_url = f"{mt.GITHUB_REPOSITORY_URL}/c.mihub"
-        gitee_url = f"{mt.GITEE_REPOSITORY_URL}/c.mihub"
+        cnb_url = f"{mt.CNB_REPOSITORY_URL}/c.mihub"
 
         # Case 1: Mid-stream network drop on winner falls back cleanly.
         def drop_opener(url, timeout=15):
@@ -254,14 +254,14 @@ class MirrorTransportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "drop.mihub"
             label, _, _, _ = mt.download_with_auto_source(
-                [("GitHub", github_url), ("Gitee", gitee_url)],
+                [("GitHub", github_url), ("CNB", cnb_url)],
                 dest,
                 expected_size=len(payload),
                 opener=drop_opener,
                 magic_prefix=b"PK\x03\x04",
                 probe_bytes=128 * 1024,
             )
-            self.assertEqual(label, "Gitee")
+            self.assertEqual(label, "CNB")
             self.assertEqual(dest.read_bytes(), payload)
 
         # Case 2: Corrupted content failing verify_file triggers fallback to healthy mirror.
@@ -274,20 +274,20 @@ class MirrorTransportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "verify.mihub"
             label, _, _, _ = mt.download_with_auto_source(
-                [("GitHub", github_url), ("Gitee", gitee_url)],
+                [("GitHub", github_url), ("CNB", cnb_url)],
                 dest,
                 expected_size=len(payload),
                 opener=lambda u, timeout=15: _BlockingChunkStream([bad if u == github_url else payload], content_length=len(payload)),
                 magic_prefix=b"PK\x03\x04",
                 verify_file=verify_cb,
             )
-            self.assertEqual(label, "Gitee")
+            self.assertEqual(label, "CNB")
             self.assertEqual(dest.read_bytes(), payload)
 
     def test_cancellation_during_probe_and_during_active_download(self):
         payload = b"PK\x03\x04" + b"D" * (200 * 1024)
         github_url = f"{mt.GITHUB_REPOSITORY_URL}/d.mihub"
-        gitee_url = f"{mt.GITEE_REPOSITORY_URL}/d.mihub"
+        cnb_url = f"{mt.CNB_REPOSITORY_URL}/d.mihub"
         gate = threading.Event()
         cancel_probe = threading.Event()
         threading.Timer(0.05, cancel_probe.set).start()
@@ -296,7 +296,7 @@ class MirrorTransportTest(unittest.TestCase):
             dest = Path(tmp) / "cancel-probe.mihub"
             with self.assertRaises(mt.TransferCancelledError):
                 mt.download_with_auto_source(
-                    [("GitHub", github_url), ("Gitee", gitee_url)],
+                    [("GitHub", github_url), ("CNB", cnb_url)],
                     dest,
                     expected_size=len(payload),
                     opener=lambda u, timeout=15: _BlockingChunkStream([payload], release_after=0, gate=gate, content_length=len(payload)),
@@ -317,7 +317,7 @@ class MirrorTransportTest(unittest.TestCase):
             dest = Path(tmp) / "cancel-dl.mihub"
             with self.assertRaises(mt.TransferCancelledError):
                 mt.download_with_auto_source(
-                    [("GitHub", github_url), ("Gitee", gitee_url)],
+                    [("GitHub", github_url), ("CNB", cnb_url)],
                     dest,
                     expected_size=len(payload),
                     opener=lambda u, timeout=15: (
@@ -340,10 +340,10 @@ class MirrorTransportTest(unittest.TestCase):
             if sid == "github":
                 gate.wait(0.05)
                 return (2, "github-new")
-            return (1, "gitee-old")
+            return (1, "cnb-old")
 
         winner, val, errs = mt.race_verified_metadata(
-            [("github", "a"), ("gitee", "b")],
+            [("github", "a"), ("cnb", "b")],
             fetcher_fresher,
             freshness_key=lambda item: item[0],
             grace_sec=0.5,
@@ -361,12 +361,132 @@ class MirrorTransportTest(unittest.TestCase):
 
         try:
             winner, val, _ = mt.race_verified_metadata(
-                [("github", "a"), ("gitee", "b")],
+                [("github", "a"), ("cnb", "b")],
                 fetcher_hang,
                 freshness_key=lambda item: item[0],
                 grace_sec=0.05,
                 overall_timeout=2.0,
             )
-            self.assertEqual((winner, val), ("gitee", (5, "gitee")))
+            self.assertEqual((winner, val), ("cnb", (5, "cnb")))
         finally:
             hang.set()
+
+    def test_github_mirror_prefix_validation_and_candidate_ordering(self):
+        self.assertEqual(mt.validate_github_mirrors([]), [])
+        self.assertEqual(
+            mt.parse_github_mirrors_input("https://GHFAST.top/ , https://gh-proxy.org/sub/ "),
+            ["https://ghfast.top", "https://gh-proxy.org/sub"],
+        )
+        for bad in (
+            ["http://ghfast.top"],
+            ["https://ghfast.top:8443"],
+            ["https://user@ghfast.top"],
+            ["https://ghfast.top?foo=1"],
+            ["https://ghfast.top#frag"],
+            ["https://127.0.0.1"],
+            ["https://localhost"],
+            ["https://proxy.local"],
+            ["https://github.com"],
+            ["https://cnb.cool"],
+            ["https://m1.example", "https://m1.example/"],
+            ["https://m1.example", "https://m2.example", "https://m3.example", "https://m4.example"],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mt.validate_github_mirrors(bad)
+
+        rel = mt.official_release_candidates("v1.3.4", "xmhub-bootstrap.tar.gz", github_mirrors=["https://m1.example", "https://m2.example"])
+        self.assertEqual(
+            rel,
+            [
+                ("CNB", f"{mt.CNB_REPOSITORY_URL}/-/releases/download/v1.3.4/xmhub-bootstrap.tar.gz"),
+                ("加速源 (m1.example)", f"https://m1.example/{mt.GITHUB_REPOSITORY_URL}/releases/download/v1.3.4/xmhub-bootstrap.tar.gz"),
+                ("加速源 (m2.example)", f"https://m2.example/{mt.GITHUB_REPOSITORY_URL}/releases/download/v1.3.4/xmhub-bootstrap.tar.gz"),
+                ("GitHub", f"{mt.GITHUB_REPOSITORY_URL}/releases/download/v1.3.4/xmhub-bootstrap.tar.gz"),
+            ],
+        )
+        raw = mt.official_raw_candidates("catalog", "catalog.json", github_mirrors=["https://m1.example"])
+        self.assertEqual(
+            raw,
+            [
+                ("CNB", f"{mt.CNB_REPOSITORY_URL}/-/git/raw/catalog/catalog.json"),
+                ("加速源 (m1.example)", f"https://m1.example/https://raw.githubusercontent.com/{mt.PROJECT_SLUG}/catalog/catalog.json"),
+                ("GitHub", f"https://raw.githubusercontent.com/{mt.PROJECT_SLUG}/catalog/catalog.json"),
+            ],
+        )
+
+    def test_five_way_race_picks_fast_proxy_and_falls_back_on_corruption(self):
+        payload = b"PK\x03\x04" + b"P" * (200 * 1024)
+        bad_payload = b"PK\x03\x04" + b"X" * (len(payload) - 4)
+        mirrors = ["https://m1.example", "https://m2.example", "https://m3.example"]
+        candidates = mt.official_release_candidates("plugin-dm-v1.0.0", "dm-1.0.0.mihub", github_mirrors=mirrors)
+        slow_gate = threading.Event()
+        stages = []
+
+        def opener(url, timeout=15):
+            if url == candidates[0][1]:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if url == candidates[-1][1]:
+                return _BlockingChunkStream([payload[:1024], payload[1024:]], release_after=1024, gate=slow_gate, content_length=len(payload))
+            if url == candidates[1][1]:
+                return _BlockingChunkStream([bad_payload], content_length=len(payload))
+            if url == candidates[2][1]:
+                return _BlockingChunkStream([payload], content_length=len(payload))
+            return _BlockingChunkStream([payload[:1024], payload[1024:]], release_after=1024, gate=slow_gate, content_length=len(payload))
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "dm.mihub"
+                label, url, _, _ = mt.download_with_auto_source(
+                    candidates,
+                    dest,
+                    expected_size=len(payload),
+                    opener=opener,
+                    magic_prefix=b"PK\x03\x04",
+                    probe_bytes=128 * 1024,
+                    on_stage=lambda kind, msg: stages.append((kind, msg)),
+                    verify_file=lambda p, _l, _u: (_ for _ in ()).throw(ValueError("bad")) if p.read_bytes() != payload else None,
+                )
+            self.assertEqual((label, url), candidates[2])
+            self.assertEqual(stages[0], ("probing", "正在并发探测下载源（CNB / GitHub 加速 / GitHub）…"))
+            self.assertTrue(any(k == "fallback" and "m1.example" in m and "m2.example" in m for k, m in stages), stages)
+        finally:
+            slow_gate.set()
+
+    def test_redirect_and_ssrf_boundaries_for_cnb_github_and_proxies(self):
+        prefixes = ["https://m1.example"]
+        handler = mt.ReleaseRedirectHandler(allowed_proxy_prefixes=prefixes)
+
+        cnb_req = urllib.request.Request(f"{mt.CNB_REPOSITORY_URL}/-/releases/download/v1.3.4/xmhub-bootstrap.tar.gz")
+        cos_target = "https://cnb-assets-125.cos.ap-shanghai.myqcloud.com/pkg.tar.gz"
+        self.assertEqual(handler.redirect_request(cnb_req, None, 302, "Found", {}, cos_target).full_url, cos_target)
+        for bad_cnb in (
+            "http://cnb.cool/x",
+            "https://myqcloud.com.evil.example/pkg.tar.gz",
+            "https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.3.4/xmhub-bootstrap.tar.gz",
+        ):
+            with self.subTest(bad_cnb=bad_cnb), self.assertRaises(mt.SecurityBoundaryError):
+                handler.redirect_request(cnb_req, None, 302, "Found", {}, bad_cnb)
+
+        proxy_url = mt.apply_github_mirror_prefix("https://m1.example", f"{mt.GITHUB_REPOSITORY_URL}/releases/download/v1.3.4/a.tar.gz")
+        proxy_req = urllib.request.Request(proxy_url)
+        with mock.patch.object(mt.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+            redirected = handler.redirect_request(proxy_req, None, 302, "Found", {}, "https://cdn.example.org/file")
+            self.assertTrue(getattr(redirected, "_xmhub_proxy_request", False))
+            self.assertEqual(redirected.full_url, "https://cdn.example.org/file")
+
+        for private_ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"):
+            with self.subTest(private_ip=private_ip), \
+                    mock.patch.object(mt.socket, "getaddrinfo", return_value=[(socket.AF_INET6 if ":" in private_ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (private_ip, 443))]), \
+                    self.assertRaises(mt.SecurityBoundaryError):
+                handler.redirect_request(proxy_req, None, 302, "Found", {}, "https://cdn.example.org/file")
+
+        for bad_proxy in (
+            "http://cdn.example.org/file",
+            "https://127.0.0.1/file",
+            "https://cdn.example.org:8443/file",
+        ):
+            with self.subTest(bad_proxy=bad_proxy), self.assertRaises(mt.SecurityBoundaryError):
+                handler.redirect_request(proxy_req, None, 302, "Found", {}, bad_proxy)
+
+        with self.assertRaises(mt.SecurityBoundaryError):
+            mt.open_release_url("https://unapproved.example/file", allowed_proxy_prefixes=prefixes)
