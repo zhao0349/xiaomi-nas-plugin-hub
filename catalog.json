@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1796693382,
+  "generatedAt": 1796715730,
   "categories": [
     {
       "id": "monitoring",
@@ -433,5 +433,10 @@
         "architecture": "linux-arm64"
       }
     }
+  ],
+  "githubMirrors": [
+    "https://ghfast.top",
+    "https://gh-proxy.org",
+    "https://hk.gh-proxy.org"
   ]
 }
