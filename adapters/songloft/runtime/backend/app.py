@@ -77,6 +77,8 @@ def create_application(api):
 if os.environ.get("XMHUB_PLUGIN_ID") == "songloft":
     engine = Engine()
     sandbox = DataPoolSandbox(Path("/nas/pool0"), os.environ["NAS_USER_ID"], require_ready=True, require_mount=True)
-    application = create_application(Songloft(engine, sandbox))
+    api = Songloft(engine, sandbox)
+    application = create_application(api)
+    defer_update = api.update_readiness
     atexit.register(engine.close)
     engine.restore()

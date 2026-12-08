@@ -234,6 +234,12 @@ def build_plugin_bundle(
         for key in ("dataVersion", "minDataVersion"):
             if key in spec:
                 manifest[key] = spec[key]
+        for key in ("autoUpdate", "suppressUpdate"):
+            if key in spec:
+                if type(spec[key]) is not bool:
+                    raise RuntimeError(f"spec.json {key} for {spec['id']!r} must be a JSON boolean")
+                if (key == "autoUpdate" and spec[key] is False) or (key == "suppressUpdate" and spec[key] is True):
+                    manifest[key] = spec[key]
         validate_manifest(manifest)
         (stage / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",

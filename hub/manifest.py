@@ -59,8 +59,16 @@ OPTIONAL_MANIFEST_KEYS = {
     "extension",
     "dataVersion",
     "minDataVersion",
+    "autoUpdate",
+    "suppressUpdate",
 }
 DATA_VERSION_MIN_HUB_VERSION = "1.3.4"
+
+
+def _validate_update_policy_fields(mapping: dict[str, Any], *, context: str) -> None:
+    for key in ("autoUpdate", "suppressUpdate"):
+        if key in mapping and type(mapping[key]) is not bool:
+            raise SignatureError(f"Invalid {context} {key}")
 
 
 def _validate_data_version_fields(mapping: dict[str, Any], *, context: str) -> None:
@@ -187,6 +195,7 @@ def validate_manifest(data: Any) -> dict[str, Any]:
             raise SignatureError("Invalid extension compatibility fields")
 
     _validate_data_version_fields(data, context="manifest")
+    _validate_update_policy_fields(data, context="manifest")
     if "extension" in data and "dataVersion" in data:
         if compare_semver(data["extension"]["minHubVersion"], DATA_VERSION_MIN_HUB_VERSION) < 0:
             raise SignatureError(
@@ -255,6 +264,7 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
             if not isinstance(nav, dict) or not str(nav.get("entryPath", "")).startswith("/plugin/"):
                 raise SignatureError(f"Invalid package navigation for {pkg_id}")
         _validate_data_version_fields(pkg, context=f"catalog package {pkg_id}")
+        _validate_update_policy_fields(pkg, context=f"catalog package {pkg_id}")
     return catalog
 
 

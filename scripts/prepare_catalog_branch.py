@@ -43,6 +43,8 @@ def package_entry(manifest: dict, *, tag: str, asset_size: int, bundle_sha256: s
         **({"entry": manifest["entry"], "extension": manifest["extension"]} if "entry" in manifest else {}),
         **({"dataVersion": manifest["dataVersion"]} if "dataVersion" in manifest else {}),
         **({"minDataVersion": manifest["minDataVersion"]} if "minDataVersion" in manifest else {}),
+        **({"autoUpdate": False} if manifest.get("autoUpdate") is False else {}),
+        **({"suppressUpdate": True} if manifest.get("suppressUpdate") is True else {}),
     }
 
 
@@ -89,9 +91,19 @@ def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: st
         return entry, icon
 
 
+_POLICY_FIELDS = ("autoUpdate", "suppressUpdate")
+
+
+def _strip_policy(entry: dict) -> dict:
+    return {k: v for k, v in entry.items() if k not in _POLICY_FIELDS}
+
+
 def _verified_icon(entry: dict, asset: Path, tag: str, public_key: Path) -> bytes:
+    for field in _POLICY_FIELDS:
+        if field in entry and type(entry[field]) is not bool:
+            raise ValueError(f"Catalog entry {field} must be a boolean")
     actual, icon = entry_from_asset(asset, tag, public_key, entry["channel"])
-    if entry != actual:
+    if _strip_policy(entry) != _strip_policy(actual):
         raise ValueError("Catalog entry differs from the signed plugin package")
     return icon
 
@@ -126,6 +138,9 @@ def _with_plugin(previous: dict, entry: dict) -> dict:
             continue
         if old == entry:
             return previous
+        if old["version"] == entry["version"] and _strip_policy(old) == _strip_policy(entry):
+            packages[i] = entry
+            break
         if compare_semver(entry["version"], old["version"]) <= 0:
             raise ValueError(f"An existing plugin can only be replaced by a newer version: {entry['id']}")
         packages[i] = entry

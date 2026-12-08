@@ -1062,6 +1062,12 @@ class UpsMonitor:
             if self._sampled_at_ms is None:
                 self._record_sample_locked(state, health, device_power, self.clock())
 
+    def has_active_shutdown_countdown(self) -> bool:
+        with self._lock:
+            if self._started_boottime is None or not self._policy_enabled or self._last_state != "UPS":
+                return False
+            return self._shutdown_request in (None, "pending")
+
     def snapshot(self) -> dict[str, Any]:
         self._ensure_first_sample()
         with self._lock:
@@ -2145,6 +2151,8 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self.request_timeout_sec = max(1.0, float(request_timeout_sec))
         self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
         self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
+        self._user_activity_lock = threading.Lock()
+        self._last_user_activity_at: float | None = None
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
@@ -2202,6 +2210,26 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
             self.server_port = 0
         else:
             super().server_bind()
+
+    def record_user_activity(self, timestamp: float | None = None) -> None:
+        if self.health_only:
+            return
+        ts = float(time.time() if timestamp is None else timestamp)
+        with self._user_activity_lock:
+            self._last_user_activity_at = ts
+
+    @property
+    def last_user_activity_at(self) -> float | None:
+        with self._user_activity_lock:
+            return self._last_user_activity_at
+
+    def update_readiness(self) -> tuple[bool, str]:
+        try:
+            if self.backend.ups.has_active_shutdown_countdown():
+                return True, "UPS 断电自动关机倒计时进行中"
+        except Exception:
+            return True, "设备管家状态检查异常，暂推迟更新"
+        return False, ""
 
     def get_request(self) -> tuple[Any, tuple[str, int]]:
         sock, addr = super().get_request()
@@ -2679,6 +2707,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "安全令牌无效，请刷新页面后重试"},
                 )
                 return None
+        self.dm_server.record_user_activity()
         return sess
 
     def _resolve_static(self, rel_path: str) -> Path | None:
@@ -2735,6 +2764,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             headers["Set-Cookie"] = (
                 f"{COOKIE_NAME}={new_token}; Path={cookie_path}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECONDS}"
             )
+        self.dm_server.record_user_activity()
         self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def do_GET(self) -> None:
@@ -2755,14 +2785,28 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         try:
             base_prefix, sub_path = normalize_plugin_route(self.path)
             if sub_path == "/healthz":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "service": "xiaomi-device-manager",
-                        "version": PLUGIN_VERSION,
-                    },
-                )
+                if getattr(getattr(self, "server", None), "health_only", False):
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "service": "xiaomi-device-manager",
+                            "version": PLUGIN_VERSION,
+                        },
+                    )
+                    return
+                defer, reason = self.dm_server.update_readiness()
+                last_act = self.dm_server.last_user_activity_at
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "service": "xiaomi-device-manager",
+                    "version": PLUGIN_VERSION,
+                    "deferUpdate": defer,
+                    "lastUserActivityAt": int(last_act) if last_act is not None else None,
+                }
+                if defer and reason:
+                    payload["deferReason"] = reason
+                self._send_json(HTTPStatus.OK, payload)
                 return
             if getattr(getattr(self, "server", None), "health_only", False):
                 self._send_json(

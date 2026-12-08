@@ -4076,6 +4076,11 @@ class DownloadBackend:
             "stateFilePath": str(self.nat_state_file),
         }
 
+    def update_readiness(self) -> tuple[bool, str]:
+        if self._find_active_engine_operation() is not None:
+            return True, "正在部署或更新下载引擎"
+        return False, ""
+
     def get_managed_engine_status(self) -> dict[str, Any]:
         spec = self._engine_spec()
         d_rc, d_out, _ = self.cmd_runner([self.docker_bin, "version", "--format", "{{.Server.Version}}"], 8.0)
@@ -4748,6 +4753,7 @@ class DownloadHTTPServer(ZeroTrustPluginHTTPServer):
             health_only=health_only,
             health_paths=("/healthz",),
             default_dedicated_socket=default_dedicated_socket,
+            update_readiness_provider=(None if health_only else backend.update_readiness),
         )
 
 

@@ -3379,6 +3379,16 @@ class DockerCtlBackend:
     def get_host_privilege_status(self) -> dict[str, Any]:
         return self.host_privilege.get_status()
 
+    def update_readiness(self) -> tuple[bool, str]:
+        with self._ops_lock:
+            active = any(
+                op.get("status") in ACTIVE_OP_STATUSES
+                for op in self._operations.values()
+            )
+        if active:
+            return True, "正在执行容器或镜像操作"
+        return False, ""
+
     def is_host_privilege_enabled(self) -> bool:
         return self.host_privilege.is_enabled()
 
@@ -5667,6 +5677,7 @@ class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):
             health_only=health_only,
             health_paths=("/healthz", "/api/health"),
             default_dedicated_socket=default_dedicated_socket,
+            update_readiness_provider=(None if health_only else backend.update_readiness),
         )
 
     def server_close(self) -> None:
