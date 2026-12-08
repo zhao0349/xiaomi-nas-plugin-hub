@@ -145,7 +145,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   const dispatchDownload = async (prepared: NvrPrepareDownloadResponse, ctx: WorkbenchRuntimeContext): Promise<DownloadNotice> => {
     const dispatched = await dispatchNvrPreparedDownload({ prepared, ctx, capabilities });
     return { tone: dispatched.ok ? 'info' : 'error',
-      text: dispatched.ok ? dispatched.message : dispatched.error || dispatched.message,
+      text: dispatched.message || dispatched.error || '下载失败',
       fallbackUrl: dispatched.fallbackBrowserUrl, filename: prepared.filename };
   };
 

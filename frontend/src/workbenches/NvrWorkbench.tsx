@@ -64,7 +64,7 @@ const EMPTY_LIVE_STATE: NvrStatePayload = {
     downloadBridge: {
       androidNormalDownload: true,
       windowsMicroApp: true,
-      browserHttp: true,
+      browserHttp: false,
     },
     officialIpcNotice: '仅管理机主添加的 RTSP 摄像机，米家摄像机由原厂应用管理。',
   },

@@ -399,7 +399,10 @@ function getAndroidBridgeTransport(win?: NvrWindowBridgeEnv | null): AndroidBrid
   return null;
 }
 
-export function detectNvrClientPlatform(win?: NvrWindowBridgeEnv | null): NvrClientPlatform {
+export function detectNvrClientPlatform(
+  win?: NvrWindowBridgeEnv | null,
+  ctxBasePath?: string,
+): NvrClientPlatform {
   const rootWin =
     win !== undefined
       ? win
@@ -413,6 +416,9 @@ export function detectNvrClientPlatform(win?: NvrWindowBridgeEnv | null): NvrCli
   if (micro.isMicroAppEnv || (micro.bridge && typeof micro.bridge.dispatch === 'function')) {
     return 'desktop_micro_app';
   }
+  const ua =
+    rootWin?.navigator?.userAgent ??
+    (win === undefined && typeof navigator !== 'undefined' ? navigator.userAgent : '');
   const channelWin = rootWin
     ? {
         location: rootWin.location ?? undefined,
@@ -426,12 +432,21 @@ export function detectNvrClientPlatform(win?: NvrWindowBridgeEnv | null): NvrCli
     : win === undefined
       ? undefined
       : {};
-  if (detectFrontendHostChannel(channelWin) === 'mobile_app_webview') {
+  const hostChannel = detectFrontendHostChannel(channelWin, ctxBasePath);
+  if (hostChannel === 'desktop_micro_app') {
+    return 'desktop_micro_app';
+  }
+  if (
+    /\bElectron\b/i.test(ua) &&
+    (hostChannel === 'mobile_app_webview' ||
+      Boolean(ctxBasePath?.startsWith('/plugin/')) ||
+      (rootWin?.location?.protocol ?? '').toLowerCase() === 'file:')
+  ) {
+    return 'desktop_micro_app';
+  }
+  if (hostChannel === 'mobile_app_webview') {
     return 'mobile_app_webview';
   }
-  const ua =
-    rootWin?.navigator?.userAgent ??
-    (win === undefined && typeof navigator !== 'undefined' ? navigator.userAgent : '');
   if (/XiaomiSmartStorage|XiaoMiStation|Android.*(wv|WebView)/i.test(ua)) {
     return 'mobile_app_webview';
   }
@@ -523,15 +538,23 @@ export async function dispatchNvrPreparedDownload(options: {
       : typeof window !== 'undefined'
         ? (window as unknown as NvrWindowBridgeEnv)
         : null;
-  const platform = detectNvrClientPlatform(win);
+  const allowAndroidBridge = capabilities?.downloadBridge?.androidNormalDownload !== false;
+  const allowWindowsBridge = capabilities?.downloadBridge?.windowsMicroApp !== false;
+  const allowBrowserHttp = capabilities?.downloadBridge?.browserHttp !== false;
+  const isServerConfirmedLan =
+    capabilities?.downloadBridge?.browserHttp === true &&
+    capabilities?.downloadBridge?.androidNormalDownload === false &&
+    capabilities?.downloadBridge?.windowsMicroApp === false;
+  const detectedPlatform = detectNvrClientPlatform(win, ctx.basePath);
+  const platform: NvrClientPlatform =
+    isServerConfirmedLan && detectedPlatform === 'mobile_app_webview' && !getAndroidBridgeTransport(rootWin)
+      ? 'lan_browser'
+      : detectedPlatform;
   const browserDownloadUrl = resolveNvrMediaUrl(
     ctx,
     prepared.browserDownloadUrl,
     capabilities?.mediaBasePath,
   );
-
-  const allowAndroidBridge = capabilities?.downloadBridge?.androidNormalDownload !== false;
-  const allowWindowsBridge = capabilities?.downloadBridge?.windowsMicroApp !== false;
 
   if (platform === 'mobile_app_webview') {
     const transport = allowAndroidBridge ? getAndroidBridgeTransport(rootWin) : null;
@@ -610,73 +633,100 @@ export async function dispatchNvrPreparedDownload(options: {
     };
   }
 
-  if (platform === 'desktop_micro_app' && allowWindowsBridge) {
+  if (platform === 'desktop_micro_app') {
     const micro = getMicroAppBridge(win);
     const activeFetch =
       fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
-    if (micro.bridge && typeof micro.bridge.dispatch === 'function' && activeFetch && prepared.fileServicePath) {
-      try {
-        const assetBase = resolveMicroAppAssetBase(ctx, micro.candidates, win === undefined);
-        const poolInfoUrl = buildEndpointUrl('', '/cgi-bin/luci/filemgr/get_pool_info', assetBase);
-        const resp = await activeFetch(poolInfoUrl, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-          cache: 'no-store',
-        });
-        if (resp.ok) {
-          const poolJson = (await resp.json().catch(() => null)) as unknown;
-          const aliasRoot = extractWebdavAliasRoot(poolJson);
-          const sPath = aliasRoot
-            ? joinAliasRootAndFileServicePath(aliasRoot, prepared.fileServicePath)
-            : '';
-          if (sPath) {
-            micro.bridge.dispatch({
-              params: {
-                cmd: 'download',
-                spath: [
-                  {
-                    name: prepared.filename,
-                    mtime: prepared.mtime,
-                    size: prepared.size,
-                    sPath,
-                  },
-                ],
-              },
-            });
-            return {
-              ok: true,
-              state: 'called',
-              platform,
-              dispatchedVia: 'windows_micro_app',
-              message: '已调用桌面客户端下载器，请在弹出的目录选择器中确认保存位置',
-              error: null,
-              fallbackBrowserUrl: browserDownloadUrl || null,
-            };
-          }
+    if (
+      !allowWindowsBridge ||
+      !micro.bridge ||
+      typeof micro.bridge.dispatch !== 'function' ||
+      !activeFetch ||
+      !prepared.fileServicePath
+    ) {
+      return {
+        ok: false,
+        state: 'failed',
+        platform,
+        dispatchedVia: 'none',
+        message: '当前桌面客户端页面未检测到原生下载桥接，已隐藏并阻止直链下载；请重新打开插件重试，或改用独立局域网浏览器登录面板下载。',
+        error: '未检测到小米桌面客户端下载桥接（microApp.dispatch）',
+        fallbackBrowserUrl: null,
+      };
+    }
+    try {
+      const assetBase = resolveMicroAppAssetBase(ctx, micro.candidates, win === undefined);
+      const poolInfoUrl = buildEndpointUrl('', '/cgi-bin/luci/filemgr/get_pool_info', assetBase);
+      const resp = await activeFetch(poolInfoUrl, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        cache: 'no-store',
+      });
+      if (resp.ok) {
+        const poolJson = (await resp.json().catch(() => null)) as unknown;
+        const aliasRoot = extractWebdavAliasRoot(poolJson);
+        const sPath = aliasRoot
+          ? joinAliasRootAndFileServicePath(aliasRoot, prepared.fileServicePath)
+          : '';
+        if (sPath) {
+          micro.bridge.dispatch({
+            params: {
+              cmd: 'download',
+              spath: [
+                {
+                  name: prepared.filename,
+                  mtime: prepared.mtime,
+                  size: prepared.size,
+                  sPath,
+                },
+              ],
+            },
+          });
+          return {
+            ok: true,
+            state: 'called',
+            platform,
+            dispatchedVia: 'windows_micro_app',
+            message: '已调用桌面客户端下载器，请在弹出的目录选择器中确认保存位置。',
+            error: null,
+            fallbackBrowserUrl: null,
+          };
         }
-      } catch (err) {
-        return {
-          ok: false,
-          state: 'failed',
-          platform,
-          dispatchedVia: 'none',
-          message: '桌面客户端下载信息获取失败，可改用流式下载链接',
-          error: err instanceof Error ? err.message : 'get_pool_info 请求失败',
-          fallbackBrowserUrl: browserDownloadUrl || null,
-        };
       }
       return {
         ok: false,
         state: 'failed',
         platform,
         dispatchedVia: 'none',
-        message: '未从客户端存储接口获取到 webDAV.alias_root，无法唤醒桌面传输队列',
+        message: '未从桌面客户端获取到存储目录前缀（webDAV.alias_root），无法唤醒客户端传输队列；请确认客户端连接后重试，或改用独立局域网浏览器登录面板下载。',
         error: '缺少 webDAV.alias_root',
-        fallbackBrowserUrl: browserDownloadUrl || null,
+        fallbackBrowserUrl: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        state: 'failed',
+        platform,
+        dispatchedVia: 'none',
+        message: '桌面客户端下载信息获取失败，已阻止直链下载；请确认客户端连接正常后重试，或改用独立局域网浏览器登录面板下载。',
+        error: err instanceof Error ? err.message : 'get_pool_info 请求失败',
+        fallbackBrowserUrl: null,
       };
     }
+  }
+
+  if (!allowBrowserHttp) {
+    return {
+      ok: false,
+      state: 'failed',
+      platform,
+      dispatchedVia: 'none',
+      message: '当前处于客户端通道，不支持浏览器直链下载；请通过客户端原生下载器重试，或使用独立局域网浏览器登录面板下载。',
+      error: '当前通道已禁用浏览器直链下载',
+      fallbackBrowserUrl: null,
+    };
   }
 
   if (browserDownloadUrl && triggerBrowserStreamingDownload(browserDownloadUrl, prepared.filename, rootWin?.document)) {
@@ -698,6 +748,6 @@ export async function dispatchNvrPreparedDownload(options: {
     dispatchedVia: 'none',
     message: '无法触发文件下载，请检查网络连接或重试',
     error: '缺少可用的流式下载通道',
-    fallbackBrowserUrl: browserDownloadUrl || null,
+    fallbackBrowserUrl: allowBrowserHttp ? browserDownloadUrl || null : null,
   };
 }

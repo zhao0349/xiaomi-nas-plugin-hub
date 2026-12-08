@@ -152,10 +152,33 @@ class NvrGatewayTest(unittest.TestCase):
         status, state, _ = self.request("GET", self.control + "/api/state", self.headers)
         self.assertEqual(status, 200)
         self.assertNotIn(b"probe-private", state)
-        self.assertEqual(json.loads(state)["cameras"][0]["recordingMode"], "motion")
-        self.assertEqual(json.loads(state)["capabilities"]["mediaBasePath"], self.public + "/media/")
-        self.assertEqual(json.loads(state)["storage"]["segmentSeconds"], 120)
-        self.assertEqual(json.loads(state)["deviceTimeZone"], "UTC")
+        state_json = json.loads(state)
+        self.assertEqual(state_json["cameras"][0]["recordingMode"], "motion")
+        self.assertEqual(state_json["capabilities"]["mediaBasePath"], self.public + "/media/")
+        self.assertEqual(
+            state_json["capabilities"]["downloadBridge"],
+            {"androidNormalDownload": True, "windowsMicroApp": True, "browserHttp": False},
+        )
+        self.assertEqual(state_json["storage"]["segmentSeconds"], 120)
+        self.assertEqual(state_json["deviceTimeZone"], "UTC")
+
+        lan_proxy = {
+            "X-Xiaomi-LAN-Proxy-Token": "fixture-gateway",
+            "X-Xiaomi-Authenticated-User": "u10001",
+            "X-Xiaomi-Nvr-Entry": "lan",
+            "X-Xiaomi-Nvr-Prefix": "/apps/nvr",
+        }
+        lan_html_status, lan_html, _ = self.request("GET", self.control + "/", lan_proxy)
+        self.assertEqual(lan_html_status, 200)
+        lan_session = re.search(rb'name="session-token" content="([^"]+)', lan_html)[1].decode()
+        lan_state_status, lan_state, _ = self.request(
+            "GET", self.control + "/api/state", {**lan_proxy, "X-Nvr-Session": lan_session}
+        )
+        self.assertEqual(lan_state_status, 200)
+        self.assertEqual(
+            json.loads(lan_state)["capabilities"]["downloadBridge"],
+            {"androidNormalDownload": False, "windowsMicroApp": False, "browserHttp": True},
+        )
         sample = self.sandbox.data_root / "NVR" / cam / "fixture.mp4"
         sample.parent.mkdir()
         sample.write_bytes(SAMPLE_MP4)

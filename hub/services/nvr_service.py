@@ -185,12 +185,15 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
         params = parse_qs(query, keep_blank_values=True)
         engine = self.server.engine
         if sub_path == "/api/state":
-            _, prefix = self._entry(base_prefix)
+            entry, prefix = self._entry(base_prefix)
             result = engine.state()
             result["capabilities"] = {
                 "hasFfmpeg": bool(self.server.ffmpeg_version), "ffmpegVersion": self.server.ffmpeg_version,
                 "mediaBasePath": prefix + "/media/", "downloadBridge": {
-                    "androidNormalDownload": True, "windowsMicroApp": True, "browserHttp": True},
+                    "androidNormalDownload": entry != "lan",
+                    "windowsMicroApp": entry != "lan",
+                    "browserHttp": entry == "lan",
+                },
                 "officialIpcNotice": "仅管理机主添加的 RTSP 摄像机，米家摄像机由原厂应用管理。",
             }
         elif sub_path == "/api/storage/dirs":

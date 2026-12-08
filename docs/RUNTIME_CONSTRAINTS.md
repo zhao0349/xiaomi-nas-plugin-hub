@@ -86,6 +86,7 @@
 | 静态资源缓存复用 | Windows 客户端 `1.0.10.237` 按 URL 复用微应用样式，因此同一进程内先后从桌面图标与市场内打开工作台时，实际生效的样式可能不同。 | NVR 桌面入口的样式与模块 URL 均附带构建内容指纹；升级后在不退出客户端进程的情况下分别从桌面图标和市场重开工作台，核对布局一致。 |
 | 历史返回拦截与样式覆盖 | `pluginHistoryGuard` 会拦截 `history.back()`/`go(-1)`；宿主还会注入 `user-select: none`、`outline: none`、`font-family: MiSans` 与固定 `localStorage.currentColor = 1` | 内联模式「返回插件市场」改调宿主 `onReturn()` 回调；Shadow DOM 内显式恢复文本可选中、`focus-visible` 焦点环与字体声明，主题属性只绑在插件自身容器上。 |
 | 关闭即销毁 & 动态代理地址 | `destroy: true` 关闭窗口即销毁前端状态；客户端还会在 `https://<lan-ip>:443` 与本地 P2P 代理 `https://127.0.0.1:<port>` 间动态切换 | 长耗时操作与状态全部驻留 NAS 后端；前端请求一律基于 `assetBase` 与相对前缀构造，不硬编码主机名和 `:443`。 |
+| 顶层 `file://` 下 `<a download>` 与 `Partitioned` Cookie 隔离 | 在 Windows 客户端内点击 `<a download>` 下载带独立 `Partitioned` 媒体 Cookie 的 NVR `/media/` 地址时，Electron 不会为跨源下载导航附带该 Cookie，后端返回 `403` JSON，导致桌面端弹出 `file.json` 且确认后无法保存 | 桌面客户端及所有 App 网关入口禁用 `browserHttp` 并隐藏直链下载按钮；NVR 下载全流程走宿主 `assetBase` + `get_pool_info` + `microApp.dispatch` 原生传输队列，不回退到浏览器链接或外部局域网面板地址。 |
 
 ---
 
