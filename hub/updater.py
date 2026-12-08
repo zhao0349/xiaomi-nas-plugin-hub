@@ -15,31 +15,39 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 from urllib.parse import urlsplit
 
 from . import stable_release
 from .deploy import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX, DeployError, _verify_anchor_permissions
+from .market_sources import load_verified_official_github_mirrors
 from .mirror_transport import (
-    GITEE_RAW_STABLE,
-    GITEE_REPOSITORY_URL,
+    CNB_RAW_STABLE,
+    CNB_REPOSITORY_URL,
+    DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_RAW_STABLE,
     GITHUB_REPOSITORY_URL,
     MIRROR_LABELS,
     ReleaseRedirectHandler,
+    _call_opener,
+    apply_github_mirror_prefix,
+    cnb_release_asset_url,
     download_with_auto_source,
+    github_release_asset_url,
+    mirror_proxy_label,
     open_release_url,
     race_verified_metadata,
+    validate_github_mirrors,
 )
 from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .signing import SignatureError, require_p256_public_key, sha256_digest, validate_rel_posix_path, verify_detached
 from .version import HUB_VERSION, parse_version
 
 REPOSITORY_URL = GITHUB_REPOSITORY_URL
-GITEE_URL = GITEE_REPOSITORY_URL
+CNB_URL = CNB_REPOSITORY_URL
 STABLE_CHANNELS = {
+    CNB_URL: CNB_RAW_STABLE,
     REPOSITORY_URL: GITHUB_RAW_STABLE,
-    GITEE_URL: GITEE_RAW_STABLE,
 }
 ARCHIVE_NAME = stable_release.ARCHIVE_NAME
 SIGNATURE_NAME = ARCHIVE_NAME + ".sig"
@@ -55,16 +63,48 @@ class _ChannelNotFound(Exception):
 
 
 class _ReleaseRedirect(ReleaseRedirectHandler):
-    def __init__(self) -> None:
-        super().__init__(error_factory=lambda message: HubUpdateError("UPDATE_REDIRECT_DENIED", message, 502))
+    def __init__(
+        self,
+        *,
+        allowed_proxy_prefixes: Sequence[str] = (),
+        max_redirections: int = 5,
+        check_public_ip: bool = True,
+    ) -> None:
+        super().__init__(
+            error_factory=lambda message: HubUpdateError("UPDATE_REDIRECT_DENIED", message, 502),
+            allowed_proxy_prefixes=allowed_proxy_prefixes,
+            max_redirections=max_redirections,
+            check_public_ip=check_public_ip,
+        )
 
 
-def _open_url(url: str, *, timeout: float = 15):
-    return open_release_url(url, timeout=timeout, redirect_handler=_ReleaseRedirect())
+def _open_url(
+    url: str,
+    *,
+    timeout: float = 15,
+    allowed_proxy_prefixes: Sequence[str] | None = None,
+):
+    return open_release_url(
+        url,
+        timeout=timeout,
+        redirect_handler=_ReleaseRedirect(allowed_proxy_prefixes=allowed_proxy_prefixes or ()),
+        allowed_proxy_prefixes=allowed_proxy_prefixes,
+    )
 
 
 def _asset_url(tag: str, name: str, repository: str = REPOSITORY_URL) -> str:
-    return f"{repository}/releases/download/{tag}/{name}"
+    if repository == CNB_URL:
+        return cnb_release_asset_url(tag, name)
+    if repository == REPOSITORY_URL:
+        return github_release_asset_url(tag, name)
+    return apply_github_mirror_prefix(repository, github_release_asset_url(tag, name))
+
+
+def _github_mirrors_for_root(root: Path | None, anchor: Path) -> list[str]:
+    if root is None:
+        return list(DEFAULT_GITHUB_MIRROR_PREFIXES)
+    hub_root = root / HUB_BASE_POSIX.lstrip("/")
+    return load_verified_official_github_mirrors(hub_root, hub_root / "catalog", anchor)
 
 
 def _trust_anchor(root: Path) -> Path:
@@ -77,14 +117,40 @@ def _trust_anchor(root: Path) -> Path:
     return anchor
 
 
-def _stable_release(anchor: Path) -> tuple[dict, str, str] | None:
+def _stable_release(
+    anchor: Path,
+    *,
+    root: Path | None = None,
+    github_mirrors: Sequence[str] | None = None,
+) -> tuple[dict, str, str] | None:
+    mirrors = (
+        _github_mirrors_for_root(root, anchor)
+        if github_mirrors is None
+        else validate_github_mirrors(github_mirrors)
+    )
+    channel_candidates = [
+        (CNB_URL, CNB_RAW_STABLE),
+        *((prefix, apply_github_mirror_prefix(prefix, GITHUB_RAW_STABLE)) for prefix in mirrors),
+        (REPOSITORY_URL, GITHUB_RAW_STABLE),
+    ]
+
     def fetch_channel(_repo: str, base: str) -> tuple[dict, str]:
         with tempfile.TemporaryDirectory(prefix="xmhub-stable-") as temp:
             manifest = Path(temp) / stable_release.MANIFEST_NAME
             signature = Path(temp) / stable_release.SIGNATURE_NAME
             try:
-                _, digest = _download(f"{base}/{manifest.name}", manifest, 16 * 1024)
-                _download(f"{base}/{signature.name}", signature, 4096)
+                _, digest = _download(
+                    f"{base}/{manifest.name}",
+                    manifest,
+                    16 * 1024,
+                    allowed_proxy_prefixes=mirrors,
+                )
+                _download(
+                    f"{base}/{signature.name}",
+                    signature,
+                    4096,
+                    allowed_proxy_prefixes=mirrors,
+                )
                 verify_detached(manifest, signature, anchor)
                 return stable_release.parse_stable_release(manifest.read_bytes()), digest
             except urllib.error.HTTPError as exc:
@@ -94,7 +160,7 @@ def _stable_release(anchor: Path) -> tuple[dict, str, str] | None:
                 raise
 
     repository, result, errors = race_verified_metadata(
-        list(STABLE_CHANNELS.items()),
+        channel_candidates,
         fetch_channel,
         freshness_key=lambda item: (
             parse_version(item[0]["version"]),
@@ -105,15 +171,21 @@ def _stable_release(anchor: Path) -> tuple[dict, str, str] | None:
     if result is not None and repository is not None:
         manifest, digest = result
         return manifest, repository, digest
-    if len(errors) == len(STABLE_CHANNELS) and all(isinstance(err, _ChannelNotFound) for err in errors.values()):
+    if len(errors) == len(channel_candidates) and all(isinstance(err, _ChannelNotFound) for err in errors.values()):
         return None
-    raise HubUpdateError("UPDATE_RELEASE_UNAVAILABLE", "无法从 GitHub 或 Gitee 获取并验证 Hub 稳定版清单，请稍后重试。", 502)
+    raise HubUpdateError("UPDATE_RELEASE_UNAVAILABLE", "无法从 CNB、GitHub 加速源或 GitHub 获取并验证 Hub 稳定版清单，请稍后重试。", 502)
 
 
-def _download(url: str, destination: Path, limit: int) -> tuple[int, str]:
+def _download(
+    url: str,
+    destination: Path,
+    limit: int,
+    *,
+    allowed_proxy_prefixes: Sequence[str] | None = None,
+) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
-    with _open_url(url) as source, destination.open("xb") as output:
+    with _call_opener(_open_url, url, timeout=15, allowed_proxy_prefixes=allowed_proxy_prefixes) as source, destination.open("xb") as output:
         while chunk := source.read(1024 * 1024):
             size += len(chunk)
             if size > limit:
@@ -130,18 +202,33 @@ def _verified_archive(
     work: Path,
     *,
     on_status: Callable[[str], None] | None = None,
+    github_mirrors: Sequence[str] | None = None,
 ) -> Path:
     archive, signature = work / ARCHIVE_NAME, work / SIGNATURE_NAME
     tag = release["releaseTag"]
-    ordered_repos = [preferred, *(repo for repo in STABLE_CHANNELS if repo != preferred)]
-    candidates = [(MIRROR_LABELS.get(repo, repo), _asset_url(tag, ARCHIVE_NAME, repo)) for repo in ordered_repos]
-    repo_by_url = {url: repo for repo, (_, url) in zip(ordered_repos, candidates)}
+    mirrors = (
+        list(DEFAULT_GITHUB_MIRROR_PREFIXES)
+        if github_mirrors is None
+        else validate_github_mirrors(github_mirrors)
+    )
+    ordered_repos = [CNB_URL, *mirrors, REPOSITORY_URL]
+    if preferred in ordered_repos:
+        ordered_repos = [preferred, *(repo for repo in ordered_repos if repo != preferred)]
+    candidates = [
+        (MIRROR_LABELS.get(repo) or mirror_proxy_label(repo), _asset_url(tag, ARCHIVE_NAME, repo))
+        for repo in ordered_repos
+    ]
+    sig_url_by_archive = {
+        archive_url: _asset_url(tag, SIGNATURE_NAME, repo)
+        for repo, (_, archive_url) in zip(ordered_repos, candidates)
+    }
+    all_sig_urls = [_asset_url(tag, SIGNATURE_NAME, repo) for repo in ordered_repos]
 
     def handle_stage(kind: str, detail: str) -> None:
         if on_status is None:
             return
         if kind == "probing":
-            on_status("正在并发探测 Hub 更新源（GitHub / Gitee）…")
+            on_status(detail.replace("下载源", "Hub 更新源"))
         elif kind == "downloading":
             on_status(detail.replace("下载…", "下载 Hub 更新包…"))
         else:
@@ -150,12 +237,27 @@ def _verified_archive(
     def verify_archive(archive_path: Path, _label: str, url: str) -> None:
         if archive_path.stat().st_size != release["assetSize"] or sha256_digest(archive_path) != release["sha256"]:
             raise HubUpdateError("UPDATE_ARCHIVE_MISMATCH", "安装包与已验签清单中的长度或摘要不符。", 409)
-        signature.unlink(missing_ok=True)
-        try:
-            _download(_asset_url(tag, SIGNATURE_NAME, repo_by_url[url]), signature, 4096)
-            verify_detached(archive_path, signature, anchor)
-        except SignatureError as exc:
-            raise HubUpdateError("UPDATE_SIGNATURE_INVALID", "设备已固定的发行公钥未能验证安装包签名。", 409) from exc
+        primary_sig = sig_url_by_archive[url]
+        sig_candidates = [primary_sig, *(cand for cand in all_sig_urls if cand != primary_sig)]
+        last_sig_error: SignatureError | None = None
+        last_net_error: Exception | None = None
+        for sig_url in sig_candidates:
+            signature.unlink(missing_ok=True)
+            try:
+                _download(sig_url, signature, 4096, allowed_proxy_prefixes=mirrors)
+                verify_detached(archive_path, signature, anchor)
+                return
+            except SignatureError as exc:
+                last_sig_error = exc
+            except (OSError, http.client.HTTPException, SecurityBoundaryError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                last_net_error = exc
+        if last_sig_error is not None:
+            raise HubUpdateError("UPDATE_SIGNATURE_INVALID", "设备已固定的发行公钥未能验证安装包签名。", 409) from last_sig_error
+        if last_net_error is not None:
+            raise last_net_error
+        raise HubUpdateError("UPDATE_SIGNATURE_INVALID", "无法下载或验证安装包签名。", 502)
 
     magic_prefix = b"\x1f\x8b" if release["assetSize"] >= 64 else b""
     try:
@@ -163,7 +265,7 @@ def _verified_archive(
             candidates,
             archive,
             expected_size=release["assetSize"],
-            opener=_open_url,
+            opener=lambda u, timeout=15: _call_opener(_open_url, u, timeout=timeout, allowed_proxy_prefixes=mirrors),
             magic_prefix=magic_prefix,
             on_stage=handle_stage,
             verify_file=verify_archive,
@@ -172,7 +274,7 @@ def _verified_archive(
     except HubUpdateError:
         raise
     except (OSError, http.client.HTTPException, ValueError, SignatureError) as exc:
-        raise HubUpdateError("UPDATE_ASSETS_UNAVAILABLE", "无法从 GitHub 或 Gitee 下载已验签清单指定的 Hub 安装包与签名。", 502) from exc
+        raise HubUpdateError("UPDATE_ASSETS_UNAVAILABLE", "无法从 CNB、GitHub 加速源或 GitHub 下载已验签清单指定的 Hub 安装包与签名。", 502) from exc
 
 
 def _unpack(archive: Path, destination: Path) -> None:
@@ -201,7 +303,8 @@ def _apply_release(
     on_status: Callable[[str], None] | None = None,
 ) -> None:
     anchor = _trust_anchor(root)
-    release = _stable_release(anchor)
+    mirrors = _github_mirrors_for_root(root, anchor)
+    release = _stable_release(anchor, root=root, github_mirrors=mirrors)
     if not release:
         raise HubUpdateError("UPDATE_RELEASE_CHANGED", "可安装版本已改变，请重新检查更新。", 409)
     manifest, repository, digest = release
@@ -212,7 +315,7 @@ def _apply_release(
     if (manifest["version"] != version or parse_version(version) <= parse_version(HUB_VERSION)
             or checked_digest is not None and checked_digest != digest):
         raise HubUpdateError("UPDATE_RELEASE_CHANGED", "Hub 稳定版清单已改变，请重新检查更新。", 409)
-    archive = _verified_archive(manifest, repository, anchor, work, on_status=on_status)
+    archive = _verified_archive(manifest, repository, anchor, work, on_status=on_status, github_mirrors=mirrors)
     if on_status is not None:
         on_status("正在校验签名并安装 Hub 更新…")
     release_dir = work / "release"
@@ -299,7 +402,7 @@ class HubUpdater:
 
     def inspect_release(self) -> dict | None:
         """Fetch and verify the signed stable Hub release pointer without mutating update/status.json."""
-        release = _stable_release(_trust_anchor(self.installer.root))
+        release = _stable_release(_trust_anchor(self.installer.root), root=self.installer.root)
         if not release:
             return None
         manifest, _, digest = release
@@ -319,12 +422,12 @@ class HubUpdater:
             if state["status"] == "installing":
                 return state
             try:
-                release = _stable_release(_trust_anchor(self.installer.root))
+                release = _stable_release(_trust_anchor(self.installer.root), root=self.installer.root)
             except HubUpdateError as exc:
                 atomic_write_private_json(self._state_file, {"status": "failed", "message": exc.message})
                 raise
             if not release:
-                state = {"status": "no_release", "message": "GitHub 和 Gitee 均未找到 Hub 稳定版清单。"}
+                state = {"status": "no_release", "message": "CNB 与 GitHub 均未找到 Hub 稳定版清单。"}
             else:
                 manifest, _, digest = release
                 if stable_release.is_update_suppressed(manifest):

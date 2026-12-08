@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hub.manifest import catalog_document, load_verified_catalog, validate_manifest
+from hub.mirror_transport import DEFAULT_GITHUB_MIRROR_PREFIXES
 from hub.signing import (
     pack_deterministic_zip,
     prepare_signing_key,
@@ -394,7 +395,7 @@ def build_catalog(
                     release_tag=release_tag,
                 )
             )
-        catalog = catalog_document(packages, int(time.time()))
+        catalog = catalog_document(packages, int(time.time()), github_mirrors=DEFAULT_GITHUB_MIRROR_PREFIXES)
         catalog_path = staging_dir / "catalog.json"
         catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         sign_detached(catalog_path, signing_key_resolved, staging_dir / "catalog.json.sig")

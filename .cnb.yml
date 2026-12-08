@@ -1,0 +1,27 @@
+main:
+  api_trigger_mirror:
+    - name: sync-github-releases
+      docker:
+        image: python:3.12-slim
+      stages:
+        - name: Ensure git and openssl are installed
+          script: |
+            if ! command -v git >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+              apt-get update -qq && apt-get install -y --no-install-recommends git openssl ca-certificates >/dev/null
+            fi
+        - name: Sync GitHub releases and signed branches to CNB
+          script: |
+            python3 -u scripts/cnb_mirror_sync.py sync
+  web_trigger:
+    - name: manual-sync-github-releases
+      docker:
+        image: python:3.12-slim
+      stages:
+        - name: Ensure git and openssl are installed
+          script: |
+            if ! command -v git >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+              apt-get update -qq && apt-get install -y --no-install-recommends git openssl ca-certificates >/dev/null
+            fi
+        - name: Sync GitHub releases and signed branches to CNB
+          script: |
+            python3 -u scripts/cnb_mirror_sync.py sync

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import urlsplit
 
 from .signing import (
@@ -64,6 +65,118 @@ OPTIONAL_MANIFEST_KEYS = {
 }
 DATA_VERSION_MIN_HUB_VERSION = "1.3.4"
 
+DEFAULT_GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://ghfast.top",
+    "https://gh-proxy.org",
+    "https://hk.gh-proxy.org",
+)
+MAX_GITHUB_MIRROR_PREFIXES = 3
+GITHUB_ALLOWED_HOSTS = frozenset({
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+_HOST_RE = re.compile(r"^[a-z0-9.-]+$")
+_LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".arpa", ".lan", ".home", ".localdomain")
+
+
+def is_allowed_cnb_host(hostname: str) -> bool:
+    """Return True for CNB domains and Tencent Cloud COS object storage redirect hosts."""
+    host = (hostname or "").lower().rstrip(".")
+    return bool(host) and not host.startswith(".") and (
+        host == "cnb.cool" or host.endswith(".cnb.cool") or host.endswith(".myqcloud.com")
+    )
+
+
+def _is_ip_literal(hostname: str) -> bool:
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_public_hostname(hostname: str) -> str:
+    host = (hostname or "").lower().rstrip(".")
+    if (
+        not host
+        or "." not in host
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or not _HOST_RE.fullmatch(host)
+        or _is_ip_literal(host)
+        or host == "localhost"
+        or host.endswith(_LOCAL_HOST_SUFFIXES)
+    ):
+        raise ValueError(f"Invalid public mirror host: {hostname!r}")
+    return host
+
+
+def normalize_github_mirror_prefix(value: str) -> str:
+    """Validate and normalize a public HTTPS GitHub acceleration prefix."""
+    if not isinstance(value, str):
+        raise ValueError("GitHub mirror prefix must be a string")
+    raw = value.strip()
+    if not raw or len(raw) > 256:
+        raise ValueError("GitHub mirror prefix must be 1..256 characters")
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.netloc.lower() != host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"Unsupported GitHub mirror prefix: {value!r}")
+    host = _validate_public_hostname(host)
+    if host in GITHUB_ALLOWED_HOSTS or is_allowed_cnb_host(host):
+        raise ValueError(f"GitHub mirror prefix must point to a proxy host: {value!r}")
+    if any(part in (".", "..") for part in parsed.path.split("/")):
+        raise ValueError(f"Invalid path in GitHub mirror prefix: {value!r}")
+    clean_path = parsed.path.rstrip("/")
+    return f"https://{host}{clean_path}"
+
+
+def validate_github_mirrors(values: Any, *, max_count: int = MAX_GITHUB_MIRROR_PREFIXES) -> list[str]:
+    """Validate 0..max_count normalized unique HTTPS GitHub acceleration prefixes."""
+    if not isinstance(values, (list, tuple)):
+        raise ValueError("githubMirrors must be a list of HTTPS URL prefixes")
+    if len(values) > max_count:
+        raise ValueError(f"At most {max_count} GitHub mirror prefixes are allowed")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        prefix = normalize_github_mirror_prefix(item)
+        if prefix in seen:
+            raise ValueError(f"Duplicate GitHub mirror prefix: {prefix}")
+        seen.add(prefix)
+        normalized.append(prefix)
+    return normalized
+
+
+def parse_github_mirrors_input(
+    raw: str | Sequence[str] | None,
+    *,
+    max_count: int = MAX_GITHUB_MIRROR_PREFIXES,
+) -> list[str]:
+    """Parse whitespace/comma-separated GitHub mirror prefixes from CI or CLI input."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [item for item in re.split(r"[\s,]+", raw.strip()) if item]
+    else:
+        items = [str(item).strip() for item in raw if str(item).strip()]
+    return validate_github_mirrors(items, max_count=max_count)
+
 
 def _validate_update_policy_fields(mapping: dict[str, Any], *, context: str) -> None:
     for key in ("autoUpdate", "suppressUpdate"):
@@ -85,14 +198,22 @@ def _validate_data_version_fields(mapping: dict[str, Any], *, context: str) -> N
             raise SignatureError(f"Invalid {context} minDataVersion")
 
 
-def catalog_document(packages: list[dict[str, Any]], generated_at: int) -> dict[str, Any]:
-    return {
+def catalog_document(
+    packages: list[dict[str, Any]],
+    generated_at: int,
+    *,
+    github_mirrors: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    document: dict[str, Any] = {
         "schemaVersion": 1,
         "name": "Xiaomi NAS Plugin Hub",
         "generatedAt": generated_at,
         "categories": [{"id": key, "label": label} for key, label in CATEGORY_LABELS.items()],
         "packages": packages,
     }
+    if github_mirrors is not None:
+        document["githubMirrors"] = validate_github_mirrors(github_mirrors)
+    return document
 
 
 def _parse_semver_key(version: str) -> tuple[tuple[int, int, int], int, tuple[tuple[int, int | str], ...]]:
@@ -232,6 +353,11 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
         raise SignatureError(f"Failed to parse catalog.json: {exc}") from exc
     if not isinstance(catalog, dict) or catalog.get("schemaVersion") != 1:
         raise SignatureError("Unsupported catalog schemaVersion")
+    if "githubMirrors" in catalog:
+        try:
+            catalog["githubMirrors"] = validate_github_mirrors(catalog["githubMirrors"])
+        except ValueError as exc:
+            raise SignatureError(f"Invalid catalog githubMirrors: {exc}") from exc
     packages = catalog.get("packages")
     if not isinstance(packages, list):
         raise SignatureError("Catalog packages must be a list")

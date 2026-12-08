@@ -1,9 +1,9 @@
-name: Mirror releases to Gitee
-run-name: Gitee release mirror ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.display_title }}
+name: Mirror releases to CNB
+run-name: CNB release mirror ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.display_title }}
 
 on:
   workflow_run:
-    workflows: [Release, Publish signed release, Seed Hub stable manifest]
+    workflows: [Release, Publish signed release, Seed Hub stable manifest, Update catalog mirrors]
     branches: [main]
     types: [completed]
   release:
@@ -14,34 +14,36 @@ on:
         description: Published GitHub Release tag (leave empty to sync all)
         required: false
         type: string
-      mode:
-        description: Sync execution mode (trigger-gitee uses zero-secret Gitee Go; direct uploads from GitHub)
+      wait:
+        description: Wait for the CNB build to complete and verify result
         required: false
-        default: trigger-gitee
-        type: choice
-        options:
-          - trigger-gitee
-          - direct
+        default: true
+        type: boolean
+      force:
+        description: Force re-upload even if CNB already has matching receipts
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   # A Release event runs on its tag. Dispatch to main, the only branch
-  # allowed to use the Gitee environment credential.
+  # allowed to use the cnb-mirror environment credential.
   dispatch:
     if: github.event_name == 'release' && github.repository == 'zhao0349/xiaomi-nas-plugin-hub'
     runs-on: ubuntu-latest
     permissions:
       actions: write
     steps:
-      - name: Request mirror on main
+      - name: Request CNB mirror on main
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh workflow run mirror-gitee.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$RELEASE_TAG"
+        run: gh workflow run mirror-cnb.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$RELEASE_TAG"
 
-  mirror:
+  trigger:
     if: >-
       github.repository == 'zhao0349/xiaomi-nas-plugin-hub' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
@@ -50,13 +52,14 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository &&
         (github.event.workflow_run.path == '.github/workflows/publish-catalog.yml' ||
          github.event.workflow_run.path == '.github/workflows/seed-hub-stable.yml' ||
+         github.event.workflow_run.path == '.github/workflows/update-catalog-mirrors.yml' ||
          (github.event.workflow_run.path == '.github/workflows/release.yml' &&
           startsWith(github.event.workflow_run.display_title, 'Release ')))))
-    runs-on: macos-15
-    environment: gitee-mirror
-    timeout-minutes: ${{ inputs.mode == 'direct' && 45 || 20 }}
+    runs-on: ubuntu-latest
+    environment: cnb-mirror
+    timeout-minutes: 25
     concurrency:
-      group: gitee-release-mirror
+      group: cnb-release-mirror
       queue: max
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -65,31 +68,23 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - name: Sync releases via Gitee Go pull and update mirror branches
-        if: inputs.mode != 'direct'
+      - name: Trigger CNB Cloud Native Build sync
         env:
           GH_TOKEN: ${{ github.token }}
-          GITEE_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
-          GITEE_GO_TRIGGER_URL: ${{ secrets.GITEE_GO_TRIGGER_URL }}
+          CNB_TRIGGER_TOKEN: ${{ secrets.CNB_TRIGGER_TOKEN }}
           XMHUB_GITHUB_MIRRORS: ${{ vars.XMHUB_GITHUB_MIRRORS }}
           RELEASE_TAG: ${{ inputs.tag }}
+          WAIT_SYNC: ${{ github.event_name != 'workflow_dispatch' || inputs.wait }}
+          FORCE_SYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
         run: |
           args=()
           if [[ -n "$RELEASE_TAG" ]]; then
             args+=(--tag "$RELEASE_TAG")
           fi
-          python scripts/prepare_gitee_mirror_trigger.py "${args[@]}"
-      - name: Direct sync fallback from GitHub runner
-        if: inputs.mode == 'direct'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITEE_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          python scripts/mirror_gitee_repository.py --initialize-main
-          if [[ -n "$RELEASE_TAG" ]]; then
-            python scripts/mirror_gitee_release.py --tag "$RELEASE_TAG"
-          else
-            python scripts/mirror_gitee_release.py --all
+          if [[ "$WAIT_SYNC" != true ]]; then
+            args+=(--no-wait)
           fi
-          python scripts/mirror_gitee_repository.py --branch all
+          if [[ "$FORCE_SYNC" == true ]]; then
+            args+=(--force)
+          fi
+          python3 scripts/trigger_cnb_mirror.py "${args[@]}"

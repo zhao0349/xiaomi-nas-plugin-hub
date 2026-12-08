@@ -17,7 +17,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, Sequence
 from urllib.parse import urlsplit
 
 from .installer import HubError, HubInstaller
@@ -76,14 +76,14 @@ class Download:
         self.register_socket(sock)
 
 
-def _open_source_url(url: str, *, timeout: float = 15):
-    if is_official_mirror_url(url):
-        return _call_opener(_open_url, url, timeout=timeout)
+def _open_source_url(url: str, *, timeout: float = 15, allowed_proxy_prefixes: Sequence[str] = ()):
+    if is_official_mirror_url(url, allowed_proxy_prefixes=allowed_proxy_prefixes):
+        return _call_opener(_open_url, url, timeout=timeout, allowed_proxy_prefixes=allowed_proxy_prefixes)
     return open_static_url(url)
 
 
-def _read_asset(url: str, limit: int, *, opener=_open_source_url) -> bytes:
-    with opener(url) as response:
+def _read_asset(url: str, limit: int, *, opener=_open_source_url, allowed_proxy_prefixes: Sequence[str] = ()) -> bytes:
+    with _call_opener(opener, url, allowed_proxy_prefixes=allowed_proxy_prefixes) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
         raise ValueError("Release metadata exceeds size limit")
@@ -264,14 +264,16 @@ class PluginDistribution:
                 if source is None:
                     return None
                 if source.id == OFFICIAL:
+                    mirrors = self.sources.official_github_mirrors(catalog)
+
                     def fetch_verified_icon(_label: str, url: str) -> bytes:
-                        candidate = _read_asset(url, 2 * 1024 * 1024)
+                        candidate = _read_asset(url, 2 * 1024 * 1024, allowed_proxy_prefixes=mirrors)
                         if hashlib.sha256(candidate).hexdigest() != digest:
                             raise ValueError("Icon digest mismatch")
                         return candidate
 
                     _, raced, _ = race_verified_metadata(
-                        source.icon_urls(filename),
+                        source.icon_urls(filename, github_mirrors=mirrors),
                         fetch_verified_icon,
                         freshness_key=lambda _payload: 0,
                     )
@@ -367,12 +369,20 @@ class PluginDistribution:
                     if progress:
                         progress(operation_id, stage="downloading", progress_mode="determinate", percent=0,
                                  detail="正在准备下载安装包")
+                if origin.id == OFFICIAL:
+                    mirrors = self.sources.official_github_mirrors(catalog)
+                    candidates = origin.asset_urls(pkg, github_mirrors=mirrors)
+                    source_opener = partial(_open_source_url, allowed_proxy_prefixes=mirrors)
+                else:
+                    candidates = origin.asset_urls(pkg)
+                    source_opener = _open_source_url
+
                 try:
                     download_with_auto_source(
-                        origin.asset_urls(pkg),
+                        candidates,
                         path,
                         expected_size=size,
-                        opener=_open_source_url,
+                        opener=source_opener,
                         magic_prefix=b"PK\x03\x04",
                         cancel_event=transfer.cancelled,
                         register_socket=register_sock if operation_id else None,

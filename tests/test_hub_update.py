@@ -92,6 +92,8 @@ class HubUpdateTest(unittest.TestCase):
                     files.update({f"{base}/{p.name}": p for p in (pointer, pointer_sig)})
                     tag = json.loads(pointer.read_bytes())["releaseTag"]
                     files.update({updater._asset_url(tag, p.name, repo): p for p in (package, signature)})
+                if url not in files:
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
                 return files[url].open("rb")
 
             advertise(version)
@@ -168,7 +170,7 @@ class HubUpdateTest(unittest.TestCase):
             manifest.write_bytes(stable_release.build_stable_release("99.0.0", package))
             signature = work / stable_release.SIGNATURE_NAME
             sign_detached(manifest, private, signature)
-            origin, mirror = updater.STABLE_CHANNELS.values()
+            mirror, origin = updater.STABLE_CHANNELS[updater.CNB_URL], updater.STABLE_CHANNELS[updater.REPOSITORY_URL]
             responses = {
                 f"{origin}/{manifest.name}": manifest.read_bytes(),
                 f"{origin}/{signature.name}": b"bad signature",
@@ -177,20 +179,20 @@ class HubUpdateTest(unittest.TestCase):
             }
             redirect = updater._ReleaseRedirect()
             request = urllib.request.Request(f"{mirror}/{manifest.name}")
-            cdn = request.full_url.replace("https://gitee.com/", "https://raw.giteeusercontent.com/")
+            cdn = request.full_url.replace("https://cnb.cool/", "https://cnb-assets.cos.ap-shanghai.myqcloud.com/")
             self.assertEqual(redirect.redirect_request(request, None, 302, "Found", {}, cdn).full_url, cdn)
             for blocked in (cdn.replace("https:", "http:"),
-                            cdn.replace("raw.giteeusercontent.com", "raw.giteeusercontent.com.example.org"),
-                            cdn.replace("raw.giteeusercontent.com", "raw.githubusercontent.com")):
+                            cdn.replace("cnb-assets.cos.ap-shanghai.myqcloud.com", "myqcloud.com.example.org"),
+                            cdn.replace("cnb-assets.cos.ap-shanghai.myqcloud.com", "raw.githubusercontent.com")):
                 with self.subTest(blocked=blocked), self.assertRaises(updater.HubUpdateError):
                     redirect.redirect_request(request, None, 302, "Found", {}, blocked)
             def open_fixture(url):
                 return io.BytesIO(responses[url])
 
             with patch.object(updater, "_open_url", side_effect=open_fixture) as requests:
-                release, source, digest = updater._stable_release(public)
+                release, source, digest = updater._stable_release(public, github_mirrors=[])
                 self.assertEqual(digest, hashlib.sha256(manifest.read_bytes()).hexdigest())
-                self.assertEqual(source, updater.GITEE_URL)
+                self.assertEqual(source, updater.CNB_URL)
                 self.assertEqual({call.args[0] for call in requests.call_args_list}, set(responses))
                 for repo in updater.STABLE_CHANNELS:
                     responses[updater._asset_url("v99.0.0", signed.name, repo)] = signed.read_bytes()
@@ -198,15 +200,17 @@ class HubUpdateTest(unittest.TestCase):
                 downloads = work / "downloads"
                 downloads.mkdir()
                 with self.assertRaisesRegex(updater.HubUpdateError, "摘要"):
-                    updater._verified_archive(release, updater.REPOSITORY_URL, public, downloads)
+                    updater._verified_archive(release, updater.REPOSITORY_URL, public, downloads, github_mirrors=[])
                 responses[updater._asset_url("v99.0.0", package.name, source)] = package.read_bytes()
-                self.assertEqual(updater._verified_archive(release, updater.REPOSITORY_URL, public, downloads).read_bytes(),
-                                 package.read_bytes())
+                self.assertEqual(
+                    updater._verified_archive(release, updater.REPOSITORY_URL, public, downloads, github_mirrors=[]).read_bytes(),
+                    package.read_bytes(),
+                )
                 responses[f"{mirror}/{manifest.name}"] += b" "
                 with self.assertRaisesRegex(updater.HubUpdateError, "稳定版清单"):
-                    updater._stable_release(public)
+                    updater._stable_release(public, github_mirrors=[])
 
-    def test_auto_source_prefers_newer_version_and_fast_gitee_mirror(self):
+    def test_auto_source_prefers_newer_version_and_fast_cnb_mirror(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             private, public = work / "test.key", work / "test.pub"
@@ -226,9 +230,9 @@ class HubUpdateTest(unittest.TestCase):
             sign_detached(old_man, private, old_man_sig)
             sign_detached(new_man, private, new_man_sig)
 
-            origin, mirror = updater.STABLE_CHANNELS.values()
+            mirror, origin = updater.STABLE_CHANNELS[updater.CNB_URL], updater.STABLE_CHANNELS[updater.REPOSITORY_URL]
             new_release = stable_release.parse_stable_release(new_man.read_bytes())
-            # 1. Even if Gitee responds immediately with 98.0.0, GitHub's 99.0.0 wins within grace window.
+            # 1. Even if CNB responds immediately with 98.0.0, GitHub's 99.0.0 wins within grace window.
             slow_github = threading.Event()
             responses = {
                 f"{origin}/{stable_release.MANIFEST_NAME}": new_man.read_bytes(),
@@ -243,17 +247,17 @@ class HubUpdateTest(unittest.TestCase):
                 return io.BytesIO(responses[url])
 
             with patch.object(updater, "_open_url", side_effect=open_fresher):
-                release, source, _ = updater._stable_release(public)
+                release, source, _ = updater._stable_release(public, github_mirrors=[])
             self.assertEqual((release["version"], source), ("99.0.0", updater.REPOSITORY_URL))
 
-            # 2. When Gitee has the same 99.0.0 package and streams faster than GitHub, archive uses Gitee.
+            # 2. When CNB has the same 99.0.0 package and streams faster than GitHub, archive uses CNB.
             github_pkg_url = updater._asset_url("v99.0.0", updater.ARCHIVE_NAME, updater.REPOSITORY_URL)
-            gitee_pkg_url = updater._asset_url("v99.0.0", updater.ARCHIVE_NAME, updater.GITEE_URL)
+            cnb_pkg_url = updater._asset_url("v99.0.0", updater.ARCHIVE_NAME, updater.CNB_URL)
             archive_responses = {
                 github_pkg_url: new_pkg.read_bytes(),
                 updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.REPOSITORY_URL): new_sig.read_bytes(),
-                gitee_pkg_url: new_pkg.read_bytes(),
-                updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.GITEE_URL): new_sig.read_bytes(),
+                cnb_pkg_url: new_pkg.read_bytes(),
+                updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.CNB_URL): new_sig.read_bytes(),
             }
             github_stalled = threading.Event()
             seen_sig_urls = []
@@ -272,10 +276,95 @@ class HubUpdateTest(unittest.TestCase):
             try:
                 with patch.object(updater, "_open_url", side_effect=open_archive):
                     path = updater._verified_archive(
-                        new_release, updater.REPOSITORY_URL, public, downloads, on_status=statuses.append,
+                        new_release, updater.REPOSITORY_URL, public, downloads, on_status=statuses.append, github_mirrors=[]
                     )
                 self.assertEqual(path.read_bytes(), new_pkg.read_bytes())
-                self.assertEqual(seen_sig_urls, [updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.GITEE_URL)])
-                self.assertTrue(any("Gitee" in msg for msg in statuses))
+                self.assertEqual(seen_sig_urls, [updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.CNB_URL)])
+                self.assertTrue(any("CNB" in msg for msg in statuses))
             finally:
                 github_stalled.set()
+
+    def test_hub_update_uses_signed_dynamic_github_mirrors_from_official_cache(self):
+        import base64
+        from hub.manifest import catalog_document
+        from hub.mirror_transport import DEFAULT_GITHUB_MIRROR_PREFIXES, apply_github_mirror_prefix
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            hub_root = root / "data/plugin/plugin-hub"
+            anchor = root / TRUSTED_PUBLIC_KEY_POSIX.lstrip("/")
+            anchor.parent.mkdir(parents=True, exist_ok=True)
+            private = work / "test.key"
+            ensure_signing_key(private, anchor, create=True)
+
+            # Without cache/catalog, updater falls back to built-in default prefixes.
+            self.assertEqual(updater._github_mirrors_for_root(root, anchor), list(DEFAULT_GITHUB_MIRROR_PREFIXES))
+
+            # Signed official.json cache overrides githubMirrors (including explicit empty list).
+            cache_dir = hub_root / "market-sources"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cat_file = work / "catalog.json"
+            cat_sig = work / "catalog.json.sig"
+            cat_file.write_bytes(json.dumps(catalog_document([], 100, github_mirrors=["https://m1.example"])).encode("utf-8"))
+            sign_detached(cat_file, private, cat_sig)
+            (cache_dir / "official.json").write_text(
+                json.dumps([base64.b64encode(cat_file.read_bytes()).decode("ascii"), base64.b64encode(cat_sig.read_bytes()).decode("ascii")]),
+                encoding="utf-8",
+            )
+            self.assertEqual(updater._github_mirrors_for_root(root, anchor), ["https://m1.example"])
+
+            package = work / updater.ARCHIVE_NAME
+            package.write_bytes(b"\x1f\x8b" + b"M" * 126)
+            sig = work / updater.SIGNATURE_NAME
+            sign_detached(package, private, sig)
+            manifest = work / stable_release.MANIFEST_NAME
+            manifest.write_bytes(stable_release.build_stable_release("99.0.0", package))
+            manifest_sig = work / stable_release.SIGNATURE_NAME
+            sign_detached(manifest, private, manifest_sig)
+
+            proxy_base = apply_github_mirror_prefix("https://m1.example", updater.STABLE_CHANNELS[updater.REPOSITORY_URL])
+            proxy_pkg = updater._asset_url("v99.0.0", updater.ARCHIVE_NAME, "https://m1.example")
+            proxy_sig = updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, "https://m1.example")
+            github_sig = updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.REPOSITORY_URL)
+            responses = {
+                f"{proxy_base}/{stable_release.MANIFEST_NAME}": manifest.read_bytes(),
+                f"{proxy_base}/{stable_release.SIGNATURE_NAME}": manifest_sig.read_bytes(),
+                proxy_pkg: package.read_bytes(),
+                github_sig: sig.read_bytes(),
+            }
+            seen_urls = []
+            hold_origin = threading.Event()
+
+            def open_proxy(url, allowed_proxy_prefixes=None):
+                seen_urls.append((url, tuple(allowed_proxy_prefixes or ())))
+                if url.startswith(updater.CNB_URL) or url.startswith(updater.REPOSITORY_URL) and not url.endswith(".sig"):
+                    hold_origin.wait(0.3)
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                if url == proxy_sig:
+                    raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+                return io.BytesIO(responses[url])
+
+            try:
+                with patch.object(updater, "_open_url", side_effect=open_proxy):
+                    release, preferred, _ = updater._stable_release(anchor, root=root)
+                    self.assertEqual(preferred, "https://m1.example")
+                    downloads = work / "downloads"
+                    downloads.mkdir()
+                    archive_path = updater._verified_archive(
+                        release, preferred, anchor, downloads, github_mirrors=["https://m1.example"]
+                    )
+                    self.assertEqual(archive_path.read_bytes(), package.read_bytes())
+                    self.assertTrue(any(u == proxy_pkg and p == ("https://m1.example",) for u, p in seen_urls), seen_urls)
+                    self.assertTrue(any(u == github_sig for u, _ in seen_urls), seen_urls)
+            finally:
+                hold_origin.set()
+
+            # Explicit empty githubMirrors disables proxy candidates.
+            cat_file.write_bytes(json.dumps(catalog_document([], 200, github_mirrors=[])).encode("utf-8"))
+            sign_detached(cat_file, private, cat_sig)
+            (cache_dir / "official.json").write_text(
+                json.dumps([base64.b64encode(cat_file.read_bytes()).decode("ascii"), base64.b64encode(cat_sig.read_bytes()).decode("ascii")]),
+                encoding="utf-8",
+            )
+            self.assertEqual(updater._github_mirrors_for_root(root, anchor), [])
