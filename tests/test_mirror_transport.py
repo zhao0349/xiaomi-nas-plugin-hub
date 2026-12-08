@@ -1,6 +1,7 @@
 """Unit tests for concurrent mirror probing, source selection, stall fallback, and cancellation."""
 
 import http.client
+import os
 import socket
 import tempfile
 import threading
@@ -457,8 +458,11 @@ class MirrorTransportTest(unittest.TestCase):
         handler = mt.ReleaseRedirectHandler(allowed_proxy_prefixes=prefixes)
 
         cnb_req = urllib.request.Request(f"{mt.CNB_REPOSITORY_URL}/-/releases/download/v1.3.4/xmhub-bootstrap.tar.gz")
-        cos_target = "https://cnb-assets-125.cos.ap-shanghai.myqcloud.com/pkg.tar.gz"
-        self.assertEqual(handler.redirect_request(cnb_req, None, 302, "Found", {}, cos_target).full_url, cos_target)
+        for ok_cnb in (
+            "https://cnb-assets-125.cos.ap-shanghai.myqcloud.com/pkg.tar.gz",
+            "https://asset.cnb.cool/pkg.tar.gz",
+        ):
+            self.assertEqual(handler.redirect_request(cnb_req, None, 302, "Found", {}, ok_cnb).full_url, ok_cnb)
         for bad_cnb in (
             "http://cnb.cool/x",
             "https://myqcloud.com.evil.example/pkg.tar.gz",
@@ -479,6 +483,38 @@ class MirrorTransportTest(unittest.TestCase):
                     mock.patch.object(mt.socket, "getaddrinfo", return_value=[(socket.AF_INET6 if ":" in private_ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (private_ip, 443))]), \
                     self.assertRaises(mt.SecurityBoundaryError):
                 handler.redirect_request(proxy_req, None, 302, "Found", {}, "https://cdn.example.org/file")
+
+        # Exercise open_release_url -> _PublicHTTPSHandler.https_open -> _PublicHTTPSConnection.connect.
+        with mock.patch.object(
+            mt.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+        ), self.assertRaises(mt.SecurityBoundaryError):
+            mt.open_release_url(proxy_url, allowed_proxy_prefixes=prefixes)
+
+        class _PinnedConnectHit(RuntimeError):
+            pass
+
+        connected_addrs = []
+
+        class _FakeSocket:
+            def settimeout(self, timeout):
+                pass
+
+            def connect(self, addr):
+                connected_addrs.append(addr)
+                raise _PinnedConnectHit("pinned connect verified")
+
+            def close(self):
+                pass
+
+        with mock.patch.dict(
+            os.environ,
+            {"HTTPS_PROXY": "http://127.0.0.1:10808", "https_proxy": "http://127.0.0.1:10808"},
+        ), mock.patch.object(
+            mt.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        ), mock.patch.object(mt.socket, "socket", return_value=_FakeSocket()):
+            with self.assertRaises(_PinnedConnectHit):
+                mt.open_release_url(proxy_url, allowed_proxy_prefixes=prefixes)
+        self.assertEqual(connected_addrs, [("93.184.216.34", 443)])
 
         for bad_proxy in (
             "http://cdn.example.org/file",

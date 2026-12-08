@@ -188,7 +188,7 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
         timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
         source_address: Any = None,
         context: Any = None,
-        check_hostname: Any = None,
+        blocksize: int = 8192,
         error_factory: Callable[[str], Exception] | None = None,
     ) -> None:
         super().__init__(
@@ -197,7 +197,7 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
             timeout=timeout,
             source_address=source_address,
             context=context,
-            check_hostname=check_hostname,
+            blocksize=blocksize,
         )
         self._error_factory = error_factory or (
             lambda message: SecurityBoundaryError("UPDATE_REDIRECT_DENIED", message, 502)
@@ -248,7 +248,6 @@ class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
             functools.partial(_PublicHTTPSConnection, error_factory=self._error_factory),
             req,
             context=self._context,
-            check_hostname=self._check_hostname,
         )
 
 
@@ -344,6 +343,7 @@ def open_release_url(
             allowed_proxy_prefixes=prefixes
         )
         return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             _PublicHTTPSHandler(error_factory=error_factory),
             handler,
         ).open(request, timeout=timeout)
