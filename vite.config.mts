@@ -154,7 +154,7 @@ export default defineConfig({
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
           const versionedAssets = [`assets/${pluginId}.js`];
-          if (["nvr", "devicemanager", "songloft"].includes(pluginId)) versionedAssets.push("styles.css");
+          if (["nvr", "devicemanager", "songloft", "dockerctl"].includes(pluginId)) versionedAssets.push("styles.css");
           versionDirectAssets(uiOutDir, versionedAssets);
         }
 

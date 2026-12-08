@@ -1798,6 +1798,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-modal-info-box {
+  min-width: 0;
+  max-width: 100%;
   margin-top: 12px;
   padding: 12px 14px;
   border-radius: 12px;
@@ -1805,9 +1807,13 @@ input[type="number"]::-webkit-outer-spin-button {
   border: 1px solid var(--border-hairline);
   font-size: 13px;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hg-modal-danger-box {
+  min-width: 0;
+  max-width: 100%;
   margin-top: 12px;
   padding: 12px 14px;
   border-radius: 12px;
@@ -1815,6 +1821,8 @@ input[type="number"]::-webkit-outer-spin-button {
   border: 1px solid rgba(220, 38, 38, 0.32);
   font-size: 13px;
   color: var(--status-danger-text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* ============================================================================
@@ -2682,10 +2690,13 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hg-dm-docker-row {
   min-width: 0;
+  max-width: 100%;
   padding: 14px 16px;
   border-radius: 13px;
   background: var(--surface-recessed);
@@ -2706,6 +2717,7 @@ input[type="number"]::-webkit-outer-spin-button {
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  max-width: 100%;
   flex: 1 1 280px;
 }
 
@@ -2714,12 +2726,18 @@ input[type="number"]::-webkit-outer-spin-button {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hg-dm-docker-name {
+  min-width: 0;
+  max-width: 100%;
   font-size: 14.5px;
   font-weight: 700;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hg-dm-docker-meta {
@@ -2727,8 +2745,17 @@ input[type="number"]::-webkit-outer-spin-button {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.hg-dm-docker-meta > span {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hg-dm-docker-stats {
@@ -3727,6 +3754,17 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hg-folder-new-row > .hg-input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hg-folder-new-row > .hg-btn {
+  flex-shrink: 0;
 }
 
 .hg-input {
@@ -4048,6 +4086,8 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hg-workbench-stack > .hg-modal-info-box,
@@ -4099,6 +4139,8 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px 14px;
   border-radius: 12px;
   background: var(--surface-recessed);
@@ -4121,6 +4163,8 @@ input[type="number"]::-webkit-outer-spin-button {
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hg-op-progress-title-row {
@@ -4158,6 +4202,7 @@ input[type="number"]::-webkit-outer-spin-button {
   font-size: 12.5px;
   color: var(--text-secondary);
   line-height: 1.45;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
