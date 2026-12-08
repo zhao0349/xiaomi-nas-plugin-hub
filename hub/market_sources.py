@@ -23,12 +23,19 @@ import zlib
 from .developer_mode import DeveloperModeStore
 from .installer import HubError
 from .manifest import load_verified_catalog
+from .mirror_transport import (
+    GITEE_RAW_CATALOG,
+    GITEE_REPOSITORY_URL,
+    GITHUB_RAW_CATALOG,
+    GITHUB_REPOSITORY_URL,
+    race_verified_metadata,
+)
 from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
 from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
 
 OFFICIAL = "official"
 OFFICIAL_NAME = "内置第一方源"
-RAW_CATALOG = "https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog"
+RAW_CATALOG = GITHUB_RAW_CATALOG
 CATALOG_LIMIT = 2 * 1024 * 1024
 GITHUB_CATALOG = re.compile(r"https://raw\.githubusercontent\.com/([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)/catalog/catalog\.json")
 CATALOG_ARCHIVE_LIMIT = 4 * 1024 * 1024
@@ -97,6 +104,23 @@ class Source:
             owner, repo, _branch, *_ = parts.path.strip("/").split("/")
             return f"https://github.com/{owner}/{repo}/releases/download/{package['releaseTag']}/{package['assetName']}"
         return f"{self.base}/assets/{package['assetName']}"
+
+    def asset_urls(self, package: dict) -> list[tuple[str, str]]:
+        if self.id == OFFICIAL:
+            path = f"releases/download/{package['releaseTag']}/{package['assetName']}"
+            return [
+                ("GitHub", f"{GITHUB_REPOSITORY_URL}/{path}"),
+                ("Gitee", f"{GITEE_REPOSITORY_URL}/{path}"),
+            ]
+        return [(self.name or "软件源", self.asset_url(package))]
+
+    def icon_urls(self, filename: str) -> list[tuple[str, str]]:
+        if self.id == OFFICIAL:
+            return [
+                ("GitHub", f"{self.base}/icons/{filename}"),
+                ("Gitee", f"{GITEE_RAW_CATALOG}/icons/{filename}"),
+            ]
+        return [(self.name or "软件源", f"{self.base}/icons/{filename}")]
 
     def public(self) -> dict:
         return {k: v for k, v in vars(self).items() if k != "pem"}
@@ -204,10 +228,31 @@ class MarketSources:
             return self.cached_snapshot(source)
         ensure_private_dir(self.directory)
         try:
-            with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
-                archive = self._github_catalog_files(source.url)
-                payload, signature = self._catalog_and_signature(source.url, archive)
-                catalog = self._verify(Path(tmp), source, payload, signature)
+            if source.id == OFFICIAL:
+                def fetch_official_mirror(mirror_name: str, _target: str) -> tuple[bytes, bytes, dict]:
+                    with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+                        if mirror_name == "GitHub":
+                            archive = self._github_catalog_files(source.url)
+                            payload, signature = self._catalog_and_signature(source.url, archive)
+                        else:
+                            gitee_url = f"{GITEE_RAW_CATALOG}/catalog.json"
+                            payload, signature = self._catalog_and_signature(gitee_url, {})
+                        catalog = self._verify(Path(tmp), source, payload, signature)
+                        return payload, signature, catalog
+
+                _, winner, _ = race_verified_metadata(
+                    [("GitHub", source.url), ("Gitee", f"{GITEE_RAW_CATALOG}/catalog.json")],
+                    fetch_official_mirror,
+                    freshness_key=lambda item: int(item[2].get("generatedAt", 0)),
+                )
+                if winner is None:
+                    raise ValueError("无法从 GitHub 或 Gitee 获取并验证官方清单")
+                payload, signature, catalog = winner
+            else:
+                with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+                    archive = self._github_catalog_files(source.url)
+                    payload, signature = self._catalog_and_signature(source.url, archive)
+                    catalog = self._verify(Path(tmp), source, payload, signature)
             with self.state_lock:
                 if source.id != OFFICIAL and source not in self.list():
                     return {"schemaVersion": 1, "packages": []}, None

@@ -7,6 +7,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -190,7 +191,7 @@ class HubUpdateTest(unittest.TestCase):
                 release, source, digest = updater._stable_release(public)
                 self.assertEqual(digest, hashlib.sha256(manifest.read_bytes()).hexdigest())
                 self.assertEqual(source, updater.GITEE_URL)
-                self.assertEqual([call.args[0] for call in requests.call_args_list], list(responses))
+                self.assertEqual({call.args[0] for call in requests.call_args_list}, set(responses))
                 for repo in updater.STABLE_CHANNELS:
                     responses[updater._asset_url("v99.0.0", signed.name, repo)] = signed.read_bytes()
                     responses[updater._asset_url("v99.0.0", package.name, repo)] = b"altered bytes!"
@@ -204,3 +205,77 @@ class HubUpdateTest(unittest.TestCase):
                 responses[f"{mirror}/{manifest.name}"] += b" "
                 with self.assertRaisesRegex(updater.HubUpdateError, "稳定版清单"):
                     updater._stable_release(public)
+
+    def test_auto_source_prefers_newer_version_and_fast_gitee_mirror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            private, public = work / "test.key", work / "test.pub"
+            ensure_signing_key(private, public, create=True)
+            old_pkg = work / "old.tgz"
+            new_pkg = work / "new.tgz"
+            old_pkg.write_bytes(b"\x1f\x8b" + b"O" * 126)
+            new_pkg.write_bytes(b"\x1f\x8b" + b"N" * 126)
+            old_sig, new_sig = work / "old.sig", work / "new.sig"
+            sign_detached(old_pkg, private, old_sig)
+            sign_detached(new_pkg, private, new_sig)
+            old_man = work / "old.json"
+            new_man = work / "new.json"
+            old_man.write_bytes(stable_release.build_stable_release("98.0.0", old_pkg))
+            new_man.write_bytes(stable_release.build_stable_release("99.0.0", new_pkg))
+            old_man_sig, new_man_sig = work / "old.json.sig", work / "new.json.sig"
+            sign_detached(old_man, private, old_man_sig)
+            sign_detached(new_man, private, new_man_sig)
+
+            origin, mirror = updater.STABLE_CHANNELS.values()
+            new_release = stable_release.parse_stable_release(new_man.read_bytes())
+            # 1. Even if Gitee responds immediately with 98.0.0, GitHub's 99.0.0 wins within grace window.
+            slow_github = threading.Event()
+            responses = {
+                f"{origin}/{stable_release.MANIFEST_NAME}": new_man.read_bytes(),
+                f"{origin}/{stable_release.SIGNATURE_NAME}": new_man_sig.read_bytes(),
+                f"{mirror}/{stable_release.MANIFEST_NAME}": old_man.read_bytes(),
+                f"{mirror}/{stable_release.SIGNATURE_NAME}": old_man_sig.read_bytes(),
+            }
+
+            def open_fresher(url):
+                if url == f"{origin}/{stable_release.MANIFEST_NAME}":
+                    slow_github.wait(0.15)
+                return io.BytesIO(responses[url])
+
+            with patch.object(updater, "_open_url", side_effect=open_fresher):
+                release, source, _ = updater._stable_release(public)
+            self.assertEqual((release["version"], source), ("99.0.0", updater.REPOSITORY_URL))
+
+            # 2. When Gitee has the same 99.0.0 package and streams faster than GitHub, archive uses Gitee.
+            github_pkg_url = updater._asset_url("v99.0.0", updater.ARCHIVE_NAME, updater.REPOSITORY_URL)
+            gitee_pkg_url = updater._asset_url("v99.0.0", updater.ARCHIVE_NAME, updater.GITEE_URL)
+            archive_responses = {
+                github_pkg_url: new_pkg.read_bytes(),
+                updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.REPOSITORY_URL): new_sig.read_bytes(),
+                gitee_pkg_url: new_pkg.read_bytes(),
+                updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.GITEE_URL): new_sig.read_bytes(),
+            }
+            github_stalled = threading.Event()
+            seen_sig_urls = []
+            statuses = []
+
+            def open_archive(url):
+                if url == github_pkg_url:
+                    github_stalled.wait(1.0)
+                    raise OSError("slow github")
+                if url.endswith(".sig"):
+                    seen_sig_urls.append(url)
+                return io.BytesIO(archive_responses[url])
+
+            downloads = work / "downloads"
+            downloads.mkdir()
+            try:
+                with patch.object(updater, "_open_url", side_effect=open_archive):
+                    path = updater._verified_archive(
+                        new_release, updater.REPOSITORY_URL, public, downloads, on_status=statuses.append,
+                    )
+                self.assertEqual(path.read_bytes(), new_pkg.read_bytes())
+                self.assertEqual(seen_sig_urls, [updater._asset_url("v99.0.0", updater.SIGNATURE_NAME, updater.GITEE_URL)])
+                self.assertTrue(any("Gitee" in msg for msg in statuses))
+            finally:
+                github_stalled.set()

@@ -15,19 +15,31 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlsplit
 
 from . import stable_release
 from .deploy import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX, DeployError, _verify_anchor_permissions
+from .mirror_transport import (
+    GITEE_RAW_STABLE,
+    GITEE_REPOSITORY_URL,
+    GITHUB_RAW_STABLE,
+    GITHUB_REPOSITORY_URL,
+    MIRROR_LABELS,
+    ReleaseRedirectHandler,
+    download_with_auto_source,
+    open_release_url,
+    race_verified_metadata,
+)
 from .security import SecurityBoundaryError, atomic_write_private_json, ensure_private_dir, read_private_json
-from .signing import SignatureError, require_p256_public_key, validate_rel_posix_path, verify_detached
+from .signing import SignatureError, require_p256_public_key, sha256_digest, validate_rel_posix_path, verify_detached
 from .version import HUB_VERSION, parse_version
 
-REPOSITORY_URL = "https://github.com/zhao0349/xiaomi-nas-plugin-hub"
-GITEE_URL = "https://gitee.com/zhao0349/xiaomi-nas-plugin-hub"
+REPOSITORY_URL = GITHUB_REPOSITORY_URL
+GITEE_URL = GITEE_REPOSITORY_URL
 STABLE_CHANNELS = {
-    REPOSITORY_URL: "https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/hub-stable",
-    GITEE_URL: GITEE_URL + "/raw/hub-stable",
+    REPOSITORY_URL: GITHUB_RAW_STABLE,
+    GITEE_URL: GITEE_RAW_STABLE,
 }
 ARCHIVE_NAME = stable_release.ARCHIVE_NAME
 SIGNATURE_NAME = ARCHIVE_NAME + ".sig"
@@ -38,22 +50,17 @@ class HubUpdateError(SecurityBoundaryError):
     """Error suitable for the authenticated update API."""
 
 
-class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        target = urlsplit(newurl)
-        gitee = {"gitee.com", "raw.giteeusercontent.com", "foruda.gitee.com"}
-        allowed = gitee if urlsplit(req.full_url).netloc in gitee else {
-            "github.com", "api.github.com", "raw.githubusercontent.com", "release-assets.githubusercontent.com",
-            "objects.githubusercontent.com", "github-releases.githubusercontent.com",
-        }
-        if target.scheme != "https" or target.netloc not in allowed:
-            raise HubUpdateError("UPDATE_REDIRECT_DENIED", "发行附件跳转到了非项目下载服务。", 502)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+class _ChannelNotFound(Exception):
+    """Internal sentinel for 404 responses prior to downloading a stable manifest."""
 
 
-def _open_url(url: str):
-    request = urllib.request.Request(url, headers={"User-Agent": "Xiaomi-NAS-Plugin-Hub/" + HUB_VERSION})
-    return urllib.request.build_opener(_ReleaseRedirect()).open(request, timeout=15)
+class _ReleaseRedirect(ReleaseRedirectHandler):
+    def __init__(self) -> None:
+        super().__init__(error_factory=lambda message: HubUpdateError("UPDATE_REDIRECT_DENIED", message, 502))
+
+
+def _open_url(url: str, *, timeout: float = 15):
+    return open_release_url(url, timeout=timeout, redirect_handler=_ReleaseRedirect())
 
 
 def _asset_url(tag: str, name: str, repository: str = REPOSITORY_URL) -> str:
@@ -71,8 +78,7 @@ def _trust_anchor(root: Path) -> Path:
 
 
 def _stable_release(anchor: Path) -> tuple[dict, str, str] | None:
-    missing = 0
-    for repository, base in STABLE_CHANNELS.items():
+    def fetch_channel(_repo: str, base: str) -> tuple[dict, str]:
         with tempfile.TemporaryDirectory(prefix="xmhub-stable-") as temp:
             manifest = Path(temp) / stable_release.MANIFEST_NAME
             signature = Path(temp) / stable_release.SIGNATURE_NAME
@@ -80,14 +86,22 @@ def _stable_release(anchor: Path) -> tuple[dict, str, str] | None:
                 _, digest = _download(f"{base}/{manifest.name}", manifest, 16 * 1024)
                 _download(f"{base}/{signature.name}", signature, 4096)
                 verify_detached(manifest, signature, anchor)
-                return stable_release.parse_stable_release(manifest.read_bytes()), repository, digest
+                return stable_release.parse_stable_release(manifest.read_bytes()), digest
             except urllib.error.HTTPError as exc:
                 exc.close()
                 if exc.code == 404 and not manifest.exists():
-                    missing += 1
-            except (OSError, http.client.HTTPException, ValueError, HubUpdateError, SignatureError):
-                pass
-    if missing == len(STABLE_CHANNELS):
+                    raise _ChannelNotFound() from exc
+                raise
+
+    repository, result, errors = race_verified_metadata(
+        list(STABLE_CHANNELS.items()),
+        fetch_channel,
+        freshness_key=lambda item: parse_version(item[0]["version"]),
+    )
+    if result is not None and repository is not None:
+        manifest, digest = result
+        return manifest, repository, digest
+    if len(errors) == len(STABLE_CHANNELS) and all(isinstance(err, _ChannelNotFound) for err in errors.values()):
         return None
     raise HubUpdateError("UPDATE_RELEASE_UNAVAILABLE", "无法从 GitHub 或 Gitee 获取并验证 Hub 稳定版清单，请稍后重试。", 502)
 
@@ -105,31 +119,56 @@ def _download(url: str, destination: Path, limit: int) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def _verified_archive(release: dict, preferred: str, anchor: Path, work: Path) -> Path:
+def _verified_archive(
+    release: dict,
+    preferred: str,
+    anchor: Path,
+    work: Path,
+    *,
+    on_status: Callable[[str], None] | None = None,
+) -> Path:
     archive, signature = work / ARCHIVE_NAME, work / SIGNATURE_NAME
-    failure = None
-    for repository in (preferred, *(repo for repo in STABLE_CHANNELS if repo != preferred)):
-        archive.unlink(missing_ok=True)
+    tag = release["releaseTag"]
+    ordered_repos = [preferred, *(repo for repo in STABLE_CHANNELS if repo != preferred)]
+    candidates = [(MIRROR_LABELS.get(repo, repo), _asset_url(tag, ARCHIVE_NAME, repo)) for repo in ordered_repos]
+    repo_by_url = {url: repo for repo, (_, url) in zip(ordered_repos, candidates)}
+
+    def handle_stage(kind: str, detail: str) -> None:
+        if on_status is None:
+            return
+        if kind == "probing":
+            on_status("正在并发探测 Hub 更新源（GitHub / Gitee）…")
+        elif kind == "downloading":
+            on_status(detail.replace("下载…", "下载 Hub 更新包…"))
+        else:
+            on_status(detail)
+
+    def verify_archive(archive_path: Path, _label: str, url: str) -> None:
+        if archive_path.stat().st_size != release["assetSize"] or sha256_digest(archive_path) != release["sha256"]:
+            raise HubUpdateError("UPDATE_ARCHIVE_MISMATCH", "安装包与已验签清单中的长度或摘要不符。", 409)
         signature.unlink(missing_ok=True)
         try:
-            tag = release["releaseTag"]
-            _download(_asset_url(tag, SIGNATURE_NAME, repository), signature, 4096)
-            size, digest = _download(_asset_url(tag, ARCHIVE_NAME, repository), archive, release["assetSize"])
-            if size != release["assetSize"] or digest != release["sha256"]:
-                raise HubUpdateError("UPDATE_ARCHIVE_MISMATCH", "安装包与已验签清单中的长度或摘要不符。", 409)
-            verify_detached(archive, signature, anchor)
-            return archive
-        except SignatureError:
-            failure = HubUpdateError("UPDATE_SIGNATURE_INVALID", "设备已固定的发行公钥未能验证安装包签名。", 409)
-        except HubUpdateError as exc:
-            failure = exc
-        except urllib.error.HTTPError as exc:
-            exc.close()
-        except (OSError, http.client.HTTPException):
-            pass
-    if failure:
-        raise failure
-    raise HubUpdateError("UPDATE_ASSETS_UNAVAILABLE", "无法从 GitHub 或 Gitee 下载已验签清单指定的 Hub 安装包与签名。", 502)
+            _download(_asset_url(tag, SIGNATURE_NAME, repo_by_url[url]), signature, 4096)
+            verify_detached(archive_path, signature, anchor)
+        except SignatureError as exc:
+            raise HubUpdateError("UPDATE_SIGNATURE_INVALID", "设备已固定的发行公钥未能验证安装包签名。", 409) from exc
+
+    magic_prefix = b"\x1f\x8b" if release["assetSize"] >= 64 else b""
+    try:
+        download_with_auto_source(
+            candidates,
+            archive,
+            expected_size=release["assetSize"],
+            opener=_open_url,
+            magic_prefix=magic_prefix,
+            on_stage=handle_stage,
+            verify_file=verify_archive,
+        )
+        return archive
+    except HubUpdateError:
+        raise
+    except (OSError, http.client.HTTPException, ValueError, SignatureError) as exc:
+        raise HubUpdateError("UPDATE_ASSETS_UNAVAILABLE", "无法从 GitHub 或 Gitee 下载已验签清单指定的 Hub 安装包与签名。", 502) from exc
 
 
 def _unpack(archive: Path, destination: Path) -> None:
@@ -147,7 +186,15 @@ def _unpack(archive: Path, destination: Path) -> None:
                 raise ValueError("unexpected bootstrap archive entry")
 
 
-def _apply_release(root: Path, user_id: str, version: str, checked_digest: str | None, work: Path) -> None:
+def _apply_release(
+    root: Path,
+    user_id: str,
+    version: str,
+    checked_digest: str | None,
+    work: Path,
+    *,
+    on_status: Callable[[str], None] | None = None,
+) -> None:
     anchor = _trust_anchor(root)
     release = _stable_release(anchor)
     if not release:
@@ -156,7 +203,9 @@ def _apply_release(root: Path, user_id: str, version: str, checked_digest: str |
     if (manifest["version"] != version or parse_version(version) <= parse_version(HUB_VERSION)
             or checked_digest is not None and checked_digest != digest):
         raise HubUpdateError("UPDATE_RELEASE_CHANGED", "Hub 稳定版清单已改变，请重新检查更新。", 409)
-    archive = _verified_archive(manifest, repository, anchor, work)
+    archive = _verified_archive(manifest, repository, anchor, work, on_status=on_status)
+    if on_status is not None:
+        on_status("正在校验签名并安装 Hub 更新…")
     release_dir = work / "release"
     release_dir.mkdir()
     _unpack(archive, release_dir)
@@ -283,13 +332,21 @@ def run_update(root: Path, user_id: str) -> bool:
     state = read_private_json(state_file, default={})
     if state.get("status") != "installing":
         return False
+    last_message = [None]
+
+    def update_status(message: str) -> None:
+        if last_message[0] == message:
+            return
+        last_message[0] = message
+        atomic_write_private_json(state_file, {**state, "message": message})
+
     work = ensure_private_dir(update_dir) / "staging"
     try:
         if work.exists():
             shutil.rmtree(work)
         work.mkdir(mode=0o700)
         try:
-            _apply_release(root, user_id, state["latestVersion"], state.get("manifestSha256"), work)
+            _apply_release(root, user_id, state["latestVersion"], state.get("manifestSha256"), work, on_status=update_status)
         finally:
             shutil.rmtree(work)
     except Exception as exc:
