@@ -23,8 +23,15 @@ from urllib.parse import urlsplit
 from .installer import HubError, HubInstaller
 from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
 from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG, Source, open_static_url
+from .mirror_transport import (
+    TransferCancelledError,
+    _call_opener,
+    download_with_auto_source,
+    is_official_mirror_url,
+    race_verified_metadata,
+)
 from .security import SecurityBoundaryError, ensure_private_dir
-from .signing import MAX_BUNDLE_BYTES, SignatureError, validated_bundle_entries
+from .signing import MAX_BUNDLE_BYTES, SignatureError, sha256_digest, validated_bundle_entries
 from .updater import _open_url
 
 
@@ -39,23 +46,39 @@ class Download:
     cancelled: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
     connection: socket.socket | None = None
+    connections: set[socket.socket] = field(default_factory=set)
 
     def check(self) -> None:
         if self.cancelled.is_set():
             raise HubError("已取消安装。", code="INSTALL_CANCELLED", status_code=409)
 
+    def register_socket(self, sock: socket.socket) -> None:
+        self.connections.add(sock)
+        self.connection = sock
+
+    def unregister_socket(self, sock: socket.socket) -> None:
+        self.connections.discard(sock)
+        if self.connection is sock:
+            self.connection = next(iter(self.connections), None)
+
+    def abort_all(self) -> None:
+        for sock in list(self.connections):
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
     def attach(self, response: http.client.HTTPResponse) -> None:
         # Retain a handle we can shut down even while urllib is blocked reading TLS.
         borrowed = socket.socket(fileno=response.fileno())
         try:
-            self.connection = borrowed.dup()
+            sock = borrowed.dup()
         finally:
             borrowed.detach()
+        self.register_socket(sock)
 
 
-def _open_source_url(url: str):
-    if urlsplit(url).hostname in {"github.com", "raw.githubusercontent.com"}:
-        return _open_url(url)
+def _open_source_url(url: str, *, timeout: float = 15):
+    if is_official_mirror_url(url):
+        return _call_opener(_open_url, url, timeout=timeout)
     return open_static_url(url)
 
 
@@ -240,7 +263,22 @@ class PluginDistribution:
                 source = next((s for s in self.sources.list() if s.id == pkg["sourceId"] and s.enabled), None)
                 if source is None:
                     return None
-                data = _read_asset(f"{source.base}/icons/{filename}", 2 * 1024 * 1024)
+                if source.id == OFFICIAL:
+                    def fetch_verified_icon(_label: str, url: str) -> bytes:
+                        candidate = _read_asset(url, 2 * 1024 * 1024)
+                        if hashlib.sha256(candidate).hexdigest() != digest:
+                            raise ValueError("Icon digest mismatch")
+                        return candidate
+
+                    _, raced, _ = race_verified_metadata(
+                        source.icon_urls(filename),
+                        fetch_verified_icon,
+                        freshness_key=lambda _payload: 0,
+                    )
+                    if raced is not None:
+                        data = raced
+                else:
+                    data = _read_asset(f"{source.base}/icons/{filename}", 2 * 1024 * 1024)
             if hashlib.sha256(data).hexdigest() == digest:
                 self._icons[plugin_id] = (digest, data)
                 return data
@@ -254,9 +292,7 @@ class PluginDistribution:
             if transfer is None:
                 raise HubError("当前操作已离开下载阶段，无法取消。", code="INSTALL_NOT_CANCELLABLE", status_code=409)
             transfer.cancelled.set()
-            if transfer.connection is not None:
-                with suppress(OSError):
-                    transfer.connection.shutdown(socket.SHUT_RDWR)
+            transfer.abort_all()
         # The worker closes its files and removes the temporary directory before acknowledging.
         transfer.finished.wait()
 
@@ -279,30 +315,77 @@ class PluginDistribution:
             with self._temp() as tmp:
                 directory = Path(tmp)
                 path = directory / "release.mihub"
+                verified_files: list[PackageFiles] = []
+
+                def register_sock(sock: socket.socket) -> None:
+                    with self._lock:
+                        transfer.register_socket(sock)
+                        if transfer.cancelled.is_set():
+                            with suppress(OSError):
+                                sock.shutdown(socket.SHUT_RDWR)
+
+                def unregister_sock(sock: socket.socket) -> None:
+                    with self._lock:
+                        transfer.unregister_socket(sock)
+
+                def handle_stage(kind: str, detail: str) -> None:
+                    if not progress:
+                        return
+                    if kind == "downloading":
+                        detail = detail.replace("下载…", "下载安装包")
+                    with self._lock:
+                        if transfer.cancelled.is_set():
+                            return
+                        progress(operation_id, stage="downloading", progress_mode="determinate", detail=detail)
+
+                def handle_progress(downloaded: int, expected: int) -> None:
+                    if not progress or expected <= 0:
+                        return
+                    with self._lock:
+                        if transfer.cancelled.is_set():
+                            return
+                        progress(operation_id, percent=100 * downloaded / expected)
+
+                def verify_package(asset_path: Path, _label: str, _url: str) -> None:
+                    stage_dir = directory / f"unpack-{secrets.token_hex(4)}"
+                    stage_dir.mkdir()
+                    try:
+                        unpacked = _unpack_envelope(asset_path, stage_dir)
+                        if sha256_digest(unpacked.bundle) != pkg["sha256"]:
+                            raise ValueError("安装包内部摘要与已签名清单不符。")
+                        verified_files.append(unpacked)
+                    except Exception:
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                        raise
+
                 with self._lock:
                     if operation_id:
                         self._downloads[operation_id] = transfer
                     if progress:
                         progress(operation_id, stage="downloading", progress_mode="determinate", percent=0,
-                                 detail="正在从项目 Release 下载安装包")
-                with _open_source_url(origin.asset_url(pkg)) as source, path.open("xb") as output:
-                    with self._lock:
-                        transfer.check()
-                        if operation_id:
-                            transfer.attach(source)
-                    downloaded = 0
-                    while downloaded < size:
-                        transfer.check()
-                        chunk = source.read1(min(CHUNK, size - downloaded))
-                        if not chunk:
-                            break
-                        output.write(chunk)
-                        downloaded += len(chunk)
-                        if progress:
-                            progress(operation_id, percent=100 * downloaded / size)
+                                 detail="正在准备下载安装包")
+                try:
+                    download_with_auto_source(
+                        origin.asset_urls(pkg),
+                        path,
+                        expected_size=size,
+                        opener=_open_source_url,
+                        magic_prefix=b"PK\x03\x04",
+                        cancel_event=transfer.cancelled,
+                        register_socket=register_sock if operation_id else None,
+                        unregister_socket=unregister_sock if operation_id else None,
+                        on_stage=handle_stage,
+                        on_progress=handle_progress,
+                        verify_file=verify_package,
+                        recoverable_errors=(*NETWORK_ERRORS, ValueError, SignatureError, HubError),
+                    )
+                except TransferCancelledError as exc:
+                    raise HubError("已取消安装。", code="INSTALL_CANCELLED", status_code=409) from exc
+                except (*NETWORK_ERRORS, ValueError, SignatureError) as exc:
                     transfer.check()
-                    if downloaded != size or source.read(1):
-                        raise HubError("安装包下载不完整或长度不符。", code="PLUGIN_DOWNLOAD_FAILED", status_code=502)
+                    raise HubError("无法下载插件包，请检查 NAS 网络后重试。",
+                                   code="PLUGIN_DOWNLOAD_FAILED", status_code=502) from exc
+
                 # Cancellation and the handoff to the installer have one linearization point.
                 with self._lock:
                     transfer.check()
@@ -311,7 +394,7 @@ class PluginDistribution:
                         progress(operation_id, stage="installing", progress_mode="indeterminate",
                                  detail="正在校验签名并安装插件")
                 try:
-                    files = _unpack_envelope(path, directory)
+                    files = verified_files[-1]
                     key = self.installer.public_key
                     if origin.id != OFFICIAL:
                         key = directory / "source-public.pem"
@@ -333,8 +416,11 @@ class PluginDistribution:
         finally:
             with self._lock:
                 self._downloads.pop(operation_id, None)
-                if transfer.connection is not None:
-                    transfer.connection.close()
+                for sock in list(transfer.connections):
+                    with suppress(OSError):
+                        sock.close()
+                transfer.connections.clear()
+                transfer.connection = None
                 transfer.finished.set()
 
     def preview(self, stream: BinaryIO, length: int, owner: str, *, developer_mode: bool = False) -> dict[str, Any]:

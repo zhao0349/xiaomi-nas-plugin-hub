@@ -31,6 +31,7 @@
 | `test_native_entry.py` | 小米原生入口投影、`hub_bridge` / CGI 路由隔离、每插件网关令牌、`systemd` 开机恢复与 bridge NAT 边界 |
 | `test_plugin_distribution.py` | 市场在线/离线软件源绑定、开发者模式审批、第三方签名覆盖与未签名安装确认流 |
 | `test_market_sources_transport.py` | GitHub 签名软件源分支归档拉取与单文件回退 |
+| `test_mirror_transport.py` | 官方源 GitHub / Gitee 并发测速选源、低速/错包自动回退与下载取消 |
 | `hub_bridge.cjs` | `hub/web/navigation.js` 与 `hub/web/app.js` 的桌面 Shadow DOM 内联、移动端 iframe 顶栏与新旧 HTML 契约兼容测试 |
 | `native_entry_firmware.lua` | 用于在 RP05 真实 Lua 与 `NasPluginCenter` 环境下验证原生投影行为的固件侧测试脚本 |
 
