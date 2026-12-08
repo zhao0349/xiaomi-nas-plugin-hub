@@ -650,6 +650,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def hub_server(self) -> HubWebServer:
         return self.server  # type: ignore[return-value]
 
+    def _auto_updater(self) -> AutoUpdater | None:
+        return getattr(getattr(self, "server", None), "auto_updater", None)
+
     def address_string(self) -> str:
         addr = getattr(self, "client_address", None)
         if isinstance(addr, tuple) and addr:
@@ -978,8 +981,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "安全令牌已失效，请刷新页面后重试"},
                 )
                 return None
-        if self.hub_server.auto_updater is not None:
-            self.hub_server.auto_updater.record_hub_activity()
+        auto_updater = self._auto_updater()
+        if auto_updater is not None:
+            auto_updater.record_hub_activity()
         return sess
 
     def _resolve_static(self, base_dir: Path, rel_url: str) -> Path | None:
@@ -1022,8 +1026,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     new_token, csrf = self._issue_session("lan_setup", epoch=epoch)
             if new_token:
                 sess = {"token": new_token, "csrf": csrf}
-        if sess is not None and sess.get("channel") != "lan_setup" and self.hub_server.auto_updater is not None:
-            self.hub_server.auto_updater.record_hub_activity()
+        auto_updater = self._auto_updater()
+        if sess is not None and sess.get("channel") != "lan_setup" and auto_updater is not None:
+            auto_updater.record_hub_activity()
         csrf_val = str(sess["csrf"]) if sess is not None else ""
         sess_val = str(sess["token"]) if sess is not None else ""
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
@@ -1362,7 +1367,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
                 )
                 return
-            auto_updater = getattr(self.hub_server, "auto_updater", None)
+            auto_updater = self._auto_updater()
             if auto_updater is not None:
                 auto_updater.begin_user_request()
             try:
@@ -1695,7 +1700,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            auto_updater = getattr(self.hub_server, "auto_updater", None)
+            auto_updater = self._auto_updater()
             if auto_updater is not None:
                 auto_updater.begin_user_request()
             try:
@@ -1726,14 +1731,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         except HubError:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": "更新请求参数无效"})
         else:
-            if self.hub_server.auto_updater is not None:
-                self.hub_server.auto_updater.clear_pause("hub")
+            auto_updater = self._auto_updater()
+            if auto_updater is not None:
+                auto_updater.clear_pause("hub")
             self._send_json(HTTPStatus.ACCEPTED if install else HTTPStatus.OK, {"ok": True, **result})
 
     def _handle_auto_update_config(self) -> None:
         if not self._require_auth(mutate=True):
             return
-        auto_updater = getattr(self.hub_server, "auto_updater", None)
+        auto_updater = self._auto_updater()
         if auto_updater is None:
             self._drain_small_request_body()
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "自动更新服务未启用"})
@@ -2214,8 +2220,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 wait_timeout_sec=wait_sec,
                 error_mapper=_classify_plugin_operation_error,
             )
-            if req_path in ("/api/install", "/api/install/manual") and self.hub_server.auto_updater is not None:
-                self.hub_server.auto_updater.clear_pause(f"plugin:{pkg_id}")
+            auto_updater = self._auto_updater()
+            if req_path in ("/api/install", "/api/install/manual") and auto_updater is not None:
+                auto_updater.clear_pause(f"plugin:{pkg_id}")
             self._send_json(status_code, res)
         except OperationConflictError as exc:
             self._send_json(

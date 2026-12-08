@@ -33,7 +33,7 @@ from hub.installer import HubError, HubInstaller
 from hub.manifest import load_verified_catalog, validate_manifest
 from hub.operations import HubOperationCoordinator
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
-from hub.server import HubWebServer
+from hub.server import HubRequestHandler, HubWebServer
 from hub.services.cloudsync_service import CloudSyncBackend
 from hub.services.dockerctl_service import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
@@ -1545,6 +1545,26 @@ class HubAutoUpdateHTTPAndDiagnosticsTests(unittest.TestCase):
                 (au_diag["autoUpdateHub"], au_diag["autoUpdatePlugins"], au_diag["includeThirdPartySources"]),
                 (True, True, True),
             )
+
+    def test_bare_request_handler_without_server_handles_get_and_post(self) -> None:
+        for reason, expected in (("identity", 403), ("session", 401), ("csrf", 403)):
+            with self.subTest(reason=reason):
+                h = object.__new__(HubRequestHandler)
+                h.path, h.headers = "/plugin/u10001/pluginhub/api/install", {"Content-Length": "2"}
+                h.rfile = Mock()
+                h.rfile.read.return_value = b"{}"
+                h._has_conflicting_client_identity = Mock(return_value=reason == "identity")
+                h._verify_session = Mock(return_value={"csrf": "exp"} if reason == "csrf" else None)
+                h._send_json = Mock(side_effect=lambda *_: h.rfile.read.assert_called_once_with(2))
+                h.do_POST()
+                self.assertEqual(h._send_json.call_args.args[0], expected)
+
+        h_get = object.__new__(HubRequestHandler)
+        h_get.path, h_get.headers = "/plugin/u10001/pluginhub/api/status", {}
+        h_get._has_conflicting_client_identity = Mock(return_value=True)
+        h_get._send_json = Mock()
+        h_get.do_GET()
+        self.assertEqual(h_get._send_json.call_args.args[0], 403)
 
 
 if __name__ == "__main__":
