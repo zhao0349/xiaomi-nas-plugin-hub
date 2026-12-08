@@ -4811,6 +4811,12 @@ class CloudSyncBackend:
             "completedPaths": self._collect_completed_paths(acct),
         }
 
+    def update_readiness(self) -> tuple[bool, str]:
+        with self._lock:
+            if self._active_job is not None or bool(self._active_io_handles):
+                return True, "正在执行网盘同步任务"
+        return False, ""
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             saved_app_id = str(self._state.get("savedAppId") or "")
@@ -7427,6 +7433,7 @@ class CloudSyncHTTPServer(ZeroTrustPluginHTTPServer):
             health_only=health_only,
             health_paths=("/healthz", "/api/status"),
             default_dedicated_socket=default_dedicated_socket,
+            update_readiness_provider=(None if health_only else backend.update_readiness),
         )
 
 

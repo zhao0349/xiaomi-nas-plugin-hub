@@ -14,6 +14,7 @@ import argparse
 import base64
 import copy
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -154,6 +155,22 @@ RESERVED_PCBACKUP_STAGING_NAMES = frozenset({".pcbackup-staging", PCBACKUP_STAGI
 SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
+def _tracked_transfer_call(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(self: PcBackupBackend, *args: Any, **kwargs: Any) -> Any:
+        with self._transfer_guard_lock:
+            self._active_transfer_calls += 1
+            self._last_transfer_activity_at = float(self.wall_clock())
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            with self._transfer_guard_lock:
+                self._active_transfer_calls = max(0, self._active_transfer_calls - 1)
+                self._last_transfer_activity_at = float(self.wall_clock())
+
+    return wrapper
+
+
 class PcBackupBackend:
     """Zero-trust incremental backup engine running on the Xiaomi NAS."""
 
@@ -209,9 +226,29 @@ class PcBackupBackend:
         self._session_dirty_parts: dict[str, set[Path]] = {}
         self._device_last_seen_mem: dict[str, int] = {}
         self._live_job_overlay: dict[str, dict[str, Any]] = {}
+        self._transfer_guard_lock = threading.Lock()
+        self._active_transfer_calls = 0
+        self._last_transfer_activity_at: float | None = None
         self._state = self._load_state()
         if self._reclaim_orphan_staging_locked():
             self._persist_locked()
+
+    def update_readiness(self) -> tuple[bool, str]:
+        with self._transfer_guard_lock:
+            active_calls = self._active_transfer_calls
+            last_at = self._last_transfer_activity_at
+        if active_calls > 0:
+            return True, "正在执行 PC 增量备份传输"
+        now = float(self.wall_clock())
+        with self._lock:
+            jobs = self._state.get("jobs") or []
+            transferring = any(
+                isinstance(j, dict) and j.get("status") in ("transferring", "confirming")
+                for j in jobs
+            )
+        if transferring and last_at is not None and (now - last_at) < 180.0:
+            return True, "PC 增量备份传输尚未结束"
+        return False, ""
 
     @property
     def staging_root(self) -> Path:
@@ -1966,6 +2003,7 @@ class PcBackupBackend:
                 },
             }
 
+    @_tracked_transfer_call
     def plan_incremental_sync(
         self,
         *,
@@ -2176,6 +2214,7 @@ class PcBackupBackend:
                 "job": self._public_job_view(job),
             }
 
+    @_tracked_transfer_call
     def upload_chunk(
         self,
         *,
@@ -2960,6 +2999,7 @@ class PcBackupBackend:
             seen.add(rel)
         return True, sorted(seen)
 
+    @_tracked_transfer_call
     def commit_incremental_sync(
         self,
         *,
@@ -3898,6 +3938,7 @@ class PcBackupHTTPServer(ZeroTrustPluginHTTPServer):
             default_dedicated_socket=default_dedicated_socket,
             max_concurrent_requests=max_concurrent_requests,
             request_timeout_sec=request_timeout_sec,
+            update_readiness_provider=(None if health_only else backend.update_readiness),
         )
 
 

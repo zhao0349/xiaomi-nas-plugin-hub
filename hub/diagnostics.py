@@ -447,11 +447,53 @@ def collect_diagnostics(
         "deployScript": _is_regular_present(hub_base / "current/scripts/deploy.sh"),
         "nginxConf": _is_regular_present(resolved_root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf"),
     }
+    auto_cfg_file = hub_base / "update/auto-update-config.json"
+    auto_state_file = hub_base / "update/auto-update-state.json"
+    auto_update_summary: dict[str, Any] = {
+        "autoUpdateHub": False,
+        "autoUpdatePlugins": False,
+        "includeThirdPartySources": False,
+        "learning": True,
+        "sampleHours": 0,
+        "lastCheckAt": None,
+        "pausedCount": 0,
+        "historyCount": 0,
+    }
+    if not auto_cfg_file.is_symlink() and auto_cfg_file.is_file():
+        try:
+            raw_cfg = json.loads(read_regular_file_bytes(auto_cfg_file, max_bytes=16 * 1024).decode("utf-8"))
+            if isinstance(raw_cfg, dict):
+                auto_update_summary["autoUpdateHub"] = raw_cfg.get("autoUpdateHub") is True
+                auto_update_summary["autoUpdatePlugins"] = raw_cfg.get("autoUpdatePlugins") is True
+                auto_update_summary["includeThirdPartySources"] = raw_cfg.get("includeThirdPartySources") is True
+        except Exception:
+            pass
+    if not auto_state_file.is_symlink() and auto_state_file.is_file():
+        try:
+            raw_st = json.loads(read_regular_file_bytes(auto_state_file, max_bytes=256 * 1024).decode("utf-8"))
+            if isinstance(raw_st, dict):
+                sample_hours = int(raw_st.get("totalSampleHours") or 0)
+                auto_update_summary["sampleHours"] = sample_hours
+                auto_update_summary["learning"] = sample_hours < 48
+                last_chk = raw_st.get("lastCheckAt")
+                auto_update_summary["lastCheckAt"] = int(last_chk) if isinstance(last_chk, (int, float)) else None
+                failures = raw_st.get("failures")
+                if isinstance(failures, dict):
+                    auto_update_summary["pausedCount"] = sum(
+                        1 for rec in failures.values() if isinstance(rec, dict) and rec.get("paused") is True
+                    )
+                history = raw_st.get("history")
+                if isinstance(history, list):
+                    auto_update_summary["historyCount"] = len(history)
+        except Exception:
+            pass
+
     hub_section: dict[str, Any] = {
         "trustAnchor": trust_info,
         "nativeProjectionsStatus": proj_status,
         "nativeProjectionKeys": proj_keys,
         "filesPresence": files_presence,
+        "autoUpdate": auto_update_summary,
         "services": {
             "hub": svc_fn("xiaomi-plugin-hub.service"),
             "restore": svc_fn("xiaomi-plugin-hub-restore.service"),

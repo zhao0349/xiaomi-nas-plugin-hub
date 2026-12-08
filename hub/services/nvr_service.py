@@ -41,6 +41,8 @@ class NvrHTTPServer(ZeroTrustPluginHTTPServer):
         self.engine = engine
         self.media = media
         self.install_state = Path(install_state)
+        self._active_media_lock = threading.Lock()
+        self._active_media_streams = 0
         # Grants last for one running installation, even across a rapid reinstall.
         self.media_key = secrets.token_bytes(32)
         self.ffmpeg_version = None
@@ -54,7 +56,27 @@ class NvrHTTPServer(ZeroTrustPluginHTTPServer):
                 pass
         super().__init__(address, NvrRequestHandler, plugin_id="nvr", ui_key="nvr",
                          cookie_name="xiaomi_nvr_session", session_header_name="X-Nvr-Session",
-                         state_dir=engine.state_dir, default_dedicated_socket=SOCKET, **kwargs)
+                         state_dir=engine.state_dir, default_dedicated_socket=SOCKET,
+                         update_readiness_provider=(None if kwargs.get("health_only") else self.update_readiness),
+                         **kwargs)
+
+    def update_readiness(self) -> tuple[bool, str]:
+        with self._active_media_lock:
+            streams = self._active_media_streams
+        if streams > 0:
+            return True, "正在播放、回放或导出录像"
+        prep = self.media.preparations
+        with prep.lock:
+            prep_active = any(
+                job.state in ("queued", "running") and not job.cancel.is_set()
+                for job in prep.jobs.values()
+            )
+        if prep_active:
+            return True, "正在播放、回放或导出录像"
+        cleanup_job = self.media.missing_cleanup.status().get("job")
+        if isinstance(cleanup_job, dict) and cleanup_job.get("status") == "running":
+            return True, "正在清理缺失录像索引"
+        return False, ""
 
     def installation(self, entry):
         try:
@@ -159,7 +181,14 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             else:
                 return False
             self._authorize_media(entry)
-            self.server.media.serve(self, subpath, parse_qs(url.query, keep_blank_values=True))
+            self.server.record_user_activity()
+            with self.server._active_media_lock:
+                self.server._active_media_streams += 1
+            try:
+                self.server.media.serve(self, subpath, parse_qs(url.query, keep_blank_values=True))
+            finally:
+                with self.server._active_media_lock:
+                    self.server._active_media_streams = max(0, self.server._active_media_streams - 1)
         except SecurityBoundaryError as exc:
             if self.command == "HEAD":
                 self.send_error(exc.status)

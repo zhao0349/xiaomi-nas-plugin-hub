@@ -33,6 +33,12 @@ def project_manifest(project):
     for key in ("dataVersion", "minDataVersion"):
         if key in meta:
             manifest[key] = meta[key]
+    for key in ("autoUpdate", "suppressUpdate"):
+        if key in meta:
+            if type(meta[key]) is not bool:
+                raise ValueError(f"Invalid plugin.json {key}")
+            if (key == "autoUpdate" and meta[key] is False) or (key == "suppressUpdate" and meta[key] is True):
+                manifest[key] = meta[key]
     validate_manifest(manifest)
     for name in ("LICENSE", "ui/index.html", "icon.png"):
         item = project / name

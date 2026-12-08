@@ -96,7 +96,11 @@ def _stable_release(anchor: Path) -> tuple[dict, str, str] | None:
     repository, result, errors = race_verified_metadata(
         list(STABLE_CHANNELS.items()),
         fetch_channel,
-        freshness_key=lambda item: parse_version(item[0]["version"]),
+        freshness_key=lambda item: (
+            parse_version(item[0]["version"]),
+            1 if stable_release.is_update_suppressed(item[0]) else 0,
+            0 if stable_release.is_auto_update_allowed(item[0]) else 1,
+        ),
     )
     if result is not None and repository is not None:
         manifest, digest = result
@@ -193,6 +197,7 @@ def _apply_release(
     checked_digest: str | None,
     work: Path,
     *,
+    trigger: str = "manual",
     on_status: Callable[[str], None] | None = None,
 ) -> None:
     anchor = _trust_anchor(root)
@@ -200,6 +205,10 @@ def _apply_release(
     if not release:
         raise HubUpdateError("UPDATE_RELEASE_CHANGED", "可安装版本已改变，请重新检查更新。", 409)
     manifest, repository, digest = release
+    if stable_release.is_update_suppressed(manifest):
+        raise HubUpdateError("UPDATE_SUPPRESSED", "该 Hub 版本已暂停在线推送，请从 GitHub Release 手动下载。", 409)
+    if trigger == "auto" and not stable_release.is_auto_update_allowed(manifest):
+        raise HubUpdateError("AUTO_UPDATE_DISABLED", "该 Hub 版本已关闭自动更新，请手动检查更新。", 409)
     if (manifest["version"] != version or parse_version(version) <= parse_version(HUB_VERSION)
             or checked_digest is not None and checked_digest != digest):
         raise HubUpdateError("UPDATE_RELEASE_CHANGED", "Hub 稳定版清单已改变，请重新检查更新。", 409)
@@ -279,11 +288,30 @@ class HubUpdater:
 
     @staticmethod
     def _public_status(state: dict) -> dict:
-        return {"currentVersion": HUB_VERSION, **{k: v for k, v in state.items() if k != "manifestSha256"}}
+        return {
+            "currentVersion": HUB_VERSION,
+            **{k: v for k, v in state.items() if k not in ("manifestSha256", "trigger")},
+        }
 
     def status(self) -> dict:
         with self._lock:
             return self._public_status(self._saved_status())
+
+    def inspect_release(self) -> dict | None:
+        """Fetch and verify the signed stable Hub release pointer without mutating update/status.json."""
+        release = _stable_release(_trust_anchor(self.installer.root))
+        if not release:
+            return None
+        manifest, _, digest = release
+        version = manifest["version"]
+        return {
+            "manifest": manifest,
+            "digest": digest,
+            "version": version,
+            "hasUpdate": parse_version(version) > parse_version(HUB_VERSION),
+            "autoUpdateAllowed": stable_release.is_auto_update_allowed(manifest),
+            "suppressed": stable_release.is_update_suppressed(manifest),
+        }
 
     def check(self) -> dict:
         with self._lock:
@@ -299,12 +327,15 @@ class HubUpdater:
                 state = {"status": "no_release", "message": "GitHub 和 Gitee 均未找到 Hub 稳定版清单。"}
             else:
                 manifest, _, digest = release
-                version = manifest["version"]
-                state = {"latestVersion": version}
-                if parse_version(version) > parse_version(HUB_VERSION):
-                    state.update(status="available", manifestSha256=digest)
+                if stable_release.is_update_suppressed(manifest):
+                    state = {"status": "up_to_date"}
                 else:
-                    state["status"] = "up_to_date"
+                    version = manifest["version"]
+                    state = {"latestVersion": version}
+                    if parse_version(version) > parse_version(HUB_VERSION):
+                        state.update(status="available", manifestSha256=digest)
+                    else:
+                        state["status"] = "up_to_date"
             atomic_write_private_json(self._state_file, state)
             return self._public_status(state)
 
@@ -315,7 +346,35 @@ class HubUpdater:
                 return self._public_status(state)
             if state["status"] != "available" or state.get("latestVersion") != version:
                 raise HubUpdateError("UPDATE_CHECK_REQUIRED", "请先检查可安装的 Hub 版本。", 409)
-            pending = {"status": "installing", "latestVersion": version, "manifestSha256": state["manifestSha256"]}
+            pending = {
+                "status": "installing",
+                "latestVersion": version,
+                "manifestSha256": state["manifestSha256"],
+                "trigger": "manual",
+            }
+            atomic_write_private_json(self._state_file, pending)
+            try:
+                self._start_update_service()
+            except (OSError, subprocess.SubprocessError, HubUpdateError) as exc:
+                message = "无法启动 NAS 系统更新服务，请查看服务状态后重试。"
+                atomic_write_private_json(self._state_file, {"status": "failed", "message": message})
+                raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", message, 503) from exc
+            return self._public_status(pending)
+
+    def install_from_auto(self, version: str, manifest_sha256: str) -> dict:
+        """Start an unattended Hub upgrade against a verified manifest digest."""
+        with self._lock:
+            state = self._saved_status()
+            if state["status"] == "installing":
+                raise HubUpdateError("UPDATE_IN_PROGRESS", "Hub 更新正在进行中。", 409)
+            if parse_version(version) <= parse_version(HUB_VERSION):
+                raise HubUpdateError("UPDATE_NOT_AVAILABLE", "当前 Hub 已是最新版本。", 409)
+            pending = {
+                "status": "installing",
+                "latestVersion": version,
+                "manifestSha256": manifest_sha256,
+                "trigger": "auto",
+            }
             atomic_write_private_json(self._state_file, pending)
             try:
                 self._start_update_service()
@@ -346,7 +405,15 @@ def run_update(root: Path, user_id: str) -> bool:
             shutil.rmtree(work)
         work.mkdir(mode=0o700)
         try:
-            _apply_release(root, user_id, state["latestVersion"], state.get("manifestSha256"), work, on_status=update_status)
+            _apply_release(
+                root,
+                user_id,
+                state["latestVersion"],
+                state.get("manifestSha256"),
+                work,
+                trigger=str(state.get("trigger") or "manual"),
+                on_status=update_status,
+            )
         finally:
             shutil.rmtree(work)
     except Exception as exc:

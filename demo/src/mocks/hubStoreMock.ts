@@ -284,6 +284,33 @@ export class HubStoreMock implements DemoEndpointHandler {
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
   private hubVersion = '0.1.58';
+  private autoUpdateConfig = {
+    autoUpdateHub: false,
+    autoUpdatePlugins: false,
+    includeThirdPartySources: false,
+  };
+  private autoUpdateHistory = [
+    {
+      timestamp: Math.floor(Date.now() / 1000) - 86400 * 2,
+      targetType: 'plugin' as const,
+      targetId: 'webdav',
+      targetName: 'WebDAV 文件桥',
+      fromVersion: '0.2.1',
+      toVersion: '0.2.2',
+      status: 'succeeded' as const,
+      reason: '空闲时段自动更新成功',
+    },
+    {
+      timestamp: Math.floor(Date.now() / 1000) - 86400,
+      targetType: 'plugin' as const,
+      targetId: 'songloft',
+      targetName: '小爱点歌台',
+      fromVersion: '0.1.7',
+      toVersion: '0.1.8',
+      status: 'deferred' as const,
+      reason: '小爱音箱正在播放音乐',
+    },
+  ];
   private developerState: 'DISABLED' | 'PENDING' | 'ENABLED' = 'DISABLED';
   private sources: DemoSourceItem[] = [];
   private pendingPreviewCandidate: DemoSourceItem | null = null;
@@ -309,6 +336,11 @@ export class HubStoreMock implements DemoEndpointHandler {
     ];
     this.cacheClearedByPlugin.clear();
     this.hubVersion = '0.1.58';
+    this.autoUpdateConfig = {
+      autoUpdateHub: false,
+      autoUpdatePlugins: false,
+      includeThirdPartySources: false,
+    };
     this.developerState = 'DISABLED';
     this.sources = [
       {
@@ -385,6 +417,32 @@ export class HubStoreMock implements DemoEndpointHandler {
               }
             : null,
       },
+    };
+  }
+
+  private autoUpdatePayload() {
+    const enabled = this.autoUpdateConfig.autoUpdateHub || this.autoUpdateConfig.autoUpdatePlugins;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return {
+      ok: true,
+      config: { ...this.autoUpdateConfig },
+      idleProfile: {
+        learning: false,
+        sampleHours: 72,
+        requiredSampleHours: 48,
+        windowHours: [3, 4, 5],
+        windowLabel: '03:00 - 06:00',
+        currentlyIdle: true,
+        idleReason: '',
+      },
+      lastCheckAt: nowSec - 3600 * 8,
+      nextCheckAt: enabled ? nowSec + 3600 * 10 : null,
+      summary: {
+        text: enabled ? '已识别偏好空闲时段 03:00 - 06:00' : '自动更新未开启',
+        lastOutcome: this.autoUpdateHistory[0] ?? null,
+      },
+      pausedTargets: [],
+      history: this.autoUpdateHistory,
     };
   }
 
@@ -527,6 +585,26 @@ export class HubStoreMock implements DemoEndpointHandler {
     }
     if (p === '/api/hub-update' && req.method === 'GET') {
       return jsonResponse({ ok: true, currentVersion: this.hubVersion, status: 'idle' });
+    }
+    if (p === '/api/hub-update/auto' && req.method === 'GET') {
+      return jsonResponse(this.autoUpdatePayload());
+    }
+    if (p === '/api/hub-update/auto' && req.method === 'POST') {
+      const body = req.bodyJson<{
+        autoUpdateHub?: boolean;
+        autoUpdatePlugins?: boolean;
+        includeThirdPartySources?: boolean;
+      }>();
+      if (typeof body.autoUpdateHub === 'boolean') {
+        this.autoUpdateConfig.autoUpdateHub = body.autoUpdateHub;
+      }
+      if (typeof body.autoUpdatePlugins === 'boolean') {
+        this.autoUpdateConfig.autoUpdatePlugins = body.autoUpdatePlugins;
+      }
+      if (typeof body.includeThirdPartySources === 'boolean') {
+        this.autoUpdateConfig.includeThirdPartySources = body.includeThirdPartySources;
+      }
+      return jsonResponse(this.autoUpdatePayload());
     }
     if (p === '/api/hub-update/check' && req.method === 'POST') {
       return jsonResponse({

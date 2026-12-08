@@ -62,10 +62,36 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   const updRes = await router.handleFetch('./api/hub-update/check', { method: 'POST', bodyText: '{}' });
   assert.equal(((await updRes.json()) as { status: string }).status, 'available');
 
+  // Auto-update config & status
+  const autoInitial = (await (await router.handleFetch('./api/hub-update/auto')).json()) as {
+    ok: boolean;
+    config: { autoUpdateHub: boolean; autoUpdatePlugins: boolean; includeThirdPartySources: boolean };
+    idleProfile: { windowLabel: string };
+    history: unknown[];
+  };
+  assert.equal(autoInitial.ok, true);
+  assert.equal(autoInitial.config.autoUpdateHub, false);
+  assert.equal(autoInitial.config.autoUpdatePlugins, false);
+  assert.equal(autoInitial.config.includeThirdPartySources, false);
+  assert.ok(autoInitial.history.length >= 1);
+
+  const autoUpdated = (await (
+    await router.handleFetch('./api/hub-update/auto', {
+      method: 'POST',
+      bodyText: JSON.stringify({ autoUpdateHub: true, autoUpdatePlugins: true, includeThirdPartySources: true }),
+    })
+  ).json()) as typeof autoInitial;
+  assert.equal(autoUpdated.config.autoUpdateHub, true);
+  assert.equal(autoUpdated.config.autoUpdatePlugins, true);
+  assert.equal(autoUpdated.config.includeThirdPartySources, true);
+
   // Reset restores initial state
   router.reset();
   const afterReset = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
   assert.equal(afterReset.catalog.packages.find((p) => p.id === 'aliyundrivesync')?.status, 'not_installed');
+  const autoAfterReset = (await (await router.handleFetch('./api/hub-update/auto')).json()) as typeof autoInitial;
+  assert.equal(autoAfterReset.config.autoUpdateHub, false);
+  assert.equal(autoAfterReset.config.autoUpdatePlugins, false);
 });
 
 test('All 10 plugin mocks answer interactive read/write APIs and honor abort/guards', async () => {

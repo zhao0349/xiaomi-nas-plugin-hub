@@ -3155,14 +3155,28 @@ class HubInstaller:
         inv = self.inventory()
         reg = self.registry.load()
         managed_states = self._load_valid_managed_states()
-        packages = {pkg["id"]: {**pkg, "marketPackageAvailable": True} for pkg in catalog["packages"]}
+        suppressed_by_id: dict[str, dict[str, Any]] = {}
+        packages: dict[str, dict[str, Any]] = {}
+        for pkg in catalog["packages"]:
+            if pkg.get("suppressUpdate") is True:
+                suppressed_by_id[pkg["id"]] = pkg
+                continue
+            packages[pkg["id"]] = {**pkg, "marketPackageAvailable": True}
         for plugin_id, (state, manifest) in managed_states.items():
             signature_status, fingerprint = self.installed_signer(state)
             bound = self.installed_source(state)
             available = packages.get(plugin_id, {})
             if (not available or available.get("sourceId", "official") != bound or not fingerprint
                     or fingerprint != (available.get("sourceFingerprint") or self._key_fingerprint(self.public_key))):
-                packages[plugin_id] = {
+                suppressed_entry = suppressed_by_id.get(plugin_id)
+                suppressed_same_source = bool(
+                    suppressed_entry is not None
+                    and bound != "manual"
+                    and suppressed_entry.get("sourceId", "official") == bound
+                    and fingerprint
+                    and fingerprint == (suppressed_entry.get("sourceFingerprint") or self._key_fingerprint(self.public_key))
+                )
+                entry_payload: dict[str, Any] = {
                     "id": plugin_id,
                     "name": manifest["name"],
                     "version": manifest["version"],
@@ -3176,10 +3190,14 @@ class HubInstaller:
                     "marketPackageAvailable": False,
                     "sourceId": bound,
                     "sourceName": state.get("sourceName") or ("内置第一方源" if bound == "official" else "手动安装"),
-                    "sourceIssue": "此插件通过手动安装更新。" if bound == "manual" else "来源已停用、移除或下架了此插件。",
                     **({"dataVersion": manifest["dataVersion"]} if "dataVersion" in manifest else {}),
                     **({"minDataVersion": manifest["minDataVersion"]} if "minDataVersion" in manifest else {}),
                 }
+                if not suppressed_same_source:
+                    entry_payload["sourceIssue"] = (
+                        "此插件通过手动安装更新。" if bound == "manual" else "来源已停用、移除或下架了此插件。"
+                    )
+                packages[plugin_id] = entry_payload
             packages[plugin_id]["signatureStatus"] = signature_status
             packages[plugin_id]["signerFingerprint"] = fingerprint
         retained_records = self._load_retained_records()

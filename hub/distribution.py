@@ -222,7 +222,7 @@ class PluginDistribution:
                 fields = ("id", "name", "version", "summary", "category", "categoryLabel", "port", "pluginId", "uiKey",
                           "channel", "navigation", "bundle", "signature", "sha256", "releaseTag", "assetSize",
                           "assetName", "iconSha256", "firstPartySocketBridge", "entry", "extension",
-                          "dataVersion", "minDataVersion")
+                          "dataVersion", "minDataVersion", "autoUpdate", "suppressUpdate")
                 entry = {field: pkg[field] for field in fields if field in pkg}
                 entry.update(sourceId=source.id, sourceName=source.name, sourceFingerprint=source.fingerprint,
                              icon=f"icons/{pkg['id']}.png")
@@ -304,6 +304,9 @@ class PluginDistribution:
             pkg = next((p for p in catalog["packages"] if p["id"] == package_id), None)
             if not pkg:
                 raise HubError("在线清单中没有此插件。", code="PLUGIN_NOT_FOUND", status_code=404)
+            if pkg.get("suppressUpdate") is True:
+                raise HubError("该插件版本已暂停在线推送，请从 Release 手动下载安装包。",
+                               code="PLUGIN_UPDATE_SUPPRESSED", status_code=409)
             origin = next((s for s in self.sources.list() if s.id == source_id and s.enabled), None)
             if origin is None or pkg["sourceId"] != source_id or pkg.get("sourceIssue"):
                 raise HubError(pkg.get("sourceIssue") or "软件源或安装来源已更改，请刷新后重试。",

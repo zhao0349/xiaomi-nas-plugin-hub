@@ -111,10 +111,13 @@ class Songloft:
         self.token = ""
         self.login_lock = threading.Lock()
         self.settings_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._active_cloud_targets = {}
+        self._scan_maybe_active = False
         self.library = Library(self)
         self.local = LocalMusic(self)
 
-    def _request(self, method, path, data, token, image=False):
+    def _request(self, method, path, data, token, image=False, *, timeout=40):
         if not self.engine.state()["running"]:
             raise ApiError("请先启动 Songloft 引擎", 503)
         headers = {"Accept": "image/*" if image else "application/json"}
@@ -124,7 +127,7 @@ class Songloft:
         if data is not None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=40)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             conn.request(method, "/api/v1" + path, body, headers)
             resp = conn.getresponse()
@@ -144,23 +147,70 @@ class Songloft:
         finally:
             conn.close()
 
-    def _login(self, expired):
+    def _login(self, expired, *, timeout=40):
         with self.login_lock:
             if self.token == expired:
                 session = self._request("POST", "/auth/login", {
                     "username": "admin", "password": self.engine.login_password,
-                }, "")
+                }, "", timeout=timeout)
                 self.token = session["access_token"]
             return self.token
 
-    def call(self, path, *, method="GET", data=None, image=False):
-        token = self.token or self._login("")
+    def call(self, path, *, method="GET", data=None, image=False, timeout=40):
+        token = self.token or self._login("", timeout=timeout)
         try:
-            return self._request(method, path, data, token, image)
+            return self._request(method, path, data, token, image, timeout=timeout)
         except ApiError as exc:
             if exc.status != 401:
                 raise
-        return self._request(method, path, data, self._login(token), image)
+        return self._request(method, path, data, self._login(token, timeout=timeout), image, timeout=timeout)
+
+    def _set_cloud_playing(self, account_id, device_id, playing):
+        key = (account_id, device_id)
+        with self._state_lock:
+            if playing:
+                self._active_cloud_targets[key] = time.monotonic()
+            else:
+                self._active_cloud_targets.pop(key, None)
+
+    def update_readiness(self):
+        with self.local.players_lock:
+            players = list(self.local.players.values())
+        for player in players:
+            if player.snapshot().get("state") == "playing":
+                return True, "正在使用局域网音箱播放音乐"
+        if not self.engine.state().get("running"):
+            with self._state_lock:
+                self._active_cloud_targets.clear()
+                self._scan_maybe_active = False
+            return False, ""
+        with self._state_lock:
+            cloud_targets = list(self._active_cloud_targets)
+            scan_active = self._scan_maybe_active
+        for account_id, device_id in cloud_targets:
+            try:
+                res = self.call(
+                    "/jsplugin/miot/player/status?" + urlencode({"account_id": account_id, "device_id": device_id}),
+                    timeout=0.8,
+                )
+            except ApiError:
+                continue
+            if res.get("success") is True:
+                if (res.get("data") or {}).get("state") == "playing":
+                    return True, "小爱音箱正在播放音乐"
+                self._set_cloud_playing(account_id, device_id, False)
+        if scan_active or self.library.pending_scan:
+            try:
+                progress = self.call("/scan/progress", timeout=0.8)
+            except ApiError:
+                progress = {}
+            if self.library.pending_scan or progress.get("status") in {
+                "scanning", "importing", "splitting_cue", "creating_playlists", "cancelling",
+            }:
+                return True, "正在扫描音乐库"
+            with self._state_lock:
+                self._scan_maybe_active = False
+        return False, ""
 
     def cover(self, query):
         song_id = number(query, "songId")
@@ -259,6 +309,7 @@ class Songloft:
             confirmed = bool(not seek_pending and song and sample and sample["songId"] == song["id"])
             position = sample["position"] if confirmed else state.get("position")
             view_state = sample["state"] if confirmed else state["state"]
+            self._set_cloud_playing(device["account_id"], device["device_id"], view_state == "playing")
             other = None
             if view_state != "playing":
                 mac = self._cloud_renderer_mac(device)
@@ -278,7 +329,11 @@ class Songloft:
 
     def post(self, path, data):
         if path.startswith("/api/library/"):
-            return self.library.post(path, data)
+            res = self.library.post(path, data)
+            if path in ("/api/library/scan", "/api/library/sources"):
+                with self._state_lock:
+                    self._scan_maybe_active = True
+            return res
         if path == "/api/local/settings":
             return self.settings(data, local=True)
         if path.startswith("/api/local/"):
@@ -287,13 +342,19 @@ class Songloft:
             return self.settings(data)
         if path == "/api/scan":
             with self.settings_lock:
-                return self.library.post("/api/library/scan", {})
+                res = self.library.post("/api/library/scan", {})
+            with self._state_lock:
+                self._scan_maybe_active = True
+            return res
         if path in ("/api/engine/start", "/api/engine/stop"):
             if path.endswith("/start"):
                 self.engine.start()
             else:
                 self.local.close()
                 self.engine.stop()
+                with self._state_lock:
+                    self._active_cloud_targets.clear()
+                    self._scan_maybe_active = False
             return {}
         if path == "/api/auth/qrcode":
             result = self.miot("/auth/qrcode", {})
@@ -350,12 +411,17 @@ class Songloft:
                             other_mode_conflict(other)
                     result = self.miot(path[len("/api"):], command)
                     if path.endswith("/seek") and result.get("seekPending") is True:
+                        self._set_cloud_playing(command["account_id"], command["device_id"], True)
                         return {"seekPending": True, "position": result["position"]}
                     if path.endswith("/toggle") and (result.get("data") or {}).get("state") == "paused":
+                        self._set_cloud_playing(command["account_id"], command["device_id"], False)
                         return {}
+                    self._set_cloud_playing(command["account_id"], command["device_id"], True)
                     self.local.release_to_cloud(mac)
                 return {}
             result = self.miot(path[len("/api"):], command)
+            if path.endswith("/toggle") and (result.get("data") or {}).get("state") == "paused":
+                self._set_cloud_playing(command["account_id"], command["device_id"], False)
             if path.endswith("/seek") and result.get("seekPending") is True:
                 return {"seekPending": True, "position": result["position"]}
             return {}

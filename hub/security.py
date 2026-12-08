@@ -2119,6 +2119,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         slot_acquire_timeout_sec: float = 2.0,
+        update_readiness_provider: Callable[[], Any] | None = None,
     ) -> None:
         self.plugin_id = plugin_id
         self.ui_key = ui_key
@@ -2143,6 +2144,9 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self.request_timeout_sec = max(1.0, float(request_timeout_sec))
         self.slot_acquire_timeout_sec = max(0.05, float(slot_acquire_timeout_sec))
         self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
+        self._update_readiness_provider = None if health_only else update_readiness_provider
+        self._user_activity_lock = threading.Lock()
+        self._last_user_activity_at: float | None = None
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         self._route_re = re.compile(
@@ -2210,6 +2214,36 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
             self.server_port = 0
         else:
             super().server_bind()
+
+    def record_user_activity(self, timestamp: float | None = None) -> None:
+        if self.health_only:
+            return
+        ts = float(time.time() if timestamp is None else timestamp)
+        with self._user_activity_lock:
+            self._last_user_activity_at = ts
+
+    @property
+    def last_user_activity_at(self) -> float | None:
+        with self._user_activity_lock:
+            return self._last_user_activity_at
+
+    def update_readiness(self) -> tuple[bool, str]:
+        provider = self._update_readiness_provider
+        if provider is None:
+            return False, ""
+        try:
+            raw = provider()
+        except Exception:
+            return True, "插件状态检查异常，暂推迟更新"
+        if isinstance(raw, dict):
+            defer = bool(raw.get("deferUpdate"))
+            reason = str(raw.get("deferReason") or "") if defer else ""
+            return defer, reason[:120]
+        if isinstance(raw, tuple) and len(raw) >= 2:
+            defer = bool(raw[0])
+            reason = str(raw[1] or "") if defer else ""
+            return defer, reason[:120]
+        return bool(raw), ""
 
     def get_request(self) -> tuple[Any, tuple[str, int]]:
         sock, addr = super().get_request()
@@ -2685,6 +2719,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 )
                 return None
 
+        self.zt_server.record_user_activity()
         return sess
 
     def _read_exact_body(self, length: int, *, timeout_sec: float = 5.0) -> bytes:
@@ -2807,6 +2842,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                     f"{self.zt_server.cookie_name}={new_token}; Path={cookie_path}; "
                     f"HttpOnly; SameSite=Strict{secure_flag}; Max-Age={self.zt_server.session_ttl_sec}"
                 )
+            self.zt_server.record_user_activity()
             self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", headers)
             return
 
@@ -2858,10 +2894,23 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             if sub_path == "/healthz" or (
                 self.zt_server.health_only and sub_path in self.zt_server.health_paths
             ):
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"ok": True, "service": f"xiaomi-{self.zt_server.plugin_id}"},
-                )
+                if self.zt_server.health_only:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "service": f"xiaomi-{self.zt_server.plugin_id}"},
+                    )
+                    return
+                defer, reason = self.zt_server.update_readiness()
+                last_act = self.zt_server.last_user_activity_at
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "service": f"xiaomi-{self.zt_server.plugin_id}",
+                    "deferUpdate": defer,
+                    "lastUserActivityAt": int(last_act) if last_act is not None else None,
+                }
+                if defer and reason:
+                    payload["deferReason"] = reason
+                self._send_json(HTTPStatus.OK, payload)
                 return
             if self.zt_server.health_only:
                 self._send_json(

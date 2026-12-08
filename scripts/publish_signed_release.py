@@ -20,7 +20,13 @@ sys.path.insert(0, str(ROOT))
 
 from hub.manifest import PLUGIN_ID_RE, SEMVER_RE, load_verified_catalog
 from hub.signing import SignatureError, public_key_der_sha256, sha256_digest, sign_detached, verify_detached
-from hub.stable_release import MANIFEST_NAME, SIGNATURE_NAME, build_stable_release, parse_stable_release
+from hub.stable_release import (
+    FIELDS as STABLE_CORE_FIELDS,
+    MANIFEST_NAME,
+    SIGNATURE_NAME,
+    build_stable_release,
+    parse_stable_release,
+)
 from hub.version import parse_version
 from scripts.prepare_catalog_branch import verify_candidate
 from scripts import build_plugin_sdk as sdk
@@ -117,9 +123,21 @@ def newest_public_hub(repo: str) -> tuple[int, int, int] | None:
         page += 1
 
 
-def prepare_stable_files(directory: Path, version: str, signing_key: Path) -> None:
+def prepare_stable_files(
+    directory: Path,
+    version: str,
+    signing_key: Path,
+    *,
+    auto_update: bool = True,
+    suppress_update: bool = False,
+) -> None:
     payload, signature = (directory / name for name in STABLE_FILES)
-    expected = build_stable_release(version, directory / BOOTSTRAP)
+    expected = build_stable_release(
+        version,
+        directory / BOOTSTRAP,
+        auto_update=auto_update,
+        suppress_update=suppress_update,
+    )
     if not payload.exists():
         payload.write_bytes(expected)
     elif parse_stable_release(payload.read_bytes()) != parse_stable_release(expected):
@@ -131,7 +149,15 @@ def prepare_stable_files(directory: Path, version: str, signing_key: Path) -> No
 def verify_stable_files(version: str, archive: Path, payload: Path, signature: Path, key: Path) -> dict:
     verify_detached(payload, signature, key)
     record = parse_stable_release(payload.read_bytes())
-    if record != parse_stable_release(build_stable_release(version, archive)):
+    expected = parse_stable_release(
+        build_stable_release(
+            version,
+            archive,
+            auto_update=record.get("autoUpdate", True),
+            suppress_update=record.get("suppressUpdate", False),
+        )
+    )
+    if record != expected:
         raise ValueError("Signed stable manifest differs from the public bootstrap")
     return record
 
@@ -185,7 +211,9 @@ def promote_stable(directory: Path, key: Path, repo: str, *, legacy_seed: bool =
             prior_version = parse_version(previous["version"])
             if prior_version > version:
                 return  # An older public release was retried after a later promotion.
-            if prior_version == version and previous != proposed:
+            if prior_version == version and {k: previous[k] for k in STABLE_CORE_FIELDS} != {
+                k: proposed[k] for k in STABLE_CORE_FIELDS
+            }:
                 raise ValueError("Refusing to change the bootstrap advertised for an existing Hub version")
             if legacy_seed and valid_signature and previous == proposed:
                 return  # Legacy tags have no canonical manifest signature; avoid re-signing churn.

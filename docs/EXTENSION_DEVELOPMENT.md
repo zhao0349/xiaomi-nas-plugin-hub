@@ -61,6 +61,7 @@
 | `id`、`name`、`summary` | `id` 需保持全局稳定，长度为 3–40 个小写字母、数字或连字符，且须以字母或数字开头；显示名称 `name` 最长 40 个字符 |
 | `version`、`minHubVersion` | 插件自身版本号与所需的最低 Hub 版本；本套外部扩展契约自 Hub `1.3.2` 起生效（若声明 `dataVersion` 则 `minHubVersion` 须不低于 `1.3.4`） |
 | `dataVersion`、`minDataVersion` | 可选整数（`>= 1`），用于声明插件读写与迁移的数据格式版本区间（`1 <= minDataVersion <= dataVersion`，省略 `minDataVersion` 时默认为 `1`）。省略两字段时打包清单不写入对应键，以兼容 Hub `1.3.2`–`1.3.3`；声明后 Hub 会在同 `dataVersion` 区间内允许手动一步降级并继续沿用数据，跨版本不兼容时则默认拦截 |
+| `autoUpdate`、`suppressUpdate` | 可选布尔值。`autoUpdate` 默认为 `true`，设为 `false` 时禁止该版本通过自动更新升级，仅允许机主手动更新；`suppressUpdate` 默认为 `false`，设为 `true` 时完全停止通过市场清单推送安装或更新该版本（仍可在 GitHub Release 手动下载 `.mihub` 离线安装） |
 | `architecture` | 纯网页插件或仅依赖标准库 Python 的插件填 `any`；若随包携带 RP05 原生编译二进制，则填 `linux-arm64` |
 | `author`、`source`、`license` | 作者名称、公开 HTTPS 源码仓库页面及标准许可证标识（如 `GPL-3.0-only`） |
 | `category` | 归属分类，可选 `monitoring`、`container`、`backup`、`download`、`files` 或 `media` |
@@ -68,7 +69,7 @@
 
 ## 运行、调试与升级
 
-SDK 默认打包生成 `entry.type = unix-http` 的 `bundle-v1` 格式插件包。安装器负责托管程序目录 `/data/plugin/<id>/current`、systemd 服务单元、Nginx 反向代理、入口图标及固件注册投影；适配器会自动监听专属路径 `/run/xmhub-<id>/http.sock`，将已经过 Hub 认证的请求（含 `GET` 与 `POST`）转发给插件后端，并用 `GET /healthz` 探活。后端代码可直接读取 WSGI 环境变量 `environ["REMOTE_USER"]` 获取当前已认证的机主 ID，也能正常读取随包打包的资源文件；但若后端用到额外解释器、二进制程序或第三方库，作者必须确保其兼容目标 NAS 固件环境并将依赖随包附上。
+SDK 默认打包生成 `entry.type = unix-http` 的 `bundle-v1` 格式插件包。安装器负责托管程序目录 `/data/plugin/<id>/current`、systemd 服务单元、Nginx 反向代理、入口图标及固件注册投影；适配器会自动监听专属路径 `/run/xmhub-<id>/http.sock`，将已经过 Hub 认证的请求（含 `GET` 与 `POST`）转发给插件后端，并通过 `GET /healthz` 返回存活状态、最近一次已认证用户活跃时间戳 `lastUserActivityAt`，以及是否需要推迟重启更新的 `deferUpdate`（及可选 `deferReason`）。带有后端的插件如需在特定任务执行期间阻止自动更新重启服务，可在 `backend/app.py` 中额外导出无参函数 `defer_update()`，返回布尔值或 `(defer: bool, reason: str)` 元组。后端代码可直接读取 WSGI 环境变量 `environ["REMOTE_USER"]` 获取当前已认证的机主 ID，也能正常读取随包打包的资源文件；但若后端用到额外解释器、二进制程序或第三方库，作者必须确保其兼容目标 NAS 固件环境并将依赖随包附上。
 
 需要注意，小米 Windows 客户端内的微应用资源有时会通过客户端本地 HTTPS 代理访问。因此需要请求后端接口的前端页面，应在 HTML `<head>` 中加入 `<meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__">`，交由 Hub 在渲染时注入真实入口前缀；构造接口请求地址时，Windows 微应用环境应相对于宿主提供的 HTTP(S) `window.__MICRO_APP_PUBLIC_PATH__` 解析，普通浏览器则可直接基于 `document.baseURI` 解析，并在调用 `fetch` 时统一携带 `credentials: 'include'` 以沿用客户端访问凭据。日后更新前端静态脚本时，建议更换带版本参数的 URL 以免客户端复用旧缓存（具体写法可参考[NAS 便笺的请求实现](https://github.com/zhao0349/xmhub-quicknote/blob/main/ui/note.js)）。
 

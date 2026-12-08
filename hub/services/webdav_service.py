@@ -943,6 +943,15 @@ class WebdavBackend:
             view["lastExecution"] = None
         return view
 
+    def update_readiness(self) -> tuple[bool, str]:
+        with self._lock:
+            running_tasks = bool(self._running_task_ids)
+        with self._active_procs_lock:
+            running_procs = bool(self._active_procs)
+        if running_tasks or running_procs:
+            return True, "正在执行 WebDAV 文件传输任务"
+        return False, ""
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -2128,6 +2137,7 @@ class WebdavHTTPServer(ZeroTrustPluginHTTPServer):
             health_only=health_only,
             health_paths=("/healthz",),
             default_dedicated_socket=default_dedicated_socket,
+            update_readiness_provider=(None if health_only else backend.update_readiness),
         )
 
     def server_close(self) -> None:
