@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **公开发布基线**：Hub `v1.3.3`（「自定义安装」合并开发者模式、手动安装与自定义源，随版分发 SDK），第一方插件列于[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)，[PC 备份 1.7.1-hub.9](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.1-hub.9) 随包提供正式 Windows 伴侣 `0.2.0` 的签名清单。[本版发行说明](releases/v1.3.3.md) · [维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
+- **公开发布基线**：Hub `v1.3.4`（支持插件 `dataVersion` 兼容校验、受控降级与残留数据清理，修复外部插件拦截及受管部署缺失检测，随版分发 SDK），第一方插件列于[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)，[PC 备份 1.7.1-hub.10](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.1-hub.10) 随包提供正式 Windows 伴侣 `0.2.0` 的签名清单。[本版发行说明](releases/v1.3.4.md) · [维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
 - **实机验证基线**：RP05（固件 `1.0.10.499`）已完成市场一键升级、原有九款第一方插件与两款外源样板的普通重启恢复、自定义安装与软件源管理、NVR 录制回放及蜂窝下载，以及正式 Windows 伴侣 `0.2.0` 的验签、SmartScreen、登录自启与 SMB 暂存目录隔离验证。逐项已测结论与已知边界见 [验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
 
 ## 下一步行动

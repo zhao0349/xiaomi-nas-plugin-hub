@@ -1,7 +1,7 @@
 {
   "id": "webdav",
   "name": "WebDAV 文件桥",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "category": "files",
   "summary": "通过 HTTPS 共享 NAS 目录，配置远程访问，从 WebDAV 或网盘下载文件",
   "pluginId": 11003,
@@ -42,7 +42,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/webdav-file-bridge.icon?v=0.2.2",
+    "icon": "/icon/webdav-file-bridge.icon?v=0.2.3",
     "frontend": {
       "title": "WebDAV 文件桥",
       "desc": "文件共享与备份",
