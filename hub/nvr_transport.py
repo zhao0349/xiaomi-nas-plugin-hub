@@ -13,6 +13,7 @@ import socket
 import ssl
 import threading
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlsplit
 
 from .security import atomic_write_private_json, read_private_json
 
@@ -85,6 +86,19 @@ def relay(handler: BaseHTTPRequestHandler, conn: http.client.HTTPConnection, pat
           *, upstream_method: str | None = None) -> None:
     """Forward a GET/HEAD or WebSocket to an already authorized, fixed peer."""
     handler.close_connection = True
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or "\\" in path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+    ):
+        handler.send_error(400, "Invalid media request")
+        return
+    parsed_target = urlsplit(path)
+    if parsed_target.scheme or parsed_target.netloc:
+        handler.send_error(400, "Invalid media request")
+        return
     headers = dict(headers)
     if handler.headers.get("Range"):
         headers["Range"] = handler.headers["Range"]

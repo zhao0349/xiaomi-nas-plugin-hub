@@ -121,12 +121,16 @@ class HubInstallerTest(unittest.TestCase):
                 ok_zip = work / "ok.zip"
                 with zipfile.ZipFile(ok_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                     zi = zipfile.ZipInfo("runtime/run.sh")
-                    zi.external_attr = (0o100755 & 0xFFFF) << 16
+                    zi.external_attr = (0o100777 & 0xFFFF) << 16
                     zf.writestr(zi, b"#!/bin/sh\necho ok\n")
+                    zi_doc = zipfile.ZipInfo("runtime/readme.txt")
+                    zi_doc.external_attr = (0o100666 & 0xFFFF) << 16
+                    zf.writestr(zi_doc, b"readme\n")
                 stage_ok = work / "stage-ok"
                 extract_verified_bundle(ok_zip, stage_ok, max_expanded_bytes=4096)
                 if os.name != "nt":
                     self.assertEqual(os.stat(stage_ok / "runtime/run.sh").st_mode & 0o777, 0o755)
+                    self.assertEqual(os.stat(stage_ok / "runtime/readme.txt").st_mode & 0o777, 0o644)
 
     def test_registry_coordination_conflicts_symlinks_and_concurrent_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

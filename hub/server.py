@@ -25,7 +25,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse
 
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
@@ -76,6 +76,9 @@ WEB_DIR = HUB_DIR / "web"
 COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 UPS_MONITOR_SAMPLE_PATH = "/api/ups-monitor/sample"
+_NVR_MEDIA_QUERY_KEYS = frozenset(
+    {"quality", "audio", "audio_only", "mode", "download", "recordingId", "date", "from", "to"}
+)
 
 _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
     {
@@ -1306,6 +1309,18 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if not session or session["channel"] != "lan_direct" or self._has_conflicting_client_identity():
             self.send_error(403)
             return
+        if (
+            not isinstance(subpath, str)
+            or not subpath.startswith("/media/")
+            or "\\" in subpath
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in subpath)
+            or any(
+                not seg or seg in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._%+-]+", seg)
+                for seg in subpath[1:].split("/")
+            )
+        ):
+            self.send_error(400, "Invalid media request")
+            return
         owner = self.hub_server.user_id
         installer = self.hub_server.installer
         _, token, error = _load_bridged_app_runtime(
@@ -1316,9 +1331,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         headers = {"X-Xiaomi-Authenticated-User": owner, "X-Xiaomi-LAN-Proxy-Token": token}
-        query = urlparse(self.path).query
+        raw_query = urlparse(self.path).query
+        safe_pairs = [
+            (k, v)
+            for k, v in parse_qsl(raw_query, keep_blank_values=True)
+            if k in _NVR_MEDIA_QUERY_KEYS and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+        ]
+        safe_query = urlencode(safe_pairs)
+        target_path = "/apps/nvr" + subpath + (f"?{safe_query}" if safe_query else "")
         conn = UnixConnection("localhost", timeout=300, socket_path=MANAGED_APP_BRIDGES["nvr"][1])
-        relay_nvr_media(self, conn, "/apps/nvr" + subpath + (f"?{query}" if query else ""), headers)
+        relay_nvr_media(self, conn, target_path, headers)
 
     def do_HEAD(self) -> None:
         base, path, _ = normalize_hub_route(self.path)

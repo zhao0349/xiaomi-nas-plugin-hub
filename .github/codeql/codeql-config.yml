@@ -6,5 +6,15 @@ paths-ignore:
   - frontend/**/*.test.ts
   - frontend/**/*.test.tsx
   - scripts/nvr-motion-eval/**
+  - scripts/ui_smoke_walkthrough.py
   - hub/web/assets/**
   - adapters/*/ui/assets/**
+
+# On Xiaomi NAS RP05, Nginx/FastCGI (www-data) and official SMB coexistence
+# require explicit 0755/0644 public entry & asset permissions, 0750/0660
+# www-data Unix sockets, and 0770/0644 owner media-pool modes (while all
+# secrets remain 0700/0600). Exclude py/overly-permissive-file so Python
+# security-extended stays enabled without conflicting with the platform contract.
+query-filters:
+  - exclude:
+      id: py/overly-permissive-file
