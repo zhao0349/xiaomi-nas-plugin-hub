@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -29,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
 from hub import cli as hub_cli
 from hub import deploy as deploy_mod
 from hub import diagnostics as diag_mod
+from hub.developer_mode import DeveloperModeStore
 from hub.installer import HubInstaller
 from hub.server import HubWebServer
 from hub.signing import ensure_signing_key, sign_detached
@@ -218,7 +218,6 @@ class HubDiagnosticsTest(unittest.TestCase):
             "lan_hash": "SENTINEL_LAN_PASSWORD_HASH_XYZ",
             "plugin_cookie": "SENTINEL_115_COOKIE_SECRET",
             "pool_file": "private-tax-2026-statement.pdf",
-            "dev_pending_code": "SECRETDEVPENDING99",
         }
         (hub_base / "gateway-proxy-token").write_text(secrets_planted["proxy_token"], encoding="utf-8")
         (hub_base / "session-signing.key").write_text(secrets_planted["session_key"], encoding="utf-8")
@@ -229,19 +228,8 @@ class HubDiagnosticsTest(unittest.TestCase):
                 json.dumps({"passwordHash": secrets_planted["lan_hash"]}),
                 encoding="utf-8",
             )
-        dev_file = sec_dir / "developer-mode.json"
-        dev_file.write_text(
-            json.dumps(
-                {
-                    "state": "PENDING",
-                    "pendingCode": secrets_planted["dev_pending_code"],
-                    "pendingExpiresAtMs": int(time.time() * 1000) + 600_000,
-                    "updatedAtMs": int(time.time() * 1000),
-                }
-            ),
-            encoding="utf-8",
-        )
-        os.chmod(dev_file, 0o600)
+        dev_pending_status = DeveloperModeStore(sec_dir)._apply_transition("request")
+        secrets_planted["dev_pending_code"] = str(dev_pending_status["pendingCode"])
 
         with tempfile.TemporaryDirectory() as tp_tmp:
             sub, cache_text = _make_signed_third_party_source(Path(tp_tmp))
