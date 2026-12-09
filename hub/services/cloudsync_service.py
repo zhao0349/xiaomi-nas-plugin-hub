@@ -585,6 +585,37 @@ class TransferIoGuard:
         probe = upload_state_factory("__manifest_probe__")
         (probe.parent / ".committed_manifests" / f"{manifest_key}.manifest.json").unlink(missing_ok=True)
 
+    def _find_legacy_manifest_scopes(
+        self,
+        *,
+        norm_cloud: str,
+        target_root_id: str,
+        exclude_scope: str,
+        upload_state_factory: Callable[[str], Path] | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        if not self.is_live() or upload_state_factory is None or not target_root_id:
+            return []
+        probe = upload_state_factory("__manifest_probe__")
+        m_dir = probe.parent / ".committed_manifests"
+        if m_dir.is_symlink() or not m_dir.is_dir():
+            return []
+        matches: list[tuple[str, dict[str, Any]]] = []
+        for header_path in sorted(m_dir.glob("*-header.manifest.json")):
+            stem = header_path.name
+            if not stem.endswith("-header.manifest.json"):
+                continue
+            scope = stem.removesuffix("-header.manifest.json")
+            if not re.fullmatch(r"[0-9a-f]{16}", scope) or scope == exclude_scope:
+                continue
+            doc = self._read_manifest_doc(f"{scope}-header", upload_state_factory=upload_state_factory)
+            if (
+                isinstance(doc, dict)
+                and doc.get("cloudPath") == norm_cloud
+                and doc.get("targetRootId") == target_root_id
+            ):
+                matches.append((scope, doc))
+        return matches
+
     def read_committed_upload_manifest(
         self,
         *,
@@ -593,7 +624,8 @@ class TransferIoGuard:
         upload_state_factory: Callable[[str], Path] | None = None,
     ) -> dict[str, dict[str, Any]]:
         norm_cloud = (cloud_path or "/").rstrip("/") or "/"
-        scope_digest = hashlib.sha1(norm_cloud.encode("utf-8")).hexdigest()[:16]
+        scope_digest = hashlib.sha256(norm_cloud.encode("utf-8")).hexdigest()[:16]
+        active_scope = scope_digest
         header = self._read_manifest_doc(f"{scope_digest}-header", upload_state_factory=upload_state_factory)
         if (
             not isinstance(header, dict)
@@ -601,7 +633,15 @@ class TransferIoGuard:
             or not target_root_id
             or header.get("targetRootId") != target_root_id
         ):
-            return {}
+            legacy = self._find_legacy_manifest_scopes(
+                norm_cloud=norm_cloud,
+                target_root_id=target_root_id,
+                exclude_scope=scope_digest,
+                upload_state_factory=upload_state_factory,
+            )
+            if not legacy:
+                return {}
+            active_scope, header = legacy[0]
         merged: dict[str, dict[str, Any]] = {}
         for raw_idx in header.get("shards") or []:
             try:
@@ -610,7 +650,7 @@ class TransferIoGuard:
                 continue
             if 0 <= idx < TRANSFER_LEDGER_SHARD_COUNT:
                 shard_doc = self._read_manifest_doc(
-                    f"{scope_digest}-s{idx:02x}",
+                    f"{active_scope}-s{idx:02x}",
                     upload_state_factory=upload_state_factory,
                 )
                 if isinstance(shard_doc, dict) and isinstance(shard_doc.get("completedFiles"), dict):
@@ -628,7 +668,7 @@ class TransferIoGuard:
         upload_state_factory: Callable[[str], Path] | None = None,
     ) -> bool:
         norm_cloud = (cloud_path or "/").rstrip("/") or "/"
-        scope_digest = hashlib.sha1(norm_cloud.encode("utf-8")).hexdigest()[:16]
+        scope_digest = hashlib.sha256(norm_cloud.encode("utf-8")).hexdigest()[:16]
         buckets: list[dict[str, dict[str, Any]]] = [{} for _ in range(TRANSFER_LEDGER_SHARD_COUNT)]
         for k, v in (completed_files or {}).items():
             if isinstance(k, str) and isinstance(v, dict):
@@ -663,6 +703,15 @@ class TransferIoGuard:
                     f"{scope_digest}-s{idx:02x}",
                     upload_state_factory=upload_state_factory,
                 )
+        for legacy_scope, _ in self._find_legacy_manifest_scopes(
+            norm_cloud=norm_cloud,
+            target_root_id=target_root_id,
+            exclude_scope=scope_digest,
+            upload_state_factory=upload_state_factory,
+        ):
+            self._clear_manifest_doc(f"{legacy_scope}-header", upload_state_factory=upload_state_factory)
+            for idx in range(TRANSFER_LEDGER_SHARD_COUNT):
+                self._clear_manifest_doc(f"{legacy_scope}-s{idx:02x}", upload_state_factory=upload_state_factory)
         return True
 
 
@@ -6419,7 +6468,7 @@ class CloudSyncBackend:
                 if len(session_key) <= 64 and cleaned == session_key:
                     safe_key = cleaned or "upload"
                 else:
-                    digest = hashlib.sha1(session_key.encode("utf-8")).hexdigest()[:16]
+                    digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:16]
                     safe_key = f"{(cleaned[:56] or 'upload')}-{digest}"
                 return backend_ref.state_dir / "accounts" / acct_slug / "partials" / f"{task_id}-{safe_key}.upload-session.json"
 

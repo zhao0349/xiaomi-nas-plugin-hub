@@ -1,14 +1,16 @@
 """Signed GitHub catalog branches can be read as one archive."""
 import io
 from pathlib import Path
+import socket
+import ssl
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 import zipfile
 
 from hub.installer import HubError
-from hub.market_sources import CATALOG_ARCHIVE_LIMIT, MarketSources
+from hub.market_sources import CATALOG_ARCHIVE_LIMIT, MarketSources, open_static_url
 from hub.signing import ensure_signing_key, public_key_der_sha256, sign_detached
 
 
@@ -63,3 +65,20 @@ class CatalogTransportTest(unittest.TestCase):
             with self.assertRaises(HubError) as mismatch:
                 sources.inspect(other_url, "0" * 64)
             self.assertEqual(mismatch.exception.code, "SOURCE_KEY_CHANGED")
+
+    def test_open_static_url_enforces_tls_v1_2_minimum(self):
+        fake_ctx = MagicMock()
+        fake_resp = MagicMock(status=200)
+        fake_conn = MagicMock()
+        fake_conn.getresponse.return_value.__enter__.return_value = fake_resp
+        fake_sock = MagicMock()
+        with (
+            patch("hub.market_sources.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]),
+            patch("hub.market_sources.socket.socket", return_value=fake_sock),
+            patch("hub.market_sources.http.client.HTTPSConnection", return_value=fake_conn),
+            patch("hub.market_sources.ssl.create_default_context", return_value=fake_ctx),
+        ):
+            with open_static_url("https://example.com/catalog.json") as resp:
+                self.assertIs(resp, fake_resp)
+        self.assertEqual(fake_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        fake_ctx.wrap_socket.assert_called_once_with(fake_sock, server_hostname="example.com")

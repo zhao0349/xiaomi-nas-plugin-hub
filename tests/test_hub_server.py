@@ -1109,6 +1109,70 @@ class HubServerTest(unittest.TestCase):
             finally:
                 srv_rec.server_close()
 
+    def test_http_response_splitting_and_static_path_guards(self) -> None:
+        from hub.nvr_transport import relay as relay_nvr_media
+
+        zt = ZeroTrustPluginRequestHandler.__new__(ZeroTrustPluginRequestHandler)
+        zt.send_response = lambda *_a: None  # type: ignore[method-assign]
+        zt.send_header = lambda *_a: None  # type: ignore[method-assign]
+        zt.end_headers = lambda: None  # type: ignore[method-assign]
+        zt.wfile = io.BytesIO()
+        with self.assertRaises(ValueError):
+            zt._send_bytes(200, b"ok", "text/plain\r\nX-Bad: 1")
+        with self.assertRaises(ValueError):
+            zt._send_bytes(200, b"ok", "text/plain", {"X-Test": "a\nb"})
+
+        hub_h = HubRequestHandler.__new__(HubRequestHandler)
+        hub_h.send_response = lambda *_a: None  # type: ignore[method-assign]
+        hub_h.send_header = lambda *_a: None  # type: ignore[method-assign]
+        hub_h.end_headers = lambda: None  # type: ignore[method-assign]
+        hub_h.wfile = io.BytesIO()
+        with self.assertRaises(ValueError):
+            hub_h._send_bytes(200, b"ok", "text/plain\nEvil: 1")
+        with self.assertRaises(ValueError):
+            hub_h._send_bytes(200, b"ok", "text/plain", {"X-Test\r\nBad": "v"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp) / "static"
+            base_dir.mkdir()
+            (base_dir / "ok.js").write_text("console.log(1);", encoding="utf-8")
+            (Path(tmp) / "outside.txt").write_text("secret", encoding="utf-8")
+            self.assertEqual(hub_h._resolve_static(base_dir, "ok.js"), (base_dir / "ok.js").resolve())
+            self.assertIsNone(hub_h._resolve_static(base_dir, "../outside.txt"))
+            self.assertIsNone(hub_h._resolve_static(base_dir, "%2e%2e/outside.txt"))
+
+        relayed_headers: list[tuple[str, str]] = []
+
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def getheaders(self):
+                return [("Content-Type", "video/mp4"), ("Content-Length", "2\r\nX-Evil: 1"), ("X-Stream-Quality", "hd")]
+            def read1(self, _n):
+                if not hasattr(self, "_done"):
+                    self._done = True
+                    return b"ok"
+                return b""
+
+        class _FakeConn:
+            sock = object()
+            def request(self, *_a, **_k): pass
+            def getresponse(self): return _FakeResp()
+            def close(self): pass
+
+        fake_handler = HubRequestHandler.__new__(HubRequestHandler)
+        fake_handler.command = "GET"
+        fake_handler.headers = http.client.HTTPMessage()
+        fake_handler.send_response = lambda *_a: None  # type: ignore[method-assign]
+        fake_handler.send_header = lambda k, v: relayed_headers.append((k, v))  # type: ignore[method-assign]
+        fake_handler.end_headers = lambda: None  # type: ignore[method-assign]
+        fake_handler.wfile = io.BytesIO()
+        relay_nvr_media(fake_handler, _FakeConn(), "/apps/nvr/media/seg.ts", {})
+        self.assertIn(("Content-Type", "video/mp4"), relayed_headers)
+        self.assertIn(("X-Stream-Quality", "hd"), relayed_headers)
+        self.assertFalse(any("X-Evil" in v or "\r" in v or "\n" in v for _, v in relayed_headers))
+
 
 if __name__ == "__main__":
     unittest.main()

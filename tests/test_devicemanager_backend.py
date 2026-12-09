@@ -823,6 +823,20 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_send_bytes_rejects_crlf_headers(self) -> None:
+        handler = dm.DeviceManagerRequestHandler.__new__(dm.DeviceManagerRequestHandler)
+        handler.send_response = lambda *_a: None  # type: ignore[method-assign]
+        handler.send_header = lambda *_a: None  # type: ignore[method-assign]
+        handler.end_headers = lambda: None  # type: ignore[method-assign]
+        handler.wfile = open(os.devnull, "wb")  # type: ignore[assignment]
+        try:
+            with self.assertRaises(ValueError):
+                handler._send_bytes(200, b"ok", "text/plain\r\nX-Injected: 1")
+            with self.assertRaises(ValueError):
+                handler._send_bytes(200, b"ok", "text/plain", {"X-Test": "ok\nEvil: 1"})
+        finally:
+            handler.wfile.close()
+
 
 if __name__ == "__main__":
     unittest.main()

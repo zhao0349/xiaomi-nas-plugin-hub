@@ -44,7 +44,9 @@ EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 = (
 )
 
 HUB_BASE_POSIX = "/data/plugin/plugin-hub"
-TRUSTED_PUBLIC_KEY_POSIX = f"{HUB_BASE_POSIX}/{native_entry.TRUSTED_PUBLIC_KEY_FILE}"
+TRUST_ANCHOR_FILENAME = "trusted-repository-public.pem"
+TRUST_ANCHOR_PATH = f"{HUB_BASE_POSIX}/{TRUST_ANCHOR_FILENAME}"
+TRUSTED_PUBLIC_KEY_POSIX = TRUST_ANCHOR_PATH
 SOURCE_PUBLISHER_FILE = "initial-publisher.sha256"
 CATALOG_POSIX = f"{HUB_BASE_POSIX}/catalog"
 CURRENT_POSIX = f"{HUB_BASE_POSIX}/current"
@@ -272,7 +274,7 @@ def resolve_and_verify_trust_anchor(
     if rotate_trust_anchor and not allow_rotation:
         raise DeployError("ROTATION_NOT_ALLOWED", "Trust anchor rotation is not allowed for this operation")
 
-    anchor_path = _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX)
+    anchor_path = _safe_target(resolved_root, TRUST_ANCHOR_PATH)
     anchor_exists = anchor_path.exists()
     if not anchor_exists and (rotate_trust_anchor or require_existing):
         raise DeployError("TRUST_ANCHOR_MISSING", f"No trust anchor is pinned at {anchor_path}")
@@ -483,7 +485,7 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
         checks.append({"id": "system_paths", "status": "pass", "summary": "Managed target paths contain no symlinks"})
 
     try:
-        anchor_path = _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX)
+        anchor_path = _safe_target(resolved_root, TRUST_ANCHOR_PATH)
         if anchor_path.exists():
             _verify_anchor_permissions(anchor_path, isolated_root=isolated_root)
             fp = public_key_der_sha256(anchor_path)
@@ -853,7 +855,7 @@ def _execute_hub_deploy(
                     LanAuthManager.validate_new_password(initial_password)
 
             tracked_targets = {
-                "anchor": _safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX),
+                "anchor": _safe_target(resolved_root, TRUST_ANCHOR_PATH),
                 "catalog": _safe_target(resolved_root, CATALOG_POSIX),
                 "current": _safe_hub_current_target(resolved_root),
                 "nginx": _safe_target(resolved_root, NGINX_CONF_POSIX),
@@ -1135,7 +1137,7 @@ def deploy_uninstall(
     if not clean_security:
         preserved.append("Hub security state & session signing key")
     if not remove_trust_anchor:
-        preserved.append(TRUSTED_PUBLIC_KEY_POSIX)
+        preserved.append(TRUST_ANCHOR_PATH)
     if not uninstall_plugins:
         preserved.append("installed managed plugins & configs")
     else:
@@ -1166,7 +1168,7 @@ def deploy_uninstall(
         if uninstall_plugins and managed_ids:
             installer = HubInstaller(
                 catalog_dir=_safe_target(resolved_root, CATALOG_POSIX),
-                public_key=_safe_target(resolved_root, TRUSTED_PUBLIC_KEY_POSIX),
+                public_key=_safe_target(resolved_root, TRUST_ANCHOR_PATH),
                 user_id=uid,
                 root=resolved_root,
                 execute_system=effective_execute_system,

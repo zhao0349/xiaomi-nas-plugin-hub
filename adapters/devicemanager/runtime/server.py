@@ -2116,6 +2116,14 @@ def _reject_overloaded_http_request(server: socketserver.BaseServer, request: An
         server.shutdown_request(request)
 
 
+def _validate_http_header_part(value: str, *, label: str = "header") -> str:
+    """Reject CR, LF, and NUL in HTTP header names or values (fail-closed)."""
+    text = str(value)
+    if "\r" in text or "\n" in text or "\x00" in text:
+        raise ValueError(f"Invalid HTTP {label}: control characters prohibited")
+    return text.replace("\r", "").replace("\n", "")
+
+
 class DeviceManagerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     DEFAULT_MAX_CONCURRENT_REQUESTS = 16
@@ -2336,14 +2344,22 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        safe_content_type = _validate_http_header_part(content_type, label="Content-Type")
+        safe_extra = [
+            (
+                _validate_http_header_part(k, label="header name"),
+                _validate_http_header_part(v, label="header value"),
+            )
+            for k, v in (extra_headers or {}).items()
+        ]
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", safe_content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         connect_src = "'self'"
-        if content_type.startswith("text/html") and self._current_channel() == "app_proxy":
+        if safe_content_type.startswith("text/html") and self._current_channel() == "app_proxy":
             pairing = self.dm_server.backend.ups_pairing.status()
             if pairing["paired"]:
                 connect_src += " " + pairing["origin"]
@@ -2351,7 +2367,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             "Content-Security-Policy",
             f"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src {connect_src}; base-uri 'none'; form-action 'self'",
         )
-        for k, v in (extra_headers or {}).items():
+        for k, v in safe_extra:
             self.send_header(k, v)
         try:
             self.end_headers()

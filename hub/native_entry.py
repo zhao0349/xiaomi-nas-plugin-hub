@@ -281,13 +281,24 @@ def _resolve_plugin_proxy_token_file(
     release_root_posix: str,
     nas_root: Path | None = None,
 ) -> Path | None:
-    rel_posix = release_root_posix.lstrip('/')
+    if not isinstance(release_root_posix, str) or not re.fullmatch(r'/data/plugin/[a-z0-9-]+', release_root_posix):
+        return None
+    plugin_dir_name = release_root_posix.removeprefix('/data/plugin/')
+    plugins_root: Path | None = None
     if nas_root is not None:
-        return nas_root / rel_posix / 'gateway-proxy-token'
-    norm_tail = tuple(p.lower() for p in state_dir.parts[-4:])
-    if len(state_dir.parts) >= 4 and norm_tail == ('data', 'plugin', 'plugin-hub', 'state'):
-        return state_dir.parents[3] / rel_posix / 'gateway-proxy-token'
-    return None
+        plugins_root = nas_root / 'data' / 'plugin'
+    else:
+        norm_tail = tuple(p.lower() for p in state_dir.parts[-4:])
+        if len(state_dir.parts) >= 4 and norm_tail == ('data', 'plugin', 'plugin-hub', 'state'):
+            plugins_root = state_dir.parents[3] / 'data' / 'plugin'
+    if plugins_root is None:
+        return None
+    plugins_base = os.path.normpath(str(plugins_root))
+    plugins_prefix = plugins_base if plugins_base.endswith(os.sep) else plugins_base + os.sep
+    token_norm = os.path.normpath(os.path.join(plugins_base, plugin_dir_name, 'gateway-proxy-token'))
+    if not token_norm.startswith(plugins_prefix):
+        return None
+    return Path(token_norm)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -573,7 +584,14 @@ def _load_bridged_app_runtime(
     lan_market_prefix: str | None = None,
     require_projected: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None, tuple[int, list, bytes] | None]:
-    state_file = state_dir / f'{app_id}.json'
+    if not isinstance(app_id, str) or not PLUGIN_ID_RE.fullmatch(app_id):
+        return None, None, (404, [], b'Plugin is not installed')
+    state_base = os.path.normpath(str(state_dir))
+    state_prefix = state_base if state_base.endswith(os.sep) else state_base + os.sep
+    state_norm = os.path.normpath(os.path.join(state_base, f'{app_id}.json'))
+    if not state_norm.startswith(state_prefix):
+        return None, None, (404, [], b'Plugin is not installed')
+    state_file = Path(state_norm)
     if state_file.is_symlink() or not state_file.is_file():
         return None, None, (404, [], b'Plugin is not installed')
     try:

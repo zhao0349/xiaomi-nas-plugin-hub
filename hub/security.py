@@ -68,6 +68,14 @@ FORBIDDEN_SYSTEM_PREFIXES = (
 SAFE_SUBFOLDER_NAME_RE = re.compile(r"^[^/\x00-\x1f\x7f\\]{1,120}$")
 
 
+def validate_http_header_part(value: str, *, label: str = "header") -> str:
+    """Reject CR, LF, and NUL in HTTP header names or values (fail-closed)."""
+    text = str(value)
+    if "\r" in text or "\n" in text or "\x00" in text:
+        raise ValueError(f"Invalid HTTP {label}: control characters prohibited")
+    return text.replace("\r", "").replace("\n", "")
+
+
 class SecurityBoundaryError(RuntimeError):
     """Structured error raised when a request violates a security boundary."""
 
@@ -2391,14 +2399,22 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        safe_content_type = validate_http_header_part(content_type, label="Content-Type")
+        safe_extra = [
+            (
+                validate_http_header_part(k, label="header name"),
+                validate_http_header_part(v, label="header value"),
+            )
+            for k, v in (extra_headers or {}).items()
+        ]
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", safe_content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Content-Security-Policy", self._content_security_policy(content_type))
-        for k, v in (extra_headers or {}).items():
+        self.send_header("Content-Security-Policy", self._content_security_policy(safe_content_type))
+        for k, v in safe_extra:
             if k.lower() == "access-control-allow-origin" and v.strip() == "*":
                 raise RuntimeError("Wildcard Access-Control-Allow-Origin is prohibited")
             self.send_header(k, v)

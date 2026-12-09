@@ -105,6 +105,7 @@ def _update_ddns(cfg: dict) -> None:
 
 def _verify_share_certificate(share: dict, host: str) -> None:
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_verify_locations(cadata=share.get("trustCertificatePem") or share["certificatePem"])
     ctx.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
     with socket.create_connection(("127.0.0.1", share["port"]), timeout=2) as sock:
