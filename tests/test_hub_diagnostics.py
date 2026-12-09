@@ -1,14 +1,21 @@
-"""Security, sanitization, size-budget, degradation, and parity tests for hub.diagnostics."""
+"""Security, sanitization, size-budget, enrichment, and parity tests for hub.diagnostics."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.cookiejar
+import http.server
 import json
 import os
+import socket
+import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -24,10 +31,12 @@ from hub import deploy as deploy_mod
 from hub import diagnostics as diag_mod
 from hub.installer import HubInstaller
 from hub.server import HubWebServer
+from hub.signing import ensure_signing_key, sign_detached
+from hub.version import HUB_VERSION
 from tests._helpers import build_sample_catalog, json_request, snapshot_tree, start_test_server
 
 
-def _jlog(msg: str, *, priority: str = "3", ts: str = "1762420000123456") -> str:
+def _jlog(msg: str, *, priority: str = "6", ts: str = "1762420000123456") -> str:
     return json.dumps(
         {
             "__REALTIME_TIMESTAMP": ts,
@@ -36,6 +45,139 @@ def _jlog(msg: str, *, priority: str = "3", ts: str = "1762420000123456") -> str
         },
         ensure_ascii=False,
     )
+
+
+def _make_signed_third_party_source(work_dir: Path, *, plugin_id: str = "quicknote", version: str = "0.2.5") -> tuple[dict, str]:
+    priv = work_dir / "tp-priv.pem"
+    pub = work_dir / "tp-pub.pem"
+    fp = ensure_signing_key(priv, pub, create=True)
+    pem_text = pub.read_text(encoding="ascii")
+    cat_obj = {
+        "schemaVersion": 1,
+        "generatedAt": 1765001234,
+        "name": "社区第三方源",
+        "packages": [
+            {
+                "id": plugin_id,
+                "name": "NAS 便笺",
+                "version": version,
+                "category": "files",
+                "summary": "轻量便笺",
+                "releaseTag": f"v{version}",
+                "assetName": f"{plugin_id}-{version}.mihub",
+                "assetSize": 1024,
+                "sha256": "a" * 64,
+                "iconSha256": "b" * 64,
+                "bundle": f"bundles/{plugin_id}-{version}.mihub",
+                "signature": f"bundles/{plugin_id}-{version}.mihub.sig",
+                "icon": f"icons/{plugin_id}.png",
+            }
+        ],
+    }
+    cat_bytes = json.dumps(cat_obj, ensure_ascii=False, indent=2).encode("utf-8")
+    cat_file = work_dir / "tp-catalog.json"
+    sig_file = work_dir / "tp-catalog.json.sig"
+    cat_file.write_bytes(cat_bytes)
+    sign_detached(cat_file, priv, sig_file)
+    sig_bytes = sig_file.read_bytes()
+    url = "https://example.invalid/quicknote/catalog.json"
+    sid = hashlib.sha256(f"{url}\n{fp}".encode("utf-8")).hexdigest()
+    sub = {
+        "id": sid,
+        "name": "社区第三方源",
+        "url": url,
+        "fingerprint": fp,
+        "pem": pem_text,
+        "enabled": True,
+    }
+    cache_blob = [
+        base64.b64encode(cat_bytes).decode("ascii"),
+        base64.b64encode(sig_bytes).decode("ascii"),
+    ]
+    return sub, json.dumps(cache_blob)
+
+
+def _write_managed_state(
+    root: Path,
+    *,
+    plugin_id: str,
+    name: str,
+    version: str,
+    plugin_num_id: int,
+    port: int,
+    service: str,
+    nginx: str,
+    entry_unix_http: bool = False,
+    first_party_bridge: bool = False,
+    native_projected: bool = False,
+    source_id: str = "official",
+    source_name: str = "内置第一方源",
+    signer_fp: str | None = None,
+) -> None:
+    state_dir = root / "data/plugin/plugin-hub/state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict = {
+        "schemaVersion": 1,
+        "id": plugin_id,
+        "name": name,
+        "version": version,
+        "pluginId": plugin_num_id,
+        "port": port,
+        "paths": {
+            "releaseRoot": f"/data/plugin/{plugin_id}",
+            "uiKey": plugin_id,
+            "iconName": f"{plugin_id}.icon",
+        },
+        "service": service,
+        "nginx": nginx,
+        "healthPath": "/healthz",
+        "registry": {"info": {}},
+    }
+    if first_party_bridge:
+        manifest["firstPartySocketBridge"] = True
+    if entry_unix_http:
+        manifest["entry"] = {"type": "unix-http"}
+        manifest["extension"] = {
+            "author": "Community",
+            "source": "https://example.invalid/plugin",
+            "license": "GPL-3.0-only",
+            "minHubVersion": "1.3.2",
+            "architecture": "linux-arm64",
+        }
+    payload = {
+        "managed": True,
+        "userId": "u10001",
+        "installedAt": 1765000000,
+        "sourceId": source_id,
+        "sourceName": source_name,
+        "signerFingerprint": signer_fp,
+        "nativeProjected": native_projected,
+        "manifest": manifest,
+    }
+    (state_dir / f"{plugin_id}.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+class _AfUnixHealthHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def do_GET(self) -> None:
+        if self.path == "/healthz":
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "deferUpdate": True,
+                    "deferReason": "正在处理 /nas/pool0/u10001/data/private-clip.mp4 转码",
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
 
 
 class HubDiagnosticsTest(unittest.TestCase):
@@ -76,15 +218,40 @@ class HubDiagnosticsTest(unittest.TestCase):
             "lan_hash": "SENTINEL_LAN_PASSWORD_HASH_XYZ",
             "plugin_cookie": "SENTINEL_115_COOKIE_SECRET",
             "pool_file": "private-tax-2026-statement.pdf",
+            "dev_pending_code": "SECRETDEVPENDING99",
         }
         (hub_base / "gateway-proxy-token").write_text(secrets_planted["proxy_token"], encoding="utf-8")
         (hub_base / "session-signing.key").write_text(secrets_planted["session_key"], encoding="utf-8")
+        sec_dir = hub_base / "security"
+        sec_dir.mkdir(parents=True, exist_ok=True)
         if plant_corrupt_lan_auth:
-            (hub_base / "security/lan-auth.json").parent.mkdir(parents=True, exist_ok=True)
-            (hub_base / "security/lan-auth.json").write_text(
+            (sec_dir / "lan-auth.json").write_text(
                 json.dumps({"passwordHash": secrets_planted["lan_hash"]}),
                 encoding="utf-8",
             )
+        dev_file = sec_dir / "developer-mode.json"
+        dev_file.write_text(
+            json.dumps(
+                {
+                    "state": "PENDING",
+                    "pendingCode": secrets_planted["dev_pending_code"],
+                    "pendingExpiresAtMs": int(time.time() * 1000) + 600_000,
+                    "updatedAtMs": int(time.time() * 1000),
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(dev_file, 0o600)
+
+        with tempfile.TemporaryDirectory() as tp_tmp:
+            sub, cache_text = _make_signed_third_party_source(Path(tp_tmp))
+            pem_lines = [line.strip() for line in sub["pem"].splitlines() if line.strip() and "BEGIN" not in line and "END" not in line]
+            secrets_planted["source_pem_body"] = pem_lines[0]
+            ms_dir = hub_base / "market-sources"
+            ms_dir.mkdir(parents=True, exist_ok=True)
+            (ms_dir / "subscriptions.json").write_text(json.dumps([sub]), encoding="utf-8")
+            (ms_dir / f"{sub['id']}.json").write_text(cache_text, encoding="utf-8")
+
         cfg_dir = root / "data/backup/plugins/115sync/state"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         (cfg_dir / "secrets.json").write_text(
@@ -121,16 +288,26 @@ class HubDiagnosticsTest(unittest.TestCase):
             after = snapshot_tree(root)
             self.assertEqual(before, after)
             self.assertEqual(called_units, [])
-            self.assertEqual(report["schemaVersion"], 1)
+            self.assertEqual(report["schemaVersion"], 2)
+            self.assertEqual(report["options"]["windowMinutes"], 60)
             self.assertFalse(report["options"]["includeLogs"])
             self.assertFalse(report["logs"]["enabled"])
             self.assertEqual(report["sectionStatus"]["logs"], "skipped")
+            self.assertEqual(report["hub"]["version"], HUB_VERSION)
             self.assertEqual(report["hub"]["trustAnchor"]["sha256"], self._fp)
+            self.assertEqual(report["hub"]["developerMode"]["state"], "PENDING")
+            self.assertFalse(report["hub"]["developerMode"]["enabled"])
+            self.assertEqual(report["hub"]["services"]["hub"]["activeState"], "unknown")
+            self.assertEqual(report["hub"]["dependencyServices"]["nginx"]["unit"], "nginx.service")
+            self.assertGreaterEqual(len(report["hub"]["marketSources"]), 2)
+            self.assertTrue(all("pem" not in src for src in report["hub"]["marketSources"]))
 
             serialized = json.dumps(report, ensure_ascii=False)
             self.assertLessEqual(len(serialized.encode("utf-8")), diag_mod.MAX_DIAGNOSTICS_BYTES)
             for label, secret_val in planted.items():
                 self.assertNotIn(secret_val, serialized, f"Leaked {label}")
+            self.assertNotIn("sshApproveCommand", serialized)
+            self.assertNotIn("pendingCode", serialized)
 
             # Verify read-only even on a completely blank root via CLI (zero directories created!)
             virgin_root = work / "virgin-nas"
@@ -162,7 +339,54 @@ class HubDiagnosticsTest(unittest.TestCase):
             root.mkdir()
             self._prepare_nas_with_secrets(root)
 
-            # Inject a tampered non-managed unit name in an invalid state file to prove unit allowlist still blocks it
+            # Register valid nvr, songloft (unix-http external), and community quicknote plugins
+            _write_managed_state(
+                root,
+                plugin_id="nvr",
+                name="摄像头录像",
+                version="0.1.1",
+                plugin_num_id=11005,
+                port=18124,
+                service="xiaomi-nvr.service",
+                nginx="xiaomi-nvr.conf",
+                first_party_bridge=True,
+                native_projected=True,
+                signer_fp=self._fp,
+            )
+            _write_managed_state(
+                root,
+                plugin_id="songloft",
+                name="小爱点歌台",
+                version="0.1.8",
+                plugin_num_id=11006,
+                port=18127,
+                service="xmhub-songloft.service",
+                nginx="xmhub-songloft.conf",
+                entry_unix_http=True,
+                native_projected=True,
+                signer_fp=self._fp,
+            )
+            _write_managed_state(
+                root,
+                plugin_id="quicknote",
+                name="NAS 便笺",
+                version="0.2.0",
+                plugin_num_id=59013,
+                port=19883,
+                service="xmhub-quicknote.service",
+                nginx="xmhub-quicknote.conf",
+                entry_unix_http=True,
+                native_projected=True,
+                source_id="manual",
+                source_name="手动安装",
+                signer_fp=None,
+            )
+            (root / "data/plugin/plugin-hub/native-projections.json").write_text(
+                json.dumps({"xmhubnvr": {"id": 11109}, "xmhubapp11006": {"id": 11006}, "xmhubapp59013": {"id": 59013}}),
+                encoding="utf-8",
+            )
+
+            # Inject a tampered non-managed unit name in a state file to prove unit allowlist still blocks it
             evil_state = root / "data/plugin/plugin-hub/state/evilapp.json"
             evil_state.write_text(
                 json.dumps(
@@ -187,6 +411,12 @@ class HubDiagnosticsTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            inspected_units: list[str] = []
+
+            def _mock_svc(unit: str) -> str:
+                inspected_units.append(unit)
+                return "active"
+
             queried_units: list[str] = []
 
             def _mock_journal(unit: str, _win: int, _to: float):
@@ -197,6 +427,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                     _jlog("Authorization: Bearer TOPSECRET_BEARER_TOKEN"),
                     _jlog("Header dump X-Hub-Session: TOPSECRET_HUB_HDR"),
                     _jlog("header X-Nvr-Session: NVR_PRIVATE_FIXTURE"),
+                    _jlog("header X-Songloft-Session: SONGLOFT_PRIVATE_FIXTURE"),
                     _jlog("grant xiaomi_nvr_media_session=NVR_PRIVATE_FIXTURE"),
                     _jlog("connection rtsps://owner:NVR_PRIVATE_FIXTURE@camera.invalid/video"),
                     _jlog("Env ADMIN_TOKEN=TOPSECRET_ENV_VAL"),
@@ -205,7 +436,8 @@ class HubDiagnosticsTest(unittest.TestCase):
                     _jlog("sync failed url=https://admin:SecretPass123@nas.lan:8443/upload?token=LeakQuery99"),
                     _jlog("read error at /nas/pool0/u10001/data/private-photo-2026.jpg token=SecretInlineVal"),
                     _jlog("backup scan /nas/pool1/u10001/media/private-archive-2026.mkv"),
-                    _jlog("ui notice <script>alert(1)</script> benign error"),
+                    _jlog("Traceback (most recent call last): ValueError: benign python stderr", priority="6"),
+                    _jlog("ui notice <script>alert(1)</script> benign error", priority="3"),
                 ]
                 return SimpleNamespace(returncode=0, stdout="\n".join(lines), stderr="")
 
@@ -216,11 +448,33 @@ class HubDiagnosticsTest(unittest.TestCase):
                 user_id="u10001",
                 include_logs=True,
                 log_runner=_mock_journal,
+                service_inspector=_mock_svc,
             )
+            self.assertNotIn("sshd.service", inspected_units)
             self.assertNotIn("sshd.service", queried_units)
             self.assertEqual(
                 queried_units,
-                ["xiaomi-plugin-hub.service", "xiaomi-plugin-hub-restore.service", "xiaomi-dockerctl.service"],
+                [
+                    "xiaomi-plugin-hub.service",
+                    "xiaomi-plugin-hub-restore.service",
+                    "syslog:xiaomi-plugin-hub-restore",
+                    "xiaomi-plugin-hub-update.service",
+                    "xiaomi-dockerctl.service",
+                    "xiaomi-nvr.service",
+                    "xmhub-quicknote.service",
+                    "xmhub-songloft.service",
+                ],
+            )
+            pkg_by_id = {p["id"]: p for p in report["plugins"]["packages"]}
+            self.assertEqual(pkg_by_id["evilapp"]["serviceStatus"]["allowed"], False)
+            self.assertEqual(pkg_by_id["songloft"]["nativeProjected"], True)
+            self.assertEqual(pkg_by_id["songloft"]["nativeProjectionKey"], "xmhubapp11006")
+            self.assertEqual(pkg_by_id["quicknote"]["nativeProjected"], True)
+            self.assertEqual(pkg_by_id["quicknote"]["nativeProjectionKey"], "xmhubapp59013")
+            self.assertEqual(pkg_by_id["quicknote"]["signatureStatus"], "unsigned")
+            self.assertEqual(
+                report["hub"]["nativeProjectionKeys"],
+                ["xmhubapp11006", "xmhubapp59013", "xmhubnvr"],
             )
             self.assertGreater(report["logs"]["droppedUnsafeCount"], 0)
             serialized = json.dumps(report, ensure_ascii=False)
@@ -230,6 +484,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                 "TOPSECRET_BEARER_TOKEN",
                 "TOPSECRET_HUB_HDR",
                 "NVR_PRIVATE_FIXTURE",
+                "SONGLOFT_PRIVATE_FIXTURE",
                 "TOPSECRET_ENV_VAL",
                 "PRIVATE_LOG_FIXTURE",
                 "SecretPass123",
@@ -239,10 +494,296 @@ class HubDiagnosticsTest(unittest.TestCase):
                 "SecretInlineVal",
             ):
                 self.assertNotIn(forbidden, serialized)
+            self.assertIn("Traceback (most recent call last): ValueError: benign python stderr", serialized)
             self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", serialized)
             self.assertIn("/nas/pool1/[REDACTED_USER_PATH]", serialized)
             self.assertIn("https://[REDACTED]@nas.lan:8443/upload?[REDACTED]", serialized)
             self.assertIn("<script>alert(1)</script>", serialized)
+
+    def test_enrichment_sources_operations_autoupdate_systemctl_socket_and_healthz(self) -> None:
+        # 1. systemctl show parser handles [not set], UINT64_MAX sentinel, exit codes, and restart counts
+        parsed_sys = diag_mod._parse_systemctl_show_output(
+            "\n".join(
+                [
+                    "Id=xiaomi-plugin-hub.service",
+                    "LoadState=loaded",
+                    "ActiveState=active",
+                    "SubState=running",
+                    "Result=success",
+                    "ExecMainStatus=0",
+                    "NRestarts=1",
+                    "MemoryCurrent=41943040",
+                    "",
+                    "Id=xiaomi-nvr.service",
+                    "LoadState=loaded",
+                    "ActiveState=failed",
+                    "SubState=failed",
+                    "Result=exit-code",
+                    "ExecMainStatus=209",
+                    "NRestarts=4",
+                    "MemoryCurrent=18446744073709551615",
+                    "",
+                    "Id=docker.service",
+                    "LoadState=not-found",
+                    "ActiveState=inactive",
+                    "SubState=dead",
+                    "Result=success",
+                    "ExecMainStatus=0",
+                    "NRestarts=0",
+                    "MemoryCurrent=[not set]",
+                ]
+            ),
+            ["xiaomi-plugin-hub.service", "xiaomi-nvr.service", "docker.service"],
+        )
+        self.assertEqual(parsed_sys["xiaomi-plugin-hub.service"]["memoryCurrentBytes"], 41943040)
+        self.assertEqual(parsed_sys["xiaomi-nvr.service"]["execMainStatus"], 209)
+        self.assertEqual(parsed_sys["xiaomi-nvr.service"]["nRestarts"], 4)
+        self.assertIsNone(parsed_sys["xiaomi-nvr.service"]["memoryCurrentBytes"])
+        self.assertIsNone(parsed_sys["docker.service"]["memoryCurrentBytes"])
+        self.assertEqual(parsed_sys["docker.service"]["loadState"], "not-found")
+
+        # 2. Direct AF_UNIX socket inspection & /healthz prober (including deferReason redaction)
+        if hasattr(socket, "AF_UNIX"):
+            with tempfile.TemporaryDirectory() as sock_tmp:
+                sock_root = Path(sock_tmp)
+                sock_dir = sock_root / "run/xiaomi-nvr"
+                sock_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(sock_dir, 0o755)
+                sock_file = sock_dir / "http.sock"
+                srv = socketserver.ThreadingUnixStreamServer(str(sock_file), _AfUnixHealthHandler)
+                os.chmod(sock_file, 0o666)
+                t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+                t.start()
+                try:
+                    sock_meta = diag_mod._inspect_unix_socket(sock_root, "/run/xiaomi-nvr/http.sock")
+                    self.assertTrue(sock_meta["present"])
+                    self.assertTrue(sock_meta["proxyAccessible"])
+                    hz = diag_mod._default_healthz_prober(str(sock_file), "/healthz", 1.0)
+                    self.assertEqual(hz["status"], "ok")
+                    self.assertTrue(hz["reachable"])
+                    self.assertEqual(hz["httpStatus"], 200)
+                    self.assertTrue(hz["deferUpdate"])
+                    self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", hz["deferReason"])
+                    self.assertNotIn("private-clip.mp4", hz["deferReason"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                missing_hz = diag_mod._default_healthz_prober(str(sock_dir / "absent.sock"), "/healthz", 1.0)
+                self.assertEqual(missing_hz["status"], "socket_missing")
+                self.assertFalse(missing_hz["reachable"])
+
+        # 3. Full collect_diagnostics enrichment: update, autoUpdate, operations, marketSources, retained watermark, healthz
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            self._prepare_nas_with_secrets(root, plant_corrupt_lan_auth=False)
+            hub_base = root / "data/plugin/plugin-hub"
+
+            # Enable developer mode cleanly and install third-party plugin matching subscriptions.json
+            sec_dir = hub_base / "security"
+            (sec_dir / "developer-mode.json").write_text(
+                json.dumps(
+                    {
+                        "state": "ENABLED",
+                        "enabledAtMs": 1765000000000,
+                        "expiresAtMs": None,
+                        "enabledVia": "ssh_approve",
+                        "updatedAtMs": 1765000000000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(sec_dir / "developer-mode.json", 0o600)
+
+            subs = json.loads((hub_base / "market-sources/subscriptions.json").read_text(encoding="utf-8"))
+            tp_sub = subs[0]
+            _write_managed_state(
+                root,
+                plugin_id="quicknote",
+                name="NAS 便笺",
+                version="0.2.0",
+                plugin_num_id=59013,
+                port=19883,
+                service="xmhub-quicknote.service",
+                nginx="xmhub-quicknote.conf",
+                entry_unix_http=True,
+                native_projected=False,
+                source_id=tp_sub["id"],
+                source_name=tp_sub["name"],
+                signer_fp=tp_sub["fingerprint"],
+            )
+            retained_dir = hub_base / "retained-data"
+            retained_dir.mkdir(parents=True, exist_ok=True)
+            (retained_dir / "quicknote.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "quicknote", "userId": "u10001", "dataVersion": 3, "dataVersionExplicit": True}),
+                encoding="utf-8",
+            )
+
+            update_dir = hub_base / "update"
+            update_dir.mkdir(parents=True, exist_ok=True)
+            (update_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "status": "failed",
+                        "latestVersion": "1.3.5",
+                        "message": "下载失败 url=https://user:SecretToken99@mirror.invalid/a.tar.gz?token=Leak",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (update_dir / "auto-update-config.json").write_text(
+                json.dumps({"autoUpdateHub": True, "autoUpdatePlugins": True, "includeThirdPartySources": True}),
+                encoding="utf-8",
+            )
+            (update_dir / "auto-update-state.json").write_text(
+                json.dumps(
+                    {
+                        "totalSampleHours": 52,
+                        "lastCheckAt": 1765001000,
+                        "nextCheckAt": 1765044200,
+                        "failures": {
+                            "plugin:quicknote": {
+                                "targetName": "NAS 便笺",
+                                "version": "0.2.5",
+                                "count": 3,
+                                "errorCode": "PLUGIN_INCOMPATIBLE",
+                                "reason": "读取 /nas/pool0/u10001/data/secret-notes.txt 失败",
+                                "paused": True,
+                                "pausedAt": 1765000900,
+                            }
+                        },
+                        "history": [
+                            {
+                                "timestamp": 1765000900,
+                                "targetType": "plugin",
+                                "targetId": "quicknote",
+                                "targetName": "NAS 便笺",
+                                "fromVersion": "0.2.0",
+                                "toVersion": "0.2.5",
+                                "status": "failed",
+                                "reason": "Authorization: Bearer SECRET_AUTO_HIST_TOKEN",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ops_records = [
+                {
+                    "operationId": f"op-{i}",
+                    "kind": "plugin_install",
+                    "target": "quicknote" if i == 11 else "dockerctl",
+                    "operationStatus": "failed" if i == 11 else "succeeded",
+                    "stage": "installing",
+                    "errorCode": "INSTALL_FAILED" if i == 11 else None,
+                    "error": "失败 path=/nas/pool0/u10001/data/private-doc.pdf" if i == 11 else None,
+                    "startedAtMs": 1000 + i,
+                    "updatedAtMs": 2000 + i,
+                    "finishedAtMs": 2500 + i,
+                }
+                for i in range(12)
+            ]
+            (sec_dir / "operations-state.json").write_text(
+                json.dumps({"version": 1, "operations": ops_records}),
+                encoding="utf-8",
+            )
+
+            def _mock_svc(unit: str) -> dict:
+                if unit == "xmhub-quicknote.service":
+                    return {
+                        "activeState": "failed",
+                        "subState": "failed",
+                        "result": "exit-code",
+                        "execMainStatus": 209,
+                        "nRestarts": 2,
+                    }
+                return {"activeState": "active", "subState": "running", "result": "success", "execMainStatus": 0}
+
+            def _mock_hz(sock: str, _path: str, _to: float) -> dict:
+                if "quicknote" in sock:
+                    raise TimeoutError("timed out")
+                return {
+                    "status": "ok",
+                    "reachable": True,
+                    "httpStatus": 200,
+                    "latencyMs": 4,
+                    "deferUpdate": True,
+                    "deferReason": "正在导出 /nas/pool0/u10001/data/export.zip",
+                }
+
+            report = diag_mod.collect_diagnostics(
+                root=root,
+                catalog_dir=hub_base / "catalog",
+                public_key=hub_base / "trusted-repository-public.pem",
+                user_id="u10001",
+                include_logs=False,
+                service_inspector=_mock_svc,
+                healthz_prober=_mock_hz,
+            )
+
+            self.assertEqual(report["hub"]["developerMode"]["state"], "ENABLED")
+            self.assertTrue(report["hub"]["developerMode"]["enabled"])
+            self.assertEqual(report["hub"]["update"]["status"], "failed")
+            self.assertNotIn("SecretToken99", report["hub"]["update"]["message"])
+            self.assertIn("https://[REDACTED]@mirror.invalid/a.tar.gz?[REDACTED]", report["hub"]["update"]["message"])
+
+            self.assertEqual(len(report["hub"]["recentOperations"]), 10)
+            self.assertEqual(report["hub"]["recentOperations"][0]["operationId"], "op-11")
+            self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", report["hub"]["recentOperations"][0]["error"])
+            self.assertNotIn("private-doc.pdf", report["hub"]["recentOperations"][0]["error"])
+
+            au = report["hub"]["autoUpdate"]
+            self.assertEqual(au["pausedCount"], 1)
+            self.assertNotIn("secret-notes.txt", au["pausedTargets"][0]["reason"])
+            self.assertEqual(au["recentHistory"][0]["reason"], "[REDACTED]")
+
+            tp_diag = [s for s in report["hub"]["marketSources"] if s["id"] == tp_sub["id"]][0]
+            self.assertTrue(tp_diag["cachePresent"])
+            self.assertTrue(tp_diag["cacheVerified"])
+            self.assertEqual(tp_diag["cachedPackageCount"], 1)
+            self.assertEqual(tp_diag["cachedGeneratedAt"], 1765001234)
+            self.assertNotIn("pem", tp_diag)
+
+            pkg_by_id = {p["id"]: p for p in report["plugins"]["packages"]}
+            qn = pkg_by_id["quicknote"]
+            self.assertEqual(qn["catalogVersion"], "0.2.5")
+            self.assertEqual(qn["storedDataVersion"], 3)
+            self.assertEqual(qn["serviceStatus"]["execMainStatus"], 209)
+            self.assertEqual(qn["healthz"]["status"], "error")
+            self.assertFalse(qn["healthz"]["reachable"])
+            self.assertEqual(report["plugins"]["unhealthyCount"], 1)
+            self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", report["hub"]["healthz"]["deferReason"])
+            self.assertNotIn("export.zip", report["hub"]["healthz"]["deferReason"])
+
+    def test_default_log_runner_flags_and_boot_restore_window(self) -> None:
+        recorded_cmds: list[list[str]] = []
+
+        def _fake_subproc_run(cmd, **_kwargs):
+            recorded_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.object(diag_mod.subprocess, "run", side_effect=_fake_subproc_run):
+            diag_mod._default_log_runner("xiaomi-plugin-hub.service", 120, 2.0)
+            diag_mod._default_log_runner("xiaomi-plugin-hub-restore.service", 120, 2.0)
+            diag_mod._default_log_runner(diag_mod.BOOT_RESTORE_SYSLOG_TARGET, 120, 2.0)
+            diag_mod._default_log_runner("xmhub-songloft.service", 120, 2.0)
+
+        self.assertIn("--since=-120m", recorded_cmds[0])
+        self.assertFalse(any(arg.startswith("--priority") for arg in recorded_cmds[0]))
+        self.assertIn("-b", recorded_cmds[1])
+        self.assertIn("--unit=xiaomi-plugin-hub-restore.service", recorded_cmds[1])
+        self.assertNotIn("--since=-120m", recorded_cmds[1])
+        self.assertIn("-b", recorded_cmds[2])
+        self.assertIn("--identifier=xiaomi-plugin-hub-restore", recorded_cmds[2])
+        self.assertIn("--unit=xmhub-songloft.service", recorded_cmds[3])
+        self.assertIn("--since=-120m", recorded_cmds[3])
+
+        with self.assertRaises(ValueError):
+            diag_mod._default_log_runner("sshd.service", 60, 2.0)
+        with self.assertRaises(ValueError):
+            diag_mod._default_log_runner("nginx.service", 60, 2.0)
 
     def test_oversized_logs_timeout_permission_and_corrupted_components_degrade_within_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -262,7 +803,6 @@ class HubDiagnosticsTest(unittest.TestCase):
                     raise subprocess.TimeoutExpired(cmd=["journalctl", unit], timeout=2.5)
                 if call_idx == 2:
                     raise PermissionError("journald denied")
-                # Emit many max-length entries to exercise budget checks
                 huge_msg = "E" * 400
                 return SimpleNamespace(
                     returncode=0,
@@ -316,6 +856,8 @@ class HubDiagnosticsTest(unittest.TestCase):
                     str(root),
                     "--no-system",
                     "diagnostics",
+                    "--window-minutes",
+                    "180",
                     "--output",
                     str(out_file),
                 ]
@@ -325,6 +867,12 @@ class HubDiagnosticsTest(unittest.TestCase):
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(out_file.stat().st_mode), 0o600)
             cli_report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(cli_report["schemaVersion"], 2)
+            self.assertEqual(cli_report["options"]["windowMinutes"], 180)
+
+            with self.assertRaises(SystemExit) as bad_cli:
+                hub_cli.main(["--user-id", "u10001", "diagnostics", "--window-minutes", "2"])
+            self.assertEqual(bad_cli.exception.code, 2)
 
             srv = HubWebServer(
                 ("127.0.0.1", 0),
@@ -347,12 +895,25 @@ class HubDiagnosticsTest(unittest.TestCase):
                 self.assertEqual(st_login, 200)
                 headers = {"X-Hub-Session": auth["sessionToken"]}
 
-                # Disallowed query parameter rejected
+                # Disallowed query parameter & invalid windowMinutes rejected
                 st_bad_q, bad_q_body, _ = json_request(opener, f"{base}/api/diagnostics?unit=sshd.service", headers=headers)
                 self.assertEqual(st_bad_q, 400)
                 self.assertEqual(bad_q_body["errorCode"], "INVALID_REQUEST")
 
-                st_ok, api_body, ok_hdrs = json_request(opener, f"{base}/api/diagnostics?includeLogs=0", headers=headers)
+                for bad_win in ("2", "181", "abc", ""):
+                    st_w, w_body, _ = json_request(
+                        opener,
+                        f"{base}/api/diagnostics?includeLogs=1&windowMinutes={bad_win}",
+                        headers=headers,
+                    )
+                    self.assertEqual(st_w, 400)
+                    self.assertEqual(w_body["errorCode"], "INVALID_REQUEST")
+
+                st_ok, api_body, ok_hdrs = json_request(
+                    opener,
+                    f"{base}/api/diagnostics?includeLogs=0&windowMinutes=180",
+                    headers=headers,
+                )
                 self.assertEqual(st_ok, 200)
                 self.assertEqual(ok_hdrs.get("Cache-Control"), "no-store")
                 self.assertTrue(api_body["ok"])
@@ -362,6 +923,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                 self.assertEqual(cli_report["options"], api_report["options"])
                 self.assertEqual(cli_report["sectionStatus"], api_report["sectionStatus"])
                 self.assertEqual(cli_report["hub"]["trustAnchor"], api_report["hub"]["trustAnchor"])
+                self.assertEqual(cli_report["hub"]["services"], api_report["hub"]["services"])
                 self.assertEqual(cli_report["plugins"], api_report["plugins"])
             finally:
                 srv.shutdown()

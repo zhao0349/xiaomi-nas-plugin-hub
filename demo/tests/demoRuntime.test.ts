@@ -59,6 +59,20 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   // Diagnostics & Hub Update
   const diagRes = await router.handleFetch('./api/diagnostics?includeLogs=0');
   assert.equal(diagRes.status, 200);
+  const diagBody = (await diagRes.json()) as {
+    ok: boolean;
+    diagnostics: { schemaVersion: number; options: { windowMinutes: number } };
+  };
+  assert.equal(diagBody.diagnostics.schemaVersion, 2);
+  assert.equal(diagBody.diagnostics.options.windowMinutes, 60);
+  const diagLogsRes = await router.handleFetch('./api/diagnostics?includeLogs=1&windowMinutes=180');
+  assert.equal(diagLogsRes.status, 200);
+  const diagLogsBody = (await diagLogsRes.json()) as {
+    diagnostics: { options: { includeLogs: boolean; windowMinutes: number }; logs: { unitsQueried: string[] } };
+  };
+  assert.equal(diagLogsBody.diagnostics.options.includeLogs, true);
+  assert.equal(diagLogsBody.diagnostics.options.windowMinutes, 180);
+  assert.ok(diagLogsBody.diagnostics.logs.unitsQueried.includes('syslog:xiaomi-plugin-hub-restore'));
   const updRes = await router.handleFetch('./api/hub-update/check', { method: 'POST', bodyText: '{}' });
   assert.equal(((await updRes.json()) as { status: string }).status, 'available');
 
