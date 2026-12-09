@@ -2,39 +2,58 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+try:
+    import grp
+except ImportError:  # pragma: no cover - non-POSIX fallback (e.g. Windows dev tests)
+    grp = None  # type: ignore[assignment]
+
 from . import deploy as deploy_mod
 from . import native_entry
-from .manifest import load_verified_catalog, validate_manifest
+from .developer_mode import DeveloperModeStore
+from .manifest import PLUGIN_ID_RE, load_verified_catalog, validate_manifest, validate_github_mirrors
+from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
 from .security import SecurityBoundaryError, read_regular_file_bytes
-from .signing import SignatureError, public_key_der_sha256
+from .signing import SignatureError, public_key_der_sha256, require_p256_public_key
+from .version import HUB_VERSION
 
 if TYPE_CHECKING:
     from .installer import HubInstaller
 
-DIAGNOSTICS_SCHEMA_VERSION = 1
+DIAGNOSTICS_SCHEMA_VERSION = 2
 MAX_DIAGNOSTICS_BYTES = 512 * 1024
 MAX_LOGS_BUDGET_BYTES = 128 * 1024
+MIN_LOG_WINDOW_MINUTES = 5
+MAX_LOG_WINDOW_MINUTES = 180
 DEFAULT_LOG_WINDOW_MINUTES = 60
-MAX_LOG_ENTRIES_PER_UNIT = 30
-MAX_LOG_MESSAGE_CHARS = 240
+MAX_LOG_ENTRIES_PER_UNIT = 40
+MAX_LOG_MESSAGE_CHARS = 320
 PER_UNIT_LOG_TIMEOUT_SEC = 2.5
 TOTAL_LOG_DEADLINE_SEC = 10.0
+PER_PLUGIN_HEALTHZ_TIMEOUT_SEC = 1.0
+TOTAL_HEALTHZ_DEADLINE_SEC = 4.0
+MAX_RECENT_OPERATIONS = 10
+MAX_AUTO_UPDATE_PAUSED = 10
+MAX_AUTO_UPDATE_HISTORY = 5
 
 ALLOWED_DIAGNOSTIC_UNITS: frozenset[str] = frozenset({
     "xiaomi-plugin-hub.service",
     "xiaomi-plugin-hub-restore.service",
+    "xiaomi-plugin-hub-update.service",
     "xiaomi-device-manager.service",
     "xiaomi-dockerctl.service",
     "xiaomi-pcbackup.service",
@@ -43,12 +62,26 @@ ALLOWED_DIAGNOSTIC_UNITS: frozenset[str] = frozenset({
     "xiaomi-qbittorrent.service",
     "xiaomi-115-sync.service",
     "xiaomi-aliyundrive-sync.service",
+    "xiaomi-nvr.service",
+    "xmhub-songloft.service",
 })
 
+EXTERNAL_SERVICE_UNIT_RE = re.compile(r"^xmhub-[a-z0-9][a-z0-9-]{2,39}\.service$")
+DEPENDENCY_DIAGNOSTIC_UNITS: dict[str, str] = {
+    "nginx": "nginx.service",
+    "docker": "docker.service",
+    "crond": "crond.service",
+}
+BOOT_RESTORE_SYSLOG_TAG = "xiaomi-plugin-hub-restore"
+BOOT_RESTORE_SYSLOG_TARGET = f"syslog:{BOOT_RESTORE_SYSLOG_TAG}"
+_EXTERNAL_PROJ_RE = re.compile(native_entry.EXTERNAL_PROJECTION_PATTERN)
+_SOURCE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+
 REVIEW_NOTICE = (
-    "本诊断快照仅按允许字段白名单采集系统摘要、环境预检、信任锚指纹与受管插件运行状态"
-    "（默认不包含服务日志；仅在您主动勾选时附带经过严格脱敏的受管服务警告/错误日志），"
-    "严禁采集凭据、Token、Cookie、私钥、完整环境变量、原始配置文件及 /nas/pool0 用户业务文件。"
+    "本诊断快照仅按允许字段白名单采集宿主机概要、环境预检、Hub 版本与更新状态、软件源公开元信息、近期任务摘要、"
+    "受管与依赖服务 systemd 状态、Unix Socket 及只读 /healthz 探活（日志默认关闭；仅在您主动勾选时采集受管服务"
+    "近期日志与本次开机恢复日志，并经双阶段过滤与强脱敏）。严禁采集凭据、Token、Cookie、私钥、完整环境变量、"
+    "软件源 PEM 公钥正文、开发者模式批准码、原始配置文件及 /nas/pool0 用户业务文件。"
     "文件仅本地保存且不会自动上传；公开分享或发送给他人协助排查前，请先预览并自行复核内容。"
 )
 
@@ -64,7 +97,7 @@ _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECASE), "pairing_bundle"),
     (
         re.compile(
-            r"\bX-(?:Hub|DeviceManager|Dockerctl|Pcbackup|Motrix|Webdav|Qbittorrent|115sync|Aliyundrivesync|Nvr)-Session\b"
+            r"\bX-[A-Za-z0-9-]+-Session\b"
             r"|\bX-Xiaomi-(?:LAN-)?Proxy-Token\b"
             r"|\bX-CSRF-Token\b",
             re.IGNORECASE,
@@ -131,6 +164,24 @@ def sanitize_log_message(raw: Any) -> tuple[str | None, str | None]:
     return cleaned, None
 
 
+def sanitize_diagnostic_text(raw: Any, *, max_chars: int = 200) -> str | None:
+    """Sanitize free-form diagnostic messages from state files or /healthz payloads."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        text = str(raw)
+    else:
+        text = raw
+    if not text.strip():
+        return None
+    cleaned, drop_reason = sanitize_log_message(text)
+    if cleaned is None:
+        return None if drop_reason in ("empty", "non_string") else "[REDACTED]"
+    if max_chars > 1 and len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1] + "…"
+    return cleaned
+
+
 def build_diagnostics_filename(generated_at: str | None = None) -> str:
     if generated_at:
         compact = "".join(ch for ch in generated_at if ch.isalnum() or ch in ("T", "Z"))
@@ -138,6 +189,41 @@ def build_diagnostics_filename(generated_at: str | None = None) -> str:
             return f"xiaomi-nas-plugin-hub-diagnostics-{compact[:16]}.json"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"xiaomi-nas-plugin-hub-diagnostics-{stamp}.json"
+
+
+def _is_regular_present(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file()
+
+
+def _has_non_symlink_ancestors(target: Path, stop_at: Path) -> bool:
+    curr = target
+    while True:
+        if curr.is_symlink():
+            return False
+        if curr == stop_at or curr.parent == curr:
+            return True
+        curr = curr.parent
+
+
+def _read_json_safe(
+    path: Path,
+    *,
+    stop_at: Path | None = None,
+    max_bytes: int = 256 * 1024,
+) -> tuple[Any, str | None]:
+    if path.is_symlink():
+        return None, "unsafe_symlink"
+    if stop_at is not None and not _has_non_symlink_ancestors(path.parent, stop_at):
+        return None, "unsafe_symlink"
+    if not path.is_file():
+        return None, "absent"
+    try:
+        raw = read_regular_file_bytes(path, max_bytes=max_bytes)
+        return json.loads(raw.decode("utf-8")), None
+    except SecurityBoundaryError as exc:
+        return None, exc.code
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, type(exc).__name__
 
 
 def _read_os_release_allowlist(resolved_root: Path) -> dict[str, str]:
@@ -177,37 +263,438 @@ def _read_proc_mem_allowlist() -> dict[str, int] | None:
     return out or None
 
 
-def _default_service_inspector(unit_name: str, execute_system: bool) -> str:
-    if not execute_system or unit_name not in ALLOWED_DIAGNOSTIC_UNITS:
-        return "unknown"
+def _read_proc_uptime_sec() -> int | None:
+    uptime_path = Path("/proc/uptime")
+    if uptime_path.is_symlink() or not uptime_path.is_file():
+        return None
+    try:
+        text = uptime_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            return None
+        return max(0, int(float(text.split()[0])))
+    except (OSError, ValueError):
+        return None
+
+
+def _read_proc_loadavg() -> dict[str, float] | None:
+    load_path = Path("/proc/loadavg")
+    if load_path.is_symlink() or not load_path.is_file():
+        return None
+    try:
+        parts = load_path.read_text(encoding="utf-8", errors="replace").split()
+        if len(parts) < 3:
+            return None
+        return {
+            "1m": round(float(parts[0]), 2),
+            "5m": round(float(parts[1]), 2),
+            "15m": round(float(parts[2]), 2),
+        }
+    except (OSError, ValueError):
+        return None
+
+
+def _read_proc_pool0_mount() -> tuple[bool, str | None]:
+    """Check /proc/mounts without touching /nas/pool0 so sleeping HDDs are never woken."""
+    mounts_path = Path("/proc/mounts")
+    if mounts_path.is_symlink() or not mounts_path.is_file():
+        return False, None
+    try:
+        text = mounts_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "/nas/pool0":
+            return True, parts[2][:48] or None
+    return False, None
+
+
+def _safe_disk_usage(path: Path) -> dict[str, int] | None:
+    try:
+        if path.is_symlink() or not path.exists():
+            return None
+        usage = shutil.disk_usage(path)
+        return {
+            "totalBytes": int(usage.total),
+            "freeBytes": int(usage.free),
+        }
+    except OSError:
+        return None
+
+
+def _is_allowed_managed_unit(unit_name: Any, plugin_id: str | None = None) -> bool:
+    if not isinstance(unit_name, str) or not unit_name:
+        return False
+    if unit_name in ALLOWED_DIAGNOSTIC_UNITS:
+        return True
+    if plugin_id and PLUGIN_ID_RE.fullmatch(plugin_id):
+        return unit_name == f"xmhub-{plugin_id}.service" and bool(EXTERNAL_SERVICE_UNIT_RE.fullmatch(unit_name))
+    return False
+
+
+def _is_allowed_log_target(target: Any) -> bool:
+    if not isinstance(target, str) or not target:
+        return False
+    return (
+        target in ALLOWED_DIAGNOSTIC_UNITS
+        or target == BOOT_RESTORE_SYSLOG_TARGET
+        or bool(EXTERNAL_SERVICE_UNIT_RE.fullmatch(target))
+    )
+
+
+def _parse_optional_int(raw: Any, *, min_value: int | None = None, max_exclusive: int | None = None) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text or not re.fullmatch(r"-?\d+", text):
+            return None
+        val = int(text)
+    else:
+        return None
+    if min_value is not None and val < min_value:
+        return None
+    if max_exclusive is not None and val >= max_exclusive:
+        return None
+    return val
+
+
+def _make_service_status(
+    unit: str | None,
+    *,
+    load_state: str | None = None,
+    active_state: str = "unknown",
+    sub_state: str | None = None,
+    result: str | None = None,
+    exec_main_status: int | None = None,
+    n_restarts: int | None = None,
+    memory_current_bytes: int | None = None,
+    allowed: bool | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "unit": unit,
+        "loadState": load_state,
+        "activeState": active_state or "unknown",
+        "subState": sub_state,
+        "result": result,
+        "execMainStatus": exec_main_status,
+        "nRestarts": n_restarts,
+        "memoryCurrentBytes": memory_current_bytes,
+    }
+    if allowed is False:
+        out["allowed"] = False
+    return out
+
+
+def _normalize_service_inspector_result(unit_name: str, raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        active = str(raw.get("activeState") or raw.get("active") or "unknown").strip() or "unknown"
+        return _make_service_status(
+            unit_name,
+            load_state=str(raw["loadState"]).strip() if raw.get("loadState") else None,
+            active_state=active,
+            sub_state=str(raw["subState"]).strip() if raw.get("subState") else None,
+            result=str(raw["result"]).strip() if raw.get("result") else None,
+            exec_main_status=_parse_optional_int(raw.get("execMainStatus")),
+            n_restarts=_parse_optional_int(raw.get("nRestarts"), min_value=0),
+            memory_current_bytes=_parse_optional_int(
+                raw.get("memoryCurrentBytes"), min_value=0, max_exclusive=(1 << 62)
+            ),
+        )
+    if isinstance(raw, str):
+        return _make_service_status(unit_name, active_state=raw.strip() or "unknown")
+    return _make_service_status(unit_name)
+
+
+def _parse_systemctl_show_output(stdout: str, requested_units: list[str]) -> dict[str, dict[str, Any]]:
+    blocks: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if not line.strip():
+            if current:
+                blocks.append(current)
+                current = {}
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            current[k.strip()] = v.strip()
+    if current:
+        blocks.append(current)
+
+    by_id: dict[str, dict[str, str]] = {}
+    for idx, block in enumerate(blocks):
+        unit_id = block.get("Id")
+        if unit_id and unit_id in requested_units:
+            by_id[unit_id] = block
+        elif idx < len(requested_units) and requested_units[idx] not in by_id:
+            by_id[requested_units[idx]] = block
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for unit in requested_units:
+        block = by_id.get(unit)
+        if not block:
+            parsed[unit] = _make_service_status(unit)
+            continue
+        parsed[unit] = _make_service_status(
+            unit,
+            load_state=block.get("LoadState") or None,
+            active_state=block.get("ActiveState") or "unknown",
+            sub_state=block.get("SubState") or None,
+            result=block.get("Result") or None,
+            exec_main_status=_parse_optional_int(block.get("ExecMainStatus")),
+            n_restarts=_parse_optional_int(block.get("NRestarts"), min_value=0),
+            memory_current_bytes=_parse_optional_int(
+                block.get("MemoryCurrent"), min_value=0, max_exclusive=(1 << 62)
+            ),
+        )
+    return parsed
+
+
+def _batch_inspect_services(units: list[str], execute_system: bool) -> dict[str, dict[str, Any]]:
+    allowed_set = ALLOWED_DIAGNOSTIC_UNITS | set(DEPENDENCY_DIAGNOSTIC_UNITS.values())
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for u in units:
+        if u in seen:
+            continue
+        if u in allowed_set or EXTERNAL_SERVICE_UNIT_RE.fullmatch(u):
+            seen.add(u)
+            deduped.append(u)
+    results = {u: _make_service_status(u) for u in deduped}
+    if not execute_system or not deduped:
+        return results
     try:
         res = subprocess.run(
-            ["systemctl", "is-active", unit_name],
+            [
+                "systemctl",
+                "show",
+                "--no-pager",
+                "--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts,MemoryCurrent",
+                *deduped,
+            ],
             capture_output=True,
             text=True,
-            timeout=2.0,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
             check=False,
         )
-        out = (res.stdout or "").strip()
-        return out or ("active" if res.returncode == 0 else "inactive")
+        if res.stdout:
+            return _parse_systemctl_show_output(res.stdout, deduped)
     except (OSError, subprocess.SubprocessError):
-        return "unknown"
+        pass
+    return results
 
 
-def _default_log_runner(unit_name: str, window_minutes: int, timeout_sec: float) -> subprocess.CompletedProcess[str]:
-    if unit_name not in ALLOWED_DIAGNOSTIC_UNITS:
-        raise ValueError(f"Disallowed diagnostic unit: {unit_name}")
-    return subprocess.run(
-        [
+def _resolve_host_path(resolved_root: Path, posix_path: str) -> Path:
+    return resolved_root / posix_path.lstrip("/")
+
+
+def _inspect_unix_socket(resolved_root: Path, sock_posix: str) -> dict[str, Any]:
+    host_sock = _resolve_host_path(resolved_root, sock_posix)
+    out: dict[str, Any] = {
+        "path": sock_posix,
+        "present": False,
+        "mode": None,
+        "group": None,
+        "proxyAccessible": False,
+    }
+    if not _has_non_symlink_ancestors(host_sock.parent, resolved_root) or host_sock.is_symlink():
+        return out
+    try:
+        st = os.lstat(host_sock)
+    except OSError:
+        return out
+    if not stat.S_ISSOCK(st.st_mode):
+        return out
+    sock_mode = stat.S_IMODE(st.st_mode)
+    group_name: str | None = None
+    if grp is not None:
+        try:
+            group_name = grp.getgrgid(st.st_gid).gr_name
+        except KeyError:
+            group_name = str(st.st_gid)
+    else:
+        group_name = str(st.st_gid)
+
+    parent_traversable = False
+    try:
+        pst = os.lstat(host_sock.parent)
+        p_mode = stat.S_IMODE(pst.st_mode)
+        parent_group: str | None = None
+        if grp is not None:
+            try:
+                parent_group = grp.getgrgid(pst.st_gid).gr_name
+            except KeyError:
+                parent_group = None
+        parent_traversable = bool(p_mode & stat.S_IXOTH) or (
+            parent_group == "www-data" and bool(p_mode & stat.S_IXGRP)
+        )
+    except OSError:
+        parent_traversable = False
+
+    sock_rw = bool((sock_mode & 0o006) == 0o006) or (
+        group_name == "www-data" and bool((sock_mode & 0o060) == 0o060)
+    )
+    out.update(
+        {
+            "present": True,
+            "mode": f"{sock_mode:04o}",
+            "group": group_name,
+            "proxyAccessible": bool(parent_traversable and sock_rw),
+        }
+    )
+    return out
+
+
+def _safe_health_path(raw_path: Any) -> str:
+    if isinstance(raw_path, str) and raw_path.startswith("/") and not any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_path
+    ):
+        return raw_path[:128]
+    return "/healthz"
+
+
+def _normalize_healthz_result(
+    raw: Any,
+    *,
+    default_status: str = "error",
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {
+            "status": default_status,
+            "reachable": None,
+            "httpStatus": None,
+            "latencyMs": None,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": "invalid_probe_result",
+        }
+    status = str(raw.get("status") or default_status)
+    http_status = _parse_optional_int(raw.get("httpStatus"), min_value=100, max_exclusive=600)
+    latency_ms = _parse_optional_int(raw.get("latencyMs"), min_value=0)
+    reachable = raw.get("reachable") if isinstance(raw.get("reachable"), bool) else None
+    defer_update = raw.get("deferUpdate") if isinstance(raw.get("deferUpdate"), bool) else None
+    defer_reason = sanitize_diagnostic_text(raw.get("deferReason"), max_chars=120) if defer_update else None
+    error = sanitize_diagnostic_text(raw.get("error"), max_chars=120)
+    return {
+        "status": status,
+        "reachable": reachable,
+        "httpStatus": http_status,
+        "latencyMs": latency_ms,
+        "deferUpdate": defer_update,
+        "deferReason": defer_reason,
+        "error": error,
+    }
+
+
+def _default_healthz_prober(sock_posix: str, health_path: str, timeout_sec: float) -> dict[str, Any]:
+    sock_path = Path(sock_posix)
+    if sock_path.is_symlink() or not sock_path.is_socket():
+        return {
+            "status": "socket_missing",
+            "reachable": False,
+            "httpStatus": None,
+            "latencyMs": None,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": None,
+        }
+    req_path = _safe_health_path(health_path)
+    started = time.monotonic()
+    conn: native_entry.UnixConnection | None = None
+    try:
+        conn = native_entry.UnixConnection("localhost", timeout=timeout_sec, socket_path=str(sock_path))
+        conn.request("GET", req_path, headers={"Host": "localhost"})
+        resp = conn.getresponse()
+        body = resp.read(8192)
+        latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+        parsed: dict[str, Any] | None = None
+        try:
+            cand = json.loads(body.decode("utf-8"))
+            if isinstance(cand, dict):
+                parsed = cand
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+
+        if 200 <= resp.status < 300:
+            ok_flag = parsed.get("ok") if parsed and isinstance(parsed.get("ok"), bool) else True
+            defer = parsed.get("deferUpdate") is True if parsed else False
+            reason = parsed.get("deferReason") if parsed and defer else None
+            return {
+                "status": "ok" if ok_flag else "unhealthy",
+                "reachable": True,
+                "httpStatus": int(resp.status),
+                "latencyMs": latency_ms,
+                "deferUpdate": defer,
+                "deferReason": sanitize_diagnostic_text(reason, max_chars=120) if defer else None,
+                "error": None if ok_flag else "health_reported_not_ok",
+            }
+        return {
+            "status": "unhealthy",
+            "reachable": True,
+            "httpStatus": int(resp.status),
+            "latencyMs": latency_ms,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": f"HTTP {resp.status}",
+        }
+    except Exception as exc:
+        latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+        return {
+            "status": "error",
+            "reachable": False,
+            "httpStatus": None,
+            "latencyMs": latency_ms,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": type(exc).__name__,
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _default_log_runner(target: str, window_minutes: int, timeout_sec: float) -> subprocess.CompletedProcess[str]:
+    if not _is_allowed_log_target(target):
+        raise ValueError(f"Disallowed diagnostic log target: {target}")
+    if target == BOOT_RESTORE_SYSLOG_TARGET:
+        cmd = [
             "journalctl",
             "--no-pager",
             "--output=json",
-            f"--unit={unit_name}",
-            "--priority=0..4",
+            "-b",
+            f"--identifier={BOOT_RESTORE_SYSLOG_TAG}",
+            "-n",
+            str(MAX_LOG_ENTRIES_PER_UNIT),
+        ]
+    elif target == "xiaomi-plugin-hub-restore.service":
+        cmd = [
+            "journalctl",
+            "--no-pager",
+            "--output=json",
+            "-b",
+            f"--unit={target}",
+            "-n",
+            str(MAX_LOG_ENTRIES_PER_UNIT),
+        ]
+    else:
+        cmd = [
+            "journalctl",
+            "--no-pager",
+            "--output=json",
+            f"--unit={target}",
             f"--since=-{int(window_minutes)}m",
             "-n",
             str(MAX_LOG_ENTRIES_PER_UNIT),
-        ],
+        ]
+    return subprocess.run(
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -226,9 +713,10 @@ def _format_journal_timestamp(raw_usec: Any) -> str:
 
 
 def _read_states_readonly(resolved_root: Path, user_id: str) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
-    state_dir = resolved_root / "data/plugin/plugin-hub/state"
+    hub_base = resolved_root / "data/plugin/plugin-hub"
+    state_dir = hub_base / "state"
     states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
-    if state_dir.is_symlink() or not state_dir.is_dir():
+    if hub_base.is_symlink() or state_dir.is_symlink() or not state_dir.is_dir():
         return states
     for state_file in sorted(state_dir.glob("*.json")):
         if state_file.is_symlink() or not state_file.is_file():
@@ -262,12 +750,361 @@ def _read_registry_readonly(resolved_root: Path, user_id: str) -> dict[str, Any]
         return {}
 
 
-def _is_regular_present(path: Path) -> bool:
-    return not path.is_symlink() and path.is_file()
+def _read_retained_watermarks_readonly(hub_base: Path, user_id: str) -> dict[str, dict[str, Any]]:
+    retained_dir = hub_base / "retained-data"
+    out: dict[str, dict[str, Any]] = {}
+    if hub_base.is_symlink() or retained_dir.is_symlink() or not retained_dir.is_dir():
+        return out
+    for rec_file in sorted(retained_dir.glob("*.json")):
+        pid = rec_file.stem
+        if not PLUGIN_ID_RE.fullmatch(pid):
+            continue
+        parsed, err = _read_json_safe(rec_file, stop_at=retained_dir, max_bytes=64 * 1024)
+        if err or not isinstance(parsed, dict) or parsed.get("id") != pid:
+            continue
+        raw_uid = str(parsed.get("userId") or "").strip()
+        if raw_uid:
+            norm_uid = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
+            if norm_uid != user_id:
+                continue
+        dv = parsed.get("dataVersion")
+        out[pid] = {
+            "storedDataVersion": dv if type(dv) is int and dv >= 1 else None,
+            "dataVersionExplicit": bool(parsed.get("dataVersionExplicit")),
+        }
+    return out
+
+
+def _resolve_publisher_fingerprint(hub_base: Path, trust_sha256: str | None) -> str | None:
+    if deploy_mod.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256:
+        return deploy_mod.EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256
+    pub_file = hub_base / deploy_mod.SOURCE_PUBLISHER_FILE
+    if not hub_base.is_symlink() and not pub_file.is_symlink() and pub_file.is_file():
+        try:
+            stored = read_regular_file_bytes(pub_file, max_bytes=128).decode("ascii").strip()
+            if re.fullmatch(r"[0-9a-f]{64}", stored):
+                return stored
+        except (OSError, UnicodeDecodeError, SecurityBoundaryError):
+            pass
+    return trust_sha256
+
+
+def _state_signer_and_source(
+    state: dict[str, Any],
+    publisher_fp: str | None,
+    legacy_fp: str | None,
+) -> tuple[str | None, str | None, str, str | None]:
+    if "signerFingerprint" in state:
+        raw_fp = state.get("signerFingerprint")
+        fingerprint = str(raw_fp) if isinstance(raw_fp, str) and raw_fp else None
+        if raw_fp is None:
+            sig_status: str | None = "unsigned"
+        elif fingerprint and publisher_fp:
+            sig_status = "official" if fingerprint == publisher_fp else "thirdParty"
+        else:
+            sig_status = None
+    else:
+        fingerprint = legacy_fp
+        if fingerprint and publisher_fp:
+            sig_status = "official" if fingerprint == publisher_fp else "thirdParty"
+        else:
+            sig_status = None
+
+    raw_source_id = state.get("sourceId")
+    if isinstance(raw_source_id, str) and raw_source_id.strip():
+        source_id = raw_source_id.strip()[:80]
+    else:
+        source_id = "official" if fingerprint and fingerprint == legacy_fp else "manual"
+
+    raw_source_name = state.get("sourceName")
+    if isinstance(raw_source_name, str) and raw_source_name.strip():
+        source_name: str | None = sanitize_diagnostic_text(raw_source_name, max_chars=80)
+    elif source_id == "official":
+        source_name = OFFICIAL_NAME
+    elif source_id == "manual":
+        source_name = "手动安装"
+    else:
+        source_name = None
+    return sig_status, fingerprint, source_id, source_name
+
+
+def _verify_cached_catalog_blob(data: Any, public_key: Path) -> dict[str, Any] | None:
+    if not (isinstance(data, list) and len(data) == 2 and all(isinstance(item, str) for item in data)):
+        return None
+    try:
+        payload, signature = (base64.b64decode(item, validate=True) for item in data)
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            (temp_dir / "catalog.json").write_bytes(payload)
+            (temp_dir / "catalog.json.sig").write_bytes(signature)
+            return load_verified_catalog(temp_dir, public_key)
+    except Exception:
+        return None
+
+
+def _verify_third_party_cached_catalog(data: Any, pem: str) -> dict[str, Any] | None:
+    if not pem.strip() or not (isinstance(data, list) and len(data) == 2 and all(isinstance(item, str) for item in data)):
+        return None
+    try:
+        payload, signature = (base64.b64decode(item, validate=True) for item in data)
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            key = temp_dir / "source.pem"
+            key.write_text(pem, encoding="ascii")
+            require_p256_public_key(key)
+            (temp_dir / "catalog.json").write_bytes(payload)
+            (temp_dir / "catalog.json.sig").write_bytes(signature)
+            return load_verified_catalog(temp_dir, key)
+    except Exception:
+        return None
+
+
+def _read_market_sources_readonly(
+    hub_base: Path,
+    eff_catalog_dir: Path,
+    eff_public_key: Path,
+    trust_info: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[tuple[str, str], str], dict[str, Any] | None]:
+    """Read official and subscribed market source metadata without ever exposing PEM text."""
+    sources_dir = hub_base / "market-sources"
+    sources_out: list[dict[str, Any]] = []
+    source_pkg_versions: dict[tuple[str, str], str] = {}
+
+    official_cache_file = sources_dir / f"{OFFICIAL}.json"
+    official_cache_present = (
+        not hub_base.is_symlink()
+        and not sources_dir.is_symlink()
+        and _is_regular_present(official_cache_file)
+    )
+    official_cat: dict[str, Any] | None = None
+    if official_cache_present and trust_info.get("valid"):
+        raw_official, err = _read_json_safe(official_cache_file, stop_at=sources_dir, max_bytes=3 * 1024 * 1024)
+        if not err:
+            official_cat = _verify_cached_catalog_blob(raw_official, eff_public_key)
+
+    mirrors = list(DEFAULT_GITHUB_MIRROR_PREFIXES)
+    mirror_src_cat = official_cat
+    if mirror_src_cat is None and trust_info.get("valid") and not eff_catalog_dir.is_symlink():
+        try:
+            mirror_src_cat = load_verified_catalog(eff_catalog_dir, eff_public_key)
+        except Exception:
+            mirror_src_cat = None
+    if isinstance(mirror_src_cat, dict) and "githubMirrors" in mirror_src_cat:
+        try:
+            mirrors = validate_github_mirrors(mirror_src_cat["githubMirrors"])
+        except ValueError:
+            pass
+
+    official_gen = official_cat.get("generatedAt") if isinstance(official_cat, dict) else None
+    official_pkgs = official_cat.get("packages") if isinstance(official_cat, dict) else None
+    sources_out.append({
+        "id": OFFICIAL,
+        "name": OFFICIAL_NAME,
+        "url": f"{RAW_CATALOG}/catalog.json",
+        "fingerprint": trust_info.get("sha256"),
+        "enabled": True,
+        "cachePresent": official_cache_present,
+        "cacheVerified": official_cat is not None,
+        "cachedGeneratedAt": int(official_gen) if isinstance(official_gen, (int, float)) and not isinstance(official_gen, bool) else None,
+        "cachedPackageCount": len(official_pkgs) if isinstance(official_pkgs, list) else None,
+        "githubMirrors": mirrors,
+    })
+
+    subs_file = sources_dir / "subscriptions.json"
+    if not hub_base.is_symlink() and not sources_dir.is_symlink() and subs_file.is_file() and not subs_file.is_symlink():
+        subs, err = _read_json_safe(subs_file, stop_at=sources_dir, max_bytes=512 * 1024)
+        if not err and isinstance(subs, list):
+            for item in subs:
+                if not isinstance(item, dict):
+                    continue
+                sid = str(item.get("id") or "").strip()
+                if not _SOURCE_ID_RE.fullmatch(sid):
+                    continue
+                cache_file = sources_dir / f"{sid}.json"
+                cache_present = _is_regular_present(cache_file)
+                verified_cat: dict[str, Any] | None = None
+                if cache_present and isinstance(item.get("pem"), str):
+                    raw_cache, c_err = _read_json_safe(cache_file, stop_at=sources_dir, max_bytes=3 * 1024 * 1024)
+                    if not c_err:
+                        verified_cat = _verify_third_party_cached_catalog(raw_cache, item["pem"])
+                if isinstance(verified_cat, dict):
+                    for pkg in verified_cat.get("packages") or []:
+                        if isinstance(pkg, dict) and isinstance(pkg.get("id"), str) and isinstance(pkg.get("version"), str):
+                            source_pkg_versions[(sid, pkg["id"])] = pkg["version"]
+                gen_at = verified_cat.get("generatedAt") if isinstance(verified_cat, dict) else None
+                pkgs = verified_cat.get("packages") if isinstance(verified_cat, dict) else None
+                sources_out.append({
+                    "id": sid,
+                    "name": sanitize_diagnostic_text(item.get("name"), max_chars=120) or sid[:12],
+                    "url": sanitize_diagnostic_text(item.get("url"), max_chars=240) or "",
+                    "fingerprint": str(item.get("fingerprint") or "")[:64] or None,
+                    "enabled": item.get("enabled") is not False,
+                    "cachePresent": cache_present,
+                    "cacheVerified": verified_cat is not None,
+                    "cachedGeneratedAt": int(gen_at) if isinstance(gen_at, (int, float)) and not isinstance(gen_at, bool) else None,
+                    "cachedPackageCount": len(pkgs) if isinstance(pkgs, list) else None,
+                })
+    return sources_out, source_pkg_versions, official_cat
+
+
+def _read_recent_operations_readonly(hub_base: Path) -> list[dict[str, Any]]:
+    sec_dir = hub_base / "security"
+    ops_file = sec_dir / "operations-state.json"
+    if hub_base.is_symlink() or sec_dir.is_symlink():
+        return []
+    parsed, err = _read_json_safe(ops_file, stop_at=sec_dir, max_bytes=512 * 1024)
+    if err or not isinstance(parsed, dict):
+        return []
+    raw_ops = parsed.get("operations")
+    if not isinstance(raw_ops, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for rec in raw_ops:
+        if not isinstance(rec, dict) or not rec.get("operationId"):
+            continue
+        status = str(rec.get("operationStatus") or rec.get("status") or "unknown")[:32]
+        err_status = _parse_optional_int(rec.get("errorStatus"), min_value=100, max_exclusive=600)
+        items.append({
+            "operationId": str(rec.get("operationId"))[:64],
+            "kind": str(rec.get("kind") or "")[:40],
+            "target": str(rec.get("target") or "")[:64],
+            "operationStatus": status,
+            "stage": str(rec.get("stage") or "")[:64],
+            "errorCode": str(rec.get("errorCode"))[:64] if rec.get("errorCode") else None,
+            "error": sanitize_diagnostic_text(rec.get("error") or rec.get("errorMessage"), max_chars=200),
+            "errorStatus": err_status,
+            "startedAtMs": _parse_optional_int(rec.get("startedAtMs"), min_value=0),
+            "updatedAtMs": _parse_optional_int(rec.get("updatedAtMs"), min_value=0),
+            "finishedAtMs": _parse_optional_int(rec.get("finishedAtMs"), min_value=0),
+        })
+    items.sort(key=lambda x: x.get("updatedAtMs") or x.get("startedAtMs") or 0, reverse=True)
+    return items[:MAX_RECENT_OPERATIONS]
+
+
+def _read_hub_update_readonly(hub_base: Path) -> dict[str, Any]:
+    update_dir = hub_base / "update"
+    status_file = update_dir / "status.json"
+    out: dict[str, Any] = {"status": "idle", "latestVersion": None, "message": None}
+    if hub_base.is_symlink() or update_dir.is_symlink():
+        return out
+    parsed, err = _read_json_safe(status_file, stop_at=update_dir, max_bytes=64 * 1024)
+    if err or not isinstance(parsed, dict):
+        return out
+    raw_st = str(parsed.get("status") or "idle").strip()[:32] or "idle"
+    latest = parsed.get("latestVersion")
+    out["status"] = raw_st
+    out["latestVersion"] = str(latest).strip()[:32] if isinstance(latest, str) and latest.strip() else None
+    out["message"] = sanitize_diagnostic_text(parsed.get("message"), max_chars=200)
+    return out
+
+
+def _read_auto_update_readonly(hub_base: Path) -> dict[str, Any]:
+    update_dir = hub_base / "update"
+    auto_cfg_file = update_dir / "auto-update-config.json"
+    auto_state_file = update_dir / "auto-update-state.json"
+    summary: dict[str, Any] = {
+        "autoUpdateHub": False,
+        "autoUpdatePlugins": False,
+        "includeThirdPartySources": False,
+        "learning": True,
+        "sampleHours": 0,
+        "lastCheckAt": None,
+        "nextCheckAt": None,
+        "pausedCount": 0,
+        "pausedTargets": [],
+        "historyCount": 0,
+        "recentHistory": [],
+    }
+    if hub_base.is_symlink() or update_dir.is_symlink():
+        return summary
+
+    raw_cfg, cfg_err = _read_json_safe(auto_cfg_file, stop_at=update_dir, max_bytes=16 * 1024)
+    if not cfg_err and isinstance(raw_cfg, dict):
+        summary["autoUpdateHub"] = raw_cfg.get("autoUpdateHub") is True
+        summary["autoUpdatePlugins"] = raw_cfg.get("autoUpdatePlugins") is True
+        summary["includeThirdPartySources"] = raw_cfg.get("includeThirdPartySources") is True
+
+    raw_st, st_err = _read_json_safe(auto_state_file, stop_at=update_dir, max_bytes=256 * 1024)
+    if not st_err and isinstance(raw_st, dict):
+        sample_hours = _parse_optional_int(raw_st.get("totalSampleHours"), min_value=0) or 0
+        summary["sampleHours"] = sample_hours
+        summary["learning"] = sample_hours < 48
+        last_chk = raw_st.get("lastCheckAt")
+        next_chk = raw_st.get("nextCheckAt")
+        summary["lastCheckAt"] = int(last_chk) if isinstance(last_chk, (int, float)) and not isinstance(last_chk, bool) else None
+        summary["nextCheckAt"] = int(next_chk) if isinstance(next_chk, (int, float)) and not isinstance(next_chk, bool) else None
+
+        failures = raw_st.get("failures")
+        if isinstance(failures, dict):
+            paused: list[dict[str, Any]] = []
+            for target_key, rec in sorted(failures.items()):
+                if not isinstance(rec, dict) or rec.get("paused") is not True:
+                    continue
+                paused.append({
+                    "targetKey": str(target_key)[:64],
+                    "targetName": sanitize_diagnostic_text(rec.get("targetName") or target_key, max_chars=80) or str(target_key)[:64],
+                    "version": str(rec.get("version") or "")[:32],
+                    "count": _parse_optional_int(rec.get("count"), min_value=0) or 0,
+                    "errorCode": str(rec.get("errorCode"))[:64] if rec.get("errorCode") else None,
+                    "reason": sanitize_diagnostic_text(rec.get("reason"), max_chars=160),
+                    "pausedAt": int(rec["pausedAt"]) if isinstance(rec.get("pausedAt"), (int, float)) and not isinstance(rec.get("pausedAt"), bool) else None,
+                })
+            summary["pausedCount"] = len(paused)
+            summary["pausedTargets"] = paused[:MAX_AUTO_UPDATE_PAUSED]
+
+        history = raw_st.get("history")
+        if isinstance(history, list):
+            summary["historyCount"] = len(history)
+            recent_hist: list[dict[str, Any]] = []
+            for item in history[:MAX_AUTO_UPDATE_HISTORY]:
+                if not isinstance(item, dict):
+                    continue
+                ts = item.get("timestamp")
+                recent_hist.append({
+                    "timestamp": int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None,
+                    "targetType": str(item.get("targetType") or "")[:16],
+                    "targetId": str(item.get("targetId") or "")[:48],
+                    "targetName": sanitize_diagnostic_text(item.get("targetName") or item.get("targetId"), max_chars=80) or "",
+                    "fromVersion": str(item.get("fromVersion") or "")[:32],
+                    "toVersion": str(item.get("toVersion") or "")[:32],
+                    "status": str(item.get("status") or "")[:24],
+                    "reason": sanitize_diagnostic_text(item.get("reason"), max_chars=160),
+                })
+            summary["recentHistory"] = recent_hist
+    return summary
+
+
+def _read_developer_mode_readonly(hub_base: Path) -> dict[str, Any]:
+    sec_dir = hub_base / "security"
+    if hub_base.is_symlink() or sec_dir.is_symlink():
+        return {"state": "DISABLED", "enabled": False, "enabledAtMs": None, "expiresAtMs": None}
+    raw_status = DeveloperModeStore(sec_dir).get_status()
+    return {
+        "state": str(raw_status.get("state") or "DISABLED"),
+        "enabled": raw_status.get("enabled") is True,
+        "enabledAtMs": raw_status.get("enabledAtMs") if type(raw_status.get("enabledAtMs")) is int else None,
+        "expiresAtMs": raw_status.get("expiresAtMs") if type(raw_status.get("expiresAtMs")) is int else None,
+    }
 
 
 def _utf8_json_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")) + 1
+
+
+def _drop_oldest_from_largest_unit(entries: list[dict[str, Any]]) -> None:
+    counts: dict[str, int] = {}
+    for item in entries:
+        u = str(item.get("unit") or "")
+        counts[u] = counts.get(u, 0) + 1
+    if not counts:
+        entries.pop(0)
+        return
+    target_unit = max(counts.items(), key=lambda kv: kv[1])[0]
+    for idx, item in enumerate(entries):
+        if str(item.get("unit") or "") == target_unit:
+            entries.pop(idx)
+            return
+    entries.pop(0)
 
 
 def _enforce_size_budget(report: dict[str, Any]) -> None:
@@ -277,14 +1114,31 @@ def _enforce_size_budget(report: dict[str, Any]) -> None:
 
     if entries:
         while _utf8_json_bytes({"entries": entries}) > MAX_LOGS_BUDGET_BYTES and entries:
-            entries.pop(0)
+            _drop_oldest_from_largest_unit(entries)
             if "log_budget_128kib_exceeded" not in trunc_reasons:
                 trunc_reasons.append("log_budget_128kib_exceeded")
 
     while _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and entries:
-        entries.pop(0)
+        _drop_oldest_from_largest_unit(entries)
         if "global_budget_512kib_trimmed_logs" not in trunc_reasons:
             trunc_reasons.append("global_budget_512kib_trimmed_logs")
+
+    hub_obj = report.get("hub") if isinstance(report.get("hub"), dict) else None
+    if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and hub_obj is not None:
+        recent_ops = hub_obj.get("recentOperations")
+        if isinstance(recent_ops, list) and recent_ops:
+            while _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and recent_ops:
+                recent_ops.pop()
+            if "global_budget_512kib_trimmed_details" not in trunc_reasons:
+                trunc_reasons.append("global_budget_512kib_trimmed_details")
+        auto_obj = hub_obj.get("autoUpdate") if isinstance(hub_obj.get("autoUpdate"), dict) else None
+        if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and auto_obj is not None:
+            for field in ("recentHistory", "pausedTargets"):
+                arr = auto_obj.get(field)
+                if isinstance(arr, list) and arr:
+                    arr.clear()
+                    if "global_budget_512kib_trimmed_details" not in trunc_reasons:
+                        trunc_reasons.append("global_budget_512kib_trimmed_details")
 
     preflight_obj = report.get("preflight") if isinstance(report.get("preflight"), dict) else None
     if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and preflight_obj and isinstance(preflight_obj.get("checks"), list):
@@ -299,7 +1153,18 @@ def _enforce_size_budget(report: dict[str, Any]) -> None:
     plugins_obj = report.get("plugins") if isinstance(report.get("plugins"), dict) else None
     if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and plugins_obj and isinstance(plugins_obj.get("packages"), list):
         plugins_obj["packages"] = [
-            {"id": p.get("id"), "status": p.get("status")}
+            {
+                "id": p.get("id"),
+                "status": p.get("status"),
+                "serviceStatus": (
+                    {
+                        "unit": p["serviceStatus"].get("unit"),
+                        "activeState": p["serviceStatus"].get("activeState"),
+                    }
+                    if isinstance(p.get("serviceStatus"), dict)
+                    else None
+                ),
+            }
             for p in plugins_obj["packages"]
             if isinstance(p, dict)
         ]
@@ -310,6 +1175,64 @@ def _enforce_size_budget(report: dict[str, Any]) -> None:
 
     if trunc_reasons:
         report["truncated"] = True
+
+
+def _probe_socket_healthz(
+    *,
+    resolved_root: Path,
+    sock_posix: str,
+    health_path: str,
+    eff_execute: bool,
+    healthz_prober: Callable[[str, str, float], dict[str, Any]] | None,
+    deadline_monotonic: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    sock_info = _inspect_unix_socket(resolved_root, sock_posix)
+    if healthz_prober is None and not eff_execute:
+        return sock_info, {
+            "status": "skipped_offline",
+            "reachable": None,
+            "httpStatus": None,
+            "latencyMs": None,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": None,
+        }
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining <= 0.05:
+        return sock_info, {
+            "status": "skipped_deadline",
+            "reachable": None,
+            "httpStatus": None,
+            "latencyMs": None,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": None,
+        }
+    if healthz_prober is None and not sock_info["present"]:
+        return sock_info, {
+            "status": "socket_missing",
+            "reachable": False,
+            "httpStatus": None,
+            "latencyMs": None,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": None,
+        }
+    timeout_sec = min(PER_PLUGIN_HEALTHZ_TIMEOUT_SEC, remaining)
+    prober = healthz_prober or _default_healthz_prober
+    try:
+        raw = prober(sock_posix, _safe_health_path(health_path), timeout_sec)
+        return sock_info, _normalize_healthz_result(raw, default_status="error")
+    except Exception as exc:
+        return sock_info, {
+            "status": "error",
+            "reachable": False,
+            "httpStatus": None,
+            "latencyMs": None,
+            "deferUpdate": None,
+            "deferReason": None,
+            "error": type(exc).__name__,
+        }
 
 
 def collect_diagnostics(
@@ -323,7 +1246,8 @@ def collect_diagnostics(
     include_logs: bool = False,
     window_minutes: int = DEFAULT_LOG_WINDOW_MINUTES,
     log_runner: Callable[[str, int, float], Any] | None = None,
-    service_inspector: Callable[[str], str] | None = None,
+    service_inspector: Callable[[str], Any] | None = None,
+    healthz_prober: Callable[[str, str, float], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Collect a bounded, strictly read-only, allowlisted diagnostics JSON snapshot."""
     if installer is not None:
@@ -344,8 +1268,6 @@ def collect_diagnostics(
     resolved_root = raw_root.resolve() if not raw_root.is_symlink() else raw_root
     isolated_root = raw_root.is_symlink() or (resolved_root != Path("/").resolve())
     eff_execute = False if isolated_root else raw_exec
-    if svc_fn is None:
-        svc_fn = lambda unit: _default_service_inspector(unit, eff_execute)
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     section_status: dict[str, str] = {
@@ -356,9 +1278,10 @@ def collect_diagnostics(
         "logs": "skipped",
     }
 
-    # 1. Host summary (strictly allowlisted, zero secret/env/mount dumps)
+    # 1. Host summary (strictly allowlisted, zero secret/env dumps, zero HDD wakeup)
     host_info: dict[str, Any] = {
         "architecture": platform.machine() or "unknown",
+        "kernel": platform.release() or "unknown",
         "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "isolatedRoot": isolated_root,
     }
@@ -367,9 +1290,25 @@ def collect_diagnostics(
         if os_rel:
             host_info["osRelease"] = os_rel
         if not isolated_root:
+            uptime_sec = _read_proc_uptime_sec()
+            if uptime_sec is not None:
+                host_info["uptimeSec"] = uptime_sec
+            load_avg = _read_proc_loadavg()
+            if load_avg is not None:
+                host_info["loadAvg"] = load_avg
             mem = _read_proc_mem_allowlist()
             if mem:
                 host_info["memory"] = mem
+            tmp_usage = _safe_disk_usage(Path("/tmp"))
+            if tmp_usage:
+                host_info["tmpDisk"] = tmp_usage
+            run_usage = _safe_disk_usage(Path("/run"))
+            if run_usage:
+                host_info["runDisk"] = run_usage
+            pool_mounted, pool_fs = _read_proc_pool0_mount()
+            host_info["pool0Mounted"] = pool_mounted
+            if pool_fs:
+                host_info["pool0FsType"] = pool_fs
         probe_dir = deploy_mod._nearest_existing_dir(resolved_root / "data")
         usage = shutil.disk_usage(probe_dir)
         host_info["dataDisk"] = {
@@ -400,12 +1339,12 @@ def collect_diagnostics(
         section_status["preflight"] = "degraded"
         preflight_section = {"ok": False, "error": type(exc).__name__, "summary": {}, "checks": []}
 
-    # 3. Hub state & trust anchor (strictly presence booleans + SHA-256 fingerprint + projection keys only)
+    # 3. Hub state, trust anchor, update/auto-update, market sources, recent operations, sockets & systemd services
     hub_base = resolved_root / "data/plugin/plugin-hub"
     anchor_file = hub_base / native_entry.TRUSTED_PUBLIC_KEY_FILE
     trust_info: dict[str, Any] = {"present": False, "valid": False, "sha256": None, "error": None}
     try:
-        if anchor_file.is_symlink():
+        if hub_base.is_symlink() or anchor_file.is_symlink():
             trust_info["error"] = "UNSAFE_SYMLINK"
             section_status["hub"] = "degraded"
         elif anchor_file.is_file():
@@ -419,14 +1358,19 @@ def collect_diagnostics(
     proj_file = hub_base / "native-projections.json"
     proj_keys: list[str] = []
     proj_status = "absent"
-    if proj_file.is_symlink():
+    allowed_fixed_proj = set(native_entry.MANAGED_APP_PROJECTION_KEYS.values())
+    if hub_base.is_symlink() or proj_file.is_symlink():
         proj_status = "unsafe_symlink"
         section_status["hub"] = "degraded"
     elif proj_file.is_file():
         try:
             raw_proj = json.loads(read_regular_file_bytes(proj_file, max_bytes=256 * 1024).decode("utf-8"))
             if isinstance(raw_proj, dict):
-                proj_keys = sorted(set(native_entry.MANAGED_APP_PROJECTION_KEYS.values()).intersection(raw_proj))
+                proj_keys = sorted(
+                    k
+                    for k in raw_proj
+                    if isinstance(k, str) and (k in allowed_fixed_proj or _EXTERNAL_PROJ_RE.fullmatch(k))
+                )
                 proj_status = "ok"
             else:
                 proj_status = "corrupted"
@@ -443,127 +1387,272 @@ def collect_diagnostics(
         "gatewayProxyToken": _is_regular_present(hub_base / "gateway-proxy-token"),
         "sessionSigningKey": _is_regular_present(hub_base / native_entry.HUB_SESSION_SIGNING_KEY_FILE),
         "lanAuthJson": _is_regular_present(hub_base / "security/lan-auth.json"),
+        "lanTlsCert": _is_regular_present(hub_base / "tls/lan-cert.pem"),
         "bootRestoreScript": _is_regular_present(hub_base / "boot-restore.sh"),
+        "restoreCron": _is_regular_present(resolved_root / "etc/cron.d/xiaomi-plugin-hub-restore"),
+        "updateService": _is_regular_present(resolved_root / "etc/systemd/system/xiaomi-plugin-hub-update.service"),
         "deployScript": _is_regular_present(hub_base / "current/scripts/deploy.sh"),
         "nginxConf": _is_regular_present(resolved_root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf"),
     }
-    auto_cfg_file = hub_base / "update/auto-update-config.json"
-    auto_state_file = hub_base / "update/auto-update-state.json"
-    auto_update_summary: dict[str, Any] = {
-        "autoUpdateHub": False,
-        "autoUpdatePlugins": False,
-        "includeThirdPartySources": False,
-        "learning": True,
-        "sampleHours": 0,
-        "lastCheckAt": None,
-        "pausedCount": 0,
-        "historyCount": 0,
+
+    developer_mode_summary = _read_developer_mode_readonly(hub_base)
+    hub_update_summary = _read_hub_update_readonly(hub_base)
+    auto_update_summary = _read_auto_update_readonly(hub_base)
+    market_sources_summary, source_pkg_versions, official_cached_cat = _read_market_sources_readonly(
+        hub_base, eff_catalog_dir, eff_public_key, trust_info
+    )
+    recent_operations_summary = _read_recent_operations_readonly(hub_base)
+
+    # Read managed states early so all systemd service units can be inspected in a single batch call.
+    states = _read_states_readonly(resolved_root, eff_uid)
+    registry = _read_registry_readonly(resolved_root, eff_uid)
+    retained_watermarks = _read_retained_watermarks_readonly(hub_base, eff_uid)
+
+    hub_units = {
+        "hub": "xiaomi-plugin-hub.service",
+        "restore": "xiaomi-plugin-hub-restore.service",
+        "update": "xiaomi-plugin-hub-update.service",
     }
-    if not auto_cfg_file.is_symlink() and auto_cfg_file.is_file():
-        try:
-            raw_cfg = json.loads(read_regular_file_bytes(auto_cfg_file, max_bytes=16 * 1024).decode("utf-8"))
-            if isinstance(raw_cfg, dict):
-                auto_update_summary["autoUpdateHub"] = raw_cfg.get("autoUpdateHub") is True
-                auto_update_summary["autoUpdatePlugins"] = raw_cfg.get("autoUpdatePlugins") is True
-                auto_update_summary["includeThirdPartySources"] = raw_cfg.get("includeThirdPartySources") is True
-        except Exception:
-            pass
-    if not auto_state_file.is_symlink() and auto_state_file.is_file():
-        try:
-            raw_st = json.loads(read_regular_file_bytes(auto_state_file, max_bytes=256 * 1024).decode("utf-8"))
-            if isinstance(raw_st, dict):
-                sample_hours = int(raw_st.get("totalSampleHours") or 0)
-                auto_update_summary["sampleHours"] = sample_hours
-                auto_update_summary["learning"] = sample_hours < 48
-                last_chk = raw_st.get("lastCheckAt")
-                auto_update_summary["lastCheckAt"] = int(last_chk) if isinstance(last_chk, (int, float)) else None
-                failures = raw_st.get("failures")
-                if isinstance(failures, dict):
-                    auto_update_summary["pausedCount"] = sum(
-                        1 for rec in failures.values() if isinstance(rec, dict) and rec.get("paused") is True
-                    )
-                history = raw_st.get("history")
-                if isinstance(history, list):
-                    auto_update_summary["historyCount"] = len(history)
-        except Exception:
-            pass
+    units_to_inspect: list[str] = [
+        *hub_units.values(),
+        *DEPENDENCY_DIAGNOSTIC_UNITS.values(),
+    ]
+    for pid, (_st_obj, manifest) in sorted(states.items()):
+        unit_name = manifest["service"]
+        if _is_allowed_managed_unit(unit_name, pid):
+            units_to_inspect.append(unit_name)
+
+    if svc_fn is not None:
+        inspected_services = {
+            u: _normalize_service_inspector_result(u, svc_fn(u))
+            for u in dict.fromkeys(units_to_inspect)
+        }
+    else:
+        inspected_services = _batch_inspect_services(units_to_inspect, eff_execute)
+
+    healthz_deadline = time.monotonic() + TOTAL_HEALTHZ_DEADLINE_SEC
+    hub_sock_info, hub_healthz = _probe_socket_healthz(
+        resolved_root=resolved_root,
+        sock_posix="/run/xiaomi-plugin-hub/http.sock",
+        health_path="/healthz",
+        eff_execute=eff_execute,
+        healthz_prober=healthz_prober,
+        deadline_monotonic=healthz_deadline,
+    )
 
     hub_section: dict[str, Any] = {
+        "version": HUB_VERSION,
         "trustAnchor": trust_info,
         "nativeProjectionsStatus": proj_status,
         "nativeProjectionKeys": proj_keys,
         "filesPresence": files_presence,
+        "developerMode": developer_mode_summary,
+        "update": hub_update_summary,
         "autoUpdate": auto_update_summary,
+        "marketSources": market_sources_summary,
+        "recentOperations": recent_operations_summary,
+        "unixSocket": hub_sock_info,
+        "healthz": hub_healthz,
         "services": {
-            "hub": svc_fn("xiaomi-plugin-hub.service"),
-            "restore": svc_fn("xiaomi-plugin-hub-restore.service"),
+            key: inspected_services.get(unit, _make_service_status(unit))
+            for key, unit in hub_units.items()
+        },
+        "dependencyServices": {
+            key: inspected_services.get(unit, _make_service_status(unit))
+            for key, unit in DEPENDENCY_DIAGNOSTIC_UNITS.items()
         },
     }
 
-    # 4. Plugins allowlisted summary (catalog + fallback to valid local managed states on catalog error)
-    states = _read_states_readonly(resolved_root, eff_uid)
-    registry = _read_registry_readonly(resolved_root, eff_uid)
+    # 4. Plugins allowlisted summary (official catalog + all remaining managed states)
     packages_summary: list[dict[str, Any]] = []
     official_count = sum(
         1
         for k, rec in registry.items()
         if isinstance(rec, dict) and k not in states and k != "communitystore"
     )
+    publisher_fp = _resolve_publisher_fingerprint(hub_base, trust_info.get("sha256"))
+    legacy_fp = trust_info.get("sha256")
+
+    def _build_managed_plugin_entry(
+        pid: str,
+        st_obj: dict[str, Any],
+        manifest: dict[str, Any],
+        *,
+        catalog_version: str | None,
+    ) -> dict[str, Any]:
+        sig_status, signer_fp, source_id, source_name = _state_signer_and_source(
+            st_obj, publisher_fp, legacy_fp
+        )
+        projected = bool(
+            native_entry.socket_bridge_enabled(manifest)
+            and st_obj.get("nativeProjected") is True
+        )
+        proj_key = native_entry.plugin_projection_key(pid, manifest) if projected else None
+        unit_name = manifest["service"]
+        unit_allowed = _is_allowed_managed_unit(unit_name, pid)
+        svc_status = (
+            inspected_services.get(unit_name, _make_service_status(unit_name))
+            if unit_allowed
+            else _make_service_status(unit_name, allowed=False)
+        )
+        wm = retained_watermarks.get(pid) or {}
+        stored_dv = wm.get("storedDataVersion")
+        if stored_dv is None and type(manifest.get("dataVersion")) is int and manifest["dataVersion"] >= 1:
+            stored_dv = manifest["dataVersion"]
+        inst_at = st_obj.get("installedAt")
+        installed_at = int(inst_at) if isinstance(inst_at, int) and not isinstance(inst_at, bool) else None
+
+        bridge_enabled = native_entry.socket_bridge_enabled(manifest)
+        sock_info: dict[str, Any] | None = None
+        healthz_info: dict[str, Any] | None = None
+        if bridge_enabled:
+            sock_posix = native_entry.plugin_socket_path(pid)
+            sock_info, healthz_info = _probe_socket_healthz(
+                resolved_root=resolved_root,
+                sock_posix=sock_posix,
+                health_path=manifest.get("healthPath"),
+                eff_execute=eff_execute,
+                healthz_prober=healthz_prober,
+                deadline_monotonic=healthz_deadline,
+            )
+
+        eff_cat_ver = (
+            catalog_version
+            if source_id == OFFICIAL and catalog_version is not None
+            else source_pkg_versions.get((source_id, pid))
+        )
+        return {
+            "id": pid,
+            "name": str(manifest.get("name") or pid),
+            "status": "installed",
+            "managed": True,
+            "catalogVersion": eff_cat_ver,
+            "installedVersion": str(manifest.get("version") or ""),
+            "sourceId": source_id,
+            "sourceName": source_name,
+            "signatureStatus": sig_status,
+            "signerFingerprint": signer_fp,
+            "installedAt": installed_at,
+            "dataVersion": manifest.get("dataVersion") if type(manifest.get("dataVersion")) is int else None,
+            "minDataVersion": manifest.get("minDataVersion") if type(manifest.get("minDataVersion")) is int else None,
+            "storedDataVersion": stored_dv,
+            "nativeProjected": projected,
+            "nativeProjectionKey": proj_key,
+            "service": unit_name,
+            "serviceStatus": svc_status,
+            "filesPresence": {
+                "serviceUnit": _is_regular_present(resolved_root / f"etc/systemd/system/{unit_name}"),
+                "nginxConf": _is_regular_present(resolved_root / f"etc/nginx/conf.d/luci/{manifest['nginx']}"),
+            },
+            "unixSocket": sock_info,
+            "healthz": healthz_info,
+        }
+
     try:
-        verified_cat = load_verified_catalog(eff_catalog_dir, eff_public_key)
+        local_cat: dict[str, Any] | None = None
+        local_cat_err: Exception | None = None
+        try:
+            local_cat = load_verified_catalog(eff_catalog_dir, eff_public_key)
+        except Exception as exc:
+            local_cat_err = exc
+        if eff_catalog_dir in (hub_base / "catalog", raw_root / "data/plugin/plugin-hub/catalog") and official_cached_cat is not None:
+            if local_cat is None or int(official_cached_cat.get("generatedAt") or 0) >= int(
+                local_cat.get("generatedAt") or 0
+            ):
+                verified_cat = official_cached_cat
+            else:
+                verified_cat = local_cat
+        elif local_cat is not None:
+            verified_cat = local_cat
+        else:
+            assert local_cat_err is not None
+            raise local_cat_err
+        seen_plugin_ids: set[str] = set()
         for pkg in verified_cat.get("packages") or []:
             pid = str(pkg.get("id", ""))
+            seen_plugin_ids.add(pid)
             st_pair = states.get(pid)
-            installed_ver = st_pair[1]["version"] if st_pair else None
-            projected = bool(st_pair and st_pair[0].get("nativeProjected") is True and st_pair[1].get("firstPartySocketBridge") is True)
-            unit_name = st_pair[1]["service"] if st_pair else None
-            ext_rec = registry.get(pid)
-            is_external = st_pair is None and isinstance(ext_rec, dict) and isinstance(ext_rec.get("info"), dict)
-            status_val = "installed" if st_pair else ("external" if is_external else "not_installed")
-            packages_summary.append({
-                "id": pid,
-                "name": str(pkg.get("name", pid)),
-                "status": status_val,
-                "managed": st_pair is not None,
-                "catalogVersion": str(pkg.get("version", "")),
-                "installedVersion": installed_ver,
-                "nativeProjected": projected,
-                "nativeProjectionKey": native_entry.plugin_projection_key(pid) if projected else None,
-                "service": unit_name,
-                "serviceStatus": svc_fn(unit_name) if unit_name else None,
-            })
+            if st_pair is not None:
+                packages_summary.append(
+                    _build_managed_plugin_entry(
+                        pid,
+                        st_pair[0],
+                        st_pair[1],
+                        catalog_version=str(pkg.get("version", "")) or None,
+                    )
+                )
+            else:
+                ext_rec = registry.get(pid)
+                is_external = isinstance(ext_rec, dict) and isinstance(ext_rec.get("info"), dict)
+                wm = retained_watermarks.get(pid) or {}
+                packages_summary.append({
+                    "id": pid,
+                    "name": str(pkg.get("name", pid)),
+                    "status": "external" if is_external else "not_installed",
+                    "managed": False,
+                    "catalogVersion": str(pkg.get("version", "")) or None,
+                    "installedVersion": None,
+                    "sourceId": OFFICIAL,
+                    "sourceName": OFFICIAL_NAME,
+                    "signatureStatus": None,
+                    "signerFingerprint": None,
+                    "installedAt": None,
+                    "dataVersion": pkg.get("dataVersion") if type(pkg.get("dataVersion")) is int else None,
+                    "minDataVersion": pkg.get("minDataVersion") if type(pkg.get("minDataVersion")) is int else None,
+                    "storedDataVersion": wm.get("storedDataVersion"),
+                    "nativeProjected": False,
+                    "nativeProjectionKey": None,
+                    "service": None,
+                    "serviceStatus": None,
+                    "filesPresence": None,
+                    "unixSocket": None,
+                    "healthz": None,
+                })
+
+        for pid, (st_obj, manifest) in sorted(states.items()):
+            if pid not in seen_plugin_ids:
+                packages_summary.append(
+                    _build_managed_plugin_entry(pid, st_obj, manifest, catalog_version=None)
+                )
+
         plugins_section: dict[str, Any] = {
             "catalogAvailable": True,
             "officialAppCount": official_count,
+            "installedCount": sum(1 for p in packages_summary if p.get("managed") is True),
+            "unhealthyCount": 0,
             "packages": packages_summary,
         }
     except Exception as exc:
         section_status["plugins"] = "degraded"
         for pid, (st_obj, manifest) in sorted(states.items()):
-            projected = bool(st_obj.get("nativeProjected") is True and manifest.get("firstPartySocketBridge") is True)
-            unit_name = manifest["service"]
-            packages_summary.append({
-                "id": pid,
-                "name": manifest["name"],
-                "status": "installed",
-                "managed": True,
-                "catalogVersion": None,
-                "installedVersion": manifest["version"],
-                "nativeProjected": projected,
-                "nativeProjectionKey": native_entry.plugin_projection_key(pid) if projected else None,
-                "service": unit_name,
-                "serviceStatus": svc_fn(unit_name),
-            })
+            packages_summary.append(
+                _build_managed_plugin_entry(pid, st_obj, manifest, catalog_version=None)
+            )
         plugins_section = {
             "catalogAvailable": False,
             "catalogErrorCode": type(exc).__name__,
             "officialAppCount": official_count,
+            "installedCount": len(packages_summary),
+            "unhealthyCount": 0,
             "packages": packages_summary,
         }
 
-    # 5. Optional bounded & sanitized managed unit error/warning logs (default OFF)
+    unhealthy_count = 0
+    for pkg in packages_summary:
+        if pkg.get("managed") is not True:
+            continue
+        svc_st = pkg.get("serviceStatus") if isinstance(pkg.get("serviceStatus"), dict) else {}
+        active_st = str(svc_st.get("activeState") or "unknown")
+        hz = pkg.get("healthz") if isinstance(pkg.get("healthz"), dict) else None
+        svc_bad = active_st != "active" and active_st != "unknown"
+        hz_bad = bool(hz and (hz.get("reachable") is False or hz.get("status") in ("unhealthy", "error", "socket_missing")))
+        if svc_bad or hz_bad:
+            unhealthy_count += 1
+    plugins_section["unhealthyCount"] = unhealthy_count
+
+    # 5. Optional bounded & sanitized managed unit + boot-restore logs (default OFF)
     trunc_reasons: list[str] = []
-    clamped_window = max(5, min(int(window_minutes), 180))
+    clamped_window = max(MIN_LOG_WINDOW_MINUTES, min(int(window_minutes), MAX_LOG_WINDOW_MINUTES))
     logs_section: dict[str, Any] = {
         "enabled": bool(include_logs),
         "windowMinutes": clamped_window,
@@ -573,15 +1662,23 @@ def collect_diagnostics(
         "omittedUnits": [],
     }
     if include_logs:
-        candidate_units = ["xiaomi-plugin-hub.service", "xiaomi-plugin-hub-restore.service"]
-        for _pid, (_st_obj, manifest) in sorted(states.items()):
-            candidate_units.append(manifest["service"])
+        candidate_targets: list[tuple[str, bool]] = [
+            ("xiaomi-plugin-hub.service", True),
+            ("xiaomi-plugin-hub-restore.service", True),
+            (BOOT_RESTORE_SYSLOG_TARGET, True),
+            ("xiaomi-plugin-hub-update.service", True),
+        ]
+        for pid, (_st_obj, manifest) in sorted(states.items()):
+            unit_name = manifest["service"]
+            if _is_allowed_managed_unit(unit_name, pid):
+                candidate_targets.append((unit_name, True))
+
         target_units: list[str] = []
         seen_units: set[str] = set()
-        for u in candidate_units:
-            if u in ALLOWED_DIAGNOSTIC_UNITS and u not in seen_units:
-                seen_units.add(u)
-                target_units.append(u)
+        for target, allowed in candidate_targets:
+            if allowed and _is_allowed_log_target(target) and target not in seen_units:
+                seen_units.add(target)
+                target_units.append(target)
 
         if not eff_execute and log_runner is None:
             section_status["logs"] = "skipped_offline"

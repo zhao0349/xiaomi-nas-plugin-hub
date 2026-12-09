@@ -33,11 +33,11 @@ import {
   type PluginInfoDetail,
 } from './lib/pluginCardState';
 import { PluginRequirements } from './components/PluginRequirements';
-import { HyperGlassCheckbox } from './components/HyperGlassCheckbox';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
+import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -56,8 +56,8 @@ import {
   type OperationSnapshot,
 } from './lib/operationState';
 import {
+  DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
   buildDiagnosticsEndpoint,
-  formatDiagnosticsBytes,
   serializeDiagnosticsSnapshot,
   type DiagnosticsApiResponse,
   type DiagnosticsSnapshot,
@@ -178,6 +178,9 @@ const HubStoreScreen: React.FC = () => {
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
   const [diagnosticsIncludeLogs, setDiagnosticsIncludeLogs] = useState<boolean>(false);
+  const [diagnosticsWindowMinutes, setDiagnosticsWindowMinutes] = useState<number>(
+    DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
+  );
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<DiagnosticsSnapshot | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
@@ -1181,12 +1184,12 @@ const HubStoreScreen: React.FC = () => {
   }, []);
 
   const loadDiagnosticsSnapshot = useCallback(
-    async (includeLogs: boolean) => {
+    async (includeLogs: boolean, windowMinutes: number = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES) => {
       setDiagnosticsLoading(true);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
       try {
-        const resp = await fetch(hubUrl(buildDiagnosticsEndpoint(includeLogs)), {
+        const resp = await fetch(hubUrl(buildDiagnosticsEndpoint(includeLogs, windowMinutes)), {
           cache: 'no-store',
           credentials: 'same-origin',
           headers: buildAuthedHeaders(false, false),
@@ -1214,6 +1217,7 @@ const HubStoreScreen: React.FC = () => {
   const handleOpenDiagnostics = useCallback(
     (triggerId: string) => {
       setDiagnosticsIncludeLogs(false);
+      setDiagnosticsWindowMinutes(DEFAULT_DIAGNOSTICS_WINDOW_MINUTES);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
       setModalState((prev) =>
@@ -1224,7 +1228,7 @@ const HubStoreScreen: React.FC = () => {
           payload: { kind: 'diagnostics' },
         }),
       );
-      void loadDiagnosticsSnapshot(false);
+      void loadDiagnosticsSnapshot(false, DEFAULT_DIAGNOSTICS_WINDOW_MINUTES);
     },
     [loadDiagnosticsSnapshot],
   );
@@ -1667,73 +1671,25 @@ const HubStoreScreen: React.FC = () => {
             return null;
           }
           if (payload.kind === 'diagnostics') {
-            const report = diagnosticsSnapshot?.report;
             return (
-              <div className="hg-diagnostics-wrap" data-testid="hg-diagnostics-modal">
-                <div className="hg-modal-info-box" style={{ padding: '10px 12px', fontSize: 12.5 }}>
-                  {report?.reviewNotice ||
-                    '本诊断快照按允许字段白名单实时生成（默认不包含日志），严禁采集密码、Token、Cookie、私钥或 /nas/pool0 用户业务文件。文件仅保存在当前设备本地；公开分享前请先预览并复核。'}
-                </div>
-
-                <div className="hg-diagnostics-controls">
-                  <HyperGlassCheckbox
-                    id="hg-diag-include-logs"
-                    className="hg-diagnostics-toggle"
-                    checked={diagnosticsIncludeLogs}
-                    disabled={diagnosticsLoading}
-                    onChange={(next) => {
-                      setDiagnosticsIncludeLogs(next);
-                      void loadDiagnosticsSnapshot(next);
-                    }}
-                    label="附带受管服务最近 60 分钟警告/错误日志（默认关闭，导出前二次脱敏）"
-                  />
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-glass hg-btn-sm"
-                    disabled={diagnosticsLoading}
-                    onClick={() => void loadDiagnosticsSnapshot(diagnosticsIncludeLogs)}
-                  >
-                    <HyperGlassIcon
-                      name={diagnosticsLoading ? 'spinner' : 'refresh'}
-                      size={14}
-                      className={diagnosticsLoading ? 'hg-spin' : ''}
-                    />
-                    <span>{diagnosticsLoading ? '生成中…' : '重新生成'}</span>
-                  </button>
-                </div>
-
-                {diagnosticsError && (
-                  <div className="hg-modal-danger-box" role="alert">
-                    {diagnosticsError}
-                  </div>
-                )}
-
-                {diagnosticsLoading && !diagnosticsSnapshot ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 0' }}>
-                    <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
-                    <span>正在按白名单采集只读诊断信息…</span>
-                  </div>
-                ) : diagnosticsSnapshot && report ? (
-                  <>
-                    <div className="hg-diagnostics-meta tabular-nums">
-                      <span>Schema v{report.schemaVersion}</span>
-                      <span>体积 {formatDiagnosticsBytes(diagnosticsSnapshot.bytes)} / 512 KiB</span>
-                      <span>状态：{Object.entries(report.sectionStatus).map(([k, v]) => `${k}=${v}`).join(' · ')}</span>
-                      {report.truncated && (
-                        <span style={{ color: 'var(--status-warn-text)', fontWeight: 600 }}>
-                          已按安全上限裁剪：{report.truncationReasons.join(', ')}
-                        </span>
-                      )}
-                    </div>
-                    <pre
-                      className="hg-diagnostics-preview"
-                      data-testid="hg-diagnostics-preview"
-                    >
-                      {diagnosticsSnapshot.text}
-                    </pre>
-                  </>
-                ) : null}
-              </div>
+              <DiagnosticsModal
+                includeLogs={diagnosticsIncludeLogs}
+                windowMinutes={diagnosticsWindowMinutes}
+                loading={diagnosticsLoading}
+                error={diagnosticsError}
+                snapshot={diagnosticsSnapshot}
+                onToggleIncludeLogs={(next) => {
+                  setDiagnosticsIncludeLogs(next);
+                  void loadDiagnosticsSnapshot(next, diagnosticsWindowMinutes);
+                }}
+                onChangeWindowMinutes={(nextWindow) => {
+                  setDiagnosticsWindowMinutes(nextWindow);
+                  void loadDiagnosticsSnapshot(diagnosticsIncludeLogs, nextWindow);
+                }}
+                onRefresh={() =>
+                  void loadDiagnosticsSnapshot(diagnosticsIncludeLogs, diagnosticsWindowMinutes)
+                }
+              />
             );
           }
           const pkg = payload.pkg;

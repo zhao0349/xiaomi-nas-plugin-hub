@@ -8,7 +8,21 @@ import os
 from pathlib import Path
 
 from .deploy import DeployError, _deploy_lock
-from .diagnostics import collect_diagnostics
+from .diagnostics import (
+    DEFAULT_LOG_WINDOW_MINUTES,
+    MAX_LOG_WINDOW_MINUTES,
+    MIN_LOG_WINDOW_MINUTES,
+    collect_diagnostics,
+)
+
+
+def _parse_window_minutes(raw: str) -> int:
+    val = int(raw)
+    if val < MIN_LOG_WINDOW_MINUTES or val > MAX_LOG_WINDOW_MINUTES:
+        raise argparse.ArgumentTypeError(
+            f"--window-minutes must be between {MIN_LOG_WINDOW_MINUTES} and {MAX_LOG_WINDOW_MINUTES}"
+        )
+    return val
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes
 from .registry import RegistryError
 from .security import SecurityBoundaryError
@@ -93,7 +107,13 @@ def main(argv: list[str] | None = None) -> int:
     diag_p.add_argument(
         "--include-logs",
         action="store_true",
-        help="Include bounded, sanitized error/warning logs from managed units (default off)",
+        help="Include bounded, sanitized managed unit logs and current-boot restore logs (default off)",
+    )
+    diag_p.add_argument(
+        "--window-minutes",
+        type=_parse_window_minutes,
+        default=DEFAULT_LOG_WINDOW_MINUTES,
+        help=f"Log lookback window in minutes ({MIN_LOG_WINDOW_MINUTES}..{MAX_LOG_WINDOW_MINUTES}, default {DEFAULT_LOG_WINDOW_MINUTES})",
     )
     diag_p.add_argument(
         "--output",
@@ -117,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                 user_id=args.user_id,
                 execute_system=not args.no_system,
                 include_logs=bool(args.include_logs),
+                window_minutes=args.window_minutes,
             )
             payload_text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
             if args.output is not None:
@@ -132,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
                             "output": str(out_path),
                             "bytes": len(payload_bytes),
                             "includeLogs": bool(args.include_logs),
+                            "windowMinutes": report.get("options", {}).get("windowMinutes"),
                             "truncated": bool(report.get("truncated")),
                             "schemaVersion": report.get("schemaVersion"),
                         },

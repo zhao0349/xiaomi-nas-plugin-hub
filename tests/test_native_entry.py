@@ -417,10 +417,10 @@ class NativeEntryTest(unittest.TestCase):
                 resp.getheaders.return_value = [("Content-Type", "application/json")]
                 resp.read.return_value = b"{}"
                 uri = "/plugin/10001/pluginhub/api/diagnostics"
-                env = {"USER": "u10001", "REQUEST_METHOD": "GET", "REQUEST_URI": uri + "?includeLogs=1"}
+                env = {"USER": "u10001", "REQUEST_METHOD": "GET", "REQUEST_URI": uri + "?includeLogs=1&windowMinutes=180"}
                 self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
                 self.assertEqual(conn.return_value.request.call_args.args[1],
-                                 "/plugin/u10001/pluginhub/api/diagnostics?includeLogs=1")
+                                 "/plugin/u10001/pluginhub/api/diagnostics?includeLogs=1&windowMinutes=180")
                 env["REQUEST_URI"] = uri + "?unexpected=1"
                 self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 400)
             with self.subTest("hub_post_strips_spoofed_headers_and_forwards_proxy_token"):

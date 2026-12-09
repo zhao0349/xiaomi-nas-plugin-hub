@@ -887,7 +887,7 @@ def page_request(
                 headers[header] = val
     if app_id is None and subpath == '/api/diagnostics':
         options = parse_qsl(query, keep_blank_values=True)
-        if any(key != 'includeLogs' or _has_control_chars(value) for key, value in options):
+        if any(key not in ('includeLogs', 'windowMinutes') or _has_control_chars(value) for key, value in options):
             return 400, [('Content-Type', 'application/json')], b'{"ok":false,"errorCode":"INVALID_REQUEST"}'
         forwarded_query = urlencode(options)
     else:

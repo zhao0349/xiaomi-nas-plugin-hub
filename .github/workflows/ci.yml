@@ -415,7 +415,7 @@ jobs:
             --root "${NAS_ROOT}" \
             --no-system \
             diagnostics --output "${WORK_DIR}/diagnostics.json"
-          python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 1; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert len(d["plugins"]["packages"]) == 10' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
+          python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 2; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert bool(d["hub"]["version"]); assert isinstance(d["hub"]["services"]["hub"], dict); assert len(d["plugins"]["packages"]) == 10' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
 
           # Only the test client is staged from source. Both NAS services run from the repaired installation.
           cd "${WORK_DIR}"

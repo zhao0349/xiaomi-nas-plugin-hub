@@ -4,6 +4,7 @@ import '../../frontend/src/index.css';
 import '../../frontend/src/components/HubAboutDialog.css';
 import '../../frontend/src/components/PluginInstall.css';
 import '../../frontend/src/components/MarketSources.css';
+import '../../frontend/src/components/DiagnosticsModal.css';
 import '../../frontend/src/components/UpsMonitorConnection.css';
 import '../../frontend/src/components/TimePicker.css';
 import '../../frontend/src/workbenches/nvr/nvrTimeline.css';

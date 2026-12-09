@@ -29,7 +29,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
-from .diagnostics import build_diagnostics_filename, collect_diagnostics
+from .diagnostics import (
+    DEFAULT_LOG_WINDOW_MINUTES,
+    MAX_LOG_WINDOW_MINUTES,
+    MIN_LOG_WINDOW_MINUTES,
+    build_diagnostics_filename,
+    collect_diagnostics,
+)
 from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .installer import HubError, HubInstaller
@@ -1553,7 +1559,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if not session:
                 return
             qmap = parse_qs(parsed_raw.query, keep_blank_values=True)
-            unknown_keys = sorted(set(qmap.keys()) - {"includeLogs"})
+            unknown_keys = sorted(set(qmap.keys()) - {"includeLogs", "windowMinutes"})
             if unknown_keys:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
@@ -1579,9 +1585,34 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            window_minutes = DEFAULT_LOG_WINDOW_MINUTES
+            if "windowMinutes" in qmap:
+                raw_win = (qmap.get("windowMinutes") or [""])[-1].strip()
+                if not raw_win or not re.fullmatch(r"\d+", raw_win):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "errorCode": "INVALID_REQUEST",
+                            "error": f"windowMinutes 参数须为 {MIN_LOG_WINDOW_MINUTES} 到 {MAX_LOG_WINDOW_MINUTES} 之间的整数",
+                        },
+                    )
+                    return
+                window_minutes = int(raw_win)
+                if not (MIN_LOG_WINDOW_MINUTES <= window_minutes <= MAX_LOG_WINDOW_MINUTES):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "errorCode": "INVALID_REQUEST",
+                            "error": f"windowMinutes 参数须为 {MIN_LOG_WINDOW_MINUTES} 到 {MAX_LOG_WINDOW_MINUTES} 之间的整数",
+                        },
+                    )
+                    return
             report = collect_diagnostics(
                 installer=self.hub_server.installer,
                 include_logs=include_logs,
+                window_minutes=window_minutes,
             )
             self._send_json(
                 HTTPStatus.OK,
