@@ -33,7 +33,7 @@ jobs:
           - language: actions
             queries: security-extended
           - language: javascript-typescript
-            queries: default
+            queries: ""
 
     steps:
       - name: Checkout repository
