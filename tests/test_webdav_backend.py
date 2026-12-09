@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -639,6 +640,21 @@ class WebdavBackendTest(unittest.TestCase):
                     self.assertEqual((t_post["status"], t_post["nextTarget"]["url"], t_post["lastExecution"]["url"]), ("queued", "https://node-c.example/dav", "https://node-b.example/dav"))
             finally:
                 release.set(); srv.shutdown(); srv.server_close(); b.close()
+
+    def test_webdav_remote_verify_share_certificate_enforces_tls_v1_2(self) -> None:
+        from hub.services.webdav_remote import _verify_share_certificate
+
+        fake_ctx = mock.MagicMock()
+        fake_ctx.verify_flags = 0
+        with (
+            mock.patch("hub.services.webdav_remote.ssl.create_default_context", return_value=fake_ctx),
+            mock.patch("hub.services.webdav_remote.socket.create_connection") as create_conn,
+        ):
+            sock_obj = mock.MagicMock()
+            create_conn.return_value.__enter__.return_value = sock_obj
+            _verify_share_certificate({"certificatePem": "PEM", "port": 5006}, "dav.example.com")
+        self.assertEqual(fake_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        fake_ctx.wrap_socket.assert_called_once_with(sock_obj, server_hostname="dav.example.com")
 
 
 if __name__ == "__main__":

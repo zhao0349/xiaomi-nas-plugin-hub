@@ -1098,6 +1098,23 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertFalse(entry_path.exists())
                 self.assertEqual(installed_catalog_json.read_text(encoding="utf-8"), '{"installed": true}')
 
+    def test_load_bridged_app_runtime_rejects_invalid_app_id(self) -> None:
+        from hub.native_entry import _load_bridged_app_runtime, _resolve_plugin_proxy_token_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "data/plugin/plugin-hub/state"
+            state_dir.mkdir(parents=True)
+            for bad_id in ("../secret", "bad/id", "BAD_ID"):
+                manifest, token, err = _load_bridged_app_runtime(bad_id, "u10001", state_dir, {})
+                self.assertIsNone(manifest)
+                self.assertIsNone(token)
+                self.assertEqual(err, (404, [], b"Plugin is not installed"))
+            self.assertIsNone(_resolve_plugin_proxy_token_file(state_dir, "/etc/passwd"))
+            self.assertEqual(
+                _resolve_plugin_proxy_token_file(state_dir, "/data/plugin/nvr"),
+                Path(tmp) / "data" / "plugin" / "nvr" / "gateway-proxy-token",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

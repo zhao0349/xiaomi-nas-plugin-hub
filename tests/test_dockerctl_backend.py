@@ -2005,6 +2005,20 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertEqual(len(ops_rec), 1)
                 self.assertEqual((ops_rec[0]["operationStatus"], ops_rec[0]["errorCode"], ops_rec[0]["percent"]), ("interrupted", "INTERRUPTED_BY_RESTART", None))
 
+            with self.subTest("strip_docker_io_prefix_segment_matching"):
+                cases = {
+                    "docker.io/library/nginx": "nginx",
+                    "docker.io/user/app": "user/app",
+                    "docker.io/library": "library",
+                    "library/nginx": "nginx",
+                    "library/a/b": "library/a/b",
+                    "ghcr.io/org/img": "ghcr.io/org/img",
+                    "evil-docker.io/library/nginx": "evil-docker.io/library/nginx",
+                    "nginx": "nginx",
+                }
+                for raw_repo, expected in cases.items():
+                    self.assertEqual(dockerctl_service._strip_docker_io_prefix(raw_repo), expected)
+
 
 
 if __name__ == "__main__":

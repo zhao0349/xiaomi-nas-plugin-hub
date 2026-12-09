@@ -67,6 +67,7 @@ from .security import (
     reject_overloaded_http_request,
     resolve_socket_gid,
     sigterm_shutdown_context,
+    validate_http_header_part,
 )
 
 
@@ -676,8 +677,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
         csp: str | None = None,
     ) -> None:
+        safe_content_type = validate_http_header_part(content_type, label="Content-Type")
+        safe_extra = [
+            (
+                validate_http_header_part(header_name, label="header name"),
+                validate_http_header_part(header_val, label="header value"),
+            )
+            for header_name, header_val in (extra_headers or {}).items()
+        ]
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", safe_content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -687,7 +696,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             csp
             or "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
         )
-        for header_name, header_val in (extra_headers or {}).items():
+        for header_name, header_val in safe_extra:
             self.send_header(header_name, header_val)
         try:
             self.end_headers()
@@ -998,7 +1007,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         try:
             resolved_base = base_dir.resolve()
-            candidate = (base_dir / rel_clean).resolve()
+            base_norm = os.path.normpath(str(resolved_base))
+            base_prefix = base_norm if base_norm.endswith(os.sep) else base_norm + os.sep
+            joined_norm = os.path.normpath(os.path.join(base_norm, rel_clean))
+            if not joined_norm.startswith(base_prefix):
+                return None
+            candidate = Path(joined_norm).resolve()
+            candidate_norm = os.path.normpath(str(candidate))
+            if not candidate_norm.startswith(base_prefix):
+                return None
             candidate.relative_to(resolved_base)
         except (ValueError, OSError):
             return None
@@ -1264,7 +1281,17 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         self.send_response(status)
         for name, value in headers:
-            self.send_header(name, value)
+            name_text = str(name)
+            value_text = str(value)
+            if (
+                "\r" in name_text or "\n" in name_text or "\x00" in name_text
+                or "\r" in value_text or "\n" in value_text or "\x00" in value_text
+            ):
+                continue
+            self.send_header(
+                name_text.replace("\r", "").replace("\n", ""),
+                value_text.replace("\r", "").replace("\n", ""),
+            )
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -1644,14 +1671,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/catalog/retained-icons/([a-z0-9][a-z0-9-]{2,39})\.png", req_path)
             if match:
                 raw_icon = self.hub_server.installer.retained_dir / f"{match[1]}.png"
-                target = (
-                    None
-                    if raw_icon.is_symlink()
-                    else self._resolve_static(self.hub_server.installer.retained_dir, f"{match[1]}.png")
-                )
-                if target and target.stat().st_size <= 2 * 1024 * 1024:
-                    self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
-                    return
+                if not raw_icon.is_symlink():
+                    target = self._resolve_static(self.hub_server.installer.retained_dir, f"{match[1]}.png")
+                    if target and target.stat().st_size <= 2 * 1024 * 1024:
+                        self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
+                        return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         if req_path.startswith("/catalog/icons/"):
@@ -2001,14 +2025,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     raise HubError("两次输入的新密码不一致")
                 if sess["channel"] == "lan_setup":
                     self.hub_server.lan_auth.refresh_from_disk()
-                epoch = self.hub_server.lan_auth.reset_password(new_password, expected_epoch=sess["epoch"])
+                self.hub_server.lan_auth.reset_password(new_password, expected_epoch=sess["epoch"])
             except HubError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
             except SecurityBoundaryError as exc:
                 self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
                 return
-            self._send_lan_session(base_prefix, epoch)
+            self._send_lan_session(base_prefix, self.hub_server.lan_auth.session_epoch)
             return
         if req_path == "/api/hub-update/auto":
             self._handle_auto_update_config()

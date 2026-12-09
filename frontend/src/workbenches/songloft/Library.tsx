@@ -93,7 +93,13 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, open
       <div className="sl-output"><div className="sl-output-selector">
         {available.length > 0 && <AdaptivePicker variant="dual-line" label="播放到" sheetTitle={local ? '选择 DLNA 音箱' : '选择小爱音箱'}
           value={deviceKey(device)} disabled={busy} options={available.map(d => ({ value: deviceKey(d), label: d.name }))}
-          onChange={value => { setSpeakers(prev => ({ ...prev, [output]: value })); try { localStorage.setItem(savedSpeaker, value); } catch { /* Storage is optional. */ } }} />}
+          onChange={value => {
+            const matched = available.find(d => deviceKey(d) === value);
+            if (!matched) return;
+            const nextKey = deviceKey(matched);
+            setSpeakers(prev => ({ ...prev, [output]: nextKey }));
+            try { localStorage.setItem(savedSpeaker, nextKey); } catch { /* Storage is optional. */ }
+          }} />}
       </div>
       {local && <button className="hg-btn hg-btn-sm" disabled={!devices.data && !devices.error} onClick={() => setDiscoveries(n => n + 1)}>重新查找音箱</button>}</div>
       {devices.error && <p role="alert" className="hg-modal-danger-box">{devices.error}</p>}

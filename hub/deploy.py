@@ -44,7 +44,9 @@ EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 = (
 )
 
 HUB_BASE_POSIX = "/data/plugin/plugin-hub"
-TRUSTED_PUBLIC_KEY_POSIX = f"{HUB_BASE_POSIX}/{native_entry.TRUSTED_PUBLIC_KEY_FILE}"
+TRUST_ANCHOR_FILENAME = "trusted-repository-public.pem"
+TRUST_ANCHOR_PATH = f"{HUB_BASE_POSIX}/{TRUST_ANCHOR_FILENAME}"
+TRUSTED_PUBLIC_KEY_POSIX = TRUST_ANCHOR_PATH
 SOURCE_PUBLISHER_FILE = "initial-publisher.sha256"
 CATALOG_POSIX = f"{HUB_BASE_POSIX}/catalog"
 CURRENT_POSIX = f"{HUB_BASE_POSIX}/current"
@@ -1135,7 +1137,7 @@ def deploy_uninstall(
     if not clean_security:
         preserved.append("Hub security state & session signing key")
     if not remove_trust_anchor:
-        preserved.append(TRUSTED_PUBLIC_KEY_POSIX)
+        preserved.append(TRUST_ANCHOR_PATH)
     if not uninstall_plugins:
         preserved.append("installed managed plugins & configs")
     else:

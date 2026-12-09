@@ -126,7 +126,17 @@ def relay(handler: BaseHTTPRequestHandler, conn: http.client.HTTPConnection, pat
             handler.send_response(response.status)
             for name, value in response.getheaders():
                 if name.lower() in _RESPONSE_HEADERS:
-                    handler.send_header(name, value)
+                    name_text = str(name)
+                    value_text = str(value)
+                    if (
+                        "\r" in name_text or "\n" in name_text or "\x00" in name_text
+                        or "\r" in value_text or "\n" in value_text or "\x00" in value_text
+                    ):
+                        continue
+                    handler.send_header(
+                        name_text.replace("\r", "").replace("\n", ""),
+                        value_text.replace("\r", "").replace("\n", ""),
+                    )
             handler.send_header("Cache-Control", "private, no-store")
             handler.send_header("Connection", "close")
             sent = True

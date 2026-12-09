@@ -1345,6 +1345,32 @@ class CloudSyncBackendTest(unittest.TestCase):
                 sg.save_transfer_ledger({"direction": "upload", "completedFiles": photos}, upload_state_factory=sf)
             self.assertEqual((ctx_fl.exception.code, sg.read_transfer_ledger(upload_state_factory=sf)["completedFiles"]), ("FILE_TOO_LARGE", valid_sm))
 
+            with self.subTest("committed_manifest_migrates_legacy_sha1_scope_on_save"):
+                man_dir = root / "manifest-mig"
+                man_dir.mkdir()
+                mf = lambda k: man_dir / f"{k}.json"
+                c_path, r_id = "/Legacy/Album", "115:9988"
+                legacy_scope = hashlib.sha1(c_path.encode("utf-8")).hexdigest()[:16]
+                new_scope = hashlib.sha256(c_path.encode("utf-8")).hexdigest()[:16]
+                cm_dir = man_dir / ".committed_manifests"
+                cm_dir.mkdir(parents=True)
+                legacy_files = {"01.jpg": {"size": 10, "sha1": sha1_p}}
+                shard_idx = cs_mod._ledger_shard_index("01.jpg")
+                (cm_dir / f"{legacy_scope}-s{shard_idx:02x}.manifest.json").write_text(
+                    json.dumps({"completedFiles": legacy_files}), encoding="utf-8"
+                )
+                (cm_dir / f"{legacy_scope}-header.manifest.json").write_text(
+                    json.dumps({"version": 2, "cloudPath": c_path, "targetRootId": r_id, "shards": [shard_idx]}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(guard.read_committed_upload_manifest(cloud_path=c_path, target_root_id=r_id, upload_state_factory=mf), legacy_files)
+                updated_files = {**legacy_files, "02.jpg": {"size": 20, "sha1": sha1_p}}
+                self.assertTrue(guard.save_committed_upload_manifest(updated_files, cloud_path=c_path, target_root_id=r_id, upload_state_factory=mf))
+                self.assertEqual(guard.read_committed_upload_manifest(cloud_path=c_path, target_root_id=r_id, upload_state_factory=mf), updated_files)
+                self.assertTrue((cm_dir / f"{new_scope}-header.manifest.json").is_file())
+                self.assertFalse((cm_dir / f"{legacy_scope}-header.manifest.json").exists())
+                self.assertFalse((cm_dir / f"{legacy_scope}-s{shard_idx:02x}.manifest.json").exists())
+
     def test_large_over_1mib_sharded_migration_and_sha1_resume_revalidation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

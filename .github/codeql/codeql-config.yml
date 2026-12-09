@@ -1,0 +1,10 @@
+name: "Xiaomi NAS Plugin Hub CodeQL Config"
+
+paths-ignore:
+  - tests/**
+  - demo/tests/**
+  - frontend/**/*.test.ts
+  - frontend/**/*.test.tsx
+  - scripts/nvr-motion-eval/**
+  - hub/web/assets/**
+  - adapters/*/ui/assets/**

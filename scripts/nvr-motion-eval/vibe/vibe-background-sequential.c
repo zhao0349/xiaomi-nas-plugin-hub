@@ -5,6 +5,11 @@
     @author Marc Van Droogenbroeck
 
     @date May 2014
+
+    Local modifications (Xiaomi NAS Plugin Hub):
+    - distance_is_close_8u_C3R uses exact integer arithmetic instead of floating-point.
+    - Buffer allocation and memset byte-count multiplications cast operands to size_t
+      before multiplying to prevent 32-bit unsigned integer overflow.
 */
 
 /*
@@ -250,7 +255,7 @@ int32_t libvibeModel_Sequential_AllocInit_8u_C1R(
 
   /* Creates the historyImage structure. */
   model->historyImage = NULL;
-  model->historyImage = (uint8_t*)malloc(NUMBER_OF_HISTORY_IMAGES * width * height * sizeof(*(model->historyImage)));
+  model->historyImage = (uint8_t*)malloc((size_t)NUMBER_OF_HISTORY_IMAGES * (size_t)width * (size_t)height * sizeof(*(model->historyImage)));
 
   assert(model->historyImage != NULL);
 
@@ -260,7 +265,7 @@ int32_t libvibeModel_Sequential_AllocInit_8u_C1R(
   }
 
   /* Now creates and fills the history buffer. */
-  model->historyBuffer = (uint8_t*)malloc(width * height * (model->numberOfSamples - NUMBER_OF_HISTORY_IMAGES) * sizeof(uint8_t));
+  model->historyBuffer = (uint8_t*)malloc((size_t)width * (size_t)height * (size_t)(model->numberOfSamples - NUMBER_OF_HISTORY_IMAGES) * sizeof(uint8_t));
   assert(model->historyBuffer != NULL);
 
   for (int index = width * height - 1; index >= 0; --index) {
@@ -321,7 +326,7 @@ int32_t libvibeModel_Sequential_Segmentation_8u_C1R(
   uint8_t *historyBuffer = model->historyBuffer;
 
   /* Segmentation. */
-  memset(segmentation_map, matchingNumber - 1, width * height);
+  memset(segmentation_map, matchingNumber - 1, (size_t)width * (size_t)height);
 
   /* First history Image structure. */
   for (int index = width * height - 1; index >= 0; --index) {
@@ -570,7 +575,7 @@ int32_t libvibeModel_Sequential_AllocInit_8u_C3R(
 
   /* Creates the historyImage structure. */
   model->historyImage = NULL;
-  model->historyImage = (uint8_t*)malloc(NUMBER_OF_HISTORY_IMAGES * (3 * width) * height * sizeof(uint8_t));
+  model->historyImage = (uint8_t*)malloc((size_t)NUMBER_OF_HISTORY_IMAGES * (size_t)3U * (size_t)width * (size_t)height * sizeof(uint8_t));
   assert(model->historyImage != NULL);
 
   for (int i = 0; i < NUMBER_OF_HISTORY_IMAGES; ++i) {
@@ -581,7 +586,7 @@ int32_t libvibeModel_Sequential_AllocInit_8u_C3R(
   assert(model->historyImage != NULL);
 
   /* Creates the history buffer. */
-  model->historyBuffer = (uint8_t *)malloc((3 * width) * height * (model->numberOfSamples - NUMBER_OF_HISTORY_IMAGES) * sizeof(uint8_t));
+  model->historyBuffer = (uint8_t *)malloc((size_t)3U * (size_t)width * (size_t)height * (size_t)(model->numberOfSamples - NUMBER_OF_HISTORY_IMAGES) * sizeof(uint8_t));
   assert(model->historyBuffer != NULL);
 
   /* Fills the history buffer */
@@ -655,7 +660,7 @@ int32_t libvibeModel_Sequential_Segmentation_8u_C3R(
   uint8_t *historyBuffer = model->historyBuffer;
 
   /* Segmentation. */
-  memset(segmentation_map, matchingNumber - 1, width * height);
+  memset(segmentation_map, matchingNumber - 1, (size_t)width * (size_t)height);
 
   /* First history Image structure. */
   uint8_t *first = historyImage;

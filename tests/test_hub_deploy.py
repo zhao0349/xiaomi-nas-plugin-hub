@@ -680,6 +680,10 @@ class HubDeployTest(unittest.TestCase):
             self.assertFalse((tamper_root / "data/plugin/plugin-hub/native-entry.json").exists())
             self.assertFalse((tamper_root / "data/plugin/plugin-hub/trusted-repository-public.pem").exists())
 
+    def test_trust_anchor_path_matches_public_key_constant(self) -> None:
+        self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, deploy_mod.TRUSTED_PUBLIC_KEY_POSIX)
+        self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, f"{deploy_mod.HUB_BASE_POSIX}/trusted-repository-public.pem")
+
 
 if __name__ == "__main__":
     unittest.main()

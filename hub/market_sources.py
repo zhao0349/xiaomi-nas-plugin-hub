@@ -80,7 +80,9 @@ def open_static_url(url: str):
         raise OSError("无法连接软件源")
     conn = http.client.HTTPSConnection(host, timeout=15)
     try:
-        conn.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        tls_ctx = ssl.create_default_context()
+        tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        conn.sock = tls_ctx.wrap_socket(sock, server_hostname=host)
         conn.request("GET", target.path, headers={"User-Agent": "Xiaomi-NAS-Plugin-Hub"})
         with conn.getresponse() as response:
             if response.status != 200:

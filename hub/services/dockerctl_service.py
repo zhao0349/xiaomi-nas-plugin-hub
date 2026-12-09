@@ -284,12 +284,16 @@ def _parse_docker_names(raw_names: Any) -> list[str]:
 
 
 def _strip_docker_io_prefix(repo: str) -> str:
-    if repo.startswith("docker.io/library/"):
-        return repo.removeprefix("docker.io/library/")
-    if repo.startswith("docker.io/"):
-        return repo.removeprefix("docker.io/")
-    if repo.startswith("library/") and repo.count("/") == 1:
-        return repo.removeprefix("library/")
+    head, sep, tail = repo.partition("/")
+    if not sep:
+        return repo
+    if head == "docker.io":
+        sub_head, sub_sep, sub_tail = tail.partition("/")
+        if sub_sep and sub_head == "library":
+            return sub_tail
+        return tail
+    if head == "library" and "/" not in tail:
+        return tail
     return repo
 
 
