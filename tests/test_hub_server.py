@@ -1157,7 +1157,8 @@ class HubServerTest(unittest.TestCase):
 
         class _FakeConn:
             sock = object()
-            def request(self, *_a, **_k): pass
+            requests: list[tuple[Any, ...]] = []
+            def request(self, *a, **k): self.requests.append(a)
             def getresponse(self): return _FakeResp()
             def close(self): pass
 
@@ -1166,12 +1167,20 @@ class HubServerTest(unittest.TestCase):
         fake_handler.headers = http.client.HTTPMessage()
         fake_handler.send_response = lambda *_a: None  # type: ignore[method-assign]
         fake_handler.send_header = lambda k, v: relayed_headers.append((k, v))  # type: ignore[method-assign]
+        errors_sent: list[int] = []
+        fake_handler.send_error = lambda code, *_a: errors_sent.append(code)  # type: ignore[method-assign]
         fake_handler.end_headers = lambda: None  # type: ignore[method-assign]
         fake_handler.wfile = io.BytesIO()
-        relay_nvr_media(fake_handler, _FakeConn(), "/apps/nvr/media/seg.ts", {})
+        conn = _FakeConn()
+        relay_nvr_media(fake_handler, conn, "/apps/nvr/media/seg.ts", {})
         self.assertIn(("Content-Type", "video/mp4"), relayed_headers)
         self.assertIn(("X-Stream-Quality", "hd"), relayed_headers)
         self.assertFalse(any("X-Evil" in v or "\r" in v or "\n" in v for _, v in relayed_headers))
+        for bad_target in ("//evil.example/x", "http://evil.example/x", "/apps/nvr/media/a\r\nb", "/apps\\nvr"):
+            before_count = len(conn.requests)
+            relay_nvr_media(fake_handler, conn, bad_target, {})
+            self.assertEqual(len(conn.requests), before_count)
+        self.assertEqual(errors_sent, [400, 400, 400, 400])
 
 
 if __name__ == "__main__":

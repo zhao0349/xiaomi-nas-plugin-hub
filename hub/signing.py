@@ -277,7 +277,7 @@ def extract_verified_bundle(
             if target.exists() and target.is_dir():
                 raise SignatureError(f"Archive file conflicts with existing directory: {info.filename}")
 
-            file_mode = ((info.external_attr >> 16) & 0o777) or 0o644
+            file_mode = 0o755 if ((info.external_attr >> 16) & 0o111) else 0o644
             open_flags = (
                 os.O_WRONLY
                 | os.O_CREAT
