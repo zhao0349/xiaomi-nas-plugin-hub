@@ -4,18 +4,27 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+MODE=boot
+case "${1:-}" in
+  --probe)
+    MODE=probe
+    ;;
+  --pool-mounted)
+    MODE=pool-mounted
+    ;;
+esac
+
 LOCK_DIR=/run/lock/xiaomi-plugin-hub-boot-restore.lock
 PID_FILE="$LOCK_DIR/pid"
+POOL_RESTORED_MARKER=/run/xiaomi-plugin-hub-pool-restored
 SYSTEMCTL=/usr/bin/systemctl
 [ -x "$SYSTEMCTL" ] || SYSTEMCTL=systemctl
 
 log_msg() {
   if command -v logger >/dev/null 2>&1; then
-    logger -t xiaomi-plugin-hub-restore -- "$1" 2>/dev/null || printf 'xiaomi-plugin-hub-restore: %s
-' "$1" >&2
+    logger -t xiaomi-plugin-hub-restore -- "$1" 2>/dev/null || printf 'xiaomi-plugin-hub-restore: %s\n' "$1" >&2
   else
-    printf 'xiaomi-plugin-hub-restore: %s
-' "$1" >&2
+    printf 'xiaomi-plugin-hub-restore: %s\n' "$1" >&2
   fi
   if [ -d /data/plugin/plugin-hub ] && [ ! -L /data/plugin ] && [ ! -L /data/plugin/plugin-hub ]; then
     LOG_DIR=/data/plugin/plugin-hub/logs
@@ -46,34 +55,74 @@ log_msg() {
   fi
 }
 
-mkdir -p /run/lock 2>/dev/null || true
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+is_pool_mounted() {
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q /nas/pool0 2>/dev/null
+    return $?
+  fi
+  [ -d /nas/pool0 ]
+}
+
+acquire_lock_once() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    return 0
+  fi
   if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-      log_msg "boot-restore already running; skipping duplicate invocation"
-      exit 0
+      return 1
     fi
   fi
   rm -rf "$LOCK_DIR" 2>/dev/null || true
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    log_msg "unable to acquire boot-restore lock; exiting"
-    exit 0
-  fi
+  mkdir "$LOCK_DIR" 2>/dev/null
+}
+
+mkdir -p /run/lock 2>/dev/null || true
+lock_acquired=0
+if acquire_lock_once; then
+  lock_acquired=1
+elif [ "$MODE" = "pool-mounted" ]; then
+  lock_wait=0
+  while [ "$lock_wait" -lt 30 ]; do
+    sleep 2
+    lock_wait=$((lock_wait + 2))
+    if acquire_lock_once; then
+      lock_acquired=1
+      break
+    fi
+  done
+fi
+
+if [ "$lock_acquired" -ne 1 ]; then
+  log_msg "boot-restore already running or lock unavailable; skipping ($MODE)"
+  exit 0
 fi
 
 cleanup_lock() {
   rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
 trap cleanup_lock EXIT INT TERM HUP
-printf '%s
-' "$$" > "$PID_FILE" 2>/dev/null || true
+printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null || true
 
-log_msg "boot-restore started; waiting for system readiness"
+if [ "$MODE" = "probe" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
+  log_msg "restore service already active; skipping probe"
+  exit 0
+fi
 
-# 1. Bounded wait for /data/plugin/plugin-hub/current and multi-user.target (up to 120s)
+if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ -f "$POOL_RESTORED_MARKER" ]; then
+  log_msg "pool-mounted restore already completed; skipping"
+  exit 0
+fi
+
+log_msg "boot-restore started (mode=$MODE); waiting for system readiness"
+
+# 1. Bounded wait for /data/plugin/plugin-hub/current and multi-user.target
+max_ready_wait=120
+if [ "$MODE" = "probe" ]; then
+  max_ready_wait=20
+fi
 waited=0
-while [ "$waited" -lt 120 ]; do
+while [ "$waited" -lt "$max_ready_wait" ]; do
   if [ -d /data/plugin/plugin-hub/current ] && "$SYSTEMCTL" is-active --quiet multi-user.target 2>/dev/null; then
     break
   fi
@@ -86,27 +135,38 @@ if [ ! -d /data/plugin/plugin-hub/current ]; then
   exit 1
 fi
 
-# 2. Bounded wait for /nas/pool0 mountpoint (up to 60s; non-fatal so hub market still boots)
+# 2. Bounded wait for /nas/pool0 mountpoint (mode-specific; non-fatal so hub market still boots)
+pool_ready=0
+max_pool_wait=60
+if [ "$MODE" = "pool-mounted" ]; then
+  max_pool_wait=10
+elif [ "$MODE" = "probe" ]; then
+  max_pool_wait=0
+fi
 pool_wait=0
-while [ "$pool_wait" -lt 60 ]; do
-  if command -v mountpoint >/dev/null 2>&1; then
-    if mountpoint -q /nas/pool0 2>/dev/null; then
-      break
-    fi
-  elif [ -d /nas/pool0 ]; then
+while :; do
+  if is_pool_mounted; then
+    pool_ready=1
+    break
+  fi
+  if [ "$pool_wait" -ge "$max_pool_wait" ]; then
     break
   fi
   sleep 2
   pool_wait=$((pool_wait + 2))
 done
 
-# 3. Bounded wait for nginx.service and (if installed) docker.service (up to 60s)
+# 3. Bounded wait for nginx.service and (if installed) docker.service
+max_svc_wait=60
+if [ "$MODE" = "probe" ]; then
+  max_svc_wait=15
+fi
 svc_wait=0
 has_docker_unit=0
 if "$SYSTEMCTL" cat docker.service >/dev/null 2>&1; then
   has_docker_unit=1
 fi
-while [ "$svc_wait" -lt 60 ]; do
+while [ "$svc_wait" -lt "$max_svc_wait" ]; do
   nginx_ok=0
   docker_ok=1
   if "$SYSTEMCTL" is-active --quiet nginx.service 2>/dev/null; then
@@ -124,16 +184,25 @@ while [ "$svc_wait" -lt 60 ]; do
   svc_wait=$((svc_wait + 2))
 done
 
-# 4. Reload systemd after /etc overlay mount and start restore unit
+# 4. Reload systemd after /etc overlay mount and run restore unit
 if ! "$SYSTEMCTL" daemon-reload 2>/dev/null; then
   log_msg "systemctl daemon-reload failed"
   exit 1
 fi
 
-if ! "$SYSTEMCTL" start xiaomi-plugin-hub-restore.service 2>/dev/null; then
-  log_msg "systemctl start xiaomi-plugin-hub-restore.service failed"
+restore_action=start
+if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ ! -f "$POOL_RESTORED_MARKER" ]; then
+  restore_action=restart
+fi
+
+if ! "$SYSTEMCTL" "$restore_action" xiaomi-plugin-hub-restore.service 2>/dev/null; then
+  log_msg "systemctl $restore_action xiaomi-plugin-hub-restore.service failed"
   exit 1
 fi
 
-log_msg "boot-restore completed successfully"
+if [ "$pool_ready" -eq 1 ] || is_pool_mounted; then
+  printf '%s\n' "$$" > "$POOL_RESTORED_MARKER" 2>/dev/null || true
+fi
+
+log_msg "boot-restore completed successfully (mode=$MODE action=$restore_action)"
 exit 0

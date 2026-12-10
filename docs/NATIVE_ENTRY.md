@@ -48,9 +48,10 @@ Hub 原生入口与恢复组件的部署、升级及修复统一由 `sh scripts/
 | `/etc/systemd/system/xiaomi-plugin-hub-restore.service` | 受管插件开机恢复 unit（设备仍有受管插件状态时撤下入口保留该项） |
 | `/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` | 四个精确 API 与 `pluginhub` / `xmhub<id>` 反代配置 |
 | `/data/plugin/www/icon/pluginhub.icon` 与 `<iconName>` | 原生入口 PNG 图标（开机恢复时按需补齐） |
-| `/etc/cron.d/xiaomi-plugin-hub-restore` 与 `/data/plugin/plugin-hub/boot-restore.sh` | 开机自动恢复定时入口（含 `HOME=/`）与防重入恢复脚本 |
+| `/etc/cron.d/xiaomi-plugin-hub-restore` 与 `/data/plugin/plugin-hub/boot-restore.sh` | 开机自动恢复及每 2 分钟轻量 `restore.service` 巡检定时入口（含 `HOME=/`）与防重入恢复脚本 |
+| `/etc/syshotplug/pool/50.xiaomi-plugin-hub` | 存储池 `ACTION=mounted` 异步恢复钩子（常规文件部署，避免 OTA 清理软链，仍有受管插件状态时保留） |
 
-> **撤下边界**：执行下面命令**只撤销 Hub 原生入口及关联反代，不会卸载已装业务插件、清除账号密码或删除用户数据**。若设备上仍保留着受管插件安装记录，`xiaomi-plugin-hub-restore.service`、对应 cron 与 `boot-restore.sh` 也会保留以便重启恢复这些插件（各插件 `state/<id>.json` 的固定状态 `nativeProjected` 同样保留，日后通过 `scripts/deploy.sh` 重装 Hub 时会自动重新生成投影清单并补齐图标）。若要彻底卸载并清理受管插件，请使用 [`DEPLOYMENT.md`](DEPLOYMENT.md) 中的 `uninstall` 流程。
+> **撤下边界**：执行下面命令**只撤销 Hub 原生入口及关联反代，不会卸载已装业务插件、清除账号密码或删除用户数据**。若设备上仍保留着受管插件安装记录，`xiaomi-plugin-hub-restore.service`、对应 cron、`50.xiaomi-plugin-hub` 与 `boot-restore.sh` 也会保留以便重启或挂载恢复这些插件（各插件 `state/<id>.json` 的固定状态 `nativeProjected` 同样保留，日后通过 `scripts/deploy.sh` 重装 Hub 时会自动重新生成投影清单并补齐图标）。若要彻底卸载并清理受管插件，请使用 [`DEPLOYMENT.md`](DEPLOYMENT.md) 中的 `uninstall` 流程。
 
 ```sh
 systemctl disable --now xiaomi-plugin-hub.service

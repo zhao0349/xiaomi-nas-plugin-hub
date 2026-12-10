@@ -458,8 +458,25 @@ class HubInstallerTest(unittest.TestCase):
             self.assertNotIn(b"\r\n", restore_cron)
             self.assertIn(b"HOME=/\n", restore_cron)
             self.assertIn(b"@reboot root /data/plugin/plugin-hub/boot-restore.sh", restore_cron)
+            self.assertIn(b"--probe", restore_cron)
             self.assertIn("HOME=/\n", installer_mod.DEFAULT_HUB_BOOT_CRON_TEMPLATE)
             self.assertIn("@reboot root /data/plugin/plugin-hub/boot-restore.sh", installer_mod.DEFAULT_HUB_BOOT_CRON_TEMPLATE)
+            self.assertEqual(
+                (REPO_ROOT / "adapters/hub-restore/xiaomi-plugin-hub-restore.cron").read_bytes().decode("utf-8"),
+                installer_mod.DEFAULT_HUB_BOOT_CRON_TEMPLATE,
+            )
+            self.assertEqual(
+                (REPO_ROOT / "adapters/hub-restore/boot-restore.sh").read_bytes().decode("utf-8"),
+                installer_mod.DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE,
+            )
+            self.assertEqual(
+                (REPO_ROOT / "adapters/hub-restore/50.xiaomi-plugin-hub").read_bytes().decode("utf-8"),
+                installer_mod.DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE,
+            )
+            deployed_hotplug = nas_root / "etc/syshotplug/pool/50.xiaomi-plugin-hub"
+            self.assertTrue(deployed_hotplug.is_file())
+            self.assertFalse(deployed_hotplug.is_symlink())
+            self.assertNotIn(b"\r\n", deployed_hotplug.read_bytes())
 
             with self.subTest("hub_installer_preserves_hub_current_on_failure"):
                 hub_current = nas_root / "data/plugin/plugin-hub/current"

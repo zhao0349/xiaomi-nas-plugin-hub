@@ -1184,11 +1184,21 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     ).replace('__NAS_USER_ID__', user_id)
     boot_cron = (source_root / 'adapters/hub-restore/xiaomi-plugin-hub-restore.cron').read_text(encoding='utf-8')
     boot_script = (source_root / 'adapters/hub-restore/boot-restore.sh').read_text(encoding='utf-8')
+    pool_hotplug_src = source_root / 'adapters/hub-restore/50.xiaomi-plugin-hub'
+    if not pool_hotplug_src.is_file():
+        pool_hotplug_src = SOURCE / 'adapters/hub-restore/50.xiaomi-plugin-hub'
+    if pool_hotplug_src.is_file():
+        pool_hotplug = pool_hotplug_src.read_text(encoding='utf-8')
+    else:
+        from .installer import DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
+
+        pool_hotplug = DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
     resources = [
         ('/etc/systemd/system/xiaomi-plugin-hub.service', service, 0o644),
         ('/etc/systemd/system/xiaomi-plugin-hub-restore.service', restore_service, 0o644),
         ('/etc/cron.d/xiaomi-plugin-hub-restore', boot_cron, 0o644),
         ('/data/plugin/plugin-hub/boot-restore.sh', boot_script, 0o755),
+        ('/etc/syshotplug/pool/50.xiaomi-plugin-hub', pool_hotplug, 0o755),
         ('/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf', nginx, 0o644),
     ]
     # Repair can be run from a newer checkout against an older installed runtime.
@@ -1326,7 +1336,8 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
     if no_managed_plugins:
         names.extend(('/etc/systemd/system/xiaomi-plugin-hub-restore.service',
                       '/etc/cron.d/xiaomi-plugin-hub-restore',
-                      '/data/plugin/plugin-hub/boot-restore.sh'))
+                      '/data/plugin/plugin-hub/boot-restore.sh',
+                      '/etc/syshotplug/pool/50.xiaomi-plugin-hub'))
     targets = [_managed_target(root, name) for name in names]
     for target in targets:
         target.unlink(missing_ok=True)

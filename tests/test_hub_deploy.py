@@ -513,6 +513,8 @@ class HubDeployTest(unittest.TestCase):
             self.assertEqual(inst.installed(), {"demoapp": "1.0.0"})
             self.assertTrue((root / "etc/cron.d/xiaomi-plugin-hub-restore").is_file())
             self.assertTrue((root / "data/plugin/plugin-hub/boot-restore.sh").is_file())
+            self.assertTrue((root / "etc/syshotplug/pool/50.xiaomi-plugin-hub").is_file())
+            self.assertFalse((root / "etc/syshotplug/pool/50.xiaomi-plugin-hub").is_symlink())
 
             # Opt-in --uninstall-plugins + --clean-security + --remove-trust-anchor
             un_full = deploy_mod.deploy_uninstall(
@@ -524,6 +526,7 @@ class HubDeployTest(unittest.TestCase):
             )
             self.assertEqual(un_full["uninstalledPlugins"], ["demoapp"])
             self.assertFalse((root / "etc/cron.d/xiaomi-plugin-hub-restore").exists())
+            self.assertFalse((root / "etc/syshotplug/pool/50.xiaomi-plugin-hub").exists())
             self.assertFalse(anchor.exists())
             self.assertFalse(sec_file.exists())
             self.assertEqual(inst.installed(), {})
@@ -685,6 +688,40 @@ class HubDeployTest(unittest.TestCase):
     def test_trust_anchor_path_matches_public_key_constant(self) -> None:
         self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, deploy_mod.TRUSTED_PUBLIC_KEY_POSIX)
         self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, f"{deploy_mod.HUB_BASE_POSIX}/trusted-repository-public.pem")
+
+    def test_deploy_install_and_rollback_restore_pool_hotplug_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            deploy_mod.deploy_install(
+                user_id="u10001",
+                catalog_dir=self._cat_v1,
+                root=root,
+                trusted_public_key=self._pub_v1,
+                initial_password_reader=lambda: "Initial test password",
+            )
+            hotplug = root / "etc/syshotplug/pool/50.xiaomi-plugin-hub"
+            self.assertTrue(hotplug.is_file())
+            self.assertFalse(hotplug.is_symlink())
+            hotplug.write_text("#!/bin/sh\n# custom-v1\n", encoding="utf-8")
+
+            with patch.object(
+                deploy_mod.native_entry,
+                "install",
+                side_effect=RuntimeError("boom after hook"),
+            ):
+                with self.assertRaises(deploy_mod.DeployError):
+                    deploy_mod.deploy_upgrade(
+                        user_id="u10001",
+                        catalog_dir=self._cat_v11,
+                        root=root,
+                    )
+            self.assertEqual(hotplug.read_text(encoding="utf-8"), "#!/bin/sh\n# custom-v1\n")
+
+            # Simulated repair cleanly refreshes the hook file back to shipped contents.
+            rep = deploy_mod.deploy_repair(user_id="u10001", root=root)
+            self.assertTrue(rep["ok"])
+            self.assertIn("--pool-mounted", hotplug.read_text(encoding="utf-8"))
 
     def test_withdraw_cleans_persistent_logs_by_plugin_presence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

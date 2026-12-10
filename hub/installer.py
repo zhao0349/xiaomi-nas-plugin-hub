@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import log_utils
+from .docker_mount_guard import check_and_correct_docker_mount
 from .manifest import (
     CATEGORY_LABELS,
     PLUGIN_ID_RE,
@@ -93,6 +94,8 @@ def _is_official_app_installed(record: dict[str, Any]) -> bool:
 HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
 HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
 HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
+HUB_POOL_HOTPLUG_FILENAME = "50.xiaomi-plugin-hub"
+HUB_POOL_HOTPLUG_TARGET = f"/etc/syshotplug/pool/{HUB_POOL_HOTPLUG_FILENAME}"
 BRIDGE_NAT_STATE_TARGET = "/data/plugin/xiaomi-docker-bridge-nat.json"
 IPTABLES_BIN = "/usr/sbin/iptables"
 STALE_TMP_MIN_AGE_SEC = 3600
@@ -106,29 +109,58 @@ HUB_BOOT_CRON_TEMPLATE_PATH = (
 HUB_BOOT_SCRIPT_TEMPLATE_PATH = (
     HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / "boot-restore.sh"
 )
+HUB_POOL_HOTPLUG_TEMPLATE_PATH = (
+    HUB_PACKAGE_DIR.parent / "adapters" / "hub-restore" / HUB_POOL_HOTPLUG_FILENAME
+)
 DEFAULT_HUB_BOOT_CRON_TEMPLATE = """SHELL=/bin/sh
 HOME=/
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 @reboot root /data/plugin/plugin-hub/boot-restore.sh
+*/2 * * * * root /usr/bin/systemctl is-active --quiet xiaomi-plugin-hub-restore.service || /data/plugin/plugin-hub/boot-restore.sh --probe
 """
-DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE = """#!/bin/sh
+DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE = """#!/bin/sh
 set -u
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+[ "${ACTION:-}" = "mounted" ] || exit 0
+[ -x /data/plugin/plugin-hub/boot-restore.sh ] || exit 0
+
+if command -v setsid >/dev/null 2>&1; then
+  setsid /data/plugin/plugin-hub/boot-restore.sh --pool-mounted >/dev/null 2>&1 </dev/null &
+else
+  /data/plugin/plugin-hub/boot-restore.sh --pool-mounted >/dev/null 2>&1 </dev/null &
+fi
+exit 0
+"""
+DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE = r"""#!/bin/sh
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+MODE=boot
+case "${1:-}" in
+  --probe)
+    MODE=probe
+    ;;
+  --pool-mounted)
+    MODE=pool-mounted
+    ;;
+esac
+
 LOCK_DIR=/run/lock/xiaomi-plugin-hub-boot-restore.lock
 PID_FILE="$LOCK_DIR/pid"
+POOL_RESTORED_MARKER=/run/xiaomi-plugin-hub-pool-restored
 SYSTEMCTL=/usr/bin/systemctl
 [ -x "$SYSTEMCTL" ] || SYSTEMCTL=systemctl
 
 log_msg() {
   if command -v logger >/dev/null 2>&1; then
-    logger -t xiaomi-plugin-hub-restore -- "$1" 2>/dev/null || printf 'xiaomi-plugin-hub-restore: %s
-' "$1" >&2
+    logger -t xiaomi-plugin-hub-restore -- "$1" 2>/dev/null || printf 'xiaomi-plugin-hub-restore: %s\n' "$1" >&2
   else
-    printf 'xiaomi-plugin-hub-restore: %s
-' "$1" >&2
+    printf 'xiaomi-plugin-hub-restore: %s\n' "$1" >&2
   fi
   if [ -d /data/plugin/plugin-hub ] && [ ! -L /data/plugin ] && [ ! -L /data/plugin/plugin-hub ]; then
     LOG_DIR=/data/plugin/plugin-hub/logs
@@ -151,7 +183,7 @@ log_msg() {
         fi
         if [ ! -L "$LOG_FILE" ]; then
           LOG_TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '1970-01-01T00:00:00Z')
-          (umask 077 && printf '%s [INFO] [boot-restore] %s\\n' "$LOG_TS" "$1" >> "$LOG_FILE" 2>/dev/null) || true
+          (umask 077 && printf '%s [INFO] [boot-restore] %s\n' "$LOG_TS" "$1" >> "$LOG_FILE" 2>/dev/null) || true
           chmod 600 "$LOG_FILE" 2>/dev/null || true
         fi
       fi
@@ -159,34 +191,74 @@ log_msg() {
   fi
 }
 
-mkdir -p /run/lock 2>/dev/null || true
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+is_pool_mounted() {
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q /nas/pool0 2>/dev/null
+    return $?
+  fi
+  [ -d /nas/pool0 ]
+}
+
+acquire_lock_once() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    return 0
+  fi
   if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-      log_msg "boot-restore already running; skipping duplicate invocation"
-      exit 0
+      return 1
     fi
   fi
   rm -rf "$LOCK_DIR" 2>/dev/null || true
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    log_msg "unable to acquire boot-restore lock; exiting"
-    exit 0
-  fi
+  mkdir "$LOCK_DIR" 2>/dev/null
+}
+
+mkdir -p /run/lock 2>/dev/null || true
+lock_acquired=0
+if acquire_lock_once; then
+  lock_acquired=1
+elif [ "$MODE" = "pool-mounted" ]; then
+  lock_wait=0
+  while [ "$lock_wait" -lt 30 ]; do
+    sleep 2
+    lock_wait=$((lock_wait + 2))
+    if acquire_lock_once; then
+      lock_acquired=1
+      break
+    fi
+  done
+fi
+
+if [ "$lock_acquired" -ne 1 ]; then
+  log_msg "boot-restore already running or lock unavailable; skipping ($MODE)"
+  exit 0
 fi
 
 cleanup_lock() {
   rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
 trap cleanup_lock EXIT INT TERM HUP
-printf '%s
-' "$$" > "$PID_FILE" 2>/dev/null || true
+printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null || true
 
-log_msg "boot-restore started; waiting for system readiness"
+if [ "$MODE" = "probe" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
+  log_msg "restore service already active; skipping probe"
+  exit 0
+fi
 
-# 1. Bounded wait for /data/plugin/plugin-hub/current and multi-user.target (up to 120s)
+if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ -f "$POOL_RESTORED_MARKER" ]; then
+  log_msg "pool-mounted restore already completed; skipping"
+  exit 0
+fi
+
+log_msg "boot-restore started (mode=$MODE); waiting for system readiness"
+
+# 1. Bounded wait for /data/plugin/plugin-hub/current and multi-user.target
+max_ready_wait=120
+if [ "$MODE" = "probe" ]; then
+  max_ready_wait=20
+fi
 waited=0
-while [ "$waited" -lt 120 ]; do
+while [ "$waited" -lt "$max_ready_wait" ]; do
   if [ -d /data/plugin/plugin-hub/current ] && "$SYSTEMCTL" is-active --quiet multi-user.target 2>/dev/null; then
     break
   fi
@@ -199,27 +271,38 @@ if [ ! -d /data/plugin/plugin-hub/current ]; then
   exit 1
 fi
 
-# 2. Bounded wait for /nas/pool0 mountpoint (up to 60s; non-fatal so hub market still boots)
+# 2. Bounded wait for /nas/pool0 mountpoint (mode-specific; non-fatal so hub market still boots)
+pool_ready=0
+max_pool_wait=60
+if [ "$MODE" = "pool-mounted" ]; then
+  max_pool_wait=10
+elif [ "$MODE" = "probe" ]; then
+  max_pool_wait=0
+fi
 pool_wait=0
-while [ "$pool_wait" -lt 60 ]; do
-  if command -v mountpoint >/dev/null 2>&1; then
-    if mountpoint -q /nas/pool0 2>/dev/null; then
-      break
-    fi
-  elif [ -d /nas/pool0 ]; then
+while :; do
+  if is_pool_mounted; then
+    pool_ready=1
+    break
+  fi
+  if [ "$pool_wait" -ge "$max_pool_wait" ]; then
     break
   fi
   sleep 2
   pool_wait=$((pool_wait + 2))
 done
 
-# 3. Bounded wait for nginx.service and (if installed) docker.service (up to 60s)
+# 3. Bounded wait for nginx.service and (if installed) docker.service
+max_svc_wait=60
+if [ "$MODE" = "probe" ]; then
+  max_svc_wait=15
+fi
 svc_wait=0
 has_docker_unit=0
 if "$SYSTEMCTL" cat docker.service >/dev/null 2>&1; then
   has_docker_unit=1
 fi
-while [ "$svc_wait" -lt 60 ]; do
+while [ "$svc_wait" -lt "$max_svc_wait" ]; do
   nginx_ok=0
   docker_ok=1
   if "$SYSTEMCTL" is-active --quiet nginx.service 2>/dev/null; then
@@ -237,18 +320,27 @@ while [ "$svc_wait" -lt 60 ]; do
   svc_wait=$((svc_wait + 2))
 done
 
-# 4. Reload systemd after /etc overlay mount and start restore unit
+# 4. Reload systemd after /etc overlay mount and run restore unit
 if ! "$SYSTEMCTL" daemon-reload 2>/dev/null; then
   log_msg "systemctl daemon-reload failed"
   exit 1
 fi
 
-if ! "$SYSTEMCTL" start xiaomi-plugin-hub-restore.service 2>/dev/null; then
-  log_msg "systemctl start xiaomi-plugin-hub-restore.service failed"
+restore_action=start
+if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ ! -f "$POOL_RESTORED_MARKER" ]; then
+  restore_action=restart
+fi
+
+if ! "$SYSTEMCTL" "$restore_action" xiaomi-plugin-hub-restore.service 2>/dev/null; then
+  log_msg "systemctl $restore_action xiaomi-plugin-hub-restore.service failed"
   exit 1
 fi
 
-log_msg "boot-restore completed successfully"
+if [ "$pool_ready" -eq 1 ] || is_pool_mounted; then
+  printf '%s\n' "$$" > "$POOL_RESTORED_MARKER" 2>/dev/null || true
+fi
+
+log_msg "boot-restore completed successfully (mode=$MODE action=$restore_action)"
 exit 0
 """
 _RFC1918_NETWORKS = (
@@ -1178,6 +1270,11 @@ class HubInstaller:
                 if HUB_BOOT_SCRIPT_TEMPLATE_PATH.is_file()
                 else DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE
             )
+            raw_pool_hotplug = (
+                HUB_POOL_HOTPLUG_TEMPLATE_PATH.read_text(encoding="utf-8")
+                if HUB_POOL_HOTPLUG_TEMPLATE_PATH.is_file()
+                else DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
+            )
             deployed_tpl = hub_release / "adapters" / "hub-restore" / HUB_RESTORE_UNIT_NAME
             _mkdir_traversable(deployed_tpl.parent, 0o755)
             deployed_tpl.write_bytes(raw_unit.replace("\r\n", "\n").encode("utf-8"))
@@ -1186,10 +1283,13 @@ class HubInstaller:
             )
             deployed_boot_sh = deployed_tpl.parent / "boot-restore.sh"
             deployed_boot_sh.write_bytes(raw_boot_sh.replace("\r\n", "\n").encode("utf-8"))
-            try:
-                os.chmod(deployed_boot_sh, 0o755)
-            except OSError:
-                pass
+            deployed_pool_hotplug = deployed_tpl.parent / HUB_POOL_HOTPLUG_FILENAME
+            deployed_pool_hotplug.write_bytes(raw_pool_hotplug.replace("\r\n", "\n").encode("utf-8"))
+            for exec_path in (deployed_boot_sh, deployed_pool_hotplug):
+                try:
+                    os.chmod(exec_path, 0o755)
+                except OSError:
+                    pass
             deploy_sh_src = HUB_PACKAGE_DIR.parent / "scripts" / "deploy.sh"
             prev_deploy_sh = hub_current / "scripts" / "deploy.sh"
             deploy_sh_copy = (
@@ -1247,8 +1347,16 @@ class HubInstaller:
             if HUB_BOOT_SCRIPT_TEMPLATE_PATH.is_file()
             else DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE
         ).replace("\r\n", "\n")
+        raw_pool_hotplug_tpl = (
+            HUB_POOL_HOTPLUG_TEMPLATE_PATH.read_text(encoding="utf-8")
+            if HUB_POOL_HOTPLUG_TEMPLATE_PATH.is_file()
+            else DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE
+        ).replace("\r\n", "\n")
         _atomic_write_file_bytes(self._host(HUB_BOOT_CRON_TARGET), raw_cron_tpl.encode("utf-8"), mode=0o644)
         _atomic_write_file_bytes(self._host(HUB_BOOT_SCRIPT_TARGET), raw_boot_sh_tpl.encode("utf-8"), mode=0o755)
+        _atomic_write_file_bytes(
+            self._host(HUB_POOL_HOTPLUG_TARGET), raw_pool_hotplug_tpl.encode("utf-8"), mode=0o755
+        )
         native_access_path = self.hub_root / "native-access.json"
         proxy_token_path = self.hub_root / "gateway-proxy-token"
         if not native_access_path.is_symlink() and native_access_path.is_file():
@@ -2532,8 +2640,49 @@ class HubInstaller:
                         + (f": {err_detail}" if err_detail else ""),
                     }
                 )
+        docker_mount_guard_res: dict[str, Any] | None = None
         if self.execute_system:
             self._replay_persisted_bridge_nat()
+            try:
+                docker_mount_guard_res = check_and_correct_docker_mount(
+                    root=self.root,
+                    docker_bin=self._resolve_docker_bin() or DEFAULT_DOCKER_BIN,
+                    bridge_nat_replayer=self._replay_persisted_bridge_nat,
+                )
+            except Exception as exc:
+                docker_mount_guard_res = {
+                    "status": "error",
+                    "restartAttempted": False,
+                    "detail": f"挂载守卫执行异常: {type(exc).__name__}",
+                }
+                log_utils.log_event(
+                    self.logger,
+                    logging.WARNING,
+                    "boot_restore_docker_mount_guard_error",
+                    exc_type=type(exc).__name__,
+                    persist=True,
+                )
+            else:
+                guard_status = docker_mount_guard_res.get("status")
+                if guard_status in (
+                    "restarted_once",
+                    "restart_failed",
+                    "already_attempted_still_degraded",
+                    "skipped_pool_unmounted",
+                ):
+                    level = (
+                        logging.ERROR
+                        if guard_status in ("restart_failed", "already_attempted_still_degraded")
+                        else logging.WARNING
+                    )
+                    log_utils.log_event(
+                        self.logger,
+                        level,
+                        "boot_restore_docker_mount_guard",
+                        guard_status=guard_status,
+                        restart_attempted=bool(docker_mount_guard_res.get("restartAttempted")),
+                        persist=guard_status != "skipped_pool_unmounted",
+                    )
         try:
             self.sync_native_projections()
         except Exception as exc:
@@ -2547,6 +2696,8 @@ class HubInstaller:
             )
             failed.append({"stateFile": "native-projections.json", "error": str(exc)})
         res: dict[str, Any] = {"ok": not failed, "restored": restored}
+        if docker_mount_guard_res is not None:
+            res["dockerMountGuard"] = docker_mount_guard_res
         if failed:
             res["failed"] = failed
         log_utils.log_event(

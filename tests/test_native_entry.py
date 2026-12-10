@@ -208,6 +208,25 @@ class NativeEntryTest(unittest.TestCase):
             cron_text = cron_raw.decode("utf-8")
             self.assertIn("HOME=/\n", cron_text)
             self.assertIn("@reboot root /data/plugin/plugin-hub/boot-restore.sh", cron_text)
+            self.assertIn(
+                "*/2 * * * * root /usr/bin/systemctl is-active --quiet xiaomi-plugin-hub-restore.service || /data/plugin/plugin-hub/boot-restore.sh --probe",
+                cron_text,
+            )
+
+            hotplug_path = root / "etc/syshotplug/pool/50.xiaomi-plugin-hub"
+            hotplug_raw = hotplug_path.read_bytes()
+            self.assertFalse(hotplug_path.is_symlink())
+            self.assertNotIn(b"\r\n", hotplug_raw)
+            hotplug_text = hotplug_raw.decode("utf-8")
+            self.assertIn('ACTION', hotplug_text)
+            self.assertIn('mounted', hotplug_text)
+            self.assertIn('--pool-mounted', hotplug_text)
+
+            boot_sh_text = (base / "boot-restore.sh").read_bytes().decode("utf-8")
+            self.assertIn("--probe", boot_sh_text)
+            self.assertIn("--pool-mounted", boot_sh_text)
+            self.assertIn("POOL_RESTORED_MARKER=/run/xiaomi-plugin-hub-pool-restored", boot_sh_text)
+            self.assertIn("restore_action=restart", boot_sh_text)
 
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o755)
@@ -215,10 +234,12 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE((base / "gateway-proxy-token").stat().st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE((root / "etc/cron.d/xiaomi-plugin-hub-restore").stat().st_mode), 0o644)
                 self.assertEqual(stat.S_IMODE((base / "boot-restore.sh").stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(hotplug_path.stat().st_mode), 0o755)
 
             withdraw(root)
             self.assertFalse((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").exists())
             self.assertFalse((root / "etc/cron.d/xiaomi-plugin-hub-restore").exists())
+            self.assertFalse(hotplug_path.exists())
             self.assertFalse((base / "native-projections.json").exists())
             self.assertTrue((base / "catalog/catalog.json").exists())
             self.assertTrue(other_cron.is_file())
@@ -1114,6 +1135,34 @@ class NativeEntryTest(unittest.TestCase):
                 _resolve_plugin_proxy_token_file(state_dir, "/data/plugin/nvr"),
                 Path(tmp) / "data" / "plugin" / "nvr" / "gateway-proxy-token",
             )
+
+    def test_withdraw_preserves_pool_hotplug_when_plugins_remain_and_repair_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            catalog = Path(tmp) / "catalog"
+            catalog.mkdir()
+            (catalog / "catalog.json").write_text("{}", encoding="utf-8")
+            (catalog / "repository-public.pem").write_text("PUB", encoding="utf-8")
+
+            install("u10001", root, catalog)
+            hotplug_path = root / "etc/syshotplug/pool/50.xiaomi-plugin-hub"
+            self.assertTrue(hotplug_path.is_file())
+
+            state_dir = root / "data/plugin/plugin-hub/state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "demo.json").write_text('{"managed": true}', encoding="utf-8")
+
+            withdraw(root)
+            self.assertTrue(hotplug_path.is_file())
+            self.assertTrue((root / "etc/cron.d/xiaomi-plugin-hub-restore").is_file())
+
+            # Repair against an older runtime missing adapters/hub-restore/50.xiaomi-plugin-hub still restores it.
+            old_runtime = root / "data/plugin/plugin-hub/current"
+            (old_runtime / "adapters/hub-restore/50.xiaomi-plugin-hub").unlink()
+            hotplug_path.unlink()
+            install("u10001", root, catalog, source_root=old_runtime)
+            self.assertTrue(hotplug_path.is_file())
+            self.assertNotIn(b"\r\n", hotplug_path.read_bytes())
 
 
 if __name__ == "__main__":
