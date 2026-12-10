@@ -144,10 +144,11 @@ for _, name in ipairs({'plugin_list', 'plugin_control', '_get_plugin_list'}) do
             if name == '_get_plugin_list' then
                 for _, app in ipairs(result) do
                     if managed_entries[app.plugin] then
-                        -- Desktop concatenates non-removable get_app_list apps with
-                        -- plugin_list entries. Classify this feed as a plugin to avoid
-                        -- rendering it twice; plugin_control still rejects uninstall.
-                        app.removable = tonumber(nixio.getenv('DEV_TYPE')) ~= 1
+                        -- Mobile groups removable=false get_app_list items under base apps
+                        -- and desktop concatenates them with plugin_list. Classify this feed
+                        -- as a market plugin on all clients; plugin_list and plugin_control
+                        -- still report removable=false and reject firmware uninstall.
+                        app.removable = true
                     end
                 end
             end

@@ -63,7 +63,7 @@
 | 桌面壳给页面路径前加盘符，导致相对请求变成 `/C:/plugin/...` | 已确认事实 | 从入口配置明确读取 `assetBase`，并同时处理有/无尾斜杠入口，不直接依赖 `window.location`。 |
 | `_self` 顶层跳转会直接把整个 Electron 宿主窗口替换掉，仅在 `<a>` 上调 `preventDefault()` 拦截不住 | 已确认事实 | 内嵌视图切换改用 `<button>` 且限定在自有容器内部跳转。 |
 | 桌面端打不开不带 hash 的裸 `/index.html` | 已确认事实 | 原生入口页面 URL 统一携带 hash（如 `/index.html#/`）并配套 `src/ui/config`。 |
-| 桌面首页会把 `get_app_list` 不可移除项与 `plugin_list` 已安装插件直接拼在一起，导致分类不当出现双入口 | 已确认事实 | 针对桌面端（`DEV_TYPE` 2/3/4）与手机端（`DEV_TYPE` 1）分别返回对应的列表分类字段，且受管入口不开放原厂卸载入口。 |
+| 客户端通过 `get_app_list` 的 `removable` 字段区分系统应用与市场插件：手机端将 `removable = false` 归入「基础应用」、`type = "plugin"` 且 `removable = true` 归入「应用市场」（且非 `system` 条目打开详情页时会显示原厂「卸载」按钮）；桌面首页则会把 `get_app_list` 不可移除项与 `plugin_list` 已安装插件直接拼在一起，分类不当会出现双入口 | 已确认事实 | 全端（`DEV_TYPE` 1/2/3/4）的 `get_app_list` 均将受管入口标记为 `removable = true`，确保手机端归入「应用市场」且桌面端不重复渲染；`plugin_list` 与 `plugin_control("info")` 仍返回 `removable = false`，同时服务端在 `plugin_control` 拦截非 `info` 请求返回 `2102`（手机端误点原厂「卸载」会提示卸载失败，不影响受管插件与数据）。 |
 | 原厂插件路由并非只有一种写法（百度网盘靠客户端切换 hash 路由；迅雷全端直进 `/xunlei.cgi#/home`） | 已确认事实 | 不据此把单一入口形式写死成固件唯一规则，后续新增原生入口投影须实机复验。 |
 | 图标 CGI 声明 `image/png`，传入 SVG 会破图 | 已确认事实 | 原生入口图标统一输出 256×256 PNG；工作台页面内部图标可正常用 SVG。 |
 | 首屏无样式闪烁 | 已确认事实 | 通过 `<head>` 外置同步加载 `./theme-init.js` 控制首屏主题与样式加载顺序。 |
