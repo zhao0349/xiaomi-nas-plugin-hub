@@ -11,17 +11,26 @@
 | 方法与路径 | 输入 | 成功响应（省略 `ok`） |
 | --- | --- | --- |
 | GET `/healthz`、GET `/api/health` | 无，探活 | `service:"xiaomi-dockerctl"` |
-| GET `/api/overview` | 可选查询 `sort` | `containers, images, volumes, networks, composeStacks, unconfirmedComposeDeployments, composeEngine, hostPrivilege, operations` |
+| GET `/api/overview` | 可选查询 `sort` | `containers, images, volumes, networks, composeStacks, unconfirmedComposeDeployments, pendingContainerUpgrades, composeEngine, hostPrivilege, operations` |
 | GET `/api/images` | 可选查询 `sort` | `images[]`。排序可选 `pulled_desc`（默认）、`pulled_asc`、`created_desc` |
 | POST `/api/images/pull` | `{image, waitTimeoutSec?}`，如 `{"image":"lscr.io/linuxserver/transmission:latest","waitTimeoutSec":0.4}` | 已完成时返回 `pulledImage, images, operationId, operationStatus`；后台执行时返回 202 |
 | POST `/api/images/remove` | `{image}` | `removedImage, images` |
 | GET `/api/containers/logs` | 查询 `id`，可选 `tail` | `containerId, logs`。默认 200 行，整数收敛到 1–500；返回 stdout 和 stderr 合并后的末尾最多 65,536 个字符 |
 | POST `/api/containers/action` | `{id?, ids?, action, confirmProtectedRestart?}`。`action` 为 `start/stop/restart/remove`，合计 1–32 个容器标识 | `action, targets, containers` |
 | POST `/api/containers/restart-policy` | `{id, restartPolicy}`。策略为 `no/always/unless-stopped/on-failure` | `containerId, restartPolicy` |
+| POST `/api/containers/upgrade` | `{id, targetImage?, confirmHighRiskUpgrade?, forceRecreate?, waitTimeoutSec?}` | 同步完成返回 `containerName, oldContainerId, newContainerId, upToDate, recreated, oldImageRetained, healthVerificationMode, healthVerificationSummary, containers, operationId, operationStatus`；后台执行时返回 202 |
+| POST `/api/containers/upgrade/recover` | `{transactionId, action}`。`action` 为 `rollback` 或 `finalize` | `transactionId, action, containerName, pendingContainerUpgrades, containers` |
 
-`containers[]` 包含 `id, fullId, name, image, state, statusText, ports, cpuPercent, memoryText, restartPolicy, protectedSystem`。`images[]` 包含 `id, repository, tag, sizeText, pulledAtMs, createdAtMs, pulledAtLabel, createdAtLabel, inUse`。带 `Ms` 后缀的时间戳单位为毫秒。`image` 传给 NAS 上的 Docker CLI，由守护进程按 registry、仓库和标签或摘要解析。拉取可受 NAS 到相应仓库的网络连通性影响。
+`containers[]` 包含 `id, name, image, state, statusText, ports, cpuPercent, memoryText, restartPolicy, protectedSystem, composeProject, managedByHub, upgradeSupported, upgradeDisabledReason`。`images[]` 包含 `id, repository, tag, sizeText, pulledAtMs, createdAtMs, pulledAtLabel, createdAtLabel, inUse`。带 `Ms` 后缀的时间戳单位为毫秒。`image` 传给 NAS 上的 Docker CLI，由守护进程按 registry、仓库和标签或摘要解析。拉取可受 NAS 到相应仓库的网络连通性影响。
 
 原厂 `miot_central` 的保护同样适用于容器 ID。停止和删除受保护容器会返回 403；重启需机主明确确认并提交 `confirmProtectedRestart:true`，重启策略只允许设置为 `always`。
+
+### 单容器原地升级与中断恢复边界
+
+- **适用范围拦截**：原厂 `miot_central`（`403 PROTECTED_CONTAINER`）和由 Hub 托管的插件容器（带 `com.xiaomi-nas-plugin-hub.managed=true` 或 `io.xiaomi.pluginhub.managed=true`，`403 MANAGED_PLUGIN_CONTAINER`）禁止通过通用容器控制台升级；带 `com.docker.compose.project` 标签的编排容器（`409 COMPOSE_CONTAINER_UNSUPPORTED`）须前往「Compose 编排」页更新。
+- **高权限与非回滚提示**：若待升级容器已启用 `privileged`、宿主机命名空间、设备直通、非常规内核能力或敏感宿主机挂载（例如 `/var/run/docker.sock`），服务端先返回 `409 UPGRADE_HIGH_RISK_CONFIRM_REQUIRED`（含 `findings, warning, volumeWarning`），前端经用户勾选确认后传回 `confirmHighRiskUpgrade: true` 即可沿用原配置重建，不强制重新申请 `root SSH` 宿主级模式；同时明确提示自动回滚仅恢复旧容器与旧镜像，不会回滚已写入挂载卷的数据变更。
+- **配置保留、健康核验与回滚**：拉取目标镜像后若摘要未变且未传 `forceRecreate: true`，直接跳过停机重建并返 `upToDate: true`。确需重建时通过本机 `/var/run/docker.sock`（Docker Engine API `v1.41`）在停止并备份重命名旧容器（`<name>-upgrade-bak-<shortId>`）后按原配置、挂载卷与多网络拓扑重建并保留旧镜像；原运行中的容器若定义了 `HEALTHCHECK`，则按 `clamp(StartPeriod + Interval × Retries, 60, 600)` 秒等待 `healthy`；若镜像未定义 `HEALTHCHECK`，则观测 15 秒无退出或重启后诚实报告“仅核验 15 秒进程稳定运行”。核验失败或超时自动删除失败新容器、恢复备份容器名并重新拉起（`502 CONTAINER_UPGRADE_ROLLED_BACK`）；删除容器均固定传入 `v=0` 以免误删匿名卷。
+- **中断事务恢复**：每步变更均先持久化私有 `0600` 事务文件至 `/data/backup/plugins/dockerctl/state/container-upgrades/`；若 `xiaomi-dockerctl.service` 在升级中途重启，总览通过 `pendingContainerUpgrades[]` 暴露未完成事务而不擅自自动回滚，由机主通过 `POST /api/containers/upgrade/recover` 显式选择 `rollback`（恢复备份旧容器）或 `finalize`（确认保留新容器并清理备份）。
 
 ## 卷与网络
 
@@ -55,7 +64,7 @@
 | GET `/api/operations?id=<operationId>` | 单个任务的字段位于 JSON 顶层。成功详情可含 `result`，失败或中断含 `errorCode, error`，可带 `errorStatus` 及权限确认详情 | 提交得到 202，或冲突响应给出 `activeOperation` 时，按该 ID 跟踪到终态 |
 | GET `/api/operations` | `operations[]`，按新到旧列出后端保留的任务摘要 | 查看历史。运行时最多保留 64 条已结束任务，活动任务单独保留 |
 
-`pull_image`、`compose_up` 与 `compose_engine_install` 均支持以 `waitTimeoutSec` 指定本次 HTTP 同步等待上限（`0` 表示立即异步返回）：若任务在窗口内结束则直接返回结果或错误，超时未完则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}` 表示已受理；若提交前撞上同资源互斥锁，则会返回 `429`，若响应包含 `activeOperation.operationId`，可用该 ID 继续跟踪已有任务。
+`pull_image`、`container_upgrade`、`compose_up` 与 `compose_engine_install` 均支持以 `waitTimeoutSec` 指定本次 HTTP 同步等待上限（`0` 表示立即异步返回）：若任务在窗口内结束则直接返回结果或错误，超时未完则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}` 表示已受理；若提交前撞上同资源互斥锁，则会返回 `429`，若响应包含 `activeOperation.operationId`，可用该 ID 继续跟踪已有任务。
 
 任务快照字段包括 `operationId, kind, target, resourceKey, title, operationStatus, stage, progressMode, percent, detail, startedAtMs, updatedAtMs, finishedAtMs`，其中 `queued / running` 为进行态，`succeeded / failed / interrupted` 为终态（`progressMode: "indeterminate"` 时 `percent` 为 `null`）。读取失败任务详情时 HTTP 状态码仍为 200，调用方应以 `operationStatus` 判断业务成败。
 
@@ -80,11 +89,11 @@
 | 响应 | 含义与处理 |
 | --- | --- |
 | 400 `INVALID_IMAGE_REF / INVALID_SORT_ORDER / INVALID_STACK_NAME / INVALID_OPERATION_ID` | 修正镜像引用、排序、栈名或任务 ID。标识优先沿用服务端返回值 |
-| 403 `PROTECTED_CONTAINER / PROTECTED_VOLUME / PROTECTED_NETWORK / PROTECTED_HOST_PATH_DENIED` | 目标受保护。读取占用和保护原因后重新选择目标 |
-| 404 `IMAGE_NOT_FOUND / OPERATION_NOT_FOUND` | 分别对应仓库缺少镜像、后台任务记录不可查 |
-| 409 `PORT_CONFLICT / VOLUME_IN_USE / NETWORK_IN_USE / PROTECTED_CONTAINER_CONFIRM_REQUIRED` | 根据冲突处理端口、占用关系或重启确认。资源创建同名也会返回 409 |
-| 429 `PULL_IN_PROGRESS / COMPOSE_ENGINE_BUSY` | 拉取与部署共享并发限制，引擎安装与卸载另有互斥。按响应恢复进度卡 |
-| `DAEMON_UNAVAILABLE / PULL_TIMEOUT / COMPOSE_DOWNLOAD_FAILED / COMPOSE_SHA256_MISMATCH` | 检查 NAS 上的 Docker 服务、仓库连通性或下载文件完整性。业务错误信息区分网络、校验和部署阶段 |
+| 403 `PROTECTED_CONTAINER / MANAGED_PLUGIN_CONTAINER / PROTECTED_VOLUME / PROTECTED_NETWORK / PROTECTED_HOST_PATH_DENIED` | 目标受保护或由插件托管。读取占用和保护原因后前往对应工作台或更换目标 |
+| 404 `IMAGE_NOT_FOUND / CONTAINER_NOT_FOUND / OPERATION_NOT_FOUND / UPGRADE_TRANSACTION_NOT_FOUND` | 分别对应缺少镜像、容器、后台任务记录或升级恢复事务不可查 |
+| 409 `PORT_CONFLICT / VOLUME_IN_USE / NETWORK_IN_USE / PROTECTED_CONTAINER_CONFIRM_REQUIRED / COMPOSE_CONTAINER_UNSUPPORTED / UPGRADE_HIGH_RISK_CONFIRM_REQUIRED / UPGRADE_PENDING_RECOVERY` | 根据冲突处理端口、占用、重启或高风险确认、Compose 栈归属，或先处理待恢复升级事务 |
+| 429 `PULL_IN_PROGRESS / COMPOSE_ENGINE_BUSY` | 镜像拉取、容器升级与 Compose 部署共享并发限制，引擎安装与卸载另有互斥。按响应恢复进度卡 |
+| `DAEMON_UNAVAILABLE / PULL_TIMEOUT / CONTAINER_UPGRADE_ROLLED_BACK / COMPOSE_DOWNLOAD_FAILED / COMPOSE_SHA256_MISMATCH` | 检查 NAS Docker 服务、仓库连通性或升级失败自动回滚后的旧容器状态与卷数据边界 |
 
 `xiaomi-dockerctl.service` 通过 `/run/xiaomi-dockerctl/http.sock` 提供业务 API，回环端口 `9302` 用于探活。程序位于 `/data/plugin/dockerctl/current`，受管引擎位于 `/data/plugin/dockerctl/bin`，状态与栈配置分别位于 `/data/backup/plugins/dockerctl/state` 和 `/data/backup/plugins/dockerctl/compose`。
 

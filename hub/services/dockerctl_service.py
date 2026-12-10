@@ -46,6 +46,21 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator, Mapping
 
+from ..download_labels import MANAGED_CONTAINER_LABEL_KEY
+from .docker_container_upgrade import (
+    BACKUP_NAME_MARKER,
+    NO_HEALTHCHECK_STABILITY_SEC,
+    UPGRADE_POLL_INTERVAL_SEC,
+    UPGRADE_TX_ID_RE,
+    UPGRADE_VOLUME_NON_ROLLBACK_WARNING,
+    ContainerUpgradeConfirmationRequired,
+    DockerEngineApiError,
+    DockerEngineClient,
+    build_recreate_spec,
+    classify_engine_api_error,
+    collect_container_upgrade_risk_findings,
+    compute_healthcheck_timeout_sec,
+)
 from ..operations import (
     ACTIVE_OP_STATUSES,
     DockerPullProgressParser,
@@ -3319,6 +3334,10 @@ class DockerCtlBackend:
         native_compose_plugin_finder: Callable[[], str | None] | None = None,
         trusted_host_compose_verifier: Callable[..., bool] | None = None,
         host_privilege_euid_getter: Callable[[], int] | None = None,
+        engine_client: DockerEngineClient | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        upgrade_poll_interval_sec: float = UPGRADE_POLL_INTERVAL_SEC,
+        no_healthcheck_stability_sec: float = NO_HEALTHCHECK_STABILITY_SEC,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.compose_dir = ensure_private_dir(compose_dir, mode=0o700)
@@ -3341,6 +3360,12 @@ class DockerCtlBackend:
         self.docker_bin = docker_bin
         self.cmd_runner = cmd_runner
         self.wall_clock = wall_clock
+        self.monotonic_clock = monotonic_clock
+        self._engine_client = engine_client
+        self._sleep_fn = sleep_fn
+        self._upgrade_poll_interval_sec = max(0.001, float(upgrade_poll_interval_sec))
+        self._no_healthcheck_stability_sec = max(0.0, float(no_healthcheck_stability_sec))
+        self.container_upgrades_dir = self.state_dir / "container-upgrades"
         self.http_long_op_wait_sec = max(0.0, float(http_long_op_wait_sec))
         self._external_compose_which = (
             external_compose_which
@@ -3433,17 +3458,25 @@ class DockerCtlBackend:
                 rem = max(0.0, deadline - time.monotonic())
                 th.join(timeout=rem)
 
+    def _get_engine_client(self) -> DockerEngineClient:
+        if self._engine_client is None:
+            self._engine_client = DockerEngineClient()
+        return self._engine_client
+
     @staticmethod
     def _compact_operation_result(result: dict[str, Any]) -> dict[str, Any]:
         compact = copy.deepcopy(result)
         compact.pop("images", None)
         compact.pop("composeStacks", None)
+        compact.pop("containers", None)
         return compact
 
     @staticmethod
     def _default_operation_meta(kind: str, target: str) -> tuple[str, str, str]:
         if kind == "pull_image":
             return f"docker:pull:{target}", f"拉取镜像 {target}", "连接镜像仓库"
+        if kind == "container_upgrade":
+            return f"docker:upgrade:{target}", f"升级容器 {target}", "校验容器与镜像"
         if kind == "compose_engine_install":
             return "docker:compose-engine", "安装受管 Compose 引擎", "校验下载地址与目录"
         if kind == "compose_up":
@@ -3588,7 +3621,7 @@ class DockerCtlBackend:
                 op["percent"] = None
                 op["updatedAtMs"] = now_ms
                 op["finishedAtMs"] = now_ms
-                if isinstance(exc, HostPrivilegeConfirmationRequired):
+                if isinstance(exc, (HostPrivilegeConfirmationRequired, ContainerUpgradeConfirmationRequired)):
                     op["errorCode"] = exc.code
                     op["errorMessage"] = exc.message
                     op["errorStatus"] = int(exc.status)
@@ -3801,9 +3834,16 @@ class DockerCtlBackend:
             )
 
         if ids_to_inspect:
+            inspect_fmt = (
+                '{{.Id}}|{{.HostConfig.RestartPolicy.Name}}|{{if .Config.Labels}}'
+                '{{index .Config.Labels "com.docker.compose.project"}}|'
+                '{{index .Config.Labels "com.xiaomi-nas-plugin-hub.managed"}}|'
+                '{{index .Config.Labels "io.xiaomi.pluginhub.managed"}}'
+                '{{else}}||{{end}}'
+            )
             try:
                 rc_ins, out_ins, _ = self.cmd_runner(
-                    [self.docker_bin, "inspect", "--format", "{{.Id}}|{{.HostConfig.RestartPolicy.Name}}", *ids_to_inspect],
+                    [self.docker_bin, "inspect", "--format", inspect_fmt, *ids_to_inspect],
                     10.0,
                 )
             except SecurityBoundaryError as exc:
@@ -3811,18 +3851,49 @@ class DockerCtlBackend:
                     raise
                 rc_ins, out_ins = 1, ""
             if rc_ins == 0:
-                policy_by_full_id: dict[str, str] = {}
+                meta_by_full_id: dict[str, tuple[str, str, bool]] = {}
                 for ln in out_ins.splitlines():
-                    full_id, _, pol = ln.partition("|")
-                    pol_clean = pol.strip()
-                    if pol_clean in VALID_RESTART_POLICIES:
-                        policy_by_full_id[full_id.strip()] = pol_clean
+                    parts = ln.split("|")
+                    full_id = parts[0].strip() if parts else ""
+                    if not full_id:
+                        continue
+                    pol_clean = parts[1].strip() if len(parts) > 1 else ""
+                    raw_compose = parts[2].strip() if len(parts) > 2 else ""
+                    compose_proj = "" if raw_compose in ("", "<no value>") else raw_compose
+                    raw_m1 = parts[3].strip().lower() if len(parts) > 3 else ""
+                    raw_m2 = parts[4].strip().lower() if len(parts) > 4 else ""
+                    managed = raw_m1 == "true" or raw_m2 == "true"
+                    meta_by_full_id[full_id] = (pol_clean, compose_proj, managed)
                 for entry in raw_containers:
                     full_id = entry.get("fullId", "")
-                    if full_id in policy_by_full_id:
-                        entry["restartPolicy"] = policy_by_full_id[full_id]
+                    if full_id in meta_by_full_id:
+                        pol_clean, compose_proj, managed = meta_by_full_id[full_id]
+                        if pol_clean in VALID_RESTART_POLICIES:
+                            entry["restartPolicy"] = pol_clean
+                        entry["composeProject"] = compose_proj
+                        entry["managedByHub"] = managed
         for entry in raw_containers:
             entry.pop("fullId", None)
+            entry.setdefault("composeProject", "")
+            entry.setdefault("managedByHub", False)
+            cname = str(entry.get("name") or "")
+            if entry["protectedSystem"]:
+                entry["upgradeSupported"] = False
+                entry["upgradeDisabledReason"] = "小米 NAS 系统核心容器 miot_central 禁止单容器重建升级"
+            elif entry["managedByHub"]:
+                entry["upgradeSupported"] = False
+                entry["upgradeDisabledReason"] = "插件托管容器请在对应插件工作台管理或升级"
+            elif entry["composeProject"]:
+                entry["upgradeSupported"] = False
+                entry["upgradeDisabledReason"] = (
+                    f"属于 Compose 编排栈「{entry['composeProject']}」，请在「Compose 编排」页更新"
+                )
+            elif BACKUP_NAME_MARKER in cname:
+                entry["upgradeSupported"] = False
+                entry["upgradeDisabledReason"] = "此容器为升级备份残留容器，请通过顶部恢复横幅处理"
+            else:
+                entry["upgradeSupported"] = True
+                entry["upgradeDisabledReason"] = ""
         return raw_containers
 
     def list_images(
@@ -4827,6 +4898,7 @@ class DockerCtlBackend:
             **self.list_storage_topology("volume", "network", container_rows=rows),
             "composeStacks": stacks,
             "unconfirmedComposeDeployments": self.list_unconfirmed_compose_deployments(),
+            "pendingContainerUpgrades": self.list_pending_container_upgrades(),
             "composeEngine": self.detect_compose_engine(),
             "hostPrivilege": self.get_host_privilege_status(),
             "operations": self.list_operations(overview_only=True),
@@ -4967,6 +5039,71 @@ class DockerCtlBackend:
         combined = (out + ("\n" + err if err else "")).strip()
         return {"ok": True, "containerId": target, "logs": combined[-65536:]}
 
+    def _pull_docker_image_with_progress(
+        self,
+        cleaned_ref: str,
+        op_id: str | None,
+    ) -> str:
+        parser = DockerPullProgressParser()
+        last_emit = [0.0]
+
+        def _on_pull_chunk(stream_name: str, chunk: str) -> None:
+            snap = parser.feed_text(chunk, stream=stream_name)
+            if snap is None:
+                return
+            now_mono = self.monotonic_clock()
+            if now_mono - last_emit[0] < 0.2:
+                return
+            last_emit[0] = now_mono
+            self._update_operation_progress(
+                op_id,
+                stage=snap["stage"],
+                progress_mode=snap["progressMode"],
+                percent=snap["percent"],
+                detail=snap["detail"],
+            )
+
+        self._update_operation_progress(
+            op_id,
+            stage="连接镜像仓库并拉取镜像层",
+            progress_mode="indeterminate",
+            detail=f"目标镜像：{cleaned_ref}",
+        )
+        if self.cmd_runner is _default_cmd_runner:
+            rc, out, err = run_streaming_command(
+                [self.docker_bin, "pull", cleaned_ref],
+                180.0,
+                env=_sanitized_docker_subprocess_env(),
+                on_output_chunk=_on_pull_chunk,
+                missing_bin_code="DAEMON_UNAVAILABLE",
+                missing_bin_message="未找到宿主机 Docker 客户端二进制或守护进程尚未就绪",
+                timeout_code="PULL_TIMEOUT",
+                timeout_message="容器引擎或远端镜像仓库响应超时，请检查网络连接后重试",
+            )
+        else:
+            rc, out, err = self.cmd_runner([self.docker_bin, "pull", cleaned_ref], 180.0)
+            if out:
+                parser.feed_text(out, stream="stdout")
+            if err:
+                parser.feed_text(err, stream="stderr")
+        final_snap = parser.flush() or parser.snapshot()
+        if final_snap["progressMode"] == "determinate":
+            self._update_operation_progress(
+                op_id,
+                stage=final_snap["stage"],
+                progress_mode=final_snap["progressMode"],
+                percent=final_snap["percent"],
+                detail=final_snap["detail"],
+            )
+        if rc != 0:
+            raise classify_docker_cli_error(err or out, "PULL_FAILED")
+        now_ms = int(self.wall_clock() * 1000)
+        norm_ref = _normalize_image_ref_key(cleaned_ref)
+        with self._lock:
+            self._pulled_at_map[norm_ref] = now_ms
+            self._save_image_meta_locked()
+        return norm_ref
+
     def pull_image(
         self,
         *,
@@ -4978,10 +5115,10 @@ class DockerCtlBackend:
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
         if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
-                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
@@ -4992,61 +5129,7 @@ class DockerCtlBackend:
                 op_id, _ = self._create_operation(kind="pull_image", target=cleaned_ref)
                 owns_op = True
             try:
-                parser = DockerPullProgressParser()
-                last_emit = [0.0]
-
-                def _on_pull_chunk(stream_name: str, chunk: str) -> None:
-                    snap = parser.feed_text(chunk, stream=stream_name)
-                    if snap is None:
-                        return
-                    now_mono = time.monotonic()
-                    if now_mono - last_emit[0] < 0.2:
-                        return
-                    last_emit[0] = now_mono
-                    self._update_operation_progress(
-                        op_id,
-                        stage=snap["stage"],
-                        progress_mode=snap["progressMode"],
-                        percent=snap["percent"],
-                        detail=snap["detail"],
-                    )
-
-                self._update_operation_progress(
-                    op_id,
-                    stage="连接镜像仓库并拉取镜像层",
-                    progress_mode="indeterminate",
-                    detail=f"目标镜像：{cleaned_ref}",
-                )
-                if self.cmd_runner is _default_cmd_runner:
-                    rc, out, err = run_streaming_command(
-                        [self.docker_bin, "pull", cleaned_ref],
-                        180.0,
-                        env=_sanitized_docker_subprocess_env(),
-                        on_output_chunk=_on_pull_chunk,
-                        missing_bin_code="DAEMON_UNAVAILABLE",
-                        missing_bin_message="未找到宿主机 Docker 客户端二进制或守护进程尚未就绪",
-                        timeout_code="PULL_TIMEOUT",
-                        timeout_message="容器引擎或远端镜像仓库响应超时，请检查网络连接后重试",
-                    )
-                else:
-                    rc, out, err = self.cmd_runner([self.docker_bin, "pull", cleaned_ref], 180.0)
-                    if out:
-                        parser.feed_text(out, stream="stdout")
-                    if err:
-                        parser.feed_text(err, stream="stderr")
-                final_snap = parser.flush() or parser.snapshot()
-                if final_snap["progressMode"] == "determinate":
-                    self._update_operation_progress(
-                        op_id,
-                        stage=final_snap["stage"],
-                        progress_mode=final_snap["progressMode"],
-                        percent=final_snap["percent"],
-                        detail=final_snap["detail"],
-                    )
-                if rc != 0:
-                    raise classify_docker_cli_error(err or out, "PULL_FAILED")
-                now_ms = int(self.wall_clock() * 1000)
-                norm_ref = _normalize_image_ref_key(cleaned_ref)
+                norm_ref = self._pull_docker_image_with_progress(cleaned_ref, op_id)
                 self._update_operation_progress(
                     op_id,
                     stage="更新本地镜像索引",
@@ -5054,9 +5137,6 @@ class DockerCtlBackend:
                     percent=100.0,
                     detail=f"镜像 {norm_ref} 拉取完成",
                 )
-                with self._lock:
-                    self._pulled_at_map[norm_ref] = now_ms
-                    self._save_image_meta_locked()
                 res = {
                     "ok": True,
                     "pulledImage": norm_ref,
@@ -5093,10 +5173,10 @@ class DockerCtlBackend:
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像名称或标签格式非法", int(HTTPStatus.BAD_REQUEST))
         if not self._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
-                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
@@ -5411,10 +5491,10 @@ class DockerCtlBackend:
 
         with self._get_stack_lock(cleaned_stack):
             if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
-                active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+                active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
                 raise OperationConflictError(
                     "PULL_IN_PROGRESS",
-                    "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                    "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
                     int(HTTPStatus.TOO_MANY_REQUESTS),
                     active_operation=active_view,
                 )
@@ -5673,10 +5753,10 @@ class DockerCtlBackend:
             confirm_host_privilege=confirm_host_privilege,
         )
         if not self._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._find_active_operation(kinds=("pull_image", "compose_up"))
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
-                "当前已有镜像拉取或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
@@ -5694,6 +5774,766 @@ class DockerCtlBackend:
                 _preaudited=(safe_yaml, pending_host_dirs, findings, allow_priv),
             ),
         )
+
+    def _container_upgrade_tx_path(self, tx_id: str) -> Path:
+        cleaned = (tx_id or "").strip()
+        if not UPGRADE_TX_ID_RE.fullmatch(cleaned):
+            raise SecurityBoundaryError(
+                "INVALID_TRANSACTION_ID",
+                "容器升级事务标识格式非法",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        return self.container_upgrades_dir / f"{cleaned}.json"
+
+    def _save_container_upgrade_tx(self, record: dict[str, Any]) -> None:
+        ensure_private_dir(self.container_upgrades_dir, mode=0o700)
+        tx_path = self._container_upgrade_tx_path(str(record.get("transactionId") or ""))
+        payload = {**record, "updatedAtMs": int(self.wall_clock() * 1000)}
+        atomic_write_private_json(tx_path, payload, mode=0o600)
+
+    def _delete_container_upgrade_tx(self, tx_id: str) -> None:
+        tx_path = self._container_upgrade_tx_path(tx_id)
+        try:
+            if tx_path.is_symlink():
+                return
+            tx_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _load_all_container_upgrade_txs(self) -> list[dict[str, Any]]:
+        if not self.container_upgrades_dir.is_dir() or self.container_upgrades_dir.is_symlink():
+            return []
+        records: list[dict[str, Any]] = []
+        for child in sorted(self.container_upgrades_dir.iterdir(), key=lambda p: p.name):
+            try:
+                if child.is_symlink() or not child.is_file():
+                    continue
+                if child.suffix != ".json" or not UPGRADE_TX_ID_RE.fullmatch(child.stem):
+                    continue
+                data = read_private_json(child, default=None)
+                if isinstance(data, dict) and data.get("transactionId") == child.stem:
+                    records.append(data)
+            except (OSError, SecurityBoundaryError):
+                continue
+        return records
+
+    @staticmethod
+    def _try_inspect_container(engine: DockerEngineClient, ref: str) -> dict[str, Any] | None:
+        cleaned = (ref or "").strip().lstrip("/")
+        if not cleaned:
+            return None
+        try:
+            return engine.inspect_container(cleaned)
+        except (DockerEngineApiError, SecurityBoundaryError):
+            return None
+
+    def list_pending_container_upgrades(self) -> list[dict[str, Any]]:
+        records = self._load_all_container_upgrade_txs()
+        if not records:
+            return []
+        with self._ops_lock:
+            active_op_ids = {
+                oid for oid, op in self._operations.items() if op.get("status") in ACTIVE_OP_STATUSES
+            }
+        engine = self._get_engine_client()
+        pending: list[dict[str, Any]] = []
+        for tx in records:
+            op_id = str(tx.get("operationId") or "").strip()
+            if op_id and op_id in active_op_ids:
+                continue
+            tx_id = str(tx.get("transactionId") or "").strip()
+            container_name = str(tx.get("containerName") or "").strip()
+            orig_id = str(tx.get("originalContainerId") or "").strip()
+            backup_name = str(tx.get("backupContainerName") or "").strip()
+            new_id = str(tx.get("newContainerId") or "").strip()
+
+            backup_info = self._try_inspect_container(engine, orig_id)
+            if backup_info is None and backup_name:
+                backup_info = self._try_inspect_container(engine, backup_name)
+            new_info = self._try_inspect_container(engine, new_id) if new_id else None
+            if new_info is None and container_name:
+                cand_info = self._try_inspect_container(engine, container_name)
+                if cand_info is not None and str(cand_info.get("Id") or "").strip() != orig_id:
+                    new_info = cand_info
+            backup_exists = backup_info is not None
+            new_exists = new_info is not None
+            new_running = bool(((new_info or {}).get("State") or {}).get("Running"))
+            pending.append(
+                {
+                    "transactionId": tx_id,
+                    "containerName": container_name,
+                    "originalImage": str(tx.get("originalImage") or ""),
+                    "targetImage": str(tx.get("targetImage") or ""),
+                    "backupContainerName": backup_name,
+                    "originalContainerId": orig_id,
+                    "newContainerId": new_id,
+                    "wasRunning": bool(tx.get("wasRunning")),
+                    "stage": str(tx.get("stage") or "unknown"),
+                    "updatedAtMs": int(tx.get("updatedAtMs") or 0),
+                    "backupExists": backup_exists,
+                    "newContainerExists": new_exists,
+                    "newContainerRunning": new_running,
+                    "canRollback": backup_exists,
+                    "canFinalize": new_exists,
+                    "lastError": str(tx.get("lastError") or ""),
+                }
+            )
+        return pending
+
+    def _prepare_container_upgrade(
+        self,
+        *,
+        container_id: str,
+        target_image: str = "",
+        confirm_high_risk_upgrade: bool = False,
+    ) -> dict[str, Any]:
+        cleaned_ref = self._validate_container_ref(container_id)
+        engine = self._get_engine_client()
+        try:
+            old_inspect = engine.inspect_container(cleaned_ref)
+        except DockerEngineApiError as exc:
+            raise classify_engine_api_error(exc, "CONTAINER_INSPECT_FAILED") from exc
+
+        container_name = str(old_inspect.get("Name") or "").strip().lstrip("/") or cleaned_ref
+        old_cid = str(old_inspect.get("Id") or "").strip()
+        old_cfg = old_inspect.get("Config") or {}
+        labels = old_cfg.get("Labels") if isinstance(old_cfg.get("Labels"), dict) else {}
+
+        if is_protected_container_name(container_name) or is_protected_container_name(cleaned_ref):
+            raise SecurityBoundaryError(
+                "PROTECTED_CONTAINER",
+                "系统核心守护容器 miot_central 受保护，禁止单容器重建升级",
+                int(HTTPStatus.FORBIDDEN),
+            )
+        managed_hub = (
+            str(labels.get(MANAGED_CONTAINER_LABEL_KEY) or "").strip().lower() == "true"
+            or str(labels.get("io.xiaomi.pluginhub.managed") or "").strip().lower() == "true"
+        )
+        if managed_hub:
+            raise SecurityBoundaryError(
+                "MANAGED_PLUGIN_CONTAINER",
+                f"容器 {container_name} 由插件托管，请前往对应插件工作台管理或升级",
+                int(HTTPStatus.FORBIDDEN),
+            )
+        if BACKUP_NAME_MARKER in container_name:
+            raise SecurityBoundaryError(
+                "UPGRADE_BACKUP_CONTAINER",
+                f"容器 {container_name} 为升级备份残留容器，请通过顶部「未完成升级恢复」横幅处理",
+                int(HTTPStatus.CONFLICT),
+            )
+        compose_project = str(labels.get("com.docker.compose.project") or "").strip()
+        if compose_project:
+            raise SecurityBoundaryError(
+                "COMPOSE_CONTAINER_UNSUPPORTED",
+                f"容器 {container_name} 属于 Compose 编排栈「{compose_project}」，请在「Compose 编排」页更新",
+                int(HTTPStatus.CONFLICT),
+            )
+        if any(
+            str(tx.get("containerName") or "") == container_name
+            or str(tx.get("originalContainerId") or "") == old_cid
+            for tx in self._load_all_container_upgrade_txs()
+        ):
+            raise SecurityBoundaryError(
+                "UPGRADE_PENDING_RECOVERY",
+                f"容器 {container_name} 存在未完成的升级事务记录，请先在顶部恢复横幅中选择回滚或确认完成",
+                int(HTTPStatus.CONFLICT),
+            )
+
+        resolved_image = (target_image or "").strip() or str(old_cfg.get("Image") or "").strip()
+        if not resolved_image or not IMAGE_REF_RE.fullmatch(resolved_image) or resolved_image.startswith("-"):
+            raise SecurityBoundaryError(
+                "INVALID_IMAGE_REF",
+                "目标镜像名称或标签格式非法",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+        collector = _HostPrivilegeFindingsCollector()
+        findings = collect_container_upgrade_risk_findings(
+            old_inspect,
+            collector=collector,
+            is_high_risk_host_mount_fn=_is_high_risk_host_mount,
+            allowed_caps=ALLOWED_CAPS,
+            dangerous_caps=DANGEROUS_CAPS,
+            host_affecting_bind_modes=HOST_AFFECTING_BIND_MODES,
+            owner_id=self.sandbox.owner_id,
+        )
+        if findings and not confirm_high_risk_upgrade:
+            raise ContainerUpgradeConfirmationRequired(
+                f"容器 {container_name} 当前启用了宿主级高权限能力或敏感宿主机挂载，请核对风险并确认后继续升级",
+                container_id=old_cid[:12] if len(old_cid) > 12 else old_cid,
+                container_name=container_name,
+                target_image=resolved_image,
+                findings=findings,
+            )
+
+        return {
+            "containerName": container_name,
+            "oldCid": old_cid,
+            "oldImage": str(old_cfg.get("Image") or ""),
+            "targetImage": resolved_image,
+            "oldInspect": old_inspect,
+        }
+
+    def upgrade_container(
+        self,
+        *,
+        container_id: str,
+        target_image: str = "",
+        confirm_high_risk_upgrade: bool = False,
+        force_recreate: bool = False,
+        _operation_id: str | None = None,
+        _semaphore_held: bool = False,
+        _prepared: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        prep = (
+            _prepared
+            if _prepared is not None
+            else self._prepare_container_upgrade(
+                container_id=container_id,
+                target_image=target_image,
+                confirm_high_risk_upgrade=confirm_high_risk_upgrade,
+            )
+        )
+        container_name = prep["containerName"]
+        old_cid = prep["oldCid"]
+        old_image = prep["oldImage"]
+        resolved_image = prep["targetImage"]
+
+        if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
+
+        op_id = _operation_id
+        owns_op = False
+        engine = self._get_engine_client()
+        tx_id = f"dk-upg-{secrets.token_hex(6)}"
+        tx_record: dict[str, Any] | None = None
+
+        def _rollback_tx(tx: dict[str, Any]) -> None:
+            new_cid = str(tx.get("newContainerId") or "").strip()
+            if new_cid:
+                try:
+                    engine.stop_container(new_cid, timeout_sec=5)
+                except (DockerEngineApiError, SecurityBoundaryError):
+                    pass
+                try:
+                    engine.remove_container(new_cid, force=True)
+                except DockerEngineApiError as exc:
+                    if exc.status != int(HTTPStatus.NOT_FOUND):
+                        raise
+            if tx.get("renamedOld"):
+                engine.rename_container(old_cid, container_name)
+            if tx.get("wasRunning") and (tx.get("stoppedOld") or tx.get("renamedOld")):
+                cur_old = self._try_inspect_container(engine, old_cid)
+                if cur_old is None or not ((cur_old.get("State") or {}).get("Running")):
+                    engine.start_container(old_cid)
+
+        try:
+            if op_id is None:
+                op_id, _ = self._create_operation(kind="container_upgrade", target=container_name)
+                owns_op = True
+            try:
+                norm_ref = self._pull_docker_image_with_progress(resolved_image, op_id)
+
+                self._update_operation_progress(
+                    op_id,
+                    stage="比对新旧镜像摘要",
+                    progress_mode="indeterminate",
+                    detail=f"正在核对 {resolved_image} 镜像摘要",
+                )
+                try:
+                    new_img_inspect = engine.inspect_image(resolved_image)
+                except DockerEngineApiError as exc:
+                    raise classify_engine_api_error(exc, "IMAGE_INSPECT_FAILED") from exc
+                new_image_id = str(new_img_inspect.get("Id") or "").strip()
+
+                try:
+                    old_inspect = engine.inspect_container(old_cid)
+                except DockerEngineApiError as exc:
+                    raise classify_engine_api_error(exc, "CONTAINER_INSPECT_FAILED") from exc
+                old_image_id = str(old_inspect.get("Image") or "").strip()
+
+                if new_image_id and old_image_id and new_image_id == old_image_id and not force_recreate:
+                    summary = f"容器 {container_name} 已运行目标最新镜像，无需重建。"
+                    self._update_operation_progress(
+                        op_id,
+                        stage="镜像已是最新",
+                        progress_mode="determinate",
+                        percent=100.0,
+                        detail=summary,
+                    )
+                    res = {
+                        "ok": True,
+                        "containerName": container_name,
+                        "oldContainerId": old_cid,
+                        "newContainerId": old_cid,
+                        "oldImage": old_image,
+                        "targetImage": resolved_image,
+                        "pulledImage": norm_ref,
+                        "oldImageId": old_image_id,
+                        "newImageId": new_image_id,
+                        "upToDate": True,
+                        "recreated": False,
+                        "oldImageRetained": True,
+                        "healthVerificationMode": "up_to_date",
+                        "healthVerificationSummary": summary,
+                        "containers": self.list_containers(),
+                        "operationId": op_id,
+                        "operationStatus": "succeeded",
+                    }
+                    if owns_op:
+                        self._finish_operation_success(op_id, res)
+                    return res
+
+                old_img_inspect: dict[str, Any] | None = None
+                if old_image_id:
+                    try:
+                        old_img_inspect = engine.inspect_image(old_image_id)
+                    except (DockerEngineApiError, SecurityBoundaryError):
+                        old_img_inspect = None
+
+                create_body, extra_networks = build_recreate_spec(old_inspect, old_img_inspect, resolved_image)
+                was_running = bool((old_inspect.get("State") or {}).get("Running"))
+                backup_name = f"{container_name}{BACKUP_NAME_MARKER}{(old_cid[:6] or tx_id[-6:])}"
+                tx_record = {
+                    "transactionId": tx_id,
+                    "operationId": op_id,
+                    "containerName": container_name,
+                    "backupContainerName": backup_name,
+                    "originalContainerId": old_cid,
+                    "newContainerId": "",
+                    "originalImage": old_image,
+                    "targetImage": resolved_image,
+                    "oldImageId": old_image_id,
+                    "newImageId": new_image_id,
+                    "wasRunning": was_running,
+                    "stoppedOld": False,
+                    "renamedOld": False,
+                    "stage": "prepared",
+                    "lastError": "",
+                }
+                self._save_container_upgrade_tx(tx_record)
+
+                try:
+                    if was_running:
+                        self._update_operation_progress(
+                            op_id,
+                            stage="停止旧容器",
+                            progress_mode="determinate",
+                            percent=35.0,
+                            detail=f"正在停止 {container_name} 以保留卷数据一致性",
+                        )
+                        engine.stop_container(old_cid, timeout_sec=15)
+                        tx_record["stoppedOld"] = True
+                        tx_record["stage"] = "old_stopped"
+                        self._save_container_upgrade_tx(tx_record)
+
+                    self._update_operation_progress(
+                        op_id,
+                        stage="备份重命名旧容器",
+                        progress_mode="determinate",
+                        percent=45.0,
+                        detail=f"将旧容器重命名为 {backup_name}",
+                    )
+                    engine.rename_container(old_cid, backup_name)
+                    tx_record["renamedOld"] = True
+                    tx_record["stage"] = "old_renamed"
+                    self._save_container_upgrade_tx(tx_record)
+
+                    self._update_operation_progress(
+                        op_id,
+                        stage="按原配置重建新容器",
+                        progress_mode="determinate",
+                        percent=55.0,
+                        detail=f"基于 {resolved_image} 创建新容器 {container_name}",
+                    )
+                    new_cid = engine.create_container(container_name, create_body)
+                    tx_record["newContainerId"] = new_cid
+                    tx_record["stage"] = "new_created"
+                    self._save_container_upgrade_tx(tx_record)
+
+                    for net_name, ep_cfg in extra_networks:
+                        engine.connect_network(net_name, new_cid, ep_cfg)
+
+                    if was_running:
+                        self._update_operation_progress(
+                            op_id,
+                            stage="启动新容器",
+                            progress_mode="determinate",
+                            percent=62.0,
+                            detail=f"正在启动新容器 {container_name}",
+                        )
+                        engine.start_container(new_cid)
+                        tx_record["stage"] = "new_started"
+                        self._save_container_upgrade_tx(tx_record)
+
+                        new_inspect = engine.inspect_container(new_cid)
+                        has_hc, wait_budget = compute_healthcheck_timeout_sec(new_inspect)
+                        if not has_hc:
+                            wait_budget = self._no_healthcheck_stability_sec
+                        tx_record["stage"] = "verifying"
+                        self._save_container_upgrade_tx(tx_record)
+
+                        wait_start = self.monotonic_clock()
+                        while True:
+                            cur_inspect = engine.inspect_container(new_cid)
+                            cur_state = cur_inspect.get("State") or {}
+                            is_running = bool(cur_state.get("Running"))
+                            is_restarting = bool(cur_state.get("Restarting"))
+                            is_dead = bool(cur_state.get("Dead"))
+                            is_oom = bool(cur_state.get("OOMKilled"))
+                            restart_count = int(cur_inspect.get("RestartCount") or cur_state.get("RestartCount") or 0)
+                            exit_code = int(cur_state.get("ExitCode") or 0)
+                            if is_dead or is_oom or not is_running or is_restarting or restart_count > 0:
+                                detail = (
+                                    "新容器触发 OOM 内存溢出被终止"
+                                    if is_oom
+                                    else f"新容器异常退出或重启（status={cur_state.get('Status')}, exitCode={exit_code}, restartCount={restart_count}）"
+                                )
+                                raise SecurityBoundaryError(
+                                    "NEW_CONTAINER_UNHEALTHY",
+                                    detail,
+                                    int(HTTPStatus.BAD_GATEWAY),
+                                )
+                            elapsed = max(0.0, self.monotonic_clock() - wait_start)
+                            if has_hc:
+                                health_obj = cur_state.get("Health")
+                                health_status = str((health_obj or {}).get("Status") or "").strip().lower()
+                                if health_status == "healthy":
+                                    break
+                                if health_status == "unhealthy":
+                                    raise SecurityBoundaryError(
+                                        "NEW_CONTAINER_UNHEALTHY",
+                                        "新容器 HEALTHCHECK 状态报告为 unhealthy",
+                                        int(HTTPStatus.BAD_GATEWAY),
+                                    )
+                                if elapsed >= wait_budget:
+                                    raise SecurityBoundaryError(
+                                        "NEW_CONTAINER_HEALTH_TIMEOUT",
+                                        f"等待新容器 HEALTHCHECK 健康就绪超时（{int(wait_budget)} 秒内仍为 {health_status or 'starting'}）",
+                                        int(HTTPStatus.GATEWAY_TIMEOUT),
+                                    )
+                                remaining = max(0, math.ceil(wait_budget - elapsed))
+                                pct = 65.0 + min(30.0, (elapsed / max(1.0, wait_budget)) * 30.0)
+                                self._update_operation_progress(
+                                    op_id,
+                                    stage="等待 HEALTHCHECK 健康就绪",
+                                    progress_mode="determinate",
+                                    percent=pct,
+                                    detail=f"当前健康状态：{health_status or 'starting'}（剩余上限 {remaining} 秒）",
+                                )
+                            else:
+                                if elapsed >= wait_budget:
+                                    break
+                                remaining = max(0, math.ceil(wait_budget - elapsed))
+                                pct = 65.0 + min(30.0, (elapsed / max(1.0, wait_budget)) * 30.0)
+                                self._update_operation_progress(
+                                    op_id,
+                                    stage="核验进程稳定运行",
+                                    progress_mode="determinate",
+                                    percent=pct,
+                                    detail=f"该镜像未定义 HEALTHCHECK，正在观测 15 秒运行稳定性（剩余 {remaining} 秒）",
+                                )
+                            sleep_slice = min(self._upgrade_poll_interval_sec, max(0.001, wait_budget - elapsed))
+                            self._sleep_fn(sleep_slice)
+
+                        if has_hc:
+                            health_mode = "healthcheck"
+                            health_summary = (
+                                f"容器 {container_name} 已通过 HEALTHCHECK 健康检查，旧备份容器已清理（旧镜像已保留）。"
+                            )
+                        else:
+                            health_mode = "running_stability_15s"
+                            health_summary = (
+                                f"容器 {container_name} 升级完成：该镜像未定义 HEALTHCHECK，"
+                                "已按 15 秒稳定运行核验通过（非应用层健康检查），旧备份容器已清理（旧镜像已保留）。"
+                            )
+                    else:
+                        health_mode = "stopped_recreated"
+                        health_summary = (
+                            f"容器 {container_name} 升级前处于停止状态，已按新镜像原地重建并保持停止，"
+                            "旧备份容器已清理（旧镜像已保留）。"
+                        )
+                except Exception as mut_exc:
+                    mutated = bool(
+                        tx_record
+                        and (tx_record.get("stoppedOld") or tx_record.get("renamedOld") or tx_record.get("newContainerId"))
+                    )
+                    if not mutated:
+                        if tx_record is not None:
+                            self._delete_container_upgrade_tx(tx_id)
+                        if isinstance(mut_exc, DockerEngineApiError):
+                            raise classify_engine_api_error(mut_exc, "CONTAINER_UPGRADE_FAILED") from mut_exc
+                        raise
+                    reason_text = (
+                        mut_exc.message
+                        if isinstance(mut_exc, (SecurityBoundaryError, DockerEngineApiError))
+                        else str(mut_exc) or type(mut_exc).__name__
+                    )
+                    self._update_operation_progress(
+                        op_id,
+                        stage="核验失败，正在自动回滚",
+                        progress_mode="indeterminate",
+                        detail=f"正在回滚容器 {container_name}：{reason_text}",
+                    )
+                    tx_record["stage"] = "rolling_back"
+                    tx_record["lastError"] = reason_text
+                    self._save_container_upgrade_tx(tx_record)
+                    try:
+                        _rollback_tx(tx_record)
+                    except Exception as rb_exc:
+                        rb_text = (
+                            rb_exc.message
+                            if isinstance(rb_exc, (SecurityBoundaryError, DockerEngineApiError))
+                            else str(rb_exc) or type(rb_exc).__name__
+                        )
+                        tx_record["stage"] = "rollback_failed"
+                        tx_record["lastError"] = f"升级失败：{reason_text}；自动回滚失败：{rb_text}"
+                        self._save_container_upgrade_tx(tx_record)
+                        _dk_log(
+                            logging.ERROR,
+                            "container_upgrade_rollback_failed",
+                            container=container_name,
+                            error=rb_text,
+                            persist=True,
+                        )
+                        raise SecurityBoundaryError(
+                            "CONTAINER_UPGRADE_ROLLBACK_FAILED",
+                            f"容器 {container_name} 升级失败（{reason_text}），且自动回滚未完全成功（{rb_text}）。请使用顶部「未完成升级恢复」横幅手动处理。",
+                            int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                        ) from rb_exc
+
+                    self._delete_container_upgrade_tx(tx_id)
+                    _dk_log(
+                        logging.WARNING,
+                        "container_upgrade_rolled_back",
+                        container=container_name,
+                        reason=reason_text,
+                        persist=True,
+                    )
+                    raise SecurityBoundaryError(
+                        "CONTAINER_UPGRADE_ROLLED_BACK",
+                        f"容器 {container_name} 升级失败（{reason_text}），已自动回滚并恢复原容器与旧镜像（{UPGRADE_VOLUME_NON_ROLLBACK_WARNING}）",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    ) from mut_exc
+
+                self._update_operation_progress(
+                    op_id,
+                    stage="清理旧备份容器",
+                    progress_mode="determinate",
+                    percent=97.0,
+                    detail=f"正在移除备份容器 {backup_name}（保留旧镜像）",
+                )
+                try:
+                    engine.remove_container(old_cid, force=True)
+                except DockerEngineApiError as exc:
+                    if exc.status != int(HTTPStatus.NOT_FOUND):
+                        raise classify_engine_api_error(exc, "BACKUP_CLEANUP_FAILED") from exc
+                self._delete_container_upgrade_tx(tx_id)
+
+                self._update_operation_progress(
+                    op_id,
+                    stage="升级完成",
+                    progress_mode="determinate",
+                    percent=100.0,
+                    detail=health_summary,
+                )
+                res = {
+                    "ok": True,
+                    "containerName": container_name,
+                    "oldContainerId": old_cid,
+                    "newContainerId": new_cid,
+                    "oldImage": old_image,
+                    "targetImage": resolved_image,
+                    "pulledImage": norm_ref,
+                    "oldImageId": old_image_id,
+                    "newImageId": new_image_id,
+                    "upToDate": False,
+                    "recreated": True,
+                    "oldImageRetained": True,
+                    "healthVerificationMode": health_mode,
+                    "healthVerificationSummary": health_summary,
+                    "containers": self.list_containers(),
+                    "operationId": op_id,
+                    "operationStatus": "succeeded",
+                }
+                if owns_op:
+                    self._finish_operation_success(op_id, res)
+                _dk_log(
+                    logging.INFO,
+                    "container_upgrade_ok",
+                    container=container_name,
+                    target_image=resolved_image,
+                    verification=health_mode,
+                    persist=True,
+                )
+                return res
+            except Exception as exc:
+                _dk_log(
+                    logging.ERROR,
+                    "container_upgrade_failed",
+                    container=container_name,
+                    target_image=resolved_image,
+                    error_code=getattr(exc, "code", None),
+                    exc_type=type(exc).__name__,
+                )
+                if owns_op and op_id is not None:
+                    self._finish_operation_error(op_id, exc)
+                raise
+        finally:
+            if not _semaphore_held:
+                self._pull_semaphore.release()
+
+    def start_container_upgrade_operation(
+        self,
+        *,
+        container_id: str,
+        target_image: str = "",
+        confirm_high_risk_upgrade: bool = False,
+        force_recreate: bool = False,
+        wait_timeout_sec: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        prep = self._prepare_container_upgrade(
+            container_id=container_id,
+            target_image=target_image,
+            confirm_high_risk_upgrade=confirm_high_risk_upgrade,
+        )
+        container_name = prep["containerName"]
+        if not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
+        return self._run_tracked_operation(
+            kind="container_upgrade",
+            target=container_name,
+            wait_timeout_sec=wait_timeout_sec,
+            release_slot=self._pull_semaphore.release,
+            runner_fn=lambda op_id: self.upgrade_container(
+                container_id=container_name,
+                target_image=prep["targetImage"],
+                confirm_high_risk_upgrade=confirm_high_risk_upgrade,
+                force_recreate=force_recreate,
+                _operation_id=op_id,
+                _semaphore_held=True,
+                _prepared=prep,
+            ),
+        )
+
+    def recover_container_upgrade(
+        self,
+        *,
+        transaction_id: str,
+        action: str,
+    ) -> dict[str, Any]:
+        cleaned_action = (action or "").strip().lower()
+        if cleaned_action not in ("rollback", "finalize"):
+            raise SecurityBoundaryError(
+                "INVALID_RECOVERY_ACTION",
+                "恢复动作仅支持 rollback 或 finalize",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        tx_path = self._container_upgrade_tx_path(transaction_id)
+        tx = read_private_json(tx_path, default=None) if tx_path.is_file() and not tx_path.is_symlink() else None
+        if not isinstance(tx, dict):
+            raise SecurityBoundaryError(
+                "UPGRADE_TRANSACTION_NOT_FOUND",
+                "未找到对应的待恢复升级事务记录",
+                int(HTTPStatus.NOT_FOUND),
+            )
+        op_id = str(tx.get("operationId") or "").strip()
+        if op_id:
+            with self._ops_lock:
+                op = self._operations.get(op_id)
+                if op is not None and op.get("status") in ACTIVE_OP_STATUSES:
+                    raise SecurityBoundaryError(
+                        "UPGRADE_OPERATION_ACTIVE",
+                        "该升级任务当前仍在运行中，请等待其结束后再执行恢复",
+                        int(HTTPStatus.CONFLICT),
+                    )
+
+        engine = self._get_engine_client()
+        tx_id = str(tx.get("transactionId") or transaction_id)
+        container_name = str(tx.get("containerName") or "").strip()
+        orig_id = str(tx.get("originalContainerId") or "").strip()
+        backup_name = str(tx.get("backupContainerName") or "").strip()
+        new_id = str(tx.get("newContainerId") or "").strip()
+        was_running = bool(tx.get("wasRunning"))
+
+        backup_info = self._try_inspect_container(engine, orig_id)
+        if backup_info is None and backup_name:
+            backup_info = self._try_inspect_container(engine, backup_name)
+        new_info = self._try_inspect_container(engine, new_id) if new_id else None
+        if new_info is None and container_name:
+            cand = self._try_inspect_container(engine, container_name)
+            if cand is not None and str(cand.get("Id") or "").strip() != orig_id:
+                new_info = cand
+
+        if cleaned_action == "rollback":
+            if backup_info is None:
+                raise SecurityBoundaryError(
+                    "BACKUP_CONTAINER_MISSING",
+                    "未检测到原备份容器，无法自动回滚；若新容器正常，请选择「确认保留新容器并清理备份」",
+                    int(HTTPStatus.CONFLICT),
+                )
+            for rem_target in {str((new_info or {}).get("Id") or "").strip(), new_id}:
+                if rem_target and rem_target != str(backup_info.get("Id") or "").strip():
+                    try:
+                        engine.stop_container(rem_target, timeout_sec=5)
+                    except (DockerEngineApiError, SecurityBoundaryError):
+                        pass
+                    try:
+                        engine.remove_container(rem_target, force=True)
+                    except DockerEngineApiError as exc:
+                        if exc.status != int(HTTPStatus.NOT_FOUND):
+                            raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
+            backup_cid = str(backup_info.get("Id") or orig_id or backup_name)
+            cur_backup_name = str(backup_info.get("Name") or "").strip().lstrip("/")
+            if cur_backup_name != container_name and container_name:
+                try:
+                    engine.rename_container(backup_cid, container_name)
+                except DockerEngineApiError as exc:
+                    raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
+            if was_running and not bool((backup_info.get("State") or {}).get("Running")):
+                try:
+                    engine.start_container(backup_cid)
+                except DockerEngineApiError as exc:
+                    raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
+            self._delete_container_upgrade_tx(tx_id)
+            _dk_log(logging.INFO, "container_upgrade_recovered_rollback", container=container_name, persist=True)
+        else:
+            if new_info is None:
+                raise SecurityBoundaryError(
+                    "NEW_CONTAINER_MISSING",
+                    "未检测到重建后的新容器，请选择「回滚到旧容器」以恢复原服务",
+                    int(HTTPStatus.CONFLICT),
+                )
+            if backup_info is not None:
+                backup_cid = str(backup_info.get("Id") or orig_id or backup_name)
+                try:
+                    engine.remove_container(backup_cid, force=True)
+                except DockerEngineApiError as exc:
+                    if exc.status != int(HTTPStatus.NOT_FOUND):
+                        raise classify_engine_api_error(exc, "RECOVER_FINALIZE_FAILED") from exc
+            self._delete_container_upgrade_tx(tx_id)
+            _dk_log(logging.INFO, "container_upgrade_recovered_finalize", container=container_name, persist=True)
+
+        return {
+            "ok": True,
+            "transactionId": tx_id,
+            "action": cleaned_action,
+            "containerName": container_name,
+            "pendingContainerUpgrades": self.list_pending_container_upgrades(),
+            "containers": self.list_containers(),
+        }
 
 
 class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):
@@ -5907,6 +6747,52 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             res = self.dk_server.backend.update_restart_policy(
                 container_id=self._req_str(body, "id", default=""),
                 policy=self._req_str(body, "restartPolicy", default=""),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if sub_path == "/api/containers/upgrade":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=4096,
+                allowed_keys={"id", "targetImage", "confirmHighRiskUpgrade", "forceRecreate", "waitTimeoutSec"},
+            )
+            wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
+            confirm_hr = self._opt_bool(body, "confirmHighRiskUpgrade", default=False)
+            force_rec = self._opt_bool(body, "forceRecreate", default=False)
+            try:
+                status_code, res = self.dk_server.backend.start_container_upgrade_operation(
+                    container_id=self._req_str(body, "id", default=""),
+                    target_image=self._req_str(body, "targetImage", default=""),
+                    confirm_high_risk_upgrade=confirm_hr,
+                    force_recreate=force_rec,
+                    wait_timeout_sec=wait_sec,
+                )
+            except ContainerUpgradeConfirmationRequired as exc:
+                self._send_json(exc.status, exc.to_payload())
+                return
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
+            self._send_json(status_code, res)
+            return
+
+        if sub_path == "/api/containers/upgrade/recover":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"transactionId", "action"})
+            res = self.dk_server.backend.recover_container_upgrade(
+                transaction_id=self._req_str(body, "transactionId", default=""),
+                action=self._req_str(body, "action", default=""),
             )
             self._send_json(HTTPStatus.OK, res)
             return
