@@ -49,6 +49,7 @@
 ## 3. 编排提交一致性与生命周期
 
 - **定义文件提交 vs 外部 Docker 资源**：同一栈部署串行加锁互斥，更新现有栈先暂存候选，确认引擎部署成功后才原子切换正式 `compose.yaml`（重启不丢未确认现场）。不过一旦中途出错，引擎可能已拉起部分容器或建了网络，项目只如实保存状态交由机主复核，不假称已具备整套跨容器事务回滚能力。
+- **独立单容器原地升级与备份清理**：`POST /api/containers/upgrade` 仅面向独立业务容器（硬拦截 `miot_central`、`com.xiaomi-nas-plugin-hub.managed=true` / `io.xiaomi.pluginhub.managed=true` 托管容器与带 `com.docker.compose.project` 标签的编排容器）。对已具备高权限挂载或能力的存量容器沿用原配置时须经前端风险与数据非回滚确认（`confirmHighRiskUpgrade: true`），不强制重新申请 `root SSH`；所有备份移除与失败回滚销毁容器固定使用 `v=0` 保留挂载卷与旧镜像，并在服务意外中断后交由机主显式选择回滚或保留。
 - **插件生命周期与资产归属**：默认卸载保留 `/data/backup/plugins/dockerctl/state/`、`/data/backup/plugins/dockerctl/compose/` 与 `/data/plugin/dockerctl/bin/`；`--clean-config` 仅清 `state/`；只有机主明确启用第二档 `--clean-all` 才会连同 `compose/` 与受管二进制一并清理；**所有情况绝不删除用户的业务容器、镜像、卷、网络或 `/nas/pool0` 数据**。
 
 ## 4. 受管 Compose 二进制信任与宿主机网络红线

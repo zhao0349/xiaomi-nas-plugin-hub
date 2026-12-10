@@ -234,6 +234,7 @@ export class DockerMock implements DemoEndpointHandler {
       networks: this.networks,
       composeStacks: this.composeStacks,
       unconfirmedComposeDeployments: [],
+      pendingContainerUpgrades: [],
       composeEngine: this.composeEngine,
       hostPrivilege: this.hostPrivilege,
       operations: [],
@@ -279,6 +280,53 @@ export class DockerMock implements DemoEndpointHandler {
         target.cpuPercent = start ? 2.8 : 0;
       }
       return jsonResponse({ ok: true, containers: this.containers });
+    }
+    if (p === '/api/containers/upgrade' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; targetImage?: string; forceRecreate?: boolean }>();
+      const target = this.containers.find((c) => c.id === body.id || c.name === body.id);
+      if (!target) {
+        return errorResponse('未找到目标容器', 404, { errorCode: 'CONTAINER_NOT_FOUND' });
+      }
+      if (target.protectedSystem || isProtectedDockerContainer(target.name)) {
+        return errorResponse('系统核心守护容器 miot_central 受保护，禁止单容器重建升级', 403, {
+          errorCode: 'PROTECTED_CONTAINER',
+        });
+      }
+      if (target.managedByHub) {
+        return errorResponse('插件托管容器请前往对应插件工作台管理或升级', 403, {
+          errorCode: 'MANAGED_PLUGIN_CONTAINER',
+        });
+      }
+      if (target.composeProject) {
+        return errorResponse(`属于 Compose 编排栈「${target.composeProject}」，请在「Compose 编排」页更新`, 409, {
+          errorCode: 'COMPOSE_CONTAINER_UNSUPPORTED',
+        });
+      }
+      const nextImage = String(body.targetImage ?? target.image).trim() || target.image;
+      target.image = nextImage;
+      const running = target.state === 'running' || target.state === 'restarting';
+      target.statusText = running ? '运行中 · 刚刚升级' : '已停止 · 刚刚重建';
+      const summary = running
+        ? `容器 ${target.name} 已按 ${nextImage} 重建并通过健康稳定性核验（旧镜像已保留）。`
+        : `容器 ${target.name} 升级前处于停止状态，已按新镜像原地重建并保持停止（旧镜像已保留）。`;
+      return jsonResponse({
+        ok: true,
+        accepted: false,
+        containerName: target.name,
+        targetImage: nextImage,
+        recreated: true,
+        oldImageRetained: true,
+        healthVerificationMode: running ? 'running_stability_15s' : 'stopped_recreated',
+        healthVerificationSummary: summary,
+        containers: this.containers,
+      });
+    }
+    if (p === '/api/containers/upgrade/recover' && req.method === 'POST') {
+      return jsonResponse({
+        ok: true,
+        pendingContainerUpgrades: [],
+        containers: this.containers,
+      });
     }
     if (p === '/api/images/pull' && req.method === 'POST') {
       const body = req.bodyJson<{ image?: string }>();

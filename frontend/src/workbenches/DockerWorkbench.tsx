@@ -48,8 +48,11 @@ import {
   normalizeDockerHostPrivilegePayload,
   normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
+  normalizeDockerPendingContainerUpgrades,
   normalizeDockerVolumesPayload,
+  parseContainerUpgradeConfirmPayload,
   parseHostPrivilegeConfirmPayload,
+  resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
   sortDockerImages,
   validateDockerNetworkCreateInput,
@@ -57,9 +60,11 @@ import {
   type DockerComposeDigestTrustSource,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
+  type DockerContainerUpgradeConfirmPayload,
   type DockerHostPrivilegeChallenge,
   type DockerHostPrivilegeConfirmPayload,
   type DockerHostPrivilegeStatus,
+  type DockerPendingContainerUpgradeItem,
   type DockerUnconfirmedComposeDeploymentItem,
 } from '../lib/pluginWorkbenches';
 
@@ -124,6 +129,7 @@ export interface DockerLiveSnapshotSeed {
   networks?: DockerNetworkItem[];
   composeStacks?: DockerComposeStackItem[];
   unconfirmedComposeDeployments?: DockerUnconfirmedComposeDeploymentItem[];
+  pendingContainerUpgrades?: DockerPendingContainerUpgradeItem[];
   composeEngine?: DockerComposeEngineStatus | null;
   hostPrivilege?: DockerHostPrivilegeStatus | null;
 }
@@ -173,6 +179,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [unconfirmedComposeDeployments, setUnconfirmedComposeDeployments] = useState<
     DockerUnconfirmedComposeDeploymentItem[]
   >(() => initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
+  const [pendingContainerUpgrades, setPendingContainerUpgrades] = useState<
+    DockerPendingContainerUpgradeItem[]
+  >(() => initialLiveSnapshot?.pendingContainerUpgrades ?? []);
+  const [upgradeTarget, setUpgradeTarget] = useState<DockerContainerItem | null>(null);
+  const [upgradeImageInput, setUpgradeImageInput] = useState('');
+  const [upgradeForceRecreate, setUpgradeForceRecreate] = useState(false);
+  const [upgradeModalError, setUpgradeModalError] = useState<string | null>(null);
+  const [upgradeHighRiskConfirm, setUpgradeHighRiskConfirm] =
+    useState<DockerContainerUpgradeConfirmPayload | null>(null);
+  const [upgradeHighRiskChecked, setUpgradeHighRiskChecked] = useState(false);
   const [composeEngine, setComposeEngine] = useState<DockerComposeEngineStatus | null>(
     () => initialLiveSnapshot?.composeEngine ?? null,
   );
@@ -239,6 +255,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setHostPrivConfirm(null);
   };
 
+  const handleCloseUpgradeModal = () => {
+    if (mutationBusy) {
+      return;
+    }
+    setUpgradeTarget(null);
+    setUpgradeModalError(null);
+    setUpgradeHighRiskConfirm(null);
+    setUpgradeHighRiskChecked(false);
+  };
+
   useEffect(() => {
     setContainers(initialLiveSnapshot ? initialLiveSnapshot.containers : []);
     setImages(initialLiveSnapshot?.images ?? []);
@@ -257,6 +283,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setRemoveTopologyError(null);
     setComposeStacks(initialLiveSnapshot?.composeStacks ?? []);
     setUnconfirmedComposeDeployments(initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
+    setPendingContainerUpgrades(initialLiveSnapshot?.pendingContainerUpgrades ?? []);
+    setUpgradeTarget(null);
+    setUpgradeImageInput('');
+    setUpgradeForceRecreate(false);
+    setUpgradeModalError(null);
+    setUpgradeHighRiskConfirm(null);
+    setUpgradeHighRiskChecked(false);
     setComposeEngine(initialLiveSnapshot?.composeEngine ?? null);
     setHostPrivilege(initialLiveSnapshot?.hostPrivilege ?? null);
     setHostPrivPanelOpen(false);
@@ -352,6 +385,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         setComposeStacks(normalized.composeStacks);
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
+        setPendingContainerUpgrades(normalized.pendingContainerUpgrades);
         setComposeEngine(normalized.composeEngine);
         setHostPrivilege(normalized.hostPrivilege);
         if (Array.isArray(res.data.operations)) {
@@ -523,6 +557,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           refreshNeeded = true;
           if (operation.kind === 'pull_image') {
             setStatusNotice(`已完成镜像拉取：${operation.target}`);
+          } else if (operation.kind === 'container_upgrade') {
+            const rawRes =
+              res.data && typeof res.data.result === 'object' && res.data.result !== null
+                ? (res.data.result as Record<string, unknown>)
+                : null;
+            const summary =
+              rawRes && typeof rawRes.healthVerificationSummary === 'string' && rawRes.healthVerificationSummary.trim()
+                ? rawRes.healthVerificationSummary.trim()
+                : operation.detail || `容器 ${operation.target} 升级完成`;
+            setStatusNotice(summary);
           } else if (operation.kind === 'compose_up') {
             setStatusNotice(`已验证并部署 Compose 编排栈：${operation.target}`);
           } else if (operation.kind === 'compose_engine_install') {
@@ -592,12 +636,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   }, [fetchLiveOverview, hasTrackedOperations]);
 
   const activePullOrComposeOp = useMemo(
-    () => findConflictingOperation(operations, { kinds: ['pull_image', 'compose_up'] }),
+    () => findConflictingOperation(operations, { kinds: ['pull_image', 'compose_up', 'container_upgrade'] }),
     [operations],
   );
   const activeComposeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['compose_engine_install'] }),
     [operations],
+  );
+  const visibleContainerUpgradeOps = useMemo(
+    () =>
+      selectVisibleOperations(operations, {
+        dismissedIds: dismissedOpIds,
+        sessionOpIds: sessionOpIdsRef.current,
+        kinds: ['container_upgrade'],
+      }),
+    [dismissedOpIds, operations],
   );
   const visiblePullOps = useMemo(
     () =>
@@ -634,6 +687,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         if (op.operationStatus === 'interrupted' && dismissedOpIds.includes(op.operationId)) {
           return false;
+        }
+        if (op.kind === 'container_upgrade') {
+          return activeTab !== 'containers';
         }
         if (op.kind === 'pull_image') {
           return activeTab !== 'images';
@@ -1174,6 +1230,137 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(`已${actionVerb}容器「${container.name}」`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleOpenUpgradeModal = (container: DockerContainerItem) => {
+    const eligibility = resolveDockerContainerUpgradeEligibility(container);
+    if (!eligibility.supported) {
+      setStatusNotice(eligibility.reason);
+      return;
+    }
+    setUpgradeTarget(container);
+    setUpgradeImageInput(container.image);
+    setUpgradeForceRecreate(false);
+    setUpgradeModalError(null);
+    setUpgradeHighRiskConfirm(null);
+    setUpgradeHighRiskChecked(false);
+  };
+
+  const handleSubmitContainerUpgrade = async () => {
+    if (!upgradeTarget) {
+      return;
+    }
+    const targetImg = upgradeImageInput.trim();
+    if (!targetImg) {
+      setUpgradeModalError('请输入目标镜像名称与标签');
+      return;
+    }
+    if (upgradeHighRiskConfirm && !upgradeHighRiskChecked) {
+      setUpgradeModalError('请先勾选高权限风险确认复选框后再继续');
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setUpgradeModalError(formatBackendUnavailableMessage(`升级容器「${upgradeTarget.name}」`));
+      return;
+    }
+    setMutationBusy(true);
+    setUpgradeModalError(null);
+    try {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+          healthVerificationSummary?: string;
+        }
+      >(ctx, '/api/containers/upgrade', {
+        id: upgradeTarget.id,
+        targetImage: targetImg,
+        confirmHighRiskUpgrade: Boolean(upgradeHighRiskConfirm && upgradeHighRiskChecked),
+        forceRecreate: upgradeForceRecreate,
+        waitTimeoutSec: 0.4,
+      });
+      if (!res.ok || !res.data) {
+        const conflictOp = extractActiveOperationFromPayload(res.data);
+        if (conflictOp) {
+          recordIncomingOperation(conflictOp);
+        }
+        const highRiskPayload = parseContainerUpgradeConfirmPayload(res.data);
+        if (highRiskPayload) {
+          setUpgradeHighRiskConfirm(highRiskPayload);
+          setUpgradeHighRiskChecked(false);
+          setUpgradeModalError(null);
+          return;
+        }
+        setUpgradeModalError(res.error || '容器升级启动失败');
+        return;
+      }
+      if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
+        const acceptedOp = extractActiveOperationFromPayload(res.data);
+        if (acceptedOp) {
+          recordIncomingOperation(acceptedOp);
+        }
+        const targetName = upgradeTarget.name;
+        setUpgradeTarget(null);
+        setUpgradeHighRiskConfirm(null);
+        setUpgradeHighRiskChecked(false);
+        setStatusNotice(`已转入后台执行容器「${targetName}」镜像升级，正在实时跟踪进度与健康核验`);
+        return;
+      }
+      const targetName = upgradeTarget.name;
+      const summary =
+        typeof res.data.healthVerificationSummary === 'string' && res.data.healthVerificationSummary.trim()
+          ? res.data.healthVerificationSummary.trim()
+          : `容器「${targetName}」升级完成`;
+      setUpgradeTarget(null);
+      setUpgradeHighRiskConfirm(null);
+      setUpgradeHighRiskChecked(false);
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(summary);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleRecoverPendingUpgrade = async (
+    tx: DockerPendingContainerUpgradeItem,
+    action: 'rollback' | 'finalize',
+  ) => {
+    const label = action === 'rollback' ? '回滚到旧容器' : '确认保留新容器并清理备份';
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`${label}（${tx.containerName}）`));
+      return;
+    }
+    setMutationBusy(true);
+    try {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        pendingContainerUpgrades?: unknown[];
+      }>(ctx, '/api/containers/upgrade/recover', {
+        transactionId: tx.transactionId,
+        action,
+      });
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || `${label}失败`);
+        return;
+      }
+      if (Array.isArray(res.data.pendingContainerUpgrades)) {
+        setPendingContainerUpgrades(
+          normalizeDockerPendingContainerUpgrades(res.data.pendingContainerUpgrades),
+        );
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(
+        action === 'rollback'
+          ? `已将容器「${tx.containerName}」恢复为升级前备份容器并清理中断记录（旧镜像与卷数据均保留）`
+          : `已确认保留容器「${tx.containerName}」新版本并清理旧备份容器（旧镜像仍保留）`,
+      );
     } finally {
       setMutationBusy(false);
     }
@@ -1942,6 +2129,57 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         </div>
       ) : null}
 
+      {pendingContainerUpgrades.length > 0 ? (
+        <div
+          className="hg-modal-danger-box hg-workbench-stack"
+          style={{ gap: 10 }}
+          role="status"
+          data-testid="docker-pending-upgrades-banner"
+        >
+          <div>
+            <strong>检测到未完成的容器升级事务（服务中断遗留，未擅自自动回滚）：</strong>
+          </div>
+          {pendingContainerUpgrades.map((tx) => (
+            <div key={tx.transactionId} className="hg-wb-toolbar" style={{ gap: 8 }}>
+              <div className="hg-tabular-nums" style={{ flex: '1 1 260px', fontSize: 12.5 }}>
+                <div>
+                  <strong>{tx.containerName}</strong>（阶段：{tx.stage}）
+                </div>
+                <div>
+                  镜像变更：{tx.originalImage || '--'} → {tx.targetImage || '--'}
+                </div>
+                <div>
+                  备份旧容器 {tx.backupContainerName || '--'}：
+                  {tx.backupExists ? '存在' : '缺失'} · 新容器：
+                  {tx.newContainerExists ? (tx.newContainerRunning ? '运行中' : '已创建未运行') : '不存在'}
+                </div>
+                {tx.lastError ? <div>上次记录：{tx.lastError}</div> : null}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-danger"
+                  disabled={mutationBusy || !tx.canRollback}
+                  onClick={() => void handleRecoverPendingUpgrade(tx, 'rollback')}
+                  data-testid={`docker-recover-rollback-${tx.transactionId}`}
+                >
+                  <span>回滚到旧容器</span>
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={mutationBusy || !tx.canFinalize}
+                  onClick={() => void handleRecoverPendingUpgrade(tx, 'finalize')}
+                  data-testid={`docker-recover-finalize-${tx.transactionId}`}
+                >
+                  <span>确认保留新容器并清理备份</span>
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       {unconfirmedComposeDeployments.length > 0 ? (
         <div
           className="hg-modal-info-box"
@@ -2050,6 +2288,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {/* Tab 1: Containers */}
         {activeTab === 'containers' ? (
           <div className="hg-dm-docker-list" data-testid="docker-containers-list">
+            {visibleContainerUpgradeOps.length > 0 ? (
+              <div className="hg-workbench-stack" data-testid="docker-upgrade-operation-list">
+                {visibleContainerUpgradeOps.map((op) => (
+                  <OperationProgressCard
+                    key={op.operationId}
+                    operation={op}
+                    onDismiss={handleDismissOperation}
+                    testId={`docker-upgrade-op-${op.target}`}
+                  />
+                ))}
+              </div>
+            ) : null}
             {containers.length === 0 ? (() => {
               const emptyPresentation = resolveDockerContainersEmptyState(liveSnapshotLoaded);
               return (
@@ -2062,6 +2312,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               const isProtected =
                 Boolean(container.protectedSystem) ||
                 isProtectedDockerContainer(container.name);
+              const upgradeEligibility = resolveDockerContainerUpgradeEligibility(container);
               const isChecked = selectedIds.includes(container.id);
               return (
                 <div
@@ -2103,6 +2354,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             系统核心
                           </span>
                         ) : null}
+                        {container.managedByHub ? (
+                          <span
+                            className="hg-dm-status-pill hg-pill-system"
+                            title="由 Plugin Hub 托管的容器"
+                            data-testid={`docker-managed-badge-${container.name}`}
+                          >
+                            插件托管
+                          </span>
+                        ) : null}
+                        {container.composeProject ? (
+                          <span
+                            className="hg-dm-status-pill hg-pill-neutral"
+                            title={`属于 Compose 编排栈 ${container.composeProject}`}
+                            data-testid={`docker-compose-badge-${container.name}`}
+                          >
+                            Compose · {container.composeProject}
+                          </span>
+                        ) : null}
                       </div>
                       <div className="hg-dm-docker-meta hg-tabular-nums">
                         <span>镜像：{container.image}</span>
@@ -2113,7 +2382,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       </div>
                     </div>
 
-                    <div className="hg-card-btn-pair">
+                    <div className="hg-card-btn-pair" style={{ flexWrap: 'wrap' }}>
                       <button
                         id={`docker-logs-btn-${container.name}`}
                         type="button"
@@ -2144,6 +2413,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             ? '停止'
                             : '启动'}
                         </span>
+                      </button>
+                      <button
+                        id={`docker-upgrade-btn-${container.name}`}
+                        type="button"
+                        className="hg-btn"
+                        disabled={!upgradeEligibility.supported || mutationBusy || Boolean(activePullOrComposeOp)}
+                        title={
+                          upgradeEligibility.reason ||
+                          '拉取目标镜像并按原配置安全重建升级容器（自动核验健康并保留回滚能力）'
+                        }
+                        onClick={() => handleOpenUpgradeModal(container)}
+                        data-testid={`docker-upgrade-btn-${container.name}`}
+                      >
+                        <HyperGlassIcon name="upgrade-arrow" size={15} />
+                        <span>升级</span>
                       </button>
                     </div>
                   </div>
@@ -3486,6 +3770,155 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </div>
           );
         })() : null}
+      </HyperGlassModal>
+
+      {/* 3-Zone Standalone Container Safe Upgrade Modal */}
+      <HyperGlassModal
+        isOpen={upgradeTarget !== null}
+        modalId="docker-container-upgrade-modal"
+        title={upgradeTarget ? `安全升级容器 · ${upgradeTarget.name}` : '安全升级容器'}
+        subtitle="拉取目标镜像并沿用现有容器配置原地重建；启动失败时自动回滚至原备份容器，并保留旧镜像"
+        triggerElementId={upgradeTarget ? `docker-upgrade-btn-${upgradeTarget.name}` : undefined}
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-container-upgrade-modal"
+        dialogTestId="docker-container-upgrade-dialog"
+        closeAriaLabel="关闭容器升级弹窗"
+        onClose={handleCloseUpgradeModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={mutationBusy}
+              onClick={onRequestClose}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className={`hg-btn ${upgradeHighRiskConfirm ? 'hg-btn-danger' : 'hg-btn-primary'}`}
+              disabled={
+                mutationBusy ||
+                !upgradeImageInput.trim() ||
+                Boolean(upgradeHighRiskConfirm && !upgradeHighRiskChecked)
+              }
+              onClick={() => void handleSubmitContainerUpgrade()}
+              data-testid="docker-upgrade-submit-btn"
+            >
+              {mutationBusy
+                ? '正在提交升级…'
+                : upgradeHighRiskConfirm
+                  ? '已知悉风险，立即升级'
+                  : '开始安全升级'}
+            </button>
+          </>
+        )}
+      >
+        {upgradeTarget ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            <div className="hg-modal-info-box hg-tabular-nums" style={{ lineHeight: 1.6 }}>
+              <div>
+                <strong>目标容器：</strong>
+                <span>{upgradeTarget.name}</span>
+              </div>
+              <div>
+                <strong>当前镜像：</strong>
+                <span>{upgradeTarget.image}</span>
+              </div>
+              <div style={{ marginTop: 6 }}>
+                <strong>回滚与数据边界提示：</strong>
+                <span>
+                  {upgradeHighRiskConfirm?.volumeWarning ||
+                    '升级失败自动回滚仅恢复原容器与旧镜像（旧镜像默认保留在本地），不会撤销新容器运行期间对挂载卷（Volume / Bind Mount）或数据库写入的数据变更。'}
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <label className="hg-field-label" htmlFor="docker-upgrade-target-image-input">
+                目标镜像与标签
+              </label>
+              <input
+                id="docker-upgrade-target-image-input"
+                type="text"
+                className="hg-input hg-tabular-nums"
+                placeholder="输入镜像名称与标签（默认沿用当前标签检查最新摘要）"
+                value={upgradeImageInput}
+                disabled={mutationBusy}
+                onChange={(e) => {
+                  setUpgradeImageInput(e.target.value);
+                  if (upgradeModalError) {
+                    setUpgradeModalError(null);
+                  }
+                }}
+                data-testid="docker-upgrade-target-image-input"
+              />
+              <div className="hg-field-hint">
+                可保留原标签以拉取同名最新构建，或手动修改为指定新版本标签。若摘要未变化且未勾选强制重建，将跳过停机重建。
+              </div>
+            </div>
+
+            <HyperGlassCheckbox
+              id="docker-upgrade-force-recreate-checkbox"
+              checked={upgradeForceRecreate}
+              disabled={mutationBusy}
+              onChange={setUpgradeForceRecreate}
+              label="即使镜像摘要未变化也强制按原配置重建容器"
+              testId="docker-upgrade-force-recreate-checkbox"
+            />
+
+            {upgradeHighRiskConfirm ? (
+              <div className="hg-workbench-stack" style={{ gap: 10 }}>
+                <div
+                  className="hg-modal-danger-box"
+                  role="alert"
+                  data-testid="docker-upgrade-high-risk-warning"
+                >
+                  <div>
+                    <strong>检测到已有高权限容器配置：</strong>
+                    {upgradeHighRiskConfirm.message}
+                  </div>
+                  <div style={{ marginTop: 4 }}>{upgradeHighRiskConfirm.warning}</div>
+                </div>
+                {upgradeHighRiskConfirm.findings.map((finding) => (
+                  <div key={finding.category} className="hg-modal-info-box">
+                    <strong>{finding.title}</strong>
+                    {finding.summary ? (
+                      <div style={{ marginTop: 4, fontSize: 12.5 }}>{finding.summary}</div>
+                    ) : null}
+                    {finding.items.length > 0 ? (
+                      <ul style={{ margin: '6px 0 0 18px', padding: 0, fontSize: 12.5 }}>
+                        {finding.items.map((item) => (
+                          <li key={item} style={{ wordBreak: 'break-all' }}>
+                            {item}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                ))}
+                <HyperGlassCheckbox
+                  id="docker-upgrade-high-risk-checkbox"
+                  checked={upgradeHighRiskChecked}
+                  disabled={mutationBusy}
+                  onChange={setUpgradeHighRiskChecked}
+                  label="我已核对以上高权限能力与挂载卷非回滚说明，确认沿用原配置执行容器升级"
+                  testId="docker-upgrade-high-risk-checkbox"
+                />
+              </div>
+            ) : null}
+
+            {upgradeModalError ? (
+              <div
+                className="hg-modal-danger-box"
+                role="alert"
+                data-testid="docker-upgrade-modal-error"
+              >
+                {upgradeModalError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </HyperGlassModal>
     </div>
   );

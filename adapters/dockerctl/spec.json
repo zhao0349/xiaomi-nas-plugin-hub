@@ -16,9 +16,11 @@
   },
   "vendorModules": [
     "hub/log_utils.py",
+    "hub/download_labels.py",
     "hub/security.py",
     "hub/root_approval.py",
     "hub/operations.py",
+    "hub/services/docker_container_upgrade.py",
     "hub/services/dockerctl_service.py"
   ],
   "ui": "ui",

@@ -664,12 +664,11 @@ class NativeEntryTest(unittest.TestCase):
             self.assertEqual(st_413, 413)
             conn.assert_not_called()
 
-            for uri, timeout_s in (
-                ("/plugin/10001/pluginhub/apps/dockerctl/api/compose/up", 75),
-                ("/plugin/10001/pluginhub/apps/dockerctl/api/operations?id=dk-op-1", 60),
+            for uri, method, body, timeout_s in (
+                ("/plugin/10001/pluginhub/apps/dockerctl/api/compose/up", "POST", b"x" * (96 * 1024), 75),
+                ("/plugin/10001/pluginhub/apps/dockerctl/api/containers/upgrade", "POST", b'{"id":"portainer"}', 75),
+                ("/plugin/10001/pluginhub/apps/dockerctl/api/operations?id=dk-op-1", "GET", b"", 60),
             ):
-                method = "POST" if "compose" in uri else "GET"
-                body = b"x" * (96 * 1024) if method == "POST" else b""
                 st, _, _ = page_request(
                     {"USER": "u10001", "REQUEST_URI": uri, "REQUEST_METHOD": method, **({"CONTENT_LENGTH": str(len(body))} if body else {})},
                     io.BytesIO(body),

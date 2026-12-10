@@ -942,7 +942,12 @@ def page_request(
         upstream_timeout = 1815
     elif app_id is None and subpath in ('/api/install', '/api/uninstall', '/api/plugin/clean-data'):
         upstream_timeout = 85
-    elif app_id == 'dockerctl' and subpath in ('/api/images/pull', '/api/compose/up'):
+    elif app_id == 'dockerctl' and subpath in (
+        '/api/images/pull',
+        '/api/compose/up',
+        '/api/containers/upgrade',
+        '/api/containers/upgrade/recover',
+    ):
         upstream_timeout = 75
     else:
         upstream_timeout = 60

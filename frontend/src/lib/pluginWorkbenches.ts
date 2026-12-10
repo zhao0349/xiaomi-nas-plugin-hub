@@ -509,6 +509,39 @@ export interface DockerContainerItem {
   memoryText: string;
   restartPolicy: DockerRestartPolicy;
   protectedSystem?: boolean;
+  composeProject?: string;
+  managedByHub?: boolean;
+  upgradeSupported?: boolean;
+  upgradeDisabledReason?: string;
+}
+
+export interface DockerPendingContainerUpgradeItem {
+  transactionId: string;
+  containerName: string;
+  originalImage: string;
+  targetImage: string;
+  backupContainerName: string;
+  originalContainerId: string;
+  newContainerId: string;
+  wasRunning: boolean;
+  stage: string;
+  updatedAtMs: number;
+  backupExists: boolean;
+  newContainerExists: boolean;
+  newContainerRunning: boolean;
+  canRollback: boolean;
+  canFinalize: boolean;
+  lastError: string;
+}
+
+export interface DockerContainerUpgradeConfirmPayload {
+  containerId: string;
+  containerName: string;
+  targetImage: string;
+  message: string;
+  warning: string;
+  volumeWarning: string;
+  findings: DockerHostPrivilegeFinding[];
 }
 
 export interface DockerImageItem {
@@ -671,6 +704,7 @@ export interface DockerOverviewSnapshot {
   networks: DockerNetworkItem[];
   composeStacks: DockerComposeStackItem[];
   unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[];
+  pendingContainerUpgrades: DockerPendingContainerUpgradeItem[];
   composeEngine: DockerComposeEngineStatus | null;
   hostPrivilege: DockerHostPrivilegeStatus | null;
 }
@@ -862,6 +896,21 @@ export function canSubmitHostPrivilegeRevoke(params: {
   );
 }
 
+function normalizeDockerFindingsList(rawFindings: unknown): DockerHostPrivilegeFinding[] {
+  if (!Array.isArray(rawFindings)) {
+    return [];
+  }
+  return rawFindings
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      category: String(item.category ?? 'host_privilege'),
+      title: String(item.title ?? '宿主级高权限能力'),
+      summary: String(item.summary ?? ''),
+      items: Array.isArray(item.items) ? item.items.map((x) => String(x)) : [],
+      highRisk: Boolean(item.highRisk),
+    }));
+}
+
 export function parseHostPrivilegeConfirmPayload(
   raw: unknown,
   fallbackActionKind: 'compose_up' | 'compose_engine_install',
@@ -877,17 +926,7 @@ export function parseHostPrivilegeConfirmPayload(
     obj.actionKind === 'compose_engine_install' || obj.actionKind === 'compose_up'
       ? obj.actionKind
       : fallbackActionKind;
-  const findings: DockerHostPrivilegeFinding[] = Array.isArray(obj.findings)
-    ? obj.findings
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((item) => ({
-          category: String(item.category ?? 'host_privilege'),
-          title: String(item.title ?? '宿主级高权限能力'),
-          summary: String(item.summary ?? ''),
-          items: Array.isArray(item.items) ? item.items.map((x) => String(x)) : [],
-          highRisk: Boolean(item.highRisk),
-        }))
-    : [];
+  const findings = normalizeDockerFindingsList(obj.findings);
   const trustSource = normalizeDigestTrustSource(obj.digestTrustSource);
   return {
     actionKind,
@@ -907,6 +946,111 @@ export function parseHostPrivilegeConfirmPayload(
     actualSha256: typeof obj.actualSha256 === 'string' ? obj.actualSha256 : undefined,
     digestTrustSource: trustSource ?? undefined,
   };
+}
+
+export function parseContainerUpgradeConfirmPayload(
+  raw: unknown,
+): DockerContainerUpgradeConfirmPayload | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.errorCode !== 'UPGRADE_HIGH_RISK_CONFIRM_REQUIRED') {
+    return null;
+  }
+  return {
+    containerId: typeof obj.containerId === 'string' ? obj.containerId : '',
+    containerName: typeof obj.containerName === 'string' ? obj.containerName : '',
+    targetImage: typeof obj.targetImage === 'string' ? obj.targetImage : '',
+    message:
+      typeof obj.error === 'string' && obj.error.trim()
+        ? obj.error
+        : '检测到该容器启用了宿主级高权限能力，请核对风险并确认后继续升级。',
+    warning:
+      typeof obj.warning === 'string' && obj.warning.trim()
+        ? obj.warning
+        : '原地升级将沿用现有容器配置，不会修改已授予的高权限能力或敏感宿主机挂载。',
+    volumeWarning:
+      typeof obj.volumeWarning === 'string' && obj.volumeWarning.trim()
+        ? obj.volumeWarning
+        : '回滚仅恢复原容器与旧镜像，不会回滚新容器在启动期间对挂载卷写入的数据变更。',
+    findings: normalizeDockerFindingsList(obj.findings),
+  };
+}
+
+export function normalizeDockerPendingContainerUpgrades(
+  raw: unknown,
+): DockerPendingContainerUpgradeItem[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: DockerPendingContainerUpgradeItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const row = item as Record<string, unknown>;
+    const transactionId = String(row.transactionId ?? '').trim();
+    const containerName = String(row.containerName ?? '').trim();
+    if (!transactionId || !containerName) {
+      continue;
+    }
+    const updatedAtMs = Number(row.updatedAtMs ?? 0);
+    out.push({
+      transactionId,
+      containerName,
+      originalImage: String(row.originalImage ?? ''),
+      targetImage: String(row.targetImage ?? ''),
+      backupContainerName: String(row.backupContainerName ?? ''),
+      originalContainerId: String(row.originalContainerId ?? ''),
+      newContainerId: String(row.newContainerId ?? ''),
+      wasRunning: Boolean(row.wasRunning),
+      stage: String(row.stage ?? 'unknown'),
+      updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
+      backupExists: Boolean(row.backupExists),
+      newContainerExists: Boolean(row.newContainerExists),
+      newContainerRunning: Boolean(row.newContainerRunning),
+      canRollback: Boolean(row.canRollback),
+      canFinalize: Boolean(row.canFinalize),
+      lastError: String(row.lastError ?? ''),
+    });
+  }
+  return out;
+}
+
+export function resolveDockerContainerUpgradeEligibility(
+  container: Pick<
+    DockerContainerItem,
+    'name' | 'protectedSystem' | 'composeProject' | 'managedByHub' | 'upgradeSupported' | 'upgradeDisabledReason'
+  >,
+): { supported: boolean; reason: string } {
+  if (container.protectedSystem || isProtectedDockerContainer(container.name)) {
+    return {
+      supported: false,
+      reason: container.upgradeDisabledReason || '小米 NAS 系统核心容器 miot_central 禁止单容器重建升级',
+    };
+  }
+  if (container.managedByHub) {
+    return {
+      supported: false,
+      reason: container.upgradeDisabledReason || '插件托管容器请在对应插件工作台管理或升级',
+    };
+  }
+  if (container.composeProject) {
+    return {
+      supported: false,
+      reason:
+        container.upgradeDisabledReason ||
+        `属于 Compose 编排栈「${container.composeProject}」，请在「Compose 编排」页更新`,
+    };
+  }
+  if (container.upgradeSupported === false || container.name.includes('-upgrade-bak-')) {
+    return {
+      supported: false,
+      reason: container.upgradeDisabledReason || '当前容器不支持直接重建升级',
+    };
+  }
+  return { supported: true, reason: '' };
 }
 
 export function normalizeDockerComposeEnginePayload(
@@ -987,6 +1131,18 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
         ? rawPolicy
         : 'no';
     const rawCpu = Number(raw.cpuPercent ?? raw.cpu_percent ?? 0);
+    const protectedSystem = Boolean(raw.protectedSystem) || isProtectedDockerContainer(name);
+    const composeProject = typeof raw.composeProject === 'string' ? raw.composeProject.trim() : '';
+    const managedByHub = Boolean(raw.managedByHub);
+    const eligibility = resolveDockerContainerUpgradeEligibility({
+      name,
+      protectedSystem,
+      composeProject,
+      managedByHub,
+      upgradeSupported: raw.upgradeSupported === undefined ? undefined : Boolean(raw.upgradeSupported),
+      upgradeDisabledReason:
+        typeof raw.upgradeDisabledReason === 'string' ? raw.upgradeDisabledReason : undefined,
+    });
     return {
       id: String(raw.id ?? `c-${idx}`),
       name,
@@ -997,7 +1153,11 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
       cpuPercent: Number.isFinite(rawCpu) ? rawCpu : 0,
       memoryText: String(raw.memoryText ?? raw.memory ?? '0 B'),
       restartPolicy,
-      protectedSystem: Boolean(raw.protectedSystem) || isProtectedDockerContainer(name),
+      protectedSystem,
+      composeProject,
+      managedByHub,
+      upgradeSupported: eligibility.supported,
+      upgradeDisabledReason: eligibility.reason,
     };
   });
   const images: DockerImageItem[] = Array.isArray(obj.images)
@@ -1051,6 +1211,9 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
     : [];
   const volumes = normalizeDockerVolumesPayload(obj.volumes);
   const networks = normalizeDockerNetworksPayload(obj.networks);
+  const pendingContainerUpgrades = normalizeDockerPendingContainerUpgrades(
+    obj.pendingContainerUpgrades,
+  );
   const composeEngine = normalizeDockerComposeEnginePayload(obj.composeEngine);
   const hostPrivilege = normalizeDockerHostPrivilegePayload(obj.hostPrivilege);
   return {
@@ -1060,6 +1223,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
     networks,
     composeStacks,
     unconfirmedComposeDeployments,
+    pendingContainerUpgrades,
     composeEngine,
     hostPrivilege,
   };

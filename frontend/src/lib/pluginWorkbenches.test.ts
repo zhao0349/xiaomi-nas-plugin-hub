@@ -68,10 +68,12 @@ import {
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
+  parseContainerUpgradeConfirmPayload,
   parseHostPrivilegeConfirmPayload,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   pushTransientModalLayer,
   removeTransientModalLayer,
+  resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
   resolveDockerctlOverviewRequestTarget,
   resolveDownloadTaskCardModel,
@@ -1090,4 +1092,73 @@ test('normalizeDownloadEngineStatusPayload parses idleIoHardening with legacy fa
   assert.equal(legacy.managedEngine.idleIoHardening.profileVersion, 'v1');
   assert.equal(legacy.managedEngine.idleIoHardening.applied, false);
   assert.equal(legacy.managedEngine.idleIoHardening.needsRedeploy, false);
+});
+
+test('Docker container upgrade eligibility, pending recovery overview normalization, and SSR', () => {
+  const overview = normalizeDockerOverviewPayload({
+    containers: [
+      { id: 'c1', name: 'miot_central', image: 'mi:1', state: 'running', restartPolicy: 'always', protectedSystem: true },
+      { id: 'c2', name: 'xiaomi-hub-qbittorrent', image: 'qb:5', state: 'running', restartPolicy: 'unless-stopped', managedByHub: true },
+      { id: 'c3', name: 'immich-web', image: 'immich:1', state: 'running', restartPolicy: 'unless-stopped', composeProject: 'media' },
+      { id: 'c4', name: 'portainer', image: 'portainer/portainer-ce:lts', state: 'running', restartPolicy: 'always' },
+    ],
+    pendingContainerUpgrades: [
+      {
+        transactionId: 'dk-upg-aabbcc112233',
+        containerName: 'portainer',
+        originalImage: 'portainer/portainer-ce:lts',
+        targetImage: 'portainer/portainer-ce:2.21.5',
+        backupContainerName: 'portainer-upgrade-bak-eeeeee',
+        originalContainerId: 'e'.repeat(64),
+        newContainerId: 'f'.repeat(64),
+        wasRunning: true,
+        stage: 'verifying',
+        updatedAtMs: 1762600000000,
+        backupExists: true,
+        newContainerExists: true,
+        newContainerRunning: true,
+        canRollback: true,
+        canFinalize: true,
+        lastError: '',
+      },
+    ],
+  });
+  assert.ok(overview !== null);
+  assert.equal(overview.containers[0].upgradeSupported, false);
+  assert.equal(overview.containers[1].managedByHub, true);
+  assert.equal(overview.containers[1].upgradeSupported, false);
+  assert.equal(overview.containers[2].composeProject, 'media');
+  assert.equal(overview.containers[2].upgradeSupported, false);
+  assert.equal(overview.containers[3].upgradeSupported, true);
+  assert.equal(overview.pendingContainerUpgrades.length, 1);
+  assert.equal(overview.pendingContainerUpgrades[0].canRollback, true);
+
+  assert.equal(
+    resolveDockerContainerUpgradeEligibility({ name: 'portainer-upgrade-bak-123456' }).supported,
+    false,
+  );
+  const confirm = parseContainerUpgradeConfirmPayload({
+    errorCode: 'UPGRADE_HIGH_RISK_CONFIRM_REQUIRED',
+    containerId: 'eeee',
+    containerName: 'portainer',
+    targetImage: 'portainer/portainer-ce:2.21.5',
+    findings: [{ category: 'host_bind_mounts', title: '宿主机路径挂载', summary: 'socket', items: ['/var/run/docker.sock'], highRisk: true }],
+  });
+  assert.ok(confirm !== null);
+  assert.equal(confirm.findings[0].items[0], '/var/run/docker.sock');
+
+  const html = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      initialLiveSnapshot: {
+        containers: overview.containers,
+        pendingContainerUpgrades: overview.pendingContainerUpgrades,
+      },
+    }),
+  );
+  assert.ok(html.includes('data-testid="docker-pending-upgrades-banner"'));
+  assert.ok(html.includes('data-testid="docker-recover-rollback-dk-upg-aabbcc112233"'));
+  assert.ok(html.includes('data-testid="docker-recover-finalize-dk-upg-aabbcc112233"'));
+  assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));
+  assert.ok(html.includes('data-testid="docker-managed-badge-xiaomi-hub-qbittorrent"'));
+  assert.ok(html.includes('data-testid="docker-compose-badge-immich-web"'));
 });
