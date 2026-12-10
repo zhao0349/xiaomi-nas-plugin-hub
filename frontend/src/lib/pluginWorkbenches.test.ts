@@ -64,6 +64,7 @@ import {
   normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
   normalizeDockerVolumesPayload,
+  normalizeDownloadEngineStatusPayload,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
@@ -1051,4 +1052,42 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
         !html.includes('<span class="hg-brand-logo"'),
     );
   }
+});
+
+test('normalizeDownloadEngineStatusPayload parses idleIoHardening with legacy fallback', () => {
+  const full = normalizeDownloadEngineStatusPayload(
+    {
+      providerId: 'qbittorrent',
+      dockerReady: true,
+      managedEngine: {
+        exists: true,
+        running: true,
+        idleIoHardening: {
+          profileVersion: 'v1',
+          applied: true,
+          needsRedeploy: false,
+          configSynced: true,
+          containerHardened: true,
+          summary: '已启用闲置降唤醒',
+        },
+      },
+    },
+    'qbittorrent',
+  );
+  assert.ok(full !== null);
+  assert.equal(full.managedEngine.idleIoHardening.applied, true);
+  assert.equal(full.managedEngine.idleIoHardening.needsRedeploy, false);
+  assert.equal(full.managedEngine.idleIoHardening.summary, '已启用闲置降唤醒');
+
+  const legacy = normalizeDownloadEngineStatusPayload(
+    {
+      providerId: 'motrix',
+      managedEngine: { exists: true, running: false },
+    },
+    'motrix',
+  );
+  assert.ok(legacy !== null);
+  assert.equal(legacy.managedEngine.idleIoHardening.profileVersion, 'v1');
+  assert.equal(legacy.managedEngine.idleIoHardening.applied, false);
+  assert.equal(legacy.managedEngine.idleIoHardening.needsRedeploy, false);
 });

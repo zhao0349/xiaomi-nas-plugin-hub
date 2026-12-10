@@ -676,7 +676,12 @@ class DownloadBackendTest(unittest.TestCase):
                     if sub == "run":
                         cname = argv[argv.index("--name") + 1]
                         labels = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1] for i, t in enumerate(argv) if t == "--label" and "=" in argv[i + 1]}
-                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": labels}}
+                        tmpfs_map = {
+                            argv[i + 1].split(":", 1)[0]: (argv[i + 1].split(":", 1)[1] if ":" in argv[i + 1] else "")
+                            for i, t in enumerate(argv)
+                            if t == "--tmpfs" and i + 1 < len(argv)
+                        }
+                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": labels}, "HostConfig": {"Tmpfs": tmpfs_map}}
                         return 0, "cid\n", ""
                     if sub in ("stop", "start"):
                         containers[argv[2]]["State"] = {"Running": sub == "start", "Status": "running" if sub == "start" else "exited"}
@@ -711,10 +716,13 @@ class DownloadBackendTest(unittest.TestCase):
                         self.assertTrue(mx.deploy_managed_engine()["ok"])
                         owner.assert_called_once_with(data_dir)
                     mx_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
-                    for flag in ("--read-only", "127.0.0.1:8080:8080", "no-new-privileges:true", "ALL", f"{MANAGED_CONTAINER_LABEL_KEY}=true", f"{MANAGED_PROVIDER_LABEL_KEY}=motrix", f"{mx_cfg.as_posix()}:/data", "10002:10001"):
+                    for flag in ("--read-only", "127.0.0.1:8080:8080", "no-new-privileges:true", "ALL", f"{MANAGED_CONTAINER_LABEL_KEY}=true", f"{MANAGED_PROVIDER_LABEL_KEY}=motrix", f"{dl_mod.MANAGED_IDLE_IO_LABEL_KEY}=v1", f"{mx_cfg.as_posix()}:/data", "10002:10001"):
                         self.assertIn(flag, mx_run)
                     self.assertFalse(any("/bak" in tok for tok in mx_run))
                     self.assertEqual(session.read_bytes(), b"saved task")
+                    mx_settings = json.loads((mx_cfg / "settings.json").read_text(encoding="utf-8"))
+                    self.assertEqual(mx_settings["engine"]["sessionSaveInterval"], dl_mod.MOTRIX_IDLE_SESSION_SAVE_INTERVAL_SEC)
+                    self.assertTrue(mx.get_managed_engine_status()["managedEngine"]["idleIoHardening"]["applied"])
                     if hasattr(os, "geteuid") and os.geteuid() == 0:
                         for entry in (mx_cfg, session_dir, session):
                             self.assertEqual((entry.stat().st_uid, entry.stat().st_gid), (10002, 10001))
@@ -724,11 +732,16 @@ class DownloadBackendTest(unittest.TestCase):
                     with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10002, 10001)):
                         self.assertTrue(qb.deploy_managed_engine(mirror_prefix="docker.m.daocloud.io")["ok"])
                     qb_run = [c for c in cmd_log if c[:2] == ["/data/docker/docker", "run"]][0]
-                    for flag in ("--cap-drop", "CHOWN", "SETUID", "127.0.0.1:18088:18088", f"{data_dir.resolve().as_posix()}:/nas-data", "PUID=10002", "PGID=10001", "UMASK=007"):
+                    for flag in ("--cap-drop", "CHOWN", "SETUID", "127.0.0.1:18088:18088", f"{data_dir.resolve().as_posix()}:/nas-data", f"{dl_mod.QB_IDLE_SAVE_PATH}:ro,noexec,nosuid,size=1m", f"{dl_mod.MANAGED_IDLE_IO_LABEL_KEY}=v1", "PUID=10002", "PGID=10001", "UMASK=007"):
                         self.assertIn(flag, qb_run)
+                    self.assertNotIn("--read-only", qb_run)
 
                     creds_doc = json.loads((qb_state / "qbittorrent-webui-credentials.json").read_text(encoding="utf-8"))
                     qb_ini = (qb_cfg / "qBittorrent" / "qBittorrent.conf").read_text(encoding="utf-8")
+                    self.assertIn(f"Session\\DefaultSavePath={dl_mod.QB_IDLE_SAVE_PATH}", qb_ini)
+                    self.assertIn("Session\\SaveStatisticsInterval=0", qb_ini)
+                    self.assertIn(f"Downloads\\SavePath={dl_mod.QB_IDLE_SAVE_PATH}", qb_ini)
+                    self.assertTrue(qb.get_managed_engine_status()["managedEngine"]["idleIoHardening"]["applied"])
                     pb_line = [ln for ln in qb_ini.splitlines() if ln.startswith("WebUI\\Password_PBKDF2=")][0].split("=", 1)[1].strip().strip('"')
                     salt_b64, dk_b64 = pb_line[len("@ByteArray("):-1].split(":", 1)
                     self.assertEqual(base64.b64encode(hashlib.pbkdf2_hmac("sha512", creds_doc["password"].encode("utf-8"), base64.b64decode(salt_b64), 100000, dklen=64)).decode("ascii"), dk_b64)
@@ -924,6 +937,110 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual((ops[0]["operationStatus"], ops[0]["errorCode"], ops[0]["percent"]), ("interrupted", "INTERRUPTED_BY_RESTART", None))
             finally:
                 qb_rec.close()
+
+    def test_idle_io_hardening_legacy_detection_and_motrix_settings_preservation(self) -> None:
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            daemon_json, ip_fwd, nat_state = root / "daemon.json", root / "ip_forward", root / "nat.json"
+            daemon_json.write_text('{"iptables": false}', encoding="utf-8")
+            ip_fwd.write_text("1\n", encoding="utf-8")
+
+            containers: dict[str, dict[str, Any]] = {
+                "xiaomi-hub-qbittorrent": {
+                    "State": {"Running": True, "Status": "running"},
+                    "Config": {"Image": "lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474", "Labels": {MANAGED_CONTAINER_LABEL_KEY: "true", MANAGED_PROVIDER_LABEL_KEY: "qbittorrent"}},
+                    "HostConfig": {"Tmpfs": {}},
+                },
+                "xiaomi-hub-motrix": {
+                    "State": {"Running": True, "Status": "running"},
+                    "Config": {"Image": "ghcr.io/agalwood/motrix-server:2.0.0-beta.40", "Labels": {MANAGED_CONTAINER_LABEL_KEY: "true", MANAGED_PROVIDER_LABEL_KEY: "motrix"}},
+                    "HostConfig": {"Tmpfs": {"/tmp": "rw,noexec,nosuid,size=64m"}},
+                },
+            }
+            cmd_log: list[list[str]] = []
+
+            def fake_cmd(argv: list[str], _t: float = 10.0) -> tuple[int, str, str]:
+                cmd_log.append(list(argv))
+                if argv[0] == "/data/docker/docker":
+                    sub = argv[1]
+                    if sub == "version":
+                        return 0, "20.10.17\n", ""
+                    if sub == "inspect":
+                        c = containers.get(argv[2])
+                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
+                    if sub == "run":
+                        cname = argv[argv.index("--name") + 1]
+                        labels = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1] for i, t in enumerate(argv) if t == "--label" and "=" in argv[i + 1]}
+                        tmpfs_map = {argv[i + 1].split(":", 1)[0]: argv[i + 1].split(":", 1)[1] for i, t in enumerate(argv) if t == "--tmpfs" and ":" in argv[i + 1]}
+                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": labels}, "HostConfig": {"Tmpfs": tmpfs_map}}
+                        return 0, "cid\n", ""
+                    if sub in ("stop", "start"):
+                        containers[argv[2]]["State"] = {"Running": sub == "start", "Status": "running" if sub == "start" else "exited"}
+                    if sub == "rm":
+                        containers.pop(argv[-1], None)
+                return 0, "", ""
+
+            qb_cfg, mx_cfg = root / "qb-cfg", root / "mx-cfg"
+            (qb_cfg / "qBittorrent").mkdir(parents=True)
+            (qb_cfg / "qBittorrent" / "qBittorrent.conf").write_text(
+                "[BitTorrent]\nSession\\DefaultSavePath=/nas-data/\nSession\\Port=7309\n\n[LegalNotice]\nAccepted=true\n\n[Preferences]\nDownloads\\SavePath=/nas-data/\n",
+                encoding="utf-8",
+            )
+            mx_cfg.mkdir(parents=True)
+            original_mx_settings = {
+                "version": 13,
+                "engine": {"rpcSecret": "keep-secret", "listenPort": 6881, "sessionSaveInterval": 15, "sqlite3Persistence": True},
+                "app": {"defaultSaveDir": "/downloads", "theme": "system"},
+                "bridge": {"instanceId": "inst-keep"},
+            }
+            (mx_cfg / "settings.json").write_text(json.dumps(original_mx_settings), encoding="utf-8")
+
+            qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=qb_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, 2 * 1024**3))
+            mx = DownloadBackend(provider_id="motrix", state_dir=root / "mx-st", pool_mount=pool_mount, owner_id="u10001", driver=StubDownloadDriver(), engine_config_dir=mx_cfg, data_partition_probe_path=root, nat_state_file=nat_state, docker_daemon_json=daemon_json, ip_forward_file=ip_fwd, cmd_runner=fake_cmd, disk_usage_fn=lambda _p: DiskUsage(4 * 1024**3, 0, 2 * 1024**3))
+            try:
+                # Read-only status detects legacy containers without stopping/recreating them
+                cmd_log.clear()
+                qb_idle = qb.get_managed_engine_status()["managedEngine"]["idleIoHardening"]
+                mx_idle = mx.get_managed_engine_status()["managedEngine"]["idleIoHardening"]
+                self.assertEqual((qb_idle["applied"], qb_idle["needsRedeploy"], qb_idle["configSynced"], qb_idle["containerHardened"]), (False, True, False, False))
+                self.assertEqual((mx_idle["applied"], mx_idle["needsRedeploy"], mx_idle["configSynced"], mx_idle["containerHardened"]), (False, True, False, False))
+                self.assertFalse(any(c[1] in ("stop", "rm", "run") for c in cmd_log if c[0] == "/data/docker/docker"))
+
+                with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10002, 10001)):
+                    # Corrupt settings.json aborts safely and restarts running Motrix container
+                    (mx_cfg / "settings.json").write_text("{broken", encoding="utf-8")
+                    cmd_log.clear()
+                    with self.assertRaises(SecurityBoundaryError) as bad_mx:
+                        mx.deploy_managed_engine()
+                    self.assertEqual(bad_mx.exception.code, "CORRUPTED_ENGINE_CONFIG")
+                    self.assertEqual([c[1] for c in cmd_log if c[0] == "/data/docker/docker" and c[1] in ("stop", "rm", "run", "start")], ["stop", "start"])
+                    self.assertTrue(containers["xiaomi-hub-motrix"]["State"]["Running"])
+
+                    # Valid redeploy updates only sessionSaveInterval=3600 and preserves all other Motrix fields
+                    (mx_cfg / "settings.json").write_text(json.dumps(original_mx_settings), encoding="utf-8")
+                    self.assertTrue(mx.deploy_managed_engine()["ok"])
+                    mx_after = json.loads((mx_cfg / "settings.json").read_text(encoding="utf-8"))
+                    self.assertEqual(mx_after["engine"]["sessionSaveInterval"], 3600)
+                    self.assertEqual(mx_after["engine"]["rpcSecret"], "keep-secret")
+                    self.assertEqual(mx_after["engine"]["listenPort"], 6881)
+                    self.assertEqual(mx_after["app"]["defaultSaveDir"], "/downloads")
+                    self.assertEqual(mx_after["bridge"]["instanceId"], "inst-keep")
+                    self.assertTrue(mx.get_managed_engine_status()["managedEngine"]["idleIoHardening"]["applied"])
+
+                    # Redeploy qBittorrent preserves existing Session\Port while applying idle paths & disabling stats interval
+                    self.assertTrue(qb.deploy_managed_engine()["ok"])
+                    qb_after = (qb_cfg / "qBittorrent" / "qBittorrent.conf").read_text(encoding="utf-8")
+                    self.assertIn("Session\\Port=7309", qb_after)
+                    self.assertIn(f"Session\\DefaultSavePath={dl_mod.QB_IDLE_SAVE_PATH}", qb_after)
+                    self.assertIn("Session\\SaveStatisticsInterval=0", qb_after)
+                    self.assertIn(f"Downloads\\SavePath={dl_mod.QB_IDLE_SAVE_PATH}", qb_after)
+                    self.assertTrue(qb.get_managed_engine_status()["managedEngine"]["idleIoHardening"]["applied"])
+            finally:
+                qb.close()
+                mx.close()
 
 
 if __name__ == "__main__":

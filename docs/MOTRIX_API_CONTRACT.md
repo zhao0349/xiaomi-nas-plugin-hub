@@ -24,6 +24,7 @@ Motrix 工作台接收公开 HTTP(S) 文件直链与 BT 磁力链，通过 NAS �
 | 插件服务 | `motrix-web-proxy.service` 运行 `/data/plugin/motrix/current` 的工作台。正式控制请求走 `/run/xiaomi-motrix/http.sock`，`127.0.0.1:18123` 用于探活。 |
 | 下载引擎 | 容器 `xiaomi-hub-motrix`，默认镜像 `ghcr.io/agalwood/motrix-server:2.0.0-beta.40`；`recommendedImages` 也列出该仓库的 `latest`。控制端口映射为 `127.0.0.1:8080:8080`。驱动在后端读取私有 operator token，通过 Motrix Server 的 operator HTTP RPC 工作。 |
 | 资源与目录 | 容器内存限额 384 MiB，PID 限额 192，根文件系统只读，`/tmp` 为 64 MiB tmpfs。容器以机主数据目录 UID/GID 运行。机主数据根映射至 `/downloads`，`/data/plugin/motrix/engine-config` 映射至 `/data`。工作台自己的状态在 `/data/backup/plugins/motrix/state`。 |
+| 闲置减写盘 | 后端部署受管容器时会保留现有密钥与偏好字段，并将 `settings.json` 中的 `engine.sessionSaveInterval` 设为 `3600` 秒（`motrix-server` 配置校验上限为 `10–3600`，任务状态切换及停机时仍立即保存），降低空载期 eMMC 刷盘频率；由于上游 `motrix-server` 启动校验要求 `MOTRIX_DEFAULT_SAVE_DIR` 可写且位于允许根路径内，容器默认下载目录保持 `/downloads`。 |
 
 从引擎面板部署时，`POST /api/engine/deploy` 可返回 202，用 `/api/engine/operations?id=…` 查看终态，再读取 `/api/engine/status`。启动、停止与卸载均检查本插件的容器所有权。卸载引擎会保留下载数据和引擎配置；“删除任务并清理文件”是对所选任务单独操作。NAT 是宿主机的共享设置，两款下载插件均可读取，改变开关需要二次确认。
 

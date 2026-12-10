@@ -948,6 +948,19 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                         ? '出网 NAT：未开启（需授权）'
                         : '出网 NAT：未配置'}
                   </span>
+                  <span className="hg-status-chip" data-testid="download-idle-io-chip">
+                    {isQb
+                      ? engineSnapshot.managedEngine.idleIoHardening.applied
+                        ? '闲置降唤醒：已启用'
+                        : engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
+                          ? '闲置降唤醒：待重新部署生效'
+                          : '闲置降唤醒：默认启用'
+                      : engineSnapshot.managedEngine.idleIoHardening.applied
+                        ? '闲置减写盘：已启用'
+                        : engineSnapshot.managedEngine.idleIoHardening.needsRedeploy
+                          ? '闲置减写盘：待重新部署生效'
+                          : '闲置减写盘：默认启用'}
+                  </span>
                 </div>
               ) : null}
             </div>
@@ -1035,6 +1048,16 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           </div>
+          {engineSnapshot?.managedEngine.idleIoHardening.needsRedeploy &&
+          engineSnapshot.managedEngine.idleIoHardening.summary ? (
+            <p
+              className="hg-field-label"
+              style={{ marginTop: 8, marginBottom: 0, color: 'var(--status-warn-text)' }}
+              data-testid="download-idle-io-hint"
+            >
+              {engineSnapshot.managedEngine.idleIoHardening.summary}
+            </p>
+          ) : null}
           {visibleEngineOps.length > 0 ? (
             <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
               {visibleEngineOps.map((op) => (
