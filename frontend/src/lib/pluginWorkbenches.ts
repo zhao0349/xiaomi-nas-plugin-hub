@@ -2489,6 +2489,15 @@ export function mergeDirectoryOptions(
   return Array.from(new Set([...cleanExisting, ...cleanIncoming, ...cleanPreserved]));
 }
 
+export interface DownloadIdleIoHardeningStatus {
+  profileVersion: string;
+  applied: boolean;
+  needsRedeploy: boolean;
+  configSynced: boolean;
+  containerHardened: boolean;
+  summary: string;
+}
+
 export interface DownloadManagedEngineInfo {
   providerId: 'qbittorrent' | 'motrix';
   containerName: string;
@@ -2510,6 +2519,7 @@ export interface DownloadManagedEngineInfo {
   canStop: boolean;
   canUninstall: boolean;
   metadataPresent: boolean;
+  idleIoHardening: DownloadIdleIoHardeningStatus;
 }
 
 export interface DownloadDiskSpaceStatus {
@@ -2575,6 +2585,10 @@ export function normalizeDownloadEngineStatusPayload(
   const recImages = Array.isArray(eng.recommendedImages)
     ? eng.recommendedImages.map((x) => String(x)).filter(Boolean)
     : [defaultImage];
+  const rawIdle =
+    eng.idleIoHardening && typeof eng.idleIoHardening === 'object'
+      ? (eng.idleIoHardening as Record<string, unknown>)
+      : {};
   return {
     providerId: pid,
     dockerReady: Boolean(obj.dockerReady),
@@ -2602,6 +2616,14 @@ export function normalizeDownloadEngineStatusPayload(
       canStop: Boolean(eng.canStop),
       canUninstall: Boolean(eng.canUninstall),
       metadataPresent: Boolean(eng.metadataPresent),
+      idleIoHardening: {
+        profileVersion: String(rawIdle.profileVersion ?? 'v1'),
+        applied: Boolean(rawIdle.applied),
+        needsRedeploy: Boolean(rawIdle.needsRedeploy),
+        configSynced: Boolean(rawIdle.configSynced),
+        containerHardened: Boolean(rawIdle.containerHardened),
+        summary: String(rawIdle.summary ?? ''),
+      },
     },
     diskSpace: {
       probePath: String(disk.probePath ?? '/data'),

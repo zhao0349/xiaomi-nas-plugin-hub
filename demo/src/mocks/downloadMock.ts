@@ -146,6 +146,16 @@ export class DownloadMock implements DemoEndpointHandler {
         canStop: this.exists && this.running,
         canUninstall: this.exists,
         metadataPresent: true,
+        idleIoHardening: {
+          profileVersion: 'v1',
+          applied: this.exists,
+          needsRedeploy: false,
+          configSynced: this.exists,
+          containerHardened: this.exists,
+          summary: isQb
+            ? '已启用闲置降唤醒（空 tmpfs 默认路径 + 关闭统计周期写盘）'
+            : '已启用闲置减写盘（aria2 会话保存间隔 3600 秒，保留任务切换与停机刷盘）',
+        },
       },
       diskSpace: {
         probePath: '/data',

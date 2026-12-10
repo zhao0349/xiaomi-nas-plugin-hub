@@ -41,7 +41,7 @@
 | POST `/api/engine/uninstall` | `{}` | `removed, preservedDataRoot, preservedConfigDir, engineStatus`。移除受管容器和部署元数据，保留引擎配置、机主下载目录与文件。 |
 | POST `/api/engine/bridge-nat` | `{enabled:boolean, confirmNatMutation:true}`，启用和撤销均需明确确认 | `enabled, docker0Cidr, bridgeNat`。操作的是 NAS 上供 Docker 网桥出网使用的共享规则。 |
 
-`managedEngine` 提供 `providerId, containerName, defaultImage, recommendedImages, loopbackBind, port, memoryLimit, pidsLimit, readOnlyRootFs, configDir, dataMountLogical, exists, running, status, image, ownershipVerified, canStart, canStop, canUninstall, metadataPresent`。不存在时状态为 `not_installed`。同名容器缺少本插件的受管标签时是 `external_conflict`；按钮依据服务返回的 `can*` 字段。引擎占用与下载文件占用分别落在不同位置。部署要求数据池已就绪且能解析机主 UID/GID，默认在 `/data` 检查至少 768 MiB 可用空间。
+`managedEngine` 提供 `providerId, containerName, defaultImage, recommendedImages, loopbackBind, port, memoryLimit, pidsLimit, readOnlyRootFs, configDir, dataMountLogical, exists, running, status, image, ownershipVerified, canStart, canStop, canUninstall, metadataPresent, idleIoHardening`。不存在时状态为 `not_installed`。同名容器缺少本插件的受管标签时是 `external_conflict`；按钮依据服务返回的 `can*` 字段。`idleIoHardening` 只读反映当前受管部署是否已生效闲置降唤醒/减写盘策略（`profileVersion, applied, needsRedeploy, configSynced, containerHardened, summary`）；旧版存量容器不会在后台擅自重建，而是在状态与工作台面板提示按需点击「重新部署受管容器」无损切换。引擎占用与下载文件占用分别落在不同位置。部署要求数据池已就绪且能解析机主 UID/GID，默认在 `/data` 检查至少 768 MiB 可用空间。
 
 `diskSpace` 含 `probePath, totalBytes, freeBytes, freeMiB, minRequiredMiB, sufficient, available`，探测失败时有 `error`。`bridgeNat` 含 `daemonIptablesFalse, ipForwardEnabled, docker0Cidr, masqueradeRuleActive, forwardPolicy, persistedEnabled, natNeeded, stateFilePath`。部署只探测网桥；用户单独确认变更后，后端使用探测到的私有 IPv4 网段维护 MASQUERADE 规则和共享状态文件。
 

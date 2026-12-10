@@ -91,6 +91,11 @@ MAX_RETAINED_ENGINE_OPERATIONS = 32
 DEFAULT_BRIDGE_NAT_STATE_FILE = Path("/data/plugin/xiaomi-docker-bridge-nat.json")
 DEFAULT_DOCKER_DAEMON_JSON = Path("/etc/docker/daemon.json")
 DEFAULT_IP_FORWARD_PROC = Path("/proc/sys/net/ipv4/ip_forward")
+MANAGED_IDLE_IO_LABEL_KEY = "io.xiaomi.pluginhub.idle-io-profile"
+MANAGED_IDLE_IO_PROFILE_VERSION = "v1"
+QB_IDLE_SAVE_PATH = "/var/empty-idle-save"
+QB_IDLE_SAVE_TMPFS_SPEC = f"{QB_IDLE_SAVE_PATH}:ro,noexec,nosuid,size=1m"
+MOTRIX_IDLE_SESSION_SAVE_INTERVAL_SEC = 3600
 _RFC1918_IPV4_NETS = (
     ipaddress.IPv4Network("10.0.0.0/8"),
     ipaddress.IPv4Network("172.16.0.0/12"),
@@ -109,7 +114,7 @@ MANAGED_ENGINE_SPECS: dict[str, dict[str, Any]] = {
         "memoryLimit": "512m",
         "pidsLimit": "256",
         "readOnly": False,
-        "tmpfs": "",
+        "tmpfs": QB_IDLE_SAVE_TMPFS_SPEC,
         "capAdd": ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"),
         "extraEnv": ("WEBUI_PORT=18088", "TZ=Asia/Shanghai"),
         "configMountTarget": "/config",
@@ -557,12 +562,16 @@ def _hash_qbittorrent_pbkdf2(password: str) -> str:
 
 
 def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None) -> str:
-    """Idempotently ensure LegalNotice and WebUI preferences inside `qBittorrent.conf`."""
+    """Idempotently ensure LegalNotice, WebUI, and idle-IO defaults inside `qBittorrent.conf`."""
     lines = existing_text.splitlines() if existing_text else []
     required_by_section: dict[str, list[tuple[str, str, bool]]] = {
+        "BitTorrent": [
+            ("Session\\DefaultSavePath", QB_IDLE_SAVE_PATH, True),
+            ("Session\\SaveStatisticsInterval", "0", True),
+        ],
         "LegalNotice": [("Accepted", "true", True)],
         "Preferences": [
-            ("Downloads\\SavePath", "/nas-data/", True),
+            ("Downloads\\SavePath", QB_IDLE_SAVE_PATH, True),
             ("WebUI\\Address", "*", True),
             ("WebUI\\Port", "18088", True),
             ("WebUI\\ServerDomains", "*", True),
@@ -610,7 +619,7 @@ def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None) ->
         out_lines.append(line)
 
     _flush_missing(cur_section)
-    for sec in ("LegalNotice", "Preferences"):
+    for sec in ("BitTorrent", "LegalNotice", "Preferences"):
         if sec not in seen_sections:
             if out_lines and out_lines[-1].strip():
                 out_lines.append("")
@@ -620,18 +629,92 @@ def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None) ->
     return "\n".join(out_lines) + "\n"
 
 
-def _has_qbittorrent_password_hash(ini_text: str) -> bool:
+def _parse_qbittorrent_ini_kv(ini_text: str) -> dict[str, dict[str, str]]:
+    sections: dict[str, dict[str, str]] = {}
     cur_section: str | None = None
     for line in (ini_text or "").splitlines():
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
             cur_section = stripped[1:-1].strip()
+            sections.setdefault(cur_section, {})
             continue
-        if cur_section == "Preferences" and "=" in line and not stripped.startswith(("#", ";")):
+        if cur_section is not None and "=" in line and not stripped.startswith(("#", ";")):
             k, _, v = line.partition("=")
-            if k.strip() == "WebUI\\Password_PBKDF2" and v.strip().strip('"'):
-                return True
-    return False
+            sections[cur_section][k.strip()] = v.strip()
+    return sections
+
+
+def _has_qbittorrent_password_hash(ini_text: str) -> bool:
+    pw_val = _parse_qbittorrent_ini_kv(ini_text).get("Preferences", {}).get("WebUI\\Password_PBKDF2", "")
+    return bool(pw_val.strip('"'))
+
+
+def _has_qbittorrent_idle_io_ini(ini_text: str) -> bool:
+    sections = _parse_qbittorrent_ini_kv(ini_text)
+    bt = sections.get("BitTorrent", {})
+    prefs = sections.get("Preferences", {})
+    bt_save = bt.get("Session\\DefaultSavePath", "").rstrip("/")
+    pref_save = prefs.get("Downloads\\SavePath")
+    return (
+        bt_save == QB_IDLE_SAVE_PATH
+        and bt.get("Session\\SaveStatisticsInterval") == "0"
+        and (pref_save is None or pref_save.rstrip("/") == QB_IDLE_SAVE_PATH)
+    )
+
+
+def _upsert_motrix_settings_json(existing_text: str) -> str:
+    """Idempotently set Motrix `engine.sessionSaveInterval` while keeping all user settings intact."""
+    cleaned = (existing_text or "").strip()
+    if not cleaned:
+        doc: dict[str, Any] = {"version": 13, "engine": {}}
+    else:
+        try:
+            parsed = json.loads(cleaned)
+        except ValueError as exc:
+            raise SecurityBoundaryError(
+                "CORRUPTED_ENGINE_CONFIG",
+                "Motrix 引擎配置文件 settings.json 格式异常，请先排查后再重新部署",
+                int(HTTPStatus.CONFLICT),
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise SecurityBoundaryError(
+                "CORRUPTED_ENGINE_CONFIG",
+                "Motrix 引擎配置文件 settings.json 结构异常，请先排查后再重新部署",
+                int(HTTPStatus.CONFLICT),
+            )
+        doc = dict(parsed)
+    raw_engine = doc.get("engine")
+    if raw_engine is None:
+        engine: dict[str, Any] = {}
+    elif isinstance(raw_engine, dict):
+        engine = dict(raw_engine)
+    else:
+        raise SecurityBoundaryError(
+            "CORRUPTED_ENGINE_CONFIG",
+            "Motrix 引擎配置字段 engine 类型异常，请先排查后再重新部署",
+            int(HTTPStatus.CONFLICT),
+        )
+    engine["sessionSaveInterval"] = MOTRIX_IDLE_SESSION_SAVE_INTERVAL_SEC
+    doc["engine"] = engine
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
+def _has_motrix_idle_io_settings(settings_text: str) -> bool:
+    cleaned = (settings_text or "").strip()
+    if not cleaned:
+        return False
+    try:
+        doc = json.loads(cleaned)
+    except ValueError:
+        return False
+    if not isinstance(doc, dict) or not isinstance(doc.get("engine"), dict):
+        return False
+    val = doc["engine"].get("sessionSaveInterval")
+    return (
+        isinstance(val, int)
+        and not isinstance(val, bool)
+        and val >= MOTRIX_IDLE_SESSION_SAVE_INTERVAL_SEC
+    )
 
 
 class MotrixServerRpcDriver:
@@ -4010,6 +4093,7 @@ class DownloadBackend:
                 "image": "",
                 "ownershipVerified": False,
                 "labels": {},
+                "tmpfsMounts": {},
                 "inspectError": (err or "").strip()[:200],
             }
         try:
@@ -4019,6 +4103,13 @@ class DownloadBackend:
             entry = {}
         state_obj = entry.get("State") if isinstance(entry.get("State"), dict) else {}
         cfg_obj = entry.get("Config") if isinstance(entry.get("Config"), dict) else {}
+        host_cfg = entry.get("HostConfig") if isinstance(entry.get("HostConfig"), dict) else {}
+        tmpfs_raw = host_cfg.get("Tmpfs")
+        tmpfs_mounts = (
+            {str(k): str(v) for k, v in tmpfs_raw.items()}
+            if isinstance(tmpfs_raw, dict)
+            else {}
+        )
         labels = cfg_obj.get("Labels") if isinstance(cfg_obj.get("Labels"), dict) else {}
         owned = (
             str(labels.get(MANAGED_CONTAINER_LABEL_KEY, "")).strip().lower() == "true"
@@ -4033,6 +4124,7 @@ class DownloadBackend:
             "image": str(cfg_obj.get("Image") or ""),
             "ownershipVerified": owned,
             "labels": {str(k): str(v) for k, v in labels.items()},
+            "tmpfsMounts": tmpfs_mounts,
             "inspectError": "",
         }
 
@@ -4113,6 +4205,59 @@ class DownloadBackend:
             return True, "正在部署或更新下载引擎"
         return False, ""
 
+    def _probe_idle_io_hardening(self, *, container: dict[str, Any]) -> dict[str, Any]:
+        """Read-only probe indicating whether idle HDD wake-up / eMMC flash wear hardening is active."""
+        owned_exists = bool(container["exists"] and container["ownershipVerified"])
+        labels = container.get("labels") if isinstance(container.get("labels"), dict) else {}
+        label_ok = labels.get(MANAGED_IDLE_IO_LABEL_KEY) == MANAGED_IDLE_IO_PROFILE_VERSION
+
+        if self.provider_id == "qbittorrent":
+            tmpfs_mounts = container.get("tmpfsMounts") if isinstance(container.get("tmpfsMounts"), dict) else {}
+            container_hardened = bool(QB_IDLE_SAVE_PATH in tmpfs_mounts)
+            cfg_path = self.engine_config_dir / "qBittorrent" / "qBittorrent.conf"
+            config_synced = False
+            try:
+                if _path_present(cfg_path):
+                    ini_text = read_regular_file_bytes(cfg_path, max_bytes=256 * 1024).decode("utf-8")
+                    config_synced = _has_qbittorrent_idle_io_ini(ini_text)
+            except (OSError, SecurityBoundaryError, UnicodeDecodeError):
+                config_synced = False
+            applied = bool(owned_exists and container_hardened and config_synced)
+            needs_redeploy = bool(owned_exists and not applied)
+            if applied:
+                summary = "已启用闲置降唤醒（空 tmpfs 默认路径 + 关闭统计周期写盘）"
+            elif needs_redeploy:
+                summary = "当前为旧版部署，点击「重新部署受管容器」即可无损启用闲置降唤醒（保留配置与数据）"
+            else:
+                summary = "首次部署将默认启用闲置降唤醒（只读空 tmpfs 默认路径 + 关闭统计周期写盘）"
+        else:
+            container_hardened = bool(label_ok)
+            cfg_path = self.engine_config_dir / "settings.json"
+            config_synced = False
+            try:
+                if _path_present(cfg_path):
+                    settings_text = read_regular_file_bytes(cfg_path, max_bytes=1024 * 1024).decode("utf-8")
+                    config_synced = _has_motrix_idle_io_settings(settings_text)
+            except (OSError, SecurityBoundaryError, UnicodeDecodeError):
+                config_synced = False
+            applied = bool(owned_exists and container_hardened and config_synced)
+            needs_redeploy = bool(owned_exists and not applied)
+            if applied:
+                summary = "已启用闲置减写盘（aria2 会话保存间隔 3600 秒，保留任务切换与停机刷盘）"
+            elif needs_redeploy:
+                summary = "当前为旧版部署（默认 15 秒刷盘），点击「重新部署受管容器」即可无损切换（保留配置与数据）"
+            else:
+                summary = "首次部署将默认调整 aria2 会话保存间隔为 3600 秒以减少闲置 eMMC 写入"
+
+        return {
+            "profileVersion": MANAGED_IDLE_IO_PROFILE_VERSION,
+            "applied": applied,
+            "needsRedeploy": needs_redeploy,
+            "configSynced": config_synced,
+            "containerHardened": container_hardened,
+            "summary": summary,
+        }
+
     def get_managed_engine_status(self) -> dict[str, Any]:
         spec = self._engine_spec()
         d_rc, d_out, _ = self.cmd_runner([self.docker_bin, "version", "--format", "{{.Server.Version}}"], 8.0)
@@ -4125,6 +4270,7 @@ class DownloadBackend:
         disk = self._probe_data_partition_space()
         bridge_nat = self.probe_bridge_nat_preflight()
         can_manage = bool(container["exists"] and container["ownershipVerified"])
+        idle_io_hardening = self._probe_idle_io_hardening(container=container)
         return {
             "ok": True,
             "providerId": self.provider_id,
@@ -4151,6 +4297,7 @@ class DownloadBackend:
                 "canStop": bool(can_manage and container["running"]),
                 "canUninstall": bool(can_manage or (not container["exists"] and meta is not None)),
                 "metadataPresent": meta is not None,
+                "idleIoHardening": idle_io_hardening,
             },
             "diskSpace": disk,
             "bridgeNat": bridge_nat,
@@ -4214,6 +4361,23 @@ class DownloadBackend:
         updated_ini = _upsert_qbittorrent_ini(existing_ini, password_hash=pw_hash)
         atomic_write_private_bytes(qb_conf, updated_ini.encode("utf-8"), mode=0o600)
 
+    def _sync_motrix_idle_settings(self, cfg_dir: Path) -> None:
+        settings_path = cfg_dir / "settings.json"
+        for p in (cfg_dir, settings_path):
+            if p.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", f"Motrix 配置路径不允许为符号链接: {p}")
+        existing_text = (
+            read_regular_file_bytes(settings_path, max_bytes=1024 * 1024).decode("utf-8")
+            if _path_present(settings_path)
+            else ""
+        )
+        updated = _upsert_motrix_settings_json(existing_text)
+        atomic_write_private_bytes(settings_path, updated.encode("utf-8"), mode=0o644)
+        try:
+            os.chmod(cfg_dir, 0o750)
+        except OSError:
+            pass
+
     def _build_managed_run_argv(
         self,
         *,
@@ -4255,13 +4419,15 @@ class DownloadBackend:
             f"{MANAGED_CONTAINER_LABEL_KEY}=true",
             "--label",
             f"{MANAGED_PROVIDER_LABEL_KEY}={self.provider_id}",
+            "--label",
+            f"{MANAGED_IDLE_IO_LABEL_KEY}={MANAGED_IDLE_IO_PROFILE_VERSION}",
         ]
         if owner_ids is not None and spec.get("matchHostDataOwner"):
             argv.extend(["--user", f"{owner_ids[0]}:{owner_ids[1]}"])
         if spec["readOnly"]:
             argv.append("--read-only")
-            if spec["tmpfs"]:
-                argv.extend(["--tmpfs", str(spec["tmpfs"])])
+        if spec["tmpfs"]:
+            argv.extend(["--tmpfs", str(spec["tmpfs"])])
         for cap in spec["capAdd"]:
             argv.extend(["--cap-add", str(cap)])
         for env_kv in spec["extraEnv"]:
@@ -4463,6 +4629,8 @@ class DownloadBackend:
             try:
                 if self.provider_id == "qbittorrent":
                     self._sync_qbittorrent_managed_credentials(cfg_dir)
+                elif self.provider_id == "motrix":
+                    self._sync_motrix_idle_settings(cfg_dir)
                 if owner_ids is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
                     if existing["exists"]:
                         st = cfg_dir.stat()

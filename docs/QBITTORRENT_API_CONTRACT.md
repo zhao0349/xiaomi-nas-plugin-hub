@@ -23,7 +23,8 @@ qBittorrent 工作台支持 BT 磁力链与公开 HTTP(S) 种子文件链接（H
 | --- | --- |
 | 插件服务 | `xiaomi-qbittorrent.service` 运行 `/data/plugin/qbittorrent/current` 的工作台。正式控制请求走 `/run/xiaomi-qbittorrent/http.sock`，`127.0.0.1:18122` 用于探活。 |
 | 下载引擎 | 容器 `xiaomi-hub-qbittorrent`，默认镜像 `lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474`，`recommendedImages` 也列出该仓库的 `latest`。Web API 映射为 `127.0.0.1:18088:18088`。后端管理 WebUI 凭据和上游登录会话，客户端仅持有工作台会话。 |
-| 资源与目录 | 容器内存限额 512 MiB、PID 限额 256，根文件系统可写。用机主 UID/GID 配置 LinuxServer 镜像的 `PUID, PGID`，`UMASK=007`。机主数据根映射至 `/nas-data`，`/data/plugin/qbittorrent/engine-config` 映射至 `/config`。工作台状态与私有 WebUI 凭据在 `/data/backup/plugins/qbittorrent/state`。 |
+| 资源与目录 | 容器内存限额 512 MiB、PID 限额 256，根文件系统可写，额外挂载只读空 `tmpfs`（`/var/empty-idle-save` 1 MiB）。用机主 UID/GID 配置 LinuxServer 镜像的 `PUID, PGID`，`UMASK=007`。机主数据根映射至 `/nas-data`，`/data/plugin/qbittorrent/engine-config` 映射至 `/config`。工作台状态与私有 WebUI 凭据在 `/data/backup/plugins/qbittorrent/state`。 |
+| 闲置降唤醒 | 后端托管的 `qBittorrent.conf` 将全局默认路径（`Session\DefaultSavePath` 与 `Downloads\SavePath`）指向只读空 `/var/empty-idle-save`，并固定 `Session\SaveStatisticsInterval=0`，避免无下载任务时周期 `statfs()` 唤醒机械盘或刷写 eMMC（工作台下发每项任务仍显式携带 `/nas-data/...` 目标目录）。 |
 
 从受管引擎面板部署、启动、停止或卸载。部署返回 202 时，使用操作 ID 查询 `/api/engine/operations?id=…`。部署冲突返回 429，存在进度记录时可接续跟踪 `activeOperation`。已有同名外部容器会阻止接管，移除受管容器会保留引擎配置和机主数据。网桥 NAT 变更需要单独确认。
 
