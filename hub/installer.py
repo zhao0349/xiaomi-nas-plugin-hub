@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import logging
 import os
 import platform
 import re
@@ -20,6 +21,7 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from . import log_utils
 from .manifest import (
     CATEGORY_LABELS,
     PLUGIN_ID_RE,
@@ -113,6 +115,33 @@ log_msg() {
   else
     printf 'xiaomi-plugin-hub-restore: %s
 ' "$1" >&2
+  fi
+  if [ -d /data/plugin/plugin-hub ] && [ ! -L /data/plugin ] && [ ! -L /data/plugin/plugin-hub ]; then
+    LOG_DIR=/data/plugin/plugin-hub/logs
+    LOG_FILE="$LOG_DIR/boot-restore.log"
+    LOG_BAK="$LOG_DIR/boot-restore.log.1"
+    if [ ! -L "$LOG_DIR" ]; then
+      if [ ! -d "$LOG_DIR" ]; then
+        mkdir -p "$LOG_DIR" 2>/dev/null || true
+      fi
+      if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
+        chmod 700 "$LOG_DIR" 2>/dev/null || true
+        if [ -f "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ]; then
+          LOG_BYTES=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -dc '0-9')
+          if [ -n "$LOG_BYTES" ] && [ "$LOG_BYTES" -gt 262144 ] 2>/dev/null; then
+            if [ ! -L "$LOG_BAK" ]; then
+              mv -f "$LOG_FILE" "$LOG_BAK" 2>/dev/null || true
+              chmod 600 "$LOG_BAK" 2>/dev/null || true
+            fi
+          fi
+        fi
+        if [ ! -L "$LOG_FILE" ]; then
+          LOG_TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '1970-01-01T00:00:00Z')
+          (umask 077 && printf '%s [INFO] [boot-restore] %s\\n' "$LOG_TS" "$1" >> "$LOG_FILE" 2>/dev/null) || true
+          chmod 600 "$LOG_FILE" 2>/dev/null || true
+        fi
+      fi
+    fi
   fi
 }
 
@@ -461,6 +490,7 @@ class HubInstaller:
         docker_bin: str | None = None,
         engine_container_checker: Callable[[str], tuple[bool, str]] | None = None,
         container_storage_inspector: Callable[[str], dict[str, Any] | None] | None = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         if not USER_ID_RE.fullmatch(user_id):
             raise HubError(f"Invalid Xiaomi user ID: {user_id!r}")
@@ -474,6 +504,7 @@ class HubInstaller:
         self.docker_bin = docker_bin
         self._engine_container_checker = engine_container_checker
         self._container_storage_inspector = container_storage_inspector
+        self.logger = logger if logger is not None else log_utils.configure_service_logger("hub", root=self.root)
 
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
@@ -904,6 +935,15 @@ class HubInstaller:
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "command failed").strip()
+            log_utils.log_event(
+                self.logger,
+                logging.ERROR,
+                "system_command_failed",
+                cmd=cmd[0] if cmd else "",
+                subcmd=cmd[1] if len(cmd) > 1 else None,
+                rc=res.returncode,
+                detail=detail,
+            )
             raise HubError(f"{cmd[0]} failed: {detail}")
 
     def _run_cmd_best_effort(self, cmd: list[str]) -> None:
@@ -1503,6 +1543,7 @@ class HubInstaller:
         if signature is None:
             if developer_mode and signer_key is None and trusted_source_key is None:
                 return "unsigned", None
+            log_utils.log_event(self.logger, logging.WARNING, "package_install_blocked", reason="unsigned_requires_developer_mode")
             raise HubError("请先开启开发者模式，再安装未签名插件。",
                            code="DEVELOPER_MODE_REQUIRED", status_code=403)
         try:
@@ -1514,9 +1555,17 @@ class HubInstaller:
             verify_detached(bundle, signature, key)
             fingerprint = public_key_der_sha256(key)
         except SignatureError as exc:
+            log_utils.log_event(
+                self.logger,
+                logging.WARNING,
+                "package_signature_failed",
+                reason=str(exc),
+                persist=True,
+            )
             raise HubError("安装包签名校验失败，请检查签名、公钥和包内容。",
                            code="INVALID_PLUGIN_PACKAGE", status_code=400) from exc
         if trusted_source_key is None and signer_key is not None and not developer_mode and fingerprint != self._key_fingerprint(self.public_key):
+            log_utils.log_event(self.logger, logging.WARNING, "package_install_blocked", reason="third_party_requires_developer_mode")
             raise HubError("请先开启开发者模式，再安装第三方签名插件。",
                            code="DEVELOPER_MODE_REQUIRED", status_code=403)
         return ("official" if fingerprint == self._publisher_fingerprint() else "thirdParty"), fingerprint
@@ -2039,6 +2088,18 @@ class HubInstaller:
                             except OSError:
                                 pass
             except Exception as exc:
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "plugin_install_failed",
+                    plugin=manifest["id"],
+                    version=manifest["version"],
+                    channel=channel,
+                    clean_mode=clean_mode,
+                    exc_type=type(exc).__name__,
+                    error=str(exc),
+                    persist=True,
+                )
                 if new_service_started:
                     # Confirm the running new service is stopped BEFORE touching program files
                     try:
@@ -2083,6 +2144,17 @@ class HubInstaller:
                     raise
                 raise HubError(f"Installation failed and was rolled back: {exc}") from exc
 
+            log_utils.log_event(
+                self.logger,
+                logging.INFO,
+                "plugin_install_ok",
+                plugin=manifest["id"],
+                version=manifest["version"],
+                origin=signature_status,
+                channel=channel,
+                clean_mode=clean_mode,
+                persist=True,
+            )
             return {
                 "ok": True,
                 "id": manifest["id"],
@@ -2237,6 +2309,16 @@ class HubInstaller:
         self._run_cmd(["systemctl", "daemon-reload"])
         self._run_cmd(["nginx", "-t"])
         self._run_cmd(["systemctl", "reload", "nginx"])
+        if clean_mode == "all":
+            log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
+        log_utils.log_event(
+            self.logger,
+            logging.INFO,
+            "plugin_uninstall_ok",
+            plugin=package_id,
+            clean_mode=clean_mode,
+            persist=True,
+        )
         return {
             "ok": True,
             "id": package_id,
@@ -2277,6 +2359,16 @@ class HubInstaller:
                 _remove_path(host_p)
                 cleaned_posix.append(posix_p)
         self._prune_or_update_retained_after_clean(package_id)
+        if clean_mode == "all":
+            log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
+        log_utils.log_event(
+            self.logger,
+            logging.INFO,
+            "plugin_clean_data_ok",
+            plugin=package_id,
+            clean_mode=clean_mode,
+            persist=True,
+        )
         return {
             "ok": True,
             "id": package_id,
@@ -2291,6 +2383,14 @@ class HubInstaller:
         restored: list[str] = []
         failed: list[dict[str, str]] = []
         state_files = sorted(self.state_dir.glob("*.json")) if self.state_dir.is_dir() else []
+        log_utils.log_event(
+            self.logger,
+            logging.INFO,
+            "boot_restore_started",
+            user_id=self.user_id,
+            state_count=len(state_files),
+            persist=True,
+        )
         for state_file in state_files:
             try:
                 state = self._read_state_file(state_file)
@@ -2374,6 +2474,15 @@ class HubInstaller:
                             )
                 restored.append(plugin_id)
             except Exception as exc:
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "boot_restore_plugin_failed",
+                    plugin=state_file.stem,
+                    exc_type=type(exc).__name__,
+                    error=str(exc),
+                    persist=True,
+                )
                 failed.append({"stateFile": state_file.name, "error": str(exc)})
         hub_unit = self._host(f"/etc/systemd/system/{HUB_STORE_UNIT_NAME}")
         if self.execute_system and hub_unit.is_file():
@@ -2385,6 +2494,14 @@ class HubInstaller:
             )
             if hub_start_proc.returncode != 0:
                 err_detail = (hub_start_proc.stderr or hub_start_proc.stdout or "").strip()
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "boot_restore_hub_start_failed",
+                    rc=hub_start_proc.returncode,
+                    detail=err_detail,
+                    persist=True,
+                )
                 failed.append(
                     {
                         "stateFile": HUB_STORE_UNIT_NAME,
@@ -2397,10 +2514,27 @@ class HubInstaller:
         try:
             self.sync_native_projections()
         except Exception as exc:
+            log_utils.log_event(
+                self.logger,
+                logging.ERROR,
+                "boot_restore_projections_failed",
+                exc_type=type(exc).__name__,
+                error=str(exc),
+                persist=True,
+            )
             failed.append({"stateFile": "native-projections.json", "error": str(exc)})
         res: dict[str, Any] = {"ok": not failed, "restored": restored}
         if failed:
             res["failed"] = failed
+        log_utils.log_event(
+            self.logger,
+            logging.INFO if not failed else logging.ERROR,
+            "boot_restore_finished",
+            ok=not failed,
+            restored_count=len(restored),
+            failed_count=len(failed),
+            persist=True,
+        )
         return res
 
     def _replay_persisted_bridge_nat(self) -> None:
@@ -2411,16 +2545,16 @@ class HubInstaller:
         except FileNotFoundError:
             return
         except OSError as exc:
-            print(f"[plugin-hub] bridge NAT state unreadable ({type(exc).__name__}); skipping replay", file=sys.stderr)
+            log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="stat_unreadable", exc_type=type(exc).__name__)
             return
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            print("[plugin-hub] refusing non-regular or symlink bridge NAT state file", file=sys.stderr)
+            log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="non_regular_or_symlink")
             return
         if os.name != "nt" and self.root == Path("/") and st.st_uid != 0:
-            print("[plugin-hub] refusing non-root bridge NAT state file", file=sys.stderr)
+            log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="non_root_owner")
             return
         if st.st_size > 16384:
-            print("[plugin-hub] bridge NAT state file exceeds size limit; skipping replay", file=sys.stderr)
+            log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="exceeds_size_limit")
             return
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -2435,13 +2569,13 @@ class HubInstaller:
                 return
             doc = json.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
-            print(f"[plugin-hub] bridge NAT state parse failed ({type(exc).__name__}); skipping replay", file=sys.stderr)
+            log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="parse_failed", exc_type=type(exc).__name__)
             return
         if not isinstance(doc, dict) or doc.get("enabled") is not True:
             return
         cidr = validate_rfc1918_ipv4_cidr(doc.get("docker0Cidr") or doc.get("subnet"))
         if not cidr:
-            print("[plugin-hub] bridge NAT state has invalid RFC1918 CIDR; skipping replay", file=sys.stderr)
+            log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="invalid_rfc1918_cidr")
             return
         check_cmd = [IPTABLES_BIN, "-t", "nat", "-C", "POSTROUTING", "-s", cidr, "!", "-o", "docker0", "-j", "MASQUERADE"]
         add_cmd = [IPTABLES_BIN, "-t", "nat", "-A", "POSTROUTING", "-s", cidr, "!", "-o", "docker0", "-j", "MASQUERADE"]
@@ -2451,12 +2585,9 @@ class HubInstaller:
                 return
             add_proc = subprocess.run(add_cmd, capture_output=True, text=True, check=False)
             if add_proc.returncode != 0:
-                print(
-                    f"[plugin-hub] bridge NAT replay failed (rc={add_proc.returncode}); continuing restore",
-                    file=sys.stderr,
-                )
+                log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_failed", rc=add_proc.returncode)
         except OSError as exc:
-            print(f"[plugin-hub] bridge NAT replay error ({type(exc).__name__}); continuing restore", file=sys.stderr)
+            log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_failed", exc_type=type(exc).__name__)
 
     def _ensure_plugin_icon_present(self, manifest: dict[str, Any]) -> None:
         paths_obj = manifest.get("paths") if isinstance(manifest.get("paths"), dict) else {}

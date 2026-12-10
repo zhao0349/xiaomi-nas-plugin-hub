@@ -15,7 +15,7 @@
     "licenses": "licenses",
     "ui": "ui"
   },
-  "vendorModules": ["hub/security.py"],
+  "vendorModules": ["hub/log_utils.py", "hub/security.py"],
   "ui": "ui",
   "serviceTemplate": "xmhub-songloft.service",
   "service": "xmhub-songloft.service",

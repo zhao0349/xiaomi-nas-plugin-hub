@@ -18,7 +18,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hub import deploy as deploy_mod
+from hub import native_entry
 from hub.installer import HubError, HubInstaller
+from hub.log_utils import HUB_OWN_LOG_SERVICES, SERVICE_LOG_FILENAMES
 from hub.security import LanAuthManager
 from hub.signing import sha256_digest
 from tests._helpers import build_sample_catalog, snapshot_tree
@@ -683,6 +685,42 @@ class HubDeployTest(unittest.TestCase):
     def test_trust_anchor_path_matches_public_key_constant(self) -> None:
         self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, deploy_mod.TRUSTED_PUBLIC_KEY_POSIX)
         self.assertEqual(deploy_mod.TRUST_ANCHOR_PATH, f"{deploy_mod.HUB_BASE_POSIX}/trusted-repository-public.pem")
+
+    def test_withdraw_cleans_persistent_logs_by_plugin_presence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            deploy_mod.deploy_install(
+                user_id="u10001",
+                catalog_dir=self._cat_v1,
+                root=root,
+                public_key_sha256=self._fp_v1,
+                initial_password_reader=lambda: "Initial test password",
+            )
+            hub_base = root / "data/plugin/plugin-hub"
+            logs_dir = hub_base / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            state_dir = hub_base / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+
+            # Case 1: Managed plugin still exists -> remove only HUB_OWN_LOG_SERVICES, preserve dockerctl.log
+            (state_dir / "dockerctl.json").write_text('{"managed": true}', encoding="utf-8")
+            for svc in (*HUB_OWN_LOG_SERVICES, "dockerctl"):
+                fname = SERVICE_LOG_FILENAMES[svc]
+                (logs_dir / fname).write_text("log\n", encoding="utf-8")
+                (logs_dir / f"{fname}.1").write_text("log1\n", encoding="utf-8")
+
+            native_entry.withdraw(root)
+            for svc in HUB_OWN_LOG_SERVICES:
+                self.assertFalse((logs_dir / SERVICE_LOG_FILENAMES[svc]).exists())
+                self.assertFalse((logs_dir / f"{SERVICE_LOG_FILENAMES[svc]}.1").exists())
+            self.assertTrue((logs_dir / "dockerctl.log").is_file())
+
+            # Case 2: No managed plugins remain -> remove all allowlisted logs and empty logs/ directory
+            (state_dir / "dockerctl.json").unlink()
+            (logs_dir / "hub.log").write_text("hub\n", encoding="utf-8")
+            native_entry.withdraw(root)
+            self.assertFalse(logs_dir.exists())
 
 
 if __name__ == "__main__":

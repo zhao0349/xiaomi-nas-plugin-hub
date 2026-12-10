@@ -28,6 +28,7 @@
     "ui": "ui"
   },
   "vendorModules": [
+    "hub/log_utils.py",
     "hub/security.py",
     "hub/services/webdav_service.py",
     "hub/services/webdav_share.py",

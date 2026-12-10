@@ -33,6 +33,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -62,6 +63,31 @@ from ..security import (
     read_regular_file_bytes,
     sigterm_shutdown_context,
 )
+
+try:
+    from .. import log_utils as _cs_log_utils
+except ImportError:  # pragma: no cover - isolated fallback
+    _cs_log_utils = None  # type: ignore[assignment]
+
+
+def _cs_log(
+    provider_id: str,
+    level: int,
+    event: str,
+    *,
+    persist: bool = False,
+    exc_info: Any = False,
+    **fields: Any,
+) -> None:
+    if _cs_log_utils is not None and provider_id in _cs_log_utils.SERVICE_LOG_FILENAMES:
+        _cs_log_utils.log_event(
+            _cs_log_utils.get_service_logger(provider_id),
+            level,
+            event,
+            persist=persist,
+            exc_info=exc_info,
+            **fields,
+        )
 
 
 VALID_PROVIDERS = ("115sync", "aliyundrivesync")
@@ -5388,6 +5414,13 @@ class CloudSyncBackend:
                     raise
                 auth_result = {**self.get_status(), "pollStatus": "authorized"}
             self._evict_gateway_qr_meta(qr_token)
+            _cs_log(
+                self.provider_id,
+                logging.INFO,
+                "cloudsync_account_bound",
+                account_id=acct_id,
+                persist=True,
+            )
             return auth_result
 
     def _get_refresh_lock(self, account_id: str) -> threading.Lock:
@@ -6426,6 +6459,14 @@ class CloudSyncBackend:
                         self._persist_locked()
                     except (OSError, SecurityBoundaryError):
                         cur_task["lastRunText"] = f"{cur_task['lastRunText']}（状态落盘失败，请检查存储空间）"
+                _cs_log(
+                    self.provider_id,
+                    logging.WARNING,
+                    "cloudsync_job_paused",
+                    task_id=task_id,
+                    direction=direction,
+                    error_code=exc.code,
+                )
                 return
             acct_slug = self._account_storage_slug(account_id)
             backend_ref = self
@@ -6753,6 +6794,14 @@ class CloudSyncBackend:
                             last_persisted_offset = cur_offset
                             last_persisted_mono = now_mono
                             dirty_progress = False
+                            _cs_log(
+                                self.provider_id,
+                                logging.INFO,
+                                "cloudsync_job_completed",
+                                task_id=task_id,
+                                direction=direction,
+                                bytes=cur_offset,
+                            )
                         return updated
                     if clamped_pct >= 100:
                         updated = self.update_worker_progress(
@@ -6906,6 +6955,15 @@ class CloudSyncBackend:
                         dirty_progress = False
                     except (OSError, SecurityBoundaryError):
                         cur_task["lastRunText"] = f"{cur_task['lastRunText']}（状态落盘失败，请检查存储空间）"
+                _cs_log(
+                    self.provider_id,
+                    logging.WARNING,
+                    "cloudsync_job_failed",
+                    task_id=task_id,
+                    direction=direction,
+                    exc_type=type(exc).__name__,
+                    reason=getattr(exc, "reason", None) or getattr(exc, "code", None),
+                )
             except Exception as exc:
                 with self._lock:
                     if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
@@ -6936,6 +6994,15 @@ class CloudSyncBackend:
                         dirty_progress = False
                     except (OSError, SecurityBoundaryError):
                         cur_task["lastRunText"] = f"{cur_task['lastRunText']}（状态落盘失败，请检查存储空间）"
+                _cs_log(
+                    self.provider_id,
+                    logging.ERROR,
+                    "cloudsync_job_crashed",
+                    task_id=task_id,
+                    direction=direction,
+                    exc_type=type(exc).__name__,
+                    exc_info=True,
+                )
         finally:
             if dir_io_held:
                 self._release_io_handle(account_id, task_id)
@@ -6979,8 +7046,14 @@ class CloudSyncBackend:
                 continue
             try:
                 self._execute_transfer_job(*job)
-            except Exception:
-                pass
+            except Exception as exc:
+                _cs_log(
+                    self.provider_id,
+                    logging.ERROR,
+                    "cloudsync_worker_error",
+                    exc_type=type(exc).__name__,
+                    exc_info=True,
+                )
             finally:
                 with self._lock:
                     if self._active_job == job:
@@ -6991,8 +7064,13 @@ class CloudSyncBackend:
         while not self._stop_event.wait(timeout=self._scheduler_poll_sec):
             try:
                 self.tick_scheduler()
-            except Exception:
-                pass
+            except Exception as exc:
+                _cs_log(
+                    self.provider_id,
+                    logging.ERROR,
+                    "cloudsync_scheduler_error",
+                    exc_type=type(exc).__name__,
+                )
 
     def mutate_task(
         self,
@@ -7294,6 +7372,14 @@ class CloudSyncBackend:
                     old_pending = snapshot_before.get("pendingQr")
                     if isinstance(old_pending, dict):
                         evict_qr_token = str(old_pending.get("qrCodeToken") or "")
+                    _cs_log(
+                        self.provider_id,
+                        logging.INFO,
+                        "cloudsync_account_unbound",
+                        account_id=active_id,
+                        wipe_local_data=False,
+                        persist=True,
+                    )
                     return self.get_status()
 
                 # Level 2: Fence off all queued & in-flight transfer jobs for this account under lock BEFORE deleting artifacts
@@ -7430,6 +7516,14 @@ class CloudSyncBackend:
                     raise
                 if isinstance(prev_qr, dict):
                     evict_qr_token = str(prev_qr.get("qrCodeToken") or "")
+                _cs_log(
+                    self.provider_id,
+                    logging.INFO,
+                    "cloudsync_account_unbound",
+                    account_id=active_id,
+                    wipe_local_data=True,
+                    persist=True,
+                )
                 return {
                     **self.get_status(),
                     "completedPaths": completed_summary,

@@ -8,6 +8,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse
 
+from . import log_utils
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
@@ -422,6 +424,7 @@ class HubWebServer(ThreadingHTTPServer):
         shared_security_from: HubWebServer | None = None,
         lan_tls_cert_path: Path | None = None,
         lan_tls_port: int | None = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.installer = installer
         self.user_id = installer.user_id
@@ -429,6 +432,19 @@ class HubWebServer(ThreadingHTTPServer):
         self.admin_users = normalize_admin_users(admin_users, self.user_id)
         self.require_account_header = require_account_header
         self.health_only = health_only
+        self.logger: logging.Logger | None = (
+            None
+            if health_only
+            else (
+                shared_security_from.logger
+                if shared_security_from is not None
+                else (
+                    logger
+                    if logger is not None
+                    else (getattr(installer, "logger", None) or log_utils.configure_service_logger("hub", root=installer.root))
+                )
+            )
+        )
         self.base_path = base_path
         self.proxy_token = proxy_token
         self.cgi_proxy_token = cgi_proxy_token
@@ -490,6 +506,7 @@ class HubWebServer(ThreadingHTTPServer):
                 state_file=(effective_state_dir / "operations-state.json")
                 if effective_state_dir
                 else None,
+                logger=self.logger,
             )
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
@@ -523,6 +540,7 @@ class HubWebServer(ThreadingHTTPServer):
                     distribution=self.distribution,
                     operation_coordinator=self.operation_coordinator,
                     online_catalog=self.online_catalog,
+                    logger=self.logger,
                 )
             )
         )
@@ -635,6 +653,7 @@ class HubUnixWebServer(HubWebServer):
         state_dir: Path | None = None,
         lan_tls_cert_path: Path | None = None,
         lan_tls_port: int | None = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(
             Path(socket_path),
@@ -650,6 +669,7 @@ class HubUnixWebServer(HubWebServer):
             state_dir=state_dir,
             lan_tls_cert_path=lan_tls_cert_path,
             lan_tls_port=lan_tls_port,
+            logger=logger,
         )
 
 
@@ -707,12 +727,27 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
+    def _logger(self) -> logging.Logger | None:
+        return getattr(getattr(self, "server", None), "logger", None)
+
     def _send_json(
         self,
         status: int,
         data: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
+        *,
+        _skip_error_log: bool = False,
     ) -> None:
+        if not _skip_error_log and int(status) >= 400 and isinstance(data, dict):
+            log_utils.log_event(
+                self._logger(),
+                logging.ERROR if int(status) >= 500 else logging.WARNING,
+                "http_api_error",
+                method=getattr(self, "command", "UNKNOWN"),
+                path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                status=int(status),
+                error_code=data.get("errorCode"),
+            )
         body = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
 
@@ -1431,9 +1466,18 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if auto_updater is not None:
                     auto_updater.end_user_request()
         except Exception:
+            log_utils.log_event(
+                self._logger(),
+                logging.ERROR,
+                "http_unhandled_exception",
+                method=getattr(self, "command", "GET"),
+                path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                exc_info=True,
+            )
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+                _skip_error_log=True,
             )
 
     def _dispatch_get(
@@ -1786,9 +1830,18 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if auto_updater is not None:
                     auto_updater.end_user_request()
         except Exception:
+            log_utils.log_event(
+                self._logger(),
+                logging.ERROR,
+                "http_unhandled_exception",
+                method=getattr(self, "command", "GET"),
+                path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                exc_info=True,
+            )
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+                _skip_error_log=True,
             )
 
     def _handle_hub_update(self, *, install: bool) -> None:
@@ -1856,6 +1909,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 dist.change_source(self._require_str_field(body, "id"), action)
             else:
                 raise HubError("无效的软件源操作。", status_code=404)
+            if action in ("add", "enable", "disable", "remove"):
+                log_utils.log_event(
+                    self._logger(),
+                    logging.INFO,
+                    "market_source_changed",
+                    action=action,
+                    source_id=body.get("id") if action != "add" else None,
+                    persist=True,
+                )
             self._send_json(HTTPStatus.OK, {"ok": True, "sources": dist.source_list()})
         except HubError as exc:
             self._send_json(exc.status_code or 400, {"ok": False, "errorCode": exc.code, "error": str(exc)})
@@ -1889,6 +1951,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         except HubError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": str(exc)})
         else:
+            if route in ("request", "revoke", "request/confirm", "request/cancel", "revoke/cancel", "pending/cancel"):
+                dev_state = result.get("developerMode") if isinstance(result, dict) else None
+                log_utils.log_event(
+                    self._logger(),
+                    logging.INFO,
+                    "developer_mode_action",
+                    action=route,
+                    state=dev_state.get("state") if isinstance(dev_state, dict) else None,
+                    persist=True,
+                )
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
     def _dispatch_post(self) -> None:
@@ -1932,6 +2004,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             client_bucket = self._effective_client_ip()
             src_fp = self._source_fingerprint()
             if not self.hub_server.login_concurrency_guard.acquire(blocking=False):
+                log_utils.log_event(self._logger(), logging.WARNING, "lan_login_rate_limited", scope="concurrency")
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {
@@ -1941,6 +2014,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         "retryAfterSec": 1,
                         "error": "登录并发验证请求过多，请稍后重试",
                     },
+                    _skip_error_log=True,
                 )
                 return
             res_id = 0
@@ -1952,6 +2026,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
                 if not allowed:
                     settled = True
+                    log_utils.log_event(
+                        self._logger(),
+                        logging.WARNING,
+                        "lan_login_rate_limited",
+                        scope=limit_scope,
+                        retry_after_sec=retry_after,
+                    )
                     err_msg = (
                         f"全局登录防爆破保护冷却中，请等待 {retry_after} 秒后重试，或直接从小米智能存储 App 进入插件中心"
                         if limit_scope == "global"
@@ -1966,6 +2047,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                             "retryAfterSec": retry_after,
                             "error": err_msg,
                         },
+                        _skip_error_log=True,
                     )
                     return
                 if (
@@ -1975,7 +2057,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 ):
                     self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
                     settled = True
-                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"})
+                    log_utils.log_event(self._logger(), logging.WARNING, "lan_login_failed", reason="account_not_allowed")
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"}, _skip_error_log=True)
                     return
                 login_epoch = self.hub_server.lan_auth.session_epoch
                 auth_ok, err_code = self.hub_server.lan_auth.authenticate_login(password)
@@ -1985,12 +2068,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     else:
                         self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
                     settled = True
+                    log_utils.log_event(self._logger(), logging.WARNING, "lan_login_failed", reason=err_code)
                     if err_code == "PASSWORD_RESET_REQUIRED":
-                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": err_code, "error": "请刷新页面并设置管理密码"})
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": err_code, "error": "请刷新页面并设置管理密码"}, _skip_error_log=True)
                         return
                     self._send_json(
                         HTTPStatus.UNAUTHORIZED,
                         {"ok": False, "errorCode": err_code, "error": "管理密码不正确"},
+                        _skip_error_log=True,
                     )
                     return
                 self.hub_server.login_limiter.record_success(
@@ -2003,6 +2088,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if not settled and res_id:
                     self.hub_server.login_limiter.release_reservation(client_bucket, res_id)
                 self.hub_server.login_concurrency_guard.release()
+            log_utils.log_event(self._logger(), logging.INFO, "lan_login_ok", channel="lan_direct", persist=True)
             self._send_lan_session(base_prefix, login_epoch)
             return
         if req_path == "/api/auth/logout":
@@ -2054,6 +2140,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             except SecurityBoundaryError as exc:
                 self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
                 return
+            log_utils.log_event(
+                self._logger(),
+                logging.INFO,
+                "lan_password_initialized" if sess["channel"] == "lan_setup" else "lan_password_reset",
+                persist=True,
+            )
             self._send_lan_session(base_prefix, self.hub_server.lan_auth.session_epoch)
             return
         if req_path == "/api/hub-update/auto":
@@ -2430,12 +2522,14 @@ def main(argv: list[str] | None = None) -> int:
         optional_native_access=(args.native_access_file is None and bool(_raw_native_access)),
     )
 
+    hub_logger = log_utils.configure_service_logger("hub", root=args.root)
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,
         public_key=args.public_key,
         user_id=owner_uid,
         root=args.root,
         execute_system=True,
+        logger=hub_logger,
     )
     session_signing_key = load_or_create_plugin_secret(installer.hub_root / "session-signing.key")
 
@@ -2460,10 +2554,12 @@ def main(argv: list[str] | None = None) -> int:
                         lan_ssl_ctx = create_lan_ssl_context(cert_path, key_path)
                         lan_tls_cert_path = cert_path
                     except Exception as exc:
-                        print(
-                            f"[hub.server] LAN HTTPS certificate setup failed on port {args.lan_tls_port}: {type(exc).__name__}",
-                            file=sys.stderr,
-                            flush=True,
+                        log_utils.log_event(
+                            hub_logger,
+                            logging.ERROR,
+                            "lan_https_setup_failed",
+                            port=int(args.lan_tls_port),
+                            exc_type=type(exc).__name__,
                         )
 
                 unix_srv = HubUnixWebServer(
@@ -2477,6 +2573,7 @@ def main(argv: list[str] | None = None) -> int:
                     session_signing_key=session_signing_key,
                     lan_tls_cert_path=lan_tls_cert_path,
                     lan_tls_port=int(args.lan_tls_port),
+                    logger=hub_logger,
                 )
                 health_srv = HubWebServer(
                     (args.host, args.port),
@@ -2517,10 +2614,12 @@ def main(argv: list[str] | None = None) -> int:
                         lan_tls_thread.start()
                         lan_tls_started = True
                     except Exception as exc:
-                        print(
-                            f"[hub.server] LAN HTTPS listener failed to bind on port {args.lan_tls_port}: {type(exc).__name__}",
-                            file=sys.stderr,
-                            flush=True,
+                        log_utils.log_event(
+                            hub_logger,
+                            logging.ERROR,
+                            "lan_https_bind_failed",
+                            port=int(args.lan_tls_port),
+                            exc_type=type(exc).__name__,
                         )
                         if lan_tls_srv is not None:
                             lan_tls_srv.server_close()
@@ -2529,12 +2628,22 @@ def main(argv: list[str] | None = None) -> int:
                 if unix_srv.auto_updater is not None:
                     unix_srv.auto_updater.start()
                 register_active_server(unix_srv)
+                log_utils.log_event(
+                    hub_logger,
+                    logging.INFO,
+                    "service_started",
+                    version=HUB_VERSION,
+                    unix_socket=True,
+                    lan_tls_port=int(args.lan_tls_port) if lan_tls_started else 0,
+                    persist=True,
+                )
                 if not stop_requested.is_set() or dispatched_box[0]:
                     try:
                         unix_srv.serve_forever()
                     except KeyboardInterrupt:
                         pass
             finally:
+                log_utils.log_event(hub_logger, logging.INFO, "service_stopped", version=HUB_VERSION, persist=True)
                 register_active_server(None)
                 if unix_srv is not None and unix_srv.auto_updater is not None:
                     unix_srv.auto_updater.stop()
@@ -2576,16 +2685,27 @@ def main(argv: list[str] | None = None) -> int:
                 proxy_token=None,
                 cgi_proxy_token=None,
                 session_signing_key=session_signing_key,
+                logger=hub_logger,
             )
             if srv.auto_updater is not None:
                 srv.auto_updater.start()
             register_active_server(srv)
+            log_utils.log_event(
+                hub_logger,
+                logging.INFO,
+                "service_started",
+                version=HUB_VERSION,
+                unix_socket=False,
+                port=int(args.port),
+                persist=True,
+            )
             if not stop_requested.is_set() or dispatched_box[0]:
                 try:
                     srv.serve_forever()
                 except KeyboardInterrupt:
                     pass
         finally:
+            log_utils.log_event(hub_logger, logging.INFO, "service_stopped", version=HUB_VERSION, persist=True)
             register_active_server(None)
             if srv is not None and srv.auto_updater is not None:
                 srv.auto_updater.stop()

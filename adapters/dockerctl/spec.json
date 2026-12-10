@@ -15,6 +15,7 @@
     "ui": "ui"
   },
   "vendorModules": [
+    "hub/log_utils.py",
     "hub/security.py",
     "hub/root_approval.py",
     "hub/operations.py",

@@ -726,6 +726,20 @@ export class HubStoreMock implements DemoEndpointHandler {
                   },
                 ]
               : [],
+            persistentFilesRead: includeLogs ? ['hub.log'] : [],
+            persistentEntries: includeLogs
+              ? [
+                  {
+                    timestamp: new Date().toISOString(),
+                    service: 'hub',
+                    level: 'INFO',
+                    priority: '6',
+                    file: 'hub.log',
+                    message: 'event=service_started',
+                  },
+                ]
+              : [],
+            persistentOmittedFiles: [],
             droppedUnsafeCount: 0,
             omittedUnits: [],
           },

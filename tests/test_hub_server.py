@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+from hub import deploy as deploy_mod
+from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
 from hub.native_entry import MANAGED_APP_BRIDGES, page_request
@@ -62,6 +64,7 @@ from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.version import HUB_VERSION
 from tests._helpers import (
+    build_sample_catalog,
     full_catalog_fixture,
     start_test_server,
     FakeClock,
@@ -1181,6 +1184,80 @@ class HubServerTest(unittest.TestCase):
             relay_nvr_media(fake_handler, conn, bad_target, {})
             self.assertEqual(len(conn.requests), before_count)
         self.assertEqual(errors_sent, [400, 400, 400, 400])
+
+
+class HubServerLoggingTest(unittest.TestCase):
+    """Verify HubWebServer structured logging & redaction without requiring PIL full catalog."""
+
+    def test_4xx_and_unhandled_500_logging_redacts_secrets_and_queries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            root.mkdir()
+            cat_dir, _pub, fp = build_sample_catalog(work / "sample", version="1.0.0", plugin_id="dockerctl")
+            deploy_mod.deploy_install(
+                user_id="u10001",
+                catalog_dir=cat_dir,
+                root=root,
+                public_key_sha256=fp,
+                initial_password_reader=lambda: "HubLogTestPassword99!",
+            )
+            hub_base = root / "data/plugin/plugin-hub"
+            inst = HubInstaller(
+                catalog_dir=hub_base / "catalog",
+                public_key=hub_base / "trusted-repository-public.pem",
+                user_id="u10001",
+                root=root,
+                execute_system=False,
+            )
+            stream = io.StringIO()
+            logger = log_utils.configure_service_logger("hub", root=root, stream=stream, level="INFO")
+            self.addCleanup(log_utils._close_handlers, logger)
+
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False)
+            srv.logger = logger
+            start_test_server(srv)
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                opener = urllib.request.build_opener(
+                    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+                ).open
+
+                # 1. Failed login & 4xx API query must strip query params and never log submitted password
+                st_bad_pw, _, _ = json_request(
+                    opener,
+                    f"{base}/api/auth/login",
+                    {"userId": "u10001", "password": "SubmittedBadPassword88!"},
+                )
+                self.assertEqual(st_bad_pw, 401)
+
+                st_401, _, _ = json_request(
+                    opener,
+                    f"{base}/api/diagnostics?secret=QuerySecretToken99",
+                )
+                self.assertEqual(st_401, 401)
+
+                # 2. Unhandled GET exception emits redacted ERROR traceback to stderr and concise summary to hub.log
+                with patch.object(
+                    HubRequestHandler,
+                    "_dispatch_get",
+                    side_effect=RuntimeError("crash token=CrashSecretXYZ"),
+                ):
+                    st_500, body_500, _ = json_request(opener, f"{base}/api/catalog?token=UrlQueryLeak77")
+                self.assertEqual(st_500, 500)
+                self.assertEqual(body_500.get("errorCode"), "INTERNAL_ERROR")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            stderr_out = stream.getvalue()
+            hub_log = (hub_base / "logs/hub.log").read_text(encoding="utf-8")
+            combined = stderr_out + "\n" + hub_log
+            for secret in ("HubLogTestPassword99!", "SubmittedBadPassword88!", "QuerySecretToken99", "CrashSecretXYZ", "UrlQueryLeak77"):
+                self.assertNotIn(secret, combined)
+            self.assertIn("event=http_api_error method=GET path=/api/diagnostics status=401", stderr_out)
+            self.assertIn("event=http_unhandled_exception method=GET path=/api/catalog", hub_log)
+            self.assertIn("[ERROR] [hub] event=http_unhandled_exception", hub_log)
 
 
 if __name__ == "__main__":

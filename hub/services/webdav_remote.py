@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 import socket
 import ssl
@@ -17,6 +18,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json, read_private_json
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("webdav")
+        _log_utils.log_event(logger, level, event, persist=persist, **fields)
+    except Exception:
+        pass
 
 
 def _invalid(message: str) -> SecurityBoundaryError:
@@ -266,6 +282,13 @@ class WebdavRemote:
                 if epoch == self._epoch:
                     self._status, self._message = "error", message
                     self._retry_at = time.monotonic() + 30
+            _log(
+                logging.WARNING,
+                "webdav_remote_error",
+                mode=cfg.get("mode"),
+                exc_type=type(exc).__name__,
+                http_status=exc.code if isinstance(exc, urllib.error.HTTPError) else None,
+            )
         finally:
             with self._lock:
                 if epoch == self._epoch:
@@ -285,19 +308,26 @@ class WebdavRemote:
         proc = subprocess.Popen([self.frpc_bin, "-c", str(config_path)], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self._proc = proc
+        _log(logging.INFO, "webdav_frpc_started", persist=True, public_port=cfg["publicPort"])
         threading.Thread(target=self._read_frpc, args=(proc,), name="webdav-frpc-status", daemon=True).start()
 
     def _read_frpc(self, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None
         with proc.stdout as logs:
             for line in logs:
+                log_payload: tuple[int, str, bool, dict[str, Any]] | None = None
                 with self._lock:
                     if proc is not self._proc:
                         return
                     if b"start proxy success" in line:
                         self._status, self._message = "connected", "frps 已接受文件服务端口。"
                         self._updated = int(time.time())
+                        log_payload = (logging.INFO, "webdav_frpc_connected", True, {})
                     elif b"start error" in line:
                         self._status, self._message = "error", "frps 拒绝开放端口，请检查端口占用和允许范围。"
+                        log_payload = (logging.WARNING, "webdav_frpc_error", False, {"reason": "port_rejected"})
                     elif b"try to connect" in line or b"reconnect" in line or b"control writer is closing" in line:
                         self._status, self._message = "connecting", "正在连接 frps。"
+                        log_payload = (logging.WARNING, "webdav_frpc_reconnecting", False, {})
+                if log_payload is not None:
+                    _log(log_payload[0], log_payload[1], persist=log_payload[2], **log_payload[3])

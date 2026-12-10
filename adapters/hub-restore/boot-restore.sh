@@ -17,6 +17,33 @@ log_msg() {
     printf 'xiaomi-plugin-hub-restore: %s
 ' "$1" >&2
   fi
+  if [ -d /data/plugin/plugin-hub ] && [ ! -L /data/plugin ] && [ ! -L /data/plugin/plugin-hub ]; then
+    LOG_DIR=/data/plugin/plugin-hub/logs
+    LOG_FILE="$LOG_DIR/boot-restore.log"
+    LOG_BAK="$LOG_DIR/boot-restore.log.1"
+    if [ ! -L "$LOG_DIR" ]; then
+      if [ ! -d "$LOG_DIR" ]; then
+        mkdir -p "$LOG_DIR" 2>/dev/null || true
+      fi
+      if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
+        chmod 700 "$LOG_DIR" 2>/dev/null || true
+        if [ -f "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ]; then
+          LOG_BYTES=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -dc '0-9')
+          if [ -n "$LOG_BYTES" ] && [ "$LOG_BYTES" -gt 262144 ] 2>/dev/null; then
+            if [ ! -L "$LOG_BAK" ]; then
+              mv -f "$LOG_FILE" "$LOG_BAK" 2>/dev/null || true
+              chmod 600 "$LOG_BAK" 2>/dev/null || true
+            fi
+          fi
+        fi
+        if [ ! -L "$LOG_FILE" ]; then
+          LOG_TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '1970-01-01T00:00:00Z')
+          (umask 077 && printf '%s [INFO] [boot-restore] %s\n' "$LOG_TS" "$1" >> "$LOG_FILE" 2>/dev/null) || true
+          chmod 600 "$LOG_FILE" 2>/dev/null || true
+        fi
+      fi
+    fi
+  fi
 }
 
 mkdir -p /run/lock 2>/dev/null || true

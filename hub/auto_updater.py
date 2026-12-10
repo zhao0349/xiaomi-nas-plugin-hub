@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import http.client
 import json
+import logging
 import random
 import re
 import socket
@@ -13,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import log_utils
 from .installer import HubError
 from .manifest import compare_semver
 from .market_sources import OFFICIAL
@@ -419,6 +421,7 @@ class AutoUpdater:
         plugin_health_prober: Callable[[str], dict[str, Any]] | None = None,
         deploy_lock_factory: Callable[[Path], Any] | None = None,
         tick_interval_sec: float = PROFILE_SAMPLE_INTERVAL_SEC,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.installer = installer
         self.hub_updater = hub_updater
@@ -435,6 +438,7 @@ class AutoUpdater:
         )
         self._deploy_lock_factory = deploy_lock_factory
         self.tick_interval_sec = max(0.05, float(tick_interval_sec))
+        self._logger = logger if logger is not None else getattr(installer, "logger", None)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -536,6 +540,15 @@ class AutoUpdater:
                 self._state["pendingExecutionNotBefore"] = None
                 self._persist_state_locked()
         self._wake_event.set()
+        log_utils.log_event(
+            self._logger,
+            logging.INFO,
+            "auto_update_config_changed",
+            auto_hub=self._config["autoUpdateHub"],
+            auto_plugins=self._config["autoUpdatePlugins"],
+            include_third_party=self._config["includeThirdPartySources"],
+            persist=True,
+        )
         return self.status()
 
     def record_hub_activity(self) -> None:
@@ -647,6 +660,17 @@ class AutoUpdater:
             status="failed",
             reason=pause_reason,
         )
+        log_utils.log_event(
+            self._logger,
+            logging.WARNING,
+            "auto_update_target_paused" if paused else "auto_update_attempt_failed",
+            target=target_key,
+            from_version=from_version,
+            to_version=to_version,
+            error_code=error_code,
+            failures=count,
+            paused=paused,
+        )
 
     def _is_target_blocked_locked(self, target_key: str, version: str, now: float) -> bool:
         rec = self._state["failures"].get(target_key)
@@ -667,6 +691,14 @@ class AutoUpdater:
             if not to_ver:
                 self._state["pendingAutoHub"] = None
                 self._persist_state_locked()
+                log_utils.log_event(
+                    self._logger,
+                    logging.INFO,
+                    "auto_update_hub_reconciled",
+                    from_version=from_ver,
+                    to_version=HUB_VERSION,
+                    persist=True,
+                )
                 return
             try:
                 reached = parse_version(HUB_VERSION) >= parse_version(to_ver)
@@ -685,6 +717,14 @@ class AutoUpdater:
                 )
                 self._state["pendingAutoHub"] = None
                 self._persist_state_locked()
+                log_utils.log_event(
+                    self._logger,
+                    logging.INFO,
+                    "auto_update_hub_reconciled",
+                    from_version=from_ver,
+                    to_version=HUB_VERSION,
+                    persist=True,
+                )
                 return
             try:
                 hub_status = self.hub_updater.status()
@@ -832,6 +872,7 @@ class AutoUpdater:
             return False, False
         target_ver = str(release["version"])
         if not release.get("autoUpdateAllowed"):
+            log_utils.log_event(self._logger, logging.DEBUG, "auto_update_skipped", target="hub", to_version=target_ver, reason="auto_update_disabled")
             with self._lock:
                 if self._append_history_locked(
                     target_type="hub",
@@ -851,6 +892,7 @@ class AutoUpdater:
 
         idle_ok, idle_reason, cooldown = self._current_idle_evaluation(now=now, sample=sample)
         if not idle_ok:
+            log_utils.log_event(self._logger, logging.DEBUG, "auto_update_deferred", target="hub", to_version=target_ver, reason=idle_reason)
             with self._lock:
                 changed = False
                 if self._state.get("pendingCheckDiscoveredAt") is None:
@@ -917,6 +959,15 @@ class AutoUpdater:
             self._persist_state_locked()
 
         try:
+            log_utils.log_event(
+                self._logger,
+                logging.INFO,
+                "auto_update_triggered",
+                target="hub",
+                from_version=HUB_VERSION,
+                to_version=target_ver,
+                persist=True,
+            )
             self.hub_updater.install_from_auto(target_ver, str(release["digest"]))
         except SecurityBoundaryError as exc:
             with self._lock:
@@ -1178,6 +1229,15 @@ class AutoUpdater:
                     return self.installer.install(_pid, clean_mode="none")
 
             try:
+                log_utils.log_event(
+                    self._logger,
+                    logging.INFO,
+                    "auto_update_triggered",
+                    target=pid,
+                    from_version=from_ver,
+                    to_version=to_ver,
+                    persist=True,
+                )
                 self.operation_coordinator.run_operation(
                     kind="plugin_install",
                     target=pid,
@@ -1232,6 +1292,15 @@ class AutoUpdater:
                         reason="空闲时段自动更新成功",
                     )
                     self._persist_state_locked()
+                log_utils.log_event(
+                    self._logger,
+                    logging.INFO,
+                    "auto_update_plugin_succeeded",
+                    target=pid,
+                    from_version=from_ver,
+                    to_version=to_ver,
+                    persist=True,
+                )
 
         if remaining_pending and deferred_by_plugin:
             with self._lock:
@@ -1329,8 +1398,14 @@ class AutoUpdater:
         while not self._stop_event.is_set():
             try:
                 self.run_once()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_utils.log_event(
+                    self._logger,
+                    logging.ERROR,
+                    "auto_updater_loop_error",
+                    exc_type=type(exc).__name__,
+                    exc_info=True,
+                )
             self._wake_event.wait(timeout=self.tick_interval_sec)
             self._wake_event.clear()
 

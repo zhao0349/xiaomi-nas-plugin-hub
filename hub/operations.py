@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import copy
 import json
+import logging
 import os
 import re
 import secrets
@@ -22,6 +23,11 @@ from .security import (
     ensure_private_dir,
     read_private_json,
 )
+
+try:
+    from . import log_utils
+except ImportError:  # pragma: no cover - optional when operations.py is isolated
+    log_utils = None  # type: ignore[assignment]
 
 ACTIVE_OP_STATUSES = frozenset({"queued", "running"})
 TERMINAL_OP_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
@@ -424,6 +430,7 @@ def reconcile_interrupted_operations(
     *,
     wall_clock: Callable[[], float] = time.time,
     max_records: int = 32,
+    interrupted_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Load persisted operations on startup and mark leftover running/queued items as interrupted."""
     loaded = read_private_json(state_file)
@@ -445,6 +452,8 @@ def reconcile_interrupted_operations(
         normalized = build_operation_public_view(entry, include_result=False)
         if status in ACTIVE_OP_STATUSES:
             dirty = True
+            if interrupted_ids is not None:
+                interrupted_ids.append(str(entry.get("operationId")))
             normalized["operationStatus"] = "interrupted"
             normalized["stage"] = "服务重启中断"
             normalized["progressMode"] = "indeterminate"
@@ -470,20 +479,28 @@ class HubOperationCoordinator:
         *,
         wall_clock: Callable[[], float] = time.time,
         max_retained: int = 32,
+        logger: logging.Logger | None = None,
     ) -> None:
         self._state_file = state_file
         self._wall_clock = wall_clock
         self._max_retained = max(4, int(max_retained))
+        self._logger = (
+            logger
+            if logger is not None
+            else (log_utils.get_service_logger("hub") if log_utils is not None and state_file is not None else None)
+        )
         self._lock = threading.Lock()
         self._held_scopes: dict[str, str] = {}
         self._operations: dict[str, dict[str, Any]] = {}
         self._op_order: list[str] = []
         self._op_events: dict[str, threading.Event] = {}
         if self._state_file is not None:
+            interrupted_ids: list[str] = []
             for item in reconcile_interrupted_operations(
                 self._state_file,
                 wall_clock=self._wall_clock,
                 max_records=self._max_retained,
+                interrupted_ids=interrupted_ids,
             ):
                 oid = item["operationId"]
                 rec = {
@@ -493,6 +510,14 @@ class HubOperationCoordinator:
                 }
                 self._operations[oid] = rec
                 self._op_order.append(oid)
+            if interrupted_ids and log_utils is not None:
+                log_utils.log_event(
+                    self._logger,
+                    logging.WARNING,
+                    "operation_interrupted_on_boot",
+                    count=len(interrupted_ids),
+                    latest_op=interrupted_ids[-1],
+                )
 
     def _persist_locked(self) -> None:
         if self._state_file is None:
@@ -653,10 +678,23 @@ class HubOperationCoordinator:
                 exc_box.append(exc)
                 if error_mapper is not None:
                     err_status, err_code, err_msg = error_mapper(exc)
-                    print(
-                        f"[hub-op:{op_id}] kind={kind} target={target} failed ({err_code}): {type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                    )
+                    if log_utils is not None and self._logger is not None:
+                        log_utils.log_event(
+                            self._logger,
+                            logging.ERROR,
+                            "operation_failed",
+                            op_id=op_id,
+                            kind=kind,
+                            target=target,
+                            error_code=err_code,
+                            exc_type=type(exc).__name__,
+                            error=str(exc),
+                        )
+                    else:
+                        print(
+                            f"[hub-op:{op_id}] kind={kind} target={target} failed ({err_code}): {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                        )
                 else:
                     raw_status = getattr(exc, "status_code", None)
                     if raw_status is None:

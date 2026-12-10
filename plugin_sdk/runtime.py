@@ -5,6 +5,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import socket
 import socketserver
 import sys
@@ -12,6 +13,63 @@ import threading
 import time
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 from wsgiref.util import FileWrapper
+
+_EXT_CRED_RE = re.compile(r"\b(https?|ftps?|rtsps?)://[^/\s@]+@", re.IGNORECASE)
+_EXT_QUERY_RE = re.compile(r"(/[^\s?#]*)\?[^\s#\"'<>]+")
+_EXT_AUTH_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
+_EXT_KV_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(password|passwd|secret|token|cookie|authorization|apikey|api_key)\s*([:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}\]<]+)"
+)
+
+
+def _sanitize_ext_text(value: object, *, max_chars: int = 160) -> str:
+    raw = value if isinstance(value, str) else str(value)
+    no_ctrl = "".join(ch for ch in raw.replace("\r", " ").replace("\n", " ").replace("\t", " ") if ord(ch) >= 32 and ord(ch) != 127)
+    redacted = _EXT_CRED_RE.sub(r"\1://[REDACTED]@", no_ctrl)
+    redacted = _EXT_QUERY_RE.sub(r"\1?[REDACTED]", redacted)
+    redacted = _EXT_AUTH_RE.sub(r"\1 [REDACTED]", redacted)
+    redacted = _EXT_KV_RE.sub(r"\1\2[REDACTED]", redacted)
+    collapsed = " ".join(redacted.split())
+    if max_chars > 1 and len(collapsed) > max_chars:
+        return collapsed[: max_chars - 1] + "…"
+    return collapsed
+
+
+def _safe_ext_route(raw_path: object) -> str:
+    text = str(raw_path or "/")
+    clean = "".join(ch for ch in text.replace("\r", "").replace("\n", "") if ord(ch) >= 32 and ord(ch) != 127)
+    base = clean.split("?", 1)[0].split("#", 1)[0] or "/"
+    return _sanitize_ext_text(base, max_chars=160)
+
+
+def _emit_ext_log(level_prefix: str, plugin_id: str, event: str, **fields: object) -> None:
+    safe_pid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(plugin_id or "plugin"))[:40]
+    safe_event = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(event or "event"))[:64]
+    parts = [f"event={safe_event}"]
+    for k, v in fields.items():
+        if v is None:
+            continue
+        clean_k = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(k))
+        if not clean_k:
+            continue
+        if isinstance(v, bool):
+            val_s = "true" if v else "false"
+        elif isinstance(v, int):
+            val_s = str(v)
+        else:
+            val_s = _sanitize_ext_text(v, max_chars=160)
+            if not val_s or any(ch.isspace() or ch in ('"', "=") for ch in val_s):
+                val_s = f'"{val_s.replace(chr(34), chr(39))}"'
+        parts.append(f"{clean_k}={val_s}")
+    line = f"{level_prefix}[xmhub-{safe_pid}] {' '.join(parts)}"
+    if len(line) > 512:
+        line = line[:511] + "…"
+    try:
+        if sys.stderr is not None:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+    except OSError:
+        pass
 
 
 class UnixServer(socketserver.ThreadingMixIn, WSGIServer):
@@ -37,12 +95,13 @@ def response(start, status, body, content_type="text/plain; charset=utf-8"):
     return [body]
 
 
-def _evaluate_defer_update(defer_update):
+def _evaluate_defer_update(defer_update, *, plugin_id: str = "plugin"):
     if defer_update is None:
         return False, ""
     try:
         raw = defer_update()
-    except Exception:
+    except Exception as exc:
+        _emit_ext_log("<4>", plugin_id, "defer_update_check_failed", exc_type=type(exc).__name__)
         return True, "插件状态检查异常，暂推迟更新"
     if isinstance(raw, dict):
         defer = bool(raw.get("deferUpdate"))
@@ -64,7 +123,7 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
         path = environ["PATH_INFO"]
         method = environ["REQUEST_METHOD"]
         if path == "/healthz" and method == "GET":
-            defer, reason = _evaluate_defer_update(defer_update)
+            defer, reason = _evaluate_defer_update(defer_update, plugin_id=plugin_id)
             with activity_lock:
                 last_act = last_user_activity_at[0]
             payload = {
@@ -85,6 +144,13 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
         if (environ.get("HTTP_X_XIAOMI_AUTHENTICATED_USER") != owner
                 or not any(hmac.compare_digest(environ.get(header, ""), token) for header in
                            ("HTTP_X_XIAOMI_PROXY_TOKEN", "HTTP_X_XIAOMI_LAN_PROXY_TOKEN"))):
+            _emit_ext_log(
+                "<4>",
+                plugin_id,
+                "gateway_auth_rejected",
+                method=_sanitize_ext_text(method, max_chars=16),
+                path=_safe_ext_route(path),
+            )
             return response(start, "403 Forbidden", b"Forbidden")
         if not path.startswith(prefix):
             return response(start, "404 Not Found", b"Not found")
@@ -99,7 +165,32 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
             for name in tuple(environ):
                 if name.startswith("HTTP_") and name not in ("HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE"):
                     del environ[name]
-            return backend(environ, start)
+            started = [False]
+
+            def _tracked_start(status_line, headers, exc_info=None):
+                started[0] = True
+                return start(status_line, headers, exc_info) if exc_info is not None else start(status_line, headers)
+
+            try:
+                return backend(environ, _tracked_start)
+            except Exception as exc:
+                _emit_ext_log(
+                    "<3>",
+                    plugin_id,
+                    "wsgi_unhandled_exception",
+                    method=_sanitize_ext_text(method, max_chars=16),
+                    path=_safe_ext_route(route),
+                    exc_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                if started[0]:
+                    raise
+                return response(
+                    start,
+                    "500 Internal Server Error",
+                    json.dumps({"ok": False, "error": "内部服务处理异常，请稍后重试"}, ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
         if method not in ("GET", "HEAD"):
             return response(start, "405 Method Not Allowed", b"Method not allowed")
         file = (ui / (route or "index.html")).resolve()
@@ -141,7 +232,11 @@ def main():
     with UnixServer(str(socket_path), Request) as server:
         socket_path.chmod(0o600)
         server.set_app(app)
-        server.serve_forever()
+        _emit_ext_log("<6>", plugin_id, "service_started", unix_socket=True)
+        try:
+            server.serve_forever()
+        finally:
+            _emit_ext_log("<6>", plugin_id, "service_stopped")
 
 
 if __name__ == "__main__":

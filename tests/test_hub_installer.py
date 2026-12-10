@@ -1618,5 +1618,56 @@ class HubExternalAndEntryMissingTest(unittest.TestCase):
             self.assertEqual(next(p for p in inst.catalog_status()["packages"] if p["id"] == "dockerctl")["status"], "installed")
 
 
+class HubInstallerLoggingCleanupTest(unittest.TestCase):
+    """Verify plugin uninstall & clean-data log retention/removal contracts without PIL full catalog."""
+
+    def test_uninstall_and_clean_uninstalled_data_log_cleanup_tiers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir, pub_key, _fp = build_sample_catalog(work / "sample", plugin_id="dockerctl", version="1.0.0")
+            root = work / "nas"
+            root.mkdir()
+            logs_dir = root / "data/plugin/plugin-hub/logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            inst = HubInstaller(
+                catalog_dir=cat_dir,
+                public_key=pub_key,
+                user_id="u10001",
+                root=root,
+                execute_system=False,
+            )
+
+            # 1. clean_mode="none" and "config" preserve dockerctl.log* and keep cleanedPaths contract intact
+            for mode in ("none", "config"):
+                inst.install("dockerctl")
+                (logs_dir / "dockerctl.log").write_text("warn line\n", encoding="utf-8")
+                (logs_dir / "dockerctl.log.1").write_text("old warn\n", encoding="utf-8")
+                (logs_dir / "hub.log").write_text("hub line\n", encoding="utf-8")
+                res = inst.uninstall("dockerctl", clean_mode=mode)
+                self.assertTrue(res["ok"])
+                self.assertFalse(any("dockerctl.log" in p for p in res["cleanedPaths"]))
+                self.assertTrue((logs_dir / "dockerctl.log").is_file())
+                self.assertTrue((logs_dir / "dockerctl.log.1").is_file())
+                self.assertTrue((logs_dir / "hub.log").is_file())
+
+            # 2. clean_mode="all" on uninstall deletes dockerctl.log* while preserving hub.log
+            inst.install("dockerctl")
+            res_all = inst.uninstall("dockerctl", clean_mode="all")
+            self.assertTrue(res_all["ok"])
+            self.assertFalse((logs_dir / "dockerctl.log").exists())
+            self.assertFalse((logs_dir / "dockerctl.log.1").exists())
+            self.assertTrue((logs_dir / "hub.log").is_file())
+            self.assertFalse(any("dockerctl.log" in p for p in res_all["cleanedPaths"]))
+
+            # 3. clean_uninstalled_data(clean_mode="all") also deletes leftover dockerctl.log*
+            (logs_dir / "dockerctl.log").write_text("residual warn\n", encoding="utf-8")
+            (logs_dir / "dockerctl.log.1").write_text("residual old\n", encoding="utf-8")
+            clean_res = inst.clean_uninstalled_data("dockerctl", clean_mode="all")
+            self.assertTrue(clean_res["ok"])
+            self.assertFalse((logs_dir / "dockerctl.log").exists())
+            self.assertFalse((logs_dir / "dockerctl.log.1").exists())
+            self.assertTrue((logs_dir / "hub.log").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from pathlib import Path
+import logging
 import os
 import secrets
 import sqlite3
@@ -9,6 +10,21 @@ import threading
 
 from ..security import SecurityBoundaryError, atomic_write_private_json, read_private_json
 from .nvr_history import RecordingHistory
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, *, persist: bool = False, **fields: object) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("nvr")
+        _log_utils.log_event(logger, level, event, persist=persist, **fields)
+    except Exception:
+        pass
 
 
 class MissingRecordingCleanup:
@@ -93,14 +109,23 @@ class MissingRecordingCleanup:
             with self.lock:
                 self.state["job"].update(status="failed", error=error)
                 self._save()
+            _log(
+                logging.WARNING,
+                "nvr_missing_cleanup_failed",
+                error_code=getattr(exc, "code", None),
+                exc_type=type(exc).__name__,
+            )
             return
         with self.lock:
             job = self.state["job"]
             job["status"] = "completed"
+            removed_count = int(job.get("removed") or 0)
             previous = self.state["notice"] or {"removed": 0, "runs": 0}
             self.state["notice"] = {"id": job["id"], "removed": previous["removed"] + job["removed"],
                                     "runs": previous["runs"] + 1}
             self._save()
+        if removed_count > 0:
+            _log(logging.INFO, "nvr_missing_cleanup_completed", removed=removed_count)
 
     def _scan_index(self, db, root):
         last = 0

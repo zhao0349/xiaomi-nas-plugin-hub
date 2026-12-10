@@ -6,8 +6,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
+from plugin_sdk import runtime as sdk_runtime
 from scripts.build_plugin_sdk import build
 
 
@@ -71,3 +73,67 @@ class PluginSdkInitTests(unittest.TestCase):
             with zipfile.ZipFile(ext / "out-dv/dataver-0.1.0.mihub") as asset, zipfile.ZipFile(io.BytesIO(asset.read("package.zip"))) as bundle:
                 dv_manifest = json.loads(bundle.read("manifest.json"))
                 self.assertEqual((dv_manifest["dataVersion"], dv_manifest["minDataVersion"]), (2, 1))
+
+    def test_runtime_logs_auth_rejection_and_wsgi_errors_to_stderr_without_hub_files(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            ui = root / "ui"
+            ui.mkdir()
+            (ui / "index.html").write_text("<h1>ok</h1>", encoding="utf-8")
+
+            def _exploding_backend(_environ, _start):
+                raise RuntimeError("boom token=EXT_SECRET_TOKEN_99 at /nas/pool0/u10001/data/a.txt")
+
+            app = sdk_runtime.plugin_application(
+                "quicknote",
+                "u10001",
+                "GOOD_PROXY_TOKEN_XYZ",
+                ui,
+                _exploding_backend,
+            )
+
+            captured_stderr = io.StringIO()
+            with patch.object(sys, "stderr", captured_stderr):
+                # 1. Invalid proxy token -> 403 + redacted <4>[xmhub-quicknote]
+                statuses: list[str] = []
+
+                def _start_403(status_line, _headers):
+                    statuses.append(status_line)
+
+                body_403 = b"".join(
+                    app(
+                        {
+                            "PATH_INFO": "/plugin/u10001/quicknote/api/notes",
+                            "REQUEST_METHOD": "GET",
+                            "QUERY_STRING": "token=LeakQ",
+                            "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10001",
+                            "HTTP_X_XIAOMI_PROXY_TOKEN": "BAD_TOKEN",
+                        },
+                        _start_403,
+                    )
+                )
+                self.assertEqual(statuses[-1], "403 Forbidden")
+                self.assertEqual(body_403, b"Forbidden")
+
+                # 2. Backend exception -> clean JSON 500 + redacted <3>[xmhub-quicknote]
+                body_500 = b"".join(
+                    app(
+                        {
+                            "PATH_INFO": "/plugin/u10001/quicknote/api/notes",
+                            "REQUEST_METHOD": "POST",
+                            "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10001",
+                            "HTTP_X_XIAOMI_PROXY_TOKEN": "GOOD_PROXY_TOKEN_XYZ",
+                        },
+                        _start_403,
+                    )
+                )
+                self.assertEqual(statuses[-1], "500 Internal Server Error")
+                self.assertEqual(json.loads(body_500.decode("utf-8"))["ok"], False)
+
+            err_text = captured_stderr.getvalue()
+            self.assertNotIn("EXT_SECRET_TOKEN_99", err_text)
+            self.assertNotIn("GOOD_PROXY_TOKEN_XYZ", err_text)
+            self.assertNotIn("LeakQ", err_text)
+            self.assertIn("<4>[xmhub-quicknote] event=gateway_auth_rejected", err_text)
+            self.assertIn("<3>[xmhub-quicknote] event=wsgi_unhandled_exception", err_text)
+            self.assertFalse((root / "data/plugin/plugin-hub/logs").exists())

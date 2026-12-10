@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (e.g. Windows dev t
 from . import deploy as deploy_mod
 from . import native_entry
 from .developer_mode import DeveloperModeStore
+from .log_utils import ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES
 from .manifest import PLUGIN_ID_RE, load_verified_catalog, validate_manifest, validate_github_mirrors
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
 from .security import SecurityBoundaryError, read_regular_file_bytes
@@ -49,6 +50,20 @@ TOTAL_HEALTHZ_DEADLINE_SEC = 4.0
 MAX_RECENT_OPERATIONS = 10
 MAX_AUTO_UPDATE_PAUSED = 10
 MAX_AUTO_UPDATE_HISTORY = 5
+MAX_PERSISTENT_TAIL_BYTES_PER_FILE = 64 * 1024
+MAX_PERSISTENT_ENTRIES_PER_SERVICE = 25
+MAX_PERSISTENT_ENTRIES_TOTAL = 160
+_PERSISTENT_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s+\[([A-Z]+)\]\s+\[([a-z0-9-]+)\]\s+(.*)$"
+)
+_LEVEL_TO_PRIORITY: dict[str, str] = {
+    "CRITICAL": "2",
+    "ERROR": "3",
+    "WARNING": "4",
+    "WARN": "4",
+    "INFO": "6",
+    "DEBUG": "7",
+}
 
 ALLOWED_DIAGNOSTIC_UNITS: frozenset[str] = frozenset({
     "xiaomi-plugin-hub.service",
@@ -80,7 +95,7 @@ _SOURCE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 REVIEW_NOTICE = (
     "本诊断快照仅按允许字段白名单采集宿主机概要、环境预检、Hub 版本与更新状态、软件源公开元信息、近期任务摘要、"
     "受管与依赖服务 systemd 状态、Unix Socket 及只读 /healthz 探活（日志默认关闭；仅在您主动勾选时采集受管服务"
-    "近期日志与本次开机恢复日志，并经双阶段过滤与强脱敏）。严禁采集凭据、Token、Cookie、私钥、完整环境变量、"
+    "近期日志、本次开机恢复日志及跨重启关键日志，并经双阶段过滤与强脱敏）。严禁采集凭据、Token、Cookie、私钥、完整环境变量、"
     "软件源 PEM 公钥正文、开发者模式批准码、原始配置文件及 /nas/pool0 用户业务文件。"
     "文件仅本地保存且不会自动上传；公开分享或发送给他人协助排查前，请先预览并自行复核内容。"
 )
@@ -1091,35 +1106,186 @@ def _utf8_json_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")) + 1
 
 
-def _drop_oldest_from_largest_unit(entries: list[dict[str, Any]]) -> None:
+def _read_tail_regular_file(path: Path, *, max_bytes: int) -> str:
+    """Read up to the tail `max_bytes` of a regular file without following symlinks."""
+    if path.is_symlink():
+        raise SecurityBoundaryError("UNSAFE_SYMLINK", f"Refusing symlink: {path}", 400)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    read_from = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityBoundaryError("NOT_REGULAR_FILE", f"Expected regular file: {path}", 400)
+        size = max(0, int(st.st_size))
+        read_from = max(0, size - max_bytes)
+        if read_from > 0:
+            os.lseek(fd, read_from, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = max_bytes + 4096
+        while remaining > 0:
+            chunk = os.read(fd, min(16384, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if read_from > 0:
+        nl = text.find("\n")
+        text = text[nl + 1 :] if nl >= 0 else ""
+    return text
+
+
+def _collect_persistent_logs(
+    resolved_root: Path,
+    hub_base: Path,
+    *,
+    logs_section: dict[str, Any],
+    trunc_reasons: list[str],
+) -> bool:
+    """Collect and strictly sanitize allowlisted persistent `/data` log entries."""
+    logs_dir = hub_base / "logs"
+    if logs_dir.is_symlink() or not _has_non_symlink_ancestors(logs_dir, resolved_root):
+        if logs_dir.is_symlink() or logs_dir.exists():
+            logs_section["persistentOmittedFiles"].append({"file": "logs", "reason": "unsafe_symlink"})
+            return True
+        return False
+    if not logs_dir.is_dir():
+        return False
+
+    try:
+        real_logs_dir = Path(os.path.realpath(logs_dir))
+    except OSError:
+        logs_section["persistentOmittedFiles"].append({"file": "logs", "reason": "unreadable_dir"})
+        return True
+
+    degraded = False
+    collected: list[dict[str, Any]] = []
+    for service_id, base_name in SERVICE_LOG_FILENAMES.items():
+        if base_name not in ALLOWED_PERSISTENT_LOG_FILENAMES:
+            continue
+        service_entries: list[dict[str, Any]] = []
+        for fname in (f"{base_name}.1", base_name):
+            candidate = logs_dir / fname
+            if candidate.is_symlink():
+                logs_section["persistentOmittedFiles"].append({"file": fname, "reason": "unsafe_symlink"})
+                degraded = True
+                continue
+            try:
+                real_candidate = Path(os.path.realpath(candidate))
+            except OSError:
+                logs_section["persistentOmittedFiles"].append({"file": fname, "reason": "unreadable_path"})
+                degraded = True
+                continue
+            if real_candidate.parent != real_logs_dir or real_candidate.name != fname:
+                logs_section["persistentOmittedFiles"].append({"file": fname, "reason": "unsafe_symlink"})
+                degraded = True
+                continue
+            if not candidate.exists():
+                continue
+            if not candidate.is_file():
+                logs_section["persistentOmittedFiles"].append({"file": fname, "reason": "not_regular_file"})
+                degraded = True
+                continue
+            try:
+                raw_text = _read_tail_regular_file(candidate, max_bytes=MAX_PERSISTENT_TAIL_BYTES_PER_FILE)
+            except PermissionError:
+                logs_section["persistentOmittedFiles"].append({"file": fname, "reason": "permission_denied"})
+                degraded = True
+                continue
+            except (SecurityBoundaryError, OSError) as exc:
+                reason = exc.code.lower() if isinstance(exc, SecurityBoundaryError) else type(exc).__name__
+                logs_section["persistentOmittedFiles"].append({"file": fname, "reason": reason})
+                degraded = True
+                continue
+
+            logs_section["persistentFilesRead"].append(fname)
+            for raw_line in raw_text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                match = _PERSISTENT_LINE_RE.match(line)
+                if match:
+                    ts, lvl, _parsed_svc, msg_body = match.groups()
+                else:
+                    ts, lvl, msg_body = "", "INFO", line
+                sanitized, _drop_reason = sanitize_log_message(msg_body)
+                if sanitized is None:
+                    logs_section["droppedUnsafeCount"] += 1
+                    continue
+                service_entries.append({
+                    "timestamp": ts,
+                    "service": service_id,
+                    "level": lvl,
+                    "priority": _LEVEL_TO_PRIORITY.get(lvl, "6"),
+                    "file": fname,
+                    "message": sanitized,
+                })
+
+        if len(service_entries) > MAX_PERSISTENT_ENTRIES_PER_SERVICE:
+            service_entries = service_entries[-MAX_PERSISTENT_ENTRIES_PER_SERVICE:]
+            if "per_service_persistent_log_limit_reached" not in trunc_reasons:
+                trunc_reasons.append("per_service_persistent_log_limit_reached")
+        collected.extend(service_entries)
+
+    while len(collected) > MAX_PERSISTENT_ENTRIES_TOTAL:
+        _drop_oldest_from_largest_group(collected, "service")
+        if "persistent_log_total_limit_reached" not in trunc_reasons:
+            trunc_reasons.append("persistent_log_total_limit_reached")
+
+    logs_section["persistentEntries"].extend(collected)
+    return degraded
+
+
+def _drop_oldest_from_largest_group(items: list[dict[str, Any]], group_key: str) -> None:
     counts: dict[str, int] = {}
-    for item in entries:
-        u = str(item.get("unit") or "")
-        counts[u] = counts.get(u, 0) + 1
+    for item in items:
+        grp_val = str(item.get(group_key) or "")
+        counts[grp_val] = counts.get(grp_val, 0) + 1
     if not counts:
-        entries.pop(0)
+        items.pop(0)
         return
-    target_unit = max(counts.items(), key=lambda kv: kv[1])[0]
-    for idx, item in enumerate(entries):
-        if str(item.get("unit") or "") == target_unit:
-            entries.pop(idx)
+    target_grp = max(counts.items(), key=lambda kv: kv[1])[0]
+    for idx, item in enumerate(items):
+        if str(item.get(group_key) or "") == target_grp:
+            items.pop(idx)
             return
-    entries.pop(0)
+    items.pop(0)
+
+
+def _drop_oldest_from_largest_unit(entries: list[dict[str, Any]]) -> None:
+    _drop_oldest_from_largest_group(entries, "unit")
 
 
 def _enforce_size_budget(report: dict[str, Any]) -> None:
     trunc_reasons: list[str] = report["truncationReasons"]
     logs_obj = report.get("logs") if isinstance(report.get("logs"), dict) else None
     entries = logs_obj.get("entries") if logs_obj and isinstance(logs_obj.get("entries"), list) else []
+    persistent_entries = (
+        logs_obj.get("persistentEntries")
+        if logs_obj and isinstance(logs_obj.get("persistentEntries"), list)
+        else []
+    )
 
-    if entries:
-        while _utf8_json_bytes({"entries": entries}) > MAX_LOGS_BUDGET_BYTES and entries:
-            _drop_oldest_from_largest_unit(entries)
-            if "log_budget_128kib_exceeded" not in trunc_reasons:
-                trunc_reasons.append("log_budget_128kib_exceeded")
+    while (entries or persistent_entries) and (
+        _utf8_json_bytes({"entries": entries, "persistentEntries": persistent_entries}) > MAX_LOGS_BUDGET_BYTES
+    ):
+        if entries:
+            _drop_oldest_from_largest_group(entries, "unit")
+        else:
+            _drop_oldest_from_largest_group(persistent_entries, "service")
+        if "log_budget_128kib_exceeded" not in trunc_reasons:
+            trunc_reasons.append("log_budget_128kib_exceeded")
 
-    while _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and entries:
-        _drop_oldest_from_largest_unit(entries)
+    while _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and (entries or persistent_entries):
+        if entries:
+            _drop_oldest_from_largest_group(entries, "unit")
+        else:
+            _drop_oldest_from_largest_group(persistent_entries, "service")
         if "global_budget_512kib_trimmed_logs" not in trunc_reasons:
             trunc_reasons.append("global_budget_512kib_trimmed_logs")
 
@@ -1658,6 +1824,9 @@ def collect_diagnostics(
         "windowMinutes": clamped_window,
         "unitsQueried": [],
         "entries": [],
+        "persistentFilesRead": [],
+        "persistentEntries": [],
+        "persistentOmittedFiles": [],
         "droppedUnsafeCount": 0,
         "omittedUnits": [],
     }
@@ -1750,6 +1919,14 @@ def collect_diagnostics(
                         "message": sanitized,
                     })
                     unit_count += 1
+
+        if _collect_persistent_logs(
+            resolved_root,
+            hub_base,
+            logs_section=logs_section,
+            trunc_reasons=trunc_reasons,
+        ):
+            section_status["logs"] = "degraded"
 
     report: dict[str, Any] = {
         "schemaVersion": DIAGNOSTICS_SCHEMA_VERSION,

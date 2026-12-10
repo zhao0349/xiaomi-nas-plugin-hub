@@ -917,6 +917,94 @@ class HubDiagnosticsTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_persistent_logs_collection_redaction_symlinks_and_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            root.mkdir()
+            self._prepare_nas_with_secrets(root, plant_corrupt_lan_auth=False)
+            hub_base = root / "data/plugin/plugin-hub"
+            logs_dir = hub_base / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+
+            # Create chronological .log.1 and .log plus unsafe lines that emit-time redaction would miss if hand-edited
+            (logs_dir / "hub.log.1").write_text(
+                "2026-12-10T01:00:00Z [INFO] [hub] event=service_started version=1.0.0\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "hub.log").write_text(
+                "\n".join(
+                    [
+                        "2026-12-10T02:00:00Z [ERROR] [hub] event=fail path=/nas/pool0/u10001/data/private-tax.pdf",
+                        "2026-12-10T02:01:00Z [WARNING] [hub] rtsps://owner:CamPass@camera.invalid/stream1",
+                        "2026-12-10T02:02:00Z [WARNING] [hub] Cookie: xiaomi_plugin_hub_session=LEAK_COOKIE",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Non-allowlisted file must never be read
+            (logs_dir / "random.log").write_text("SHOULD_NOT_BE_READ\n", encoding="utf-8")
+            # Symlinked allowlisted log must be refused cleanly
+            if hasattr(os, "symlink"):
+                outside = work / "outside-secret.txt"
+                outside.write_text("OUTSIDE_SECRET_LINE\n", encoding="utf-8")
+                (logs_dir / "dockerctl.log").symlink_to(outside)
+
+            # Off by default -> persistent fields remain empty
+            off_report = diag_mod.collect_diagnostics(
+                root=root,
+                catalog_dir=hub_base / "catalog",
+                public_key=hub_base / "trusted-repository-public.pem",
+                user_id="u10001",
+                include_logs=False,
+            )
+            self.assertEqual(off_report["logs"]["persistentFilesRead"], [])
+            self.assertEqual(off_report["logs"]["persistentEntries"], [])
+            self.assertEqual(off_report["logs"]["persistentOmittedFiles"], [])
+
+            on_report = diag_mod.collect_diagnostics(
+                root=root,
+                catalog_dir=hub_base / "catalog",
+                public_key=hub_base / "trusted-repository-public.pem",
+                user_id="u10001",
+                include_logs=True,
+                log_runner=lambda *_a: SimpleNamespace(returncode=0, stdout="", stderr=""),
+            )
+            self.assertEqual(on_report["logs"]["persistentFilesRead"], ["hub.log.1", "hub.log", "hub-deploy.log"])
+            hub_entries = [e for e in on_report["logs"]["persistentEntries"] if e["service"] == "hub"]
+            self.assertEqual(
+                [e["file"] for e in hub_entries],
+                ["hub.log.1", "hub.log"],
+            )
+            self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", hub_entries[1]["message"])
+            self.assertGreaterEqual(on_report["logs"]["droppedUnsafeCount"], 2)
+            serialized = json.dumps(on_report, ensure_ascii=False)
+            for forbidden in ("private-tax.pdf", "CamPass", "LEAK_COOKIE", "SHOULD_NOT_BE_READ", "OUTSIDE_SECRET_LINE"):
+                self.assertNotIn(forbidden, serialized)
+            if hasattr(os, "symlink"):
+                self.assertEqual(on_report["sectionStatus"]["logs"], "degraded")
+                self.assertIn({"file": "dockerctl.log", "reason": "unsafe_symlink"}, on_report["logs"]["persistentOmittedFiles"])
+
+            # Budget check: oversized persistentEntries are trimmed within MAX_DIAGNOSTICS_BYTES
+            (logs_dir / "webdav.log").write_text(
+                "\n".join(f"2026-12-10T02:{i % 60:02d}:00Z [WARNING] [webdav] idx={i} " + ("X" * 200) for i in range(40))
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.object(diag_mod, "MAX_DIAGNOSTICS_BYTES", 8192):
+                budget_report = diag_mod.collect_diagnostics(
+                    root=root,
+                    catalog_dir=hub_base / "catalog",
+                    public_key=hub_base / "trusted-repository-public.pem",
+                    user_id="u10001",
+                    include_logs=True,
+                    log_runner=lambda *_a: SimpleNamespace(returncode=0, stdout="", stderr=""),
+                )
+            encoded = (json.dumps(budget_report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            self.assertLessEqual(len(encoded), 8192)
+            self.assertTrue(budget_report["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

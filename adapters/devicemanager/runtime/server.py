@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -32,6 +33,7 @@ import socket
 import socketserver
 import stat
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -46,6 +48,40 @@ try:
     import grp
 except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
+
+_dm_resolved = Path(__file__).resolve()
+_dm_candidates = [_dm_resolved.parent / "_vendor"]
+if len(_dm_resolved.parents) > 3:
+    _dm_candidates.append(_dm_resolved.parents[3])
+for _dm_cand in _dm_candidates:
+    if (_dm_cand / "hub" / "log_utils.py").is_file():
+        if str(_dm_cand) not in sys.path:
+            sys.path.insert(0, str(_dm_cand))
+        break
+
+try:
+    from hub import log_utils as _dm_log_utils
+except ImportError:  # pragma: no cover - fallback when vendored log_utils is absent
+    _dm_log_utils = None  # type: ignore[assignment]
+
+
+def _dm_log(
+    logger: logging.Logger | None,
+    level: int,
+    event: str,
+    *,
+    persist: bool = False,
+    exc_info: Any = False,
+    **fields: Any,
+) -> None:
+    if _dm_log_utils is not None and logger is not None:
+        _dm_log_utils.log_event(logger, level, event, persist=persist, exc_info=exc_info, **fields)
+
+
+def _dm_safe_route_path(raw_path: str | None) -> str:
+    if _dm_log_utils is not None:
+        return _dm_log_utils.sanitize_route_path(raw_path)
+    return "/"
 
 
 PLUGIN_VERSION = "1.0.0-hub.18"
@@ -750,8 +786,10 @@ class UpsMonitor:
         shutdown_executor: Callable[[], None] | None = None,
         shutdown_after_sec: int = UPS_SHUTDOWN_AFTER_SEC,
         retry_throttle_sec: int = UPS_RETRY_THROTTLE_SEC,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.state_dir = state_dir
+        self._logger = logger
         self.config_file = state_dir / "config.json"
         self.timer_file = state_dir / "ups-timer.json"
         self.cmd_runner = cmd_runner
@@ -899,11 +937,23 @@ class UpsMonitor:
     def _record_sample_locked(
         self, state: str | None, health: str | None, device_power: str | None, sampled_bt: float
     ) -> None:
+        prev_state = self._last_state
         self._last_state = state
         self._last_health = health
         self._device_power = device_power
         self._sample_boottime = sampled_bt
         self._sampled_at_ms = int(self.wall_clock() * 1000)
+        if state is not None and prev_state != state:
+            lvl = logging.WARNING if state == "UPS" or prev_state == "UPS" else logging.INFO
+            _dm_log(
+                self._logger,
+                lvl,
+                "ups_state_changed",
+                prev=prev_state or "unknown",
+                state=state,
+                health=health or "unknown",
+                persist=(state == "UPS" or prev_state == "UPS"),
+            )
         if self._started_boottime is not None and (not self._policy_enabled or state != "UPS"):
             # An unreadable supply cannot undo an already accepted request.
             preserve_accepted = (
@@ -951,6 +1001,14 @@ class UpsMonitor:
                 if not self._policy_enabled:
                     self._reset_timer_locked()
             snap = self._format_snapshot_locked(self.clock())
+        if not stale:
+            _dm_log(
+                self._logger,
+                logging.INFO,
+                "ups_policy_changed",
+                enabled=target_enabled,
+                persist=True,
+            )
         snap["applied"] = not stale
         return snap
 
@@ -982,6 +1040,13 @@ class UpsMonitor:
                     self._started_boottime = now_bt
                     self._started_at = int(self.wall_clock())
                     self._save_timer()
+                    _dm_log(
+                        self._logger,
+                        logging.WARNING,
+                        "ups_outage_countdown_started",
+                        shutdown_after_sec=self.shutdown_after_sec,
+                        persist=True,
+                    )
 
                 if not self._attempt_due_locked(now_bt):
                     return self._format_snapshot_locked(now_bt)
@@ -1011,6 +1076,13 @@ class UpsMonitor:
                 # A policy change while systemctl was running may have retired this event.
                 if self._request_revision == attempt_revision:
                     self._set_shutdown_request_locked(result)
+                _dm_log(
+                    self._logger,
+                    logging.ERROR if result in ("failed", "unconfirmed") else logging.WARNING,
+                    "ups_auto_shutdown_result",
+                    result=result,
+                    persist=True,
+                )
                 return self._format_snapshot_locked(self.clock())
 
     def _format_snapshot_locked(self, now_bt: float) -> dict[str, Any]:
@@ -1185,8 +1257,10 @@ class DeviceMonitorBackend:
         docker_stats_ttl_sec: int = 10,
         history_interval_sec: int = 60,
         max_history_points: int = 1440,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.state_dir = state_dir
+        self.logger = logger
         self.ups_pairing = UpsMonitorPairing(state_dir)
         self.proc_root = proc_root
         self.sys_root = sys_root
@@ -1238,6 +1312,7 @@ class DeviceMonitorBackend:
                 lambda: _read_text(proc_root / "sys" / "kernel" / "random" / "boot_id")
             ),
             shutdown_executor=shutdown_executor,
+            logger=logger,
         )
 
     def _load_history(self) -> list[dict[str, Any]]:
@@ -1502,6 +1577,7 @@ class DeviceMonitorBackend:
                 5.0,
             )
             if rc != 0 or not out.strip():
+                _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="lsblk", rc=rc)
                 return {
                     "available": False,
                     "cachedAtMs": None,
@@ -1551,6 +1627,8 @@ class DeviceMonitorBackend:
                     smart = {}
 
                 standby = _is_smart_standby(s_rc, s_out, smart)
+                if not standby and s_rc not in (0, 2) and not smart:
+                    _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
                 raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
                 if raw_cap is None:
                     raw_cap = blk.get("size")
@@ -1715,6 +1793,7 @@ class DeviceMonitorBackend:
                 5.0,
             )
             if rc != 0:
+                _dm_log(self.logger, logging.WARNING, "docker_probe_failed", cmd="docker_ps", rc=rc)
                 return {
                     "available": False,
                     "cachedAtMs": None,
@@ -2146,12 +2225,25 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         slot_acquire_timeout_sec: float = 2.0,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.backend = backend
         self.ui_dir = ui_dir
         self.dev = dev
         self.require_account_header = require_account_header
         self.health_only = health_only
+        self.logger: logging.Logger | None = (
+            None
+            if health_only
+            else (
+                logger
+                if logger is not None
+                else (
+                    getattr(backend, "logger", None)
+                    or (_dm_log_utils.configure_service_logger("devicemanager") if _dm_log_utils is not None else None)
+                )
+            )
+        )
         self.proxy_token = proxy_token
         self.cgi_proxy_token = cgi_proxy_token
         self.socket_group = socket_group
@@ -2266,6 +2358,30 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         finally:
             self._request_slots.release()
 
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        if not self.health_only:
+            _dm_log(
+                self.logger,
+                logging.INFO,
+                "service_started",
+                plugin="devicemanager",
+                version=PLUGIN_VERSION,
+                unix_socket=self.is_unix_socket,
+                persist=True,
+            )
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        finally:
+            if not self.health_only:
+                _dm_log(
+                    self.logger,
+                    logging.INFO,
+                    "service_stopped",
+                    plugin="devicemanager",
+                    version=PLUGIN_VERSION,
+                    persist=True,
+                )
+
     def server_close(self) -> None:
         super().server_close()
         if self.socket_path is not None and self._bound_unix_socket:
@@ -2306,6 +2422,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
         cgi_proxy_token: str | None = None,
         socket_group: str | int | None = None,
         require_account_header: bool = False,
+        logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(
             Path(socket_path),
@@ -2319,6 +2436,7 @@ class DeviceManagerUnixHTTPServer(DeviceManagerHTTPServer):
             cgi_proxy_token=cgi_proxy_token,
             socket_group=socket_group,
             require_account_header=require_account_header,
+            logger=logger,
         )
 
 
@@ -2375,12 +2493,27 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
+    def _logger(self) -> logging.Logger | None:
+        return getattr(getattr(self, "server", None), "logger", None)
+
     def _send_json(
         self,
         status: int,
         payload: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
+        *,
+        _skip_error_log: bool = False,
     ) -> None:
+        if not _skip_error_log and int(status) >= 400 and isinstance(payload, dict):
+            _dm_log(
+                self._logger(),
+                logging.ERROR if int(status) >= 500 else logging.WARNING,
+                "http_api_error",
+                method=getattr(self, "command", "UNKNOWN"),
+                path=_dm_safe_route_path(getattr(self, "path", "/")),
+                status=int(status),
+                error_code=payload.get("errorCode"),
+            )
         body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
 
@@ -2911,9 +3044,18 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
             self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
         except Exception:
+            _dm_log(
+                self._logger(),
+                logging.ERROR,
+                "http_unhandled_exception",
+                method=getattr(self, "command", "GET"),
+                path=_dm_safe_route_path(getattr(self, "path", "/")),
+                exc_info=True,
+            )
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+                _skip_error_log=True,
             )
 
     def do_POST(self) -> None:
@@ -2978,6 +3120,13 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Invalid JSON request body") from exc
                 if sub_path == "/api/ups/pairing":
                     result = self.dm_server.backend.ups_pairing.configure(body, self.headers.get("Host", ""))
+                    _dm_log(
+                        self._logger(),
+                        logging.INFO,
+                        "ups_pairing_updated",
+                        paired=result.get("paired"),
+                        persist=True,
+                    )
                     self._send_json(HTTPStatus.OK, result)
                     return
                 if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
@@ -3028,9 +3177,18 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "持久化 UPS 策略失败，配置目录不可写"},
                 )
         except Exception:
+            _dm_log(
+                self._logger(),
+                logging.ERROR,
+                "http_unhandled_exception",
+                method=getattr(self, "command", "GET"),
+                path=_dm_safe_route_path(getattr(self, "path", "/")),
+                exc_info=True,
+            )
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+                _skip_error_log=True,
             )
 
 
@@ -3053,16 +3211,16 @@ def start_background_workers(
                 ):
                     backend.record_history_point(snap)
                     last_history_bt = now_bt
-            except Exception:
-                pass
+            except Exception as exc:
+                _dm_log(backend.logger, logging.ERROR, "worker_loop_error", worker="sampler", exc_type=type(exc).__name__, exc_info=True)
             stop_event.wait(live_interval_sec)
 
     def ups_loop() -> None:
         while not stop_event.is_set():
             try:
                 backend.ups.tick()
-            except Exception:
-                pass
+            except Exception as exc:
+                _dm_log(backend.logger, logging.ERROR, "worker_loop_error", worker="ups", exc_type=type(exc).__name__, exc_info=True)
             stop_event.wait(1.0)
 
     threads = [
@@ -3180,11 +3338,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit(f"Invalid gateway proxy token file: {candidate_token_path}")
             proxy_token = tok
 
+    dm_logger = _dm_log_utils.configure_service_logger("devicemanager") if _dm_log_utils is not None else None
     backend = DeviceMonitorBackend(
         state_dir=args.state_dir,
         pool_mount=args.pool_mount,
         docker_bin=os.environ.get("DOCKER_BIN", "").strip() or "/data/docker/docker",
         smartctl_bin=os.environ.get("SMARTCTL_BIN", "").strip() or "/usr/sbin/smartctl",
+        logger=dm_logger,
     )
     stop_event = threading.Event()
     worker_threads: list[threading.Thread] = []

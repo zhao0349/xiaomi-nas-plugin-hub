@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Mapping
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
+from .log_utils import HUB_OWN_LOG_SERVICES, SERVICE_LOG_FILENAMES, cleanup_service_logs
 from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes
@@ -425,7 +426,7 @@ def _log_redacted_origin_denial(
     safe_method = re.sub(r'[^A-Z0-9_-]', '?', (method or '').upper())[:16] or 'UNKNOWN'
     try:
         sys.stderr.write(
-            f"[native_entry] CROSS_ORIGIN_DENIED channel={channel} method={safe_method} "
+            f"<4>[native_entry] CROSS_ORIGIN_DENIED channel={channel} method={safe_method} "
             f"origin_state={origin_state} origin_host_match={origin_host_match} "
             f"has_host={has_host} sec_fetch_site={sec_state}\n"
         )
@@ -1314,7 +1315,8 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
         str(BASE / 'native-projections.json'),
     ]
     state_dir = _managed_target(root, BASE / 'state')
-    if not state_dir.is_dir() or not any(state_dir.glob('*.json')):
+    no_managed_plugins = not state_dir.is_dir() or not any(state_dir.glob('*.json'))
+    if no_managed_plugins:
         names.extend(('/etc/systemd/system/xiaomi-plugin-hub-restore.service',
                       '/etc/cron.d/xiaomi-plugin-hub-restore',
                       '/data/plugin/plugin-hub/boot-restore.sh'))
@@ -1329,6 +1331,16 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
                 (sec_dir / fname).unlink(missing_ok=True)
     if trust_anchor_target is not None:
         trust_anchor_target.unlink(missing_ok=True)
+    try:
+        base_dir, resolved_root = _assert_base_path_safe(root, action_label='cleaning Hub logs')
+        cleanup_service_logs(
+            base_dir / 'logs',
+            SERVICE_LOG_FILENAMES.keys() if no_managed_plugins else HUB_OWN_LOG_SERVICES,
+            remove_empty_dir=no_managed_plugins,
+            stop_at=resolved_root,
+        )
+    except RuntimeError:
+        pass
 
 
 if __name__ == '__main__':

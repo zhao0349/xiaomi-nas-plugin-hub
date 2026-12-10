@@ -119,6 +119,9 @@ function buildSampleReport(overrides: Partial<DiagnosticsReport> = {}): Diagnost
       windowMinutes: 60,
       unitsQueried: [],
       entries: [],
+      persistentFilesRead: [],
+      persistentEntries: [],
+      persistentOmittedFiles: [],
       droppedUnsafeCount: 0,
       omittedUnits: [],
     },
@@ -281,6 +284,33 @@ test('DiagnosticsModal renders required DOM contract, summary card, window contr
   assert.ok(html.includes('data-testid="hg-diag-window-180"'));
   assert.ok(html.includes('Hub v1.3.4'));
   assert.ok(html.includes('Schema v2'));
+  assert.ok(html.includes('跨重启关键日志'));
+
+  const withPersistent = buildSampleReport({
+    logs: {
+      enabled: true,
+      windowMinutes: 60,
+      unitsQueried: ['xiaomi-plugin-hub.service'],
+      entries: [],
+      persistentFilesRead: ['hub.log'],
+      persistentEntries: [
+        {
+          timestamp: '2026-12-10T03:00:00Z',
+          service: 'hub',
+          level: 'INFO',
+          priority: '6',
+          file: 'hub.log',
+          message: 'event=service_started',
+        },
+      ],
+      persistentOmittedFiles: [],
+      droppedUnsafeCount: 0,
+      omittedUnits: [],
+    },
+  });
+  const persistentSnap = serializeDiagnosticsSnapshot(withPersistent);
+  assert.ok(persistentSnap.text.includes('"persistentEntries"'));
+  assert.ok(persistentSnap.text.includes('"persistentFilesRead"'));
 });
 
 test('ThemeSwitch renders compact icon-only controls and Hub overflow menu houses theme/diagnostics/logout', () => {

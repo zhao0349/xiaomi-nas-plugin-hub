@@ -47,6 +47,12 @@ NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因
 - **`motrix` 与 `qbittorrent`**：受管下载引擎以独立 Docker 容器（`xiaomi-hub-motrix` / `xiaomi-hub-qbittorrent`）运行，引擎配置位于 `/data/plugin/<id>/engine-config`，任务状态位于 `/data/backup/plugins/<id>/state`。普通卸载插件程序不会销毁容器、配置或已下载文件；若用户主动勾选“清理配置”，安装器在发现受管容器或仍在挂载 `engine-config` 的容器时会明确拦截（`409 ENGINE_CONTAINER_EXISTS`），要求先在工作台卸载对应引擎容器，避免残留失控容器或误删配置。
 - **`devicemanager`**：负责系统遥测与 UPS 保护，状态位于 `/data/plugin/xiaomi-device-manager/state/`，详见[设备管家设计](../adapters/devicemanager/DESIGN.md)。
 
+### 4.4 双层结构化日志布局与清理边界
+为兼顾 SSH 即时排障与 eMMC 闪存寿命，Hub、部署/升级/恢复任务及第一方业务插件共用标准库日志工具 `hub/log_utils.py`（独立外部扩展插件仅在 `plugin_sdk/runtime.py` 内置最小 `stderr` 兜底日志，不写入 `/data` 日志目录）：
+- **内存日志流（`systemd-journald`）**：各服务将达到或高于 `XMHUB_LOG_LEVEL`（默认 `INFO`）的简洁 `key=value` 结构化事件附带 syslog `<N>` 优先级前缀输出到 `stderr`，进入 `tmpfs` 托管的 `journald`；临时排查开启 `DEBUG` 级别时同样只进入 `journald`，绝不写入持久化分区。
+- **跨重启关键日志（`/data/plugin/plugin-hub/logs/`）**：仅 `WARNING` 及以上告警/异常，以及标记了 `persist=True` 的关键生命周期事件（如服务启停、安装升级、开机恢复、设备配对与容器操作），写入白名单限定的 `/data/plugin/plugin-hub/logs/<service>.log`（目录权限 `0700`，文件权限 `0600`，单服务按 `256 KiB × 2` 上限双文件轮转，并带 60 秒高频重复告警折叠保护）。
+- **清理归属**：插件执行常规或仅清配置的卸载时保留 `<plugin>.log*`；仅在 `--clean-all`（及对应已卸载残留清理）时清除该插件持久化日志。执行 `withdraw` 卸载 Hub 时，若宿主机仍有受管插件，仅清理 Hub 自身日志（`hub`、`hub-update`、`hub-deploy`）；若已无受管插件，则一并清除白名单持久化日志并移除空目录。
+
 ## 5. 插件独立性与数据目录红线
 
 - **业务零互调**：第一方插件可按需独立安装与卸载，前端提供返回插件市场的入口，后端彼此无运行期调用依赖。

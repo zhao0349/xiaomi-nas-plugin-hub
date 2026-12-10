@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import getpass
 import json
+import logging
 import os
 import platform
 import re
@@ -29,7 +30,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-from . import native_entry
+from . import log_utils, native_entry
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes, _mkdir_traversable, _remove_path, _replace_tree_or_file
 from .manifest import copy_catalog_index, validate_manifest, verify_signed_catalog_dir
 from .registry import RegistryError, atomic_write_json
@@ -780,6 +781,16 @@ def _execute_hub_deploy(
     if dry_run:
         return result_base
 
+    deploy_logger = log_utils.configure_service_logger("hub-deploy", root=resolved_root)
+    log_utils.log_event(
+        deploy_logger,
+        logging.INFO,
+        "hub_deploy_started",
+        action=action,
+        user_id=uid,
+        packages=len(package_ids),
+        persist=True,
+    )
     with _deploy_lock(resolved_root):
         if require_existing_hub:
             _ensure_hub_installed(resolved_root)
@@ -936,13 +947,42 @@ def _execute_hub_deploy(
                     if existed_before.get("hub_service"):
                         _run_sys_best_effort(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"])
                 if rollback_errors:
+                    log_utils.log_event(
+                        deploy_logger,
+                        logging.ERROR,
+                        "hub_deploy_rollback_incomplete",
+                        action=action,
+                        error=str(exc),
+                        rollback_error_count=len(rollback_errors),
+                        persist=True,
+                    )
                     raise DeployError(
                         "ROLLBACK_INCOMPLETE", f"{action} failed: {exc}. Backup retained at {backup_dir}",
                         details={"backupPath": str(backup_dir), "rollbackErrors": rollback_errors},
                     ) from exc
+                log_utils.log_event(
+                    deploy_logger,
+                    logging.ERROR,
+                    "hub_deploy_failed_rolled_back",
+                    action=action,
+                    error_code=getattr(exc, "code", None),
+                    exc_type=type(exc).__name__,
+                    error=str(exc),
+                    persist=True,
+                )
                 if isinstance(exc, DeployError):
                     raise
                 raise DeployError("DEPLOY_FAILED", f"{action} failed and was rolled back: {exc}") from exc
+            log_utils.log_event(
+                deploy_logger,
+                logging.ERROR,
+                "hub_deploy_failed",
+                action=action,
+                error_code=getattr(exc, "code", None),
+                exc_type=type(exc).__name__,
+                error=str(exc),
+                persist=True,
+            )
             if isinstance(exc, DeployError):
                 raise
             raise DeployError("DEPLOY_FAILED", f"{action} failed before applying changes: {exc}") from exc
@@ -954,6 +994,16 @@ def _execute_hub_deploy(
                 if cleaned_backups:
                     result_base["cleanedStaleBackups"] = cleaned_backups
 
+    log_utils.log_event(
+        deploy_logger,
+        logging.INFO,
+        "hub_deploy_succeeded",
+        action=action,
+        user_id=uid,
+        anchor_action=result_base.get("trustAnchor", {}).get("action"),
+        lan_password_state=result_base.get("lanPassword"),
+        persist=True,
+    )
     return result_base
 
 
@@ -1066,6 +1116,15 @@ def deploy_repair(
     if dry_run:
         return result
 
+    deploy_logger = log_utils.configure_service_logger("hub-deploy", root=resolved_root)
+    log_utils.log_event(
+        deploy_logger,
+        logging.INFO,
+        "hub_repair_started",
+        user_id=uid,
+        plugins=len(managed_ids),
+        persist=True,
+    )
     with _deploy_lock(resolved_root):
         _run_preflight_or_raise(resolved_root, uid)
         installed_catalog = _safe_target(resolved_root, CATALOG_POSIX)
@@ -1094,10 +1153,18 @@ def deploy_repair(
             user_id=uid,
             root=resolved_root,
             execute_system=effective_execute_system,
+            logger=deploy_logger,
         )
         restore_res = installer.restore_managed()
         result["restore"] = restore_res
         if not restore_res.get("ok"):
+            log_utils.log_event(
+                deploy_logger,
+                logging.ERROR,
+                "hub_repair_failed",
+                failed_count=len(restore_res.get("failed") or []),
+                persist=True,
+            )
             raise DeployError(
                 "REPAIR_RESTORE_FAILED",
                 f"Repair failed while restoring managed plugins: {restore_res.get('failed')}",
@@ -1114,6 +1181,14 @@ def deploy_repair(
         if cleaned_backups:
             result["cleanedStaleBackups"] = cleaned_backups
 
+    log_utils.log_event(
+        deploy_logger,
+        logging.INFO,
+        "hub_repair_succeeded",
+        user_id=uid,
+        restored_count=len(restore_res.get("restored") or []),
+        persist=True,
+    )
     return result
 
 
@@ -1160,6 +1235,17 @@ def deploy_uninstall(
     if dry_run:
         return result
 
+    deploy_logger = log_utils.configure_service_logger("hub-deploy", root=resolved_root)
+    log_utils.log_event(
+        deploy_logger,
+        logging.INFO,
+        "hub_uninstall_started",
+        user_id=uid,
+        uninstall_plugins=bool(uninstall_plugins),
+        clean_security=bool(clean_security),
+        remove_trust_anchor=bool(remove_trust_anchor),
+        persist=True,
+    )
     with _deploy_lock(resolved_root):
         managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
         result["managedPlugins"] = managed_ids
@@ -1172,6 +1258,7 @@ def deploy_uninstall(
                 user_id=uid,
                 root=resolved_root,
                 execute_system=effective_execute_system,
+                logger=deploy_logger,
             )
             for pkg_id in managed_ids:
                 installer.uninstall(pkg_id, clean_mode="none")
@@ -1188,6 +1275,14 @@ def deploy_uninstall(
                 remove_trust_anchor=remove_trust_anchor,
             )
         except RuntimeError as exc:
+            log_utils.log_event(
+                deploy_logger,
+                logging.ERROR,
+                "hub_uninstall_failed",
+                exc_type=type(exc).__name__,
+                error=str(exc),
+                persist=True,
+            )
             raise DeployError("UNINSTALL_FAILED", str(exc)) from exc
 
         if effective_execute_system:
@@ -1195,6 +1290,15 @@ def deploy_uninstall(
             _run_sys(["nginx", "-t"], check_label="nginx -t")
             _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
 
+    # Emit completion to journald only so we do not recreate hub-deploy.log after withdraw() removed it.
+    log_utils.log_event(
+        deploy_logger,
+        logging.INFO,
+        "hub_uninstall_succeeded",
+        user_id=uid,
+        uninstalled_count=len(uninstalled),
+        persist=False,
+    )
     return result
 
 
@@ -1341,6 +1445,19 @@ def main(argv: list[str] | None = None) -> int:
             )
             exit_code = 0
     except DeployError as exc:
+        if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
+            try:
+                err_logger = log_utils.configure_service_logger("hub-deploy", root=args.root)
+                log_utils.log_event(
+                    err_logger,
+                    logging.ERROR,
+                    "hub_deploy_cli_failed",
+                    command=args.command,
+                    error_code=exc.code,
+                    error=str(exc),
+                )
+            except Exception:
+                pass
         err_payload: dict[str, Any] = {"ok": False, "errorCode": exc.code, "error": str(exc)}
         if exc.details:
             err_payload["details"] = exc.details
@@ -1350,6 +1467,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR [{exc.code}]: {exc}", file=sys.stderr)
         return exc.exit_code
     except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError, RuntimeError) as exc:
+        if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
+            try:
+                err_logger = log_utils.configure_service_logger("hub-deploy", root=args.root)
+                log_utils.log_event(
+                    err_logger,
+                    logging.ERROR,
+                    "hub_deploy_cli_failed",
+                    command=args.command,
+                    exc_type=type(exc).__name__,
+                    error=str(exc),
+                )
+            except Exception:
+                pass
         err_payload = {"ok": False, "errorCode": "DEPLOY_ERROR", "error": str(exc)}
         if as_json:
             print(json.dumps(err_payload, ensure_ascii=False))
