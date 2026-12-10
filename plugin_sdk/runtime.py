@@ -15,18 +15,53 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 from wsgiref.util import FileWrapper
 
 _EXT_CRED_RE = re.compile(r"\b(https?|ftps?|rtsps?)://[^/\s@]+@", re.IGNORECASE)
-_EXT_QUERY_RE = re.compile(r"(/[^\s?#]*)\?[^\s#\"'<>]+")
 _EXT_AUTH_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _EXT_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(password|passwd|secret|token|cookie|authorization|apikey|api_key)\s*([:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}\]<]+)"
+    r"(?i)(?<![A-Za-z0-9_])(password|passwd|secret|token|cookie|authorization|apikey|api_key)\s*([:=]\s*)(?:\"[^\"]{0,512}\"|'[^']{0,512}'|[^\s,;\"'}\]<]+)"
 )
+_EXT_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
+_EXT_QUERY_STOP_AFTER = set(" \t\r\n#\"'<>")
+
+
+def _redact_ext_queries(text: str) -> str:
+    """Linear-time route/URL query string redaction without regex backtracking."""
+    if "?" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        q = text.find("?", pos)
+        if q < 0:
+            out.append(text[pos:])
+            break
+        left = q
+        while left > pos and text[left - 1] not in _EXT_QUERY_STOP_BEFORE:
+            left -= 1
+        if "/" not in text[left:q]:
+            out.append(text[pos : q + 1])
+            pos = q + 1
+            continue
+        right = q + 1
+        while right < n and text[right] not in _EXT_QUERY_STOP_AFTER:
+            right += 1
+        if right > q + 1:
+            out.append(text[pos : q + 1])
+            out.append("[REDACTED]")
+            pos = right
+        else:
+            out.append(text[pos : q + 1])
+            pos = q + 1
+    return "".join(out)
 
 
 def _sanitize_ext_text(value: object, *, max_chars: int = 160) -> str:
     raw = value if isinstance(value, str) else str(value)
+    if len(raw) > 4096:
+        raw = raw[:4096]
     no_ctrl = "".join(ch for ch in raw.replace("\r", " ").replace("\n", " ").replace("\t", " ") if ord(ch) >= 32 and ord(ch) != 127)
     redacted = _EXT_CRED_RE.sub(r"\1://[REDACTED]@", no_ctrl)
-    redacted = _EXT_QUERY_RE.sub(r"\1?[REDACTED]", redacted)
+    redacted = _redact_ext_queries(redacted)
     redacted = _EXT_AUTH_RE.sub(r"\1 [REDACTED]", redacted)
     redacted = _EXT_KV_RE.sub(r"\1\2[REDACTED]", redacted)
     collapsed = " ".join(redacted.split())

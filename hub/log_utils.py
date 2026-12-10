@@ -1,13 +1,13 @@
-"""Zero-dependency structured logging utilities for Xiaomi NAS Plugin Hub and managed plugins.
+"""Zero-dependency structured logging utilities for managed NAS services.
 
 Design goals:
-- Stdlib-only so first-party plugins can vendor this single file via `vendorModules`.
+- Stdlib-only so services can vendor this single file via `vendorModules`.
 - Dual-tier routing:
   1) All messages >= effective XMHUB_LOG_LEVEL go to stderr with systemd `<N>` priority
      prefixes so `systemd-journald` captures them in volatile `tmpfs` (zero eMMC wear).
   2) Only WARNING+ messages and explicit `persist=True` critical lifecycle events (never
-     DEBUG) are written to per-service bounded rotating files
-     (256 KiB * 2 = 512 KiB max per service, 0700 dir / 0600 files).
+     DEBUG) are written to per-service bounded rotating files under the configured `log_dir`
+     (`XMHUB_LOG_DIR` env var or caller `default_log_dir`, 256 KiB * 2 max, 0700 dir / 0600 files).
 - Emit-time redaction strips credentials, tokens, cookies, PEM blocks, query strings,
   and control characters while preserving local `/nas/pool0/...` error paths for root SSH
   debugging (Diagnostics v2 export applies a second fail-closed pass that strips pool paths).
@@ -27,12 +27,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
-
-try:
-    from .log_paths import DEFAULT_LOG_DIR, resolve_default_log_dir
-except ImportError:
-    DEFAULT_LOG_DIR = None
-    resolve_default_log_dir = None
 
 PERSISTENT_MAX_BYTES = 256 * 1024
 PERSISTENT_BACKUP_COUNT = 1
@@ -101,27 +95,24 @@ _SECRET_FIELD = (
     r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token|"
     r"pair_?code|device_?token|pairing_?bundle|private_?key|lan_?password"
 )
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE|EC|RSA|OPENSSH|ENCRYPTED|CERTIFICATE)[^-]*-----[\s\S]*?(?:-----END[^-]+-----|$)",
-    re.IGNORECASE,
-)
+_PEM_HEADER_KEYWORDS = ("private", "ec", "rsa", "openssh", "encrypted", "certificate")
+_URL_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
+_URL_QUERY_STOP_AFTER = set(" \t\r\n#\"'<>")
+_URL_QUERY_REL_PREFIXES = ("/api/", "/plugin/", "/cgi-bin/", "/apps/")
+_URL_QUERY_SCHEMES = ("http://", "https://", "rtsp://", "rtsps://")
 _PAIR_BUNDLE_RE = re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECASE)
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _INTERNAL_HEADER_VAL_RE = re.compile(
-    r"(?i)\b(X-[A-Za-z0-9-]+-Session|X-Xiaomi-(?:LAN-)?Proxy-Token|X-CSRF-Token|"
+    r"(?i)\b(X-[A-Za-z0-9]{1,24}(?:-[A-Za-z0-9]{1,24}){0,4}-Session|X-Xiaomi-(?:LAN-)?Proxy-Token|X-CSRF-Token|"
     r"Set-Cookie|Cookie|Authorization)\s*([:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|(?:[^\"'\r\n,;}\[\]]|\[REDACTED(?:_[A-Z0-9_]+)?\])+)"
+    r"(?:\"[^\"]{0,512}\"|'[^']{0,512}'|(?:[^\"'\r\n,;}\[\]]|\[REDACTED(?:_[A-Z0-9_]+)?\]){1,512})"
 )
 _SESSION_COOKIE_RE = re.compile(
     r"(?i)\b(xiaomi_[a-z0-9_]*_session\s*=\s*)(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s;,\"']+)"
 )
 _URL_CREDS_RE = re.compile(r"\b(https?|ftps?|socks5h?|rtsps?)://[^/\s@]+@", re.IGNORECASE)
-_URL_QUERY_RE = re.compile(
-    r"((?:https?|rtsps?)://[^\s?#]+|/(?:api|plugin|cgi-bin|apps)/[^\s?#]*)\?[^\s#\"'<>]+",
-    re.IGNORECASE,
-)
 _KV_SECRET_RE = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])(["']?(?:{_SECRET_FIELD})["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;\"'}}\]<\[\]])+)"""
+    rf"""(?i)(?<![A-Za-z0-9_])(["']?(?:{_SECRET_FIELD})["']?\s*[:=]\s*)(?:"[^"]{{0,512}}"|'[^']{{0,512}}'|(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;\"'}}\]<\[\]])+)"""
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b"
@@ -133,18 +124,93 @@ _ENV_SECRET_RE = re.compile(
 
 
 def _strip_controls(text: str) -> str:
-    replaced = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    replaced = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
     return "".join(ch for ch in replaced if ord(ch) >= 32 and ord(ch) != 127)
+
+
+def _redact_pem_blocks(text: str) -> str:
+    """Linear-time PEM block redaction without polynomial regex backtracking."""
+    lower = text.lower()
+    if "-----begin" not in lower:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = lower.find("-----begin", pos)
+        if start < 0:
+            out.append(text[pos:])
+            break
+        hdr_close = lower.find("-----", start + 10)
+        if hdr_close < 0 or hdr_close - start > 80:
+            out.append(text[pos : start + 10])
+            pos = start + 10
+            continue
+        header_words = set(lower[start + 10 : hdr_close].strip().split())
+        if not any(kw in header_words for kw in _PEM_HEADER_KEYWORDS):
+            out.append(text[pos : hdr_close + 5])
+            pos = hdr_close + 5
+            continue
+        out.append(text[pos:start])
+        out.append("[REDACTED_PEM]")
+        end_marker = lower.find("-----end", hdr_close + 5)
+        if end_marker < 0:
+            pos = n
+            break
+        end_close = lower.find("-----", end_marker + 8)
+        if end_close < 0 or end_close - end_marker > 80:
+            pos = end_marker + 8
+        else:
+            pos = end_close + 5
+    return "".join(out)
+
+
+def _redact_url_queries(text: str) -> str:
+    """Linear-time URL/route query string redaction without regex backtracking."""
+    if "?" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        q = text.find("?", pos)
+        if q < 0:
+            out.append(text[pos:])
+            break
+        left = q
+        while left > pos and text[left - 1] not in _URL_QUERY_STOP_BEFORE:
+            left -= 1
+        prefix = text[left:q].lower()
+        is_target = any(s in prefix for s in _URL_QUERY_SCHEMES) or any(
+            prefix.startswith(p) for p in _URL_QUERY_REL_PREFIXES
+        )
+        if not is_target:
+            out.append(text[pos : q + 1])
+            pos = q + 1
+            continue
+        right = q + 1
+        while right < n and text[right] not in _URL_QUERY_STOP_AFTER:
+            right += 1
+        if right > q + 1:
+            out.append(text[pos : q + 1])
+            out.append("[REDACTED]")
+            pos = right
+        else:
+            out.append(text[pos : q + 1])
+            pos = q + 1
+    return "".join(out)
 
 
 def redact_secrets(text: str) -> str:
     """Redact credentials, tokens, cookies, PEM material, URL auth, and query strings."""
     if not isinstance(text, str):
         text = str(text)
-    cleaned = _PEM_BLOCK_RE.sub("[REDACTED_PEM]", text)
+    if len(text) > 16384:
+        text = text[:16384]
+    cleaned = _redact_pem_blocks(text)
     cleaned = _PAIR_BUNDLE_RE.sub("XMHUB-PAIR-V1:[REDACTED]", cleaned)
     cleaned = _URL_CREDS_RE.sub(r"\1://[REDACTED]@", cleaned)
-    cleaned = _URL_QUERY_RE.sub(r"\1?[REDACTED]", cleaned)
+    cleaned = _redact_url_queries(cleaned)
     cleaned = _INTERNAL_HEADER_VAL_RE.sub(r"\1\2[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = _SESSION_COOKIE_RE.sub(r"\1[REDACTED]", cleaned)
@@ -188,8 +254,12 @@ def resolve_log_level(level: str | int | None = None) -> int:
     return _LEVEL_ALIASES.get(normalized, logging.INFO)
 
 
-def resolve_log_dir(log_dir: Path | None = None, *, root: Path | None = None) -> Path | None:
-    """Resolve persistent log directory, respecting XMHUB_LOG_DIR disable/override and isolated roots."""
+def resolve_log_dir(
+    log_dir: Path | None = None,
+    *,
+    default_log_dir: Path | None = None,
+) -> Path | None:
+    """Resolve persistent log directory from explicit arg, XMHUB_LOG_DIR env, or caller default."""
     if log_dir is not None:
         return Path(log_dir)
     env_dir = os.environ.get("XMHUB_LOG_DIR")
@@ -198,9 +268,9 @@ def resolve_log_dir(log_dir: Path | None = None, *, root: Path | None = None) ->
         if not stripped or stripped.lower() in ("none", "off", "false", "0"):
             return None
         return Path(stripped)
-    if resolve_default_log_dir is not None:
-        return resolve_default_log_dir(root)
-    return DEFAULT_LOG_DIR
+    if default_log_dir is not None:
+        return Path(default_log_dir)
+    return None
 
 
 def _resolve_stop_at(log_dir: Path, *, root: Path | None = None) -> Path | None:
@@ -503,6 +573,7 @@ def configure_service_logger(
     service_id: str,
     *,
     log_dir: Path | None = None,
+    default_log_dir: Path | None = None,
     root: Path | None = None,
     enable_persistent: bool = True,
     level: str | int | None = None,
@@ -528,7 +599,7 @@ def configure_service_logger(
     journal_handler.addFilter(redaction_filter)
     logger.addHandler(journal_handler)
 
-    resolved_dir = resolve_log_dir(log_dir, root=root) if enable_persistent else None
+    resolved_dir = resolve_log_dir(log_dir, default_log_dir=default_log_dir) if enable_persistent else None
     if enable_persistent and resolved_dir is not None and service_id in SERVICE_LOG_FILENAMES:
         stop_at = _resolve_stop_at(resolved_dir, root=root)
         persistent_handler = SafePersistentRotatingHandler(
@@ -547,6 +618,7 @@ def configure_service_logger(
 def get_service_logger(
     service_id: str,
     *,
+    default_log_dir: Path | None = None,
     root: Path | None = None,
     enable_persistent: bool = True,
 ) -> logging.Logger:
@@ -556,16 +628,22 @@ def get_service_logger(
     logger = logging.getLogger(f"xmhub.{service_id}")
     if logger.handlers:
         return logger
-    return configure_service_logger(service_id, root=root, enable_persistent=enable_persistent)
+    return configure_service_logger(
+        service_id,
+        default_log_dir=default_log_dir,
+        root=root,
+        enable_persistent=enable_persistent,
+    )
 
 
 def _format_kv_value(val: Any) -> str:
-    if isinstance(val, bool):
+    if type(val) is bool:
         return "true" if val else "false"
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, float):
-        return f"{val:.3f}".rstrip("0").rstrip(".") if "." in f"{val:.3f}" else str(val)
+    if type(val) is int:
+        return f"{int(val):d}"
+    if type(val) is float:
+        s = f"{float(val):.3f}"
+        return s.rstrip("0").rstrip(".") if "." in s else s
     cleaned = sanitize_inline_text(val, max_chars=MAX_FIELD_VALUE_CHARS)
     if not cleaned:
         return '""'
@@ -607,9 +685,10 @@ def log_event(
     try:
         clean_event = _KEY_CLEAN_RE.sub("_", _strip_controls(str(event or "event"))).strip("_") or "event"
         msg = format_kv_message(clean_event, **fields)
+        safe_msg = msg.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
         logger.log(
             level,
-            msg,
+            safe_msg,
             exc_info=exc_info,
             extra={
                 "persist": bool(persist) and level >= logging.INFO,

@@ -27,6 +27,13 @@ from .version import HUB_VERSION
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
 ACCESS_FILE = Path(BASE / 'native-access.json')
+
+
+def hub_log_dir(root: Path = Path('/')) -> Path:
+    resolved = Path(root)
+    if resolved == Path('/'):
+        return Path(BASE / 'logs')
+    return resolved / 'data' / 'plugin' / 'plugin-hub' / 'logs'
 PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
 TRUSTED_PUBLIC_KEY_FILE = 'trusted-repository-public.pem'
 TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)

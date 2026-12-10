@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import urlsplit
 
-from . import log_utils, stable_release
+from . import log_utils, native_entry, stable_release
 from .deploy import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX, DeployError, _verify_anchor_permissions
 from .market_sources import load_verified_official_github_mirrors
 from .mirror_transport import (
@@ -274,7 +274,7 @@ def _verified_archive(
         return archive
     except HubUpdateError as exc:
         log_utils.log_event(
-            log_utils.get_service_logger("hub-update"),
+            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir()),
             logging.WARNING,
             "hub_update_download_or_verify_failed",
             error_code=exc.code,
@@ -283,7 +283,7 @@ def _verified_archive(
         raise
     except (OSError, http.client.HTTPException, ValueError, SignatureError) as exc:
         log_utils.log_event(
-            log_utils.get_service_logger("hub-update"),
+            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir()),
             logging.ERROR,
             "hub_update_assets_unavailable",
             exc_type=type(exc).__name__,
@@ -351,7 +351,11 @@ def _apply_release(
         cmd.extend(("--root", str(root)))
     proc = subprocess.run(cmd, cwd=release_dir, capture_output=True, text=True, check=False)
     if proc.returncode:
-        update_logger = log_utils.get_service_logger("hub-update")
+        update_logger = log_utils.get_service_logger(
+            "hub-update",
+            root=root,
+            default_log_dir=native_entry.hub_log_dir(root),
+        )
         try:
             failure = json.loads(proc.stdout)
             reason = failure["errorCode"]
@@ -555,7 +559,11 @@ class HubUpdater:
 
 
 def run_update(root: Path, user_id: str) -> bool:
-    update_logger = log_utils.configure_service_logger("hub-update", root=root)
+    update_logger = log_utils.configure_service_logger(
+        "hub-update",
+        root=root,
+        default_log_dir=native_entry.hub_log_dir(root),
+    )
     update_dir = root / HUB_BASE_POSIX.lstrip("/") / "update"
     state_file = update_dir / "status.json"
     state = read_private_json(state_file, default={})

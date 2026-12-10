@@ -22,7 +22,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from . import log_utils
-from .log_paths import DEFAULT_LOG_DIR
 from .manifest import (
     CATEGORY_LABELS,
     PLUGIN_ID_RE,
@@ -35,6 +34,7 @@ from .native_entry import (
     MANAGED_APP_PROJECTION_IDS,
     TRUSTED_PUBLIC_KEY_FILE,
     build_plugin_projection_descriptor,
+    hub_log_dir,
     plugin_projection_key,
     plugin_socket_path,
     socket_bridge_enabled,
@@ -56,6 +56,19 @@ from .signing import (
 USER_ID_RE = re.compile(r"^u?[0-9A-Za-z_-]+$")
 HUB_STORE_UNIT_NAME = "xiaomi-plugin-hub.service"
 HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
+
+
+def _inject_plugin_log_dir_env(plugin_id: str, svc_content: str) -> str:
+    """Inject XMHUB_LOG_DIR into rendered first-party plugin units without coupling package templates."""
+    if plugin_id not in log_utils.PLUGIN_LOG_SERVICE_IDS:
+        return svc_content
+    if "XMHUB_LOG_DIR=" in svc_content or "[Service]\n" not in svc_content:
+        return svc_content
+    return svc_content.replace(
+        "[Service]\n",
+        "[Service]\nEnvironment=XMHUB_LOG_DIR=/data/plugin/plugin-hub/logs\n",
+        1,
+    )
 UNINSTALLED_OFFICIAL_STATUSES = frozenset(
     {"not_installed", "uninstalled", "uninstall", "uninstall_offline", "removed", "available"}
 )
@@ -77,31 +90,6 @@ def _is_official_app_installed(record: dict[str, Any]) -> bool:
     if raw_status in UNINSTALLED_OFFICIAL_STATUSES:
         return False
     return True
-
-
-def _ensure_service_environment(text: str, name: str, value: str) -> str:
-    lines = text.splitlines()
-    service_index = next(
-        (index for index, line in enumerate(lines) if line.strip() == "[Service]"),
-        None,
-    )
-    if service_index is None:
-        raise HubError("Plugin service unit is missing its [Service] section")
-    section_end = next(
-        (
-            index
-            for index in range(service_index + 1, len(lines))
-            if lines[index].startswith("[")
-        ),
-        len(lines),
-    )
-    if any(
-        line.startswith(f"Environment={name}=")
-        for line in lines[service_index + 1 : section_end]
-    ):
-        return text
-    lines.insert(service_index + 1, f"Environment={name}={value}")
-    return "\n".join(lines) + ("\n" if text.endswith(("\n", "\r")) else "")
 HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
 HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
 HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
@@ -530,7 +518,15 @@ class HubInstaller:
         self.docker_bin = docker_bin
         self._engine_container_checker = engine_container_checker
         self._container_storage_inspector = container_storage_inspector
-        self.logger = logger if logger is not None else log_utils.configure_service_logger("hub", root=self.root)
+        self.logger = (
+            logger
+            if logger is not None
+            else log_utils.configure_service_logger(
+                "hub",
+                root=self.root,
+                default_log_dir=hub_log_dir(self.root),
+            )
+        )
 
         self.hub_root = self._host("/data/plugin/plugin-hub")
         _mkdir_traversable(self.hub_root, 0o755)
@@ -1998,12 +1994,7 @@ class HubInstaller:
                 svc_content = self._render_template(
                     (staging_dir / "config" / manifest["service"]).read_text(encoding="utf-8"),
                 ).replace("__INSTALL_STATE_FILE__", "/" + state_file.relative_to(self.root).as_posix()).replace("\r\n", "\n")
-                if (staging_dir / "runtime" / "_vendor" / "hub" / "log_utils.py").is_file():
-                    svc_content = _ensure_service_environment(
-                        svc_content,
-                        "XMHUB_LOG_DIR",
-                        str(DEFAULT_LOG_DIR),
-                    )
+                svc_content = _inject_plugin_log_dir_env(manifest["id"], svc_content)
                 nginx_content = self._render_template(
                     (staging_dir / "config" / manifest["nginx"]).read_text(encoding="utf-8"),
                 ).replace("\r\n", "\n")

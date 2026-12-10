@@ -1211,7 +1211,13 @@ class HubServerLoggingTest(unittest.TestCase):
                 execute_system=False,
             )
             stream = io.StringIO()
-            logger = log_utils.configure_service_logger("hub", root=root, stream=stream, level="INFO")
+            logger = log_utils.configure_service_logger(
+                "hub",
+                log_dir=hub_base / "logs",
+                root=root,
+                stream=stream,
+                level="INFO",
+            )
             self.addCleanup(log_utils._close_handlers, logger)
 
             srv = HubWebServer(("127.0.0.1", 0), installer=inst, trusted_proxy=False)

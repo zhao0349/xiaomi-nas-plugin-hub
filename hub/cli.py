@@ -8,7 +8,7 @@ import logging
 import os
 from pathlib import Path
 
-from . import log_utils
+from . import log_utils, native_entry
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
@@ -168,9 +168,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "restore":
-            cli_logger = log_utils.configure_service_logger("hub-restore", root=args.root)
+            cli_logger = log_utils.configure_service_logger(
+                "hub-restore",
+                root=args.root,
+                default_log_dir=native_entry.hub_log_dir(args.root),
+            )
         elif args.command in ("install", "uninstall", "clean-data"):
-            cli_logger = log_utils.configure_service_logger("hub", root=args.root)
+            cli_logger = log_utils.configure_service_logger(
+                "hub",
+                root=args.root,
+                default_log_dir=native_entry.hub_log_dir(args.root),
+            )
 
         installer = HubInstaller(
             catalog_dir=args.catalog_dir or args.root / "data/plugin/plugin-hub/catalog",

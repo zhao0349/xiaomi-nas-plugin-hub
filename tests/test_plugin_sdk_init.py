@@ -137,3 +137,5 @@ class PluginSdkInitTests(unittest.TestCase):
             self.assertIn("<4>[xmhub-quicknote] event=gateway_auth_rejected", err_text)
             self.assertIn("<3>[xmhub-quicknote] event=wsgi_unhandled_exception", err_text)
             self.assertFalse((root / "data/plugin/plugin-hub/logs").exists())
+            # Pathological slash repetition must normalize cleanly in linear time
+            self.assertEqual(len(sdk_runtime._sanitize_ext_text("/" * 10000)), 160)

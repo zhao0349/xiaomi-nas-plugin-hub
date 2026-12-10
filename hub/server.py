@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse
 
-from . import log_utils
+from . import log_utils, native_entry
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
@@ -441,7 +441,14 @@ class HubWebServer(ThreadingHTTPServer):
                 else (
                     logger
                     if logger is not None
-                    else (getattr(installer, "logger", None) or log_utils.configure_service_logger("hub", root=installer.root))
+                    else (
+                        getattr(installer, "logger", None)
+                        or log_utils.configure_service_logger(
+                            "hub",
+                            root=installer.root,
+                            default_log_dir=native_entry.hub_log_dir(installer.root),
+                        )
+                    )
                 )
             )
         )
@@ -1895,6 +1902,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "当前市场未启用在线软件源。"})
             return
         dist = self.hub_server.distribution
+        source_id: str | None = None
         try:
             if action in ("preview", "add"):
                 keys = {"url", "fingerprint"} if action == "add" else {"url"}
@@ -1906,16 +1914,23 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 dist.add_source(url, self._require_str_field(body, "fingerprint"))
             elif action in ("enable", "disable", "remove", "refresh"):
                 body = self._read_strict_json_dict(max_bytes=1024, allowed_keys={"id"})
-                dist.change_source(self._require_str_field(body, "id"), action)
+                source_id = self._require_str_field(body, "id")
+                dist.change_source(source_id, action)
             else:
                 raise HubError("无效的软件源操作。", status_code=404)
             if action in ("add", "enable", "disable", "remove"):
+                safe_action = {
+                    "add": "add",
+                    "enable": "enable",
+                    "disable": "disable",
+                    "remove": "remove",
+                }[action]
                 log_utils.log_event(
                     self._logger(),
                     logging.INFO,
                     "market_source_changed",
-                    action=action,
-                    source_id=body.get("id") if action != "add" else None,
+                    action=safe_action,
+                    source_id=source_id if safe_action != "add" else None,
                     persist=True,
                 )
             self._send_json(HTTPStatus.OK, {"ok": True, "sources": dist.source_list()})
@@ -1952,13 +1967,27 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": str(exc)})
         else:
             if route in ("request", "revoke", "request/confirm", "request/cancel", "revoke/cancel", "pending/cancel"):
+                safe_route = {
+                    "request": "request",
+                    "revoke": "revoke",
+                    "request/confirm": "request/confirm",
+                    "request/cancel": "request/cancel",
+                    "revoke/cancel": "revoke/cancel",
+                    "pending/cancel": "pending/cancel",
+                }[route]
                 dev_state = result.get("developerMode") if isinstance(result, dict) else None
+                raw_dev_state = dev_state.get("state") if isinstance(dev_state, dict) else None
+                safe_dev_state = (
+                    str(raw_dev_state)
+                    if raw_dev_state in ("DISABLED", "PENDING", "ENABLED")
+                    else None
+                )
                 log_utils.log_event(
                     self._logger(),
                     logging.INFO,
                     "developer_mode_action",
-                    action=route,
-                    state=dev_state.get("state") if isinstance(dev_state, dict) else None,
+                    action=safe_route,
+                    state=safe_dev_state,
                     persist=True,
                 )
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
@@ -2522,7 +2551,11 @@ def main(argv: list[str] | None = None) -> int:
         optional_native_access=(args.native_access_file is None and bool(_raw_native_access)),
     )
 
-    hub_logger = log_utils.configure_service_logger("hub", root=args.root)
+    hub_logger = log_utils.configure_service_logger(
+        "hub",
+        root=args.root,
+        default_log_dir=native_entry.hub_log_dir(args.root),
+    )
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,
         public_key=args.public_key,

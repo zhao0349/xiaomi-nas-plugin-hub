@@ -781,7 +781,11 @@ def _execute_hub_deploy(
     if dry_run:
         return result_base
 
-    deploy_logger = log_utils.configure_service_logger("hub-deploy", root=resolved_root)
+    deploy_logger = log_utils.configure_service_logger(
+        "hub-deploy",
+        root=resolved_root,
+        default_log_dir=native_entry.hub_log_dir(resolved_root),
+    )
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -994,6 +998,12 @@ def _execute_hub_deploy(
                 if cleaned_backups:
                     result_base["cleanedStaleBackups"] = cleaned_backups
 
+    lan_auth_raw = result_base.get("lanPassword")
+    lan_auth_state = (
+        "configured"
+        if lan_auth_raw == "configured"
+        else ("preserved" if lan_auth_raw == "preserved" else None)
+    )
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1001,7 +1011,7 @@ def _execute_hub_deploy(
         action=action,
         user_id=uid,
         anchor_action=result_base.get("trustAnchor", {}).get("action"),
-        lan_password_state=result_base.get("lanPassword"),
+        lan_auth_state=lan_auth_state,
         persist=True,
     )
     return result_base
@@ -1116,7 +1126,11 @@ def deploy_repair(
     if dry_run:
         return result
 
-    deploy_logger = log_utils.configure_service_logger("hub-deploy", root=resolved_root)
+    deploy_logger = log_utils.configure_service_logger(
+        "hub-deploy",
+        root=resolved_root,
+        default_log_dir=native_entry.hub_log_dir(resolved_root),
+    )
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1235,7 +1249,11 @@ def deploy_uninstall(
     if dry_run:
         return result
 
-    deploy_logger = log_utils.configure_service_logger("hub-deploy", root=resolved_root)
+    deploy_logger = log_utils.configure_service_logger(
+        "hub-deploy",
+        root=resolved_root,
+        default_log_dir=native_entry.hub_log_dir(resolved_root),
+    )
     log_utils.log_event(
         deploy_logger,
         logging.INFO,
@@ -1447,7 +1465,11 @@ def main(argv: list[str] | None = None) -> int:
     except DeployError as exc:
         if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
             try:
-                err_logger = log_utils.configure_service_logger("hub-deploy", root=args.root)
+                err_logger = log_utils.configure_service_logger(
+                    "hub-deploy",
+                    root=args.root,
+                    default_log_dir=native_entry.hub_log_dir(args.root),
+                )
                 log_utils.log_event(
                     err_logger,
                     logging.ERROR,
@@ -1469,7 +1491,11 @@ def main(argv: list[str] | None = None) -> int:
     except (HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError, RuntimeError) as exc:
         if args.command != "preflight" and not bool(getattr(args, "dry_run", False)):
             try:
-                err_logger = log_utils.configure_service_logger("hub-deploy", root=args.root)
+                err_logger = log_utils.configure_service_logger(
+                    "hub-deploy",
+                    root=args.root,
+                    default_log_dir=native_entry.hub_log_dir(args.root),
+                )
                 log_utils.log_event(
                     err_logger,
                     logging.ERROR,

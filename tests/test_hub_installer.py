@@ -1644,6 +1644,8 @@ class HubInstallerLoggingCleanupTest(unittest.TestCase):
             # 1. clean_mode="none" and "config" preserve dockerctl.log* and keep cleanedPaths contract intact
             for mode in ("none", "config"):
                 inst.install("dockerctl")
+                unit_text = (root / "etc/systemd/system/xiaomi-dockerctl.service").read_text(encoding="utf-8")
+                self.assertIn("Environment=XMHUB_LOG_DIR=/data/plugin/plugin-hub/logs", unit_text)
                 (logs_dir / "dockerctl.log").write_text("warn line\n", encoding="utf-8")
                 (logs_dir / "dockerctl.log.1").write_text("old warn\n", encoding="utf-8")
                 (logs_dir / "hub.log").write_text("hub line\n", encoding="utf-8")

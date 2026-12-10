@@ -28,9 +28,11 @@ class LogUtilsTest(unittest.TestCase):
         dedup_window_sec: float = 0.0,
     ) -> tuple[logging.Logger, io.StringIO]:
         stream = io.StringIO()
+        default_log_dir = (root / "data/plugin/plugin-hub/logs") if (log_dir is None and root is not None) else None
         logger = log_utils.configure_service_logger(
             service_id,
             log_dir=log_dir,
+            default_log_dir=default_log_dir,
             root=root,
             enable_persistent=enable_persistent,
             level=level,
@@ -52,6 +54,21 @@ class LogUtilsTest(unittest.TestCase):
             self.assertEqual(log_utils.resolve_log_level(), logging.ERROR)
         with patch.dict(os.environ, {"XMHUB_LOG_LEVEL": "nonsense_level"}, clear=False):
             self.assertEqual(log_utils.resolve_log_level(), logging.INFO)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("XMHUB_LOG_DIR", None)
+            self.assertIsNone(log_utils.resolve_log_dir())
+            self.assertEqual(
+                log_utils.resolve_log_dir(default_log_dir=Path("/tmp/default-logs")),
+                Path("/tmp/default-logs"),
+            )
+        with patch.dict(os.environ, {"XMHUB_LOG_DIR": "/tmp/custom-logs"}, clear=False):
+            self.assertEqual(
+                log_utils.resolve_log_dir(default_log_dir=Path("/tmp/default-logs")),
+                Path("/tmp/custom-logs"),
+            )
+        with patch.dict(os.environ, {"XMHUB_LOG_DIR": "off"}, clear=False):
+            self.assertIsNone(log_utils.resolve_log_dir(default_log_dir=Path("/tmp/default-logs")))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nas"
@@ -243,6 +260,14 @@ class LogUtilsTest(unittest.TestCase):
             self.assertEqual(
                 log_utils.sanitize_route_path("/plugin/u10001/hub/api/list?token=SecretQuery\r\nEvil"),
                 "/plugin/u10001/hub/api/list",
+            )
+            # Linear-time redaction guards against backtracking on repeated tokens
+            self.assertEqual(log_utils.redact_secrets("-----begin " + " " * 20000 + "ec"), "-----begin " + " " * 16373)
+            self.assertEqual(log_utils.redact_secrets(("http://" * 2000) + "?q=1"), ("http://" * 2000) + "?[REDACTED]")
+            self.assertEqual(log_utils.redact_secrets("http://" * 2000), "http://" * 2000)
+            self.assertEqual(
+                log_utils.redact_secrets("url=https://nas.local/api/test?a=1&b=2#frag"),
+                "url=https://nas.local/api/test?[REDACTED]#frag",
             )
 
     def test_cleanup_service_logs_allowlist_and_dir_removal(self) -> None:
