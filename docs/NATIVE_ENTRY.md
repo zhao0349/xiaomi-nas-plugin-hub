@@ -9,7 +9,7 @@
 为防止原厂同步云端清单时把未在小米市场登记的条目判定“已下架”并执行 `uninstall_offline`，本项目通过独立 Nginx 配置精确拦截 `plugin_list`、`plugin_control`、`get_app_list`、`get_open_history` 四个请求交由 [`adapters/hub-store/native-api.cgi`](../adapters/hub-store/native-api.cgi)，先复用原厂 LuCI 控制器完成身份认证，再由 [`adapters/hub-store/native-read.lua`](../adapters/hub-store/native-read.lua) 在读取返回前按条件做聚合投影：
 
 - **只读叠加、不写回官方文件**：保留原厂 `plugincenter` 输出的所有官方插件与系统状态（包含 `install`、`upgrade`、`system` 标识），仅在命中已授权机主账户的请求中动态注入本项目入口；官方市场更新及官方应用的启停/安装/卸载仍完全交由原厂链路。
-- **跨端元数据分类一致性**：接口详情（`info`）与列表共享同一份描述符，页面地址采用 hash 路由（`/index.html#/`）并配套对应 `src/ui/config`；针对桌面客户端（`DEV_TYPE` 2/3/4）和手机端（`DEV_TYPE` 1）区分列表分类属性，防止桌面端把 `get_app_list` 与 `plugin_list` 拼到首页时出现两个重复入口。
+- **跨端元数据分类一致性**：接口详情（`info`）与列表共享同一份描述符，页面地址采用 hash 路由（`/index.html#/`）并配套对应 `src/ui/config`；全端（`DEV_TYPE` 1/2/3/4）在 `get_app_list` 中均将社区市场与已固定投影标记为 `removable = true`，使手机端归入「应用市场」栏目而非「基础应用」，同时避免桌面端将 `get_app_list` 与 `plugin_list` 拼到首页时出现重复入口；`plugin_list` 与 `plugin_control("info")` 仍保持 `removable = false` 且服务端拒绝原生卸载。
 - **受管插件按需原生投影**：
   - 除统一社区市场入口 `pluginhub` 外，`native-read.lua` 还会读取 `/data/plugin/plugin-hub/native-projections.json`（权限 `0644`），将机主主动固定的受管插件一并投射到官方应用列表；如果该文件丢失或无法解析，读写层自动降级为仅显示 `pluginhub`，不拖垮官方插件市场。
   - **对外入口键只使用 ASCII 字母数字（`^[A-Za-z0-9]+$`）**：统一市场键名为 `pluginhub`，第一方业务插件固定为 `xmhub` 拼接内部 ID（例如 `xmhubpcbackup`），数值 `id` 与 `sortid` 为 `11101–11109`。RP05 `1.0.9.464` 的 HTTP 控制器会在进入读取扩展前校验键名正则，旧键中的下划线会导致 `info` 请求虽返回 `code=0` 却无 `data`，致使 Windows 桌面「打开」按钮误跳下载安装。

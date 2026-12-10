@@ -138,17 +138,19 @@ assert(uninstalled_only.data.pluginhub == nil and uninstalled_only.data.xmhubdoc
 local before = calls
 local detail = plugins.plugin_control('info', 'pluginhub')
 assert(detail.code == 0 and detail.data.info.plugin == 'pluginhub' and calls == before)
+assert(detail.data.removable == false)
 assert(detail.data.frontend.url == list.data.pluginhub.frontend.url)
 local proj_detail = plugins.plugin_control('info', 'xmhubdockerctl')
 assert(proj_detail.code == 0 and proj_detail.data.info.plugin == 'xmhubdockerctl' and calls == before)
+assert(proj_detail.data.removable == false)
 assert(proj_detail.data.frontend.url == list.data.xmhubdockerctl.frontend.url)
 assert(plugins.plugin_control('uninstall', 'pluginhub').code == 2102 and calls == before)
 assert(plugins.plugin_control('uninstall', 'xmhubdockerctl').code == 2102 and calls == before)
 local apps = plugins._get_plugin_list()
 local found_hub, found_proj = false, false
 for _, app in ipairs(apps) do
-    if app.plugin == 'pluginhub' then found_hub = app.installed and not app.removable end
-    if app.plugin == 'xmhubdockerctl' then found_proj = app.installed and not app.removable end
+    if app.plugin == 'pluginhub' then found_hub = app.installed and app.removable end
+    if app.plugin == 'xmhubdockerctl' then found_proj = app.installed and app.removable end
 end
 assert(found_hub and found_proj)
 for _, dev in ipairs({'2', '3', '4'}) do
