@@ -6,7 +6,7 @@ Design goals:
   1) All messages >= effective XMHUB_LOG_LEVEL go to stderr with systemd `<N>` priority
      prefixes so `systemd-journald` captures them in volatile `tmpfs` (zero eMMC wear).
   2) Only WARNING+ messages and explicit `persist=True` critical lifecycle events (never
-     DEBUG) are written to per-service bounded rotating files under `/data/plugin/plugin-hub/logs`
+     DEBUG) are written to per-service bounded rotating files
      (256 KiB * 2 = 512 KiB max per service, 0700 dir / 0600 files).
 - Emit-time redaction strips credentials, tokens, cookies, PEM blocks, query strings,
   and control characters while preserving local `/nas/pool0/...` error paths for root SSH
@@ -28,7 +28,12 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
-DEFAULT_LOG_DIR = Path("/data/plugin/plugin-hub/logs")
+try:
+    from .log_paths import DEFAULT_LOG_DIR, resolve_default_log_dir
+except ImportError:
+    DEFAULT_LOG_DIR = None
+    resolve_default_log_dir = None
+
 PERSISTENT_MAX_BYTES = 256 * 1024
 PERSISTENT_BACKUP_COUNT = 1
 MAX_FIELD_VALUE_CHARS = 160
@@ -193,10 +198,8 @@ def resolve_log_dir(log_dir: Path | None = None, *, root: Path | None = None) ->
         if not stripped or stripped.lower() in ("none", "off", "false", "0"):
             return None
         return Path(stripped)
-    if root is not None:
-        resolved_root = Path(root)
-        if resolved_root != Path("/"):
-            return resolved_root / "data" / "plugin" / "plugin-hub" / "logs"
+    if resolve_default_log_dir is not None:
+        return resolve_default_log_dir(root)
     return DEFAULT_LOG_DIR
 
 

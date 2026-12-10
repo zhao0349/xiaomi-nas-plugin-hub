@@ -409,6 +409,10 @@ class HubInstallerTest(unittest.TestCase):
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
             for pid in ("devicemanager", "dockerctl", "pcbackup"):
                 self.assertTrue(inst.install(pid)["ok"])
+            dm_unit = (nas_root / "etc/systemd/system/xiaomi-device-manager.service").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Environment=XMHUB_LOG_DIR=/data/plugin/plugin-hub/logs", dm_unit)
 
             with self.subTest("catalog_status_installed_and_update_states"):
                 dk_st = json.loads((inst.state_dir / "dockerctl.json").read_text(encoding="utf-8"))
