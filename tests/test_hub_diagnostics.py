@@ -283,6 +283,11 @@ class HubDiagnosticsTest(unittest.TestCase):
             self.assertEqual(report["sectionStatus"]["logs"], "skipped")
             self.assertEqual(report["hub"]["version"], HUB_VERSION)
             self.assertEqual(report["hub"]["trustAnchor"]["sha256"], self._fp)
+            self.assertTrue(report["hub"]["filesPresence"]["poolHotplugHook"])
+            self.assertEqual(
+                report["hub"]["dockerMountGuard"],
+                {"status": "not_run", "restartAttempted": False},
+            )
             self.assertEqual(report["hub"]["developerMode"]["state"], "PENDING")
             self.assertFalse(report["hub"]["developerMode"]["enabled"])
             self.assertEqual(report["hub"]["services"]["hub"]["activeState"], "unknown")
@@ -1004,6 +1009,81 @@ class HubDiagnosticsTest(unittest.TestCase):
             encoded = (json.dumps(budget_report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             self.assertLessEqual(len(encoded), 8192)
             self.assertTrue(budget_report["truncated"])
+
+    def test_pool_hotplug_presence_and_docker_mount_guard_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            self._prepare_nas_with_secrets(root, plant_corrupt_lan_auth=False)
+            hub_base = root / "data/plugin/plugin-hub"
+            hotplug = root / "etc/syshotplug/pool/50.xiaomi-plugin-hub"
+            hotplug.parent.mkdir(parents=True, exist_ok=True)
+            hotplug.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            guard_state = root / "run/xiaomi-plugin-hub-docker-mount-guard.json"
+            guard_state.parent.mkdir(parents=True, exist_ok=True)
+            guard_state.write_text(
+                json.dumps(
+                    {
+                        "status": "restart_failed",
+                        "dataRootScope": "nas_pool",
+                        "dataRootSource": "uci",
+                        "dataRootDisplay": "/nas/pool0/u10001/docker_data",
+                        "reportedContainers": 0,
+                        "poolContainerCount": 2,
+                        "tmpfsDbNames": ["metadata.db"],
+                        "persistentDbNames": [],
+                        "restartAttempted": True,
+                        "restartSucceeded": False,
+                        "bridgeNatReplayed": False,
+                        "checkedAt": 1733800000,
+                        "detail": "failed on /nas/pool0/u10001/docker_data",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = diag_mod.collect_diagnostics(
+                root=root,
+                catalog_dir=hub_base / "catalog",
+                public_key=hub_base / "trusted-repository-public.pem",
+                user_id="u10001",
+                include_logs=False,
+            )
+            self.assertTrue(report["hub"]["filesPresence"]["poolHotplugHook"])
+            self.assertEqual(report["sectionStatus"]["hub"], "degraded")
+            guard = report["hub"]["dockerMountGuard"]
+            self.assertEqual(guard["status"], "restart_failed")
+            self.assertTrue(guard["restartAttempted"])
+            self.assertEqual(guard["dataRootDisplay"], "/nas/pool0/[REDACTED_USER_PATH]")
+            self.assertNotIn("u10001", json.dumps(guard, ensure_ascii=False))
+
+            # Symlinked hotplug hook must be reported False
+            orig_is_symlink = Path.is_symlink
+            with patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda p: True if p == hotplug else orig_is_symlink(p),
+            ):
+                sym_report = diag_mod.collect_diagnostics(
+                    root=root,
+                    catalog_dir=hub_base / "catalog",
+                    public_key=hub_base / "trusted-repository-public.pem",
+                    user_id="u10001",
+                    include_logs=False,
+                )
+            self.assertFalse(sym_report["hub"]["filesPresence"]["poolHotplugHook"])
+
+            # Missing hotplug hook must also report False
+            hotplug.unlink()
+            missing_report = diag_mod.collect_diagnostics(
+                root=root,
+                catalog_dir=hub_base / "catalog",
+                public_key=hub_base / "trusted-repository-public.pem",
+                user_id="u10001",
+                include_logs=False,
+            )
+            self.assertFalse(missing_report["hub"]["filesPresence"]["poolHotplugHook"])
 
 
 if __name__ == "__main__":

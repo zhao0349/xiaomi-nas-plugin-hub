@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (e.g. Windows dev t
 from . import deploy as deploy_mod
 from . import native_entry
 from .developer_mode import DeveloperModeStore
+from .docker_mount_guard import read_docker_mount_guard_status
 from .log_utils import ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES
 from .manifest import PLUGIN_ID_RE, load_verified_catalog, validate_manifest, validate_github_mirrors
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
@@ -1556,6 +1557,7 @@ def collect_diagnostics(
         "lanTlsCert": _is_regular_present(hub_base / "tls/lan-cert.pem"),
         "bootRestoreScript": _is_regular_present(hub_base / "boot-restore.sh"),
         "restoreCron": _is_regular_present(resolved_root / "etc/cron.d/xiaomi-plugin-hub-restore"),
+        "poolHotplugHook": _is_regular_present(resolved_root / "etc/syshotplug/pool/50.xiaomi-plugin-hub"),
         "updateService": _is_regular_present(resolved_root / "etc/systemd/system/xiaomi-plugin-hub-update.service"),
         "deployScript": _is_regular_present(hub_base / "current/scripts/deploy.sh"),
         "nginxConf": _is_regular_present(resolved_root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf"),
@@ -1568,6 +1570,22 @@ def collect_diagnostics(
         hub_base, eff_catalog_dir, eff_public_key, trust_info
     )
     recent_operations_summary = _read_recent_operations_readonly(hub_base)
+    docker_mount_guard_summary = read_docker_mount_guard_status(resolved_root)
+    if isinstance(docker_mount_guard_summary.get("detail"), str):
+        docker_mount_guard_summary["detail"] = sanitize_diagnostic_text(
+            docker_mount_guard_summary["detail"],
+            max_chars=200,
+        )
+    if isinstance(docker_mount_guard_summary.get("dataRootDisplay"), str):
+        docker_mount_guard_summary["dataRootDisplay"] = sanitize_diagnostic_text(
+            docker_mount_guard_summary["dataRootDisplay"],
+            max_chars=200,
+        )
+    if docker_mount_guard_summary.get("status") in (
+        "restart_failed",
+        "already_attempted_still_degraded",
+    ):
+        section_status["hub"] = "degraded"
 
     # Read managed states early so all systemd service units can be inspected in a single batch call.
     states = _read_states_readonly(resolved_root, eff_uid)
@@ -1617,6 +1635,7 @@ def collect_diagnostics(
         "autoUpdate": auto_update_summary,
         "marketSources": market_sources_summary,
         "recentOperations": recent_operations_summary,
+        "dockerMountGuard": docker_mount_guard_summary,
         "unixSocket": hub_sock_info,
         "healthz": hub_healthz,
         "services": {

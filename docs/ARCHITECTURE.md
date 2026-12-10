@@ -35,12 +35,13 @@
 3. 写临时文件并 `fsync` 后通过 `os.replace` 原子替换 `.list`，最后释放锁。
 
 ### 4.2 开机与 OTA 后自愈恢复
-NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因此恢复链路同时配备：
-- systemd 恢复单元：`adapters/hub-restore/xiaomi-plugin-hub-restore.service`
-- Cron `@reboot` 入口：`/etc/cron.d/xiaomi-plugin-hub-restore`（显式声明 `HOME=/`，避免 OTA 清理重定向后的 `/home/rootx` 导致 Cronie 报错跳过）
+NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因此恢复链路采用三路冗余触发配合防重入执行：
+- systemd 恢复单元：`adapters/hub-restore/xiaomi-plugin-hub-restore.service`（设置 `RemainAfterExit=yes`）
+- Cron `@reboot` 与轻量巡检入口：`/etc/cron.d/xiaomi-plugin-hub-restore`（显式声明 `HOME=/`，避免 OTA 清理重定向后的 `/home/rootx` 导致 Cronie 报错跳过；同时每 2 分钟执行一次只读 `systemctl is-active --quiet xiaomi-plugin-hub-restore.service` 检查，仅在恢复单元未激活时补拉 `--probe`，正常时零 Python 唤醒且不干扰机主手动停启 `xiaomi-plugin-hub.service`）
+- 存储池挂载热插拔钩子：`/etc/syshotplug/pool/50.xiaomi-plugin-hub`（以普通文件而非软链部署，避免被固件 OTA 的 `01.sysclean` 按 `-type l` 清理；仅在 `ACTION=mounted` 时异步触发 `--pool-mounted`，当 `@reboot` 先于 `/nas/pool0` 挂载完成时通过 `/run/xiaomi-plugin-hub-pool-restored` 标记识别并补跑一次恢复）
 - 防重入脚本：`/data/plugin/plugin-hub/boot-restore.sh`
 
-开机恢复持锁遍历 `/data/plugin/plugin-hub/state/*.json`：仅对记录为已安装的插件，从其持久目录重新同步易失 UI 目录、静态软链、`native-projections.json` 与对应 systemd 服务；已卸载插件由于已删除受管状态文件，绝不会被错误“复活”。
+开机恢复持锁遍历 `/data/plugin/plugin-hub/state/*.json`：仅对记录为已安装的插件，从其持久目录重新同步易失 UI 目录、静态软链、`native-projections.json` 与对应 systemd 服务；已卸载插件由于已删除受管状态文件，绝不会被错误“复活”。对于将 Docker `data-root` 迁入 `/nas/` 的设备，恢复末尾还会只读探测是否出现 `dockerd` 在存储池挂载前将库文件打开在 `/nas` `tmpfs` 上的假空库竞争，仅在五重核验（`docker.service` 启用且运行、`data-root` 位于 `/nas/`、打开的元数据 DB 描述符均落在 `/nas` `tmpfs` 且真实存储池已就绪、`docker info` 容器计数为 0、真实存储池 `containers/` 下存在有效存量容器）全部成立时，单次开机最多执行一次 `systemctl try-restart docker.service` 并重放已启用的网桥出网 NAT 规则。
 
 ### 4.3 特殊持久化与伴随组件边界
 - **`pcbackup`**：持久化任务与断点状态固定位于 `/data/backup/plugins/pcbackup/state`（经 `PCBACKUP_DATA` 注入），升级、回退与默认卸载均保留。Windows 伴侣改用出站固定 TLS 指纹直连，不再在本机开监听端口，详情见 [`PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)。

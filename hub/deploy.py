@@ -879,6 +879,7 @@ def _execute_hub_deploy(
                 "restore_service": _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub-restore.service"),
                 "restore_cron": _safe_target(resolved_root, "/etc/cron.d/xiaomi-plugin-hub-restore"),
                 "boot_script": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/boot-restore.sh"),
+                "pool_hotplug": _safe_target(resolved_root, "/etc/syshotplug/pool/50.xiaomi-plugin-hub"),
                 "native_access": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-access.json"),
                 "native_entry": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-entry.json"),
                 "native_projections": _safe_target(resolved_root, f"{HUB_BASE_POSIX}/native-projections.json"),

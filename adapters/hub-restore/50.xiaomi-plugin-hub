@@ -1,0 +1,15 @@
+#!/bin/sh
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+[ "${ACTION:-}" = "mounted" ] || exit 0
+[ -x /data/plugin/plugin-hub/boot-restore.sh ] || exit 0
+
+if command -v setsid >/dev/null 2>&1; then
+  setsid /data/plugin/plugin-hub/boot-restore.sh --pool-mounted >/dev/null 2>&1 </dev/null &
+else
+  /data/plugin/plugin-hub/boot-restore.sh --pool-mounted >/dev/null 2>&1 </dev/null &
+fi
+exit 0
