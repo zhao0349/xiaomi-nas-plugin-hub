@@ -10,6 +10,7 @@ from functools import lru_cache
 import http.client
 import ipaddress
 import json
+import logging
 import re
 import os
 from pathlib import Path
@@ -28,6 +29,21 @@ from hub.security import (
     ensure_private_dir, read_private_json, resolve_data_owner_identity,
 )
 from .nvr_recording_rules import changed_rules, native_schedule
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("nvr")
+        _log_utils.log_event(logger, level, event, persist=persist, **fields)
+    except Exception:
+        pass
 
 
 ENGINE_HOST = "127.0.0.1"
@@ -447,6 +463,13 @@ class ManagedNvrEngine:
             self.process = None
             if self.log_reader is not None:
                 self.log_reader.join(timeout=1)
+            _log(
+                logging.WARNING,
+                "nvr_engine_unexpected_exit",
+                persist=True,
+                rc=code,
+                detail=self.failure_detail or None,
+            )
             reason = f"（{self.failure_detail}）" if self.failure_detail else ""
             self._backoff(f"MiBeeNvr 意外退出，退出码 {code}{reason}")
         return False
@@ -553,6 +576,7 @@ class ManagedNvrEngine:
             )
         except OSError as exc:
             self.last_error = f"MiBeeNvr 启动失败 (errno {exc.errno})"
+            _log(logging.ERROR, "nvr_engine_start_failed", errno=exc.errno)
             raise SecurityBoundaryError("ENGINE_START_FAILED", self.last_error, 503) from None
         self.last_error = ""
         self.failure_detail = ""
@@ -561,6 +585,12 @@ class ManagedNvrEngine:
         self.log_reader.start()
         self.cpu_sample = None
         self.started = time.monotonic()
+        _log(
+            logging.INFO,
+            "nvr_engine_started",
+            persist=True,
+            camera_count=len(self.config.get("cameras") or {}),
+        )
 
     def _stop(self):
         if self._alive():
@@ -571,9 +601,11 @@ class ManagedNvrEngine:
                 self.process.kill()
                 self.process.wait(timeout=5)
                 self.last_error = "引擎未在 20 秒内完成封口，已终止"
+                _log(logging.WARNING, "nvr_engine_kill_forced")
             self.process = None
             if self.log_reader is not None:
                 self.log_reader.join(timeout=1)
+            _log(logging.INFO, "nvr_engine_stopped", persist=True)
 
     def restore(self):
         with self.lock:
@@ -588,8 +620,21 @@ class ManagedNvrEngine:
                     try:
                         self._start()
                     except SecurityBoundaryError as exc:
+                        _log(
+                            logging.WARNING,
+                            "nvr_engine_backoff",
+                            error_code=getattr(exc, "code", None),
+                            delay_sec=self.retry_delay,
+                        )
                         self._backoff(exc.message)
                     except OSError as exc:
+                        _log(
+                            logging.WARNING,
+                            "nvr_engine_backoff",
+                            exc_type=type(exc).__name__,
+                            errno=exc.errno,
+                            delay_sec=self.retry_delay,
+                        )
                         self._backoff(f"引擎恢复失败 (errno {exc.errno})")
             self.shutdown.wait(1)
 
@@ -713,6 +758,14 @@ class ManagedNvrEngine:
             self._persist(cfg, restart=True)
             self._prune_streams()
             camera = self._public_camera(row, {})
+        _log(
+            logging.INFO,
+            "nvr_camera_saved",
+            persist=True,
+            camera_id=camera_id,
+            enabled=row["enabled"],
+            recording_enabled=row["recordingEnabled"],
+        )
         return {"camera": self._with_live_activity(camera)}
 
     def reprobe_camera(self, camera_id):
@@ -801,6 +854,7 @@ class ManagedNvrEngine:
             del cfg["cameras"][row["id"]]
             self._persist(cfg, restart=True)
             self._prune_streams()
+            _log(logging.INFO, "nvr_camera_deleted", persist=True, camera_id=row["id"])
             return {"id": row["id"]}
 
     def _storage(self):

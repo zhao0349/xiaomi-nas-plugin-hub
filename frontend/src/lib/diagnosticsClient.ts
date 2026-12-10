@@ -233,6 +233,16 @@ export interface DiagnosticsReport {
       priority?: string;
       message?: string;
     }>;
+    persistentFilesRead?: string[];
+    persistentEntries?: Array<{
+      timestamp?: string;
+      service?: string;
+      level?: string;
+      priority?: string;
+      file?: string;
+      message?: string;
+    }>;
+    persistentOmittedFiles?: Array<{ file: string; reason: string }>;
     droppedUnsafeCount: number;
     omittedUnits: Array<{ unit: string; reason: string }>;
   };

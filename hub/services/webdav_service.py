@@ -20,6 +20,7 @@ import collections
 import copy
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -54,6 +55,21 @@ from ..security import (
     resolve_data_owner_ids,
     sigterm_shutdown_context,
 )
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("webdav")
+        _log_utils.log_event(logger, level, event, persist=persist, **fields)
+    except Exception:
+        pass
 
 
 SCHEDULE_LABELS: dict[str, str] = {
@@ -987,6 +1003,13 @@ class WebdavBackend:
                 self._state["httpsEnabled"] = prev_https
                 self._state["readOnlyGuest"] = prev_guest
                 raise
+            _log(
+                logging.INFO,
+                "webdav_settings_changed",
+                persist=True,
+                https_enabled=bool(self._state["httpsEnabled"]),
+                read_only_guest=bool(self._state["readOnlyGuest"]),
+            )
             return self.get_status()["settings"]
 
     def upsert_connection(
@@ -1911,6 +1934,13 @@ class WebdavBackend:
                         task_ref["routeSummaryText"] = self._compute_route_summary_locked(task_ref)
                         if raise_on_error:
                             raise
+                    _log(
+                        logging.WARNING,
+                        "webdav_task_failed",
+                        task_id=task_id,
+                        rc=rc,
+                        scheduled=bool(scheduled),
+                    )
                     if raise_on_error:
                         raise SecurityBoundaryError(
                             "RCLONE_SYNC_FAILED",
@@ -1961,6 +1991,12 @@ class WebdavBackend:
                     self._running_task_ids.discard(task_id)
                     return self._public_task_view_locked(task_ref)
                 self._running_task_ids.discard(task_id)
+                _log(
+                    logging.INFO,
+                    "webdav_task_completed",
+                    task_id=task_id,
+                    scheduled=bool(scheduled),
+                )
                 return {"ok": True, "task": self._public_task_view_locked(task_ref)}
         finally:
             with self._lock:
@@ -2031,9 +2067,16 @@ class WebdavBackend:
             self._worker_threads.add(worker)
             try:
                 worker.start()
-            except Exception:
+            except Exception as exc:
                 self._worker_threads.discard(worker)
                 self._running_task_ids.discard(task_id)
+                _log(
+                    logging.ERROR,
+                    "webdav_task_start_failed",
+                    task_id=task_id,
+                    scheduled=bool(scheduled),
+                    exc_type=type(exc).__name__,
+                )
                 task_ref = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
                 if task_ref is not None:
                     task_ref.pop("activeRunTarget", None)

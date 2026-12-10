@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 from pathlib import Path
 
+from . import log_utils, native_entry
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
@@ -128,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "clean_all", False)
         else ("config" if getattr(args, "clean_config", False) else "none")
     )
+    cli_logger = None
     try:
         if args.command == "diagnostics":
             report = collect_diagnostics(
@@ -164,12 +167,26 @@ def main(argv: list[str] | None = None) -> int:
                 print(payload_text, end="")
             return 0
 
+        if args.command == "restore":
+            cli_logger = log_utils.configure_service_logger(
+                "hub-restore",
+                root=args.root,
+                default_log_dir=native_entry.hub_log_dir(args.root),
+            )
+        elif args.command in ("install", "uninstall", "clean-data"):
+            cli_logger = log_utils.configure_service_logger(
+                "hub",
+                root=args.root,
+                default_log_dir=native_entry.hub_log_dir(args.root),
+            )
+
         installer = HubInstaller(
             catalog_dir=args.catalog_dir or args.root / "data/plugin/plugin-hub/catalog",
             public_key=args.public_key or args.root / "data/plugin/plugin-hub/trusted-repository-public.pem",
             user_id=args.user_id,
             root=args.root,
             execute_system=not args.no_system,
+            logger=cli_logger,
         )
         if args.command == "install":
             with _deploy_lock(installer.root):
@@ -203,6 +220,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = {"ok": True, "inventory": installer.inventory()}
     except (DeployError, HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:
+        if cli_logger is not None:
+            log_utils.log_event(
+                cli_logger,
+                logging.ERROR,
+                "hub_cli_command_failed",
+                command=args.command,
+                error_code=getattr(exc, "code", None),
+                exc_type=type(exc).__name__,
+                error=str(exc),
+                persist=True,
+            )
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
 

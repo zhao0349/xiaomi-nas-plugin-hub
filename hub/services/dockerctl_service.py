@@ -25,6 +25,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import math
 import os
 import posixpath
@@ -68,6 +69,16 @@ from ..security import (
     read_private_json,
     sigterm_shutdown_context,
 )
+
+try:
+    from .. import log_utils as _dk_log_utils
+except ImportError:  # pragma: no cover - isolated fallback
+    _dk_log_utils = None  # type: ignore[assignment]
+
+
+def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _dk_log_utils is not None:
+        _dk_log_utils.log_event(_dk_log_utils.get_service_logger("dockerctl"), level, event, persist=persist, **fields)
 
 
 VALID_RESTART_POLICIES = ("no", "always", "unless-stopped", "on-failure")
@@ -4910,7 +4921,22 @@ class DockerCtlBackend:
         docker_verb = "rm" if action == "remove" else action
         rc, _, err = self.cmd_runner([self.docker_bin, docker_verb, *cleaned_targets], 30.0)
         if rc != 0:
-            raise classify_docker_cli_error(err)
+            sec_err = classify_docker_cli_error(err)
+            _dk_log(
+                logging.WARNING,
+                "container_action_failed",
+                action=action,
+                count=len(cleaned_targets),
+                error_code=sec_err.code,
+            )
+            raise sec_err
+        _dk_log(
+            logging.INFO,
+            "container_action_ok",
+            action=action,
+            count=len(cleaned_targets),
+            persist=(action == "remove"),
+        )
         return {"ok": True, "action": action, "targets": cleaned_targets, "containers": self.list_containers()}
 
     def update_restart_policy(self, *, container_id: str, policy: str) -> dict[str, Any]:
@@ -5040,8 +5066,16 @@ class DockerCtlBackend:
                 }
                 if owns_op:
                     self._finish_operation_success(op_id, res)
+                _dk_log(logging.INFO, "image_pull_ok", image=norm_ref)
                 return res
             except Exception as exc:
+                _dk_log(
+                    logging.ERROR,
+                    "image_pull_failed",
+                    image=cleaned_ref,
+                    error_code=getattr(exc, "code", None),
+                    exc_type=type(exc).__name__,
+                )
                 if owns_op and op_id is not None:
                     self._finish_operation_error(op_id, exc)
                 raise
@@ -5324,17 +5358,22 @@ class DockerCtlBackend:
         allow_priv = self.is_host_privilege_enabled()
         pending_host_dirs: list[str] = []
         findings: list[dict[str, Any]] = []
-        safe_yaml = audit_and_rewrite_compose_yaml(
-            yaml_text,
-            self.sandbox,
-            stack_name=stack_name,
-            create_host_dirs=False,
-            out_pending_dirs=pending_host_dirs,
-            allow_host_privilege=allow_priv,
-            out_host_privilege_findings=findings,
-            targets_include_protected_container=self._targets_include_protected_container,
-        )
+        try:
+            safe_yaml = audit_and_rewrite_compose_yaml(
+                yaml_text,
+                self.sandbox,
+                stack_name=stack_name,
+                create_host_dirs=False,
+                out_pending_dirs=pending_host_dirs,
+                allow_host_privilege=allow_priv,
+                out_host_privilege_findings=findings,
+                targets_include_protected_container=self._targets_include_protected_container,
+            )
+        except SecurityBoundaryError as exc:
+            _dk_log(logging.WARNING, "compose_audit_rejected", stack=stack_name, error_code=exc.code)
+            raise
         if findings and not confirm_host_privilege:
+            _dk_log(logging.WARNING, "compose_audit_rejected", stack=stack_name, error_code="HOST_PRIVILEGE_CONFIRM_REQUIRED")
             raise self._build_compose_confirm_error(stack_name=stack_name, findings=findings)
         return safe_yaml, pending_host_dirs, findings, allow_priv
 
@@ -5589,8 +5628,23 @@ class DockerCtlBackend:
                 }
                 if owns_op:
                     self._finish_operation_success(op_id, res)
+                _dk_log(
+                    logging.INFO,
+                    "compose_deploy_ok",
+                    stack=cleaned_stack,
+                    host_privilege=bool(host_priv_findings),
+                    persist=True,
+                )
                 return res
             except Exception as exc:
+                _dk_log(
+                    logging.ERROR,
+                    "compose_deploy_failed",
+                    stack=cleaned_stack,
+                    error_code=getattr(exc, "code", None),
+                    exc_type=type(exc).__name__,
+                    persist=True,
+                )
                 if owns_op and op_id is not None:
                     self._finish_operation_error(op_id, exc)
                 raise
@@ -5919,6 +5973,8 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 keys.add("confirmed")
             body = self._read_json_object(max_bytes=1024, allowed_keys=keys)
             result = self.dk_server.backend.host_privilege.respond_to_challenge(kind, action or "submit", body)
+            hp_state = result.get("hostPrivilege", {}).get("state") if isinstance(result.get("hostPrivilege"), dict) else None
+            _dk_log(logging.INFO, "host_privilege_changed", source="web", action=f"{kind}/{action or 'submit'}", state=hp_state, persist=True)
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
             return
 
@@ -6054,8 +6110,10 @@ def _run_host_privilege_cli(
             status = store.request_cli()
         elif args.action == "approve":
             status = store.approve_cli(args.code, ttl_hours=args.ttl_hours)
+            _dk_log(logging.INFO, "host_privilege_changed", source="cli", action="approve", state=status.get("state"), persist=True)
         else:
             status = store.revoke_cli()
+            _dk_log(logging.INFO, "host_privilege_changed", source="cli", action="revoke", state=status.get("state"), persist=True)
     except SecurityBoundaryError as exc:
         sys.stderr.write(
             json.dumps(

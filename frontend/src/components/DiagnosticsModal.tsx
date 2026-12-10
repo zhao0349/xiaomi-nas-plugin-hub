@@ -68,7 +68,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
             checked={includeLogs}
             disabled={loading}
             onChange={onToggleIncludeLogs}
-            label="附带受管服务最近日志与本次开机恢复日志（默认关闭，导出前严格脱敏）"
+            label="附带受管服务最近日志、本次开机恢复日志及跨重启关键日志（默认关闭，导出前严格脱敏）"
           />
           <div className="hg-diagnostics-window-row">
             <span className="hg-diagnostics-window-label">日志回溯窗口</span>

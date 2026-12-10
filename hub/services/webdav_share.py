@@ -6,6 +6,7 @@ import base64
 import contextlib
 import http.client
 import ipaddress
+import logging
 import os
 import re
 import secrets
@@ -22,6 +23,21 @@ from ..security import (
     DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_private_json,
     resolve_data_owner_identity,
 )
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("webdav")
+        _log_utils.log_event(logger, level, event, persist=persist, **fields)
+    except Exception:
+        pass
 
 
 def _invalid(message: str) -> SecurityBoundaryError:
@@ -254,6 +270,13 @@ class WebdavShare:
             deadline = time.monotonic() + 7
             while self._proc.poll() is None and time.monotonic() < deadline:
                 if self._probe(c["port"], cert, c) and self._proc.poll() is None:
+                    _log(
+                        logging.INFO,
+                        "webdav_share_started",
+                        persist=True,
+                        port=c["port"],
+                        read_only=bool(c["readOnly"]),
+                    )
                     return
                 time.sleep(.1)
             self.close()
@@ -267,6 +290,7 @@ class WebdavShare:
             cert, key = self._prepare_tls(c)
         if c != self._config:
             atomic_write_private_json(self.path, c)
+        was_running = self._proc is not None
         self.close()
         self._config = c
         self._error = ""
@@ -276,6 +300,15 @@ class WebdavShare:
             except (SecurityBoundaryError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 self.close()
                 self._error = str(exc)
+                _log(
+                    logging.WARNING,
+                    "webdav_share_error",
+                    error_code=getattr(exc, "code", None),
+                    exc_type=type(exc).__name__,
+                    error=str(exc),
+                )
+        elif was_running:
+            _log(logging.INFO, "webdav_share_stopped", persist=True)
         return self.status()
 
     def configure(self, body: dict) -> dict:
@@ -289,6 +322,12 @@ class WebdavShare:
                     self._apply(self._settings({}))
                 except (SecurityBoundaryError, OSError, ValueError, subprocess.SubprocessError) as exc:
                     self._error = str(exc)
+                    _log(
+                        logging.WARNING,
+                        "webdav_share_restore_failed",
+                        error_code=getattr(exc, "code", None),
+                        exc_type=type(exc).__name__,
+                    )
 
     def tick(self) -> None:
         # The pool can mount after the workbench starts. Preserve the owner's opt-in

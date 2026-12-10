@@ -17,6 +17,7 @@ import errno
 import functools
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -44,6 +45,16 @@ from ..security import (
     read_regular_file_bytes,
     sigterm_shutdown_context,
 )
+
+try:
+    from .. import log_utils as _pcb_log_utils
+except ImportError:  # pragma: no cover - isolated fallback
+    _pcb_log_utils = None  # type: ignore[assignment]
+
+
+def _pcb_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _pcb_log_utils is not None:
+        _pcb_log_utils.log_event(_pcb_log_utils.get_service_logger("pcbackup"), level, event, persist=persist, **fields)
 
 
 PCBACKUP_PROTOCOL_VERSION = 1
@@ -1015,6 +1026,13 @@ class PcBackupBackend:
                 devices.pop(device_id, None)
                 raise
             self._device_last_seen_mem[device_id] = now_ts
+            _pcb_log(
+                logging.INFO,
+                "pcbackup_device_paired",
+                device_id=device_id,
+                device_name=cleaned_name,
+                persist=True,
+            )
             return {
                 "ok": True,
                 "deviceId": device_id,
@@ -1148,6 +1166,7 @@ class PcBackupBackend:
                 raise
             for sid, target_tp in affected_sids:
                 self._remove_session_artifacts_locked(sid, nas_target_path=target_tp)
+            _pcb_log(logging.INFO, "pcbackup_device_revoked", device_id=device_id, persist=True)
             return {"ok": True, "device": self._public_device_view(dev, now_ts=now_ts)}
 
     def create_job(
@@ -3567,6 +3586,15 @@ class PcBackupBackend:
                     self._persist_locked()
                 except (OSError, SecurityBoundaryError):
                     pass
+            _pcb_log(
+                logging.WARNING if active_excludes else logging.INFO,
+                "pcbackup_commit_ok",
+                job_id=job_id,
+                session_id=session_id,
+                generation=new_generation,
+                warnings=len(active_excludes),
+                persist=bool(active_excludes),
+            )
             return {
                 "ok": True,
                 "manifestGeneration": new_generation,
@@ -3716,6 +3744,14 @@ class PcBackupBackend:
             else:
                 overlay = self._live_job_overlay.setdefault(job_id, {})
                 overlay.update(updates)
+            if eff_phase in ("completed_with_warnings", "failed"):
+                _pcb_log(
+                    logging.ERROR if eff_phase == "failed" else logging.WARNING,
+                    "pcbackup_job_terminal",
+                    job_id=job_id,
+                    status=eff_phase,
+                    persist=True,
+                )
             return {"ok": True, "job": self._public_job_view(job)}
 
     def mutate_job(self, *, job_id: str, action: str) -> dict[str, Any]:

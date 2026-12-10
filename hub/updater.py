@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import urlsplit
 
-from . import stable_release
+from . import log_utils, native_entry, stable_release
 from .deploy import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX, DeployError, _verify_anchor_permissions
 from .market_sources import load_verified_official_github_mirrors
 from .mirror_transport import (
@@ -271,9 +272,23 @@ def _verified_archive(
             verify_file=verify_archive,
         )
         return archive
-    except HubUpdateError:
+    except HubUpdateError as exc:
+        log_utils.log_event(
+            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir()),
+            logging.WARNING,
+            "hub_update_download_or_verify_failed",
+            error_code=exc.code,
+            error=exc.message,
+        )
         raise
     except (OSError, http.client.HTTPException, ValueError, SignatureError) as exc:
+        log_utils.log_event(
+            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir()),
+            logging.ERROR,
+            "hub_update_assets_unavailable",
+            exc_type=type(exc).__name__,
+            error=str(exc),
+        )
         raise HubUpdateError("UPDATE_ASSETS_UNAVAILABLE", "无法从 CNB、GitHub 加速源或 GitHub 下载已验签清单指定的 Hub 安装包与签名。", 502) from exc
 
 
@@ -336,12 +351,33 @@ def _apply_release(
         cmd.extend(("--root", str(root)))
     proc = subprocess.run(cmd, cwd=release_dir, capture_output=True, text=True, check=False)
     if proc.returncode:
+        update_logger = log_utils.get_service_logger(
+            "hub-update",
+            root=root,
+            default_log_dir=native_entry.hub_log_dir(root),
+        )
         try:
             failure = json.loads(proc.stdout)
             reason = failure["errorCode"]
-            print(failure["error"], file=sys.stderr, flush=True)
+            log_utils.log_event(
+                update_logger,
+                logging.ERROR,
+                "hub_update_deploy_failed",
+                version=version,
+                error_code=reason,
+                error=failure["error"],
+                persist=True,
+            )
         except (ValueError, KeyError, TypeError):
-            print(proc.stderr[-2048:], file=sys.stderr, flush=True)
+            log_utils.log_event(
+                update_logger,
+                logging.ERROR,
+                "hub_update_deploy_failed",
+                version=version,
+                rc=proc.returncode,
+                stderr=proc.stderr[-512:] if proc.stderr else "",
+                persist=True,
+            )
             reason = "DEPLOY_FAILED"
         raise HubUpdateError("UPDATE_DEPLOY_FAILED", f"Hub 升级失败（{reason}），请查看更新服务日志。", 500)
 
@@ -459,9 +495,26 @@ class HubUpdater:
             try:
                 self._start_update_service()
             except (OSError, subprocess.SubprocessError, HubUpdateError) as exc:
+                log_utils.log_event(
+                    getattr(self.installer, "logger", None),
+                    logging.ERROR,
+                    "hub_update_service_start_failed",
+                    version=version,
+                    trigger="manual",
+                    exc_type=type(exc).__name__,
+                    persist=True,
+                )
                 message = "无法启动 NAS 系统更新服务，请查看服务状态后重试。"
                 atomic_write_private_json(self._state_file, {"status": "failed", "message": message})
                 raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", message, 503) from exc
+            log_utils.log_event(
+                getattr(self.installer, "logger", None),
+                logging.INFO,
+                "hub_update_dispatched",
+                version=version,
+                trigger="manual",
+                persist=True,
+            )
             return self._public_status(pending)
 
     def install_from_auto(self, version: str, manifest_sha256: str) -> dict:
@@ -482,18 +535,51 @@ class HubUpdater:
             try:
                 self._start_update_service()
             except (OSError, subprocess.SubprocessError, HubUpdateError) as exc:
+                log_utils.log_event(
+                    getattr(self.installer, "logger", None),
+                    logging.ERROR,
+                    "hub_update_service_start_failed",
+                    version=version,
+                    trigger="auto",
+                    exc_type=type(exc).__name__,
+                    persist=True,
+                )
                 message = "无法启动 NAS 系统更新服务，请查看服务状态后重试。"
                 atomic_write_private_json(self._state_file, {"status": "failed", "message": message})
                 raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", message, 503) from exc
+            log_utils.log_event(
+                getattr(self.installer, "logger", None),
+                logging.INFO,
+                "hub_update_dispatched",
+                version=version,
+                trigger="auto",
+                persist=True,
+            )
             return self._public_status(pending)
 
 
 def run_update(root: Path, user_id: str) -> bool:
+    update_logger = log_utils.configure_service_logger(
+        "hub-update",
+        root=root,
+        default_log_dir=native_entry.hub_log_dir(root),
+    )
     update_dir = root / HUB_BASE_POSIX.lstrip("/") / "update"
     state_file = update_dir / "status.json"
     state = read_private_json(state_file, default={})
     if state.get("status") != "installing":
         return False
+    target_version = str(state.get("latestVersion") or "")
+    trigger = str(state.get("trigger") or "manual")
+    log_utils.log_event(
+        update_logger,
+        logging.INFO,
+        "hub_update_started",
+        from_version=HUB_VERSION,
+        to_version=target_version,
+        trigger=trigger,
+        persist=True,
+    )
     last_message = [None]
 
     def update_status(message: str) -> None:
@@ -514,17 +600,37 @@ def run_update(root: Path, user_id: str) -> bool:
                 state["latestVersion"],
                 state.get("manifestSha256"),
                 work,
-                trigger=str(state.get("trigger") or "manual"),
+                trigger=trigger,
                 on_status=update_status,
             )
         finally:
             shutil.rmtree(work)
     except Exception as exc:
-        print(f"Hub update failed: {exc}", file=sys.stderr, flush=True)
+        log_utils.log_event(
+            update_logger,
+            logging.ERROR,
+            "hub_update_failed",
+            from_version=HUB_VERSION,
+            to_version=target_version,
+            trigger=trigger,
+            error_code=getattr(exc, "code", None),
+            exc_type=type(exc).__name__,
+            error=str(exc),
+            persist=True,
+        )
         message = exc.message if isinstance(exc, HubUpdateError) else "更新包下载、解包或安装失败，请查看更新服务日志。"
         atomic_write_private_json(state_file, {**state, "status": "failed", "message": message})
         return False
     atomic_write_private_json(state_file, {**state, "status": "succeeded", "message": "Hub 更新已安装。"})
+    log_utils.log_event(
+        update_logger,
+        logging.INFO,
+        "hub_update_succeeded",
+        from_version=HUB_VERSION,
+        to_version=target_version,
+        trigger=trigger,
+        persist=True,
+    )
     return True
 
 

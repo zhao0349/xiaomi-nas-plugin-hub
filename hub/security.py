@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -38,6 +39,11 @@ try:
 except ImportError:  # pragma: no cover - Windows
     grp = None  # type: ignore[assignment]
     pwd = None  # type: ignore[assignment]
+
+try:
+    from . import log_utils
+except ImportError:  # pragma: no cover - optional when hub/security.py is isolated
+    log_utils = None  # type: ignore[assignment]
 
 
 DEFAULT_CSP = (
@@ -2128,6 +2134,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         slot_acquire_timeout_sec: float = 2.0,
         update_readiness_provider: Callable[[], Any] | None = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.plugin_id = plugin_id
         self.ui_key = ui_key
@@ -2145,6 +2152,15 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self.socket_group = socket_group
         self.require_account_header = require_account_header
         self.health_only = health_only
+        self.logger: logging.Logger | None = (
+            None
+            if health_only
+            else (
+                logger
+                if logger is not None
+                else (log_utils.configure_service_logger(self.plugin_id) if log_utils is not None else None)
+            )
+        )
         self.health_paths = health_paths
         self.default_dedicated_socket = default_dedicated_socket
         self.session_ttl_sec = session_ttl_sec
@@ -2279,6 +2295,28 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._request_slots.release()
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        if not self.health_only and log_utils is not None and self.logger is not None:
+            log_utils.log_event(
+                self.logger,
+                logging.INFO,
+                "service_started",
+                plugin=self.plugin_id,
+                unix_socket=self.is_unix_socket,
+                persist=True,
+            )
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        finally:
+            if not self.health_only and log_utils is not None and self.logger is not None:
+                log_utils.log_event(
+                    self.logger,
+                    logging.INFO,
+                    "service_stopped",
+                    plugin=self.plugin_id,
+                    persist=True,
+                )
 
     def server_close(self) -> None:
         super().server_close()
@@ -2424,12 +2462,27 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
+    def _logger(self) -> logging.Logger | None:
+        return getattr(getattr(self, "server", None), "logger", None)
+
     def _send_json(
         self,
         status: int,
         payload: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
+        *,
+        _skip_error_log: bool = False,
     ) -> None:
+        if not _skip_error_log and int(status) >= 400 and isinstance(payload, dict) and log_utils is not None:
+            log_utils.log_event(
+                self._logger(),
+                logging.ERROR if int(status) >= 500 else logging.WARNING,
+                "http_api_error",
+                method=getattr(self, "command", "UNKNOWN"),
+                path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                status=int(status),
+                error_code=payload.get("errorCode"),
+            )
         body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
 
@@ -2952,11 +3005,35 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 return
             self._serve_ui_index_or_static(base_prefix, sub_path)
         except SecurityBoundaryError as exc:
-            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+            if log_utils is not None:
+                log_utils.log_event(
+                    self._logger(),
+                    logging.ERROR if int(exc.status) >= 500 else logging.WARNING,
+                    "request_rejected",
+                    method=getattr(self, "command", "GET"),
+                    path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                    status=int(exc.status),
+                    error_code=exc.code,
+                )
+            self._send_json(
+                exc.status,
+                {"ok": False, "errorCode": exc.code, "error": exc.message},
+                _skip_error_log=True,
+            )
         except Exception:
+            if log_utils is not None:
+                log_utils.log_event(
+                    self._logger(),
+                    logging.ERROR,
+                    "http_unhandled_exception",
+                    method=getattr(self, "command", "GET"),
+                    path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                    exc_info=True,
+                )
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+                _skip_error_log=True,
             )
 
     def do_POST(self) -> None:
@@ -2987,11 +3064,35 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 return
             self.handle_api_post(base_prefix, sub_path)
         except SecurityBoundaryError as exc:
-            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+            if log_utils is not None:
+                log_utils.log_event(
+                    self._logger(),
+                    logging.ERROR if int(exc.status) >= 500 else logging.WARNING,
+                    "request_rejected",
+                    method=getattr(self, "command", "GET"),
+                    path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                    status=int(exc.status),
+                    error_code=exc.code,
+                )
+            self._send_json(
+                exc.status,
+                {"ok": False, "errorCode": exc.code, "error": exc.message},
+                _skip_error_log=True,
+            )
         except Exception:
+            if log_utils is not None:
+                log_utils.log_event(
+                    self._logger(),
+                    logging.ERROR,
+                    "http_unhandled_exception",
+                    method=getattr(self, "command", "GET"),
+                    path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
+                    exc_info=True,
+                )
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
+                _skip_error_log=True,
             )
 
     def handle_api_get(self, base_prefix: str, sub_path: str, query: str) -> None:

@@ -20,6 +20,7 @@ import hashlib
 import http.cookiejar
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -60,6 +61,16 @@ from ..security import (
     resolve_data_owner_ids,
     sigterm_shutdown_context,
 )
+
+try:
+    from .. import log_utils as _dl_log_utils
+except ImportError:  # pragma: no cover - isolated fallback
+    _dl_log_utils = None  # type: ignore[assignment]
+
+
+def _dl_log(provider_id: str, level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
+    if _dl_log_utils is not None and provider_id in _dl_log_utils.SERVICE_LOG_FILENAMES:
+        _dl_log_utils.log_event(_dl_log_utils.get_service_logger(provider_id), level, event, persist=persist, **fields)
 
 
 VALID_DOWNLOAD_PROVIDERS = ("qbittorrent", "motrix")
@@ -3029,6 +3040,14 @@ class DownloadBackend:
                     else:
                         engine_gid = str(self.driver.add_uri(valid_uri, host_save_dir, inferred_name) or "")
                 except SecurityBoundaryError as add_exc:
+                    _dl_log(
+                        self.provider_id,
+                        logging.WARNING,
+                        "engine_rpc_failed",
+                        op="add_uri",
+                        task_id=task_id,
+                        error_code=add_exc.code,
+                    )
                     if supports_corr:
                         rem_subs = [
                             s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
@@ -3049,7 +3068,15 @@ class DownloadBackend:
                             except Exception:
                                 self._needs_persist_flush = True
                     raise
-                except Exception:
+                except Exception as add_exc:
+                    _dl_log(
+                        self.provider_id,
+                        logging.WARNING,
+                        "engine_rpc_failed",
+                        op="add_uri",
+                        task_id=task_id,
+                        exc_type=type(add_exc).__name__,
+                    )
                     if supports_corr:
                         rem_subs = [
                             s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
@@ -3122,6 +3149,7 @@ class DownloadBackend:
                         except Exception:
                             self._needs_persist_flush = True
                     raise
+                _dl_log(self.provider_id, logging.INFO, "download_task_created", task_id=task_id, kind=task.get("kind"))
                 return self._public_task_view(task)
             except Exception:
                 _rollback_created_save_dirs()
@@ -3176,21 +3204,25 @@ class DownloadBackend:
             return self._public_task_view(task)
 
     def _cleanup_task_files_locked(self, task: dict[str, Any], pre_delete_manifest: dict[str, Any]) -> bool:
+        cur_task_id = str(task.get("id") or "")
         try:
             self.sandbox.ensure_pool_ready()
-        except SecurityBoundaryError:
+        except SecurityBoundaryError as exc:
+            _dl_log(self.provider_id, logging.WARNING, "task_file_cleanup_failed", task_id=cur_task_id, reason=exc.code)
             return False
         try:
             _, host_save_dir = self.sandbox.normalize_logical_and_host_path(task["savePath"])
         except SecurityBoundaryError as exc:
             if exc.code == "SYMLINK_ESCAPE_DENIED":
                 return True
+            _dl_log(self.provider_id, logging.WARNING, "task_file_cleanup_failed", task_id=cur_task_id, reason=exc.code)
             return False
         try:
             lst_save_dir = os.lstat(host_save_dir)
         except (FileNotFoundError, NotADirectoryError):
             return True
-        except OSError:
+        except OSError as exc:
+            _dl_log(self.provider_id, logging.WARNING, "task_file_cleanup_failed", task_id=cur_task_id, exc_type=type(exc).__name__)
             return False
         if stat.S_ISLNK(lst_save_dir.st_mode) or not stat.S_ISDIR(lst_save_dir.st_mode):
             return True
@@ -4498,8 +4530,19 @@ class DownloadBackend:
             }
             if owns_op:
                 self._finish_engine_operation_success(op_id, res)
+            _dl_log(self.provider_id, logging.INFO, "engine_deploy_ok", image=final_image, container=cname, persist=True)
             return res
         except Exception as exc:
+            _dl_log(
+                self.provider_id,
+                logging.ERROR,
+                "engine_deploy_failed",
+                image=final_image,
+                container=cname,
+                error_code=getattr(exc, "code", None),
+                exc_type=type(exc).__name__,
+                persist=True,
+            )
             if owns_op and op_id is not None:
                 self._finish_engine_operation_error(op_id, exc)
             raise
@@ -4569,11 +4612,13 @@ class DownloadBackend:
                 )
             rc, _, err = self.cmd_runner([self.docker_bin, cleaned, cname], 30.0)
             if rc != 0:
+                _dl_log(self.provider_id, logging.ERROR, "engine_action_failed", action=cleaned, container=cname, rc=rc, persist=True)
                 raise SecurityBoundaryError(
                     "ENGINE_ACTION_FAILED",
                     f"执行容器 {cleaned} 失败: {(err or '').strip()[:200]}",
                     int(HTTPStatus.INTERNAL_SERVER_ERROR),
                 )
+            _dl_log(self.provider_id, logging.INFO, "engine_action_ok", action=cleaned, container=cname, persist=True)
             return {
                 "ok": True,
                 "action": cleaned,
@@ -4611,6 +4656,7 @@ class DownloadBackend:
             if existing["exists"]:
                 rc, _, err = self.cmd_runner([self.docker_bin, "rm", "-f", cname], 30.0)
                 if rc != 0:
+                    _dl_log(self.provider_id, logging.ERROR, "engine_uninstall_failed", container=cname, rc=rc, persist=True)
                     raise SecurityBoundaryError(
                         "ENGINE_UNINSTALL_FAILED",
                         f"卸载受管容器失败: {(err or '').strip()[:200]}",
@@ -4618,6 +4664,7 @@ class DownloadBackend:
                     )
             if has_meta:
                 self.managed_engine_meta_file.unlink(missing_ok=True)
+            _dl_log(self.provider_id, logging.INFO, "engine_uninstall_ok", container=cname, persist=True)
             return {
                 "ok": True,
                 "removed": True,
@@ -4702,6 +4749,7 @@ class DownloadBackend:
                     "updatedAtMs": int(self.wall_clock() * 1000),
                 },
             )
+            _dl_log(self.provider_id, logging.INFO, "bridge_nat_updated", enabled=bool(enabled), persist=True)
             return {
                 "ok": True,
                 "enabled": bool(enabled),

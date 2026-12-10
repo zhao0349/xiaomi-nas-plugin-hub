@@ -12,6 +12,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -28,6 +29,21 @@ from ..security import SecurityBoundaryError
 from .nvr_media_process import limited_command
 from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, _size, open_regular
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, *, persist: bool = False, **fields: object) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("nvr")
+        _log_utils.log_event(logger, level, event, persist=persist, **fields)
+    except Exception:
+        pass
 
 FFPROBE = "/usr/bin/ffprobe" if os.name == "posix" else (shutil.which("ffprobe") or "ffprobe")
 MAX_SECONDS = 600
@@ -296,10 +312,17 @@ class Preparations:
                 with self.lock:
                     job.state = 'ready'
             except SecurityBoundaryError as exc:
+                _log(logging.WARNING, "nvr_preparation_failed", code=exc.code, exc_type=type(exc).__name__)
                 with self.lock:
                     job.state = 'cancelled' if job.cancel.is_set() else 'failed'
                     job.failure = {'code': exc.code, 'message': str(exc)}
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                _log(
+                    logging.WARNING,
+                    "nvr_preparation_failed",
+                    code="NVR_PREPARATION_FAILED",
+                    exc_type=type(exc).__name__,
+                )
                 with self.lock:
                     job.state = 'failed'
                     job.failure = {'code': 'NVR_PREPARATION_FAILED', 'message': '录像准备失败，请检查源文件或缩短范围'}

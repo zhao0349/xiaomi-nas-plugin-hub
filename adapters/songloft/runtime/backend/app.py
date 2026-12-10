@@ -1,17 +1,54 @@
 """Owner-authenticated Songloft WSGI entry for the Hub's unix-http runtime."""
 import atexit
 import json
+import logging
 import os
 import sys
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_vendor"))
+_sl_resolved = Path(__file__).resolve()
+_sl_candidates = [_sl_resolved.parents[1] / "_vendor"]
+if len(_sl_resolved.parents) > 4:
+    _sl_candidates.append(_sl_resolved.parents[4])
+for _sl_cand in _sl_candidates:
+    if (_sl_cand / "hub" / "security.py").is_file():
+        if str(_sl_cand) not in sys.path:
+            sys.path.insert(0, str(_sl_cand))
+        break
 from hub.security import DataPoolSandbox, SecurityBoundaryError
+try:
+    from hub import log_utils as _songloft_log_utils
+except ImportError:  # pragma: no cover - isolated backend test fallback
+    _songloft_log_utils = None  # type: ignore[assignment]
 from engine import Engine
 from dlna import DlnaError
 from songloft_api import ApiError, Songloft
+
+
+def _songloft_logger() -> logging.Logger | None:
+    if _songloft_log_utils is None:
+        return None
+    return _songloft_log_utils.get_service_logger("songloft")
+
+
+def _songloft_log(
+    level: int,
+    event: str,
+    *,
+    persist: bool = False,
+    exc_info: object = False,
+    **fields: object,
+) -> None:
+    if _songloft_log_utils is not None:
+        _songloft_log_utils.log_event(_songloft_logger(), level, event, persist=persist, exc_info=exc_info, **fields)
+
+
+def _songloft_safe_path(raw_path: object) -> str:
+    if _songloft_log_utils is not None:
+        return _songloft_log_utils.sanitize_route_path(str(raw_path or "/"))
+    return "/"
 
 
 def read_body(environ):
@@ -56,15 +93,58 @@ def create_application(api):
             payload = {"ok": False, "error": str(exc), **exc.extra}
             if exc.code:
                 payload["errorCode"] = exc.code
+            _songloft_log(
+                logging.ERROR if status >= 500 else logging.WARNING,
+                "http_api_error",
+                method=environ.get("REQUEST_METHOD", "GET"),
+                path=_songloft_safe_path(environ.get("PATH_INFO")),
+                status=status,
+                error_code=exc.code,
+            )
         except SecurityBoundaryError as exc:
             status = exc.status
             payload = {"ok": False, "error": str(exc)}
+            _songloft_log(
+                logging.ERROR if status >= 500 else logging.WARNING,
+                "request_rejected",
+                method=environ.get("REQUEST_METHOD", "GET"),
+                path=_songloft_safe_path(environ.get("PATH_INFO")),
+                status=status,
+                error_code=exc.code,
+            )
         except DlnaError as exc:
             status = 502
             payload = {"ok": False, "error": str(exc)}
-        except (OSError, RuntimeError):
+            _songloft_log(
+                logging.WARNING,
+                "dlna_error",
+                method=environ.get("REQUEST_METHOD", "GET"),
+                path=_songloft_safe_path(environ.get("PATH_INFO")),
+                error=str(exc),
+            )
+        except (OSError, RuntimeError) as exc:
             status = 503
             payload = {"ok": False, "error": "引擎操作未完成，请刷新状态查看原因"}
+            _songloft_log(
+                logging.ERROR,
+                "songloft_engine_error",
+                method=environ.get("REQUEST_METHOD", "GET"),
+                path=_songloft_safe_path(environ.get("PATH_INFO")),
+                exc_type=type(exc).__name__,
+                error=str(exc),
+                exc_info=True,
+            )
+        except Exception as exc:
+            status = 500
+            payload = {"ok": False, "error": "内部服务处理异常，请稍后重试"}
+            _songloft_log(
+                logging.ERROR,
+                "http_unhandled_exception",
+                method=environ.get("REQUEST_METHOD", "GET"),
+                path=_songloft_safe_path(environ.get("PATH_INFO")),
+                exc_type=type(exc).__name__,
+                exc_info=True,
+            )
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         start_response(f"{status} {HTTPStatus(status).phrase}", [
             ("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store"),
@@ -75,6 +155,8 @@ def create_application(api):
 
 
 if os.environ.get("XMHUB_PLUGIN_ID") == "songloft":
+    if _songloft_log_utils is not None:
+        _songloft_log_utils.configure_service_logger("songloft")
     engine = Engine()
     sandbox = DataPoolSandbox(Path("/nas/pool0"), os.environ["NAS_USER_ID"], require_ready=True, require_mount=True)
     api = Songloft(engine, sandbox)
@@ -82,3 +164,4 @@ if os.environ.get("XMHUB_PLUGIN_ID") == "songloft":
     defer_update = api.update_readiness
     atexit.register(engine.close)
     engine.restore()
+    _songloft_log(logging.INFO, "service_started", plugin="songloft", persist=True)

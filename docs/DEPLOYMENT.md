@@ -163,7 +163,7 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 
 ### 4. 只读白名单诊断导出
 
-用于排障或提交问题单，严格按字段白名单采集宿主概要、预检结果、信任锚指纹、Hub 版本与更新/自动更新状态、软件源公开元信息、近期任务摘要、受管与依赖服务状态（含 Unix Socket 权限与只读 `/healthz` 探活），并覆盖官方源及第三方源/手动安装的受管插件。快照**默认不采集日志**，绝不读取密码、Token、Cookie、私钥、软件源 PEM 公钥正文、开发者模式批准码、完整环境变量或 `/nas/pool0` 用户文件；仅在显式添加 `--include-logs`（CLI）或勾选页面选项时，采集受管服务在指定回溯窗口（`5`–`180` 分钟，默认 `60` 分钟）内的末尾日志以及本次开机恢复日志，并经双阶段强脱敏（无法可靠脱敏的条目直接丢弃），全局输出上限 `512 KiB`：
+用于排障或提交问题单，严格按字段白名单采集宿主概要、预检结果、信任锚指纹、Hub 版本与更新/自动更新状态、软件源公开元信息、近期任务摘要、受管与依赖服务状态（含 Unix Socket 权限与只读 `/healthz` 探活），并覆盖官方源及第三方源/手动安装的受管插件。快照**默认不采集日志**，绝不读取密码、Token、Cookie、私钥、软件源 PEM 公钥正文、开发者模式批准码、完整环境变量或 `/nas/pool0` 用户文件；仅在显式添加 `--include-logs`（CLI）或勾选页面选项时，采集受管服务在指定回溯窗口（`5`–`180` 分钟，默认 `60` 分钟）内的末尾日志、本次开机恢复日志，以及 `/data/plugin/plugin-hub/logs/` 下的跨重启关键日志（`persistentEntries`），并经双阶段强脱敏（无法可靠脱敏的条目直接丢弃），全局输出上限 `512 KiB`：
 
 ```sh
 cd /data/plugin/plugin-hub/current
@@ -173,6 +173,33 @@ python3 -m hub.cli --user-id u10001 diagnostics --include-logs --window-minutes 
 ```
 
 也可直接在网页端顶栏菜单点击「导出诊断信息」，弹窗会在原始纯文本 JSON 上方展示结构化摘要卡片与异常高亮，并支持切换 `15` / `60` / `180` 分钟日志回溯窗口；确认无敏感内容后再复制或下载（预览与下载完全同字节，工具不会主动上传任何数据）。
+
+### 5. 日志排查与级别调整
+
+需要通过 `root SSH` 直接排查运行故障或异常重启时，可按需查看实时内存日志或跨重启持久化日志：
+
+- **查看实时与近期 `journald` 日志**（包含常规 `INFO` 事件与完整异常调用栈，存放在内存中，重启后清空）：
+  ```sh
+  # 查看 Hub 或指定受管服务的最近日志与告警
+  journalctl -u xiaomi-plugin-hub.service -n 100 --no-pager
+  journalctl -u xiaomi-nvr.service -p warning -n 100 --no-pager
+  # 查看本次开机恢复脚本输出
+  journalctl -b -t xiaomi-plugin-hub-restore --no-pager
+  ```
+- **查看跨重启持久化关键日志**（位于 `/data/plugin/plugin-hub/logs/`，仅限 `root` 访问，保留告警、错误及关键生命周期记录，单服务上限 `256 KiB × 2`）：
+  ```sh
+  ls -la /data/plugin/plugin-hub/logs/
+  tail -n 100 /data/plugin/plugin-hub/logs/hub.log
+  ```
+- **临时提高日志级别至 `DEBUG`**：默认级别为 `INFO`。如需追踪更细粒度的调试事件，可通过 systemd drop-in 注入 `XMHUB_LOG_LEVEL=DEBUG`；`DEBUG` 日志只会输出到内存中的 `journald`，绝不会写入 `/data`，排查结束后请及时删除 drop-in 并重载单元以减少日志噪点：
+  ```sh
+  mkdir -p /etc/systemd/system/xiaomi-plugin-hub.service.d
+  printf '[Service]\nEnvironment=XMHUB_LOG_LEVEL=DEBUG\n' > /etc/systemd/system/xiaomi-plugin-hub.service.d/log-level.conf
+  systemctl daemon-reload && systemctl restart xiaomi-plugin-hub.service
+  # 排查完成后恢复默认 INFO：
+  rm -rf /etc/systemd/system/xiaomi-plugin-hub.service.d/log-level.conf
+  systemctl daemon-reload && systemctl restart xiaomi-plugin-hub.service
+  ```
 
 ### 手动安装第三方插件
 
