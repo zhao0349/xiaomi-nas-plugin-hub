@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
+import html as html_lib
 import http.client
 import ipaddress
 import json
@@ -14,6 +16,7 @@ import mimetypes
 import os
 import re
 import secrets
+import select
 import socket
 import socketserver
 import ssl
@@ -26,7 +29,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlsplit
 
 from . import log_utils, native_entry
 from .auto_updater import AutoUpdater
@@ -48,9 +51,19 @@ from .updater import HubUpdater
 from .version import HUB_VERSION
 from .native_entry import (
     MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, UnixConnection,
+    WEB_APP_PROJECTION_PATTERN, WEBAPP_PROXY_SOCKET,
     _load_bridged_app_runtime, page_request,
 )
 from .nvr_transport import relay as relay_nvr_media, revoke_native_media
+from .web_apps import (
+    WEB_APP_COOKIE_PREFIX,
+    WebAppError,
+    WebAppStore,
+    discover_docker_candidates,
+    probe_loopback_target,
+    web_app_key_valid,
+)
+from .webapp_proxy import WebAppProxyServer
 from .security import (
     BoundedRevocationStore,
     LanAuthManager,
@@ -564,6 +577,70 @@ class HubWebServer(ThreadingHTTPServer):
         else:
             self.lan_tls_port = DEFAULT_LAN_TLS_PORT
 
+        self._owns_webapp_proxy = False
+        if shared_security_from is not None and not health_only:
+            self.lan_internal_proxy_token = shared_security_from.lan_internal_proxy_token
+            self.web_app_store = shared_security_from.web_app_store
+            self.webapp_proxy = shared_security_from.webapp_proxy
+        elif health_only:
+            self.lan_internal_proxy_token = ""
+            self.web_app_store = None
+            self.webapp_proxy = None
+        else:
+            self.lan_internal_proxy_token = secrets.token_urlsafe(32)
+            extra_ports = {self.lan_tls_port}
+            if (
+                not self.is_unix_socket
+                and isinstance(self.server_address, tuple)
+                and len(self.server_address) >= 2
+                and isinstance(self.server_address[1], int)
+                and self.server_address[1] > 0
+            ):
+                extra_ports.add(int(self.server_address[1]))
+            key_mat = session_signing_key if session_signing_key is not None else self.secret_key
+            self.web_app_store = WebAppStore(
+                hub_root=installer.hub_root,
+                nas_root=installer.root,
+                user_id=self.user_id,
+                allowed_users=self.admin_users,
+                cookie_secret=key_mat,
+                state_dir=installer.state_dir,
+                registry_path=installer.registry.registry_path,
+                extra_reserved_ports=extra_ports,
+                sync_projections_cb=installer.sync_native_projections,
+                logger=self.logger,
+            )
+            if self.is_unix_socket and self.socket_path is not None:
+                proxy_sock = (
+                    Path(WEBAPP_PROXY_SOCKET)
+                    if self.socket_path == Path(DEFAULT_UNIX_SOCKET)
+                    else (self.socket_path.parent / "webapp-proxy.sock")
+                )
+                self.webapp_proxy = WebAppProxyServer(
+                    store=self.web_app_store,
+                    owner_uid=self.user_id,
+                    allowed_users=self.admin_users,
+                    socket_path=proxy_sock,
+                    socket_group=self.socket_group,
+                    lan_internal_token=self.lan_internal_proxy_token,
+                    logger=self.logger,
+                )
+            else:
+                self.webapp_proxy = WebAppProxyServer(
+                    store=self.web_app_store,
+                    owner_uid=self.user_id,
+                    allowed_users=self.admin_users,
+                    tcp_bind=("127.0.0.1", 0),
+                    lan_internal_token=self.lan_internal_proxy_token,
+                    logger=self.logger,
+                )
+            try:
+                self.webapp_proxy.start()
+                self._owns_webapp_proxy = True
+            except Exception:
+                super().server_close()
+                raise
+
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
             gid = resolve_socket_gid(self.socket_group)
@@ -629,17 +706,21 @@ class HubWebServer(ThreadingHTTPServer):
             self._request_slots.release()
 
     def server_close(self) -> None:
-        super().server_close()
-        if self.socket_path is not None and self._bound_unix_socket:
-            try:
-                st = os.lstat(self.socket_path)
-                if stat.S_ISSOCK(st.st_mode) and (
-                    self._bound_socket_identity is None
-                    or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
-                ):
-                    self.socket_path.unlink()
-            except OSError:
-                pass
+        try:
+            if getattr(self, "_owns_webapp_proxy", False) and getattr(self, "webapp_proxy", None) is not None:
+                self.webapp_proxy.stop()
+        finally:
+            super().server_close()
+            if self.socket_path is not None and self._bound_unix_socket:
+                try:
+                    st = os.lstat(self.socket_path)
+                    if stat.S_ISSOCK(st.st_mode) and (
+                        self._bound_socket_identity is None
+                        or (int(st.st_dev), int(st.st_ino)) == self._bound_socket_identity
+                    ):
+                        self.socket_path.unlink()
+                except OSError:
+                    pass
 
 
 class HubUnixWebServer(HubWebServer):
@@ -1384,12 +1465,381 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         conn = UnixConnection("localhost", timeout=300, socket_path=MANAGED_APP_BRIDGES["nvr"][1])
         relay_nvr_media(self, conn, target_path, headers)
 
+    def _serve_webapp_shell(self, base_prefix: str, req_path: str) -> None:
+        self.close_connection = True
+        if not self._is_trusted_client() or self._has_conflicting_client_identity():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "FORBIDDEN", "error": "仅受信任原生入口可访问薄壳页"})
+            return
+        match = re.fullmatch(r"/web-apps/(xmhubweb[0-9]+)/shell(/.*)?", req_path)
+        store = self.hub_server.web_app_store
+        if not match or store is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        key = match[1]
+        subpath = match[2] or "/"
+        card = store.get_app(key)
+        if card is None or card.get("pinned") is not True:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_PROJECTED", "error": "自定义 Web 卡片未启用原生投影"})
+            return
+
+        shell_prefix = f"{base_prefix}/web-apps/{key}/shell"
+        cookie_hdr: str | None = None
+        if card["openMode"] != "redirect":
+            tok, max_age = store.mint_cookie_token(self.hub_server.user_id, card)
+            cookie_hdr = (
+                f"{WEB_APP_COOKIE_PREFIX}{card['id']}={tok}; "
+                f"Path={shell_prefix}/app/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age={max_age}"
+            )
+
+        if subpath in ("/", "/index.html"):
+            shell_html_path = WEB_DIR / "webapp-shell.html"
+            if not shell_html_path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "webapp-shell missing"})
+                return
+            html_body = shell_html_path.read_text(encoding="utf-8")
+            html_body = html_body.replace("__WEBAPP_KEY__", key).replace(
+                "__WEBAPP_TITLE__", html_lib.escape(str(card["name"]), quote=True)
+            )
+            extra = {"Set-Cookie": cookie_hdr} if cookie_hdr else None
+            frame_src = "'none'" if card["openMode"] == "redirect" else "'self'"
+            csp = (
+                "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+                f"script-src 'self'; connect-src 'self'; frame-src {frame_src}; "
+                "base-uri 'none'; form-action 'self'"
+            )
+            self._send_bytes(
+                HTTPStatus.OK,
+                html_body.encode("utf-8"),
+                "text/html; charset=utf-8",
+                extra,
+                csp=csp,
+            )
+            return
+
+        if subpath == "/shell-status":
+            public_app = store.serialize_public_app(card, self.hub_server.uid_num)
+            probe_res: dict[str, Any]
+            if card["openMode"] == "redirect":
+                probe_res = {"reachable": True}
+            else:
+                try:
+                    probe_res = probe_loopback_target(
+                        scheme=card["target"]["scheme"],
+                        port=int(card["target"]["port"]),
+                        entry_path=str(card["target"]["entryPath"]),
+                        tls_insecure=bool(card["target"].get("tlsInsecure", False)),
+                        reserved_ports=store.reserved_ports(),
+                        timeout_sec=2.0,
+                    )
+                except Exception as exc:
+                    probe_res = {"reachable": False, "errorCode": "PROBE_ERROR", "error": type(exc).__name__}
+            extra = {"Set-Cookie": cookie_hdr} if cookie_hdr else None
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "app": public_app,
+                    "reachable": bool(probe_res.get("reachable")),
+                    "statusCode": probe_res.get("statusCode"),
+                    "probeErrorCode": probe_res.get("errorCode"),
+                    "probeError": probe_res.get("error"),
+                },
+                extra,
+            )
+            return
+
+        if subpath == "/icon.png":
+            icon_bytes = store.read_icon_bytes(key)
+            if icon_bytes is not None:
+                self._send_bytes(HTTPStatus.OK, icon_bytes, "image/png")
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+
+        if subpath in ("/webapp-shell.js", "/webapp-shell.css", "/theme-init.js", "/styles.css"):
+            target = self._resolve_static(WEB_DIR, subpath)
+            if target is not None:
+                mime = "application/javascript; charset=utf-8" if subpath.endswith(".js") else "text/css; charset=utf-8"
+                self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
+                return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def _serve_lan_webapp_proxy(self, base_prefix: str, req_path: str) -> None:
+        self.close_connection = True
+        srv = self.hub_server
+        proxy = getattr(srv, "webapp_proxy", None)
+        store = getattr(srv, "web_app_store", None)
+        if srv.health_only or proxy is None or store is None:
+            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_AVAILABLE"})
+            return
+
+        session = self._verify_session()
+        if not session or session.get("channel") != "lan_direct" or self._has_conflicting_client_identity():
+            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
+            return
+
+        if self.command in ("POST", "PUT", "PATCH", "DELETE") and not self._check_same_origin_headers():
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
+            return
+
+        match = re.fullmatch(r"/web-apps/(xmhubweb[0-9]+)/app(/.*)?", req_path)
+        if not match:
+            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_FOUND"})
+            return
+        key = match[1]
+        rest_path = match[2] or ""
+        card = store.get_app(key)
+        if card is None or card["openMode"] == "redirect":
+            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+                self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "WEB_APP_NOT_AVAILABLE"})
+            return
+
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path) or "\\" in self.path:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_URL"})
+            return
+        try:
+            parsed = urlsplit(self.path)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_URL"})
+            return
+        if parsed.scheme or parsed.netloc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_URL"})
+            return
+
+        te_vals = [v.strip().lower() for v in self._header_values("Transfer-Encoding") if v.strip()]
+        cl_vals = [v.strip() for v in self._header_values("Content-Length") if v.strip()]
+        if te_vals and cl_vals:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST"})
+            return
+        if te_vals and te_vals != ["chunked"]:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST"})
+            return
+        req_len: int | None = None
+        if cl_vals:
+            if len(set(cl_vals)) > 1 or not cl_vals[0].isascii() or not cl_vals[0].isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST"})
+                return
+            req_len = int(cl_vals[0])
+
+        proxy_sock: socket.socket | None = None
+        try:
+            if proxy.socket_path is not None:
+                proxy_sock = socket.socket(getattr(socket, "AF_UNIX"), socket.SOCK_STREAM)
+                proxy_sock.settimeout(30.0)
+                proxy_sock.connect(str(proxy.socket_path))
+            elif proxy.bound_port is not None:
+                proxy_sock = socket.create_connection(("127.0.0.1", int(proxy.bound_port)), timeout=30.0)
+            else:
+                raise OSError("Proxy endpoint unavailable")
+        except OSError:
+            if proxy_sock is not None:
+                proxy_sock.close()
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "errorCode": "PROXY_UNAVAILABLE"})
+            return
+
+        is_ws = (self.headers.get("Upgrade") or "").strip().lower() == "websocket"
+        upstream_target = f"/web-apps/{key}/app{rest_path}" + (f"?{parsed.query}" if parsed.query else "")
+        public_app_prefix = f"{base_prefix}/web-apps/{key}/app"
+
+        fwd_headers: list[tuple[str, str]] = []
+        for k, v in self.headers.items():
+            kl = k.lower()
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in k) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                continue
+            if kl.startswith("x-xiaomi-") or kl in (
+                "x-xmhub-lan-proxy-token",
+                "x-xmhub-public-prefix",
+                "x-xmhub-webapp-hop",
+                "x-hub-session",
+                "x-csrf-token",
+                "connection",
+                "content-length",
+                "transfer-encoding",
+                "proxy-connection",
+            ):
+                continue
+            fwd_headers.append((k, v))
+
+        fwd_headers.append(("X-Xmhub-Lan-Proxy-Token", srv.lan_internal_proxy_token))
+        fwd_headers.append(("X-Xmhub-Public-Prefix", public_app_prefix))
+        fwd_headers.append(("X-Forwarded-Proto", "https" if srv.ssl_context is not None else "http"))
+        if is_ws:
+            fwd_headers.append(("Connection", "Upgrade"))
+        else:
+            fwd_headers.append(("Connection", "close"))
+            if te_vals:
+                fwd_headers.append(("Transfer-Encoding", "chunked"))
+            elif req_len is not None:
+                fwd_headers.append(("Content-Length", str(req_len)))
+
+        try:
+            head_bytes = (
+                f"{self.command} {upstream_target} HTTP/1.1\r\n"
+                + "\r\n".join(f"{k}: {v}" for k, v in fwd_headers)
+                + "\r\n\r\n"
+            ).encode("latin-1")
+            proxy_sock.sendall(head_bytes)
+
+            if not is_ws:
+                if te_vals:
+                    while True:
+                        size_line = self.rfile.readline(4096)
+                        if not size_line:
+                            raise OSError("Incomplete chunked request")
+                        proxy_sock.sendall(size_line)
+                        chunk_sz = int(size_line.split(b";", 1)[0].strip(), 16)
+                        if chunk_sz == 0:
+                            while True:
+                                tr = self.rfile.readline(4096)
+                                proxy_sock.sendall(tr)
+                                if tr in (b"\r\n", b"\n", b""):
+                                    break
+                            break
+                        rem = chunk_sz + 2
+                        while rem > 0:
+                            buf = self.rfile.read(min(65536, rem))
+                            if not buf:
+                                raise OSError("Incomplete chunked body")
+                            proxy_sock.sendall(buf)
+                            rem -= len(buf)
+                elif req_len and req_len > 0:
+                    rem = req_len
+                    while rem > 0:
+                        buf = self.rfile.read(min(65536, rem))
+                        if not buf:
+                            raise OSError("Incomplete request body")
+                        proxy_sock.sendall(buf)
+                        rem -= len(buf)
+
+                while True:
+                    chunk = proxy_sock.recv(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                return
+
+            # WebSocket 101 handling over LAN preview tunnel
+            resp_buf = bytearray()
+            while b"\r\n\r\n" not in resp_buf and len(resp_buf) < 65536:
+                part = proxy_sock.recv(4096)
+                if not part:
+                    break
+                resp_buf.extend(part)
+            sep_idx = resp_buf.find(b"\r\n\r\n")
+            if sep_idx < 0:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "errorCode": "BAD_GATEWAY"})
+                return
+            head_part = bytes(resp_buf[: sep_idx + 4])
+            tail_part = bytes(resp_buf[sep_idx + 4 :])
+            self.wfile.write(head_part)
+            if tail_part:
+                self.wfile.write(tail_part)
+            self.wfile.flush()
+
+            status_line = head_part.split(b"\r\n", 1)[0]
+            if not status_line.startswith(b"HTTP/1.1 101"):
+                while True:
+                    extra = proxy_sock.recv(65536)
+                    if not extra:
+                        break
+                    self.wfile.write(extra)
+                    self.wfile.flush()
+                return
+
+            client_conn = self.connection
+            orig_timeout = client_conn.gettimeout()
+            client_conn.setblocking(False)
+            try:
+                buffered_req = self.rfile.read1(65536)
+            except (BlockingIOError, ssl.SSLWantReadError):
+                buffered_req = b""
+            finally:
+                client_conn.settimeout(orig_timeout)
+            if buffered_req:
+                proxy_sock.sendall(buffered_req)
+
+            def _c2p() -> None:
+                try:
+                    while True:
+                        if not isinstance(client_conn, ssl.SSLSocket) or not client_conn.pending():
+                            select.select([client_conn], [], [])
+                        data = self.rfile.read1(65536)
+                        if not data:
+                            break
+                        proxy_sock.sendall(data)
+                except (ValueError, OSError):
+                    pass
+                finally:
+                    try:
+                        proxy_sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            up_t = threading.Thread(target=_c2p, daemon=True, name="lan-webapp-ws-up")
+            up_t.start()
+            try:
+                while True:
+                    down = proxy_sock.recv(65536)
+                    if not down:
+                        break
+                    self.wfile.write(down)
+                    self.wfile.flush()
+            finally:
+                try:
+                    client_conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                up_t.join(timeout=2.0)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proxy_sock.close()
+            except OSError:
+                pass
+
     def do_HEAD(self) -> None:
         base, path, _ = normalize_hub_route(self.path)
         if path.startswith("/apps/nvr/media/"):
             self._serve_lan_plugin(base, path)
+        elif re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
+            self._serve_lan_webapp_proxy(base, path)
         else:
             self.send_error(501, "Unsupported method ('HEAD')")
+
+    def do_PUT(self) -> None:
+        base, path, _ = normalize_hub_route(self.path)
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
+            self._serve_lan_webapp_proxy(base, path)
+        else:
+            self._drain_small_request_body()
+            self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('PUT')")
+
+    def do_PATCH(self) -> None:
+        base, path, _ = normalize_hub_route(self.path)
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
+            self._serve_lan_webapp_proxy(base, path)
+        else:
+            self._drain_small_request_body()
+            self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('PATCH')")
+
+    def do_DELETE(self) -> None:
+        base, path, _ = normalize_hub_route(self.path)
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
+            self._serve_lan_webapp_proxy(base, path)
+        else:
+            self._drain_small_request_body()
+            self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('DELETE')")
 
     def _serve_ups_monitor_sample(self) -> None:
         # This separate LAN grant authorizes one read. Never forward browser
@@ -1432,6 +1882,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         if self.path == UPS_MONITOR_SAMPLE_PATH:
             self._serve_ups_monitor_sample()
+            return
+        base, path, _ = normalize_hub_route(self.path)
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
+            self._serve_lan_webapp_proxy(base, path)
         else:
             self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('OPTIONS')")
 
@@ -1496,6 +1950,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         if req_path.startswith("/apps/"):
             self._serve_lan_plugin(base_prefix, req_path)
+            return
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", req_path):
+            self._serve_lan_webapp_proxy(base_prefix, req_path)
+            return
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/shell(?:/.*)?", req_path):
+            self._serve_webapp_shell(base_prefix, req_path)
             return
         if base_prefix and parsed_raw.path == base_prefix:
             if self._has_conflicting_client_identity():
@@ -1724,6 +2184,55 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if req_path == "/api/web-apps":
+            session = self._require_auth(mutate=False)
+            if not session:
+                return
+            store = self.hub_server.web_app_store
+            if store is None:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "WebApp store unavailable"})
+                return
+            try:
+                apps = [store.serialize_public_app(card, self.hub_server.uid_num) for card in store.list_apps()]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "apps": apps,
+                        "reservedPorts": sorted(store.reserved_ports()),
+                    },
+                )
+            except HubError as exc:
+                self._send_json(exc.status_code or HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+            return
+        if req_path == "/api/web-apps/docker-candidates":
+            session = self._require_auth(mutate=False)
+            if not session:
+                return
+            store = self.hub_server.web_app_store
+            if store is None:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "WebApp store unavailable"})
+                return
+            try:
+                existing = store.list_apps()
+                reserved = store.reserved_ports()
+                discovery = discover_docker_candidates(existing_apps=existing, reserved_ports=reserved)
+                self._send_json(HTTPStatus.OK, {"ok": True, **discovery, "reservedPorts": sorted(reserved)})
+            except HubError as exc:
+                self._send_json(exc.status_code or HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+            return
+        if req_path.startswith("/catalog/webapp-icons/"):
+            if not self._is_trusted_client() and not self._require_auth(mutate=False):
+                return
+            match = re.fullmatch(r"/catalog/webapp-icons/(xmhubweb[0-9]+)\.png", req_path)
+            store = self.hub_server.web_app_store
+            if match and store is not None and web_app_key_valid(match[1]):
+                icon_bytes = store.read_icon_bytes(match[1])
+                if icon_bytes is not None:
+                    self._send_bytes(HTTPStatus.OK, icon_bytes, "image/png")
+                    return
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
         if req_path.startswith("/catalog/installed-icons/"):
             if not self._is_trusted_client() and not self._require_auth(mutate=False):
                 return
@@ -1992,6 +2501,132 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
+    def _handle_web_apps_mutation(self, action: str) -> None:
+        if not self._require_auth(mutate=True):
+            return
+        store = self.hub_server.web_app_store
+        if store is None:
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "WebApp store unavailable"})
+            return
+        try:
+            if action == "probe":
+                body = self._read_strict_json_dict(
+                    max_bytes=4096,
+                    allowed_keys={"scheme", "port", "entryPath", "tlsInsecure", "presetId"},
+                )
+                scheme = self._require_str_field(body, "scheme") or "http"
+                port = body.get("port")
+                entry_path = str(body.get("entryPath") or "/")
+                tls_insecure = bool(body.get("tlsInsecure", False))
+                preset_id = self._require_str_field(body, "presetId", required=False)
+                probe_res = probe_loopback_target(
+                    scheme=scheme,
+                    port=port,
+                    entry_path=entry_path,
+                    tls_insecure=tls_insecure,
+                    reserved_ports=store.reserved_ports(),
+                    preset_id=preset_id,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "probe": probe_res})
+                return
+
+            if action == "create":
+                body = self._read_strict_json_dict(
+                    max_bytes=1024 * 1024,
+                    allowed_keys={
+                        "name",
+                        "summary",
+                        "target",
+                        "openMode",
+                        "sendForwardedPrefix",
+                        "autoRedirectOnLan",
+                        "pinned",
+                        "container",
+                        "iconPngBase64",
+                    },
+                )
+                card = store.create_app(body)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "app": store.serialize_public_app(card, self.hub_server.uid_num),
+                        "apps": [store.serialize_public_app(c, self.hub_server.uid_num) for c in store.list_apps()],
+                    },
+                )
+                return
+
+            if action == "update":
+                body = self._read_strict_json_dict(
+                    max_bytes=1024 * 1024,
+                    allowed_keys={
+                        "key",
+                        "name",
+                        "summary",
+                        "target",
+                        "openMode",
+                        "sendForwardedPrefix",
+                        "autoRedirectOnLan",
+                        "pinned",
+                        "container",
+                        "iconPngBase64",
+                        "resetIcon",
+                    },
+                )
+                key = self._require_str_field(body, "key") or ""
+                card = store.update_app(key, body)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "app": store.serialize_public_app(card, self.hub_server.uid_num),
+                        "apps": [store.serialize_public_app(c, self.hub_server.uid_num) for c in store.list_apps()],
+                    },
+                )
+                return
+
+            if action == "delete":
+                body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"key"})
+                key = self._require_str_field(body, "key") or ""
+                res = store.delete_app(key)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        **res,
+                        "apps": [store.serialize_public_app(c, self.hub_server.uid_num) for c in store.list_apps()],
+                    },
+                )
+                return
+
+            if action == "pin":
+                body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"key", "pinned"})
+                key = self._require_str_field(body, "key") or ""
+                pinned = body.get("pinned")
+                if type(pinned) is not bool:
+                    raise WebAppError("pinned 必须是布尔值", code="INVALID_REQUEST", status_code=400)
+                card = store.set_pinned(key, pinned)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "app": store.serialize_public_app(card, self.hub_server.uid_num),
+                        "apps": [store.serialize_public_app(c, self.hub_server.uid_num) for c in store.list_apps()],
+                    },
+                )
+                return
+
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+        except HubError as exc:
+            self._send_json(
+                exc.status_code or HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": exc.code or "INVALID_REQUEST", "error": str(exc)},
+            )
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+
     def _dispatch_post(self) -> None:
         if getattr(getattr(self, "server", None), "health_only", False):
             self._drain_small_request_body()
@@ -2003,6 +2638,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         base_prefix, req_path, _ = normalize_hub_route(self.path)
         if req_path.startswith("/apps/"):
             self._serve_lan_plugin(base_prefix, req_path)
+            return
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", req_path):
+            self._serve_lan_webapp_proxy(base_prefix, req_path)
             return
         if req_path == "/api/auth/login":
             if not self._check_same_origin_headers():
@@ -2188,6 +2826,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         if req_path.startswith("/api/developer-mode/"):
             self._handle_developer_mode(req_path.removeprefix("/api/developer-mode/"))
+            return
+        if req_path.startswith("/api/web-apps/"):
+            self._handle_web_apps_mutation(req_path.removeprefix("/api/web-apps/"))
             return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
                             "/api/plugin/clean-data", "/api/install/preview", "/api/install/manual",

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__" />
+    <meta name="plugin-market-path" content="__PLUGIN_MARKET_PATH__" />
+    <meta name="webapp-key" content="__WEBAPP_KEY__" />
+    <meta name="theme-color" content="#F2F5F9" />
+    <title>__WEBAPP_TITLE__ - 小米 NAS 社区插件中心</title>
+    <script src="./theme-init.js"></script>
+    <link rel="stylesheet" href="./styles.css" ignore="true" />
+    <link rel="stylesheet" href="./webapp-shell.css" ignore="true" />
+  </head>
+  <body>
+    <main id="webappShellRoot" class="wa-shell" data-webapp-shell="true">
+      <section class="wa-status-card hg-state-panel" aria-live="polite">
+        <div class="wa-status-header">
+          <img id="waShellIcon" class="wa-app-icon" src="./icon.png" alt="" />
+          <div class="wa-status-meta">
+            <h1 id="waShellTitle" class="wa-title">__WEBAPP_TITLE__</h1>
+            <p id="waShellSubtitle" class="wa-subtitle">正在校验访问会话与服务连通性…</p>
+          </div>
+        </div>
+        <div id="waShellBody" class="wa-body"></div>
+        <div id="waShellActions" class="wa-actions"></div>
+      </section>
+    </main>
+    <script src="./webapp-shell.js" defer></script>
+  </body>
+</html>

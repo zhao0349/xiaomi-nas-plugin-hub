@@ -52,6 +52,8 @@ SOURCE = Path(__file__).resolve().parents[1]
 DEFAULT_MAX_BODY_BYTES = 65536
 ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
     (None, '/api/install/preview'): MAX_PACKAGE_BYTES,
+    (None, '/api/web-apps/create'): 1024 * 1024,
+    (None, '/api/web-apps/update'): 1024 * 1024,
     ('pcbackup', '/api/companion/exchange'): 16384,
     ('pcbackup', '/api/companion/heartbeat'): 262144,
     ('pcbackup', '/api/companion/job-state'): 131072,
@@ -202,6 +204,8 @@ MANAGED_APP_PROJECTION_IDS: dict[str, int] = {
 
 
 EXTERNAL_PROJECTION_PATTERN = r'xmhubapp[0-9]+'
+WEB_APP_PROJECTION_PATTERN = r'xmhubweb[0-9]+'
+WEBAPP_PROXY_SOCKET = '/run/xiaomi-plugin-hub/webapp-proxy.sock'
 
 
 def socket_bridge_enabled(manifest: Mapping[str, Any]) -> bool:
@@ -476,7 +480,12 @@ def render_nginx(user_id: str) -> str:
     fastcgi_param NAS_SET_USER "0";
     fastcgi_pass unix:/var/run/fcgi.sock;
 }}''')
-    keys_alt = '|'.join(('pluginhub', *MANAGED_APP_PROJECTION_KEYS.values(), EXTERNAL_PROJECTION_PATTERN))
+    keys_alt = '|'.join((
+        'pluginhub',
+        *MANAGED_APP_PROJECTION_KEYS.values(),
+        EXTERNAL_PROJECTION_PATTERN,
+        WEB_APP_PROJECTION_PATTERN,
+    ))
     # This include lives in server context. Do not rely on an http-level map
     # being present in the firmware. Pass only headers needed for playback.
     blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/(?:pluginhub/apps/nvr|xmhubnvr)/media/ {{
@@ -500,6 +509,25 @@ def render_nginx(user_id: str) -> str:
     proxy_pass http://unix:/run/xiaomi-nvr/http.sock;
 }}
 location = /__xmhub_nvr_unavailable {{ internal; return 403; }}''')
+    # Static single reverse-proxy rule for all custom Docker/loopback Web apps (zero reload on CRUD).
+    blocks.append(f'''location ~ ^/plugin/u?{user_id[1:]}/xmhubweb[0-9]+/app(?:/|$) {{
+    set $xmhub_web_upgrade "";
+    set $xmhub_web_connection close;
+    if ($http_upgrade ~* ^websocket$) {{ set $xmhub_web_upgrade websocket; set $xmhub_web_connection upgrade; }}
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $xmhub_web_upgrade;
+    proxy_set_header Connection $xmhub_web_connection;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    client_max_body_size 0;
+    proxy_pass http://unix:{WEBAPP_PROXY_SOCKET};
+}}''')
     def page_location(pattern: str, timeout: int, body_limit: str = '12m') -> str:
         return f'''location ~ {pattern} {{
     include /etc/nginx/fastcgi_params;
@@ -727,7 +755,7 @@ def page_request(
     owner = str(access['user_id'])
     owner_u = _norm_uid(owner)
     owner_num = owner_u.lstrip('u')
-    proj_alt = '|'.join((*MANAGED_APP_PROJECTION_KEYS.values(), EXTERNAL_PROJECTION_PATTERN))
+    proj_alt = '|'.join((*MANAGED_APP_PROJECTION_KEYS.values(), EXTERNAL_PROJECTION_PATTERN, WEB_APP_PROJECTION_PATTERN))
     match = re.fullmatch(
         r'(/plugin/(' + re.escape(owner_u) + '|' + re.escape(owner_num) + r')/(pluginhub|' + proj_alt + r'))(/.*)?',
         path,
@@ -751,8 +779,30 @@ def page_request(
     app_id: str | None = None
     app_manifest: dict[str, Any] | None = None
     app_proxy_token: str | None = None
-    is_direct_projection = entry_key != 'pluginhub'
-    if is_direct_projection:
+    web_app_card: dict[str, Any] | None = None
+    is_web_app = bool(re.fullmatch(WEB_APP_PROJECTION_PATTERN, entry_key))
+    is_direct_projection = entry_key != 'pluginhub' and not is_web_app
+    if is_web_app:
+        if subpath == '/app' or subpath.startswith('/app/'):
+            return 403, [], b'WebApp proxy gateway required'
+        from .web_apps import build_web_app_projection_descriptor, load_web_apps_document
+
+        try:
+            web_apps_doc = load_web_apps_document(state_dir.parent)
+        except Exception:
+            return 404, [], b'WebApp native entry is not projected'
+        web_app_card = next(
+            (item for item in web_apps_doc.get('apps', []) if item.get('key') == entry_key),
+            None,
+        )
+        if web_app_card is None or web_app_card.get('pinned') is not True:
+            return 404, [], b'WebApp native entry is not projected'
+        if len(query.encode('utf-8')) > MAX_EXTENSION_QUERY_BYTES:
+            return 414, [], b'Query string too long'
+        backend_prefix = f'/plugin/{owner_u}/pluginhub/web-apps/{entry_key}/shell'
+        session_header = None
+        cookie_name = f"xmhub_webapp_{web_app_card['id']}"
+    elif is_direct_projection:
         app_id = PROJECTION_KEY_TO_APP_ID.get(entry_key)
         if app_id is None:
             try:
@@ -858,14 +908,22 @@ def page_request(
                 [('Content-Type', 'application/json; charset=utf-8')],
                 b'{"ok":false,"errorCode":"CROSS_ORIGIN_DENIED","error":"Cross-origin request denied"}',
             )
+    if is_web_app and subpath == '/config' and method == 'GET' and web_app_card is not None:
+        cfg_body = json.dumps(
+            build_web_app_projection_descriptor(web_app_card)['frontend'],
+            ensure_ascii=False,
+        ).encode('utf-8')
+        return 200, [('Content-Type', 'application/json; charset=utf-8')], cfg_body
     if is_direct_projection and subpath == '/config' and method == 'GET' and app_manifest is not None:
         cfg_body = json.dumps(
             build_plugin_projection_descriptor(app_manifest)['frontend'],
             ensure_ascii=False,
         ).encode('utf-8')
         return 200, [('Content-Type', 'application/json; charset=utf-8')], cfg_body
-    forwarded_account = _norm_uid(account) if app_manifest and app_manifest.get('entry') else account
+    forwarded_account = _norm_uid(account) if (is_web_app or (app_manifest and app_manifest.get('entry'))) else account
     headers = {'X-Xiaomi-Authenticated-User': forwarded_account, **verified_gateway_headers}
+    if is_web_app:
+        headers['X-Xiaomi-Webapp-Public-Prefix'] = public_prefix
     if app_id == 'nvr':
         headers['X-Xiaomi-Nvr-Entry'] = 'lan' if lan_market_prefix is not None else ('projection' if is_direct_projection else 'market')
         headers['X-Xiaomi-Nvr-Prefix'] = public_prefix
@@ -973,6 +1031,8 @@ def page_request(
                 continue
             if kl == 'set-cookie':
                 if cookie_name is None:
+                    continue
+                if is_web_app and not v.startswith(cookie_name + '='):
                     continue
                 v = v.replace('Path=' + backend_prefix + '/', 'Path=' + public_prefix + '/')
                 if app_id == 'nvr' and '; Secure' in v:
@@ -1127,7 +1187,10 @@ def install(user_id: str, root: Path, catalog: Path, *, source_root: Path | None
     state_dir = base / 'state'
     if state_dir.is_symlink():
         raise RuntimeError(f'Refusing symlink Hub state directory: {state_dir}')
-    if state_dir.is_dir():
+    web_apps_file = base / 'web-apps.json'
+    if web_apps_file.is_symlink():
+        raise RuntimeError(f'Refusing symlink web-apps file: {web_apps_file}')
+    if state_dir.is_dir() or web_apps_file.is_file():
         from .installer import HubInstaller
 
         anchor_file = base / TRUSTED_PUBLIC_KEY_FILE
@@ -1346,6 +1409,15 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
     targets = [_managed_target(root, name) for name in names]
     for target in targets:
         target.unlink(missing_ok=True)
+    www_icon_dir = _managed_target(root, '/data/plugin/www/icon')
+    if www_icon_dir.is_dir() and not www_icon_dir.is_symlink():
+        for icon_file in sorted(www_icon_dir.iterdir()):
+            if (
+                not icon_file.is_symlink()
+                and icon_file.is_file()
+                and re.fullmatch(rf'{WEB_APP_PROJECTION_PATTERN}\.icon', icon_file.name)
+            ):
+                icon_file.unlink(missing_ok=True)
     if security_targets is not None:
         signing_key, sec_dir = security_targets
         signing_key.unlink(missing_ok=True)

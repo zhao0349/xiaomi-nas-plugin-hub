@@ -1574,6 +1574,26 @@ class HubInstaller:
             if not isinstance(existing_rec, dict) or _is_official_app_installed(existing_rec):
                 conflict(plugin_id, "已有应用")
 
+        from .web_apps import WEB_APP_ID_MAX, WEB_APP_ID_MIN, load_web_apps_document
+
+        try:
+            web_apps_doc = load_web_apps_document(self.hub_root)
+        except Exception:
+            web_apps_doc = {"apps": []}
+        if manifest.get("entry") == {"type": "unix-http"} and WEB_APP_ID_MIN <= manifest["pluginId"] <= WEB_APP_ID_MAX:
+            raise HubError(
+                f"插件数字 ID {manifest['pluginId']} 属于自定义 Web 卡片保留号段（{WEB_APP_ID_MIN}–{WEB_APP_ID_MAX}），无法安装。",
+                code="PLUGIN_RESOURCE_CONFLICT",
+                status_code=409,
+            )
+        for card in web_apps_doc.get("apps", []):
+            if card.get("id") == manifest["pluginId"]:
+                conflict(str(manifest["pluginId"]), f"自定义 Web 卡片 {card.get('name') or card.get('key')}")
+            if card.get("key") == plugin_id:
+                conflict(plugin_id, f"自定义 Web 卡片 {card.get('name') or card.get('key')}")
+            if f"{card.get('key')}.icon" == paths["iconName"]:
+                conflict(paths["iconName"], f"自定义 Web 卡片 {card.get('name') or card.get('key')}")
+
         if not developer_package:
             return
         if paths["releaseRoot"] in ("/data/plugin/plugin-hub", "/data/plugin/www"):
@@ -2824,6 +2844,22 @@ class HubInstaller:
                 continue
             self._ensure_plugin_icon_present(manifest)
             projections[proj_key] = build_plugin_projection_descriptor(manifest)
+
+        from .web_apps import (
+            build_web_app_desktop_launcher,
+            build_web_app_projection_descriptor,
+            load_web_apps_document,
+            sync_card_icon_to_www,
+        )
+
+        web_apps_doc = load_web_apps_document(self.hub_root)
+        for card in web_apps_doc.get("apps", []):
+            desktop_launchers.append(build_web_app_desktop_launcher(card))
+            if card.get("pinned") is not True:
+                continue
+            sync_card_icon_to_www(self.hub_root, self.root, card)
+            projections[card["key"]] = build_web_app_projection_descriptor(card)
+
         _mkdir_traversable(self.hub_root, 0o755)
         document = {**projections, "desktopLaunchers": desktop_launchers} if desktop_launchers else projections
         atomic_write_json(self.native_projections_file, document, mode=0o644)

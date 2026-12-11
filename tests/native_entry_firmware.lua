@@ -192,4 +192,73 @@ assert(plugins.plugin_control('info', 'xmhubdockerctl').code == 2100)
 before = calls
 plugins.plugin_control('update')
 assert(calls == before + 1)
+
+-- Custom Web App card projection & desktop launcher cache verification (native-read.lua zero-change).
+local web_key = 'xmhubweb12001'
+local web_launcher = {id = 12001, plugin = web_key, name = 'Portainer', icon = 'webapp-icons/xmhubweb12001.png'}
+local web_projection = {
+    status = 'running', install = true, enable = true, upgrade = false,
+    icon = '/icon/xmhubweb12001.icon?v=1',
+    frontend = {
+        title = 'Portainer', desc = 'Docker UI', type = 'url', permission = {'admin'},
+        dev_type = {1, 2, 3, 4}, url = {{dev_type = {1, 2, 3, 4}, url = '/index.html#/'}},
+        sortid = 12001, widget = {},
+    },
+    info = {
+        plugin = web_key, name = 'Portainer', id = 12001, version = '1.0.1',
+        tags = {'community', 'webapp'}, desc = 'Docker UI', developer = 'Custom Web App',
+        publisher = 'community', system = false, port = '9443', type = 'standard',
+        ext = {admin = true, webAppKey = web_key, openMode = 'proxy_direct'},
+    },
+}
+io.open = function(path, mode)
+    local value
+    if path == '/data/plugin/plugin-hub/native-access.json' then value = access end
+    if path == '/data/plugin/plugin-hub/native-entry.json' then value = descriptor end
+    if path == '/data/plugin/plugin-hub/native-projections.json' then value = active_projections end
+    if value then return {read = function() return json.stringify(value) end, close = function() end} end
+    return open(path, mode)
+end
+nixio.setenv('USER', 'u10001'); nixio.setenv('MIUID', '10001'); nixio.setenv('DEV_TYPE', '2')
+load_adapter({desktopLaunchers = {web_launcher}})
+local web_cached_apps = request('get_app_list', {widget_only = false}).data.app
+local web_cached = assert(app_in(web_cached_apps, web_key), 'desktop cache misses ' .. web_key)
+assert(web_cached.installed == false and web_cached.removable and web_cached.type == 'plugin')
+assert(not request('plugin_list', {}).data[web_key])
+assert(not desktop_info(web_key).data)
+
+load_adapter({xmhubweb12001 = web_projection, desktopLaunchers = {web_launcher}})
+io.open = open
+nixio.setenv('USER', 'u10001'); nixio.setenv('MIUID', '10001'); nixio.setenv('DEV_TYPE', '1')
+local web_mobile_list = plugins.plugin_list(nil, true, nil)
+assert(web_mobile_list.data[web_key] and web_mobile_list.data[web_key].removable == false)
+assert(web_mobile_list.data[web_key].frontend.url == 'https://localhost:443/plugin/10001/xmhubweb12001/index.html#/')
+local web_mobile_apps = plugins._get_plugin_list()
+local web_found_mobile = false
+for _, app in ipairs(web_mobile_apps) do
+    if app.plugin == web_key then web_found_mobile = app.installed and app.removable end
+end
+assert(web_found_mobile, 'mobile _get_plugin_list must classify custom web app as market plugin (removable=true)')
+assert(plugins.plugin_control('info', web_key).data.removable == false)
+assert(plugins.plugin_control('uninstall', web_key).code == 2102)
+
+for _, dev in ipairs({'2', '3', '4'}) do
+    nixio.setenv('DEV_TYPE', dev)
+    local web_desktop_count = 0
+    for _, app in ipairs(plugins._get_plugin_list()) do
+        if app.plugin == web_key and not app.removable then web_desktop_count = web_desktop_count + 1 end
+    end
+    local web_market = plugins.plugin_list(false, nil, nil)
+    if web_market.data[web_key].install then web_desktop_count = web_desktop_count + 1 end
+    assert(web_desktop_count == 1, 'desktop feed must render one deduplicated entry for ' .. web_key)
+    local web_info = desktop_info(web_key)
+    assert(web_info.code == 0 and web_info.data and web_info.data.info.id == 12001)
+    assert(web_cached.id == web_info.data.info.id and web_cached.url == web_info.data.frontend.url)
+    assert(plugins.plugin_control('uninstall', web_key).code == 2102)
+end
+
+nixio.setenv('USER', 'u10002'); nixio.setenv('MIUID', '10002')
+assert(plugins.plugin_list(nil, nil, nil).data[web_key] == nil)
+assert(plugins.plugin_control('info', web_key).code == 2100)
+
 print('PASS: firmware lists, pre-pin launch cache, pin visibility, history/widget filters, detail, account isolation and official delegation')
