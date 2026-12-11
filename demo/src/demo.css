@@ -99,15 +99,181 @@
   left: 50%;
   bottom: 20px;
   transform: translateX(-50%);
-  z-index: 220;
-  padding: 8px 14px;
+  z-index: 260;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 9px 15px;
   border-radius: 12px;
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.45;
+  text-align: center;
   color: var(--text-primary, #0f172a);
   background: var(--surface-glass-2-fallback, rgba(255, 255, 255, 0.94));
   border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.15));
-  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
+  box-shadow: var(--shadow-modal, 0 12px 30px rgba(15, 23, 42, 0.16));
+}
+
+.demo-preview-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 250;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.demo-preview-dialog {
+  width: min(580px, 100%);
+  max-height: min(88vh, 680px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  border-radius: 20px;
+  background: var(--surface-glass-2, rgba(255, 255, 255, 0.92));
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.12));
+  box-shadow: inset 0 1px 0 var(--border-specular, rgba(255, 255, 255, 0.4)),
+    var(--shadow-modal, 0 24px 48px -12px rgba(15, 23, 42, 0.2));
+  color: var(--text-primary, #0f172a);
+}
+
+.demo-preview-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.demo-preview-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.demo-preview-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  flex-shrink: 0;
+  object-fit: cover;
+  background: var(--surface-recessed, rgba(235, 240, 247, 0.9));
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.1));
+}
+
+.demo-preview-title-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.demo-preview-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.demo-preview-title-row h2 {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+}
+
+.demo-preview-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-primary, #1664ff);
+  background: color-mix(in srgb, var(--accent-primary, #1664ff) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-primary, #1664ff) 26%, transparent);
+}
+
+.demo-preview-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary, #334155);
+  line-height: 1.45;
+}
+
+.demo-preview-close {
+  flex-shrink: 0;
+}
+
+.demo-preview-chrome {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--surface-recessed, rgba(235, 240, 247, 0.92));
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.1));
+  min-width: 0;
+}
+
+.demo-preview-status-pill {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--status-ok-bg, rgba(16, 185, 129, 0.12));
+  color: var(--status-ok-text, #065f46);
+}
+
+.demo-preview-url {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  font-size: 12px;
+  color: var(--text-secondary, #334155);
+}
+
+.demo-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.demo-preview-meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-recessed, rgba(235, 240, 247, 0.92));
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  font-size: 12.5px;
+}
+
+.demo-preview-meta dt {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text-secondary, #334155);
+  white-space: nowrap;
+}
+
+.demo-preview-meta dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-primary, #0f172a);
+}
+
+.demo-preview-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
 }
 
 @media (max-width: 720px) {

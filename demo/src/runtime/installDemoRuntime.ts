@@ -4,11 +4,30 @@ import {
   setInlineWorkbenchRuntimeContext,
 } from '../../../frontend/src/lib/workbenchClient';
 import type { CatalogPackage } from '../../../frontend/src/lib/pluginCardState';
+import type { WebAppCardItem, WebAppOpenMode } from '../../../frontend/src/lib/webApps';
 import type { DemoBackendRouter } from '../mocks/router';
 
 export interface DemoAssetIconMap {
   hubIconDataUrl: string;
   pluginIconDataUrls: Record<string, string>;
+  resolveWebAppIcon?: (key: string) => string | null;
+}
+
+export interface DemoWebAppPreview {
+  id: number;
+  channel: 'proxy' | 'lan_direct';
+  card: WebAppCardItem | null;
+  title: string;
+  key: string | null;
+  targetUrl: string;
+  openMode: WebAppOpenMode | null;
+  requestedUrl: string;
+  simulatedRealUrl: string;
+}
+
+export interface DemoAnchorInterception {
+  intercepted: boolean;
+  message?: string;
 }
 
 export interface InstallDemoRuntimeOptions {
@@ -16,6 +35,155 @@ export interface InstallDemoRuntimeOptions {
   icons: DemoAssetIconMap;
   onNavigatePlugin: (pluginId: string) => void;
   onDemoNotice?: (message: string) => void;
+  onOpenDemoWebApp?: (preview: DemoWebAppPreview) => void;
+}
+
+function isSyntheticOrPrivateHost(hostname: string): boolean {
+  const clean = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return false;
+  if (
+    clean === 'localhost' ||
+    clean === '::1' ||
+    clean === 'demo.local' ||
+    clean === 'nas.local' ||
+    clean === 'example.com' ||
+    clean === 'example.org' ||
+    clean === 'example.invalid' ||
+    clean.endsWith('.example.com') ||
+    clean.endsWith('.example.org') ||
+    clean.endsWith('.example.net') ||
+    clean.endsWith('.home.arpa') ||
+    clean.endsWith('.example.duckdns.org')
+  ) {
+    return true;
+  }
+  return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(clean);
+}
+
+export function classifyDemoAnchorInterception(rawHref: string): DemoAnchorInterception {
+  const trimmed = String(rawHref ?? '').trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:')
+  ) {
+    return { intercepted: false };
+  }
+  if (/^\.?\/?xiaomi-nas-plugin-hub-demo-offline\.zip(?:[?#].*)?$/i.test(trimmed)) {
+    return { intercepted: false };
+  }
+  if (/^xmhub-pcbackup:\/\//i.test(trimmed)) {
+    return {
+      intercepted: true,
+      message: '演示模式：已模拟拉起自定义协议 xmhub-pcbackup://open，实机环境将在已安装伴侣的 Windows 电脑上直接打开客户端。',
+    };
+  }
+  if (/^https:\/\/account\.xiaomi\.com\/pass\/serviceLogin\?demo=/i.test(trimmed)) {
+    return {
+      intercepted: true,
+      message: '演示模式：已模拟打开小米账号 OAuth 授权页，演示环境无需真实跳转登录。',
+    };
+  }
+  if (/\/demo\/nvr\/media\//i.test(trimmed) || /(?:^|\/)recordings\/[^/?#]+\/file\b/i.test(trimmed)) {
+    return {
+      intercepted: true,
+      message: '演示模式：已在浏览器中模拟触发录像下载，不会下载真实媒体文件。',
+    };
+  }
+  if (/(?:^|\/)assets\/mibee-source-and-licenses\.zip(?:[?#]|$)/i.test(trimmed)) {
+    return {
+      intercepted: true,
+      message: '演示模式：未打包实机 GPL 源码与许可证归档（mibee-source-and-licenses.zip），完整补丁与脚本可在项目 GitHub 仓库查看。',
+    };
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (isSyntheticOrPrivateHost(parsed.hostname)) {
+        return {
+          intercepted: true,
+          message: '演示模式：该演示地址仅用于界面展示，当前沙箱中无对应真实服务。',
+        };
+      }
+    } catch {
+      return { intercepted: false };
+    }
+  }
+  return { intercepted: false };
+}
+
+export function classifyDemoWindowOpen(
+  rawUrl: string,
+  ctx: { currentHref: string; webApps: readonly WebAppCardItem[] },
+): Omit<DemoWebAppPreview, 'id'> | null {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) {
+    return null;
+  }
+  const proxyMatch = trimmed.match(/(?:^|\/)web-apps\/(xmhubweb[0-9]+)\/app(?:\/|$|[?#])/i);
+  if (proxyMatch) {
+    const key = proxyMatch[1].toLowerCase();
+    const card = ctx.webApps.find((a) => a.key.toLowerCase() === key) ?? null;
+    const entryPath = card?.target.entryPath || '/';
+    return {
+      channel: 'proxy',
+      card,
+      title: card?.name ?? key,
+      key: card?.key ?? key,
+      targetUrl: card
+        ? `${card.target.scheme}://127.0.0.1:${card.target.port}${entryPath}`
+        : trimmed,
+      openMode: card?.openMode ?? 'proxy_direct',
+      requestedUrl: trimmed,
+      simulatedRealUrl: `https://192.168.31.10/plugin/10001/pluginhub/web-apps/${card?.key ?? key}/app${entryPath}`,
+    };
+  }
+  try {
+    const parsed = new URL(trimmed, ctx.currentHref || 'https://demo.local/');
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const parsedPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    let curHost = '';
+    let curPort = '';
+    try {
+      const curParsed = new URL(ctx.currentHref);
+      curHost = curParsed.hostname;
+      curPort = curParsed.port;
+    } catch {
+      curHost = '';
+      curPort = '';
+    }
+    const sameHostDifferentPort = Boolean(curHost && parsed.hostname === curHost && parsed.port !== curPort);
+    if (!sameHostDifferentPort && !isSyntheticOrPrivateHost(parsed.hostname)) {
+      return null;
+    }
+    const portMatches = ctx.webApps.filter((a) => String(a.target.port) === parsedPort);
+    if (portMatches.length === 0) {
+      return null;
+    }
+    const matchedCard =
+      portMatches.find(
+        (a) =>
+          `${a.target.scheme}:` === parsed.protocol &&
+          (a.target.entryPath || '/') === parsed.pathname,
+      ) ??
+      portMatches.find((a) => `${a.target.scheme}:` === parsed.protocol) ??
+      portMatches[0];
+    return {
+      channel: 'lan_direct',
+      card: matchedCard,
+      title: matchedCard.name,
+      key: matchedCard.key,
+      targetUrl: `${matchedCard.target.scheme}://127.0.0.1:${matchedCard.target.port}${matchedCard.target.entryPath}`,
+      openMode: matchedCard.openMode,
+      requestedUrl: trimmed,
+      simulatedRealUrl: `${matchedCard.target.scheme}://192.168.31.10:${matchedCard.target.port}${matchedCard.target.entryPath}`,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function resolveDemoImageDataUrl(rawUrl: string, icons: DemoAssetIconMap): string {
@@ -31,8 +199,9 @@ export function resolveDemoImageDataUrl(rawUrl: string, icons: DemoAssetIconMap)
   if (catalogIconMatch) {
     return icons.pluginIconDataUrls[catalogIconMatch[1]] ?? rawUrl;
   }
-  if (/(?:^|\/)catalog\/webapp-icons\/xmhubweb[0-9]+\.png(?:[?#].*)?$/i.test(normalized)) {
-    return icons.pluginIconDataUrls.dockerctl ?? icons.hubIconDataUrl;
+  const webAppIconMatch = normalized.match(/(?:^|\/)catalog\/webapp-icons\/(xmhubweb[0-9]+)\.png(?:[?#].*)?$/i);
+  if (webAppIconMatch) {
+    return icons.resolveWebAppIcon?.(webAppIconMatch[1]) ?? icons.pluginIconDataUrls.dockerctl ?? icons.hubIconDataUrl;
   }
   if (/(?:^|\/)icon\.png(?:[?#].*)?$/i.test(normalized)) {
     return icons.hubIconDataUrl;
@@ -101,9 +270,13 @@ function patchImageSrcInterceptor(icons: DemoAssetIconMap): void {
   };
 }
 
-function installDownloadClickInterceptor(onDemoNotice?: (message: string) => void): void {
+function installDemoLinkClickInterceptor(onDemoNotice?: (message: string) => void): void {
   if (typeof document === 'undefined') return;
-  const doc = document as Document & { __xmhubDemoDownloadPatched?: boolean };
+  const doc = document as Document & {
+    __xmhubDemoDownloadPatched?: boolean;
+    __xmhubDemoLinkNotice?: (message: string) => void;
+  };
+  doc.__xmhubDemoLinkNotice = onDemoNotice;
   if (doc.__xmhubDemoDownloadPatched) return;
   doc.__xmhubDemoDownloadPatched = true;
 
@@ -114,13 +287,70 @@ function installDownloadClickInterceptor(onDemoNotice?: (message: string) => voi
       const anchor = target?.closest?.('a') as HTMLAnchorElement | null;
       if (!anchor) return;
       const href = anchor.getAttribute('href') || '';
-      if (href.startsWith('/demo/nvr/media/') || href.includes('/demo/nvr/media/')) {
+      const result = classifyDemoAnchorInterception(href);
+      if (result.intercepted && result.message) {
         event.preventDefault();
-        onDemoNotice?.('演示模式：已在浏览器中模拟触发录像下载，不会下载真实媒体文件。');
+        doc.__xmhubDemoLinkNotice?.(result.message);
       }
     },
     true,
   );
+}
+
+let demoPreviewSeq = 0;
+
+function installWindowOpenInterceptor(
+  router: DemoBackendRouter,
+  onDemoNotice?: (message: string) => void,
+  onOpenDemoWebApp?: (preview: DemoWebAppPreview) => void,
+): void {
+  if (typeof window === 'undefined') return;
+  const win = window as unknown as {
+    __xmhubDemoOpenPatched?: boolean;
+    __xmhubDemoRouter?: DemoBackendRouter;
+    __xmhubDemoNotice?: (message: string) => void;
+    __xmhubDemoOpenWebApp?: (preview: DemoWebAppPreview) => void;
+  };
+  win.__xmhubDemoRouter = router;
+  win.__xmhubDemoNotice = onDemoNotice;
+  win.__xmhubDemoOpenWebApp = onOpenDemoWebApp;
+  if (win.__xmhubDemoOpenPatched) return;
+  win.__xmhubDemoOpenPatched = true;
+  const nativeOpen = window.open.bind(window);
+  window.open = function patchedDemoOpen(
+    url?: string | URL,
+    target?: string,
+    features?: string,
+  ): Window | null {
+    const rawUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : '';
+    const notify = win.__xmhubDemoNotice ?? onDemoNotice;
+    const openPreview = win.__xmhubDemoOpenWebApp ?? onOpenDemoWebApp;
+    if (rawUrl) {
+      const activeRouter = win.__xmhubDemoRouter ?? router;
+      const webAppMatch = classifyDemoWindowOpen(rawUrl, {
+        currentHref: window.location.href,
+        webApps: activeRouter.hubStore.getWebApps(),
+      });
+      if (webAppMatch) {
+        if (openPreview) {
+          demoPreviewSeq += 1;
+          openPreview({ id: demoPreviewSeq, ...webAppMatch });
+        } else {
+          const modeText = webAppMatch.channel === 'proxy' ? '内嵌反代预览' : '局域网直连';
+          notify?.(
+            `演示模式：模拟${modeText}「${webAppMatch.title}」（${webAppMatch.simulatedRealUrl}），实机环境将直通 ${webAppMatch.targetUrl}。`,
+          );
+        }
+        return null;
+      }
+      const anchorResult = classifyDemoAnchorInterception(rawUrl);
+      if (anchorResult.intercepted && anchorResult.message) {
+        notify?.(anchorResult.message);
+        return null;
+      }
+    }
+    return nativeOpen(url, target, features);
+  };
 }
 
 function normalizeHeaders(raw?: HeadersInit): Record<string, string> {
@@ -145,14 +375,15 @@ function normalizeHeaders(raw?: HeadersInit): Record<string, string> {
 }
 
 export function installDemoRuntime(options: InstallDemoRuntimeOptions): () => void {
-  const { router, icons, onNavigatePlugin, onDemoNotice } = options;
+  const { router, icons, onNavigatePlugin, onDemoNotice, onOpenDemoWebApp } = options;
 
   syncDemoWorkbenchContexts();
   ensureMetaTag('hub-ui-engine', 'react-hyperglass');
   ensureMetaTag('session-token', 'demo-hub-session');
   ensureMetaTag('csrf-token', 'demo-hub-csrf');
   patchImageSrcInterceptor(icons);
-  installDownloadClickInterceptor((msg) => onDemoNotice?.(msg));
+  installDemoLinkClickInterceptor(onDemoNotice);
+  installWindowOpenInterceptor(router, onDemoNotice, onOpenDemoWebApp);
 
   if (typeof window !== 'undefined') {
     const win = window as unknown as {
