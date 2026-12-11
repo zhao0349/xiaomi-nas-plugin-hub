@@ -34,8 +34,8 @@ const PLUGIN_BRAND_ICONS: Record<string, string> = {
 };
 
 // The Xiaomi desktop client caches direct-entry assets by URL across window closes.
-function versionDirectAssets(uiOutDir: string, assets: string[]): void {
-  const indexPath = path.join(uiOutDir, "index.html");
+function versionDirectAssets(uiOutDir: string, assets: string[], htmlFilename = "index.html"): void {
+  const indexPath = path.join(uiOutDir, htmlFilename);
   const html = fs.readFileSync(indexPath, "utf8").replace(
     /((?:href|src)="\.\/)([^"?]+)(?:\?v=[a-f0-9]+)?"/g,
     (ref, prefix, asset) => {
@@ -105,7 +105,7 @@ export default defineConfig({
       closeBundle() {
         const hubOutDir = path.resolve(__dirname, "hub/web");
         writeReactNotices(hubOutDir);
-        for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js"]) {
+        for (const rel of ["assets/hub-store.js", "styles.css", "theme-init.js", "webapp-shell.css", "webapp-shell.js"]) {
           stripTrailingWhitespace(path.join(hubOutDir, rel));
         }
 
@@ -159,11 +159,19 @@ export default defineConfig({
         }
 
         // Add market-only styles after copying shared styles to each workbench.
-        for (const file of ["HubAboutDialog.css", "PluginInstall.css", "MarketSources.css", "DiagnosticsModal.css"]) {
+        for (const file of ["HubAboutDialog.css", "PluginInstall.css", "MarketSources.css", "DiagnosticsModal.css", "WebAppCards.css"]) {
           const css = fs.readFileSync(path.resolve(__dirname, "frontend/src/components", file), "utf8");
           fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
         }
+        stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
         versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js", "styles.css"]);
+        if (fs.existsSync(path.join(hubOutDir, "webapp-shell.html"))) {
+          versionDirectAssets(
+            hubOutDir,
+            ["theme-init.js", "styles.css", "webapp-shell.css", "webapp-shell.js"],
+            "webapp-shell.html",
+          );
+        }
       },
     },
   ],

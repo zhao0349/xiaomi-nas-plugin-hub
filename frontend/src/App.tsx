@@ -38,6 +38,9 @@ import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { DiagnosticsModal } from './components/DiagnosticsModal';
+import { WebAppCardDialog } from './components/WebAppCardDialog';
+import { WebAppSection } from './components/WebAppSection';
+import type { WebAppCardItem } from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -187,6 +190,15 @@ const HubStoreScreen: React.FC = () => {
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [customInstallOpen, setCustomInstallOpen] = useState(false);
+  const webAppsSeqRef = useRef<number>(0);
+  const webAppsAbortRef = useRef<AbortController | null>(null);
+  const [webApps, setWebApps] = useState<WebAppCardItem[]>([]);
+  const [webAppReservedPorts, setWebAppReservedPorts] = useState<number[]>([18119, 18443]);
+  const [webAppsLoading, setWebAppsLoading] = useState<boolean>(false);
+  const [webAppDialogOpen, setWebAppDialogOpen] = useState<boolean>(false);
+  const [webAppTriggerId, setWebAppTriggerId] = useState<string>('addWebAppCardEmptyBtn');
+  const [editingWebApp, setEditingWebApp] = useState<WebAppCardItem | null>(null);
+  const [busyWebAppKey, setBusyWebAppKey] = useState<string | null>(null);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
@@ -335,13 +347,21 @@ const HubStoreScreen: React.FC = () => {
       catalogSeqRef.current += 1;
       catalogAbortRef.current?.abort();
       catalogAbortRef.current = null;
+      webAppsSeqRef.current += 1;
+      webAppsAbortRef.current?.abort();
+      webAppsAbortRef.current = null;
       setLoading(false);
       setRefreshing(false);
+      setWebAppsLoading(false);
       pluginInfoRequest.current?.abort();
       setSessionToken('');
       setCsrfToken('');
       setAboutOpen(false);
       setCustomInstallOpen(false);
+      setWebAppDialogOpen(false);
+      setEditingWebApp(null);
+      setBusyWebAppKey(null);
+      setWebApps([]);
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
       setView('login');
@@ -441,14 +461,78 @@ const HubStoreScreen: React.FC = () => {
     [clearAuthSession, hubUrl, showToast],
   );
 
+  const fetchWebApps = useCallback(
+    async (overrideSessionToken?: string) => {
+      const reqSeq = ++webAppsSeqRef.current;
+      webAppsAbortRef.current?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      webAppsAbortRef.current = controller;
+      setWebAppsLoading(true);
+      try {
+        const headers: Record<string, string> = {};
+        const activeSession =
+          overrideSessionToken !== undefined ? overrideSessionToken : sessionTokenRef.current;
+        if (activeSession) {
+          headers['X-Hub-Session'] = activeSession;
+        }
+        const resp = await fetch(hubUrl('api/web-apps'), {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers,
+          signal: controller?.signal,
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          apps?: WebAppCardItem[];
+          reservedPorts?: number[];
+          error?: string;
+        } | null;
+        if (reqSeq !== webAppsSeqRef.current || controller?.signal.aborted) {
+          return;
+        }
+        if (resp.status === 401) {
+          clearAuthSession(body?.error || '登录会话已失效，请重新验证管理员身份');
+          return;
+        }
+        if (resp.ok && body?.ok && Array.isArray(body.apps)) {
+          setWebApps(body.apps);
+          if (Array.isArray(body.reservedPorts)) {
+            setWebAppReservedPorts(body.reservedPorts);
+          }
+        }
+      } catch {
+        // Keep current list on transient/aborted fetches
+      } finally {
+        if (webAppsAbortRef.current === controller) {
+          webAppsAbortRef.current = null;
+        }
+        if (reqSeq === webAppsSeqRef.current) {
+          setWebAppsLoading(false);
+        }
+      }
+    },
+    [clearAuthSession, hubUrl],
+  );
+
   useEffect(() => {
     void fetchCatalog();
     return () => {
       catalogSeqRef.current += 1;
       catalogAbortRef.current?.abort();
       catalogAbortRef.current = null;
+      webAppsSeqRef.current += 1;
+      webAppsAbortRef.current?.abort();
+      webAppsAbortRef.current = null;
     };
   }, [fetchCatalog]);
+
+  useEffect(() => {
+    if (!marketVisible) {
+      return;
+    }
+    void fetchWebApps();
+  }, [fetchWebApps, marketVisible]);
 
   useEffect(() => {
     if (!marketVisible || !catalog.sourcesRefreshing || loading || refreshing) return;
@@ -1132,6 +1216,102 @@ const HubStoreScreen: React.FC = () => {
     [showToast],
   );
 
+  const handleOpenAddWebApp = useCallback((triggerId: string) => {
+    setEditingWebApp(null);
+    setWebAppTriggerId(triggerId);
+    setWebAppDialogOpen(true);
+  }, []);
+
+  const handleOpenEditWebApp = useCallback((card: WebAppCardItem, triggerId: string) => {
+    setEditingWebApp(card);
+    setWebAppTriggerId(triggerId);
+    setWebAppDialogOpen(true);
+  }, []);
+
+  const handleToggleWebAppPin = useCallback(
+    async (card: WebAppCardItem) => {
+      setBusyWebAppKey(card.key);
+      try {
+        const resp = await fetch(hubUrl('api/web-apps/pin'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: buildAuthedHeaders(true, true),
+          body: JSON.stringify({ key: card.key, pinned: !card.pinned }),
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          apps?: WebAppCardItem[];
+          error?: string;
+        } | null;
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          showToast(authMsg);
+          return;
+        }
+        if (!resp.ok || !body?.ok) {
+          throw new Error(body?.error || '更新原生桌面固定状态失败');
+        }
+        if (Array.isArray(body.apps)) {
+          setWebApps(body.apps);
+        } else {
+          void fetchWebApps();
+        }
+        showToast(
+          !card.pinned
+            ? `已固定「${card.name}」到小米原生桌面`
+            : `已取消「${card.name}」原生桌面固定`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新原生桌面固定状态失败');
+      } finally {
+        setBusyWebAppKey(null);
+      }
+    },
+    [buildAuthedHeaders, clearAuthSession, fetchWebApps, hubUrl, showToast],
+  );
+
+  const handleDeleteWebApp = useCallback(
+    async (card: WebAppCardItem): Promise<boolean> => {
+      setBusyWebAppKey(card.key);
+      try {
+        const resp = await fetch(hubUrl('api/web-apps/delete'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: buildAuthedHeaders(true, true),
+          body: JSON.stringify({ key: card.key }),
+        });
+        const body = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          apps?: WebAppCardItem[];
+          error?: string;
+        } | null;
+        if (resp.status === 401) {
+          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+          clearAuthSession(authMsg);
+          showToast(authMsg);
+          return false;
+        }
+        if (!resp.ok || !body?.ok) {
+          throw new Error(body?.error || '删除自定义 Web 应用卡片失败');
+        }
+        if (Array.isArray(body.apps)) {
+          setWebApps(body.apps);
+        } else {
+          void fetchWebApps();
+        }
+        showToast(`已移除「${card.name}」卡片，宿主机 Docker 容器与数据保持不变`);
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '删除自定义 Web 应用卡片失败');
+        return false;
+      } finally {
+        setBusyWebAppKey(null);
+      }
+    },
+    [buildAuthedHeaders, clearAuthSession, fetchWebApps, hubUrl, showToast],
+  );
+
   const handleRequestUninstall = useCallback((pkg: CatalogPackage, triggerId: string) => {
     setUninstallCleanMode('none');
     setModalState((prev) =>
@@ -1357,7 +1537,10 @@ const HubStoreScreen: React.FC = () => {
                   className="hg-btn hg-btn-glass hg-btn-refresh"
                   aria-label={refreshing ? '正在刷新状态' : '刷新状态'}
                   disabled={loading || refreshing}
-                  onClick={() => void fetchCatalog('refresh')}
+                  onClick={() => {
+                    void fetchCatalog('refresh');
+                    void fetchWebApps();
+                  }}
                 >
                   <HyperGlassIcon
                     name={refreshing ? 'spinner' : 'refresh'}
@@ -1397,6 +1580,19 @@ const HubStoreScreen: React.FC = () => {
                     {marketVisible && (
                       <>
                         <div className="hg-card-menu-divider" role="separator" />
+                        <button
+                          id="addWebAppBtn"
+                          type="button"
+                          role="menuitem"
+                          className="hg-card-menu-item"
+                          onClick={() => {
+                            setHubMenuOpen(false);
+                            handleOpenAddWebApp('hubMoreMenuBtn');
+                          }}
+                        >
+                          <HyperGlassIcon name="docker-box" size={15} />
+                          <span>添加 Web 应用卡片</span>
+                        </button>
                         <button
                           type="button"
                           role="menuitem"
@@ -1632,9 +1828,49 @@ const HubStoreScreen: React.FC = () => {
                 </div>
               </section>
             )}
+            {marketVisible && !loading && (
+              <WebAppSection
+                apps={webApps}
+                loading={webAppsLoading}
+                busyKey={busyWebAppKey}
+                hostChannel={hostChannel}
+                hubUrl={hubUrl}
+                onAddCard={handleOpenAddWebApp}
+                onEditCard={handleOpenEditWebApp}
+                onTogglePin={handleToggleWebAppPin}
+                onDeleteCard={handleDeleteWebApp}
+              />
+            )}
           </>
         )}
       </main>
+
+      {marketVisible && webAppDialogOpen && (
+        <WebAppCardDialog
+          isOpen={webAppDialogOpen}
+          editingCard={editingWebApp}
+          reservedPorts={webAppReservedPorts}
+          triggerElementId={webAppTriggerId}
+          hubUrl={hubUrl}
+          buildHeaders={buildAuthedHeaders}
+          onAuthExpired={clearAuthSession}
+          onSaved={(nextApps, saved, wasEdit) => {
+            setWebApps(nextApps.length > 0 ? nextApps : [saved]);
+            setWebAppDialogOpen(false);
+            setEditingWebApp(null);
+            showToast(
+              wasEdit
+                ? `已更新「${saved.name}」卡片配置`
+                : `已创建「${saved.name}」卡片${saved.pinned ? '并同步原生桌面入口' : ''}`,
+            );
+            void fetchWebApps();
+          }}
+          onClose={() => {
+            setWebAppDialogOpen(false);
+            setEditingWebApp(null);
+          }}
+        />
+      )}
 
       {marketVisible && customInstallOpen && (
         <CustomInstallDialog

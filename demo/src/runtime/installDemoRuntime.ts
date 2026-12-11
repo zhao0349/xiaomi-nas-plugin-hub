@@ -31,6 +31,9 @@ export function resolveDemoImageDataUrl(rawUrl: string, icons: DemoAssetIconMap)
   if (catalogIconMatch) {
     return icons.pluginIconDataUrls[catalogIconMatch[1]] ?? rawUrl;
   }
+  if (/(?:^|\/)catalog\/webapp-icons\/xmhubweb[0-9]+\.png(?:[?#].*)?$/i.test(normalized)) {
+    return icons.pluginIconDataUrls.dockerctl ?? icons.hubIconDataUrl;
+  }
   if (/(?:^|\/)icon\.png(?:[?#].*)?$/i.test(normalized)) {
     return icons.hubIconDataUrl;
   }

@@ -106,6 +106,77 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   const autoAfterReset = (await (await router.handleFetch('./api/hub-update/auto')).json()) as typeof autoInitial;
   assert.equal(autoAfterReset.config.autoUpdateHub, false);
   assert.equal(autoAfterReset.config.autoUpdatePlugins, false);
+
+  // Custom Web app cards CRUD, discovery, probe, pin, and reset
+  const waList = (await (await router.handleFetch('./api/web-apps')).json()) as {
+    ok: boolean;
+    apps: Array<{ key: string; pinned: boolean }>;
+  };
+  assert.equal(waList.ok, true);
+  assert.equal(waList.apps.length, 2);
+
+  const waCand = (await (await router.handleFetch('./api/web-apps/docker-candidates')).json()) as {
+    ok: boolean;
+    available: boolean;
+    candidates: unknown[];
+    presets: unknown[];
+  };
+  assert.equal(waCand.ok, true);
+  assert.equal(waCand.available, true);
+  assert.ok(waCand.candidates.length >= 2);
+  assert.ok(waCand.presets.length >= 2);
+
+  const waProbe = (await (
+    await router.handleFetch('./api/web-apps/probe', {
+      method: 'POST',
+      bodyText: JSON.stringify({ scheme: 'http', port: 8581, entryPath: '/' }),
+    })
+  ).json()) as { ok: boolean; probe: { recommendedMode: string } };
+  assert.equal(waProbe.ok, true);
+  assert.equal(waProbe.probe.recommendedMode, 'proxy_rewrite_base');
+
+  const waCreated = (await (
+    await router.handleFetch('./api/web-apps/create', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: 'Homebridge',
+        target: { scheme: 'http', port: 8581, entryPath: '/', tlsInsecure: false },
+        openMode: 'proxy_rewrite_base',
+        pinned: true,
+      }),
+    })
+  ).json()) as { ok: boolean; app: { key: string; pinned: boolean }; apps: unknown[] };
+  assert.equal(waCreated.ok, true);
+  assert.equal(waCreated.app.key, 'xmhubweb12003');
+  assert.equal(waCreated.apps.length, 3);
+
+  const waPinned = (await (
+    await router.handleFetch('./api/web-apps/pin', {
+      method: 'POST',
+      bodyText: JSON.stringify({ key: 'xmhubweb12003', pinned: false }),
+    })
+  ).json()) as { ok: boolean; app: { pinned: boolean } };
+  assert.equal(waPinned.app.pinned, false);
+
+  const waUpdated = (await (
+    await router.handleFetch('./api/web-apps/update', {
+      method: 'POST',
+      bodyText: JSON.stringify({ key: 'xmhubweb12003', name: 'Homebridge UI' }),
+    })
+  ).json()) as { ok: boolean; app: { name: string } };
+  assert.equal(waUpdated.app.name, 'Homebridge UI');
+
+  const waDeleted = (await (
+    await router.handleFetch('./api/web-apps/delete', {
+      method: 'POST',
+      bodyText: JSON.stringify({ key: 'xmhubweb12003' }),
+    })
+  ).json()) as { ok: boolean; apps: unknown[] };
+  assert.equal(waDeleted.apps.length, 2);
+
+  router.reset();
+  const waAfterReset = (await (await router.handleFetch('./api/web-apps')).json()) as typeof waList;
+  assert.equal(waAfterReset.apps.length, 2);
 });
 
 test('All 10 plugin mocks answer interactive read/write APIs and honor abort/guards', async () => {
@@ -239,6 +310,7 @@ test('Hash routing, image data URL rewriting, inline contexts, and built dist in
   };
   assert.equal(resolveDemoImageDataUrl('./icon.png', testIcons), 'data:image/png;base64,HUB');
   assert.equal(resolveDemoImageDataUrl('./catalog/icons/nvr.png', testIcons), 'data:image/svg+xml;base64,NVR');
+  assert.equal(resolveDemoImageDataUrl('./catalog/webapp-icons/xmhubweb12001.png?v=1', testIcons), 'data:image/png;base64,HUB');
   assert.equal(resolveDemoImageDataUrl('/demo/motrix/icon.png', testIcons), 'data:image/png;base64,MOTRIX');
   assert.equal(resolveDemoImageDataUrl('/demo/devicemanager/icon.svg', testIcons), 'data:image/svg+xml;base64,DM');
 
