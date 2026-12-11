@@ -8,7 +8,7 @@
 
 `CI` 在创建/更新 PR、向 `main` 合入新提交以及手动触发 `workflow_dispatch` 时运行。PR 接收任意目标分支以支持叠加 PR，而功能分支的普通 `push` 不再重复触发整套检查；PR 会检查相对目标分支 `merge-base` 的完整差异（并检出 GitHub 默认的 PR 合并结果），`main` 则只检查当次推送差异。手动完整检查适合主动预检与发行前复核，但不能替代 PR 的必需门禁检查。
 
-在普通 PR 或 `main` 推送中，若改动仅涉及文档、`demo/**` 或独立部署工作流 `.github/workflows/deploy-demo-pages.yml`（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下：
+在普通 PR 或 `main` 推送中，若改动仅涉及文档、`demo/**` 或独立部署工作流 `.github/workflows/deploy-demo-pages.yml`（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下。同时，改动命中 `frontend/**`、`demo/**` 或演示站图标资源时，会一并触发 [Demo Pages 工作流](../.github/workflows/deploy-demo-pages.yml) 在 PR 阶段执行 `npm run typecheck:demo`、`npm run build:demo` 与 `npm run test:demo`，并在合入 `main` 后自动构建发布在线演示站与离线体验包：
 
 | 触发与变更范围 | Linux 单测与离线目录 E2E | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
 | --- | --- | --- | --- |
@@ -92,7 +92,7 @@ Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖�
 | 安全与路径权限 | 认证、CSRF、路径/符号链接逃逸拦截与二次确认；涉及 `/nas/pool0` 属主变更须核对 `RUNTIME_CONSTRAINTS.md` |
 | PC 备份 | Linux 端安装 + `repair` 后走 `scripts/e2e_installed_pcbackup.py`（TLS + Unix Socket + 伴侣 CLI 同步/续传/读回）；Windows 端跑 CI `windows-companion-e2e` 独立 `.exe` E2E |
 | 下载与同步 | WebDAV / 云盘 / 下载器验证真实单任务建单、暂停恢复、正确写盘及异常反馈，不拿接口 HTTP 200 代替成功 |
-| 前端与界面 | `tests/test_frontend_build_gate.py` 执行 `npm run test:unit` 与 `npm run build`，核对构建产物。涉及交互时检查目标客户端主流程及窄屏折行 |
+| 前端与界面 | `tests/test_frontend_build_gate.py` 执行 `npm run test:unit` 与 `npm run build`，核对构建产物。涉及交互时检查目标客户端主流程及窄屏折行；合并前须同步复查 `demo/` 样式导入、Mock 契约与新增链接可达性（或合理拦截），运行 `npm run typecheck:demo && npm run build:demo && npm run test:demo`（清单见 [`FRONTEND_STACK.md`](FRONTEND_STACK.md#演示站同步与复查清单)） |
 
 ---
 
