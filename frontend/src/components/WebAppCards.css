@@ -152,28 +152,40 @@
 }
 
 .hg-webapp-candidate-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  font: inherit;
   width: 100%;
   text-align: left;
-  padding: 12px 14px;
-  border-radius: 13px;
-  border: 1px solid var(--border-hairline);
-  background: var(--surface-recessed);
+  padding: 13px 15px;
+  border-radius: 14px;
+  border: 1px solid var(--btn-glass-border);
+  background-color: var(--btn-glass-bg-color);
+  background-image: var(--btn-glass-sheen);
+  box-shadow: var(--btn-glass-shadow);
   color: var(--text-primary);
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: border-color 140ms ease, transform 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
 }
 
 .hg-webapp-candidate-btn:hover:not(:disabled) {
   border-color: var(--accent-primary);
+  background-color: var(--btn-glass-bg-hover-color);
+  background-image: var(--btn-glass-sheen-hover);
+  box-shadow: var(--btn-glass-shadow-hover);
   transform: translateY(-1px);
+}
+
+.hg-webapp-candidate-btn:active:not(:disabled) {
+  transform: scale(0.99);
 }
 
 .hg-webapp-candidate-btn:focus-visible {
   outline: none;
-  box-shadow: var(--focus-ring);
+  box-shadow: var(--focus-ring), var(--btn-glass-shadow);
 }
 
 .hg-webapp-candidate-head {

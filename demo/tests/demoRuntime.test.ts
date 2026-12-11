@@ -319,11 +319,24 @@ test('Hash routing, image data URL rewriting, inline contexts, and built dist in
     assert.equal(resolveWorkbenchRuntimeContext(pid)?.basePath, `/demo/${pid}`);
   }
 
+  const viteConfigText = fs.readFileSync(path.join(DEMO_ROOT, '..', 'vite.config.mts'), 'utf8');
+  const demoMainText = fs.readFileSync(path.join(DEMO_ROOT, 'src', 'main.tsx'), 'utf8');
+  const cssListMatch = viteConfigText.match(/Add market-only styles[\s\S]*?\[([^\]]+)\]/);
+  assert.ok(cssListMatch, 'vite.config.mts should list Hub-only CSS files');
+  for (const cssMatch of cssListMatch[1].matchAll(/"([^"]+\.css)"/g)) {
+    assert.ok(
+      demoMainText.includes(`frontend/src/components/${cssMatch[1]}`),
+      `demo/src/main.tsx missing Hub-only stylesheet import: ${cssMatch[1]}`,
+    );
+  }
+  assert.ok(demoMainText.includes('frontend/src/components/WebAppCards.css'));
+
   const offlineHtmlPath = path.join(DEMO_ROOT, 'dist', 'offline', 'index.html');
   const zipPath = path.join(DEMO_ROOT, 'dist', 'site', 'xiaomi-nas-plugin-hub-demo-offline.zip');
   if (fs.existsSync(offlineHtmlPath)) {
     const offlineHtml = fs.readFileSync(offlineHtmlPath, 'utf8');
     assert.ok(offlineHtml.includes('data-demo-mode="offline"'));
+    assert.ok(offlineHtml.includes('.hg-webapp-candidate-btn'));
     assert.ok(!/type=["']module["']/i.test(offlineHtml));
     assert.ok(offlineHtml.includes('<style>') && offlineHtml.includes('<script>'));
   }
