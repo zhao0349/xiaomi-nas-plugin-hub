@@ -19,6 +19,9 @@ python -X utf8 -m unittest discover -s tests -v
 
 # 单独验证前端时，在仓库根目录运行
 python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v
+
+# 涉及前端或演示站改动时，同步校验在线/离线演示站
+npm run typecheck:demo && npm run build:demo && npm run test:demo
 ```
 
 需要验证目录打包和发布签名链路时，可在本地生成测试目录并运行发布扫描：
@@ -45,7 +48,7 @@ python -X utf8 scripts/verify_release.py --allow-missing-mibee-nvr --catalog-dir
 
 - 请按 [`.github/pull_request_template.md`](.github/pull_request_template.md) 写清楚本次改了什么、解决了什么问题，以及实际运行过的命令与输出结论。
 - 功能类或缺陷修复类 PR 需在文末按 [`docs/VALIDATION.md`](docs/VALIDATION.md) 如实填写四项交付声明（纯文档或文案修改仅填适用项）；请严格区分离线单测/Mock 结果与真机实测结果，不要把离线通过写成“真机已验”。
-- 改动前端或交互逻辑时，注明实际测试过的客户端环境（局域网浏览器 / Windows 小米桌面端 / 手机端 WebView）；涉及配置格式、状态文件或目录布局变化时，说明升级迁移与回退影响。
+- 改动前端或交互逻辑时，注明实际测试过的客户端环境（局域网浏览器 / Windows 小米桌面端 / 手机端 WebView），并在合并前同步复查 `demo/` 的兼容性（样式导入、Mock 接口契约与新增外链/跳转的可达性或拦截处理，见 [`docs/FRONTEND_STACK.md`](docs/FRONTEND_STACK.md#演示站同步与复查清单)），尽量在同一次 PR 内保持演示站与实际改动同步；涉及配置格式、状态文件或目录布局变化时，说明升级迁移与回退影响。
 
 ## 使用 AI 辅助开发
 
