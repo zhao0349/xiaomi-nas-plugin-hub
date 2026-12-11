@@ -1218,6 +1218,39 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(body_keep.count(b'rel="icon"'), 1)
                 self.assertNotIn(b"/catalog/installed-icons/", body_keep)
 
+                resp.read.return_value = b'<!doctype html><html><head><LINK REL="SHORTCUT ICON" href="./fav.ico"></head><body>ok</body></html>'
+                st_shortcut, _, body_shortcut = page_request(
+                    {"USER": owner, "REQUEST_URI": f"/plugin/10001/pluginhub/apps/{pid}/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir=state_dir, nas_root=root, proxy_token="b" * 32, lan_market_prefix="",
+                )
+                self.assertEqual(st_shortcut, 200)
+                self.assertNotIn(b"/catalog/installed-icons/", body_shortcut)
+
+                resp.read.return_value = (
+                    b'<!doctype html><html><head><link rel="apple-touch-icon" href="./touch.png">'
+                    b'<!-- </header> --></head><body>ok</body></html>'
+                )
+                st_apple, _, body_apple = page_request(
+                    {"USER": owner, "REQUEST_URI": f"/plugin/10001/pluginhub/apps/{pid}/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir=state_dir, nas_root=root, proxy_token="b" * 32, lan_market_prefix="",
+                )
+                self.assertEqual(st_apple, 200)
+                self.assertIn(
+                    f'<link rel="icon" type="image/png" href="/catalog/installed-icons/{pid}.png" />\n</head>'.encode("utf-8"),
+                    body_apple,
+                )
+
+                resp.read.return_value = b'<html><head><link rel="' + b' icon ' * 4000 + b'></head></html>'
+                st_redos, _, body_redos = page_request(
+                    {"USER": owner, "REQUEST_URI": f"/plugin/10001/pluginhub/apps/{pid}/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir=state_dir, nas_root=root, proxy_token="b" * 32, lan_market_prefix="",
+                )
+                self.assertEqual(st_redos, 200)
+                self.assertIn(
+                    f'<link rel="icon" type="image/png" href="/catalog/installed-icons/{pid}.png" />\n</head>'.encode("utf-8"),
+                    body_redos,
+                )
+
             wsgi_app = plugin_application(pid, owner, token, ui_dir, None)
             captured_headers: list[tuple[str, str]] = []
             def start_resp(_status: str, hdrs: list[tuple[str, str]], _exc: object = None) -> None:
