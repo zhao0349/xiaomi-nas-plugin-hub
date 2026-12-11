@@ -7,7 +7,7 @@
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "typecheck:demo": "tsc -p demo/tsconfig.json --noEmit",
-    "test:unit": "tsx --test frontend/src/lib/navigation.test.ts frontend/src/lib/modalStack.test.ts frontend/src/lib/modalScrollLock.test.ts frontend/src/lib/pluginCardState.test.ts frontend/src/lib/deviceManagerState.test.ts frontend/src/lib/pluginWorkbenches.test.ts frontend/src/lib/diagnosticsClient.test.ts frontend/src/lib/folderBrowserState.test.ts frontend/src/lib/operationState.test.ts frontend/src/lib/springPhysics.test.ts frontend/src/lib/nvrState.test.ts frontend/src/lib/autoUpdateState.test.ts frontend/src/workbenches/songloft/playbackClock.test.ts",
+    "test:unit": "tsx --test frontend/src/lib/navigation.test.ts frontend/src/lib/modalStack.test.ts frontend/src/lib/modalScrollLock.test.ts frontend/src/lib/pluginCardState.test.ts frontend/src/lib/deviceManagerState.test.ts frontend/src/lib/pluginWorkbenches.test.ts frontend/src/lib/diagnosticsClient.test.ts frontend/src/lib/folderBrowserState.test.ts frontend/src/lib/operationState.test.ts frontend/src/lib/springPhysics.test.ts frontend/src/lib/nvrState.test.ts frontend/src/lib/autoUpdateState.test.ts frontend/src/lib/webApps.test.ts frontend/src/workbenches/songloft/playbackClock.test.ts",
     "test:demo": "tsx --test demo/tests/demoRuntime.test.ts",
     "build": "tsc --noEmit && vite build",
     "build:demo": "node demo/scripts/build-demo.mjs"

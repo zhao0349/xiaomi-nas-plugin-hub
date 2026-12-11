@@ -7,7 +7,7 @@
 小米 NAS 自带官方客户端、官方插件市场和部分原厂系统插件（如 `central`、`ipc`、`mediacenter` 等）。Hub 管理机主通过社区市场安装的插件，与原厂组件及其升级机制共存。
 
 - **读取层投影**通过独立的 Nginx 路由配合 FCGI 读取扩展，在接口返回时合并 `pluginhub` 及机主固定的插件。固件用户列表 `<uid>.list`、共享目录缓存 `server.list`、系统原厂 Lua 和签名公钥由固件维护。第一方沿用原有键名，外部插件使用 `xmhubapp<数值 pluginId>`。[原生入口](NATIVE_ENTRY.md)
-- **访问入口**：包括小米客户端的「社区插件市场」与固定图标，以及局域网面板（`:18443`）。两端都会把已登记外部插件的业务查询参数完整转发给其专属 Unix Socket，且目录补斜杠重定向同样保留这些参数（允许重名字段与空值，查询串总长度上限 `8192` 字节，自动滤除含控制字符的键值对以及固件凭据字段 `token`、`stok`）。
+- **访问入口**：包括小米客户端的「社区插件市场」与固定图标，以及局域网面板（`:18443`）。两端都会把已登记外部插件的业务查询参数完整转发给其专属 Unix Socket，且目录补斜杠重定向同样保留这些参数（允许重名字段与空值，查询串总长度上限 `8192` 字节，自动滤除含控制字符的键值对以及固件凭据字段 `token`、`stok`）。此外，机主还可将宿主机本地第三方 Docker 或 Web 服务（`127.0.0.1` 回环端口）注册为 `xmhubweb12001`–`xmhubweb12999` 原生卡片（上限 64 张），通过 Hub 内嵌的纯标准库 `asyncio` 反代引擎（[`hub/webapp_proxy.py`](../hub/webapp_proxy.py)）或薄外壳局域网直连引导接入客户端。
 
 ## 2. 软件来源与分发边界
 
@@ -17,7 +17,7 @@
 
 | 维度 | 约束规则 |
 | :--- | :--- |
-| 插件标识 | 第一方插件在 `adapters/<plugin>/spec.json` 中声明身份与服务信息；外部项目则在 `plugin.json` 中声明 `id`、数值 `pluginId` 与端口，SDK 据此生成运行清单、受管服务与入口。[外部插件开发](EXTENSION_DEVELOPMENT.md) |
+| 插件标识 | 第一方插件在 `adapters/<plugin>/spec.json` 中声明身份与服务信息；外部项目则在 `plugin.json` 中声明 `id`、数值 `pluginId` 与端口，SDK 据此生成运行清单、受管服务与入口。`12001–12999` 保留给自定义 Web 应用卡片 `xmhubweb<id>`，外部 `unix-http` 扩展不得占用。[外部插件开发](EXTENSION_DEVELOPMENT.md) |
 | 安装包结构 | Release 提供的 `.mihub` 容器封装了 `package.zip` 与 ECDSA P-256 分离签名 `package.sig`（内层 ZIP 包含 `runtime/`、`ui/`、`icon`、服务模板与 `manifest.json`）；在线安装时还会额外核对签名清单中的 SHA-256。 |
 | 持久化发布目录 | 插件程序落盘于持久分区 `/data/plugin/<plugin-dir>/releases/<ver>-<op>`，经 `current` 软链指向当前激活版本，与易失目录 `/home/<user>/plugin/` 解耦 |
 | 独立 Nginx 与服务 | 反代规则写入 `/etc/nginx/conf.d/luci/<nginx>.conf`（仅匹配 `^[a-z0-9-]+\.conf$`），不动原厂 `plugincenter.conf`；服务名满足 `^[a-z0-9-]+\.service$`，默认经本地 Unix Socket 通信，回环 TCP 端口仅保留最小健康检查用途 |
@@ -41,7 +41,7 @@ NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因
 - 存储池挂载热插拔钩子：`/etc/syshotplug/pool/50.xiaomi-plugin-hub`（以普通文件而非软链部署，避免被固件 OTA 的 `01.sysclean` 按 `-type l` 清理；仅在 `ACTION=mounted` 时异步触发 `--pool-mounted`，当 `@reboot` 先于 `/nas/pool0` 挂载完成时通过 `/run/xiaomi-plugin-hub-pool-restored` 标记识别并补跑一次恢复）
 - 防重入脚本：`/data/plugin/plugin-hub/boot-restore.sh`
 
-开机恢复持锁遍历 `/data/plugin/plugin-hub/state/*.json`：仅对记录为已安装的插件，从其持久目录重新同步易失 UI 目录、静态软链、`native-projections.json` 与对应 systemd 服务；已卸载插件由于已删除受管状态文件，绝不会被错误“复活”。对于将 Docker `data-root` 迁入 `/nas/` 的设备，恢复末尾还会只读探测是否出现 `dockerd` 在存储池挂载前将库文件打开在 `/nas` `tmpfs` 上的假空库竞争，仅在五重核验（`docker.service` 启用且运行、`data-root` 位于 `/nas/`、打开的元数据 DB 描述符均落在 `/nas` `tmpfs` 且真实存储池已就绪、`docker info` 容器计数为 0、真实存储池 `containers/` 下存在有效存量容器）全部成立时，单次开机最多执行一次 `systemctl try-restart docker.service` 并重放已启用的网桥出网 NAT 规则。
+开机恢复持锁遍历 `/data/plugin/plugin-hub/state/*.json`：仅对记录为已安装的插件，从其持久目录重新同步易失 UI 目录、静态软链、`native-projections.json` 与对应 systemd 服务；同时读取 `/data/plugin/plugin-hub/web-apps.json`（权限 `0600`）与 `webapp-icons/` 补全丢失的 `xmhubweb*.icon` 并刷新原生卡片桌面启动清单；已卸载插件由于已删除受管状态文件，绝不会被错误“复活”。对于将 Docker `data-root` 迁入 `/nas/` 的设备，恢复末尾还会只读探测是否出现 `dockerd` 在存储池挂载前将库文件打开在 `/nas` `tmpfs` 上的假空库竞争，仅在五重核验（`docker.service` 启用且运行、`data-root` 位于 `/nas/`、打开的元数据 DB 描述符均落在 `/nas` `tmpfs` 且真实存储池已就绪、`docker info` 容器计数为 0、真实存储池 `containers/` 下存在有效存量容器）全部成立时，单次开机最多执行一次 `systemctl try-restart docker.service` 并重放已启用的网桥出网 NAT 规则。
 
 ### 4.3 特殊持久化与伴随组件边界
 - **`pcbackup`**：持久化任务与断点状态固定位于 `/data/backup/plugins/pcbackup/state`（经 `PCBACKUP_DATA` 注入），升级、回退与默认卸载均保留。Windows 伴侣改用出站固定 TLS 指纹直连，不再在本机开监听端口，详情见 [`PCBACKUP_COMPANION.md`](PCBACKUP_COMPANION.md)。

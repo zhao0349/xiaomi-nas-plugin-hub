@@ -13,7 +13,8 @@
 - **受管插件按需原生投影**：
   - 除统一社区市场入口 `pluginhub` 外，`native-read.lua` 还会读取 `/data/plugin/plugin-hub/native-projections.json`（权限 `0644`），将机主主动固定的受管插件一并投射到官方应用列表；如果该文件丢失或无法解析，读写层自动降级为仅显示 `pluginhub`，不拖垮官方插件市场。
   - **对外入口键只使用 ASCII 字母数字（`^[A-Za-z0-9]+$`）**：统一市场键名为 `pluginhub`，第一方业务插件固定为 `xmhub` 拼接内部 ID（例如 `xmhubpcbackup`），数值 `id` 与 `sortid` 为 `11101–11109`。RP05 `1.0.9.464` 的 HTTP 控制器会在进入读取扩展前校验键名正则，旧键中的下划线会导致 `info` 请求虽返回 `code=0` 却无 `data`，致使 Windows 桌面「打开」按钮误跳下载安装。
-  - **外部插件声明 `entry.type = unix-http`**：Hub 会根据包内数字 `pluginId` 生成固件入口键 `xmhubapp<pluginId>`（例如 `20481` 对应 `xmhubapp20481`）。首次安装后 Windows 客户端下次读取启动清单即可取得窗口信息，后续升级必须沿用同一数字 ID。
+  - **外部插件声明 `entry.type = unix-http`**：Hub 会根据包内数字 `pluginId` 生成固件入口键 `xmhubapp<pluginId>`（例如 `20481` 对应 `xmhubapp20481`）。首次安装后 Windows 客户端下次读取启动清单即可取得窗口信息，后续升级必须沿用同一数字 ID。此外，`12001–12999` 号段保留给下方自定义 Web 应用卡片使用，声明 `entry.type = unix-http` 的外部 `.mihub` 安装包不得占用该号段及已创建的卡片键名。
+  - **自定义 Docker / 本地 Web 应用卡片（`xmhubweb12001`–`xmhubweb12999`，上限 64 张）**：机主完成管理会话认证后（无需开启开发者模式），可在 Hub 页面自动扫描 Docker Engine 监听端口或填写 `127.0.0.1` 本地端口创建卡片，配置与 256×256 PNG 图标持久化保存于 `web-apps.json` 与 `webapp-icons/`。创建与固定状态直接汇总写入 `native-projections.json` 与 `desktopLaunchers`，无需改动 [`adapters/hub-store/native-read.lua`](../adapters/hub-store/native-read.lua) 即可同步呈现到小米客户端桌面与市场列表。
   - **默认不固定与生命周期同步**：业务插件刚安装时默认关闭原生投影（`nativeProjected: false`），机主可通过 Hub 页面开关（`POST /api/native-projection`）或 CLI（`python3 -m hub.cli projection <list|enable|disable>`）按需固定；常规升级保留用户固定偏好，卸载或选择带配置清理（`clean_mode != "none"`）时同步清理投影状态；开机恢复（`boot-restore.sh`）会自动补全丢失图标并重写 `native-projections.json`。
 - **账号与管理隔离**：非白名单成员或家人账号看到的是原封不动的小米官方列表；受管入口均禁止走固件原生 `plugin_control` 发起卸载或升级，生命周期完全留在 Hub 内管理。
 - **严守固件零侵入边界**：不修改原厂 `/etc/config/plugin`、官方签发公钥或 Lua 源码，不靠后台轮询刷写 `server.list` 保活。
@@ -22,8 +23,8 @@
 
 手机从固定图标打开插件时走 `/plugin/<uid>/xmhub<插件 ID>/`，从社区插件市场进入时走 `/plugin/<uid>/pluginhub/`，两种入口在页面中均识别为「小米手机端」；当 WebView 仅暴露宿主外壳地址时，工作台可从网关注入的 `plugin-base-path` 识别当前入口。Windows 微应用入口识别为「小米桌面客户端」，直接访问局域网面板则识别为「局域网直连」。
 
-- **通配路由与 FCGI 认证**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 为 `pluginhub` 与全部预设 `xmhub<id>` 静态匹配前缀配置代理，请求经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走固件统一的 FCGI `NAS_AUTH_METHOD=3` 鉴权；因此机主固定或取消固定入口无需重载 Nginx。
-- **按投影状态实时放行**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）只信网关校验后的 `USER` 变量（忽略任何客户端自报账号头），核查通过后再决定转发：访问 `xmhub<id>` 时额外要求插件已安装且 `nativeProjected: true`，否则直接返回 `404`；`/config` 请求由网关直接按描述符响应，其余资源与 API 请求附带对应插件 `gateway-proxy-token` 经独立 Unix Socket 转发到业务后端。
+- **通配路由与 FCGI 认证**：`/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` 为 `pluginhub` 与全部预设 `xmhub<id>` 静态匹配前缀配置代理，请求经 [`adapters/hub-store/native-page.cgi`](../adapters/hub-store/native-page.cgi) 走固件统一的 FCGI `NAS_AUTH_METHOD=3` 鉴权；因此机主固定或取消固定入口无需重载 Nginx。对于自定义 Web 应用卡片，静态 Nginx 规则额外在 FastCGI `page_location` 之前匹配 `^/plugin/u?<uid>/xmhubweb[0-9]+/app(?:/|$)`，直接把浏览器与客户端子路径流量和 WebSocket 升级转发到 `/run/xiaomi-plugin-hub/webapp-proxy.sock`。
+- **按投影状态实时放行**：[`hub/native_entry.py`](../hub/native_entry.py)（`page_request()`）只信网关校验后的 `USER` 变量（忽略任何客户端自报账号头），核查通过后再决定转发：访问 `xmhub<id>` 时额外要求插件已安装且 `nativeProjected: true`，否则直接返回 `404`；`/config` 请求由网关直接按描述符响应，其余资源与 API 请求附带对应插件 `gateway-proxy-token` 经独立 Unix Socket 转发到业务后端。针对已固定的 `xmhubweb<id>`，直接访问 `/config` 或直接穿透 `/app` 会返回 `403`，薄外壳首页（`/index.html`）则在验证机主身份后签发绑定 `user_id`、`key`、`epoch` 与过期时间的 HMAC-SHA256 会话凭证 `xmhub_webapp_<id>`（12 小时有效、剩余不足 6 小时滑动续期），并按卡片所选的「标准反代（`proxy_direct`）」、「重写 `<base>` 反代（`proxy_rewrite_base`）」或「局域网引导（`redirect`）」模式完成后续载入与局域网提示。
 - **外部插件专用代理与会话隔离**：外部插件在市场通过 `/apps/<id>/`、在固定入口通过 `/plugin/<uid>/xmhubapp<pluginId>/` 访问；网关会把两条路径统一映射到 `/run/xmhub-<id>/http.sock`，让上游收到规范化的 `/plugin/u<uid>/<id>/` 路径和已认证的机主 ID。SDK 运行时适配器会同时核对机主身份和当前插件专用的网关凭据，验证通过后再剥离透传请求头并把 `REMOTE_USER` 交给插件的 WSGI 业务代码；Hub 自身的会话 Cookie、会话头与 CSRF 令牌均留在网关侧不透传。
 - **客户端分端导航适应**：Windows 桌面客户端原生微应用（`micro-app`）通过 `__MICRO_APP_PUBLIC_PATH__` 解析静态资源基址，同时隐藏各插件顶栏左上角「返回插件市场」按钮以避免 `_self` 跳转顶掉宿主框架；手机端 WebView、局域网面板与 Hub 内嵌跳转保持返回市场按钮可用。
 - **Windows 桌面端首击直开机制**：官方客户端 `1.0.9.212` 使用 `plugin_list` 渲染已固定图标，真正点击开窗时却用同一个数值 ID 去查询登录时拉取的 `get_app_list`。为此，Hub 会在机主的桌面启动清单中预先列齐内置签名目录中可固定的一方插件的 `id`、名称、图标和启动地址：未固定条目在启动清单里标为 `installed=false`，所以在桌面、市场和搜索里依然不可见；一旦机主从其他页面或终端点下固定，桌面上立刻出现图标并支持首次直接打开（独立页面与 API 访问仍在每次请求时核对实际固定状态）。
@@ -41,17 +42,19 @@ Hub 原生入口与恢复组件的部署、升级及修复统一由 `sh scripts/
 | `/data/plugin/plugin-hub/catalog/` | 经验签保存的公开签名目录（不含私钥） |
 | `/data/plugin/plugin-hub/trusted-repository-public.pem` | 首次安装验签后固定的发行公钥（`0644`）。来源可为机主指定的公钥或指纹、显式采信的自建目录公钥，或安装器内置的官方指纹（配置后）。升级与恢复沿用该公钥 |
 | `/data/plugin/plugin-hub/native-entry.json` | Hub 入口（`pluginhub`）元数据（`0644`） |
-| `/data/plugin/plugin-hub/native-projections.json` | 已固定插件的投影描述与已安装外部插件的桌面启动条目（`0644`） |
+| `/data/plugin/plugin-hub/native-projections.json` | 已固定插件、已安装外部插件及自定义 Web 卡片的投影与桌面启动条目（`0644`） |
+| `/data/plugin/plugin-hub/web-apps.json` 与 `webapp-icons/` | 自定义 Web 应用卡片配置（`0600`）与 `256×256` PNG 源图标（`0755` / `0644`） |
 | `/data/plugin/plugin-hub/native-access.json` | 机主访问白名单（`0600`） |
 | `/data/plugin/plugin-hub/gateway-proxy-token` 及运行期认证文件 | 网关代理凭据、会话签名密钥与密码哈希（`0600`） |
+| `/run/xiaomi-plugin-hub/webapp-proxy.sock` | Hub 标准库异步反向代理监听套接字，承载已固定 `xmhubweb<id>/app/` 代理与 WebSocket 转发 |
 | `/etc/systemd/system/xiaomi-plugin-hub.service` | 社区市场后端服务 unit |
 | `/etc/systemd/system/xiaomi-plugin-hub-restore.service` | 受管插件开机恢复 unit（设备仍有受管插件状态时撤下入口保留该项） |
-| `/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` | 四个精确 API 与 `pluginhub` / `xmhub<id>` 反代配置 |
-| `/data/plugin/www/icon/pluginhub.icon` 与 `<iconName>` | 原生入口 PNG 图标（开机恢复时按需补齐） |
+| `/etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf` | 四个精确 API、`pluginhub` / `xmhub<id>` 与 `xmhubweb<id>/app/` 反代配置 |
+| `/data/plugin/www/icon/pluginhub.icon` 与 `<iconName>` | 原生入口 PNG 图标（含 `xmhubweb*.icon`，开机恢复时按需补齐） |
 | `/etc/cron.d/xiaomi-plugin-hub-restore` 与 `/data/plugin/plugin-hub/boot-restore.sh` | 开机自动恢复及每 2 分钟轻量 `restore.service` 巡检定时入口（含 `HOME=/`）与防重入恢复脚本 |
 | `/etc/syshotplug/pool/50.xiaomi-plugin-hub` | 存储池 `ACTION=mounted` 异步恢复钩子（常规文件部署，避免 OTA 清理软链，仍有受管插件状态时保留） |
 
-> **撤下边界**：执行下面命令**只撤销 Hub 原生入口及关联反代，不会卸载已装业务插件、清除账号密码或删除用户数据**。若设备上仍保留着受管插件安装记录，`xiaomi-plugin-hub-restore.service`、对应 cron、`50.xiaomi-plugin-hub` 与 `boot-restore.sh` 也会保留以便重启或挂载恢复这些插件（各插件 `state/<id>.json` 的固定状态 `nativeProjected` 同样保留，日后通过 `scripts/deploy.sh` 重装 Hub 时会自动重新生成投影清单并补齐图标）。若要彻底卸载并清理受管插件，请使用 [`DEPLOYMENT.md`](DEPLOYMENT.md) 中的 `uninstall` 流程。
+> **撤下边界**：执行下面命令**只撤销 Hub 原生入口及关联反代，不会卸载已装业务插件、清除账号密码或删除用户数据**。撤下会清理 `/data/plugin/www/icon/xmhubweb*.icon` 及所有已固定投影，同时完整保留 `web-apps.json` 与 `webapp-icons/` 配置及源图标，后续通过 `scripts/deploy.sh` 重装 Hub 时会自动重建投影并补回图标。若设备上仍保留着受管插件安装记录，`xiaomi-plugin-hub-restore.service`、对应 cron、`50.xiaomi-plugin-hub` 与 `boot-restore.sh` 也会保留以便重启或挂载恢复这些插件（各插件 `state/<id>.json` 的固定状态 `nativeProjected` 同样保留）。若要彻底卸载并清理受管插件，请使用 [`DEPLOYMENT.md`](DEPLOYMENT.md) 中的 `uninstall` 流程。
 
 ```sh
 systemctl disable --now xiaomi-plugin-hub.service

@@ -55,6 +55,11 @@
 - **日志写入与导出双层脱敏边界**：`hub/log_utils.py` 在日志写出时强制过滤控制字符（防换行注入）并脱敏密码、Bearer/Basic 凭据、Cookie、`X-Hub-Session` / `X-Xiaomi-Proxy-Token` / `X-CSRF-Token` 请求头、PEM 私钥片段、配对码（`XMHUB-PAIR-V*`）、URL 认证段与查询串（包括 `rtsp://` 凭据）；其中仅本机 `root` 可读的本地日志可保留 `/nas/pool0/...` 错误路径以便 SSH 排障，而 `nvr` 引擎严禁记录摄像头 RTSP 地址、账户凭据或引擎原始终端输出。对外导出时，`hub/diagnostics.py` 对 `journald` 与跨重启持久化日志（`persistentEntries`）统一执行二次 fail-closed 过滤，彻底遮蔽所有 `/nas/pool0` 用户路径并整条丢弃含 `rtsp://` 或疑似敏感头部的记录。
 - **只读白名单诊断导出**：`hub/diagnostics.py`、CLI 及网页「导出诊断信息」（Schema v2）仅按允许字段白名单采集宿主概要、预检结果、Hub 版本与更新状态、软件源公开元信息、近期任务摘要、受管与依赖服务 systemd 状态、Unix Socket 权限及只读 `/healthz` 探活，并受 `512 KiB` 全局体积预算控制。服务日志默认关闭；开启后采集受管服务最近窗口内末尾日志、本次开机恢复日志以及 `/data/plugin/plugin-hub/logs/` 下白名单服务的跨重启关键日志（均经非符号链接与常规文件校验并计入统一预算），严禁导出凭据、Cookie、私钥、完整环境变量、软件源 PEM 公钥正文、开发者模式批准码及 `/nas/pool0` 用户文件路径，导出前在弹窗中展示摘要卡片与纯文本完整预览后再由机主手动下载。
 
+### 2.7 自定义 Web 应用卡片与反代安全边界
+- **严格回环目标约束（防 SSRF 与端口冲突）**：自定义 Web 应用卡片创建与回环探活强制锁定 `127.0.0.1` 的 `1024–65535` 端口（拒绝任意宿主机名或外网重定向），并禁止占用 `18119`、`18443` 及已安装托管插件占用的端口；卡片列表、图标与回环目标配置仅在机主通过网关认证或局域网会话认证后读写。
+- **异步反代隔离、会话绑定与资源预算**：内置标准库 `asyncio` 反代引擎只监听受控本地 Unix Socket（仅回环测试降级 TCP），执行 `64` 并发连接上限、`X-Xmhub-Webapp-Hop` 环路防护、受限 HTML `<base href>` 重写（明文 ≤ 1 MiB / gzip ≤ 2 MiB，超大响应自动退回透传），以及基于绑定 `user_id`、`key`、`epoch` 与到期时间的 `xmhub_webapp_<id>` HMAC-SHA256 凭证校验；请求转发至上游前强行剥离 `X-Xiaomi-*`、`X-Hub-Session`、`X-CSRF-Token`、`sysauth`、`stok` 及非本卡片凭证，响应侧剥离 `Service-Worker-Allowed`、`X-Frame-Options` 与 `frame-ancestors` 并将 `Set-Cookie Path` 锁死在对应 `/app/` 子路径。
+- **同源局限与前端强制警示**：选用反代模式时，所有已反代应用与小米原生网页端同处于 `https://<NAS>:443` 源下；网关可隔离 `Cookie Path` 并阻断跨卡片 Service Worker 越界注册，但无法阻止同源页面访问浏览器 `localStorage` 与 `IndexedDB`。因此创建与编辑界面会在启用「标准反代」或「重写 `<base>`」时展示醒目的同源安全提示横幅，要求仅对机主完全信任的本地 Web 服务开启反代，不信任或强依赖根路径 `/` 的前端应选用「局域网引导」模式。
+
 ## 3. 已废弃机制与当前非目标
 
 以下设计已在工程收口中彻底移除，**不得在代码、配置或测试中复建**：
