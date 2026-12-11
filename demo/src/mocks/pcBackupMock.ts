@@ -118,15 +118,15 @@ export class PcBackupMock implements DemoEndpointHandler {
     ];
     this.companionRelease = {
       available: true,
-      version: '1.2.4',
+      version: '0.2.0',
       protocolVersion: 1,
-      arch: 'x64',
-      packaging: 'zip',
+      arch: 'win-x64',
+      packaging: 'pyinstaller-onedir-zip',
       authenticodeSigned: false,
-      signatureType: 'sha256',
-      downloadUrl: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/pcbackup-companion-v1.2.4',
-      sha256: '4f8d2c7e9a1b0438651f23c8d4e9a2b7c3e6f1a0987654321fedcba987654321',
-      filename: 'XiaomiNasPcBackup-1.2.4-win-x64.zip',
+      signatureType: 'project-p256-detached',
+      downloadUrl: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/xiaomi-pcbackup-companion-0.2.0-win-x64.zip',
+      sha256: '1102c2900bb0774c91d35a636a021e19d52c5eca1e2e5c46548fcf2d98c1ecb0',
+      filename: 'xiaomi-pcbackup-companion-0.2.0-win-x64.zip',
     };
   }
 

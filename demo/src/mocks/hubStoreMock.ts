@@ -34,13 +34,15 @@ const CATEGORIES: CatalogCategory[] = [
 ];
 
 const OFFICIAL_SIGNER = 'SHA256:9f2c8e1a44d7b0e2196f3a8d10c5e2b79f4a8d3c1e7b905a2d6c8e4b1a3f5d70';
+const DEMO_SAMPLE_FAVICON_PNG_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGNQKvr2nxLMMGrAqAGjBgwXAwALu4kfBhqRzQAAAABJRU5ErkJggg==';
 
 function buildInitialPackages(nowMs: number): CatalogPackage[] {
   const mkExt = (license = 'GPL-3.0-only') => ({
     author: 'zhao0349',
     source: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
     license,
-    minHubVersion: '0.1.40',
+    minHubVersion: '1.3.4',
     architecture: 'aarch64',
   });
   return [
@@ -49,6 +51,11 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       name: '设备管家',
       version: '1.0.0-hub.18',
       installedVersion: '1.0.0-hub.18',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'monitoring',
       categoryLabel: '监控运维',
       status: 'installed',
@@ -64,15 +71,20 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: '/demo/devicemanager/',
       installedAt: nowMs - 86400_000 * 14,
       nativeProjected: true,
-      nativeProjectionKey: 'xmhub_devicemanager',
+      nativeProjectionKey: 'xmhubdevicemanager',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
     {
       id: 'dockerctl',
       name: 'Docker 控制台',
-      version: '1.0.0-hub.9',
-      installedVersion: '1.0.0-hub.7',
+      version: '1.0.0-hub.10',
+      installedVersion: '1.0.0-hub.9',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'container',
       categoryLabel: '容器服务',
       status: 'update_available',
@@ -88,15 +100,20 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: '/demo/dockerctl/',
       installedAt: nowMs - 86400_000 * 12,
       nativeProjected: true,
-      nativeProjectionKey: 'xmhub_dockerctl',
+      nativeProjectionKey: 'xmhubdockerctl',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
     {
       id: 'nvr',
       name: '摄像头录像',
-      version: '0.1.1-rc.15',
-      installedVersion: '0.1.1-rc.15',
+      version: '0.1.1-rc.16',
+      installedVersion: '0.1.1-rc.16',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'media',
       categoryLabel: '影音录像',
       status: 'installed',
@@ -112,15 +129,20 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: '/demo/nvr/',
       installedAt: nowMs - 86400_000 * 9,
       nativeProjected: false,
-      nativeProjectionKey: 'xmhub_nvr',
+      nativeProjectionKey: 'xmhubnvr',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
     {
       id: 'songloft',
       name: '小爱点歌台',
-      version: '0.1.7',
-      installedVersion: '0.1.7',
+      version: '0.1.8',
+      installedVersion: '0.1.8',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'media',
       categoryLabel: '影音录像',
       status: 'installed',
@@ -136,15 +158,20 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: '/demo/songloft/',
       installedAt: nowMs - 86400_000 * 7,
       nativeProjected: false,
-      nativeProjectionKey: 'xmhub_songloft',
+      nativeProjectionKey: 'xmhubsongloft',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
     {
       id: 'pcbackup',
       name: 'PC 备份',
-      version: '1.7.1-hub.9',
-      installedVersion: '1.7.1-hub.9',
+      version: '1.7.1-hub.10',
+      installedVersion: '1.7.1-hub.10',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'backup',
       categoryLabel: '备份同步',
       status: 'installed',
@@ -160,15 +187,20 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: '/demo/pcbackup/',
       installedAt: nowMs - 86400_000 * 6,
       nativeProjected: false,
-      nativeProjectionKey: 'xmhub_pcbackup',
+      nativeProjectionKey: 'xmhubpcbackup',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
     {
       id: 'webdav',
       name: 'WebDAV 文件桥',
-      version: '0.2.2',
-      installedVersion: '0.2.2',
+      version: '0.2.3',
+      installedVersion: '0.2.3',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'files',
       categoryLabel: '文件共享',
       status: 'installed',
@@ -184,7 +216,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: '/demo/webdav/',
       installedAt: nowMs - 86400_000 * 5,
       nativeProjected: false,
-      nativeProjectionKey: 'xmhub_webdav',
+      nativeProjectionKey: 'xmhubwebdav',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
@@ -193,6 +225,11 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       name: 'Motrix 下载',
       version: '0.3.30-hub.8',
       installedVersion: '0.3.30-hub.8',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'download',
       categoryLabel: '离线下载',
       status: 'installed',
@@ -208,7 +245,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: '/demo/motrix/',
       installedAt: nowMs - 86400_000 * 4,
       nativeProjected: false,
-      nativeProjectionKey: 'xmhub_motrix',
+      nativeProjectionKey: 'xmhubmotrix',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
@@ -217,6 +254,11 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       name: '阿里云盘备份',
       version: '0.1.8',
       installedVersion: null,
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: null,
+      storedDataVersionExplicit: false,
+      residualData: null,
       category: 'backup',
       categoryLabel: '备份同步',
       status: 'not_installed',
@@ -232,7 +274,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: null,
       installedAt: null,
       nativeProjected: false,
-      nativeProjectionKey: 'xmhub_aliyundrivesync',
+      nativeProjectionKey: 'xmhubaliyundrivesync',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
@@ -241,6 +283,11 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       name: '115 云备份',
       version: '0.1.8',
       installedVersion: '0.1.8',
+      dataVersion: 1,
+      minDataVersion: 1,
+      storedDataVersion: 1,
+      storedDataVersionExplicit: true,
+      residualData: null,
       category: 'backup',
       categoryLabel: '备份同步',
       status: 'entry_missing',
@@ -256,7 +303,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       entryUrl: null,
       installedAt: nowMs - 86400_000 * 3,
       nativeProjected: false,
-      nativeProjectionKey: 'xmhub_115sync',
+      nativeProjectionKey: 'xmhub115sync',
       nativeProjectionAvailable: true,
       extension: mkExt(),
     },
@@ -301,16 +348,16 @@ const DEMO_WEB_APP_PRESETS: WebAppPreset[] = [
     note: 'Portainer 默认使用 9443 自签 HTTPS，建议开启「忽略回环自签证书校验」。',
   },
   {
-    id: 'homebridge',
-    label: 'Homebridge',
+    id: 'emby',
+    label: 'Emby',
     scheme: 'http',
-    defaultPort: 8581,
-    entryPath: '/',
+    defaultPort: 8096,
+    entryPath: '/web/index.html',
     tlsInsecure: false,
-    recommendedMode: 'proxy_rewrite_base',
-    sendForwardedPrefix: true,
-    summary: '智能家居 Apple HomeKit 桥接控制台',
-    note: 'Homebridge Config UI X 默认使用 <base href="/">，建议启用「重写 HTML <base>」。',
+    recommendedMode: 'proxy_direct',
+    sendForwardedPrefix: false,
+    summary: '家庭影音媒体库与硬件转码服务器',
+    note: 'Emby 原生适配相对 /web/ 路径，通常可直接反代。',
   },
   {
     id: 'jellyfin',
@@ -323,6 +370,90 @@ const DEMO_WEB_APP_PRESETS: WebAppPreset[] = [
     sendForwardedPrefix: false,
     summary: '开源家庭影音库服务器',
     note: '未配置 Base URL 时建议选用局域网直连引导或按需启用反代。',
+  },
+  {
+    id: 'alist',
+    label: 'Alist / OpenList',
+    scheme: 'http',
+    defaultPort: 5244,
+    entryPath: '/',
+    tlsInsecure: false,
+    recommendedMode: 'proxy_direct',
+    sendForwardedPrefix: false,
+    summary: '多网盘挂载与 Web 文件列表服务',
+    note: '若在根路径反代遇到静态资源 404，可尝试开启「重写 HTML <base>」。',
+  },
+  {
+    id: 'homebridge',
+    label: 'Homebridge',
+    scheme: 'http',
+    defaultPort: 8581,
+    entryPath: '/',
+    tlsInsecure: false,
+    recommendedMode: 'proxy_rewrite_base',
+    sendForwardedPrefix: true,
+    summary: '智能家居 Apple HomeKit 桥接控制台',
+    note: 'Homebridge Config UI X 默认使用 <base href="/">，建议启用「重写 HTML <base>」。',
+  },
+  {
+    id: 'homeassistant',
+    label: 'Home Assistant',
+    scheme: 'http',
+    defaultPort: 8123,
+    entryPath: '/',
+    tlsInsecure: false,
+    recommendedMode: 'redirect',
+    sendForwardedPrefix: false,
+    summary: '开源全屋智能家居自动化中枢',
+    note: 'Home Assistant 前端与 WebSocket 强制假定根路径，建议使用「局域网引导」。',
+  },
+  {
+    id: 'navidrome',
+    label: 'Navidrome',
+    scheme: 'http',
+    defaultPort: 4533,
+    entryPath: '/',
+    tlsInsecure: false,
+    recommendedMode: 'proxy_direct',
+    sendForwardedPrefix: false,
+    summary: '自托管无损音乐服务器与 Subsonic 服务',
+    note: '如未设置 ND_BASEURL 且页面空白，可切换「重写 HTML <base>」或局域网引导。',
+  },
+  {
+    id: 'immich',
+    label: 'Immich',
+    scheme: 'http',
+    defaultPort: 2283,
+    entryPath: '/',
+    tlsInsecure: false,
+    recommendedMode: 'redirect',
+    sendForwardedPrefix: false,
+    summary: '自托管手机照片与视频自动备份相册',
+    note: 'Immich 使用根路径前端路由，建议使用「局域网引导」模式。',
+  },
+  {
+    id: 'memos',
+    label: 'Memos',
+    scheme: 'http',
+    defaultPort: 5230,
+    entryPath: '/',
+    tlsInsecure: false,
+    recommendedMode: 'proxy_rewrite_base',
+    sendForwardedPrefix: false,
+    summary: '轻量级开源卡片式笔记与知识碎片库',
+    note: 'Memos 前端为单页应用，支持尝试「重写 HTML <base>」或直接反代。',
+  },
+  {
+    id: 'vaultwarden',
+    label: 'Vaultwarden',
+    scheme: 'http',
+    defaultPort: 8080,
+    entryPath: '/',
+    tlsInsecure: false,
+    recommendedMode: 'proxy_direct',
+    sendForwardedPrefix: false,
+    summary: '自托管 Bitwarden 兼容密码管理器',
+    note: 'Vaultwarden 需要 HTTPS 安全上下文，经 NAS :443 反代访问即可获得安全上下文。',
   },
 ];
 
@@ -392,7 +523,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
-  private hubVersion = '0.1.58';
+  private hubVersion = '1.3.4';
   private autoUpdateConfig = {
     autoUpdateHub: false,
     autoUpdatePlugins: false,
@@ -430,6 +561,7 @@ export class HubStoreMock implements DemoEndpointHandler {
     version: string;
   } | null = null;
   private webApps: WebAppCardItem[] = [];
+  private webAppIcons = new Map<string, string>();
   private nextWebAppId = 12003;
   private readonly webAppReservedPorts = [18119, 18443, 18080, 9302, 18124, 18127, 9303, 18120, 18123];
 
@@ -447,7 +579,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4' },
     ];
     this.cacheClearedByPlugin.clear();
-    this.hubVersion = '0.1.58';
+    this.hubVersion = '1.3.4';
     this.autoUpdateConfig = {
       autoUpdateHub: false,
       autoUpdatePlugins: false,
@@ -466,11 +598,21 @@ export class HubStoreMock implements DemoEndpointHandler {
     this.pendingPreviewCandidate = null;
     this.manualUploadPreview = null;
     this.webApps = buildInitialWebApps(nowMs);
+    this.webAppIcons.clear();
     this.nextWebAppId = 12003;
   }
 
   getCatalogPackages(): readonly CatalogPackage[] {
     return this.packages;
+  }
+
+  getWebApps(): readonly WebAppCardItem[] {
+    return this.webApps;
+  }
+
+  getWebAppIconDataUrl(key: string): string | null {
+    const raw = this.webAppIcons.get(key);
+    return raw ? `data:image/png;base64,${raw}` : null;
   }
 
   private buildPluginInfo(pkg: CatalogPackage): PluginInfoDetail {
@@ -481,6 +623,12 @@ export class HubStoreMock implements DemoEndpointHandler {
       name: pkg.name,
       version: pkg.version,
       installedVersion: pkg.installedVersion,
+      dataVersion: pkg.dataVersion ?? 1,
+      minDataVersion: pkg.minDataVersion ?? 1,
+      storedDataVersion: pkg.storedDataVersion ?? null,
+      storedDataVersionExplicit: Boolean(pkg.storedDataVersionExplicit),
+      retainedOnly: pkg.status === 'not_installed' && Boolean(pkg.residualData?.present),
+      residualData: pkg.residualData ?? null,
       category: pkg.category,
       categoryLabel: pkg.categoryLabel,
       summary: pkg.summary,
@@ -602,21 +750,62 @@ export class HubStoreMock implements DemoEndpointHandler {
       pkg.installedVersion = pkg.version;
       pkg.entryUrl = `/demo/${pkg.id}/`;
       pkg.installedAt = pkg.installedAt ?? Date.now();
+      pkg.storedDataVersion = pkg.dataVersion ?? 1;
+      pkg.storedDataVersionExplicit = true;
+      pkg.retainedOnly = false;
+      pkg.residualData = null;
       return jsonResponse({ ok: true, package: pkg });
     }
     if (p === '/api/uninstall' && req.method === 'POST') {
-      const body = req.bodyJson<{ id?: string; pluginId?: string }>();
+      const body = req.bodyJson<{ id?: string; pluginId?: string; cleanMode?: 'none' | 'config' | 'all' }>();
       const id = String(body.id ?? body.pluginId ?? '');
       const pkg = this.packages.find((x) => x.id === id);
       if (!pkg) return errorResponse('未找到目标插件', 404);
       if (!pkg.managed) return errorResponse('外部安装插件需由原安装渠道卸载', 400);
+      const cleanMode = body.cleanMode ?? 'none';
+      const oldVer = pkg.installedVersion || pkg.version;
       pkg.status = 'not_installed';
       pkg.statusLabel = '未安装';
       pkg.installedVersion = null;
       pkg.entryUrl = null;
       pkg.installedAt = null;
       pkg.nativeProjected = false;
+      if (cleanMode === 'none') {
+        pkg.storedDataVersion = pkg.dataVersion ?? 1;
+        pkg.storedDataVersionExplicit = true;
+        pkg.retainedOnly = true;
+        pkg.residualData = {
+          present: true,
+          hasConfig: true,
+          hasAllOnly: true,
+          configPaths: [`/data/plugin/${pkg.id}/state`],
+          extraAllPaths: [`/data/plugin/plugin-hub/logs/${pkg.id}.log`],
+          storedDataVersion: pkg.storedDataVersion,
+          dataVersionExplicit: true,
+          highestVersion: oldVer,
+          requiredCleanModeForReset: 'config',
+          isExternal: false,
+        };
+      } else {
+        pkg.storedDataVersion = null;
+        pkg.storedDataVersionExplicit = false;
+        pkg.retainedOnly = false;
+        pkg.residualData = null;
+      }
       return jsonResponse({ ok: true });
+    }
+    if (p === '/api/plugin/clean-data' && req.method === 'POST') {
+      const body = req.bodyJson<{ id?: string; cleanMode?: 'config' | 'all'; confirmClean?: boolean }>();
+      if (!body.confirmClean) {
+        return errorResponse('请确认清理不可逆残留数据', 400);
+      }
+      const pkg = this.packages.find((x) => x.id === body.id);
+      if (!pkg) return errorResponse('未找到目标插件', 404);
+      pkg.storedDataVersion = null;
+      pkg.storedDataVersionExplicit = false;
+      pkg.retainedOnly = false;
+      pkg.residualData = null;
+      return jsonResponse({ ok: true, id: pkg.id, cleanMode: body.cleanMode ?? 'config' });
     }
     if (p === '/api/install/cancel' && req.method === 'POST') {
       return jsonResponse({ ok: true });
@@ -626,7 +815,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       const pkg = this.packages.find((x) => x.id === body.id);
       if (!pkg) return errorResponse('未找到目标插件', 404);
       pkg.nativeProjected = Boolean(body.enabled);
-      pkg.nativeProjectionKey = `xmhub_${pkg.id}`;
+      pkg.nativeProjectionKey = `xmhub${pkg.id}`;
       return jsonResponse({ ok: true });
     }
     if (p === '/api/plugin/info' && req.method === 'GET') {
@@ -709,7 +898,25 @@ export class HubStoreMock implements DemoEndpointHandler {
               error: null,
             },
             nativeProjectionsStatus: 'ok',
-            nativeProjectionKeys: ['xmhubdevicemanager', 'xmhubdockerctl'],
+            nativeProjectionKeys: [
+              ...this.packages
+                .filter((x) => x.managed && Boolean(x.installedVersion) && Boolean(x.nativeProjected) && x.nativeProjectionKey)
+                .map((x) => String(x.nativeProjectionKey)),
+              ...this.webApps.filter((w) => w.pinned).map((w) => w.key),
+            ],
+            filesPresence: {
+              nativeEntryJson: true,
+              nativeProjectionsJson: true,
+              nativeAccessJson: true,
+              webAppsJson: true,
+            },
+            webApps: {
+              count: this.webApps.length,
+              pinnedCount: this.webApps.filter((w) => w.pinned).length,
+              proxyCount: this.webApps.filter((w) => w.openMode !== 'redirect').length,
+              redirectCount: this.webApps.filter((w) => w.openMode === 'redirect').length,
+              proxyRunning: true,
+            },
             developerMode: {
               state: this.developerState,
               enabled: this.developerState === 'ENABLED',
@@ -887,16 +1094,16 @@ export class HubStoreMock implements DemoEndpointHandler {
       return jsonResponse({
         ok: true,
         currentVersion: this.hubVersion,
-        latestVersion: '0.1.59',
+        latestVersion: '1.3.5',
         status: 'available',
       });
     }
     if (p === '/api/hub-update/install' && req.method === 'POST') {
-      this.hubVersion = '0.1.59';
+      this.hubVersion = '1.3.5';
       return jsonResponse({
         ok: true,
         currentVersion: this.hubVersion,
-        latestVersion: '0.1.59',
+        latestVersion: '1.3.5',
         status: 'succeeded',
       });
     }
@@ -1007,6 +1214,21 @@ export class HubStoreMock implements DemoEndpointHandler {
           id: 'aliyundrivesync',
           name: '阿里云盘备份',
           version: '0.1.8',
+          dataVersion: 1,
+          minDataVersion: 1,
+          compatibility: {
+            status: 'compatible',
+            isDowngrade: false,
+            installedVersion: null,
+            highestRecordedVersion: null,
+            storedDataVersion: null,
+            storedDataVersionExplicit: false,
+            targetDataVersion: 1,
+            targetMinDataVersion: 1,
+            requiredCleanMode: 'none',
+            cleanTargetPaths: [],
+            message: '数据结构版本兼容，可直接安装。',
+          },
           installedVersion: null,
           description: '通过手动上传预览的 .mihub 安装包。',
           iconUrl: '/demo/aliyundrivesync/icon.png',
@@ -1017,7 +1239,7 @@ export class HubStoreMock implements DemoEndpointHandler {
             author: 'zhao0349',
             source: 'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
             license: 'GPL-3.0-only',
-            minHubVersion: '0.1.40',
+            minHubVersion: '1.3.4',
             architecture: 'aarch64',
           },
         },
@@ -1132,7 +1354,10 @@ export class HubStoreMock implements DemoEndpointHandler {
             recommendedMode === 'proxy_rewrite_base'
               ? '检测到 <base href="/">，建议启用「重写 HTML <base>」。'
               : '回环服务响应正常且未发现根路径强依赖，建议标准反代。',
-          favicon: null,
+          favicon: {
+            mimeType: 'image/png',
+            dataBase64: DEMO_SAMPLE_FAVICON_PNG_B64,
+          },
         },
       });
     }
@@ -1146,6 +1371,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         autoRedirectOnLan?: boolean;
         pinned?: boolean;
         container?: WebAppContainerRef | null;
+        iconPngBase64?: string;
       }>();
       const port = Number(body.target?.port || 0);
       const scheme: WebAppScheme = body.target?.scheme === 'https' ? 'https' : 'http';
@@ -1162,6 +1388,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       }
       const id = this.nextWebAppId++;
       const key = `xmhubweb${id}`;
+      if (typeof body.iconPngBase64 === 'string' && body.iconPngBase64.trim()) {
+        this.webAppIcons.set(key, body.iconPngBase64.trim());
+      } else {
+        this.webAppIcons.delete(key);
+      }
       const openMode: WebAppOpenMode =
         body.openMode === 'proxy_rewrite_base' || body.openMode === 'redirect'
           ? body.openMode
@@ -1217,6 +1448,11 @@ export class HubStoreMock implements DemoEndpointHandler {
       const openMode: WebAppOpenMode = body.openMode ?? prev.openMode;
       const pinned = body.pinned !== undefined ? Boolean(body.pinned) : prev.pinned;
       const iconVer = prev.iconVersion + (body.iconPngBase64 || body.resetIcon ? 1 : 0);
+      if (typeof body.iconPngBase64 === 'string' && body.iconPngBase64.trim()) {
+        this.webAppIcons.set(prev.key, body.iconPngBase64.trim());
+      } else if (body.resetIcon) {
+        this.webAppIcons.delete(prev.key);
+      }
       const next: WebAppCardItem = {
         ...prev,
         name: body.name !== undefined ? String(body.name).trim() : prev.name,
@@ -1260,6 +1496,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ key?: string }>();
       const exists = this.webApps.some((a) => a.key === body.key);
       if (!exists) return errorResponse('未找到目标 Web 应用卡片', 404);
+      this.webAppIcons.delete(body.key!);
       this.webApps = this.webApps.filter((a) => a.key !== body.key);
       return jsonResponse({ ok: true, deletedKey: body.key, apps: this.webApps });
     }

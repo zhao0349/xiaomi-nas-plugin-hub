@@ -15,21 +15,24 @@ import '../../frontend/src/workbenches/nvr/NvrTimeZonePicker.css';
 import '../../frontend/src/workbenches/nvr/NvrRecordingRules.css';
 import '../../frontend/src/workbenches/nvr/NvrRecordingMode.css';
 import './demo.css';
-import { DemoApp } from './DemoApp';
+import { DemoApp, type DemoNoticeEvent } from './DemoApp';
 import { parseHashRoute } from './routes';
 import { DemoBackendRouter } from './mocks/router';
-import { installDemoRuntime } from './runtime/installDemoRuntime';
+import { installDemoRuntime, type DemoWebAppPreview } from './runtime/installDemoRuntime';
 import { HUB_ICON_DATA_URL, PLUGIN_ICON_DATA_URLS } from './shims/demoAssets';
 
 const router = new DemoBackendRouter();
 
-let notifyBridge: ((msg: string) => void) | null = null;
+let noticeSeq = 0;
+let notifyBridge: ((event: DemoNoticeEvent) => void) | null = null;
+let previewBridge: ((preview: DemoWebAppPreview | null) => void) | null = null;
 
 installDemoRuntime({
   router,
   icons: {
     hubIconDataUrl: HUB_ICON_DATA_URL,
     pluginIconDataUrls: PLUGIN_ICON_DATA_URLS,
+    resolveWebAppIcon: (key) => router.hubStore.getWebAppIconDataUrl(key),
   },
   onNavigatePlugin: (pluginId) => {
     const nextRoute = parseHashRoute(`#/${pluginId}`);
@@ -38,14 +41,27 @@ installDemoRuntime({
     }
   },
   onDemoNotice: (message) => {
-    notifyBridge?.(message);
+    noticeSeq += 1;
+    notifyBridge?.({ id: noticeSeq, message });
+  },
+  onOpenDemoWebApp: (preview) => {
+    previewBridge?.(preview);
   },
 });
 
 function RootMount() {
-  const [externalNotice, setExternalNotice] = useState<string | null>(null);
-  notifyBridge = (msg) => setExternalNotice(`${msg} `);
-  return <DemoApp router={router} externalNotice={externalNotice} />;
+  const [externalNotice, setExternalNotice] = useState<DemoNoticeEvent | null>(null);
+  const [webAppPreview, setWebAppPreview] = useState<DemoWebAppPreview | null>(null);
+  notifyBridge = setExternalNotice;
+  previewBridge = setWebAppPreview;
+  return (
+    <DemoApp
+      router={router}
+      externalNotice={externalNotice}
+      webAppPreview={webAppPreview}
+      onCloseWebAppPreview={() => setWebAppPreview(null)}
+    />
+  );
 }
 
 const container = document.getElementById('demoRoot') || document.getElementById('root');

@@ -196,7 +196,7 @@ const HubStoreScreen: React.FC = () => {
   const [webAppReservedPorts, setWebAppReservedPorts] = useState<number[]>([18119, 18443]);
   const [webAppsLoading, setWebAppsLoading] = useState<boolean>(false);
   const [webAppDialogOpen, setWebAppDialogOpen] = useState<boolean>(false);
-  const [webAppTriggerId, setWebAppTriggerId] = useState<string>('addWebAppCardEmptyBtn');
+  const [webAppTriggerId, setWebAppTriggerId] = useState<string>('addWebAppCardBtn');
   const [editingWebApp, setEditingWebApp] = useState<WebAppCardItem | null>(null);
   const [busyWebAppKey, setBusyWebAppKey] = useState<string | null>(null);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);

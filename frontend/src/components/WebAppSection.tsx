@@ -181,7 +181,7 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
               {lanDirectUrl ? (
                 <button
                   type="button"
-                  className="hg-btn hg-btn-glass"
+                  className="hg-btn hg-btn-glass hg-webapp-secondary-btn"
                   disabled={busy}
                   aria-label={`局域网直连打开 ${card.name}`}
                   onClick={() => openInNewTab(lanDirectUrl)}
@@ -310,68 +310,59 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
       aria-label="自定义 Docker Web 应用卡片"
       data-testid="webapp-section"
     >
+      <div className="hg-webapp-section-head">
+        <div className="hg-webapp-heading-group">
+          <h2 className="hg-webapp-section-title">自定义 Web 应用卡片</h2>
+          <span className="hg-webapp-section-sub tabular-nums">
+            {apps.length > 0
+              ? `已配置 ${apps.length} 个入口，可按需固定到小米原生桌面`
+              : loading
+                ? '正在读取已保存的自定义 Web 应用卡片…'
+                : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面'}
+          </span>
+        </div>
+        <button
+          id="addWebAppCardBtn"
+          type="button"
+          className="hg-btn hg-btn-glass hg-webapp-add-btn"
+          onClick={() => onAddCard('addWebAppCardBtn')}
+        >
+          <HyperGlassIcon name="plus" size={15} />
+          <span>添加 Web 应用卡片</span>
+        </button>
+      </div>
+
       {apps.length === 0 ? (
         <div className="hg-webapp-empty-strip" data-testid="webapp-empty-strip">
+          <div className="hg-webapp-empty-icon" aria-hidden="true">
+            <HyperGlassIcon name="docker-box" size={20} />
+          </div>
           <div className="hg-webapp-empty-copy">
-            <div className="hg-webapp-empty-icon" aria-hidden="true">
-              <HyperGlassIcon name="docker-box" size={20} />
-            </div>
-            <div>
-              <div className="hg-webapp-empty-title">自定义 Docker / 本地 Web 应用卡片</div>
-              <div className="hg-webapp-empty-desc">
-                {loading
-                  ? '正在读取已保存的自定义 Web 应用卡片…'
-                  : '发现本地 Docker 容器或填写本机端口，将任意 Web 服务投射为小米原生应用卡片。'}
-              </div>
+            <div className="hg-webapp-empty-title">暂无自定义 Web 应用卡片</div>
+            <div className="hg-webapp-empty-desc">
+              {loading
+                ? '正在读取已保存的自定义 Web 应用卡片…'
+                : '点击右上角「添加 Web 应用卡片」，即可自动发现本机 Docker 容器或填写 127.0.0.1 本地端口，支持内置反代与局域网引导双模式。'}
             </div>
           </div>
-          <button
-            id="addWebAppCardEmptyBtn"
-            type="button"
-            className="hg-btn hg-btn-glass"
-            onClick={() => onAddCard('addWebAppCardEmptyBtn')}
-          >
-            <HyperGlassIcon name="plus" size={15} />
-            <span>添加 Web 应用卡片</span>
-          </button>
         </div>
       ) : (
-        <>
-          <div className="hg-webapp-section-head">
-            <div className="hg-webapp-heading-group">
-              <h2 className="hg-webapp-section-title">自定义 Web 应用卡片</h2>
-              <span className="hg-webapp-section-sub tabular-nums">
-                已配置 {apps.length} 个入口，可按需固定到小米原生桌面
-              </span>
-            </div>
-            <button
-              id="addWebAppCardBtn"
-              type="button"
-              className="hg-btn hg-btn-glass"
-              onClick={() => onAddCard('addWebAppCardBtn')}
-            >
-              <HyperGlassIcon name="plus" size={15} />
-              <span>添加 Web 应用卡片</span>
-            </button>
-          </div>
-
-          <div id="webAppGrid" className="hg-plugin-grid" data-testid="webapp-grid">
-            {apps.map((card) => (
-              <WebAppCard
-                key={card.key}
-                card={card}
-                busy={busyKey === card.key}
-                hostChannel={hostChannel}
-                hubUrl={hubUrl}
-                onEdit={onEditCard}
-                onTogglePin={onTogglePin}
-                onRequestDelete={(target, triggerId) =>
-                  setDeleteTarget({ card: target, triggerId })
-                }
-              />
-            ))}
-          </div>
-        </>
+        <div id="webAppGrid" className="hg-plugin-grid" data-testid="webapp-grid">
+          {apps.map((card) => (
+            <WebAppCard
+              key={card.key}
+              card={card}
+              busy={busyKey === card.key}
+              hostChannel={hostChannel}
+              hubUrl={hubUrl}
+              onEdit={onEditCard}
+              onTogglePin={onTogglePin}
+              onRequestDelete={(target, triggerId) =>
+                setDeleteTarget({ card: target, triggerId })
+              }
+            />
+          ))}
+        </div>
       )}
 
       {deleteTarget && (

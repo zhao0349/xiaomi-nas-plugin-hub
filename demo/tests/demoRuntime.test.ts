@@ -5,7 +5,13 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseHashRoute } from '../src/routes.ts';
 import { DemoBackendRouter } from '../src/mocks/router.ts';
-import { resolveDemoImageDataUrl, syncDemoWorkbenchContexts, type DemoAssetIconMap } from '../src/runtime/installDemoRuntime.ts';
+import {
+  classifyDemoAnchorInterception,
+  classifyDemoWindowOpen,
+  resolveDemoImageDataUrl,
+  syncDemoWorkbenchContexts,
+  type DemoAssetIconMap,
+} from '../src/runtime/installDemoRuntime.ts';
 import { resolveWorkbenchRuntimeContext } from '../../frontend/src/lib/workbenchClient.ts';
 import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/pluginWorkbenches.ts';
 
@@ -20,7 +26,13 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
     ok: boolean;
     catalog: {
       categories: Array<{ id: string; label: string }>;
-      packages: Array<{ id: string; status: string; icon: string }>;
+      packages: Array<{
+        id: string;
+        status: string;
+        icon: string;
+        nativeProjectionKey?: string | null;
+        residualData?: { present: boolean } | null;
+      }>;
       officialApps: Array<{ id: string; status: string; healthy?: boolean }>;
     };
   };
@@ -29,13 +41,14 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
 
   const byId = new Map(catData.catalog.packages.map((p) => [p.id, p]));
   assert.equal(byId.get('devicemanager')?.status, 'installed');
+  assert.equal(byId.get('devicemanager')?.nativeProjectionKey, 'xmhubdevicemanager');
   assert.equal(byId.get('dockerctl')?.status, 'update_available');
   assert.equal(byId.get('aliyundrivesync')?.status, 'not_installed');
   assert.equal(byId.get('115sync')?.status, 'entry_missing');
   assert.equal(byId.get('qbittorrent')?.status, 'external');
   assert.ok(catData.catalog.officialApps.some((a) => a.healthy === false));
 
-  // Install aliyundrivesync
+  // Install, uninstall preserving residualData, and clean-data
   const installRes = await router.handleFetch('./api/install', {
     method: 'POST',
     bodyText: JSON.stringify({ id: 'aliyundrivesync' }),
@@ -43,6 +56,24 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(installRes.status, 200);
   const afterInstall = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
   assert.equal(afterInstall.catalog.packages.find((p) => p.id === 'aliyundrivesync')?.status, 'installed');
+
+  const uninstKeep = await router.handleFetch('./api/uninstall', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'aliyundrivesync', cleanMode: 'none' }),
+  });
+  assert.equal(uninstKeep.status, 200);
+  const afterUninst = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  const aliyunRetained = afterUninst.catalog.packages.find((p) => p.id === 'aliyundrivesync');
+  assert.equal(aliyunRetained?.status, 'not_installed');
+  assert.equal(aliyunRetained?.residualData?.present, true);
+
+  const cleanRes = await router.handleFetch('./api/plugin/clean-data', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'aliyundrivesync', cleanMode: 'config', confirmClean: true }),
+  });
+  assert.equal(cleanRes.status, 200);
+  const afterClean = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(afterClean.catalog.packages.find((p) => p.id === 'aliyundrivesync')?.residualData, null);
 
   // Plugin info & clear cache
   const infoRes = await router.handleFetch('./api/plugin/info?id=dockerctl');
@@ -61,10 +92,23 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(diagRes.status, 200);
   const diagBody = (await diagRes.json()) as {
     ok: boolean;
-    diagnostics: { schemaVersion: number; options: { windowMinutes: number } };
+    diagnostics: {
+      schemaVersion: number;
+      options: { windowMinutes: number };
+      hub: {
+        version: string;
+        nativeProjectionKeys: string[];
+        filesPresence: { webAppsJson: boolean };
+        webApps: { count: number; pinnedCount: number };
+      };
+    };
   };
   assert.equal(diagBody.diagnostics.schemaVersion, 2);
   assert.equal(diagBody.diagnostics.options.windowMinutes, 60);
+  assert.equal(diagBody.diagnostics.hub.version, '1.3.4');
+  assert.equal(diagBody.diagnostics.hub.filesPresence.webAppsJson, true);
+  assert.equal(diagBody.diagnostics.hub.webApps.count, 2);
+  assert.ok(diagBody.diagnostics.hub.nativeProjectionKeys.includes('xmhubweb12001'));
   const diagLogsRes = await router.handleFetch('./api/diagnostics?includeLogs=1&windowMinutes=180');
   assert.equal(diagLogsRes.status, 200);
   const diagLogsBody = (await diagLogsRes.json()) as {
@@ -131,9 +175,10 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
       method: 'POST',
       bodyText: JSON.stringify({ scheme: 'http', port: 8581, entryPath: '/' }),
     })
-  ).json()) as { ok: boolean; probe: { recommendedMode: string } };
+  ).json()) as { ok: boolean; probe: { recommendedMode: string; favicon: { mimeType: string; dataBase64: string } | null } };
   assert.equal(waProbe.ok, true);
   assert.equal(waProbe.probe.recommendedMode, 'proxy_rewrite_base');
+  assert.equal(waProbe.probe.favicon?.mimeType, 'image/png');
 
   const waCreated = (await (
     await router.handleFetch('./api/web-apps/create', {
@@ -143,12 +188,14 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
         target: { scheme: 'http', port: 8581, entryPath: '/', tlsInsecure: false },
         openMode: 'proxy_rewrite_base',
         pinned: true,
+        iconPngBase64: waProbe.probe.favicon?.dataBase64,
       }),
     })
   ).json()) as { ok: boolean; app: { key: string; pinned: boolean }; apps: unknown[] };
   assert.equal(waCreated.ok, true);
   assert.equal(waCreated.app.key, 'xmhubweb12003');
   assert.equal(waCreated.apps.length, 3);
+  assert.match(router.hubStore.getWebAppIconDataUrl('xmhubweb12003') ?? '', /^data:image\/png;base64,/);
 
   const waPinned = (await (
     await router.handleFetch('./api/web-apps/pin', {
@@ -281,8 +328,18 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   for (const pid of ['pcbackup', 'webdav', 'qbittorrent', 'motrix', '115sync', 'aliyundrivesync']) {
     const st = await router.handleFetch(`/demo/${pid}/api/status`);
     assert.equal(st.status, 200, `${pid} status failed`);
-    const body = (await st.json()) as { ok: boolean };
+    const body = (await st.json()) as {
+      ok: boolean;
+      companionRelease?: { version: string; downloadUrl: string };
+    };
     assert.equal(body.ok, true, `${pid} payload ok!==true`);
+    if (pid === 'pcbackup') {
+      assert.equal(body.companionRelease?.version, '0.2.0');
+      assert.equal(
+        body.companionRelease?.downloadUrl,
+        'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/xiaomi-pcbackup-companion-0.2.0-win-x64.zip',
+      );
+    }
   }
 
   // Pairing bundle & webdav remote
@@ -307,10 +364,12 @@ test('Hash routing, image data URL rewriting, inline contexts, and built dist in
       motrix: 'data:image/png;base64,MOTRIX',
       devicemanager: 'data:image/svg+xml;base64,DM',
     },
+    resolveWebAppIcon: (key) => (key === 'xmhubweb12099' ? 'data:image/png;base64,CUSTOMWA' : null),
   };
   assert.equal(resolveDemoImageDataUrl('./icon.png', testIcons), 'data:image/png;base64,HUB');
   assert.equal(resolveDemoImageDataUrl('./catalog/icons/nvr.png', testIcons), 'data:image/svg+xml;base64,NVR');
   assert.equal(resolveDemoImageDataUrl('./catalog/webapp-icons/xmhubweb12001.png?v=1', testIcons), 'data:image/png;base64,HUB');
+  assert.equal(resolveDemoImageDataUrl('./catalog/webapp-icons/xmhubweb12099.png?v=2', testIcons), 'data:image/png;base64,CUSTOMWA');
   assert.equal(resolveDemoImageDataUrl('/demo/motrix/icon.png', testIcons), 'data:image/png;base64,MOTRIX');
   assert.equal(resolveDemoImageDataUrl('/demo/devicemanager/icon.svg', testIcons), 'data:image/svg+xml;base64,DM');
 
@@ -344,5 +403,110 @@ test('Hash routing, image data URL rewriting, inline contexts, and built dist in
     const zipBuf = fs.readFileSync(zipPath);
     assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
     assert.ok(zipBuf.toString('utf8').includes('xiaomi-nas-plugin-hub-demo/index.html'));
+  }
+});
+
+test('Demo link and window.open interceptors handle unopenable links gracefully while allowing public links', async () => {
+  const router = new DemoBackendRouter();
+
+  // Default Portainer & Jellyfin proxy + LAN direct window.open interception
+  const apps = router.hubStore.getWebApps();
+  const proxyMatch = classifyDemoWindowOpen('web-apps/xmhubweb12001/app/', {
+    currentHref: 'https://zhao0349.github.io/xiaomi-nas-plugin-hub/',
+    webApps: apps,
+  });
+  assert.ok(proxyMatch);
+  assert.equal(proxyMatch.channel, 'proxy');
+  assert.equal(proxyMatch.key, 'xmhubweb12001');
+  assert.equal(proxyMatch.title, 'Portainer');
+
+  const fileProxyMatch = classifyDemoWindowOpen('./web-apps/xmhubweb12001/app/', {
+    currentHref: 'file:///D:/xiaomi-nas-plugin-hub-demo/index.html#/market',
+    webApps: apps,
+  });
+  assert.equal(fileProxyMatch?.channel, 'proxy');
+  assert.equal(fileProxyMatch?.key, 'xmhubweb12001');
+
+  const lanPortainerMatch = classifyDemoWindowOpen('https://zhao0349.github.io:9443/', {
+    currentHref: 'https://zhao0349.github.io/xiaomi-nas-plugin-hub/',
+    webApps: apps,
+  });
+  assert.ok(lanPortainerMatch);
+  assert.equal(lanPortainerMatch.channel, 'lan_direct');
+  assert.equal(lanPortainerMatch.key, 'xmhubweb12001');
+  assert.equal(lanPortainerMatch.simulatedRealUrl, 'https://192.168.31.10:9443/');
+
+  const lanJellyfinMatch = classifyDemoWindowOpen('http://zhao0349.github.io:8096/web/', {
+    currentHref: 'https://zhao0349.github.io/xiaomi-nas-plugin-hub/',
+    webApps: apps,
+  });
+  assert.ok(lanJellyfinMatch);
+  assert.equal(lanJellyfinMatch.channel, 'lan_direct');
+  assert.equal(lanJellyfinMatch.key, 'xmhubweb12002');
+  assert.equal(lanJellyfinMatch.title, 'Jellyfin');
+
+  // Newly created card should be matched dynamically
+  await router.handleFetch('./api/web-apps/create', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: 'Homebridge',
+      target: { scheme: 'http', port: 8581, entryPath: '/', tlsInsecure: false },
+      openMode: 'proxy_rewrite_base',
+      pinned: true,
+    }),
+  });
+  const updatedApps = router.hubStore.getWebApps();
+  const createdProxyMatch = classifyDemoWindowOpen('web-apps/xmhubweb12003/app/', {
+    currentHref: 'https://zhao0349.github.io/xiaomi-nas-plugin-hub/',
+    webApps: updatedApps,
+  });
+  assert.equal(createdProxyMatch?.key, 'xmhubweb12003');
+  assert.equal(createdProxyMatch?.title, 'Homebridge');
+
+  const createdLanMatch = classifyDemoWindowOpen('http://zhao0349.github.io:8581/', {
+    currentHref: 'https://zhao0349.github.io/xiaomi-nas-plugin-hub/',
+    webApps: updatedApps,
+  });
+  assert.equal(createdLanMatch?.channel, 'lan_direct');
+  assert.equal(createdLanMatch?.key, 'xmhubweb12003');
+
+  // Real public GitHub URL must NOT be intercepted as WebApp preview
+  assert.equal(
+    classifyDemoWindowOpen('https://github.com/zhao0349/xiaomi-nas-plugin-hub', {
+      currentHref: 'https://zhao0349.github.io/xiaomi-nas-plugin-hub/',
+      webApps: updatedApps,
+    }),
+    null,
+  );
+
+  // Anchor interception cases
+  const blockedHrefs = [
+    '/demo/nvr/media/export.mp4',
+    '/demo/nvr/assets/mibee-source-and-licenses.zip',
+    'xmhub-pcbackup://open',
+    'https://account.xiaomi.com/pass/serviceLogin?demo=acct-1',
+    'https://demo.local/oauth/device',
+    'https://192.168.31.10:5006/dav',
+  ];
+  for (const href of blockedHrefs) {
+    const res = classifyDemoAnchorInterception(href);
+    assert.equal(res.intercepted, true, `Expected anchor interception for ${href}`);
+    assert.ok(res.message && res.message.length > 0, `Expected notice message for ${href}`);
+  }
+
+  const allowedHrefs = [
+    'https://github.com/zhao0349',
+    'https://github.com/zhao0349/xiaomi-nas-plugin-hub',
+    'https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download/v1.1.0/xiaomi-pcbackup-companion-0.2.0-win-x64.zip',
+    'https://github.com/Mi-Bee-Studio/MiBeeNvr/archive/5a6ed9679648d7f9655ddfea55693def9175ebaf.tar.gz',
+    'data:application/x-x509-ca-cert;base64,AAA=',
+    'blob:https://zhao0349.github.io/123',
+    './xiaomi-nas-plugin-hub-demo-offline.zip',
+    '#/nvr',
+    '',
+  ];
+  for (const href of allowedHrefs) {
+    const res = classifyDemoAnchorInterception(href);
+    assert.equal(res.intercepted, false, `Expected real/local href to remain openable: ${href}`);
   }
 });
