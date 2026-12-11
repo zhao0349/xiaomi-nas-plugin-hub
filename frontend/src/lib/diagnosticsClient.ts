@@ -27,6 +27,8 @@ export interface DiagnosticsUnixSocket {
   present: boolean;
   mode: string | null;
   group: string | null;
+  /** 实际连接该 Socket 的代理身份；旧版快照缺省视为 www-data。 */
+  proxyUser?: 'www-data' | 'root';
   proxyAccessible: boolean;
 }
 
@@ -418,7 +420,7 @@ function collectSocketHealthIssue(
       category: 'Socket 权限',
       tone: 'warn',
       title: `${label} (${sock.path})`,
-      detail: `mode=${sock.mode ?? '?'} group=${sock.group ?? '?'}，www-data 代理可能无法访问`,
+      detail: `mode=${sock.mode ?? '?'} group=${sock.group ?? '?'}，${sock.proxyUser ?? 'www-data'} 代理可能无法访问`,
     });
   }
   if (!hz) {
@@ -435,6 +437,26 @@ function collectSocketHealthIssue(
       detail: parts.join(' · '),
     });
   }
+}
+
+function operationTimeMs(op: DiagnosticsOperationSummary): number | null {
+  const value = op.startedAtMs ?? op.updatedAtMs ?? op.finishedAtMs;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** 同类任务、同一目标在失败之后已有成功记录时，旧的失败不再作为当前告警。 */
+function isOperationSuperseded(op: DiagnosticsOperationSummary, operations: DiagnosticsOperationSummary[]): boolean {
+  const failedAt = operationTimeMs(op);
+  if (failedAt === null || !op.kind || !op.target) {
+    return false;
+  }
+  return operations.some((other) => {
+    if (other === op || other.operationStatus !== 'succeeded' || other.kind !== op.kind || other.target !== op.target) {
+      return false;
+    }
+    const succeededAt = operationTimeMs(other);
+    return succeededAt !== null && succeededAt > failedAt;
+  });
 }
 
 export function summarizeDiagnosticsReport(report: DiagnosticsReport): DiagnosticsSummaryView {
@@ -474,8 +496,9 @@ export function summarizeDiagnosticsReport(report: DiagnosticsReport): Diagnosti
   }
 
   if (Array.isArray(hub.recentOperations)) {
-    for (const op of hub.recentOperations) {
-      if (op.operationStatus === 'failed' || op.operationStatus === 'interrupted') {
+    const operations = hub.recentOperations;
+    for (const op of operations) {
+      if ((op.operationStatus === 'failed' || op.operationStatus === 'interrupted') && !isOperationSuperseded(op, operations)) {
         const tone = op.operationStatus === 'failed' ? 'danger' : 'warn';
         const parts = [op.operationStatus];
         if (op.errorCode) parts.push(op.errorCode);

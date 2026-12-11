@@ -509,13 +509,26 @@ def _resolve_host_path(resolved_root: Path, posix_path: str) -> Path:
     return resolved_root / posix_path.lstrip("/")
 
 
-def _inspect_unix_socket(resolved_root: Path, sock_posix: str) -> dict[str, Any]:
+def _inspect_unix_socket(
+    resolved_root: Path,
+    sock_posix: str,
+    *,
+    proxy_user: str = "www-data",
+) -> dict[str, Any]:
+    """Inspect a Unix socket against the identity of the proxy that actually connects to it.
+
+    ``proxy_user="www-data"`` covers sockets reached directly by Nginx workers. SDK
+    ``unix-http`` plugins listen on ``/run/xmhub-<id>/http.sock`` with mode 0600 by design
+    and are only reached through the root-run Hub gateway, so ``proxy_user="root"``
+    treats any present socket as reachable instead of applying the www-data rule.
+    """
     host_sock = _resolve_host_path(resolved_root, sock_posix)
     out: dict[str, Any] = {
         "path": sock_posix,
         "present": False,
         "mode": None,
         "group": None,
+        "proxyUser": proxy_user,
         "proxyAccessible": False,
     }
     if not _has_non_symlink_ancestors(host_sock.parent, resolved_root) or host_sock.is_symlink():
@@ -560,7 +573,7 @@ def _inspect_unix_socket(resolved_root: Path, sock_posix: str) -> dict[str, Any]
             "present": True,
             "mode": f"{sock_mode:04o}",
             "group": group_name,
-            "proxyAccessible": bool(parent_traversable and sock_rw),
+            "proxyAccessible": True if proxy_user == "root" else bool(parent_traversable and sock_rw),
         }
     )
     return out
@@ -1353,8 +1366,9 @@ def _probe_socket_healthz(
     eff_execute: bool,
     healthz_prober: Callable[[str, str, float], dict[str, Any]] | None,
     deadline_monotonic: float,
+    proxy_user: str = "www-data",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    sock_info = _inspect_unix_socket(resolved_root, sock_posix)
+    sock_info = _inspect_unix_socket(resolved_root, sock_posix, proxy_user=proxy_user)
     if healthz_prober is None and not eff_execute:
         return sock_info, {
             "status": "skipped_offline",
@@ -1773,6 +1787,7 @@ def collect_diagnostics(
                 eff_execute=eff_execute,
                 healthz_prober=healthz_prober,
                 deadline_monotonic=healthz_deadline,
+                proxy_user="www-data" if pid in native_entry.MANAGED_APP_BRIDGES else "root",
             )
 
         eff_cat_ver = (

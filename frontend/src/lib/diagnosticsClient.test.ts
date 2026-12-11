@@ -260,6 +260,38 @@ test('summarizeDiagnosticsReport reports healthy state and surfaces service, hea
   assert.ok(degraded.highlights.some((h) => h.category === '自动更新熔断' && h.detail.includes('需要更新 Hub')));
 });
 
+test('summarizeDiagnosticsReport hides a failed operation once the same target later succeeds', () => {
+  const op = (operationId: string, target: string, operationStatus: string, startedAtMs: number) => ({
+    operationId,
+    kind: 'plugin_install',
+    target,
+    operationStatus,
+    stage: operationStatus,
+    errorCode: operationStatus === 'failed' ? 'PLUGIN_DOWNLOAD_FAILED' : null,
+    error: null,
+    errorStatus: null,
+    startedAtMs,
+    updatedAtMs: startedAtMs + 10,
+    finishedAtMs: startedAtMs + 10,
+  });
+  const base = buildSampleReport();
+  const summary = summarizeDiagnosticsReport(
+    buildSampleReport({
+      hub: {
+        ...base.hub,
+        recentOperations: [
+          op('op-retry-ok', 'dockerctl', 'succeeded', 3000),
+          op('op-stale-ok', 'webdav', 'succeeded', 500),
+          op('op-webdav-fail', 'webdav', 'failed', 1500),
+          op('op-docker-fail', 'dockerctl', 'failed', 1000),
+        ],
+      },
+    }),
+  );
+  const failures = summary.highlights.filter((h) => h.category === '任务失败');
+  assert.deepEqual(failures.map((h) => h.title), ['plugin_install · webdav']);
+});
+
 test('DiagnosticsModal renders required DOM contract, summary card, window controls, and raw JSON preview', () => {
   const report = buildSampleReport();
   const snapshot = serializeDiagnosticsSnapshot(report, 'diag-sample.json');
