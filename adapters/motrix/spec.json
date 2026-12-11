@@ -1,7 +1,7 @@
 {
   "id": "motrix",
   "name": "Motrix 下载",
-  "version": "0.3.30-hub.8",
+  "version": "0.3.30-hub.9",
   "category": "download",
   "summary": "Motrix Server 下载管理器",
   "pluginId": 95,
@@ -30,7 +30,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/motrix.icon?v=0.3.30-hub.8",
+    "icon": "/icon/motrix.icon?v=0.3.30-hub.9",
     "progress": "100",
     "upgrade": false,
     "frontend": {

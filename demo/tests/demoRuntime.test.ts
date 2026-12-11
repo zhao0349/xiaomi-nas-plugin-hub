@@ -107,7 +107,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   };
   assert.equal(diagBody.diagnostics.schemaVersion, 2);
   assert.equal(diagBody.diagnostics.options.windowMinutes, 60);
-  assert.equal(diagBody.diagnostics.hub.version, '1.3.4');
+  assert.equal(diagBody.diagnostics.hub.version, '1.4.0');
   assert.equal(diagBody.diagnostics.hub.filesPresence.webAppsJson, true);
   assert.equal(diagBody.diagnostics.hub.webApps.count, 2);
   assert.ok(diagBody.diagnostics.hub.nativeProjectionKeys.includes('xmhubweb12001'));

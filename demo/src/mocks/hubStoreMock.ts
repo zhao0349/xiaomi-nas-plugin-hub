@@ -49,8 +49,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'devicemanager',
       name: '设备管家',
-      version: '1.0.0-hub.18',
-      installedVersion: '1.0.0-hub.18',
+      version: '1.0.0-hub.19',
+      installedVersion: '1.0.0-hub.19',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -78,8 +78,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'dockerctl',
       name: 'Docker 控制台',
-      version: '1.0.0-hub.10',
-      installedVersion: '1.0.0-hub.9',
+      version: '1.0.0-hub.11',
+      installedVersion: '1.0.0-hub.10',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -107,8 +107,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'nvr',
       name: '摄像头录像',
-      version: '0.1.1-rc.16',
-      installedVersion: '0.1.1-rc.16',
+      version: '0.1.1',
+      installedVersion: '0.1.1',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -136,8 +136,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'songloft',
       name: '小爱点歌台',
-      version: '0.1.8',
-      installedVersion: '0.1.8',
+      version: '0.1.9',
+      installedVersion: '0.1.9',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -165,8 +165,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'pcbackup',
       name: 'PC 备份',
-      version: '1.7.1-hub.10',
-      installedVersion: '1.7.1-hub.10',
+      version: '1.7.1-hub.11',
+      installedVersion: '1.7.1-hub.11',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -194,8 +194,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'webdav',
       name: 'WebDAV 文件桥',
-      version: '0.2.3',
-      installedVersion: '0.2.3',
+      version: '0.2.4',
+      installedVersion: '0.2.4',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -223,8 +223,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'motrix',
       name: 'Motrix 下载',
-      version: '0.3.30-hub.8',
-      installedVersion: '0.3.30-hub.8',
+      version: '0.3.30-hub.9',
+      installedVersion: '0.3.30-hub.9',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -252,7 +252,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'aliyundrivesync',
       name: '阿里云盘备份',
-      version: '0.1.8',
+      version: '0.1.9',
       installedVersion: null,
       dataVersion: 1,
       minDataVersion: 1,
@@ -281,8 +281,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: '115sync',
       name: '115 云备份',
-      version: '0.1.8',
-      installedVersion: '0.1.8',
+      version: '0.1.9',
+      installedVersion: '0.1.9',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -310,8 +310,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'qbittorrent',
       name: 'qB 下载',
-      version: '0.1.0-rc8',
-      installedVersion: '0.1.0-rc8',
+      version: '0.1.0',
+      installedVersion: '0.1.0',
       category: 'download',
       categoryLabel: '离线下载',
       status: 'external',
@@ -523,7 +523,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
-  private hubVersion = '1.3.4';
+  private hubVersion = '1.4.0';
   private autoUpdateConfig = {
     autoUpdateHub: false,
     autoUpdatePlugins: false,
@@ -580,7 +580,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4', system: true },
     ];
     this.cacheClearedByPlugin.clear();
-    this.hubVersion = '1.3.4';
+    this.hubVersion = '1.4.0';
     this.autoUpdateConfig = {
       autoUpdateHub: false,
       autoUpdatePlugins: false,
@@ -1095,16 +1095,16 @@ export class HubStoreMock implements DemoEndpointHandler {
       return jsonResponse({
         ok: true,
         currentVersion: this.hubVersion,
-        latestVersion: '1.3.5',
+        latestVersion: '1.4.1',
         status: 'available',
       });
     }
     if (p === '/api/hub-update/install' && req.method === 'POST') {
-      this.hubVersion = '1.3.5';
+      this.hubVersion = '1.4.1';
       return jsonResponse({
         ok: true,
         currentVersion: this.hubVersion,
-        latestVersion: '1.3.5',
+        latestVersion: '1.4.1',
         status: 'succeeded',
       });
     }
@@ -1206,7 +1206,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         token,
         id: 'aliyundrivesync',
         name: '阿里云盘备份 (手动包预览)',
-        version: '0.1.8',
+        version: '0.1.9',
       };
       return jsonResponse({
         ok: true,
@@ -1214,7 +1214,7 @@ export class HubStoreMock implements DemoEndpointHandler {
           token,
           id: 'aliyundrivesync',
           name: '阿里云盘备份',
-          version: '0.1.8',
+          version: '0.1.9',
           dataVersion: 1,
           minDataVersion: 1,
           compatibility: {
