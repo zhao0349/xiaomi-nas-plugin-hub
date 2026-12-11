@@ -34,6 +34,17 @@ const CATEGORIES: CatalogCategory[] = [
 ];
 
 const OFFICIAL_SIGNER = 'SHA256:9f2c8e1a44d7b0e2196f3a8d10c5e2b79f4a8d3c1e7b905a2d6c8e4b1a3f5d70';
+const FIRST_PARTY_BRIDGE_IDS = new Set([
+  'nvr',
+  'devicemanager',
+  'dockerctl',
+  'pcbackup',
+  'motrix',
+  'webdav',
+  'qbittorrent',
+  '115sync',
+  'aliyundrivesync',
+]);
 const DEMO_SAMPLE_FAVICON_PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGNQKvr2nxLMMGrAqAGjBgwXAwALu4kfBhqRzQAAAABJRU5ErkJggg==';
 
@@ -967,6 +978,7 @@ export class HubStoreMock implements DemoEndpointHandler {
               present: true,
               mode: '0660',
               group: 'www-data',
+              proxyUser: 'www-data',
               proxyAccessible: true,
             },
             healthz: {
@@ -994,43 +1006,48 @@ export class HubStoreMock implements DemoEndpointHandler {
             officialAppCount: this.officialApps.length,
             installedCount: installedPkgs.length,
             unhealthyCount: 0,
-            packages: this.packages.map((pkg) => ({
-              id: pkg.id,
-              name: pkg.name,
-              status: pkg.status === 'external' ? 'external' : pkg.managed && pkg.installedVersion ? 'installed' : 'not_installed',
-              managed: pkg.managed && Boolean(pkg.installedVersion),
-              catalogVersion: pkg.version,
-              installedVersion: pkg.installedVersion,
-              sourceId: pkg.sourceId ?? 'official',
-              sourceName: pkg.sourceName ?? '内置第一方源',
-              signatureStatus: pkg.managed && pkg.installedVersion ? pkg.signatureStatus ?? 'official' : null,
-              signerFingerprint: null,
-              installedAt: pkg.installedAt ? Math.floor(pkg.installedAt / 1000) : null,
-              nativeProjected: Boolean(pkg.nativeProjected),
-              nativeProjectionKey: pkg.nativeProjectionKey ?? null,
-              service: pkg.managed && pkg.installedVersion ? `xmhub-${pkg.id}.service` : null,
-              serviceStatus: pkg.managed && pkg.installedVersion ? mkSvc(`xmhub-${pkg.id}.service`) : null,
-              unixSocket: pkg.managed && pkg.installedVersion
-                ? {
-                    path: `/run/xmhub-${pkg.id}/http.sock`,
-                    present: true,
-                    mode: '0660',
-                    group: 'www-data',
-                    proxyAccessible: true,
-                  }
-                : null,
-              healthz: pkg.managed && pkg.installedVersion
-                ? {
-                    status: 'ok',
-                    reachable: true,
-                    httpStatus: 200,
-                    latencyMs: 3,
-                    deferUpdate: false,
-                    deferReason: null,
-                    error: null,
-                  }
-                : null,
-            })),
+            packages: this.packages.map((pkg) => {
+              const isBridge = FIRST_PARTY_BRIDGE_IDS.has(pkg.id);
+              const isManagedInstalled = pkg.managed && Boolean(pkg.installedVersion);
+              return {
+                id: pkg.id,
+                name: pkg.name,
+                status: pkg.status === 'external' ? 'external' : isManagedInstalled ? 'installed' : 'not_installed',
+                managed: isManagedInstalled,
+                catalogVersion: pkg.version,
+                installedVersion: pkg.installedVersion,
+                sourceId: pkg.sourceId ?? 'official',
+                sourceName: pkg.sourceName ?? '内置第一方源',
+                signatureStatus: isManagedInstalled ? pkg.signatureStatus ?? 'official' : null,
+                signerFingerprint: null,
+                installedAt: pkg.installedAt ? Math.floor(pkg.installedAt / 1000) : null,
+                nativeProjected: Boolean(pkg.nativeProjected),
+                nativeProjectionKey: pkg.nativeProjectionKey ?? null,
+                service: isManagedInstalled ? `xmhub-${pkg.id}.service` : null,
+                serviceStatus: isManagedInstalled ? mkSvc(`xmhub-${pkg.id}.service`) : null,
+                unixSocket: isManagedInstalled
+                  ? {
+                      path: `/run/xmhub-${pkg.id}/http.sock`,
+                      present: true,
+                      mode: isBridge ? '0660' : '0600',
+                      group: isBridge ? 'www-data' : 'root',
+                      proxyUser: isBridge ? 'www-data' : 'root',
+                      proxyAccessible: true,
+                    }
+                  : null,
+                healthz: isManagedInstalled
+                  ? {
+                      status: 'ok',
+                      reachable: true,
+                      httpStatus: 200,
+                      latencyMs: 3,
+                      deferUpdate: false,
+                      deferReason: null,
+                      error: null,
+                    }
+                  : null,
+              };
+            }),
           },
           logs: {
             enabled: includeLogs,

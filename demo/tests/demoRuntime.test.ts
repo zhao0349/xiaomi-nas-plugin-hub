@@ -14,6 +14,7 @@ import {
 } from '../src/runtime/installDemoRuntime.ts';
 import { resolveWorkbenchRuntimeContext } from '../../frontend/src/lib/workbenchClient.ts';
 import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/pluginWorkbenches.ts';
+import { summarizeDiagnosticsReport, type DiagnosticsReport } from '../../frontend/src/lib/diagnosticsClient.ts';
 
 const DEMO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -94,7 +95,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(diagRes.status, 200);
   const diagBody = (await diagRes.json()) as {
     ok: boolean;
-    diagnostics: {
+    diagnostics: DiagnosticsReport & {
       schemaVersion: number;
       options: { windowMinutes: number };
       hub: {
@@ -111,6 +112,20 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(diagBody.diagnostics.hub.filesPresence.webAppsJson, true);
   assert.equal(diagBody.diagnostics.hub.webApps.count, 2);
   assert.ok(diagBody.diagnostics.hub.nativeProjectionKeys.includes('xmhubweb12001'));
+  assert.equal(diagBody.diagnostics.hub.unixSocket?.proxyUser, 'www-data');
+  const diagPackages = diagBody.diagnostics.plugins?.packages ?? [];
+  const songloftDiag = diagPackages.find((p) => p.id === 'songloft');
+  assert.deepEqual(songloftDiag?.unixSocket, {
+    path: '/run/xmhub-songloft/http.sock',
+    present: true,
+    mode: '0600',
+    group: 'root',
+    proxyUser: 'root',
+    proxyAccessible: true,
+  });
+  const diagSummary = summarizeDiagnosticsReport(diagBody.diagnostics);
+  assert.equal(diagSummary.overallTone, 'ok');
+  assert.equal(diagSummary.issueCount, 0);
   const diagLogsRes = await router.handleFetch('./api/diagnostics?includeLogs=1&windowMinutes=180');
   assert.equal(diagLogsRes.status, 200);
   const diagLogsBody = (await diagLogsRes.json()) as {

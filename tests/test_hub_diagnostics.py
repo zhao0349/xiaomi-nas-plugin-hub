@@ -465,6 +465,10 @@ class HubDiagnosticsTest(unittest.TestCase):
             self.assertEqual(pkg_by_id["quicknote"]["nativeProjected"], True)
             self.assertEqual(pkg_by_id["quicknote"]["nativeProjectionKey"], "xmhubapp59013")
             self.assertEqual(pkg_by_id["quicknote"]["signatureStatus"], "unsigned")
+            self.assertEqual(pkg_by_id["nvr"]["unixSocket"]["proxyUser"], "www-data")
+            self.assertEqual(pkg_by_id["songloft"]["unixSocket"]["proxyUser"], "root")
+            self.assertEqual(pkg_by_id["quicknote"]["unixSocket"]["proxyUser"], "root")
+            self.assertEqual(report["hub"]["unixSocket"]["proxyUser"], "www-data")
             self.assertEqual(
                 report["hub"]["nativeProjectionKeys"],
                 ["xmhubapp11006", "xmhubapp59013", "xmhubnvr"],
@@ -558,6 +562,19 @@ class HubDiagnosticsTest(unittest.TestCase):
                     self.assertTrue(hz["deferUpdate"])
                     self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", hz["deferReason"])
                     self.assertNotIn("private-clip.mp4", hz["deferReason"])
+
+                    # SDK unix-http sockets are 0600 by design and only reached by the root gateway.
+                    os.chmod(sock_dir, 0o700)
+                    os.chmod(sock_file, 0o600)
+                    www_meta = diag_mod._inspect_unix_socket(sock_root, "/run/xiaomi-nvr/http.sock")
+                    self.assertEqual(www_meta["proxyUser"], "www-data")
+                    self.assertFalse(www_meta["proxyAccessible"])
+                    root_meta = diag_mod._inspect_unix_socket(
+                        sock_root, "/run/xiaomi-nvr/http.sock", proxy_user="root"
+                    )
+                    self.assertEqual(root_meta["proxyUser"], "root")
+                    self.assertEqual(root_meta["mode"], "0600")
+                    self.assertTrue(root_meta["proxyAccessible"])
                 finally:
                     srv.shutdown()
                     srv.server_close()
