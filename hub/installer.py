@@ -91,6 +91,17 @@ def _is_official_app_installed(record: dict[str, Any]) -> bool:
     if raw_status in UNINSTALLED_OFFICIAL_STATUSES:
         return False
     return True
+
+
+def _is_official_system_app(record: dict[str, Any], info: dict[str, Any]) -> bool:
+    raw = info["system"] if "system" in info else record.get("system")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw == 1
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"true", "1", "yes", "on"}
+    return False
 HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
 HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
 HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
@@ -3699,6 +3710,7 @@ class HubInstaller:
                     "installed": True,
                     "version": ver_str,
                     "pluginId": info.get("id"),
+                    "system": _is_official_system_app(record, info),
                 }
             )
 

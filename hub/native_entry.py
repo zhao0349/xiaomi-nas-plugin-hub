@@ -14,6 +14,7 @@ import socket
 import ssl
 import stat
 import sys
+from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Mapping
@@ -722,6 +723,44 @@ def _read_lan_tls_cert_sha256(
         return None
 
 
+class _IconLinkFinder(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.found = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.found or tag != 'link':
+            return
+        for name, value in attrs:
+            if name == 'rel' and value and 'icon' in value.lower().split():
+                self.found = True
+                return
+
+
+def _has_favicon_link(html_bytes: bytes) -> bool:
+    if b'icon' not in html_bytes.lower():
+        return False
+    parser = _IconLinkFinder()
+    parser.feed(html_bytes.decode('latin-1'))
+    parser.close()
+    return parser.found
+
+
+def _find_head_close_offset(body: bytes) -> int | None:
+    lower = body.lower()
+    start = 0
+    while True:
+        idx = lower.find(b'</head', start)
+        if idx < 0:
+            return None
+        pos = idx + 6
+        while pos < len(lower) and lower[pos] in b' \t\r\n\f':
+            pos += 1
+        if pos < len(lower) and lower[pos] == ord('>'):
+            return idx
+        start = idx + 6
+
+
 def page_request(
     env: Mapping[str, str],
     stream: BinaryIO,
@@ -1052,6 +1091,12 @@ def page_request(
         ):
             body = body.replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
             body = body.replace(b'__PLUGIN_MARKET_PATH__', (market_prefix + '/').encode())
+            if app_id is not None and not is_web_app and PLUGIN_ID_RE.fullmatch(app_id):
+                head_close = _find_head_close_offset(body)
+                if head_close is not None and not _has_favicon_link(body):
+                    icon_href = f'{market_prefix}/catalog/installed-icons/{app_id}.png'
+                    icon_tag = f'<link rel="icon" type="image/png" href="{icon_href}" />\n'.encode('utf-8')
+                    body = body[:head_close] + icon_tag + body[head_close:]
         return response.status, response_headers, body
     finally:
         connection.close()

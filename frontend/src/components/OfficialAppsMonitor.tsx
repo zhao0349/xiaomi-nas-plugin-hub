@@ -11,7 +11,10 @@ export interface OfficialAppsMonitorProps {
 }
 
 export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }) => {
-  const { normalApps, abnormalApps } = useMemo(() => partitionOfficialApps(apps), [apps]);
+  const { normalApps, officialNormalApps, otherNormalApps, abnormalApps } = useMemo(
+    () => partitionOfficialApps(apps),
+    [apps],
+  );
   const [popoverOpen, setPopoverOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -72,21 +75,43 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
     return null;
   }
 
+  const renderNormalAppItem = (app: OfficialAppItem) => (
+    <li
+      key={app.id}
+      className="hg-official-popover-item"
+      data-testid={`official-app-normal-item-${app.id}`}
+    >
+      <span className="hg-official-popover-name">
+        <span className="hg-official-dot is-ok" aria-hidden="true" />
+        <span>{app.name}</span>
+        {app.version ? (
+          <span className="hg-official-popover-ver hg-tabular-nums">v{app.version}</span>
+        ) : null}
+      </span>
+      <span className="hg-official-popover-state">运行中</span>
+    </li>
+  );
+
   return (
     <section
       className={hasAbnormal ? 'hg-coexistence-bar is-alert' : 'hg-coexistence-bar'}
-      aria-label="官方应用运行状态监测"
+      aria-label="其他应用运行状态监测"
       aria-live="polite"
       data-testid="official-apps-monitor"
     >
       <div className="hg-coexistence-left">
-        <span
-          className={`hg-coexistence-icon${hasAbnormal ? ' is-alert' : ''}`}
-          aria-hidden="true"
-        >
-          <HyperGlassIcon name={hasAbnormal ? 'alert-triangle' : 'shield-check'} size={16} />
+        <span className="hg-coexistence-title-group">
+          <span
+            className={`hg-coexistence-icon${hasAbnormal ? ' is-alert' : ''}`}
+            aria-hidden="true"
+          >
+            <HyperGlassIcon name={hasAbnormal ? 'alert-triangle' : 'shield-check'} size={16} />
+          </span>
+          <span className="hg-coexistence-label">其他应用监测</span>
         </span>
-        <span className="hg-coexistence-label">官方应用监测</span>
+        <span className="hg-coexistence-note">
+          包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。
+        </span>
       </div>
 
       <div id="officialAppList" className="hg-official-pills">
@@ -95,7 +120,7 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
             key={app.id}
             className="hg-official-abnormal-pill"
             data-testid={`official-app-abnormal-${app.id}`}
-            title={`${app.name}${app.version ? ` v${app.version}` : ''} · ${formatOfficialAppStatus(app.status)}（请在小米官方应用市场排查或启动）`}
+            title={`${app.name}${app.version ? ` v${app.version}` : ''} · ${formatOfficialAppStatus(app.status)}（请在小米官方应用市场或原安装渠道排查或启动）`}
           >
             <span className="hg-official-dot is-danger" aria-hidden="true" />
             <span className="hg-official-abnormal-label">异常：{app.name}</span>
@@ -116,7 +141,7 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
                 className="hg-official-count-btn hg-tabular-nums"
                 aria-expanded={popoverOpen}
                 aria-controls="officialAppsNormalPopover"
-                aria-label={`查看 ${normalApps.length} 个正常运行中的官方应用`}
+                aria-label={`查看 ${normalApps.length} 个正常运行中的应用`}
                 data-testid="official-apps-normal-trigger"
                 onClick={() => setPopoverOpen((prev) => !prev)}
               >
@@ -134,34 +159,43 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
                   right: 0, left: 'auto', width: 320, minWidth: 0, maxWidth: '100%', boxSizing: 'border-box',
                 }}
                 role="region"
-                aria-label="正常运行中的官方应用列表"
+                aria-label="正常运行中的应用列表"
                 data-testid="official-apps-normal-popover"
               >
-                <div className="hg-official-popover-head">
-                  <span>正常运行中的官方应用（{normalApps.length}）</span>
-                </div>
-                <ul className="hg-official-popover-list">
-                  {normalApps.map((app) => (
-                    <li
-                      key={app.id}
-                      className="hg-official-popover-item"
-                      data-testid={`official-app-normal-item-${app.id}`}
+                {officialNormalApps.length > 0 ? (
+                  <>
+                    <div
+                      className="hg-official-popover-head"
+                      data-testid="official-apps-group-official"
                     >
-                      <span className="hg-official-popover-name">
-                        <span className="hg-official-dot is-ok" aria-hidden="true" />
-                        <span>{app.name}</span>
-                        {app.version ? (
-                          <span className="hg-official-popover-ver hg-tabular-nums">
-                            v{app.version}
-                          </span>
-                        ) : null}
-                      </span>
-                      <span className="hg-official-popover-state">运行中</span>
-                    </li>
-                  ))}
-                </ul>
+                      <span>正常运行中的官方应用（{officialNormalApps.length}）</span>
+                    </div>
+                    <ul className="hg-official-popover-list">
+                      {officialNormalApps.map(renderNormalAppItem)}
+                    </ul>
+                  </>
+                ) : null}
+
+                {otherNormalApps.length > 0 ? (
+                  <>
+                    <div
+                      className={
+                        officialNormalApps.length > 0
+                          ? 'hg-official-popover-head hg-official-popover-subhead'
+                          : 'hg-official-popover-head'
+                      }
+                      data-testid="official-apps-group-other"
+                    >
+                      <span>正常运行中的其他应用（{otherNormalApps.length}）</span>
+                    </div>
+                    <ul className="hg-official-popover-list">
+                      {otherNormalApps.map(renderNormalAppItem)}
+                    </ul>
+                  </>
+                ) : null}
+
                 <div className="hg-official-popover-foot">
-                  只读监测 · 安装、启停与更新请前往小米官方应用市场
+                  只读监测 · 安装、启停与更新请前往小米官方应用市场或原安装渠道
                 </div>
               </div>
             ) : null}

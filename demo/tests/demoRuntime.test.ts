@@ -33,7 +33,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
         nativeProjectionKey?: string | null;
         residualData?: { present: boolean } | null;
       }>;
-      officialApps: Array<{ id: string; status: string; healthy?: boolean }>;
+      officialApps: Array<{ id: string; status: string; healthy?: boolean; system?: boolean }>;
     };
   };
   assert.equal(catData.ok, true);
@@ -47,6 +47,8 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(byId.get('115sync')?.status, 'entry_missing');
   assert.equal(byId.get('qbittorrent')?.status, 'external');
   assert.ok(catData.catalog.officialApps.some((a) => a.healthy === false));
+  assert.ok(catData.catalog.officialApps.some((a) => a.healthy === true && a.system === true));
+  assert.ok(catData.catalog.officialApps.some((a) => a.healthy === true && a.system === false));
 
   // Install, uninstall preserving residualData, and clean-data
   const installRes = await router.handleFetch('./api/install', {

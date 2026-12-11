@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PluginCard } from '../components/PluginCard.tsx';
+import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
 import {
   buildPluginMetadataRows,
   buildPluginMutationPayload,
@@ -307,18 +308,28 @@ test('buildPluginMutationPayload and formatUninstallSuccessToast reflect cleanMo
   assert.notEqual(formatInstalledTime(1700000000), '未记录');
 });
 
-test('partitionOfficialApps hides uninstalled optional apps and separates healthy vs abnormal apps', () => {
-  const res = partitionOfficialApps([
-    { id: 'xunlei', name: '迅雷下载', status: 'running', healthy: true, installed: true, version: '3.18.2' },
-    { id: 'baidunetdisk', name: '百度网盘', status: 'stopped', healthy: false, installed: true, version: '2.4.0' },
+test('partitionOfficialApps hides uninstalled optional apps, splits system vs other normal apps, and renders Other Apps Monitor', () => {
+  const sampleApps = [
+    { id: 'xunlei', name: '迅雷下载', status: 'running', healthy: true, installed: true, version: '3.18.2', system: false },
+    { id: 'mi_photos', name: '小米相册', status: 'running', healthy: true, installed: true, version: '3.2.1', system: true },
+    { id: 'baidunetdisk', name: '百度网盘', status: 'stopped', healthy: false, installed: true, version: '2.4.0', system: false },
     { id: 'opt1', name: '未装应用A', status: 'not_installed', installed: true },
     { id: 'opt2', name: '未装应用B', status: 'running', installed: false },
     { id: 'legacy_ok', name: '内置工具', status: 'running' },
     { id: 'missing_stat', name: '缺失状态', status: '' },
-  ]);
+  ];
+  const res = partitionOfficialApps(sampleApps);
 
   assert.deepEqual(
     res.normalApps.map((a) => a.id),
+    ['xunlei', 'mi_photos', 'legacy_ok'],
+  );
+  assert.deepEqual(
+    res.officialNormalApps.map((a) => a.id),
+    ['mi_photos'],
+  );
+  assert.deepEqual(
+    res.otherNormalApps.map((a) => a.id),
     ['xunlei', 'legacy_ok'],
   );
   assert.deepEqual(
@@ -330,6 +341,12 @@ test('partitionOfficialApps hides uninstalled optional apps and separates health
   assert.equal(formatOfficialAppStatus('disabled'), '已停用');
   assert.equal(formatOfficialAppStatus('error'), '运行异常');
   assert.equal(formatOfficialAppStatus(''), '状态未知');
+
+  const markup = renderToStaticMarkup(React.createElement(OfficialAppsMonitor, { apps: sampleApps }));
+  assert.ok(markup.includes('其他应用监测'));
+  assert.ok(markup.includes('包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。'));
+  assert.ok(markup.includes('异常：百度网盘'));
+  assert.ok(markup.includes('+3'));
 });
 
 function renderCard(pkg: CatalogPackage) {
