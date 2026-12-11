@@ -231,7 +231,13 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
         file = (ui / (route or "index.html")).resolve()
         if not file.is_relative_to(ui) or not file.is_file():
             return response(start, "404 Not Found", b"Not found")
-        mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        suffix = file.suffix.lower()
+        if suffix == ".svg":
+            mime_type = "image/svg+xml"
+        elif suffix == ".png":
+            mime_type = "image/png"
+        else:
+            mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
         start("200 OK", [("Content-Type", mime_type), ("Content-Length", str(file.stat().st_size)),
                          ("X-Content-Type-Options", "nosniff")])
         return [] if method == "HEAD" else FileWrapper(file.open("rb"))

@@ -99,8 +99,8 @@ def build_walkthrough_fixture(root: Path) -> HubInstaller:
     state_dir = nas_root / "data/plugin/plugin-hub/state"
     state_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(nas_root / "data/plugin/u10001.list", {
-        "xunlei": {"status": "running", "install": True, "enable": True, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
-        "baidunetdisk": {"status": "running", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
+        "xunlei": {"status": "running", "install": True, "enable": True, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2", "system": True}},
+        "baidunetdisk": {"status": "running", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0", "system": False}},
         "uninstalled_official": {"status": "not_installed", "install": False, "info": {"id": 1003, "name": "未装官方插件", "version": "1.0.0"}},
         "devicemanager": {"status": "running", "info": {"id": 11001, "name": "设备管家", "version": "1.0.0-hub.1"}},
         "dockerctl": {"status": "running", "info": {"id": 11003, "name": "Docker 容器管理", "version": "1.0.0-hub.1"}},
@@ -807,7 +807,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             # Verify official app monitor normal state (+2 flat pill, alert non-gradient uniform fill, and 3-bar 36x36 Hub menu icon)
             official_normal_ok = bool(cdp.eval_js("(()=>{const btn=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');if(!btn||(btn.textContent||'').trim()!=='+2')return false;const s=getComputedStyle(btn);if(s.backgroundImage!=='none'||s.boxShadow!=='none'||s.borderTopWidth!=='0px')return false;if((document.body.innerText||'').includes('未装官方插件'))return false;btn.click();return true;})()"))
             time.sleep(0.12)
-            official_popover_ok = bool(official_normal_ok and cdp.eval_js("(()=>{const pop=document.querySelector('[data-testid=\"official-apps-normal-popover\"]');if(!pop)return false;const txt=pop.textContent||'';return txt.includes('迅雷下载') && txt.includes('百度网盘');})()"))
+            official_popover_ok = bool(official_normal_ok and cdp.eval_js("(()=>{const pop=document.querySelector('[data-testid=\"official-apps-normal-popover\"]');if(!pop)return false;const txt=pop.textContent||'';return txt.includes('正常运行中的官方应用（1）') && txt.includes('正常运行中的其他应用（1）') && txt.includes('迅雷下载') && txt.includes('百度网盘');})()"))
             esc()
             official_popover_closed = bool(official_popover_ok and cdp.eval_js("!document.querySelector('[data-testid=\"official-apps-normal-popover\"]')"))
             hub_menu_btn_geometry_ok = bool(cdp.eval_js("(()=>{const btn=document.getElementById('hubMoreMenuBtn');const svg=btn?.querySelector('svg');if(!btn||!svg)return false;const br=btn.getBoundingClientRect(),sr=svg.getBoundingClientRect();return br.width>=34 && br.height>=34 && sr.width>=16 && sr.height>=16 && svg.querySelectorAll('line').length===3;})()"))

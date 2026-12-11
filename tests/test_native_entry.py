@@ -1163,6 +1163,83 @@ class NativeEntryTest(unittest.TestCase):
             self.assertTrue(hotplug_path.is_file())
             self.assertNotIn(b"\r\n", hotplug_path.read_bytes())
 
+    def test_page_request_injects_favicon_fallback_and_sdk_serves_svg_mime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner, pid, token = "u10001", "ext-note", "a" * 32
+            state_dir = root / "data/plugin/plugin-hub/state"
+            state_dir.mkdir(parents=True)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "icon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+            (ui_dir / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            manifest = {"id": pid, "pluginId": 20489, "entry": {"type": "unix-http"}}
+            (state_dir / f"{pid}.json").write_text(
+                json.dumps({"managed": True, "userId": owner, "manifest": manifest}),
+                encoding="utf-8",
+            )
+            plugin_root = root / "data/plugin" / pid
+            plugin_root.mkdir(parents=True)
+            (plugin_root / "gateway-proxy-token").write_text(token, encoding="utf-8")
+            access = {"user_id": owner, "allowed_users": [owner]}
+
+            with patch("hub.native_entry.UnixConnection") as conn:
+                resp = conn.return_value.getresponse.return_value
+                resp.status = 200
+                resp.getheaders.return_value = [("Content-Type", "text/html; charset=utf-8")]
+                resp.read.return_value = b"<!doctype html><html><head><title>Ext</title></head><body>ok</body></html>"
+
+                st_native, _, body_native = page_request(
+                    {"USER": owner, "REQUEST_URI": f"/plugin/10001/pluginhub/apps/{pid}/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir=state_dir, nas_root=root, proxy_token="b" * 32,
+                )
+                self.assertEqual(st_native, 200)
+                self.assertIn(
+                    f'<link rel="icon" type="image/png" href="/plugin/10001/pluginhub/catalog/installed-icons/{pid}.png" />'.encode("utf-8"),
+                    body_native,
+                )
+
+                st_lan, _, body_lan = page_request(
+                    {"USER": owner, "REQUEST_URI": f"/plugin/10001/pluginhub/apps/{pid}/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir=state_dir, nas_root=root, proxy_token="b" * 32, lan_market_prefix="",
+                )
+                self.assertEqual(st_lan, 200)
+                self.assertIn(
+                    f'<link rel="icon" type="image/png" href="/catalog/installed-icons/{pid}.png" />'.encode("utf-8"),
+                    body_lan,
+                )
+
+                resp.read.return_value = b'<!doctype html><html><head><link rel="icon" type="image/svg+xml" href="./icon.svg" /></head><body>ok</body></html>'
+                st_keep, _, body_keep = page_request(
+                    {"USER": owner, "REQUEST_URI": f"/plugin/10001/pluginhub/apps/{pid}/index.html", "REQUEST_METHOD": "GET"},
+                    io.BytesIO(), access, state_dir=state_dir, nas_root=root, proxy_token="b" * 32, lan_market_prefix="",
+                )
+                self.assertEqual(st_keep, 200)
+                self.assertEqual(body_keep.count(b'rel="icon"'), 1)
+                self.assertNotIn(b"/catalog/installed-icons/", body_keep)
+
+            wsgi_app = plugin_application(pid, owner, token, ui_dir, None)
+            captured_headers: list[tuple[str, str]] = []
+            def start_resp(_status: str, hdrs: list[tuple[str, str]], _exc: object = None) -> None:
+                captured_headers[:] = hdrs
+
+            svg_env = {
+                "PATH_INFO": f"/plugin/{owner}/{pid}/icon.svg",
+                "REQUEST_METHOD": "GET",
+                "HTTP_X_XIAOMI_AUTHENTICATED_USER": owner,
+                "HTTP_X_XIAOMI_PROXY_TOKEN": token,
+            }
+            svg_wrap = wsgi_app(svg_env, start_resp)
+            list(svg_wrap)
+            svg_wrap.close()
+            self.assertEqual(dict(captured_headers)["Content-Type"], "image/svg+xml")
+
+            png_env = {**svg_env, "PATH_INFO": f"/plugin/{owner}/{pid}/icon.png"}
+            png_wrap = wsgi_app(png_env, start_resp)
+            list(png_wrap)
+            png_wrap.close()
+            self.assertEqual(dict(captured_headers)["Content-Type"], "image/png")
+
 
 if __name__ == "__main__":
     unittest.main()

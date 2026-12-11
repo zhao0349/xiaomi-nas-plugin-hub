@@ -573,10 +573,11 @@ export class HubStoreMock implements DemoEndpointHandler {
     const nowMs = Date.now();
     this.packages = buildInitialPackages(nowMs);
     this.officialApps = [
-      { id: 'mi-photos', name: '小米相册', status: 'running', healthy: true, installed: true, version: '3.2.1' },
-      { id: 'mi-samba', name: '文件共享 (SMB)', status: 'running', healthy: true, installed: true, version: '2.8.0' },
-      { id: 'mi-docker', name: '官方容器', status: 'running', healthy: true, installed: true, version: '24.0.9' },
-      { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4' },
+      { id: 'mi-photos', name: '小米相册', status: 'running', healthy: true, installed: true, version: '3.2.1', system: true },
+      { id: 'mi-samba', name: '文件共享 (SMB)', status: 'running', healthy: true, installed: true, version: '2.8.0', system: true },
+      { id: 'mi-docker', name: '官方容器', status: 'running', healthy: true, installed: true, version: '24.0.9', system: true },
+      { id: 'xunlei', name: '迅雷下载', status: 'running', healthy: true, installed: true, version: '3.18.2', system: false },
+      { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4', system: true },
     ];
     this.cacheClearedByPlugin.clear();
     this.hubVersion = '1.3.4';

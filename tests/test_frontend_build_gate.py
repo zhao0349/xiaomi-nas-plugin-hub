@@ -214,12 +214,24 @@ class FrontendBuildGateTest(unittest.TestCase):
                 f"Hub Store production bundle leaked demo/preview marker {marker!r}",
             )
 
+        hub_index_html = (REPO_ROOT / "hub" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(hub_index_html, r'<link\b[^>]*\brel="icon"[^>]*\bhref="\./icon\.png\?v=[a-f0-9]+"')
+        webapp_shell_html = (REPO_ROOT / "hub" / "web" / "webapp-shell.html").read_text(encoding="utf-8")
+        self.assertRegex(webapp_shell_html, r'<link\b[^>]*\brel="icon"[^>]*\bhref="\./icon\.png"')
+        dm_index_html = (REPO_ROOT / "adapters" / "devicemanager" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(dm_index_html, r'<link\b[^>]*\brel="icon"[^>]*\bhref="\./icon\.svg\?v=[a-f0-9]+"')
+
         for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
             with self.subTest(plugin=pid):
                 ui_dir = REPO_ROOT / "adapters" / pid / "ui"
                 html = (ui_dir / "index.html").read_text(encoding="utf-8")
                 self.assertIn('name="plugin-base-path" content="__COMMUNITY_BASE_PATH__"', html)
                 self.assertIn('name="plugin-market-path" content="__PLUGIN_MARKET_PATH__"', html)
+                expected_icon_file = "icon.png" if pid == "motrix" else "icon.svg"
+                self.assertRegex(
+                    html,
+                    rf'<link\b[^>]*\brel="icon"[^>]*\bhref="\./{re.escape(expected_icon_file)}\?v=[a-f0-9]+"',
+                )
                 spec = json.loads((ui_dir.parent / "spec.json").read_text(encoding="utf-8"))
                 if spec.get("entry") == {"type": "unix-http"}:
                     self.assertNotIn("__SESSION_TOKEN__", html)

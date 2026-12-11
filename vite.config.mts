@@ -153,7 +153,7 @@ export default defineConfig({
           stripTrailingWhitespace(bundlePath);
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
-          const versionedAssets = [`assets/${pluginId}.js`];
+          const versionedAssets = [`assets/${pluginId}.js`, pluginId === "motrix" ? "icon.png" : "icon.svg"];
           if (["nvr", "devicemanager", "songloft", "dockerctl"].includes(pluginId)) versionedAssets.push("styles.css");
           versionDirectAssets(uiOutDir, versionedAssets);
         }
@@ -164,7 +164,7 @@ export default defineConfig({
           fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
         }
         stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
-        versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js", "styles.css"]);
+        versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
         if (fs.existsSync(path.join(hubOutDir, "webapp-shell.html"))) {
           versionDirectAssets(
             hubOutDir,

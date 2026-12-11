@@ -645,12 +645,25 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-coexistence-left {
+  flex: 1 1 260px;
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.hg-coexistence-title-group {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  flex-shrink: 0;
   white-space: nowrap;
+  vertical-align: middle;
+  margin-right: 10px;
+}
+
+.hg-coexistence-note {
+  font-size: 1em;
+  font-weight: 400;
+  color: var(--text-secondary);
+  vertical-align: middle;
 }
 
 .hg-coexistence-icon {
@@ -677,9 +690,13 @@ input[type="number"]::-webkit-outer-spin-button {
 .hg-official-pills {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+  margin-left: auto;
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .hg-official-normal-anchor {
@@ -814,6 +831,12 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--text-secondary);
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border-hairline);
+}
+
+.hg-official-popover-subhead {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
 }
 
 .hg-official-popover-list {

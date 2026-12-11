@@ -87,6 +87,34 @@ export const DemoApp: React.FC<DemoAppProps> = ({
   }, [externalNotice?.id, externalNotice?.message, showToast]);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    let title = '小米 NAS 社区插件中心 · 交互演示';
+    let href = HUB_ICON_DATA_URL;
+    let type = 'image/png';
+    if (route === 'devicemanager') {
+      title = '设备管家 · 交互演示';
+      href = PLUGIN_ICON_DATA_URLS.devicemanager ?? HUB_ICON_DATA_URL;
+      type = 'image/svg+xml';
+    } else if (route !== 'market') {
+      const meta = WORKBENCH_METAS[route];
+      title = `${meta.label} · 交互演示`;
+      href = PLUGIN_ICON_DATA_URLS[meta.pluginId] ?? HUB_ICON_DATA_URL;
+      type = meta.pluginId === 'motrix' ? 'image/png' : 'image/svg+xml';
+    }
+    document.title = title;
+    let iconLink = document.querySelector('link[rel~="icon"]') as HTMLLinkElement | null;
+    if (!iconLink && document.head) {
+      iconLink = document.createElement('link');
+      iconLink.rel = 'icon';
+      document.head.appendChild(iconLink);
+    }
+    if (iconLink) {
+      iconLink.type = type;
+      iconLink.href = href;
+    }
+  }, [route]);
+
+  useEffect(() => {
     if (!webAppPreview || !onCloseWebAppPreview || typeof window === 'undefined') {
       return undefined;
     }

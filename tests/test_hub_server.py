@@ -1252,6 +1252,12 @@ class HubServerLoggingTest(unittest.TestCase):
                     st_500, body_500, _ = json_request(opener, f"{base}/api/catalog?token=UrlQueryLeak77")
                 self.assertEqual(st_500, 500)
                 self.assertEqual(body_500.get("errorCode"), "INTERNAL_ERROR")
+
+                # 3. Root /favicon.ico returns Hub PNG icon cleanly (no 404 in browser log)
+                with opener(urllib.request.Request(f"{base}/favicon.ico"), timeout=5) as fav_resp:
+                    self.assertEqual(fav_resp.status, 200)
+                    self.assertEqual(fav_resp.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(fav_resp.read(), (REPO_ROOT / "hub/web/icon.png").read_bytes())
             finally:
                 srv.shutdown()
                 srv.server_close()

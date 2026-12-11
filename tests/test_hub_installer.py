@@ -1469,8 +1469,8 @@ class HubInstallerTest(unittest.TestCase):
             reg_path.write_text(
                 json.dumps(
                     {
-                        "xunlei": {"status": "running", "install": True, "enable": False, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2"}},
-                        "baidupan": {"status": "stopped", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0"}},
+                        "xunlei": {"status": "running", "install": True, "enable": False, "info": {"id": 1001, "name": "迅雷下载", "version": "3.18.2", "system": True}},
+                        "baidupan": {"status": "stopped", "install": True, "enable": True, "info": {"id": 1002, "name": "百度网盘", "version": "2.4.0", "system": False}},
                         "photo_sync": {"status": "", "install": True, "info": {"id": 1003, "name": "相册助手"}},
                         "disabled_tool": {"status": "disabled", "install": True, "enable": False, "info": {"id": 1004, "name": "已停用组件"}},
                         "opt_false": {"status": "running", "install": False, "info": {"id": 1005, "name": "未装布尔"}},
@@ -1486,10 +1486,10 @@ class HubInstallerTest(unittest.TestCase):
             inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
             official = {item["id"]: item for item in inst.catalog_status()["officialApps"]}
             self.assertEqual(set(official.keys()), {"xunlei", "baidupan", "photo_sync", "disabled_tool"})
-            self.assertEqual((official["xunlei"]["healthy"], official["xunlei"]["status"], official["xunlei"]["version"]), (True, "running", "3.18.2"))
-            self.assertEqual((official["baidupan"]["healthy"], official["baidupan"]["status"]), (False, "stopped"))
-            self.assertEqual((official["photo_sync"]["healthy"], official["photo_sync"]["status"]), (False, "unknown"))
-            self.assertEqual((official["disabled_tool"]["healthy"], official["disabled_tool"]["status"]), (False, "disabled"))
+            self.assertEqual((official["xunlei"]["healthy"], official["xunlei"]["status"], official["xunlei"]["version"], official["xunlei"]["system"]), (True, "running", "3.18.2", True))
+            self.assertEqual((official["baidupan"]["healthy"], official["baidupan"]["status"], official["baidupan"]["system"]), (False, "stopped", False))
+            self.assertEqual((official["photo_sync"]["healthy"], official["photo_sync"]["status"], official["photo_sync"]["system"]), (False, "unknown", False))
+            self.assertEqual((official["disabled_tool"]["healthy"], official["disabled_tool"]["status"], official["disabled_tool"]["system"]), (False, "disabled", False))
 
 
 class HubExternalAndEntryMissingTest(unittest.TestCase):
@@ -1518,9 +1518,23 @@ class HubExternalAndEntryMissingTest(unittest.TestCase):
                 "info": {"plugin": "webdav", "name": "External Bridge App", "id": 12011, "version": "0.0.9"},
                 "frontend": {"url": "/plugin/{uid}/webdav/custom/"},
             }
-            reg_path.write_text(json.dumps({"webdav": original_entry}, ensure_ascii=False), encoding="utf-8")
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "webdav": original_entry,
+                        "mi_system_tool": {"status": "running", "install": True, "info": {"id": 1001, "name": "内置服务", "system": True}},
+                        "third_party_tool": {"status": "running", "install": True, "info": {"id": 1002, "name": "第三方工具", "system": False}},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
 
-            native_pkg = next(p for p in inst.catalog_status()["packages"] if p["id"] == "webdav")
+            catalog_res = inst.catalog_status()
+            official_map = {item["id"]: item for item in catalog_res["officialApps"]}
+            self.assertEqual(official_map["mi_system_tool"]["system"], True)
+            self.assertEqual(official_map["third_party_tool"]["system"], False)
+            native_pkg = next(p for p in catalog_res["packages"] if p["id"] == "webdav")
             self.assertEqual(native_pkg["status"], "external")
             self.assertFalse(native_pkg["managed"])
             self.assertEqual(native_pkg["entryUrl"], "/plugin/10001/webdav/custom/")

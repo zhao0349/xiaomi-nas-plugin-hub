@@ -1976,6 +1976,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path in ("/", "/index.html"):
             self._serve_index_html(base_prefix)
             return
+        if req_path == "/favicon.ico":
+            target = self._resolve_static(WEB_DIR, "/icon.png")
+            if target is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
+            return
         if req_path == "/api/status":
             if not self._require_auth(mutate=False):
                 return

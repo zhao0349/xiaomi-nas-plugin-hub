@@ -26,6 +26,7 @@ export interface OfficialAppItem {
   version?: string | null;
   pluginId?: number | string | null;
   port?: string | number;
+  system?: boolean;
 }
 
 const UNINSTALLED_OFFICIAL_STATUSES = new Set([
@@ -62,9 +63,13 @@ export function formatOfficialAppStatus(status: string): string {
 
 export function partitionOfficialApps(apps: ReadonlyArray<OfficialAppItem>): {
   normalApps: OfficialAppItem[];
+  officialNormalApps: OfficialAppItem[];
+  otherNormalApps: OfficialAppItem[];
   abnormalApps: OfficialAppItem[];
 } {
   const normalApps: OfficialAppItem[] = [];
+  const officialNormalApps: OfficialAppItem[] = [];
+  const otherNormalApps: OfficialAppItem[] = [];
   const abnormalApps: OfficialAppItem[] = [];
 
   for (const app of apps) {
@@ -79,12 +84,17 @@ export function partitionOfficialApps(apps: ReadonlyArray<OfficialAppItem>): {
       app.healthy === true || (app.healthy !== false && normalized === 'running');
     if (isHealthy) {
       normalApps.push(app);
+      if (app.system === true) {
+        officialNormalApps.push(app);
+      } else {
+        otherNormalApps.push(app);
+      }
     } else {
       abnormalApps.push(app);
     }
   }
 
-  return { normalApps, abnormalApps };
+  return { normalApps, officialNormalApps, otherNormalApps, abnormalApps };
 }
 
 export interface PluginManagedContainerInfo {

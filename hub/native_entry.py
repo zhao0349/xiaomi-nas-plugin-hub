@@ -1052,6 +1052,21 @@ def page_request(
         ):
             body = body.replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
             body = body.replace(b'__PLUGIN_MARKET_PATH__', (market_prefix + '/').encode())
+            if (
+                app_id is not None
+                and not is_web_app
+                and PLUGIN_ID_RE.fullmatch(app_id)
+                and not re.search(
+                    rb'<link\b[^>]*\brel\s*=\s*["\'](?:[^"\']*\s)?icon(?:\s[^"\']*)?["\']',
+                    body,
+                    re.IGNORECASE,
+                )
+            ):
+                head_close = re.search(rb'</head\s*>', body, re.IGNORECASE)
+                if head_close is not None:
+                    icon_href = f'{market_prefix}/catalog/installed-icons/{app_id}.png'
+                    icon_tag = f'<link rel="icon" type="image/png" href="{icon_href}" />\n'.encode('utf-8')
+                    body = body[: head_close.start()] + icon_tag + body[head_close.start() :]
         return response.status, response_headers, body
     finally:
         connection.close()
