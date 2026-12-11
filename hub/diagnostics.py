@@ -91,6 +91,7 @@ DEPENDENCY_DIAGNOSTIC_UNITS: dict[str, str] = {
 BOOT_RESTORE_SYSLOG_TAG = "xiaomi-plugin-hub-restore"
 BOOT_RESTORE_SYSLOG_TARGET = f"syslog:{BOOT_RESTORE_SYSLOG_TAG}"
 _EXTERNAL_PROJ_RE = re.compile(native_entry.EXTERNAL_PROJECTION_PATTERN)
+_WEB_APP_PROJ_RE = re.compile(native_entry.WEB_APP_PROJECTION_PATTERN)
 _SOURCE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 
 REVIEW_NOTICE = (
@@ -1402,6 +1403,72 @@ def _probe_socket_healthz(
         }
 
 
+def _read_web_apps_readonly(hub_base: Path, resolved_root: Path) -> dict[str, Any]:
+    proxy_sock = _inspect_unix_socket(resolved_root, native_entry.WEBAPP_PROXY_SOCKET)
+    web_apps_file = hub_base / "web-apps.json"
+    if hub_base.is_symlink() or web_apps_file.is_symlink():
+        return {
+            "status": "unsafe_symlink",
+            "count": 0,
+            "pinnedCount": 0,
+            "modes": {},
+            "proxySocket": proxy_sock,
+            "cards": [],
+        }
+    if not web_apps_file.exists():
+        return {
+            "status": "absent",
+            "count": 0,
+            "pinnedCount": 0,
+            "modes": {},
+            "proxySocket": proxy_sock,
+            "cards": [],
+        }
+    from .web_apps import load_web_apps_document
+
+    try:
+        doc = load_web_apps_document(hub_base)
+    except Exception:
+        return {
+            "status": "corrupted",
+            "count": 0,
+            "pinnedCount": 0,
+            "modes": {},
+            "proxySocket": proxy_sock,
+            "cards": [],
+        }
+    cards: list[dict[str, Any]] = []
+    modes: dict[str, int] = {}
+    pinned_count = 0
+    for item in doc.get("apps", []):
+        if not isinstance(item, dict):
+            continue
+        mode = str(item.get("openMode") or "unknown")
+        modes[mode] = modes.get(mode, 0) + 1
+        pinned = item.get("pinned") is True
+        if pinned:
+            pinned_count += 1
+        target = item.get("target") if isinstance(item.get("target"), dict) else {}
+        cards.append(
+            {
+                "key": str(item.get("key") or ""),
+                "id": int(item.get("id") or 0),
+                "openMode": mode,
+                "scheme": str(target.get("scheme") or "http"),
+                "port": int(target.get("port") or 0),
+                "pinned": pinned,
+            }
+        )
+    return {
+        "status": "ok",
+        "count": len(cards),
+        "pinnedCount": pinned_count,
+        "modes": modes,
+        "proxySocket": proxy_sock,
+        "cards": cards[:64],
+    }
+
+
 def collect_diagnostics(
     *,
     installer: HubInstaller | None = None,
@@ -1536,7 +1603,8 @@ def collect_diagnostics(
                 proj_keys = sorted(
                     k
                     for k in raw_proj
-                    if isinstance(k, str) and (k in allowed_fixed_proj or _EXTERNAL_PROJ_RE.fullmatch(k))
+                    if isinstance(k, str)
+                    and (k in allowed_fixed_proj or _EXTERNAL_PROJ_RE.fullmatch(k) or _WEB_APP_PROJ_RE.fullmatch(k))
                 )
                 proj_status = "ok"
             else:
@@ -1550,6 +1618,7 @@ def collect_diagnostics(
         "nativeEntryJson": _is_regular_present(hub_base / "native-entry.json"),
         "nativeAccessJson": _is_regular_present(hub_base / "native-access.json"),
         "nativeProjectionsJson": _is_regular_present(proj_file),
+        "webAppsJson": _is_regular_present(hub_base / "web-apps.json"),
         "trustedPublicKey": _is_regular_present(anchor_file),
         "gatewayProxyToken": _is_regular_present(hub_base / "gateway-proxy-token"),
         "sessionSigningKey": _is_regular_present(hub_base / native_entry.HUB_SESSION_SIGNING_KEY_FILE),
@@ -1585,6 +1654,10 @@ def collect_diagnostics(
         "restart_failed",
         "already_attempted_still_degraded",
     ):
+        section_status["hub"] = "degraded"
+
+    web_apps_summary = _read_web_apps_readonly(hub_base, resolved_root)
+    if web_apps_summary.get("status") in ("unsafe_symlink", "corrupted"):
         section_status["hub"] = "degraded"
 
     # Read managed states early so all systemd service units can be inspected in a single batch call.
@@ -1636,6 +1709,7 @@ def collect_diagnostics(
         "marketSources": market_sources_summary,
         "recentOperations": recent_operations_summary,
         "dockerMountGuard": docker_mount_guard_summary,
+        "webApps": web_apps_summary,
         "unixSocket": hub_sock_info,
         "healthz": hub_healthz,
         "services": {

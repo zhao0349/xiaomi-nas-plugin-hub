@@ -105,6 +105,16 @@ def main(argv: list[str] | None = None) -> int:
     proj_dis = proj_sub.add_parser("disable")
     proj_dis.add_argument("package_id")
 
+    webapp_p = sub.add_parser("web-app")
+    webapp_sub = webapp_p.add_subparsers(dest="web_app_action", required=True)
+    webapp_sub.add_parser("list")
+    webapp_pin = webapp_sub.add_parser("pin")
+    webapp_pin.add_argument("key")
+    webapp_unpin = webapp_sub.add_parser("unpin")
+    webapp_unpin.add_argument("key")
+    webapp_del = webapp_sub.add_parser("delete")
+    webapp_del.add_argument("key")
+
     diag_p = sub.add_parser("diagnostics")
     diag_p.add_argument(
         "--include-logs",
@@ -217,6 +227,31 @@ def main(argv: list[str] | None = None) -> int:
                     args.package_id,
                     enabled=(args.projection_action == "enable"),
                 )
+        elif args.command == "web-app":
+            from .web_apps import WebAppStore
+
+            store = WebAppStore(
+                hub_root=installer.hub_root,
+                nas_root=installer.root,
+                user_id=installer.user_id,
+                state_dir=installer.state_dir,
+                registry_path=installer.registry.registry_path,
+                sync_projections_cb=installer.sync_native_projections,
+                logger=cli_logger,
+            )
+            if args.web_app_action == "list":
+                result = {
+                    "ok": True,
+                    "apps": [store.serialize_public_app(c, installer.uid_num) for c in store.list_apps()],
+                }
+            elif args.web_app_action == "pin":
+                card = store.set_pinned(args.key, True)
+                result = {"ok": True, "app": store.serialize_public_app(card, installer.uid_num)}
+            elif args.web_app_action == "unpin":
+                card = store.set_pinned(args.key, False)
+                result = {"ok": True, "app": store.serialize_public_app(card, installer.uid_num)}
+            else:
+                result = {"ok": True, **store.delete_app(args.key)}
         else:
             result = {"ok": True, "inventory": installer.inventory()}
     except (DeployError, HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:
