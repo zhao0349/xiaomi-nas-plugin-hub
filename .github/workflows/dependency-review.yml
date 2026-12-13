@@ -1,0 +1,30 @@
+name: Dependency review
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Required for `comment-summary-in-pr: on-failure` on same-repo PRs
+      # (fork PRs receive a read-only token and still publish the full Job Summary).
+      pull-requests: write
+    steps:
+      - name: Run dependency review
+        uses: actions/dependency-review-action@v5
+        with:
+          fail-on-severity: moderate
+          fail-on-scopes: runtime, development, unknown
+          comment-summary-in-pr: on-failure
+          show-patched-versions: true
