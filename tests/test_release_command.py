@@ -258,3 +258,36 @@ class ReleaseCommandTest(unittest.TestCase):
                     self.assertEqual(git(remote, "rev-parse", "refs/heads/catalog"), published)
                     catalog = json.loads(git(remote, "show", "refs/heads/catalog:catalog.json"))
                     self.assertEqual([p["id"] for p in catalog["packages"]], ["dockerctl", "devicemanager", "pcbackup"])
+
+    def test_release_info_embeds_per_component_release_notes_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            (source / "hub").mkdir()
+            (source / "hub/VERSION").write_text("1.4.1\n", encoding="ascii")
+            (source / "adapters/nvr").mkdir(parents=True)
+            (source / "adapters/nvr/spec.json").write_text(
+                json.dumps({"id": "nvr", "name": "摄像头录像", "version": "0.1.2"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (source / "adapters/webdav").mkdir(parents=True)
+            (source / "adapters/webdav/spec.json").write_text(
+                json.dumps({"id": "webdav", "name": "WebDAV 文件桥", "version": "0.2.5"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            releases_dir = source / "docs/releases"
+            releases_dir.mkdir(parents=True)
+            (releases_dir / "v1.4.1.md").write_text("### Hub 更新\n\n- 优化诊断导出\n", encoding="utf-8")
+            (releases_dir / "plugin-nvr-v0.1.2.md").write_text("### 更新内容\n\n- 新增抓拍\n", encoding="utf-8")
+
+            hub_tag, _, _, hub_notes = cli.release_info(source, "hub", "abc1234")
+            self.assertEqual(hub_tag, "v1.4.1")
+            self.assertIn("### Hub 更新\n\n- 优化诊断导出", hub_notes)
+
+            nvr_tag, _, _, nvr_notes = cli.release_info(source, "nvr", "abc1234")
+            self.assertEqual(nvr_tag, "plugin-nvr-v0.1.2")
+            self.assertIn("### 更新内容\n\n- 新增抓拍", nvr_notes)
+
+            dav_tag, _, _, dav_notes = cli.release_info(source, "webdav", "abc1234")
+            self.assertEqual(dav_tag, "plugin-webdav-v0.2.5")
+            self.assertIn("可在社区市场中安装或更新", dav_notes)
+            self.assertIn("archive/refs/tags/plugin-webdav-v0.2.5.zip", dav_notes)

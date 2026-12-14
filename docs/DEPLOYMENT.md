@@ -45,7 +45,7 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 
 早期联合 Release 中的签名附件仍可从对应标签获取；改为独立发布后，市场会根据在线签名清单中各插件记录的标签按需拉取安装。
 
-当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/v<版本>.md`，发行流程会自动将其附入 Hub Release 的版本说明中。
+当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 `v1.4.1.md` 或 `plugin-nvr-v0.1.2.md`），发行流程会自动将其附入对应 Release 的版本说明中。
 
 在 GitHub 的 **Actions → Release → Run workflow** 选择 `main`，将 `target` 设为 `hub`、某个插件 ID 或 `windows-companion`：默认以演练模式运行，使用临时密钥构建并校验对应产物（可从运行详情页下载试跑产出）；只有勾选 `publish` 时才执行正式发布，调用受保护 `release` 环境内的 `XMHUB_RELEASE_SIGNING_KEY` 完成签名，并在公开附件后立即匿名回读校验。其中 Windows 伴侣使用 `companion-v<版本>` 标签，统一发布便携 ZIP、更新清单及各自的分离签名（共四项附件），而 GitHub 仓库的 `Latest` 标记继续留给 Hub。[Actions 发版工作流](../.github/workflows/release.yml)
 
