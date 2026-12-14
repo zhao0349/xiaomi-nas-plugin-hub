@@ -641,8 +641,12 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertEqual(st_bad_src, 400)
                 st_bare, _ = _http_post_json(f"{base}/api/jobs", {"nasTargetPath": "/nas/pool0/u10001/data/Bad"}, post_hdrs)
                 self.assertEqual(st_bare, 400)
+                st_nul_job, d_nul_job = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/NUL"}, post_hdrs)
+                self.assertEqual((st_nul_job, d_nul_job["errorCode"]), (400, "INVALID_SUBFOLDER_NAME"))
 
                 job_a = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/AlphaDest"}, post_hdrs)[1]["job"]
+                st_case_job, d_case_job = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/alphadest"}, post_hdrs)
+                self.assertEqual((st_case_job, d_case_job["errorCode"]), (409, "SUBFOLDER_CASE_CONFLICT"))
                 jid_a = job_a["id"]
 
                 # Companion bearer blocked on non-allowlisted admin/browser routes

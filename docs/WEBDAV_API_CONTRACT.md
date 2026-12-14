@@ -52,7 +52,7 @@
 | POST `/api/directories/mkdir` | `{target?:"nas", parentPath?, name}`，省略父路径使用机主数据根 | `{ok, target:"nas", path, directories}`，含更新后的父目录列表 |
 | POST `/api/directories/mkdir` | `{target:"remote", connectionId, parentPath?, name}`，省略父路径使用 `/` | `{ok, target:"remote", path}`。如需更新列表，再查询对应远端父目录 |
 
-NAS 路径位于 `/nas/pool0/<owner>/data` 下。远端路径以 `/` 为根，相对于所选连接 URL，不包含 NAS 目录前缀。`name` 是单个子目录名。远端目录枚举实际执行 `rclone lsjson --dirs-only`，新建执行 `rclone mkdir`。
+NAS 路径位于 `/nas/pool0/<owner>/data` 下。远端路径以 `/` 为根，相对于所选连接 URL，不包含 NAS 目录前缀。`name` 是单个子目录名，新建 NAS 与远端子目录及下载任务新建的 NAS 目录段均校验跨平台命名规范（禁止 `/ \`、控制及不可见字符、`< > : " | ? *`、以 `.` 开头的隐藏目录、首尾空白与尾随点号、Windows 保留设备名，以及超过 120 字符或 UTF-8 超过 255 字节的名称）；若 NAS 同级目录已存在仅大小写不同的项目，返回 409 `SUBFOLDER_CASE_CONFLICT`。远端目录枚举实际执行 `rclone lsjson --dirs-only`，新建执行 `rclone mkdir`。
 
 ## 创建、执行与观察任务
 

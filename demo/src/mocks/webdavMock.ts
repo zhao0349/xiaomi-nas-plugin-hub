@@ -1,5 +1,11 @@
 import type { WebdavConnection, WebdavDirection } from '../../../frontend/src/lib/pluginWorkbenches';
-import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+import {
+  errorResponse,
+  jsonResponse,
+  validateDemoCreateSubfolder,
+  type DemoEndpointHandler,
+  type DemoRequestContext,
+} from './types';
 
 interface DemoWebdavTask {
   id: string;
@@ -227,11 +233,24 @@ export class WebdavMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, directories: [...new Set(list)] });
     }
     if (p === '/api/directories/mkdir' && req.method === 'POST') {
-      const body = req.bodyJson<{ target?: string; connectionId?: string; parent?: string; name?: string }>();
-      const parent = String(body.parent || (body.target === 'remote' ? '/' : '/nas/pool0/u10001/data')).replace(/\/+$/, '');
-      const created = `${parent}/${String(body.name || 'NewFolder').trim()}`;
-      if (body.target === 'remote') {
-        const conn = this.connections.find((c) => c.id === body.connectionId);
+      const body = req.bodyJson<{
+        target?: string;
+        connectionId?: string;
+        parentPath?: string;
+        parent?: string;
+        name?: unknown;
+      }>();
+      const isRemote = body.target === 'remote';
+      const defaultParent = isRemote ? '/' : '/nas/pool0/u10001/data';
+      const parent =
+        String(body.parentPath || body.parent || defaultParent).replace(/\/+$/, '') ||
+        defaultParent;
+      const conn = isRemote ? this.connections.find((c) => c.id === body.connectionId) : undefined;
+      const existingDirs = isRemote ? (conn?.directories ?? []) : this.nasDirectories;
+      const validated = validateDemoCreateSubfolder(parent, body.name, existingDirs);
+      if (!validated.ok) return validated.response;
+      const created = validated.nextPath;
+      if (isRemote) {
         if (conn && !conn.directories.includes(created)) conn.directories.push(created);
         return jsonResponse({ ok: true, path: created, directories: conn?.directories ?? [created] });
       }

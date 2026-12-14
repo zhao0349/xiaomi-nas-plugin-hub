@@ -1,3 +1,6 @@
+import { deriveImmediateChildDirectories } from '../../../frontend/src/lib/folderBrowserState';
+import { validateCreateSubfolderInput } from '../../../frontend/src/lib/pluginWorkbenches';
+
 export interface DemoRequestContext {
   method: string;
   path: string;
@@ -60,4 +63,46 @@ export function delayWithAbort(ms: number, signal?: AbortSignal): Promise<'elaps
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+export type DemoCreateSubfolderValidation =
+  | { ok: true; nextPath: string }
+  | { ok: false; response: Response };
+
+export function validateDemoCreateSubfolder(
+  parentPath: string,
+  rawName: unknown,
+  existingDirectories: readonly string[],
+): DemoCreateSubfolderValidation {
+  if (typeof rawName !== 'string') {
+    return {
+      ok: false,
+      response: errorResponse('新建子目录名称必须为字符串', 400, {
+        errorCode: 'INVALID_SUBFOLDER_NAME',
+      }),
+    };
+  }
+  if (!rawName || !rawName.trim()) {
+    return {
+      ok: false,
+      response: errorResponse('新建子目录名称不能为空或仅包含空白字符', 400, {
+        errorCode: 'INVALID_SUBFOLDER_NAME',
+      }),
+    };
+  }
+  const siblingNames = deriveImmediateChildDirectories(parentPath, existingDirectories).map(
+    (child) => child.name,
+  );
+  const check = validateCreateSubfolderInput(parentPath, rawName, siblingNames);
+  if (!check.valid || !check.nextPath) {
+    const code = check.code ?? 'INVALID_SUBFOLDER_NAME';
+    const status = code === 'SUBFOLDER_CASE_CONFLICT' ? 409 : 400;
+    return {
+      ok: false,
+      response: errorResponse(check.error || '新建子目录名称无效', status, {
+        errorCode: code,
+      }),
+    };
+  }
+  return { ok: true, nextPath: check.nextPath };
 }

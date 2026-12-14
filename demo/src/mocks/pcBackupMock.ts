@@ -3,7 +3,13 @@ import type {
   PcBackupDeviceItem,
   PcBackupJobItem,
 } from '../../../frontend/src/lib/pluginWorkbenches';
-import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+import {
+  errorResponse,
+  jsonResponse,
+  validateDemoCreateSubfolder,
+  type DemoEndpointHandler,
+  type DemoRequestContext,
+} from './types';
 
 export class PcBackupMock implements DemoEndpointHandler {
   private devices: PcBackupDeviceItem[] = [];
@@ -226,8 +232,14 @@ export class PcBackupMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, directories: dirs });
     }
     if (p === '/api/directories/mkdir' && req.method === 'POST') {
-      const body = req.bodyJson<{ parent?: string; name?: string }>();
-      const next = `${String(body.parent || '/nas/pool0/u10001/data/PCBackups').replace(/\/+$/, '')}/${String(body.name || 'NewFolder').trim()}`;
+      const body = req.bodyJson<{ parentPath?: string; parent?: string; name?: unknown }>();
+      const parent =
+        String(
+          body.parentPath || body.parent || '/nas/pool0/u10001/data/PCBackups',
+        ).replace(/\/+$/, '') || '/nas/pool0/u10001/data/PCBackups';
+      const validated = validateDemoCreateSubfolder(parent, body.name, this.nasDirectories);
+      if (!validated.ok) return validated.response;
+      const next = validated.nextPath;
       if (!this.nasDirectories.includes(next)) this.nasDirectories.push(next);
       return jsonResponse({ ok: true, path: next, directories: this.nasDirectories });
     }

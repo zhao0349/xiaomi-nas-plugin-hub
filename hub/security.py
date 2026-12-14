@@ -52,6 +52,28 @@ DEFAULT_CSP = (
 )
 NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
 RESERVED_INTERNAL_DIR_NAMES = frozenset({".xiaomi-pcbackup-staging", ".xiaomi-plugin-hub-staging"})
+MAX_SUBFOLDER_NAME_CHARS = 120
+MAX_SUBFOLDER_NAME_UTF8_BYTES = 255
+WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(10)),
+        *(f"LPT{i}" for i in range(10)),
+        "COM¹",
+        "COM²",
+        "COM³",
+        "LPT¹",
+        "LPT²",
+        "LPT³",
+    }
+)
+WINDOWS_FORBIDDEN_NAME_CHARS_RE = re.compile(r'[<>:"|?*]')
+FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]"
+)
 
 FORBIDDEN_SYSTEM_PREFIXES = (
     "/etc",
@@ -71,7 +93,7 @@ FORBIDDEN_SYSTEM_PREFIXES = (
     "/data/docker",
     "/data/plugin",
 )
-SAFE_SUBFOLDER_NAME_RE = re.compile(r"^[^/\x00-\x1f\x7f\\]{1,120}$")
+SAFE_SUBFOLDER_NAME_RE = re.compile(r'^[^/\x00-\x1f\x7f\\<>:"|?*]{1,120}$')
 
 
 def validate_http_header_part(value: str, *, label: str = "header") -> str:
@@ -90,6 +112,93 @@ class SecurityBoundaryError(RuntimeError):
         self.code = code
         self.message = message
         self.status = status
+
+
+def validate_subfolder_name(name: str, *, check_reserved_internal: bool = True) -> str:
+    """Validate a single-segment directory name for Linux and Windows/SMB compatibility."""
+    if not isinstance(name, str):
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称必须为字符串",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if not name or not name.strip():
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能为空或仅包含空白字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if check_reserved_internal and name in RESERVED_INTERNAL_DIR_NAMES:
+        raise SecurityBoundaryError(
+            "RESERVED_INTERNAL_DIR_DENIED",
+            "禁止创建受保护的插件内部暂存目录",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if "/" in name or "\\" in name:
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能包含路径分隔符（/ 或 \\）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE.search(name):
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能包含控制字符或不可见特殊字符",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if WINDOWS_FORBIDDEN_NAME_CHARS_RE.search(name):
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            '新建子目录名称不能包含 Windows 非法字符（< > : " | ? *）',
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if name in (".", ".."):
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能为 . 或 ..",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if name.startswith("."):
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能以点号（.）开头创建隐藏目录",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if name[0].isspace():
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能以空格开头",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    try:
+        utf8_bytes_len = len(name.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称包含无效的 Unicode 字符",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if len(name) > MAX_SUBFOLDER_NAME_CHARS or utf8_bytes_len > MAX_SUBFOLDER_NAME_UTF8_BYTES:
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称过长（最多 120 个字符且 UTF-8 不超过 255 字节）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    dot_idx = name.find(".")
+    raw_stem = name if dot_idx == -1 else name[:dot_idx]
+    if raw_stem.rstrip().upper() in WINDOWS_RESERVED_DEVICE_NAMES:
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能使用 Windows 系统保留设备名（如 CON、PRN、AUX、NUL、COM1–COM9、LPT1–LPT9）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if name[-1].isspace() or name.endswith("."):
+        raise SecurityBoundaryError(
+            "INVALID_SUBFOLDER_NAME",
+            "新建子目录名称不能以空格或点号（.）结尾",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return name
 
 
 # ============================================================================
@@ -584,7 +693,43 @@ class DataPoolSandbox:
             )
         return owner_ids
 
-    def _mkdir_segments_below_pool(self, resolved_target: Path) -> None:
+    def _assert_no_case_insensitive_conflict(self, parent_host: Path, name: str) -> None:
+        try:
+            parent_lst = os.lstat(parent_host)
+        except OSError:
+            return
+        if stat.S_ISLNK(parent_lst.st_mode) or not stat.S_ISDIR(parent_lst.st_mode):
+            return
+        name_lower = name.lower()
+        name_casefold = name.casefold()
+        exact_found = False
+        conflict_name: str | None = None
+        try:
+            with os.scandir(parent_host) as it:
+                for entry in it:
+                    ename = entry.name
+                    if ename == name:
+                        exact_found = True
+                        break
+                    if conflict_name is None and (
+                        ename.lower() == name_lower or ename.casefold() == name_casefold
+                    ):
+                        conflict_name = ename
+        except OSError:
+            return
+        if not exact_found and conflict_name is not None:
+            raise SecurityBoundaryError(
+                "SUBFOLDER_CASE_CONFLICT",
+                f"当前目录下已存在仅大小写不同的同名项目「{conflict_name}」，为兼容 Windows/SMB 已拒绝创建",
+                int(HTTPStatus.CONFLICT),
+            )
+
+    def _mkdir_segments_below_pool(
+        self,
+        resolved_target: Path,
+        *,
+        validate_new_segments: bool = False,
+    ) -> None:
         try:
             mount_lst = os.lstat(self._raw_pool_mount)
             resolved_mount_lst = os.lstat(self.pool_mount)
@@ -612,6 +757,26 @@ class DataPoolSandbox:
                 "OUTSIDE_DATA_POOL",
                 f"业务目录必须位于机主常规数据目录 {self.default_logical_root} 内",
             ) from exc
+        if validate_new_segments:
+            data_rel_parts = resolved_target.relative_to(self.data_root).parts
+            probe = self.data_root
+            existing_prefix = True
+            for seg in data_rel_parts:
+                if existing_prefix:
+                    next_probe = probe / seg
+                    try:
+                        seg_lst = os.lstat(next_probe)
+                    except OSError:
+                        existing_prefix = False
+                    else:
+                        self._assert_no_case_insensitive_conflict(probe, seg)
+                        if stat.S_ISLNK(seg_lst.st_mode) or not stat.S_ISDIR(seg_lst.st_mode):
+                            break
+                        probe = next_probe
+                        continue
+                validate_subfolder_name(seg)
+                self._assert_no_case_insensitive_conflict(probe, seg)
+                probe = probe / seg
         rel_parts = resolved_target.relative_to(self.pool_mount).parts
         curr = self.pool_mount
         for seg in rel_parts:
@@ -691,11 +856,19 @@ class DataPoolSandbox:
                 "检测到数据池目标目录越界逃逸出机主数据目录",
             ) from exc
 
-    def ensure_host_dir(self, raw_path: str) -> tuple[str, Path]:
+    def ensure_host_dir(
+        self,
+        raw_path: str,
+        *,
+        validate_new_segments: bool = True,
+    ) -> tuple[str, Path]:
         self.normalize_logical_and_host_path(raw_path)
         self.ensure_pool_ready()
         logical, resolved = self.normalize_logical_and_host_path(raw_path)
-        self._mkdir_segments_below_pool(resolved)
+        self._mkdir_segments_below_pool(
+            resolved,
+            validate_new_segments=validate_new_segments,
+        )
         return logical, resolved
 
     def require_existing_host_dir(self, raw_path: str) -> tuple[str, Path]:
@@ -1017,36 +1190,12 @@ class DataPoolSandbox:
         return sorted(discovered)
 
     def create_subdirectory(self, parent_logical: str, name: str) -> str:
-        if not isinstance(name, str):
-            raise SecurityBoundaryError(
-                "INVALID_SUBFOLDER_NAME",
-                "新建子目录名称必须为字符串",
-                int(HTTPStatus.BAD_REQUEST),
-            )
-        if name in RESERVED_INTERNAL_DIR_NAMES:
-            raise SecurityBoundaryError(
-                "RESERVED_INTERNAL_DIR_DENIED",
-                "禁止创建受保护的插件内部暂存目录",
-                int(HTTPStatus.BAD_REQUEST),
-            )
-        if (
-            not name
-            or not name.strip()
-            or name in (".", "..")
-            or "/" in name
-            or "\\" in name
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
-            or not SAFE_SUBFOLDER_NAME_RE.fullmatch(name)
-        ):
-            raise SecurityBoundaryError(
-                "INVALID_SUBFOLDER_NAME",
-                "新建子目录名称无效或包含非法分隔符",
-                int(HTTPStatus.BAD_REQUEST),
-            )
-        norm_parent, _ = self.normalize_logical_and_host_path(parent_logical)
+        validate_subfolder_name(name)
+        norm_parent, host_parent = self.normalize_logical_and_host_path(parent_logical)
+        self._assert_no_case_insensitive_conflict(host_parent, name)
         combined = f"{norm_parent}/{name}"
         if self.require_ready or self.require_mount:
-            norm_target, _ = self.ensure_host_dir(combined)
+            norm_target, _ = self.ensure_host_dir(combined, validate_new_segments=True)
             return norm_target
         try:
             raw_lst = os.lstat(self._raw_pool_mount)
@@ -1098,7 +1247,7 @@ class DataPoolSandbox:
                 )
         norm_target, host_target = self.normalize_logical_and_host_path(combined)
         self._verify_no_symlink_escape(host_target)
-        self._mkdir_segments_below_pool(host_target)
+        self._mkdir_segments_below_pool(host_target, validate_new_segments=True)
         return norm_target
 
 

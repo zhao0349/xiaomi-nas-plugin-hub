@@ -1682,10 +1682,17 @@ class CloudSyncBackendTest(unittest.TestCase):
                     finally:
                         conn.close()
 
-                with self.subTest("mkdir_boundary_spaces_and_health_probe"):
-                    st_mk, d_mk = post("/api/directories/mkdir", {"parentPath": "/nas/pool0/u10001/data/ Photos", "name": " Sub"})
-                    self.assertEqual((st_mk, d_mk["path"]), (200, "/nas/pool0/u10001/data/ Photos/ Sub"))
-                    self.assertIn("/nas/pool0/u10001/data/ Photos/ Sub", d_mk["directories"])
+                with self.subTest("mkdir_cross_platform_guards_and_health_probe"):
+                    st_mk, d_mk = post("/api/directories/mkdir", {"parentPath": "/nas/pool0/u10001/data/ Photos", "name": "My Sub"})
+                    self.assertEqual((st_mk, d_mk["path"]), (200, "/nas/pool0/u10001/data/ Photos/My Sub"))
+                    self.assertIn("/nas/pool0/u10001/data/ Photos/My Sub", d_mk["directories"])
+                    for bad_name in (" Sub", "NUL", "a:b", ".hidden"):
+                        st_bad_mk, d_bad_mk = post("/api/directories/mkdir", {"parentPath": "/nas/pool0/u10001/data/ Photos", "name": bad_name})
+                        self.assertEqual((st_bad_mk, d_bad_mk["errorCode"]), (400, "INVALID_SUBFOLDER_NAME"))
+                    st_case_mk, d_case_mk = post("/api/directories/mkdir", {"parentPath": "/nas/pool0/u10001/data/ Photos", "name": "my sub"})
+                    self.assertEqual((st_case_mk, d_case_mk["errorCode"]), (409, "SUBFOLDER_CASE_CONFLICT"))
+                    st_bad_dl, d_bad_dl = post("/api/tasks", {"name": "NulTask", "direction": "download", "nasPath": "/nas/pool0/u10001/data/NUL", "cloudPath": "/E", "schedule": "manual", "expectedAccountId": "acct-1", "expectedSessionEpoch": b.get_status()["sessionEpoch"]})
+                    self.assertEqual((st_bad_dl, d_bad_dl["errorCode"]), (400, "INVALID_SUBFOLDER_NAME"))
                     gw.health_error = "network_error"
                     st_h, d_h = post("/api/auth/health-check", {})
                     self.assertEqual((st_h, d_h["phase"], d_h["exceptionType"]), (200, "exception", "network_unreachable"))

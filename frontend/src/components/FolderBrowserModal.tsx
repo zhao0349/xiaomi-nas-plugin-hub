@@ -121,6 +121,24 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     [availableDirs, currentDir],
   );
 
+  const siblingNames = useMemo(
+    () => immediateChildren.map((child) => child.name),
+    [immediateChildren],
+  );
+
+  const inputValidation = useMemo(
+    () => validateCreateSubfolderInput(currentDir, customSubfolder, siblingNames),
+    [currentDir, customSubfolder, siblingNames],
+  );
+
+  const liveInputError =
+    customSubfolder.length > 0 && !inputValidation.valid && inputValidation.isLiveError
+      ? inputValidation.error
+      : null;
+
+  const activeNotice = liveInputError ?? subfolderNotice;
+  const activeNoticeIsError = liveInputError !== null ? true : subfolderNoticeIsError;
+
   const handleNavigateToDirectory = async (targetPath: string) => {
     const normalized = normalizeDirectoryPath(targetPath);
     if (!normalized) {
@@ -135,7 +153,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   };
 
   const handleAddSubfolder = async () => {
-    const check = validateCreateSubfolderInput(currentDir, customSubfolder);
+    const check = validateCreateSubfolderInput(currentDir, customSubfolder, siblingNames);
     if (!check.valid || !check.nextPath) {
       setSubfolderNotice(check.error);
       setSubfolderNoticeIsError(Boolean(check.error));
@@ -323,13 +341,13 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         )}
       </div>
 
-      {subfolderNotice ? (
+      {activeNotice ? (
         <div
-          className={subfolderNoticeIsError ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
-          role="status"
+          className={activeNoticeIsError ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+          role={activeNoticeIsError ? 'alert' : 'status'}
           data-testid="folder-browser-subfolder-notice"
         >
-          {subfolderNotice}
+          {activeNotice}
         </div>
       ) : null}
 
@@ -338,6 +356,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           type="text"
           className="hg-input hg-folder-new-input"
           aria-label="新建子目录名称"
+          aria-invalid={activeNoticeIsError && Boolean(activeNotice)}
           disabled={!currentDir.trim() || creatingSubfolder}
           placeholder={
             currentDir.trim()
@@ -345,7 +364,13 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
               : '请先选择父级目录'
           }
           value={customSubfolder}
-          onChange={(e) => setCustomSubfolder(e.target.value)}
+          onChange={(e) => {
+            setCustomSubfolder(e.target.value);
+            if (subfolderNotice !== null) {
+              setSubfolderNotice(null);
+              setSubfolderNoticeIsError(false);
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
@@ -357,7 +382,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           type="button"
           className="hg-btn"
           onClick={() => void handleAddSubfolder()}
-          disabled={!currentDir.trim() || !customSubfolder.trim() || creatingSubfolder}
+          disabled={!currentDir.trim() || !customSubfolder.trim() || Boolean(liveInputError) || creatingSubfolder}
         >
           <HyperGlassIcon name="folder-plus" size={15} />
           <span>{creatingSubfolder ? '正在创建…' : '新建子目录'}</span>

@@ -54,6 +54,7 @@ from ..security import (
     read_regular_file_bytes,
     resolve_data_owner_ids,
     sigterm_shutdown_context,
+    validate_subfolder_name,
 )
 
 try:
@@ -85,7 +86,6 @@ SCHEDULE_INTERVAL_SEC: dict[str, int] = {
     "6h": 21600,
     "24h": 86400,
 }
-SAFE_SUBFOLDER_RE = re.compile(r"^[^/\x00-\x1f\x7f\\]{1,120}$")
 _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 _IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -1401,24 +1401,7 @@ class WebdavBackend:
             return created, dirs
 
     def create_remote_subdirectory(self, *, connection_id: str, parent_path: str, name: str) -> str:
-        if not isinstance(name, str):
-            raise SecurityBoundaryError(
-                "INVALID_SUBFOLDER_NAME",
-                "新建远端子目录名称必须为字符串",
-                int(HTTPStatus.BAD_REQUEST),
-            )
-        if (
-            not name
-            or not name.strip()
-            or name in (".", "..")
-            or "/" in name
-            or not SAFE_SUBFOLDER_RE.fullmatch(name)
-        ):
-            raise SecurityBoundaryError(
-                "INVALID_SUBFOLDER_NAME",
-                "新建远端子目录名称无效",
-                int(HTTPStatus.BAD_REQUEST),
-            )
+        validate_subfolder_name(name)
         norm_parent = normalize_remote_dav_path(parent_path)
         base = "" if norm_parent == "/" else norm_parent
         target_path = normalize_remote_dav_path(f"{base}/{name}")
