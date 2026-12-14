@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { cycleFocusIndex, type ModalStackEntry } from '../lib/modalStack';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
+import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
 export interface ModalRenderProps<TPayload = unknown> {
   entry: ModalStackEntry<TPayload>;
@@ -42,7 +43,16 @@ export function ModalStackHost<TPayload = unknown>({
   const onPopTopRef = useRef(onPopTop);
   onPopTopRef.current = onPopTop;
   const topModalId = stack.length > 0 ? stack[stack.length - 1].id : null;
+  const topModalIdRef = useRef<string | null>(topModalId);
+  topModalIdRef.current = topModalId;
   const hasOpenModal = stack.length > 0;
+
+  useEffect(() => {
+    if (!topModalId) {
+      return undefined;
+    }
+    return registerTransientModalLayer(`modal-stack:${topModalId}`);
+  }, [topModalId]);
 
   // Capture owning Document or ShadowRoot while mounted so focus restoration still finds trigger inside ShadowRoot after stack empties
   useEffect(() => {
@@ -108,6 +118,8 @@ export function ModalStackHost<TPayload = unknown>({
         dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
         focusables[0];
       preferred.focus();
+    } else {
+      dialogNode.focus({ preventScroll: true });
     }
   }, [topModalId]);
 
@@ -118,6 +130,11 @@ export function ModalStackHost<TPayload = unknown>({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      const activeId = topModalIdRef.current;
+      if (!activeId || !isTransientModalLayerTop(`modal-stack:${activeId}`)) {
+        return;
+      }
+
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -183,6 +200,7 @@ export function ModalStackHost<TPayload = unknown>({
               aria-modal={isTop ? 'true' : undefined}
               aria-hidden={!isTop ? 'true' : undefined}
               aria-labelledby={titleId}
+              tabIndex={-1}
               className="hg-modal-dialog"
             >
               {/* Zone 1: Fixed Header with single [✕] close button */}

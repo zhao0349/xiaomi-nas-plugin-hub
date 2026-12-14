@@ -139,6 +139,112 @@ export function confirmMobilePickerDraft<T extends string>(
   };
 }
 
+export interface DesktopPopoverRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopPopoverBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface DesktopPopoverContainer {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  scaleX?: number;
+  scaleY?: number;
+}
+
+export interface DesktopPopoverLayoutOptions {
+  minWidth?: number;
+  preferredMaxHeight?: number;
+  flipThreshold?: number;
+  edgeGap?: number;
+  triggerGap?: number;
+  container?: DesktopPopoverContainer;
+}
+
+export interface DesktopPopoverLayout {
+  offscreen: boolean;
+  flipUpward: boolean;
+  left: number;
+  top: number | null;
+  bottom: number | null;
+  width: number;
+  maxHeight: number;
+}
+
+/**
+ * Computes clamped coordinates and vertical flip direction for portaled desktop picker
+ * popovers inside a scroll container, modal backdrop, or host viewport.
+ */
+export function computeDesktopPopoverLayout(
+  trigger: DesktopPopoverRect,
+  clipBounds: DesktopPopoverBounds,
+  placementBounds: DesktopPopoverBounds,
+  options: DesktopPopoverLayoutOptions = {},
+): DesktopPopoverLayout {
+  const minWidth = options.minWidth ?? 240;
+  const preferredMaxHeight = options.preferredMaxHeight ?? 290;
+  const flipThreshold = options.flipThreshold ?? 240;
+  const edgeGap = options.edgeGap ?? 8;
+  const triggerGap = options.triggerGap ?? 6;
+  const container = options.container;
+  const scaleX = container?.scaleX && container.scaleX > 0 ? container.scaleX : 1;
+  const scaleY = container?.scaleY && container.scaleY > 0 ? container.scaleY : 1;
+  const originLeft = container?.left ?? 0;
+  const originTop = container?.top ?? 0;
+  const originBottom = container?.bottom ?? placementBounds.bottom;
+
+  const offscreen =
+    clipBounds.right <= clipBounds.left ||
+    clipBounds.bottom <= clipBounds.top ||
+    trigger.bottom <= clipBounds.top ||
+    trigger.top >= clipBounds.bottom ||
+    trigger.right <= clipBounds.left ||
+    trigger.left >= clipBounds.right;
+
+  const usableLeft = placementBounds.left + edgeGap;
+  const usableRight = placementBounds.right - edgeGap;
+  const maxAvailableWidth = Math.max(0, usableRight - usableLeft);
+  const desiredWidth = Math.min(Math.max(trigger.width, minWidth), maxAvailableWidth);
+
+  let viewportLeft = trigger.left;
+  if (viewportLeft + desiredWidth > usableRight) {
+    // Align to the trigger's right edge when near the right boundary so end-aligned triggers stay flush.
+    const rightAligned = trigger.right - desiredWidth;
+    viewportLeft = rightAligned >= usableLeft ? rightAligned : usableRight - desiredWidth;
+  }
+  viewportLeft = Math.max(usableLeft, Math.min(viewportLeft, usableRight - desiredWidth));
+
+  const below = (placementBounds.bottom - trigger.bottom) / scaleY - edgeGap;
+  const above = (trigger.top - placementBounds.top) / scaleY - edgeGap;
+  const flipUpward = below < Math.min(preferredMaxHeight, flipThreshold) && above > below;
+  const maxHeight = Math.max(
+    0,
+    Math.min(preferredMaxHeight, flipUpward ? above : below),
+  );
+
+  return {
+    offscreen,
+    flipUpward,
+    left: (viewportLeft - originLeft) / scaleX,
+    top: flipUpward ? null : (trigger.bottom - originTop) / scaleY + triggerGap,
+    bottom: flipUpward ? (originBottom - trigger.top) / scaleY + triggerGap : null,
+    width: desiredWidth / scaleX,
+    maxHeight,
+  };
+}
+
 export interface NumberStepBounds {
   min?: number;
   max?: number;

@@ -174,16 +174,16 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         setSubfolderNoticeIsError(true);
         return;
       }
-      const nextList =
-        Array.isArray(res.directories) && res.directories.length > 0
-          ? res.directories.includes(res.path)
+      const newPath = res.path;
+      setAvailableDirs((prev) => {
+        if (Array.isArray(res.directories) && res.directories.length > 0) {
+          return res.directories.includes(newPath)
             ? res.directories
-            : [...res.directories, res.path]
-          : availableDirs.includes(res.path)
-            ? availableDirs
-            : [...availableDirs, res.path];
-      setAvailableDirs(nextList);
-      setCurrentDir(res.path);
+            : [...res.directories, newPath];
+        }
+        return prev.includes(newPath) ? prev : [...prev, newPath];
+      });
+      setCurrentDir(newPath);
       setCustomSubfolder('');
       setSubfolderNotice(`已创建子目录：${res.path}`);
       setSubfolderNoticeIsError(false);
@@ -208,12 +208,14 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
       dialogTestId="folder-browser-dialog"
       closeAriaLabel="关闭目录选择器"
       closeTestId="folder-browser-close"
+      closeDisabled={creatingSubfolder}
       onClose={onCancel}
       footer={({ onRequestClose, restoreTriggerFocus }) => (
         <>
           <button
             type="button"
             className="hg-btn"
+            disabled={creatingSubfolder}
             onClick={onRequestClose}
             data-testid="folder-browser-cancel"
           >
@@ -222,7 +224,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           <button
             type="button"
             className="hg-btn hg-btn-primary"
-            disabled={!currentDir.trim()}
+            disabled={!currentDir.trim() || creatingSubfolder || loadingDirectories}
             onClick={() => {
               if (!currentDir.trim()) {
                 return;
@@ -326,6 +328,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
               type="button"
               role="option"
               aria-selected={false}
+              disabled={loadingDirectories || creatingSubfolder}
               className="hg-folder-tree-item"
               title={child.path}
               onClick={() => void handleNavigateToDirectory(child.path)}

@@ -278,8 +278,8 @@ export function createInlineWorkbenchMount(
     );
 
     return () => {
-      setInlineWorkbenchRuntimeContext(meta.pluginId, null);
       reactRoot.unmount();
+      setInlineWorkbenchRuntimeContext(meta.pluginId, null);
     };
   };
 }

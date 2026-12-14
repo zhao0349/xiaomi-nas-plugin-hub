@@ -72,7 +72,11 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
       let id = localStorage.getItem(storageKey);
       if (!id || !CLIENT_ID.test(id)) {
         id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, '0')).join('');
-        localStorage.setItem(storageKey, id);
+        try {
+          localStorage.setItem(storageKey, id);
+        } catch {
+          // Storage quota/privacy errors shouldn't block monitoring.
+        }
       }
       setPaused(localStorage.getItem(storageKey + '.paused') === '1');
       setIdentity({ id, storageKey });
@@ -173,7 +177,11 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
 
   const toggle = () => {
     if (!identity) return;
-    localStorage.setItem(identity.storageKey + '.paused', paused ? '0' : '1');
+    try {
+      localStorage.setItem(identity.storageKey + '.paused', paused ? '0' : '1');
+    } catch {
+      // Ignore storage persistence errors cleanly.
+    }
     if (paused) setConnection('checking');
     setPaused(!paused);
   };

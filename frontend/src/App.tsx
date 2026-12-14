@@ -189,6 +189,7 @@ const HubStoreScreen: React.FC = () => {
     DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
   );
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<DiagnosticsSnapshot | null>(null);
+  const diagnosticsAbortRef = useRef<AbortController | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [diagnosticsDownloading, setDiagnosticsDownloading] = useState<boolean>(false);
@@ -533,6 +534,8 @@ const HubStoreScreen: React.FC = () => {
       webAppsSeqRef.current += 1;
       webAppsAbortRef.current?.abort();
       webAppsAbortRef.current = null;
+      diagnosticsAbortRef.current?.abort();
+      diagnosticsAbortRef.current = null;
     };
   }, [fetchCatalog]);
 
@@ -557,7 +560,12 @@ const HubStoreScreen: React.FC = () => {
     }
     const ownerDoc = hubMenuWrapRef.current?.ownerDocument ?? document;
     const handlePointerDown = (event: PointerEvent) => {
-      if (hubMenuWrapRef.current && !hubMenuWrapRef.current.contains(event.target as Node)) {
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      if (
+        hubMenuWrapRef.current &&
+        !path.includes(hubMenuWrapRef.current) &&
+        !hubMenuWrapRef.current.contains(event.target as Node)
+      ) {
         setHubMenuOpen(false);
       }
     };
@@ -1367,6 +1375,8 @@ const HubStoreScreen: React.FC = () => {
 
   const handlePopTopModal = useCallback(() => {
     pluginInfoRequest.current?.abort();
+    diagnosticsAbortRef.current?.abort();
+    diagnosticsAbortRef.current = null;
     setUninstallCleanMode('none');
     setStorageExpanded(false);
     setModalState((prev) => popTopModal(prev));
@@ -1374,6 +1384,9 @@ const HubStoreScreen: React.FC = () => {
 
   const loadDiagnosticsSnapshot = useCallback(
     async (includeLogs: boolean, windowMinutes: number = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES) => {
+      diagnosticsAbortRef.current?.abort();
+      const controller = new AbortController();
+      diagnosticsAbortRef.current = controller;
       setDiagnosticsLoading(true);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
@@ -1383,8 +1396,15 @@ const HubStoreScreen: React.FC = () => {
           cache: 'no-store',
           credentials: 'same-origin',
           headers: buildAuthedHeaders(false, false),
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) {
+          return;
+        }
         const body = (await resp.json().catch(() => null)) as DiagnosticsApiResponse | null;
+        if (controller.signal.aborted) {
+          return;
+        }
         if (resp.status === 401) {
           const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
           clearAuthSession(authMsg);
@@ -1398,9 +1418,15 @@ const HubStoreScreen: React.FC = () => {
           serializeDiagnosticsSnapshot(body.diagnostics, body.filename, body.downloadBridge),
         );
       } catch (err) {
+        if (controller.signal.aborted) {
+          return;
+        }
         setDiagnosticsError(err instanceof Error ? err.message : '生成诊断快照失败');
       } finally {
-        setDiagnosticsLoading(false);
+        if (diagnosticsAbortRef.current === controller) {
+          diagnosticsAbortRef.current = null;
+          setDiagnosticsLoading(false);
+        }
       }
     },
     [buildAuthedHeaders, clearAuthSession, hubUrl],

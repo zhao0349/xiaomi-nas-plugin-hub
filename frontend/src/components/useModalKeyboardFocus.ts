@@ -10,11 +10,18 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 let activeTransientModalStack: string[] = [];
+let nextTransientLayerGen = 0;
+const transientLayerGenerations = new Map<string, number>();
 
 export function registerTransientModalLayer(layerId: string): () => void {
+  const gen = ++nextTransientLayerGen;
+  transientLayerGenerations.set(layerId, gen);
   activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
   return () => {
     activeTransientModalStack = removeTransientModalLayer(activeTransientModalStack, layerId);
+    if (transientLayerGenerations.get(layerId) === gen) {
+      transientLayerGenerations.delete(layerId);
+    }
   };
 }
 
@@ -48,6 +55,7 @@ export function useModalKeyboardFocus({
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  const restoredDuringOpenRef = useRef(false);
   const rootNodeRef = useRef<
     (Document & { getElementById?: (id: string) => HTMLElement | null })
     | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
@@ -55,6 +63,7 @@ export function useModalKeyboardFocus({
   >(null);
 
   const restoreTriggerFocus = useCallback(() => {
+    restoredDuringOpenRef.current = true;
     if (typeof window === 'undefined' || typeof document === 'undefined') {
       return;
     }
@@ -66,7 +75,7 @@ export function useModalKeyboardFocus({
       ? (rootNode?.getElementById?.(triggerElementId) ?? document.getElementById(triggerElementId))
       : null;
     const targetEl = targetById ?? triggerRef?.current ?? previousActiveElementRef.current;
-    if (!targetEl || typeof targetEl.focus !== 'function') {
+    if (!targetEl || !targetEl.isConnected || typeof targetEl.focus !== 'function') {
       return;
     }
     targetEl.focus({ preventScroll: true });
@@ -82,6 +91,7 @@ export function useModalKeyboardFocus({
       return;
     }
 
+    restoredDuringOpenRef.current = false;
     const initialRoot = dialogRef.current?.getRootNode?.() as
       | (Document & { getElementById?: (id: string) => HTMLElement | null })
       | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
@@ -92,6 +102,8 @@ export function useModalKeyboardFocus({
     previousActiveElementRef.current =
       ((initialRoot && 'activeElement' in initialRoot ? initialRoot.activeElement : null) ??
         document.activeElement) as HTMLElement | null;
+    const myGen = ++nextTransientLayerGen;
+    transientLayerGenerations.set(layerId, myGen);
     activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
 
     // Move focus into the newly opened modal/sheet on initial open
@@ -164,13 +176,51 @@ export function useModalKeyboardFocus({
       }
     };
 
+    const capturedRoot = rootNodeRef.current;
+    const capturedPrevActive = previousActiveElementRef.current;
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.cancelAnimationFrame(focusTimer);
       window.removeEventListener('keydown', handleKeyDown, true);
       activeTransientModalStack = removeTransientModalLayer(activeTransientModalStack, layerId);
+      if (transientLayerGenerations.get(layerId) === myGen) {
+        transientLayerGenerations.delete(layerId);
+      }
+      if (!restoredDuringOpenRef.current) {
+        window.requestAnimationFrame(() => {
+          const currentTopId = activeTransientModalStack[activeTransientModalStack.length - 1];
+          const currentTopGen = currentTopId
+            ? (transientLayerGenerations.get(currentTopId) ?? Infinity)
+            : 0;
+          if (currentTopGen >= myGen) {
+            return;
+          }
+          const targetById = triggerElementId
+            ? (capturedRoot?.getElementById?.(triggerElementId) ??
+              document.getElementById(triggerElementId))
+            : null;
+          const fallbackTarget = targetById ?? triggerRef?.current ?? capturedPrevActive;
+          if (!fallbackTarget || !fallbackTarget.isConnected || typeof fallbackTarget.focus !== 'function') {
+            return;
+          }
+          const targetRoot = (fallbackTarget.getRootNode?.() ?? capturedRoot) as
+            | (Document | ShadowRoot)
+            | null;
+          const activeEl =
+            ((targetRoot && 'activeElement' in targetRoot ? targetRoot.activeElement : null) ??
+              document.activeElement) as Element | null;
+          const focusLost =
+            !activeEl ||
+            activeEl === document.body ||
+            activeEl === document.documentElement ||
+            (targetRoot instanceof ShadowRoot && activeEl === targetRoot.host);
+          if (focusLost) {
+            fallbackTarget.focus({ preventScroll: true });
+          }
+        });
+      }
     };
-  }, [dialogRef, isOpen, layerId, restoreTriggerFocus]);
+  }, [dialogRef, isOpen, layerId, restoreTriggerFocus, triggerElementId, triggerRef]);
 
   return { restoreTriggerFocus };
 }

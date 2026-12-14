@@ -254,6 +254,10 @@ export function TimePicker({
       }
       const width = Math.max(0, (right - left) / sx);
       const height = Math.max(0, (bottom - top) / sy);
+      if (a.bottom <= top || a.top >= bottom || a.right <= left || a.left >= right) {
+        setSurface(null);
+        return;
+      }
       const below = (bottom - a.bottom) / sy - 6;
       const above = (a.top - top) / sy - 6;
       const floating = Math.max(above, below) < 240;
@@ -261,13 +265,15 @@ export function TimePicker({
       const space = Math.max(0, floating ? height - 16 : flip ? above : below);
       plane.dataset.floating = String(floating);
       plane.dataset.flip = String(!floating && flip);
+      const maxX = Math.max(4, width - Math.min(264, width - 8) - 4);
+      const rawY = flip ? (bottom - a.top) / sy + 6 : (a.bottom - top) / sy + 6;
       const vars: Record<string, number> = {
         left: (left - rect.left) / sx,
         top: (top - rect.top) / sy,
         width,
         height,
-        x: Math.max(4, Math.min((a.left - left) / sx, width - 264 - 4)),
-        y: flip ? (bottom - a.top) / sy + 6 : (a.bottom - top) / sy + 6,
+        x: Math.max(4, Math.min((a.left - left) / sx, maxX)),
+        y: Math.max(4, Math.min(rawY, Math.max(4, height - 4))),
         space,
       };
       for (const [name, size] of Object.entries(vars)) {

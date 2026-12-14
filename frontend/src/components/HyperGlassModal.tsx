@@ -1,6 +1,8 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { resolvePickerPortalTarget } from './MobilePickerSheet';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
 export interface HyperGlassModalProps {
@@ -54,14 +56,39 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
   children,
   footer,
 }) => {
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const backdropPointerDownRef = useRef<boolean | null>(null);
   const reactTitleId = useId();
   const titleId = `${modalId}-title-${reactTitleId}`;
+  const isBrowser = typeof document !== 'undefined';
+  const [portalState, setPortalState] = useState<{
+    resolved: boolean;
+    inline: boolean;
+    target: Element | DocumentFragment | null;
+  }>({ resolved: !isBrowser, inline: !isBrowser, target: null });
+
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      setPortalState({ resolved: false, inline: false, target: null });
+      return;
+    }
+    const anchorEl = anchorRef.current;
+    // NvrDialogLayer wraps modals inside `.nvr-bulk-overlay` to constrain to small desktop host windows.
+    if (anchorEl?.closest('.nvr-bulk-overlay')) {
+      setPortalState({ resolved: true, inline: true, target: null });
+      return;
+    }
+    const target = resolvePickerPortalTarget(anchorEl);
+    setPortalState({ resolved: true, inline: target === null, target });
+  }, [isOpen]);
+
+  const activeModalOpen = isOpen && (!isBrowser || portalState.resolved);
 
   const { restoreTriggerFocus } = useModalKeyboardFocus({
     layerId: modalId,
-    isOpen,
+    isOpen: activeModalOpen,
     dialogRef,
     triggerElementId,
     triggerRef,
@@ -70,12 +97,12 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
   });
 
   useEffect(() => {
-    if (!isOpen || typeof document === 'undefined') {
+    if (!activeModalOpen || typeof document === 'undefined') {
       return undefined;
     }
     const target = resolveScrollLockTarget(backdropRef.current);
     return acquireModalScrollLock(target);
-  }, [isOpen]);
+  }, [activeModalOpen]);
 
   if (!isOpen) {
     return null;
@@ -94,13 +121,27 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
       ? footer({ onRequestClose: handleRequestClose, restoreTriggerFocus })
       : footer;
 
-  return (
+  const anchorNode = isBrowser ? (
+    <span ref={anchorRef} style={{ display: 'none' }} aria-hidden="true" />
+  ) : null;
+
+  if (isBrowser && !portalState.resolved) {
+    return anchorNode;
+  }
+
+  const modalMarkup = (
     <div
       ref={backdropRef}
       className={`hg-modal-backdrop${nested ? ' hg-modal-nested' : ''}`}
       role="presentation"
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = event.target === event.currentTarget;
+      }}
       onClick={(event) => {
-        if (event.target === event.currentTarget) {
+        const allowClose =
+          event.target === event.currentTarget && backdropPointerDownRef.current !== false;
+        backdropPointerDownRef.current = null;
+        if (allowClose) {
           handleRequestClose();
         }
       }}
@@ -142,5 +183,21 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
         {renderedFooter ? <div className="hg-modal-footer">{renderedFooter}</div> : null}
       </div>
     </div>
+  );
+
+  if (!isBrowser || portalState.inline || !portalState.target) {
+    return (
+      <>
+        {anchorNode}
+        {modalMarkup}
+      </>
+    );
+  }
+
+  return (
+    <>
+      {anchorNode}
+      {createPortal(modalMarkup, portalState.target)}
+    </>
   );
 };
