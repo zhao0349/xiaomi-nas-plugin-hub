@@ -36,6 +36,8 @@ export type HyperGlassIconName =
   | 'drive-smart'
   | 'standby-moon'
   | 'arrow-left'
+  | 'arrow-up'
+  | 'check'
   | 'docker-box'
   | 'image-layers'
   | 'compose-topology'
@@ -476,6 +478,17 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             <polyline points="11 18 5 12 11 6" />
           </>
         );
+
+      case 'arrow-up':
+        return (
+          <>
+            <line x1="12" y1="19" x2="12" y2="5" />
+            <polyline points="6 11 12 5 18 11" />
+          </>
+        );
+
+      case 'check':
+        return <polyline points="5 12.5 10 17.5 19 7" />;
 
       case 'plugin-container':
       case 'docker-box':

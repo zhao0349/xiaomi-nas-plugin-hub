@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   deriveImmediateChildDirectories,
   getParentDirectoryPath,
@@ -69,7 +69,36 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   const [subfolderNotice, setSubfolderNotice] = useState<string | null>(null);
   const [subfolderNoticeIsError, setSubfolderNoticeIsError] = useState<boolean>(false);
   const [creatingSubfolder, setCreatingSubfolder] = useState<boolean>(false);
+  const [pathCopied, setPathCopied] = useState<boolean>(false);
   const initialBrowseTriggeredRef = useRef<boolean>(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const copyBtnRef = useRef<HTMLButtonElement | null>(null);
+  const currentDirRef = useRef<string>(currentDir);
+  currentDirRef.current = currentDir;
+  const mountedRef = useRef<boolean>(true);
+
+  const clearCopyFeedback = useCallback(() => {
+    if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setPathCopied(false);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    clearCopyFeedback();
+  }, [currentDir, clearCopyFeedback]);
 
   useEffect(() => {
     setAvailableDirs([...directories]);
@@ -144,6 +173,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     if (!normalized) {
       return;
     }
+    clearCopyFeedback();
     setCurrentDir(normalized);
     setSubfolderNotice(null);
     setSubfolderNoticeIsError(false);
@@ -152,8 +182,74 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     }
   };
 
+  const handleCopyPath = async () => {
+    const targetPath = currentDir;
+    if (!targetPath.trim() || pathCopied) {
+      return;
+    }
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(targetPath);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== 'undefined') {
+      const rootNode = copyBtnRef.current?.getRootNode?.() as
+        | (Document | ShadowRoot)
+        | undefined;
+      const prevFocused =
+        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
+          document.activeElement) as HTMLElement | null;
+      const fallbackInput = document.createElement('textarea');
+      fallbackInput.value = targetPath;
+      fallbackInput.setAttribute('readonly', '');
+      fallbackInput.style.position = 'fixed';
+      fallbackInput.style.top = '-9999px';
+      fallbackInput.style.left = '-9999px';
+      try {
+        document.body.appendChild(fallbackInput);
+        fallbackInput.select();
+        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        if (fallbackInput.parentNode) {
+          fallbackInput.parentNode.removeChild(fallbackInput);
+        }
+        if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
+          prevFocused.focus({ preventScroll: true });
+        }
+      }
+    }
+    if (!mountedRef.current || currentDirRef.current !== targetPath) {
+      return;
+    }
+    if (copied) {
+      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      setPathCopied(true);
+      if (typeof window !== 'undefined') {
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          if (mountedRef.current) {
+            setPathCopied(false);
+          }
+        }, 2000);
+      }
+    } else {
+      setSubfolderNotice(`当前环境不支持一键写入剪贴板，请手动复制路径：${targetPath}`);
+      setSubfolderNoticeIsError(false);
+    }
+  };
+
   const handleAddSubfolder = async () => {
-    const check = validateCreateSubfolderInput(currentDir, customSubfolder, siblingNames);
+    const parentPath = currentDir;
+    const check = validateCreateSubfolderInput(parentPath, customSubfolder, siblingNames);
     if (!check.valid || !check.nextPath) {
       setSubfolderNotice(check.error);
       setSubfolderNoticeIsError(Boolean(check.error));
@@ -168,7 +264,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     setSubfolderNotice(null);
     setSubfolderNoticeIsError(false);
     try {
-      const res = await onCreateSubfolder(currentDir, customSubfolder);
+      const res = await onCreateSubfolder(parentPath, customSubfolder);
       if (!res.ok || !res.path) {
         setSubfolderNotice(res.error || '新建子目录失败');
         setSubfolderNoticeIsError(true);
@@ -176,17 +272,27 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
       }
       const newPath = res.path;
       setAvailableDirs((prev) => {
-        if (Array.isArray(res.directories) && res.directories.length > 0) {
-          return res.directories.includes(newPath)
-            ? res.directories
-            : [...res.directories, newPath];
+        const merged = new Set(prev);
+        if (Array.isArray(res.directories)) {
+          for (const dir of res.directories) {
+            if (typeof dir === 'string' && dir.trim()) {
+              merged.add(dir);
+            }
+          }
         }
-        return prev.includes(newPath) ? prev : [...prev, newPath];
+        merged.add(newPath);
+        return Array.from(merged);
       });
-      setCurrentDir(newPath);
       setCustomSubfolder('');
       setSubfolderNotice(`已创建子目录：${res.path}`);
       setSubfolderNoticeIsError(false);
+      if (onBrowseDirectory) {
+        try {
+          await onBrowseDirectory(parentPath);
+        } catch {
+          // 刷新失败由父级 loadError 呈现，不覆盖“已创建子目录”提示
+        }
+      }
     } catch (err) {
       setSubfolderNotice(err instanceof Error && err.message ? err.message : '新建子目录请求失败');
       setSubfolderNoticeIsError(true);
@@ -239,73 +345,108 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         </>
       )}
     >
-      {/* Navigation Breadcrumbs + Parent Button (Hidden at Root) */}
+      {/* Navigation Breadcrumbs */}
       <div className="hg-folder-nav-row">
         <nav
           className="hg-folder-breadcrumbs"
           aria-label="目录面包屑导航"
           data-testid="folder-browser-breadcrumbs"
         >
-          {breadcrumbs.map((crumb, index) => {
-            const isLast = index === breadcrumbs.length - 1;
-            return (
-              <React.Fragment key={crumb.path}>
-                {index > 0 ? (
-                  <span className="hg-folder-crumb-sep" aria-hidden="true">
-                    /
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  className={`hg-folder-crumb ${isLast ? 'is-current' : ''}`}
-                  aria-current={isLast ? 'page' : undefined}
-                  disabled={loadingDirectories}
-                  onClick={() => void handleNavigateToDirectory(crumb.path)}
-                  title={crumb.path}
-                  data-testid={`folder-crumb-${index}`}
-                >
-                  {crumb.label}
-                </button>
-              </React.Fragment>
-            );
-          })}
+          {breadcrumbs.length === 0 ? (
+            <span className="hg-folder-empty-path" data-testid="folder-browser-empty-path">
+              未选择目录
+            </span>
+          ) : (
+            breadcrumbs.map((crumb, index) => {
+              const isLast = index === breadcrumbs.length - 1;
+              return (
+                <React.Fragment key={crumb.path}>
+                  {index > 0 ? (
+                    <span className="hg-folder-crumb-sep" aria-hidden="true">
+                      /
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={`hg-folder-crumb ${isLast ? 'is-current' : ''}`}
+                    aria-current={isLast ? 'page' : undefined}
+                    disabled={loadingDirectories || creatingSubfolder}
+                    onClick={() => void handleNavigateToDirectory(crumb.path)}
+                    title={crumb.path}
+                    data-testid={`folder-crumb-${index}`}
+                  >
+                    {crumb.label}
+                  </button>
+                </React.Fragment>
+              );
+            })
+          )}
         </nav>
-
-        {parentDir !== null ? (
-          <button
-            type="button"
-            className="hg-btn hg-btn-sm"
-            disabled={loadingDirectories}
-            onClick={() => void handleNavigateToDirectory(parentDir)}
-            data-testid="folder-browser-up-btn"
-          >
-            <span aria-hidden="true">↑</span>
-            <span>上一级</span>
-          </button>
-        ) : null}
       </div>
 
-      <div className="hg-folder-current-bar">
-        <span className="hg-folder-current-label">当前目录</span>
-        <code className="hg-folder-current-code" data-testid="folder-browser-selected-path">
-          {currentDir.trim() ? currentDir : '未选择目录'}
-        </code>
-        {onBrowseDirectory && currentDir.trim() ? (
-          <button
-            type="button"
-            className="hg-btn hg-btn-sm"
-            disabled={loadingDirectories}
-            onClick={() => void onBrowseDirectory(currentDir)}
-            data-testid="folder-browser-refresh-btn"
-          >
-            <HyperGlassIcon name="refresh" size={13} className={loadingDirectories ? 'hg-spin' : ''} />
-            <span>刷新</span>
-          </button>
-        ) : null}
+      {/* Directory Action Toolbar */}
+      <div
+        className="hg-folder-action-bar"
+        role="toolbar"
+        aria-label="目录操作"
+        data-testid="folder-browser-action-bar"
+      >
+        <button
+          type="button"
+          className="hg-btn hg-btn-sm hg-folder-action-btn"
+          disabled={parentDir === null || loadingDirectories || creatingSubfolder}
+          aria-label="上一级"
+          title={parentDir === null ? '已在根目录' : '上一级'}
+          onClick={() => {
+            if (parentDir !== null) {
+              void handleNavigateToDirectory(parentDir);
+            }
+          }}
+          data-testid="folder-browser-up-btn"
+        >
+          <HyperGlassIcon name="arrow-up" size={14} />
+          <span className="hg-folder-btn-label">上一级</span>
+        </button>
+
+        <button
+          type="button"
+          className="hg-btn hg-btn-sm hg-folder-action-btn"
+          disabled={!onBrowseDirectory || !currentDir.trim() || loadingDirectories || creatingSubfolder}
+          aria-label="刷新当前目录"
+          title="刷新"
+          onClick={() => {
+            if (onBrowseDirectory && currentDir.trim()) {
+              void onBrowseDirectory(currentDir);
+            }
+          }}
+          data-testid="folder-browser-refresh-btn"
+        >
+          <HyperGlassIcon name="refresh" size={14} className={loadingDirectories ? 'hg-spin' : ''} />
+          <span className="hg-folder-btn-label">刷新</span>
+        </button>
+
+        <button
+          ref={copyBtnRef}
+          type="button"
+          className={`hg-btn hg-btn-sm hg-folder-action-btn hg-folder-copy-btn${pathCopied ? ' is-copied' : ''}`}
+          disabled={!currentDir.trim()}
+          aria-label={pathCopied ? '已复制当前路径' : '复制当前路径'}
+          title={pathCopied ? '已复制' : '复制路径'}
+          data-copied={pathCopied ? 'true' : 'false'}
+          onClick={() => void handleCopyPath()}
+          data-testid="folder-browser-copy-btn"
+        >
+          <HyperGlassIcon name={pathCopied ? 'check' : 'copy'} size={14} />
+          <span className="hg-folder-btn-label">{pathCopied ? '已复制' : '复制路径'}</span>
+        </button>
       </div>
 
       {loadError ? (
-        <div className="hg-modal-danger-box" role="alert" data-testid="folder-browser-load-error">
+        <div
+          className="hg-modal-danger-box hg-folder-load-error"
+          role="alert"
+          data-testid="folder-browser-load-error"
+        >
           {loadError}
         </div>
       ) : null}
@@ -344,16 +485,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         )}
       </div>
 
-      {activeNotice ? (
-        <div
-          className={activeNoticeIsError ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
-          role={activeNoticeIsError ? 'alert' : 'status'}
-          data-testid="folder-browser-subfolder-notice"
-        >
-          {activeNotice}
-        </div>
-      ) : null}
-
       <div className="hg-folder-new-row">
         <input
           type="text"
@@ -383,14 +514,31 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         />
         <button
           type="button"
-          className="hg-btn"
+          className="hg-btn hg-folder-create-btn"
+          aria-label={creatingSubfolder ? '正在创建子目录' : '新建子目录'}
+          title={creatingSubfolder ? '正在创建…' : '新建子目录'}
           onClick={() => void handleAddSubfolder()}
           disabled={!currentDir.trim() || !customSubfolder.trim() || Boolean(liveInputError) || creatingSubfolder}
+          data-testid="folder-browser-create-btn"
         >
-          <HyperGlassIcon name="folder-plus" size={15} />
-          <span>{creatingSubfolder ? '正在创建…' : '新建子目录'}</span>
+          <HyperGlassIcon
+            name={creatingSubfolder ? 'spinner' : 'folder-plus'}
+            size={15}
+            className={creatingSubfolder ? 'hg-spin' : ''}
+          />
+          <span className="hg-folder-btn-label">{creatingSubfolder ? '正在创建…' : '新建子目录'}</span>
         </button>
       </div>
+
+      {activeNotice ? (
+        <div
+          className={activeNoticeIsError ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+          role={activeNoticeIsError ? 'alert' : 'status'}
+          data-testid="folder-browser-subfolder-notice"
+        >
+          {activeNotice}
+        </div>
+      ) : null}
     </HyperGlassModal>
   );
 };

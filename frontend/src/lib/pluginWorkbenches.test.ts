@@ -1087,7 +1087,50 @@ test('FolderBrowserModal empty state, directory drilldown merge, cross-platform 
     modalId: 'empty', title: '选择', storageLabel: 'NAS', directories: [], initialPath: '', onCancel: () => undefined, onConfirm: () => undefined,
   }));
   assert.ok(folderHtml.includes('data-testid="folder-browser-empty-list"'));
+  assert.ok(folderHtml.includes('data-testid="folder-browser-empty-path"'));
+  assert.ok(!folderHtml.includes('data-testid="folder-browser-selected-path"'));
+  assert.ok(folderHtml.includes('data-testid="folder-browser-action-bar"'));
+  assert.match(folderHtml, /<button[^>]*disabled=""[^>]*data-testid="folder-browser-up-btn"/);
+  assert.match(folderHtml, /<button[^>]*disabled=""[^>]*data-testid="folder-browser-refresh-btn"/);
+  assert.match(folderHtml, /<button[^>]*disabled=""[^>]*data-testid="folder-browser-copy-btn"/);
+  assert.ok(folderHtml.includes('hg-folder-new-row'));
+  assert.ok(folderHtml.includes('hg-folder-btn-label'));
   assertNoDemoComparisonCopy(folderHtml, 'FolderBrowserModal');
+
+  const rootHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
+    modalId: 'root',
+    title: '选择',
+    storageLabel: 'NAS',
+    directories: ['/nas/pool0/u10001/data', '/nas/pool0/u10001/data/Photos'],
+    initialPath: '/nas/pool0/u10001/data',
+    onBrowseDirectory: () => undefined,
+    onCancel: () => undefined,
+    onConfirm: () => undefined,
+  }));
+  assert.ok(!rootHtml.includes('data-testid="folder-browser-selected-path"'));
+  assert.ok(!rootHtml.includes('data-testid="folder-browser-empty-path"'));
+  const rootUpBtn = rootHtml.match(/<button[^>]*data-testid="folder-browser-up-btn"[^>]*>/)?.[0] ?? '';
+  const rootRefreshBtn = rootHtml.match(/<button[^>]*data-testid="folder-browser-refresh-btn"[^>]*>/)?.[0] ?? '';
+  const rootCopyBtn = rootHtml.match(/<button[^>]*data-testid="folder-browser-copy-btn"[^>]*>/)?.[0] ?? '';
+  assert.match(rootUpBtn, /\bdisabled=/);
+  assert.doesNotMatch(rootRefreshBtn, /\bdisabled=/);
+  assert.doesNotMatch(rootCopyBtn, /\bdisabled=/);
+
+  const childErrHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
+    modalId: 'child',
+    title: '选择',
+    storageLabel: 'NAS',
+    directories: ['/nas/pool0/u10001/data/Photos', '/nas/pool0/u10001/data/Photos/2026'],
+    initialPath: '/nas/pool0/u10001/data/Photos',
+    loadError: '读取失败',
+    onBrowseDirectory: () => undefined,
+    onCancel: () => undefined,
+    onConfirm: () => undefined,
+  }));
+  const childUpBtn = childErrHtml.match(/<button[^>]*data-testid="folder-browser-up-btn"[^>]*>/)?.[0] ?? '';
+  assert.doesNotMatch(childUpBtn, /\bdisabled=/);
+  assert.ok(childErrHtml.includes('hg-folder-load-error'));
+  assert.ok(childErrHtml.includes('data-testid="folder-browser-create-btn"'));
 });
 
 test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and independent plugin closures', async () => {
