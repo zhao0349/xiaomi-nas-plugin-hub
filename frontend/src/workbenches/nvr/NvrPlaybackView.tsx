@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
+import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import {
   recordingLocalTimeToIso,
   type NvrCameraItem, type NvrCapabilities, type NvrDaysPayload, type NvrEngineStatus, type NvrTimelineGap,
@@ -9,7 +10,7 @@ import {
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrPlaybackVideo } from './NvrPlaybackVideo';
 import { NvrFullscreenStage, NvrPlayIcon, useNvrFullscreen } from './NvrFullscreenStage';
-import { captureVideoFramePng } from '../../lib/nvrPlayer';
+import { captureVideoFramePngBlob } from '../../lib/nvrPlayer';
 import { NvrTimelineBar } from './NvrTimelineBar';
 import { deviceDate } from './nvrTimelineWindow';
 import { useNvrPlaybackQueue } from './useNvrPlaybackQueue';
@@ -47,6 +48,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
   const [days, setDays] = useState<string[]>([]);
   const [metaError, setMetaError] = useState('');
   const [snapshotNotice, setSnapshotNotice] = useState('');
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
   const fs = useNvrFullscreen();
   const [revision, setRevision] = useState(0);
   const queue = useNvrPlaybackQueue(runtimeCtx, cameraId, capabilities.mediaBasePath,
@@ -157,11 +159,36 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
   const toggle = () => { if (bounds?.firstStart) queue.toggle(); };
   const canPlay = Boolean(bounds?.firstStart);
   const selectedDate = deviceDate(queue.timeMs, zone, offset);
-  function snapshot() {
-    const active = queue.clips[0];
-    const video = active && queue.players.current.get(active.jobId)?.video;
-    const result = captureVideoFramePng(video && video.readyState >= 2 ? video : null, `nvr-vod-${selectedDate}`);
-    setSnapshotNotice(result.ok ? `已抓拍 ${result.filename}` : result.error || '抓拍失败');
+  async function snapshot() {
+    if (snapshotBusy) return;
+    setSnapshotBusy(true);
+    try {
+      const active = queue.clips[0];
+      const video = active && queue.players.current.get(active.jobId)?.video;
+      const result = await captureVideoFramePngBlob(
+        video && video.readyState >= 2 ? video : null,
+        `nvr-vod-${selectedDate}`,
+      );
+      if (!result.ok || !result.blob) {
+        setSnapshotNotice(result.error || '抓拍失败');
+        return;
+      }
+      const dispatched = await dispatchNvrSnapshotDownload({
+        filename: result.filename,
+        blob: result.blob,
+        runtimeCtx,
+        downloadBridge: capabilities.downloadBridge,
+      });
+      setSnapshotNotice(
+        dispatched.ok
+          ? dispatched.dispatchedVia === 'browser_blob'
+            ? `已抓拍 ${result.filename}`
+            : dispatched.message
+          : dispatched.message || dispatched.error || '抓拍失败',
+      );
+    } finally {
+      setSnapshotBusy(false);
+    }
   }
   return (
     <div className="hg-nvr-playback-main">
@@ -193,8 +220,10 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
             <button type="button" className="hg-btn hg-btn-sm" aria-pressed={queue.muted} data-testid="nvr-playback-mute"
               onClick={() => queue.setMuted(!queue.muted)}><HyperGlassIcon name={queue.muted ? 'volume-off' : 'volume-on'} size={16} />
               {queue.muted ? '开启声音' : '静音'}</button>
-            <button type="button" className="hg-btn hg-btn-sm" disabled={!queue.clips.length}
-              data-testid="nvr-playback-snapshot" onClick={snapshot}><HyperGlassIcon name="snapshot" size={16} />抓拍</button>
+            <button type="button" className="hg-btn hg-btn-sm" disabled={!queue.clips.length || snapshotBusy}
+              data-testid="nvr-playback-snapshot" onClick={() => void snapshot()}>
+              <HyperGlassIcon name="snapshot" size={16} />{snapshotBusy ? '抓拍中…' : '抓拍'}
+            </button>
             <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fs.fullscreen} data-testid="nvr-playback-fullscreen-btn"
               onClick={() => void fs.toggleFullscreen()}>
               <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={16} />

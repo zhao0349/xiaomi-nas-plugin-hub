@@ -15,6 +15,11 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from hub.download_bridge import (
+    build_download_bridge_capabilities,
+    sanitize_export_filename,
+    stage_export_file,
+)
 from hub.nvr_transport import native_media_epoch
 from hub.security import (
     DEFAULT_CSP, DataPoolSandbox, SecurityBoundaryError, ZeroTrustPluginHTTPServer,
@@ -27,6 +32,7 @@ from .nvr_media import NvrMedia
 
 MEDIA_COOKIE = "xiaomi_nvr_media_session"
 SOCKET = "/run/xiaomi-nvr/http.sock"
+MAX_SNAPSHOT_PNG_BYTES = 8 * 1024 * 1024
 SOURCE_FIELDS = {"mainUrl", "mainUsername", "mainPassword", "subUrl", "subUsername", "subPassword"}
 SAVE_FIELDS = SOURCE_FIELDS | {"id", "name", "enabled", "recordingEnabled", "audioEnabled",
                                "keepMainPassword", "keepSubPassword"}
@@ -218,11 +224,8 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             result = engine.state()
             result["capabilities"] = {
                 "hasFfmpeg": bool(self.server.ffmpeg_version), "ffmpegVersion": self.server.ffmpeg_version,
-                "mediaBasePath": prefix + "/media/", "downloadBridge": {
-                    "androidNormalDownload": entry != "lan",
-                    "windowsMicroApp": entry != "lan",
-                    "browserHttp": entry == "lan",
-                },
+                "mediaBasePath": prefix + "/media/",
+                "downloadBridge": build_download_bridge_capabilities(is_lan_direct=(entry == "lan")),
                 "officialIpcNotice": "仅管理机主添加的 RTSP 摄像机，米家摄像机由原厂应用管理。",
             }
         elif sub_path == "/api/storage/dirs":
@@ -259,7 +262,51 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             self.server.revocations.revoke(session["token"], session["expires"])
             self._send_json(200, {"ok": True})
             return
-        if sub_path == "/api/storage/dirs":
+        if sub_path == "/api/snapshots/prepare-download":
+            raw_ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if raw_ct != "image/png":
+                self._drain_small_request_body()
+                raise SecurityBoundaryError("INVALID_CONTENT_TYPE", "抓拍上传仅支持 image/png 格式", 400)
+            if self._header_values("Transfer-Encoding"):
+                self.close_connection = True
+                raise SecurityBoundaryError("INVALID_CONTENT_LENGTH", "不支持分块传输请求体", 400)
+            cl_values = self._header_values("Content-Length")
+            if len(cl_values) > 1:
+                self.close_connection = True
+                raise SecurityBoundaryError("INVALID_CONTENT_LENGTH", "请求长度头重复", 400)
+            raw_cl = cl_values[0].strip() if cl_values else "0"
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
+                raise SecurityBoundaryError("INVALID_CONTENT_LENGTH", "请求长度头格式无效", 400)
+            length = int(raw_cl)
+            if length < 24 or length > MAX_SNAPSHOT_PNG_BYTES:
+                if length > 0:
+                    self._drain_small_request_body(max_bytes=65536)
+                self.close_connection = True
+                raise SecurityBoundaryError(
+                    "PAYLOAD_OUT_OF_BOUNDS",
+                    f"抓拍 PNG 大小须在 24 B 到 {MAX_SNAPSHOT_PNG_BYTES} B 之间",
+                    400,
+                )
+            raw_png = self._read_exact_body(length, timeout_sec=15.0)
+            if len(raw_png) < 24 or raw_png[:8] != b"\x89PNG\r\n\x1a\n" or raw_png[12:16] != b"IHDR":
+                raise SecurityBoundaryError("INVALID_PNG", "上传的数据不是有效的 PNG 图像", 400)
+            qmap = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            raw_filename = (qmap.get("filename") or [""])[-1]
+            safe_name = sanitize_export_filename(
+                raw_filename,
+                default_stem="nvr-snapshot",
+                extension=".png",
+            )
+            result = stage_export_file(
+                engine.sandbox,
+                category="nvr-snapshots",
+                filename=safe_name,
+                payload=raw_png,
+                mime_type="image/png",
+                allowed_extensions=(".png",),
+            )
+        elif sub_path == "/api/storage/dirs":
             data = self._read_json_object(allowed_keys={"parent", "name"})
             if not isinstance(data.get("parent"), str) or not isinstance(data.get("name"), str):
                 raise SecurityBoundaryError("INVALID_REQUEST", "需要父目录和目录名", 400)

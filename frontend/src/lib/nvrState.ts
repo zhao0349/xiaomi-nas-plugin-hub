@@ -1,4 +1,5 @@
 import type { FrontendHostChannel } from './navigation';
+import type { NasDownloadBridgeCapabilities } from './nasDownload';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
 
 export type NvrEngineStatus = 'stopped' | 'starting' | 'running' | 'failed';
@@ -90,11 +91,7 @@ export interface NvrCameraItem {
   probed: NvrCameraProbed;
 }
 
-export interface NvrDownloadBridgeCapabilities {
-  androidNormalDownload: boolean;
-  windowsMicroApp: boolean;
-  browserHttp: boolean;
-}
+export type NvrDownloadBridgeCapabilities = NasDownloadBridgeCapabilities;
 
 export interface NvrCapabilities {
   hasFfmpeg: boolean;

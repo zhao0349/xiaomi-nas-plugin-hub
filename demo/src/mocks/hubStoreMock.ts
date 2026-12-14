@@ -729,6 +729,243 @@ export class HubStoreMock implements DemoEndpointHandler {
     };
   }
 
+  private buildDiagnosticsReport(includeLogs: boolean, windowMinutes: number, fullLogs: boolean) {
+    const mkSvc = (unit: string, activeState = 'active', subState = 'running') => ({
+      unit,
+      loadState: 'loaded',
+      activeState,
+      subState,
+      result: 'success',
+      execMainStatus: 0,
+      nRestarts: 0,
+      memoryCurrentBytes: 24 * 1024 * 1024,
+    });
+    const installedPkgs = this.packages.filter((x) => x.managed && x.status !== 'not_installed');
+    return {
+      schemaVersion: 2,
+      generatedAt: new Date().toISOString(),
+      reviewNotice: '浏览器离线/在线交互演示生成的脱敏诊断快照，不包含任何真实设备凭据或 /nas/pool0 用户文件路径。',
+      options: {
+        includeLogs,
+        windowMinutes,
+        fullLogs,
+        maxBytes: fullLogs ? 16 * 1024 * 1024 : 512 * 1024,
+      },
+      truncated: false,
+      truncationReasons: [],
+      sectionStatus: {
+        host: 'ok',
+        preflight: 'ok',
+        hub: 'ok',
+        plugins: 'ok',
+        logs: includeLogs ? 'ok' : 'skipped',
+      },
+      host: {
+        architecture: 'aarch64',
+        kernel: '6.6.35-yocto-standard',
+        pythonVersion: '3.12.4',
+        isolatedRoot: false,
+        uptimeSec: 186420,
+        loadAvg: { '1m': 0.34, '5m': 0.28, '15m': 0.25 },
+        memory: { totalBytes: 3911 * 1024 * 1024, availableBytes: 1820 * 1024 * 1024 },
+        dataDisk: { totalBytes: 4294967296, freeBytes: 2415919104 },
+        tmpDisk: { totalBytes: 1955 * 1024 * 1024, freeBytes: 1890 * 1024 * 1024 },
+        runDisk: { totalBytes: 1955 * 1024 * 1024, freeBytes: 1930 * 1024 * 1024 },
+        pool0Mounted: true,
+        pool0FsType: 'fuse.cfs',
+      },
+      preflight: {
+        ok: true,
+        summary: { pass: 9, warn: 0, fail: 0, info: 0 },
+        checks: [
+          { id: 'root_privilege', status: 'pass', summary: 'Running as root (uid=0)' },
+          { id: 'trust_anchor', status: 'pass', summary: 'Pinned trust anchor verified' },
+        ],
+      },
+      hub: {
+        version: this.hubVersion,
+        trustAnchor: {
+          present: true,
+          valid: true,
+          sha256: OFFICIAL_SIGNER.replace(/^SHA256:/, ''),
+          error: null,
+        },
+        nativeProjectionsStatus: 'ok',
+        nativeProjectionKeys: [
+          ...this.packages
+            .filter((x) => x.managed && Boolean(x.installedVersion) && Boolean(x.nativeProjected) && x.nativeProjectionKey)
+            .map((x) => String(x.nativeProjectionKey)),
+          ...this.webApps.filter((w) => w.pinned).map((w) => w.key),
+        ],
+        filesPresence: {
+          nativeEntryJson: true,
+          nativeProjectionsJson: true,
+          nativeAccessJson: true,
+          webAppsJson: true,
+        },
+        webApps: {
+          count: this.webApps.length,
+          pinnedCount: this.webApps.filter((w) => w.pinned).length,
+          proxyCount: this.webApps.filter((w) => w.openMode !== 'redirect').length,
+          redirectCount: this.webApps.filter((w) => w.openMode === 'redirect').length,
+          proxyRunning: true,
+        },
+        developerMode: {
+          state: this.developerState,
+          enabled: this.developerState === 'ENABLED',
+          enabledAtMs: null,
+          expiresAtMs: null,
+        },
+        update: { status: 'idle', latestVersion: null, message: null },
+        autoUpdate: {
+          ...this.autoUpdatePayload().config,
+          learning: false,
+          sampleHours: 72,
+          lastCheckAt: Math.floor(Date.now() / 1000) - 3600,
+          nextCheckAt: Math.floor(Date.now() / 1000) + 39600,
+          pausedCount: 0,
+          pausedTargets: [],
+          historyCount: this.autoUpdateHistory.length,
+          recentHistory: this.autoUpdateHistory.slice(0, 5),
+        },
+        marketSources: this.sources.map((s) => ({
+          id: s.id,
+          name: s.name,
+          url: s.url,
+          fingerprint: s.fingerprint,
+          enabled: s.enabled,
+          cachePresent: true,
+          cacheVerified: true,
+          cachedGeneratedAt: Math.floor(Date.now() / 1000) - 1800,
+          cachedPackageCount: this.packages.length,
+        })),
+        recentOperations: [
+          {
+            operationId: 'demo-op-1',
+            kind: 'plugin_install',
+            target: 'songloft',
+            operationStatus: 'succeeded',
+            stage: 'completed',
+            errorCode: null,
+            error: null,
+            errorStatus: null,
+            startedAtMs: Date.now() - 86400_000,
+            updatedAtMs: Date.now() - 86390_000,
+            finishedAtMs: Date.now() - 86390_000,
+          },
+        ],
+        unixSocket: {
+          path: '/run/xiaomi-plugin-hub/http.sock',
+          present: true,
+          mode: '0660',
+          group: 'www-data',
+          proxyUser: 'www-data',
+          proxyAccessible: true,
+        },
+        healthz: {
+          status: 'ok',
+          reachable: true,
+          httpStatus: 200,
+          latencyMs: 2,
+          deferUpdate: false,
+          deferReason: null,
+          error: null,
+        },
+        services: {
+          hub: mkSvc('xiaomi-plugin-hub.service'),
+          restore: mkSvc('xiaomi-plugin-hub-restore.service', 'active', 'exited'),
+          update: mkSvc('xiaomi-plugin-hub-update.service', 'inactive', 'dead'),
+        },
+        dependencyServices: {
+          nginx: mkSvc('nginx.service'),
+          docker: mkSvc('docker.service'),
+          crond: mkSvc('crond.service'),
+        },
+      },
+      plugins: {
+        catalogAvailable: true,
+        officialAppCount: this.officialApps.length,
+        installedCount: installedPkgs.length,
+        unhealthyCount: 0,
+        packages: this.packages.map((pkg) => {
+          const isBridge = FIRST_PARTY_BRIDGE_IDS.has(pkg.id);
+          const isManagedInstalled = pkg.managed && Boolean(pkg.installedVersion);
+          return {
+            id: pkg.id,
+            name: pkg.name,
+            status: pkg.status === 'external' ? 'external' : isManagedInstalled ? 'installed' : 'not_installed',
+            managed: isManagedInstalled,
+            catalogVersion: pkg.version,
+            installedVersion: pkg.installedVersion,
+            sourceId: pkg.sourceId ?? 'official',
+            sourceName: pkg.sourceName ?? '内置第一方源',
+            signatureStatus: isManagedInstalled ? pkg.signatureStatus ?? 'official' : null,
+            signerFingerprint: null,
+            installedAt: pkg.installedAt ? Math.floor(pkg.installedAt / 1000) : null,
+            nativeProjected: Boolean(pkg.nativeProjected),
+            nativeProjectionKey: pkg.nativeProjectionKey ?? null,
+            service: isManagedInstalled ? `xmhub-${pkg.id}.service` : null,
+            serviceStatus: isManagedInstalled ? mkSvc(`xmhub-${pkg.id}.service`) : null,
+            unixSocket: isManagedInstalled
+              ? {
+                  path: `/run/xmhub-${pkg.id}/http.sock`,
+                  present: true,
+                  mode: isBridge ? '0660' : '0600',
+                  group: isBridge ? 'www-data' : 'root',
+                  proxyUser: isBridge ? 'www-data' : 'root',
+                  proxyAccessible: true,
+                }
+              : null,
+            healthz: isManagedInstalled
+              ? {
+                  status: 'ok',
+                  reachable: true,
+                  httpStatus: 200,
+                  latencyMs: 3,
+                  deferUpdate: false,
+                  deferReason: null,
+                  error: null,
+                }
+              : null,
+          };
+        }),
+      },
+      logs: {
+        enabled: includeLogs,
+        windowMinutes,
+        unitsQueried: includeLogs
+          ? ['xiaomi-plugin-hub.service', 'xiaomi-plugin-hub-restore.service', 'syslog:xiaomi-plugin-hub-restore']
+          : [],
+        entries: includeLogs
+          ? [
+              {
+                timestamp: new Date().toISOString(),
+                unit: 'xiaomi-plugin-hub.service',
+                priority: '6',
+                message: 'Hub catalog reconciled in demo runtime.',
+              },
+            ]
+          : [],
+        persistentFilesRead: includeLogs ? ['hub.log'] : [],
+        persistentEntries: includeLogs
+          ? [
+              {
+                timestamp: new Date().toISOString(),
+                service: 'hub',
+                level: 'INFO',
+                priority: '6',
+                file: 'hub.log',
+                message: 'event=service_started',
+              },
+            ]
+          : [],
+        persistentOmittedFiles: [],
+        droppedUnsafeCount: 0,
+        omittedUnits: [],
+      },
+    };
+  }
+
   handle(req: DemoRequestContext): Response {
     const p = req.path;
 
@@ -851,238 +1088,48 @@ export class HubStoreMock implements DemoEndpointHandler {
       const includeLogs = req.searchParams.get('includeLogs') === '1';
       const rawWin = Number.parseInt(req.searchParams.get('windowMinutes') ?? '60', 10);
       const windowMinutes = Number.isFinite(rawWin) ? Math.max(5, Math.min(180, rawWin)) : 60;
-      const mkSvc = (unit: string, activeState = 'active', subState = 'running') => ({
-        unit,
-        loadState: 'loaded',
-        activeState,
-        subState,
-        result: 'success',
-        execMainStatus: 0,
-        nRestarts: 0,
-        memoryCurrentBytes: 24 * 1024 * 1024,
-      });
-      const installedPkgs = this.packages.filter((x) => x.managed && x.status !== 'not_installed');
       return jsonResponse({
         ok: true,
         filename: 'xiaomi-nas-plugin-hub-demo-diagnostics.json',
-        diagnostics: {
-          schemaVersion: 2,
-          generatedAt: new Date().toISOString(),
-          reviewNotice: '浏览器离线/在线交互演示生成的脱敏诊断快照，不包含任何真实设备凭据或 /nas/pool0 用户文件路径。',
-          options: { includeLogs, windowMinutes, maxBytes: 512 * 1024 },
-          truncated: false,
-          truncationReasons: [],
-          sectionStatus: {
-            host: 'ok',
-            preflight: 'ok',
-            hub: 'ok',
-            plugins: 'ok',
-            logs: includeLogs ? 'ok' : 'skipped',
-          },
-          host: {
-            architecture: 'aarch64',
-            kernel: '6.6.35-yocto-standard',
-            pythonVersion: '3.12.4',
-            isolatedRoot: false,
-            uptimeSec: 186420,
-            loadAvg: { '1m': 0.34, '5m': 0.28, '15m': 0.25 },
-            memory: { totalBytes: 3911 * 1024 * 1024, availableBytes: 1820 * 1024 * 1024 },
-            dataDisk: { totalBytes: 4294967296, freeBytes: 2415919104 },
-            tmpDisk: { totalBytes: 1955 * 1024 * 1024, freeBytes: 1890 * 1024 * 1024 },
-            runDisk: { totalBytes: 1955 * 1024 * 1024, freeBytes: 1930 * 1024 * 1024 },
-            pool0Mounted: true,
-            pool0FsType: 'fuse.cfs',
-          },
-          preflight: {
-            ok: true,
-            summary: { pass: 9, warn: 0, fail: 0, info: 0 },
-            checks: [
-              { id: 'root_privilege', status: 'pass', summary: 'Running as root (uid=0)' },
-              { id: 'trust_anchor', status: 'pass', summary: 'Pinned trust anchor verified' },
-            ],
-          },
-          hub: {
-            version: this.hubVersion,
-            trustAnchor: {
-              present: true,
-              valid: true,
-              sha256: OFFICIAL_SIGNER.replace(/^SHA256:/, ''),
-              error: null,
-            },
-            nativeProjectionsStatus: 'ok',
-            nativeProjectionKeys: [
-              ...this.packages
-                .filter((x) => x.managed && Boolean(x.installedVersion) && Boolean(x.nativeProjected) && x.nativeProjectionKey)
-                .map((x) => String(x.nativeProjectionKey)),
-              ...this.webApps.filter((w) => w.pinned).map((w) => w.key),
-            ],
-            filesPresence: {
-              nativeEntryJson: true,
-              nativeProjectionsJson: true,
-              nativeAccessJson: true,
-              webAppsJson: true,
-            },
-            webApps: {
-              count: this.webApps.length,
-              pinnedCount: this.webApps.filter((w) => w.pinned).length,
-              proxyCount: this.webApps.filter((w) => w.openMode !== 'redirect').length,
-              redirectCount: this.webApps.filter((w) => w.openMode === 'redirect').length,
-              proxyRunning: true,
-            },
-            developerMode: {
-              state: this.developerState,
-              enabled: this.developerState === 'ENABLED',
-              enabledAtMs: null,
-              expiresAtMs: null,
-            },
-            update: { status: 'idle', latestVersion: null, message: null },
-            autoUpdate: {
-              ...this.autoUpdatePayload().config,
-              learning: false,
-              sampleHours: 72,
-              lastCheckAt: Math.floor(Date.now() / 1000) - 3600,
-              nextCheckAt: Math.floor(Date.now() / 1000) + 39600,
-              pausedCount: 0,
-              pausedTargets: [],
-              historyCount: this.autoUpdateHistory.length,
-              recentHistory: this.autoUpdateHistory.slice(0, 5),
-            },
-            marketSources: this.sources.map((s) => ({
-              id: s.id,
-              name: s.name,
-              url: s.url,
-              fingerprint: s.fingerprint,
-              enabled: s.enabled,
-              cachePresent: true,
-              cacheVerified: true,
-              cachedGeneratedAt: Math.floor(Date.now() / 1000) - 1800,
-              cachedPackageCount: this.packages.length,
-            })),
-            recentOperations: [
-              {
-                operationId: 'demo-op-1',
-                kind: 'plugin_install',
-                target: 'songloft',
-                operationStatus: 'succeeded',
-                stage: 'completed',
-                errorCode: null,
-                error: null,
-                errorStatus: null,
-                startedAtMs: Date.now() - 86400_000,
-                updatedAtMs: Date.now() - 86390_000,
-                finishedAtMs: Date.now() - 86390_000,
-              },
-            ],
-            unixSocket: {
-              path: '/run/xiaomi-plugin-hub/http.sock',
-              present: true,
-              mode: '0660',
-              group: 'www-data',
-              proxyUser: 'www-data',
-              proxyAccessible: true,
-            },
-            healthz: {
-              status: 'ok',
-              reachable: true,
-              httpStatus: 200,
-              latencyMs: 2,
-              deferUpdate: false,
-              deferReason: null,
-              error: null,
-            },
-            services: {
-              hub: mkSvc('xiaomi-plugin-hub.service'),
-              restore: mkSvc('xiaomi-plugin-hub-restore.service', 'active', 'exited'),
-              update: mkSvc('xiaomi-plugin-hub-update.service', 'inactive', 'dead'),
-            },
-            dependencyServices: {
-              nginx: mkSvc('nginx.service'),
-              docker: mkSvc('docker.service'),
-              crond: mkSvc('crond.service'),
-            },
-          },
-          plugins: {
-            catalogAvailable: true,
-            officialAppCount: this.officialApps.length,
-            installedCount: installedPkgs.length,
-            unhealthyCount: 0,
-            packages: this.packages.map((pkg) => {
-              const isBridge = FIRST_PARTY_BRIDGE_IDS.has(pkg.id);
-              const isManagedInstalled = pkg.managed && Boolean(pkg.installedVersion);
-              return {
-                id: pkg.id,
-                name: pkg.name,
-                status: pkg.status === 'external' ? 'external' : isManagedInstalled ? 'installed' : 'not_installed',
-                managed: isManagedInstalled,
-                catalogVersion: pkg.version,
-                installedVersion: pkg.installedVersion,
-                sourceId: pkg.sourceId ?? 'official',
-                sourceName: pkg.sourceName ?? '内置第一方源',
-                signatureStatus: isManagedInstalled ? pkg.signatureStatus ?? 'official' : null,
-                signerFingerprint: null,
-                installedAt: pkg.installedAt ? Math.floor(pkg.installedAt / 1000) : null,
-                nativeProjected: Boolean(pkg.nativeProjected),
-                nativeProjectionKey: pkg.nativeProjectionKey ?? null,
-                service: isManagedInstalled ? `xmhub-${pkg.id}.service` : null,
-                serviceStatus: isManagedInstalled ? mkSvc(`xmhub-${pkg.id}.service`) : null,
-                unixSocket: isManagedInstalled
-                  ? {
-                      path: `/run/xmhub-${pkg.id}/http.sock`,
-                      present: true,
-                      mode: isBridge ? '0660' : '0600',
-                      group: isBridge ? 'www-data' : 'root',
-                      proxyUser: isBridge ? 'www-data' : 'root',
-                      proxyAccessible: true,
-                    }
-                  : null,
-                healthz: isManagedInstalled
-                  ? {
-                      status: 'ok',
-                      reachable: true,
-                      httpStatus: 200,
-                      latencyMs: 3,
-                      deferUpdate: false,
-                      deferReason: null,
-                      error: null,
-                    }
-                  : null,
-              };
-            }),
-          },
-          logs: {
-            enabled: includeLogs,
-            windowMinutes,
-            unitsQueried: includeLogs
-              ? ['xiaomi-plugin-hub.service', 'xiaomi-plugin-hub-restore.service', 'syslog:xiaomi-plugin-hub-restore']
-              : [],
-            entries: includeLogs
-              ? [
-                  {
-                    timestamp: new Date().toISOString(),
-                    unit: 'xiaomi-plugin-hub.service',
-                    priority: '6',
-                    message: 'Hub catalog reconciled in demo runtime.',
-                  },
-                ]
-              : [],
-            persistentFilesRead: includeLogs ? ['hub.log'] : [],
-            persistentEntries: includeLogs
-              ? [
-                  {
-                    timestamp: new Date().toISOString(),
-                    service: 'hub',
-                    level: 'INFO',
-                    priority: '6',
-                    file: 'hub.log',
-                    message: 'event=service_started',
-                  },
-                ]
-              : [],
-            persistentOmittedFiles: [],
-            droppedUnsafeCount: 0,
-            omittedUnits: [],
-          },
+        downloadBridge: {
+          androidNormalDownload: false,
+          windowsMicroApp: false,
+          browserHttp: true,
         },
+        diagnostics: this.buildDiagnosticsReport(includeLogs, windowMinutes, false),
+      });
+    }
+    if (p === '/api/diagnostics/download' && req.method === 'GET') {
+      const includeLogs = req.searchParams.get('includeLogs') === '1';
+      const rawWin = Number.parseInt(req.searchParams.get('windowMinutes') ?? '60', 10);
+      const windowMinutes = Number.isFinite(rawWin) ? Math.max(5, Math.min(180, rawWin)) : 60;
+      const filename = 'xiaomi-nas-plugin-hub-demo-diagnostics.json';
+      const text = `${JSON.stringify(this.buildDiagnosticsReport(includeLogs, windowMinutes, true), null, 2)}\n`;
+      return new Response(text, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+        },
+      });
+    }
+    if (p === '/api/diagnostics/prepare-download' && req.method === 'POST') {
+      const body = req.bodyJson<{ includeLogs?: boolean; windowMinutes?: number }>();
+      const includeLogs = body.includeLogs === true;
+      const rawWin = typeof body.windowMinutes === 'number' ? body.windowMinutes : 60;
+      const windowMinutes = Math.max(5, Math.min(180, Math.round(rawWin)));
+      const filename = 'xiaomi-nas-plugin-hub-demo-diagnostics.json';
+      const text = `${JSON.stringify(this.buildDiagnosticsReport(includeLogs, windowMinutes, true), null, 2)}\n`;
+      const size = new TextEncoder().encode(text).length;
+      const q = `includeLogs=${includeLogs ? '1' : '0'}${windowMinutes !== 60 ? `&windowMinutes=${windowMinutes}` : ''}`;
+      return jsonResponse({
+        ok: true,
+        fileServicePath: `/pool0/data/PluginHub-Exports/diagnostics/${filename}`,
+        filename,
+        size,
+        mtime: Math.floor(Date.now() / 1000),
+        mimeType: 'application/json',
+        browserDownloadUrl: `api/diagnostics/download?${q}`,
       });
     }
     if (p === '/api/hub-update' && req.method === 'GET') {

@@ -250,6 +250,8 @@ async function requestWorkbenchApi<T>(
     signal?: AbortSignal;
     fetchImpl?: typeof fetch;
     credentials?: RequestCredentials;
+    rawBody?: BodyInit;
+    contentType?: string;
   },
 ): Promise<WorkbenchApiResult<T>> {
   const fetchFn = options?.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
@@ -272,7 +274,9 @@ async function requestWorkbenchApi<T>(
     headers[ctx.sessionHeaderName] = ctx.sessionToken;
   }
   if (method === 'POST') {
-    headers['Content-Type'] = 'application/json';
+    headers['Content-Type'] = options?.rawBody !== undefined
+      ? (options.contentType || 'application/octet-stream')
+      : 'application/json';
     if (ctx.csrfToken) {
       headers['X-CSRF-Token'] = ctx.csrfToken;
     }
@@ -309,7 +313,11 @@ async function requestWorkbenchApi<T>(
       credentials: options?.credentials ?? 'same-origin',
       cache: 'no-store',
       headers,
-      body: method === 'POST' ? JSON.stringify(bodyObj ?? {}) : undefined,
+      body: options?.rawBody !== undefined
+        ? options.rawBody
+        : method === 'POST'
+          ? JSON.stringify(bodyObj ?? {})
+          : undefined,
       signal: controller?.signal,
     });
 
@@ -413,4 +421,23 @@ export function workbenchApiPost<T = Record<string, unknown>>(
   },
 ): Promise<WorkbenchApiResult<T>> {
   return requestWorkbenchApi<T>(ctx, 'POST', apiPath, bodyObj, options);
+}
+
+export function workbenchApiPostBinary<T = Record<string, unknown>>(
+  ctx: WorkbenchRuntimeContext,
+  apiPath: string,
+  rawBody: Blob | ArrayBuffer | Uint8Array,
+  contentType: string,
+  options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    credentials?: RequestCredentials;
+  },
+): Promise<WorkbenchApiResult<T>> {
+  return requestWorkbenchApi<T>(ctx, 'POST', apiPath, undefined, {
+    ...options,
+    rawBody: rawBody as BodyInit,
+    contentType,
+  });
 }

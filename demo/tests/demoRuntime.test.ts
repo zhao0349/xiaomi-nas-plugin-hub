@@ -95,9 +95,10 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(diagRes.status, 200);
   const diagBody = (await diagRes.json()) as {
     ok: boolean;
+    downloadBridge: { androidNormalDownload: boolean; windowsMicroApp: boolean; browserHttp: boolean };
     diagnostics: DiagnosticsReport & {
       schemaVersion: number;
-      options: { windowMinutes: number };
+      options: { windowMinutes: number; fullLogs?: boolean };
       hub: {
         version: string;
         nativeProjectionKeys: string[];
@@ -106,8 +107,14 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
       };
     };
   };
+  assert.deepEqual(diagBody.downloadBridge, {
+    androidNormalDownload: false,
+    windowsMicroApp: false,
+    browserHttp: true,
+  });
   assert.equal(diagBody.diagnostics.schemaVersion, 2);
   assert.equal(diagBody.diagnostics.options.windowMinutes, 60);
+  assert.equal(diagBody.diagnostics.options.fullLogs, false);
   assert.equal(diagBody.diagnostics.hub.version, '1.4.0');
   assert.equal(diagBody.diagnostics.hub.filesPresence.webAppsJson, true);
   assert.equal(diagBody.diagnostics.hub.webApps.count, 2);
@@ -134,6 +141,43 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(diagLogsBody.diagnostics.options.includeLogs, true);
   assert.equal(diagLogsBody.diagnostics.options.windowMinutes, 180);
   assert.ok(diagLogsBody.diagnostics.logs.unitsQueried.includes('syslog:xiaomi-plugin-hub-restore'));
+
+  const diagDownloadRes = await router.handleFetch('./api/diagnostics/download?includeLogs=1&windowMinutes=180');
+  assert.equal(diagDownloadRes.status, 200);
+  assert.ok((diagDownloadRes.headers.get('Content-Disposition') || '').includes('attachment'));
+  const diagDownloadJson = JSON.parse(await diagDownloadRes.text()) as {
+    options: { fullLogs?: boolean; maxBytes: number };
+  };
+  assert.equal(diagDownloadJson.options.fullLogs, true);
+  assert.equal(diagDownloadJson.options.maxBytes, 16 * 1024 * 1024);
+
+  const diagPrepRes = await router.handleFetch('./api/diagnostics/prepare-download', {
+    method: 'POST',
+    bodyText: JSON.stringify({ includeLogs: true, windowMinutes: 180 }),
+  });
+  assert.equal(diagPrepRes.status, 200);
+  const diagPrepBody = (await diagPrepRes.json()) as {
+    ok: boolean;
+    fileServicePath: string;
+    browserDownloadUrl: string;
+  };
+  assert.equal(diagPrepBody.ok, true);
+  assert.ok(diagPrepBody.fileServicePath.startsWith('/pool0/data/PluginHub-Exports/diagnostics/'));
+  assert.equal(diagPrepBody.browserDownloadUrl, 'api/diagnostics/download?includeLogs=1&windowMinutes=180');
+
+  const nvrSnapPrepRes = await router.handleFetch('/demo/nvr/api/snapshots/prepare-download?filename=cam1.png', {
+    method: 'POST',
+    bodyBytesLength: 2048,
+  });
+  assert.equal(nvrSnapPrepRes.status, 200);
+  const nvrSnapPrepBody = (await nvrSnapPrepRes.json()) as {
+    ok: boolean;
+    fileServicePath: string;
+    filename: string;
+  };
+  assert.equal(nvrSnapPrepBody.ok, true);
+  assert.equal(nvrSnapPrepBody.filename, 'cam1.png');
+  assert.equal(nvrSnapPrepBody.fileServicePath, '/pool0/data/PluginHub-Exports/nvr-snapshots/cam1.png');
   const updRes = await router.handleFetch('./api/hub-update/check', { method: 'POST', bodyText: '{}' });
   assert.equal(((await updRes.json()) as { status: string }).status, 'available');
 
@@ -499,6 +543,7 @@ test('Demo link and window.open interceptors handle unopenable links gracefully 
   // Anchor interception cases
   const blockedHrefs = [
     '/demo/nvr/media/export.mp4',
+    './api/diagnostics/download?includeLogs=1',
     '/demo/nvr/assets/mibee-source-and-licenses.zip',
     'xmhub-pcbackup://open',
     'https://account.xiaomi.com/pass/serviceLogin?demo=acct-1',

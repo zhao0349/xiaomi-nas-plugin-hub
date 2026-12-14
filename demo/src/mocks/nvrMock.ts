@@ -527,6 +527,20 @@ export class NvrMock implements DemoEndpointHandler {
     if (p === '/api/recordings/bulk-delete/cancel') {
       return okJson();
     }
+    if (p === '/api/snapshots/prepare-download' && req.method === 'POST') {
+      const rawName = (req.searchParams.get('filename') || 'nvr-snapshot.png')
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .trim();
+      const base = rawName.toLowerCase().endsWith('.png') ? rawName : `${rawName || 'nvr-snapshot'}.png`;
+      return okJson({
+        fileServicePath: `/pool0/data/PluginHub-Exports/nvr-snapshots/${base}`,
+        filename: base,
+        size: Math.max(1024, req.bodyBytesLength || 0),
+        mtime: Math.floor(Date.now() / 1000),
+        mimeType: 'image/png',
+        browserDownloadUrl: '',
+      });
+    }
     if (p === '/api/recordings/missing-cleanup/status' && req.method === 'GET') {
       return okJson({ job: null, notice: this.cleanupNotice });
     }

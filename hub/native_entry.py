@@ -62,6 +62,7 @@ ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
     ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
     ('pcbackup', '/api/jobs/commit'): 65536,
     ('dockerctl', '/api/compose/up'): 256 * 1024,
+    ('nvr', '/api/snapshots/prepare-download'): 8 * 1024 * 1024,
 }
 PCBACKUP_COMPANION_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ('POST', '/api/companion/exchange'),
@@ -112,8 +113,11 @@ def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> s
             if k and not _has_control_chars(k) and k.lower() not in FIRMWARE_QUERY_CREDENTIALS
         ]
     else:
-        allowed = ALLOWED_BRIDGE_QUERY_KEYS | ({'limit', 'cursor', 'hour', 'minute', 'page', 'pageSize', 'at'}
-                                               if app_id == 'nvr' else set())
+        allowed = ALLOWED_BRIDGE_QUERY_KEYS | (
+            {'limit', 'cursor', 'hour', 'minute', 'page', 'pageSize', 'at', 'filename'}
+            if app_id == 'nvr'
+            else set()
+        )
         pairs = [(k, v) for k, v in pairs if k in allowed]
     return urlencode([(k, v) for k, v in pairs if not _has_control_chars(v)])
 
@@ -1008,7 +1012,7 @@ def page_request(
             val = _clean_single_line(env.get(cgi_name), 512)
             if val:
                 headers[header] = val
-    if app_id is None and subpath == '/api/diagnostics':
+    if app_id is None and subpath in ('/api/diagnostics', '/api/diagnostics/download'):
         options = parse_qsl(query, keep_blank_values=True)
         if any(key not in ('includeLogs', 'windowMinutes') or _has_control_chars(value) for key, value in options):
             return 400, [('Content-Type', 'application/json')], b'{"ok":false,"errorCode":"INVALID_REQUEST"}'

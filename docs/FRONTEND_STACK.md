@@ -26,6 +26,8 @@
    - `HyperGlassNumberInput` / `HyperGlassTextarea` / `HyperGlassCheckbox` / `HyperGlassRadio`：分别替代原生数字框、多行文本框、普通复选框（拨动开关 `role="switch"` 除外）和单选框，提供单位后缀、`- / +` 步进钮、代码等宽显示及统一的聚焦与热区样式（见 [`UI_UX_DESIGN.md`](UI_UX_DESIGN.md) §2.3、§2.5）。`tests/test_frontend_build_gate.py` 会扫描 `frontend/src` 下的 `.tsx` 文件，拦截上述五类原生控件。
    - `TimePicker`：专用于 24 小时时间输入，默认精确到分，传入 `showSeconds` 后精确到秒。点击对应数字会直接选中该字段并支持键盘键入，点击时钟按钮则打开分列滚轮（桌面端操作按钮位于滚轮下方，手机端面板则从视口底部滑出、在左上角放「取消」右上角放「确定」，滑动后点击确定才写入新值）。
    - `FolderBrowserModal`：嵌套在父表单之上的单层分级目录浏览器，支持单层退出不丢失父表单已填内容。
+4. **跨端智能下载**：
+   - `nasDownload.ts`：统一识别 `lan_browser`、`mobile_app_webview`（Android `normal_download`）与 `desktop_micro_app`（Windows `get_pool_info` + `microApp.dispatch`）三类下载通道；局域网浏览器优先触发同源流式直链或本地 `Blob` 下载，小米客户端则仅在校验原生桥接就绪后按需调用服务端暂存接口并拉起客户端原生下载队列，同时严格阻止回退到失效的直链导航（由 Hub 诊断导出与 NVR 录像/抓拍共用）。
 
 ## 2. 关键工程纪律与构建门禁
 
