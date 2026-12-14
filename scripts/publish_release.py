@@ -191,9 +191,6 @@ def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str]
         notes = f"首次安装请下载 `{ARCHIVE_NAME}` 和 `{SIGNATURE_NAME}`，再按[本版安装指南]({source_url}/docs/INSTALL.md)获取固定发行公钥并验签。"
         if (source / sdk.MIN_HUB_PATH).is_file():
             notes += f"\n\n插件作者可下载同版 SDK 和已签名元数据。[下载、验签与首次发布]({source_url}/docs/EXTENSION_DEVELOPMENT.md)"
-        notes_file = source / "docs" / "releases" / (tag + ".md")
-        if notes_file.is_file():
-            notes += "\n\n" + notes_file.read_text(encoding="utf-8").strip()
     else:
         pid = target
         if not PLUGIN_ID_RE.fullmatch(pid):
@@ -208,6 +205,9 @@ def release_info(source: Path, target: str, commit: str) -> tuple[str, list[str]
         notes = "可在社区市场中安装或更新，也可下载 .mihub 附件后在市场菜单的「自定义安装 → 手动安装」中选择文件。"
         if (source / "adapters" / pid / "licenses").is_dir():
             notes += f"\n\n[随包组件许可与源码说明](https://github.com/{REPOSITORY}/tree/{commit}/adapters/{pid}/licenses)"
+    notes_file = source / "docs" / "releases" / (tag + ".md")
+    if notes_file.is_file():
+        notes += "\n\n" + notes_file.read_text(encoding="utf-8").strip()
     notes += f"\n\n[下载本版对应的项目源码（GitHub ZIP）](https://github.com/{REPOSITORY}/archive/refs/tags/{tag}.zip)"
     return tag, names, title, notes
 

@@ -34,10 +34,14 @@ def release_info(target: str, commit: str):
         return maintainer.release_info(ROOT, target, commit)
     names = [ZIP, ZIP + ".sig", "companion-release.json", "companion-release.json.sig"]
     tag = "companion-v" + COMPANION_VERSION
-    return tag, names, f"Windows PC Backup Companion {COMPANION_VERSION}", (
+    notes = (
         f"[Windows 伴侣安装与验签](https://github.com/{maintainer.REPOSITORY}/blob/{commit}/docs/PCBACKUP_COMPANION.md) · "
         f"[本版源码](https://github.com/{maintainer.REPOSITORY}/tree/{tag})"
     )
+    notes_file = ROOT / "docs" / "releases" / (tag + ".md")
+    if notes_file.is_file():
+        notes = notes_file.read_text(encoding="utf-8").strip() + "\n\n" + notes
+    return tag, names, f"Windows PC Backup Companion {COMPANION_VERSION}", notes
 
 
 def companion_url(tag: str) -> str:

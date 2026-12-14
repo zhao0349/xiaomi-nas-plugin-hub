@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **公开发布基线**：Hub `v1.4.0`（支持 CNB 主镜像与动态加速选源、智能空闲自动更新与推送熔断、自定义 Web 应用原生卡片与内置反代、双层结构化日志与诊断导出 v2、三路开机自愈与 Docker `tmpfs` 守卫，随版分发 SDK），十款第一方插件均已发布新版并列于[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)（其中 `qB 下载` 与 `摄像头录像` 已转正为 `stable`），[PC 备份 1.7.1-hub.11](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.1-hub.11) 随包提供正式 Windows 伴侣 `0.2.0` 的签名清单。[本版发行说明](releases/v1.4.0.md) · [维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
+- **公开发布基线**：Hub `v1.4.1`（新增诊断日志两级动态分配与完整导出、通用 NAS 智能下载通道、跨平台新建目录命名校验与全站界面交互优化，随版分发 SDK），全部十款第一方插件均已同步发布新版并统一采用标准 `x.y.z` 语义化版本号列于[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)，[PC 备份 1.7.2](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.2) 随包提供正式 Windows 伴侣 `0.2.0` 的签名清单。[本版发行说明](releases/v1.4.1.md) · [维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
 - **实机验证基线**：RP05（固件 `1.0.10.499`）已完成市场一键升级、原有九款第一方插件与两款外源样板的普通重启恢复、自定义安装与软件源管理、NVR 录制回放及蜂窝下载，以及正式 Windows 伴侣 `0.2.0` 的验签、SmartScreen、登录自启与 SMB 暂存目录隔离验证。逐项已测结论与已知边界见 [验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
 
 ## 下一步行动
