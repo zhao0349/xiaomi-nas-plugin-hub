@@ -192,6 +192,7 @@ export class DownloadMock implements DemoEndpointHandler {
           uploadLimitMib: this.uploadLimitMib,
         },
         tasks: this.tasks,
+        orphanTasks: [],
         directories: this.directories,
         operations: [],
       });
@@ -309,6 +310,19 @@ export class DownloadMock implements DemoEndpointHandler {
         return t;
       });
       return jsonResponse(updatedTask ? { ok: true, task: updatedTask } : { ok: true });
+    }
+    if (p === '/api/tasks/orphans/clear' && req.method === 'POST') {
+      const body = req.bodyJson<{ deleteTempFiles?: unknown }>();
+      if (body.deleteTempFiles !== undefined && typeof body.deleteTempFiles !== 'boolean') {
+        return errorResponse('deleteTempFiles must be a boolean', 400);
+      }
+      return jsonResponse({
+        ok: true,
+        clearedCount: 0,
+        cleanedFilesCount: 0,
+        tempCleanupSkipped: false,
+        orphanTasks: [],
+      });
     }
     return errorResponse(`Unsupported ${this.providerId} endpoint: ${req.method} ${p}`, 404);
   }

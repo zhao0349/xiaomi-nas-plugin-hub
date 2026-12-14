@@ -833,6 +833,9 @@ class MotrixServerRpcDriver:
                 )
         return parsed
 
+    def list_engine_tasks(self) -> list[dict[str, Any]]:
+        return self._list_engine_tasks()
+
     def _list_engine_tasks(self) -> list[dict[str, Any]]:
         try:
             raw = self._call_query("query:listTasks", [])
@@ -1230,6 +1233,8 @@ class MotrixServerRpcDriver:
                 for f in selected_files
             ],
         }
+        if save_dir:
+            result_doc["saveDir"] = save_dir
         if disk_path:
             result_doc["diskPath"] = disk_path
         if info_hash:
@@ -3298,6 +3303,7 @@ class DownloadBackend:
                 if task_filter == "all"
                 else [t for t in all_views if t["category"] == task_filter]
             )
+            orphan_tasks = self._detect_orphan_engine_tasks_locked(raise_on_error=False)
             return {
                 "ok": True,
                 "providerId": self.provider_id,
@@ -3308,6 +3314,7 @@ class DownloadBackend:
                 },
                 "tasks": filtered,
                 "totalCount": len(all_views),
+                "orphanTasks": orphan_tasks,
                 "directories": self.sandbox.list_directories(),
                 "operations": self.list_engine_operations(),
             }
@@ -3827,124 +3834,10 @@ class DownloadBackend:
         def _norm_host_leaf(p: Path) -> str:
             return os.path.normcase(str(p.parent.resolve(strict=False) / p.name))
 
-        sibling_protected_paths: set[str] = set()
-        has_overlapping_unknown_sibling = False
-        cur_task_id = str(task.get("id") or "")
-        for other in self._state.get("tasks") or []:
-            if not isinstance(other, dict) or str(other.get("id") or "") == cur_task_id:
-                continue
-            try:
-                _, other_host_dir = self.sandbox.normalize_logical_and_host_path(
-                    str(other.get("savePath") or "")
-                )
-                other_save_root = other_host_dir.resolve(strict=False)
-            except Exception:
-                continue
-            if not _host_dirs_overlap(save_root, other_save_root):
-                continue
-            if bool(other.get("serverConfirmedCompleted")):
-                other_verified = list(self._load_task_verified_stats_locked(other).keys()) or list(
-                    other.get("verifiedFiles") or []
-                )
-                if other_verified:
-                    for rel_ov in other_verified:
-                        rel_op = Path(str(rel_ov))
-                        if not rel_op.is_absolute() and ".." not in rel_op.parts and rel_op.parts:
-                            try:
-                                sibling_protected_paths.add(_norm_host_leaf(other_save_root / rel_op))
-                            except Exception:
-                                pass
-                else:
-                    raw_other_name = other.get("name")
-                    other_name = str(raw_other_name) if raw_other_name is not None else ""
-                    if other_name and other_name.strip() and "\x00" not in other_name:
-                        try:
-                            sibling_protected_paths.add(_norm_host_leaf(other_save_root / other_name))
-                        except Exception:
-                            pass
-                continue
-            raw_other_name = other.get("name")
-            other_name = str(raw_other_name) if raw_other_name is not None else ""
-            if other_name and other_name.strip() and "\x00" not in other_name and other_name not in (".", ".."):
-                oname_cand = other_save_root / other_name
-                sibling_protected_paths.add(_norm_host_leaf(oname_cand))
-                sibling_protected_paths.add(
-                    _norm_host_leaf(oname_cand.with_name(f"{oname_cand.name}{own_sidecar_ext}"))
-                )
-                if self.provider_id == "motrix":
-                    sibling_protected_paths.add(
-                        _norm_host_leaf(oname_cand.with_name(f"{oname_cand.name}.motrix"))
-                    )
-                    sibling_protected_paths.add(
-                        _norm_host_leaf(oname_cand.with_name(f"{oname_cand.name}.motrix.aria2"))
-                    )
-            other_gid = str(other.get("engineGid") or "")
-            if not other_gid or other_gid.startswith(PENDING_TAG_PREFIX):
-                has_overlapping_unknown_sibling = True
-                continue
-            try:
-                other_manifest = self.driver.query_task_completion(other_gid)
-            except Exception:
-                has_overlapping_unknown_sibling = True
-                continue
-            if not isinstance(other_manifest, dict) or (
-                str(other_manifest.get("status") or "").strip().lower() == "fetching_metadata"
-                and not other_manifest.get("files")
-            ):
-                has_overlapping_unknown_sibling = True
-                continue
-            for of_entry in other_manifest.get("files") or []:
-                if not isinstance(of_entry, dict):
-                    continue
-                for key_name in ("path", "relPath"):
-                    raw_oval = of_entry.get(key_name)
-                    oraw = str(raw_oval) if raw_oval is not None else ""
-                    if not oraw or not oraw.strip() or "\x00" in oraw:
-                        continue
-                    op = Path(oraw)
-                    ocand = op if op.is_absolute() else (other_save_root / op)
-                    try:
-                        sibling_protected_paths.add(_norm_host_leaf(ocand))
-                        sibling_protected_paths.add(
-                            _norm_host_leaf(ocand.with_name(f"{ocand.name}{own_sidecar_ext}"))
-                        )
-                        if self.provider_id == "motrix":
-                            sibling_protected_paths.add(
-                                _norm_host_leaf(ocand.with_name(f"{ocand.name}.motrix"))
-                            )
-                            sibling_protected_paths.add(
-                                _norm_host_leaf(ocand.with_name(f"{ocand.name}.motrix.aria2"))
-                            )
-                    except Exception:
-                        pass
-            if self.provider_id == "motrix":
-                raw_odps: list[Any] = []
-                if isinstance(other_manifest.get("diskPaths"), list):
-                    raw_odps.extend(other_manifest["diskPaths"])
-                if other_manifest.get("diskPath"):
-                    raw_odps.append(other_manifest["diskPath"])
-                for raw_odp in raw_odps:
-                    odp_s = str(raw_odp).strip() if isinstance(raw_odp, str) else ""
-                    if not odp_s or "\x00" in odp_s:
-                        continue
-                    odp_p = Path(odp_s)
-                    odp_cand = odp_p if odp_p.is_absolute() else (other_save_root / odp_p)
-                    try:
-                        sibling_protected_paths.add(_norm_host_leaf(odp_cand))
-                        sibling_protected_paths.add(
-                            _norm_host_leaf(odp_cand.with_name(f"{odp_cand.name}.aria2"))
-                        )
-                    except Exception:
-                        pass
-            else:
-                other_ih = str(other_manifest.get("infoHash") or "").strip().lower()
-                if not other_ih and re.fullmatch(r"[0-9a-fA-F]{40}", other_gid):
-                    other_ih = other_gid.lower()
-                if other_ih:
-                    try:
-                        sibling_protected_paths.add(_norm_host_leaf(other_save_root / f".{other_ih}.parts"))
-                    except Exception:
-                        pass
+        sibling_protected_paths, has_overlapping_unknown_sibling = self._collect_sibling_protected_paths_locked(
+            save_root=save_root,
+            exclude_task_id=cur_task_id,
+        )
 
         # Collect (candidate_path, task_wrote_hint, is_temp_sidecar) strictly inside `save_root`
         delete_plan: list[tuple[Path, bool, bool]] = []
@@ -4206,6 +4099,389 @@ class DownloadBackend:
                     break
                 cur = cur.parent
         return not had_unlink_error
+
+    def _collect_sibling_protected_paths_locked(
+        self,
+        *,
+        save_root: Path,
+        exclude_task_id: str = "",
+    ) -> tuple[set[str], bool]:
+        own_sidecar_ext = ".!qB" if self.provider_id == "qbittorrent" else ".aria2"
+
+        def _norm_host_leaf(p: Path) -> str:
+            return os.path.normcase(str(p.parent.resolve(strict=False) / p.name))
+
+        sibling_protected_paths: set[str] = set()
+        has_overlapping_unknown_sibling = False
+        for other in self._state.get("tasks") or []:
+            if not isinstance(other, dict):
+                continue
+            if exclude_task_id and str(other.get("id") or "") == exclude_task_id:
+                continue
+            try:
+                _, other_host_dir = self.sandbox.normalize_logical_and_host_path(
+                    str(other.get("savePath") or "")
+                )
+                other_save_root = other_host_dir.resolve(strict=False)
+            except Exception:
+                continue
+            if not _host_dirs_overlap(save_root, other_save_root):
+                continue
+            if bool(other.get("serverConfirmedCompleted")):
+                other_verified = list(self._load_task_verified_stats_locked(other).keys()) or list(
+                    other.get("verifiedFiles") or []
+                )
+                if other_verified:
+                    for rel_ov in other_verified:
+                        rel_op = Path(str(rel_ov))
+                        if not rel_op.is_absolute() and ".." not in rel_op.parts and rel_op.parts:
+                            try:
+                                sibling_protected_paths.add(_norm_host_leaf(other_save_root / rel_op))
+                            except Exception:
+                                pass
+                else:
+                    raw_other_name = other.get("name")
+                    other_name = str(raw_other_name) if raw_other_name is not None else ""
+                    if other_name and other_name.strip() and "\x00" not in other_name:
+                        try:
+                            sibling_protected_paths.add(_norm_host_leaf(other_save_root / other_name))
+                        except Exception:
+                            pass
+                continue
+            raw_other_name = other.get("name")
+            other_name = str(raw_other_name) if raw_other_name is not None else ""
+            if other_name and other_name.strip() and "\x00" not in other_name and other_name not in (".", ".."):
+                oname_cand = other_save_root / other_name
+                sibling_protected_paths.add(_norm_host_leaf(oname_cand))
+                sibling_protected_paths.add(
+                    _norm_host_leaf(oname_cand.with_name(f"{oname_cand.name}{own_sidecar_ext}"))
+                )
+                if self.provider_id == "motrix":
+                    sibling_protected_paths.add(
+                        _norm_host_leaf(oname_cand.with_name(f"{oname_cand.name}.motrix"))
+                    )
+                    sibling_protected_paths.add(
+                        _norm_host_leaf(oname_cand.with_name(f"{oname_cand.name}.motrix.aria2"))
+                    )
+            other_gid = str(other.get("engineGid") or "")
+            if not other_gid or other_gid.startswith(PENDING_TAG_PREFIX):
+                has_overlapping_unknown_sibling = True
+                continue
+            try:
+                other_manifest = self.driver.query_task_completion(other_gid)
+            except Exception:
+                has_overlapping_unknown_sibling = True
+                continue
+            if not isinstance(other_manifest, dict) or (
+                str(other_manifest.get("status") or "").strip().lower() == "fetching_metadata"
+                and not other_manifest.get("files")
+            ):
+                has_overlapping_unknown_sibling = True
+                continue
+            for of_entry in other_manifest.get("files") or []:
+                if not isinstance(of_entry, dict):
+                    continue
+                for key_name in ("path", "relPath"):
+                    raw_oval = of_entry.get(key_name)
+                    oraw = str(raw_oval) if raw_oval is not None else ""
+                    if not oraw or not oraw.strip() or "\x00" in oraw:
+                        continue
+                    op = Path(oraw)
+                    ocand = op if op.is_absolute() else (other_save_root / op)
+                    try:
+                        sibling_protected_paths.add(_norm_host_leaf(ocand))
+                        sibling_protected_paths.add(
+                            _norm_host_leaf(ocand.with_name(f"{ocand.name}{own_sidecar_ext}"))
+                        )
+                        if self.provider_id == "motrix":
+                            sibling_protected_paths.add(
+                                _norm_host_leaf(ocand.with_name(f"{ocand.name}.motrix"))
+                            )
+                            sibling_protected_paths.add(
+                                _norm_host_leaf(ocand.with_name(f"{ocand.name}.motrix.aria2"))
+                            )
+                    except Exception:
+                        pass
+            if self.provider_id == "motrix":
+                raw_odps: list[Any] = []
+                if isinstance(other_manifest.get("diskPaths"), list):
+                    raw_odps.extend(other_manifest["diskPaths"])
+                if other_manifest.get("diskPath"):
+                    raw_odps.append(other_manifest["diskPath"])
+                for raw_odp in raw_odps:
+                    odp_s = str(raw_odp).strip() if isinstance(raw_odp, str) else ""
+                    if not odp_s or "\x00" in odp_s:
+                        continue
+                    odp_p = Path(odp_s)
+                    odp_cand = odp_p if odp_p.is_absolute() else (other_save_root / odp_p)
+                    try:
+                        sibling_protected_paths.add(_norm_host_leaf(odp_cand))
+                        sibling_protected_paths.add(
+                            _norm_host_leaf(odp_cand.with_name(f"{odp_cand.name}.aria2"))
+                        )
+                    except Exception:
+                        pass
+            else:
+                other_ih = str(other_manifest.get("infoHash") or "").strip().lower()
+                if not other_ih and re.fullmatch(r"[0-9a-fA-F]{40}", other_gid):
+                    other_ih = other_gid.lower()
+                if other_ih:
+                    try:
+                        sibling_protected_paths.add(_norm_host_leaf(other_save_root / f".{other_ih}.parts"))
+                    except Exception:
+                        pass
+        return sibling_protected_paths, has_overlapping_unknown_sibling
+
+    def _detect_orphan_engine_tasks_locked(self, *, raise_on_error: bool = False) -> list[dict[str, Any]]:
+        list_tasks = getattr(self.driver, "list_engine_tasks", None)
+        if not callable(list_tasks):
+            return []
+        try:
+            listed = list_tasks()
+        except Exception:
+            if raise_on_error:
+                raise
+            return []
+        if not isinstance(listed, list):
+            return []
+
+        tracked_gids = {
+            str(t.get("engineGid") or "").strip()
+            for t in (self._state.get("tasks") or [])
+            if isinstance(t, dict) and str(t.get("engineGid") or "").strip()
+        }
+        tracked_btihs = {
+            h
+            for h in (
+                _extract_btih_hex(str(t.get("sourceUri") or ""))
+                for t in (self._state.get("tasks") or [])
+                if isinstance(t, dict)
+            )
+            if h
+        }
+        orphans: list[dict[str, Any]] = []
+        for item in listed:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or "").strip()
+            if not tid or tid in tracked_gids:
+                continue
+            status_val = str(item.get("status") or "").strip().lower()
+            if status_val == "removed":
+                continue
+            ih = str(item.get("infoHash") or "").strip().lower()
+            if ih and ih in tracked_btihs:
+                continue
+            t_type = str(item.get("type") or "").strip().lower()
+            raw_name = item.get("finalName") or item.get("name") or ""
+            display_name = str(raw_name).strip() if isinstance(raw_name, str) else ""
+            if not display_name:
+                display_name = f"BT 任务 ({ih[:8]})" if ih else tid
+            orphans.append(
+                {
+                    "engineTaskId": tid,
+                    "name": display_name,
+                    "status": status_val or "unknown",
+                    "type": t_type,
+                    "totalBytes": max(0, _safe_int(item.get("totalBytes"), 0)),
+                    "downloadedBytes": max(0, _safe_int(item.get("downloadedBytes"), 0)),
+                    "downloadSpeed": max(0, _safe_int(item.get("downloadSpeed"), 0)),
+                    "infoHash": ih,
+                }
+            )
+        orphans.sort(
+            key=lambda row: (
+                0 if row["type"] == "bt" else 1,
+                0 if row["status"] != "completed" else 1,
+                row["engineTaskId"],
+            )
+        )
+        return orphans
+
+    def _cleanup_orphan_temp_files_locked(self, orphan_manifests: list[dict[str, Any]]) -> tuple[int, bool]:
+        if not orphan_manifests:
+            return 0, False
+        try:
+            self.sandbox.ensure_pool_ready()
+            data_root = self.sandbox.data_root.resolve()
+        except (SecurityBoundaryError, OSError):
+            return 0, True
+
+        def _norm_host_leaf(p: Path) -> str:
+            return os.path.normcase(str(p.parent.resolve(strict=False) / p.name))
+
+        def _resolve_no_symlink(candidate: Path) -> Path | None:
+            try:
+                cand_parent = candidate.parent.resolve(strict=False)
+                rel_parent = cand_parent.relative_to(data_root)
+            except (OSError, ValueError):
+                return None
+            if ".." in rel_parent.parts:
+                return None
+            walk_dir = data_root
+            for seg in rel_parent.parts:
+                walk_dir = walk_dir / seg
+                if walk_dir.is_symlink():
+                    return None
+            return walk_dir / candidate.name
+
+        cleaned_count = 0
+        temp_cleanup_skipped = False
+        seen_unlinked: set[Path] = set()
+        touched_dirs: list[tuple[Path, Path]] = []
+
+        for manifest in orphan_manifests:
+            raw_ih = str(manifest.get("infoHash") or "").strip().lower()
+            manifest_ih = raw_ih if re.fullmatch(r"[0-9a-f]{40}", raw_ih) else ""
+
+            def _is_temp_artifact(name: str) -> bool:
+                if name.endswith((".motrix", ".motrix.aria2", ".aria2")):
+                    return True
+                if manifest_ih and name.lower() in (
+                    f"{manifest_ih}.torrent",
+                    f"{manifest_ih}.torrent.aria2",
+                ):
+                    return True
+                return False
+
+            save_root = data_root
+            raw_save_dir = manifest.get("saveDir")
+            if isinstance(raw_save_dir, str) and raw_save_dir.strip() and "\x00" not in raw_save_dir:
+                resolved_sd = _resolve_no_symlink(Path(raw_save_dir.strip()) / ".probe")
+                if resolved_sd is not None:
+                    sd_dir = resolved_sd.parent
+                    try:
+                        sd_st = os.lstat(sd_dir)
+                        if not stat.S_ISLNK(sd_st.st_mode) and stat.S_ISDIR(sd_st.st_mode):
+                            save_root = sd_dir
+                    except OSError:
+                        pass
+
+            protected_paths, has_unknown_sibling = self._collect_sibling_protected_paths_locked(
+                save_root=save_root,
+                exclude_task_id="",
+            )
+            if has_unknown_sibling:
+                temp_cleanup_skipped = True
+                continue
+
+            delete_candidates: list[Path] = []
+            for f_entry in manifest.get("files") or []:
+                if not isinstance(f_entry, dict):
+                    continue
+                raw_f_val = f_entry.get("path") if f_entry.get("path") is not None else f_entry.get("relPath")
+                raw_f = str(raw_f_val) if raw_f_val is not None else ""
+                if not raw_f or not raw_f.strip() or "\x00" in raw_f:
+                    continue
+                raw_p = Path(raw_f)
+                cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
+                safe_cand = _resolve_no_symlink(cand)
+                if safe_cand is None:
+                    continue
+                if _is_temp_artifact(safe_cand.name):
+                    delete_candidates.append(safe_cand)
+                direct_aria2 = safe_cand.with_name(f"{safe_cand.name}.aria2")
+                has_direct_aria2 = False
+                try:
+                    da_st = os.lstat(direct_aria2)
+                    if stat.S_ISREG(da_st.st_mode) and not stat.S_ISLNK(da_st.st_mode):
+                        delete_candidates.append(direct_aria2)
+                        has_direct_aria2 = True
+                except OSError:
+                    pass
+                for m_side_name in (f"{safe_cand.name}.motrix", f"{safe_cand.name}.motrix.aria2"):
+                    mp = safe_cand.with_name(m_side_name)
+                    try:
+                        mst = os.lstat(mp)
+                        if stat.S_ISREG(mst.st_mode) and not stat.S_ISLNK(mst.st_mode):
+                            delete_candidates.append(mp)
+                    except OSError:
+                        pass
+                if has_direct_aria2:
+                    delete_candidates.append(safe_cand)
+
+            raw_dps: list[str] = []
+            if isinstance(manifest.get("diskPaths"), list):
+                for dp_v in manifest["diskPaths"]:
+                    if isinstance(dp_v, str) and dp_v.strip():
+                        raw_dps.append(dp_v.strip())
+            if isinstance(manifest.get("diskPath"), str) and manifest["diskPath"].strip():
+                raw_dps.append(manifest["diskPath"].strip())
+            for raw_dp in raw_dps:
+                if "\x00" in raw_dp:
+                    continue
+                dp_p = Path(raw_dp)
+                safe_dp = _resolve_no_symlink(dp_p if dp_p.is_absolute() else (save_root / dp_p))
+                if safe_dp is None or safe_dp in (save_root, data_root):
+                    continue
+                try:
+                    dp_st = os.lstat(safe_dp)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(dp_st.st_mode):
+                    continue
+                if stat.S_ISREG(dp_st.st_mode):
+                    if _is_temp_artifact(safe_dp.name):
+                        delete_candidates.append(safe_dp)
+                    dp_aria2 = safe_dp.with_name(f"{safe_dp.name}.aria2")
+                    try:
+                        a_st = os.lstat(dp_aria2)
+                        if stat.S_ISREG(a_st.st_mode) and not stat.S_ISLNK(a_st.st_mode):
+                            delete_candidates.append(dp_aria2)
+                            delete_candidates.append(safe_dp)
+                    except OSError:
+                        pass
+                elif stat.S_ISDIR(dp_st.st_mode) and manifest_ih and safe_dp.name.lower() == manifest_ih:
+                    touched_dirs.append((safe_dp, save_root))
+                    delete_candidates.append(safe_dp / f"{manifest_ih}.torrent")
+                    delete_candidates.append(safe_dp / f"{manifest_ih}.torrent.aria2")
+
+            if manifest_ih:
+                delete_candidates.append(save_root / f"{manifest_ih}.torrent")
+                delete_candidates.append(save_root / f"{manifest_ih}.torrent.aria2")
+                hash_dir = _resolve_no_symlink(save_root / manifest_ih)
+                if hash_dir is not None and hash_dir not in (save_root, data_root):
+                    try:
+                        hd_st = os.lstat(hash_dir)
+                        if not stat.S_ISLNK(hd_st.st_mode) and stat.S_ISDIR(hd_st.st_mode):
+                            touched_dirs.append((hash_dir, save_root))
+                    except OSError:
+                        pass
+
+            for cand in delete_candidates:
+                safe_target = _resolve_no_symlink(cand)
+                if safe_target is None or safe_target in seen_unlinked:
+                    continue
+                seen_unlinked.add(safe_target)
+                try:
+                    lst = os.lstat(safe_target)
+                except (FileNotFoundError, NotADirectoryError, OSError):
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    continue
+                if _norm_host_leaf(safe_target) in protected_paths:
+                    continue
+                try:
+                    safe_target.unlink(missing_ok=True)
+                    cleaned_count += 1
+                    if safe_target.parent not in (save_root, data_root):
+                        touched_dirs.append((safe_target.parent, save_root))
+                except OSError:
+                    continue
+
+        for sub_dir, boundary_root in sorted(
+            {(d, b) for d, b in touched_dirs if d not in (b, data_root)},
+            key=lambda item: len(item[0].parts),
+            reverse=True,
+        ):
+            cur = sub_dir
+            while cur != boundary_root and cur != data_root:
+                try:
+                    cur.rmdir()
+                except OSError:
+                    break
+                cur = cur.parent
+        return cleaned_count, temp_cleanup_skipped
 
     def mutate_task(
         self,
@@ -4618,6 +4894,136 @@ class DownloadBackend:
                 return {"ok": True, "deletedTaskId": task_id}
             self._purge_task_artifacts_locked(del_cleanup_ids)
             return {"ok": True, "deletedTaskId": task_id, "deferredFileCleanup": True}
+
+    def clear_orphan_tasks(self, *, delete_temp_files: bool = False) -> dict[str, Any]:
+        with self._lock:
+            self._reconcile_live_tasks_locked()
+            orphans = self._detect_orphan_engine_tasks_locked(raise_on_error=True)
+            if not orphans:
+                return {
+                    "ok": True,
+                    "clearedCount": 0,
+                    "cleanedFilesCount": 0,
+                    "tempCleanupSkipped": False,
+                    "orphanTasks": [],
+                }
+
+            removed_ids: set[str] = set()
+            removed_hashes: set[str] = set()
+            orphan_manifests: list[dict[str, Any]] = []
+            max_passes = 2
+            pending_batch = list(orphans)
+            for _ in range(max_passes):
+                if not pending_batch:
+                    break
+                for item in pending_batch:
+                    gid = str(item.get("engineTaskId") or "").strip()
+                    if not gid or gid in removed_ids:
+                        continue
+                    ih = str(item.get("infoHash") or "").strip().lower()
+                    if delete_temp_files and str(item.get("status") or "").lower() != "completed":
+                        try:
+                            queried = self.driver.query_task_completion(gid)
+                        except Exception as exc:
+                            if _is_engine_unreachable_exc(exc):
+                                raise
+                            queried = None
+                        if isinstance(queried, dict) and not queried.get("engineCompleted"):
+                            manifest_entry = dict(queried)
+                            if ih and not manifest_entry.get("infoHash"):
+                                manifest_entry["infoHash"] = ih
+                            orphan_manifests.append(manifest_entry)
+                        elif ih:
+                            orphan_manifests.append({"infoHash": ih, "files": []})
+                    self.driver.apply_action(gid, "delete")
+                    removed_ids.add(gid)
+                    if re.fullmatch(r"[0-9a-f]{40}", ih):
+                        removed_hashes.add(ih)
+                pending_batch = [
+                    row
+                    for row in self._detect_orphan_engine_tasks_locked(raise_on_error=True)
+                    if str(row.get("engineTaskId") or "").strip() not in removed_ids
+                ]
+
+            if removed_hashes:
+                tracked_btihs = {
+                    h
+                    for h in (
+                        _extract_btih_hex(str(t.get("sourceUri") or ""))
+                        for t in (self._state.get("tasks") or [])
+                        if isinstance(t, dict)
+                    )
+                    if h
+                }
+                watch_candidates = sorted(removed_hashes - tracked_btihs)
+                if watch_candidates:
+                    prev_state = copy.deepcopy(self._state)
+                    try:
+                        del_cleanup_ids: set[str] = set()
+                        cancelled_list = list(self._state.get("cancelledPending") or [])
+                        now_watch = int(self.wall_clock())
+                        added_watch = False
+                        for btih in watch_candidates:
+                            watch_gid = f"{MOTRIX_BTIH_WATCH_PREFIX}{btih}"
+                            if any(str(c.get("pendingGid") or "") == watch_gid for c in cancelled_list):
+                                continue
+                            if len(cancelled_list) >= MAX_CANCELLED_PENDING_ENTRIES:
+                                self._reconcile_cancelled_pending_locked(
+                                    poll_unresolved=True, cleanup_ids=del_cleanup_ids
+                                )
+                                cancelled_list = list(self._state.get("cancelledPending") or [])
+                            if len(cancelled_list) >= MAX_CANCELLED_PENDING_ENTRIES:
+                                break
+                            cancelled_list.append(
+                                {
+                                    "id": f"mx-orphan-{secrets.token_hex(4)}",
+                                    "pendingGid": watch_gid,
+                                    "savePath": str(self._state["tasks"][0]["savePath"])
+                                    if self._state.get("tasks")
+                                    else "/nas/pool0/u10001/data",
+                                    "name": btih,
+                                    "createdAtNs": 0,
+                                    "preexistingTarget": None,
+                                    "serverConfirmedCompleted": False,
+                                    "percent": 0,
+                                    "deleteWithFiles": False,
+                                    "cancelledAt": now_watch,
+                                    "expiresAt": now_watch + MOTRIX_FOLLOWUP_WATCH_TTL_SEC,
+                                }
+                            )
+                            added_watch = True
+                        if added_watch:
+                            self._state["cancelledPending"] = cancelled_list
+                            self._persist_locked()
+                            self._purge_task_artifacts_locked(del_cleanup_ids)
+                            self._wake_reconciler.set()
+                    except Exception:
+                        self._state = prev_state
+                        raise
+
+            cleaned_files_count = 0
+            temp_cleanup_skipped = False
+            if delete_temp_files and orphan_manifests:
+                cleaned_files_count, temp_cleanup_skipped = self._cleanup_orphan_temp_files_locked(
+                    orphan_manifests
+                )
+
+            remaining_orphans = self._detect_orphan_engine_tasks_locked(raise_on_error=False)
+            _dl_log(
+                self.provider_id,
+                logging.INFO,
+                "orphan_tasks_cleared",
+                cleared_count=len(removed_ids),
+                cleaned_files_count=cleaned_files_count,
+                delete_temp_files=bool(delete_temp_files),
+            )
+            return {
+                "ok": True,
+                "clearedCount": len(removed_ids),
+                "cleanedFilesCount": cleaned_files_count,
+                "tempCleanupSkipped": temp_cleanup_skipped,
+                "orphanTasks": remaining_orphans,
+            }
 
 
 
@@ -5896,6 +6302,19 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
                 action=action_val,
                 delete_with_files=del_files,
             )
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if sub_path == "/api/tasks/orphans/clear":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(allowed_keys={"deleteTempFiles"})
+            del_temp = body.get("deleteTempFiles", False)
+            if not isinstance(del_temp, bool):
+                raise SecurityBoundaryError(
+                    "INVALID_BOOLEAN", "deleteTempFiles 必须为布尔值", int(HTTPStatus.BAD_REQUEST)
+                )
+            res = self.dl_server.backend.clear_orphan_tasks(delete_temp_files=del_temp)
             self._send_json(HTTPStatus.OK, res)
             return
 

@@ -23,14 +23,18 @@ import {
   DOWNLOAD_TASK_POLL_INTERVAL_MS,
   EMPTY_NAS_DIRECTORIES,
   type DownloadManagedEngineSnapshot,
+  type DownloadOrphanTaskItem,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
   formatBackendUnavailableMessage,
   formatDownloadDeleteNotice,
+  formatDownloadOrphanClearNotice,
+  formatDownloadOrphanSummary,
   hasActiveDownloadTasks,
   inferDownloadTaskName,
   normalizeDownloadEngineStatusPayload,
+  normalizeDownloadOrphanTasks,
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
@@ -50,8 +54,18 @@ interface LiveDownloadStatusPayload {
     uploadLimitMib?: number;
   };
   tasks?: DownloadTaskItem[];
+  orphanTasks?: DownloadOrphanTaskItem[];
   directories?: string[];
   operations?: unknown[];
+  error?: string;
+}
+
+interface LiveDownloadOrphanClearPayload {
+  ok?: boolean;
+  clearedCount?: number;
+  cleanedFilesCount?: number;
+  tempCleanupSkipped?: boolean;
+  orphanTasks?: DownloadOrphanTaskItem[];
   error?: string;
 }
 
@@ -85,6 +99,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const isQb = providerId === 'qbittorrent';
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
+  const [orphanTasks, setOrphanTasks] = useState<DownloadOrphanTaskItem[]>([]);
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
@@ -152,6 +167,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         : [];
       if (taskChange === taskChangeRef.current) {
         setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
         if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
           setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
         }
@@ -209,6 +225,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   useEffect(() => {
     setFilter('all');
     setTasks([]);
+    setOrphanTasks([]);
     setDownloadLimitMib(isQb ? 80 : 120);
     setUploadLimitMib(isQb ? 20 : 30);
     setNewTaskModalOpen(false);
@@ -418,6 +435,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           const payload = res.data;
           const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
           setTasks(nextTasks);
+          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
           setPoolReady(Boolean(payload.poolReady));
           setLiveLoaded(true);
           shouldContinue = hasActiveDownloadTasks(nextTasks);
@@ -820,6 +838,33 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
   };
 
+  const handleClearOrphanTasks = async () => {
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice('缺少下载后端会话上下文，无法清除引擎残留任务。');
+      return;
+    }
+    beginMutation();
+    const res = await workbenchApiPost<LiveDownloadOrphanClearPayload>(
+      ctx,
+      '/api/tasks/orphans/clear',
+      { deleteTempFiles: true },
+    );
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? '清除下载引擎残留任务失败。');
+      return;
+    }
+    setOrphanTasks(normalizeDownloadOrphanTasks(res.data.orphanTasks));
+    setNotice(
+      formatDownloadOrphanClearNotice({
+        clearedCount: res.data.clearedCount,
+        cleanedFilesCount: res.data.cleanedFilesCount,
+        tempCleanupSkipped: res.data.tempCleanupSkipped,
+      }),
+    );
+  };
+
   const handleCopyTaskLink = async (
     task: DownloadTaskItem,
     sourceUri: string | null,
@@ -1217,6 +1262,36 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             </div>
           </div>
         </div>
+
+        {orphanTasks.length > 0 ? (
+          <div
+            className="hg-modal-info-box"
+            role="status"
+            data-testid="download-orphan-banner"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              marginBottom: 12,
+            }}
+          >
+            <div style={{ flex: '1 1 260px', fontSize: 13, lineHeight: 1.5 }}>
+              检测到下载引擎中存在 {orphanTasks.length} 个未登记的残留任务（
+              {formatDownloadOrphanSummary(orphanTasks)}），可能仍在后台下载或于重启后恢复。
+            </div>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm hg-btn-danger"
+              disabled={mutationBusy}
+              onClick={() => void handleClearOrphanTasks()}
+              data-testid="download-clear-orphans-btn"
+            >
+              {mutationBusy ? '清除中…' : '一键清除残留任务'}
+            </button>
+          </div>
+        ) : null}
 
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">

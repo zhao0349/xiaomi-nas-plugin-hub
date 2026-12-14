@@ -567,7 +567,31 @@ test('download mock validates deleteWithFiles boolean and returns deletedTaskId'
 
     const stRes = await router.handleFetch(`/demo/${pid}/api/status`);
     assert.equal(stRes.status, 200);
-    const stBody = (await stRes.json()) as { tasks: Array<{ id: string }> };
+    const stBody = (await stRes.json()) as {
+      tasks: Array<{ id: string }>;
+      orphanTasks?: unknown[];
+    };
     assert.equal(stBody.tasks.some((t) => t.id === created.task.id), false);
+    assert.deepEqual(stBody.orphanTasks, []);
+
+    const badOrphanRes = await router.handleFetch(`/demo/${pid}/api/tasks/orphans/clear`, {
+      method: 'POST',
+      bodyText: JSON.stringify({ deleteTempFiles: 'yes' }),
+    });
+    assert.equal(badOrphanRes.status, 400);
+
+    const clrOrphanRes = await router.handleFetch(`/demo/${pid}/api/tasks/orphans/clear`, {
+      method: 'POST',
+      bodyText: JSON.stringify({ deleteTempFiles: true }),
+    });
+    assert.equal(clrOrphanRes.status, 200);
+    const clrOrphanBody = (await clrOrphanRes.json()) as {
+      ok: boolean;
+      clearedCount: number;
+      orphanTasks: unknown[];
+    };
+    assert.equal(clrOrphanBody.ok, true);
+    assert.equal(clrOrphanBody.clearedCount, 0);
+    assert.deepEqual(clrOrphanBody.orphanTasks, []);
   }
 });

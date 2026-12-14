@@ -47,6 +47,8 @@ import {
   filterDownloadTasks,
   formatBackendUnavailableMessage,
   formatDownloadDeleteNotice,
+  formatDownloadOrphanClearNotice,
+  formatDownloadOrphanSummary,
   formatRemainingPairingSeconds,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
@@ -66,6 +68,7 @@ import {
   normalizeDockerOverviewPayload,
   normalizeDockerVolumesPayload,
   normalizeDownloadEngineStatusPayload,
+  normalizeDownloadOrphanTasks,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
@@ -764,6 +767,71 @@ test('download delete modal model and notice formatting', () => {
     ),
     '已从下载队列移除「offline.iso」，后台将在引擎与数据池就绪后自动清理对应文件。',
   );
+});
+
+test('download orphan task normalization, notices, and default-hidden banner', () => {
+  assert.deepEqual(normalizeDownloadOrphanTasks(undefined), []);
+  const parsed = normalizeDownloadOrphanTasks([
+    {
+      engineTaskId: 'orphan-1',
+      name: 'ubuntu.iso',
+      status: 'downloading',
+      type: 'bt',
+      totalBytes: 1024,
+      downloadedBytes: 512,
+      downloadSpeed: 64,
+      infoHash: 'AABB',
+    },
+    { engineTaskId: '', name: 'ignored' },
+    {
+      engineTaskId: 'orphan-2',
+      name: 'debian.iso',
+      status: 'paused',
+      type: 'direct',
+    },
+    {
+      engineTaskId: 'orphan-3',
+      name: 'fedora.iso',
+      status: 'error',
+      type: 'direct',
+    },
+  ]);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].infoHash, 'aabb');
+  assert.equal(
+    formatDownloadOrphanSummary(parsed.slice(0, 2)),
+    '「ubuntu.iso」、「debian.iso」',
+  );
+  assert.equal(
+    formatDownloadOrphanSummary(parsed),
+    '「ubuntu.iso」、「debian.iso」 等 3 项',
+  );
+  assert.equal(
+    formatDownloadOrphanClearNotice({ clearedCount: 3, cleanedFilesCount: 5 }),
+    '已从下载引擎清除 3 个残留任务，并清理 5 个未完成临时文件。',
+  );
+  assert.equal(
+    formatDownloadOrphanClearNotice({ clearedCount: 1, cleanedFilesCount: 0 }),
+    '已从下载引擎清除 1 个残留任务。',
+  );
+  assert.equal(
+    formatDownloadOrphanClearNotice({
+      clearedCount: 2,
+      cleanedFilesCount: 0,
+      tempCleanupSkipped: true,
+    }),
+    '已从下载引擎清除 2 个残留任务；因当前存储池未就绪或存在解析中的活动任务，已保留磁盘临时文件。',
+  );
+  assert.equal(
+    formatDownloadOrphanClearNotice({ clearedCount: 0 }),
+    '未在下载引擎中检测到残留任务。',
+  );
+
+  const motrixHtml = renderToStaticMarkup(
+    React.createElement(DownloadWorkbench, { providerId: 'motrix' }),
+  );
+  assert.equal(motrixHtml.includes('download-orphan-banner'), false);
+  assert.equal(motrixHtml.includes('download-clear-orphans-btn'), false);
 });
 
 test('CloudSync App ID verify, live isolation, dual-level logout recovery, and exception routing', () => {

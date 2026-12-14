@@ -14,7 +14,7 @@ Motrix 工作台接收公开 HTTP(S) 文件直链与 BT 磁力链，通过 NAS �
 | --- | --- |
 | HTTP(S) 直链 | 驱动构造 `type:"http"` 任务，向 `command:createTask` 传递 URL、容器内目录及从链接推断的文件名。 |
 | `magnet:?` 磁力链 | 构造 `type:"bt", payload.kind:"magnet"` 任务。工作台没有供调用方指定分片或文件索引的字段。 |
-| 引擎接单 | Motrix 返回 `created`、`reused` 或 `rechecked` 且给出 `taskId`，服务据此关联工作台记录。磁力链解析出元数据并自动分裂出后续 BT 下载任务时，服务会通过 `query:listTasks` 与 `infoHash` 自动接续关联新任务句柄并清理旧句柄；分别用 `command:pauseTask`、`command:resumeTask` 控制传输。移除时向引擎全部关联句柄下发 `deleteWithFiles:false` 并保留短时残余任务守望，按工作台请求在 NAS 侧决定能安全清理的文件，包括 `.motrix`、`.motrix.aria2`、`.aria2`、`<infoHash>.torrent` 及归属当前任务的临时子目录，同时保留原有文件。 |
+| 引擎接单 | Motrix 返回 `created`、`reused` 或 `rechecked` 且给出 `taskId`，服务据此关联工作台记录。磁力链解析出元数据并自动分裂出后续 BT 下载任务时，服务会通过 `query:listTasks` 与 `infoHash` 自动接续关联新任务句柄并清理旧句柄；分别用 `command:pauseTask`、`command:resumeTask` 控制传输。移除时向引擎全部关联句柄下发 `deleteWithFiles:false` 并保留短时残余任务守望，按工作台请求在 NAS 侧决定能安全清理的文件，包括 `.motrix`、`.motrix.aria2`、`.aria2`、`<infoHash>.torrent` 及归属当前任务的临时子目录，同时保留原有文件。若引擎内存在未在当前工作台登记的历史残留任务，`GET /api/status` 会在 `orphanTasks` 返回摘要，工作台仅在检测到残留时展示一键清除按钮（默认隐藏），通过 `POST /api/tasks/orphans/clear` 移除全部未登记句柄并在确保安全时清理对应的 `.motrix` 与 `.aria2` 临时文件。 |
 | 进度与终态 | 从 `query:getTaskDetail` 取状态、总量、收取字节和速率，从 `query:getTaskFiles` 取选中的文件；直链还可使用详情给出的最终文件路径。引擎须报告 `completed`、过渡阶段为 `idle`、有效总量为正且数据和选中文件完整，之后由 NAS 核对实际文件。成功以 `serverConfirmedCompleted=true` 为准。 |
 
 ## 受管资源与生命周期
