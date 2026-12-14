@@ -11,6 +11,23 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox.tsx';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput.tsx';
 import { HyperGlassRadio } from '../components/HyperGlassRadio.tsx';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea.tsx';
+import { MobilePickerSheet } from '../components/MobilePickerSheet.tsx';
+import { TimePicker } from '../components/TimePicker.tsx';
+import {
+  WHEEL_ROW_HEIGHT,
+  WheelColumn,
+  WheelGroup,
+  resolveWheelIndexFromScrollTop,
+  resolveWheelRowDistance,
+} from '../components/WheelPicker.tsx';
+import {
+  formatTimeDisplay,
+  isValidTimePart,
+  normalizeTimeParts,
+  resolveTimeWheelInitialParts,
+  serializeTimeParts,
+  splitTimeParts,
+} from './timePickerState.ts';
 import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
@@ -1126,8 +1143,15 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.match(pickerBackdropRule, /position:\s*fixed;/);
   assert.match(pickerBackdropRule, /inset:\s*0;/);
   assert.match(pickerBackdropRule, /backdrop-filter:/);
+  assert.match(indexCss, /\.hg-picker-sheet-backdrop\.is-closing\s*\{/);
+  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*overflow-anchor:\s*none;/);
+  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*scroll-snap-type:\s*y mandatory;/);
   const pickerTitleRule = indexCss.match(/\.hg-picker-sheet-title\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(pickerTitleRule, /white-space:\s*nowrap;/);
+  const timePickerCss = fs.readFileSync(path.resolve(curDir, '../components/TimePicker.css'), 'utf8');
+  assert.ok(!timePickerCss.includes('.hg-time-layer[data-mobile="true"]'));
+  assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);
+  assert.match(timePickerCss, /backdrop-filter:/);
 
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
@@ -1301,4 +1325,92 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
   assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));
   assert.ok(html.includes('data-testid="docker-managed-badge-xiaomi-hub-qbittorrent"'));
   assert.ok(html.includes('data-testid="docker-compose-badge-immich-web"'));
+});
+
+test('Shared WheelPicker, MobilePickerSheet, and TimePicker state + SSR', () => {
+  assert.equal(WHEEL_ROW_HEIGHT, 40);
+  assert.equal(resolveWheelIndexFromScrollTop(-12, 10), 0);
+  assert.equal(resolveWheelIndexFromScrollTop(0, 10), 0);
+  assert.equal(resolveWheelIndexFromScrollTop(19, 10), 0);
+  assert.equal(resolveWheelIndexFromScrollTop(21, 10), 1);
+  assert.equal(resolveWheelIndexFromScrollTop(9999, 10), 9);
+  assert.equal(resolveWheelIndexFromScrollTop(80, 0), 0);
+  assert.equal(resolveWheelRowDistance(3, 3), 0);
+  assert.equal(resolveWheelRowDistance(2, 3), 1);
+  assert.equal(resolveWheelRowDistance(6, 3), 2);
+
+  assert.deepEqual(splitTimeParts('08:05', false), ['08', '05']);
+  assert.deepEqual(splitTimeParts('08:05:09', true), ['08', '05', '09']);
+  assert.equal(isValidTimePart('24', 0, { allowEndOfDay: true }), true);
+  assert.equal(isValidTimePart('24', 0, { allowEndOfDay: false }), false);
+  assert.equal(isValidTimePart('00', 1, { allowEndOfDay: true, hourText: '24' }), true);
+  assert.equal(isValidTimePart('15', 1, { allowEndOfDay: true, hourText: '24' }), false);
+  assert.deepEqual(normalizeTimeParts(['24', '45'], { allowEndOfDay: true }), ['24', '00']);
+  assert.equal(serializeTimeParts(['9', '5'], { showSeconds: false }), '09:05');
+  assert.equal(serializeTimeParts(['24', '0'], { allowEndOfDay: true }), '24:00');
+  assert.equal(serializeTimeParts(['24', '01'], { allowEndOfDay: true }), '');
+  assert.deepEqual(resolveTimeWheelInitialParts(['99', ''], { allowEndOfDay: true }), ['00', '00']);
+  assert.equal(formatTimeDisplay(['9', ''], false), '09:--');
+
+  const wheelHtml = renderToStaticMarkup(
+    React.createElement(WheelGroup, {
+      unitLabels: ['小时', '分钟'],
+      testId: 'test-wheel',
+      children: React.createElement(WheelColumn, {
+        options: [
+          { value: '00', label: '00' },
+          { value: '01', label: '01' },
+        ],
+        value: '01',
+        onChange: () => {},
+        ariaLabel: '小时',
+        tabularNums: true,
+        itemTestIdPrefix: 'hour-',
+      }),
+    }),
+  );
+  assert.ok(wheelHtml.includes('hg-wheel-viewport has-units'));
+  assert.ok(wheelHtml.includes('hg-wheel-stage') && wheelHtml.includes('hg-wheel-lens'));
+  assert.ok(wheelHtml.includes('hg-wheel-column hg-tabular-nums'));
+  assert.ok(wheelHtml.includes('data-testid="hour-01"') && wheelHtml.includes('hg-wheel-row-label'));
+
+  const closedSheetHtml = renderToStaticMarkup(
+    React.createElement(MobilePickerSheet, {
+      isOpen: false,
+      title: '测试选择',
+      portalOriginRef: { current: null },
+      onCancel: () => {},
+      onConfirm: () => {},
+      children: null,
+    }),
+  );
+  assert.equal(closedSheetHtml, '');
+
+  const openSheetHtml = renderToStaticMarkup(
+    React.createElement(MobilePickerSheet, {
+      isOpen: true,
+      title: '测试选择',
+      portalOriginRef: { current: null },
+      testId: 'demo-sheet',
+      onCancel: () => {},
+      onConfirm: () => {},
+      children: React.createElement('div', null, 'body'),
+    }),
+  );
+  assert.ok(openSheetHtml.includes('hg-picker-sheet-backdrop'));
+  assert.ok(openSheetHtml.includes('hg-picker-sheet-topbar'));
+  assert.ok(openSheetHtml.includes('>取消<') && openSheetHtml.includes('>确定<'));
+  assert.ok(!openSheetHtml.includes('hg-btn'));
+
+  const timePickerHtml = renderToStaticMarkup(
+    React.createElement(TimePicker, {
+      label: '结束时间',
+      value: '24:00',
+      allowEndOfDay: true,
+      testId: 'rule-end',
+      onChange: () => {},
+    }),
+  );
+  assert.ok(timePickerHtml.includes('data-testid="rule-end"'));
+  assert.ok(timePickerHtml.includes('value="24"') && timePickerHtml.includes('value="00"'));
 });

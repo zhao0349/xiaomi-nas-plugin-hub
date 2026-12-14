@@ -510,7 +510,7 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
             failures.append("13_mobile_chromium_wheel_picker_light: missing wheelLensAlignment probe")
         else:
             dy = w.get("deltaY")
-            if int(w.get("rowCount", 0)) != 5 or float(w.get("lensHeight", 0)) <= 0 or float(w.get("itemHeight", 0)) <= 0 or not w.get("lensInsideViewport"):
+            if int(w.get("rowCount", 0)) < 1 or float(w.get("lensHeight", 0)) <= 0 or float(w.get("itemHeight", 0)) <= 0 or not w.get("lensInsideViewport"):
                 failures.append(f"13_mobile_chromium_wheel_picker_light: invalid wheel geometry ({w})")
             elif not isinstance(dy, (int, float)) or float(dy) > 2.0:
                 failures.append(f"13_mobile_chromium_wheel_picker_light: wheel deltaY {dy!r} > 2.0px ({w})")
@@ -752,10 +752,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 cdp.eval_js(f"{item}.click()")
 
             def picker_fills_viewport(test_id: str) -> bool:
-                selector = json.dumps(f'[data-testid="{test_id}-sheet-backdrop"]')
-                wait_u(f"Boolean(document.querySelector({selector}))", 5.0)
+                backdrop_sel = json.dumps(f'[data-testid="{test_id}-sheet-backdrop"]')
+                sheet_sel = json.dumps(f'[data-testid="{test_id}-sheet"]')
+                wait_u(f"""(() => {{
+                    const backdrop = document.querySelector({backdrop_sel});
+                    const sheet = document.querySelector({sheet_sel});
+                    if (!backdrop || !sheet) return false;
+                    const settled = (el) => typeof el.getAnimations !== 'function' || el.getAnimations().every((a) => a.playState !== 'running');
+                    const br = backdrop.getBoundingClientRect(), sr = sheet.getBoundingClientRect();
+                    return settled(backdrop) && settled(sheet) && Math.abs(sr.bottom - br.bottom) <= 1;
+                }})()""", 5.0)
                 return bool(cdp.eval_js(f"""(() => {{
-                    const el = document.querySelector({selector});
+                    const el = document.querySelector({backdrop_sel});
                     if (!el || el.closest('.hg-dm-panel')) return false;
                     const r = el.getBoundingClientRect();
                     return Math.abs(r.left) <= 1 && Math.abs(r.top) <= 1

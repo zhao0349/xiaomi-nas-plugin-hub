@@ -1,13 +1,14 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 
 import { usePickerPosition } from '../../components/usePickerPosition';
 import { useMobilePicker } from '../../components/AdaptivePicker';
+import { MobilePickerSheet } from '../../components/MobilePickerSheet';
+import { WheelColumn, WheelGroup } from '../../components/WheelPicker';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import { acquireModalScrollLock, resolveScrollLockTarget } from '../../lib/modalScrollLock';
-import { registerTransientModalLayer, useModalKeyboardFocus } from '../../components/useModalKeyboardFocus';
+import { registerTransientModalLayer } from '../../components/useModalKeyboardFocus';
 
 export interface RecordingFilter {
   deviceYear: number;
@@ -146,49 +147,76 @@ function MobileNumberPicker(props: NumberPickerProps) {
   const { label, value, min, max, disabled, onChange } = props;
   const id = useId();
   const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
-  const open = surface !== null;
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [pending, setPending] = useState(value);
-  const wheel = useRef<HTMLDivElement>(null);
-  const sheet = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const { restoreTriggerFocus } = useModalKeyboardFocus({ layerId: id, isOpen: open, dialogRef: sheet,
-    triggerRef: trigger, onCancel: () => setSurface(null) });
-  useLayoutEffect(() => {
-    if (open && wheel.current) wheel.current.scrollTop = (value - min) * 40;
-  }, [open, min, value]);
+
+  const options = useMemo(
+    () =>
+      Array.from({ length: max - min + 1 }, (_, i) => {
+        const n = min + i;
+        return { value: String(n), label: pad(n) };
+      }),
+    [min, max],
+  );
+
   useEffect(() => {
-    if (open) return acquireModalScrollLock(resolveScrollLockTarget(trigger.current));
-  }, [open]);
-  function close() { setSurface(null); restoreTriggerFocus(); }
-  const modal = open && <div className="hg-picker-sheet-backdrop nvr-wheel-overlay" onClick={close}>
-    <section ref={sheet} className="hg-picker-sheet nvr-wheel-sheet" role="dialog" aria-modal="true" aria-label={'选择' + label}
-      onClick={e => e.stopPropagation()}>
-      <div className="hg-picker-sheet-topbar nvr-wheel-toolbar"><button type="button" className="hg-picker-sheet-action is-cancel" onClick={close}>取消</button>
-        <strong className="hg-picker-sheet-title">选择{label}</strong><button type="button" className="hg-picker-sheet-action is-confirm" onClick={() => {
-          if (wheel.current) onChange(Math.min(max, Math.max(min, min + Math.round(wheel.current.scrollTop / 40))));
-          close();
-        }}>确认</button></div>
-      <div className="nvr-wheel-frame"><span className="hg-wheel-lens" aria-hidden="true" /><div ref={wheel} className="nvr-number-wheel" role="listbox" aria-label={label}
-        tabIndex={0} data-autofocus="true" aria-activedescendant={id + '-' + pending}
-        onScroll={e => setPending(Math.min(max, Math.max(min, min + Math.round(e.currentTarget.scrollTop / 40))))}
-        onKeyDown={e => {
-          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-            e.preventDefault(); e.currentTarget.scrollTop += e.key === 'ArrowDown' ? 40 : -40;
-          }
-        }}>
-        {Array.from({ length: max - min + 1 }, (_, i) => min + i).map(n =>
-          <div key={n} id={id + '-' + n} role="option" aria-selected={n === pending}
-            className={'hg-wheel-row ' + (n === pending ? 'is-center' : 'distance-' + Math.min(2, Math.abs(n - pending)))}
-            onClick={() => { if (wheel.current) wheel.current.scrollTop = (n - min) * 40; }}>{pad(n)}</div>)}
-      </div></div>
-    </section>
-  </div>;
-  return <>
-    <button ref={trigger} type="button" className="hg-btn nvr-wheel-trigger hg-tabular" aria-label={label}
-      aria-haspopup="dialog" aria-expanded={open} disabled={disabled}
-      onClick={e => { setPending(value); setSurface(nvrDialogSurface(e)); }}>{pad(value)}</button>
-    {surface && <NvrDialogLayer surface={surface} sheet>{modal}</NvrDialogLayer>}
-  </>;
+    if (disabled) {
+      setSheetOpen(false);
+    }
+  }, [disabled]);
+
+  const confirmPending = () => {
+    onChange(pending);
+    setSheetOpen(false);
+  };
+
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className="hg-btn nvr-wheel-trigger hg-tabular-nums"
+        aria-label={label}
+        aria-haspopup="dialog"
+        aria-expanded={sheetOpen && surface !== null}
+        disabled={disabled}
+        onClick={(e) => {
+          setPending(value);
+          setSurface(nvrDialogSurface(e));
+          setSheetOpen(true);
+        }}
+      >
+        {pad(value)}
+      </button>
+      <MobilePickerSheet
+        isOpen={sheetOpen && surface !== null && !disabled}
+        title={'选择' + label}
+        portalOriginRef={trigger}
+        triggerRef={trigger}
+        layerId={id}
+        mobileLayer={(sheet) => (surface ? <NvrDialogLayer surface={surface} sheet>{sheet}</NvrDialogLayer> : null)}
+        onCancel={() => setSheetOpen(false)}
+        onConfirm={confirmPending}
+        onAfterClose={() => setSurface(null)}
+      >
+        <WheelGroup>
+          <WheelColumn
+            options={options}
+            value={String(pending)}
+            onChange={(next) => setPending(Number(next))}
+            ariaLabel={label}
+            autoFocus
+            tabularNums
+            onConfirmKey={() => {
+              confirmPending();
+              trigger.current?.focus({ preventScroll: true });
+            }}
+          />
+        </WheelGroup>
+      </MobilePickerSheet>
+    </>
+  );
 }
 
 export function useNvrNumberPicker() {

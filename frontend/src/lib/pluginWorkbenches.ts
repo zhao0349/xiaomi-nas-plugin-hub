@@ -84,6 +84,17 @@ export function stepWheelIndex(optionsCount: number, currentIndex: number, delta
   return Math.max(0, Math.min(optionsCount - 1, currentIndex + delta));
 }
 
+export function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
+
 export interface MobilePickerDraftState<T extends string = string> {
   isOpen: boolean;
   committedValue: T;

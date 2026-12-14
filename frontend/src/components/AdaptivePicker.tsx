@@ -1,46 +1,22 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   type AdaptivePickerOption,
   cancelMobilePickerDraft,
-  computeWheelViewport,
   confirmMobilePickerDraft,
   openMobilePickerDraft,
   stepWheelIndex,
   updateMobilePickerDraft,
 } from '../lib/pluginWorkbenches';
-import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import {
-  isTransientModalLayerTop,
-  registerTransientModalLayer,
-  useModalKeyboardFocus,
-} from './useModalKeyboardFocus';
+  MobilePickerSheet,
+  resolvePickerPortalTarget,
+  type PortalOriginLike,
+} from './MobilePickerSheet';
+import { WheelColumn, WheelGroup } from './WheelPicker';
+import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
-export interface PortalOriginLike {
-  closest?: (selector: string) => Element | null;
-  getRootNode?: () => Node;
-  ownerDocument?: { body?: HTMLElement | null } | null;
-}
-
-/**
- * Resolves the portal target for mobile bottom sheets so `position: fixed; inset: 0;`
- * escapes card/modal `backdrop-filter` containing blocks while staying inside Shadow DOM
- * roots when plugins run inline under `#managedPluginView.shadowRoot`.
- */
-export function resolvePickerPortalTarget(
-  origin: PortalOriginLike | null,
-): Element | DocumentFragment | null {
-  const appShell = origin?.closest?.('.hg-app-shell');
-  if (appShell) {
-    return appShell;
-  }
-  const rootNode = origin?.getRootNode?.();
-  if (typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot) {
-    return rootNode;
-  }
-  return origin?.ownerDocument?.body ?? (typeof document !== 'undefined' ? document.body : null);
-}
+export { resolvePickerPortalTarget, type PortalOriginLike };
 
 export interface AdaptivePickerProps<T extends string = string> {
   id?: string;
@@ -103,12 +79,10 @@ export function AdaptivePicker<T extends string = string>({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const sheetBackdropRef = useRef<HTMLDivElement | null>(null);
-  const sheetRef = useRef<HTMLDivElement | null>(null);
-  const touchStartYRef = useRef<number | null>(null);
 
   const [desktopOpen, setDesktopOpen] = useState(false);
   const [flipUpward, setFlipUpward] = useState(false);
+  const [mobileSheetMounted, setMobileSheetMounted] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState<number>(() =>
     Math.max(
       0,
@@ -121,6 +95,11 @@ export function AdaptivePicker<T extends string = string>({
     committedValue: value,
     draftValue: value,
   }));
+  const lastOpenDraftRef = useRef(mobileDraft.draftValue);
+  if (mobileDraft.isOpen) {
+    lastOpenDraftRef.current = mobileDraft.draftValue;
+  }
+  const visibleMobileDraftValue = mobileDraft.isOpen ? mobileDraft.draftValue : lastOpenDraftRef.current;
 
   useEffect(() => {
     setMobileDraft((prev) => ({
@@ -139,6 +118,7 @@ export function AdaptivePicker<T extends string = string>({
       setDesktopOpen(false);
     } else {
       setMobileDraft((prev) => (prev.isOpen ? cancelMobilePickerDraft(prev) : prev));
+      setMobileSheetMounted(false);
     }
   }, [isMobile]);
 
@@ -188,17 +168,12 @@ export function AdaptivePicker<T extends string = string>({
     [options, value],
   );
 
-  const draftIndex = useMemo(() => {
-    const idx = options.findIndex((item) => item.value === mobileDraft.draftValue);
-    return idx >= 0 ? idx : 0;
-  }, [options, mobileDraft.draftValue]);
-
-  const wheelSlots = useMemo(
-    () => computeWheelViewport(options, draftIndex),
-    [options, draftIndex],
+  const wheelOptions = useMemo(
+    () => options.map((option) => ({ value: option.value, label: option.label })),
+    [options],
   );
 
-  const isOpen = desktopOpen || mobileDraft.isOpen;
+  const isOpen = desktopOpen || mobileDraft.isOpen || (isMobile && mobileSheetMounted);
   useEffect(() => {
     if (desktopOpen && desktopPosition?.open === false) setDesktopOpen(false);
   }, [desktopOpen, desktopPosition?.open]);
@@ -212,6 +187,7 @@ export function AdaptivePicker<T extends string = string>({
     }
     if (isMobile) {
       onOpen?.(event, true);
+      setMobileSheetMounted(true);
       setMobileDraft(openMobilePickerDraft(value));
       return;
     }
@@ -261,189 +237,15 @@ export function AdaptivePicker<T extends string = string>({
     }
   };
 
-  const { restoreTriggerFocus } = useModalKeyboardFocus({
-    layerId: `picker-sheet-${triggerId}`,
-    isOpen: isMobile && mobileDraft.isOpen,
-    dialogRef: sheetRef,
-    triggerRef,
-    onCancel: () => {
-      setMobileDraft((prev) => cancelMobilePickerDraft(prev));
-    },
-  });
-
-  useEffect(() => {
-    if (!isMobile || !mobileDraft.isOpen || typeof document === 'undefined') {
-      return undefined;
-    }
-    const target = resolveScrollLockTarget(sheetBackdropRef.current ?? containerRef.current);
-    return acquireModalScrollLock(target);
-  }, [isMobile, mobileDraft.isOpen]);
-
   const handleMobileCancel = () => {
     setMobileDraft((prev) => cancelMobilePickerDraft(prev));
-    restoreTriggerFocus();
   };
 
   const handleMobileConfirm = () => {
     const confirmed = confirmMobilePickerDraft(mobileDraft);
     setMobileDraft(confirmed);
     onChange(confirmed.committedValue);
-    restoreTriggerFocus();
   };
-
-  const handleWheelStep = (delta: number) => {
-    const nextIdx = stepWheelIndex(options.length, draftIndex, delta);
-    const nextOption = options[nextIdx];
-    if (nextOption) {
-      setMobileDraft((prev) => updateMobilePickerDraft(prev, nextOption.value));
-    }
-  };
-
-  const mobileSheet =
-    isMobile && mobileDraft.isOpen ? (
-      <div
-        ref={sheetBackdropRef}
-        className={`hg-picker-sheet-backdrop${mobileLayer ? ' hg-custom-picker-layer' : ''}`}
-        role="presentation"
-        onClick={(e) => {
-          e.stopPropagation();
-          if (e.target === e.currentTarget) {
-            handleMobileCancel();
-          }
-        }}
-        data-testid={testId ? `${testId}-sheet-backdrop` : undefined}
-      >
-        <div
-          ref={sheetRef}
-          className="hg-picker-sheet"
-          role="dialog"
-          aria-modal="true"
-          aria-label={sheetTitle}
-          data-testid={testId ? `${testId}-sheet` : undefined}
-        >
-          {/* Single Action Bar at Top ONLY (No duplicate bottom action bar) */}
-          <div className="hg-picker-sheet-topbar">
-            <button
-              type="button"
-              className="hg-picker-sheet-action is-cancel"
-              data-autofocus="true"
-              onClick={handleMobileCancel}
-              data-testid={testId ? `${testId}-sheet-cancel` : undefined}
-            >
-              取消
-            </button>
-            <span className="hg-picker-sheet-title">{sheetTitle}</span>
-            <button
-              type="button"
-              className="hg-picker-sheet-action is-confirm"
-              onClick={handleMobileConfirm}
-              data-testid={testId ? `${testId}-sheet-confirm` : undefined}
-            >
-              确定
-            </button>
-          </div>
-
-          {variant === 'wheel' ? (
-            <div
-              className="hg-wheel-viewport"
-              onWheel={(e) => {
-                e.preventDefault();
-                handleWheelStep(e.deltaY > 0 ? 1 : -1);
-              }}
-              onTouchStart={(e) => {
-                touchStartYRef.current = e.touches[0]?.clientY ?? null;
-              }}
-              onTouchEnd={(e) => {
-                if (touchStartYRef.current === null) {
-                  return;
-                }
-                const endY = e.changedTouches[0]?.clientY ?? touchStartYRef.current;
-                const deltaY = touchStartYRef.current - endY;
-                touchStartYRef.current = null;
-                if (Math.abs(deltaY) > 16) {
-                  handleWheelStep(deltaY > 0 ? 1 : -1);
-                }
-              }}
-              data-testid={testId ? `${testId}-wheel` : undefined}
-            >
-              <div className="hg-wheel-lens" aria-hidden="true" />
-              {wheelSlots.map((slot) =>
-                slot.option ? (
-                  <button
-                    key={`slot-${slot.offset}`}
-                    type="button"
-                    className={`hg-wheel-row distance-${slot.distance} ${
-                      slot.offset === 0 ? 'is-center' : ''
-                    }`}
-                    onClick={() => {
-                      setMobileDraft((prev) =>
-                        updateMobilePickerDraft(prev, slot.option!.value),
-                      );
-                    }}
-                    data-testid={
-                      testId ? `${testId}-wheel-item-${slot.option.value}` : undefined
-                    }
-                  >
-                    {slot.option.label}
-                  </button>
-                ) : (
-                  <div
-                    key={`slot-${slot.offset}`}
-                    className={`hg-wheel-row distance-${slot.distance} is-empty`}
-                    aria-hidden="true"
-                  >
-                    {'\u00A0'}
-                  </div>
-                ),
-              )}
-            </div>
-          ) : (
-            <div
-              className="hg-sheet-dualline-list"
-              role={optionAccessory ? 'group' : 'listbox'}
-              aria-label={sheetTitle}
-              data-testid={testId ? `${testId}-dualline-list` : undefined}
-            >
-              {options.map((option) => {
-                const isDraftSelected = option.value === mobileDraft.draftValue;
-                const button = (
-                  <button
-                    key={option.value}
-                    type="button"
-                    disabled={disabled}
-                    role={optionAccessory ? undefined : 'option'}
-                    aria-pressed={optionAccessory ? isDraftSelected : undefined}
-                    aria-selected={optionAccessory ? undefined : isDraftSelected}
-                    className={`hg-sheet-dualline-item ${isDraftSelected ? 'is-selected' : ''}`}
-                    onClick={() =>
-                      setMobileDraft((prev) => updateMobilePickerDraft(prev, option.value))
-                    }
-                    data-testid={testId ? `${testId}-sheet-option-${option.value}` : undefined}
-                  >
-                    <div className="hg-sheet-dualline-copy">
-                      <span className="hg-sheet-dualline-primary">{option.label}</span>
-                      {option.description ? (
-                        <span className="hg-sheet-dualline-secondary">{option.description}</span>
-                      ) : null}
-                    </div>
-                    {isDraftSelected ? (
-                      <span className="hg-sheet-dualline-check" aria-hidden="true">
-                        ✓
-                      </span>
-                    ) : null}
-                  </button>
-                );
-                const accessory = optionAccessory?.(option.value,
-                  () => setMobileDraft(prev => updateMobilePickerDraft(prev, option.value)));
-                return accessory ? <div key={option.value} className="hg-picker-with-accessory">{button}{accessory}</div> : button;
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-    ) : null;
-
-  const portalTarget = mobileSheet ? resolvePickerPortalTarget(containerRef.current) : null;
 
   return (
     <div
@@ -530,7 +332,88 @@ export function AdaptivePicker<T extends string = string>({
       ) : null}
 
       {/* Mobile Bottom Sheet Portaled Out of Backdrop-Filter Panels (§3.2) */}
-      {mobileSheet ? (mobileLayer ? mobileLayer(mobileSheet) : portalTarget ? createPortal(mobileSheet, portalTarget) : mobileSheet) : null}
+      {isMobile ? (
+        <MobilePickerSheet
+          isOpen={mobileDraft.isOpen && !disabled}
+          title={sheetTitle}
+          portalOriginRef={containerRef}
+          triggerRef={triggerRef}
+          mobileLayer={mobileLayer}
+          layerId={`picker-sheet-${triggerId}`}
+          testId={testId}
+          onCancel={handleMobileCancel}
+          onConfirm={handleMobileConfirm}
+          onAfterClose={() => setMobileSheetMounted(false)}
+        >
+          {variant === 'wheel' ? (
+            <WheelGroup testId={testId ? `${testId}-wheel` : undefined}>
+              <WheelColumn<T>
+                options={wheelOptions}
+                value={visibleMobileDraftValue}
+                onChange={(nextValue) =>
+                  setMobileDraft((prev) => updateMobilePickerDraft(prev, nextValue))
+                }
+                ariaLabel={sheetTitle}
+                autoFocus
+                itemTestIdPrefix={testId ? `${testId}-wheel-item-` : undefined}
+                onConfirmKey={() => {
+                  handleMobileConfirm();
+                  triggerRef.current?.focus({ preventScroll: true });
+                }}
+              />
+            </WheelGroup>
+          ) : (
+            <div
+              className="hg-sheet-dualline-list"
+              role={optionAccessory ? 'group' : 'listbox'}
+              aria-label={sheetTitle}
+              data-testid={testId ? `${testId}-dualline-list` : undefined}
+            >
+              {options.map((option) => {
+                const isDraftSelected = option.value === visibleMobileDraftValue;
+                const button = (
+                  <button
+                    key={option.value}
+                    type="button"
+                    disabled={disabled}
+                    role={optionAccessory ? undefined : 'option'}
+                    aria-pressed={optionAccessory ? isDraftSelected : undefined}
+                    aria-selected={optionAccessory ? undefined : isDraftSelected}
+                    className={`hg-sheet-dualline-item ${isDraftSelected ? 'is-selected' : ''}`}
+                    onClick={() =>
+                      setMobileDraft((prev) => updateMobilePickerDraft(prev, option.value))
+                    }
+                    data-testid={testId ? `${testId}-sheet-option-${option.value}` : undefined}
+                  >
+                    <div className="hg-sheet-dualline-copy">
+                      <span className="hg-sheet-dualline-primary">{option.label}</span>
+                      {option.description ? (
+                        <span className="hg-sheet-dualline-secondary">{option.description}</span>
+                      ) : null}
+                    </div>
+                    {isDraftSelected ? (
+                      <span className="hg-sheet-dualline-check" aria-hidden="true">
+                        ✓
+                      </span>
+                    ) : null}
+                  </button>
+                );
+                const accessory = optionAccessory?.(option.value, () =>
+                  setMobileDraft((prev) => updateMobilePickerDraft(prev, option.value)),
+                );
+                return accessory ? (
+                  <div key={option.value} className="hg-picker-with-accessory">
+                    {button}
+                    {accessory}
+                  </div>
+                ) : (
+                  button
+                );
+              })}
+            </div>
+          )}
+        </MobilePickerSheet>
+      ) : null}
     </div>
   );
 }

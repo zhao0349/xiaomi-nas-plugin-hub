@@ -2,10 +2,10 @@ import { useRef, useState } from 'react';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { TimePicker } from '../../components/TimePicker';
 import type { NvrCameraItem, NvrRecordingRule } from '../../lib/nvrState';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
-import { pad, useNvrNumberPicker } from './NvrRecordingFilters';
 
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 type RuleDraft = Omit<NvrRecordingRule, 'id'> & { id?: string };
@@ -18,24 +18,9 @@ function invalidRule(rule: RuleDraft) {
   if (!/^[\p{L}\p{N} _-]{1,32}$/u.test(rule.name))
     return '规则名称可使用 1–32 个字母、数字、普通空格、下划线或连字符。';
   if (!rule.weekdays.length) return '请至少选择一个星期。';
+  if (!rule.start || !rule.end) return '请输入有效的开始和结束时间。';
   if (rule.start >= rule.end) return '结束时间须晚于开始时间。跨午夜请拆成两条规则，在次日继续。';
   return '';
-}
-
-function RuleTime({ label, value, end, onChange }: {
-  label: string; value: string; end?: boolean; onChange: (value: string) => void;
-}) {
-  const NumberPicker = useNvrNumberPicker();
-  const [hour, minute] = value.split(':').map(Number);
-  return <fieldset className="nvr-rule-time"><legend>{label}</legend>
-    <div className="nvr-rule-clock">
-      <NumberPicker label={label + '小时'} value={hour} min={0} max={end ? 24 : 23}
-        onChange={h => onChange(pad(h) + ':' + pad(h === 24 ? 0 : minute))} />
-      <span aria-hidden="true">:</span>
-      <NumberPicker label={label + '分钟'} value={minute} min={0} max={59} disabled={hour === 24}
-        onChange={m => onChange(pad(hour) + ':' + pad(m))} />
-    </div>
-  </fieldset>;
 }
 
 function RecordingOffNotice() {
@@ -140,8 +125,10 @@ export function NvrRecordingRules({ camera, ctx, onUpdated }: {
                 : draft.weekdays.filter(existing => existing !== i + 1) })} />)}</div>
           </fieldset>
           <div className="nvr-rule-times">
-            <RuleTime label="开始时间" value={draft.start} onChange={start => setDraft({ ...draft, start })} />
-            <RuleTime label="结束时间" value={draft.end} end onChange={end => setDraft({ ...draft, end })} />
+            <TimePicker label="开始时间" value={draft.start} disabled={busy} testId="nvr-rule-start"
+              onChange={start => setDraft(prev => prev ? { ...prev, start } : prev)} />
+            <TimePicker label="结束时间" value={draft.end} allowEndOfDay disabled={busy} testId="nvr-rule-end"
+              onChange={end => setDraft(prev => prev ? { ...prev, end } : prev)} />
           </div>
           <p className="hg-field-hint">24:00 表示当天结束。跨午夜的时段请拆为两条规则，分别选择当天和次日。</p>
           {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
