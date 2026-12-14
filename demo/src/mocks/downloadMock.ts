@@ -1,5 +1,11 @@
 import type { DownloadTaskItem } from '../../../frontend/src/lib/pluginWorkbenches';
-import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+import {
+  errorResponse,
+  jsonResponse,
+  validateDemoCreateSubfolder,
+  type DemoEndpointHandler,
+  type DemoRequestContext,
+} from './types';
 
 export class DownloadMock implements DemoEndpointHandler {
   private readonly providerId: 'qbittorrent' | 'motrix';
@@ -229,8 +235,14 @@ export class DownloadMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, directories: this.directories });
     }
     if (p === '/api/directories/mkdir' && req.method === 'POST') {
-      const body = req.bodyJson<{ parent?: string; name?: string }>();
-      const next = `${String(body.parent || '/nas/pool0/u10001/data/Downloads').replace(/\/+$/, '')}/${String(body.name || 'New').trim()}`;
+      const body = req.bodyJson<{ parentPath?: string; parent?: string; name?: unknown }>();
+      const parent =
+        String(
+          body.parentPath || body.parent || '/nas/pool0/u10001/data/Downloads',
+        ).replace(/\/+$/, '') || '/nas/pool0/u10001/data/Downloads';
+      const validated = validateDemoCreateSubfolder(parent, body.name, this.directories);
+      if (!validated.ok) return validated.response;
+      const next = validated.nextPath;
       if (!this.directories.includes(next)) this.directories.push(next);
       return jsonResponse({ ok: true, path: next, directories: this.directories });
     }

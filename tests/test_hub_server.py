@@ -293,12 +293,101 @@ class HubServerTest(unittest.TestCase):
                 with self.assertRaises(SecurityBoundaryError, msg=bad):
                     sandbox.normalize_logical_and_host_path(bad)
 
-            # Preserves valid leading/trailing spaces inside segment names
-            lead_dir = sandbox.create_subdirectory("/nas/pool0/u10001/data", " Photos")
-            self.assertEqual(lead_dir, "/nas/pool0/u10001/data/ Photos")
-            for bad_sub in ("", "   ", ".", "..", "/sub", r"a\b", "bad\x7fsub"):
-                with self.assertRaises(SecurityBoundaryError):
+            # Cross-platform valid folder names succeed while Windows/Linux invalid names fail closed
+            for ok_sub in ("My Photos", "Config", "NULL", "COM10", "v1.0", "NUL 2", "中" * 85):
+                created_ok = sandbox.create_subdirectory("/nas/pool0/u10001/data", ok_sub)
+                self.assertEqual(created_ok, f"/nas/pool0/u10001/data/{ok_sub}")
+            for bad_sub in (
+                "",
+                "   ",
+                ".",
+                "..",
+                ".hidden",
+                "/sub",
+                r"a\b",
+                "bad\x7fsub",
+                " Photos",
+                "Photos ",
+                "foo.",
+                "a<b",
+                "a>b",
+                "a:b",
+                'a"b',
+                "a|b",
+                "a?b",
+                "a*b",
+                "NUL",
+                "nul.txt",
+                "CON",
+                "con.log",
+                "PRN",
+                "AUX",
+                "CON .bak",
+                "COM0",
+                "COM1",
+                "LPT9",
+                "COM¹",
+                "LPT³",
+                "bad\u200bname",
+                "bad\u202ename",
+                "\ufeffbom",
+                "bad\u0085ctl",
+                "a" * 121,
+                "中" * 86,
+            ):
+                with self.assertRaises(SecurityBoundaryError, msg=repr(bad_sub)) as ctx_bad_sub:
                     sandbox.create_subdirectory("/nas/pool0/u10001/data", bad_sub)
+                self.assertEqual((ctx_bad_sub.exception.code, ctx_bad_sub.exception.status), ("INVALID_SUBFOLDER_NAME", 400))
+
+            for internal_sub in (".xiaomi-plugin-hub-staging", ".xiaomi-pcbackup-staging"):
+                with self.assertRaises(SecurityBoundaryError, msg=internal_sub) as ctx_int:
+                    sandbox.create_subdirectory("/nas/pool0/u10001/data", internal_sub)
+                self.assertEqual((ctx_int.exception.code, ctx_int.exception.status), ("RESERVED_INTERNAL_DIR_DENIED", 400))
+
+            # Case-insensitive sibling conflict rejected while exact existing directory stays idempotent
+            with self.assertRaises(SecurityBoundaryError) as ctx_case:
+                sandbox.create_subdirectory("/nas/pool0/u10001/data", "familyphotos")
+            self.assertEqual((ctx_case.exception.code, ctx_case.exception.status), ("SUBFOLDER_CASE_CONFLICT", 409))
+            self.assertEqual(sandbox.create_subdirectory("/nas/pool0/u10001/data", "FamilyPhotos"), "/nas/pool0/u10001/data/FamilyPhotos")
+
+            # ensure_host_dir validates new segments atomically, keeps legacy dirs working, and allows Docker opt-out
+            with self.assertRaises(SecurityBoundaryError) as ctx_atomic:
+                sandbox.ensure_host_dir("/nas/pool0/u10001/data/ValidNew/NUL")
+            self.assertEqual((ctx_atomic.exception.code, ctx_atomic.exception.status), ("INVALID_SUBFOLDER_NAME", 400))
+            self.assertFalse((pool / "u10001/data/ValidNew").exists())
+            (pool / "u10001/data/ LegacySpace").mkdir()
+            self.assertEqual(
+                sandbox.ensure_host_dir("/nas/pool0/u10001/data/ LegacySpace")[0],
+                "/nas/pool0/u10001/data/ LegacySpace",
+            )
+            self.assertEqual(
+                sandbox.ensure_host_dir("/nas/pool0/u10001/data/app/.config", validate_new_segments=False)[0],
+                "/nas/pool0/u10001/data/app/.config",
+            )
+
+            # Simulate Windows device-name resolution & NTFS case-folding guards
+            with patch.object(os, "name", "nt"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_nt_nul:
+                    sandbox.normalize_logical_and_host_path("/nas/pool0/u10001/data/NUL")
+                self.assertEqual((ctx_nt_nul.exception.code, ctx_nt_nul.exception.status), ("INVALID_SUBFOLDER_NAME", 400))
+
+            orig_resolve, orig_lstat = Path.resolve, os.lstat
+
+            def _ntfs_fold_resolve(path_self: Path, strict: bool = False) -> Path:
+                if path_self.name == "familyphotos":
+                    return orig_resolve(path_self.with_name("FamilyPhotos"), strict=strict)
+                return orig_resolve(path_self, strict=strict)
+
+            def _ntfs_fold_lstat(path_arg: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                p_arg = Path(os.fspath(path_arg))
+                if p_arg.name == "familyphotos":
+                    return orig_lstat(p_arg.with_name("FamilyPhotos"), *args, **kwargs)
+                return orig_lstat(path_arg, *args, **kwargs)
+
+            with patch.object(Path, "resolve", _ntfs_fold_resolve), patch("os.lstat", side_effect=_ntfs_fold_lstat):
+                with self.assertRaises(SecurityBoundaryError) as ctx_ntfs_case:
+                    sandbox.ensure_host_dir("/nas/pool0/u10001/data/familyphotos")
+                self.assertEqual((ctx_ntfs_case.exception.code, ctx_ntfs_case.exception.status), ("SUBFOLDER_CASE_CONFLICT", 409))
 
             # Pool readiness / mount checks fail closed without creating dirs
             strict_missing = DataPoolSandbox(pool_mount=root / "absent-pool", owner_id="u10001", require_ready=True)

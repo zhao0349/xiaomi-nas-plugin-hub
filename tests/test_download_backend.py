@@ -1796,6 +1796,20 @@ class DownloadBackendTest(unittest.TestCase):
             self.addCleanup(qb.close)
             self.assertEqual(qb.get_status()["orphanTasks"], [])
 
+            # Task API rejects Windows-illegal or case-conflicting new destination segments
+            with self.assertRaises(SecurityBoundaryError) as ctx_dl_nul:
+                qb.create_task(
+                    source_uri="https://mirrors.example.com/debian.iso",
+                    save_path="/nas/pool0/u10001/data/NUL",
+                )
+            self.assertEqual((ctx_dl_nul.exception.code, ctx_dl_nul.exception.status), ("INVALID_SUBFOLDER_NAME", 400))
+            with self.assertRaises(SecurityBoundaryError) as ctx_dl_case:
+                qb.create_task(
+                    source_uri="https://mirrors.example.com/debian.iso",
+                    save_path="/nas/pool0/u10001/data/medialibrary",
+                )
+            self.assertEqual((ctx_dl_case.exception.code, ctx_dl_case.exception.status), ("SUBFOLDER_CASE_CONFLICT", 409))
+
 
 if __name__ == "__main__":
     unittest.main()

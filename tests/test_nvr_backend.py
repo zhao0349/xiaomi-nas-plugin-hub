@@ -121,6 +121,10 @@ class NvrGatewayTest(unittest.TestCase):
         logical = self.sandbox.default_logical_root
         folder, _ = self.post("/api/storage/dirs", {"parent": logical, "name": "NVR"})
         self.assertIn(folder["path"], folder["directories"])
+        st_nul, nul_body, _ = self.request("POST", self.control + "/api/storage/dirs", self.headers, {"parent": logical, "name": "NUL"})
+        self.assertEqual((st_nul, json.loads(nul_body)["errorCode"]), (400, "INVALID_SUBFOLDER_NAME"))
+        st_case, case_body, _ = self.request("POST", self.control + "/api/storage/dirs", self.headers, {"parent": logical, "name": "nvr"})
+        self.assertEqual((st_case, json.loads(case_body)["errorCode"]), (409, "SUBFOLDER_CASE_CONFLICT"))
         status, zones, _ = self.request("GET", self.control + "/api/storage/time-zones", self.headers)
         self.assertEqual(status, 200)
         self.assertIn("UTC", json.loads(zones)["timeZones"])

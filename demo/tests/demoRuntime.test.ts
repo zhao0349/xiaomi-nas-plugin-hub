@@ -640,3 +640,59 @@ test('download mock validates deleteWithFiles boolean and returns deletedTaskId'
     assert.deepEqual(clrOrphanBody.orphanTasks, []);
   }
 });
+
+test('Demo directory creation mocks enforce cross-platform folder validation and case conflict guards', async () => {
+  const router = new DemoBackendRouter();
+
+  for (const pid of ['qbittorrent', 'motrix', '115sync', 'aliyundrivesync', 'pcbackup', 'webdav'] as const) {
+    const parentPath =
+      pid === 'qbittorrent' || pid === 'motrix'
+        ? '/nas/pool0/u10001/data/Downloads'
+        : pid === 'pcbackup'
+          ? '/nas/pool0/u10001/data/PCBackups'
+          : '/nas/pool0/u10001/data';
+    const badRes = await router.handleFetch(`/demo/${pid}/api/directories/mkdir`, {
+      method: 'POST',
+      bodyText: JSON.stringify({ parentPath, name: 'NUL' }),
+    });
+    assert.equal(badRes.status, 400, `${pid} should reject NUL`);
+    const badBody = (await badRes.json()) as { ok: boolean; errorCode?: string };
+    assert.equal(badBody.ok, false);
+    assert.equal(badBody.errorCode, 'INVALID_SUBFOLDER_NAME');
+
+    const okRes = await router.handleFetch(`/demo/${pid}/api/directories/mkdir`, {
+      method: 'POST',
+      bodyText: JSON.stringify({ parentPath, name: 'Archive_2026' }),
+    });
+    assert.equal(okRes.status, 200, `${pid} should accept valid nested mkdir`);
+    const okBody = (await okRes.json()) as { ok: boolean; path?: string };
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.path, `${parentPath}/Archive_2026`);
+
+    const caseRes = await router.handleFetch(`/demo/${pid}/api/directories/mkdir`, {
+      method: 'POST',
+      bodyText: JSON.stringify({ parentPath, name: 'archive_2026' }),
+    });
+    assert.equal(caseRes.status, 409, `${pid} should reject case conflict`);
+    const caseBody = (await caseRes.json()) as { ok: boolean; errorCode?: string };
+    assert.equal(caseBody.errorCode, 'SUBFOLDER_CASE_CONFLICT');
+  }
+
+  const nvrBad = await router.handleFetch('/demo/nvr/api/storage/dirs', {
+    method: 'POST',
+    bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data', name: 'NUL.txt' }),
+  });
+  assert.equal(nvrBad.status, 400);
+
+  const nvrOk = await router.handleFetch('/demo/nvr/api/storage/dirs', {
+    method: 'POST',
+    bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data', name: 'CamVault' }),
+  });
+  assert.equal(nvrOk.status, 200);
+
+  const nvrCase = await router.handleFetch('/demo/nvr/api/storage/dirs', {
+    method: 'POST',
+    bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data', name: 'camvault' }),
+  });
+  assert.equal(nvrCase.status, 409);
+});

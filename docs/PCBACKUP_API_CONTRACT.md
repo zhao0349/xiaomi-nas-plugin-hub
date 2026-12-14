@@ -24,7 +24,7 @@
 | POST `/api/jobs/action` | `{jobId, action}`；支持 `pause / resume / trigger / full_verify / delete` | 除删除返回 `deletedJobId` 外均返回 `job`。手动触发和完整校验写入 `pendingCommand`，由伴侣接收并确认。删除任务保留备份文件 |
 | GET、POST `/api/select-folder` | 无 | 固定返回 403 `NAS_SELECT_FOLDER_FORBIDDEN` 和 `deviceScope: "nas"`。Windows 源目录在伴侣上选择 |
 
-`job.id` 是后续操作的 `jobId`。工作台可展示 `deviceId, sourceId, sourcePath, nasTargetPath, phase, status, percent, transferredBytesText, reportSummary, lastSyncAt`。`lastSyncAt` 是显示文本；配对到期时间 `expiresAt`、设备最近心跳 `lastSeenAt`、心跳响应 `serverTime` 和传输会话 `createdAt` 均为 Unix 秒。本机暂停看 `localPaused`，设备授权看 `deviceRevoked`。服务端以 `serverConfirmedCompleted` 表示提交完成，传输达到 100% 仍可能处于 `confirming`。
+`job.id` 是后续操作的 `jobId`。工作台可展示 `deviceId, sourceId, sourcePath, nasTargetPath, phase, status, percent, transferredBytesText, reportSummary, lastSyncAt`。`lastSyncAt` 是显示文本；配对到期时间 `expiresAt`、设备最近心跳 `lastSeenAt`、心跳响应 `serverTime` 和传输会话 `createdAt` 均为 Unix 秒。本机暂停看 `localPaused`，设备授权看 `deviceRevoked`。服务端以 `serverConfirmedCompleted` 表示提交完成，传输达到 100% 仍可能处于 `confirming`。新建子目录及创建备份任务时自动创建的新 NAS 目录段，均执行跨平台命名校验（拒绝 `/ \`、控制及不可见字符、`< > : " | ? *`、以 `.` 开头的隐藏目录、首尾空白与尾随点号、Windows 保留设备名，以及超过 120 字符或 UTF-8 超过 255 字节的名称），同级存在仅大小写不同的项目时返回 409 `SUBFOLDER_CASE_CONFLICT`。
 
 ## 伴侣配对、轮询和上传
 

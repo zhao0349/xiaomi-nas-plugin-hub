@@ -1341,10 +1341,11 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertFalse((cmp_dir / "host-app").exists())
 
                 _approve_host_privilege(dk.host_privilege)
-                # Normal Compose under ENABLED deploys with ZERO extra confirmation
-                normal_yaml = "name: plain-ok\nservices:\n  web:\n    image: nginx:1.27\n    volumes:\n      - /nas/pool0/u10001/data/plain:/usr/share/nginx/html:ro\n"
+                # Normal Compose under ENABLED deploys with ZERO extra confirmation (including dot-prefixed bind mount like .config)
+                normal_yaml = "name: plain-ok\nservices:\n  web:\n    image: nginx:1.27\n    volumes:\n      - /nas/pool0/u10001/data/plain/.config:/etc/nginx/conf.d:ro\n"
                 st_norm, norm_res = dk.start_compose_deploy_operation(stack_name="plain-ok", yaml_text=normal_yaml)
                 self.assertEqual((st_norm, norm_res["stackName"]), (200, "plain-ok"))
+                self.assertTrue((data_root / "plain" / ".config").is_dir())
 
                 recorded_cmds.clear()
                 ops_before = len(dk.list_operations())

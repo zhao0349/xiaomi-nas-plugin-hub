@@ -1021,14 +1021,64 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
 });
 
-test('FolderBrowserModal empty state, directory drilldown merge, boundary spaces & traversal guards', () => {
+test('FolderBrowserModal empty state, directory drilldown merge, cross-platform validation & case conflict guards', () => {
   const dirs = ['/nas/pool0/u10001/data/Photos'];
   assert.equal(validateCreateSubfolderInput('', 'New').valid, false);
-  assert.equal(validateCreateSubfolderInput(dirs[0], '2026 ').nextPath, '/nas/pool0/u10001/data/Photos/2026 ');
-  assert.equal(validateCreateSubfolderInput(dirs[0], ' 2026').nextPath, '/nas/pool0/u10001/data/Photos/ 2026');
-  for (const bad of ['../../etc', 'a/b', 'a\\b', '.', '..', 'bad\x7fname']) {
-    assert.equal(validateCreateSubfolderInput(dirs[0], bad).valid, false);
+  for (const okName of ['My Photos', 'Config', 'NULL', 'COM10', 'v1.0', 'NUL 2', '中'.repeat(85)]) {
+    const okRes = validateCreateSubfolderInput(dirs[0], okName, ['Existing', 'Archive_2026']);
+    assert.equal(okRes.valid, true, okName);
+    assert.equal(okRes.nextPath, `/nas/pool0/u10001/data/Photos/${okName}`);
+    assert.equal(okRes.isLiveError, false);
   }
+  for (const badLive of [
+    '../../etc',
+    'a/b',
+    'a\\b',
+    '.',
+    '..',
+    '.hidden',
+    ' Photos',
+    '   ',
+    'bad\x7fname',
+    'bad\u200bname',
+    'bad\u202ename',
+    '\ufeffbom',
+    'a<b',
+    'a>b',
+    'a:b',
+    'a"b',
+    'a|b',
+    'a?b',
+    'a*b',
+    'NUL.',
+    'nul.txt',
+    'CON .bak',
+    'a'.repeat(121),
+    '中'.repeat(86),
+  ]) {
+    const res = validateCreateSubfolderInput(dirs[0], badLive);
+    assert.equal(res.valid, false, badLive);
+    assert.equal(res.isLiveError, true, badLive);
+    assert.equal(res.code, 'INVALID_SUBFOLDER_NAME', badLive);
+  }
+  const internalRes = validateCreateSubfolderInput(dirs[0], '.xiaomi-plugin-hub-staging');
+  assert.equal(internalRes.valid, false);
+  assert.equal(internalRes.isLiveError, true);
+  assert.equal(internalRes.code, 'RESERVED_INTERNAL_DIR_DENIED');
+
+  for (const badSubmit of ['NUL', 'Con', 'PRN', 'AUX', 'COM0', 'COM1', 'LPT9', 'COM¹', 'LPT³', 'v1.', 'My ', '2026 ']) {
+    const res = validateCreateSubfolderInput(dirs[0], badSubmit);
+    assert.equal(res.valid, false, badSubmit);
+    assert.equal(res.isLiveError, false, badSubmit);
+    assert.equal(res.code, 'INVALID_SUBFOLDER_NAME', badSubmit);
+  }
+
+  const caseConflict = validateCreateSubfolderInput(dirs[0], 'existing', ['Existing', 'Archive_2026']);
+  assert.equal(caseConflict.valid, false);
+  assert.equal(caseConflict.isLiveError, false);
+  assert.equal(caseConflict.code, 'SUBFOLDER_CASE_CONFLICT');
+  assert.equal(validateCreateSubfolderInput(dirs[0], 'Existing', ['Existing', 'Archive_2026']).valid, true);
+
   const merged = mergeDirectoryOptions(['/data/share', '/data/share/Backups'], ['/data/share/Backups'], { preservePaths: ['/data/share/Backups/z_new'] });
   assert.equal(merged.includes('/data/share/Backups/z_new'), true);
   const folderHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {

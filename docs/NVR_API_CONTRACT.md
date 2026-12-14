@@ -19,7 +19,7 @@
 | GET `/healthz` | 无，免插件会话 | `{"ok":true,"service":"xiaomi-nvr"}`。检查插件服务是否应答；引擎和摄像机状态见 `/api/state` |
 | GET `/api/state` | 无 | `engine, storage, cameras, capabilities, deviceTimeZone` |
 | GET `/api/storage/dirs` | 可选查询 `parent`，首次省略 | `directories: string[]`，供 FolderBrowserModal 浏览 |
-| POST `/api/storage/dirs` | `{parent, name}` | `path, directories`，分别为新目录的逻辑路径和刷新后的父目录列表 |
+| POST `/api/storage/dirs` | `{parent, name}` | `path, directories`，分别为新目录的逻辑路径和刷新后的父目录列表。`name` 按 Linux 与 Windows/SMB 双端兼容规则校验（拒绝 `/ \`、控制及不可见字符、`< > : " | ? *`、以 `.` 开头的隐藏目录、首尾空白与尾随点号、Windows 保留设备名，以及超过 120 字符或 UTF-8 超过 255 字节的名称）；同级存在仅大小写不同的项目时返回 409 `SUBFOLDER_CASE_CONFLICT` |
 | GET `/api/storage/time-zones` | 无 | `timeZones: string[]`，包含当前配置的时区。当前选中值从 `/api/state` 的 `deviceTimeZone` 读取 |
 | POST `/api/storage/config` | 必填 `recordingDir, retentionDays, diskThresholdPercent`。可选 `segmentSeconds, deviceTimeZone` | `storage`。原片目标时长为 30 至 600 整秒，时区选自上面的列表。省略任一可选字段会保留其已有值 |
 | POST `/api/engine/action` | `{action}`，取 `start`、`stop` 或 `restart` | `engine`，之后重新查询状态观察进程和摄像机 |

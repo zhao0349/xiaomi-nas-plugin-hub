@@ -5,7 +5,13 @@ import type {
   NvrStatePayload,
   NvrTimelineSegment,
 } from '../../../frontend/src/lib/nvrState';
-import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+import {
+  errorResponse,
+  jsonResponse,
+  validateDemoCreateSubfolder,
+  type DemoEndpointHandler,
+  type DemoRequestContext,
+} from './types';
 
 function okJson(payload: Record<string, unknown> = {}): Response {
   return jsonResponse({ ok: true, ...payload });
@@ -57,6 +63,7 @@ function makeDaySegments(cameraId: string, date: string, audioCodec: string): Nv
 
 export class NvrMock implements DemoEndpointHandler {
   private state!: NvrStatePayload;
+  private directories: string[] = [];
   private segmentsByKey = new Map<string, NvrTimelineSegment[]>();
   private removedCount = 2;
   private cleanupNotice: { id: string; removed: number; runs: number } | null = null;
@@ -68,6 +75,11 @@ export class NvrMock implements DemoEndpointHandler {
   }
 
   reset(): void {
+    this.directories = [
+      '/nas/pool0/u10001/data/NVR_Recordings',
+      '/nas/pool0/u10001/data/Media',
+      '/nas/pool0/u10001/data/Backups',
+    ];
     const today = shanghaiTodayDate();
     const yesterday = shiftCalendarDate(today, -1);
     const cameras: NvrCameraItem[] = [
@@ -229,18 +241,21 @@ export class NvrMock implements DemoEndpointHandler {
       });
     }
     if (p === '/api/storage/dirs') {
-      const dirs = [
-        '/nas/pool0/u10001/data/NVR_Recordings',
-        '/nas/pool0/u10001/data/Media',
-        '/nas/pool0/u10001/data/Backups',
-      ];
       if (req.method === 'GET') {
-        return okJson({ directories: dirs });
+        return okJson({ directories: this.directories });
       }
       if (req.method === 'POST') {
-        const body = req.bodyJson<{ parent?: string; name?: string }>();
-        const created = `${String(body.parent || '/nas/pool0/u10001/data').replace(/\/+$/, '')}/${String(body.name || 'new').trim()}`;
-        return okJson({ path: created, directories: [created, ...dirs] });
+        const body = req.bodyJson<{ parent?: string; parentPath?: string; name?: unknown }>();
+        const parent =
+          String(body.parentPath || body.parent || '/nas/pool0/u10001/data').replace(/\/+$/, '') ||
+          '/nas/pool0/u10001/data';
+        const validated = validateDemoCreateSubfolder(parent, body.name, this.directories);
+        if (!validated.ok) return validated.response;
+        const created = validated.nextPath;
+        if (!this.directories.includes(created)) {
+          this.directories = [created, ...this.directories];
+        }
+        return okJson({ path: created, directories: this.directories });
       }
     }
     if (p === '/api/storage/config' && req.method === 'POST') {

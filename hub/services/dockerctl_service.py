@@ -2576,7 +2576,7 @@ def audit_and_rewrite_compose_yaml(
         out_host_privilege_findings.extend(findings.to_list())
     if create_host_dirs:
         for logical_dir in pending_host_dirs:
-            sandbox.ensure_host_dir(logical_dir)
+            sandbox.ensure_host_dir(logical_dir, validate_new_segments=False)
 
     sanitized_doc["services"] = clean_services
     return json.dumps(sanitized_doc, ensure_ascii=False, indent=2) + "\n"
@@ -5592,7 +5592,7 @@ class DockerCtlBackend:
                                 probe = probe / seg
                                 if not probe.exists() and not probe.is_symlink() and probe not in created_bind_dirs:
                                     created_bind_dirs.append(probe)
-                            self.sandbox.ensure_host_dir(logical_dir)
+                            self.sandbox.ensure_host_dir(logical_dir, validate_new_segments=False)
 
                         stack_dir = ensure_private_dir(stack_path, mode=0o700)
                         compose_file = stack_dir / "compose.yaml"

@@ -23,6 +23,8 @@
 
 **账号校验字段**为当前 `activeAccount.accountId` 对应的 `expectedAccountId` 及 `sessionEpoch` 对应的 `expectedSessionEpoch`（正整数）。新建/操作任务和退出/解绑均必填。账号切换或重新授权后，旧页面应刷新状态、核对账号，再让用户决定是否继续。
 
+**目录命名约束**：`POST /api/directories/mkdir` 以及下载任务在 NAS 侧自动创建的新目录段，均按 Linux 与 Windows/SMB 双端兼容规则校验，拒绝路径分隔符、控制及不可见字符、`< > : " | ? *`、以 `.` 开头的隐藏目录、首尾空白与尾随点号、Windows 保留设备名以及超过 120 字符或 UTF-8 超过 255 字节的名称，同级存在仅大小写不同的项目时返回 409 `SUBFOLDER_CASE_CONFLICT`；磁盘上已存在的存量目录及任务执行过程中按云端目录结构落盘的镜像子目录不受阻断。
+
 **探活**使用公共处理器的 `GET /healthz`，返回 `{ok:true, service:"xiaomi-<插件 ID>"}`。正式服务的回环探活端口也把 `GET /api/status` 映射到同一健康摘要。工作台应通过已认证的业务入口取得完整状态快照。
 
 ## 状态与账号

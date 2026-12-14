@@ -608,12 +608,21 @@ class WebdavBackendTest(unittest.TestCase):
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 post_h = {"X-Webdav-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
                 conn = b.upsert_connection(name="NodeA", url="https://node-a.example/dav", username="alice", password="pw-a")
-                with self.subTest("remote_and_nas_boundary_spaces_directories"):
+                with self.subTest("remote_and_nas_boundary_spaces_and_mkdir_guards"):
                     self.assertEqual(b.list_remote_directories(connection_id=conn["id"], parent_path="/"), ["/ Photos", "/Archive "])
                     self.assertEqual(b.list_remote_directories(connection_id=conn["id"], parent_path="/ Photos"), ["/ Photos/Sub "])
-                    self.assertEqual(b.create_remote_subdirectory(connection_id=conn["id"], parent_path="/Archive ", name="2026 "), "/Archive /2026 ")
-                    st_mk, mk_doc, _ = _http_req_json(f"{toks['base']}/api/directories/mkdir", post_h, {"target": "nas", "parentPath": "/nas/pool0/u10001/data/ Photos", "name": " Sub"})
-                    self.assertEqual((st_mk, mk_doc["path"]), (200, "/nas/pool0/u10001/data/ Photos/ Sub"))
+                    self.assertEqual(b.create_remote_subdirectory(connection_id=conn["id"], parent_path="/Archive ", name="2026"), "/Archive /2026")
+                    for bad_remote in ("2026 ", " Sub", "NUL", "a:b", ".hidden"):
+                        with self.assertRaises(SecurityBoundaryError, msg=bad_remote) as ctx_rem:
+                            b.create_remote_subdirectory(connection_id=conn["id"], parent_path="/Archive ", name=bad_remote)
+                        self.assertEqual((ctx_rem.exception.code, ctx_rem.exception.status), ("INVALID_SUBFOLDER_NAME", 400))
+                    st_mk, mk_doc, _ = _http_req_json(f"{toks['base']}/api/directories/mkdir", post_h, {"target": "nas", "parentPath": "/nas/pool0/u10001/data/ Photos", "name": "Sub"})
+                    self.assertEqual((st_mk, mk_doc["path"]), (200, "/nas/pool0/u10001/data/ Photos/Sub"))
+                    for bad_nas in ("2026 ", " Sub", "NUL", "a:b"):
+                        st_bad_mk, bad_mk_doc, _ = _http_req_json(f"{toks['base']}/api/directories/mkdir", post_h, {"target": "nas", "parentPath": "/nas/pool0/u10001/data/ Photos", "name": bad_nas})
+                        self.assertEqual((st_bad_mk, bad_mk_doc["errorCode"]), (400, "INVALID_SUBFOLDER_NAME"))
+                    st_case, case_doc, _ = _http_req_json(f"{toks['base']}/api/directories/mkdir", post_h, {"target": "nas", "parentPath": "/nas/pool0/u10001/data/ Photos", "name": "sub"})
+                    self.assertEqual((st_case, case_doc["errorCode"]), (409, "SUBFOLDER_CASE_CONFLICT"))
 
                 task = b.create_task(name="空间同步", direction="upload", connection_id=conn["id"], nas_path="/nas/pool0/u10001/data/ Photos", remote_path="/Archive ", schedule="manual")
                 b._execute_task_sync(task["id"], raise_on_error=True, scheduled=False)
