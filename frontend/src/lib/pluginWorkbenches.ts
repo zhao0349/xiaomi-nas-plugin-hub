@@ -2813,3 +2813,61 @@ export function normalizeDownloadEngineStatusPayload(
     },
   };
 }
+
+export interface DownloadDeleteModalModel {
+  isCompleted: boolean;
+  title: string;
+  description: string;
+  checkboxLabel: string;
+  checkboxHint: string;
+  defaultDeleteWithFiles: boolean;
+  confirmLabel: string;
+}
+
+export function resolveDownloadDeleteModalModel(
+  task: Pick<DownloadTaskItem, 'name' | 'status' | 'serverConfirmedCompleted'>,
+): DownloadDeleteModalModel {
+  const isCompleted = Boolean(task.serverConfirmedCompleted) || task.status === 'completed';
+  if (!isCompleted) {
+    return {
+      isCompleted: false,
+      title: '删除下载任务',
+      description: `将从下载引擎和任务队列移除「${task.name}」。`,
+      checkboxLabel: '同时删除未完成的临时文件',
+      checkboxHint: '仅清理当前任务产生的未完成文件与临时分片，不会影响原有文件或其他活动任务。',
+      defaultDeleteWithFiles: true,
+      confirmLabel: '确认删除',
+    };
+  }
+  return {
+    isCompleted: true,
+    title: '删除下载记录',
+    description: `将从任务列表移除「${task.name}」。`,
+    checkboxLabel: '同时删除已下载的文件',
+    checkboxHint: '勾选后将一并删除本次任务校验记录中的已下载文件，不会影响原有文件或其他活动任务。',
+    defaultDeleteWithFiles: false,
+    confirmLabel: '确认删除',
+  };
+}
+
+export function formatDownloadDeleteNotice(
+  task: Pick<DownloadTaskItem, 'name' | 'status' | 'serverConfirmedCompleted'>,
+  options: {
+    deleteWithFiles: boolean;
+    deferredEngineCancel?: boolean;
+    deferredFileCleanup?: boolean;
+  },
+): string {
+  const isCompleted = Boolean(task.serverConfirmedCompleted) || task.status === 'completed';
+  if (!options.deleteWithFiles) {
+    return isCompleted
+      ? `已从任务列表移除「${task.name}」（保留已下载文件）。`
+      : `已从下载队列移除「${task.name}」（保留未完成的临时文件）。`;
+  }
+  if (options.deferredFileCleanup || options.deferredEngineCancel) {
+    return `已从下载队列移除「${task.name}」，后台将在引擎与数据池就绪后自动清理对应文件。`;
+  }
+  return isCompleted
+    ? `已移除「${task.name}」并删除已下载文件。`
+    : `已移除「${task.name}」并清理未完成的临时文件。`;
+}

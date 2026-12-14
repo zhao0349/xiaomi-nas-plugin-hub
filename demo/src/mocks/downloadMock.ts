@@ -246,8 +246,16 @@ export class DownloadMock implements DemoEndpointHandler {
       });
     }
     if (p === '/api/tasks' && req.method === 'POST') {
-      const body = req.bodyJson<{ uri?: string; url?: string; name?: string; savePath?: string }>();
-      const sourceUri = String(body.uri || body.url || 'https://example.org/sample.iso');
+      const body = req.bodyJson<{
+        sourceUri?: string;
+        uri?: string;
+        url?: string;
+        name?: string;
+        savePath?: string;
+      }>();
+      const sourceUri = String(
+        body.sourceUri || body.uri || body.url || 'https://example.org/sample.iso',
+      );
       const task: DownloadTaskItem = {
         id: `${this.providerId}-task-${Date.now()}`,
         name: String(body.name || 'New-Download-Item.iso'),
@@ -268,23 +276,39 @@ export class DownloadMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, task });
     }
     if (p === '/api/tasks/action' && req.method === 'POST') {
-      const body = req.bodyJson<{ taskId?: string; id?: string; action?: string }>();
+      const body = req.bodyJson<{
+        taskId?: string;
+        id?: string;
+        action?: string;
+        deleteWithFiles?: unknown;
+      }>();
       const tid = body.taskId ?? body.id;
+      if (body.deleteWithFiles !== undefined && typeof body.deleteWithFiles !== 'boolean') {
+        return errorResponse('deleteWithFiles must be a boolean', 400);
+      }
       if (body.action === 'delete') {
         this.tasks = this.tasks.filter((t) => t.id !== tid);
-      } else {
-        this.tasks = this.tasks.map((t) => {
-          if (t.id !== tid) return t;
-          if (body.action === 'pause') {
-            return { ...t, status: 'paused', downloadSpeedText: '0 B/s', etaText: '已暂停' };
-          }
-          if (body.action === 'resume') {
-            return { ...t, status: 'transferring', downloadSpeedText: '31.2 MiB/s', etaText: '下载恢复中' };
-          }
-          return t;
-        });
+        return jsonResponse({ ok: true, deletedTaskId: tid });
       }
-      return jsonResponse({ ok: true });
+      let updatedTask: DownloadTaskItem | undefined;
+      this.tasks = this.tasks.map((t) => {
+        if (t.id !== tid) return t;
+        if (body.action === 'pause') {
+          updatedTask = { ...t, status: 'paused', downloadSpeedText: '0 B/s', etaText: '已暂停' };
+          return updatedTask;
+        }
+        if (body.action === 'resume') {
+          updatedTask = {
+            ...t,
+            status: 'transferring',
+            downloadSpeedText: '31.2 MiB/s',
+            etaText: '下载恢复中',
+          };
+          return updatedTask;
+        }
+        return t;
+      });
+      return jsonResponse(updatedTask ? { ok: true, task: updatedTask } : { ok: true });
     }
     return errorResponse(`Unsupported ${this.providerId} endpoint: ${req.method} ${p}`, 404);
   }

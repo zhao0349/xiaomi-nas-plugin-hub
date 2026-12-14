@@ -46,6 +46,7 @@ import {
   extractWebdavUrlOrigin,
   filterDownloadTasks,
   formatBackendUnavailableMessage,
+  formatDownloadDeleteNotice,
   formatRemainingPairingSeconds,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
@@ -76,6 +77,7 @@ import {
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
   resolveDockerctlOverviewRequestTarget,
+  resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
   resolvePcBackupJobPresentation,
   resolveTaskProgressPresentation,
@@ -692,6 +694,76 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
   assert.equal(hasActiveDownloadTasks([{ status: 'queued' }]), true);
   assert.equal(hasActiveDownloadTasks([{ status: 'paused' }, { status: 'error' }, { status: 'completed' }]), false);
   assert.equal(hasActiveDownloadTasks([]), false);
+});
+
+test('download delete modal model and notice formatting', () => {
+  for (const status of ['transferring', 'paused', 'queued', 'error'] as const) {
+    const incompleteModel = resolveDownloadDeleteModalModel({
+      name: 'ubuntu-24.04.iso',
+      status,
+      serverConfirmedCompleted: false,
+    });
+    assert.equal(incompleteModel.isCompleted, false);
+    assert.equal(incompleteModel.title, '删除下载任务');
+    assert.equal(incompleteModel.checkboxLabel, '同时删除未完成的临时文件');
+    assert.equal(incompleteModel.defaultDeleteWithFiles, true);
+    assert.equal(incompleteModel.confirmLabel, '确认删除');
+  }
+
+  for (const task of [
+    { name: 'debian.iso', status: 'completed' as const, serverConfirmedCompleted: false },
+    { name: 'debian.iso', status: 'paused' as const, serverConfirmedCompleted: true },
+  ]) {
+    const completedModel = resolveDownloadDeleteModalModel(task);
+    assert.equal(completedModel.isCompleted, true);
+    assert.equal(completedModel.title, '删除下载记录');
+    assert.equal(completedModel.checkboxLabel, '同时删除已下载的文件');
+    assert.equal(completedModel.defaultDeleteWithFiles, false);
+    assert.equal(completedModel.confirmLabel, '确认删除');
+  }
+
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'movie.mkv', status: 'transferring', serverConfirmedCompleted: false },
+      { deleteWithFiles: true },
+    ),
+    '已移除「movie.mkv」并清理未完成的临时文件。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'movie.mkv', status: 'paused', serverConfirmedCompleted: false },
+      { deleteWithFiles: false },
+    ),
+    '已从下载队列移除「movie.mkv」（保留未完成的临时文件）。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'album.zip', status: 'completed', serverConfirmedCompleted: true },
+      { deleteWithFiles: true },
+    ),
+    '已移除「album.zip」并删除已下载文件。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'album.zip', status: 'completed', serverConfirmedCompleted: true },
+      { deleteWithFiles: false },
+    ),
+    '已从任务列表移除「album.zip」（保留已下载文件）。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'pending.torrent', status: 'queued', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, deferredEngineCancel: true },
+    ),
+    '已从下载队列移除「pending.torrent」，后台将在引擎与数据池就绪后自动清理对应文件。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'offline.iso', status: 'transferring', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, deferredFileCleanup: true },
+    ),
+    '已从下载队列移除「offline.iso」，后台将在引擎与数据池就绪后自动清理对应文件。',
+  );
 });
 
 test('CloudSync App ID verify, live isolation, dual-level logout recovery, and exception routing', () => {
