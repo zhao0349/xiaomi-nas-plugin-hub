@@ -431,6 +431,7 @@ export const NvrWorkbench: React.FC = () => {
             engineStatus={state.engine.status}
             hasFfmpeg={state.capabilities.hasFfmpeg}
             mediaBasePath={state.capabilities.mediaBasePath}
+            downloadBridge={state.capabilities.downloadBridge}
             runtimeCtx={runtimeCtx}
             ensureMediaSession={ensureMediaSession}
             onNavigateTab={setActiveTab}

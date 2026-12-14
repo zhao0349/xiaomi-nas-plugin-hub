@@ -29,7 +29,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit
 
 from . import log_utils, native_entry
 from .auto_updater import AutoUpdater
@@ -43,6 +43,7 @@ from .diagnostics import (
 )
 from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
+from .download_bridge import build_download_bridge_capabilities, stage_export_file
 from .installer import HubError, HubInstaller
 from .manifest import MAX_PACKAGE_BYTES
 from .operations import HubOperationCoordinator, OperationConflictError
@@ -66,6 +67,7 @@ from .web_apps import (
 from .webapp_proxy import WebAppProxyServer
 from .security import (
     BoundedRevocationStore,
+    DataPoolSandbox,
     LanAuthManager,
     LoginRateLimiter,
     SecurityBoundaryError,
@@ -437,9 +439,15 @@ class HubWebServer(ThreadingHTTPServer):
         shared_security_from: HubWebServer | None = None,
         lan_tls_cert_path: Path | None = None,
         lan_tls_port: int | None = None,
+        pool_mount: Path | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.installer = installer
+        self.pool_mount = (
+            shared_security_from.pool_mount
+            if shared_security_from is not None
+            else (Path(pool_mount) if pool_mount is not None else None)
+        )
         self.user_id = installer.user_id
         self.uid_num = installer.uid_num
         self.admin_users = normalize_admin_users(admin_users, self.user_id)
@@ -2121,71 +2129,53 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
             return
-        if req_path == "/api/diagnostics":
+        if req_path in ("/api/diagnostics", "/api/diagnostics/download"):
             session = self._require_auth(mutate=False)
             if not session:
                 return
-            qmap = parse_qs(parsed_raw.query, keep_blank_values=True)
-            unknown_keys = sorted(set(qmap.keys()) - {"includeLogs", "windowMinutes"})
-            if unknown_keys:
+            is_download = req_path == "/api/diagnostics/download"
+            if is_download and session["channel"] != "lan_direct":
                 self._send_json(
-                    HTTPStatus.BAD_REQUEST,
+                    HTTPStatus.FORBIDDEN,
                     {
                         "ok": False,
-                        "errorCode": "INVALID_REQUEST",
-                        "error": f"不支持的诊断查询参数: {', '.join(unknown_keys)}",
+                        "errorCode": "CLIENT_DOWNLOAD_BRIDGE_REQUIRED",
+                        "error": "当前处于小米客户端通道，请通过客户端原生下载通道导出诊断文件",
                     },
                 )
                 return
-            raw_inc = (qmap.get("includeLogs") or ["0"])[-1].strip().lower()
-            if raw_inc in ("", "0", "false"):
-                include_logs = False
-            elif raw_inc in ("1", "true"):
-                include_logs = True
-            else:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {
-                        "ok": False,
-                        "errorCode": "INVALID_REQUEST",
-                        "error": "includeLogs 参数仅接受 0/1 或 true/false",
-                    },
-                )
+            parsed_opts = self._parse_diagnostics_query(parsed_raw.query)
+            if parsed_opts is None:
                 return
-            window_minutes = DEFAULT_LOG_WINDOW_MINUTES
-            if "windowMinutes" in qmap:
-                raw_win = (qmap.get("windowMinutes") or [""])[-1].strip()
-                if not raw_win or not re.fullmatch(r"\d+", raw_win):
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {
-                            "ok": False,
-                            "errorCode": "INVALID_REQUEST",
-                            "error": f"windowMinutes 参数须为 {MIN_LOG_WINDOW_MINUTES} 到 {MAX_LOG_WINDOW_MINUTES} 之间的整数",
-                        },
-                    )
-                    return
-                window_minutes = int(raw_win)
-                if not (MIN_LOG_WINDOW_MINUTES <= window_minutes <= MAX_LOG_WINDOW_MINUTES):
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {
-                            "ok": False,
-                            "errorCode": "INVALID_REQUEST",
-                            "error": f"windowMinutes 参数须为 {MIN_LOG_WINDOW_MINUTES} 到 {MAX_LOG_WINDOW_MINUTES} 之间的整数",
-                        },
-                    )
-                    return
+            include_logs, window_minutes = parsed_opts
             report = collect_diagnostics(
                 installer=self.hub_server.installer,
                 include_logs=include_logs,
                 window_minutes=window_minutes,
+                full_logs=is_download,
             )
+            filename = build_diagnostics_filename(report.get("generatedAt"))
+            if is_download:
+                payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    payload,
+                    "application/json; charset=utf-8",
+                    extra_headers={
+                        "Content-Disposition": (
+                            f'attachment; filename="{filename}"; filename*=UTF-8\'\'{quote(filename, safe="")}'
+                        ),
+                    },
+                )
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "filename": build_diagnostics_filename(report.get("generatedAt")),
+                    "filename": filename,
+                    "downloadBridge": build_download_bridge_capabilities(
+                        is_lan_direct=(session["channel"] == "lan_direct")
+                    ),
                     "diagnostics": report,
                 },
             )
@@ -2507,6 +2497,158 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     persist=True,
                 )
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
+
+    def _parse_diagnostics_query(self, raw_query: str) -> tuple[bool, int] | None:
+        qmap = parse_qs(raw_query, keep_blank_values=True)
+        unknown_keys = sorted(set(qmap.keys()) - {"includeLogs", "windowMinutes"})
+        if unknown_keys:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": False,
+                    "errorCode": "INVALID_REQUEST",
+                    "error": f"不支持的诊断查询参数: {', '.join(unknown_keys)}",
+                },
+            )
+            return None
+        raw_inc = (qmap.get("includeLogs") or ["0"])[-1].strip().lower()
+        if raw_inc in ("", "0", "false"):
+            include_logs = False
+        elif raw_inc in ("1", "true"):
+            include_logs = True
+        else:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": False,
+                    "errorCode": "INVALID_REQUEST",
+                    "error": "includeLogs 参数仅接受 0/1 或 true/false",
+                },
+            )
+            return None
+        window_minutes = DEFAULT_LOG_WINDOW_MINUTES
+        if "windowMinutes" in qmap:
+            raw_win = (qmap.get("windowMinutes") or [""])[-1].strip()
+            if not raw_win or not re.fullmatch(r"\d+", raw_win):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "ok": False,
+                        "errorCode": "INVALID_REQUEST",
+                        "error": f"windowMinutes 参数须为 {MIN_LOG_WINDOW_MINUTES} 到 {MAX_LOG_WINDOW_MINUTES} 之间的整数",
+                    },
+                )
+                return None
+            window_minutes = int(raw_win)
+            if not (MIN_LOG_WINDOW_MINUTES <= window_minutes <= MAX_LOG_WINDOW_MINUTES):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "ok": False,
+                        "errorCode": "INVALID_REQUEST",
+                        "error": f"windowMinutes 参数须为 {MIN_LOG_WINDOW_MINUTES} 到 {MAX_LOG_WINDOW_MINUTES} 之间的整数",
+                    },
+                )
+                return None
+        return include_logs, window_minutes
+
+    def _handle_diagnostics_prepare_download(self) -> None:
+        session = self._require_auth(mutate=True)
+        if not session:
+            return
+        try:
+            body = self._read_strict_json_dict(
+                max_bytes=2048,
+                allowed_keys={"includeLogs", "windowMinutes"},
+            )
+        except HubError as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_REQUEST", "error": str(exc)},
+            )
+            return
+
+        include_logs = body.get("includeLogs", False)
+        if type(include_logs) is not bool:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": False,
+                    "errorCode": "INVALID_REQUEST",
+                    "error": "includeLogs 参数须为布尔值",
+                },
+            )
+            return
+        window_minutes = body.get("windowMinutes", DEFAULT_LOG_WINDOW_MINUTES)
+        if type(window_minutes) is not int or not (
+            MIN_LOG_WINDOW_MINUTES <= window_minutes <= MAX_LOG_WINDOW_MINUTES
+        ):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "ok": False,
+                    "errorCode": "INVALID_REQUEST",
+                    "error": f"windowMinutes 参数须为 {MIN_LOG_WINDOW_MINUTES} 到 {MAX_LOG_WINDOW_MINUTES} 之间的整数",
+                },
+            )
+            return
+
+        report = collect_diagnostics(
+            installer=self.hub_server.installer,
+            include_logs=include_logs,
+            window_minutes=window_minutes,
+            full_logs=True,
+        )
+        filename = build_diagnostics_filename(report.get("generatedAt"))
+        payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+        if session["channel"] == "lan_direct":
+            q_parts = [f"includeLogs={'1' if include_logs else '0'}"]
+            if window_minutes != DEFAULT_LOG_WINDOW_MINUTES:
+                q_parts.append(f"windowMinutes={window_minutes}")
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "fileServicePath": "",
+                    "filename": filename,
+                    "size": len(payload),
+                    "mtime": int(time.time()),
+                    "mimeType": "application/json",
+                    "browserDownloadUrl": f"api/diagnostics/download?{'&'.join(q_parts)}",
+                },
+            )
+            return
+
+        pool_mount = self.hub_server.pool_mount or (self.hub_server.installer.root / "nas" / "pool0")
+        is_real_root = (
+            self.hub_server.installer.root.resolve() == Path("/").resolve()
+            and self.hub_server.pool_mount is None
+        )
+        sandbox = DataPoolSandbox(
+            pool_mount,
+            self.hub_server.user_id,
+            require_ready=True,
+            require_mount=is_real_root,
+        )
+        try:
+            staged = stage_export_file(
+                sandbox,
+                category="diagnostics",
+                filename=filename,
+                payload=payload,
+                mime_type="application/json",
+                allowed_extensions=(".json",),
+            )
+        except SecurityBoundaryError as exc:
+            msg = (
+                "外挂存储数据池尚未就绪，无法暂存完整诊断文件；请改用「复制内容」或通过局域网浏览器下载。"
+                if exc.code == "DATA_POOL_NOT_READY"
+                else exc.message
+            )
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": msg})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, **staged})
 
     def _handle_web_apps_mutation(self, action: str) -> None:
         if not self._require_auth(mutate=True):
@@ -2833,6 +2975,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         if req_path.startswith("/api/developer-mode/"):
             self._handle_developer_mode(req_path.removeprefix("/api/developer-mode/"))
+            return
+        if req_path == "/api/diagnostics/prepare-download":
+            self._handle_diagnostics_prepare_download()
             return
         if req_path.startswith("/api/web-apps/"):
             self._handle_web_apps_mutation(req_path.removeprefix("/api/web-apps/"))

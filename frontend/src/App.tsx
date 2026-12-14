@@ -60,11 +60,15 @@ import {
 } from './lib/operationState';
 import {
   DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
+  DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT,
+  buildDiagnosticsDownloadEndpoint,
   buildDiagnosticsEndpoint,
   serializeDiagnosticsSnapshot,
   type DiagnosticsApiResponse,
   type DiagnosticsSnapshot,
 } from './lib/diagnosticsClient';
+import { dispatchNasDownload, type NasPreparedNativeFile } from './lib/nasDownload';
+import { readMicroAppPublicPath } from './lib/workbenchClient';
 
 type HubModalPayload =
   | { kind: 'uninstall'; pkg: CatalogPackage }
@@ -187,6 +191,11 @@ const HubStoreScreen: React.FC = () => {
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<DiagnosticsSnapshot | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const [diagnosticsDownloading, setDiagnosticsDownloading] = useState<boolean>(false);
+  const [diagnosticsDownloadNotice, setDiagnosticsDownloadNotice] = useState<{
+    tone: 'info' | 'error';
+    text: string;
+  } | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [customInstallOpen, setCustomInstallOpen] = useState(false);
@@ -1368,6 +1377,7 @@ const HubStoreScreen: React.FC = () => {
       setDiagnosticsLoading(true);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
+      setDiagnosticsDownloadNotice(null);
       try {
         const resp = await fetch(hubUrl(buildDiagnosticsEndpoint(includeLogs, windowMinutes)), {
           cache: 'no-store',
@@ -1384,7 +1394,9 @@ const HubStoreScreen: React.FC = () => {
         if (!resp.ok || !body?.ok || !body.diagnostics) {
           throw new Error(body?.error || '生成诊断快照失败');
         }
-        setDiagnosticsSnapshot(serializeDiagnosticsSnapshot(body.diagnostics, body.filename));
+        setDiagnosticsSnapshot(
+          serializeDiagnosticsSnapshot(body.diagnostics, body.filename, body.downloadBridge),
+        );
       } catch (err) {
         setDiagnosticsError(err instanceof Error ? err.message : '生成诊断快照失败');
       } finally {
@@ -1400,6 +1412,7 @@ const HubStoreScreen: React.FC = () => {
       setDiagnosticsWindowMinutes(DEFAULT_DIAGNOSTICS_WINDOW_MINUTES);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
+      setDiagnosticsDownloadNotice(null);
       setModalState((prev) =>
         pushModal(prev, {
           id: 'hub-diagnostics',
@@ -1425,23 +1438,70 @@ const HubStoreScreen: React.FC = () => {
     }
   }, [diagnosticsSnapshot, showToast]);
 
-  const handleDownloadDiagnostics = useCallback(() => {
-    if (!diagnosticsSnapshot || typeof document === 'undefined') {
+  const handleDownloadDiagnostics = useCallback(async () => {
+    if (!diagnosticsSnapshot || diagnosticsDownloading) {
       return;
     }
-    const blob = new Blob([diagnosticsSnapshot.text], {
-      type: 'application/json;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = diagnosticsSnapshot.filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showToast(`已下载诊断文件：${diagnosticsSnapshot.filename}`);
-  }, [diagnosticsSnapshot, showToast]);
+    setDiagnosticsDownloading(true);
+    setDiagnosticsDownloadNotice(null);
+    try {
+      const assetBase = readMicroAppPublicPath() || undefined;
+      const dispatched = await dispatchNasDownload({
+        filename: diagnosticsSnapshot.filename,
+        browserDownloadUrl: hubUrl(
+          buildDiagnosticsDownloadEndpoint(diagnosticsIncludeLogs, diagnosticsWindowMinutes),
+        ),
+        capabilities: diagnosticsSnapshot.downloadBridge,
+        ctx: { basePath: hubPrefix, assetBase },
+        clientUnavailableHint: '请改用「复制内容」复制 512 KiB 诊断摘要，或使用独立局域网浏览器下载完整诊断文件。',
+        prepareNativeFile: async () => {
+          const resp = await fetch(hubUrl(DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT), {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: buildAuthedHeaders(true, true),
+            body: JSON.stringify({
+              includeLogs: diagnosticsIncludeLogs,
+              windowMinutes: diagnosticsWindowMinutes,
+            }),
+          });
+          const body = (await resp.json().catch(() => null)) as
+            | (NasPreparedNativeFile & { ok?: boolean; error?: string })
+            | null;
+          if (resp.status === 401) {
+            const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+            clearAuthSession(authMsg);
+            throw new Error(authMsg);
+          }
+          if (!resp.ok || !body?.ok || !body.fileServicePath) {
+            throw new Error(body?.error || '准备完整诊断导出文件失败');
+          }
+          return body;
+        },
+      });
+      setDiagnosticsDownloadNotice({
+        tone: dispatched.ok ? 'info' : 'error',
+        text: dispatched.message || dispatched.error || '下载诊断文件失败',
+      });
+      showToast(
+        dispatched.ok
+          ? `已发起完整诊断文件下载：${diagnosticsSnapshot.filename}`
+          : dispatched.message || dispatched.error || '下载诊断文件失败',
+      );
+    } finally {
+      setDiagnosticsDownloading(false);
+    }
+  }, [
+    buildAuthedHeaders,
+    clearAuthSession,
+    diagnosticsDownloading,
+    diagnosticsIncludeLogs,
+    diagnosticsSnapshot,
+    diagnosticsWindowMinutes,
+    hubPrefix,
+    hubUrl,
+    showToast,
+  ]);
 
   const categoryOptions: SegmentedOption[] = useMemo(() => {
     const allOption: SegmentedOption = {
@@ -1508,7 +1568,7 @@ const HubStoreScreen: React.FC = () => {
   const topModalPayload = topModalEntry?.payload;
   const isModalBusy = Boolean(
     (topModalPayload && 'pkg' in topModalPayload && busyByPluginId[topModalPayload.pkg.id]) ||
-      (topModalPayload?.kind === 'diagnostics' && diagnosticsLoading),
+      (topModalPayload?.kind === 'diagnostics' && (diagnosticsLoading || diagnosticsDownloading)),
   );
 
   return (
@@ -1913,6 +1973,7 @@ const HubStoreScreen: React.FC = () => {
                 windowMinutes={diagnosticsWindowMinutes}
                 loading={diagnosticsLoading}
                 error={diagnosticsError}
+                downloadNotice={diagnosticsDownloadNotice}
                 snapshot={diagnosticsSnapshot}
                 onToggleIncludeLogs={(next) => {
                   setDiagnosticsIncludeLogs(next);
@@ -2347,7 +2408,7 @@ const HubStoreScreen: React.FC = () => {
                   type="button"
                   data-autofocus="true"
                   className="hg-btn hg-btn-glass"
-                  disabled={diagnosticsLoading}
+                  disabled={diagnosticsLoading || diagnosticsDownloading}
                   onClick={onRequestClose}
                 >
                   关闭
@@ -2355,7 +2416,7 @@ const HubStoreScreen: React.FC = () => {
                 <button
                   type="button"
                   className="hg-btn hg-btn-glass"
-                  disabled={diagnosticsLoading || !diagnosticsSnapshot}
+                  disabled={diagnosticsLoading || diagnosticsDownloading || !diagnosticsSnapshot}
                   onClick={() => void handleCopyDiagnostics()}
                 >
                   <HyperGlassIcon name="copy" size={15} />
@@ -2365,11 +2426,15 @@ const HubStoreScreen: React.FC = () => {
                   type="button"
                   className="hg-btn hg-btn-primary"
                   data-testid="hg-diagnostics-download-btn"
-                  disabled={diagnosticsLoading || !diagnosticsSnapshot}
-                  onClick={handleDownloadDiagnostics}
+                  disabled={diagnosticsLoading || diagnosticsDownloading || !diagnosticsSnapshot}
+                  onClick={() => void handleDownloadDiagnostics()}
                 >
-                  <HyperGlassIcon name="download-install" size={15} />
-                  <span>下载诊断文件 (.json)</span>
+                  <HyperGlassIcon
+                    name={diagnosticsDownloading ? 'spinner' : 'download-install'}
+                    size={15}
+                    className={diagnosticsDownloading ? 'hg-spin' : ''}
+                  />
+                  <span>{diagnosticsDownloading ? '准备下载中…' : '下载诊断文件 (.json)'}</span>
                 </button>
               </>
             );

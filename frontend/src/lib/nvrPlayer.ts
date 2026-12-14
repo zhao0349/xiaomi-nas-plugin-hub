@@ -138,6 +138,71 @@ export function computeLiveEdgeLagSeconds(video: Pick<HTMLMediaElement, 'buffere
   }
 }
 
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) {
+    return null;
+  }
+  const header = dataUrl.slice(0, comma);
+  const body = dataUrl.slice(comma + 1);
+  const mimeMatch = header.match(/^data:([^;]+);base64$/i);
+  if (!mimeMatch || typeof atob !== 'function') {
+    return null;
+  }
+  const bin = atob(body);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeMatch[1] || 'image/png' });
+}
+
+export async function captureVideoFramePngBlob(
+  video: HTMLVideoElement | null,
+  filenameBase: string,
+  docOverride?: Document | null,
+): Promise<{ ok: boolean; error: string | null; filename: string; blob: Blob | null }> {
+  if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    return { ok: false, error: '当前画面尚未就绪，无法抓拍', filename: '', blob: null };
+  }
+  const doc = docOverride ?? (typeof document !== 'undefined' ? document : null);
+  if (!doc || typeof doc.createElement !== 'function') {
+    return { ok: false, error: '当前环境不支持画布抓拍', filename: '', blob: null };
+  }
+  const canvas = doc.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return { ok: false, error: '无法创建抓拍画布上下文', filename: '', blob: null };
+  }
+  const safeName =
+    `${String(filenameBase || 'snapshot').replace(/[^A-Za-z0-9_.-]+/g, '_')}-${Date.now()}.png`;
+  try {
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    let blob: Blob | null = null;
+    if (typeof canvas.toBlob === 'function') {
+      blob = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob((res) => resolve(res), 'image/png');
+      });
+    }
+    if (!blob) {
+      blob = dataUrlToBlob(canvas.toDataURL('image/png'));
+    }
+    if (!blob) {
+      return { ok: false, error: '无法编码抓拍图像', filename: '', blob: null };
+    }
+    return { ok: true, error: null, filename: safeName, blob };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error && err.message ? err.message : '抓拍失败（可能受媒体跨域或解码状态限制）',
+      filename: '',
+      blob: null,
+    };
+  }
+}
+
 export function captureVideoFramePng(
   video: HTMLVideoElement | null,
   filenameBase: string,

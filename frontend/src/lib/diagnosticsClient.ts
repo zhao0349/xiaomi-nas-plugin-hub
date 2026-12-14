@@ -1,5 +1,8 @@
+import type { NasDownloadBridgeCapabilities } from './nasDownload';
+
 export const DEFAULT_DIAGNOSTICS_WINDOW_MINUTES = 60;
 export const DIAGNOSTICS_WINDOW_OPTIONS = [15, 60, 180] as const;
+export const DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT = 'api/diagnostics/prepare-download';
 
 export interface DiagnosticsSectionStatus {
   host?: string;
@@ -216,6 +219,7 @@ export interface DiagnosticsReport {
   options: {
     includeLogs: boolean;
     windowMinutes: number;
+    fullLogs?: boolean;
     maxBytes: number;
   };
   truncated: boolean;
@@ -253,6 +257,7 @@ export interface DiagnosticsReport {
 export interface DiagnosticsApiResponse {
   ok?: boolean;
   filename?: string;
+  downloadBridge?: NasDownloadBridgeCapabilities;
   diagnostics?: DiagnosticsReport;
   error?: string;
   errorCode?: string;
@@ -260,6 +265,7 @@ export interface DiagnosticsApiResponse {
 
 export interface DiagnosticsSnapshot {
   filename: string;
+  downloadBridge?: NasDownloadBridgeCapabilities;
   report: DiagnosticsReport;
   text: string;
   bytes: number;
@@ -303,9 +309,21 @@ export function buildDiagnosticsEndpoint(
     : base;
 }
 
+export function buildDiagnosticsDownloadEndpoint(
+  includeLogs: boolean,
+  windowMinutes: number = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
+): string {
+  const clamped = Math.max(5, Math.min(180, Math.round(windowMinutes)));
+  const base = `api/diagnostics/download?includeLogs=${includeLogs ? '1' : '0'}`;
+  return clamped !== DEFAULT_DIAGNOSTICS_WINDOW_MINUTES
+    ? `${base}&windowMinutes=${clamped}`
+    : base;
+}
+
 export function serializeDiagnosticsSnapshot(
   report: DiagnosticsReport,
   filename?: string,
+  downloadBridge?: NasDownloadBridgeCapabilities,
 ): DiagnosticsSnapshot {
   const text = `${JSON.stringify(report, null, 2)}\n`;
   const bytes = new TextEncoder().encode(text).length;
@@ -315,6 +333,7 @@ export function serializeDiagnosticsSnapshot(
       : 'xiaomi-nas-plugin-hub-diagnostics-snapshot.json';
   return {
     filename: resolvedFilename,
+    ...(downloadBridge ? { downloadBridge } : {}),
     report,
     text,
     bytes,

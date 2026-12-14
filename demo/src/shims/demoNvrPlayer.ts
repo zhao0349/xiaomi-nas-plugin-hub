@@ -308,15 +308,15 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
   };
 }
 
-export function captureVideoFramePng(
+function renderDemoSnapshotCanvas(
   video: HTMLVideoElement | null,
   filenameBase: string,
   docOverride?: Document | null,
-): { ok: boolean; error: string | null; filename: string } {
+): { canvas: HTMLCanvasElement; filename: string } | { error: string } {
   const attachedCanvas = video ? ACTIVE_CANVAS_BY_VIDEO.get(video) : undefined;
   const doc = docOverride ?? (typeof document !== 'undefined' ? document : null);
   if (!doc || typeof doc.createElement !== 'function') {
-    return { ok: false, error: '当前环境不支持画布抓拍', filename: '' };
+    return { error: '当前环境不支持画布抓拍' };
   }
   const hasVideoPixels = Boolean(video && video.videoWidth > 0 && video.videoHeight > 0);
   const sourceWidth = hasVideoPixels ? video!.videoWidth : attachedCanvas?.width ?? 640;
@@ -326,7 +326,7 @@ export function captureVideoFramePng(
   canvas.height = sourceHeight;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    return { ok: false, error: '无法创建抓拍画布上下文', filename: '' };
+    return { error: '无法创建抓拍画布上下文' };
   }
   if (hasVideoPixels) {
     ctx.drawImage(video!, 0, 0, canvas.width, canvas.height);
@@ -344,22 +344,69 @@ export function captureVideoFramePng(
     );
   }
   const safeName = `${String(filenameBase || 'snapshot').replace(/[^A-Za-z0-9_.-]+/g, '_')}-${Date.now()}.png`;
+  return { canvas, filename: safeName };
+}
+
+export async function captureVideoFramePngBlob(
+  video: HTMLVideoElement | null,
+  filenameBase: string,
+  docOverride?: Document | null,
+): Promise<{ ok: boolean; error: string | null; filename: string; blob: Blob | null }> {
+  const rendered = renderDemoSnapshotCanvas(video, filenameBase, docOverride);
+  if ('error' in rendered) {
+    return { ok: false, error: rendered.error, filename: '', blob: null };
+  }
   try {
-    const dataUrl = canvas.toDataURL('image/png');
-    const anchor = doc.createElement('a');
-    anchor.href = dataUrl;
-    anchor.download = safeName;
-    anchor.style.display = 'none';
-    const host = doc.body ?? doc.documentElement;
-    if (host && typeof host.appendChild === 'function') {
-      host.appendChild(anchor);
-      try {
-        anchor.click();
-      } finally {
-        anchor.remove();
+    let blob: Blob | null = null;
+    if (typeof rendered.canvas.toBlob === 'function') {
+      blob = await new Promise<Blob | null>((resolve) => {
+        rendered.canvas.toBlob((res) => resolve(res), 'image/png');
+      });
+    }
+    if (!blob) {
+      const dataUrl = rendered.canvas.toDataURL('image/png');
+      const base64 = dataUrl.split(',')[1] ?? '';
+      const bin = atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      blob = new Blob([bytes], { type: 'image/png' });
+    }
+    return { ok: true, error: null, filename: rendered.filename, blob };
+  } catch {
+    return { ok: false, error: '抓拍失败', filename: '', blob: null };
+  }
+}
+
+export function captureVideoFramePng(
+  video: HTMLVideoElement | null,
+  filenameBase: string,
+  docOverride?: Document | null,
+): { ok: boolean; error: string | null; filename: string } {
+  const rendered = renderDemoSnapshotCanvas(video, filenameBase, docOverride);
+  if ('error' in rendered) {
+    return { ok: false, error: rendered.error, filename: '' };
+  }
+  const doc = docOverride ?? (typeof document !== 'undefined' ? document : null);
+  try {
+    const dataUrl = rendered.canvas.toDataURL('image/png');
+    if (doc) {
+      const anchor = doc.createElement('a');
+      anchor.href = dataUrl;
+      anchor.download = rendered.filename;
+      anchor.style.display = 'none';
+      const host = doc.body ?? doc.documentElement;
+      if (host && typeof host.appendChild === 'function') {
+        host.appendChild(anchor);
+        try {
+          anchor.click();
+        } finally {
+          anchor.remove();
+        }
       }
     }
-    return { ok: true, error: null, filename: safeName };
+    return { ok: true, error: null, filename: rendered.filename };
   } catch {
     return { ok: false, error: '抓拍失败', filename: '' };
   }

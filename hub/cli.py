@@ -128,6 +128,11 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Log lookback window in minutes ({MIN_LOG_WINDOW_MINUTES}..{MAX_LOG_WINDOW_MINUTES}, default {DEFAULT_LOG_WINDOW_MINUTES})",
     )
     diag_p.add_argument(
+        "--full-logs",
+        action="store_true",
+        help="Include full unclipped sanitized logs up to the 16 MiB OOM safety cap (requires --include-logs)",
+    )
+    diag_p.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -151,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
                 execute_system=not args.no_system,
                 include_logs=bool(args.include_logs),
                 window_minutes=args.window_minutes,
+                full_logs=bool(args.full_logs),
             )
             payload_text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
             if args.output is not None:

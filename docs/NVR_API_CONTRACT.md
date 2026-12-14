@@ -64,7 +64,7 @@
 | `storage` | `recordingDir, poolRoot, poolReady, poolTotalBytes, poolFreeBytes, recordingsBytes, retentionDays, diskThresholdPercent, diskThresholdNotice, deviceTimeZone, segmentSeconds, archiveLayoutAvailable, updatedAt`。路径为机主数据池逻辑路径，容量单位为字节；容量与计数缓存 `30` 秒，不可读时可为 `null`。 |
 | `cameras[]` | `id, name, enabled, recordingEnabled, recordingMode, motionSensitivity, recordingRules, online, recording, motionListening, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed, archiveChannel, archiveDirectory, archiveLayoutAvailable`。档案通道编号保持稳定，重命名摄像头不会丢失既有历史目录映射。 |
 | `probed` | `probedAt, main, sub, error`。每路 `StreamProbe` 含 `available, videoCodec, width, height, fps, audioCodec, audioSampleRate, audioChannels, error`（采样率单位为 `Hz`，无音轨或尚无测量值时字段可为 `null`）。 |
-| `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥按当前网关入口下发 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔标志：独立局域网入口（`lan`）仅开启 `browserHttp`，官方客户端入口（`market` / `projection`）仅开启原生下载桥接并禁用 `browserHttp`，前端再结合宿主环境派发下载。 |
+| `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥由共享辅助模块 [`hub/download_bridge.py`](../hub/download_bridge.py) 按当前网关入口下发 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔标志：独立局域网入口（`lan`）仅开启 `browserHttp`，官方客户端入口（`market` / `projection`）仅开启原生下载桥接并禁用 `browserHttp`，前端再结合 [`nasDownload.ts`](../frontend/src/lib/nasDownload.ts) 宿主环境探测结果统一派发下载。 |
 
 - **录像库**：首次配置时须选择机主 `data/` 下的专用空目录（已登记的原有录像库可再次选回）。录像默认保留 `30` 天，数据池占用上限默认 `85%`，分别支持设为 `1–3650` 天和 `50–99` 的整数；保存前页面会显示服务端返回的 `diskThresholdNotice`。录像超过保留天数，或数据池占用达到设定阈值时，引擎都会清理专用录像库内的录像；达到占用阈值时，仍在保留期内的录像也可能被清理。切换录像库后，时间轴与媒体下载授权均同步切换至当前库；未选定目录或数据池未挂载时无法启动引擎。
 
@@ -93,6 +93,7 @@
 | POST `/api/recordings/prepare-export` | `{cameraId,from,to}`，同上 | 准备独立 MP4；不改写原片 |
 | GET `/api/recordings/preparations/<jobId>` | 无 | 当前任务状态及可用结果。订阅编号不存在或已过期时返回 HTTP 404（`NVR_PREPARATION_MISSING`） |
 | POST `/api/recordings/cancel-preparation` | `{jobId}` | 释放本次调用的订阅，返回 `jobId,state:"cancelled"`。其他观看者仍可继续 |
+| POST `/api/snapshots/prepare-download` | 原始 PNG 图像请求体（`Content-Type: image/png`，大小须在 `24 B`–`8 MiB` 之间），可选查询参数 `filename` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}`，暂存至 `/nas/pool0/<owner>/data/PluginHub-Exports/nvr-snapshots/` |
 
 `date` 和 `month` 均按配置的 NAS 时区解析，前端以服务返回的真实日期范围为准；显式 `from`、`to` 需使用带时区的 RFC3339 字符串，并通过 `URLSearchParams` 正确编码 `+` 号。返回区间左闭右开，会包含跨过起点的已封口片段；单次时间轴查询上限为 48 小时，其中概览覆盖完整范围，明细按起点及 ID 分页（下一页保持同一相机与范围，回传 `nextCursor` 作为 `cursor` 或别名 `seq`；旧工作台常用 `seq` 配默认页长 100 通过既有 Hub 原生入口翻页，新版入口同时也透传 `limit` 和 `cursor`）。
 
@@ -112,7 +113,7 @@
 
 历史回放须在引擎运行时进入，首次加载保持暂停。播放器会结合当前进度与倍速预缓冲下一段 HLS 范围，并在切换过去后释放旧订阅；拖动时间轴时中心线固定，松手停顿 2 秒后按 NAS 时区定位（落入空档时自动吸附至下一段开头），点按时间轴也可直接预选（跨午夜时日期栏同步切换），等待定位期间可点「取消」或按 `Esc` 撤销、按 `Enter` 立即触发；触屏双指捏合只调整比例尺，单指松开后仍可继续拖动。无论手动定位、跨日还是自动连播，均保留当前的播放/暂停、倍速与静音状态。日期栏展示最近 30 个自然日并仅允许点选有录像的日期（选定后定位至当日首段，「最近一段」则直达末段开头）；时间轴可跨午夜连续拖动，范围覆盖这 30 个自然日内首段起播至末段结束，更早期的录像可在「录像管理」中按日期查找回放。
 
-回放控制栏提供播放/暂停、倍速、音量、抓拍与全屏功能：抓拍可保存当前画面 PNG（暂停态同样可用），实时监控、历史回放与原片预览各自支持独立全屏。全屏下点按画面切换暂停或播放，暂停态共用带 70% 不透明度、1 px 黑描边和轻光晕的中央播放图标（退出图标带有深色轮廓与微光晕）；手机端全屏会优先请求横屏，若视口仍保持竖向则把画面顺时针旋转 90°；退出全屏时继续保持原有的播放态与进度。
+回放控制栏与实时画面工具栏均提供抓拍功能（暂停态同样可用）：局域网浏览器端直接从画布生成 PNG 触发本地下载而不写入存储池；在小米手机与桌面客户端内则先将画布 PNG 经 `POST /api/snapshots/prepare-download` 原子落盘至 `/nas/pool0/<owner>/data/PluginHub-Exports/nvr-snapshots/`（保留最近 10 份并自动清理超过 7 天的旧文件），再经通用下载通道唤起客户端原生传输队列保存。实时监控、历史回放与原片预览各自支持独立全屏。全屏下点按画面切换暂停或播放，暂停态共用带 70% 不透明度、1 px 黑描边和轻光晕的中央播放图标（退出图标带有深色轮廓与微光晕）；手机端全屏会优先请求横屏，若视口仍保持竖向则把画面顺时针旋转 90°；退出全屏时继续保持原有的播放态与进度。
 
 「录像管理」独立提供单段原片的播放、下载、范围导出与记录删除：桌面端日期筛选既支持键盘直输也可下拉展开该月全部有效日期（可选天数随年月变化），窄屏与手机端（含横屏）则弹出滚轮选择器；导出卡片与列表支持原地切选同一 NAS 日期（切走列表日期不会打断在途导出），关闭小时筛选时会联动清除分钟筛选并按整天查询；单原片读取与列表查询在引擎停止时依然可用。每行删除均需当场确认，确认后即标记排除（重扫时继续忽略，原始文件留待机主经文件管理器处置）。
 

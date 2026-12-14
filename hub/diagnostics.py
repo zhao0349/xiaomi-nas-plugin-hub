@@ -38,22 +38,24 @@ if TYPE_CHECKING:
 
 DIAGNOSTICS_SCHEMA_VERSION = 2
 MAX_DIAGNOSTICS_BYTES = 512 * 1024
-MAX_LOGS_BUDGET_BYTES = 128 * 1024
+MAX_FULL_DIAGNOSTICS_BYTES = 16 * 1024 * 1024
 MIN_LOG_WINDOW_MINUTES = 5
 MAX_LOG_WINDOW_MINUTES = 180
 DEFAULT_LOG_WINDOW_MINUTES = 60
-MAX_LOG_ENTRIES_PER_UNIT = 40
+MAX_LOG_FETCH_ENTRIES_PER_UNIT = 2000
+MAX_FULL_LOG_FETCH_ENTRIES_PER_UNIT = 20000
 MAX_LOG_MESSAGE_CHARS = 320
 PER_UNIT_LOG_TIMEOUT_SEC = 2.5
 TOTAL_LOG_DEADLINE_SEC = 10.0
+FULL_PER_UNIT_LOG_TIMEOUT_SEC = 5.0
+FULL_TOTAL_LOG_DEADLINE_SEC = 25.0
 PER_PLUGIN_HEALTHZ_TIMEOUT_SEC = 1.0
 TOTAL_HEALTHZ_DEADLINE_SEC = 4.0
 MAX_RECENT_OPERATIONS = 10
 MAX_AUTO_UPDATE_PAUSED = 10
 MAX_AUTO_UPDATE_HISTORY = 5
-MAX_PERSISTENT_TAIL_BYTES_PER_FILE = 64 * 1024
-MAX_PERSISTENT_ENTRIES_PER_SERVICE = 25
-MAX_PERSISTENT_ENTRIES_TOTAL = 160
+MAX_PERSISTENT_TAIL_BYTES_PER_FILE = 256 * 1024
+JOURNAL_LOG_BASE_RATIO = 0.70
 _PERSISTENT_LINE_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s+\[([A-Z]+)\]\s+\[([a-z0-9-]+)\]\s+(.*)$"
 )
@@ -99,7 +101,8 @@ REVIEW_NOTICE = (
     "受管与依赖服务 systemd 状态、Unix Socket 及只读 /healthz 探活（日志默认关闭；仅在您主动勾选时采集受管服务"
     "近期日志、本次开机恢复日志及跨重启关键日志，并经双阶段过滤与强脱敏）。严禁采集凭据、Token、Cookie、私钥、完整环境变量、"
     "软件源 PEM 公钥正文、开发者模式批准码、原始配置文件及 /nas/pool0 用户业务文件。"
-    "文件仅本地保存且不会自动上传；公开分享或发送给他人协助排查前，请先预览并自行复核内容。"
+    "文件仅本地保存且不会自动上传；公开分享或发送给他人协助排查前，请先预览并自行复核内容"
+    "（弹窗预览与复制按 512 KiB 动态分配日志空间，下载版在勾选日志后默认保留完整脱敏日志）。"
 )
 
 _SECRET_FIELD = (
@@ -690,9 +693,16 @@ def _default_healthz_prober(sock_posix: str, health_path: str, timeout_sec: floa
                 pass
 
 
-def _default_log_runner(target: str, window_minutes: int, timeout_sec: float) -> subprocess.CompletedProcess[str]:
+def _default_log_runner(
+    target: str,
+    window_minutes: int,
+    timeout_sec: float,
+    *,
+    max_entries: int = MAX_LOG_FETCH_ENTRIES_PER_UNIT,
+) -> subprocess.CompletedProcess[str]:
     if not _is_allowed_log_target(target):
         raise ValueError(f"Disallowed diagnostic log target: {target}")
+    bounded_entries = str(max(1, int(max_entries)))
     if target == BOOT_RESTORE_SYSLOG_TARGET:
         cmd = [
             "journalctl",
@@ -701,7 +711,7 @@ def _default_log_runner(target: str, window_minutes: int, timeout_sec: float) ->
             "-b",
             f"--identifier={BOOT_RESTORE_SYSLOG_TAG}",
             "-n",
-            str(MAX_LOG_ENTRIES_PER_UNIT),
+            bounded_entries,
         ]
     elif target == "xiaomi-plugin-hub-restore.service":
         cmd = [
@@ -711,7 +721,7 @@ def _default_log_runner(target: str, window_minutes: int, timeout_sec: float) ->
             "-b",
             f"--unit={target}",
             "-n",
-            str(MAX_LOG_ENTRIES_PER_UNIT),
+            bounded_entries,
         ]
     else:
         cmd = [
@@ -721,7 +731,7 @@ def _default_log_runner(target: str, window_minutes: int, timeout_sec: float) ->
             f"--unit={target}",
             f"--since=-{int(window_minutes)}m",
             "-n",
-            str(MAX_LOG_ENTRIES_PER_UNIT),
+            bounded_entries,
         ]
     return subprocess.run(
         cmd,
@@ -1241,30 +1251,117 @@ def _collect_persistent_logs(
                     "message": sanitized,
                 })
 
-        if len(service_entries) > MAX_PERSISTENT_ENTRIES_PER_SERVICE:
-            service_entries = service_entries[-MAX_PERSISTENT_ENTRIES_PER_SERVICE:]
-            if "per_service_persistent_log_limit_reached" not in trunc_reasons:
-                trunc_reasons.append("per_service_persistent_log_limit_reached")
         collected.extend(service_entries)
-
-    while len(collected) > MAX_PERSISTENT_ENTRIES_TOTAL:
-        _drop_oldest_from_largest_group(collected, "service")
-        if "persistent_log_total_limit_reached" not in trunc_reasons:
-            trunc_reasons.append("persistent_log_total_limit_reached")
 
     logs_section["persistentEntries"].extend(collected)
     return degraded
 
 
-def _drop_oldest_from_largest_group(items: list[dict[str, Any]], group_key: str) -> None:
-    counts: dict[str, int] = {}
+def _indented_entry_bytes(item: dict[str, Any], indent_spaces: int = 6) -> int:
+    pad = " " * indent_spaces
+    rendered = "\n".join(pad + ln for ln in json.dumps(item, ensure_ascii=False, indent=2).splitlines()) + ",\n"
+    return len(rendered.encode("utf-8"))
+
+
+def _waterfill_groups_by_bytes(
+    items: list[dict[str, Any]],
+    group_key: str,
+    budget_bytes: int,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Allocate `budget_bytes` across active groups via max-min fair water-filling, retaining newest entries."""
+    if not items:
+        return [], 0, False
+    if budget_bytes <= 0:
+        return [], 0, True
+
+    group_order: list[str] = []
+    groups: dict[str, list[tuple[int, dict[str, Any], int]]] = {}
+    total_demand = 0
+    for idx, item in enumerate(items):
+        grp_val = str(item.get(group_key) or "")
+        cost = _indented_entry_bytes(item)
+        total_demand += cost
+        if grp_val not in groups:
+            groups[grp_val] = []
+            group_order.append(grp_val)
+        groups[grp_val].append((idx, item, cost))
+
+    if total_demand <= budget_bytes:
+        return list(items), total_demand, False
+
+    demands = {g: sum(entry[2] for entry in groups[g]) for g in group_order}
+    sorted_groups = sorted(demands.items(), key=lambda kv: kv[1])
+    quota: dict[str, int] = {}
+    remaining = budget_bytes
+    for pos, (grp_val, demand_g) in enumerate(sorted_groups):
+        left_count = len(sorted_groups) - pos
+        fair_share = remaining // left_count
+        if demand_g <= fair_share:
+            quota[grp_val] = demand_g
+            remaining -= demand_g
+        else:
+            extra = remaining % left_count
+            for rem_pos in range(pos, len(sorted_groups)):
+                rem_grp = sorted_groups[rem_pos][0]
+                quota[rem_grp] = fair_share + (1 if (rem_pos - pos) < extra else 0)
+            remaining = 0
+            break
+
+    kept_start: dict[str, int] = {}
+    used_by_group: dict[str, int] = {}
+    for grp_val in group_order:
+        grp_entries = groups[grp_val]
+        grp_quota = quota.get(grp_val, 0)
+        used = 0
+        start_idx = len(grp_entries)
+        for cur_idx in range(len(grp_entries) - 1, -1, -1):
+            cost = grp_entries[cur_idx][2]
+            if used + cost <= grp_quota:
+                used += cost
+                start_idx = cur_idx
+            else:
+                break
+        kept_start[grp_val] = start_idx
+        used_by_group[grp_val] = used
+
+    total_used = sum(used_by_group.values())
+    leftover = budget_bytes - total_used
+    while leftover > 0:
+        candidates: list[tuple[int, str, int]] = []
+        for grp_val in group_order:
+            start_idx = kept_start[grp_val]
+            if start_idx > 0:
+                next_cost = groups[grp_val][start_idx - 1][2]
+                if next_cost <= leftover:
+                    candidates.append((used_by_group[grp_val], grp_val, next_cost))
+        if not candidates:
+            break
+        candidates.sort(key=lambda cand: cand[0])
+        _, chosen_grp, chosen_cost = candidates[0]
+        kept_start[chosen_grp] -= 1
+        used_by_group[chosen_grp] += chosen_cost
+        total_used += chosen_cost
+        leftover -= chosen_cost
+
+    kept_indexed: list[tuple[int, dict[str, Any]]] = []
+    for grp_val in group_order:
+        for idx, item, _cost in groups[grp_val][kept_start[grp_val] :]:
+            kept_indexed.append((idx, item))
+    kept_indexed.sort(key=lambda pair: pair[0])
+    kept_items = [item for _idx, item in kept_indexed]
+    trimmed = len(kept_items) < len(items)
+    return kept_items, total_used, trimmed
+
+
+def _drop_oldest_from_largest_byte_group(items: list[dict[str, Any]], group_key: str) -> None:
+    byte_totals: dict[str, int] = {}
     for item in items:
         grp_val = str(item.get(group_key) or "")
-        counts[grp_val] = counts.get(grp_val, 0) + 1
-    if not counts:
+        byte_totals[grp_val] = byte_totals.get(grp_val, 0) + _indented_entry_bytes(item)
+    if not byte_totals:
         items.pop(0)
         return
-    target_grp = max(counts.items(), key=lambda kv: kv[1])[0]
+    target_grp = max(byte_totals.items(), key=lambda kv: kv[1])[0]
     for idx, item in enumerate(items):
         if str(item.get(group_key) or "") == target_grp:
             items.pop(idx)
@@ -1272,67 +1369,120 @@ def _drop_oldest_from_largest_group(items: list[dict[str, Any]], group_key: str)
     items.pop(0)
 
 
-def _drop_oldest_from_largest_unit(entries: list[dict[str, Any]]) -> None:
-    _drop_oldest_from_largest_group(entries, "unit")
-
-
-def _enforce_size_budget(report: dict[str, Any]) -> None:
+def _enforce_size_budget(
+    report: dict[str, Any],
+    *,
+    max_bytes: int | None = None,
+    full_logs: bool = False,
+) -> None:
+    eff_max_bytes = MAX_DIAGNOSTICS_BYTES if max_bytes is None else max(0, int(max_bytes))
     trunc_reasons: list[str] = report["truncationReasons"]
     logs_obj = report.get("logs") if isinstance(report.get("logs"), dict) else None
-    entries = logs_obj.get("entries") if logs_obj and isinstance(logs_obj.get("entries"), list) else []
+    entries = list(logs_obj.get("entries")) if logs_obj and isinstance(logs_obj.get("entries"), list) else []
     persistent_entries = (
-        logs_obj.get("persistentEntries")
+        list(logs_obj.get("persistentEntries"))
         if logs_obj and isinstance(logs_obj.get("persistentEntries"), list)
         else []
     )
 
-    while (entries or persistent_entries) and (
-        _utf8_json_bytes({"entries": entries, "persistentEntries": persistent_entries}) > MAX_LOGS_BUDGET_BYTES
-    ):
-        if entries:
-            _drop_oldest_from_largest_group(entries, "unit")
-        else:
-            _drop_oldest_from_largest_group(persistent_entries, "service")
-        if "log_budget_128kib_exceeded" not in trunc_reasons:
-            trunc_reasons.append("log_budget_128kib_exceeded")
+    if _utf8_json_bytes(report) > eff_max_bytes and logs_obj is not None and (entries or persistent_entries):
+        log_trim_reason = "full_log_budget_16mib_trimmed" if full_logs else "log_budget_dynamic_trimmed"
+        if log_trim_reason not in trunc_reasons:
+            trunc_reasons.append(log_trim_reason)
+        report["truncated"] = True
 
-    while _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and (entries or persistent_entries):
-        if entries:
-            _drop_oldest_from_largest_group(entries, "unit")
+        logs_obj["entries"] = []
+        logs_obj["persistentEntries"] = []
+        base_non_log_bytes = _utf8_json_bytes(report)
+        log_budget = max(0, eff_max_bytes - base_non_log_bytes)
+
+        array_framing_bytes = 8
+        j_raw_demand = sum(_indented_entry_bytes(it) for it in entries)
+        p_raw_demand = sum(_indented_entry_bytes(it) for it in persistent_entries)
+        j_total_demand = (j_raw_demand + array_framing_bytes) if entries else 0
+        p_total_demand = (p_raw_demand + array_framing_bytes) if persistent_entries else 0
+
+        if j_total_demand + p_total_demand <= log_budget:
+            kept_j = entries
+            kept_p = persistent_entries
         else:
-            _drop_oldest_from_largest_group(persistent_entries, "service")
-        if "global_budget_512kib_trimmed_logs" not in trunc_reasons:
-            trunc_reasons.append("global_budget_512kib_trimmed_logs")
+            j_base = int(log_budget * JOURNAL_LOG_BASE_RATIO)
+            p_base = log_budget - j_base
+            if j_total_demand <= j_base:
+                j_alloc = j_total_demand
+                p_alloc = log_budget - j_alloc
+            elif p_total_demand <= p_base:
+                p_alloc = p_total_demand
+                j_alloc = log_budget - p_alloc
+            else:
+                j_alloc = j_base
+                p_alloc = p_base
+
+            kept_j, used_j, trimmed_j = _waterfill_groups_by_bytes(
+                entries, "unit", max(0, j_alloc - array_framing_bytes)
+            )
+            kept_p, used_p, trimmed_p = _waterfill_groups_by_bytes(
+                persistent_entries, "service", max(0, p_alloc - array_framing_bytes)
+            )
+
+            actual_j = (used_j + array_framing_bytes) if kept_j else 0
+            actual_p = (used_p + array_framing_bytes) if kept_p else 0
+            if trimmed_p and actual_j + actual_p < log_budget:
+                kept_p, used_p, trimmed_p = _waterfill_groups_by_bytes(
+                    persistent_entries,
+                    "service",
+                    max(0, log_budget - actual_j - array_framing_bytes),
+                )
+                actual_p = (used_p + array_framing_bytes) if kept_p else 0
+            if trimmed_j and actual_j + actual_p < log_budget:
+                kept_j, used_j, trimmed_j = _waterfill_groups_by_bytes(
+                    entries,
+                    "unit",
+                    max(0, log_budget - actual_p - array_framing_bytes),
+                )
+
+        logs_obj["entries"] = kept_j
+        logs_obj["persistentEntries"] = kept_p
+        entries = kept_j
+        persistent_entries = kept_p
+
+        while _utf8_json_bytes(report) > eff_max_bytes and (entries or persistent_entries):
+            j_bytes_now = sum(_indented_entry_bytes(it) for it in entries)
+            p_bytes_now = sum(_indented_entry_bytes(it) for it in persistent_entries)
+            if entries and (not persistent_entries or j_bytes_now * (1.0 - JOURNAL_LOG_BASE_RATIO) >= p_bytes_now * JOURNAL_LOG_BASE_RATIO):
+                _drop_oldest_from_largest_byte_group(entries, "unit")
+            else:
+                _drop_oldest_from_largest_byte_group(persistent_entries, "service")
 
     hub_obj = report.get("hub") if isinstance(report.get("hub"), dict) else None
-    if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and hub_obj is not None:
+    if _utf8_json_bytes(report) > eff_max_bytes and hub_obj is not None:
         recent_ops = hub_obj.get("recentOperations")
         if isinstance(recent_ops, list) and recent_ops:
-            while _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and recent_ops:
+            while _utf8_json_bytes(report) > eff_max_bytes and recent_ops:
                 recent_ops.pop()
-            if "global_budget_512kib_trimmed_details" not in trunc_reasons:
-                trunc_reasons.append("global_budget_512kib_trimmed_details")
+            if "global_budget_trimmed_details" not in trunc_reasons:
+                trunc_reasons.append("global_budget_trimmed_details")
         auto_obj = hub_obj.get("autoUpdate") if isinstance(hub_obj.get("autoUpdate"), dict) else None
-        if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and auto_obj is not None:
+        if _utf8_json_bytes(report) > eff_max_bytes and auto_obj is not None:
             for field in ("recentHistory", "pausedTargets"):
                 arr = auto_obj.get(field)
                 if isinstance(arr, list) and arr:
                     arr.clear()
-                    if "global_budget_512kib_trimmed_details" not in trunc_reasons:
-                        trunc_reasons.append("global_budget_512kib_trimmed_details")
+                    if "global_budget_trimmed_details" not in trunc_reasons:
+                        trunc_reasons.append("global_budget_trimmed_details")
 
     preflight_obj = report.get("preflight") if isinstance(report.get("preflight"), dict) else None
-    if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and preflight_obj and isinstance(preflight_obj.get("checks"), list):
+    if _utf8_json_bytes(report) > eff_max_bytes and preflight_obj and isinstance(preflight_obj.get("checks"), list):
         for chk in preflight_obj["checks"]:
             if isinstance(chk, dict) and isinstance(chk.get("summary"), str) and len(chk["summary"]) > 80:
                 chk["summary"] = chk["summary"][:79] + "…"
-        if "global_budget_512kib_trimmed_details" not in trunc_reasons:
-            trunc_reasons.append("global_budget_512kib_trimmed_details")
-        if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES:
+        if "global_budget_trimmed_details" not in trunc_reasons:
+            trunc_reasons.append("global_budget_trimmed_details")
+        if _utf8_json_bytes(report) > eff_max_bytes:
             preflight_obj["checks"] = []
 
     plugins_obj = report.get("plugins") if isinstance(report.get("plugins"), dict) else None
-    if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES and plugins_obj and isinstance(plugins_obj.get("packages"), list):
+    if _utf8_json_bytes(report) > eff_max_bytes and plugins_obj and isinstance(plugins_obj.get("packages"), list):
         plugins_obj["packages"] = [
             {
                 "id": p.get("id"),
@@ -1349,9 +1499,9 @@ def _enforce_size_budget(report: dict[str, Any]) -> None:
             for p in plugins_obj["packages"]
             if isinstance(p, dict)
         ]
-        if "global_budget_512kib_trimmed_plugins" not in trunc_reasons:
-            trunc_reasons.append("global_budget_512kib_trimmed_plugins")
-        if _utf8_json_bytes(report) > MAX_DIAGNOSTICS_BYTES:
+        if "global_budget_trimmed_plugins" not in trunc_reasons:
+            trunc_reasons.append("global_budget_trimmed_plugins")
+        if _utf8_json_bytes(report) > eff_max_bytes:
             plugins_obj["packages"] = []
 
     if trunc_reasons:
@@ -1493,6 +1643,7 @@ def collect_diagnostics(
     execute_system: bool = False,
     include_logs: bool = False,
     window_minutes: int = DEFAULT_LOG_WINDOW_MINUTES,
+    full_logs: bool = False,
     log_runner: Callable[[str, int, float], Any] | None = None,
     service_inspector: Callable[[str], Any] | None = None,
     healthz_prober: Callable[[str, str, float], dict[str, Any]] | None = None,
@@ -1927,6 +2078,12 @@ def collect_diagnostics(
     # 5. Optional bounded & sanitized managed unit + boot-restore logs (default OFF)
     trunc_reasons: list[str] = []
     clamped_window = max(MIN_LOG_WINDOW_MINUTES, min(int(window_minutes), MAX_LOG_WINDOW_MINUTES))
+    effective_full_logs = bool(full_logs)
+    effective_max_bytes = MAX_FULL_DIAGNOSTICS_BYTES if effective_full_logs else MAX_DIAGNOSTICS_BYTES
+    fetch_limit = MAX_FULL_LOG_FETCH_ENTRIES_PER_UNIT if effective_full_logs else MAX_LOG_FETCH_ENTRIES_PER_UNIT
+    per_unit_timeout = FULL_PER_UNIT_LOG_TIMEOUT_SEC if effective_full_logs else PER_UNIT_LOG_TIMEOUT_SEC
+    total_log_deadline = FULL_TOTAL_LOG_DEADLINE_SEC if effective_full_logs else TOTAL_LOG_DEADLINE_SEC
+
     logs_section: dict[str, Any] = {
         "enabled": bool(include_logs),
         "windowMinutes": clamped_window,
@@ -1961,19 +2118,28 @@ def collect_diagnostics(
             section_status["logs"] = "skipped_offline"
         else:
             section_status["logs"] = "ok"
-            runner = log_runner or _default_log_runner
             start_monotonic = time.monotonic()
             for unit in target_units:
                 elapsed = time.monotonic() - start_monotonic
-                remaining = TOTAL_LOG_DEADLINE_SEC - elapsed
+                remaining = total_log_deadline - elapsed
                 if remaining <= 0.1:
                     logs_section["omittedUnits"].append({"unit": unit, "reason": "total_deadline_exceeded"})
                     section_status["logs"] = "degraded"
-                    trunc_reasons.append("logs_total_deadline_exceeded")
+                    if "logs_total_deadline_exceeded" not in trunc_reasons:
+                        trunc_reasons.append("logs_total_deadline_exceeded")
                     continue
                 logs_section["unitsQueried"].append(unit)
+                unit_timeout = min(per_unit_timeout, remaining)
                 try:
-                    proc = runner(unit, clamped_window, min(PER_UNIT_LOG_TIMEOUT_SEC, remaining))
+                    if log_runner is not None:
+                        proc = log_runner(unit, clamped_window, unit_timeout)
+                    else:
+                        proc = _default_log_runner(
+                            unit,
+                            clamped_window,
+                            unit_timeout,
+                            max_entries=fetch_limit,
+                        )
                 except subprocess.TimeoutExpired:
                     logs_section["omittedUnits"].append({"unit": unit, "reason": "timeout"})
                     section_status["logs"] = "degraded"
@@ -1999,12 +2165,8 @@ def collect_diagnostics(
                 raw_stdout = getattr(proc, "stdout", "") or ""
                 if isinstance(raw_stdout, bytes):
                     raw_stdout = raw_stdout.decode("utf-8", errors="replace")
-                unit_count = 0
+                unit_entries: list[dict[str, Any]] = []
                 for raw_line in raw_stdout.splitlines():
-                    if unit_count >= MAX_LOG_ENTRIES_PER_UNIT:
-                        if "per_unit_log_limit_reached" not in trunc_reasons:
-                            trunc_reasons.append("per_unit_log_limit_reached")
-                        break
                     line = raw_line.strip()
                     if not line:
                         continue
@@ -2020,13 +2182,17 @@ def collect_diagnostics(
                     if sanitized is None:
                         logs_section["droppedUnsafeCount"] += 1
                         continue
-                    logs_section["entries"].append({
+                    unit_entries.append({
                         "timestamp": _format_journal_timestamp(rec.get("__REALTIME_TIMESTAMP")),
                         "unit": unit,
                         "priority": str(rec.get("PRIORITY", ""))[:4],
                         "message": sanitized,
                     })
-                    unit_count += 1
+                if len(unit_entries) > fetch_limit:
+                    unit_entries = unit_entries[-fetch_limit:]
+                    if "per_unit_fetch_limit_reached" not in trunc_reasons:
+                        trunc_reasons.append("per_unit_fetch_limit_reached")
+                logs_section["entries"].extend(unit_entries)
 
         if _collect_persistent_logs(
             resolved_root,
@@ -2043,7 +2209,8 @@ def collect_diagnostics(
         "options": {
             "includeLogs": bool(include_logs),
             "windowMinutes": clamped_window,
-            "maxBytes": MAX_DIAGNOSTICS_BYTES,
+            "fullLogs": effective_full_logs,
+            "maxBytes": effective_max_bytes,
         },
         "truncated": bool(trunc_reasons),
         "truncationReasons": trunc_reasons,
@@ -2054,5 +2221,5 @@ def collect_diagnostics(
         "plugins": plugins_section,
         "logs": logs_section,
     }
-    _enforce_size_budget(report)
+    _enforce_size_budget(report, max_bytes=effective_max_bytes, full_logs=effective_full_logs)
     return report

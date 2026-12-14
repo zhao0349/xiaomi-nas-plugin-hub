@@ -640,10 +640,47 @@ class NativeEntryTest(unittest.TestCase):
             state_dir = Path(tmp)
             _write_bridge_state(state_dir, "pcbackup")
             _write_bridge_state(state_dir, "dockerctl")
+            _write_bridge_state(state_dir, "nvr", native_projected=True)
             resp = conn.return_value.getresponse.return_value
             resp.status = 200
             resp.getheaders.return_value = [("Content-Type", "application/json")]
             resp.read.return_value = b'{"ok":true}'
+
+            nvr_png = b"\x89PNG\r\n\x1a\n" + (b"X" * 70000)
+            st_snap, _, _ = page_request(
+                {
+                    "USER": "u10001",
+                    "REQUEST_URI": "/plugin/10001/xmhubnvr/api/snapshots/prepare-download?filename=cam1.png",
+                    "REQUEST_METHOD": "POST",
+                    "CONTENT_TYPE": "image/png",
+                    "CONTENT_LENGTH": str(len(nvr_png)),
+                },
+                io.BytesIO(nvr_png),
+                access,
+                state_dir,
+            )
+            self.assertEqual(st_snap, 200)
+            self.assertEqual(
+                conn.return_value.request.call_args.args[1],
+                "/plugin/u10001/nvr/api/snapshots/prepare-download?filename=cam1.png",
+            )
+            self.assertEqual(conn.return_value.request.call_args.args[2], nvr_png)
+            conn.reset_mock()
+
+            st_snap_413, _, _ = page_request(
+                {
+                    "USER": "u10001",
+                    "REQUEST_URI": "/plugin/10001/xmhubnvr/api/snapshots/prepare-download?filename=cam1.png",
+                    "REQUEST_METHOD": "POST",
+                    "CONTENT_TYPE": "image/png",
+                    "CONTENT_LENGTH": str(8 * 1024 * 1024 + 1),
+                },
+                io.BytesIO(),
+                access,
+                state_dir,
+            )
+            self.assertEqual(st_snap_413, 413)
+            conn.assert_not_called()
 
             chunk_payload = json.dumps({"dataBase64": base64.b64encode(b"X" * 65536).decode("ascii")}).encode("utf-8")
             st_chunk, _, _ = page_request(

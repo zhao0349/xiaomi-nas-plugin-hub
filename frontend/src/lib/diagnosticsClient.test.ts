@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { DiagnosticsModal } from '../components/DiagnosticsModal.tsx';
 import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider.tsx';
 import {
+  buildDiagnosticsDownloadEndpoint,
   buildDiagnosticsEndpoint,
   formatDiagnosticsBytes,
   serializeDiagnosticsSnapshot,
@@ -135,12 +136,23 @@ test('buildDiagnosticsEndpoint keeps logs disabled by default and formats window
   assert.equal(buildDiagnosticsEndpoint(true, 180), 'api/diagnostics?includeLogs=1&windowMinutes=180');
   assert.equal(buildDiagnosticsEndpoint(false, 15), 'api/diagnostics?includeLogs=0&windowMinutes=15');
   assert.equal(buildDiagnosticsEndpoint(true, 999), 'api/diagnostics?includeLogs=1&windowMinutes=180');
+  assert.equal(buildDiagnosticsDownloadEndpoint(false), 'api/diagnostics/download?includeLogs=0');
+  assert.equal(buildDiagnosticsDownloadEndpoint(true, 180), 'api/diagnostics/download?includeLogs=1&windowMinutes=180');
 });
 
 test('serializeDiagnosticsSnapshot produces deterministic JSON text matching UTF-8 byte count', () => {
   const report = buildSampleReport();
-  const snapshot = serializeDiagnosticsSnapshot(report, 'diag-sample.json');
+  const snapshot = serializeDiagnosticsSnapshot(report, 'diag-sample.json', {
+    androidNormalDownload: false,
+    windowsMicroApp: false,
+    browserHttp: true,
+  });
   assert.equal(snapshot.filename, 'diag-sample.json');
+  assert.deepEqual(snapshot.downloadBridge, {
+    androidNormalDownload: false,
+    windowsMicroApp: false,
+    browserHttp: true,
+  });
   assert.equal(snapshot.text, `${JSON.stringify(report, null, 2)}\n`);
   assert.equal(snapshot.bytes, new TextEncoder().encode(snapshot.text).length);
   assert.equal(snapshot.bytes <= 512 * 1024, true);
@@ -301,6 +313,7 @@ test('DiagnosticsModal renders required DOM contract, summary card, window contr
       windowMinutes: 180,
       loading: false,
       error: null,
+      downloadNotice: { tone: 'info', text: '客户端已响应下载请求' },
       snapshot,
       onToggleIncludeLogs: () => {},
       onChangeWindowMinutes: () => {},
@@ -309,6 +322,8 @@ test('DiagnosticsModal renders required DOM contract, summary card, window contr
   );
 
   assert.ok(html.includes('data-testid="hg-diagnostics-modal"'));
+  assert.ok(html.includes('data-testid="hg-diagnostics-download-notice"'));
+  assert.ok(html.includes('客户端已响应下载请求'));
   assert.ok(html.includes('id="hg-diag-include-logs"'));
   assert.ok(html.includes('hg-diagnostics-toggle'));
   assert.ok(html.includes('data-testid="hg-diagnostics-summary"'));

@@ -1,4 +1,5 @@
 import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../../frontend/src/lib/pluginWorkbenches';
+import { triggerBrowserBlobDownload } from '../../../frontend/src/lib/nasDownload';
 import {
   PLUGIN_SESSION_HEADER_MAP,
   setInlineWorkbenchRuntimeContext,
@@ -89,6 +90,12 @@ export function classifyDemoAnchorInterception(rawHref: string): DemoAnchorInter
     return {
       intercepted: true,
       message: '演示模式：已在浏览器中模拟触发录像下载，不会下载真实媒体文件。',
+    };
+  }
+  if (/(?:^|\/)api\/diagnostics\/download(?:\?|$)/i.test(trimmed)) {
+    return {
+      intercepted: true,
+      message: '演示模式：已生成完整模拟诊断文件并触发浏览器下载。',
     };
   }
   if (/(?:^|\/)assets\/mibee-source-and-licenses\.zip(?:[?#]|$)/i.test(trimmed)) {
@@ -270,13 +277,18 @@ function patchImageSrcInterceptor(icons: DemoAssetIconMap): void {
   };
 }
 
-function installDemoLinkClickInterceptor(onDemoNotice?: (message: string) => void): void {
+function installDemoLinkClickInterceptor(
+  router: DemoBackendRouter,
+  onDemoNotice?: (message: string) => void,
+): void {
   if (typeof document === 'undefined') return;
   const doc = document as Document & {
     __xmhubDemoDownloadPatched?: boolean;
     __xmhubDemoLinkNotice?: (message: string) => void;
+    __xmhubDemoLinkRouter?: DemoBackendRouter;
   };
   doc.__xmhubDemoLinkNotice = onDemoNotice;
+  doc.__xmhubDemoLinkRouter = router;
   if (doc.__xmhubDemoDownloadPatched) return;
   doc.__xmhubDemoDownloadPatched = true;
 
@@ -290,6 +302,18 @@ function installDemoLinkClickInterceptor(onDemoNotice?: (message: string) => voi
       const result = classifyDemoAnchorInterception(href);
       if (result.intercepted && result.message) {
         event.preventDefault();
+        if (/(?:^|\/)api\/diagnostics\/download(?:\?|$)/i.test(href)) {
+          const activeRouter = doc.__xmhubDemoLinkRouter ?? router;
+          const dlName = anchor.getAttribute('download') || 'xiaomi-nas-plugin-hub-demo-diagnostics.json';
+          void activeRouter.handleFetch(href).then(async (resp) => {
+            const text = await resp.text();
+            triggerBrowserBlobDownload(
+              new Blob([text], { type: 'application/json;charset=utf-8' }),
+              dlName,
+              doc,
+            );
+          }).catch(() => {});
+        }
         doc.__xmhubDemoLinkNotice?.(result.message);
       }
     },
@@ -382,7 +406,7 @@ export function installDemoRuntime(options: InstallDemoRuntimeOptions): () => vo
   ensureMetaTag('session-token', 'demo-hub-session');
   ensureMetaTag('csrf-token', 'demo-hub-csrf');
   patchImageSrcInterceptor(icons);
-  installDemoLinkClickInterceptor(onDemoNotice);
+  installDemoLinkClickInterceptor(router, onDemoNotice);
   installWindowOpenInterceptor(router, onDemoNotice, onOpenDemoWebApp);
 
   if (typeof window !== 'undefined') {

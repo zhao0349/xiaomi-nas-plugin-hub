@@ -250,3 +250,67 @@ class NvrGatewayTest(unittest.TestCase):
         self.assertEqual(sample.read_bytes(), SAMPLE_MP4)
         self.post("/api/auth/logout", {})
         self.assertEqual(self.request("GET", url, fresh)[0], 403)
+
+    def test_snapshot_prepare_download_validation_and_bounded_cleanup(self):
+        minimal_png = (
+            b"\x89PNG\r\n\x1a\n"
+            b"\x00\x00\x00\rIHDR"
+            b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+            b"\x90wS\xde\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        endpoint = self.control + "/api/snapshots/prepare-download?filename=../cam%201:test.png"
+
+        def post_raw(path, raw_body, headers):
+            conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                conn.request("POST", path, body=raw_body, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read())
+            finally:
+                conn.close()
+
+        # Missing CSRF rejected
+        st_csrf, _ = post_raw(
+            endpoint,
+            minimal_png,
+            {**self.headers, "X-CSRF-Token": "", "Content-Type": "image/png"},
+        )
+        self.assertEqual(st_csrf, 403)
+
+        # Wrong Content-Type rejected
+        st_ct, body_ct = post_raw(
+            endpoint,
+            minimal_png,
+            {**self.headers, "Content-Type": "application/json"},
+        )
+        self.assertEqual((st_ct, body_ct["errorCode"]), (400, "INVALID_CONTENT_TYPE"))
+
+        # Invalid PNG magic rejected
+        st_bad, body_bad = post_raw(
+            endpoint,
+            b"NOT_A_PNG_IMAGE_PAYLOAD_12345678",
+            {**self.headers, "Content-Type": "image/png"},
+        )
+        self.assertEqual((st_bad, body_bad["errorCode"]), (400, "INVALID_PNG"))
+
+        # Oversized body (>8 MiB) rejected
+        with patch("hub.services.nvr_service.MAX_SNAPSHOT_PNG_BYTES", 64):
+            st_big, body_big = post_raw(
+                endpoint,
+                minimal_png + (b"\x00" * 64),
+                {**self.headers, "Content-Type": "image/png"},
+            )
+            self.assertEqual((st_big, body_big["errorCode"]), (400, "PAYLOAD_OUT_OF_BOUNDS"))
+
+        # Valid PNG stages into PluginHub-Exports/nvr-snapshots/ with sanitized filename
+        st_ok, ok_body = post_raw(
+            endpoint,
+            minimal_png,
+            {**self.headers, "Content-Type": "image/png"},
+        )
+        self.assertEqual(st_ok, 200, ok_body)
+        self.assertEqual(ok_body["filename"], "cam 1_test.png")
+        self.assertEqual(ok_body["fileServicePath"], "/pool0/data/PluginHub-Exports/nvr-snapshots/cam 1_test.png")
+        staged = self.sandbox.data_root / "PluginHub-Exports" / "nvr-snapshots" / "cam 1_test.png"
+        self.assertTrue(staged.is_file())
+        self.assertEqual(staged.read_bytes(), minimal_png)

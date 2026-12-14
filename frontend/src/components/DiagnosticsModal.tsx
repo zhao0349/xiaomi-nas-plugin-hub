@@ -9,7 +9,7 @@ import { HyperGlassCheckbox } from './HyperGlassCheckbox';
 import { HyperGlassIcon } from './HyperGlassIcon';
 
 const DEFAULT_REVIEW_NOTICE =
-  '本诊断快照按允许字段白名单实时生成（默认不包含日志），严禁采集密码、Token、Cookie、私钥、软件源 PEM 公钥或 /nas/pool0 用户业务文件。文件仅保存在当前设备本地；公开分享前请先预览并复核。';
+  '本诊断快照按允许字段白名单实时生成（默认不包含日志），严禁采集密码、Token、Cookie、私钥、软件源 PEM 公钥或 /nas/pool0 用户业务文件。文件仅保存在当前设备本地；弹窗预览与「复制内容」使用 512 KiB 动态分配摘要，点击「下载诊断文件」将导出当前条件下的完整脱敏日志，公开分享前请先预览并复核。';
 
 const UPDATE_STATUS_LABELS: Record<string, string> = {
   idle: '未发现更新',
@@ -26,6 +26,7 @@ export interface DiagnosticsModalProps {
   windowMinutes: number;
   loading: boolean;
   error: string | null;
+  downloadNotice?: { tone: 'info' | 'error'; text: string } | null;
   snapshot: DiagnosticsSnapshot | null;
   onToggleIncludeLogs: (next: boolean) => void;
   onChangeWindowMinutes: (next: number) => void;
@@ -37,6 +38,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
   windowMinutes,
   loading,
   error,
+  downloadNotice,
   snapshot,
   onToggleIncludeLogs,
   onChangeWindowMinutes,
@@ -119,6 +121,16 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
       {error && (
         <div className="hg-modal-danger-box" role="alert">
           {error}
+        </div>
+      )}
+
+      {downloadNotice && (
+        <div
+          className={downloadNotice.tone === 'error' ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+          role={downloadNotice.tone === 'error' ? 'alert' : 'status'}
+          data-testid="hg-diagnostics-download-notice"
+        >
+          {downloadNotice.text}
         </div>
       )}
 
@@ -221,7 +233,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
 
           <div className="hg-diagnostics-meta tabular-nums">
             <span>Schema v{report.schemaVersion}</span>
-            <span>体积 {formatDiagnosticsBytes(snapshot.bytes)} / 512 KiB</span>
+            <span>预览体积 {formatDiagnosticsBytes(snapshot.bytes)} / 512 KiB（下载导出完整版）</span>
             <span>
               状态：
               {Object.entries(report.sectionStatus)

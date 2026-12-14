@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { detectFrontendHostChannel } from '../../lib/navigation';
+import type { NasDownloadBridgeCapabilities } from '../../lib/nasDownload';
+import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import { NvrWsAudioPlayer } from '../../lib/nvrAudioDecoder';
 import {
   attachNvrVideoPlayer,
-  captureVideoFramePng,
+  captureVideoFramePngBlob,
   type NvrVideoPlayerHandle,
   type NvrVideoPlayerStatus,
 } from '../../lib/nvrPlayer';
@@ -29,6 +31,7 @@ export interface NvrLiveViewProps {
   engineStatus: NvrEngineStatus;
   hasFfmpeg: boolean;
   mediaBasePath: string;
+  downloadBridge?: NasDownloadBridgeCapabilities;
   runtimeCtx: WorkbenchRuntimeContext | null;
   ensureMediaSession: (force?: boolean) => Promise<boolean>;
   onNavigateTab: (tab: 'cameras' | 'storage' | 'playback') => void;
@@ -147,6 +150,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   engineStatus,
   hasFfmpeg,
   mediaBasePath,
+  downloadBridge,
   runtimeCtx,
   ensureMediaSession,
   onNavigateTab,
@@ -173,6 +177,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [wsAudioNotice, setWsAudioNotice] = useState<string | null>(null);
   const [actionTip, setActionTip] = useState<string | null>(null);
+  const [snapshotBusy, setSnapshotBusy] = useState<boolean>(false);
   const [retryNonce, setRetryNonce] = useState<number>(0);
   const [audioRetryNonce, setAudioRetryNonce] = useState(0);
 
@@ -414,11 +419,38 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     }
   };
 
-  const handleSnapshot = useCallback(() => {
+  const handleSnapshot = useCallback(async () => {
+    if (snapshotBusy) {
+      return;
+    }
     setActionTip(null);
-    const res = captureVideoFramePng(videoRef.current, activeCamera?.name || 'nvr-live');
-    setActionTip(res.ok ? `已抓拍并保存 ${res.filename}` : res.error || '抓拍失败');
-  }, [activeCamera?.name]);
+    setSnapshotBusy(true);
+    try {
+      const captured = await captureVideoFramePngBlob(
+        videoRef.current,
+        activeCamera?.name || 'nvr-live',
+      );
+      if (!captured.ok || !captured.blob) {
+        setActionTip(captured.error || '抓拍失败');
+        return;
+      }
+      const dispatched = await dispatchNvrSnapshotDownload({
+        filename: captured.filename,
+        blob: captured.blob,
+        runtimeCtx,
+        downloadBridge,
+      });
+      setActionTip(
+        dispatched.ok
+          ? dispatched.dispatchedVia === 'browser_blob'
+            ? `已抓拍并保存 ${captured.filename}`
+            : dispatched.message
+          : dispatched.message || dispatched.error || '抓拍失败',
+      );
+    } finally {
+      setSnapshotBusy(false);
+    }
+  }, [activeCamera?.name, downloadBridge, runtimeCtx, snapshotBusy]);
 
   if (!activeCamera) {
     return (
@@ -665,11 +697,12 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-sm"
-                onClick={handleSnapshot}
+                disabled={snapshotBusy}
+                onClick={() => void handleSnapshot()}
                 data-testid="nvr-live-snapshot-btn"
               >
                 <HyperGlassIcon name="snapshot" size={15} />
-                <span>抓拍</span>
+                <span>{snapshotBusy ? '抓拍中…' : '抓拍'}</span>
               </button>
             </div>
 
