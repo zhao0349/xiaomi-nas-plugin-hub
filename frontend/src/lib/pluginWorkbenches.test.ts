@@ -951,6 +951,7 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'app_id_invalid', 'Cloud').primaryButtonLabel, '更换 App ID');
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'auth_expired', 'Cloud').primaryButtonLabel, '重新扫码');
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'network_unreachable', 'Cloud').primaryButtonLabel, '↻ 重试');
+  assert.equal(resolveTaskProgressPresentation(40, false, 'error').tone, 'danger');
 });
 
 test('PCBackup paired devices, authorized source selection, and phase presentation', () => {
@@ -1199,6 +1200,11 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*scroll-snap-type:\s*y mandatory;/);
   const pickerTitleRule = indexCss.match(/\.hg-picker-sheet-title\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(pickerTitleRule, /white-space:\s*nowrap;/);
+  assert.ok(indexCss.includes('.hg-nvr-live-root'));
+  assert.ok(indexCss.includes('.hg-nvr-playback-root'));
+  assert.ok(indexCss.includes('.hg-nvr-cameras-root'));
+  assert.ok(indexCss.includes('.hg-nvr-storage-layout'));
+  assert.equal(indexCss.includes('.hg-checkbox-row'), false);
   const timePickerCss = fs.readFileSync(path.resolve(curDir, '../components/TimePicker.css'), 'utf8');
   assert.ok(!timePickerCss.includes('.hg-time-layer[data-mobile="true"]'));
   assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);

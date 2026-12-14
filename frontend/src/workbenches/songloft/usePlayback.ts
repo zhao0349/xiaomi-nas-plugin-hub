@@ -12,11 +12,12 @@ interface PlayerView {
   pending: PlayerCommand | null;
   confirmationUntil: number;
   takeoverPrompt: TakeoverPrompt | null;
+  takeoverError: string;
   readError: string;
   commandError: string;
 }
 const empty = (path: string | null): PlayerView => ({
-  path, data: null, clock: null, pending: null, confirmationUntil: 0, takeoverPrompt: null, readError: '', commandError: '',
+  path, data: null, clock: null, pending: null, confirmationUntil: 0, takeoverPrompt: null, takeoverError: '', readError: '', commandError: '',
 });
 
 export function usePlayback(path: string | null, revision: number) {
@@ -24,7 +25,7 @@ export function usePlayback(path: string | null, revision: number) {
   const controls = useRef<{
     path: string;
     refresh: () => void;
-    send: (command: PlayerCommand) => Promise<boolean>;
+    send: (command: PlayerCommand, keepTakeoverPrompt?: boolean) => Promise<boolean>;
     dismissTakeover: () => void;
     confirmTakeover: () => Promise<boolean>;
   } | null>(null);
@@ -71,15 +72,22 @@ export function usePlayback(path: string | null, revision: number) {
       window.clearTimeout(timer);
       if (!document.hidden && !sending) void status();
     }
-    async function send(intent: PlayerCommand) {
+    async function send(intent: PlayerCommand, keepTakeoverPrompt = false) {
       if (sending || closed) return false;
       sending = true;
-      currentPrompt = null;
+      if (!keepTakeoverPrompt) {
+        currentPrompt = null;
+      }
       window.clearTimeout(timer);
       request?.abort();
       const previousClock = clock;
       clock = commandClock(clock, intent, performance.now());
-      update({ pending: intent, clock, commandError: '', takeoverPrompt: null });
+      update({
+        pending: intent,
+        clock,
+        commandError: '',
+        ...(keepTakeoverPrompt ? { takeoverError: '' } : { takeoverPrompt: null, takeoverError: '' }),
+      });
       try {
         const result = await post<{ seekPending?: boolean; position?: number }>(
           path!.split('?')[0] + '/' + intent.name, intent.body);
@@ -88,8 +96,9 @@ export function usePlayback(path: string | null, revision: number) {
             const position = result.position;
             if (clock) clock = { ...clock, position, at: performance.now(), running: false };
             const savedClock = clock;
+            currentPrompt = null;
             setView(prev => prev.path === path && prev.data ? {
-              ...prev, clock: savedClock, confirmationUntil: 0, readError: '',
+              ...prev, clock: savedClock, confirmationUntil: 0, readError: '', takeoverPrompt: null, takeoverError: '',
               data: { ...prev.data, state: 'paused', position, seekPending: true, positionConfirmed: false,
                 positionEstimated: false, positionSampleAgeMs: null },
             } : prev);
@@ -97,15 +106,25 @@ export function usePlayback(path: string | null, revision: number) {
           }
           if (intent.name !== 'mode') update({ confirmationUntil: performance.now() + confirmationMs });
           await status();
+          if (!closed) {
+            currentPrompt = null;
+            update({ takeoverPrompt: null, takeoverError: '' });
+          }
         }
         return !closed;
       } catch (error) {
         clock = previousClock;
         if (error instanceof TakeoverRequiredError) {
           currentPrompt = { command: intent, otherPlayback: error.otherPlayback };
-          update({ clock, takeoverPrompt: currentPrompt, commandError: '' });
+          update({ clock, takeoverPrompt: currentPrompt, commandError: '', takeoverError: '' });
         } else {
-          update({ clock, commandError: error instanceof Error ? error.message : '音箱操作失败。' });
+          const errMsg = error instanceof Error ? error.message : '音箱操作失败。';
+          if (keepTakeoverPrompt && currentPrompt) {
+            update({ clock, takeoverPrompt: currentPrompt, takeoverError: errMsg });
+          } else {
+            currentPrompt = null;
+            update({ clock, takeoverPrompt: null, takeoverError: '', commandError: errMsg });
+          }
         }
         return false;
       } finally {
@@ -117,14 +136,13 @@ export function usePlayback(path: string | null, revision: number) {
     function dismissTakeover() {
       if (!closed && !sending) {
         currentPrompt = null;
-        update({ takeoverPrompt: null });
+        update({ takeoverPrompt: null, takeoverError: '' });
       }
     }
     function confirmTakeover() {
       if (!currentPrompt || sending || closed) return Promise.resolve(false);
       const command = currentPrompt.command;
-      currentPrompt = null;
-      return send({ name: command.name, body: { ...command.body, confirmTakeover: true } });
+      return send({ name: command.name, body: { ...command.body, confirmTakeover: true } }, true);
     }
     controls.current = { path, send, refresh, dismissTakeover, confirmTakeover };
     refresh();

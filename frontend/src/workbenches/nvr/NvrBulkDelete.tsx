@@ -4,7 +4,7 @@ import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { RecordingFilters, filterDate, pad, type RecordingFilter } from './NvrRecordingFilters';
-import { MissingCleanupAction, type MissingCleanup } from './NvrMissingCleanup';
+import { MissingCleanupModal, MissingCleanupTrigger, type MissingCleanup } from './NvrMissingCleanup';
 
 const endpoint = '/api/recordings/bulk-delete/';
 interface Challenge {
@@ -31,6 +31,11 @@ function ConfirmBulkDelete({ cameraId, cameraName, ctx, filter, onClose, onDelet
   const [error, setError] = useState('');
   const [remaining, setRemaining] = useState(3);
   const consumed = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => {
     let active = true;
     let challenge: Challenge | null = null;
@@ -75,6 +80,7 @@ function ConfirmBulkDelete({ cameraId, cameraName, ctx, filter, onClose, onDelet
     setBusy('ack');
     const r = await workbenchApiPost<{ confirmed: boolean }>(ctx, endpoint + 'confirm',
       { ...identity(challenge), confirmed: true });
+    if (!mounted.current) return;
     if (r.ok && r.data?.confirmed) { setAcked(true); setChecked(true); }
     else setError(r.error || '服务端未能确认勾选，请返回重新核对数量。');
     setBusy('');
@@ -84,6 +90,7 @@ function ConfirmBulkDelete({ cameraId, cameraName, ctx, filter, onClose, onDelet
     if (!canSubmit || !challenge || !snapshot || consumed.current || !ctx) return;
     setBusy('submit');
     const r = await workbenchApiPost<{ count: number }>(ctx, endpoint + 'submit', identity(challenge));
+    if (!mounted.current) return;
     if (!r.ok || !r.data) {
       setError(r.error || '删除未完成，请返回重新核对数量。'); setBusy(''); return;
     }
@@ -94,10 +101,10 @@ function ConfirmBulkDelete({ cameraId, cameraName, ctx, filter, onClose, onDelet
     ? `${pad(filter.hour)}:${pad(filter.minute)} 这一分钟` : `${pad(filter.hour)}:00–${pad(filter.hour)}:59`;
   return <HyperGlassModal isOpen nested modalId="nvr-bulk-confirm" dialogTestId="nvr-bulk-confirm-dialog"
     title="确认批量删除" subtitle={`${cameraName} · ${filterDate(filter)} ${period}（NAS 当地时间）`}
-    onClose={onClose} closeDisabled={busy === 'submit'} triggerElementId="nvr-bulk-open-confirm"
+    onClose={onClose} closeDisabled={Boolean(busy)} triggerElementId="nvr-bulk-open-confirm"
     footer={({ onRequestClose }) => <>
-      <button className="hg-btn" disabled={busy === 'submit'} onClick={onRequestClose}>取消</button>
-      <button className="hg-btn hg-btn-danger" data-testid="nvr-bulk-submit" disabled={!canSubmit} onClick={() => void submit()}>
+      <button type="button" className="hg-btn" disabled={Boolean(busy)} onClick={onRequestClose}>取消</button>
+      <button type="button" className="hg-btn hg-btn-danger" data-testid="nvr-bulk-submit" disabled={!canSubmit} onClick={() => void submit()}>
         {busy === 'submit' ? '正在删除…' : remaining > 0 && canSelect ? `确认删除（${remaining}s）` : '确认删除'}</button>
     </>}>
     {error ? <p className="hg-modal-danger-box" role="alert">{error}</p> : <p className="hg-modal-danger-box" role="status">
@@ -111,9 +118,11 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
   const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
   const [range, setRange] = useState<RecordingFilter | null>(null);
   const [confirmCamera, setConfirmCamera] = useState<string | null>(null);
+  const [missingOpen, setMissingOpen] = useState(false);
   const [preview, setPreview] = useState<{ cameraId: string; filter: RecordingFilter; count?: number; error?: string } | null>(null);
   const { cameraId, ctx } = props;
   const confirming = confirmCamera === cameraId;
+  const cleanupBusy = Boolean(props.missingCleanup?.busy);
   useEffect(() => { setConfirmCamera(null); }, [cameraId]);
   useEffect(() => {
     if (!range || confirming) return;
@@ -136,21 +145,24 @@ export function BulkDeleteRecordings(props: Omit<RangeProps, 'onClose'> & { miss
       onClick={e => {
         const next = nvrDialogSurface(e);
         if (!next) return;
-        setSurface(next); setPreview(null); setRange(props.filter);
+        setSurface(next); setPreview(null); setMissingOpen(false); setRange(props.filter);
       }}>{props.missingCleanup ? '批量删除与清理' : '批量删除'}</button>
     {range && surface && <NvrDialogLayer surface={surface}><HyperGlassModal isOpen modalId="nvr-bulk-range" dialogTestId="nvr-bulk-range-dialog"
       title="选择批量删除范围" subtitle={`${props.cameraName || '暂无摄像机'} · 按录像开始的 NAS 当地时间筛选`} triggerElementId="nvr-bulk-open"
-      coveredByNestedModal={confirming} onClose={() => setRange(null)}
+      coveredByNestedModal={confirming || missingOpen} closeDisabled={cleanupBusy} onClose={() => { setMissingOpen(false); setRange(null); }}
       footer={({ onRequestClose }) => <>
-        {props.missingCleanup && <MissingCleanupAction cleanup={props.missingCleanup} onStarted={onRequestClose} />}
-        <button className="hg-btn" onClick={onRequestClose}>取消</button>
-        <button className="hg-btn hg-btn-danger" id="nvr-bulk-open-confirm" disabled={!(match?.count && match.count > 0)}
+        {props.missingCleanup && <MissingCleanupTrigger cleanup={props.missingCleanup} open={missingOpen} onOpen={() => setMissingOpen(true)} />}
+        <button type="button" className="hg-btn" disabled={cleanupBusy} onClick={onRequestClose}>取消</button>
+        <button type="button" className="hg-btn hg-btn-danger" id="nvr-bulk-open-confirm" disabled={cleanupBusy || !(match?.count && match.count > 0)}
           onClick={() => setConfirmCamera(cameraId)}>删除</button>
       </>}>
       <RecordingFilters value={range} onChange={setRange} />
       {match?.error ? <p role="alert" className="hg-modal-danger-box">{match.error}</p> :
         <p role="status" className="hg-field-hint">{match?.count != null ? `匹配 ${match.count} 条录像记录` : '正在统计录像记录…'}</p>}
     </HyperGlassModal>
+    {props.missingCleanup && missingOpen && <MissingCleanupModal isOpen cleanup={props.missingCleanup}
+      onClose={() => setMissingOpen(false)}
+      onStarted={() => { setMissingOpen(false); setRange(null); }} />}
     {confirming && <ConfirmBulkDelete {...props} filter={range} onClose={() => {
       setPreview(null); setConfirmCamera(null);
     }} onDeleted={(filter, count) => {

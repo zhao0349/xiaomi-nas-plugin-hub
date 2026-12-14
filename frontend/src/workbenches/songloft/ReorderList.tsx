@@ -30,6 +30,7 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
   const drag = useRef<{ pointer: number; move: (y: number) => void; finish: (save: boolean) => void } | null>(null);
   const keyboardHandle = useRef<HTMLButtonElement | null>(null);
   useEffect(() => () => drag.current?.finish(false), [editing, items]);
+  useEffect(() => { if (disabled) drag.current?.finish(false); }, [disabled]);
   useLayoutEffect(() => {
     const handle = keyboardHandle.current;
     if (disabled || !handle) return;
@@ -96,13 +97,21 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
       container!.classList.remove('sl-reordering');
       rows[from].classList.remove('sl-dragging');
       rows.forEach(row => { row.style.transform = ''; });
-      if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
+      try {
+        if (handle.hasPointerCapture?.(pointer)) handle.releasePointerCapture(pointer);
+      } catch {
+        /* Ignore if browser already released capture. */
+      }
       if (save) move(from, target);
+    }
+    try {
+      handle.setPointerCapture(pointer);
+    } catch {
+      return;
     }
     container.classList.add('sl-reordering');
     rows[from].classList.add('sl-dragging');
     drag.current = { pointer, move(y) { currentY = y; paint(); }, finish };
-    handle.setPointerCapture(pointer);
     frame = requestAnimationFrame(scroll);
   }
 

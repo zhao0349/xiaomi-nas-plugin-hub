@@ -200,17 +200,24 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
           {queue.clips.map((clip, i) => <NvrPlaybackVideo key={clip.jobId} clip={clip} active={i === 0} playing={queue.playing}
             rate={queue.rate} muted={queue.muted} players={queue.players} ensureSession={ensureMediaSession}
             onProgress={queue.progress} onEnded={queue.finished} onError={queue.failed} onBlocked={queue.blocked} />)}
-          {!fs.fullscreen && (!queue.clips.length || !queue.playing || queue.loading) && <div className="hg-nvr-playback-overlay"
-            style={{ position: 'absolute', color: 'white', pointerEvents: 'none' }} aria-hidden="true">
-            {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : <NvrPlayIcon />}
-          </div>}
+          {!fs.fullscreen && (!queue.clips.length || !queue.playing || queue.loading) && (() => {
+            const hasStatusText = queue.loading || !bounds || !canPlay;
+            return (
+              <div
+                className={`hg-nvr-playback-overlay${hasStatusText ? ' is-status' : ''}`}
+                aria-hidden="true"
+              >
+                {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : <NvrPlayIcon />}
+              </div>
+            );
+          })()}
         </NvrFullscreenStage>
         {bounds && !canPlay && <button type="button" className="hg-btn hg-btn-sm" onClick={onOpenRecordings}>
           到录像管理查看原片</button>}
         <div className="hg-nvr-controls-bar">
           <div className="hg-nvr-controls-group" role="group" aria-label="回看倍速">
             {SPEEDS.map(speed => <button key={speed} type="button" aria-pressed={queue.rate === speed}
-              className={`hg-btn hg-btn-sm hg-tabular${queue.rate === speed ? ' hg-btn-primary' : ''}`}
+              className={`hg-btn hg-btn-sm hg-tabular-nums${queue.rate === speed ? ' hg-btn-primary' : ''}`}
               data-testid={`nvr-playback-rate-${speed}`} onClick={() => queue.setRate(speed)}>{speed}×</button>)}
           </div>
           <div className="hg-nvr-controls-group">

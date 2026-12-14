@@ -106,9 +106,13 @@ export const PcBackupWorkbench: React.FC = () => {
     pairingBundle: string;
   } | null>(null);
   const [pairingBusy, setPairingBusy] = useState<boolean>(false);
+  const [pairingModalError, setPairingModalError] = useState<string | null>(null);
+  const [pairingCopyNotice, setPairingCopyNotice] = useState<string | null>(null);
+  const pairingTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
 
   const [revokeTargetDevice, setRevokeTargetDevice] = useState<PcBackupDeviceItem | null>(null);
+  const [revokeModalError, setRevokeModalError] = useState<string | null>(null);
   const [expandedIssuesJobs, setExpandedIssuesJobs] = useState<Record<string, boolean>>({});
 
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
@@ -258,6 +262,8 @@ export const PcBackupWorkbench: React.FC = () => {
 
   const handleOpenPairingModal = () => {
     setActionError(null);
+    setPairingModalError(null);
+    setPairingCopyNotice(null);
     setPairingBundleResult(null);
     setPairingNasUrl(
       buildDefaultLanHttpsNasUrl(
@@ -268,14 +274,27 @@ export const PcBackupWorkbench: React.FC = () => {
     setPairingModalOpen(true);
   };
 
+  const handleClosePairingModal = () => {
+    if (pairingBusy) {
+      return;
+    }
+    setPairingModalError(null);
+    setPairingCopyNotice(null);
+    setPairingModalOpen(false);
+  };
+
   const handleGeneratePairing = async () => {
+    if (pairingBusy) {
+      return;
+    }
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
-      setActionError('当前未连接到 PC 备份服务端接口');
+      setPairingModalError('当前未连接到 PC 备份服务端接口');
       return;
     }
     setPairingBusy(true);
-    setActionError(null);
+    setPairingModalError(null);
+    setPairingCopyNotice(null);
     try {
       const res = await workbenchApiPost<{
         ok?: boolean;
@@ -289,7 +308,7 @@ export const PcBackupWorkbench: React.FC = () => {
         label: pairingLabel.trim(),
       });
       if (!res.ok || !res.data?.pairingBundle) {
-        setActionError(res.error || '生成一次性配对串失败');
+        setPairingModalError(res.error || '生成一次性配对串失败');
         return;
       }
       setPairingBundleResult({
@@ -299,7 +318,7 @@ export const PcBackupWorkbench: React.FC = () => {
         expiresAt: res.data.expiresAt || Math.floor(Date.now() / 1000) + 600,
         pairingBundle: res.data.pairingBundle,
       });
-      setNotice('已生成 10 分钟一次性配对串（含 NAS 局域网 HTTPS 证书指纹），请复制粘贴至 Windows 伴侣客户端。');
+      setPairingCopyNotice('已生成 10 分钟一次性配对串（含 NAS 局域网 HTTPS 证书指纹），请复制粘贴至 Windows 伴侣客户端。');
     } finally {
       setPairingBusy(false);
     }
@@ -312,34 +331,38 @@ export const PcBackupWorkbench: React.FC = () => {
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(pairingBundleResult.pairingBundle);
-        setNotice('已复制配对串，请在 Windows 伴侣中粘贴并连接。');
+        setPairingCopyNotice('已复制配对串，请在 Windows 伴侣中粘贴并连接。');
         return;
       }
     } catch {
       // fallback hint below
     }
-    setNotice('请手动全选下方配对串文本框并复制（当前宿主环境未开放自动剪贴板写入）。');
+    pairingTextareaRef.current?.focus();
+    pairingTextareaRef.current?.select();
+    setPairingCopyNotice('请手动全选下方配对串文本框并复制（当前宿主环境未开放自动剪贴板写入）。');
   };
 
   const handleConfirmRevokeDevice = async () => {
-    if (!revokeTargetDevice) {
+    if (!revokeTargetDevice || mutationBusy) {
       return;
     }
     const target = revokeTargetDevice;
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
+      setRevokeModalError('当前未连接到 PC 备份服务端接口');
       return;
     }
     setMutationBusy(true);
-    setActionError(null);
+    setRevokeModalError(null);
     try {
       const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/companion/devices/revoke', {
         deviceId: target.deviceId,
       });
       if (!res.ok) {
-        setActionError(res.error || '吊销设备授权失败');
+        setRevokeModalError(res.error || '吊销设备授权失败');
         return;
       }
+      setRevokeModalError(null);
       setRevokeTargetDevice(null);
       await fetchLiveStatus({ clearNotice: false });
       setNotice(`已吊销电脑「${target.deviceName}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
@@ -593,7 +616,10 @@ export const PcBackupWorkbench: React.FC = () => {
                           type="button"
                           className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                           disabled={mutationBusy}
-                          onClick={() => setRevokeTargetDevice(dev)}
+                          onClick={() => {
+                            setRevokeModalError(null);
+                            setRevokeTargetDevice(dev);
+                          }}
                           data-testid={`pcbackup-revoke-device-${dev.deviceId}`}
                         >
                           吊销授权
@@ -967,13 +993,14 @@ export const PcBackupWorkbench: React.FC = () => {
         title="配对新的 Windows 电脑伴侣"
         subtitle="生成包含 TLS 证书指纹的 10 分钟一次性配对串"
         size="wide"
+        closeDisabled={pairingBusy}
         triggerElementId="pcbackup-open-pairing-btn"
         backdropTestId="pcbackup-pairing-backdrop"
         dialogTestId="pcbackup-pairing-dialog"
-        onClose={() => setPairingModalOpen(false)}
+        onClose={handleClosePairingModal}
         footer={({ onRequestClose }) => (
           <>
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
+            <button type="button" className="hg-btn" disabled={pairingBusy} onClick={onRequestClose}>
               关闭
             </button>
             <button
@@ -1011,7 +1038,12 @@ export const PcBackupWorkbench: React.FC = () => {
               type="text"
               className="hg-input hg-tabular-nums"
               value={pairingNasUrl}
-              onChange={(e) => setPairingNasUrl(e.target.value)}
+              disabled={pairingBusy}
+              onChange={(e) => {
+                setPairingNasUrl(e.target.value);
+                setPairingModalError(null);
+                setPairingCopyNotice(null);
+              }}
               placeholder={`例如 https://192.168.31.10:${lanTlsPort}`}
               data-testid="pcbackup-pairing-nas-url"
             />
@@ -1026,11 +1058,26 @@ export const PcBackupWorkbench: React.FC = () => {
               type="text"
               className="hg-input"
               value={pairingLabel}
-              onChange={(e) => setPairingLabel(e.target.value)}
+              disabled={pairingBusy}
+              onChange={(e) => {
+                setPairingLabel(e.target.value);
+                setPairingModalError(null);
+                setPairingCopyNotice(null);
+              }}
               placeholder="可选配对备注"
               data-testid="pcbackup-pairing-label"
             />
           </div>
+
+          {pairingModalError ? (
+            <div
+              className="hg-modal-danger-box"
+              role="alert"
+              data-testid="pcbackup-pairing-error"
+            >
+              {pairingModalError}
+            </div>
+          ) : null}
 
           {pairingBundleResult ? (
             <div className="hg-route-summary-box" data-testid="pcbackup-pairing-result">
@@ -1044,6 +1091,7 @@ export const PcBackupWorkbench: React.FC = () => {
                 复制下方完整字符串并粘贴至 Windows 伴侣客户端：
               </label>
               <HyperGlassTextarea
+                ref={pairingTextareaRef}
                 id="pcbackup-pairing-bundle-text"
                 variant="code"
                 readOnly
@@ -1064,6 +1112,15 @@ export const PcBackupWorkbench: React.FC = () => {
                 </button>
                 {onWindows && <OpenCompanionLink />}
               </div>
+              {pairingCopyNotice ? (
+                <div
+                  className="hg-modal-info-box"
+                  role="status"
+                  data-testid="pcbackup-pairing-copy-notice"
+                >
+                  {pairingCopyNotice}
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="hg-modal-info-box">
@@ -1079,9 +1136,11 @@ export const PcBackupWorkbench: React.FC = () => {
         modalId="pcbackup-revoke-device-modal"
         title="吊销 Windows 电脑同步授权"
         subtitle={revokeTargetDevice ? `${revokeTargetDevice.deviceName} (${revokeTargetDevice.deviceId})` : undefined}
+        closeDisabled={mutationBusy}
         dialogTestId="pcbackup-revoke-device-dialog"
         onClose={() => {
           if (!mutationBusy) {
+            setRevokeModalError(null);
             setRevokeTargetDevice(null);
           }
         }}
@@ -1102,9 +1161,20 @@ export const PcBackupWorkbench: React.FC = () => {
           </>
         )}
       >
-        <div className="hg-modal-danger-box">
-          吊销后，该 Windows 电脑持有的设备令牌与进行中的未提交会话将立即失效，后续同步请求将被 NAS 拒绝；
-          <strong>已经提交写入到 NAS 存储池的历史备份文件将完整保留，不会被删除。</strong>
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          <div className="hg-modal-danger-box">
+            吊销后，该 Windows 电脑持有的设备令牌与进行中的未提交会话将立即失效，后续同步请求将被 NAS 拒绝；
+            <strong>已经提交写入到 NAS 存储池的历史备份文件将完整保留，不会被删除。</strong>
+          </div>
+          {revokeModalError ? (
+            <div
+              className="hg-modal-danger-box"
+              role="alert"
+              data-testid="pcbackup-revoke-error"
+            >
+              {revokeModalError}
+            </div>
+          ) : null}
         </div>
       </HyperGlassModal>
 

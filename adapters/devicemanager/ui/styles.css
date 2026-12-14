@@ -1353,6 +1353,8 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px 14px;
   border-radius: 14px;
   background: var(--surface-recessed);
@@ -1960,11 +1962,21 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .hg-progress-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 10px;
   font-size: 12.5px;
   font-weight: 600;
+}
+
+.hg-progress-meta > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hg-progress-meta > span:last-child {
+  flex-shrink: 0;
 }
 
 .hg-progress-track {
@@ -2152,6 +2164,10 @@ input[type="number"]::-webkit-outer-spin-button {
   gap: 12px;
   min-width: 0;
   flex: 1 1 240px;
+}
+
+.hg-dm-panel-title-wrap > div {
+  min-width: 0;
 }
 
 .hg-dm-section-icon {
@@ -2635,6 +2651,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-dm-drive-dev {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 2px 7px;
   border-radius: 6px;
   background: var(--surface-glass-2);
@@ -4016,6 +4034,8 @@ input[type="number"]::-webkit-outer-spin-button {
   margin: 3px 0 0;
   font-size: 12.5px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hg-modal-close {
@@ -4211,6 +4231,11 @@ input[type="number"]::-webkit-outer-spin-button {
   outline: none;
   border-color: var(--accent-primary);
   box-shadow: var(--focus-ring);
+}
+
+.hg-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .hg-input[aria-invalid="true"],
@@ -4461,55 +4486,6 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: var(--focus-ring);
 }
 
-.hg-checkbox-row {
-  width: 100%;
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-hairline);
-  background: var(--surface-recessed);
-  color: var(--text-primary);
-  font-size: 13.5px;
-  text-align: left;
-  cursor: pointer;
-  user-select: none;
-}
-
-.hg-checkbox-row:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
-.hg-checkbox-box {
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  border: 1.5px solid var(--border-control);
-  background: var(--surface-glass-2);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  margin-top: 2px;
-  color: #FFFFFF;
-  font-size: 12px;
-  font-weight: 700;
-  transition: background-color 150ms ease, border-color 150ms ease;
-}
-
-.hg-checkbox-box.is-checked {
-  background: var(--accent-primary);
-  border-color: var(--accent-primary);
-}
-
-.hg-checkbox-label {
-  flex: 1 1 auto;
-  font-weight: 600;
-  line-height: 1.45;
-}
-
 .hg-completed-path-list {
   display: flex;
   flex-direction: column;
@@ -4521,6 +4497,8 @@ input[type="number"]::-webkit-outer-spin-button {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Plugin Workbench Shared Layout & Cards */
@@ -4714,14 +4692,24 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .hg-route-summary-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
+  min-width: 0;
   font-size: 13px;
+}
+
+.hg-route-summary-row > strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .hg-qr-quiet-box {
@@ -4756,6 +4744,7 @@ input[type="number"]::-webkit-outer-spin-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   padding: 4px 8px;
   border-radius: 10px;
   background: var(--surface-recessed);
@@ -4784,6 +4773,16 @@ input[type="number"]::-webkit-outer-spin-button {
   cursor: pointer;
 }
 
+.hg-stepper-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.hg-stepper-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 @media (max-width: 768px) {
   .hg-wb-grid-2,
   .hg-wb-grid-3 {
@@ -4797,8 +4796,7 @@ input[type="number"]::-webkit-outer-spin-button {
     align-items: center;
   }
 
-  .hg-check-box,
-  .hg-checkbox-box {
+  .hg-check-box {
     width: 22px;
     height: 22px;
     border-radius: 6px;
@@ -4828,6 +4826,12 @@ input[type="number"]::-webkit-outer-spin-button {
 
   .hg-number-step {
     width: 44px;
+  }
+
+  .hg-stepper-btn {
+    width: 44px;
+    height: 44px;
+    font-size: 16px;
   }
 
   .hg-modal-overlay {
@@ -5136,7 +5140,11 @@ html {
  * First-Party NVR Workbench (摄像头录像)
  * ============================================================================ */
 
-.hg-nvr-workbench {
+.hg-nvr-workbench,
+.hg-nvr-live-root,
+.hg-nvr-playback-root,
+.hg-nvr-cameras-root,
+.hg-nvr-storage-layout {
   display: flex;
   flex-direction: column;
   gap: 14px;

@@ -30,7 +30,9 @@ function Sensitivity({ value, onChange, busy }: {
       if (!e.isPrimary || e.button !== 0 || busy) return;
       skipClick.current = false;
       gesture.current = { id: e.pointerId, x: e.clientX, dragging: false };
-      (e.target as Element).closest('button')?.setPointerCapture(e.pointerId);
+      try {
+        (e.target as Element).closest('button')?.setPointerCapture(e.pointerId);
+      } catch { /* Synthetic or detached targets can skip capture safely. */ }
     }} onPointerMove={e => {
       const drag = gesture.current;
       if (!drag || drag.id !== e.pointerId || busy) return;
@@ -54,7 +56,12 @@ function Sensitivity({ value, onChange, busy }: {
 export function NvrRecordingModePicker({ camera, ctx, disabled, onUpdated }: {
   camera: NvrCameraItem; ctx: WorkbenchRuntimeContext | null; disabled: boolean; onUpdated: (cam: NvrCameraItem) => void;
 }) {
-  const mode = camera.recordingMode ?? 'continuous', sensitivity = camera.motionSensitivity ?? 'medium';
+  const mode = camera.recordingMode ?? 'continuous';
+  const rawSensitivity = camera.motionSensitivity;
+  const sensitivity: NvrMotionSensitivity = levels.some(level => level.id === rawSensitivity)
+    ? (rawSensitivity as NvrMotionSensitivity)
+    : 'medium';
+  const sensitivityLabel = levels.find(level => level.id === sensitivity)?.label ?? '中';
   const position = usePickerPosition(220);
   const { hide } = position;
   const [surface, setSurface] = useState<NvrDialogSurface | null>(null);
@@ -79,7 +86,7 @@ export function NvrRecordingModePicker({ camera, ctx, disabled, onUpdated }: {
   return <div ref={position.anchor} className="nvr-mode-picker">
     <AdaptivePicker<NvrRecordingMode> label="录像模式" sheetTitle="选择录像模式" variant="dual-line"
       options={options} value={mode} disabled={busy || disabled} testId={'nvr-mode-' + camera.id}
-      triggerLabel={mode === 'motion' ? '画面变动录像 · ' + levels.find(level => level.id === sensitivity)!.label + '灵敏度' : undefined}
+      triggerLabel={mode === 'motion' ? '画面变动录像 · ' + sensitivityLabel + '灵敏度' : undefined}
       onOpen={(event, mobile) => {
         setDraft(sensitivity);
         if (mobile) setSurface(nvrDialogSurface(event)); else position.show(event);
@@ -88,7 +95,7 @@ export function NvrRecordingModePicker({ camera, ctx, disabled, onUpdated }: {
       optionAccessory={(option, selectMobileDraft) => option === 'motion' && <Sensitivity busy={busy || disabled}
         value={selectMobileDraft ? draft : sensitivity} onChange={level => {
           if (selectMobileDraft) { setDraft(level); selectMobileDraft(); }
-          else void save({ recordingMode: 'motion', motionSensitivity: level });
+          else { close(); void save({ recordingMode: 'motion', motionSensitivity: level }); }
         }} />}
       onChange={next => void save({ recordingMode: next, motionSensitivity: surface ? draft : sensitivity })} />
     {error && <div role="alert" className="nvr-mode-error"><span>{error.text}</span>

@@ -17,6 +17,7 @@ export interface NvrCameraModalProps {
   editingCamera: NvrCameraItem | null;
   runtimeCtx: WorkbenchRuntimeContext | null;
   triggerElementId?: string;
+  triggerRef?: React.RefObject<HTMLElement | null>;
   onClose: () => void;
   onSaved: (camera: NvrCameraItem) => void;
 }
@@ -62,6 +63,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   editingCamera,
   runtimeCtx,
   triggerElementId,
+  triggerRef,
   onClose,
   onSaved,
 }) => {
@@ -187,10 +189,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       subtitle="支持标准 RTSP/RTSPS 摄像机，可先探测或直接保存"
       size="wide"
       triggerElementId={triggerElementId}
+      triggerRef={triggerRef}
       closeDisabled={probing || saving}
       dialogTestId="nvr-camera-modal"
       onClose={onClose}
-      footer={
+      footer={({ onRequestClose }) => (
         <div className="hg-nvr-modal-footer">
           <button
             type="button"
@@ -205,7 +208,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
             <button
               type="button"
               className="hg-btn"
-              onClick={onClose}
+              onClick={onRequestClose}
               disabled={probing || saving}
             >
               取消
@@ -221,7 +224,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
             </button>
           </div>
         </div>
-      }
+      )}
     >
       <div className="hg-nvr-form">
         {errorMsg ? (

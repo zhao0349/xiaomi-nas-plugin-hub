@@ -102,6 +102,7 @@ export const WebdavWorkbench: React.FC = () => {
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
+  const [taskModalError, setTaskModalError] = useState<string | null>(null);
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [editingConn, setEditingConn] = useState<WebdavConnection | null>(null);
   const [connModalError, setConnModalError] = useState<string | null>(null);
@@ -305,21 +306,22 @@ export const WebdavWorkbench: React.FC = () => {
   const canSave = useMemo(() => canSaveWebdavTask(formState), [formState]);
 
   const handleCloseParentTaskModal = () => {
-    if (folderPickerTarget !== null || downloadPickerOpen) {
-      // Child modal is on top; do not close parent
+    if (mutationBusy || folderPickerTarget !== null || downloadPickerOpen) {
+      // Child modal or save request is active; do not close parent
       return;
     }
+    setTaskModalError(null);
     setTaskModalOpen(false);
   };
 
   const handleSaveTask = async (runNow = false) => {
-    if (!canSave) {
+    if (!canSave || mutationBusy) {
       return;
     }
+    setTaskModalError(null);
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
-      setTaskModalOpen(false);
-      setNotice(formatBackendUnavailableMessage(`保存 WebDAV 同步任务「${formState.name.trim()}」`));
+      setTaskModalError(formatBackendUnavailableMessage(`保存 WebDAV 同步任务「${formState.name.trim()}」`));
       return;
     }
     setMutationBusy(true);
@@ -338,9 +340,10 @@ export const WebdavWorkbench: React.FC = () => {
         },
       );
       if (!res.ok || !res.data?.task) {
-        setNotice(res.error || '保存 WebDAV 同步任务失败');
+        setTaskModalError(res.error || '保存 WebDAV 同步任务失败');
         return;
       }
+      setTaskModalError(null);
       setTaskModalOpen(false);
       if (runNow) {
         const run = await workbenchApiPost(ctx, '/api/tasks/action', { taskId: res.data.task.id, action: 'run_now' });
@@ -360,7 +363,7 @@ export const WebdavWorkbench: React.FC = () => {
     const trimmedUrl = connUrlInput.trim();
     const trimmedUser = connUserInput.trim();
     if (!trimmedName || (dav && !trimmedUrl)) {
-      setConnModalError('请填写远程连接名称与 WebDAV 服务地址');
+      setConnModalError(dav ? '请填写远程连接名称与 WebDAV 服务地址' : '请填写远程连接名称');
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext('webdav');
@@ -562,9 +565,19 @@ export const WebdavWorkbench: React.FC = () => {
         </div>
       ) : null}
 
-      <SegmentedControl ariaLabel="WebDAV 工作台" value={page} onChange={setPage} options={[
-        { id: 'transfer', label: '文件传输' }, { id: 'share', label: '局域网共享' }, { id: 'remote', label: '远程访问' },
-      ]} />
+      <SegmentedControl
+        ariaLabel="WebDAV 工作台"
+        value={page}
+        onChange={(nextPage) => {
+          setNotice(null);
+          setPage(nextPage);
+        }}
+        options={[
+          { id: 'transfer', label: '文件传输' },
+          { id: 'share', label: '局域网共享' },
+          { id: 'remote', label: '远程访问' },
+        ]}
+      />
       {page === 'share' && <WebdavSharePanel />}
       {page === 'remote' && <WebdavRemotePanel />}
       {page === 'transfer' && <>
@@ -604,7 +617,10 @@ export const WebdavWorkbench: React.FC = () => {
               id="webdav-open-task-modal-btn"
               type="button"
               className="hg-btn hg-btn-primary"
-              onClick={() => setTaskModalOpen(true)}
+              onClick={() => {
+                setTaskModalError(null);
+                setTaskModalOpen(true);
+              }}
               data-testid="webdav-open-task-modal-btn"
             >
               <HyperGlassIcon name="plus" size={15} />
@@ -711,7 +727,7 @@ export const WebdavWorkbench: React.FC = () => {
                   ) : null}
                 </div>
               </div>
-              <div className="hg-card-btn-pair">
+              <div className="hg-wb-actions">
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-primary"
@@ -746,6 +762,7 @@ export const WebdavWorkbench: React.FC = () => {
         subtitle="选择连接、传输方向和保存位置"
         size="wide"
         coveredByNestedModal={folderPickerTarget !== null || downloadPickerOpen}
+        closeDisabled={mutationBusy}
         triggerElementId="webdav-open-task-modal-btn"
         backdropTestId="webdav-task-modal-overlay"
         dialogTestId="webdav-task-modal"
@@ -757,6 +774,7 @@ export const WebdavWorkbench: React.FC = () => {
             <button
               type="button"
               className="hg-btn"
+              disabled={mutationBusy}
               onClick={onRequestClose}
               data-testid="webdav-task-cancel-btn"
             >
@@ -785,9 +803,10 @@ export const WebdavWorkbench: React.FC = () => {
                     type="text"
                     className="hg-input"
                     value={formState.name}
-                    onChange={(e) =>
-                      setFormState((prev) => ({ ...prev, name: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      setTaskModalError(null);
+                      setFormState((prev) => ({ ...prev, name: e.target.value }));
+                    }}
                     data-testid="webdav-task-name-input"
                   />
                 </div>
@@ -801,6 +820,7 @@ export const WebdavWorkbench: React.FC = () => {
                     dataTestId="webdav-direction-segmented"
                     value={formState.direction}
                     onChange={(nextId) => {
+                      setTaskModalError(null);
                       if (nextId === 'upload' && remoteKind === 'file') {
                         setRemoteKind('directory');
                         setFormState((prev) => ({ ...prev, direction: 'upload', remotePath: '' }));
@@ -840,11 +860,12 @@ export const WebdavWorkbench: React.FC = () => {
                   variant="dual-line"
                   options={connectionPickerOptions}
                   value={formState.connectionId}
-                  onChange={(nextConnId) =>
+                  onChange={(nextConnId) => {
+                    setTaskModalError(null);
                     setFormState((prev) =>
                       setWebdavConnection(prev, nextConnId, availableConnections),
-                    )
-                  }
+                    );
+                  }}
                   testId="webdav-connection-picker"
                 />
 
@@ -889,9 +910,11 @@ export const WebdavWorkbench: React.FC = () => {
                       type="text"
                       className="hg-input hg-tabular-nums"
                       value={formState.remotePath}
-                      onChange={(e) =>
-                        setFormState((prev) => ({ ...prev, remotePath: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        setRemoteKind('directory');
+                        setTaskModalError(null);
+                        setFormState((prev) => ({ ...prev, remotePath: e.target.value }));
+                      }}
                       placeholder={formState.remotePlaceholder}
                       data-testid="webdav-remote-path-input"
                     />
@@ -947,12 +970,22 @@ export const WebdavWorkbench: React.FC = () => {
                     </strong>
                   </div>
                 </div>
+                {taskModalError ? (
+                  <div
+                    className="hg-modal-danger-box"
+                    role="alert"
+                    data-testid="webdav-task-modal-error"
+                  >
+                    {taskModalError}
+                  </div>
+                ) : null}
               </div>
       </HyperGlassModal>
 
       {downloadPickerOpen && activeConnection && <WebdavDownloadPicker connection={activeConnection}
         onClose={() => setDownloadPickerOpen(false)}
         onChoose={(path, kind) => {
+          setTaskModalError(null);
           setFormState((prev) => ({
             ...prev,
             remotePath: path,
@@ -1123,7 +1156,12 @@ export const WebdavWorkbench: React.FC = () => {
                     autoComplete="off"
                     spellCheck={false}
                     disabled={mutationBusy}
-                    onChange={(e) => setCredential(e.target.value)}
+                    onChange={(e) => {
+                      setCredential(e.target.value);
+                      if (connModalError) {
+                        setConnModalError(null);
+                      }
+                    }}
                   />
                   <div className="hg-field-hint">在电脑运行 rclone config，新建 {PROVIDERS[connProvider]} 连接并按提示授权。运行 rclone config show 连接名称，将该连接的配置粘贴到这里。</div>
                 </div>}
@@ -1172,6 +1210,10 @@ export const WebdavWorkbench: React.FC = () => {
           onConfirm={(selectedPath) => {
             const target = folderPickerTarget;
             setFolderPickerTarget(null);
+            setTaskModalError(null);
+            if (target === 'remote') {
+              setRemoteKind('directory');
+            }
             setFormState((prev) => setWebdavDirectoryPath(prev, target, selectedPath));
           }}
         />

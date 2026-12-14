@@ -141,7 +141,14 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, open
             {busy ? '正在切换…' : '切换并接管'}
           </button>
         </>}>
-        <p>{otherModeSummary(promptOther)}。继续操作将切换为{local ? ' DLNA 播放' : '小米云播放'}并退出原有播放队列。</p>
+        <div className="hg-workbench-stack" style={{ gap: 12 }}>
+          <p style={{ margin: 0 }}>{otherModeSummary(promptOther)}。继续操作将切换为{local ? ' DLNA 播放' : '小米云播放'}并退出原有播放队列。</p>
+          {current.takeoverError ? (
+            <div role="alert" className="hg-modal-danger-box" data-testid="sl-takeover-error">
+              {current.takeoverError}
+            </div>
+          ) : null}
+        </div>
       </HyperGlassModal>;
     })()}
   </>;

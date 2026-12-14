@@ -8,7 +8,7 @@ import { WheelColumn, WheelGroup } from '../../components/WheelPicker';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
-import { registerTransientModalLayer } from '../../components/useModalKeyboardFocus';
+import { isTransientModalLayerTop, registerTransientModalLayer } from '../../components/useModalKeyboardFocus';
 
 export interface RecordingFilter {
   deviceYear: number;
@@ -46,6 +46,8 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
   const [draft, setDraft] = useState(pad(value));
   const { anchor, open, show: positionPicker, hide, flip, availableHeight, portalTarget, portalStyle } = usePickerPosition(224, true);
   const [highlight, setHighlight] = useState<number | null>(null);
+  const valueRef = useRef(value);
+  valueRef.current = value;
   const clamp = (n: number) => Math.max(min, Math.min(max, n));
 
   useEffect(() => { setDraft(pad(value)); }, [value]);
@@ -75,11 +77,23 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
     const outsideHost = (event: Event) => {
       if (root instanceof ShadowRoot && !event.composedPath().includes(root.host)) dismissOutside(event);
     };
+    const handleCaptureEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && isTransientModalLayerTop(id)) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDraft(pad(valueRef.current));
+        hide();
+        setHighlight(null);
+        input.current?.focus({ preventScroll: true });
+      }
+    };
     if (root instanceof ShadowRoot) root.ownerDocument.addEventListener('pointerdown', outsideHost, true);
+    if (typeof window !== 'undefined') window.addEventListener('keydown', handleCaptureEscape, true);
     return () => {
       unregister();
       root.removeEventListener('pointerdown', dismissOutside, true);
       if (root instanceof ShadowRoot) root.ownerDocument.removeEventListener('pointerdown', outsideHost, true);
+      if (typeof window !== 'undefined') window.removeEventListener('keydown', handleCaptureEscape, true);
     };
   }, [open, id, hide]);
   function show(event: SyntheticEvent) {
@@ -106,9 +120,11 @@ function DesktopNumberPicker({ label, value, min, max, disabled, onChange }: Num
         onClick={() => { commit(n); input.current?.focus(); }}>{pad(n)}</button>)}
   </div>;
   return <div ref={anchor} className="nvr-date-combo" onBlur={e => {
-    if (!e.currentTarget.contains(e.relatedTarget)) commit(typedValue());
+    if (!e.currentTarget.contains(e.relatedTarget) && !list.current?.contains(e.relatedTarget)) {
+      commit(typedValue());
+    }
   }}>
-    <input ref={input} className="hg-text-input hg-tabular nvr-keyboard-field" aria-label={label}
+    <input ref={input} className="hg-text-input hg-tabular-nums nvr-keyboard-field" aria-label={label}
       role="combobox" aria-autocomplete="none" aria-expanded={open} aria-controls={open ? id : undefined}
       aria-activedescendant={open ? id + '-' + (highlight ?? value) : undefined}
       inputMode="numeric" autoComplete="off" value={draft} disabled={disabled}
@@ -187,7 +203,8 @@ function MobileNumberPicker(props: NumberPickerProps) {
           setSheetOpen(true);
         }}
       >
-        {pad(value)}
+        <span>{pad(value)}</span>
+        <HyperGlassIcon name="chevron-down" size={14} className="nvr-wheel-chevron" />
       </button>
       <MobilePickerSheet
         isOpen={sheetOpen && surface !== null && !disabled}

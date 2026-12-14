@@ -912,3 +912,58 @@ export function buildProbeCameraRequestBody(
   }
   return body;
 }
+
+export function buildNvrPageNumbers(page: number, total: number, level: number): (number | string)[] {
+  const pages = new Set([1, page, total]);
+  if (level >= 1) {
+    pages.add(page - 1);
+    pages.add(page + 1);
+  }
+  if (level >= 2) {
+    pages.add(2);
+    pages.add(total - 1);
+  }
+  if (level >= 3) {
+    pages.add(page - 2);
+    pages.add(page + 2);
+  }
+  const result: (string | number)[] = [];
+  let last = 0;
+  for (const n of [...pages].filter((value) => value > 0 && value <= total).sort((a, b) => a - b)) {
+    if (last && n > last + 1) result.push(`gap-${n}`);
+    result.push(n);
+    last = n;
+  }
+  return result;
+}
+
+export function selectVisibleNvrPageItems(
+  page: number,
+  totalPages: number,
+  availableWidth: number,
+): { compact: boolean; items: (number | string)[] } {
+  const last = Math.max(1, totalPages);
+  const clampedPage = Math.max(1, Math.min(last, page));
+  const narrow = availableWidth > 0 && availableWidth < 260;
+  const gap = narrow ? 2 : 4;
+  const minBtn = narrow ? 28 : 32;
+  const ellipsisWidth = narrow ? 12 : 16;
+  const measureItems = (items: (number | string)[]): number =>
+    items.reduce<number>(
+      (sum, item) => sum + (typeof item === 'number' ? Math.max(minBtn, String(item).length * 9 + 14) : ellipsisWidth),
+      0,
+    ) + Math.max(0, items.length - 1) * gap;
+
+  const level0 = buildNvrPageNumbers(clampedPage, last, 0);
+  if (availableWidth > 0 && measureItems(level0) > availableWidth) {
+    return { compact: true, items: [] };
+  }
+
+  let chosen = level0;
+  for (let level = 1; level <= 3; level++) {
+    const candidate = buildNvrPageNumbers(clampedPage, last, level);
+    if (availableWidth > 0 && measureItems(candidate) > availableWidth) break;
+    chosen = candidate;
+  }
+  return { compact: false, items: chosen };
+}

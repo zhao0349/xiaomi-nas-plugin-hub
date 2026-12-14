@@ -74,7 +74,9 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
           if (!start || event.pointerId !== start.id || event.buttons !== 1) return;
           const dx = event.clientX - start.start;
           if (!dragged.current && Math.abs(dx) < 4) return;
-          if (!dragged.current) event.currentTarget.setPointerCapture(event.pointerId);
+          if (!dragged.current) {
+            try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
+          }
           dragged.current = true;
           event.currentTarget.scrollLeft = start.scroll - dx;
         }}
@@ -207,7 +209,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     if (!enabled || event.button !== 0 || points.current.size >= 2) return;
     window.clearTimeout(timer.current);
     points.current.set(event.pointerId, event.clientX);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
     if (points.current.size === 1) {
       gesture.current = { x: event.clientX, center: draftRef.current ?? timeMs, span, distance: 0, zoom, moved: false, canTap: true };
     } else {
@@ -259,7 +261,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
   return (
     <section className="hg-nvr-axis" data-testid="nvr-timeline-bar">
       <DateRail selectedDate={shownDate} {...{ deviceToday, recordedDays }} onSelectDate={selectDate} />
-      <div className="hg-nvr-axis-clocks hg-tabular">
+      <div className="hg-nvr-axis-clocks hg-tabular-nums">
         <time aria-label="当前时间">{clock(timeMs)}</time>
         {draft !== null && <>
           <span className="hg-nvr-seek-pending"><small>停止调整 2 秒后定位</small>
@@ -271,7 +273,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
           <time aria-label="目标时间">{clock(draft)}</time>
         </>}
       </div>
-      <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular" tabIndex={enabled ? 0 : -1}
+      <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular-nums" tabIndex={enabled ? 0 : -1}
         aria-label="录像时间轴" aria-disabled={!enabled}
         aria-valuemin={enabled ? Math.floor(first / 1000) : 0} aria-valuemax={enabled ? Math.ceil(last / 1000) : 0}
         aria-valuenow={enabled ? Math.round(clamp(center, first, last) / 1000) : 0} aria-valuetext={`${shownDate} ${clock(center)}`} title={shortcuts} aria-description={shortcuts}

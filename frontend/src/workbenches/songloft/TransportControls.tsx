@@ -71,10 +71,17 @@ function Progress({ playback, clock, disabled, readFailed, seek }: {
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
   }, [clock?.running]);
   const [draft, setDraft] = useState<number | null>(null);
-  const pointer = useRef(false);
+  const pointerIdRef = useRef<number | null>(null);
   const seekInFlight = useRef(false);
   const nextSeek = useRef<number | null>(null);
   useEffect(() => () => { nextSeek.current = null; }, []);
+  useEffect(() => {
+    if (disabled || !duration) {
+      pointerIdRef.current = null;
+      setDraft(null);
+      nextSeek.current = null;
+    }
+  }, [disabled, duration]);
   const positionShown = Math.min(duration, draft ?? secondsAt(clock, now));
   const saved = !clock?.running && playback?.state === 'paused' && playback.seekPending;
   const estimated = clock?.running && (readFailed || !playback?.positionConfirmed ||
@@ -83,7 +90,10 @@ function Progress({ playback, clock, disabled, readFailed, seek }: {
     (draft !== null ? '' : saved ? ' · 续播位置' : estimated ? ' · 估算' : '');
 
   const commit = async (value: number) => {
-    if (disabled || !duration) return;
+    if (disabled || !duration) {
+      setDraft(null);
+      return;
+    }
     nextSeek.current = Math.max(0, Math.min(duration - 1, Math.round(value)));
     if (seekInFlight.current) { setDraft(nextSeek.current); return; }
     seekInFlight.current = true;
@@ -106,10 +116,39 @@ function Progress({ playback, clock, disabled, readFailed, seek }: {
         e.preventDefault();
         void commit(e.key === 'Home' ? 0 : e.key === 'End' ? duration : Math.floor(positionShown) + (step ?? 0));
       }}
-      onPointerDown={e => { pointer.current = true; setDraft(Math.round(positionShown)); e.currentTarget.setPointerCapture(e.pointerId); }}
-      onPointerCancel={() => { pointer.current = false; setDraft(null); }}
-      onChange={e => { const value = Math.round(e.currentTarget.valueAsNumber); if (pointer.current) setDraft(value); else void commit(value); }}
-      onPointerUp={e => { if (pointer.current) { pointer.current = false; void commit(e.currentTarget.valueAsNumber); } }} />
+      onPointerDown={e => {
+        if (disabled || !duration) return;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          return;
+        }
+        pointerIdRef.current = e.pointerId;
+        setDraft(Math.round(positionShown));
+      }}
+      onPointerCancel={e => {
+        if (pointerIdRef.current === e.pointerId) {
+          pointerIdRef.current = null;
+          setDraft(null);
+        }
+      }}
+      onLostPointerCapture={e => {
+        if (pointerIdRef.current === e.pointerId) {
+          pointerIdRef.current = null;
+          setDraft(null);
+        }
+      }}
+      onChange={e => {
+        const value = Math.round(e.currentTarget.valueAsNumber);
+        if (pointerIdRef.current !== null) setDraft(value);
+        else void commit(value);
+      }}
+      onPointerUp={e => {
+        if (pointerIdRef.current === e.pointerId) {
+          pointerIdRef.current = null;
+          void commit(e.currentTarget.valueAsNumber);
+        }
+      }} />
     <div className="sl-times"><span>{label}</span><span>{timeLabel(duration)}</span></div>
     {playback?.seekTransport === 'cloud-slice' && <p>音箱显示剩余片段时长</p>}
   </div>;

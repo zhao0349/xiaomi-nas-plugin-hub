@@ -120,12 +120,22 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [deleteTaskError, setDeleteTaskError] = useState<string | null>(null);
   const statusRequestRef = useRef<AbortController | null>(null);
   const taskPollRef = useRef<AbortController | null>(null);
+  const dirBrowseControllerRef = useRef<AbortController | null>(null);
+  const dirBrowseSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const taskChangeRef = useRef(0);
   const beginMutation = () => {
     taskChangeRef.current++;
     taskPollRef.current?.abort();
     setMutationBusy(true);
   };
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dirBrowseControllerRef.current?.abort();
+    };
+  }, []);
   const [engineSnapshot, setEngineSnapshot] = useState<DownloadManagedEngineSnapshot | null>(null);
   const [engineImageInput, setEngineImageInput] = useState<string>(() =>
     isQb
@@ -136,6 +146,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [engineConfigExpanded, setEngineConfigExpanded] = useState<boolean>(false);
   const [natModalAction, setNatModalAction] = useState<'enable' | 'disable' | null>(null);
   const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
+  const [natModalError, setNatModalError] = useState<string | null>(null);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedOpIds, setDismissedOpIds] = useState<string[]>([]);
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
@@ -251,24 +262,43 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setEngineConfigExpanded(false);
     setNatModalAction(null);
     setNatAckChecked(false);
+    setNatModalError(null);
     setOperations([]);
     setDismissedOpIds([]);
     sessionOpIdsRef.current.clear();
     prevActiveOpsRef.current.clear();
     void fetchLiveStatus();
-    return () => statusRequestRef.current?.abort();
+    return () => {
+      statusRequestRef.current?.abort();
+      dirBrowseSeqRef.current += 1;
+      dirBrowseControllerRef.current?.abort();
+    };
   }, [fetchLiveStatus, isQb]);
 
+  const invalidateDirBrowse = () => {
+    dirBrowseSeqRef.current += 1;
+    dirBrowseControllerRef.current?.abort();
+    dirBrowseControllerRef.current = null;
+    if (mountedRef.current) {
+      setLoadingDirectories(false);
+    }
+  };
+
   const handleCloseNewTaskModal = () => {
-    if (folderModalOpen) {
+    if (folderModalOpen || mutationBusy) {
       return;
     }
+    setNewTaskError(null);
     setNewTaskModalOpen(false);
   };
 
   const handleCloseNatModal = () => {
+    if (mutationBusy) {
+      return;
+    }
     setNatModalAction(null);
     setNatAckChecked(false);
+    setNatModalError(null);
   };
 
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
@@ -621,15 +651,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   };
 
   const handleConfirmBridgeNatMutation = async () => {
-    if (!natModalAction || !natAckChecked) {
+    if (!natModalAction || !natAckChecked || mutationBusy) {
       return;
     }
+    setNatModalError(null);
     const targetEnabled = natModalAction === 'enable';
     const actionLabel = targetEnabled ? '开启宿主机 docker0 出网 NAT' : '撤销宿主机 docker0 出网 NAT';
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      handleCloseNatModal();
-      setNotice(formatBackendUnavailableMessage(actionLabel));
+      setNatModalError(formatBackendUnavailableMessage(actionLabel));
       return;
     }
     beginMutation();
@@ -638,11 +668,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         enabled: targetEnabled,
         confirmNatMutation: true,
       });
+      if (!mountedRef.current) return;
       if (!res.ok || !res.data) {
-        setNotice(res.error || `${actionLabel}失败`);
+        setNatModalError(res.error || `${actionLabel}失败`);
         return;
       }
-      handleCloseNatModal();
+      setNatModalAction(null);
+      setNatAckChecked(false);
+      setNatModalError(null);
       await fetchLiveStatus();
       setNotice(
         targetEnabled
@@ -650,7 +683,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           : '已撤销 docker0 POSTROUTING MASQUERADE 出网规则并清除开机重放标记',
       );
     } finally {
-      setMutationBusy(false);
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
   };
 
@@ -659,19 +694,38 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     if (!ctx) {
       return;
     }
+    dirBrowseControllerRef.current?.abort();
+    const controller = new AbortController();
+    dirBrowseControllerRef.current = controller;
+    const seq = ++dirBrowseSeqRef.current;
     setLoadingDirectories(true);
     setDirLoadError(null);
-    const qs = dirPath ? `?parent=${encodeURIComponent(dirPath)}` : '';
-    const res = await workbenchApiGet<LiveDownloadDirectoriesPayload>(ctx, `/api/directories${qs}`);
-    setLoadingDirectories(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setDirLoadError(res.error ?? '读取 NAS 目录失败');
-      return;
+    try {
+      const qs = dirPath ? `?parent=${encodeURIComponent(dirPath)}` : '';
+      const res = await workbenchApiGet<LiveDownloadDirectoriesPayload>(ctx, `/api/directories${qs}`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || seq !== dirBrowseSeqRef.current || !mountedRef.current) {
+        return;
+      }
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        if (res.errorCode !== 'ABORTED') {
+          setDirLoadError(res.error ?? '读取 NAS 目录失败');
+        }
+        return;
+      }
+      const fetched = Array.isArray(res.data.directories)
+        ? res.data.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+        : [];
+      setNasDirectories((prev) => Array.from(new Set([...prev, ...fetched])));
+    } finally {
+      if (dirBrowseControllerRef.current === controller) {
+        dirBrowseControllerRef.current = null;
+      }
+      if (seq === dirBrowseSeqRef.current && mountedRef.current) {
+        setLoadingDirectories(false);
+      }
     }
-    const fetched = Array.isArray(res.data.directories)
-      ? res.data.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-      : [];
-    setNasDirectories((prev) => Array.from(new Set([...prev, ...fetched])));
   };
 
   const handleCreateNasSubfolder = async (
@@ -906,6 +960,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   };
 
   const handleAddDownloadTask = async () => {
+    if (mutationBusy) {
+      return;
+    }
+    setNewTaskError(null);
     const trimmed = magnetOrUrl.trim();
     if (!trimmed) {
       setNewTaskError('请先输入下载链接。');
@@ -922,22 +980,29 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     beginMutation();
-    const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks', {
-      sourceUri: trimmed,
-      savePath,
-    });
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setNewTaskError(res.error ?? '添加下载任务失败。');
-      return;
+    try {
+      const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks', {
+        sourceUri: trimmed,
+        savePath,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNewTaskError(res.error ?? '添加下载任务失败。');
+        return;
+      }
+      setNewTaskError(null);
+      setNewTaskModalOpen(false);
+      setMagnetOrUrl('');
+      const created = res.data.task;
+      if (created) {
+        setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      }
+      setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
-    setNewTaskModalOpen(false);
-    setMagnetOrUrl('');
-    const created = res.data.task;
-    if (created) {
-      setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
-    }
-    setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
   };
 
   return (
@@ -990,7 +1055,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {liveLoaded && !poolReady ? (
           <div className="hg-modal-info-box" style={{ marginBottom: 12 }} data-testid="download-pool-warning">
-            数据池 `/nas/pool0/&lt;owner&gt;/data` 当前未就绪，创建目录或下载落盘可能受限。
+            数据池 /nas/pool0/&lt;owner&gt;/data 当前未就绪，创建目录或下载落盘可能受限。
           </div>
         ) : null}
 
@@ -1455,6 +1520,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         modalId={`download-new-task-modal-${providerId}`}
         title={`新建${isQb ? ' qBittorrent 磁力/种子' : ' Motrix 多协议'}下载任务`}
         coveredByNestedModal={folderModalOpen}
+        closeDisabled={mutationBusy}
         triggerElementId="download-open-new-task-btn"
         backdropTestId="download-new-task-modal"
         closeAriaLabel="关闭新建下载弹窗"
@@ -1462,7 +1528,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         onClose={handleCloseNewTaskModal}
         footer={({ onRequestClose }) => (
           <>
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
+            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
               取消
             </button>
             <button
@@ -1477,54 +1543,60 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </>
         )}
       >
-        <div>
-          <label className="hg-field-label" htmlFor="download-url-input">
-            {isQb
-              ? '下载链接（magnet:? 磁力链接或 HTTP / HTTPS 种子文件地址）'
-              : '下载链接（magnet:? 磁力链接或 HTTP / HTTPS 文件直链）'}
-          </label>
-          <input
-            id="download-url-input"
-            type="text"
-            className="hg-input hg-tabular-nums"
-            placeholder={
-              isQb
-                ? '例如 https://example.org/image.torrent，种子地址可无 .torrent 后缀'
-                : '输入 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
-            }
-            value={magnetOrUrl}
-            onChange={(e) => setMagnetOrUrl(e.target.value)}
-            data-testid="download-url-input"
-          />
-        </div>
-
-        <div>
-          <label className="hg-field-label" htmlFor="download-save-path-input">
-            NAS 落盘保存目录
-          </label>
-          <div className="hg-folder-new-row">
+        <div className="hg-workbench-stack" style={{ gap: 14 }}>
+          <div>
+            <label className="hg-field-label" htmlFor="download-url-input">
+              {isQb
+                ? '下载链接（magnet:? 磁力链接或 HTTP / HTTPS 种子文件地址）'
+                : '下载链接（magnet:? 磁力链接或 HTTP / HTTPS 文件直链）'}
+            </label>
             <input
-              id="download-save-path-input"
+              id="download-url-input"
               type="text"
-              readOnly
               className="hg-input hg-tabular-nums"
-              value={savePath}
-              data-testid="download-save-path-input"
+              placeholder={
+                isQb
+                  ? '例如 https://example.org/image.torrent，种子地址可无 .torrent 后缀'
+                  : '输入 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
+              }
+              value={magnetOrUrl}
+              onChange={(e) => {
+                setMagnetOrUrl(e.target.value);
+                setNewTaskError(null);
+              }}
+              data-testid="download-url-input"
             />
-            <button
-              id="download-choose-folder-btn"
-              type="button"
-              className="hg-btn"
-              onClick={() => setFolderModalOpen(true)}
-              data-testid="download-choose-folder-btn"
-            >
-              选择目录…
-            </button>
           </div>
+
+          <div>
+            <label className="hg-field-label" htmlFor="download-save-path-input">
+              NAS 落盘保存目录
+            </label>
+            <div className="hg-folder-new-row">
+              <input
+                id="download-save-path-input"
+                type="text"
+                readOnly
+                className="hg-input hg-tabular-nums"
+                value={savePath}
+                data-testid="download-save-path-input"
+              />
+              <button
+                id="download-choose-folder-btn"
+                type="button"
+                className="hg-btn"
+                disabled={mutationBusy}
+                onClick={() => setFolderModalOpen(true)}
+                data-testid="download-choose-folder-btn"
+              >
+                选择目录…
+              </button>
+            </div>
+          </div>
+          {newTaskError ? (
+            <div role="alert" className="hg-modal-danger-box">{newTaskError}</div>
+          ) : null}
         </div>
-        {newTaskError ? (
-          <div role="alert" className="hg-modal-info-box">{newTaskError}</div>
-        ) : null}
       </HyperGlassModal>
 
       {folderModalOpen ? (
@@ -1539,9 +1611,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           loadError={dirLoadError}
           onBrowseDirectory={handleBrowseNasDirectory}
           onCreateSubfolder={handleCreateNasSubfolder}
-          onCancel={() => setFolderModalOpen(false)}
+          onCancel={() => {
+            invalidateDirBrowse();
+            setFolderModalOpen(false);
+          }}
           onConfirm={(selected) => {
+            invalidateDirBrowse();
             setSavePath(selected);
+            setNewTaskError(null);
             setFolderModalOpen(false);
           }}
         />
@@ -1556,13 +1633,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             ? '系统网络变更授权 · 开启 docker0 出网 NAT'
             : '系统网络变更授权 · 撤销 docker0 出网 NAT'
         }
+        closeDisabled={mutationBusy}
         triggerElementId="download-nat-open-modal-btn"
         backdropTestId="download-nat-uac-modal"
         closeAriaLabel="关闭网络变更授权弹窗"
         onClose={handleCloseNatModal}
         footer={({ onRequestClose }) => (
           <>
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
+            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
               取消
             </button>
             <button
@@ -1574,7 +1652,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               onClick={() => void handleConfirmBridgeNatMutation()}
               data-testid="download-nat-uac-confirm-btn"
             >
-              {natModalAction === 'enable' ? '确认授权并开启 NAT' : '确认撤销 NAT 规则'}
+              {mutationBusy ? '处理中…' : (natModalAction === 'enable' ? '确认授权并开启 NAT' : '确认撤销 NAT 规则')}
             </button>
           </>
         )}
@@ -1588,11 +1666,20 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           <HyperGlassCheckbox
             id="download-nat-uac-ack"
             checked={natAckChecked}
-            onChange={setNatAckChecked}
+            disabled={mutationBusy}
+            onChange={(checked) => {
+              setNatAckChecked(checked);
+              setNatModalError(null);
+            }}
             testId="download-nat-uac-checkbox"
             label="我已确认上述单条 POSTROUTING MASQUERADE 变更范围，并主动授权执行本次操作"
           />
         </div>
+        {natModalError ? (
+          <div role="alert" className="hg-modal-danger-box" style={{ marginTop: 12 }}>
+            {natModalError}
+          </div>
+        ) : null}
       </HyperGlassModal>
 
       <HyperGlassModal
@@ -1642,13 +1729,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             label={deleteModalModel?.checkboxLabel ?? '同时删除未完成的临时文件'}
           />
           {deleteModalModel?.checkboxHint ? (
-            <div className="hg-text-muted hg-text-xs" style={{ marginTop: 6, paddingLeft: 24 }}>
+            <div className="hg-field-hint" style={{ paddingLeft: 28 }}>
               {deleteModalModel.checkboxHint}
             </div>
           ) : null}
         </div>
         {deleteTaskError ? (
-          <div role="alert" className="hg-modal-info-box" style={{ marginTop: 12 }}>
+          <div role="alert" className="hg-modal-danger-box" style={{ marginTop: 12 }}>
             {deleteTaskError}
           </div>
         ) : null}

@@ -409,7 +409,20 @@ export function AdaptivePicker<T extends string = string>({
   onCloseRef.current = onClose;
   const wasOpenRef = useRef(false);
   useEffect(() => {
-    if (desktopOpen && desktopPosition?.open === false) setDesktopOpen(false);
+    if (desktopOpen && desktopPosition?.open === false) {
+      const popoverEl = popoverRef.current;
+      const rootNode = (popoverEl?.getRootNode?.() ??
+        containerRef.current?.getRootNode?.() ??
+        (typeof document !== 'undefined' ? document : null)) as Document | ShadowRoot | null;
+      const activeEl =
+        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
+          (typeof document !== 'undefined' ? document.activeElement : null)) as Element | null;
+      const focusInsidePopover = Boolean(popoverEl && activeEl && popoverEl.contains(activeEl));
+      setDesktopOpen(false);
+      if (focusInsidePopover) {
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+    }
   }, [desktopOpen, desktopPosition?.open]);
   useEffect(() => {
     if (wasOpenRef.current && !isOpen) {

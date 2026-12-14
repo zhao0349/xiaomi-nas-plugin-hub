@@ -4,6 +4,7 @@ import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
 } from '../components/FolderBrowserModal';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -120,6 +121,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskNasPath, setNewTaskNasPath] = useState<string>('');
   const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('');
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
+  const [newTaskError, setNewTaskError] = useState<string | null>(null);
+  const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [sessionEpoch, setSessionEpoch] = useState<number>(1);
@@ -133,7 +136,49 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
 
+  const mountedRef = useRef<boolean>(true);
   const pollInFlightRef = useRef<boolean>(false);
+  const statusControllerRef = useRef<AbortController | null>(null);
+  const statusSeqRef = useRef<number>(0);
+  const qrPollControllerRef = useRef<AbortController | null>(null);
+  const qrPollSeqRef = useRef<number>(0);
+  const dirBrowseControllerRef = useRef<AbortController | null>(null);
+  const dirBrowseSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusControllerRef.current?.abort();
+      qrPollControllerRef.current?.abort();
+      dirBrowseControllerRef.current?.abort();
+    };
+  }, []);
+
+  const invalidatePendingStatus = useCallback(() => {
+    statusSeqRef.current += 1;
+    statusControllerRef.current?.abort();
+    statusControllerRef.current = null;
+    if (mountedRef.current) {
+      setLoadingStatus(false);
+    }
+  }, []);
+
+  const invalidatePendingQrPoll = useCallback(() => {
+    qrPollSeqRef.current += 1;
+    qrPollControllerRef.current?.abort();
+    qrPollControllerRef.current = null;
+    pollInFlightRef.current = false;
+  }, []);
+
+  const invalidatePendingDirBrowse = useCallback(() => {
+    dirBrowseSeqRef.current += 1;
+    dirBrowseControllerRef.current?.abort();
+    dirBrowseControllerRef.current = null;
+    if (mountedRef.current) {
+      setLoadingDirectories(false);
+    }
+  }, []);
 
   const applyServerStatus = useCallback(
     (payload: LiveCloudSyncStatusPayload, opts?: { preserveAppIdInput?: boolean }) => {
@@ -203,28 +248,43 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (!ctx) {
       return false;
     }
+    statusControllerRef.current?.abort();
+    const controller = new AbortController();
+    statusControllerRef.current = controller;
+    const reqSeq = ++statusSeqRef.current;
     setLoadingStatus(true);
-    const [statusRes, dirRes] = await Promise.all([
-      workbenchApiGet<LiveCloudSyncStatusPayload>(ctx, '/api/status'),
-      workbenchApiGet<LiveCloudDirectoriesPayload>(ctx, '/api/directories'),
-    ]);
-    setLoadingStatus(false);
+    try {
+      const [statusRes, dirRes] = await Promise.all([
+        workbenchApiGet<LiveCloudSyncStatusPayload>(ctx, '/api/status', { signal: controller.signal }),
+        workbenchApiGet<LiveCloudDirectoriesPayload>(ctx, '/api/directories', { signal: controller.signal }),
+      ]);
+      if (controller.signal.aborted || reqSeq !== statusSeqRef.current || !mountedRef.current) {
+        return false;
+      }
 
-    if (dirRes.ok && dirRes.data && dirRes.data.ok === true && Array.isArray(dirRes.data.directories)) {
-      const dirs = dirRes.data.directories.filter(
-        (d): d is string => typeof d === 'string' && d.trim().length > 0,
-      );
-      setNasDirectories(dirs);
-      setNewTaskNasPath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+      if (dirRes.ok && dirRes.data && dirRes.data.ok === true && Array.isArray(dirRes.data.directories)) {
+        const dirs = dirRes.data.directories.filter(
+          (d): d is string => typeof d === 'string' && d.trim().length > 0,
+        );
+        setNasDirectories(dirs);
+        setNewTaskNasPath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+      }
+
+      if (!statusRes.ok || !statusRes.data || statusRes.data.ok !== true) {
+        setNotice(statusRes.error ?? `读取${providerMeta.providerName}状态失败。`);
+        return false;
+      }
+
+      applyServerStatus(statusRes.data, { preserveAppIdInput: true });
+      return true;
+    } finally {
+      if (statusControllerRef.current === controller) {
+        statusControllerRef.current = null;
+      }
+      if (reqSeq === statusSeqRef.current && mountedRef.current) {
+        setLoadingStatus(false);
+      }
     }
-
-    if (!statusRes.ok || !statusRes.data || statusRes.data.ok !== true) {
-      setNotice(statusRes.error ?? `读取${providerMeta.providerName}状态失败。`);
-      return false;
-    }
-
-    applyServerStatus(statusRes.data, { preserveAppIdInput: true });
-    return true;
   }, [applyServerStatus, providerId, providerMeta.providerName]);
 
   useEffect(() => {
@@ -236,6 +296,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNewTaskNasPath('');
     setNewTaskCloudPath('');
     setNewTaskSchedule('6h');
+    setNewTaskError(null);
+    setLogoutActionError(null);
     setNewTaskModalOpen(false);
     setFolderPickerOpen(false);
     setNotice(null);
@@ -247,7 +309,19 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setNasDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
     void fetchLiveStatus();
-  }, [providerId, providerMeta.providerName, fetchLiveStatus]);
+    return () => {
+      invalidatePendingStatus();
+      invalidatePendingQrPoll();
+      invalidatePendingDirBrowse();
+    };
+  }, [
+    providerId,
+    providerMeta.providerName,
+    fetchLiveStatus,
+    invalidatePendingStatus,
+    invalidatePendingQrPoll,
+    invalidatePendingDirBrowse,
+  ]);
 
   const activeTasks = getActiveAccountTasks(state);
   const logoutModalPresentation = getCloudLogoutModalPresentation(state);
@@ -268,17 +342,35 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       if (!ctx) {
         return;
       }
+      qrPollControllerRef.current?.abort();
+      const controller = new AbortController();
+      qrPollControllerRef.current = controller;
+      const seq = ++qrPollSeqRef.current;
       pollInFlightRef.current = true;
-      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/qr/poll', {});
-      pollInFlightRef.current = false;
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        return;
-      }
-      applyServerStatus(res.data);
-      if (res.data.pollStatus === 'authorized' && res.data.activeAccount) {
-        setNotice(`已完成扫码授权：${res.data.activeAccount.accountName}`);
-      } else if (res.data.pollStatus === 'expired') {
-        setNotice(`${providerMeta.providerName}授权二维码已过期，请点击重新获取。`);
+      try {
+        const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(
+          ctx,
+          '/api/auth/qr/poll',
+          {},
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || seq !== qrPollSeqRef.current || !mountedRef.current) {
+          return;
+        }
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          return;
+        }
+        applyServerStatus(res.data);
+        if (res.data.pollStatus === 'authorized' && res.data.activeAccount) {
+          setNotice(`已完成扫码授权：${res.data.activeAccount.accountName}`);
+        } else if (res.data.pollStatus === 'expired') {
+          setNotice(`${providerMeta.providerName}授权二维码已过期，请点击重新获取。`);
+        }
+      } finally {
+        if (qrPollControllerRef.current === controller) {
+          qrPollControllerRef.current = null;
+          pollInFlightRef.current = false;
+        }
       }
     },
     [applyServerStatus, providerId, providerMeta.providerName],
@@ -297,32 +389,45 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     }, 3000);
     return () => {
       window.clearInterval(timer);
+      invalidatePendingQrPoll();
     };
   }, [
     handlePollQrSession,
+    invalidatePendingQrPoll,
     state.phase,
     state.qrCodeToken,
     state.qrExpired,
   ]);
 
   const handleStartLiveQrSession = async (ctx: WorkbenchRuntimeContext) => {
+    invalidatePendingStatus();
+    invalidatePendingQrPoll();
     setMutationBusy(true);
-    const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/qr/start', {});
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setNotice(res.error ?? `刷新${providerMeta.providerName}扫码授权码失败。`);
-      return;
+    try {
+      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/qr/start', {});
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNotice(res.error ?? `刷新${providerMeta.providerName}扫码授权码失败。`);
+        return;
+      }
+      applyServerStatus(res.data);
+      setNotice(`已刷新${providerMeta.providerName}授权二维码，请使用手机客户端扫码登录。`);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
-    applyServerStatus(res.data);
-    setNotice(`已刷新${providerMeta.providerName}授权二维码，请使用手机客户端扫码登录。`);
   };
 
   const handleOpenChangeAppId = () => {
+    invalidatePendingQrPoll();
     setHadPreviousConnection(state.phase === 'connected' || Boolean(state.activeAccount));
     setState((prev) => openChangeAppIdFlow(prev));
   };
 
   const handleVerifyAndContinue = async () => {
+    invalidatePendingStatus();
+    invalidatePendingQrPoll();
     const raw = state.appIdInput.trim();
     setState((prev) => startVerifyAppId(prev, raw));
 
@@ -337,23 +442,29 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     setMutationBusy(true);
-    const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/appid/verify', {
-      appId: raw,
-    });
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      const isInvalid =
-        res.status === 400 ||
-        res.errorCode === 'INVALID_APP_ID' ||
-        res.errorCode === 'invalid_app_id';
-      setState((prev) =>
-        resolveVerifyAppIdFailure(prev, isInvalid ? 'invalid_app_id' : 'network_error'),
-      );
-      setNotice(res.error ?? `${providerMeta.providerName} App ID 校验失败。`);
-      return;
+    try {
+      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/appid/verify', {
+        appId: raw,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        const isInvalid =
+          res.status === 400 ||
+          res.errorCode === 'INVALID_APP_ID' ||
+          res.errorCode === 'invalid_app_id';
+        setState((prev) =>
+          resolveVerifyAppIdFailure(prev, isInvalid ? 'invalid_app_id' : 'network_error'),
+        );
+        setNotice(res.error ?? `${providerMeta.providerName} App ID 校验失败。`);
+        return;
+      }
+      applyServerStatus(res.data);
+      setNotice(`App ID「${raw}」已通过服务端校验并保存，请扫描下方二维码登录。`);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
-    applyServerStatus(res.data);
-    setNotice(`App ID「${raw}」已通过服务端校验并保存，请扫描下方二维码登录。`);
   };
 
   const handleExceptionPrimaryAction = async (
@@ -378,69 +489,89 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       setNotice(formatBackendUnavailableMessage(`${providerMeta.providerName}连接重连`));
       return;
     }
+    invalidatePendingStatus();
     setMutationBusy(true);
-    const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(
-      ctx,
-      '/api/auth/health-check',
-      {},
-    );
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setNotice(res.error ?? `重试连接${providerMeta.providerName}失败。`);
-      return;
+    try {
+      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(
+        ctx,
+        '/api/auth/health-check',
+        {},
+      );
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNotice(res.error ?? `重试连接${providerMeta.providerName}失败。`);
+        return;
+      }
+      applyServerStatus(res.data);
+      setNotice(`已重新检查${providerMeta.providerName}连接状态。`);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
-    applyServerStatus(res.data);
-    setNotice(`已重新检查${providerMeta.providerName}连接状态。`);
   };
 
   const runLiveLogout = async (
     actionType: 'logout' | 'continue_cleanup',
     wipeLocalData: boolean,
   ) => {
+    if (state.logoutBusy) {
+      return;
+    }
+    invalidatePendingStatus();
+    setLogoutActionError(null);
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx || !state.activeAccount) {
+      const errMsg = '当前缺少云盘后端会话上下文，无法确认退出状态。';
       setState((prev) => ({
         ...prev,
         logoutBusy: false,
         logoutFailure: 'timeout_unknown',
       }));
-      setNotice('当前缺少云盘后端会话上下文，无法确认退出状态。');
+      setLogoutActionError(errMsg);
       return;
     }
     setState((prev) => ({ ...prev, logoutBusy: true, logoutFailure: null }));
-    const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/logout', {
-      wipeLocalData,
-      actionType,
-      expectedAccountId: state.activeAccount.accountId,
-      expectedSessionEpoch: sessionEpoch,
-    });
-    if (res.data && typeof res.data.sessionEpoch === 'number' && res.data.sessionEpoch >= 1) {
-      setSessionEpoch(res.data.sessionEpoch);
-    }
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      const rawFail = res.data?.logoutFailure;
-      const mappedFailure: CloudSyncLogoutFailureType =
-        rawFail === 'cleanup_incomplete' || rawFail === 'pause_failed'
-          ? rawFail
-          : 'timeout_unknown';
-      setState((prev) => ({
-        ...prev,
-        logoutBusy: false,
-        logoutFailure: mappedFailure,
-      }));
-      if (res.data?.error) {
-        setNotice(res.data.error);
-      } else if (res.error) {
-        setNotice(res.error);
+    try {
+      const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/logout', {
+        wipeLocalData,
+        actionType,
+        expectedAccountId: state.activeAccount.accountId,
+        expectedSessionEpoch: sessionEpoch,
+      });
+      if (!mountedRef.current) return;
+      if (res.data && typeof res.data.sessionEpoch === 'number' && res.data.sessionEpoch >= 1) {
+        setSessionEpoch(res.data.sessionEpoch);
       }
-      return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        const rawFail = res.data?.logoutFailure;
+        const mappedFailure: CloudSyncLogoutFailureType =
+          rawFail === 'cleanup_incomplete' || rawFail === 'pause_failed'
+            ? rawFail
+            : 'timeout_unknown';
+        setState((prev) => ({
+          ...prev,
+          logoutBusy: false,
+          logoutFailure: mappedFailure,
+        }));
+        const errMsg = res.data?.error ?? res.error;
+        if (errMsg) {
+          setLogoutActionError(errMsg);
+        }
+        return;
+      }
+      setLogoutActionError(null);
+      applyServerStatus(res.data);
+      setNotice(
+        wipeLocalData
+          ? `已清理本地同步任务、断点与缓存，并安全退出${providerMeta.providerName}账号。`
+          : `已暂停同步任务并保留断点进度，已退出${providerMeta.providerName}账号。`,
+      );
+    } finally {
+      if (mountedRef.current) {
+        setState((prev) => (prev.logoutBusy ? { ...prev, logoutBusy: false } : prev));
+      }
     }
-    applyServerStatus(res.data);
-    setNotice(
-      wipeLocalData
-        ? `已清理本地同步任务、断点与缓存，并安全退出${providerMeta.providerName}账号。`
-        : `已暂停同步任务并保留断点进度，已退出${providerMeta.providerName}账号。`,
-    );
   };
 
   const handleConfirmLogout = async () => {
@@ -448,26 +579,42 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   };
 
   const handleLogoutRecoveryAction = async (actionType: CloudLogoutRecoveryActionType) => {
+    if (state.logoutBusy) {
+      return;
+    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice('缺少云盘后端会话上下文，请刷新页面后重试。');
+      setLogoutActionError('缺少云盘后端会话上下文，请刷新页面后重试。');
       return;
     }
     if (actionType === 'refresh_status') {
-      const res = await workbenchApiGet<LiveCloudSyncStatusPayload>(ctx, '/api/auth/reconcile');
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? '对账查询失败，请稍后重试。');
-        return;
-      }
-      const recStatus = res.data.reconciliationStatus ?? 'unavailable';
-      setState((prev) => {
-        const result = executeCloudLogoutRecoveryAction(prev, 'refresh_status', {
+      invalidatePendingStatus();
+      setLogoutActionError(null);
+      setState((prev) => ({ ...prev, logoutBusy: true }));
+      try {
+        const res = await workbenchApiGet<LiveCloudSyncStatusPayload>(ctx, '/api/auth/reconcile');
+        if (!mountedRef.current) return;
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          setLogoutActionError(res.error ?? '对账查询失败，请稍后重试。');
+          return;
+        }
+        const recStatus = res.data.reconciliationStatus ?? 'unavailable';
+        const previewOutcome = executeCloudLogoutRecoveryAction(state, 'refresh_status', {
           reconciliationStatus: recStatus,
         });
-        setNotice(result.notice);
-        return result.state;
-      });
-      await fetchLiveStatus();
+        setState((prev) => {
+          const next = executeCloudLogoutRecoveryAction(prev, 'refresh_status', {
+            reconciliationStatus: recStatus,
+          }).state;
+          return next.logoutModalOpen ? { ...next, logoutBusy: true } : next;
+        });
+        setNotice(previewOutcome.notice);
+        await fetchLiveStatus();
+      } finally {
+        if (mountedRef.current) {
+          setState((prev) => (prev.logoutBusy ? { ...prev, logoutBusy: false } : prev));
+        }
+      }
       return;
     }
     if (actionType === 'continue_cleanup') {
@@ -477,44 +624,68 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     await runLiveLogout('logout', state.logoutWipeLocalData);
   };
 
+  const handleCloseNewTaskModal = () => {
+    if (mutationBusy || folderPickerOpen) {
+      return;
+    }
+    setNewTaskError(null);
+    setNewTaskModalOpen(false);
+  };
+
   const handleCreateSyncTask = async () => {
-    if (!state.activeAccount || !newTaskName.trim()) {
+    if (mutationBusy) {
+      return;
+    }
+    setNewTaskError(null);
+    if (!state.activeAccount) {
+      setNewTaskError('请先连接云盘账号后再创建同步任务。');
+      return;
+    }
+    if (!newTaskName.trim()) {
+      setNewTaskError('请填写同步任务名称。');
       return;
     }
     if (!newTaskNasPath.trim() || !newTaskCloudPath.trim()) {
-      setNotice('请完整填写 NAS 目录与网盘远端目录。');
+      setNewTaskError('请完整填写 NAS 目录与网盘远端目录。');
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatBackendUnavailableMessage(`创建${providerMeta.providerName}同步任务`));
+      setNewTaskError(formatBackendUnavailableMessage(`创建${providerMeta.providerName}同步任务`));
       return;
     }
     setMutationBusy(true);
-    const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks', {
-      name: newTaskName.trim(),
-      direction: newTaskDirection,
-      nasPath: newTaskNasPath.trim(),
-      cloudPath: newTaskCloudPath.trim(),
-      schedule: newTaskSchedule,
-      expectedAccountId: state.activeAccount.accountId,
-      expectedSessionEpoch: sessionEpoch,
-    });
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setNotice(res.error ?? `创建${providerMeta.providerName}同步任务失败。`);
-      return;
+    try {
+      const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks', {
+        name: newTaskName.trim(),
+        direction: newTaskDirection,
+        nasPath: newTaskNasPath.trim(),
+        cloudPath: newTaskCloudPath.trim(),
+        schedule: newTaskSchedule,
+        expectedAccountId: state.activeAccount.accountId,
+        expectedSessionEpoch: sessionEpoch,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNewTaskError(res.error ?? `创建${providerMeta.providerName}同步任务失败。`);
+        return;
+      }
+      setNewTaskError(null);
+      setNewTaskModalOpen(false);
+      await fetchLiveStatus();
+      setNotice(`已创建同步任务「${newTaskName.trim()}」`);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
-    setNewTaskModalOpen(false);
-    await fetchLiveStatus();
-    setNotice(`已创建同步任务「${newTaskName.trim()}」`);
   };
 
   const handleTaskAction = async (
     taskId: string,
     action: 'pause' | 'resume' | 'run_now' | 'delete',
   ) => {
-    if (!state.activeAccount) {
+    if (!state.activeAccount || mutationBusy) {
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
@@ -522,25 +693,31 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     setMutationBusy(true);
-    const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks/action', {
-      taskId,
-      action,
-      expectedAccountId: state.activeAccount.accountId,
-      expectedSessionEpoch: sessionEpoch,
-    });
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setNotice(res.error ?? '更新同步任务失败。');
-      return;
+    try {
+      const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks/action', {
+        taskId,
+        action,
+        expectedAccountId: state.activeAccount.accountId,
+        expectedSessionEpoch: sessionEpoch,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNotice(res.error ?? '更新同步任务失败。');
+        return;
+      }
+      await fetchLiveStatus();
+      const labelMap: Record<typeof action, string> = {
+        pause: '已暂停同步任务',
+        resume: '已恢复同步任务',
+        run_now: '已触发立即同步',
+        delete: '已删除同步任务',
+      };
+      setNotice(labelMap[action]);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
-    await fetchLiveStatus();
-    const labelMap: Record<typeof action, string> = {
-      pause: '已暂停同步任务',
-      resume: '已恢复同步任务',
-      run_now: '已触发立即同步',
-      delete: '已删除同步任务',
-    };
-    setNotice(labelMap[action]);
   };
 
   const handleBrowseNasDirectory = async (dirPath: string) => {
@@ -548,19 +725,38 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (!ctx) {
       return;
     }
+    dirBrowseControllerRef.current?.abort();
+    const controller = new AbortController();
+    dirBrowseControllerRef.current = controller;
+    const seq = ++dirBrowseSeqRef.current;
     setLoadingDirectories(true);
     setDirLoadError(null);
-    const qs = dirPath ? `?parent=${encodeURIComponent(dirPath)}` : '';
-    const res = await workbenchApiGet<LiveCloudDirectoriesPayload>(ctx, `/api/directories${qs}`);
-    setLoadingDirectories(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setDirLoadError(res.error ?? '读取 NAS 目录失败');
-      return;
+    try {
+      const qs = dirPath ? `?parent=${encodeURIComponent(dirPath)}` : '';
+      const res = await workbenchApiGet<LiveCloudDirectoriesPayload>(ctx, `/api/directories${qs}`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || seq !== dirBrowseSeqRef.current || !mountedRef.current) {
+        return;
+      }
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        if (res.errorCode !== 'ABORTED') {
+          setDirLoadError(res.error ?? '读取 NAS 目录失败');
+        }
+        return;
+      }
+      const fetched = Array.isArray(res.data.directories)
+        ? res.data.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+        : [];
+      setNasDirectories((prev) => Array.from(new Set([...prev, ...fetched])));
+    } finally {
+      if (dirBrowseControllerRef.current === controller) {
+        dirBrowseControllerRef.current = null;
+      }
+      if (seq === dirBrowseSeqRef.current && mountedRef.current) {
+        setLoadingDirectories(false);
+      }
     }
-    const fetched = Array.isArray(res.data.directories)
-      ? res.data.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-      : [];
-    setNasDirectories((prev) => Array.from(new Set([...prev, ...fetched])));
   };
 
   const handleCreateNasSubfolder = async (
@@ -739,7 +935,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <h3 className="hg-dm-panel-title" data-testid="cloudsync-connect-heading">
                     {providerMeta.connectHeading}
                   </h3>
-                  <div className="hg-status-chip hg-tabular-nums" style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                  <div
+                    className="hg-status-chip hg-tabular-nums"
+                    style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)', overflowWrap: 'anywhere', maxWidth: '100%' }}
+                  >
                     当前 App ID：{state.savedAppId}
                   </div>
                 </div>
@@ -767,6 +966,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 alignItems: 'center',
                 gap: 12,
                 padding: '12px 0',
+                minWidth: 0,
+                maxWidth: '100%',
               }}
             >
               {/* Pure-white #FFFFFF quiet-zone QR box */}
@@ -832,7 +1033,15 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               </p>
 
               <p
-                style={{ fontSize: 12, color: 'var(--text-muted)', textAlign: 'center', margin: 0 }}
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-muted)',
+                  textAlign: 'center',
+                  margin: 0,
+                  maxWidth: '100%',
+                  overflowWrap: 'anywhere',
+                  wordBreak: 'break-all',
+                }}
                 data-testid="cloudsync-qr-caption"
               >
                 {qrUrl.startsWith('data:image/') ? '等待扫码授权'
@@ -885,7 +1094,13 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
                   <div
                     className="hg-status-chip hg-tabular-nums"
-                    style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)' }}
+                    style={{
+                      marginTop: 4,
+                      fontSize: 12.5,
+                      color: 'var(--text-secondary)',
+                      overflowWrap: 'anywhere',
+                      maxWidth: '100%',
+                    }}
                     data-testid="cloudsync-active-account-name"
                   >
                     当前账号：{state.activeAccount.accountName} · 容量 {state.activeAccount.quotaUsedText} /{' '}
@@ -922,7 +1137,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   id="cloudsync-open-logout-modal-btn"
                   type="button"
                   className="hg-btn hg-btn-sm"
-                  onClick={() => setState((prev) => openCloudLogoutModal(prev))}
+                  onClick={() => {
+                    setLogoutActionError(null);
+                    setState((prev) => openCloudLogoutModal(prev));
+                  }}
                   data-testid="cloudsync-open-logout-modal-btn"
                 >
                   退出账号
@@ -946,7 +1164,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 style={{ marginTop: 10, marginBottom: 10 }}
                 data-testid="cloudsync-pool-warning"
               >
-                数据池 `/nas/pool0/&lt;owner&gt;/data` 当前未就绪，本地目录选择和任务执行将受限。
+                数据池 /nas/pool0/&lt;owner&gt;/data 当前未就绪，本地目录选择和任务执行将受限。
               </div>
             ) : null}
 
@@ -964,7 +1182,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 id="cloudsync-open-new-task-btn"
                 type="button"
                 className="hg-btn hg-btn-primary hg-btn-sm"
-                onClick={() => setNewTaskModalOpen(true)}
+                onClick={() => {
+                  setNewTaskError(null);
+                  setNewTaskModalOpen(true);
+                }}
                 data-testid="cloudsync-open-new-task-btn"
               >
                 <HyperGlassIcon name="plus" size={14} />
@@ -1097,7 +1318,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                             ? 'hg-pill-ok'
                             : progress.tone === 'warning'
                               ? 'hg-pill-warn'
-                              : 'hg-pill-system'
+                              : progress.tone === 'danger'
+                                ? 'hg-pill-danger'
+                                : 'hg-pill-system'
                         }`}
                         data-testid={`cloudsync-task-status-${task.id}`}
                       >
@@ -1150,7 +1373,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                             ? 'hg-progress-tone-ok'
                             : progress.tone === 'warning'
                               ? 'hg-progress-tone-warn'
-                              : 'hg-progress-tone-primary'
+                              : progress.tone === 'danger'
+                                ? 'hg-progress-tone-danger'
+                                : 'hg-progress-tone-primary'
                         }`}
                         style={{ width: `${progress.widthPercent}%` }}
                       />
@@ -1175,7 +1400,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         closeTestId="cloudsync-logout-close-btn"
         triggerElementId="cloudsync-open-logout-modal-btn"
         backdropTestId="cloudsync-logout-modal"
-        onClose={() => setState((prev) => closeCloudLogoutModal(prev))}
+        onClose={() => {
+          setLogoutActionError(null);
+          setState((prev) => closeCloudLogoutModal(prev));
+        }}
         footer={
           <button
             type="button"
@@ -1192,83 +1420,82 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           </button>
         }
       >
-              {/* Custom Super-Ellipse Checkbox Row */}
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={state.logoutWipeLocalData}
-                disabled={state.logoutBusy}
-                className="hg-checkbox-row"
-                onClick={() =>
-                  setState((prev) => setCloudLogoutWipeOption(prev, !prev.logoutWipeLocalData))
-                }
-                data-testid="cloudsync-logout-wipe-checkbox"
-              >
-                <span
-                  className={`hg-checkbox-box ${state.logoutWipeLocalData ? 'is-checked' : ''}`}
+              <div className="hg-workbench-stack" style={{ gap: 12 }}>
+                <HyperGlassCheckbox
+                  id={`cloudsync-logout-wipe-${providerId}`}
+                  checked={state.logoutWipeLocalData}
+                  disabled={state.logoutBusy}
+                  onChange={(checked) =>
+                    setState((prev) => setCloudLogoutWipeOption(prev, checked))
+                  }
+                  label={logoutModalPresentation.checkboxLabel}
+                  testId="cloudsync-logout-wipe-checkbox"
+                />
+
+                {/* In-Place Mutually Exclusive Body Copy & Completed Paths */}
+                <div
+                  className={
+                    state.logoutWipeLocalData ? 'hg-modal-danger-box' : 'hg-modal-info-box'
+                  }
+                  data-testid="cloudsync-logout-body-box"
                 >
-                  {state.logoutWipeLocalData ? (
-                    <HyperGlassIcon name="check-circle" size={13} />
+                  <p style={{ margin: 0 }} data-testid="cloudsync-logout-body-copy">
+                    {logoutModalPresentation.bodyCopy}
+                  </p>
+
+                  {logoutModalPresentation.showCompletedPaths ? (
+                    <div style={{ marginTop: 10 }} data-testid="cloudsync-logout-completed-paths">
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          marginBottom: 4,
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        {logoutModalPresentation.completedPathsHeader}
+                      </div>
+                      <div className="hg-completed-path-list hg-tabular-nums">
+                        {logoutModalPresentation.formattedCompletedPaths.map((line) => (
+                          <div key={line}>• {line}</div>
+                        ))}
+                      </div>
+                    </div>
                   ) : null}
-                </span>
-                <span className="hg-checkbox-label">
-                  {logoutModalPresentation.checkboxLabel}
-                </span>
-              </button>
+                </div>
 
-              {/* In-Place Mutually Exclusive Body Copy & Completed Paths */}
-              <div
-                className={
-                  state.logoutWipeLocalData ? 'hg-modal-danger-box' : 'hg-modal-info-box'
-                }
-                data-testid="cloudsync-logout-body-box"
-              >
-                <p style={{ margin: 0 }} data-testid="cloudsync-logout-body-copy">
-                  {logoutModalPresentation.bodyCopy}
-                </p>
+                {logoutActionError ? (
+                  <div
+                    className="hg-modal-danger-box"
+                    role="alert"
+                    data-testid="cloudsync-logout-error-box"
+                  >
+                    {logoutActionError}
+                  </div>
+                ) : null}
 
-                {logoutModalPresentation.showCompletedPaths ? (
-                  <div style={{ marginTop: 10 }} data-testid="cloudsync-logout-completed-paths">
-                    <div
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 600,
-                        marginBottom: 4,
-                        color: 'var(--text-primary)',
-                      }}
+                {/* Failure Recovery Banner if a logout error occurred (PR #29 Review Item 2) */}
+                {logoutModalPresentation.recovery ? (
+                  <div
+                    className="hg-modal-danger-box"
+                    role="alert"
+                    data-testid="cloudsync-logout-recovery-box"
+                  >
+                    <div style={{ marginBottom: 8 }}>{logoutModalPresentation.recovery.message}</div>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm hg-btn-primary"
+                      disabled={state.logoutBusy}
+                      onClick={() =>
+                        void handleLogoutRecoveryAction(logoutModalPresentation.recovery!.actionType)
+                      }
+                      data-testid="cloudsync-logout-recovery-action-btn"
                     >
-                      {logoutModalPresentation.completedPathsHeader}
-                    </div>
-                    <div className="hg-completed-path-list hg-tabular-nums">
-                      {logoutModalPresentation.formattedCompletedPaths.map((line) => (
-                        <div key={line}>• {line}</div>
-                      ))}
-                    </div>
+                      {logoutModalPresentation.recovery.actionLabel}
+                    </button>
                   </div>
                 ) : null}
               </div>
-
-              {/* Failure Recovery Banner if a logout error occurred (PR #29 Review Item 2) */}
-              {logoutModalPresentation.recovery ? (
-                <div
-                  className="hg-modal-danger-box"
-                  role="alert"
-                  data-testid="cloudsync-logout-recovery-box"
-                >
-                  <div style={{ marginBottom: 8 }}>{logoutModalPresentation.recovery.message}</div>
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-sm hg-btn-primary"
-                    disabled={state.logoutBusy}
-                    onClick={() =>
-                      void handleLogoutRecoveryAction(logoutModalPresentation.recovery!.actionType)
-                    }
-                    data-testid="cloudsync-logout-recovery-action-btn"
-                  >
-                    {logoutModalPresentation.recovery.actionLabel}
-                  </button>
-                </div>
-              ) : null}
       </HyperGlassModal>
 
       {/* New Cloud Sync Task Modal */}
@@ -1277,14 +1504,15 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         modalId={`cloudsync-new-task-modal-${providerId}`}
         title={`新建${providerMeta.providerName}同步任务`}
         coveredByNestedModal={folderPickerOpen}
+        closeDisabled={mutationBusy}
         triggerElementId="cloudsync-open-new-task-btn"
         backdropTestId="cloudsync-new-task-modal"
         closeAriaLabel="关闭新建同步任务弹窗"
         closeButtonAutoFocus
-        onClose={() => setNewTaskModalOpen(false)}
+        onClose={handleCloseNewTaskModal}
         footer={({ onRequestClose }) => (
           <>
-            <button type="button" className="hg-btn" onClick={onRequestClose}>
+            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
               取消
             </button>
             <button
@@ -1299,6 +1527,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           </>
         )}
       >
+        <div className="hg-workbench-stack" style={{ gap: 14 }}>
               <div>
                 <label className="hg-field-label" htmlFor="cloudsync-new-task-name">
                   任务名称
@@ -1307,8 +1536,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   id="cloudsync-new-task-name"
                   type="text"
                   className="hg-input"
+                  disabled={mutationBusy}
                   value={newTaskName}
-                  onChange={(e) => setNewTaskName(e.target.value)}
+                  onChange={(e) => {
+                    setNewTaskName(e.target.value);
+                    setNewTaskError(null);
+                  }}
                   data-testid="cloudsync-new-task-name-input"
                 />
               </div>
@@ -1319,7 +1552,10 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   role="radiogroup"
                   ariaLabel="云盘同步方向"
                   value={newTaskDirection}
-                  onChange={(nextId) => setNewTaskDirection(nextId as WebdavDirection)}
+                  onChange={(nextId) => {
+                    setNewTaskDirection(nextId as WebdavDirection);
+                    setNewTaskError(null);
+                  }}
                   options={[
                     {
                       id: 'upload',
@@ -1349,6 +1585,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     id="cloudsync-choose-nas-btn"
                     type="button"
                     className="hg-btn"
+                    disabled={mutationBusy}
                     onClick={() => setFolderPickerOpen(true)}
                     data-testid="cloudsync-choose-nas-btn"
                   >
@@ -1367,8 +1604,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     type="text"
                     placeholder="/Backup/MiNAS_Photos"
                     className="hg-input hg-tabular-nums"
+                    disabled={mutationBusy}
                     value={newTaskCloudPath}
-                    onChange={(e) => setNewTaskCloudPath(e.target.value)}
+                    onChange={(e) => {
+                      setNewTaskCloudPath(e.target.value);
+                      setNewTaskError(null);
+                    }}
                   />
                 </div>
               </div>
@@ -1379,9 +1620,24 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 variant="wheel"
                 options={WEBDAV_SCHEDULE_OPTIONS}
                 value={newTaskSchedule}
-                onChange={setNewTaskSchedule}
+                disabled={mutationBusy}
+                onChange={(nextSchedule) => {
+                  setNewTaskSchedule(nextSchedule);
+                  setNewTaskError(null);
+                }}
                 testId="cloudsync-schedule-picker"
               />
+
+              {newTaskError ? (
+                <div
+                  className="hg-modal-danger-box"
+                  role="alert"
+                  data-testid="cloudsync-new-task-error"
+                >
+                  {newTaskError}
+                </div>
+              ) : null}
+        </div>
       </HyperGlassModal>
 
       {folderPickerOpen ? (
@@ -1396,9 +1652,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           loadError={dirLoadError}
           onBrowseDirectory={handleBrowseNasDirectory}
           onCreateSubfolder={handleCreateNasSubfolder}
-          onCancel={() => setFolderPickerOpen(false)}
+          onCancel={() => {
+            invalidatePendingDirBrowse();
+            setFolderPickerOpen(false);
+          }}
           onConfirm={(selected) => {
+            invalidatePendingDirBrowse();
             setNewTaskNasPath(selected);
+            setNewTaskError(null);
             setFolderPickerOpen(false);
           }}
         />

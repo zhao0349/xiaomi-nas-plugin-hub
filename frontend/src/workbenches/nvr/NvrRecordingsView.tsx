@@ -73,13 +73,19 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   const playerPanel = useRef<HTMLElement>(null);
   const [downloadChoiceSeg, setDownloadChoiceSeg] = useState<NvrTimelineSegment | null>(null);
   const [downloadMode, setDownloadMode] = useState<NvrDownloadMode>('original');
-  const [preparingDownloadId, setPreparingDownloadId] = useState<string | null>(null);
+  const [preparingDownload, setPreparingDownload] = useState<{ id: string; cameraId: string; label: string } | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
   const [exportStart, setExportStart] = useState(() => exportClock(Math.max(0, filter.hour * 60 + filter.minute - 5)));
   const [exportEnd, setExportEnd] = useState(() => exportClock(Math.max(1, filter.hour * 60 + filter.minute)));
   const [exportBusy, setExportBusy] = useState(false);
   const exportRequestRef = useRef<AbortController | null>(null);
   const [downloadNotice, setDownloadNotice] = useState<DownloadNotice | null>(null);
-  const [segmentNotice, setSegmentNotice] = useState<{ id: string; notice: DownloadNotice } | null>(null);
+  const [segmentNotice, setSegmentNotice] = useState<{
+    id: string;
+    cameraId: string;
+    label: string;
+    notice: DownloadNotice;
+  } | null>(null);
   const hour = filter.useHour ? pad(filter.hour) : '';
   const minute = filter.useMinute ? pad(filter.minute) : '';
   const params = new URLSearchParams({ cameraId: selectedCameraId, date: selectedDate, page: String(page), pageSize: String(pageSize) });
@@ -110,13 +116,23 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   }, [query, revision, selectedCameraId, selectedDate, pageSize, page, hour, minute, runtimeCtx,
     missingCleanup?.job?.id, missingCleanup?.job?.status]);
 
-  useEffect(() => () => exportRequestRef.current?.abort(), []);
+  useEffect(() => () => {
+    exportRequestRef.current?.abort();
+    downloadAbortRef.current?.abort();
+  }, []);
   useEffect(() => {
+    setSelected(null);
+    setPlayError('');
+    setPage(1);
+    setDownloadChoiceSeg(null);
     setActionTip(null);
     const request = exportRequestRef.current;
     request?.abort();
     setDownloadNotice(request ? { tone: 'info', text: '已切换摄像机，原摄像机的导出已取消。' } : null);
   }, [selectedCameraId]);
+  useEffect(() => {
+    setSegmentNotice(prev => (prev && cameras.some(c => c.id === prev.cameraId) ? prev : null));
+  }, [cameras]);
   useEffect(() => {
     setOriginalPaused(true);
     if (!selected || !video.current || !runtimeCtx) return;
@@ -151,17 +167,44 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
 
   const executeDownload = async (seg: NvrTimelineSegment, mode: NvrDownloadMode) => {
     setSegmentNotice(null);
-    if (!runtimeCtx || preparingDownloadId !== null) return;
-    setPreparingDownloadId(seg.id);
+    if (!runtimeCtx || preparingDownload !== null) return;
+    const label = `${clock(seg.startTime)} – ${clock(seg.endTime)}`;
+    const controller = new AbortController();
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = controller;
+    setPreparingDownload({ id: seg.id, cameraId: seg.cameraId, label });
     try {
-      const prep = await workbenchApiPost<NvrPrepareDownloadResponse>(runtimeCtx, '/api/recordings/prepare-download',
-        { recordingId: seg.id, mode }, { timeoutMs: mode === 'compat_aac' ? 1_840_000 : 120_000 });
+      const prep = await workbenchApiPost<NvrPrepareDownloadResponse>(
+        runtimeCtx,
+        '/api/recordings/prepare-download',
+        { recordingId: seg.id, mode },
+        { signal: controller.signal, timeoutMs: mode === 'compat_aac' ? 1_840_000 : 120_000 },
+      );
+      if (controller.signal.aborted) return;
       if (!prep.ok || !prep.data) throw new Error(prep.error || '准备录像下载文件失败');
       if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，无法启动下载');
-      setSegmentNotice({ id: seg.id, notice: await dispatchDownload(prep.data, runtimeCtx) });
+      if (controller.signal.aborted) return;
+      setSegmentNotice({
+        id: seg.id,
+        cameraId: seg.cameraId,
+        label,
+        notice: await dispatchDownload(prep.data, runtimeCtx),
+      });
     } catch (error) {
-      setSegmentNotice({ id: seg.id, notice: { tone: 'error', text: error instanceof Error ? error.message : '准备下载失败' } });
-    } finally { setPreparingDownloadId(null); }
+      if (!controller.signal.aborted) {
+        setSegmentNotice({
+          id: seg.id,
+          cameraId: seg.cameraId,
+          label,
+          notice: { tone: 'error', text: error instanceof Error ? error.message : '准备下载失败' },
+        });
+      }
+    } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+        setPreparingDownload(null);
+      }
+    }
   };
 
   const handleClickSegmentDownload = (seg: NvrTimelineSegment) => {
@@ -286,8 +329,21 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
             setResult(null); refresh(n => n + 1); setActionTip(`已删除 ${count} 条录像记录。`);
           }} /></div>
       <RecordingFilters value={filter} onChange={next => { setPage(1); setFilter(next); }} />
+      {preparingDownload ? (
+        <div className="hg-nvr-banner is-info" role="status" data-testid="nvr-download-preparing-banner">
+          <span>正在准备录像（{preparingDownload.label}）的下载文件，期间其余录像暂不可发起新下载…</span>
+        </div>
+      ) : null}
+      {segmentNotice && !listing?.segments.some(seg => seg.id === segmentNotice.id) ? (
+        <DownloadFeedback
+          notice={{
+            ...segmentNotice.notice,
+            text: `录像（${segmentNotice.label}）：${segmentNotice.notice.text}`,
+          }}
+        />
+      ) : null}
       {listError ? <p role="alert" className="hg-nvr-banner is-error">{listError}
-        <button className="hg-btn hg-btn-sm" onClick={() => refresh(n => n + 1)}>重试</button></p>
+        <button type="button" className="hg-btn hg-btn-sm" onClick={() => refresh(n => n + 1)}>重试</button></p>
         : !listing ? <p className="hg-field-hint">{selectedCameraId ? '正在读取录像…' : '暂无摄像机'}</p>
         : !listing.segments.length ? <div className="nvr-recordings-empty" role="status">
           <HyperGlassIcon name="camera-video" size={52} />
@@ -295,18 +351,18 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
         </div> : null}
       <div className="hg-nvr-segment-list">{listing?.segments.map(seg =>
         <div key={seg.id} className={'hg-nvr-segment-row' + (selected?.id === seg.id ? ' is-active' : '')}>
-          <div className="hg-nvr-segment-meta hg-tabular"><strong>{clock(seg.startTime)} – {clock(seg.endTime)}</strong>
+          <div className="hg-nvr-segment-meta hg-tabular-nums"><strong>{clock(seg.startTime)} – {clock(seg.endTime)}</strong>
             <span className="hg-field-hint">{seg.displayName} · {formatDurationHms(seg.durationSec)} · {seg.videoCodec.toUpperCase()}
               {' · '}{seg.audioKnown === false ? '音轨待确认' : formatAudioCodecLabel(seg.audioCodec)} · {formatStorageCapacity(seg.fileSize)}</span></div>
           <div className="hg-nvr-controls-group">
-            <button className="hg-btn hg-btn-sm" onClick={() => {
+            <button type="button" className="hg-btn hg-btn-sm" onClick={() => {
               playingDate.current = selectedDate; setPlayError(''); setSelected({ ...seg });
               playerPanel.current?.focus({ preventScroll: true });
               playerPanel.current?.scrollIntoView({ block: 'start' });
             }}>播放</button>
-            <button className="hg-btn hg-btn-sm" disabled={preparingDownloadId !== null}
+            <button type="button" className="hg-btn hg-btn-sm" disabled={preparingDownload !== null}
               data-testid={`nvr-download-seg-${seg.id}`} onClick={() => handleClickSegmentDownload(seg)}>
-              <HyperGlassIcon name="download-install" size={14} />{preparingDownloadId === seg.id ? '准备中…' : '下载'}</button>
+              <HyperGlassIcon name="download-install" size={14} />{preparingDownload?.id === seg.id ? '准备中…' : '下载'}</button>
             <ForgetRecording segment={seg} ctx={runtimeCtx} onDeleted={() => {
               if (selected?.id === seg.id) { setSelected(null); setPlayError(''); }
               setResult(null); refresh(n => n + 1);

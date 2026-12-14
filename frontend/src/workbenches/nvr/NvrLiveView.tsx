@@ -666,6 +666,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                 type="button"
                 className={`hg-btn hg-btn-sm ${!muted ? 'hg-btn-primary' : ''}`}
                 disabled={!canToggleAudio}
+                aria-pressed={muted}
                 onClick={() => setMuted((m) => !m)}
                 data-testid="nvr-live-mute-btn"
               >
