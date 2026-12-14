@@ -21,7 +21,8 @@ export interface InteractiveChartProps {
 }
 
 const DEFAULT_CHART_WIDTH = 760;
-const FIXED_CHART_HEIGHT = 230;
+const DESKTOP_CHART_HEIGHT = 230;
+const MOBILE_CHART_HEIGHT = 195;
 
 export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   points,
@@ -36,6 +37,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const [chartWidth, setChartWidth] = useState<number>(DEFAULT_CHART_WIDTH);
+  const [chartHeight, setChartHeight] = useState<number>(() =>
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(max-width: 480px)').matches
+      ? MOBILE_CHART_HEIGHT
+      : DESKTOP_CHART_HEIGHT,
+  );
   // Preserve user-pinned and hovered/scrubbed sample timestamps cleanly
   const [pinnedAt, setPinnedAt] = useState<number | null>(null);
   const [hoveredAt, setHoveredAt] = useState<number | null>(null);
@@ -51,15 +59,33 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     [],
   );
 
-  // Keep SVG viewBox width synchronized 1:1 with rendered pixel width so curves & crosshair never compress
+  // Sync compact height breakpoint with CSS `@media (max-width: 480px)` so SVG geometry never compresses vertically
   useEffect(() => {
-    const box = canvasBoxRef.current;
-    if (!box || typeof window === 'undefined') {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const media = window.matchMedia('(max-width: 480px)');
+    const syncHeight = () => setChartHeight(media.matches ? MOBILE_CHART_HEIGHT : DESKTOP_CHART_HEIGHT);
+    syncHeight();
+    media.addEventListener('change', syncHeight);
+    return () => media.removeEventListener('change', syncHeight);
+  }, []);
+
+  // Observe persistent container well so ResizeObserver never detaches across empty-metric switches
+  useEffect(() => {
+    const well = wellRef.current;
+    if (!well || typeof window === 'undefined') {
       return undefined;
     }
     const measure = () => {
-      const nextWidth = Math.round(box.getBoundingClientRect().width || box.clientWidth || 0);
-      if (nextWidth >= 240) {
+      const target = canvasBoxRef.current;
+      let nextWidth = Math.round(target?.getBoundingClientRect().width || target?.clientWidth || 0);
+      if (!nextWidth) {
+        const style = getComputedStyle(well);
+        const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+        nextWidth = Math.round((well.getBoundingClientRect().width || well.clientWidth || 0) - padX);
+      }
+      if (nextWidth >= 120) {
         setChartWidth((prev) => (Math.abs(prev - nextWidth) >= 2 ? nextWidth : prev));
       }
     };
@@ -70,17 +96,17 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             measure();
           })
         : null;
-    observer?.observe(box);
+    observer?.observe(well);
     window.addEventListener('resize', measure, { passive: true });
     return () => {
       observer?.disconnect();
       window.removeEventListener('resize', measure);
     };
-  }, [points.length]);
+  }, []);
 
   const geometry = useMemo(
-    () => deriveChartGeometry(points, activeMetric, chartWidth, FIXED_CHART_HEIGHT),
-    [points, activeMetric, chartWidth],
+    () => deriveChartGeometry(points, activeMetric, chartWidth, chartHeight),
+    [points, activeMetric, chartWidth, chartHeight],
   );
 
   const activePoint = useMemo(

@@ -15,7 +15,7 @@
 }
 .hg-install-action .is-downloading:focus-visible .hg-install-action-label { display: none; }
 .hg-install-action .is-downloading:focus-visible .hg-install-action-cancel { display: inline; }
-.hg-plugin-card:focus-within { z-index: 40; }
+.hg-plugin-card:focus-within { z-index: 20; }
 .hg-install-confirm {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -26,7 +26,7 @@
   padding: 14px;
   border: 1px solid var(--border-hairline);
   border-radius: 14px;
-  background: var(--surface-glass-3);
+  background: var(--surface-glass-3-fallback);
   box-shadow: var(--shadow-modal);
   display: grid;
   gap: 8px;

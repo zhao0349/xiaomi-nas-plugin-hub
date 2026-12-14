@@ -170,7 +170,12 @@ export const PluginCard: React.FC<PluginCardProps> = ({
       return;
     }
     const handlePointerDown = (event: PointerEvent) => {
-      if (menuWrapRef.current && !menuWrapRef.current.contains(event.target as Node)) {
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      if (
+        menuWrapRef.current &&
+        !path.includes(menuWrapRef.current) &&
+        !menuWrapRef.current.contains(event.target as Node)
+      ) {
         setMenuOpen(false);
       }
     };

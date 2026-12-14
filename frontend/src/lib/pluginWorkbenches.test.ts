@@ -51,6 +51,7 @@ import {
   cancelMobilePickerDraft,
   canSaveWebdavTask,
   computeChallengeRemainingSec,
+  computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
   computeWheelViewport,
   confirmMobilePickerDraft,
@@ -1463,4 +1464,54 @@ test('Shared WheelPicker, MobilePickerSheet, and TimePicker state + SSR', () => 
   );
   assert.ok(timePickerHtml.includes('data-testid="rule-end"'));
   assert.ok(timePickerHtml.includes('value="24"') && timePickerHtml.includes('value="00"'));
+});
+
+test('computeDesktopPopoverLayout clamps edges, flips upward, handles modal backdrop scale, and flags offscreen triggers', () => {
+  // 1. Standard downward placement inside viewport
+  const downward = computeDesktopPopoverLayout(
+    { left: 100, top: 120, right: 280, bottom: 160, width: 180, height: 40 },
+    { left: 0, top: 0, right: 1280, bottom: 800 },
+    { left: 0, top: 0, right: 1280, bottom: 800 },
+  );
+  assert.equal(downward.offscreen, false);
+  assert.equal(downward.flipUpward, false);
+  assert.equal(downward.left, 100);
+  assert.equal(downward.width, 240);
+  assert.equal(downward.top, 166);
+  assert.equal(downward.bottom, null);
+  assert.equal(downward.maxHeight, 290);
+
+  // 2. Right-aligned narrow trigger aligns to trigger right edge without exceeding bounds
+  const endAligned = computeDesktopPopoverLayout(
+    { left: 1120, top: 100, right: 1220, bottom: 138, width: 100, height: 38 },
+    { left: 0, top: 0, right: 1280, bottom: 800 },
+    { left: 0, top: 0, right: 1280, bottom: 800 },
+  );
+  assert.equal(endAligned.left, 980);
+  assert.equal(endAligned.width, 240);
+
+  // 3. Near bottom of modal/viewport -> flips upward anchored relative to backdrop container
+  const modalFlipped = computeDesktopPopoverLayout(
+    { left: 400, top: 680, right: 660, bottom: 720, width: 260, height: 40 },
+    { left: 320, top: 180, right: 960, bottom: 740 },
+    { left: 0, top: 0, right: 1280, bottom: 800 },
+    {
+      container: { left: 20, top: 20, right: 1260, bottom: 780, scaleX: 1, scaleY: 1 },
+    },
+  );
+  assert.equal(modalFlipped.offscreen, false);
+  assert.equal(modalFlipped.flipUpward, true);
+  assert.equal(modalFlipped.left, 380);
+  assert.equal(modalFlipped.width, 260);
+  assert.equal(modalFlipped.top, null);
+  assert.equal(modalFlipped.bottom, 106);
+  assert.equal(modalFlipped.maxHeight, 290);
+
+  // 4. Scrolled completely above modal body clip bounds -> offscreen auto-close
+  const scrolledOut = computeDesktopPopoverLayout(
+    { left: 400, top: 110, right: 660, bottom: 150, width: 260, height: 40 },
+    { left: 320, top: 180, right: 960, bottom: 740 },
+    { left: 0, top: 0, right: 1280, bottom: 800 },
+  );
+  assert.equal(scrolledOut.offscreen, true);
 });

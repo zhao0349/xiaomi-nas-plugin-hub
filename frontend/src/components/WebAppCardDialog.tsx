@@ -366,6 +366,11 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
               data-autofocus="true"
               className="hg-btn hg-btn-primary"
               onClick={() => {
+                probeAbortRef.current?.abort();
+                setDraft(createEmptyWebAppDraft());
+                setProbeResult(null);
+                setProbeError(null);
+                setIconError(null);
                 setSubmitError(null);
                 setStep('configure');
               }}
@@ -379,8 +384,12 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-glass"
-                disabled={saving}
+                disabled={saving || iconBusy}
                 onClick={() => {
+                  probeAbortRef.current?.abort();
+                  setProbeResult(null);
+                  setProbeError(null);
+                  setIconError(null);
                   setSubmitError(null);
                   setStep('discover');
                 }}
@@ -392,7 +401,7 @@ export const WebAppCardDialog: React.FC<WebAppCardDialogProps> = ({
             <button
               type="button"
               className="hg-btn hg-btn-glass"
-              disabled={saving}
+              disabled={saving || iconBusy}
               onClick={onRequestClose}
             >
               取消

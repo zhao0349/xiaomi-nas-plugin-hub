@@ -133,7 +133,9 @@ export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, onClose }:
       try {
         const result = await request('status', controller.signal);
         if (result?.status !== 'installing') {
-          void loadAutoStatus(controller.signal);
+          if (lifetime.current) {
+            void loadAutoStatus(lifetime.current.signal);
+          }
           return;
         }
       } catch {
@@ -217,7 +219,6 @@ export function HubAboutDialog({ apiUrl, buildHeaders, onAuthExpired, onClose }:
     <HyperGlassModal
       isOpen
       modalId="hub-about"
-      nested
       triggerElementId="hubMoreMenuBtn"
       closeButtonAutoFocus
       ariaLabel="关于 Xiaomi NAS Plugin Hub"
