@@ -1052,16 +1052,17 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('[data-testid=\"webdav-direction-upload\"]')?.click()")
             time.sleep(0.35)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]'))", 6.0)
-            # If opened in a child folder, navigate up to root first; confirm Up button stays disabled at root, action bar exists without duplicate path bar, 1-level listing only, then drill into Photos/2026 and back up
+            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)'))", 6.0)
+            # If opened in a child folder, navigate up to root first; wait until directory fetch settles before inspecting/clicking
             if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]:not(:disabled)'))"):
                 cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.click()")
-                wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]'))", 5.0)
-            fb_root_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && !document.querySelector('[data-testid=\"folder-browser-selected-path\"]') && document.querySelector('[data-testid=\"folder-browser-action-bar\"]') && document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled && document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]') && document.querySelector('[data-testid=\"folder-browser-copy-btn\"]') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]') && !document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos/2026\"]'))"))
+                wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]:not(:disabled)'))", 5.0)
+            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]:not(:disabled)'))", 5.0)
+            fb_root_ok = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && !document.querySelector('[data-testid=\"folder-browser-selected-path\"]') && document.querySelector('[data-testid=\"folder-browser-action-bar\"]') && document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled && document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-browser-copy-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]:not(:disabled)') && !document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos/2026\"]'))"))
             cdp.eval_js("document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos\"]')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos/2026\"]'))", 5.0)
+            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-browser-up-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-item-/nas/pool0/u10001/data/Photos/2026\"]:not(:disabled)'))", 5.0)
             cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.click()")
-            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled)", 5.0)
+            wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)') && document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.disabled)", 5.0)
             folder_hierarchy_ok = bool(fb_root_ok)
             snap("10_desktop_chromium_webdav_nested_modal_light", "desktop_chromium"); esc()
             nested_escape = bool(cdp.eval_js("Boolean(document.querySelector('[data-testid=\"webdav-task-modal\"]') && !document.querySelector('[data-testid=\"folder-browser-dialog\"]'))"))
