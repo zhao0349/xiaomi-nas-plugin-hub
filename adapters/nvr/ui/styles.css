@@ -43,6 +43,7 @@
   --status-ok-icon: #059669;
   --status-ok-text: #065F46;
   --status-ok-bg: rgba(16, 185, 129, 0.12);
+  --status-ok-border: rgba(16, 185, 129, 0.34);
 
   --status-standby-icon: #475569;
   --status-standby-text: #334155;
@@ -187,6 +188,7 @@
   --status-ok-icon: #34D399;
   --status-ok-text: #34D399;
   --status-ok-bg: rgba(52, 211, 153, 0.15);
+  --status-ok-border: rgba(52, 211, 153, 0.36);
 
   --status-standby-icon: #94A3B8;
   --status-standby-text: #94A3B8;
@@ -1508,10 +1510,10 @@ input[type="number"]::-webkit-outer-spin-button {
   -webkit-backdrop-filter: none !important;
 }
 
-:root.no-backdrop-blur .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(:hover),
-:root[data-glass-capability="fallback"] .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(:hover),
-:host-context(.no-backdrop-blur) .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(:hover),
-:host-context([data-glass-capability="fallback"]) .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(:hover) {
+:root.no-backdrop-blur .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(.is-copied):not(:hover),
+:root[data-glass-capability="fallback"] .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(.is-copied):not(:hover),
+:host-context(.no-backdrop-blur) .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(.is-copied):not(:hover),
+:host-context([data-glass-capability="fallback"]) .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(.is-copied):not(:hover) {
   background-color: var(--btn-glass-bg-fallback);
 }
 
@@ -1521,7 +1523,7 @@ input[type="number"]::-webkit-outer-spin-button {
     -webkit-backdrop-filter: none !important;
   }
 
-  .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(:hover) {
+  .hg-btn:not(.hg-btn-primary):not(.hg-btn-danger):not(.hg-btn-danger-solid):not(.hg-btn-accent):not(.hg-btn-ghost):not(.is-copied):not(:hover) {
     background-color: var(--btn-glass-bg-fallback);
   }
 }
@@ -4107,34 +4109,48 @@ input[type="number"]::-webkit-outer-spin-button {
   font-weight: 600;
 }
 
-.hg-folder-current-bar {
+.hg-folder-empty-path {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+.hg-folder-action-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
   border-radius: 10px;
   background: var(--surface-recessed);
   border: 1px solid var(--border-hairline);
   margin-bottom: 12px;
 }
 
-.hg-folder-current-label {
-  font-size: 12px;
-  color: var(--text-muted);
-  flex-shrink: 0;
+.hg-btn.hg-folder-copy-btn.is-copied,
+.hg-btn.hg-folder-copy-btn.is-copied:hover:not(:disabled),
+.hg-btn.hg-folder-copy-btn.is-copied:active:not(:disabled) {
+  background-color: var(--status-ok-bg);
+  background-image: none;
+  border-color: var(--status-ok-border);
+  color: var(--status-ok-text);
+  box-shadow: none;
+  transform: none;
+  cursor: default;
 }
 
-.hg-folder-current-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--accent-primary);
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.hg-btn.hg-folder-copy-btn.is-copied:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+
+.hg-btn.hg-folder-copy-btn.is-copied > svg {
+  color: var(--status-ok-icon);
+}
+
+.hg-folder-load-error {
+  margin-top: 0;
+  margin-bottom: 12px;
 }
 
 .hg-folder-tree-list {
@@ -4837,6 +4853,21 @@ input[type="number"]::-webkit-outer-spin-button {
   .hg-modal-overlay {
     align-items: flex-end;
     padding: 0;
+  }
+
+  .hg-folder-action-bar .hg-folder-btn-label,
+  .hg-folder-create-btn .hg-folder-btn-label {
+    display: none;
+  }
+
+  .hg-folder-action-bar > .hg-btn.hg-folder-action-btn,
+  .hg-folder-new-row > .hg-btn.hg-folder-create-btn {
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    min-height: 38px;
+    padding: 0;
+    justify-content: center;
   }
 }
 
