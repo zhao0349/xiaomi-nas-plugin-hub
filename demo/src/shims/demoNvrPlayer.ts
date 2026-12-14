@@ -232,7 +232,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     const status: NvrVideoPlayerStatus = 'playing';
     onStatusChange?.(status);
     onLagUpdate?.(isLive ? 0.3 : null);
-    if (isLive && autoPlay) {
+    if (autoPlay) {
       void video.play().catch(() => {
         // Ignore headless autoplay policies
       });
