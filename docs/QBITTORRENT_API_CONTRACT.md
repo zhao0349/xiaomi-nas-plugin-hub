@@ -12,10 +12,10 @@ qBittorrent 工作台支持 BT 磁力链与公开 HTTP(S) 种子文件链接（H
 
 | 操作 | qBittorrent 行为 |
 | --- | --- |
-| 提交磁力链 | 驱动向 Web API v2 的 `torrents/add` 提交链接、保存目录、文件名和关联标签。合法 BTIH 可直接关联引擎任务，相同种子重复提交返回 `DUPLICATE_DOWNLOAD_TASK`。 |
+| 提交磁力链 | 驱动向 Web API v2 的 `torrents/add` 提交链接、保存目录、文件名和关联标签。引擎同步接单且含合法 BTIH 时直接关联任务，若 qBittorrent 5.2 返回异步待入队（`pending_count`），服务保留 `pending-tag:` 关联并在后续自动收敛，删除时通过 `cancelledPending` 在到单后继续取消；相同种子重复提交返回 `DUPLICATE_DOWNLOAD_TASK`。 |
 | 提交远程种子文件 | 引擎接单后，服务用本次提交的唯一标签查询实际种子哈希。元数据尚未到达时保留关联，外部调用方持续使用原工作台任务 ID；此时部分控制动作可返回 `ENGINE_TASK_PENDING`。删除操作可返回 `deferredEngineCancel:true`，由后台在关联解析后继续取消。 |
 | 暂停、恢复、限速 | 驱动优先使用 v2 的 `torrents/stop` 和 `torrents/start`，在接口返回 404 时兼容 `pause` 和 `resume`。全局下载和上传限速交给引擎，以 B/s 应用。 |
-| 完成与删除 | 驱动读取种子状态和文件列表，跳过优先级为 0 的未选文件。引擎状态正常、进度达到 100%、剩余字节为 0、有效总量为正且选中文件都完成，才进入 NAS 文件核验。以 `serverConfirmedCompleted=true` 为最终结果。删除时向引擎要求保留文件；工作台依据 `deleteWithFiles` 及本地清单决定实际清理范围。 |
+| 完成与删除 | 驱动读取种子状态和文件列表，跳过优先级为 0 的未选文件。引擎状态正常、进度达到 100%、剩余字节为 0、有效总量为正且选中文件都完成，才进入 NAS 文件核验。以 `serverConfirmedCompleted=true` 为最终结果。删除时向引擎要求保留文件；工作台依据 `deleteWithFiles` 及本地清单决定实际清理范围，未完成任务同时清理新建分片文件、`.!qB` 及 `.<infoHash>.parts`，保留原有文件。 |
 
 ## 受管资源与生命周期
 

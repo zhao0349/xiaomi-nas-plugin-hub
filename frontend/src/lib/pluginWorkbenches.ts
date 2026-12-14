@@ -2813,3 +2813,132 @@ export function normalizeDownloadEngineStatusPayload(
     },
   };
 }
+
+export interface DownloadDeleteModalModel {
+  isCompleted: boolean;
+  title: string;
+  description: string;
+  checkboxLabel: string;
+  checkboxHint: string;
+  defaultDeleteWithFiles: boolean;
+  confirmLabel: string;
+}
+
+export function resolveDownloadDeleteModalModel(
+  task: Pick<DownloadTaskItem, 'name' | 'status' | 'serverConfirmedCompleted'>,
+): DownloadDeleteModalModel {
+  const isCompleted = Boolean(task.serverConfirmedCompleted) || task.status === 'completed';
+  if (!isCompleted) {
+    return {
+      isCompleted: false,
+      title: '删除下载任务',
+      description: `将从下载引擎和任务队列移除「${task.name}」。`,
+      checkboxLabel: '同时删除未完成的临时文件',
+      checkboxHint: '仅清理当前任务产生的未完成文件与临时分片，不会影响原有文件或其他活动任务。',
+      defaultDeleteWithFiles: true,
+      confirmLabel: '确认删除',
+    };
+  }
+  return {
+    isCompleted: true,
+    title: '删除下载记录',
+    description: `将从任务列表移除「${task.name}」。`,
+    checkboxLabel: '同时删除已下载的文件',
+    checkboxHint: '勾选后将一并删除本次任务校验记录中的已下载文件，不会影响原有文件或其他活动任务。',
+    defaultDeleteWithFiles: false,
+    confirmLabel: '确认删除',
+  };
+}
+
+export function formatDownloadDeleteNotice(
+  task: Pick<DownloadTaskItem, 'name' | 'status' | 'serverConfirmedCompleted'>,
+  options: {
+    deleteWithFiles: boolean;
+    deferredEngineCancel?: boolean;
+    deferredFileCleanup?: boolean;
+  },
+): string {
+  const isCompleted = Boolean(task.serverConfirmedCompleted) || task.status === 'completed';
+  if (!options.deleteWithFiles) {
+    return isCompleted
+      ? `已从任务列表移除「${task.name}」（保留已下载文件）。`
+      : `已从下载队列移除「${task.name}」（保留未完成的临时文件）。`;
+  }
+  if (options.deferredFileCleanup || options.deferredEngineCancel) {
+    return `已从下载队列移除「${task.name}」，后台将在引擎与数据池就绪后自动清理对应文件。`;
+  }
+  return isCompleted
+    ? `已移除「${task.name}」并删除已下载文件。`
+    : `已移除「${task.name}」并清理未完成的临时文件。`;
+}
+
+export interface DownloadOrphanTaskItem {
+  engineTaskId: string;
+  name: string;
+  status: string;
+  type: string;
+  totalBytes: number;
+  downloadedBytes: number;
+  downloadSpeed: number;
+  infoHash: string;
+}
+
+export function normalizeDownloadOrphanTasks(raw: unknown): DownloadOrphanTaskItem[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const items: DownloadOrphanTaskItem[] = [];
+  for (const row of raw) {
+    if (!row || typeof row !== 'object') {
+      continue;
+    }
+    const r = row as Record<string, unknown>;
+    const engineTaskId = typeof r.engineTaskId === 'string' ? r.engineTaskId.trim() : '';
+    if (!engineTaskId) {
+      continue;
+    }
+    const rawName = typeof r.name === 'string' ? r.name.trim() : '';
+    items.push({
+      engineTaskId,
+      name: rawName || engineTaskId,
+      status: typeof r.status === 'string' && r.status.trim() ? r.status.trim() : 'unknown',
+      type: typeof r.type === 'string' ? r.type.trim() : '',
+      totalBytes: Number.isFinite(Number(r.totalBytes)) ? Math.max(0, Number(r.totalBytes)) : 0,
+      downloadedBytes: Number.isFinite(Number(r.downloadedBytes))
+        ? Math.max(0, Number(r.downloadedBytes))
+        : 0,
+      downloadSpeed: Number.isFinite(Number(r.downloadSpeed))
+        ? Math.max(0, Number(r.downloadSpeed))
+        : 0,
+      infoHash: typeof r.infoHash === 'string' ? r.infoHash.trim().toLowerCase() : '',
+    });
+  }
+  return items;
+}
+
+export function formatDownloadOrphanSummary(orphans: readonly DownloadOrphanTaskItem[]): string {
+  const names = orphans.slice(0, 2).map((item) => `「${item.name}」`);
+  if (orphans.length > 2) {
+    return `${names.join('、')} 等 ${orphans.length} 项`;
+  }
+  return names.join('、');
+}
+
+export function formatDownloadOrphanClearNotice(result: {
+  clearedCount?: number;
+  cleanedFilesCount?: number;
+  tempCleanupSkipped?: boolean;
+}): string {
+  const clearedCount = Math.max(0, Number(result.clearedCount ?? 0) || 0);
+  const cleanedFilesCount = Math.max(0, Number(result.cleanedFilesCount ?? 0) || 0);
+  if (clearedCount <= 0) {
+    return '未在下载引擎中检测到残留任务。';
+  }
+  if (result.tempCleanupSkipped) {
+    return `已从下载引擎清除 ${clearedCount} 个残留任务；因当前存储池未就绪或存在解析中的活动任务，已保留磁盘临时文件。`;
+  }
+  if (cleanedFilesCount > 0) {
+    return `已从下载引擎清除 ${clearedCount} 个残留任务，并清理 ${cleanedFilesCount} 个未完成临时文件。`;
+  }
+  return `已从下载引擎清除 ${clearedCount} 个残留任务。`;
+}

@@ -527,3 +527,71 @@ test('Demo link and window.open interceptors handle unopenable links gracefully 
     assert.equal(res.intercepted, false, `Expected real/local href to remain openable: ${href}`);
   }
 });
+
+test('download mock validates deleteWithFiles boolean and returns deletedTaskId', async () => {
+  const router = new DemoBackendRouter();
+  for (const pid of ['motrix', 'qbittorrent'] as const) {
+    const createRes = await router.handleFetch(`/demo/${pid}/api/tasks`, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        sourceUri: 'https://example.org/partial-check.iso',
+        savePath: '/nas/pool0/demo/Downloads',
+      }),
+    });
+    assert.equal(createRes.status, 200, `${pid} create task failed`);
+    const created = (await createRes.json()) as { ok: boolean; task: { id: string } };
+    assert.equal(created.ok, true);
+
+    const badDeleteRes = await router.handleFetch(`/demo/${pid}/api/tasks/action`, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: created.task.id,
+        action: 'delete',
+        deleteWithFiles: 'yes',
+      }),
+    });
+    assert.equal(badDeleteRes.status, 400);
+
+    const delRes = await router.handleFetch(`/demo/${pid}/api/tasks/action`, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: created.task.id,
+        action: 'delete',
+        deleteWithFiles: true,
+      }),
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = (await delRes.json()) as { ok: boolean; deletedTaskId?: string };
+    assert.equal(delBody.ok, true);
+    assert.equal(delBody.deletedTaskId, created.task.id);
+
+    const stRes = await router.handleFetch(`/demo/${pid}/api/status`);
+    assert.equal(stRes.status, 200);
+    const stBody = (await stRes.json()) as {
+      tasks: Array<{ id: string }>;
+      orphanTasks?: unknown[];
+    };
+    assert.equal(stBody.tasks.some((t) => t.id === created.task.id), false);
+    assert.deepEqual(stBody.orphanTasks, []);
+
+    const badOrphanRes = await router.handleFetch(`/demo/${pid}/api/tasks/orphans/clear`, {
+      method: 'POST',
+      bodyText: JSON.stringify({ deleteTempFiles: 'yes' }),
+    });
+    assert.equal(badOrphanRes.status, 400);
+
+    const clrOrphanRes = await router.handleFetch(`/demo/${pid}/api/tasks/orphans/clear`, {
+      method: 'POST',
+      bodyText: JSON.stringify({ deleteTempFiles: true }),
+    });
+    assert.equal(clrOrphanRes.status, 200);
+    const clrOrphanBody = (await clrOrphanRes.json()) as {
+      ok: boolean;
+      clearedCount: number;
+      orphanTasks: unknown[];
+    };
+    assert.equal(clrOrphanBody.ok, true);
+    assert.equal(clrOrphanBody.clearedCount, 0);
+    assert.deepEqual(clrOrphanBody.orphanTasks, []);
+  }
+});

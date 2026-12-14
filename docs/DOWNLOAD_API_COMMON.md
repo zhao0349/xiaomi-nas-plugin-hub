@@ -10,11 +10,12 @@
 
 | 方法与路径 | 输入 | 成功结果 |
 | --- | --- | --- |
-| GET `/api/status` 或 GET `/api/tasks` | 查询 `filter=all\|downloading\|completed\|stopped`，默认 `all` | 同一份对象，含 `providerId, poolReady, speedLimits, tasks, totalCount, directories, operations`。按 `category` 筛选 `tasks`，`totalCount` 始终是全部本地任务数。 |
+| GET `/api/status` 或 GET `/api/tasks` | 查询 `filter=all\|downloading\|completed\|stopped`，默认 `all` | 同一份对象，含 `providerId, poolReady, speedLimits, tasks, totalCount, orphanTasks, directories, operations`。按 `category` 筛选 `tasks`，`totalCount` 始终是全部本地任务数；仅支持引擎任务列举的驱动会在存在未登记残留任务时返回非空 `orphanTasks`。 |
 | GET `/api/directories` | 可选查询 `parent`，默认机主数据根 | `directories: string[]`。可访问时包括当前父目录及其可选的直接子目录，目录项是完整逻辑路径。 |
 | POST `/api/directories/mkdir` | `{parentPath?, name}`，省略父目录使用机主数据根；`name` 为单级目录名 | `path, directories`，分别为创建的目录和刷新的父目录列表。 |
 | POST `/api/tasks` | `{sourceUri, savePath}`。插件支持的链接类型见各自文档 | `task`，其中 `id` 是后续动作使用的工作台任务 ID。 |
 | POST `/api/tasks/action` | `{taskId, action, deleteWithFiles?}`。动作支持 `pause, resume, verify_complete, delete`。删文件标志为布尔值，默认 `false` | 前三种返回 `task`。删除返回 `deletedTaskId`，还可能附带 `deferredEngineCancel: true` 或 `deferredFileCleanup: true`。 |
+| POST `/api/tasks/orphans/clear` | `{deleteTempFiles?}`。布尔值，默认 `false` | 返回 `clearedCount, cleanedFilesCount, tempCleanupSkipped, orphanTasks`。清除引擎中未登记的历史残留任务，并在传入 `deleteTempFiles: true` 且环境安全时一并清理未完成临时分片，同时保留已完成与原有文件。 |
 | POST `/api/limits` | `{downloadLimitMib?, uploadLimitMib?}`。整数 MiB/s，下载 5–500、上传 1–200。省略的方向沿用现值 | `speedLimits: {downloadLimitMib, uploadLimitMib}`。服务先将全局限速提交给引擎。 |
 
 任务字段包括 `id, name, sourceUri, savePath, status, category, engineStatus, percent, serverConfirmedCompleted, totalBytes, downloadedBytes, sizeText, downloadedSizeText, downloadSpeedText, uploadSpeedText, etaText, errorMessage, peersText`。进度是百分数，两个字节数字段以 B 计；`engineStatus` 是引擎报告的状态，可能为空。任务由当前插件登记，列表不用于枚举引擎中的任意外部任务。
@@ -28,7 +29,7 @@
 
 下载源限 2048 字符。磁力链须含有效的 BTIH（40 个十六进制字符或 32 个 Base32 字符）。服务检查下载主机以及磁力链提供的 Tracker、Web Seed、Peer 等附属地址，拒绝内部网络目标。相同 BTIH 重复提交可返回 409。使用目录接口返回的 `/nas/pool0/<owner>/data/…` 路径；机主备份目录、其他账户目录和本地电脑路径均在可选范围外。
 
-删除默认保留下载文件。显式选择 `deleteWithFiles: true` 时，服务根据该任务的清单、文件指纹及目录快照判断可清理项，保留原有文件及其他活动任务占用的文件。若取消或清理延后，记录可已从页面移除，后台会在引擎或数据池恢复后继续处理。
+后端接口 `POST /api/tasks/action` 中的 `deleteWithFiles` 默认保持 `false` 以确保调用兼容；工作台前端在点击删除后会弹出二次确认框，针对未完成任务默认勾选「同时删除未完成的临时文件」（`deleteWithFiles: true`），针对已完成任务则默认不勾选（仅删除任务记录、保留已下载文件），两类任务均可由机主按需调整。显式传入 `deleteWithFiles: true` 时，服务根据该任务的清单、文件指纹及目录快照判断可清理项，保留原有文件及其他活动任务占用的文件。若取消或清理延后，记录可已从页面移除，后台会在引擎或数据池恢复后继续处理。
 
 ## 引擎安装、状态与资源
 

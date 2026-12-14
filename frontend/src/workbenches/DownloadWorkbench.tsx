@@ -23,13 +23,19 @@ import {
   DOWNLOAD_TASK_POLL_INTERVAL_MS,
   EMPTY_NAS_DIRECTORIES,
   type DownloadManagedEngineSnapshot,
+  type DownloadOrphanTaskItem,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
   formatBackendUnavailableMessage,
+  formatDownloadDeleteNotice,
+  formatDownloadOrphanClearNotice,
+  formatDownloadOrphanSummary,
   hasActiveDownloadTasks,
   inferDownloadTaskName,
   normalizeDownloadEngineStatusPayload,
+  normalizeDownloadOrphanTasks,
+  resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
 } from '../lib/pluginWorkbenches';
@@ -48,8 +54,18 @@ interface LiveDownloadStatusPayload {
     uploadLimitMib?: number;
   };
   tasks?: DownloadTaskItem[];
+  orphanTasks?: DownloadOrphanTaskItem[];
   directories?: string[];
   operations?: unknown[];
+  error?: string;
+}
+
+interface LiveDownloadOrphanClearPayload {
+  ok?: boolean;
+  clearedCount?: number;
+  cleanedFilesCount?: number;
+  tempCleanupSkipped?: boolean;
+  orphanTasks?: DownloadOrphanTaskItem[];
   error?: string;
 }
 
@@ -62,6 +78,9 @@ interface LiveDownloadDirectoriesPayload {
 
 interface LiveDownloadActionPayload {
   ok?: boolean;
+  deletedTaskId?: string;
+  deferredEngineCancel?: boolean;
+  deferredFileCleanup?: boolean;
   task?: DownloadTaskItem;
   speedLimits?: {
     downloadLimitMib?: number;
@@ -80,6 +99,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const isQb = providerId === 'qbittorrent';
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
+  const [orphanTasks, setOrphanTasks] = useState<DownloadOrphanTaskItem[]>([]);
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
@@ -95,6 +115,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+  const [deleteModalTask, setDeleteModalTask] = useState<DownloadTaskItem | null>(null);
+  const [deleteWithFilesChecked, setDeleteWithFilesChecked] = useState<boolean>(true);
+  const [deleteTaskError, setDeleteTaskError] = useState<string | null>(null);
   const statusRequestRef = useRef<AbortController | null>(null);
   const taskPollRef = useRef<AbortController | null>(null);
   const taskChangeRef = useRef(0);
@@ -144,6 +167,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         : [];
       if (taskChange === taskChangeRef.current) {
         setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
         if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
           setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
         }
@@ -201,6 +225,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   useEffect(() => {
     setFilter('all');
     setTasks([]);
+    setOrphanTasks([]);
     setDownloadLimitMib(isQb ? 80 : 120);
     setUploadLimitMib(isQb ? 20 : 30);
     setNewTaskModalOpen(false);
@@ -213,6 +238,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setPoolReady(false);
     setNasDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
+    setDeleteModalTask(null);
+    setDeleteWithFilesChecked(true);
+    setDeleteTaskError(null);
     setEngineSnapshot(null);
     setEngineImageInput(
       isQb
@@ -407,6 +435,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           const payload = res.data;
           const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
           setTasks(nextTasks);
+          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
           setPoolReady(Boolean(payload.poolReady));
           setLiveLoaded(true);
           shouldContinue = hasActiveDownloadTasks(nextTasks);
@@ -755,29 +784,85 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNotice(`已${actionText}「${target.name}」`);
   };
 
-  const handleDeleteTask = async (taskId: string) => {
-    const target = tasks.find((t) => t.id === taskId);
+  const deleteModalModel = deleteModalTask
+    ? resolveDownloadDeleteModalModel(deleteModalTask)
+    : null;
+
+  const handleOpenDeleteModal = (task: DownloadTaskItem) => {
+    const model = resolveDownloadDeleteModalModel(task);
+    setDeleteModalTask(task);
+    setDeleteWithFilesChecked(model.defaultDeleteWithFiles);
+    setDeleteTaskError(null);
+  };
+
+  const handleCloseDeleteModal = () => {
+    if (mutationBusy) {
+      return;
+    }
+    setDeleteModalTask(null);
+    setDeleteTaskError(null);
+  };
+
+  const handleConfirmDeleteTask = async () => {
+    const target = deleteModalTask;
     if (!target) {
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice('缺少下载后端会话上下文，无法删除下载任务。');
+      setDeleteTaskError('缺少下载后端会话上下文，无法删除下载任务。');
       return;
     }
     beginMutation();
+    setDeleteTaskError(null);
+    const deleteWithFiles = deleteWithFilesChecked;
     const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks/action', {
-      taskId,
+      taskId: target.id,
       action: 'delete',
-      deleteWithFiles: false,
+      deleteWithFiles,
     });
     setMutationBusy(false);
     if (!res.ok || !res.data || res.data.ok !== true) {
-      setNotice(res.error ?? '删除下载任务失败。');
+      setDeleteTaskError(res.error ?? '删除下载任务失败。');
       return;
     }
-    setTasks((prev) => prev.filter((item) => item.id !== taskId));
-    setNotice(`已从下载队列移除「${target.name}」（保留已下载文件）。`);
+    setTasks((prev) => prev.filter((item) => item.id !== target.id));
+    setDeleteModalTask(null);
+    setDeleteTaskError(null);
+    setNotice(
+      formatDownloadDeleteNotice(target, {
+        deleteWithFiles,
+        deferredEngineCancel: Boolean(res.data.deferredEngineCancel),
+        deferredFileCleanup: Boolean(res.data.deferredFileCleanup),
+      }),
+    );
+  };
+
+  const handleClearOrphanTasks = async () => {
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice('缺少下载后端会话上下文，无法清除引擎残留任务。');
+      return;
+    }
+    beginMutation();
+    const res = await workbenchApiPost<LiveDownloadOrphanClearPayload>(
+      ctx,
+      '/api/tasks/orphans/clear',
+      { deleteTempFiles: true },
+    );
+    setMutationBusy(false);
+    if (!res.ok || !res.data || res.data.ok !== true) {
+      setNotice(res.error ?? '清除下载引擎残留任务失败。');
+      return;
+    }
+    setOrphanTasks(normalizeDownloadOrphanTasks(res.data.orphanTasks));
+    setNotice(
+      formatDownloadOrphanClearNotice({
+        clearedCount: res.data.clearedCount,
+        cleanedFilesCount: res.data.cleanedFilesCount,
+        tempCleanupSkipped: res.data.tempCleanupSkipped,
+      }),
+    );
   };
 
   const handleCopyTaskLink = async (
@@ -1178,6 +1263,36 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
         </div>
 
+        {orphanTasks.length > 0 ? (
+          <div
+            className="hg-modal-info-box"
+            role="status"
+            data-testid="download-orphan-banner"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              marginBottom: 12,
+            }}
+          >
+            <div style={{ flex: '1 1 260px', fontSize: 13, lineHeight: 1.5 }}>
+              检测到下载引擎中存在 {orphanTasks.length} 个未登记的残留任务（
+              {formatDownloadOrphanSummary(orphanTasks)}），可能仍在后台下载或于重启后恢复。
+            </div>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm hg-btn-danger"
+              disabled={mutationBusy}
+              onClick={() => void handleClearOrphanTasks()}
+              data-testid="download-clear-orphans-btn"
+            >
+              {mutationBusy ? '清除中…' : '一键清除残留任务'}
+            </button>
+          </div>
+        ) : null}
+
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">
           {visibleTasks.length === 0 ? (
@@ -1285,10 +1400,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                         </button>
                       ) : null}
                       <button
+                        id={`download-delete-task-btn-${task.id}`}
                         type="button"
                         className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                         disabled={mutationBusy}
-                        onClick={() => void handleDeleteTask(task.id)}
+                        onClick={() => handleOpenDeleteModal(task)}
                         data-testid={`download-delete-task-${task.id}`}
                       >
                         删除
@@ -1477,6 +1593,65 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             label="我已确认上述单条 POSTROUTING MASQUERADE 变更范围，并主动授权执行本次操作"
           />
         </div>
+      </HyperGlassModal>
+
+      <HyperGlassModal
+        isOpen={deleteModalTask !== null}
+        modalId={`download-delete-task-modal-${providerId}`}
+        title={deleteModalModel?.title ?? '删除下载任务'}
+        subtitle={deleteModalTask?.name}
+        triggerElementId={
+          deleteModalTask ? `download-delete-task-btn-${deleteModalTask.id}` : undefined
+        }
+        closeDisabled={mutationBusy}
+        closeAriaLabel="关闭删除任务确认弹窗"
+        dialogTestId="download-delete-task-modal"
+        onClose={handleCloseDeleteModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={mutationBusy}
+              onClick={onRequestClose}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-danger"
+              disabled={mutationBusy}
+              onClick={() => void handleConfirmDeleteTask()}
+              data-testid="download-delete-confirm-btn"
+            >
+              {mutationBusy ? '删除中…' : (deleteModalModel?.confirmLabel ?? '确认删除')}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-modal-info-box" style={{ marginTop: 0 }}>
+          {deleteModalModel?.description}
+        </div>
+        <div style={{ marginTop: 12 }}>
+          <HyperGlassCheckbox
+            id={`download-delete-with-files-${providerId}`}
+            checked={deleteWithFilesChecked}
+            disabled={mutationBusy}
+            onChange={setDeleteWithFilesChecked}
+            testId="download-delete-with-files-checkbox"
+            label={deleteModalModel?.checkboxLabel ?? '同时删除未完成的临时文件'}
+          />
+          {deleteModalModel?.checkboxHint ? (
+            <div className="hg-text-muted hg-text-xs" style={{ marginTop: 6, paddingLeft: 24 }}>
+              {deleteModalModel.checkboxHint}
+            </div>
+          ) : null}
+        </div>
+        {deleteTaskError ? (
+          <div role="alert" className="hg-modal-info-box" style={{ marginTop: 12 }}>
+            {deleteTaskError}
+          </div>
+        ) : null}
       </HyperGlassModal>
     </div>
   );

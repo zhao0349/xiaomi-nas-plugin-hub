@@ -301,6 +301,8 @@ class DownloadBackendTest(unittest.TestCase):
                     if raw_p.startswith("/rpc/query/"):
                         ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
                         motrix_calls.append(("query", ch, args))
+                        if ch == "query:listTasks":
+                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
                         tid = str(args[0])
                         if mx_mode[0] == "big_mx":
                             return self._send(200, json.dumps({"protocol": "motrix-rpc-v1", "ok": True, "value": ({"status": "completed", "transitionPhase": "idle", "totalBytes": shard_count, "downloadedBytes": shard_count, "saveDir": str(big_save)} if ch == "query:getTaskDetail" else mx_big)}).encode("utf-8"))
@@ -1041,6 +1043,758 @@ class DownloadBackendTest(unittest.TestCase):
             finally:
                 qb.close()
                 mx.close()
+
+    def test_motrix_magnet_followedby_cleanup_and_rebind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool_mount = root / "pool0"
+            media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_dir.mkdir(parents=True)
+            existing = media_dir / "existing.mkv"
+            existing.write_bytes(b"keep-me")
+            tok_file = root / "mx.tok"
+            atomic_write_private_bytes(tok_file, b"mx-op-tok")
+
+            motrix_tasks: dict[str, dict[str, Any]] = {}
+            motrix_files: dict[str, list[dict[str, Any]]] = {}
+            rpc_actions: list[tuple[str, Any]] = []
+            seq = [0]
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _send(self, st: int, body: bytes) -> None:
+                    self.send_response(st)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self) -> None:
+                    raw_p = self.path.split("?", 1)[0]
+                    if self.headers.get("Authorization") != "Bearer mx-op-tok":
+                        return self._send(401, b'{"error":"unauthorized"}')
+                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+                    req_obj = json.loads(raw_body.decode("utf-8"))
+                    args = list(req_obj.get("args") or [])
+                    if raw_p.startswith("/rpc/command/"):
+                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
+                        rpc_actions.append((ch, args[0] if args else None))
+                        if ch == "command:createTask":
+                            seq[0] += 1
+                            sp = args[0]
+                            tid = f"mtx-{seq[0]}"
+                            payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                            uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                            btih = dl_mod._extract_btih_hex(uri) or ""
+                            motrix_tasks[tid] = {
+                                "id": tid,
+                                "type": "magnet" if btih else "direct",
+                                "kind": "bt" if btih else "direct",
+                                "infoHash": btih,
+                                "saveDir": sp["saveDir"],
+                                "status": "downloading",
+                                "transitionPhase": "following" if btih else "idle",
+                                "totalBytes": 0 if btih else 1024,
+                                "downloadedBytes": 0,
+                                "downloadSpeed": 0,
+                            }
+                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:removeTask":
+                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                        return self._send(200, b'{"ok":true}')
+                    if raw_p.startswith("/rpc/query/"):
+                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
+                        if ch == "query:listTasks":
+                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
+                        tid = str(args[0])
+                        if ch == "query:getTaskDetail":
+                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
+                        if ch == "query:getTaskFiles":
+                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
+                    self._send(404, b"")
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            start_test_server(srv)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            now = [1000]
+            mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
+            mx = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "mx-st",
+                pool_mount=pool_mount,
+                driver=mx_drv,
+                wall_clock=lambda: now[0],
+            )
+            self.addCleanup(mx.close)
+
+            with self.subTest("direct_delete_removes_split_bt_task_and_partial_files"):
+                btih1 = "aa11" * 10
+                t1 = mx.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{btih1}&dn=MoviePack",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                bt_dir = media_dir / btih1
+                bt_dir.mkdir()
+                (bt_dir / "meta.dat").write_bytes(b"tmp")
+                torrent_meta = media_dir / f"{btih1}.torrent"
+                torrent_meta.write_bytes(b"d8:announce0:e")
+                pack_dir = media_dir / "MoviePack"
+                pack_dir.mkdir()
+                part_file = pack_dir / "part.mkv"
+                part_aria2 = pack_dir / "part.mkv.aria2"
+                part_file.write_bytes(b"partial-bt")
+                part_aria2.write_bytes(b"aria2-ctrl")
+                motrix_tasks["mtx-bt-1"] = {
+                    "id": "mtx-bt-1",
+                    "type": "bt",
+                    "kind": "bt",
+                    "infoHash": btih1,
+                    "saveDir": str(media_dir),
+                    "diskPath": str(bt_dir),
+                    "status": "downloading",
+                    "transitionPhase": "idle",
+                    "totalBytes": 2048,
+                    "downloadedBytes": 512,
+                    "downloadSpeed": 128,
+                }
+                motrix_files["mtx-bt-1"] = [
+                    {"index": 0, "path": "MoviePack/part.mkv", "size": 2048, "selected": True, "completedBytes": 512}
+                ]
+
+                rpc_actions.clear()
+                del_res = mx.mutate_task(task_id=t1["id"], action="delete", delete_with_files=True)
+                self.assertEqual(del_res["deletedTaskId"], t1["id"])
+                self.assertEqual(motrix_tasks, {})
+                removed_ids = {p["taskId"] for ch, p in rpc_actions if ch == "command:removeTask"}
+                self.assertEqual(removed_ids, {"mtx-1", "mtx-bt-1"})
+                self.assertFalse(part_file.exists())
+                self.assertFalse(part_aria2.exists())
+                self.assertFalse(pack_dir.exists())
+                self.assertFalse(torrent_meta.exists())
+                self.assertFalse(bt_dir.exists())
+                self.assertEqual(existing.read_bytes(), b"keep-me")
+
+            with self.subTest("status_rebinds_followed_bt_task_and_routes_actions"):
+                now[0] += 60
+                btih2 = "bb22" * 10
+                t2 = mx.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{btih2}&dn=FollowedPack",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                self.assertEqual(mx._state["tasks"][0]["engineGid"], "mtx-2")
+                motrix_tasks["mtx-bt-2"] = {
+                    "id": "mtx-bt-2",
+                    "type": "bt",
+                    "kind": "bt",
+                    "infoHash": btih2,
+                    "saveDir": str(media_dir),
+                    "status": "downloading",
+                    "transitionPhase": "idle",
+                    "totalBytes": 4096,
+                    "downloadedBytes": 1024,
+                    "downloadSpeed": 512,
+                }
+                motrix_files["mtx-bt-2"] = [
+                    {"index": 0, "path": "FollowedPack/video.bin", "size": 4096, "selected": True, "completedBytes": 1024}
+                ]
+                rpc_actions.clear()
+                status = mx.get_status()
+                self.assertEqual(status["tasks"][0]["percent"], 25)
+                self.assertEqual(mx._state["tasks"][0]["engineGid"], "mtx-bt-2")
+                self.assertNotIn("mtx-2", motrix_tasks)
+                self.assertIn("mtx-bt-2", motrix_tasks)
+                rpc_actions.clear()
+                mx.mutate_task(task_id=t2["id"], action="pause")
+                mx.mutate_task(task_id=t2["id"], action="resume")
+                self.assertIn(("command:pauseTask", "mtx-bt-2"), rpc_actions)
+                self.assertIn(("command:resumeTask", "mtx-bt-2"), rpc_actions)
+                mx.mutate_task(task_id=t2["id"], action="delete", delete_with_files=False)
+
+            with self.subTest("post_delete_watch_catches_late_bt_task_and_readd_clears_watch"):
+                now[0] += 60
+                btih3 = "cc33" * 10
+                t3 = mx.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{btih3}&dn=LateAdopted",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                mx.mutate_task(task_id=t3["id"], action="delete", delete_with_files=True)
+                watch_gid = f"{dl_mod.MOTRIX_BTIH_WATCH_PREFIX}{btih3}"
+                self.assertTrue(any(c.get("pendingGid") == watch_gid for c in mx._state.get("cancelledPending") or []))
+
+                late_dir = media_dir / "LateAdopted"
+                late_dir.mkdir()
+                late_file = late_dir / "late.bin"
+                late_aria2 = late_dir / "late.bin.aria2"
+                late_file.write_bytes(b"")
+                late_aria2.write_bytes(b"aria")
+                motrix_tasks["mtx-bt-late"] = {
+                    "id": "mtx-bt-late",
+                    "type": "bt",
+                    "kind": "bt",
+                    "infoHash": btih3,
+                    "saveDir": str(media_dir),
+                    "status": "downloading",
+                    "transitionPhase": "idle",
+                    "totalBytes": 1024,
+                    "downloadedBytes": 0,
+                    "downloadSpeed": 0,
+                }
+                motrix_files["mtx-bt-late"] = [
+                    {"index": 0, "path": "LateAdopted/late.bin", "size": 1024, "selected": True, "completedBytes": 0}
+                ]
+                mx.get_status()
+                self.assertNotIn("mtx-bt-late", motrix_tasks)
+                self.assertFalse(late_file.exists())
+                self.assertFalse(late_aria2.exists())
+                self.assertFalse(late_dir.exists())
+
+                t3_readd = mx.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{btih3}&dn=LateAdopted",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                self.assertFalse(any(c.get("pendingGid") == watch_gid for c in mx._state.get("cancelledPending") or []))
+                readd_gid = mx._state["tasks"][0]["engineGid"]
+                motrix_tasks[readd_gid]["type"] = "bt"
+                motrix_tasks[readd_gid]["downloadedBytes"] = 256
+                motrix_tasks[readd_gid]["totalBytes"] = 1024
+                after_readd = mx.get_status()
+                self.assertEqual(len(after_readd["tasks"]), 1)
+                self.assertEqual(after_readd["tasks"][0]["id"], t3_readd["id"])
+                self.assertIn(readd_gid, motrix_tasks)
+
+    def test_motrix_http_incomplete_temp_and_dedup_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool_mount = root / "pool0"
+            media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_dir.mkdir(parents=True)
+            existing_iso = media_dir / "file.iso"
+            existing_iso.write_bytes(b"existing-iso")
+            tok_file = root / "mx.tok"
+            atomic_write_private_bytes(tok_file, b"mx-op-tok")
+
+            motrix_tasks: dict[str, dict[str, Any]] = {}
+            motrix_files: dict[str, list[dict[str, Any]]] = {}
+            seq = [0]
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _send(self, st: int, body: bytes) -> None:
+                    self.send_response(st)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self) -> None:
+                    raw_p = self.path.split("?", 1)[0]
+                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+                    req_obj = json.loads(raw_body.decode("utf-8"))
+                    args = list(req_obj.get("args") or [])
+                    if raw_p.startswith("/rpc/command/"):
+                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
+                        if ch == "command:createTask":
+                            seq[0] += 1
+                            sp = args[0]
+                            tid = f"mx-http-{seq[0]}"
+                            dedup_name = f"file ({seq[0]}).iso"
+                            dedup_disk = Path(sp["saveDir"]) / f"{dedup_name}.motrix"
+                            motrix_tasks[tid] = {
+                                "id": tid,
+                                "type": "direct",
+                                "kind": "direct",
+                                "saveDir": sp["saveDir"],
+                                "diskPath": str(dedup_disk),
+                                "finalName": dedup_name,
+                                "status": "downloading",
+                                "transitionPhase": "idle",
+                                "totalBytes": 4096,
+                                "downloadedBytes": 0,
+                                "downloadSpeed": 0,
+                            }
+                            # Motrix strips `.motrix` in query:getTaskFiles display paths.
+                            motrix_files[tid] = [
+                                {"index": 0, "path": dedup_name, "size": 4096, "selected": True, "completedBytes": 0}
+                            ]
+                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:removeTask":
+                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                        return self._send(200, b'{"ok":true}')
+                    if raw_p.startswith("/rpc/query/"):
+                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
+                        if ch == "query:listTasks":
+                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
+                        tid = str(args[0])
+                        if ch == "query:getTaskDetail":
+                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
+                        if ch == "query:getTaskFiles":
+                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
+                    self._send(404, b"")
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            start_test_server(srv)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            mx = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "mx-http",
+                pool_mount=pool_mount,
+                driver=MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file),
+            )
+            self.addCleanup(mx.close)
+
+            temp_motrix = media_dir / "file (1).iso.motrix"
+            temp_aria2 = media_dir / "file (1).iso.motrix.aria2"
+
+            t_keep = mx.create_task(
+                source_uri="https://93.184.216.34/file.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            temp_motrix.write_bytes(b"")
+            temp_aria2.write_bytes(b"aria-seg")
+            mx.mutate_task(task_id=t_keep["id"], action="delete", delete_with_files=False)
+            self.assertTrue(temp_motrix.exists())
+            self.assertTrue(temp_aria2.exists())
+            self.assertEqual(existing_iso.read_bytes(), b"existing-iso")
+
+            t_del = mx.create_task(
+                source_uri="https://93.184.216.34/file.iso",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            temp_motrix_2 = media_dir / "file (2).iso.motrix"
+            temp_aria2_2 = media_dir / "file (2).iso.motrix.aria2"
+            temp_motrix_2.write_bytes(b"")
+            temp_aria2_2.write_bytes(b"aria-seg-2")
+            mx.mutate_task(task_id=t_del["id"], action="delete", delete_with_files=True)
+            self.assertFalse(temp_motrix_2.exists())
+            self.assertFalse(temp_aria2_2.exists())
+            self.assertTrue(temp_motrix.exists())
+            self.assertEqual(existing_iso.read_bytes(), b"existing-iso")
+            self.assertFalse(mx._task_cleanup_manifest_file(t_del["id"]).exists())
+            self.assertFalse(mx._task_snapshot_file(t_del["id"]).exists())
+
+    def test_qbittorrent_async_magnet_pending_and_multifile_partial_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool_mount = root / "pool0"
+            media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_dir.mkdir(parents=True)
+            keep_existing = media_dir / "keep.mkv"
+            keep_existing.write_bytes(b"keep-existing")
+
+            async_btih = "dd44" * 10
+            multi_btih = "ee55" * 10
+            qb_state: dict[str, Any] = {
+                "async_ready": False,
+                "async_tag": "",
+                "torrents": {},
+                "files": {},
+                "deleted_hashes": [],
+            }
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _send(self, st: int, body: bytes, ctype: str = "application/json") -> None:
+                    self.send_response(st)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlparse(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/api/v2/torrents/info":
+                        tag_q = (qs.get("tag") or [""])[0]
+                        h_q = (qs.get("hashes") or [""])[0]
+                        if tag_q:
+                            rows = (
+                                [qb_state["torrents"][async_btih]]
+                                if (qb_state["async_ready"] and tag_q == qb_state["async_tag"] and async_btih in qb_state["torrents"])
+                                else []
+                            )
+                            return self._send(200, json.dumps(rows).encode("utf-8"))
+                        if h_q:
+                            h_norm = h_q.lower()
+                            if h_norm == async_btih and not qb_state["async_ready"]:
+                                return self._send(200, b"[]")
+                            row = qb_state["torrents"].get(h_norm)
+                            return self._send(200, json.dumps([row] if row else []).encode("utf-8"))
+                        return self._send(200, json.dumps(list(qb_state["torrents"].values())).encode("utf-8"))
+                    if parsed.path == "/api/v2/torrents/files":
+                        h = (qs.get("hash") or [""])[0].lower()
+                        return self._send(200, json.dumps(qb_state["files"].get(h, [])).encode("utf-8"))
+                    self._send(404, b"")
+
+                def do_POST(self) -> None:
+                    raw_p = self.path.split("?", 1)[0]
+                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+                    form = urllib.parse.parse_qs(raw_body.decode("utf-8"))
+                    if raw_p == "/api/v2/torrents/add":
+                        urls = (form.get("urls") or [""])[0]
+                        tag = (form.get("tags") or [""])[0]
+                        if async_btih in urls.lower():
+                            qb_state["async_tag"] = tag
+                            qb_state["torrents"][async_btih] = {
+                                "hash": async_btih,
+                                "name": "AsyncMagnet",
+                                "tags": tag,
+                                "progress": 0.0,
+                                "size": 1000,
+                                "amount_left": 1000,
+                                "save_path": str(media_dir),
+                                "state": "metaDL",
+                            }
+                            return self._send(
+                                202,
+                                json.dumps({
+                                    "success_count": 0,
+                                    "failure_count": 0,
+                                    "pending_count": 1,
+                                    "added_torrent_ids": [],
+                                }).encode("utf-8"),
+                            )
+                        return self._send(
+                            200,
+                            json.dumps({
+                                "success_count": 1,
+                                "failure_count": 0,
+                                "pending_count": 0,
+                                "added_torrent_ids": [multi_btih],
+                            }).encode("utf-8"),
+                        )
+                    if raw_p == "/api/v2/torrents/delete":
+                        for h in (form.get("hashes") or [""])[0].split("|"):
+                            if h:
+                                qb_state["deleted_hashes"].append(h)
+                                qb_state["torrents"].pop(h.lower(), None)
+                        return self._send(200, b"Ok.", "text/plain")
+                    self._send(404, b"")
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            start_test_server(srv)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            qb_drv = QbittorrentWebApiDriver(api_url=base_url, poll_attempts=1, poll_interval_sec=0.0)
+            qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
+            self.addCleanup(qb.close)
+
+            with self.subTest("async_magnet_returns_pending_tag_and_cancels_after_arrival"):
+                t_async = qb.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{async_btih}&dn=AsyncMagnet",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                self.assertTrue(qb._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
+                del_async = qb.mutate_task(task_id=t_async["id"], action="delete", delete_with_files=True)
+                self.assertTrue(del_async.get("deferredEngineCancel"))
+                self.assertEqual(len(qb._state.get("cancelledPending") or []), 1)
+
+                qb_state["async_ready"] = True
+                qb.get_status()
+                self.assertIn(async_btih, qb_state["deleted_hashes"])
+                self.assertNotIn(async_btih, qb_state["torrents"])
+                self.assertEqual(qb._state.get("cancelledPending") or [], [])
+
+            with self.subTest("multifile_incomplete_cleanup_removes_zero_percent_sidecars_and_parts"):
+                t_multi = qb.create_task(
+                    source_uri=f"magnet:?xt=urn:btih:{multi_btih}&dn=ShowPack",
+                    save_path="/nas/pool0/u10001/data/MediaLibrary",
+                )
+                show_dir = media_dir / "ShowPack"
+                show_dir.mkdir()
+                ep1 = show_dir / "ep1.mkv"
+                ep1_qb = show_dir / "ep1.mkv.!qB"
+                ep2 = show_dir / "ep2.mkv"
+                ep2_qb = show_dir / "ep2.mkv.!qB"
+                parts_file = media_dir / f".{multi_btih}.parts"
+                ep1.write_bytes(b"ep1-partial")
+                ep1_qb.write_bytes(b"ep1-qb")
+                ep2.write_bytes(b"")
+                ep2_qb.write_bytes(b"")
+                parts_file.write_bytes(b"parts-boundary")
+
+                qb_state["torrents"][multi_btih] = {
+                    "hash": multi_btih,
+                    "name": "ShowPack",
+                    "progress": 0.2,
+                    "size": 2000,
+                    "amount_left": 1600,
+                    "save_path": str(media_dir),
+                    "state": "downloading",
+                }
+                qb_state["files"][multi_btih] = [
+                    {"name": "ShowPack/ep1.mkv", "size": 1000, "progress": 0.2, "priority": 1},
+                    {"name": "ShowPack/ep2.mkv", "size": 1000, "progress": 0.0, "priority": 1},
+                ]
+                qb.mutate_task(task_id=t_multi["id"], action="delete", delete_with_files=True)
+                self.assertFalse(ep1.exists())
+                self.assertFalse(ep1_qb.exists())
+                self.assertFalse(ep2.exists())
+                self.assertFalse(ep2_qb.exists())
+                self.assertFalse(parts_file.exists())
+                self.assertFalse(show_dir.exists())
+                self.assertEqual(keep_existing.read_bytes(), b"keep-existing")
+
+    def test_motrix_orphan_detection_and_one_click_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool_mount = root / "pool0"
+            media_dir = pool_mount / "u10001" / "data" / "MediaLibrary"
+            media_dir.mkdir(parents=True)
+            user_keep = media_dir / "user-keep.mkv"
+            user_keep.write_bytes(b"user-keep")
+            pre_leftover_iso = media_dir / "leftover.iso"
+            pre_leftover_iso.write_bytes(b"user-complete-iso")
+            finished_mkv = media_dir / "finished.mkv"
+            finished_mkv.write_bytes(b"orphan-completed-file")
+
+            tok_file = root / "mx.tok"
+            atomic_write_private_bytes(tok_file, b"mx-op-tok")
+
+            motrix_tasks: dict[str, dict[str, Any]] = {}
+            motrix_files: dict[str, list[dict[str, Any]]] = {}
+            seq = [0]
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def _send(self, st: int, body: bytes) -> None:
+                    self.send_response(st)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self) -> None:
+                    raw_p = self.path.split("?", 1)[0]
+                    if self.headers.get("Authorization") != "Bearer mx-op-tok":
+                        return self._send(401, b'{"error":"unauthorized"}')
+                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+                    req_obj = json.loads(raw_body.decode("utf-8"))
+                    args = list(req_obj.get("args") or [])
+                    if raw_p.startswith("/rpc/command/"):
+                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
+                        if ch == "command:createTask":
+                            seq[0] += 1
+                            sp = args[0]
+                            tid = f"mtx-tracked-{seq[0]}"
+                            payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                            uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                            btih = dl_mod._extract_btih_hex(uri) or ""
+                            motrix_tasks[tid] = {
+                                "id": tid,
+                                "type": "bt" if btih else "direct",
+                                "kind": "bt" if btih else "direct",
+                                "infoHash": btih,
+                                "saveDir": sp["saveDir"],
+                                "finalName": "ActivePack",
+                                "status": "downloading",
+                                "transitionPhase": "idle",
+                                "totalBytes": 2048,
+                                "downloadedBytes": 256,
+                                "downloadSpeed": 64,
+                            }
+                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:removeTask":
+                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                        return self._send(200, b'{"ok":true}')
+                    if raw_p.startswith("/rpc/query/"):
+                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
+                        if ch == "query:listTasks":
+                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
+                        tid = str(args[0])
+                        if ch == "query:getTaskDetail":
+                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
+                        if ch == "query:getTaskFiles":
+                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
+                    self._send(404, b"")
+
+            eng_srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            start_test_server(eng_srv)
+            self.addCleanup(eng_srv.server_close)
+            self.addCleanup(eng_srv.shutdown)
+            eng_url = f"http://127.0.0.1:{eng_srv.server_address[1]}"
+
+            mx = DownloadBackend(
+                provider_id="motrix",
+                state_dir=root / "mx-orphan-st",
+                pool_mount=pool_mount,
+                driver=MotrixServerRpcDriver(api_url=eng_url, operator_token_file=tok_file),
+            )
+            self.addCleanup(mx.close)
+
+            ui_dir = root / "mx-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            http_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            start_test_server(http_srv)
+            self.addCleanup(http_srv.server_close)
+            self.addCleanup(http_srv.shutdown)
+            base, get_h, post_h = _bootstrap_http_tokens(http_srv.server_address[1], "motrix")
+
+            # Clean state -> orphanTasks must be empty
+            st_empty, payload_empty = _http_req(f"{base}/api/status?filter=all", get_h)
+            self.assertEqual(st_empty, 200)
+            self.assertEqual(payload_empty["orphanTasks"], [])
+
+            # Tracked active Hub task
+            active_btih = "9988" * 10
+            mx.create_task(
+                source_uri=f"magnet:?xt=urn:btih:{active_btih}&dn=ActivePack",
+                save_path="/nas/pool0/u10001/data/MediaLibrary",
+            )
+            active_dir = media_dir / "ActivePack"
+            active_dir.mkdir()
+            active_ep = active_dir / "ep.mkv"
+            active_ep_aria2 = active_dir / "ep.mkv.aria2"
+            active_ep.write_bytes(b"active-data")
+            active_ep_aria2.write_bytes(b"active-ctrl")
+            motrix_files["mtx-tracked-1"] = [
+                {"index": 0, "path": "ActivePack/ep.mkv", "size": 2048, "selected": True, "completedBytes": 256}
+            ]
+
+            # Untracked orphans (incomplete BT, incomplete HTTP, completed, and soft-removed)
+            orphan_btih = "1234" * 10
+            orphan_dir = media_dir / "OrphanPack"
+            orphan_dir.mkdir()
+            orphan_part = orphan_dir / "part.mkv"
+            orphan_part_aria2 = orphan_dir / "part.mkv.aria2"
+            orphan_part.write_bytes(b"orphan-partial")
+            orphan_part_aria2.write_bytes(b"orphan-aria2")
+            orphan_torrent = media_dir / f"{orphan_btih}.torrent"
+            orphan_torrent.write_bytes(b"d8:announce0:e")
+            motrix_tasks["orphan-bt-1"] = {
+                "id": "orphan-bt-1",
+                "type": "bt",
+                "kind": "bt",
+                "infoHash": orphan_btih,
+                "saveDir": str(media_dir),
+                "finalName": "OrphanPack",
+                "status": "downloading",
+                "transitionPhase": "idle",
+                "totalBytes": 4096,
+                "downloadedBytes": 512,
+                "downloadSpeed": 1024,
+            }
+            motrix_files["orphan-bt-1"] = [
+                {"index": 0, "path": "OrphanPack/part.mkv", "size": 4096, "selected": True, "completedBytes": 512}
+            ]
+
+            orphan_iso_motrix = media_dir / "leftover.iso.motrix"
+            orphan_iso_motrix_aria2 = media_dir / "leftover.iso.motrix.aria2"
+            orphan_iso_motrix.write_bytes(b"")
+            orphan_iso_motrix_aria2.write_bytes(b"http-aria2")
+            motrix_tasks["orphan-http-1"] = {
+                "id": "orphan-http-1",
+                "type": "direct",
+                "kind": "direct",
+                "infoHash": "",
+                "saveDir": str(media_dir),
+                "diskPath": str(orphan_iso_motrix),
+                "finalName": "leftover.iso",
+                "status": "downloading",
+                "transitionPhase": "idle",
+                "totalBytes": 8192,
+                "downloadedBytes": 0,
+                "downloadSpeed": 0,
+            }
+            motrix_files["orphan-http-1"] = [
+                {"index": 0, "path": "leftover.iso", "size": 8192, "selected": True, "completedBytes": 0}
+            ]
+
+            motrix_tasks["orphan-done-1"] = {
+                "id": "orphan-done-1",
+                "type": "direct",
+                "kind": "direct",
+                "infoHash": "",
+                "saveDir": str(media_dir),
+                "finalName": "finished.mkv",
+                "status": "completed",
+                "transitionPhase": "idle",
+                "totalBytes": 21,
+                "downloadedBytes": 21,
+                "downloadSpeed": 0,
+            }
+            motrix_files["orphan-done-1"] = [
+                {"index": 0, "path": "finished.mkv", "size": 21, "selected": True, "completedBytes": 21}
+            ]
+
+            motrix_tasks["orphan-gone"] = {
+                "id": "orphan-gone",
+                "type": "bt",
+                "kind": "bt",
+                "infoHash": "abcd" * 10,
+                "saveDir": str(media_dir),
+                "finalName": "RemovedItem",
+                "status": "removed",
+                "transitionPhase": "idle",
+                "totalBytes": 100,
+                "downloadedBytes": 0,
+                "downloadSpeed": 0,
+            }
+
+            st_detected, payload_detected = _http_req(f"{base}/api/status?filter=all", get_h)
+            self.assertEqual(st_detected, 200)
+            detected_ids = [item["engineTaskId"] for item in payload_detected["orphanTasks"]]
+            self.assertEqual(detected_ids, ["orphan-bt-1", "orphan-http-1", "orphan-done-1"])
+
+            st_bad, _ = _http_req(f"{base}/api/tasks/orphans/clear", post_h, {"deleteTempFiles": "yes"})
+            self.assertEqual(st_bad, 400)
+
+            st_clr, clr_body = _http_req(f"{base}/api/tasks/orphans/clear", post_h, {"deleteTempFiles": True})
+            self.assertEqual(st_clr, 200)
+            self.assertTrue(clr_body["ok"])
+            self.assertEqual(clr_body["clearedCount"], 3)
+            self.assertEqual(clr_body["orphanTasks"], [])
+            self.assertGreaterEqual(clr_body["cleanedFilesCount"], 5)
+            self.assertFalse(clr_body["tempCleanupSkipped"])
+
+            # Tracked task remains active on both Motrix and disk
+            self.assertIn("mtx-tracked-1", motrix_tasks)
+            self.assertNotIn("orphan-bt-1", motrix_tasks)
+            self.assertNotIn("orphan-http-1", motrix_tasks)
+            self.assertNotIn("orphan-done-1", motrix_tasks)
+            self.assertEqual(active_ep.read_bytes(), b"active-data")
+            self.assertEqual(active_ep_aria2.read_bytes(), b"active-ctrl")
+
+            # Orphan temps cleaned while preexisting/completed files stay intact
+            self.assertFalse(orphan_part.exists())
+            self.assertFalse(orphan_part_aria2.exists())
+            self.assertFalse(orphan_dir.exists())
+            self.assertFalse(orphan_torrent.exists())
+            self.assertFalse(orphan_iso_motrix.exists())
+            self.assertFalse(orphan_iso_motrix_aria2.exists())
+            self.assertEqual(user_keep.read_bytes(), b"user-keep")
+            self.assertEqual(pre_leftover_iso.read_bytes(), b"user-complete-iso")
+            self.assertEqual(finished_mkv.read_bytes(), b"orphan-completed-file")
+
+            # Post-clear 30s watch registered for BT orphan hash
+            watch_gid = f"{dl_mod.MOTRIX_BTIH_WATCH_PREFIX}{orphan_btih}"
+            self.assertTrue(any(c.get("pendingGid") == watch_gid for c in mx._state.get("cancelledPending") or []))
+
+            # qBittorrent backend without list_engine_tasks reports empty orphanTasks
+            qb = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "qb-st",
+                pool_mount=pool_mount,
+                driver=StubDownloadDriver(),
+            )
+            self.addCleanup(qb.close)
+            self.assertEqual(qb.get_status()["orphanTasks"], [])
 
 
 if __name__ == "__main__":
