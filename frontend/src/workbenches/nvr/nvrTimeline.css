@@ -27,8 +27,6 @@
   justify-content: center;
 }
 .is-nvr-fullscreen video { width: 100%; height: 100%; object-fit: contain; background: #000; }
-.nvr-original-stage video::-webkit-media-controls-fullscreen-button { display: none; }
-.nvr-original-stage video::-webkit-media-controls-overlay-play-button { display: none; }
 .is-nvr-fullscreen button {
   position: absolute;
   appearance: none;
