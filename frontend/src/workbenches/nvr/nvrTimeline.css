@@ -205,15 +205,32 @@
 
 .hg-nvr-axis-clocks {
   min-height: 30px;
+  gap: 6px;
   padding: 0 3px;
   font-weight: 650;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 
+.hg-nvr-axis-clocks time { flex-shrink: 0; }
 .hg-nvr-axis-clocks time:not(:first-child) { color: var(--accent-primary); }
-.hg-nvr-axis-clocks small { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
-.hg-nvr-seek-pending { display: inline-flex; align-items: center; gap: 4px; }
+.hg-nvr-axis-clocks small {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hg-nvr-seek-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.hg-nvr-seek-pending .hg-btn { flex-shrink: 0; }
 .hg-nvr-axis-track {
   position: relative;
   overflow: hidden;
@@ -294,8 +311,32 @@
 }
 .hg-nvr-axis-tools button { width: 30px; height: 30px; font-size: 16px; }
 .hg-nvr-axis-tools .hg-nvr-axis-latest { width: auto; padding: 0 8px; font-size: 12px; }
+@media (max-width: 639px) {
+  .hg-nvr-axis-clocks { min-height: 44px; }
+}
 @media (max-width: 639px), (pointer: coarse) {
   .hg-nvr-dates-head button,
   .hg-nvr-axis-tools button { min-inline-size: 44px; min-block-size: 44px; }
 }
 .hg-nvr-axis-error { color: var(--text-secondary); font-size: 13px; }
+.hg-nvr-playback-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  color: #FFFFFF;
+  pointer-events: none;
+  text-align: center;
+}
+.hg-nvr-playback-overlay.is-status {
+  background: linear-gradient(
+    180deg,
+    rgba(11, 15, 25, 0.28) 0%,
+    rgba(11, 15, 25, 0.68) 50%,
+    rgba(11, 15, 25, 0.36) 100%
+  );
+  font-weight: 500;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.72);
+}

@@ -1,6 +1,5 @@
 .hg-nvr-camera-card { container: nvr-camera / inline-size; }
 .hg-nvr-camera-card > .hg-dm-panel-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-.hg-nvr-camera-card:focus-within { position: relative; z-index: 1; }
 .hg-nvr-camera-card .hg-dm-panel-title-wrap { min-width: 0; overflow-wrap: anywhere; }
 .hg-nvr-camera-card .hg-dm-panel-head > .hg-dm-status-pill { justify-self: end; white-space: nowrap; }
 .nvr-camera-layout {
@@ -21,10 +20,8 @@
   }
 }
 .nvr-mode-picker { min-width: 0; }
-.nvr-mode-picker .hg-picker-popover { left: auto; right: 0; width: 100%; min-width: 0; box-sizing: border-box; }
-.nvr-mode-picker .hg-picker-option { flex: none; }
-.nvr-mode-picker .hg-picker-option-secondary, .nvr-mode-picker .hg-picker-trigger-secondary { white-space: normal; }
-.nvr-mode-picker .hg-picker-with-accessory, .hg-custom-picker-layer .hg-picker-with-accessory {
+.nvr-mode-picker .hg-picker-trigger-secondary { white-space: normal; }
+.hg-custom-picker-layer .hg-picker-with-accessory {
   border: 1px solid var(--border-hairline); border-radius: 12px; background: var(--surface-recessed);
 }
 .hg-custom-picker-layer .hg-picker-with-accessory > .hg-sheet-dualline-item { border-radius: 11px 11px 0 0; }

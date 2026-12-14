@@ -25,11 +25,27 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: s
 .sl-login .hg-btn { margin-top: 8px; }
 .sl-qr { width: min(190px, 100%); height: auto; background: white; border-radius: 4px; }
 .sl-path { min-width: 0; overflow-wrap: anywhere; }
-.sl-directory { width: 100%; padding: 12px 2px; text-align: left; font: inherit; color: var(--text-primary); cursor: pointer; border: 0; border-bottom: 1px solid var(--border-hairline); background: transparent; overflow-wrap: anywhere; }
-.sl-directory span { float: right; }
+.sl-directory {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 2px;
+  text-align: left;
+  font: inherit;
+  color: var(--text-primary);
+  cursor: pointer;
+  border: 0;
+  border-bottom: 1px solid var(--border-hairline);
+  background: transparent;
+}
+.sl-directory-name { min-width: 0; overflow-wrap: anywhere; }
+.sl-directory-chevron { flex-shrink: 0; }
 
 .sl-player { --sl-accent: var(--accent-primary, #1664ff); background: var(--surface-glass-2); gap: 20px; }
-.sl-output { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sl-output { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.sl-output > .hg-btn { flex-shrink: 0; }
 .sl-output-selector { min-width: 0; max-width: 100%; }
 .sl-deck { display: grid; grid-template-columns: clamp(100px, 17vw, 180px) minmax(0, 1fr); gap: clamp(16px, 3.5vw, 40px); align-items: center; }
 .sl-deck-body { min-width: 0; display: grid; gap: 14px; }
@@ -63,7 +79,6 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: s
 .sl-mode-picker .hg-picker-trigger:disabled { opacity: .40; cursor: default; }
 .sl-mode-picker .hg-picker-trigger-primary { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 400; }
 .sl-mode-picker .hg-picker-trigger-primary svg { width: 19px; height: 19px; flex: none; }
-.sl-mode-picker .hg-picker-popover { left: auto; right: 0; }
 .sl-mode-picker .hg-picker-trigger:focus-visible, .sl-icon-button:focus-visible, .sl-timeline input:focus-visible { outline: 2px solid var(--sl-accent); outline-offset: 3px; }
 .sl-sources { list-style: none; margin: 0; padding: 0; }
 .sl-sources li, .sl-video-setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -73,10 +88,16 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: s
 .sl-video-setting span { display: grid; gap: 4px; }
 .sl-video-setting small { color: var(--text-secondary); }
 .sl-video-setting input { appearance: none; -webkit-appearance: none; width: 44px; height: 26px; flex: 0 0 44px; margin: 0; border-radius: 18px; border: 1px solid var(--border-hairline); background: var(--text-muted); cursor: pointer; position: relative; }
+.sl-video-setting input:disabled { opacity: .55; cursor: not-allowed; }
 .sl-video-setting input::before { content: ''; position: absolute; width: 20px; height: 20px; top: 2px; left: 2px; border-radius: 50%; background: #fff; transition: transform 160ms ease; }
 .sl-video-setting input:checked { background: var(--accent-primary); }
 .sl-video-setting input:checked::before { transform: translateX(18px); }
-@media (max-width: 600px) {
+@media (max-width: 639px), (pointer: coarse) {
+  .sl-timeline input { height: 44px; }
+  .sl-timeline input::-webkit-slider-thumb { width: 18px; height: 18px; margin-top: -6.5px; }
+  .sl-timeline input::-moz-range-thumb { width: 18px; height: 18px; }
+}
+@media (max-width: 639px) {
   .sl-deck { grid-template-columns: 70px minmax(0, 1fr); gap: 12px 15px; }
   .sl-deck-body { display: contents; }
   .sl-metadata h2 { font-size: 22px; }

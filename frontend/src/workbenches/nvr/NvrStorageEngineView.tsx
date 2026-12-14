@@ -181,7 +181,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   id="nvr-recording-dir"
                   type="text"
                   readOnly
-                  className="hg-text-input hg-tabular"
+                  className="hg-text-input hg-tabular-nums"
                   placeholder="尚未选择（须使用专用空目录或已有 NVR 库）"
                   value={selectedRecordingDir}
                   data-testid="nvr-storage-dir-input"
@@ -242,7 +242,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             </div>
             {poolTotal > 0 ? (
               <div>
-                <p className="hg-field-hint hg-tabular">
+                <p className="hg-field-hint hg-tabular-nums">
                   存储池可用 {formatStorageCapacity(poolFree)} / {formatStorageCapacity(poolTotal)}（NVR 库{' '}
                   {formatStorageCapacity(state.storage.recordingsBytes)}）
                 </p>
@@ -260,7 +260,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               </div>
             ) : null}
 
-            <dl className="hg-nvr-kv-grid hg-tabular" data-testid="nvr-archive-status">
+            <dl className="hg-nvr-kv-grid hg-tabular-nums" data-testid="nvr-archive-status">
               <div><dt>原片目录布局</dt><dd>{state.storage.archiveLayoutAvailable ? '相机 / 日期 / 小时，文件名含起止时间' : '当前引擎使用原有目录布局'}</dd></div>
             </dl>
             {state.storage.archiveLayoutAvailable ? (
@@ -301,7 +301,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             </span>
           </div>
 
-          <dl className="hg-nvr-kv-grid hg-tabular">
+          <dl className="hg-nvr-kv-grid hg-tabular-nums">
             <div>
               <dt>引擎版本</dt>
               <dd>{state.engine.version || '未知'}</dd>

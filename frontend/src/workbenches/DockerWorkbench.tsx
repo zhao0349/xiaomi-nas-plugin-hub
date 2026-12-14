@@ -227,7 +227,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [refreshingOverview, setRefreshingOverview] = useState<boolean>(false);
+  const overviewSeqRef = useRef(0);
   const topologyRevision = useRef(0);
+  const hostPrivilegeRevisionRef = useRef(0);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
   const [dismissedOpIds, setDismissedOpIds] = useState<string[]>([]);
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
@@ -307,6 +309,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setLiveLogsLoading(false);
     setStatusNotice(null);
     setMutationBusy(false);
+    setRefreshingOverview(false);
+    overviewSeqRef.current += 1;
+    topologyRevision.current += 1;
+    hostPrivilegeRevisionRef.current += 1;
     setOperations([]);
     setDismissedOpIds([]);
     sessionOpIdsRef.current.clear();
@@ -325,7 +331,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const fetchLiveOverview = useCallback(
     async (opts?: {
-      sortOrder?: DockerImageSortOrder;
       signal?: AbortSignal;
       clearNoticeOnSuccess?: boolean;
     }) => {
@@ -336,27 +341,27 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (!ctx) {
         return false;
       }
-      const revision = ++topologyRevision.current;
+      const seq = ++overviewSeqRef.current;
+      const topoRev = topologyRevision.current;
+      const hpRev = hostPrivilegeRevisionRef.current;
       setRefreshingOverview(true);
       try {
-        const sort = opts?.sortOrder ?? imageSort;
         const res = await workbenchApiGet<Record<string, unknown>>(
           ctx,
-          `/api/overview?sort=${encodeURIComponent(sort)}`,
+          '/api/overview',
           { timeoutMs: 8000, signal: opts?.signal },
         );
-        if (opts?.signal?.aborted) {
+        if (opts?.signal?.aborted || seq !== overviewSeqRef.current) {
           return false;
         }
-        const currentTopology = revision === topologyRevision.current;
+        const currentTopology = topoRev === topologyRevision.current;
+        const currentHostPrivilege = hpRev === hostPrivilegeRevisionRef.current;
         if (!res.ok || !res.data) {
-          if (currentTopology) {
-            setStatusNotice(
-              res.timedOut
-                ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
-                : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
-            );
-          }
+          setStatusNotice(
+            res.timedOut
+              ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
+              : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
+          );
           return false;
         }
         const normalized = normalizeDockerOverviewPayload(res.data);
@@ -387,7 +392,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
         setPendingContainerUpgrades(normalized.pendingContainerUpgrades);
         setComposeEngine(normalized.composeEngine);
-        setHostPrivilege(normalized.hostPrivilege);
+        if (currentHostPrivilege) {
+          setHostPrivilege(normalized.hostPrivilege);
+        }
         if (Array.isArray(res.data.operations)) {
           const nextOps = normalizeOperationList(res.data.operations);
           for (const op of nextOps) {
@@ -395,17 +402,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           }
           setOperations((prev) => mergeOverviewOperations(nextOps, prev, sessionOpIdsRef.current));
         }
-        if (currentTopology && opts?.clearNoticeOnSuccess !== false) {
+        if (opts?.clearNoticeOnSuccess !== false) {
           setStatusNotice(null);
         }
         return true;
       } finally {
-        if (!opts?.signal?.aborted) {
+        if (seq === overviewSeqRef.current) {
           setRefreshingOverview(false);
         }
       }
     },
-    [imageSort, trackActiveOperation],
+    [trackActiveOperation],
   );
 
   useEffect(() => {
@@ -904,6 +911,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       hostPrivRequestModal.loading ||
       hostPrivRequestModal.invalidated ||
       hostPrivRequestModal.expired ||
+      hostPrivRequestModal.confirmSending ||
       hostPrivRequestModal.submitting
     ) {
       return;
@@ -944,22 +952,40 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     if (!res.ok) {
+      refreshHostPrivilegeOnConflict(res.errorCode);
       const invalidated = isHostPrivilegeChallengeInvalidatedError(res.errorCode);
+      if (!invalidated) {
+        requestConfirmSentRef.current = false;
+      }
       setHostPrivRequestModal((prev) => ({
         ...prev,
+        checkboxChecked: invalidated ? prev.checkboxChecked : false,
         confirmSending: false,
         confirmAcked: false,
         invalidated: prev.invalidated || invalidated,
         error:
           res.error ||
-          '确认知情记录未能同步到服务端，当前申请已无法继续，请关闭弹窗后重新发起申请。',
+          (invalidated
+            ? '确认知情记录未能同步到服务端，当前申请已无法继续，请关闭弹窗后重新发起申请。'
+            : '确认知情记录未能同步到服务端，请重新勾选重试。'),
+      }));
+      return;
+    }
+    if (res.data?.confirmed === false) {
+      requestConfirmSentRef.current = false;
+      setHostPrivRequestModal((prev) => ({
+        ...prev,
+        checkboxChecked: false,
+        confirmSending: false,
+        confirmAcked: false,
+        error: '服务端未确认风险提示，请重新勾选重试。',
       }));
       return;
     }
     setHostPrivRequestModal((prev) => ({
       ...prev,
       confirmSending: false,
-      confirmAcked: res.data?.confirmed !== false,
+      confirmAcked: true,
       error: null,
     }));
   };
@@ -1012,6 +1038,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     requestConfirmSentRef.current = false;
     setHostPrivRequestModal(createClosedRequestModalState());
     if (nextHp) {
+      hostPrivilegeRevisionRef.current += 1;
       setHostPrivilege(nextHp);
       setHostPrivPanelOpen(true);
       setStatusNotice(
@@ -1142,6 +1169,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setHostPrivRevokeModal(createClosedRevokeModalState());
     const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
     if (nextHp) {
+      hostPrivilegeRevisionRef.current += 1;
       setHostPrivilege(nextHp);
     }
     setHostPrivConfirm(null);
@@ -1171,6 +1199,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }
       const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
       if (nextHp) {
+        hostPrivilegeRevisionRef.current += 1;
         setHostPrivilege(nextHp);
       }
       setStatusNotice('已取消本次宿主级权限申请，当前维持普通编排模式。');
@@ -3246,6 +3275,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 hostPrivRequestModal.loading ||
                 hostPrivRequestModal.invalidated ||
                 hostPrivRequestModal.expired ||
+                hostPrivRequestModal.confirmSending ||
                 hostPrivRequestModal.submitting
               }
               onChange={(checked) => void handleHostPrivRequestCheckboxChange(checked)}

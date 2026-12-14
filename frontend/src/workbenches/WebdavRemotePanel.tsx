@@ -126,10 +126,21 @@ export function WebdavRemotePanel() {
   const pickerField = (title: string, id: string, picker: React.ReactNode) =>
     <div style={{ display: 'grid', gap: 4, minWidth: 0 }}><label className="hg-field-label" htmlFor={id}>{title}</label>{picker}</div>;
 
+  const pillTone =
+    saved?.status === 'published' || saved?.status === 'connected'
+      ? 'hg-pill-ok'
+      : saved?.status === 'error'
+        ? 'hg-pill-danger'
+        : saved?.status === 'waiting'
+          ? 'hg-pill-warn'
+          : saved?.status === 'updating' || saved?.status === 'connecting'
+            ? 'hg-pill-system'
+            : 'hg-pill-neutral';
+
   return <section className="hg-dm-panel" aria-label="远程访问">
     <div className="hg-dm-panel-head">
       <h3 className="hg-dm-panel-title">远程访问</h3>
-      {saved && <span className="hg-dm-status-pill">{labels[saved.status] || saved.status}</span>}
+      {saved && <span className={`hg-dm-status-pill ${pillTone}`}>{labels[saved.status] || saved.status}</span>}
     </div>
     <form onSubmit={save} style={{ display: 'grid', gap: 14 }}>
       <fieldset disabled={!saved || busy} style={{ border: 0, padding: 0, margin: 0, display: 'grid', gap: 12, minWidth: 0 }}>
@@ -173,7 +184,7 @@ export function WebdavRemotePanel() {
         </>}
         <div><button type="submit" className="hg-btn hg-btn-primary">{busy ? '正在保存…' : '保存远程访问设置'}</button></div>
       </fieldset>
-      {error && <div role="alert" className="hg-modal-info-box">{error}{!saved && <button type="button" className="hg-btn" onClick={() => setRetry(x => x + 1)}>重试</button>}</div>}
+      {error && <div role="alert" className="hg-modal-danger-box">{error}{!saved && <button type="button" className="hg-btn" onClick={() => setRetry(x => x + 1)}>重试</button>}</div>}
       {saved?.message && <div role="status" className="hg-modal-info-box">{saved.message}</div>}
       {saved?.url && <>
         {field('客户端连接地址', <input className="hg-input" ref={addressRef} readOnly value={saved.url} onFocus={e => e.target.select()} />)}

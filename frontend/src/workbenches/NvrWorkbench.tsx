@@ -89,8 +89,13 @@ export const NvrWorkbench: React.FC = () => {
   const [cameraModalOpen, setCameraModalOpen] = useState<boolean>(false);
   const [editingCamera, setEditingCamera] = useState<NvrCameraItem | null>(null);
   const [deletingCamera, setDeletingCamera] = useState<NvrCameraItem | null>(null);
-  const [cameraBusyId, setCameraBusyId] = useState<string | null>(null);
+  const [cameraBusy, setCameraBusy] = useState<{
+    id: string;
+    action: 'recording' | 'audio' | 'reprobe' | 'delete';
+  } | null>(null);
   const [cameraNotice, setCameraNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const cameraModalTriggerRef = useRef<HTMLElement | null>(null);
+  const deleteCameraTriggerRef = useRef<HTMLElement | null>(null);
 
   // Storage directory picker
   const [selectedRecordingDir, setSelectedRecordingDir] = useState<string>(
@@ -246,7 +251,7 @@ export const NvrWorkbench: React.FC = () => {
   ) => {
     setCameraNotice(null);
     if (!runtimeCtx) return;
-    setCameraBusyId(cam.id);
+    setCameraBusy({ id: cam.id, action: patch.recordingEnabled !== undefined ? 'recording' : 'audio' });
     try {
       const res = await workbenchApiPost<{ camera?: NvrCameraItem }>(
         runtimeCtx,
@@ -260,14 +265,14 @@ export const NvrWorkbench: React.FC = () => {
       }
       updateCamera(res.data.camera);
     } finally {
-      setCameraBusyId(null);
+      setCameraBusy(null);
     }
   };
 
   const handleReprobeCamera = async (cam: NvrCameraItem) => {
     setCameraNotice(null);
     if (!runtimeCtx) return;
-    setCameraBusyId(cam.id);
+    setCameraBusy({ id: cam.id, action: 'reprobe' });
     try {
       const res = await workbenchApiPost<{ camera?: NvrCameraItem }>(
         runtimeCtx,
@@ -282,7 +287,7 @@ export const NvrWorkbench: React.FC = () => {
       updateCamera(res.data.camera);
       setCameraNotice({ tone: 'ok', text: `已完成「${cam.name}」的码流重新探测` });
     } finally {
-      setCameraBusyId(null);
+      setCameraBusy(null);
     }
   };
 
@@ -292,7 +297,7 @@ export const NvrWorkbench: React.FC = () => {
     setDeletingCamera(null);
     setCameraNotice(null);
     if (!runtimeCtx) return;
-    setCameraBusyId(cam.id);
+    setCameraBusy({ id: cam.id, action: 'delete' });
     try {
       const res = await workbenchApiPost<{ id?: string }>(
         runtimeCtx,
@@ -310,7 +315,7 @@ export const NvrWorkbench: React.FC = () => {
       }));
       setCameraNotice({ tone: 'ok', text: `已删除摄像机「${cam.name}」（磁盘已有历史录像文件保留）` });
     } finally {
-      setCameraBusyId(null);
+      setCameraBusy(null);
     }
   };
 
@@ -350,7 +355,8 @@ export const NvrWorkbench: React.FC = () => {
             id="nvr-top-add-camera-btn"
             type="button"
             className="hg-btn hg-btn-sm hg-btn-primary"
-            onClick={() => {
+            onClick={(e) => {
+              cameraModalTriggerRef.current = e.currentTarget;
               setEditingCamera(null);
               setCameraModalOpen(true);
             }}
@@ -415,7 +421,8 @@ export const NvrWorkbench: React.FC = () => {
                 <button
                   type="button"
                   className="hg-btn hg-btn-primary hg-btn-sm"
-                  onClick={() => {
+                  onClick={(e) => {
+                    cameraModalTriggerRef.current = e.currentTarget;
                     setEditingCamera(null);
                     setCameraModalOpen(true);
                   }}
@@ -483,7 +490,8 @@ export const NvrWorkbench: React.FC = () => {
           ) : (
             <div className="hg-nvr-camera-list">
               {state.cameras.map((cam) => {
-                const busy = cameraBusyId === cam.id;
+                const busy = cameraBusy?.id === cam.id;
+                const reprobeBusy = busy && cameraBusy?.action === 'reprobe';
                 return (
                   <article key={cam.id} className="hg-dm-panel hg-nvr-camera-card">
                     <div className="hg-dm-panel-head">
@@ -493,7 +501,7 @@ export const NvrWorkbench: React.FC = () => {
                         </span>
                         <div>
                           <h3 className="hg-dm-panel-title">{cam.name}</h3>
-                          <p className="hg-field-hint hg-tabular">主码流：{cam.mainUrlMasked}</p>
+                          <p className="hg-field-hint hg-tabular-nums">主码流：{cam.mainUrlMasked}</p>
                         </div>
                       </div>
                       <span className={`hg-dm-status-pill ${cam.recording || cam.motionListening ? 'hg-pill-ok' : 'hg-pill-neutral'}`}
@@ -535,6 +543,7 @@ export const NvrWorkbench: React.FC = () => {
                           type="button"
                           className={`hg-btn hg-btn-sm ${cam.audioEnabled ? 'hg-btn-primary' : ''}`}
                           disabled={busy}
+                          aria-pressed={cam.audioEnabled}
                           onClick={() =>
                             void handleToggleCamera(cam, { audioEnabled: !cam.audioEnabled })
                           }
@@ -553,13 +562,14 @@ export const NvrWorkbench: React.FC = () => {
                           disabled={busy}
                           onClick={() => void handleReprobeCamera(cam)}
                         >
-                          {busy ? '处理中…' : '重新探测'}
+                          {reprobeBusy ? '探测中…' : '重新探测'}
                         </button>
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
                           disabled={busy}
-                          onClick={() => {
+                          onClick={(e) => {
+                            cameraModalTriggerRef.current = e.currentTarget;
                             setEditingCamera(cam);
                             setCameraModalOpen(true);
                           }}
@@ -570,7 +580,10 @@ export const NvrWorkbench: React.FC = () => {
                           type="button"
                           className="hg-btn hg-btn-sm"
                           disabled={busy}
-                          onClick={() => setDeletingCamera(cam)}
+                          onClick={(e) => {
+                            deleteCameraTriggerRef.current = e.currentTarget;
+                            setDeletingCamera(cam);
+                          }}
                         >
                           删除
                         </button>
@@ -614,7 +627,7 @@ export const NvrWorkbench: React.FC = () => {
         isOpen={cameraModalOpen}
         editingCamera={editingCamera}
         runtimeCtx={runtimeCtx}
-        triggerElementId="nvr-top-add-camera-btn"
+        triggerRef={cameraModalTriggerRef}
         onClose={() => setCameraModalOpen(false)}
         onSaved={(savedCam) => {
           applyStateMutation((prev) => {
@@ -635,22 +648,23 @@ export const NvrWorkbench: React.FC = () => {
         isOpen={Boolean(deletingCamera)}
         modalId="nvr-delete-camera-modal"
         title="确认删除摄像机"
+        triggerRef={deleteCameraTriggerRef}
         onClose={() => setDeletingCamera(null)}
-        footer={
+        footer={({ onRequestClose }) => (
           <div className="hg-nvr-modal-footer-right">
-            <button type="button" className="hg-btn" onClick={() => setDeletingCamera(null)}>
+            <button type="button" className="hg-btn" onClick={onRequestClose}>
               取消
             </button>
             <button
               type="button"
-              className="hg-btn hg-btn-primary"
+              className="hg-btn hg-btn-danger"
               onClick={() => void handleConfirmDeleteCamera()}
               data-testid="nvr-confirm-delete-camera-btn"
             >
               确认删除配置
             </button>
           </div>
-        }
+        )}
       >
         <p className="hg-field-hint">
           确认移除摄像机「{deletingCamera?.name}」？删除后将停止该路推流与继续录像；

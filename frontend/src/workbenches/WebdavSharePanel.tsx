@@ -4,6 +4,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { getParentDirectoryPath } from '../lib/folderBrowserState';
 import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
 
@@ -55,8 +56,21 @@ export function WebdavSharePanel() {
   const [children, setChildren] = useState<string[]>([]);
   const [loadingDirs, setLoadingDirs] = useState(false);
   const [browseError, setBrowseError] = useState('');
+  const mountedRef = useRef(true);
+  const refreshControllerRef = useRef<AbortController | null>(null);
+  const refreshRequestRef = useRef(0);
+  const browseControllerRef = useRef<AbortController | null>(null);
   const browseRequest = useRef(0);
   const addressInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshControllerRef.current?.abort();
+      browseControllerRef.current?.abort();
+    };
+  }, []);
 
   const apply = useCallback((next: Share) => {
     setShare(next);
@@ -71,64 +85,116 @@ export function WebdavSharePanel() {
     setLoaded(true);
   }, []);
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
+  const refresh = useCallback(async () => {
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
       setNotice('无法连接插件，请从 Hub 或小米智能存储中打开工作台。');
       return;
     }
+    refreshControllerRef.current?.abort();
+    const controller = new AbortController();
+    refreshControllerRef.current = controller;
+    const reqId = ++refreshRequestRef.current;
     setBusy(true);
-    const res = await workbenchApiGet<{share: Share}>(ctx, '/api/share', { signal });
-    if (signal?.aborted) return;
-    setBusy(false);
-    if (res.ok && res.data?.share) {
-      apply(res.data.share);
-      setNotice('');
-    } else {
-      setNotice(res.error || '读取共享状态失败，请重试。');
+    try {
+      const res = await workbenchApiGet<{ share: Share }>(ctx, '/api/share', { signal: controller.signal });
+      if (controller.signal.aborted || reqId !== refreshRequestRef.current || !mountedRef.current) return;
+      if (res.ok && res.data?.share) {
+        apply(res.data.share);
+        setNotice('');
+      } else {
+        setNotice(res.error || '读取共享状态失败，请重试。');
+      }
+    } finally {
+      if (refreshControllerRef.current === controller) {
+        refreshControllerRef.current = null;
+      }
+      if (reqId === refreshRequestRef.current && mountedRef.current) {
+        setBusy(false);
+      }
     }
   }, [apply]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    return () => controller.abort();
+    void refresh();
+    return () => {
+      refreshRequestRef.current += 1;
+      refreshControllerRef.current?.abort();
+    };
   }, [refresh]);
 
+  const cancelBrowse = () => {
+    browseRequest.current += 1;
+    browseControllerRef.current?.abort();
+    browseControllerRef.current = null;
+    if (mountedRef.current) {
+      setLoadingDirs(false);
+    }
+  };
+
   const browseDir = async (path: string) => {
+    browseControllerRef.current?.abort();
+    const controller = new AbortController();
+    browseControllerRef.current = controller;
     const id = ++browseRequest.current;
     setBrowse(path);
     setChildren([]);
     setBrowseError('');
     const ctx = resolveWorkbenchRuntimeContext('webdav');
-    if (!ctx) return;
+    if (!ctx) {
+      setBrowseError('无法连接插件，请从 Hub 或小米智能存储中打开工作台。');
+      return;
+    }
     setLoadingDirs(true);
-    const res = await workbenchApiGet<{directories: string[]}>(ctx,
-      '/api/directories?target=nas&parent=' + encodeURIComponent(path));
-    if (id !== browseRequest.current) return;
-    setLoadingDirs(false);
-    if (res.ok && Array.isArray(res.data?.directories)) {
-      if (!res.data.directories.includes(path)) setBrowseError('无法读取这个目录，请检查存储池和目录是否可用。');
-      setChildren(res.data.directories.filter(p => p !== path));
-    } else {
-      setBrowseError(res.error || '无法读取目录列表。');
+    try {
+      const res = await workbenchApiGet<{ directories: string[] }>(
+        ctx,
+        '/api/directories?target=nas&parent=' + encodeURIComponent(path),
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted || id !== browseRequest.current || !mountedRef.current) return;
+      if (res.ok && Array.isArray(res.data?.directories)) {
+        if (!res.data.directories.includes(path)) setBrowseError('无法读取这个目录，请检查存储池和目录是否可用。');
+        setChildren(res.data.directories.filter(p => p !== path));
+      } else if (res.errorCode !== 'ABORTED') {
+        setBrowseError(res.error || '无法读取目录列表。');
+      }
+    } finally {
+      if (browseControllerRef.current === controller) {
+        browseControllerRef.current = null;
+      }
+      if (id === browseRequest.current && mountedRef.current) {
+        setLoadingDirs(false);
+      }
     }
   };
 
   const configure = async (enabled: boolean) => {
+    if (busy) return;
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) return;
+    refreshRequestRef.current += 1;
+    refreshControllerRef.current?.abort();
+    const reqId = ++refreshRequestRef.current;
     setBusy(true);
     setNotice('');
-    const body = enabled ? { enabled, directory, username, password, readOnly, port: Number(port),
-      certificateMode: mode, ...(mode === 'custom' && (cert || key) ? {certificatePem: cert, privateKeyPem: key} : {}) } : { enabled };
-    const res = await workbenchApiPost<{share: Share}>(ctx, '/api/share/configure', body, { timeoutMs: 30000 });
-    setBusy(false);
-    if (res.ok && res.data?.share) {
-      apply(res.data.share);
-      if (!res.data.share.error) setNotice(enabled ? '共享设置已生效。' : '共享已停止。');
-    } else {
-      setNotice(res.error || '保存共享设置失败。');
+    try {
+      const body = enabled ? {
+        enabled, directory, username, password, readOnly, port: Number(port),
+        certificateMode: mode, ...(mode === 'custom' && (cert || key) ? { certificatePem: cert, privateKeyPem: key } : {}),
+      } : { enabled };
+      const res = await workbenchApiPost<{ share: Share }>(ctx, '/api/share/configure', body, { timeoutMs: 30000 });
+      if (!mountedRef.current || reqId !== refreshRequestRef.current) return;
+      if (res.ok && res.data?.share) {
+        apply(res.data.share);
+        if (!res.data.share.error) setNotice(enabled ? '共享设置已生效。' : '共享已停止。');
+      } else {
+        setNotice(res.error || '保存共享设置失败。');
+      }
+    } finally {
+      if (reqId === refreshRequestRef.current && mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -144,7 +210,13 @@ export function WebdavSharePanel() {
   };
 
   const stateText = share.running ? '运行中' : share.enabled ? '启动失败' : '已关闭';
+  const pillClass = loaded
+    ? (share.running ? 'hg-pill-ok' : share.enabled ? 'hg-pill-danger' : 'hg-pill-neutral')
+    : 'hg-pill-system';
   const trustPem = share.trustCertificatePem;
+  const formDisabled = !loaded || busy;
+  const parentDir = browse !== null ? getParentDirectoryPath(browse, share.sandboxRoot) : null;
+
   return (
     <section className="hg-dm-panel">
       <div className="hg-dm-panel-head">
@@ -152,11 +224,11 @@ export function WebdavSharePanel() {
           <span className="hg-dm-section-icon"><HyperGlassIcon name="folder" size={20} /></span>
           <h3 className="hg-dm-panel-title">局域网共享</h3>
         </div>
-        <span className={'hg-dm-status-pill ' + (share.running ? 'hg-pill-ok' : 'hg-pill-system')}>
+        <span className={'hg-dm-status-pill ' + pillClass}>
           {loaded ? stateText : '等待读取'}
         </span>
       </div>
-      <div className="hg-workbench-stack" style={{gap: 14}}>
+      <div className="hg-workbench-stack" style={{ gap: 14 }}>
         {share.error && <div className="hg-modal-danger-box" role="alert">{share.error}</div>}
         {share.running && <div className="hg-modal-info-box">
           <label className="hg-field-label" htmlFor="dav-share-address">客户端连接地址 · {share.username} · {share.readOnly ? '只读' : '读写'}</label>
@@ -166,52 +238,52 @@ export function WebdavSharePanel() {
           </div>
           {share.certificateMode === 'custom' && <p>使用域名证书连接时，请把地址中的 NAS IP 换成证书上对应的域名。</p>}
         </div>}
-        <form className="hg-workbench-stack" style={{gap: 14}}
+        <form className="hg-workbench-stack" style={{ gap: 14 }}
           onSubmit={event => { event.preventDefault(); void configure(true); }}>
           <div>
             <label htmlFor="dav-share-dir" className="hg-field-label">共享目录</label>
             <div className="hg-folder-new-row">
-              <input id="dav-share-dir" className={field} readOnly value={directory} placeholder="选择 NAS 数据区内的子目录" />
-              <button type="button" className="hg-btn" disabled={busy || !loaded}
+              <input id="dav-share-dir" className={field} readOnly disabled={formDisabled} value={directory} placeholder="选择 NAS 数据区内的子目录" />
+              <button type="button" className="hg-btn" disabled={formDisabled}
                 onClick={() => void browseDir(directory || share.sandboxRoot)}>浏览</button>
             </div>
           </div>
           <div className="hg-wb-grid-2">
             <label><span className="hg-field-label">WebDAV 用户名</span>
-              <input className={field} required maxLength={128} autoComplete="off" value={username}
+              <input className={field} required maxLength={128} autoComplete="off" disabled={formDisabled} value={username}
                 onChange={e => setUsername(e.target.value)} /></label>
             <label><span className="hg-field-label">{share.hasPassword ? '更换密码' : 'WebDAV 密码'}</span>
               <input className={field} type="password" autoComplete="new-password" required={!share.hasPassword}
-                maxLength={1024} value={password} placeholder={share.hasPassword ? '留空沿用现有密码' : '设置共享专用密码'}
+                disabled={formDisabled} maxLength={1024} value={password} placeholder={share.hasPassword ? '留空沿用现有密码' : '设置共享专用密码'}
                 onChange={e => setPassword(e.target.value)} /></label>
           </div>
           <div className="hg-wb-grid-2">
             <div>
               <label className="hg-field-label" htmlFor="dav-share-access">访问权限</label>
               <AdaptivePicker id="dav-share-access" sheetTitle="选择访问权限" variant="dual-line"
-                options={accessOptions} value={readOnly ? 'ro' : 'rw'} onChange={v => setReadOnly(v === 'ro')} />
+                disabled={formDisabled} options={accessOptions} value={readOnly ? 'ro' : 'rw'} onChange={v => setReadOnly(v === 'ro')} />
             </div>
             <div>
               <label className="hg-field-label" htmlFor="dav-share-port">HTTPS 端口</label>
-              <HyperGlassNumberInput id="dav-share-port" required min={1024} max={65535} stepper={false} value={port}
+              <HyperGlassNumberInput id="dav-share-port" required min={1024} max={65535} stepper={false} disabled={formDisabled} value={port}
                 onChange={setPort} />
             </div>
           </div>
           <div>
             <label className="hg-field-label" htmlFor="dav-share-cert-mode">HTTPS 证书</label>
             <AdaptivePicker<CertificateMode> id="dav-share-cert-mode" sheetTitle="选择 HTTPS 证书" variant="dual-line"
-              options={certificateOptions} value={mode} onChange={setMode} />
+              disabled={formDisabled} options={certificateOptions} value={mode} onChange={setMode} />
           </div>
           {mode === 'custom' && <div className="hg-wb-grid-2">
             <label><span className="hg-field-label">PEM 证书链</span>
               <HyperGlassTextarea variant="code" rows={4} autoComplete="off" spellCheck={false}
-                placeholder="已有证书时可留空" value={cert} onChange={e => setCert(e.target.value)} /></label>
+                disabled={formDisabled} placeholder="已有证书时可留空" value={cert} onChange={e => setCert(e.target.value)} /></label>
             <label><span className="hg-field-label">PEM 私钥</span>
               <HyperGlassTextarea variant="code" rows={4} autoComplete="off" spellCheck={false}
-                placeholder="更换证书时一并填入未加密的私钥" value={key} onChange={e => setKey(e.target.value)} /></label>
+                disabled={formDisabled} placeholder="更换证书时一并填入未加密的私钥" value={key} onChange={e => setKey(e.target.value)} /></label>
           </div>}
-          <div className="hg-wb-actions" style={{flexWrap: 'wrap'}}>
-            <button type="submit" className="hg-btn hg-btn-primary" disabled={!loaded || busy || !directory}>
+          <div className="hg-wb-actions" style={{ flexWrap: 'wrap' }}>
+            <button type="submit" className="hg-btn hg-btn-primary" disabled={formDisabled || !directory}>
               {busy ? '处理中…' : share.running ? '应用共享设置' : '启用 HTTPS 共享'}
             </button>
             {share.enabled && <button type="button" className="hg-btn hg-btn-danger" disabled={busy}
@@ -232,16 +304,16 @@ export function WebdavSharePanel() {
         {notice && <div className="hg-modal-info-box" role="status">{notice}</div>}
       </div>
       {browse !== null && <HyperGlassModal isOpen modalId="dav-share-dir-browser" title="选择共享目录"
-        onClose={() => setBrowse(null)} footer={<>
-          <button type="button" className="hg-btn" onClick={() => setBrowse(null)}>取消</button>
+        onClose={() => { cancelBrowse(); setBrowse(null); }} footer={<>
+          <button type="button" className="hg-btn" onClick={() => { cancelBrowse(); setBrowse(null); }}>取消</button>
           <button type="button" className="hg-btn hg-btn-primary" disabled={!browse || browse === share.sandboxRoot || loadingDirs || !!browseError}
-            onClick={() => { setDirectory(browse); setBrowse(null); }}>选择当前目录</button>
+            onClick={() => { cancelBrowse(); setDirectory(browse); setBrowse(null); }}>选择当前目录</button>
         </>}>
-        <div className="hg-workbench-stack" style={{gap: 8}}>
-          <div className="hg-modal-info-box" style={{overflowWrap: 'anywhere'}}>{browse}</div>
-          {browse !== share.sandboxRoot && <button className="hg-btn" type="button"
-            onClick={() => void browseDir(browse.slice(0, browse.lastIndexOf('/')))}>上一级</button>}
-          {loadingDirs ? <p role="status">正在读取目录…</p> : browseError ? <p role="alert">{browseError}</p> :
+        <div className="hg-workbench-stack" style={{ gap: 8 }}>
+          <div className="hg-modal-info-box" style={{ overflowWrap: 'anywhere' }}>{browse}</div>
+          {parentDir !== null && <button className="hg-btn" type="button"
+            onClick={() => void browseDir(parentDir)}>上一级</button>}
+          {loadingDirs ? <p role="status">正在读取目录…</p> : browseError ? <div role="alert" className="hg-modal-danger-box">{browseError}</div> :
             children.length === 0 ? <p>当前目录下没有子目录。</p> : children.map(path =>
               <button key={path} className="hg-folder-tree-item" type="button" onClick={() => void browseDir(path)}>
                 <span className="hg-folder-tree-main"><HyperGlassIcon name="folder" size={18} />

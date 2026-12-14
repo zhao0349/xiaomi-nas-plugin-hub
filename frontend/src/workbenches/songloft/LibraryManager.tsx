@@ -32,10 +32,13 @@ function useTracks(playlistId: number | null, revision: number, candidates = fal
   if (candidates) params.set('view', 'candidates');
   const path = playlistId === null ? null : 'library/songs?' + params;
   const { data: page, error: pageError } = useRead<Results>(path, revision);
-  const [expanded, setExpanded] = useState<{ path: string; data: Results | null; error: string } | null>(null);
+  const [expanded, setExpanded] = useState<{ path: string; page: Results; data: Results | null; error: string } | null>(null);
   const multiple = Boolean(editing && page && page.total > page.songs.length);
   useEffect(() => {
-    if (!multiple || !page || !path) return;
+    if (!multiple || !page || !path) {
+      setExpanded(null);
+      return;
+    }
     const controller = new AbortController();
     const collect = async () => {
       const pageQuery = new URLSearchParams(path.split('?')[1]);
@@ -48,24 +51,29 @@ function useTracks(playlistId: number | null, revision: number, candidates = fal
         songs.push(...next.songs);
         total = next.total;
       }
-      if (!controller.signal.aborted) setExpanded({ path, data: { songs, total: songs.length }, error: '' });
+      if (!controller.signal.aborted) setExpanded({ path, page, data: { songs, total: songs.length }, error: '' });
     };
     void collect().catch(e => {
-      if (!controller.signal.aborted) setExpanded({ path, data: null, error: e instanceof Error ? e.message : '读取完整列表失败' });
+      if (!controller.signal.aborted) setExpanded({ path, page, data: null, error: e instanceof Error ? e.message : '读取完整列表失败' });
     });
     return () => controller.abort();
   }, [multiple, page, path]);
-  const complete = expanded?.path === path ? expanded : null;
-  const data = multiple ? complete?.data || null : page;
+  const complete = expanded?.path === path && expanded.page === page ? expanded : null;
+  const staleSamePath = Boolean(multiple && !complete && expanded && expanded.path === path && expanded.data);
+  const expanding = Boolean(multiple && !complete && !pageError);
+  const data = multiple ? (complete ? complete.data : (staleSamePath ? expanded!.data : null)) : page;
   const error = pageError || (multiple && complete?.error) || '';
   useEffect(() => {
     if (data && offset > 0 && offset >= data.total) setOffset(Math.floor(Math.max(0, data.total - 1) / pageSize) * pageSize);
   }, [data, offset]);
-  return { data, error, query, offset, setOffset, search(value: string) { setQuery(value); setOffset(0); } };
+  return { data, error, expanding, query, offset, setOffset, search(value: string) { setQuery(value); setOffset(0); } };
 }
 
 function TrackSearch({ tracks, disabled = false }: { tracks: ReturnType<typeof useTracks>; disabled?: boolean }) {
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(tracks.query);
+  useEffect(() => {
+    setInput(tracks.query);
+  }, [tracks.query]);
   return <form className="sl-row" role="search" onSubmit={e => { e.preventDefault(); tracks.search(input.trim()); }}>
     <input className="hg-input" type="search" aria-label="搜索歌曲" placeholder="搜索歌曲或歌手" value={input} disabled={disabled}
       onChange={e => { setInput(e.target.value); if (!e.target.value) tracks.search(''); }} />
@@ -77,9 +85,9 @@ function Pages({ tracks, disabled = false }: { tracks: ReturnType<typeof useTrac
   const total = tracks.data?.total || 0;
   if (!tracks.offset && total <= pageSize) return null;
   return <div className="sl-row sl-pages">
-    <button className="hg-btn" disabled={disabled || !tracks.offset} onClick={() => tracks.setOffset(tracks.offset - pageSize)}>上一页</button>
+    <button type="button" className="hg-btn" disabled={disabled || !tracks.offset} onClick={() => tracks.setOffset(tracks.offset - pageSize)}>上一页</button>
     <span>第 {Math.floor(tracks.offset / pageSize) + 1} / {Math.max(1, Math.ceil(total / pageSize))} 页</span>
-    <button className="hg-btn" disabled={disabled || tracks.offset + pageSize >= total} onClick={() => tracks.setOffset(tracks.offset + pageSize)}>下一页</button>
+    <button type="button" className="hg-btn" disabled={disabled || tracks.offset + pageSize >= total} onClick={() => tracks.setOffset(tracks.offset + pageSize)}>下一页</button>
   </div>;
 }
 
@@ -136,15 +144,22 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
     { id: 'pick', label: restoring ? '选择歌曲' : '从曲库选歌' }, { id: 'source', label: '按音乐源添加' },
   ];
   return <HyperGlassModal isOpen modalId="sl-library-action" title={titles[kind]} closeDisabled={busy} onClose={onClose}
-    footer={<><button className="hg-btn" disabled={busy} onClick={onClose}>取消</button>
-      <button className={`hg-btn ${destructive ? 'hg-btn-danger' : 'hg-btn-primary'}`} disabled={busy || !enabled} onClick={save}>
+    footer={<><button type="button" className="hg-btn" disabled={busy} onClick={onClose}>取消</button>
+      <button type="button" className={`hg-btn ${destructive ? 'hg-btn-danger' : 'hg-btn-primary'}`} disabled={busy || !enabled} onClick={save}>
         {busy ? '正在保存…' : saveLabel}</button></>}>
     <div className="sl-library-dialog">
       {needsName && <label className="sl-form sl-field">歌单名称<input className="hg-input" value={name} placeholder="输入歌单名称"
         disabled={busy} onChange={e => setName(e.target.value)} /></label>}
       {adding && <>
         <SegmentedControl ariaLabel="添加歌曲的方式" options={modeOptions} value={addMode}
-          onChange={id => { if (!busy) setAddMode(id as AddMode); }} />
+          onChange={id => {
+            if (busy) return;
+            const nextMode = id as AddMode;
+            setAddMode(nextMode);
+            if (nextMode !== 'pick' && tracks.query) {
+              tracks.search('');
+            }
+          }} />
         {addMode === 'pick' && <>
           <TrackSearch tracks={tracks} disabled={busy} />
           <p role="status">已选 {chosen.length} 首</p>
@@ -193,18 +208,25 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
   const [preview, setPreview] = useState<{ original: Results; songs: Track[] } | null>(null);
   const tracks = useTracks(list.id, revision, false, editing);
   const { busy, error, run } = useAction();
+  const interactionDisabled = busy || tracks.expanding;
+  useEffect(() => {
+    if (preview && preview.original !== tracks.data) {
+      setPreview(null);
+    }
+  }, [preview, tracks.data]);
   const songs = preview && preview.original === tracks.data ? preview.songs : tracks.data?.songs;
   const startingHere = starting?.playlistId === list.id;
 
   function reorder(move: Move) {
-    if (!tracks.data || !songs) return;
+    if (!tracks.data || !songs || interactionDisabled) return;
+    const snapshot = tracks.data;
     const track = songs.find(item => item.id === move.songId);
     const ordered = songs.filter(item => item.id !== move.songId);
     const anchor = ordered.findIndex(item => item.id === (move.beforeId ?? move.afterId));
     if (!track || anchor === -1) return;
     ordered.splice(anchor + (move.afterId !== undefined ? 1 : 0), 0, track);
-    setPreview({ original: tracks.data, songs: ordered });
     void run(async () => {
+      setPreview({ original: snapshot, songs: ordered });
       try {
         await post('library/songs/move', { playlistId: list.id, ...move });
         onChanged();
@@ -221,36 +243,36 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
           options={playlists.map(item => ({ value: String(item.id), label: item.name, description: `${item.count} 首歌曲` }))}
           onChange={id => onSelectPlaylist(Number(id))} />
         <div className="sl-row">
-        <button className="hg-btn" disabled={busy} aria-pressed={editing} onClick={() => { setEditing(!editing); setChosen([]); }}>
+        <button type="button" className="hg-btn" disabled={interactionDisabled} aria-pressed={editing} onClick={() => { setEditing(!editing); setChosen([]); }}>
           {editing ? '完成编辑' : '编辑列表'}</button>
-        <button className="hg-btn hg-btn-primary" disabled={!canPlay || !list.count} onClick={() => onPlay(list.id)}>
+        <button type="button" className="hg-btn hg-btn-primary" disabled={!canPlay || !list.count} onClick={() => onPlay(list.id)}>
           <HyperGlassIcon name="play" size={16} />{startingHere && !starting?.songId ? '正在点播…' : '播放全部'}</button>
       </div>
     </div>
     {editing && <div className="sl-row sl-edit-tools">
-      <button className="hg-btn hg-btn-sm" disabled={busy} onClick={() => setDialog('add')}>添加歌曲</button>
-      <button className="hg-btn hg-btn-sm" disabled={busy || !chosen.length} onClick={() => setDialog('remove')}>
+      <button type="button" className="hg-btn hg-btn-sm" disabled={interactionDisabled} onClick={() => setDialog('add')}>添加歌曲</button>
+      <button type="button" className="hg-btn hg-btn-sm" disabled={interactionDisabled || !chosen.length} onClick={() => setDialog('remove')}>
         {chosen.length ? `移除所选（${chosen.length}）` : '移除所选'}</button>
-      {!list.isLibrary && <><button className="hg-btn hg-btn-sm" disabled={busy} onClick={() => setDialog('rename')}>重命名</button>
-        <button className="hg-btn hg-btn-sm hg-btn-danger-subtle" disabled={busy} onClick={() => setDialog('delete')}>删除歌单</button></>}
+      {!list.isLibrary && <><button type="button" className="hg-btn hg-btn-sm" disabled={interactionDisabled} onClick={() => setDialog('rename')}>重命名</button>
+        <button type="button" className="hg-btn hg-btn-sm hg-btn-danger-subtle" disabled={interactionDisabled} onClick={() => setDialog('delete')}>删除歌单</button></>}
     </div>}
-    <TrackSearch tracks={tracks} disabled={busy} />
+    <TrackSearch tracks={tracks} disabled={interactionDisabled} />
     {(error || tracks.error) && <p className="hg-modal-danger-box" role="alert">{error || tracks.error}</p>}
-    {songs?.length ? <ReorderList items={songs} editing={editing} disabled={busy} onMove={reorder} render={(track, index) => <>
+    {songs?.length ? <ReorderList items={songs} editing={editing} disabled={interactionDisabled} onMove={reorder} render={(track, index) => <>
       {editing ? (
         <HyperGlassCheckbox
           ariaLabel={`选择《${track.title}》`}
           checked={chosen.includes(track.id)}
-          disabled={busy}
+          disabled={interactionDisabled}
           onChange={() => setChosen(ids => toggleId(ids, track.id))}
         />
       ) : <span className="sl-number" aria-hidden="true">{tracks.offset + index + 1}</span>}
       <TrackTitle track={track} />
-      <button className="hg-btn hg-btn-sm" disabled={!canPlay} aria-label={`从《${track.title}》开始播放`}
+      <button type="button" className="hg-btn hg-btn-sm" disabled={!canPlay} aria-label={`从《${track.title}》开始播放`}
         onClick={() => onPlay(list.id, track.id)}>{startingHere && starting?.songId === track.id ? '正在点播…' : <HyperGlassIcon name="play" size={16} />}</button>
     </>} /> : tracks.data ? <p>{tracks.query ? '没有找到匹配的歌曲。' : '列表中还没有歌曲。'}</p>
       : !tracks.error && <p role="status">正在读取歌曲…</p>}
-    {!editing && <Pages tracks={tracks} disabled={busy} />}
+    {!editing && <Pages tracks={tracks} disabled={interactionDisabled} />}
     {dialog && <LibraryDialog kind={dialog} list={list} libraryId={libraryId} revision={revision} removeIds={chosen}
       onClose={() => setDialog(null)} onSaved={id => { setDialog(null); setChosen([]); if (id !== undefined) onSelectPlaylist(id); onChanged(); }} />}
   </>;

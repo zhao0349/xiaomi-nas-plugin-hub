@@ -1,11 +1,67 @@
-import { useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
+import {
+  isTransientModalLayerTop,
+  registerTransientModalLayer,
+} from '../../components/useModalKeyboardFocus';
+import { acquireModalScrollLock, resolveScrollLockTarget } from '../../lib/modalScrollLock';
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function useNvrFullscreen() {
   const [stage, stageRef] = useState<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<'inline' | 'native' | 'window'>('inline');
+  const layerId = `nvr-fullscreen-${useId()}`;
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasFullscreenRef = useRef(false);
   const win = stage?.ownerDocument.defaultView;
   const touch = !!win && (win.navigator.maxTouchPoints > 0 || win.matchMedia('(any-pointer: coarse)').matches);
+
+  const capturePreviousFocus = useCallback((el: HTMLDivElement) => {
+    const root = el.getRootNode?.() as (Document | ShadowRoot) | null;
+    const doc = el.ownerDocument;
+    const active =
+      ((root && 'activeElement' in root ? root.activeElement : null) ??
+        doc.activeElement) as HTMLElement | null;
+    if (active && active !== doc.body && active !== doc.documentElement) {
+      previousFocusRef.current = active;
+    }
+  }, []);
+
+  const restorePreviousFocus = useCallback(() => {
+    const target = previousFocusRef.current;
+    previousFocusRef.current = null;
+    if (!target || !target.isConnected || typeof target.focus !== 'function') {
+      return;
+    }
+    target.focus({ preventScroll: true });
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        if (!target.isConnected) return;
+        const root = target.getRootNode?.() as (Document | ShadowRoot) | null;
+        const active =
+          ((root && 'activeElement' in root ? root.activeElement : null) ??
+            target.ownerDocument.activeElement) as Element | null;
+        if (
+          !active ||
+          active === target.ownerDocument.body ||
+          active === target.ownerDocument.documentElement ||
+          (root instanceof ShadowRoot && active === root.host)
+        ) {
+          target.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    const isFullscreen = mode !== 'inline';
+    if (wasFullscreenRef.current && !isFullscreen) {
+      restorePreviousFocus();
+    }
+    wasFullscreenRef.current = isFullscreen;
+  }, [mode, restorePreviousFocus]);
 
   useEffect(() => {
     if (!stage) return;
@@ -23,15 +79,58 @@ export function useNvrFullscreen() {
       try { stage.showPopover(); }
       catch { stage.removeAttribute('popover'); }
     }
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMode('inline');
+    const releaseScrollLock = acquireModalScrollLock(resolveScrollLockTarget(stage));
+    const unregisterLayer = registerTransientModalLayer(layerId);
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isTransientModalLayerTop(layerId)) {
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setMode('inline');
+        return;
+      }
+      if (event.key === 'Tab') {
+        const focusables = Array.from(stage.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        if (focusables.length === 0) {
+          event.preventDefault();
+          stage.focus({ preventScroll: true });
+          return;
+        }
+        const root = stage.getRootNode?.() as (Document | ShadowRoot) | null;
+        const active =
+          ((root && 'activeElement' in root ? root.activeElement : null) ??
+            stage.ownerDocument.activeElement) as HTMLElement | null;
+        const currentIndex = active ? focusables.indexOf(active) : -1;
+        if (currentIndex === -1) {
+          event.preventDefault();
+          focusables[event.shiftKey ? focusables.length - 1 : 0].focus({ preventScroll: true });
+          return;
+        }
+        const nextIndex = event.shiftKey
+          ? (currentIndex - 1 + focusables.length) % focusables.length
+          : (currentIndex + 1) % focusables.length;
+        event.preventDefault();
+        focusables[nextIndex].focus({ preventScroll: true });
+      }
     };
-    stage.ownerDocument.addEventListener('keydown', escape);
+
+    const targetWin = stage.ownerDocument.defaultView ?? (typeof window !== 'undefined' ? window : null);
+    targetWin?.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      stage.ownerDocument.removeEventListener('keydown', escape);
+      targetWin?.removeEventListener('keydown', handleKeyDown, true);
+      unregisterLayer();
+      releaseScrollLock();
+      try {
+        stage.hidePopover?.();
+      } catch {
+        /* Ignore if the browser already closed the top-layer popover. */
+      }
       stage.removeAttribute('popover');
     };
-  }, [stage, mode]);
+  }, [layerId, mode, stage]);
 
   useEffect(() => {
     if (!win || !touch || mode !== 'native') return;
@@ -62,6 +161,7 @@ export function useNvrFullscreen() {
       }
       return;
     }
+    capturePreviousFocus(stage);
     if (doc.fullscreenEnabled && stage.requestFullscreen) {
       try {
         await stage.requestFullscreen();

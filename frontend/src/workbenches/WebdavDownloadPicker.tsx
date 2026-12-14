@@ -44,22 +44,46 @@ export function WebdavDownloadPicker({ connection, onClose, onChoose }: {
     setParent(path);
   }
 
-  return <HyperGlassModal isOpen modalId="webdav-download-picker" title={`浏览 ${connection.name}`}
+  return <HyperGlassModal isOpen nested modalId="webdav-download-picker" title={`浏览 ${connection.name}`}
     subtitle={parent} onClose={onClose} closeAriaLabel="关闭远程文件选择器"
     triggerElementId="webdav-select-remote-dir-btn"
     footer={() => <>
-      {parent !== '/' && <button className="hg-btn" onClick={() => browse(parent.slice(0, parent.lastIndexOf('/')) || '/')}>上一级</button>}
-      <button className="hg-btn hg-btn-primary" disabled={!entries} onClick={() => onChoose(parent, 'directory')}>选择整个目录</button>
+      {parent !== '/' && <button type="button" className="hg-btn" onClick={() => browse(parent.slice(0, parent.lastIndexOf('/')) || '/')}>上一级</button>}
+      <button type="button" className="hg-btn hg-btn-primary" disabled={!entries} onClick={() => onChoose(parent, 'directory')}>选择整个目录</button>
     </>}>
-    <div className="hg-workbench-stack">
-      {error ? <div role="alert" className="hg-modal-danger-box">{error} <button className="hg-btn hg-btn-sm" onClick={() => setAttempt((n) => n + 1)}>重试</button></div>
-        : !entries ? <p role="status">正在读取文件列表…</p>
-          : !entries.length ? <p>这个目录中没有文件。</p> : null}
-      {entries?.map((entry) => <button className="hg-btn" key={entry.path} type="button"
-        style={{ width: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere', justifyContent: 'space-between', textAlign: 'left' }}
-        onClick={() => entry.isDir ? browse(entry.path) : onChoose(entry.path, 'file')}>
-        <span>{entry.name}</span><small>{entry.isDir ? '打开目录' : '选择文件'}</small>
-      </button>)}
+    <div className="hg-workbench-stack" style={{ gap: 8 }}>
+      {error ? (
+        <div role="alert" className="hg-modal-danger-box">
+          <span>{error}</span>{' '}
+          <button type="button" className="hg-btn hg-btn-sm" onClick={() => setAttempt((n) => n + 1)}>重试</button>
+        </div>
+      ) : !entries ? (
+        <p role="status">正在读取文件列表…</p>
+      ) : !entries.length ? (
+        <p>这个目录中没有文件。</p>
+      ) : null}
+      {entries?.map((entry) => (
+        <button
+          className="hg-folder-tree-item"
+          key={entry.path}
+          type="button"
+          style={{ height: 'auto' }}
+          onClick={() => entry.isDir ? browse(entry.path) : onChoose(entry.path, 'file')}
+        >
+          <span
+            className="hg-folder-tree-main"
+            style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' }}
+          >
+            {entry.name}
+          </span>
+          <span
+            className="hg-folder-tree-badge"
+            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+          >
+            {entry.isDir ? '打开目录' : '选择文件'}
+          </span>
+        </button>
+      ))}
     </div>
   </HyperGlassModal>;
 }

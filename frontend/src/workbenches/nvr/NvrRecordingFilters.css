@@ -67,6 +67,26 @@
   clip-path: inset(50%);
 }
 
+.nvr-wheel-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 64px;
+  padding-inline: 10px;
+}
+
+.nvr-wheel-chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform 160ms ease;
+}
+
+.nvr-wheel-trigger[aria-expanded="true"] .nvr-wheel-chevron {
+  transform: rotate(180deg);
+}
+
 @media (max-width: 639px) {
   .nvr-archive-filters { column-gap: 10px; }
 }

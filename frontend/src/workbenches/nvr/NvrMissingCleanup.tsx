@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useModalKeyboardFocus } from '../../components/useModalKeyboardFocus';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 
 interface CleanupJob {
@@ -72,48 +72,72 @@ export function MissingCleanupNotice({ cleanup }: { cleanup: MissingCleanup }) {
   </>;
 }
 
-export function MissingCleanupAction({ cleanup, onStarted }: { cleanup: MissingCleanup; onStarted: () => void }) {
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const card = useRef<HTMLDivElement>(null);
-  const holder = useRef<HTMLDivElement>(null);
-  const { restoreTriggerFocus } = useModalKeyboardFocus({ layerId: 'nvr-missing-warning', isOpen: open,
-    dialogRef: card, triggerRef: trigger, disabled: cleanup.busy, onCancel: () => setOpen(false) });
-  useLayoutEffect(() => {
-    const anchor = holder.current, panel = card.current;
-    const dialog = anchor?.closest<HTMLElement>('.hg-modal-dialog');
-    if (!open || !panel || !anchor || !dialog) return;
-    const measure = () => {
-      const bounds = dialog.getBoundingClientRect();
-      const scale = bounds.height / dialog.offsetHeight || 1;
-      panel.style.maxHeight = Math.max(0, (anchor.getBoundingClientRect().top - bounds.top) / scale - 12) + 'px';
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(dialog); observer.observe(anchor);
-    return () => observer.disconnect();
-  }, [open]);
-  useEffect(() => {
-    const el = holder.current;
-    if (!open || !el || cleanup.busy) return;
-    const outside = (e: Event) => { if (!e.composedPath().includes(el)) setOpen(false); };
-    el.ownerDocument.addEventListener('pointerdown', outside, true);
-    return () => el.ownerDocument.removeEventListener('pointerdown', outside, true);
-  }, [open, cleanup.busy]);
+export function MissingCleanupTrigger({ cleanup, open, onOpen }: {
+  cleanup: MissingCleanup; open: boolean; onOpen: () => void;
+}) {
   const running = cleanup.job?.status === 'running';
-  return <div className="nvr-missing-action" ref={holder}>
-    <button type="button" ref={trigger} className="hg-btn hg-btn-sm" aria-expanded={open}
-      disabled={!cleanup.ready || cleanup.busy || running} data-testid="nvr-missing-open" onClick={() => setOpen(!open)}>
-      {running ? '正在清理失效记录…' : '删除失效记录'}</button>
-    {open && <div ref={card} tabIndex={-1} role="dialog" aria-label="确认清理全库失效记录"
-      className="hg-dm-panel nvr-missing-warning" data-testid="nvr-missing-warning">
-      <strong>清理整个录像库的失效记录？</strong>
-      <p>将跨全部摄像机和日期，只核对记录所在目录中是否有对应文件名。清除后，即使把同名原片放回原处，这条记录也不会恢复。</p>
-      {cleanup.error && <p role="alert">{cleanup.error}</p>}
-      <div className="hg-nvr-controls-group"><button type="button" className="hg-btn hg-btn-sm" disabled={cleanup.busy}
-        onClick={() => { setOpen(false); restoreTriggerFocus(); }}>取消</button>
-        <button type="button" className="hg-btn hg-btn-sm hg-btn-danger" disabled={cleanup.busy || running}
-          data-testid="nvr-missing-confirm" onClick={async () => { if (await cleanup.start()) onStarted(); }}>确认清理</button></div>
-    </div>}
-  </div>;
+  return (
+    <div className="nvr-missing-action">
+      <button
+        type="button"
+        id="nvr-missing-open"
+        className="hg-btn hg-btn-sm"
+        aria-expanded={open}
+        disabled={!cleanup.ready || cleanup.busy || running}
+        data-testid="nvr-missing-open"
+        onClick={onOpen}
+      >
+        {running ? '正在清理失效记录…' : '删除失效记录'}
+      </button>
+    </div>
+  );
+}
+
+export function MissingCleanupModal({ isOpen, cleanup, onClose, onStarted }: {
+  isOpen: boolean; cleanup: MissingCleanup; onClose: () => void; onStarted: () => void;
+}) {
+  const running = cleanup.job?.status === 'running';
+  return (
+    <HyperGlassModal
+      isOpen={isOpen}
+      nested
+      modalId="nvr-missing-warning"
+      dialogTestId="nvr-missing-warning"
+      title="清理整个录像库的失效记录？"
+      triggerElementId="nvr-missing-open"
+      closeDisabled={cleanup.busy}
+      onClose={onClose}
+      footer={({ onRequestClose }) => (
+        <>
+          <button type="button" className="hg-btn" disabled={cleanup.busy} onClick={onRequestClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="hg-btn hg-btn-danger"
+            disabled={cleanup.busy || running}
+            data-testid="nvr-missing-confirm"
+            onClick={async () => {
+              if (await cleanup.start()) {
+                onStarted();
+              }
+            }}
+          >
+            {cleanup.busy ? '清理中…' : '确认清理'}
+          </button>
+        </>
+      )}
+    >
+      <div className="hg-workbench-stack" style={{ gap: 12 }}>
+        <p style={{ margin: 0 }}>
+          将跨全部摄像机和日期，只核对记录所在目录中是否有对应文件名。清除后，即使把同名原片放回原处，这条记录也不会恢复。
+        </p>
+        {cleanup.error ? (
+          <div role="alert" className="hg-modal-danger-box">
+            {cleanup.error}
+          </div>
+        ) : null}
+      </div>
+    </HyperGlassModal>
+  );
 }

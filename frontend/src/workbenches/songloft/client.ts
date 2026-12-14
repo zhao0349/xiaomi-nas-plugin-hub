@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
 import type { OtherPlayback } from './TransportControls';
 
@@ -137,12 +137,18 @@ export function useRead<T>(path: string | null, revision: number, pollMs = 0) {
 export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const running = useRef(false);
   const run = async (action: () => Promise<void>) => {
+    if (running.current) return;
+    running.current = true;
     setBusy(true);
     setError('');
     try { await action(); }
     catch (e) { setError(e instanceof Error ? e.message : '操作失败，请重试。'); }
-    finally { setBusy(false); }
+    finally {
+      running.current = false;
+      setBusy(false);
+    }
   };
   return { busy, error, run };
 }

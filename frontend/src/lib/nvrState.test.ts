@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildNvrPageNumbers,
   buildNvrWebSocketUrl,
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
@@ -14,6 +15,7 @@ import {
   resolveNvrMediaUrl,
   resolvePlaybackSegmentSource,
   resolveRtspEditPasswordPolicy,
+  selectVisibleNvrPageItems,
   type NvrCameraDraft,
   type NvrCameraItem,
   type NvrTimelinePayload,
@@ -1076,4 +1078,16 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
   assert.equal(lanPanelRes.dispatchedVia, 'browser_http');
   assert.equal(lanPanelRes.fallbackBrowserUrl, '/plugin/u10001/pluginhub/apps/nvr/media/recordings/rec-1/file?download=1&mode=original');
   assert.equal(lanPanelHref, '/plugin/u10001/pluginhub/apps/nvr/media/recordings/rec-1/file?download=1&mode=original');
+});
+
+test('selectVisibleNvrPageItems switches to compact page indicator when level 0 overflows narrow viewports', () => {
+  assert.deepEqual(buildNvrPageNumbers(5, 20, 0), [1, 'gap-5', 5, 'gap-20', 20]);
+  assert.deepEqual(selectVisibleNvrPageItems(1234, 5678, 150), { compact: true, items: [] });
+  assert.deepEqual(selectVisibleNvrPageItems(15, 30, 170), {
+    compact: false,
+    items: [1, 'gap-15', 15, 'gap-30', 30],
+  });
+  const wide = selectVisibleNvrPageItems(15, 30, 480);
+  assert.equal(wide.compact, false);
+  assert.ok(wide.items.includes(14) && wide.items.includes(16));
 });
