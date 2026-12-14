@@ -4,13 +4,18 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND = REPO_ROOT / "adapters/songloft/runtime/backend"
 PATCHES = REPO_ROOT / "adapters/songloft/patches"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from hub.security import DataPoolSandbox
 with patch.object(sys, "path", [str(BACKEND), str(REPO_ROOT), *sys.path]):
     import app as songloft_app
     import library as _songloft_library  # noqa: F401
@@ -463,3 +468,79 @@ class LocalQueueTest(unittest.TestCase):
             """,
         ])
         subprocess.run([_find_node(), "-e", script], check=True)
+
+    def test_storage_dirs_list_and_create_subdirectory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sandbox = DataPoolSandbox(root / "pool", "u10001", require_ready=True)
+            (sandbox.data_root / "Music" / "HiRes").mkdir(parents=True)
+            (sandbox.data_root / "Podcasts").mkdir(parents=True)
+            api = Songloft(_FakeEngine(), sandbox)
+            wsgi = songloft_app.create_application(api)
+            try:
+                logical_root = sandbox.default_logical_root
+                st, body = _wsgi_call(wsgi, "GET", "/api/storage/dirs")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["root"], logical_root)
+                self.assertEqual(
+                    body["directories"],
+                    [logical_root, f"{logical_root}/Music", f"{logical_root}/Podcasts"],
+                )
+
+                st, music_body = _wsgi_call(
+                    wsgi,
+                    "GET",
+                    "/api/storage/dirs",
+                    query=urlencode({"parent": f"{logical_root}/Music"}),
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(music_body["root"], logical_root)
+                self.assertEqual(
+                    music_body["directories"],
+                    [f"{logical_root}/Music", f"{logical_root}/Music/HiRes"],
+                )
+
+                st, created = _wsgi_call(
+                    wsgi,
+                    "POST",
+                    "/api/storage/dirs",
+                    body={"parent": f"{logical_root}/Music", "name": "Live"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(created["path"], f"{logical_root}/Music/Live")
+                self.assertIn(f"{logical_root}/Music/Live", created["directories"])
+
+                for bad_name in ("NUL", " leading"):
+                    st, err_body = _wsgi_call(
+                        wsgi,
+                        "POST",
+                        "/api/storage/dirs",
+                        body={"parent": logical_root, "name": bad_name},
+                    )
+                    self.assertEqual(
+                        (st, err_body.get("errorCode")),
+                        (400, "INVALID_SUBFOLDER_NAME"),
+                        bad_name,
+                    )
+
+                for bad_body in ({"name": "Valid"}, {"parent": "  ", "name": "Valid"}):
+                    st, _ = _wsgi_call(wsgi, "POST", "/api/storage/dirs", body=bad_body)
+                    self.assertEqual(st, 400, bad_body)
+
+                st, dup_body = _wsgi_call(
+                    wsgi,
+                    "POST",
+                    "/api/storage/dirs",
+                    body={"parent": f"{logical_root}/Music", "name": "live"},
+                )
+                self.assertEqual((st, dup_body.get("errorCode")), (409, "SUBFOLDER_CASE_CONFLICT"))
+
+                st, oob_body = _wsgi_call(
+                    wsgi,
+                    "POST",
+                    "/api/storage/dirs",
+                    body={"parent": "/etc", "name": "Valid"},
+                )
+                self.assertEqual((st, oob_body.get("errorCode")), (403, "SYSTEM_PARTITION_DENIED"))
+            finally:
+                api.local.close()

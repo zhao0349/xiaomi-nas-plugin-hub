@@ -24,24 +24,6 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] { scrollbar-gutter: s
 .sl-login > div { flex: 1 1 145px; }
 .sl-login .hg-btn { margin-top: 8px; }
 .sl-qr { width: min(190px, 100%); height: auto; background: white; border-radius: 4px; }
-.sl-path { min-width: 0; overflow-wrap: anywhere; }
-.sl-directory {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 12px 2px;
-  text-align: left;
-  font: inherit;
-  color: var(--text-primary);
-  cursor: pointer;
-  border: 0;
-  border-bottom: 1px solid var(--border-hairline);
-  background: transparent;
-}
-.sl-directory-name { min-width: 0; overflow-wrap: anywhere; }
-.sl-directory-chevron { flex-shrink: 0; }
 
 .sl-player { --sl-accent: var(--accent-primary, #1664ff); background: var(--surface-glass-2); gap: 20px; }
 .sl-output { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }

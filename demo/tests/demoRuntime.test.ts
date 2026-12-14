@@ -698,6 +698,65 @@ test('Demo directory creation mocks enforce cross-platform folder validation and
     bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data', name: 'camvault' }),
   });
   assert.equal(nvrCase.status, 409);
+
+  const songloftEmptyGet = await router.handleFetch('/demo/songloft/api/storage/dirs');
+  assert.equal(songloftEmptyGet.status, 200);
+  const songloftEmptyBody = (await songloftEmptyGet.json()) as {
+    root?: string;
+    directories?: string[];
+  };
+  assert.equal(songloftEmptyBody.root, '/nas/pool0/u10001/data');
+  assert.ok(songloftEmptyBody.directories?.includes('/nas/pool0/u10001/data/Music'));
+
+  const songloftRootGet = await router.handleFetch(
+    '/demo/songloft/api/storage/dirs?parent=%2Fnas%2Fpool0%2Fu10001%2Fdata',
+  );
+  assert.equal(songloftRootGet.status, 200);
+  const songloftRootBody = (await songloftRootGet.json()) as { directories?: string[] };
+  assert.ok(songloftRootBody.directories?.includes('/nas/pool0/u10001/data/Music'));
+  assert.equal(
+    songloftRootBody.directories?.includes('/nas/pool0/u10001/data/Music/HiRes'),
+    false,
+  );
+
+  const songloftMusicGet = await router.handleFetch(
+    '/demo/songloft/api/storage/dirs?parent=%2Fnas%2Fpool0%2Fu10001%2Fdata%2FMusic',
+  );
+  assert.equal(songloftMusicGet.status, 200);
+  const songloftMusicBody = (await songloftMusicGet.json()) as { directories?: string[] };
+  assert.ok(songloftMusicBody.directories?.includes('/nas/pool0/u10001/data/Music/HiRes'));
+
+  const songloftBad = await router.handleFetch('/demo/songloft/api/storage/dirs', {
+    method: 'POST',
+    bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data/Music', name: 'NUL' }),
+  });
+  assert.equal(songloftBad.status, 400);
+  assert.equal(
+    ((await songloftBad.json()) as { errorCode?: string }).errorCode,
+    'INVALID_SUBFOLDER_NAME',
+  );
+
+  const songloftOk = await router.handleFetch('/demo/songloft/api/storage/dirs', {
+    method: 'POST',
+    bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data/Music', name: 'LiveSessions' }),
+  });
+  assert.equal(songloftOk.status, 200);
+  const songloftOkBody = (await songloftOk.json()) as {
+    path?: string;
+    directories?: string[];
+  };
+  assert.equal(songloftOkBody.path, '/nas/pool0/u10001/data/Music/LiveSessions');
+  assert.ok(songloftOkBody.directories?.includes('/nas/pool0/u10001/data/Music/LiveSessions'));
+
+  const songloftCase = await router.handleFetch('/demo/songloft/api/storage/dirs', {
+    method: 'POST',
+    bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data/Music', name: 'livesessions' }),
+  });
+  assert.equal(songloftCase.status, 409);
+  assert.equal(
+    ((await songloftCase.json()) as { errorCode?: string }).errorCode,
+    'SUBFOLDER_CASE_CONFLICT',
+  );
 });
 
 test('Demo Hub auth loop supports logout, login, password reset validation, and reset recovery', async () => {

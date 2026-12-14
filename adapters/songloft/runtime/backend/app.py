@@ -104,6 +104,8 @@ def create_application(api):
         except SecurityBoundaryError as exc:
             status = exc.status
             payload = {"ok": False, "error": str(exc)}
+            if exc.code:
+                payload["errorCode"] = exc.code
             _songloft_log(
                 logging.ERROR if status >= 500 else logging.WARNING,
                 "request_rejected",

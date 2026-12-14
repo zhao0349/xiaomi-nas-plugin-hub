@@ -4855,17 +4855,37 @@ input[type="number"]::-webkit-outer-spin-button {
     padding: 0;
   }
 
+  .hg-folder-action-bar > .hg-btn.hg-folder-action-btn {
+    min-height: 38px;
+    height: 38px;
+    padding: 0 10px;
+  }
+
+  .hg-folder-new-row > .hg-btn.hg-folder-create-btn {
+    padding: 0 12px;
+  }
+}
+
+@media (max-width: 359px) {
   .hg-folder-action-bar .hg-folder-btn-label,
   .hg-folder-create-btn .hg-folder-btn-label {
     display: none;
   }
 
-  .hg-folder-action-bar > .hg-btn.hg-folder-action-btn,
-  .hg-folder-new-row > .hg-btn.hg-folder-create-btn {
+  .hg-folder-action-bar > .hg-btn.hg-folder-action-btn {
     width: 38px;
     min-width: 38px;
     height: 38px;
     min-height: 38px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .hg-folder-new-row > .hg-btn.hg-folder-create-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
     padding: 0;
     justify-content: center;
   }

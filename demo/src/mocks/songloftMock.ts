@@ -1,5 +1,38 @@
+import {
+  deriveImmediateChildDirectories,
+  normalizeDirectoryPath,
+} from '../../../frontend/src/lib/folderBrowserState';
 import { SONGLOFT_COVER_SVGS } from '../shims/songloftCovers';
-import { errorResponse, jsonResponse, svgResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+import {
+  errorResponse,
+  jsonResponse,
+  svgResponse,
+  validateDemoCreateSubfolder,
+  type DemoEndpointHandler,
+  type DemoRequestContext,
+} from './types';
+
+const SONGLOFT_POOL_ROOT = '/nas/pool0/u10001/data';
+const INITIAL_SONGLOFT_DIRS: readonly string[] = [
+  SONGLOFT_POOL_ROOT,
+  `${SONGLOFT_POOL_ROOT}/Music`,
+  `${SONGLOFT_POOL_ROOT}/Music/HiRes`,
+  `${SONGLOFT_POOL_ROOT}/Music/Lossless`,
+  `${SONGLOFT_POOL_ROOT}/Music/Podcasts`,
+  `${SONGLOFT_POOL_ROOT}/Downloads`,
+  `${SONGLOFT_POOL_ROOT}/Media`,
+];
+
+function isInsideSongloftPool(logicalPath: string): boolean {
+  if (
+    !logicalPath ||
+    logicalPath.includes('..') ||
+    logicalPath.split('/').some((seg) => seg === '.' || seg === '..')
+  ) {
+    return false;
+  }
+  return logicalPath === SONGLOFT_POOL_ROOT || logicalPath.startsWith(`${SONGLOFT_POOL_ROOT}/`);
+}
 
 function okJson(payload: Record<string, unknown> = {}): Response {
   return jsonResponse({ ok: true, ...payload });
@@ -48,6 +81,7 @@ export class SongloftMock implements DemoEndpointHandler {
   private includeVideo = false;
   private serverUrl = 'http://192.168.31.10:18123';
   private scanStatus = 'idle';
+  private directories: string[] = [];
   private songs: SongRecord[] = [];
   private playlists: PlaylistRecord[] = [];
   private nextPlaylistId = 10;
@@ -66,6 +100,7 @@ export class SongloftMock implements DemoEndpointHandler {
     this.includeVideo = false;
     this.serverUrl = 'http://192.168.31.10:18123';
     this.scanStatus = 'idle';
+    this.directories = [...INITIAL_SONGLOFT_DIRS];
     this.songs = INITIAL_SONGS.map((s) => ({ ...s }));
     this.playlists = [
       { id: 1, name: '全部曲库', isLibrary: true, songIds: INITIAL_SONGS.map((s) => s.id) },
@@ -474,18 +509,69 @@ export class SongloftMock implements DemoEndpointHandler {
       if (body.serverUrl) this.serverUrl = String(body.serverUrl).trim();
       return jsonResponse({ ok: true });
     }
-    if (p === '/api/storage/dirs' && req.method === 'GET') {
-      const parent = req.searchParams.get('parent') ?? '';
-      const dirsByParent: Record<string, string[]> = {
-        '': ['/nas/pool0/u10001/data/Music', '/nas/pool0/u10001/data/Downloads', '/nas/pool0/u10001/data/Media'],
-        '/nas/pool0/u10001/data/Music': [
-          '/nas/pool0/u10001/data/Music/HiRes',
-          '/nas/pool0/u10001/data/Music/Lossless',
-          '/nas/pool0/u10001/data/Music/Podcasts',
-        ],
-      };
-      const children = dirsByParent[parent] ?? [];
-      return okJson({ directories: parent ? [parent, ...children] : children });
+    if (p === '/api/storage/dirs') {
+      if (req.method === 'GET') {
+        const rawParent = req.searchParams.get('parent') ?? '';
+        const targetParent = rawParent.trim()
+          ? normalizeDirectoryPath(rawParent)
+          : SONGLOFT_POOL_ROOT;
+        if (!isInsideSongloftPool(targetParent)) {
+          return errorResponse(
+            `业务目录必须位于机主常规数据目录 ${SONGLOFT_POOL_ROOT} 内`,
+            403,
+            { errorCode: 'OUTSIDE_DATA_POOL' },
+          );
+        }
+        if (!this.directories.includes(targetParent)) {
+          return okJson({ root: SONGLOFT_POOL_ROOT, directories: [] });
+        }
+        const children = deriveImmediateChildDirectories(targetParent, this.directories).map(
+          (child) => child.path,
+        );
+        return okJson({
+          root: SONGLOFT_POOL_ROOT,
+          directories: [targetParent, ...children],
+        });
+      }
+      if (req.method === 'POST') {
+        const body = req.bodyJson<{ parent?: unknown; name?: unknown }>();
+        if (
+          typeof body.parent !== 'string' ||
+          !body.parent.trim() ||
+          typeof body.name !== 'string'
+        ) {
+          return errorResponse('需要父目录和目录名', 400);
+        }
+        const normParent = normalizeDirectoryPath(body.parent);
+        if (!isInsideSongloftPool(normParent)) {
+          return errorResponse(
+            `业务目录必须位于机主常规数据目录 ${SONGLOFT_POOL_ROOT} 内`,
+            403,
+            { errorCode: 'OUTSIDE_DATA_POOL' },
+          );
+        }
+        const validated = validateDemoCreateSubfolder(
+          normParent,
+          body.name,
+          this.directories,
+        );
+        if (!validated.ok) {
+          return validated.response;
+        }
+        if (!this.directories.includes(normParent)) {
+          this.directories = [...this.directories, normParent];
+        }
+        if (!this.directories.includes(validated.nextPath)) {
+          this.directories = [validated.nextPath, ...this.directories];
+        }
+        const children = deriveImmediateChildDirectories(normParent, this.directories).map(
+          (child) => child.path,
+        );
+        return okJson({
+          path: validated.nextPath,
+          directories: [normParent, ...children],
+        });
+      }
     }
     return errorResponse(`Unsupported songloft endpoint: ${req.method} ${p}`, 404);
   }

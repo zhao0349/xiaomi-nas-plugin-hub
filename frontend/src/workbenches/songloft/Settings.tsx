@@ -1,36 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { post, useAction, useRead, type EngineState } from './client';
+import {
+  FolderBrowserModal,
+  type FolderCreateSubfolderResponse,
+} from '../../components/FolderBrowserModal';
+import { inferStorageRootPath, normalizeDirectoryPath } from '../../lib/folderBrowserState';
+import { mergeDirectoryOptions } from '../../lib/pluginWorkbenches';
+import { post, read, useAction, useRead, type EngineState } from './client';
 import { SongloftAccounts } from './accounts';
-
-function FolderPicker({ onSelect, close }: { onSelect: (path: string) => void; close: () => void }) {
-  const [trail, setTrail] = useState<string[]>([]);
-  const [revision, setRevision] = useState(0);
-  const parent = trail[trail.length - 1] || '';
-  const { data, error } = useRead<{ directories: string[] }>('storage/dirs?parent=' + encodeURIComponent(parent), revision);
-  const children = data?.directories.filter(path => path !== parent);
-  return <HyperGlassModal isOpen modalId="songloft-folders" triggerElementId="songloft-browse"
-    title="选择音乐源文件夹" onClose={close} footer={<>
-      <button type="button" className="hg-btn" onClick={close}>取消</button>
-      <button type="button" className="hg-btn hg-btn-primary" disabled={!parent || !data}
-        onClick={() => onSelect(parent)}>添加此文件夹</button>
-    </>}>
-    <div className="sl-row">
-      {trail.length > 0 && <button className="hg-btn hg-btn-sm" type="button"
-        onClick={() => setTrail(trail.slice(0, -1))}>上一级</button>}
-      <strong className="sl-path">{parent || 'NAS 存储空间'}</strong>
-    </div>
-    {error && <div role="alert" className="hg-modal-danger-box">{error} <button type="button" className="hg-btn hg-btn-sm"
-      onClick={() => setRevision(r => r + 1)}>重试</button></div>}
-    {!error && !data && <p role="status">正在读取目录…</p>}
-    {children?.length === 0 && <p>{parent ? '此目录下没有子文件夹。' : '未找到可用的曲库目录，请检查存储空间。'}</p>}
-    {children?.map(path => <button type="button" className="sl-directory" key={path}
-      onClick={() => setTrail([...trail, path])}>
-      <span className="sl-directory-name">{parent ? path.split('/').pop() : path}</span>
-      <span className="sl-directory-chevron" aria-hidden="true">›</span>
-    </button>)}
-  </HyperGlassModal>;
-}
 
 interface Sources { sources: string[]; includeVideo: boolean }
 interface ScanProgress { status: string; scanned_files?: number; total_files?: number; local_song_count?: number; error?: string }
@@ -40,9 +16,25 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
   const [video, setVideo] = useState(config.includeVideo);
   const [path, setPath] = useState('');
   const [browsing, setBrowsing] = useState(false);
+  const [directories, setDirectories] = useState<string[]>([]);
+  const [poolRoot, setPoolRoot] = useState('');
+  const [loadingDirs, setLoadingDirs] = useState(false);
+  const [dirError, setDirError] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
+  const dirBrowseSeqRef = useRef(0);
+  const dirBrowseControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
   const { busy, error, run } = useAction();
   const configKey = JSON.stringify({ sources: config.sources, includeVideo: config.includeVideo });
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dirBrowseSeqRef.current += 1;
+      dirBrowseControllerRef.current?.abort();
+      dirBrowseControllerRef.current = null;
+    };
+  }, []);
   useEffect(() => {
     setFolders(config.sources);
     setVideo(config.includeVideo);
@@ -58,6 +50,85 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
     if (!folders.includes(newPath)) setFolders([...folders, newPath]);
     setPath(''); setBrowsing(false);
   };
+  const invalidatePendingBrowse = () => {
+    dirBrowseSeqRef.current += 1;
+    dirBrowseControllerRef.current?.abort();
+    dirBrowseControllerRef.current = null;
+    if (mountedRef.current) {
+      setLoadingDirs(false);
+    }
+  };
+  const handleBrowseDirectories = async (parentPath: string) => {
+    dirBrowseControllerRef.current?.abort();
+    const controller = new AbortController();
+    dirBrowseControllerRef.current = controller;
+    const seq = ++dirBrowseSeqRef.current;
+    setLoadingDirs(true);
+    setDirError(null);
+    try {
+      const res = await read<{ root?: string; directories?: string[] }>(
+        'storage/dirs?parent=' + encodeURIComponent(parentPath),
+        controller.signal,
+      );
+      if (controller.signal.aborted || seq !== dirBrowseSeqRef.current || !mountedRef.current) {
+        return;
+      }
+      const nextDirs = Array.isArray(res.directories) ? res.directories : [];
+      const inferredRoot =
+        typeof res.root === 'string' && res.root.trim()
+          ? normalizeDirectoryPath(res.root)
+          : inferStorageRootPath(nextDirs, parentPath);
+      if (inferredRoot) {
+        setPoolRoot(inferredRoot);
+      }
+      setDirectories((prev) => mergeDirectoryOptions(prev, nextDirs));
+    } catch (err) {
+      if (controller.signal.aborted || seq !== dirBrowseSeqRef.current || !mountedRef.current) {
+        return;
+      }
+      setDirError(err instanceof Error && err.message ? err.message : '读取 NAS 存储目录失败');
+    } finally {
+      if (seq === dirBrowseSeqRef.current && mountedRef.current) {
+        setLoadingDirs(false);
+      }
+    }
+  };
+  const handleCreateSubfolder = async (
+    parentPath: string,
+    name: string,
+  ): Promise<FolderCreateSubfolderResponse> => {
+    try {
+      const res = await post<{ path?: string; directories?: string[] }>('storage/dirs', {
+        parent: parentPath,
+        name,
+      });
+      if (!res.path) {
+        return { ok: false, error: '新建子目录失败' };
+      }
+      const nextDirs = Array.isArray(res.directories) ? res.directories : [];
+      if (mountedRef.current) {
+        setDirectories((prev) =>
+          mergeDirectoryOptions(prev, nextDirs, { preservePaths: [res.path!] }),
+        );
+      }
+      return { ok: true, path: res.path, directories: nextDirs };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error && err.message ? err.message : '新建子目录请求失败',
+      };
+    }
+  };
+  const resolvedPoolRoot =
+    poolRoot || inferStorageRootPath([...directories, ...folders], '');
+  const typedBrowsePath = normalizeDirectoryPath(path.trim());
+  const initialBrowsePath =
+    resolvedPoolRoot &&
+    typedBrowsePath &&
+    (typedBrowsePath === resolvedPoolRoot ||
+      typedBrowsePath.startsWith(resolvedPoolRoot === '/' ? '/' : `${resolvedPoolRoot}/`))
+      ? typedBrowsePath
+      : resolvedPoolRoot;
   const save = () => void run(async () => {
     setNotice('');
     const saved = await post<Partial<Sources>>('library/sources', { sources: folders, includeVideo: video });
@@ -78,7 +149,20 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
     </li>)}</ul>}
     <form className="sl-row" onSubmit={e => { e.preventDefault(); if (!busy) add(path); }}>
       <input className="hg-input" aria-label="音乐源文件夹路径" placeholder="输入文件夹路径，或浏览 NAS" value={path} disabled={busy} onChange={e => setPath(e.target.value)} />
-      <button className="hg-btn" type="button" id="songloft-browse" disabled={busy} onClick={() => setBrowsing(true)}>浏览</button>
+      <button
+        className="hg-btn"
+        type="button"
+        id="songloft-browse"
+        disabled={busy}
+        onClick={() => {
+          invalidatePendingBrowse();
+          setDirError(null);
+          setBrowsing(true);
+          if (!initialBrowsePath) {
+            void handleBrowseDirectories('');
+          }
+        }}
+      >浏览</button>
       {path.trim() && <button type="submit" className="hg-btn" disabled={busy}>添加</button>}
     </form>
     <label className="sl-video-setting"><span><strong>收录视频音轨</strong><small>将音乐源中带音轨的视频加入曲库，通过音箱播放声音。</small></span>
@@ -89,7 +173,29 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
     {(error || scan.error || scan.data?.error) && <p role="alert" className="hg-modal-danger-box">{error || scan.error || scan.data?.error}</p>}
     {notice && !error && <p role="status">{notice}</p>}
     {scan.data && <p role="status">{scanning ? `正在扫描 · ${scan.data.scanned_files || 0} / ${scan.data.total_files || 0}` : `曲库共 ${scan.data.local_song_count || 0} 首`}</p>}
-    {browsing && <FolderPicker close={() => setBrowsing(false)} onSelect={add} />}
+    {browsing && (
+      <FolderBrowserModal
+        modalId="songloft-folders"
+        title="选择音乐源文件夹"
+        storageLabel="NAS 存储空间"
+        directories={directories}
+        initialPath={initialBrowsePath}
+        rootPath={resolvedPoolRoot || undefined}
+        triggerElementId="songloft-browse"
+        loadingDirectories={loadingDirs}
+        loadError={dirError}
+        onBrowseDirectory={handleBrowseDirectories}
+        onCreateSubfolder={handleCreateSubfolder}
+        onCancel={() => {
+          invalidatePendingBrowse();
+          setBrowsing(false);
+        }}
+        onConfirm={(selected) => {
+          invalidatePendingBrowse();
+          add(selected);
+        }}
+      />
+    )}
   </section>;
 }
 
