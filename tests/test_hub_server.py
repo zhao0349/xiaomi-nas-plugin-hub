@@ -365,6 +365,30 @@ class HubServerTest(unittest.TestCase):
                 "/nas/pool0/u10001/data/app/.config",
             )
 
+            # Simulate Windows device-name resolution & NTFS case-folding guards
+            with patch.object(os, "name", "nt"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_nt_nul:
+                    sandbox.normalize_logical_and_host_path("/nas/pool0/u10001/data/NUL")
+                self.assertEqual((ctx_nt_nul.exception.code, ctx_nt_nul.exception.status), ("INVALID_SUBFOLDER_NAME", 400))
+
+            orig_resolve, orig_lstat = Path.resolve, os.lstat
+
+            def _ntfs_fold_resolve(path_self: Path, strict: bool = False) -> Path:
+                if path_self.name == "familyphotos":
+                    return orig_resolve(path_self.with_name("FamilyPhotos"), strict=strict)
+                return orig_resolve(path_self, strict=strict)
+
+            def _ntfs_fold_lstat(path_arg: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                p_arg = Path(os.fspath(path_arg))
+                if p_arg.name == "familyphotos":
+                    return orig_lstat(p_arg.with_name("FamilyPhotos"), *args, **kwargs)
+                return orig_lstat(path_arg, *args, **kwargs)
+
+            with patch.object(Path, "resolve", _ntfs_fold_resolve), patch("os.lstat", side_effect=_ntfs_fold_lstat):
+                with self.assertRaises(SecurityBoundaryError) as ctx_ntfs_case:
+                    sandbox.ensure_host_dir("/nas/pool0/u10001/data/familyphotos")
+                self.assertEqual((ctx_ntfs_case.exception.code, ctx_ntfs_case.exception.status), ("SUBFOLDER_CASE_CONFLICT", 409))
+
             # Pool readiness / mount checks fail closed without creating dirs
             strict_missing = DataPoolSandbox(pool_mount=root / "absent-pool", owner_id="u10001", require_ready=True)
             with self.assertRaises(SecurityBoundaryError) as ctx_m:

@@ -643,10 +643,11 @@ class PcBackupBackendTest(unittest.TestCase):
                 self.assertEqual(st_bare, 400)
                 st_nul_job, d_nul_job = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/NUL"}, post_hdrs)
                 self.assertEqual((st_nul_job, d_nul_job["errorCode"]), (400, "INVALID_SUBFOLDER_NAME"))
+                (pool_mount / "u10001/data/ExistingFolder").mkdir(parents=True, exist_ok=True)
+                st_case_job, d_case_job = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/existingfolder"}, post_hdrs)
+                self.assertEqual((st_case_job, d_case_job["errorCode"]), (409, "SUBFOLDER_CASE_CONFLICT"))
 
                 job_a = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/AlphaDest"}, post_hdrs)[1]["job"]
-                st_case_job, d_case_job = _http_post_json(f"{base}/api/jobs", {"deviceId": doc_a["deviceId"], "sourceId": "src-alpha", "nasTargetPath": "/nas/pool0/u10001/data/alphadest"}, post_hdrs)
-                self.assertEqual((st_case_job, d_case_job["errorCode"]), (409, "SUBFOLDER_CASE_CONFLICT"))
                 jid_a = job_a["id"]
 
                 # Companion bearer blocked on non-allowlisted admin/browser routes

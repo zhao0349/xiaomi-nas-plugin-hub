@@ -724,11 +724,25 @@ class DataPoolSandbox:
                 int(HTTPStatus.CONFLICT),
             )
 
+    def _extract_requested_data_parts(self, raw_path: str) -> tuple[str, ...]:
+        raw_parts = [seg for seg in raw_path.split("/") if seg != ""]
+        canonical_input = "/" + "/".join(raw_parts)
+        for prefix in (
+            f"/nas/pool0/{self.owner_id}/data",
+            f"/nas/pool0/{self.uid_num}/data",
+        ):
+            if canonical_input == prefix:
+                return ()
+            if canonical_input.startswith(prefix + "/"):
+                return PurePosixPath(canonical_input[len(prefix) + 1 :]).parts
+        return ()
+
     def _mkdir_segments_below_pool(
         self,
         resolved_target: Path,
         *,
         validate_new_segments: bool = False,
+        requested_data_parts: tuple[str, ...] | None = None,
     ) -> None:
         try:
             mount_lst = os.lstat(self._raw_pool_mount)
@@ -758,7 +772,11 @@ class DataPoolSandbox:
                 f"业务目录必须位于机主常规数据目录 {self.default_logical_root} 内",
             ) from exc
         if validate_new_segments:
-            data_rel_parts = resolved_target.relative_to(self.data_root).parts
+            data_rel_parts = (
+                requested_data_parts
+                if requested_data_parts is not None
+                else resolved_target.relative_to(self.data_root).parts
+            )
             probe = self.data_root
             existing_prefix = True
             for seg in data_rel_parts:
@@ -865,9 +883,15 @@ class DataPoolSandbox:
         self.normalize_logical_and_host_path(raw_path)
         self.ensure_pool_ready()
         logical, resolved = self.normalize_logical_and_host_path(raw_path)
+        requested_parts = (
+            self._extract_requested_data_parts(raw_path)
+            if validate_new_segments
+            else None
+        )
         self._mkdir_segments_below_pool(
             resolved,
             validate_new_segments=validate_new_segments,
+            requested_data_parts=requested_parts,
         )
         return logical, resolved
 
@@ -1085,6 +1109,16 @@ class DataPoolSandbox:
                 f"业务目录必须位于机主常规数据目录 {self.default_logical_root} 内",
             )
 
+        if os.name == "nt" and str(rel_subpath) != ".":
+            for seg in rel_subpath.parts:
+                dot_idx = seg.find(".")
+                raw_stem = seg if dot_idx == -1 else seg[:dot_idx]
+                if (
+                    raw_stem.rstrip().upper() in WINDOWS_RESERVED_DEVICE_NAMES
+                    or WINDOWS_FORBIDDEN_NAME_CHARS_RE.search(seg)
+                ):
+                    validate_subfolder_name(seg)
+
         candidate = self.data_root if str(rel_subpath) == "." else (self.data_root / Path(rel_subpath.as_posix()))
         # Walk existing path components without following symlinks outside data_root
         self._verify_no_symlink_escape(candidate)
@@ -1247,7 +1281,11 @@ class DataPoolSandbox:
                 )
         norm_target, host_target = self.normalize_logical_and_host_path(combined)
         self._verify_no_symlink_escape(host_target)
-        self._mkdir_segments_below_pool(host_target, validate_new_segments=True)
+        self._mkdir_segments_below_pool(
+            host_target,
+            validate_new_segments=True,
+            requested_data_parts=self._extract_requested_data_parts(combined),
+        )
         return norm_target
 
 
