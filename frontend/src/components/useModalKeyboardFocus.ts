@@ -69,10 +69,10 @@ export function useModalKeyboardFocus({
     if (!targetEl || typeof targetEl.focus !== 'function') {
       return;
     }
-    targetEl.focus();
+    targetEl.focus({ preventScroll: true });
     window.requestAnimationFrame(() => {
       if (targetEl.isConnected) {
-        targetEl.focus();
+        targetEl.focus({ preventScroll: true });
       }
     });
   }, [dialogRef, triggerElementId, triggerRef]);
@@ -115,14 +115,14 @@ export function useModalKeyboardFocus({
       }
       const preferred = container.querySelector<HTMLElement>('[data-autofocus="true"]');
       if (preferred) {
-        preferred.focus();
+        preferred.focus({ preventScroll: true });
         return;
       }
       const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
       if (focusables.length > 0) {
-        focusables[0].focus();
+        focusables[0].focus({ preventScroll: true });
       } else {
-        container.focus();
+        container.focus({ preventScroll: true });
       }
     });
 
