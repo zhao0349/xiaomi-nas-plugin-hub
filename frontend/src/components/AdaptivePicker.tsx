@@ -228,6 +228,7 @@ export function AdaptivePicker<T extends string = string>({
     }
 
     const viewport = window.visualViewport;
+    let seenOnscreen = false;
     const updatePosition = () => {
       const vpLeft = viewport?.offsetLeft ?? 0;
       const vpTop = viewport?.offsetTop ?? 0;
@@ -347,8 +348,12 @@ export function AdaptivePicker<T extends string = string>({
       );
 
       if (layout.offscreen) {
-        setDesktopOpen(false);
-        return;
+        if (seenOnscreen) {
+          setDesktopOpen(false);
+          return;
+        }
+      } else {
+        seenOnscreen = true;
       }
 
       const cappedHeight =

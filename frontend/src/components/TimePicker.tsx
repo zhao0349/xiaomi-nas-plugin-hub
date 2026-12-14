@@ -219,6 +219,7 @@ export function TimePicker({
     const input = field.current;
     const viewport = window.visualViewport;
     const { ancestors, modalBackdrop } = surface;
+    let seenOnscreen = false;
     function place() {
       const rect = plane.getBoundingClientRect();
       const a = input.getBoundingClientRect();
@@ -254,9 +255,14 @@ export function TimePicker({
       }
       const width = Math.max(0, (right - left) / sx);
       const height = Math.max(0, (bottom - top) / sy);
-      if (a.bottom <= top || a.top >= bottom || a.right <= left || a.left >= right) {
-        setSurface(null);
-        return;
+      const offscreen = a.bottom <= top || a.top >= bottom || a.right <= left || a.left >= right;
+      if (offscreen) {
+        if (seenOnscreen) {
+          setSurface(null);
+          return;
+        }
+      } else {
+        seenOnscreen = true;
       }
       const below = (bottom - a.bottom) / sy - 6;
       const above = (a.top - top) / sy - 6;
