@@ -531,6 +531,9 @@ function buildInitialWebApps(nowMs: number): WebAppCardItem[] {
 }
 
 export class HubStoreMock implements DemoEndpointHandler {
+  private authenticated = true;
+  private authUserId = 'u10001';
+  private authTokenSeq = 0;
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
@@ -582,6 +585,9 @@ export class HubStoreMock implements DemoEndpointHandler {
 
   reset(): void {
     const nowMs = Date.now();
+    this.authenticated = true;
+    this.authUserId = 'u10001';
+    this.authTokenSeq = 0;
     this.packages = buildInitialPackages(nowMs);
     this.officialApps = [
       { id: 'mi-photos', name: '小米相册', status: 'running', healthy: true, installed: true, version: '3.2.1', system: true },
@@ -970,10 +976,55 @@ export class HubStoreMock implements DemoEndpointHandler {
     const p = req.path;
 
     if (p === '/api/auth/session' && req.method === 'GET') {
-      return jsonResponse({ ok: true, authenticated: true, userId: '10001' });
+      return jsonResponse({
+        ok: true,
+        authenticated: this.authenticated,
+        userId: this.authenticated ? this.authUserId : null,
+      });
+    }
+    if (p === '/api/auth/login' && req.method === 'POST') {
+      const body = req.bodyJson<{ userId?: unknown; password?: unknown }>();
+      const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (!userId || !password.trim()) {
+        return errorResponse('请输入 NAS 机主账号 ID 和管理密码', 400);
+      }
+      this.authenticated = true;
+      this.authUserId = userId;
+      this.authTokenSeq += 1;
+      return jsonResponse({
+        ok: true,
+        userId: this.authUserId,
+        sessionToken: `demo-hub-session-${this.authTokenSeq}`,
+        csrfToken: `demo-hub-csrf-${this.authTokenSeq}`,
+      });
     }
     if (p === '/api/auth/logout' && req.method === 'POST') {
-      return jsonResponse({ ok: true, loggedOut: false, note: '演示模式已保持免登录预览会话。' });
+      if (!this.authenticated) {
+        return errorResponse('当前局域网管理会话已失效，请重新登录', 401);
+      }
+      this.authenticated = false;
+      return jsonResponse({ ok: true, loggedOut: true });
+    }
+    if (!this.authenticated) {
+      return errorResponse('登录会话已失效，请重新验证管理员身份', 401);
+    }
+    if (p === '/api/auth/password' && req.method === 'POST') {
+      const body = req.bodyJson<{ newPassword?: unknown; confirmPassword?: unknown }>();
+      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+      const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
+      if (Array.from(newPassword.trim()).length < 12) {
+        return errorResponse('新密码至少需要 12 个字符', 400);
+      }
+      if (newPassword !== confirmPassword) {
+        return errorResponse('两次输入的新密码不一致', 400);
+      }
+      this.authTokenSeq += 1;
+      return jsonResponse({
+        ok: true,
+        sessionToken: `demo-hub-session-${this.authTokenSeq}`,
+        csrfToken: `demo-hub-csrf-${this.authTokenSeq}`,
+      });
     }
     if (p === '/api/catalog' && req.method === 'GET') {
       return jsonResponse({
@@ -1358,7 +1409,7 @@ export class HubStoreMock implements DemoEndpointHandler {
           suggestedSendForwardedPrefix: false,
           presetId: 'portainer',
           presetLabel: 'Portainer',
-          presetNote: DEMO_WEB_APP_PRESETS[0].note,
+          presetNote: DEMO_WEB_APP_PRESETS.find((preset) => preset.id === 'portainer')?.note ?? '',
           alreadyLinkedKey: byPort.get(9443) ?? null,
         },
         {
@@ -1379,7 +1430,7 @@ export class HubStoreMock implements DemoEndpointHandler {
           suggestedSendForwardedPrefix: true,
           presetId: 'homebridge',
           presetLabel: 'Homebridge',
-          presetNote: DEMO_WEB_APP_PRESETS[1].note,
+          presetNote: DEMO_WEB_APP_PRESETS.find((preset) => preset.id === 'homebridge')?.note ?? '',
           alreadyLinkedKey: byPort.get(8581) ?? null,
         },
       ];

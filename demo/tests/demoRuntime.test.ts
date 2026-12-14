@@ -223,13 +223,16 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   const waCand = (await (await router.handleFetch('./api/web-apps/docker-candidates')).json()) as {
     ok: boolean;
     available: boolean;
-    candidates: unknown[];
+    candidates: Array<{ containerId: string; presetId?: string; presetNote?: string }>;
     presets: unknown[];
   };
   assert.equal(waCand.ok, true);
   assert.equal(waCand.available, true);
   assert.ok(waCand.candidates.length >= 2);
   assert.ok(waCand.presets.length >= 2);
+  const hbCandidate = waCand.candidates.find((c) => c.containerId === 'demo-homebridge-1');
+  assert.ok(hbCandidate?.presetNote?.includes('Homebridge'));
+  assert.equal(hbCandidate?.presetNote?.includes('Emby'), false);
 
   const waProbe = (await (
     await router.handleFetch('./api/web-apps/probe', {
@@ -695,4 +698,336 @@ test('Demo directory creation mocks enforce cross-platform folder validation and
     bodyText: JSON.stringify({ parent: '/nas/pool0/u10001/data', name: 'camvault' }),
   });
   assert.equal(nvrCase.status, 409);
+});
+
+test('Demo Hub auth loop supports logout, login, password reset validation, and reset recovery', async () => {
+  const router = new DemoBackendRouter();
+
+  const initSession = (await (await router.handleFetch('./api/auth/session')).json()) as {
+    ok: boolean;
+    authenticated: boolean;
+    userId: string | null;
+  };
+  assert.equal(initSession.ok, true);
+  assert.equal(initSession.authenticated, true);
+  assert.equal(initSession.userId, 'u10001');
+
+  const logoutRes = await router.handleFetch('./api/auth/logout', { method: 'POST', bodyText: '{}' });
+  assert.equal(logoutRes.status, 200);
+  const logoutBody = (await logoutRes.json()) as { ok: boolean; loggedOut: boolean };
+  assert.equal(logoutBody.ok, true);
+  assert.equal(logoutBody.loggedOut, true);
+
+  const afterLogoutSession = (await (await router.handleFetch('./api/auth/session')).json()) as {
+    ok: boolean;
+    authenticated: boolean;
+    userId: string | null;
+  };
+  assert.equal(afterLogoutSession.authenticated, false);
+  assert.equal(afterLogoutSession.userId, null);
+
+  assert.equal((await router.handleFetch('./api/catalog')).status, 401);
+  assert.equal(
+    (
+      await router.handleFetch('./api/auth/password', {
+        method: 'POST',
+        bodyText: JSON.stringify({ newPassword: 'LongEnoughPassword123', confirmPassword: 'LongEnoughPassword123' }),
+      })
+    ).status,
+    401,
+  );
+
+  assert.equal(
+    (
+      await router.handleFetch('./api/auth/login', {
+        method: 'POST',
+        bodyText: JSON.stringify({ userId: 'u10001', password: '   ' }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await router.handleFetch('./api/auth/login', {
+        method: 'POST',
+        bodyText: JSON.stringify({ userId: '   ', password: 'demo-password' }),
+      })
+    ).status,
+    400,
+  );
+
+  const loginRes = await router.handleFetch('./api/auth/login', {
+    method: 'POST',
+    bodyText: JSON.stringify({ userId: 'u10001', password: 'demo-any-password' }),
+  });
+  assert.equal(loginRes.status, 200);
+  const loginBody = (await loginRes.json()) as {
+    ok: boolean;
+    userId: string;
+    sessionToken: string;
+    csrfToken: string;
+  };
+  assert.equal(loginBody.ok, true);
+  assert.equal(loginBody.userId, 'u10001');
+  assert.ok(loginBody.sessionToken.startsWith('demo-hub-session-'));
+  assert.ok(loginBody.csrfToken.startsWith('demo-hub-csrf-'));
+  assert.equal((await router.handleFetch('./api/catalog')).status, 200);
+
+  assert.equal(
+    (
+      await router.handleFetch('./api/auth/password', {
+        method: 'POST',
+        bodyText: JSON.stringify({ newPassword: 'short', confirmPassword: 'short' }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await router.handleFetch('./api/auth/password', {
+        method: 'POST',
+        bodyText: JSON.stringify({
+          newPassword: 'ValidPassphrase#2026',
+          confirmPassword: 'DifferentPassphrase#2026',
+        }),
+      })
+    ).status,
+    400,
+  );
+
+  const pwdRes = await router.handleFetch('./api/auth/password', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      newPassword: 'ValidPassphrase#2026',
+      confirmPassword: 'ValidPassphrase#2026',
+    }),
+  });
+  assert.equal(pwdRes.status, 200);
+  const pwdBody = (await pwdRes.json()) as { ok: boolean; sessionToken: string; csrfToken: string };
+  assert.equal(pwdBody.ok, true);
+  assert.notEqual(pwdBody.sessionToken, loginBody.sessionToken);
+  assert.notEqual(pwdBody.csrfToken, loginBody.csrfToken);
+
+  await router.handleFetch('./api/auth/logout', { method: 'POST', bodyText: '{}' });
+  assert.equal((await router.handleFetch('./api/catalog')).status, 401);
+  router.reset();
+  assert.equal((await router.handleFetch('./api/catalog')).status, 200);
+  const resetSession = (await (await router.handleFetch('./api/auth/session')).json()) as { authenticated: boolean };
+  assert.equal(resetSession.authenticated, true);
+});
+
+test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contracts', async () => {
+  const router = new DemoBackendRouter();
+
+  // WebDAV share sandboxRoot, immediate directory listing, and TLS configure validation/persistence
+  const shareInit = (await (await router.handleFetch('/demo/webdav/api/share')).json()) as {
+    ok: boolean;
+    share: {
+      sandboxRoot: string;
+      directory: string;
+      certificateMode: string;
+      trustCertificatePem: string;
+    };
+  };
+  assert.equal(shareInit.ok, true);
+  assert.equal(shareInit.share.sandboxRoot, '/nas/pool0/u10001/data');
+  assert.equal(shareInit.share.directory, '/nas/pool0/u10001/data/Media');
+  assert.ok(shareInit.share.directory.startsWith(`${shareInit.share.sandboxRoot}/`));
+
+  const rootDirs = (await (
+    await router.handleFetch('/demo/webdav/api/directories?target=nas&parent=%2Fnas%2Fpool0%2Fu10001%2Fdata')
+  ).json()) as { ok: boolean; directories: string[] };
+  assert.equal(rootDirs.ok, true);
+  assert.ok(rootDirs.directories.includes('/nas/pool0/u10001/data/Media'));
+  assert.equal(rootDirs.directories.includes('/nas/pool0/u10001/data/Photos/2026'), false);
+
+  const mediaDirs = (await (
+    await router.handleFetch('/demo/webdav/api/directories?target=nas&parent=%2Fnas%2Fpool0%2Fu10001%2Fdata%2FMedia')
+  ).json()) as { ok: boolean; directories: string[] };
+  assert.deepEqual(mediaDirs.directories, [
+    '/nas/pool0/u10001/data/Media',
+    '/nas/pool0/u10001/data/Media/Movies',
+    '/nas/pool0/u10001/data/Media/Music',
+  ]);
+
+  const remoteMkdir = await router.handleFetch('/demo/webdav/api/directories/mkdir', {
+    method: 'POST',
+    bodyText: JSON.stringify({ target: 'remote', connectionId: 'conn-home', parentPath: '/', name: 'RemoteNew' }),
+  });
+  assert.equal(remoteMkdir.status, 200);
+  const remoteMkdirBody = (await remoteMkdir.json()) as { path: string };
+  assert.equal(remoteMkdirBody.path, '/RemoteNew');
+
+  assert.equal(
+    (
+      await router.handleFetch('/demo/webdav/api/share/configure', {
+        method: 'POST',
+        bodyText: JSON.stringify({ enabled: true, port: 80 }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await router.handleFetch('/demo/webdav/api/share/configure', {
+        method: 'POST',
+        bodyText: JSON.stringify({ enabled: true, certificateMode: 'custom' }),
+      })
+    ).status,
+    400,
+  );
+
+  const customCert = '-----BEGIN CERTIFICATE-----\nDEMO-CUSTOM-CERT\n-----END CERTIFICATE-----';
+  const customKey = `-----BEGIN ${['PRIVATE', 'KEY-----'].join(' ')}\nDEMO-CUSTOM-KEY\n-----END ${['PRIVATE', 'KEY-----'].join(' ')}`;
+  const cfgCustom = await router.handleFetch('/demo/webdav/api/share/configure', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      enabled: true,
+      directory: '/nas/pool0/u10001/data/Media/Movies',
+      port: 5443,
+      certificateMode: 'custom',
+      certificatePem: customCert,
+      privateKeyPem: customKey,
+    }),
+  });
+  assert.equal(cfgCustom.status, 200);
+  const cfgCustomBody = (await cfgCustom.json()) as {
+    share: {
+      address: string;
+      directory: string;
+      port: number;
+      certificateMode: string;
+      certificatePem: string;
+      trustCertificatePem: string;
+    };
+  };
+  assert.equal(cfgCustomBody.share.address, 'https://192.168.31.10:5443/dav');
+  assert.equal(cfgCustomBody.share.directory, '/nas/pool0/u10001/data/Media/Movies');
+  assert.equal(cfgCustomBody.share.port, 5443);
+  assert.equal(cfgCustomBody.share.certificateMode, 'custom');
+  assert.equal(cfgCustomBody.share.certificatePem, customCert);
+  assert.equal(cfgCustomBody.share.trustCertificatePem, '');
+
+  const cfgKeepCustom = await router.handleFetch('/demo/webdav/api/share/configure', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, port: 5444, certificateMode: 'custom', readOnly: false }),
+  });
+  assert.equal(cfgKeepCustom.status, 200);
+  const cfgKeepCustomBody = (await cfgKeepCustom.json()) as { share: { address: string; certificatePem: string; readOnly: boolean } };
+  assert.equal(cfgKeepCustomBody.share.address, 'https://192.168.31.10:5444/dav');
+  assert.equal(cfgKeepCustomBody.share.certificatePem, customCert);
+  assert.equal(cfgKeepCustomBody.share.readOnly, false);
+
+  const cfgSelfSigned = await router.handleFetch('/demo/webdav/api/share/configure', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, certificateMode: 'selfSigned' }),
+  });
+  assert.equal(cfgSelfSigned.status, 200);
+  const cfgSelfBody = (await cfgSelfSigned.json()) as { share: { certificateMode: string; trustCertificatePem: string } };
+  assert.equal(cfgSelfBody.share.certificateMode, 'selfSigned');
+  assert.ok(cfgSelfBody.share.trustCertificatePem.includes('BEGIN CERTIFICATE'));
+
+  const cfgDisable = await router.handleFetch('/demo/webdav/api/share/configure', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(cfgDisable.status, 200);
+  const cfgDisableBody = (await cfgDisable.json()) as { share: { running: boolean; address: string } };
+  assert.equal(cfgDisableBody.share.running, false);
+  assert.equal(cfgDisableBody.share.address, '');
+
+  // WebDAV tasks schedule label & connections URL rules
+  const wdTaskRes = (await (
+    await router.handleFetch('/demo/webdav/api/tasks', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: '手动核验任务',
+        direction: 'upload',
+        connectionId: 'conn-home',
+        nasPath: '/nas/pool0/u10001/data/Photos',
+        remotePath: '/Backup/Photos',
+        schedule: 'manual',
+      }),
+    })
+  ).json()) as { ok: boolean; task: { scheduleLabel: string } };
+  assert.equal(wdTaskRes.task.scheduleLabel, '仅手动触发');
+
+  assert.equal(
+    (
+      await router.handleFetch('/demo/webdav/api/connections', {
+        method: 'POST',
+        bodyText: JSON.stringify({ provider: 'webdav', name: 'NoUrl', url: '   ' }),
+      })
+    ).status,
+    400,
+  );
+  const oneDriveConn = (await (
+    await router.handleFetch('/demo/webdav/api/connections', {
+      method: 'POST',
+      bodyText: JSON.stringify({ provider: 'onedrive', name: '家庭 OneDrive', credential: '{}' }),
+    })
+  ).json()) as { ok: boolean; connection: { url: string } };
+  assert.equal(oneDriveConn.connection.url, 'https://onedrive.live.com');
+
+  // PCBackup nasTargetPath and scheduleLabel
+  const pcbJobRes = (await (
+    await router.handleFetch('/demo/pcbackup/api/jobs', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        deviceId: 'pc-studio-01',
+        sourceId: 'src-projects',
+        nasTargetPath: '/nas/pool0/u10001/data/PCBackups/Workstation',
+        schedule: '24h',
+      }),
+    })
+  ).json()) as { ok: boolean; job: { nasTargetPath: string; scheduleLabel: string } };
+  assert.equal(pcbJobRes.ok, true);
+  assert.equal(pcbJobRes.job.nasTargetPath, '/nas/pool0/u10001/data/PCBackups/Workstation');
+  assert.equal(pcbJobRes.job.scheduleLabel, '每 24 小时增量同步');
+
+  // Songloft beforeId / afterId reorder & error checks
+  const moveBefore = await router.handleFetch('/demo/songloft/api/library/songs/move', {
+    method: 'POST',
+    bodyText: JSON.stringify({ playlistId: 2, songId: 107, beforeId: 102 }),
+  });
+  assert.equal(moveBefore.status, 200);
+  const afterBeforeSongs = (await (
+    await router.handleFetch('/demo/songloft/api/library/songs?playlistId=2')
+  ).json()) as { songs: Array<{ id: number }> };
+  assert.deepEqual(
+    afterBeforeSongs.songs.map((s) => s.id),
+    [101, 107, 102, 105],
+  );
+
+  const moveAfter = await router.handleFetch('/demo/songloft/api/library/songs/move', {
+    method: 'POST',
+    bodyText: JSON.stringify({ playlistId: 2, songId: 101, afterId: 105 }),
+  });
+  assert.equal(moveAfter.status, 200);
+  const afterMoveAfterSongs = (await (
+    await router.handleFetch('/demo/songloft/api/library/songs?playlistId=2')
+  ).json()) as { songs: Array<{ id: number }> };
+  assert.deepEqual(
+    afterMoveAfterSongs.songs.map((s) => s.id),
+    [107, 102, 105, 101],
+  );
+
+  assert.equal(
+    (
+      await router.handleFetch('/demo/songloft/api/library/songs/move', {
+        method: 'POST',
+        bodyText: JSON.stringify({ playlistId: 2, songId: 101, beforeId: 102, afterId: 105 }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await router.handleFetch('/demo/songloft/api/library/songs/move', {
+        method: 'POST',
+        bodyText: JSON.stringify({ playlistId: 2, songId: 99999, beforeId: 102 }),
+      })
+    ).status,
+    409,
+  );
 });

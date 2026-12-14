@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import App from '../../frontend/src/App';
 import { DeviceManagerApp } from '../../frontend/src/DeviceManagerApp';
 import { ThemeProvider, ThemeSwitch } from '../../frontend/src/components/ThemeProvider';
-import { HyperGlassIcon } from '../../frontend/src/components/HyperGlassIcon';
+import { HyperGlassModal } from '../../frontend/src/components/HyperGlassModal';
 import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
 import { DockerWorkbench } from '../../frontend/src/workbenches/DockerWorkbench';
@@ -13,8 +13,13 @@ import { SongloftWorkbench } from '../../frontend/src/workbenches/SongloftWorkbe
 import { WebdavWorkbench } from '../../frontend/src/workbenches/WebdavWorkbench';
 import { WorkbenchShell, type StandaloneWorkbenchMeta } from '../../frontend/src/workbenches/WorkbenchShell';
 import type { DemoBackendRouter } from './mocks/router';
-import { DEMO_ROUTE_NAV_ITEMS, parseHashRoute, type DemoRouteId } from './routes';
-import { resolveDemoImageDataUrl, syncDemoWorkbenchContexts, type DemoWebAppPreview } from './runtime/installDemoRuntime';
+import { parseHashRoute, DEMO_ROUTE_NAV_ITEMS, type DemoRouteId } from './routes';
+import {
+  resolveDemoImageDataUrl,
+  restoreDemoHubSession,
+  syncDemoWorkbenchContexts,
+  type DemoWebAppPreview,
+} from './runtime/installDemoRuntime';
 import { HUB_ICON_DATA_URL, PLUGIN_ICON_DATA_URLS } from './shims/demoAssets';
 
 export { parseHashRoute, type DemoRouteId } from './routes';
@@ -63,7 +68,12 @@ export const DemoApp: React.FC<DemoAppProps> = ({
     typeof window !== 'undefined' ? parseHashRoute(window.location.hash) : 'market',
   );
   const [resetEpoch, setResetEpoch] = useState(0);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 360px)').matches
+      : false,
+  );
+  const manualCollapseRef = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const demoMode = useMemo(() => detectDemoMode(), []);
@@ -115,18 +125,25 @@ export const DemoApp: React.FC<DemoAppProps> = ({
   }, [route]);
 
   useEffect(() => {
-    if (!webAppPreview || !onCloseWebAppPreview || typeof window === 'undefined') {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
       return undefined;
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onCloseWebAppPreview();
+    const mql = window.matchMedia('(max-width: 360px)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      if (!manualCollapseRef.current) {
+        setCollapsed(event.matches);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [webAppPreview, onCloseWebAppPreview]);
+    if (!manualCollapseRef.current) {
+      setCollapsed(mql.matches);
+    }
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    mql.addListener(handleChange);
+    return () => mql.removeListener(handleChange);
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -157,6 +174,7 @@ export const DemoApp: React.FC<DemoAppProps> = ({
 
   const handleReset = () => {
     router.reset();
+    restoreDemoHubSession();
     syncDemoWorkbenchContexts();
     setResetEpoch((n) => n + 1);
     showToast('已恢复全部默认演示数据');
@@ -261,7 +279,10 @@ export const DemoApp: React.FC<DemoAppProps> = ({
                 type="button"
                 className="hg-btn hg-btn-sm"
                 data-testid="demo-collapse-btn"
-                onClick={() => setCollapsed(true)}
+                onClick={() => {
+                  manualCollapseRef.current = true;
+                  setCollapsed(true);
+                }}
               >
                 收起
               </button>
@@ -272,7 +293,10 @@ export const DemoApp: React.FC<DemoAppProps> = ({
             type="button"
             className="hg-btn hg-btn-glass hg-btn-sm demo-bar-pill"
             data-testid="demo-expand-btn"
-            onClick={() => setCollapsed(false)}
+            onClick={() => {
+              manualCollapseRef.current = true;
+              setCollapsed(false);
+            }}
           >
             展开演示导航
           </button>
@@ -282,112 +306,92 @@ export const DemoApp: React.FC<DemoAppProps> = ({
           {renderActiveStage()}
         </div>
 
-        {webAppPreview ? (
-          <div
-            className="demo-preview-backdrop"
-            role="presentation"
-            onClick={(event) => {
-              if (event.target === event.currentTarget) {
-                onCloseWebAppPreview?.();
-              }
-            }}
-          >
-            <div
-              className="demo-preview-dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="demo-preview-dialog-title"
-              data-testid="demo-webapp-preview-dialog"
+        <HyperGlassModal
+          isOpen={Boolean(webAppPreview)}
+          modalId="demo-webapp-preview"
+          dialogTestId="demo-webapp-preview-dialog"
+          closeTestId="demo-preview-close-btn"
+          closeAriaLabel="关闭模拟预览"
+          onClose={() => onCloseWebAppPreview?.()}
+          title={
+            webAppPreview ? (
+              <span className="demo-preview-title-wrap">
+                <img
+                  className="demo-preview-icon"
+                  src={resolveDemoImageDataUrl(
+                    webAppPreview.card?.iconUrl || 'catalog/icons/dockerctl.png',
+                    {
+                      hubIconDataUrl: HUB_ICON_DATA_URL,
+                      pluginIconDataUrls: PLUGIN_ICON_DATA_URLS,
+                      resolveWebAppIcon: (key) => router.hubStore.getWebAppIconDataUrl(key),
+                    },
+                  )}
+                  alt=""
+                />
+                <span className="demo-preview-title-row">
+                  <span>模拟打开「{webAppPreview.title}」</span>
+                  <span className="demo-preview-badge">
+                    {webAppPreview.channel === 'proxy'
+                      ? '内嵌反代预览 · :443 同源反代'
+                      : '局域网直连 · 独立端口'}
+                  </span>
+                </span>
+              </span>
+            ) : (
+              '模拟预览'
+            )
+          }
+          subtitle={webAppPreview?.card?.summary || '自定义 Docker / 本地 Web 应用入口'}
+          footer={
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              data-testid="demo-preview-confirm-close-btn"
+              onClick={() => onCloseWebAppPreview?.()}
             >
-              <div className="demo-preview-head">
-                <div className="demo-preview-title-wrap">
-                  <img
-                    className="demo-preview-icon"
-                    src={resolveDemoImageDataUrl(
-                      webAppPreview.card?.iconUrl || 'catalog/icons/dockerctl.png',
-                      {
-                        hubIconDataUrl: HUB_ICON_DATA_URL,
-                        pluginIconDataUrls: PLUGIN_ICON_DATA_URLS,
-                        resolveWebAppIcon: (key) => router.hubStore.getWebAppIconDataUrl(key),
-                      },
-                    )}
-                    alt=""
-                  />
-                  <div className="demo-preview-title-copy">
-                    <div className="demo-preview-title-row">
-                      <h2 id="demo-preview-dialog-title">模拟打开「{webAppPreview.title}」</h2>
-                      <span className="demo-preview-badge">
-                        {webAppPreview.channel === 'proxy'
-                          ? '内嵌反代预览 · :443 同源反代'
-                          : '局域网直连 · 独立端口'}
-                      </span>
-                    </div>
-                    <p className="demo-preview-subtitle">
-                      {webAppPreview.card?.summary || '自定义 Docker / 本地 Web 应用入口'}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-ghost hg-btn-sm demo-preview-close"
-                  aria-label="关闭模拟预览"
-                  data-testid="demo-preview-close-btn"
-                  onClick={() => onCloseWebAppPreview?.()}
-                >
-                  <HyperGlassIcon name="close" size={16} />
-                </button>
-              </div>
-
+              关闭
+            </button>
+          }
+        >
+          {webAppPreview ? (
+            <div className="demo-preview-body">
               <div className="demo-preview-chrome">
                 <span className="demo-preview-status-pill">200 OK</span>
                 <code className="demo-preview-url">{webAppPreview.simulatedRealUrl}</code>
               </div>
 
-              <div className="demo-preview-body">
-                <div className="hg-modal-info-box">
-                  <strong>当前为浏览器内存沙箱演示</strong>
-                  ：演示站没有运行宿主机 <code>127.0.0.1</code> Docker 容器与本地反向代理网关，因此在此展示实机跳转预览。部署到真实小米 NAS 后，点击该按钮将直接在新标签页打开对应的 Web 应用。
-                </div>
-
-                <dl className="demo-preview-meta">
-                  {webAppPreview.key ? (
-                    <>
-                      <dt>原生入口键</dt>
-                      <dd>
-                        <code>{webAppPreview.key}</code>
-                      </dd>
-                    </>
-                  ) : null}
-                  <dt>宿主机回环目标</dt>
-                  <dd>
-                    <code>{webAppPreview.targetUrl}</code>
-                  </dd>
-                  {webAppPreview.openMode ? (
-                    <>
-                      <dt>接入模式</dt>
-                      <dd>{formatOpenModeLabel(webAppPreview.openMode)}</dd>
-                    </>
-                  ) : null}
-                  <dt>实机访问地址</dt>
-                  <dd>
-                    <code>{webAppPreview.simulatedRealUrl}</code>
-                  </dd>
-                </dl>
+              <div className="hg-modal-info-box">
+                <strong>当前为浏览器内存沙箱演示</strong>
+                ：演示站没有运行宿主机 <code>127.0.0.1</code> Docker 容器与本地反向代理网关，因此在此展示实机跳转预览。部署到真实小米 NAS 后，点击该按钮将直接在新标签页打开对应的 Web 应用。
               </div>
 
-              <div className="demo-preview-foot">
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-primary"
-                  data-testid="demo-preview-confirm-close-btn"
-                  onClick={() => onCloseWebAppPreview?.()}
-                >
-                  关闭
-                </button>
-              </div>
+              <dl className="demo-preview-meta">
+                {webAppPreview.key ? (
+                  <>
+                    <dt>原生入口键</dt>
+                    <dd>
+                      <code>{webAppPreview.key}</code>
+                    </dd>
+                  </>
+                ) : null}
+                <dt>宿主机回环目标</dt>
+                <dd>
+                  <code>{webAppPreview.targetUrl}</code>
+                </dd>
+                {webAppPreview.openMode ? (
+                  <>
+                    <dt>接入模式</dt>
+                    <dd>{formatOpenModeLabel(webAppPreview.openMode)}</dd>
+                  </>
+                ) : null}
+                <dt>实机访问地址</dt>
+                <dd>
+                  <code>{webAppPreview.simulatedRealUrl}</code>
+                </dd>
+              </dl>
             </div>
-          </div>
-        ) : null}
+          ) : null}
+        </HyperGlassModal>
 
         {notice ? (
           <div className="demo-toast" role="status" data-testid="demo-toast">

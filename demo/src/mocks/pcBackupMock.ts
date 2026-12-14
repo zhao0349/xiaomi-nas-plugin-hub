@@ -11,6 +11,14 @@ import {
   type DemoRequestContext,
 } from './types';
 
+const PC_BACKUP_SCHEDULE_LABELS: Record<string, string> = {
+  manual: '仅手动触发增量同步',
+  '15m': '每 15 分钟增量同步',
+  '1h': '每 1 小时增量同步',
+  '6h': '每 6 小时增量同步',
+  '24h': '每 24 小时增量同步',
+};
+
 export class PcBackupMock implements DemoEndpointHandler {
   private devices: PcBackupDeviceItem[] = [];
   private jobs: PcBackupJobItem[] = [];
@@ -183,6 +191,14 @@ export class PcBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<Record<string, unknown>>();
       const dev = this.devices.find((d) => d.deviceId === body.deviceId) ?? this.devices[0];
       const src = dev?.authorizedSources.find((s) => s.sourceId === body.sourceId);
+      const scheduleKey = String(body.schedule || '6h');
+      const schedule = scheduleKey as NonNullable<PcBackupJobItem['schedule']>;
+      const nasTargetPath =
+        String(
+          body.nasTargetPath || body.targetNasPath || '/nas/pool0/u10001/data/PCBackups',
+        ).trim() || '/nas/pool0/u10001/data/PCBackups';
+      const scheduleLabel =
+        PC_BACKUP_SCHEDULE_LABELS[scheduleKey] ?? String(body.scheduleLabel || '每 6 小时增量同步');
       const job: PcBackupJobItem = {
         id: `pcb-job-${Date.now()}`,
         deviceId: dev?.deviceId ?? 'pc-studio-01',
@@ -190,9 +206,9 @@ export class PcBackupMock implements DemoEndpointHandler {
         sourceName: src?.displayName ?? 'StudioProjects',
         pcName: dev?.deviceName ?? 'Xiaomi-Book-Pro-16',
         sourcePath: src?.displayPath ?? String(body.sourcePath || 'D:\\Workspace\\StudioProjects'),
-        nasTargetPath: String(body.targetNasPath || '/nas/pool0/u10001/data/PCBackups'),
-        schedule: (body.schedule as PcBackupJobItem['schedule']) ?? '6h',
-        scheduleLabel: String(body.scheduleLabel || body.schedule || '每 6 小时'),
+        nasTargetPath,
+        schedule,
+        scheduleLabel,
         addedFiles: 0,
         modifiedFiles: 0,
         unchangedFiles: 0,
