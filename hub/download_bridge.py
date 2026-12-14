@@ -202,6 +202,8 @@ def stage_export_file(
             int(HTTPStatus.CONFLICT),
         )
     _, category_dir = sandbox.ensure_host_dir(logical_dir)
+    base_dir = os.path.normpath(os.fspath(category_dir))
+    base_prefix = base_dir if base_dir.endswith(os.sep) else f"{base_dir}{os.sep}"
 
     try:
         free_bytes = shutil.disk_usage(category_dir).free
@@ -246,10 +248,24 @@ def stage_export_file(
             tmp_fd = None
 
             for idx in range(1, 1000):
-                candidate = filename if idx == 1 else f"{stem}-{idx:02d}{ext}"
+                raw_candidate = filename if idx == 1 else f"{stem}-{idx:02d}{ext}"
+                candidate_full = os.path.normpath(os.path.join(base_dir, raw_candidate))
+                if not candidate_full.startswith(base_prefix):
+                    raise SecurityBoundaryError(
+                        "INVALID_EXPORT_FILENAME",
+                        "导出文件名非法",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                if os.path.dirname(candidate_full) != base_dir:
+                    raise SecurityBoundaryError(
+                        "INVALID_EXPORT_FILENAME",
+                        "导出文件名非法",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                safe_target = os.path.basename(candidate_full)
                 try:
-                    _publish_noreplace_posix(dir_fd, tmp_name, candidate)
-                    final_name = candidate
+                    _publish_noreplace_posix(dir_fd, tmp_name, safe_target)
+                    final_name = safe_target
                     published = True
                     break
                 except FileExistsError:
@@ -282,12 +298,24 @@ def stage_export_file(
             os.close(dir_fd)
     else:
         for idx in range(1, 1000):
-            candidate = filename if idx == 1 else f"{stem}-{idx:02d}{ext}"
-            candidate_path = category_dir / candidate
-            if candidate_path.is_symlink():
+            raw_candidate = filename if idx == 1 else f"{stem}-{idx:02d}{ext}"
+            candidate_full = os.path.normpath(os.path.join(base_dir, raw_candidate))
+            if not candidate_full.startswith(base_prefix):
+                raise SecurityBoundaryError(
+                    "INVALID_EXPORT_FILENAME",
+                    "导出文件名非法",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if os.path.dirname(candidate_full) != base_dir:
+                raise SecurityBoundaryError(
+                    "INVALID_EXPORT_FILENAME",
+                    "导出文件名非法",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            if os.path.islink(candidate_full):
                 continue
             try:
-                fd = os.open(candidate_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o660)
+                fd = os.open(candidate_full, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o660)
             except FileExistsError:
                 continue
             except OSError as exc:
@@ -301,7 +329,7 @@ def stage_export_file(
                 st = os.fstat(fd)
                 final_size = int(st.st_size)
                 final_mtime = int(st.st_mtime)
-                final_name = candidate
+                final_name = os.path.basename(candidate_full)
                 break
             finally:
                 os.close(fd)
