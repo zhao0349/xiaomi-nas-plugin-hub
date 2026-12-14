@@ -411,11 +411,11 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         <button
           type="button"
           className="hg-btn hg-btn-sm hg-folder-action-btn"
-          disabled={!onBrowseDirectory || !currentDir.trim() || loadingDirectories || creatingSubfolder}
+          disabled={!onBrowseDirectory || loadingDirectories || creatingSubfolder}
           aria-label="刷新当前目录"
           title="刷新"
           onClick={() => {
-            if (onBrowseDirectory && currentDir.trim()) {
+            if (onBrowseDirectory) {
               void onBrowseDirectory(currentDir);
             }
           }}

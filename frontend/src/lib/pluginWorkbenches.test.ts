@@ -1097,6 +1097,20 @@ test('FolderBrowserModal empty state, directory drilldown merge, cross-platform 
   assert.ok(folderHtml.includes('hg-folder-btn-label'));
   assertNoDemoComparisonCopy(folderHtml, 'FolderBrowserModal');
 
+  const emptyWithBrowseHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
+    modalId: 'empty-browse',
+    title: '选择',
+    storageLabel: 'NAS',
+    directories: [],
+    initialPath: '',
+    onBrowseDirectory: () => undefined,
+    onCancel: () => undefined,
+    onConfirm: () => undefined,
+  }));
+  const emptyWithBrowseRefreshBtn =
+    emptyWithBrowseHtml.match(/<button[^>]*data-testid="folder-browser-refresh-btn"[^>]*>/)?.[0] ?? '';
+  assert.doesNotMatch(emptyWithBrowseRefreshBtn, /\bdisabled=/);
+
   const rootHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
     modalId: 'root',
     title: '选择',
@@ -1248,6 +1262,16 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.ok(indexCss.includes('.hg-nvr-cameras-root'));
   assert.ok(indexCss.includes('.hg-nvr-storage-layout'));
   assert.equal(indexCss.includes('.hg-checkbox-row'), false);
+  const ultraNarrowBlock = indexCss.split('@media (max-width: 359px)')[1] ?? '';
+  assert.match(ultraNarrowBlock, /\.hg-folder-action-bar \.hg-folder-btn-label,\s*\.hg-folder-create-btn \.hg-folder-btn-label\s*\{\s*display:\s*none;\s*\}/);
+  const tabletMobileSection = indexCss.slice(0, indexCss.indexOf('@media (max-width: 359px)'));
+  assert.ok(!tabletMobileSection.includes('.hg-folder-action-bar .hg-folder-btn-label'));
+  const songloftSettingsSrc = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/songloft/Settings.tsx'),
+    'utf8',
+  );
+  assert.ok(songloftSettingsSrc.includes('<FolderBrowserModal'));
+  assert.ok(!songloftSettingsSrc.includes('function FolderPicker'));
   const timePickerCss = fs.readFileSync(path.resolve(curDir, '../components/TimePicker.css'), 'utf8');
   assert.ok(!timePickerCss.includes('.hg-time-layer[data-mobile="true"]'));
   assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);

@@ -288,7 +288,10 @@ class Songloft:
             return self.cloud_settings()
         if path == "/api/storage/dirs":
             self.sandbox.ensure_pool_ready()
-            return {"directories": self.sandbox.list_directories(query.get("parent", ""))}
+            return {
+                "root": getattr(self.sandbox, "default_logical_root", ""),
+                "directories": self.sandbox.list_directories(query.get("parent", "")),
+            }
         if path == "/api/accounts":
             rows = self.miot("/auth/status")["data"]
             return {"accounts": [{"id": r["id"], "name": r.get("account_name") or r["id"],
@@ -340,6 +343,17 @@ class Songloft:
             return self.local.post(path[len("/api/local/"):], data)
         if path == "/api/settings":
             return self.settings(data)
+        if path == "/api/storage/dirs":
+            self.sandbox.ensure_pool_ready()
+            parent = data.get("parent")
+            name = data.get("name")
+            if not isinstance(parent, str) or not parent.strip() or not isinstance(name, str):
+                raise ApiError("需要父目录和目录名", 400)
+            created = self.sandbox.create_subdirectory(parent, name)
+            return {
+                "path": created,
+                "directories": self.sandbox.list_directories(parent),
+            }
         if path == "/api/scan":
             with self.settings_lock:
                 res = self.library.post("/api/library/scan", {})
