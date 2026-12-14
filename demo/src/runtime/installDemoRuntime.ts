@@ -240,6 +240,28 @@ function ensureMetaTag(name: string, content: string): void {
   meta.content = content;
 }
 
+export function restoreDemoHubSession(): void {
+  ensureMetaTag('session-token', 'demo-hub-session');
+  ensureMetaTag('csrf-token', 'demo-hub-csrf');
+  if (typeof window !== 'undefined') {
+    try {
+      const storage = window.sessionStorage;
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (key && (key.startsWith('hg_session:') || key.startsWith('hg_csrf:'))) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        storage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage access errors in restricted sandboxes
+    }
+  }
+}
+
 function patchImageSrcInterceptor(icons: DemoAssetIconMap): void {
   if (typeof window === 'undefined' || typeof HTMLImageElement === 'undefined') {
     return;
@@ -403,8 +425,7 @@ export function installDemoRuntime(options: InstallDemoRuntimeOptions): () => vo
 
   syncDemoWorkbenchContexts();
   ensureMetaTag('hub-ui-engine', 'react-hyperglass');
-  ensureMetaTag('session-token', 'demo-hub-session');
-  ensureMetaTag('csrf-token', 'demo-hub-csrf');
+  restoreDemoHubSession();
   patchImageSrcInterceptor(icons);
   installDemoLinkClickInterceptor(router, onDemoNotice);
   installWindowOpenInterceptor(router, onDemoNotice, onOpenDemoWebApp);

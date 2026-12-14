@@ -380,16 +380,65 @@ export class SongloftMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true });
     }
     if (p === '/api/library/songs/move' && req.method === 'POST') {
-      const body = req.bodyJson<{ playlistId?: number; fromIndex?: number; toIndex?: number }>();
+      const body = req.bodyJson<{
+        playlistId?: unknown;
+        songId?: unknown;
+        beforeId?: unknown;
+        afterId?: unknown;
+        fromIndex?: unknown;
+        toIndex?: unknown;
+      }>();
       const pl = this.playlists.find((x) => x.id === Number(body.playlistId));
       if (!pl) return errorResponse('歌单不存在', 404);
-      const from = Number(body.fromIndex ?? -1);
-      const to = Number(body.toIndex ?? -1);
-      if (from >= 0 && from < pl.songIds.length && to >= 0 && to < pl.songIds.length) {
-        const [item] = pl.songIds.splice(from, 1);
-        pl.songIds.splice(to, 0, item);
+      const hasNewShape =
+        body.songId !== undefined || body.beforeId !== undefined || body.afterId !== undefined;
+      if (hasNewShape) {
+        const hasBefore = body.beforeId !== undefined && body.beforeId !== null;
+        const hasAfter = body.afterId !== undefined && body.afterId !== null;
+        if (hasBefore === hasAfter) {
+          return errorResponse('请选择一首相邻歌曲', 400);
+        }
+        const songId = Number(body.songId);
+        const neighborId = Number(hasBefore ? body.beforeId : body.afterId);
+        if (
+          !Number.isFinite(songId) ||
+          !Number.isFinite(neighborId) ||
+          !pl.songIds.includes(songId) ||
+          !pl.songIds.includes(neighborId)
+        ) {
+          return errorResponse('歌曲已移出歌单，请刷新后重试', 409);
+        }
+        if (songId !== neighborId) {
+          const ordered: number[] = [];
+          for (const id of pl.songIds) {
+            if (id === songId) continue;
+            if (id === neighborId && hasBefore) {
+              ordered.push(songId);
+            }
+            ordered.push(id);
+            if (id === neighborId && hasAfter) {
+              ordered.push(songId);
+            }
+          }
+          pl.songIds = ordered;
+        }
+        return jsonResponse({ ok: true, id: pl.id, playlistId: pl.id });
       }
-      return jsonResponse({ ok: true });
+      if (
+        typeof body.fromIndex === 'number' &&
+        typeof body.toIndex === 'number' &&
+        Number.isInteger(body.fromIndex) &&
+        Number.isInteger(body.toIndex)
+      ) {
+        const from = body.fromIndex;
+        const to = body.toIndex;
+        if (from >= 0 && from < pl.songIds.length && to >= 0 && to < pl.songIds.length) {
+          const [item] = pl.songIds.splice(from, 1);
+          pl.songIds.splice(to, 0, item);
+        }
+        return jsonResponse({ ok: true, id: pl.id, playlistId: pl.id });
+      }
+      return errorResponse('请选择一首相邻歌曲', 400);
     }
     if (p === '/api/library/sources') {
       if (req.method === 'GET') {

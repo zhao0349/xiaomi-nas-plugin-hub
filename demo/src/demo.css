@@ -26,6 +26,21 @@
   }
 }
 
+:root.no-backdrop-blur .demo-bar,
+:root[data-glass-capability="fallback"] .demo-bar {
+  background: var(--surface-glass-3-fallback, var(--surface-glass-2-fallback, rgba(255, 255, 255, 0.94)));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .demo-bar {
+    background: var(--surface-glass-3-fallback, var(--surface-glass-2-fallback, rgba(255, 255, 255, 0.96)));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
 .demo-bar-meta,
 .demo-bar-nav,
 .demo-bar-actions {
@@ -33,6 +48,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .demo-bar-nav {
@@ -113,77 +129,30 @@
   box-shadow: var(--shadow-modal, 0 12px 30px rgba(15, 23, 42, 0.16));
 }
 
-.demo-preview-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 250;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 18px;
-  background: rgba(15, 23, 42, 0.42);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-}
-
-.demo-preview-dialog {
-  width: min(580px, 100%);
-  max-height: min(88vh, 680px);
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 20px;
-  border-radius: 20px;
-  background: var(--surface-glass-2, rgba(255, 255, 255, 0.92));
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.12));
-  box-shadow: inset 0 1px 0 var(--border-specular, rgba(255, 255, 255, 0.4)),
-    var(--shadow-modal, 0 24px 48px -12px rgba(15, 23, 42, 0.2));
-  color: var(--text-primary, #0f172a);
-}
-
-.demo-preview-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
 .demo-preview-title-wrap {
-  display: flex;
-  align-items: flex-start;
+  display: inline-flex;
+  align-items: center;
   gap: 12px;
   min-width: 0;
-  flex: 1 1 auto;
+  max-width: 100%;
 }
 
 .demo-preview-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
   flex-shrink: 0;
   object-fit: cover;
   background: var(--surface-recessed, rgba(235, 240, 247, 0.9));
   border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.1));
 }
 
-.demo-preview-title-copy {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
 .demo-preview-title-row {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 10px;
-}
-
-.demo-preview-title-row h2 {
-  margin: 0;
-  font-size: 16.5px;
-  font-weight: 600;
-  color: var(--text-primary, #0f172a);
+  gap: 6px 8px;
+  min-width: 0;
 }
 
 .demo-preview-badge {
@@ -196,17 +165,6 @@
   color: var(--accent-primary, #1664ff);
   background: color-mix(in srgb, var(--accent-primary, #1664ff) 12%, transparent);
   border: 1px solid color-mix(in srgb, var(--accent-primary, #1664ff) 26%, transparent);
-}
-
-.demo-preview-subtitle {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--text-secondary, #334155);
-  line-height: 1.45;
-}
-
-.demo-preview-close {
-  flex-shrink: 0;
 }
 
 .demo-preview-chrome {
@@ -270,15 +228,41 @@
   color: var(--text-primary, #0f172a);
 }
 
-.demo-preview-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
 @media (max-width: 720px) {
   .demo-bar {
-    padding: 8px 10px;
+    padding: 6px 10px;
+    gap: 6px 8px;
+  }
+
+  .demo-bar .hg-btn.hg-btn-sm {
+    min-height: 30px;
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .demo-bar .hg-theme-switch {
+    flex-shrink: 0;
+    padding: 2px;
+  }
+
+  .demo-bar .hg-theme-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .demo-bar-actions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: none;
+  }
+
+  .demo-bar-actions::-webkit-scrollbar,
+  .demo-bar-nav::-webkit-scrollbar {
+    display: none;
   }
 
   .demo-bar-nav {
@@ -286,5 +270,30 @@
     overflow-x: auto;
     flex-wrap: nowrap;
     padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .demo-route-chip {
+    padding: 3px 9px;
+    min-height: 26px;
+    flex-shrink: 0;
+  }
+
+  .demo-bar-pill.hg-btn.hg-btn-sm {
+    min-height: 34px;
+    height: 34px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 520px) {
+  .demo-bar-meta {
+    display: none;
+  }
+
+  .demo-bar-actions {
+    width: 100%;
+    justify-content: flex-start;
   }
 }

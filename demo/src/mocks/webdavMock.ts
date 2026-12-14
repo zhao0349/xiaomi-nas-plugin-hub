@@ -1,3 +1,4 @@
+import { deriveImmediateChildDirectories } from '../../../frontend/src/lib/folderBrowserState';
 import type { WebdavConnection, WebdavDirection } from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   errorResponse,
@@ -6,6 +7,24 @@ import {
   type DemoEndpointHandler,
   type DemoRequestContext,
 } from './types';
+
+const WEBDAV_SCHEDULE_LABELS: Record<string, string> = {
+  manual: '仅手动触发',
+  '15m': '每 15 分钟',
+  '1h': '每 1 小时',
+  '6h': '每 6 小时',
+  '24h': '每 24 小时',
+};
+
+const WEBDAV_CLOUD_SITES: Record<string, string> = {
+  drive: 'https://drive.google.com',
+  onedrive: 'https://onedrive.live.com',
+  huaweidrive: 'https://cloud.huawei.com',
+  pikpak: 'https://mypikpak.com',
+};
+
+const DEMO_SELF_SIGNED_CERT_PEM = '-----BEGIN CERTIFICATE-----\nDEMOSELFSIGNEDCERT\n-----END CERTIFICATE-----';
+const DEMO_SELF_SIGNED_CA_PEM = '-----BEGIN CERTIFICATE-----\nDEMOSELFSIGNEDCACERT\n-----END CERTIFICATE-----';
 
 interface DemoWebdavTask {
   id: string;
@@ -53,11 +72,14 @@ interface DemoWebdavRemote {
 }
 
 export class WebdavMock implements DemoEndpointHandler {
+  private readonly defaultNasRoot = '/nas/pool0/u10001/data';
   private connections: WebdavConnection[] = [];
   private tasks: DemoWebdavTask[] = [];
   private nasDirectories: string[] = [];
   private share!: DemoWebdavShare;
   private remote!: DemoWebdavRemote;
+  private customCertPem = '';
+  private customKeyPem = '';
 
   constructor() {
     this.reset();
@@ -69,7 +91,11 @@ export class WebdavMock implements DemoEndpointHandler {
       '/nas/pool0/u10001/data/Photos/2026',
       '/nas/pool0/u10001/data/Documents',
       '/nas/pool0/u10001/data/Media',
+      '/nas/pool0/u10001/data/Media/Movies',
+      '/nas/pool0/u10001/data/Media/Music',
     ];
+    this.customCertPem = '';
+    this.customKeyPem = '';
     this.connections = [
       {
         id: 'conn-home',
@@ -125,10 +151,10 @@ export class WebdavMock implements DemoEndpointHandler {
       readOnly: true,
       port: 5006,
       address: 'https://192.168.31.10:5006/dav',
-      sandboxRoot: '/nas/pool0/u10001/data/Media',
+      sandboxRoot: this.defaultNasRoot,
       certificateMode: 'selfSigned',
-      certificatePem: '-----BEGIN CERTIFICATE-----\nDEMO-SELF-SIGNED-CERT\n-----END CERTIFICATE-----',
-      trustCertificatePem: '-----BEGIN CERTIFICATE-----\nDEMO-SELF-SIGNED-CERT\n-----END CERTIFICATE-----',
+      certificatePem: DEMO_SELF_SIGNED_CERT_PEM,
+      trustCertificatePem: DEMO_SELF_SIGNED_CA_PEM,
       hasPassword: true,
     };
     this.remote = {
@@ -166,6 +192,9 @@ export class WebdavMock implements DemoEndpointHandler {
       const direction: WebdavDirection = body.direction === 'download' ? 'download' : 'upload';
       const nasPath = String(body.nasPath || '/nas/pool0/u10001/data/Photos');
       const remotePath = String(body.remotePath || '/Backup');
+      const schedule = String(body.schedule || '6h');
+      const scheduleLabel =
+        WEBDAV_SCHEDULE_LABELS[schedule] ?? String(body.scheduleLabel || '每 6 小时');
       const task: DemoWebdavTask = {
         id: `wd-task-${Date.now()}`,
         name: String(body.name || 'WebDAV 同步任务').trim(),
@@ -173,7 +202,7 @@ export class WebdavMock implements DemoEndpointHandler {
         connectionId: conn?.id ?? '',
         nasPath,
         remotePath,
-        scheduleLabel: String(body.scheduleLabel || body.schedule || '每 6 小时'),
+        scheduleLabel,
         routeSummaryText:
           direction === 'upload'
             ? `NAS (${nasPath}) -> ${conn?.name ?? '远程'} (${remotePath})`
@@ -198,17 +227,29 @@ export class WebdavMock implements DemoEndpointHandler {
     if (p === '/api/connections' && req.method === 'POST') {
       const body = req.bodyJson<Record<string, unknown>>();
       const id = String(body.id || `conn-${Date.now()}`);
+      const prevConn = this.connections.find((c) => c.id === id);
+      const provider = ((body.provider as WebdavConnection['provider']) ?? prevConn?.provider ?? 'webdav');
+      const isCloudSite = Object.prototype.hasOwnProperty.call(WEBDAV_CLOUD_SITES, provider);
+      let resolvedUrl = '';
+      if (isCloudSite) {
+        resolvedUrl = WEBDAV_CLOUD_SITES[provider];
+      } else {
+        const rawUrl = body.url !== undefined ? String(body.url).trim() : (prevConn?.url ?? '');
+        if (!rawUrl) {
+          return errorResponse('请填写远程 WebDAV 服务地址', 400);
+        }
+        resolvedUrl = rawUrl;
+      }
       const conn: WebdavConnection = {
         id,
-        provider: (body.provider as WebdavConnection['provider']) ?? 'webdav',
-        name: String(body.name || '新 WebDAV 存储').trim(),
-        url: String(body.url || 'https://dav.example.com/dav').trim(),
-        username: String(body.username || ''),
+        provider,
+        name: String(body.name || prevConn?.name || '新 WebDAV 存储').trim(),
+        url: resolvedUrl,
+        username: body.username !== undefined ? String(body.username).trim() : (prevConn?.username ?? ''),
         hasPassword: true,
-        directories: ['/'],
+        directories: prevConn?.directories ?? ['/'],
       };
-      const exists = this.connections.some((c) => c.id === id);
-      this.connections = exists
+      this.connections = prevConn
         ? this.connections.map((c) => (c.id === id ? conn : c))
         : [...this.connections, conn];
       return jsonResponse({ ok: true, connection: conn });
@@ -221,16 +262,20 @@ export class WebdavMock implements DemoEndpointHandler {
     }
     if (p === '/api/directories' && req.method === 'GET') {
       const target = req.searchParams.get('target') ?? 'nas';
-      const parent = req.searchParams.get('parent') ?? '';
+      const parent = (req.searchParams.get('parent') ?? '').trim().replace(/\/+$/, '');
       if (target === 'remote') {
         const connId = req.searchParams.get('connectionId') ?? '';
         const conn = this.connections.find((c) => c.id === connId);
         return jsonResponse({ ok: true, directories: conn?.directories ?? ['/', '/Backup', '/Archive'] });
       }
-      const list = parent
-        ? [parent, ...this.nasDirectories.filter((d) => d.startsWith(`${parent}/`))]
-        : this.nasDirectories;
-      return jsonResponse({ ok: true, directories: [...new Set(list)] });
+      const targetDir = parent || this.defaultNasRoot;
+      if (targetDir !== this.defaultNasRoot && !this.nasDirectories.includes(targetDir)) {
+        return jsonResponse({ ok: true, directories: [] });
+      }
+      const children = deriveImmediateChildDirectories(targetDir, this.nasDirectories).map(
+        (child) => child.path,
+      );
+      return jsonResponse({ ok: true, directories: [targetDir, ...children] });
     }
     if (p === '/api/directories/mkdir' && req.method === 'POST') {
       const body = req.bodyJson<{
@@ -278,14 +323,71 @@ export class WebdavMock implements DemoEndpointHandler {
     if (p === '/api/share/configure' && req.method === 'POST') {
       const body = req.bodyJson<Record<string, unknown>>();
       const enabled = Boolean(body.enabled);
+      if (!enabled) {
+        this.share = {
+          ...this.share,
+          enabled: false,
+          running: false,
+          address: '',
+          error: '',
+        };
+        return jsonResponse({ ok: true, share: this.share });
+      }
+
+      const port = body.port !== undefined ? Number(body.port) : this.share.port;
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+        return errorResponse('端口必须是 1024 到 65535 之间的整数。', 400);
+      }
+      const directory = String(body.directory ?? this.share.directory).trim().replace(/\/+$/, '');
+      if (
+        !directory ||
+        directory === this.share.sandboxRoot ||
+        !directory.startsWith(`${this.share.sandboxRoot}/`)
+      ) {
+        return errorResponse('请选择机主数据区内的子目录。', 400);
+      }
+      const username = String(body.username ?? this.share.username).trim();
+      if (!username || username.includes(':')) {
+        return errorResponse('请输入有效的 WebDAV 用户名，不能包含冒号或控制字符。', 400);
+      }
+      const certificateMode = String(body.certificateMode ?? this.share.certificateMode);
+      if (certificateMode !== 'selfSigned' && certificateMode !== 'custom') {
+        return errorResponse('请选择自动生成证书或导入域名证书。', 400);
+      }
+
+      const certIn = typeof body.certificatePem === 'string' ? body.certificatePem.trim() : '';
+      const keyIn = typeof body.privateKeyPem === 'string' ? body.privateKeyPem.trim() : '';
+      if (certIn || keyIn) {
+        const validCert =
+          certIn.includes('-----BEGIN CERTIFICATE-----') && certIn.includes('-----END CERTIFICATE-----');
+        const validKey =
+          keyIn.includes('-----BEGIN') && keyIn.includes('PRIVATE KEY-----') && keyIn.includes('-----END');
+        if (!certIn || !keyIn || !validCert || !validKey) {
+          return errorResponse('请同时填写 PEM 格式的证书链和未加密的私钥。', 400);
+        }
+        this.customCertPem = certIn;
+        this.customKeyPem = keyIn;
+      }
+      if (certificateMode === 'custom' && (!this.customCertPem || !this.customKeyPem)) {
+        return errorResponse('请导入与访问域名匹配的证书链和私钥。', 400);
+      }
+
+      const passwordProvided = typeof body.password === 'string' && body.password.length > 0;
+      const readOnly = body.readOnly !== undefined ? Boolean(body.readOnly) : this.share.readOnly;
       this.share = {
         ...this.share,
-        enabled,
-        running: enabled,
-        directory: String(body.directory ?? this.share.directory),
-        username: String(body.username ?? this.share.username),
-        readOnly: body.readOnly !== undefined ? Boolean(body.readOnly) : this.share.readOnly,
-        port: Number(body.port ?? this.share.port),
+        enabled: true,
+        running: true,
+        error: '',
+        directory,
+        username,
+        readOnly,
+        port,
+        address: `https://192.168.31.10:${port}/dav`,
+        certificateMode,
+        certificatePem: certificateMode === 'custom' ? this.customCertPem : DEMO_SELF_SIGNED_CERT_PEM,
+        trustCertificatePem: certificateMode === 'selfSigned' ? DEMO_SELF_SIGNED_CA_PEM : '',
+        hasPassword: Boolean(passwordProvided || this.share.hasPassword),
       };
       return jsonResponse({ ok: true, share: this.share });
     }
