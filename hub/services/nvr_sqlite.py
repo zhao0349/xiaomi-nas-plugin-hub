@@ -310,9 +310,10 @@ class NvrSqliteConnection:
 
 
 class _PendingWaiter:
-    __slots__ = ("event", "resp", "error")
+    __slots__ = ("proc", "event", "resp", "error")
 
-    def __init__(self):
+    def __init__(self, proc: subprocess.Popen[bytes]):
+        self.proc = proc
         self.event = threading.Event()
         self.resp: dict[str, Any] | None = None
         self.error: Exception | None = None
@@ -339,7 +340,6 @@ class NvrSqliteBridgePool:
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader: threading.Thread | None = None
         self._err_reader: threading.Thread | None = None
-        self._stderr_tail = bytearray()
         self._waiters: dict[int, _PendingWaiter] = {}
         self._next_id = 0
         self._closed = False
@@ -413,14 +413,24 @@ class NvrSqliteBridgePool:
             raise make_sqlite_error(None, "NVR_SQL_BRIDGE_START_FAILED", f"无法启动录像库桥接进程: {exc}") from None
 
         self._proc = proc
-        self._stderr_tail = bytearray()
-        self._reader = threading.Thread(target=self._read_loop, args=(proc,), name="nvr-hub-sql-reader", daemon=True)
-        self._err_reader = threading.Thread(target=self._drain_stderr, args=(proc,), name="nvr-hub-sql-stderr", daemon=True)
+        stderr_tail = bytearray()
+        self._reader = threading.Thread(
+            target=self._read_loop,
+            args=(proc, stderr_tail),
+            name="nvr-hub-sql-reader",
+            daemon=True,
+        )
+        self._err_reader = threading.Thread(
+            target=self._drain_stderr,
+            args=(proc, stderr_tail),
+            name="nvr-hub-sql-stderr",
+            daemon=True,
+        )
         self._reader.start()
         self._err_reader.start()
         return proc
 
-    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
+    def _drain_stderr(self, proc: subprocess.Popen[bytes], stderr_tail: bytearray) -> None:
         pipe = proc.stderr
         if pipe is None:
             return
@@ -430,12 +440,12 @@ class NvrSqliteBridgePool:
                     chunk = pipe.read(512)
                     if not chunk:
                         break
-                    if len(self._stderr_tail) < 2048:
-                        self._stderr_tail.extend(chunk[: 2048 - len(self._stderr_tail)])
+                    if len(stderr_tail) < 2048:
+                        stderr_tail.extend(chunk[: 2048 - len(stderr_tail)])
         except Exception:
             pass
 
-    def _read_loop(self, proc: subprocess.Popen[bytes]) -> None:
+    def _read_loop(self, proc: subprocess.Popen[bytes], stderr_tail: bytearray) -> None:
         pipe = proc.stdout
         if pipe is not None:
             try:
@@ -452,7 +462,9 @@ class NvrSqliteBridgePool:
                         waiter = None
                         with self._lock:
                             if isinstance(req_id, int):
-                                waiter = self._waiters.pop(req_id, None)
+                                candidate = self._waiters.get(req_id)
+                                if candidate is not None and candidate.proc is proc:
+                                    waiter = self._waiters.pop(req_id)
                         if waiter is not None:
                             waiter.resp = resp
                             waiter.event.set()
@@ -465,14 +477,14 @@ class NvrSqliteBridgePool:
                 rc = proc.wait(timeout=0.5)
             except Exception:
                 rc = None
-        detail = self._stderr_tail.decode("utf-8", errors="replace").strip()
+        detail = bytes(stderr_tail).decode("utf-8", errors="replace").strip()
         msg = f"录像库桥接进程意外退出 (rc={rc})" + (f": {detail}" if detail else "")
         err = make_sqlite_error(None, "NVR_SQL_BRIDGE_EXITED", msg)
         with self._lock:
             if self._proc is proc:
                 self._proc = None
-            pending = list(self._waiters.values())
-            self._waiters.clear()
+            stale_ids = [rid for rid, candidate in self._waiters.items() if candidate.proc is proc]
+            pending = [self._waiters.pop(rid) for rid in stale_ids]
         try:
             if proc.stdin is not None:
                 proc.stdin.close()
@@ -490,7 +502,7 @@ class NvrSqliteBridgePool:
         self._next_id += 1
         req_id = self._next_id
         frame = (json.dumps({**payload, "id": req_id}, separators=(",", ":")) + "\n").encode("utf-8")
-        waiter = _PendingWaiter()
+        waiter = _PendingWaiter(proc)
         self._waiters[req_id] = waiter
         try:
             assert proc.stdin is not None
@@ -511,6 +523,10 @@ class NvrSqliteBridgePool:
             raise make_sqlite_error(None, "NVR_SQL_BRIDGE_CLOSED", "录像库桥接已关闭")
         proc = self._proc
         if proc is None or proc.poll() is not None:
+            if not allow_respawn:
+                if self._proc is proc:
+                    self._proc = None
+                raise make_sqlite_error(None, "NVR_SQL_BRIDGE_EXITED", "录像库桥接进程已退出")
             proc = self._spawn_locked()
 
         try:

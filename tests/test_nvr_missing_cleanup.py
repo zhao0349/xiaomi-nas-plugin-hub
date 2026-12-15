@@ -218,3 +218,87 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         self.assertEqual(proc.poll(), 0)
         bounds = media.history.bounds({"cameraId": cam_id})
         self.assertEqual(bounds["firstStart"], "2026-11-01T05:30:00.123456Z")
+
+    def test_old_bridge_worker_exit_preserves_replacement_waiters(self):
+        import threading
+        from hub.services.nvr_sqlite import NvrSqliteBridgePool
+
+        class FakeProc:
+            def __init__(self, stdout_r, stdin_w, stderr_r=None):
+                self.stdout = stdout_r
+                self.stdin = stdin_w
+                self.stderr = stderr_r
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        p1_out_r, p1_out_w = os.pipe()
+        p1_in_r, p1_in_w = os.pipe()
+        p2_out_r, p2_out_w = os.pipe()
+        p2_in_r, p2_in_w = os.pipe()
+
+        p1_stdout = os.fdopen(p1_out_r, "rb")
+        p1_in_drain = os.fdopen(p1_in_r, "rb")
+        p1_stdin = os.fdopen(p1_in_w, "wb", buffering=0)
+        p1_out_writer = os.fdopen(p1_out_w, "wb", buffering=0)
+        p2_stdout = os.fdopen(p2_out_r, "rb")
+        p2_in_drain = os.fdopen(p2_in_r, "rb")
+        p2_stdin = os.fdopen(p2_in_w, "wb", buffering=0)
+        p2_out_writer = os.fdopen(p2_out_w, "wb", buffering=0)
+
+        for stream in (p1_stdout, p1_in_drain, p1_stdin, p1_out_writer, p2_stdout, p2_in_drain, p2_stdin, p2_out_writer):
+            self.addCleanup(stream.close)
+
+        proc1 = FakeProc(p1_stdout, p1_stdin)
+        proc2 = FakeProc(p2_stdout, p2_stdin)
+
+        pool = NvrSqliteBridgePool(Path("/unused"), Path("/tmp"), Path("/tmp"), self.sandbox)
+        t1 = threading.Thread(target=pool._read_loop, args=(proc1, bytearray()), daemon=True)
+        t2 = threading.Thread(target=pool._read_loop, args=(proc2, bytearray()), daemon=True)
+
+        with pool._lock:
+            pool._proc = proc2
+            _, req1, waiter1 = pool._dispatch_locked(proc1, {"op": "open", "path": "/tmp/a.db"})
+            _, req2, waiter2 = pool._dispatch_locked(proc2, {"op": "open", "path": "/tmp/b.db"})
+
+        t1.start()
+        t2.start()
+
+        # Exiting old worker proc1 must only fail waiter1 and leave replacement proc2's waiter2 intact.
+        proc1.returncode = 0
+        p1_out_writer.close()
+        t1.join(timeout=2.0)
+        self.assertFalse(t1.is_alive())
+
+        self.assertTrue(waiter1.event.is_set())
+        self.assertEqual(getattr(waiter1.error, "sqlite_errorname", None), "NVR_SQL_BRIDGE_EXITED")
+
+        with pool._lock:
+            self.assertIs(pool._proc, proc2)
+            self.assertNotIn(req1, pool._waiters)
+            self.assertIn(req2, pool._waiters)
+        self.assertFalse(waiter2.event.is_set())
+        self.assertIsNone(waiter2.error)
+
+        # Replacement worker proc2 answers waiter2 cleanly and non-respawn RPCs reject dead workers without spawning.
+        p2_out_writer.write((json.dumps({"id": req2, "ok": True, "conn": 7}) + "\n").encode("utf-8"))
+        self.assertTrue(waiter2.event.wait(timeout=2.0))
+        self.assertIsNone(waiter2.error)
+        self.assertEqual(waiter2.resp["conn"], 7)
+
+        proc2.returncode = 0
+        p2_out_writer.close()
+        t2.join(timeout=2.0)
+        self.assertFalse(t2.is_alive())
+
+        with patch.object(pool, "_spawn_locked", side_effect=AssertionError("unexpected spawn")):
+            with self.assertRaises(sqlite3.OperationalError) as ctx:
+                pool._exec(7, "SELECT 1", [], timeout_sec=1.0)
+        self.assertEqual(getattr(ctx.exception, "sqlite_errorname", None), "NVR_SQL_BRIDGE_EXITED")
