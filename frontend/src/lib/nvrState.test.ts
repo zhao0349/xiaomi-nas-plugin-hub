@@ -35,7 +35,7 @@ import {
   type NvrFlutterInAppWebViewLike,
   type NvrWindowBridgeEnv,
 } from './nvrDownloadBridge';
-import { NvrMediaSessionManager, attachNvrVideoPlayer } from './nvrPlayer';
+import { NvrMediaSessionManager, attachNvrVideoPlayer, buildFlvMediaDataSource } from './nvrPlayer';
 import { prepareNvrRange } from './nvrPreparation';
 import { exclusiveEndMs, loadPlaybackClip, playbackLeadSeconds, recentPlaybackBounds, seekInPlaybackClip } from './nvrContinuousPlayback';
 
@@ -1090,4 +1090,16 @@ test('selectVisibleNvrPageItems switches to compact page indicator when level 0 
   const wide = selectVisibleNvrPageItems(15, 30, 480);
   assert.equal(wide.compact, false);
   assert.ok(wide.items.includes(14) && wide.items.includes(16));
+});
+
+test('buildFlvMediaDataSource declares video-only live stream so FLVDemuxer does not wait on absent audio', () => {
+  const url = '/apps/nvr/media/live/cam-entrance/flv?quality=main';
+  assert.deepEqual(buildFlvMediaDataSource(url), {
+    type: 'flv',
+    isLive: true,
+    hasAudio: false,
+    hasVideo: true,
+    url,
+    withCredentials: true,
+  });
 });

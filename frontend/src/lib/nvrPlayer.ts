@@ -110,6 +110,17 @@ export function isFlvPlaybackSupported(): boolean {
   }
 }
 
+export function buildFlvMediaDataSource(sourceUrl: string) {
+  return {
+    type: 'flv' as const,
+    isLive: true,
+    hasAudio: false,
+    hasVideo: true,
+    url: sourceUrl,
+    withCredentials: true,
+  };
+}
+
 function tryPlayVideo(video: HTMLVideoElement): void {
   try {
     const p = video.play();
@@ -567,12 +578,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
           return;
         }
         const player = mpegtsMod.createPlayer(
-          {
-            type: 'flv',
-            isLive: true,
-            url: sourceUrl,
-            withCredentials: true,
-          },
+          buildFlvMediaDataSource(sourceUrl),
           {
             enableWorker: false,
             enableStashBuffer: false,

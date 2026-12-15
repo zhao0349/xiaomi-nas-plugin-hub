@@ -1,6 +1,8 @@
 """Tests for owner-scoped NVR recording index, timeline/calendar queries, range streaming, and transcoding."""
 
 import base64
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import os
 from datetime import datetime, timedelta, timezone
@@ -16,9 +18,11 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfoNotFoundError
 
+from hub.nvr_transport import FlvStreamNormalizer
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.nvr_media import CHUNK, NvrMedia, inspect_original
 from hub.services.nvr_mp4 import inspect_mp4
+from tests._helpers import start_test_server
 
 
 # A single black 16x16 H.264 frame generated with the FFmpeg color filter.
@@ -79,6 +83,9 @@ class RecordingIndex:
 
     def running(self):
         return True
+
+    def api_headers(self):
+        return {"X-Test-Auth": "ok"}
 
     def add(self, rid, file, *, cam="cam", start="2026-01-01 00:00:00", end="2026-01-01 00:00:30"):
         self.db.execute("INSERT INTO recordings(id,camera_id,file_path,format,started_at,ended_at,duration,file_size)"
@@ -545,3 +552,100 @@ class NvrMediaTests(unittest.TestCase):
                 self.media.serve(Response(), "/media/recordings/g711/file", {"mode": "compat_aac"})
             self.assertEqual(error.exception.code, "NVR_EXPORT_MISSING")
             self.assertEqual(source_bytes, clip.read_bytes())
+
+    def test_live_flv_normalizes_header_and_stream_id_and_preserves_errors(self):
+        def make_tag(tag_type: int, ts_ms: int, stream_id: int, payload: bytes) -> bytes:
+            hdr = bytes((
+                tag_type,
+                (len(payload) >> 16) & 0xFF, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF,
+                (ts_ms >> 16) & 0xFF, (ts_ms >> 8) & 0xFF, ts_ms & 0xFF, (ts_ms >> 24) & 0xFF,
+                (stream_id >> 16) & 0xFF, (stream_id >> 8) & 0xFF, stream_id & 0xFF,
+            ))
+            return hdr + payload + (11 + len(payload)).to_bytes(4, "big")
+
+        seq_payload = b"\x17\x00\x00\x00\x00\x01\x42\xe0\x1e"
+        idr_payload = b"\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x00"
+        p_payload = b"\x27\x01\x00\x00\x00\x00\x00\x00\x04\x41\x9a\x22\x11"
+        aud_payload = b"\xae\x00\x14\x08"
+
+        raw_stream = (
+            b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
+            + make_tag(9, 0, 0, seq_payload)
+            + make_tag(9, 40, 0xFFFFFF, idr_payload)
+            + make_tag(9, 80, 0x001234, p_payload)
+            + make_tag(8, 80, 0x000042, aud_payload)
+        )
+        expected_stream = (
+            b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+            + make_tag(9, 0, 0, seq_payload)
+            + make_tag(9, 40, 0, idr_payload)
+            + make_tag(9, 80, 0, p_payload)
+            + make_tag(8, 80, 0, aud_payload)
+        )
+        self.assertEqual(len(raw_stream), len(expected_stream))
+
+        # Arbitrary chunk splits (1, 3, 7, 13, and whole-stream) must yield identical output.
+        for chunk_size in (1, 3, 7, 13, len(raw_stream)):
+            normalizer = FlvStreamNormalizer(clear_audio_flag=True)
+            chunks = [normalizer.feed(raw_stream[i:i + chunk_size])
+                      for i in range(0, len(raw_stream), chunk_size)]
+            chunks.append(normalizer.flush())
+            self.assertEqual(b"".join(chunks), expected_stream, f"chunk_size={chunk_size}")
+
+        # Passthrough fallbacks: non-FLV payload, unknown tag type, and truncated <9B header.
+        non_flv = b"NOTFLV1234567890"
+        n_non = FlvStreamNormalizer()
+        self.assertEqual(n_non.feed(non_flv[:5]) + n_non.feed(non_flv[5:]) + n_non.flush(), non_flv)
+
+        unknown_tag_stream = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00" + make_tag(9, 0, 0xABCDEF, seq_payload) + b"\x63" + b"\x01\x02\x03" * 8
+        expected_unknown = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00" + make_tag(9, 0, 0, seq_payload) + b"\x63" + b"\x01\x02\x03" * 8
+        n_unk = FlvStreamNormalizer()
+        self.assertEqual(n_unk.feed(unknown_tag_stream) + n_unk.flush(), expected_unknown)
+
+        truncated = b"FLV\x01\x05\x00\x00"
+        n_trunc = FlvStreamNormalizer()
+        self.assertEqual(n_trunc.feed(truncated), b"")
+        self.assertEqual(n_trunc.flush(), truncated)
+
+        # End-to-end through NvrMedia.serve + nvr_transport.relay (200 normalized, 503 untouched).
+        err_body = b'{"error":"waiting for video stream"}'
+
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/cameras/cam/stream.flv?quality=main":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/x-flv")
+                    self.send_header("Content-Length", str(len(raw_stream)))
+                    self.end_headers()
+                    self.wfile.write(raw_stream[:20])
+                    self.wfile.flush()
+                    self.wfile.write(raw_stream[20:])
+                else:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                self.close_connection = True
+
+        with HTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+            start_test_server(upstream)
+            try:
+                with patch.object(self.media, "_connection",
+                                  side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5)):
+                    ok_res = Response()
+                    self.media.serve(ok_res, "/media/live/cam/flv", {"quality": "main"})
+                    self.assertEqual(ok_res.status, 200)
+                    self.assertEqual(ok_res.wfile.getvalue(), expected_stream)
+
+                    err_res = Response()
+                    self.media.serve(err_res, "/media/live/cam/flv", {"quality": "sub"})
+                    self.assertEqual(err_res.status, 503)
+                    self.assertEqual(err_res.wfile.getvalue(), err_body)
+            finally:
+                upstream.shutdown()
