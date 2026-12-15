@@ -42,7 +42,7 @@ WebDAV 适配器固定嵌入官方 Linux ARM64 版 `rclone v1.75.0`（在线与�
 
 Hub 和插件工作台的前端资源目录含 `react.LICENSE.txt`，列出实际打包的 React、React DOM 和 Scheduler 版本与许可。录像工作台另附 hls.js、mpegts.js 及内嵌组件的来源和许可。[播放器声明](../adapters/nvr/ui/assets/mpegts.js.LICENSE.txt) · [前端依赖锁](../package-lock.json)
 
-摄像头录像插件随包提供的 MiBee NVR `v0.15.0-hub.9` Linux ARM64 ELF，基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 与仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建，主要实现人类可读原片目录与命名、无覆盖发布、墙钟切段以及新旧归档恢复。引擎以独立进程提供 API 与录制服务，工作台则使用插件自带的前端页面，因此构建时不编译上游 Web 应用，并由管理器为带能力标记的构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
+摄像头录像插件随包提供的 MiBee NVR `v0.15.0-hub.11` Linux ARM64 ELF，基于官方源码提交 `5a6ed9679648d7f9655ddfea55693def9175ebaf` 与仓内 [`human-archive.patch`](../adapters/nvr/patches/human-archive.patch) 构建，除保留人类可读原片目录与命名、无覆盖发布、墙钟切段、新旧归档恢复及本地 `hub-sql` 桥接外，还回移了上游五项稳定性修复（RTSP 断连重连退避稳定期与下限、SQLite 批量查询分块防参数超限、HLS 60 秒退休 muxer 过渡窗与安全响应守卫、录像 MP4 `stss` 关键帧同步表写入）。引擎以独立进程提供 API 与录制服务，工作台则使用插件自带的前端页面，因此构建时不编译上游 Web 应用，并由管理器为带能力标记的构建显式启用上游的无 UI 运行选项。[对应上游源码](https://github.com/Mi-Bee-Studio/MiBeeNvr/tree/5a6ed9679648d7f9655ddfea55693def9175ebaf)
 
 该二进制采用 AGPL-3.0-only（附带上游针对 `pkg/` 的链接例外，对 `internal/` 的补丁同样沿用 AGPL-3.0-only）。录像工作台「存储与引擎」页面已给出固定的上游源码链接，以及本版补丁、构建脚本和许可证下载入口；对外分发时，发行方也须保证接收者能够取得该版本完整的对应源码（包括链接依赖所需的源码与重建材料）。[随包声明](../adapters/nvr/licenses/MIBEE-NVR-NOTICE.txt)
 

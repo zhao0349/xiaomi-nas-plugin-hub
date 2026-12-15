@@ -1,6 +1,6 @@
 # Managed MiBee source build
 
-The NVR adapter uses MiBee NVR `v0.15.0-hub.10`, built from the official source
+The NVR adapter uses MiBee NVR `v0.15.0-hub.11`, built from the official source
 commit `5a6ed9679648d7f9655ddfea55693def9175ebaf` plus `human-archive.patch`.
 The patch retains the upstream AGPL-3.0-only license for the modified `internal/`
 code. The original upstream release binary does not contain these changes and
@@ -126,3 +126,11 @@ not a deployable NVR release.
   same embedded `modernc.org/sqlite` driver, standard sidecar `-shm`, and
   embedded `time/tzdata` (`local_clock` UDF) as the recorder engine. The worker
   auto-exits after ~30 seconds idle (`NVR_HUB_SQL_IDLE_MS`) with `GOMEMLIMIT=32MiB`.
+- Five targeted upstream stability fixes from `Mi-Bee-Studio/MiBeeNvr` are
+  backported onto the pinned `v0.15.0` base without changing `go.mod` or
+  `go.sum`: RTSP reconnect backoff stability window (`60s`) with `MinBackoff`
+  (`5s`) floor (`#1176`), SQLite variable-limit chunking in
+  `BatchGetRecordingAIStatus` (`#1178`), MP4 `stss` sync-sample table emission
+  on mux close (`#1373`), a 60-second retired HLS muxer grace window on write-error
+  recovery (`#1194`), and `guardedResponseWriter` protection against late
+  `gohlslib` writes after client disconnect or timeout (`#1380`).

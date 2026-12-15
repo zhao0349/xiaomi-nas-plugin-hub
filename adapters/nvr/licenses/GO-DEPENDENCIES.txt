@@ -1,6 +1,6 @@
-MiBee NVR v0.15.0-hub.10 for Linux/ARM64 — Go dependency notices
+MiBee NVR v0.15.0-hub.11 for Linux/ARM64 — Go dependency notices
 
-Executable SHA-256: 32faa54db80a6c689b77cfd7275488c876d4e2d3a331ca3f9cb575e6e200194e
+Executable SHA-256: baa74e720ebc701d12f2db909cdb9264cb495413808c705800d140678ea16eac
 Toolchain: go1.26.2
 
 The module index gives the versions and Go module checksums recorded in the

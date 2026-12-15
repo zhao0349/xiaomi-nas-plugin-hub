@@ -25,7 +25,7 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 - **离线构建与测试**：离线构建正式 WebDAV 包时，通过 `--rclone-bin <path>` 传入 Linux ARM64 的 `rclone` 可执行文件，并将环境变量 `WEBDAV_FRP_ARCHIVE` 指向官方 `frp_0.67.0_linux_arm64.tar.gz`。构建器会校验两个程序及 frp 压缩包的 SHA-256。离线契约测试可使用 `--allow-missing-rclone` 跳过这些外部程序，产物仅供测试。
 - **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制内置在插件的 `bin/rclone`，许可与源码声明文件随包置于插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
 
-NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py) 从固定官方源码与仓内补丁构建 `v0.15.0-hub.9`，要求精确 Go 1.26.2；编译结果必须匹配发行清单中的 SHA-256，也可复用已核对摘要的构建缓存。完整命令和源码范围见[引擎重建说明](../adapters/nvr/patches/README.md)。使用预先构建的 Linux ARM64 成品时传入 `--mibee-nvr-bin <path>`，仍会校验同一摘要；未修改的官方发行二进制不满足当前 pin。
+NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py) 从固定官方源码与仓内补丁构建 `v0.15.0-hub.11`，要求精确 Go 1.26.2；编译结果必须匹配发行清单中的 SHA-256，也可复用已核对摘要的构建缓存。完整命令和源码范围见[引擎重建说明](../adapters/nvr/patches/README.md)。使用预先构建的 Linux ARM64 成品时传入 `--mibee-nvr-bin <path>`，仍会校验同一摘要；未修改的官方发行二进制不满足当前 pin。
 
 [运动检测离线评测工具](../scripts/nvr-motion-eval/README.md)供开发者在 Windows 或 Linux 上按需运行。市场构建和部署只打包正式 Go 检测器，ViBe、评测程序及其编译工具均留在开发机。
 
