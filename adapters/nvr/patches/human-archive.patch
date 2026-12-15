@@ -1893,6 +1893,834 @@ index 0db609e..5c18eaa 100644
  	switch cam.MotionSource {
  	case "", "nvr", MotionSourceCameraONVIF:
  	default:
+diff --git a/internal/hls/guarded_writer.go b/internal/hls/guarded_writer.go
+new file mode 100644
+index 0000000..115ad16
+--- /dev/null
++++ b/internal/hls/guarded_writer.go
+@@ -0,0 +1,109 @@
++package hls
++
++import (
++	"errors"
++	"log/slog"
++	"maps"
++	"net/http"
++	"sync"
++)
++
++// errResponseAbandoned is returned to a muxer goroutine that writes after the
++// HTTP handler it served has already returned.
++var errResponseAbandoned = errors.New("hls: response abandoned")
++
++// guardedResponseWriter decouples gohlslib's handler goroutine from the real
++// http.ResponseWriter.
++//
++// gohlslib waits for segments on a sync.Cond and never looks at the request
++// context, so its goroutine can outlive our handler (timeout or client
++// disconnect) and write later. Touching an http.ResponseWriter after the
++// handler returned is a data race on net/http's pooled buffers: it corrupts
++// the bufio.Writer and panics inside net/http itself, in the connection
++// goroutine, where no recover of ours can stop it from taking the process
++// down. Once abandon has returned, nothing reaches the real writer anymore.
++//
++// It also records whether anything was written at all: gohlslib no-ops on
++// file names it never registered, which used to surface as HTTP 200 with an
++// empty body (#772); the caller turns that into a 404.
++type guardedResponseWriter struct {
++	// header is private to the muxer goroutine and only copied to w when the
++	// response starts, so late Header() mutations cannot race with net/http.
++	header http.Header
++
++	mu        sync.Mutex
++	w         http.ResponseWriter
++	wrote     bool
++	abandoned bool
++}
++
++func newGuardedResponseWriter(w http.ResponseWriter) *guardedResponseWriter {
++	return &guardedResponseWriter{w: w, header: w.Header().Clone()}
++}
++
++func (g *guardedResponseWriter) Header() http.Header {
++	if g.header == nil {
++		g.header = http.Header{}
++	}
++	return g.header
++}
++
++func (g *guardedResponseWriter) WriteHeader(code int) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.abandoned {
++		return
++	}
++	g.startLocked()
++	g.w.WriteHeader(code)
++}
++
++func (g *guardedResponseWriter) Write(b []byte) (int, error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.abandoned {
++		return 0, errResponseAbandoned
++	}
++	g.startLocked()
++	return g.w.Write(b)
++}
++
++func (g *guardedResponseWriter) startLocked() {
++	if !g.wrote {
++		g.wrote = true
++		maps.Copy(g.w.Header(), g.header)
++	}
++}
++
++// abandon detaches the underlying writer, waiting for an in-flight Write, and
++// reports whether a response had been started.
++func (g *guardedResponseWriter) abandon() bool {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.abandoned = true
++	return g.wrote
++}
++
++// muxerHandler is the part of gohlslib.Muxer needed to serve a request.
++type muxerHandler interface {
++	Handle(w http.ResponseWriter, r *http.Request)
++}
++
++// serveMuxer runs mux.Handle in a goroutine; done is closed when it finishes.
++// The caller must call abandon on the returned writer before returning or
++// touching w itself.
++func serveMuxer(mux muxerHandler, logger *slog.Logger, cameraID string, w http.ResponseWriter, r *http.Request) (*guardedResponseWriter, <-chan struct{}) {
++	gw := newGuardedResponseWriter(w)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		defer func() {
++			if rv := recover(); rv != nil {
++				logger.Warn("HLS muxer handler recovered from panic",
++					"camera_id", cameraID, "panic", rv)
++			}
++		}()
++		mux.Handle(gw, r)
++	}()
++	return gw, done
++}
+diff --git a/internal/hls/guarded_writer_test.go b/internal/hls/guarded_writer_test.go
+new file mode 100644
+index 0000000..bb30dfe
+--- /dev/null
++++ b/internal/hls/guarded_writer_test.go
+@@ -0,0 +1,110 @@
++package hls
++
++import (
++	"errors"
++	"io"
++	"log/slog"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++	"time"
++)
++
++type muxerFunc func(w http.ResponseWriter, r *http.Request)
++
++func (f muxerFunc) Handle(w http.ResponseWriter, r *http.Request) { f(w, r) }
++
++func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
++
++func TestGuardedResponseWriterForwards(t *testing.T) {
++	rec := httptest.NewRecorder()
++	rec.Header().Set("X-Outer", "1")
++	gw := newGuardedResponseWriter(rec)
++	gw.Header().Set("Content-Type", "video/mp4")
++	gw.WriteHeader(http.StatusTeapot)
++	if n, err := gw.Write([]byte("abc")); n != 3 || err != nil {
++		t.Fatalf("Write = %d, %v", n, err)
++	}
++	if !gw.abandon() {
++		t.Fatal("abandon() = false after a response was written")
++	}
++	if rec.Code != http.StatusTeapot || rec.Body.String() != "abc" ||
++		rec.Header().Get("Content-Type") != "video/mp4" || rec.Header().Get("X-Outer") != "1" {
++		t.Fatalf("response not forwarded: %d %q %v", rec.Code, rec.Body, rec.Header())
++	}
++}
++
++func TestGuardedResponseWriterUnwritten(t *testing.T) {
++	rec := httptest.NewRecorder()
++	gw := newGuardedResponseWriter(rec)
++	gw.Header().Set("Content-Type", "video/mp4")
++	if gw.abandon() {
++		t.Fatal("abandon() = true without a write")
++	}
++	if got := rec.Header().Get("Content-Type"); got != "" {
++		t.Fatalf("unsent header leaked: %q", got)
++	}
++}
++
++func TestServeMuxerRecoversPanic(t *testing.T) {
++	r := httptest.NewRequest(http.MethodGet, "/", nil)
++	_, done := serveMuxer(muxerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") }),
++		discardLogger(), "cam", httptest.NewRecorder(), r)
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("done not closed after panic")
++	}
++}
++
++// A muxer goroutine that wakes up after its client left must never reach the
++// connection. Without the guard the late writes hit net/http's buffers (a data
++// race under -race), which is what panicked inside net/http in production.
++func TestServeMuxerLateWriteAfterDisconnect(t *testing.T) {
++	const clients = 30
++	release := make(chan struct{})
++	started := make(chan struct{}, clients)
++	lateErrs := make(chan error, clients)
++	mux := muxerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		started <- struct{}{}
++		<-release
++		w.Header().Set("Content-Type", "video/mp4")
++		w.WriteHeader(http.StatusOK)
++		_, err := w.Write(make([]byte, 64<<10))
++		lateErrs <- err
++	})
++
++	var handlers sync.WaitGroup
++	handlers.Add(clients)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		defer handlers.Done()
++		gw, done := serveMuxer(mux, discardLogger(), "cam", w, r)
++		select {
++		case <-done:
++		case <-r.Context().Done():
++		}
++		gw.abandon()
++	}))
++	defer srv.Close()
++
++	for range clients {
++		c, err := net.Dial("tcp", srv.Listener.Addr().String())
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
++			t.Fatal(err)
++		}
++		<-started
++		_ = c.Close()
++	}
++	handlers.Wait()
++	close(release)
++	for range clients {
++		if err := <-lateErrs; !errors.Is(err, errResponseAbandoned) {
++			t.Fatalf("late write error = %v, want errResponseAbandoned", err)
++		}
++	}
++}
+diff --git a/internal/hls/legacy_muxers.go b/internal/hls/legacy_muxers.go
+new file mode 100644
+index 0000000..e542469
+--- /dev/null
++++ b/internal/hls/legacy_muxers.go
+@@ -0,0 +1,164 @@
++package hls
++
++// Grace-window serving from retired muxers. A HLS muxer rebuild (write-error
++// recovery: handleWriteError → rebuildMuxer) changes gohlslib's random
++// filename prefix and resets segment numbering, while clients keep requesting
++// names from the playlist they fetched before the error: every
++// <prefix>_segN / <prefix>_partN / <prefix>_init name the old muxer
++// registered becomes unknown to the rebuilt one. gohlslib routes by exact
++// registered name and silently no-ops on everything else, which Handle turns
++// into a 404 — and for a client that is a fatal stream error, not a retryable
++// hiccup (observed with ExoPlayer: first 404 → Source error → playback dead
++// until a manual restart). Under load the write-error backoff is 1-16s, so a
++// playlist fetched just before an error can have its ENTIRE advertised window
++// orphaned at once — this is the stable "playlist 200, every segment 404"
++// degraded-state shape.
++//
++// Closing the old muxer (the previous behavior) also deletes its segment
++// files from disk, so no disk fallback is possible. Instead the retired
++// muxer stays alive for legacyMuxerGrace and Handle replays unknown names
++// against it: the old window keeps serving while the client drains its stale
++// playlist, and its next playlist fetch moves it onto the new prefix (the
++// media playlist name <id>_stream.m3u8 carries no random prefix and always
++// resolves on the current muxer).
++
++import (
++	"context"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/bluenviron/gohlslib/v2"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/slogx"
++)
++
++var legacyLogger = slogx.Component("hls-legacy")
++
++const (
++	// legacyMuxerGrace outlives any live client's playlist-to-segment lag: the
++	// advertised window is SegmentCount segments (≤10) of a few seconds plus
++	// LL-HLS part hold-back, and a healthy client refreshes the playlist every
++	// segment, so a minute covers even a badly backpressured one.
++	legacyMuxerGrace = 60 * time.Second
++	// maxLegacyMuxers bounds the stash when write errors repeat back-to-back
++	// (the recovery backoff floor is 1s): three generations cover any client
++	// overlap while keeping the retired disk footprint bounded.
++	maxLegacyMuxers = 3
++	// legacyServeTimeout bounds each retired-muxer replay. Segment/init/part
++	// handlers return promptly; the only blocking handler is a future-part
++	// preload hint whose condition can no longer fire on a retired muxer —
++	// it resolves when the stash is closed (gohlslib broadcasts the condition),
++	// not by frame progress.
++	legacyServeTimeout = 15 * time.Second
++)
++
++// legacyMuxer is a retired muxer kept alive — deliberately not Closed, which
++// would delete its segment files from disk — so its registered names keep
++// resolving for clients holding a pre-rebuild playlist.
++type legacyMuxer struct {
++	mux     *gohlslib.Muxer
++	expires time.Time
++}
++
++// stashRetiredMuxerLocked moves a muxer retired by write-error recovery into
++// the entry's grace list. Caller holds entry.mu (writeLoop domain). Evicts the
++// oldest stash past the cap, closing it immediately — a stash that old is
++// already beyond every live client's playlist lag.
++func stashRetiredMuxerLocked(entry *streamEntry, mux *gohlslib.Muxer) {
++	entry.prevMuxers = append(entry.prevMuxers, &legacyMuxer{
++		mux:     mux,
++		expires: time.Now().Add(legacyMuxerGrace),
++	})
++	for len(entry.prevMuxers) > maxLegacyMuxers {
++		oldest := entry.prevMuxers[0]
++		entry.prevMuxers = entry.prevMuxers[1:]
++		oldest.mux.Close()
++	}
++}
++
++// reapRetiredMuxers closes and drops grace-expired stashes. Called from
++// writeLoop after successful writes (the recovery has proven the new muxer
++// works, so the old window is pure cleanup) — a no-op while nothing is
++// stashed.
++func reapRetiredMuxers(entry *streamEntry) {
++	entry.mu.Lock()
++	var expired []*legacyMuxer
++	kept := entry.prevMuxers[:0]
++	for _, lm := range entry.prevMuxers {
++		if time.Now().After(lm.expires) {
++			expired = append(expired, lm)
++		} else {
++			kept = append(kept, lm)
++		}
++	}
++	entry.prevMuxers = kept
++	entry.mu.Unlock()
++
++	for _, lm := range expired {
++		lm.mux.Close()
++	}
++}
++
++// closeRetiredMuxers closes every stash; the stream-teardown path calls it so
++// no retired muxer outlives the entry. In-flight replays racing the close are
++// serialized by gohlslib's own mutex and may see their file vanish — a single
++// errored request at teardown is acceptable.
++func closeRetiredMuxers(entry *streamEntry) {
++	entry.mu.Lock()
++	stashed := entry.prevMuxers
++	entry.prevMuxers = nil
++	entry.mu.Unlock()
++
++	for _, lm := range stashed {
++		lm.mux.Close()
++	}
++}
++
++// serveRetiredMuxers replays a request the current muxer could not resolve
++// against the stashed pre-rebuild muxers, newest generation first. Returns
++// true once one of them wrote a response. Playlist names never fall back —
++// see the file comment. Every replay is bounded by legacyServeTimeout (the
++// one gohlslib handler that can block on a retired muxer is a future-part
++// preload hint) and recovers handler panics exactly like the primary
++// mux.Handle path.
++func serveRetiredMuxers(m *Manager, cameraID string, entry *streamEntry, w http.ResponseWriter, r *http.Request) bool {
++	if strings.HasSuffix(strings.ToLower(r.URL.Path), ".m3u8") {
++		return false
++	}
++
++	entry.mu.Lock()
++	stashed := make([]*legacyMuxer, len(entry.prevMuxers))
++	copy(stashed, entry.prevMuxers)
++	entry.mu.Unlock()
++
++	now := time.Now()
++	for i := len(stashed) - 1; i >= 0; i-- {
++		lm := stashed[i]
++		if now.After(lm.expires) {
++			continue
++		}
++		zw, done := serveMuxer(lm.mux, legacyLogger, cameraID, w, r)
++		ctx, cancel := context.WithTimeout(r.Context(), legacyServeTimeout)
++		select {
++		case <-done:
++		case <-ctx.Done():
++			legacyLogger.Warn("HLS retired-muxer replay timed out",
++				"camera_id", cameraID, "path", r.URL.Path)
++		}
++		cancel()
++		// Detach the replay from w before trying the next muxer (or returning):
++		// a timed-out replay may still be running. If it already started a
++		// response, nothing else may be written on top of it.
++		if !zw.abandon() {
++			continue
++		}
++		if m.metrics != nil {
++			m.metrics.HLSRetiredMuxerServes.WithLabelValues(cameraID).Inc()
++		}
++		legacyLogger.Debug("HLS served pre-rebuild name from retired muxer",
++			"camera_id", cameraID, "path", r.URL.Path)
++		return true
++	}
++	return false
++}
+diff --git a/internal/hls/legacy_muxers_test.go b/internal/hls/legacy_muxers_test.go
+new file mode 100644
+index 0000000..87c7eb2
+--- /dev/null
++++ b/internal/hls/legacy_muxers_test.go
+@@ -0,0 +1,270 @@
++package hls
++
++// Retired-muxer grace-window coverage: a muxer rebuild (write-error recovery)
++// changes gohlslib's random filename prefix and resets segment numbering, so
++// names advertised by a playlist fetched before the error become unknown to
++// the rebuilt muxer and used to surface as 404 — a fatal stream error for
++// clients that do not retry (ExoPlayer: first 404 → Source error → playback
++// dead). The tests pin the grace-window serving: while the rebuild waits for
++// the next IDR, after the rebuild, playlist exclusion, expiry + reap, the
++// stash cap, and teardown cleanup.
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/prometheus/client_golang/prometheus/testutil"
++	"github.com/stretchr/testify/require"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/metrics"
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/streamhub"
++)
++
++// firstSegmentURI extracts the first real media URI from a media playlist
++// body: non-comment, non-gap, query stripped. Empty when the playlist
++// advertises nothing playable yet (pure gap padding).
++func firstSegmentURI(body string) string {
++	for _, line := range strings.Split(body, "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" || strings.HasPrefix(line, "#") || line == "gap.mp4" {
++			continue
++		}
++		if i := strings.IndexByte(line, '?'); i >= 0 {
++			line = line[:i]
++		}
++		return line
++	}
++	return ""
++}
++
++// pumpLLStream starts an LL-HLS stream on the manager and broadcasts frames
++// through the hub until at least minSegs segment files exist on disk.
++func pumpLLStream(t *testing.T, m *Manager, cameraID string, minSegs int) *streamEntry {
++	t.Helper()
++	require.NoError(t, m.StartStream(cameraID, pumpSPS, pumpPPS, 0))
++	m.mu.RLock()
++	entry := m.streams[cameraID]
++	m.mu.RUnlock()
++	require.NotNil(t, entry)
++
++	hub := streamhub.New()
++	require.NoError(t, m.SubscribeToHub(cameraID, hub, false))
++	// 60 iterations = 120 messages, inside the hub consumer queue (150): a
++	// bigger flood trips the queue-full IDR fast path, which delivers later
++	// keyframes ahead of queued frames and makes the DTS extractor reject
++	// them — an unplanned muxer rebuild that strands the playlist fetch.
++	for i := range 60 {
++		hub.Broadcast(int64(90000*i), [][]byte{pumpSPS, pumpPPS, pumpH264IDR}, true)
++		hub.Broadcast(int64(90000*i+3000), [][]byte{pumpH264P}, false)
++	}
++	require.Eventually(t, func() bool { return len(segmentFiles(t, entry.dirPath)) >= minSegs },
++		20*time.Second, 200*time.Millisecond, "never produced segments")
++
++	// Let the async writer drain its queue and settle before returning:
++	// retireMuxer below emulates handleWriteError from outside writeLoop,
++	// which owns entry.mux/consecutiveErrors lock-free on its own goroutine —
++	// a quiescent writer is what makes the emulation race-free.
++	require.Eventually(t, func() bool { return len(entry.frameCh) == 0 },
++		10*time.Second, 20*time.Millisecond, "frame queue never drained")
++	time.Sleep(300 * time.Millisecond)
++	return entry
++}
++
++// retireMuxer drives the REAL degraded-load failure through writeLoop: a
++// frame whose DTS goes backwards makes gohlslib's DTS extractor reject the
++// write ("DTS is not monotonically increasing"), and writeLoop's error path
++// retires the muxer into the grace stash (NOT closed) and waits for the next
++// IDR to rebuild. The whole failure runs on the writeLoop goroutine, so the
++// test needs no synchronization with it.
++func retireMuxer(t *testing.T, m *Manager, cameraID string, entry *streamEntry) {
++	t.Helper()
++	hub := streamhub.New()
++	require.NoError(t, m.SubscribeToHub(cameraID, hub, false))
++	// pts regression → DTS extractor error → writeLoop retires the muxer.
++	hub.Broadcast(int64(1000), [][]byte{pumpH264P}, false)
++	require.Eventually(t, func() bool {
++		entry.mu.Lock()
++		defer entry.mu.Unlock()
++		return entry.mux == nil && len(entry.prevMuxers) > 0
++	}, 10*time.Second, 20*time.Millisecond, "write error never retired the muxer")
++}
++
++// TestHandle_RetiredMuxerServesPreRebuildNames : the retired muxer must keep
++// serving its window — while the rebuild waits for the next IDR (entry.mux
++// nil) and after the rebuild (name miss on the new prefix) — and every
++// fallback serve must land in the metrics counter.
++func TestHandle_RetiredMuxerServesPreRebuildNames(t *testing.T) {
++	t.Helper()
++	mm := metrics.NewMetrics()
++	// LL-HLS requires SegmentCount >= 7 (gohlslib validation, #772 auto-lift).
++	m := NewManagerWithOpts(context.Background(), t.TempDir(), 64, 1<<20, 7, mm)
++	t.Cleanup(m.StopAll)
++	m.SetLowLatency(true, 200*time.Millisecond)
++
++	entry := pumpLLStream(t, m, "cam-legacy", 2)
++
++	// Capture a real segment name from the healthy playlist and verify it
++	// serves while the muxer is intact.
++	rec := httptest.NewRecorder()
++	require.True(t, m.Handle("cam-legacy", rec,
++		httptest.NewRequest(http.MethodGet, "/hls/cam-legacy/video1_stream.m3u8", nil)))
++	require.Equal(t, http.StatusOK, rec.Code)
++	oldSeg := firstSegmentURI(rec.Body.String())
++	require.NotEmpty(t, oldSeg, "healthy playlist should advertise real segments")
++	oldSegPath := "/hls/cam-legacy/" + oldSeg
++
++	rec = httptest.NewRecorder()
++	require.True(t, m.Handle("cam-legacy", rec, httptest.NewRequest(http.MethodGet, oldSegPath, nil)))
++	require.Equal(t, http.StatusOK, rec.Code, "pre-error segment should serve while healthy")
++
++	// Write error → retire; the old name must still serve from the stash
++	// while the rebuild waits for the next IDR.
++	retireMuxer(t, m, "cam-legacy", entry)
++
++	rec = httptest.NewRecorder()
++	require.True(t, m.Handle("cam-legacy", rec, httptest.NewRequest(http.MethodGet, oldSegPath, nil)))
++	require.Equal(t, http.StatusOK, rec.Code, "retired muxer must serve pre-error names during the nil-muxer window")
++
++	// Rebuild on a fresh prefix; the pre-rebuild name must STILL resolve.
++	idrAU := [][]byte{pumpSPS, pumpPPS, pumpH264IDR}
++	require.True(t, m.rebuildMuxer("cam-legacy", entry, idrAU))
++
++	rec = httptest.NewRecorder()
++	require.True(t, m.Handle("cam-legacy", rec, httptest.NewRequest(http.MethodGet, oldSegPath, nil)))
++	require.Equal(t, http.StatusOK, rec.Code, "retired muxer must keep serving pre-rebuild names after the rebuild")
++
++	// Every fallback serve is observable — the field-verification signal for
++	// the whole mechanism.
++	require.Greater(t, testutil.ToFloat64(mm.HLSRetiredMuxerServes.WithLabelValues("cam-legacy")), float64(0))
++
++	// Unrelated unknown names still 404 (nothing serves them, stash included).
++	rec = httptest.NewRecorder()
++	require.True(t, m.Handle("cam-legacy", rec,
++		httptest.NewRequest(http.MethodGet, "/hls/cam-legacy/definitely_missing.mp4", nil)))
++	require.Equal(t, http.StatusNotFound, rec.Code)
++}
++
++// TestHandle_RetiredMuxer_PlaylistNeverFallsBack : the media playlist name
++// carries no random prefix, so it always resolves on the current muxer once
++// rebuilt; while the rebuild waits for the next IDR the request must FAIL
++// (caller 503s, client retries into fresh state) rather than pin the client
++// to a retired playlist whose window never advances.
++func TestHandle_RetiredMuxer_PlaylistNeverFallsBack(t *testing.T) {
++	t.Helper()
++	m := NewManagerWithOpts(context.Background(), t.TempDir(), 64, 1<<20, 7)
++	t.Cleanup(m.StopAll)
++	m.SetLowLatency(true, 200*time.Millisecond)
++
++	entry := pumpLLStream(t, m, "cam-legacy", 1)
++	retireMuxer(t, m, "cam-legacy", entry)
++
++	rec := httptest.NewRecorder()
++	require.False(t, m.Handle("cam-legacy", rec,
++		httptest.NewRequest(http.MethodGet, "/hls/cam-legacy/video1_stream.m3u8", nil)),
++		"playlist requests must not fall back to the retired muxer")
++}
++
++// TestHandle_RetiredMuxer_ExpiryStopsServingAndReaps : after the grace window
++// the retired names 404 again (a live client has long moved to the new
++// playlist by then), and the successful-write reap closes the expired muxer,
++// deleting its segment files from disk.
++func TestHandle_RetiredMuxer_ExpiryStopsServingAndReaps(t *testing.T) {
++	t.Helper()
++	m := NewManagerWithOpts(context.Background(), t.TempDir(), 64, 1<<20, 7)
++	t.Cleanup(m.StopAll)
++	m.SetLowLatency(true, 200*time.Millisecond)
++
++	entry := pumpLLStream(t, m, "cam-legacy", 1)
++
++	rec := httptest.NewRecorder()
++	require.True(t, m.Handle("cam-legacy", rec,
++		httptest.NewRequest(http.MethodGet, "/hls/cam-legacy/video1_stream.m3u8", nil)))
++	require.Equal(t, http.StatusOK, rec.Code)
++	oldSeg := firstSegmentURI(rec.Body.String())
++	require.NotEmpty(t, oldSeg)
++	oldSegPath := "/hls/cam-legacy/" + oldSeg
++
++	retireMuxer(t, m, "cam-legacy", entry)
++	idrAU := [][]byte{pumpSPS, pumpPPS, pumpH264IDR}
++	require.True(t, m.rebuildMuxer("cam-legacy", entry, idrAU))
++
++	// Force expiry, then confirm the fallback no longer serves the name.
++	entry.mu.Lock()
++	require.Len(t, entry.prevMuxers, 1)
++	entry.prevMuxers[0].expires = time.Now().Add(-time.Second)
++	entry.mu.Unlock()
++
++	rec = httptest.NewRecorder()
++	require.True(t, m.Handle("cam-legacy", rec, httptest.NewRequest(http.MethodGet, oldSegPath, nil)))
++	require.Equal(t, http.StatusNotFound, rec.Code, "expired retired muxer must not serve")
++
++	// Drive writeLoop with healthy frames — the successful-write reap closes
++	// the expired stash, which deletes its segment files from disk. Same
++	// pump bound as pumpLLStream: stay inside the hub consumer queue.
++	hub := streamhub.New()
++	require.NoError(t, m.SubscribeToHub("cam-legacy", hub, false))
++	for i := range 60 {
++		hub.Broadcast(int64(90000*i), [][]byte{pumpSPS, pumpPPS, pumpH264IDR}, true)
++		hub.Broadcast(int64(90000*i+3000), [][]byte{pumpH264P}, false)
++	}
++	require.Eventually(t, func() bool {
++		_, err := os.Stat(filepath.Join(entry.dirPath, oldSeg))
++		return os.IsNotExist(err)
++	}, 20*time.Second, 200*time.Millisecond, "expired retired muxer should be closed and its files removed")
++
++	entry.mu.Lock()
++	require.Empty(t, entry.prevMuxers, "reap must drop the expired stash")
++	entry.mu.Unlock()
++}
++
++// TestStashRetiredMuxer_CapBoundsStashes : back-to-back write errors (1s
++// backoff floor) must not accumulate unbounded retired muxers — past the cap
++// the oldest generation is closed immediately.
++func TestStashRetiredMuxer_CapBoundsStashes(t *testing.T) {
++	t.Helper()
++	m := newTestManager(t)
++	t.Cleanup(m.StopAll)
++
++	entry := &streamEntry{dirPath: t.TempDir()}
++	for range maxLegacyMuxers + 2 {
++		mux, _, err := m.createMuxAndTrack(false, pumpSPS, pumpPPS, nil, entry.dirPath)
++		require.NoError(t, err)
++		entry.mu.Lock()
++		stashRetiredMuxerLocked(entry, mux)
++		entry.mu.Unlock()
++	}
++
++	entry.mu.Lock()
++	require.Len(t, entry.prevMuxers, maxLegacyMuxers, "stash must be capped")
++	entry.mu.Unlock()
++
++	closeRetiredMuxers(entry)
++	entry.mu.Lock()
++	require.Empty(t, entry.prevMuxers)
++	entry.mu.Unlock()
++}
++
++// TestStopStream_ClosesRetiredMuxers : the stream teardown closes the retired
++// stashes too — a retired muxer must never outlive its entry (it would leak
++// its segment files on disk after RemoveAll).
++func TestStopStream_ClosesRetiredMuxers(t *testing.T) {
++	t.Helper()
++	m := NewManagerWithOpts(context.Background(), t.TempDir(), 64, 1<<20, 7)
++	t.Cleanup(m.StopAll)
++	m.SetLowLatency(true, 200*time.Millisecond)
++
++	entry := pumpLLStream(t, m, "cam-legacy", 1)
++	dir := entry.dirPath
++	retireMuxer(t, m, "cam-legacy", entry)
++
++	m.StopStream("cam-legacy")
++	require.False(t, m.IsActive("cam-legacy"))
++	_, err := os.Stat(dir)
++	require.True(t, os.IsNotExist(err), "segment directory must be removed at teardown")
++}
+diff --git a/internal/hls/manager.go b/internal/hls/manager.go
+index cdafb23..0f15590 100644
+--- a/internal/hls/manager.go
++++ b/internal/hls/manager.go
+@@ -101,6 +101,11 @@ type streamEntry struct {
+ 	// Set by SubscribeToHub; compared by the sub-stream recycler (#513) to
+ 	// decide whether this entry still belongs to a recycled pull generation.
+ 	hub *streamhub.StreamHub
++	// prevMuxers holds muxers retired by write-error recovery, still serving
++	// their pre-rebuild names for legacyMuxerGrace (see legacy_muxers.go).
++	// Guarded by entry.mu: written from writeLoop (handleWriteError / reap),
++	// read from Handle on HTTP goroutines.
++	prevMuxers []*legacyMuxer
+ 	// wg tracks the writeLoop + idleWatchdog goroutines so stopStreamLocked
+ 	// can join them before returning. Without this, the goroutines briefly
+ 	// outlive the entry (they touch entry.mux / entry.dirPath), leaking
+@@ -766,6 +771,9 @@ func (m *Manager) writeLoop(ctx context.Context, cameraID string, entry *streamE
+ 					entry.consecutiveErrors = 0
+ 					entry.backoff = 0
+ 				}
++				// Retired-muxer grace stashes (write-error recovery) expire
++				// here on the healthy path — a cheap no-op while none exist.
++				reapRetiredMuxers(entry)
+ 				// Observe new segment file sizes for metrics
+ 				m.observeNewSegments(cameraID, entry)
+ 			}
+@@ -898,12 +906,15 @@ func (m *Manager) handleWriteError(ctx context.Context, cameraID string, entry *
+ 		m.metrics.HLSMuxerRestarts.WithLabelValues(cameraID).Inc()
+ 	}
+ 
+-	// Destroy old muxer so it will be recreated on next write
++	// Retire the old muxer instead of closing it: closing deletes its segment
++	// files from disk, which strands every client still requesting names from
++	// the pre-error playlist (the rebuild changes the muxer's random filename
++	// prefix). The stash keeps the old names resolvable during the write-error
++	// backoff and for a grace window after the rebuild; the muxer is rebuilt
++	// by rebuildMuxer when the next IDR frame arrives in writeLoop.
+ 	entry.mu.Lock()
+-	// Destroy old muxer so it will be recreated on next write (rebuilt by
+-	// rebuildMuxer when the next IDR frame arrives in writeLoop).
+ 	if entry.mux != nil {
+-		entry.mux.Close()
++		stashRetiredMuxerLocked(entry, entry.mux)
+ 		entry.mux = nil
+ 	}
+ 	entry.track = nil
+@@ -1056,6 +1067,9 @@ func (m *Manager) stopStreamLocked(cameraID string) func() {
+ 			entry.mux = nil
+ 		}
+ 		entry.mu.Unlock()
++		// Retired-muxer stashes outlive writeLoop (joined above) but must not
++		// outlive the entry — close them before the directory goes away.
++		closeRetiredMuxers(entry)
+ 		_ = os.RemoveAll(entry.dirPath)
+ 	}
+ }
+@@ -1188,27 +1202,6 @@ func (m *Manager) GetStreamStatus(cameraID string) (active bool) {
+ // Returns false if the stream is not active.
+ // Includes a 30s timeout to prevent indefinite blocking when the muxer
+ // has no segments (e.g. stale Hub consumer after idle eviction).
+-// silentResponseWriter detects that gohlslib's request router served nothing.
+-// Its server no-ops on filenames it never registered (only index.m3u8,
+-// <id>_stream.m3u8 and segment/part file names exist), so an unknown path —
+-// e.g. the stream.m3u8 name our docs once advertised — surfaced as
+-// HTTP 200 with an empty body (#772). On a definitive zero-write completion
+-// the caller turns this into a 404.
+-type silentResponseWriter struct {
+-	http.ResponseWriter
+-	wrote bool
+-}
+-
+-func (s *silentResponseWriter) WriteHeader(code int) {
+-	s.wrote = true
+-	s.ResponseWriter.WriteHeader(code)
+-}
+-
+-func (s *silentResponseWriter) Write(b []byte) (int, error) {
+-	s.wrote = true
+-	return s.ResponseWriter.Write(b)
+-}
+-
+ func (m *Manager) Handle(cameraID string, w http.ResponseWriter, r *http.Request) bool {
+ 	m.mu.RLock()
+ 	entry, ok := m.streams[cameraID]
+@@ -1227,9 +1220,16 @@ func (m *Manager) Handle(cameraID string, w http.ResponseWriter, r *http.Request
+ 	entry.mu.Unlock()
+ 
+ 	if mux == nil {
+-		// Muxer destroyed by write-error recovery and not yet recreated.
+-		// Returning false lets the caller (HTTP handler) respond 404 so the
+-		// frontend retries; the stream re-initialises on next start.
++		// Muxer retired by write-error recovery and not yet rebuilt (waits
++		// for the next IDR). The retired-muxer stash keeps pre-error names
++		// resolvable, so a polling client only notices the recovery as a
++		// briefly frozen window instead of a hard failure.
++		if serveRetiredMuxers(m, cameraID, entry, w, r) {
++			return true
++		}
++		// Nothing resolvable — returning false lets the caller (HTTP handler)
++		// respond 503 so the frontend retries; the stream re-initialises on
++		// next start.
+ 		hlsLogger.Warn("HLS Handle: muxer not initialized", "camera_id", cameraID)
+ 		return false
+ 	}
+@@ -1242,33 +1242,29 @@ func (m *Manager) Handle(cameraID string, w http.ResponseWriter, r *http.Request
+ 	ctx, cancel := context.WithTimeout(r.Context(), handleTimeout)
+ 	defer cancel()
+ 
+-	done := make(chan struct{})
+-	zw := &silentResponseWriter{ResponseWriter: w}
+-	go func() {
+-		defer close(done)
+-		// Recover from panics that occur when the HTTP handler context is
+-		// cancelled (e.g. client disconnect or timeout) but gohlslib's
+-		// mux.Handle goroutine still tries to write to the response writer.
+-		// Without this recover, the panic crashes the entire process.
+-		defer func() {
+-			if rv := recover(); rv != nil {
+-				hlsLogger.Warn("HLS Handle recovered from panic",
+-					"camera_id", cameraID, "panic", rv)
+-			}
+-		}()
+-		mux.Handle(zw, r)
+-	}()
++	zw, done := serveMuxer(mux, hlsLogger, cameraID, w, r)
+ 
+ 	select {
+ 	case <-done:
+ 		// The muxer router completed without touching the writer: the
+ 		// requested file name is not one it serves. gohlslib silently
+ 		// no-ops here, which used to leak an empty 200 to the client (#772).
+-		if !zw.wrote {
++		if !zw.abandon() {
++			// After a rebuild (write-error recovery) the muxer's random
++			// filename prefix changes, so every name advertised by a
++			// pre-rebuild playlist is orphaned — a naive client treats the
++			// 404 as fatal. Replay against the retired-muxer stash (kept
++			// alive for a grace window) before giving up.
++			if serveRetiredMuxers(m, cameraID, entry, w, r) {
++				return true
++			}
+ 			http.Error(w, "unknown HLS resource", http.StatusNotFound)
+ 		}
+ 		return true
+ 	case <-ctx.Done():
++		// The muxer goroutine may outlive this handler; cut it off from w
++		// before net/http reclaims the connection's buffers.
++		zw.abandon()
+ 		hlsLogger.Warn("HLS Handle timed out or cancelled", "camera_id", cameraID, "timeout", handleTimeout)
+ 		return true
+ 	}
 diff --git a/internal/mediaprobe/hub_segment_bounds.go b/internal/mediaprobe/hub_segment_bounds.go
 new file mode 100644
 index 0000000..3e1cbbb
@@ -2124,6 +2952,91 @@ index 6743b93..c58debc 100644
  
  		var lastChunk int
  		if i+1 < len(stsc) {
+diff --git a/internal/merge/mp4merge_bench_test.go b/internal/merge/mp4merge_bench_test.go
+index 0d75739..99db721 100644
+--- a/internal/merge/mp4merge_bench_test.go
++++ b/internal/merge/mp4merge_bench_test.go
+@@ -37,6 +37,12 @@ func init() {
+ 	for i := range benchPNAL {
+ 		benchPNAL[i] = byte(i + 1)
+ 	}
++	// Valid H.264 NAL headers: the muxer records IDR samples in stss from the
++	// header type, and stss-less files are byte-probed for keyframes. A fake
++	// header (byte 0) made every segment look keyframe-less and the whole
++	// merge benchmark fail with ErrNoKeyframe.
++	benchIDRNAL[0] = 0x65 // IDR slice (nal_unit_type 5)
++	benchPNAL[0] = 0x41   // non-IDR slice (nal_unit_type 1)
+ }
+ 
+ // createBenchSegment creates an H.264 MP4 segment with a realistic frame
+@@ -208,6 +214,8 @@ func BenchmarkMergeMP4Segments_LargeNALs(b *testing.B) {
+ 	for i := range largeP {
+ 		largeP[i] = byte(i + 1)
+ 	}
++	largeIDR[0] = 0x65 // IDR slice NAL header
++	largeP[0] = 0x41   // non-IDR slice NAL header
+ 
+ 	b.Run("5x30s_1080p", func(b *testing.B) {
+ 		dir := b.TempDir()
+diff --git a/internal/metrics/metrics.go b/internal/metrics/metrics.go
+index 39d099b..3549811 100644
+--- a/internal/metrics/metrics.go
++++ b/internal/metrics/metrics.go
+@@ -27,6 +27,7 @@ type Metrics struct {
+ 	HLSActiveStreams             *prometheus.GaugeVec     // labels: camera_id
+ 	HLSSegmentSizeBytes          *prometheus.HistogramVec // labels: camera_id
+ 	HLSIdleEvictions             *prometheus.CounterVec   // labels: camera_id
++	HLSRetiredMuxerServes        *prometheus.CounterVec   // labels: camera_id
+ 	GB35114AUVerifyFailures      *prometheus.CounterVec   // labels: channel_id
+ 	WebRTCActivePeers            *prometheus.GaugeVec     // labels: camera_id
+ 	WebRTCFramesSent             *prometheus.CounterVec   // labels: camera_id
+@@ -269,6 +270,10 @@ func NewMetrics() *Metrics {
+ 		Name: "nvr_hls_idle_evictions_total",
+ 		Help: "Total HLS streams evicted due to idle timeout, partitioned by camera.",
+ 	}, []string{"camera_id"})
++	hlsRetiredMuxerServes := prometheus.NewCounterVec(prometheus.CounterOpts{
++		Name: "nvr_hls_retired_muxer_serves_total",
++		Help: "Total HLS requests answered from a muxer retired by write-error recovery (pre-rebuild playlist names), partitioned by camera. Sustained nonzero growth after a write-error burst means clients were still holding the pre-rebuild playlist.",
++	}, []string{"camera_id"})
+ 	gb35114AUVerifyFailures := prometheus.NewCounterVec(prometheus.CounterOpts{
+ 		Name: "nvr_gb35114_au_verify_failures_total",
+ 		Help: "Total GB35114 level-B/C media access units dropped by signature verification (missing or invalid AU signature) — every increase is potential stream tampering.",
+@@ -745,6 +750,7 @@ func NewMetrics() *Metrics {
+ 		hlsActiveStreams,
+ 		hlsSegmentSizeBytes,
+ 		hlsIdleEvictions,
++		hlsRetiredMuxerServes,
+ 		gb35114AUVerifyFailures,
+ 		webrtcActivePeers,
+ 		webrtcFramesSent,
+@@ -868,6 +874,7 @@ func NewMetrics() *Metrics {
+ 		HLSActiveStreams:               hlsActiveStreams,
+ 		HLSSegmentSizeBytes:            hlsSegmentSizeBytes,
+ 		HLSIdleEvictions:               hlsIdleEvictions,
++		HLSRetiredMuxerServes:          hlsRetiredMuxerServes,
+ 		GB35114AUVerifyFailures:        gb35114AUVerifyFailures,
+ 		WebRTCActivePeers:              webrtcActivePeers,
+ 		WebRTCFramesSent:               webrtcFramesSent,
+diff --git a/internal/metrics/registration_test.go b/internal/metrics/registration_test.go
+index d4a5f8d..b815415 100644
+--- a/internal/metrics/registration_test.go
++++ b/internal/metrics/registration_test.go
+@@ -24,6 +24,7 @@ func TestNewMetrics_RegistersRecentCollectors(t *testing.T) {
+ 	m.PixgateTriggersTotal.WithLabelValues("cam").Inc()
+ 	m.PixgateLastAreaPct.WithLabelValues("cam").Set(0)
+ 	m.PixgateLastSampleTimestamp.WithLabelValues("cam").Set(1)
++	m.HLSRetiredMuxerServes.WithLabelValues("cam").Inc()
+ 	m.P2PICESessions.WithLabelValues("host").Set(1)
+ 	m.P2PICERTTMillis.WithLabelValues("host").Observe(20)
+ 
+@@ -41,6 +42,7 @@ func TestNewMetrics_RegistersRecentCollectors(t *testing.T) {
+ 		"nvr_pixgate_triggers_total",
+ 		"nvr_pixgate_last_area_pct",
+ 		"nvr_pixgate_last_sample_timestamp_seconds",
++		"nvr_hls_retired_muxer_serves_total",
+ 		"nvr_p2p_ice_sessions",
+ 		"nvr_p2p_ice_rtt_milliseconds",
+ 	} {
 diff --git a/internal/muxer/hub_duration_test.go b/internal/muxer/hub_duration_test.go
 new file mode 100644
 index 0000000..672e859
@@ -2146,10 +3059,87 @@ index 0000000..672e859
 +	require.Equal(t, 2*time.Second, m.VideoDuration())
 +}
 diff --git a/internal/muxer/mp4mux.go b/internal/muxer/mp4mux.go
-index 429e3d9..3b0d488 100644
+index 429e3d9..dd062aa 100644
 --- a/internal/muxer/mp4mux.go
 +++ b/internal/muxer/mp4mux.go
-@@ -378,6 +378,27 @@ func (m *MP4Muxer) Duration() time.Duration {
+@@ -43,6 +43,10 @@ type track struct {
+ 	width       int
+ 	height      int
+ 	samples     []sample
++	// syncSamples holds 1-based sample numbers of IDR/IRAP pictures. Written
++	// as the stss box at Close so parsers and players can find keyframes
++	// without byte-probing the media data.
++	syncSamples []uint32
+ }
+ 
+ // sample is one media sample's FILE placement record. The media bytes
+@@ -244,7 +248,7 @@ func (m *MP4Muxer) WriteSample(trackID int, data []byte, pts time.Duration, dura
+ 	}
+ 
+ 	_ = pts // arrival timestamp is not part of the MP4 timeline (durations are)
+-	return m.appendSample(t, data, duration)
++	return m.appendSample(t, data, duration, isSyncSample(data, t.isH265))
+ }
+ 
+ // WriteAudioSample writes a raw AAC frame as a sample to the specified audio track.
+@@ -265,7 +269,7 @@ func (m *MP4Muxer) WriteAudioSample(trackID int, data []byte, pts time.Duration,
+ 	}
+ 
+ 	_ = pts
+-	return m.appendSample(t, data, duration)
++	return m.appendSample(t, data, duration, false)
+ }
+ 
+ // trackByID resolves the 1-based track ID. Callers hold m.mu.
+@@ -284,10 +288,36 @@ func (m *MP4Muxer) trackByID(trackID int) *track {
+ // every chunk pointer.
+ const mdatStcoLimit = int64(0xFFFFFFFF) - 8
+ 
++// isSyncSample reports whether data carries an IDR (H.264) or IRAP (H.265)
++// picture. Recorder callers pass exactly one VCL NAL unit without framing, but
++// a leading Annex-B start code is tolerated so a caller that keeps it still
++// classifies correctly. Only the first NAL unit is inspected: a sample is one
++// picture by construction (the muxer writes one 4-byte length prefix per
++// sample), so a multi-NAL payload would already be malformed.
++func isSyncSample(data []byte, isH265 bool) bool {
++	// Strip an optional Annex-B start code (00 00 01 or 00 00 00 01).
++	if len(data) >= 3 && data[0] == 0 && data[1] == 0 {
++		switch {
++		case data[2] == 1:
++			data = data[3:]
++		case len(data) >= 4 && data[2] == 0 && data[3] == 1:
++			data = data[4:]
++		}
++	}
++	if len(data) == 0 {
++		return false
++	}
++	if isH265 {
++		nalType := (data[0] >> 1) & 0x3F
++		return nalType >= 16 && nalType <= 21 // BLA/IDR/CRA
++	}
++	return data[0]&0x1F == 5 // IDR slice
++}
++
+ // appendSample streams one sample's bytes to the output file and records its
+ // placement. Video samples get a 4-byte big-endian NAL length prefix; audio
+ // samples are written raw. Callers hold m.mu.
+-func (m *MP4Muxer) appendSample(t *track, data []byte, duration time.Duration) error {
++func (m *MP4Muxer) appendSample(t *track, data []byte, duration time.Duration, isSync bool) error {
+ 	if err := m.ensureOpen(); err != nil {
+ 		return err
+ 	}
+@@ -320,6 +350,9 @@ func (m *MP4Muxer) appendSample(t *track, data []byte, duration time.Duration) e
+ 		size:     size,
+ 		duration: duration,
+ 	})
++	if isSync {
++		t.syncSamples = append(t.syncSamples, uint32(len(t.samples)))
++	}
+ 	m.totalDuration += duration
+ 	return nil
+ }
+@@ -378,6 +411,27 @@ func (m *MP4Muxer) Duration() time.Duration {
  	return m.totalDuration
  }
  
@@ -2177,6 +3167,123 @@ index 429e3d9..3b0d488 100644
  // Close finalizes the streamed MP4 (#521): flushes the buffered media,
  // patches the mdat size placeholder, and appends the moov. The only burst I/O
  // left is the (small) moov — media bytes went out incrementally during the
+@@ -879,6 +933,22 @@ func writeStbl(w *mp4.Writer, tr *track) error {
+ 	}
+ 	_ = bi9
+ 
++	// stss (sync samples): omitted when every sample is a sync sample, which
++	// the spec already means by an absent stss (an all-IDR track stays small),
++	// and omitted when none is (nothing to point at).
++	if !tr.isAudio && len(tr.syncSamples) > 0 && len(tr.syncSamples) < len(tr.samples) {
++		biSS, err := w.StartBox(&mp4.BoxInfo{Type: mp4.StrToBoxType("stss")})
++		if err != nil {
++			return err
++		}
++		if _, err := mp4.Marshal(w, &mp4.Stss{EntryCount: uint32(len(tr.syncSamples)), SampleNumber: tr.syncSamples}, mp4.Context{}); err != nil {
++			return err
++		}
++		if _, err := w.EndBox(); err != nil {
++			return err
++		}
++		_ = biSS
++	}
+ 	_, err = w.EndBox()
+ 	_ = bi
+ 	return err
+diff --git a/internal/muxer/mp4mux_stss_test.go b/internal/muxer/mp4mux_stss_test.go
+new file mode 100644
+index 0000000..604bce8
+--- /dev/null
++++ b/internal/muxer/mp4mux_stss_test.go
+@@ -0,0 +1,88 @@
++package muxer
++
++import (
++	"fmt"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/mediaprobe"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestIsSyncSample(t *testing.T) {
++	t.Parallel()
++	cases := []struct {
++		name   string
++		data   []byte
++		isH265 bool
++		want   bool
++	}{
++		{"h264 idr", []byte{0x65, 0x88, 0x80}, false, true},
++		{"h264 non-idr", []byte{0x41, 0x9a, 0x24}, false, false},
++		{"h264 idr annex-b", []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88}, false, true},
++		{"h264 idr annex-b 3byte", []byte{0x00, 0x00, 0x01, 0x65, 0x88}, false, true},
++		{"h265 idr", []byte{0x26, 0x01, 0xaf}, true, true},
++		{"h265 cra", []byte{0x2a, 0x01, 0xaf}, true, true},
++		{"h265 non-irap", []byte{0x02, 0x01, 0xd0}, true, false},
++		{"empty", nil, false, false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			assert.Equal(t, tc.want, isSyncSample(tc.data, tc.isH265))
++		})
++	}
++}
++
++// TestSyncSampleTable verifies that IDR/IRAP pictures land in the file's stss
++// box, so parsers (mediaprobe, VOD fragmenter, merge) can find keyframes
++// without reading media bytes.
++func TestSyncSampleTable(t *testing.T) {
++	t.Parallel()
++	dir := t.TempDir()
++	path := filepath.Join(dir, "stss.mp4")
++
++	m := NewMP4Muxer(path)
++	trackID, err := m.AddH264Track(testSPS, testPPS)
++	require.NoError(t, err)
++
++	idr := []byte{0x65, 0x88, 0x80, 0x40}
++	p := []byte{0x41, 0x9a, 0x24}
++	for i, nalu := range [][]byte{idr, p, p, idr, p} {
++		require.NoError(t, m.WriteSample(trackID, nalu, time.Duration(i)*33*time.Millisecond, 33*time.Millisecond))
++	}
++	require.NoError(t, m.Close())
++
++	info, err := mediaprobe.ParseSegment(path)
++	require.NoError(t, err, "muxer output must parse as a segment")
++	assert.True(t, info.KeyframesFromStss, "stss must be present and used")
++	require.Len(t, info.Samples, 5)
++	want := []bool{true, false, false, true, false}
++	for i, w := range want {
++		assert.Equal(t, w, info.Samples[i].IsKeyFrame, fmt.Sprintf("sample %d", i))
++	}
++}
++
++// TestNoStssWhenAllSync: an all-IDR track omits stss (the spec already means
++// "every sample is a sync sample" when the box is absent), keeping the moov
++// small.
++func TestNoStssWhenAllSync(t *testing.T) {
++	t.Parallel()
++	dir := t.TempDir()
++	path := filepath.Join(dir, "all-idr.mp4")
++
++	m := NewMP4Muxer(path)
++	trackID, err := m.AddH264Track(testSPS, testPPS)
++	require.NoError(t, err)
++	idr := []byte{0x65, 0x88, 0x80, 0x40}
++	for i := range 3 {
++		require.NoError(t, m.WriteSample(trackID, idr, time.Duration(i)*33*time.Millisecond, 33*time.Millisecond))
++	}
++	require.NoError(t, m.Close())
++
++	info, err := mediaprobe.ParseSegment(path)
++	require.NoError(t, err)
++	assert.False(t, info.KeyframesFromStss, "all-sync track should omit stss")
++}
 diff --git a/internal/pixgate/hub_frame_change.go b/internal/pixgate/hub_frame_change.go
 new file mode 100644
 index 0000000..f7a90b8
@@ -2598,7 +3705,7 @@ index 0000000..341f89c
 +	return false
 +}
 diff --git a/internal/recorder/base.go b/internal/recorder/base.go
-index 66aa898..b71ae05 100644
+index 66aa898..391ab8e 100644
 --- a/internal/recorder/base.go
 +++ b/internal/recorder/base.go
 @@ -57,14 +57,15 @@ import (
@@ -2677,7 +3784,29 @@ index 66aa898..b71ae05 100644
  func (b *baseRecorder) SetHub(hub *streamhub.StreamHub) { b.Hub = hub }
  
  // ArmManualRecording opens (or extends) a timed forced-recording window
-@@ -629,6 +653,7 @@ func (b *baseRecorder) run(ctx context.Context) {
+@@ -595,11 +619,16 @@ func (b *baseRecorder) run(ctx context.Context) {
+ 	defer close(b.done)
+ 	defer b.setStatus(model.StatusStopped)
+ 	runReconnectLoop(ctx, reconnectDeps{
+-		CameraID:    b.cfg.CameraID,
+-		Store:       b.store,
+-		Metrics:     b.mtrics,
+-		Log:         b.log,
+-		Connect:     b.self.connectAndRecord,
++		CameraID: b.cfg.CameraID,
++		Store:    b.store,
++		Metrics:  b.mtrics,
++		Log:      b.log,
++		Connect:  b.self.connectAndRecord,
++		// 5s floor (#1138, mirroring #711 for http_jpeg): ESP32-class RTSP
++		// servers spawn a full session (task threads) per TCP accept, and a
++		// tier-1 (~1s) retry against a device that just booted hammers it
++		// before it can even finish initializing.
++		MinBackoff:  5 * time.Second,
+ 		RecordError: b.recordError,
+ 		SetStatus:   b.setStatus,
+ 	})
+@@ -629,6 +658,7 @@ func (b *baseRecorder) run(ctx context.Context) {
  func (b *baseRecorder) writeFrames(done chan struct{}) {
  	defer b.recoverPanic("writeFrames")
  	defer close(done)
@@ -2685,7 +3814,7 @@ index 66aa898..b71ae05 100644
  
  	// Adaptive write-density tracker: armed by resetAdaptive() in
  	// connectAndRecord BEFORE this goroutine starts (the audio RTP callbacks
-@@ -652,7 +677,22 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -652,7 +682,22 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		}
  	}()
  
@@ -2709,7 +3838,7 @@ index 66aa898..b71ae05 100644
  		if held != nil {
  			b.frameBufPool.put(held)
  			held = nil
-@@ -691,7 +731,19 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -691,7 +736,19 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// nil => recording enabled (default); pointer to false => live-only.
  		// (Reached AFTER parameter-set capture above, so live preview still has
  		// the codec params it needs.)
@@ -2730,7 +3859,7 @@ index 66aa898..b71ae05 100644
  			// Manual recording window (#660): an armed window overrides the
  			// live-only gate for its duration — segments are written, and the
  			// in-flight segment is closed when the window lapses.
-@@ -710,6 +762,9 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -710,6 +767,9 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  			continue
  		}
  
@@ -2740,7 +3869,7 @@ index 66aa898..b71ae05 100644
  		// Step 4.5: adaptive write-density gate (issue #435). While the
  		// compressed-domain activity signal is calm, only sparse keyframes
  		// reach the disk; on a spike the retained GOP ring is flushed and
-@@ -780,7 +835,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -780,7 +840,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  		// crossed SegmentDur left the new segment waiting for the next IDR
  		// and dropped the rest of that GOP — up to a whole GOP of footage
  		// lost at every boundary (~1.8s per 30s segment at a 4s GOP).
@@ -2749,7 +3878,7 @@ index 66aa898..b71ae05 100644
  			b.closeCurrentSegment()
  		}
  
-@@ -791,6 +846,10 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -791,6 +851,10 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  			continue
  		}
  
@@ -2760,7 +3889,7 @@ index 66aa898..b71ae05 100644
  		// Step 8: Create new segment if needed (anchored to this frame's
  		// arrival so pts start at zero for the first sample).
  		if b.muxer == nil {
-@@ -824,7 +883,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
+@@ -824,7 +888,7 @@ func (b *baseRecorder) writeFrames(done chan struct{}) {
  
  		// Step 10: Fallback rollover for a stream that sends no IDR for a
  		// further SegmentDur past the target, so segment length stays bounded.
@@ -2769,7 +3898,7 @@ index 66aa898..b71ae05 100644
  			b.closeCurrentSegment()
  		}
  	}
-@@ -853,6 +912,9 @@ func (b *baseRecorder) writeFlushedGOP(frames []gopFrame) {
+@@ -853,6 +917,9 @@ func (b *baseRecorder) writeFlushedGOP(frames []gopFrame) {
  			// anchor (duplicate POC / dts collision, issue #473).
  			continue
  		}
@@ -2779,7 +3908,7 @@ index 66aa898..b71ae05 100644
  		if b.muxer == nil {
  			if !f.isIDR {
  				continue // never start a segment on a P frame
-@@ -1008,7 +1070,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
+@@ -1008,7 +1075,15 @@ func (b *baseRecorder) MotionTriggerEvent(at time.Time, hold time.Duration) erro
  // codec-specific video track (and audio track if configured), and stores
  // the muxer + segment metadata. Returns false on failure.
  func (b *baseRecorder) createNewSegment(at time.Time) bool {
@@ -2796,7 +3925,7 @@ index 66aa898..b71ae05 100644
  	if err != nil {
  		b.log.Error("failed to create segment",
  			"camera_id", b.cfg.CameraID, "error", err)
-@@ -1052,6 +1122,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
+@@ -1052,6 +1127,7 @@ func (b *baseRecorder) createNewSegment(at time.Time) bool {
  	b.mu.Lock()
  	b.muxer = m
  	b.segStart = at
@@ -2804,7 +3933,7 @@ index 66aa898..b71ae05 100644
  	b.audioTrackID = audioTrackID
  	b.ambientFile = b.openAmbientSidecar(finalPath)
  	b.mu.Unlock()
-@@ -1125,6 +1196,7 @@ func (b *baseRecorder) closeCurrentSegment() {
+@@ -1125,6 +1201,7 @@ func (b *baseRecorder) closeCurrentSegment() {
  		TempPath:     b.curTempPath,
  		FinalPath:    b.curFinalPath,
  		SegStart:     b.segStart,
@@ -3599,6 +4728,195 @@ index 0000000..b66aece
 +		t.Fatal("continuous recorder started motion sampling")
 +	}
 +}
+diff --git a/internal/recorder/reconnect.go b/internal/recorder/reconnect.go
+index 26fa767..5558f67 100644
+--- a/internal/recorder/reconnect.go
++++ b/internal/recorder/reconnect.go
+@@ -44,8 +44,22 @@ type reconnectDeps struct {
+ 	// 503 with exponential backoff), and their single-slot HTTP server
+ 	// already collapses under a 1-2s reconnect storm.
+ 	MinBackoff time.Duration
++
++	// StableSession is how long an attempt must survive (media flowing) before
++	// the backoff tier resets to zero; zero = defaultStableSession (60s).
++	// #1138: "media flowed" alone resets the tier, so a device in a crash/reboot
++	// loop — RTSP server up for 1-2s, then the firmware dies — lock-phases our
++	// retry cadence with its boot cycle and gets re-hit within seconds of every
++	// boot. Short-lived sessions now retain the climbing tier instead.
++	StableSession time.Duration
+ }
+ 
++// defaultStableSession is the tier-reset stability window (#1138): sessions
++// shorter than this are treated as failures for backoff purposes even when
++// media flowed. Long enough to ride out firmware-upgrade reboots (~30-60s),
++// short enough that the next genuinely healthy session resets the tier.
++const defaultStableSession = 60 * time.Second
++
+ // nextBackoff computes one retry delay: the tiered ladder + jitter (storage
+ // failures get the flat ~60s storage backoff), floored at min. The floor
+ // never shortens a longer tier or the storage backoff (#711).
+@@ -93,13 +107,27 @@ var reconnectTracer = otel.Tracer("mibee-nvr/recorder")
+ // done. Callers keep their own wrappers around it — done-channel close, the
+ // final StatusStopped transition, panic recovery, inner stream-cancel
+ // plumbing (via the Connect closure), and any idle watchdog goroutines.
++//
++// Tier reset is gated by the stable-session window (#1138): media flowing is
++// not enough — the attempt must survive StableSession (default 60s) before
++// the ladder resets, so crash-looping devices cannot lock-phase with the
++// retry cadence by streaming for a second or two each boot.
+ func runReconnectLoop(ctx context.Context, d reconnectDeps) {
++	stable := d.StableSession
++	if stable <= 0 {
++		stable = defaultStableSession
++	}
+ 	var retryCount int
+ 	for {
+ 		spanCtx, span := reconnectTracer.Start(ctx, "recorder.connect",
+ 			oteltrace.WithAttributes(attribute.String("camera_id", d.CameraID)))
++		attemptStart := time.Now()
+ 		err, connected := d.Connect(spanCtx)
++		sessionAge := time.Since(attemptStart)
+ 		span.SetAttributes(attribute.Bool("connected", connected))
++		if connected {
++			span.SetAttributes(attribute.Float64("session_age_s", sessionAge.Seconds()))
++		}
+ 		if err != nil && ctx.Err() == nil {
+ 			span.SetStatus(codes.Error, err.Error())
+ 		}
+@@ -108,9 +136,19 @@ func runReconnectLoop(ctx context.Context, d reconnectDeps) {
+ 			return
+ 		}
+ 		if connected {
+-			retryCount = 0
+-			if d.Metrics != nil {
+-				d.Metrics.CameraReconnectBackoffSeconds.WithLabelValues(d.CameraID).Set(0)
++			if sessionAge >= stable {
++				retryCount = 0
++				if d.Metrics != nil {
++					d.Metrics.CameraReconnectBackoffSeconds.WithLabelValues(d.CameraID).Set(0)
++				}
++			} else {
++				// Media flowed but the session died young (#1138): a device in
++				// a boot/crash loop would otherwise lock-phase with our retry
++				// cadence. Keep the tier climbing so the device gets breathing
++				// room between reconnects.
++				d.Log.Warn("session ended young, backoff tier retained",
++					"camera_id", d.CameraID, "session_age", sessionAge.Round(time.Millisecond),
++					"attempt", retryCount+1)
+ 			}
+ 		}
+ 		retryCount++
+diff --git a/internal/recorder/reconnect_test.go b/internal/recorder/reconnect_test.go
+index 0078552..df0a369 100644
+--- a/internal/recorder/reconnect_test.go
++++ b/internal/recorder/reconnect_test.go
+@@ -3,6 +3,7 @@ package recorder
+ import (
+ 	"context"
+ 	"errors"
++	"io"
+ 	"log/slog"
+ 	"net/http"
+ 	"sync"
+@@ -322,3 +323,98 @@ func TestHTTPStatusErrorRetryAfter(t *testing.T) {
+ 		}
+ 	})
+ }
++
++// backoffCaptureHandler records the "attempt" field of every "connection
++// error, reconnecting" log record — the attempt number is retryCount
++// post-increment, so it doubles as a tier-state probe: values climbing
++// 1,2,3… mean the tier is being retained; a run of 1,1,1 means it resets.
++type backoffCaptureHandler struct {
++	inner    slog.Handler
++	mu       sync.Mutex
++	attempts []int
++}
++
++func (h *backoffCaptureHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
++
++func (h *backoffCaptureHandler) Handle(_ context.Context, r slog.Record) error {
++	if r.Message == "connection error, reconnecting" {
++		r.Attrs(func(a slog.Attr) bool {
++			if a.Key == "attempt" {
++				h.mu.Lock()
++				h.attempts = append(h.attempts, int(a.Value.Int64()))
++				h.mu.Unlock()
++			}
++			return true
++		})
++	}
++	return h.inner.Handle(context.Background(), r)
++}
++
++func (h *backoffCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
++func (h *backoffCaptureHandler) WithGroup(string) slog.Handler      { return h }
++
++func (h *backoffCaptureHandler) captured() []int {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	return append([]int(nil), h.attempts...)
++}
++
++func TestRunReconnectLoopYoungSessionRetainsTier(t *testing.T) {
++	// #1138: media flowing for a moment must NOT reset the backoff tier —
++	// a crash-looping device (RTSP server up 1-2s per boot) would otherwise
++	// lock-phase with our retry cadence and get re-hit on every boot.
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	capture := &backoffCaptureHandler{inner: slog.NewTextHandler(io.Discard, nil)}
++	h := &runReconnectLoopHarness{
++		connect: func(attempt int) (error, bool) {
++			time.Sleep(20 * time.Millisecond) // media "flows" briefly, then the device dies
++			if attempt >= 4 {
++				cancel() // exit the loop after enough samples; no log for this attempt
++			}
++			return errors.New("stream died"), true
++		},
++	}
++	runReconnectLoop(ctx, reconnectDeps{
++		CameraID:      "test-cam",
++		Log:           slog.New(capture),
++		Connect:       h.Connect,
++		RecordError:   h.RecordError,
++		SetStatus:     h.SetStatus,
++		StableSession: 200 * time.Millisecond, // 20ms sessions are "young"
++	})
++	got := capture.captured()
++	require.Len(t, got, 3, "expected three logged retries before cancel")
++	require.Equal(t, []int{1, 2, 3}, got,
++		"tier must keep climbing despite connected=true on young sessions")
++}
++
++func TestRunReconnectLoopStableSessionResetsTier(t *testing.T) {
++	// Sessions surviving the stability window reset the tier as before: the
++	// attempt number stays at 1 on every retry (jitter aside, the ladder
++	// never climbs).
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	capture := &backoffCaptureHandler{inner: slog.NewTextHandler(io.Discard, nil)}
++	h := &runReconnectLoopHarness{
++		connect: func(attempt int) (error, bool) {
++			time.Sleep(40 * time.Millisecond) // ≥ StableSession
++			if attempt >= 4 {
++				cancel()
++			}
++			return errors.New("stream died"), true
++		},
++	}
++	runReconnectLoop(ctx, reconnectDeps{
++		CameraID:      "test-cam",
++		Log:           slog.New(capture),
++		Connect:       h.Connect,
++		RecordError:   h.RecordError,
++		SetStatus:     h.SetStatus,
++		StableSession: 20 * time.Millisecond,
++	})
++	got := capture.captured()
++	require.Len(t, got, 3, "expected three logged retries before cancel")
++	require.Equal(t, []int{1, 1, 1}, got,
++		"stable sessions must reset the tier to zero every cycle")
++}
 diff --git a/internal/recorder/rtsp_connect.go b/internal/recorder/rtsp_connect.go
 index f4b4896..3fbcbb0 100644
 --- a/internal/recorder/rtsp_connect.go
@@ -3794,7 +5112,7 @@ index 69b8948..731e34b 100644
  		"CREATE INDEX IF NOT EXISTS idx_recordings_archived_time ON recordings(archived, started_at DESC)",
  		"CREATE INDEX IF NOT EXISTS idx_recordings_camera_ended ON recordings(camera_id, ended_at DESC)",
 diff --git a/internal/storage/db_recording.go b/internal/storage/db_recording.go
-index a2e62f3..27ade90 100644
+index a2e62f3..5ae634d 100644
 --- a/internal/storage/db_recording.go
 +++ b/internal/storage/db_recording.go
 @@ -19,6 +19,10 @@ import (
@@ -3888,7 +5206,81 @@ index a2e62f3..27ade90 100644
  		AND started_at < ? ORDER BY started_at LIMIT ?;`
  	rows, err := d.readConn().QueryContext(ctx, sqlstr, timeToDB(cutoff), limit)
  	if err != nil {
-@@ -1416,7 +1417,7 @@ func (d *DB) ListDarkRecordings(ctx context.Context, gracePeriod time.Duration)
+@@ -1382,30 +1383,53 @@ func (d *DB) UpdateRecordingMotionScore(ctx context.Context, id string, score, c
+ // BatchGetRecordingAIStatus returns a map of recording ID to AI status for a batch of IDs.
+ // Eliminates N+1 by fetching all statuses in a single query.
+ func (d *DB) BatchGetRecordingAIStatus(ctx context.Context, ids []string) (map[string]string, error) {
++	result := make(map[string]string, len(ids))
+ 	if len(ids) == 0 {
+-		return map[string]string{}, nil
+-	}
+-	placeholders := make([]string, len(ids))
+-	args := make([]interface{}, len(ids))
+-	for i, id := range ids {
+-		placeholders[i] = "?"
+-		args[i] = id
+-	}
+-	q := "SELECT id, COALESCE(ai_status, '') FROM recordings WHERE id IN (" + strings.Join(placeholders, ",") + ")"
+-	rows, err := d.readConn().QueryContext(ctx, q, args...)
+-	if err != nil {
+-		return nil, fmt.Errorf("batch get recording ai status: %w", err)
++		return result, nil
+ 	}
+-	defer rows.Close()
+-	result := make(map[string]string, len(ids))
+-	for rows.Next() {
+-		var id, status string
+-		if err := rows.Scan(&id, &status); err != nil {
+-			return nil, fmt.Errorf("batch get recording ai status: %w", err)
++	// SQLITE_MAX_VARIABLE_NUMBER rail (#1173): callers hand over unbounded id
++	// sets — cleanup's BatchDeleteRecordingsWithFiles passes the full expired
++	// list of a camera in one call, and an audio-only camera (born-terminal
++	// rows, no merge consumer) accumulates well past 32766 expired rows. One
++	// placeholder per id then failed the prepare with "too many SQL variables"
++	// and the whole deletion batch aborted on every cleanup cycle, so retention
++	// never converged for that camera. Chunk at 500 (same rail as
++	// GetRecordingsByPathSet).
++	const chunkSize = 500
++	for start := 0; start < len(ids); start += chunkSize {
++		end := start + chunkSize
++		if end > len(ids) {
++			end = len(ids)
++		}
++		chunk := ids[start:end]
++		placeholders := make([]string, len(chunk))
++		args := make([]interface{}, len(chunk))
++		for i, id := range chunk {
++			placeholders[i] = "?"
++			args[i] = id
++		}
++		q := "SELECT id, COALESCE(ai_status, '') FROM recordings WHERE id IN (" + strings.Join(placeholders, ",") + ")"
++		// Per-chunk closure so rows.Close is a defer (sqlclosecheck) while the
++		// outer loop keeps scanning chunks — same shape as GetRecordingsByPathSet.
++		if err := func() error {
++			rows, err := d.readConn().QueryContext(ctx, q, args...)
++			if err != nil {
++				return fmt.Errorf("batch get recording ai status: %w", err)
++			}
++			defer rows.Close()
++			for rows.Next() {
++				var id, status string
++				if err := rows.Scan(&id, &status); err != nil {
++					return fmt.Errorf("batch get recording ai status: %w", err)
++				}
++				result[id] = status
++			}
++			return rows.Err()
++		}(); err != nil {
++			return nil, err
+ 		}
+-		result[id] = status
+ 	}
+-	return result, rows.Err()
++	return result, nil
+ }
+ 
+ // ListDarkRecordings returns recordings with merge_status='dark' older than
+@@ -1416,7 +1440,7 @@ func (d *DB) ListDarkRecordings(ctx context.Context, gracePeriod time.Duration)
  	// cutoff would sit hours in the future on non-UTC hosts and delete fresh
  	// dark segments immediately, voiding the grace period (found by #565 tests).
  	cutoff := time.Now().UTC().Add(-gracePeriod).Format("2006-01-02 15:04:05.999999999")
@@ -3897,6 +5289,50 @@ index a2e62f3..27ade90 100644
  	rows, err := d.readConn().QueryContext(ctx, q, cutoff)
  	if err != nil {
  		return nil, fmt.Errorf("list dark recordings: %w", err)
+diff --git a/internal/storage/db_recording_ai_status_chunk_test.go b/internal/storage/db_recording_ai_status_chunk_test.go
+new file mode 100644
+index 0000000..ae42e0d
+--- /dev/null
++++ b/internal/storage/db_recording_ai_status_chunk_test.go
+@@ -0,0 +1,38 @@
++package storage
++
++import (
++	"context"
++	"path/filepath"
++	"strconv"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// Regression test for #1173. Cleanup's BatchDeleteRecordingsWithFiles hands
++// this method the FULL expired set of a camera in one call, and an audio-only
++// camera (no merge consumer, born-terminal rows) accumulates more expired
++// rows than SQLite's SQLITE_MAX_VARIABLE_NUMBER (32766 on modernc builds).
++// The method used to build one WHERE id IN (...) with a placeholder per id,
++// so the prepare failed with "too many SQL variables" and the whole deletion
++// batch aborted on every cleanup cycle — retention deletion never converged
++// for that camera. The IN list must be chunked (same 500-id rail as
++// GetRecordingsByPathSet).
++func TestBatchGetRecordingAIStatusIDSetOverVariableLimit(t *testing.T) {
++	dir := t.TempDir()
++	db, err := New(filepath.Join(dir, "test.db"))
++	require.NoError(t, err)
++	ctx := context.Background()
++	require.NoError(t, db.Init(ctx))
++	defer db.Close()
++
++	ids := make([]string, 40000)
++	for i := range ids {
++		ids[i] = "rec-" + strconv.Itoa(i)
++	}
++
++	statuses, err := db.BatchGetRecordingAIStatus(ctx, ids)
++	require.NoError(t, err)
++	require.NotNil(t, statuses)
++	require.Empty(t, statuses) // no such rows — empty result, not a prepare error
++}
 diff --git a/internal/storage/hub_archive.go b/internal/storage/hub_archive.go
 new file mode 100644
 index 0000000..af80952
@@ -5186,3 +6622,21 @@ index 38748ea..b254353 100644
  	}
  	for i, f := range frags {
  		d.Frags[i] = sidecarFrag{
+diff --git a/internal/vod/vod_test.go b/internal/vod/vod_test.go
+index 40e1dd9..5523f6e 100644
+--- a/internal/vod/vod_test.go
++++ b/internal/vod/vod_test.go
+@@ -281,7 +281,12 @@ func TestProbeOracle_GOPPrediction(t *testing.T) {
+ 	path := buildTestMP4(t, dir, "seg.mp4", 500, 50)
+ 	info, err := merge.ParseSegmentNoProbe(path)
+ 	require.NoError(t, err)
+-	require.False(t, info.KeyframesFromStss)
++	// The fixture muxer writes stss, but this test targets the stss-less
++	// fallback: drop the parsed flags so the oracle has to probe.
++	for i := range info.Samples {
++		info.Samples[i].IsKeyFrame = false
++	}
++	info.KeyframesFromStss = false
+ 
+ 	f, err := os.Open(path)
+ 	require.NoError(t, err)

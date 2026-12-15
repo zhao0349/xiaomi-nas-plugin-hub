@@ -1,4 +1,4 @@
-MiBee NVR v0.15.0-hub.10 for Linux ARM64
+MiBee NVR v0.15.0-hub.11 for Linux ARM64
 Copyright (c) 2026 Mi&Bee Studio
 
 This plugin redistributes a modified source build as bin/mibee-nvr.
@@ -20,7 +20,10 @@ playback metadata parsing for current and earlier archives. The patch also
 provides weekly recording gates and sampled picture-change recording with
 bounded audiovisual pre-roll, as well as the local hub-sql SQLite bridge
 subcommand so Hub index maintenance shares the exact embedded SQLite engine
-and owner UID with the recorder.
+and owner UID with the recorder, plus backported upstream stability fixes
+(RTSP reconnect backoff stability window and minimum floor, SQLite variable
+chunking for batch AI status queries, MP4 stss sync-sample emission, 60-second
+retired HLS muxer grace window, and guarded HLS response writes).
 The bundled Hub patch was last updated on 2026-12-15. Its changes are
 licensed under the same AGPL-3.0-only terms as the modified internal/
 files. The build uses official Go 1.26.2, CGO_ENABLED=0 and the pinned go.sum.
@@ -63,4 +66,4 @@ source/adapters/nvr/patches/README.md
 source/adapters/nvr/spec.json
 
 Patched executable SHA-256
-32faa54db80a6c689b77cfd7275488c876d4e2d3a331ca3f9cb575e6e200194e
+baa74e720ebc701d12f2db909cdb9264cb495413808c705800d140678ea16eac

@@ -97,9 +97,42 @@ def build_engine(
             # Tests run on the build host, never on the NAS or an emulator.
             test_env.pop("GOOS")
             test_env.pop("GOARCH")
-            _run([go, "test", "./cmd/mibee-nvr", "./internal/storage", "./internal/recorder", "./internal/muxer", "./internal/cleanup", "./internal/vod", "./internal/api",
-                  "-run", "TestHubSQL|TestHubArchive|TestHubGrid|TestHubVideoDuration|TestDeepOrphanCleanup_NestedTree",
-                  "-count=1"], cwd=source, env=test_env)
+            _run([
+                go,
+                "test",
+                "./cmd/mibee-nvr",
+                "./internal/storage",
+                "./internal/recorder",
+                "./internal/muxer",
+                "./internal/cleanup",
+                "./internal/vod",
+                "./internal/api",
+                "./internal/hls",
+                "./internal/metrics",
+                "-run",
+                "|".join([
+                    "TestHubSQL",
+                    "TestHubArchive",
+                    "TestHubGrid",
+                    "TestHubVideoDuration",
+                    "TestDeepOrphanCleanup_NestedTree",
+                    "TestGuardedResponseWriter",
+                    "TestServeMuxer",
+                    "TestHandle_RetiredMuxer",
+                    "TestStashRetiredMuxer",
+                    "TestStopStream_ClosesRetiredMuxers",
+                    "TestNewMetrics_RegistersRecentCollectors",
+                    "TestIsSyncSample",
+                    "TestSyncSampleTable",
+                    "TestNoStssWhenAllSync",
+                    "TestBatchGetRecordingAIStatusIDSetOverVariableLimit",
+                    "TestRunReconnectLoop",
+                    "TestNextBackoffFloor",
+                    "TestHTTPStatusErrorRetryAfter",
+                    "TestProbeOracle_GOPPrediction",
+                ]),
+                "-count=1",
+            ], cwd=source, env=test_env)
         result = work / "mibee-nvr"
         _run([go, "build", "-trimpath", "-buildvcs=false", "-ldflags",
               f"-s -w -X main.appVersion={spec['version']}", "-o", str(result), "./cmd/mibee-nvr/"],
