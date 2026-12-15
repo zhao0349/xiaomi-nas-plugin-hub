@@ -3,6 +3,7 @@
 from contextlib import closing
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -318,3 +319,34 @@ class NvrGatewayTest(unittest.TestCase):
         staged = self.sandbox.data_root / "PluginHub-Exports" / "nvr-snapshots" / "cam 1_test.png"
         self.assertTrue(staged.is_file())
         self.assertEqual(staged.read_bytes(), minimal_png)
+
+    def test_state_exposes_legacy_shm_and_clear_enforces_csrf(self):
+        engine = self.server.engine
+        shm_dir = Path(self.db.parent) / "fake-shm"
+        shm_dir.mkdir()
+        engine._legacy_shm_dir = shm_dir
+        self.db.write_bytes(b"SQLite format 3\x00")
+        db_stat = os.lstat(self.db)
+        shm_name = f"sqlite-shm-{db_stat.st_ino:x}-{db_stat.st_dev:x}"
+        (shm_dir / shm_name).write_bytes(b"\x00" * 128)
+
+        st_code, st_raw, _ = self.request("GET", self.control + "/api/state", self.headers)
+        self.assertEqual(st_code, 200)
+        self.assertEqual(
+            json.loads(st_raw)["legacyShm"],
+            {"count": 1, "files": [{"name": shm_name, "sizeBytes": 128}]},
+        )
+
+        # Missing CSRF rejected on clear endpoint.
+        csrf_code, _, _ = self.request(
+            "POST",
+            self.control + "/api/storage/legacy-shm/clear",
+            {**self.headers, "X-CSRF-Token": ""},
+            {},
+        )
+        self.assertEqual(csrf_code, 403)
+        self.assertTrue((shm_dir / shm_name).exists())
+
+        cleared, _ = self.post("/api/storage/legacy-shm/clear", {})
+        self.assertEqual(cleared, {"ok": True, "cleared": 1, "legacyShm": {"count": 0, "files": []}})
+        self.assertFalse((shm_dir / shm_name).exists())

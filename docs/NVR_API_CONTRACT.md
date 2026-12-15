@@ -17,11 +17,12 @@
 | 方法与路径 | 请求 | 结果 |
 | --- | --- | --- |
 | GET `/healthz` | 无，免插件会话 | `{"ok":true,"service":"xiaomi-nvr"}`。检查插件服务是否应答；引擎和摄像机状态见 `/api/state` |
-| GET `/api/state` | 无 | `engine, storage, cameras, capabilities, deviceTimeZone` |
+| GET `/api/state` | 无 | `engine, storage, cameras, capabilities, deviceTimeZone, legacyShm` |
 | GET `/api/storage/dirs` | 可选查询 `parent`，首次省略 | `directories: string[]`，供 FolderBrowserModal 浏览 |
 | POST `/api/storage/dirs` | `{parent, name}` | `path, directories`，分别为新目录的逻辑路径和刷新后的父目录列表。`name` 按 Linux 与 Windows/SMB 双端兼容规则校验（拒绝 `/ \`、控制及不可见字符、`< > : " | ? *`、以 `.` 开头的隐藏目录、首尾空白与尾随点号、Windows 保留设备名，以及超过 120 字符或 UTF-8 超过 255 字节的名称）；同级存在仅大小写不同的项目时返回 409 `SUBFOLDER_CASE_CONFLICT` |
 | GET `/api/storage/time-zones` | 无 | `timeZones: string[]`，包含当前配置的时区。当前选中值从 `/api/state` 的 `deviceTimeZone` 读取 |
 | POST `/api/storage/config` | 必填 `recordingDir, retentionDays, diskThresholdPercent`。可选 `segmentSeconds, deviceTimeZone` | `storage`。原片目标时长为 30 至 600 整秒，时区选自上面的列表。省略任一可选字段会保留其已有值 |
+| POST `/api/storage/legacy-shm/clear` | `{}` | `cleared, legacyShm`。仅清理与当前受管录像库 inode/device 精确匹配的旧版 `/dev/shm/sqlite-shm-*` 常规残留文件 |
 | POST `/api/engine/action` | `{action}`，取 `start`、`stop` 或 `restart` | `engine`，之后重新查询状态观察进程和摄像机 |
 | POST `/api/cameras/probe` | 主流及可选子流字段，可选 `cameraId` 复用已保存的源 | `probed`，每路有独立结果 |
 | POST `/api/cameras/save` | 新增提供 `name, mainUrl`。编辑提供 `id`。可选源字段及 `enabled, recordingEnabled, audioEnabled, keepMainPassword, keepSubPassword` | `camera` |
@@ -65,6 +66,7 @@
 | `cameras[]` | `id, name, enabled, recordingEnabled, recordingMode, motionSensitivity, recordingRules, online, recording, motionListening, mainUrlMasked, subUrlMasked, hasMainCredentials, hasSubCredentials, audioEnabled, probed, archiveChannel, archiveDirectory, archiveLayoutAvailable`。档案通道编号保持稳定，重命名摄像头不会丢失既有历史目录映射。 |
 | `probed` | `probedAt, main, sub, error`。每路 `StreamProbe` 含 `available, videoCodec, width, height, fps, audioCodec, audioSampleRate, audioChannels, error`（采样率单位为 `Hz`，无音轨或尚无测量值时字段可为 `null`）。 |
 | `capabilities` | `hasFfmpeg, ffmpegVersion, mediaBasePath, downloadBridge, officialIpcNotice`。下载桥由共享辅助模块 [`hub/download_bridge.py`](../hub/download_bridge.py) 按当前网关入口下发 `androidNormalDownload, windowsMicroApp, browserHttp` 三个布尔标志：独立局域网入口（`lan`）仅开启 `browserHttp`，官方客户端入口（`market` / `projection`）仅开启原生下载桥接并禁用 `browserHttp`，前端再结合 [`nasDownload.ts`](../frontend/src/lib/nasDownload.ts) 宿主环境探测结果统一派发下载。 |
+| `legacyShm` | `count, files`（每项为 `{name, sizeBytes}`）。报告当前已登记与活动录像库在 `/dev/shm` 下精确匹配的旧版 `sqlite-shm-<ino>-<dev>` 常规残留文件；工作台仅在 `count > 0` 时展示顶部一键清理提示条，清理后自动隐藏。 |
 
 - **录像库**：首次配置时须选择机主 `data/` 下的专用空目录（已登记的原有录像库可再次选回）。录像默认保留 `30` 天，数据池占用上限默认 `85%`，分别支持设为 `1–3650` 天和 `50–99` 的整数；保存前页面会显示服务端返回的 `diskThresholdNotice`。录像超过保留天数，或数据池占用达到设定阈值时，引擎都会清理专用录像库内的录像；达到占用阈值时，仍在保留期内的录像也可能被清理。切换录像库后，时间轴与媒体下载授权均同步切换至当前库；未选定目录或数据池未挂载时无法启动引擎。
 
@@ -177,7 +179,7 @@
 
 ## 运行与验收边界
 
-- 程序位于 `/data/plugin/nvr/current`。状态、私有凭据、受管配置和 SQLite 索引位于 `/data/backup/plugins/nvr/state`。systemd 在服务自己的挂载命名空间中提供可遍历的状态目录入口。引擎以机主 UID、主 GID 和附属组运行，umask 为 0007。程序卸载和配置清理均保留数据池录像及导出的文件。
+- 程序位于 `/data/plugin/nvr/current`。状态、私有凭据、受管配置和 SQLite 索引位于 `/data/backup/plugins/nvr/state`。systemd 在服务自己的挂载命名空间中提供可遍历的状态目录入口。引擎以机主 UID、主 GID 和附属组运行，umask 为 0007；Python 控制面所有录像索引读写也经由同一随包 `mibee-nvr hub-sql` 子命令以相同机主身份通过挂载状态目录执行，使用同一内嵌 SQLite 驱动与同目录 `-shm` 文件，在可执行引擎存在时禁止回退系统 `libsqlite3`（空闲约 30 秒自动退出以控制常驻内存）。程序卸载和配置清理均保留数据池录像及导出的文件。
 - 网关监听专用 Unix socket；`127.0.0.1:18124` 仅用于探活，引擎内部 API 使用 `127.0.0.1:18125`（`v0.15.0` 另自带独立的 `127.0.0.1:6060` pprof 端口，网关不对外映射）。受管引擎基于固定上游源码与仓内补丁构建，能力标记随二进制一同打包（不带标记的旧版二进制不会被识别为支持新档案布局）；服务设定 `GOMEMLIMIT` 为 `384 MiB`，内存硬上限为 `640M`。
 - `/usr/bin/ffprobe` 探测各路实际能力。兼容输出通过 `/usr/bin/ffmpeg` 复制视频并处理音频。VOD 缓存位于池内 `.xiaomi-plugin-hub-staging/<owner>/nvr-cache`，容量上限 512 MiB，按最近访问回收。AAC 直播最多并行两路，空闲 30 秒后回收。
 

@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -12,6 +13,21 @@ import time
 
 from ..security import SecurityBoundaryError
 from .nvr_media import _RECORD, ID, _date_range, _db_time, _db_time_upper, _denied, _iso, _param, _utc
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, **fields: object) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("nvr")
+        _log_utils.log_event(logger, level, event, **fields)
+    except Exception:
+        pass
 
 
 BULK_TTL = 300
@@ -32,11 +48,19 @@ class RecordingHistory:
     @contextmanager
     def _connection(self, *, writable=False, tz=None):
         try:
-            with closing(self.media._db(writable=writable)) as db:
+            with closing(self.media._db(writable=writable, tz=tz)) as db:
                 if tz is not None:
                     db.create_function("local_clock", 1, lambda stamp: _utc(stamp).astimezone(tz).strftime("%H:%M"))
                 yield db
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            _log(
+                logging.WARNING,
+                "nvr_history_index_error",
+                writable=writable,
+                exc_type=type(exc).__name__,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                sqlite_errorname=getattr(exc, "sqlite_errorname", None),
+            )
             raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引暂不可用，请刷新后重试", 503) from None
 
     def bounds(self, query):
@@ -48,8 +72,8 @@ class RecordingHistory:
                 # Each endpoint has a different camera/time index. Combining
                 # min and max in one aggregate scans the entire camera history.
                 first, last = db.execute(
-                    f"SELECT (SELECT started_at FROM recordings WHERE {where} ORDER BY started_at LIMIT 1),"
-                    f"(SELECT ended_at FROM recordings WHERE {where} ORDER BY ended_at DESC LIMIT 1)",
+                    f"SELECT (SELECT CAST(started_at AS TEXT) FROM recordings WHERE {where} ORDER BY started_at LIMIT 1),"
+                    f"(SELECT CAST(ended_at AS TEXT) FROM recordings WHERE {where} ORDER BY ended_at DESC LIMIT 1)",
                     (*args, *args),
                 ).fetchone()
         return {"cameraId": cam, "firstStart": _iso(_utc(first)) if first else None,
@@ -109,7 +133,7 @@ class RecordingHistory:
             # prepared window. Only read its indexed start, never its media.
             _, where, args = self.media._index_scope(camera)
             with self._connection() as db:
-                row = db.execute("SELECT started_at FROM recordings WHERE " + where
+                row = db.execute("SELECT CAST(started_at AS TEXT) FROM recordings WHERE " + where
                                  + " AND started_at>=? AND started_at<? AND ended_at>?"
                                  " ORDER BY started_at,id LIMIT 1",
                                  (*args, _db_time(window_end), indexed_end, media_end_key)).fetchone()

@@ -18,6 +18,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -29,6 +30,7 @@ from hub.security import (
     ensure_private_dir, read_private_json, resolve_data_owner_identity,
 )
 from .nvr_recording_rules import changed_rules, native_schedule
+from .nvr_sqlite import NvrSqliteBridgePool, open_nvr_sqlite
 
 try:
     from .. import log_utils as _log_utils
@@ -312,13 +314,18 @@ class ManagedNvrEngine:
         if self.config != original:
             atomic_write_private_json(self.config_file, self.config)
         self.engine_version = "v0.15.0"
+        self.sql_bridge_available = False
         try:
             capability = json.loads(self.binary.with_name("mibee-nvr.capabilities.json").read_text())
             self.archive_layout_available = capability.get("humanArchive") == 1
+            self.sql_bridge_available = capability.get("sqlBridge") == 1
             if self.archive_layout_available:
                 self.engine_version = capability.get("version", self.engine_version)
         except (OSError, ValueError, AttributeError):
             self.archive_layout_available = False
+            self.sql_bridge_available = False
+        self.sqlite_bridge = NvrSqliteBridgePool(self.binary, self.state_dir, self.child_state, self.sandbox)
+        self._legacy_shm_dir = Path("/dev/shm")
         self._storage_lock = threading.Lock()
         self._storage_cache = None
         self._live_lock = threading.Lock()
@@ -440,6 +447,73 @@ class ManagedNvrEngine:
 
     def _library_database(self, index):
         return self.state_dir / (f"nvr-library-{index + 1}.db" if index else "nvr.db")
+
+    def open_sqlite(self, db_path=None, *, writable=False, tz=None, timeout_ms=15000):
+        target = self.database_path if db_path is None else Path(db_path)
+        return open_nvr_sqlite(self, target, writable=writable, tz=tz, timeout_ms=timeout_ms)
+
+    def _legacy_shm_matches(self, shm_dir: Path | None = None):
+        target_dir = Path(shm_dir) if shm_dir is not None else self._legacy_shm_dir
+        try:
+            if target_dir.is_symlink() or not target_dir.is_dir():
+                return []
+        except OSError:
+            return []
+        candidates = []
+        seen_indexes = set()
+        index_paths = [index for _, index in self.recording_indexes()] + [self.database_path]
+        for index in index_paths:
+            key = str(index)
+            if key in seen_indexes:
+                continue
+            seen_indexes.add(key)
+            try:
+                if index.is_symlink():
+                    continue
+                db_stat = os.lstat(index)
+            except OSError:
+                continue
+            if not stat.S_ISREG(db_stat.st_mode):
+                continue
+            name = f"sqlite-shm-{db_stat.st_ino:x}-{db_stat.st_dev:x}"
+            shm_path = target_dir / name
+            try:
+                shm_stat = os.lstat(shm_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(shm_stat.st_mode):
+                continue
+            candidates.append((shm_path, name, shm_stat.st_size))
+        return candidates
+
+    def legacy_shm_status(self, *, shm_dir: Path | None = None):
+        matches = self._legacy_shm_matches(shm_dir=shm_dir)
+        return {
+            "count": len(matches),
+            "files": [{"name": name, "sizeBytes": size} for _, name, size in matches],
+        }
+
+    def clear_legacy_shm(self, *, shm_dir: Path | None = None):
+        matches = self._legacy_shm_matches(shm_dir=shm_dir)
+        cleared = 0
+        for shm_path, name, _ in matches:
+            try:
+                os.unlink(shm_path)
+                cleared += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                _log(
+                    logging.WARNING,
+                    "nvr_legacy_shm_clear_failed",
+                    shm_name=name,
+                    errno=exc.errno,
+                )
+                raise SecurityBoundaryError("NVR_LEGACY_SHM_CLEAR_FAILED", "清理旧版索引残留失败，请稍后重试", 500) from None
+        status = self.legacy_shm_status(shm_dir=shm_dir)
+        if cleared:
+            _log(logging.INFO, "nvr_legacy_shm_cleared", persist=True, cleared=cleared, remaining=status["count"])
+        return {"cleared": cleared, "legacyShm": status}
 
     def recording_indexes(self):
         with self.lock:
@@ -644,6 +718,7 @@ class ManagedNvrEngine:
             self._stop()
         if self.monitor is not None:
             self.monitor.join()
+        self.sqlite_bridge.close()
 
     def _persist(self, config, *, restart):
         running = self._alive() and restart
@@ -885,14 +960,21 @@ class ManagedNvrEngine:
                 try:
                     _, root = self.sandbox.require_existing_host_dir(cfg["recordingDir"])
                     prefix = str(root) + os.sep
-                    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+                    with contextlib.closing(self.open_sqlite(db, writable=False, timeout_ms=3000)) as conn:
                         count, size = conn.execute(
                             "SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM recordings "
                             "WHERE format!='hub_untracked' AND ended_at IS NOT NULL AND substr(file_path,1,?)=?",
                             (len(prefix), prefix),
                         ).fetchone()
-                except (sqlite3.Error, SecurityBoundaryError, OSError):
-                    pass
+                except (sqlite3.Error, SecurityBoundaryError, OSError) as exc:
+                    _log(
+                        logging.WARNING,
+                        "nvr_storage_index_query_failed",
+                        exc_type=type(exc).__name__,
+                        error_code=getattr(exc, "code", None),
+                        sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                        sqlite_errorname=getattr(exc, "sqlite_errorname", None),
+                    )
             result = ({"recordingDir": cfg["recordingDir"], "poolRoot": self.sandbox.default_logical_root,
                        "poolReady": ready, "poolTotalBytes": space.total if space else None,
                        "poolFreeBytes": space.free if space else None, "recordingsBytes": size,
@@ -957,4 +1039,4 @@ class ManagedNvrEngine:
                   "poolReady": storage["poolReady"], "storageConfigured": bool(storage["recordingDir"]),
                   "recordingCount": count, "activeCameraCount": sum(c["online"] for c in cameras)}
         return {"engine": engine, "storage": storage, "cameras": cameras,
-                "deviceTimeZone": self.device_time_zone}
+                "deviceTimeZone": self.device_time_zone, "legacyShm": self.legacy_shm_status()}

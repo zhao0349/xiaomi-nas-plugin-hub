@@ -12,6 +12,7 @@ import {
   formatStreamProbeSummary,
   type NvrCameraItem,
   type NvrEngineState,
+  type NvrLegacyShmState,
   type NvrStatePayload,
   type NvrStorageState,
   type NvrWorkbenchTab,
@@ -105,6 +106,8 @@ export const NvrWorkbench: React.FC = () => {
   const [directories, setDirectories] = useState<string[]>(() => [...EMPTY_NAS_DIRECTORIES]);
   const [loadingDirs, setLoadingDirs] = useState<boolean>(false);
   const [dirError, setDirError] = useState<string | null>(null);
+  const [clearingLegacyShm, setClearingLegacyShm] = useState<boolean>(false);
+  const [legacyShmError, setLegacyShmError] = useState<string | null>(null);
 
   const stateRequestRef = useRef<{ ctx: WorkbenchRuntimeContext; request: AbortController; promise: Promise<void> } | null>(null);
   const applyStateMutation = (mutate: (previous: NvrStatePayload) => NvrStatePayload) => {
@@ -319,12 +322,62 @@ export const NvrWorkbench: React.FC = () => {
     }
   };
 
+  const handleClearLegacyShm = async () => {
+    if (!runtimeCtx || clearingLegacyShm) return;
+    setClearingLegacyShm(true);
+    setLegacyShmError(null);
+    try {
+      const res = await workbenchApiPost<{ cleared?: number; legacyShm?: NvrLegacyShmState }>(
+        runtimeCtx,
+        '/api/storage/legacy-shm/clear',
+        {},
+        { timeoutMs: 10_000 },
+      );
+      if (!res.ok || !res.data) {
+        setLegacyShmError(res.error || '清理旧版索引残留失败，请稍后重试');
+        return;
+      }
+      applyStateMutation((prev) => ({
+        ...prev,
+        legacyShm: res.data!.legacyShm ?? { count: 0, files: [] },
+      }));
+    } catch (err) {
+      setLegacyShmError(err instanceof Error ? err.message : '清理旧版索引残留失败，请稍后重试');
+    } finally {
+      setClearingLegacyShm(false);
+    }
+  };
+
   const needsStorageGuide = !state.storage.recordingDir;
   const needsCameraGuide = state.cameras.length === 0;
+  const legacyShmCount = state.legacyShm?.count ?? 0;
 
   return (
     <div className="hg-nvr-workbench" data-testid="nvr-workbench">
       <MissingCleanupNotice cleanup={missingCleanup} />
+      {legacyShmCount > 0 ? (
+        <div className="hg-nvr-banner is-warn" role="status" data-testid="nvr-legacy-shm-banner">
+          <span>
+            检测到 {legacyShmCount} 个旧版本遗留的索引共享内存残留文件（不再被当前版本使用），可一键清理。
+          </span>
+          <div className="hg-nvr-banner-actions">
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm hg-btn-primary"
+              disabled={clearingLegacyShm}
+              data-testid="nvr-legacy-shm-clear"
+              onClick={() => void handleClearLegacyShm()}
+            >
+              {clearingLegacyShm ? '清理中…' : '一键清理残留'}
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {legacyShmError ? (
+        <div className="hg-nvr-banner is-error" role="alert">
+          {legacyShmError}
+        </div>
+      ) : null}
       {/* Top Toolbar */}
       <div className="hg-wb-toolbar">
         <SegmentedControl

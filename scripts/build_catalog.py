@@ -120,7 +120,7 @@ def _stage_mibee_nvr(spec: dict[str, Any], runtime: Path, binary: Path | None) -
         raise RuntimeError(f"mibee-nvr binary SHA-256 mismatch: expected {spec['sha256']}, got {actual}")
     destination.chmod(0o755)
     destination.with_name("mibee-nvr.capabilities.json").write_text(json.dumps({
-        "humanArchive": 1, "wallClockSegments": 1, "version": spec["version"],
+        "humanArchive": 1, "wallClockSegments": 1, "sqlBridge": 1, "version": spec["version"],
         "sourceCommit": profile["commit"], "patchSha256": profile["patchSha256"],
     }, sort_keys=True) + "\n", encoding="utf-8")
 

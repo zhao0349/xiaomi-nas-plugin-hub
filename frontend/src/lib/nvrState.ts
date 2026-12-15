@@ -101,12 +101,23 @@ export interface NvrCapabilities {
   officialIpcNotice: string;
 }
 
+export interface NvrLegacyShmFile {
+  name: string;
+  sizeBytes: number;
+}
+
+export interface NvrLegacyShmState {
+  count: number;
+  files?: NvrLegacyShmFile[];
+}
+
 export interface NvrStatePayload {
   deviceTimeZone?: string | null;
   engine: NvrEngineState;
   storage: NvrStorageState;
   cameras: NvrCameraItem[];
   capabilities: NvrCapabilities;
+  legacyShm?: NvrLegacyShmState;
 }
 
 export interface NvrTimelineSegment {

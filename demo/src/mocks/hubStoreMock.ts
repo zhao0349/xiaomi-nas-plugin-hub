@@ -118,8 +118,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'nvr',
       name: '摄像头录像',
-      version: '0.1.2',
-      installedVersion: '0.1.2',
+      version: '0.1.3',
+      installedVersion: '0.1.3',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,

@@ -97,7 +97,7 @@ class MissingRecordingCleanup:
                     continue  # An unused library need not have an index yet.
                 self._require_storage()
                 _, root = self.sandbox.normalize_logical_and_host_path(library)
-                with closing(sqlite3.connect(index.absolute().as_uri() + "?mode=rw", uri=True, timeout=3)) as db:
+                with closing(self.engine.open_sqlite(index, writable=True)) as db:
                     self._scan_index(db, root)
         except (OSError, sqlite3.Error, SecurityBoundaryError, ValueError) as exc:
             if self.stop.is_set():
@@ -114,6 +114,8 @@ class MissingRecordingCleanup:
                 "nvr_missing_cleanup_failed",
                 error_code=getattr(exc, "code", None),
                 exc_type=type(exc).__name__,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                sqlite_errorname=getattr(exc, "sqlite_errorname", None),
             )
             return
         with self.lock:

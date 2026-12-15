@@ -354,8 +354,21 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     ok: boolean;
     cameras: Array<{ id: string }>;
     deviceTimeZone: string;
+    legacyShm?: { count: number; files?: unknown[] };
   };
   assert.equal(nvrState.ok, true);
+  assert.equal(nvrState.legacyShm?.count, 0);
+  const clearShm = (await (
+    await router.handleFetch('/demo/nvr/api/storage/legacy-shm/clear', { method: 'POST', bodyText: '{}' })
+  ).json()) as { ok: boolean; cleared: number; legacyShm: { count: number } };
+  assert.equal(clearShm.ok, true);
+  assert.equal(clearShm.cleared, 0);
+  assert.equal(clearShm.legacyShm.count, 0);
+  const nvrCat = (await (await router.handleFetch('./api/catalog')).json()) as {
+    catalog: { packages: Array<{ id: string; version: string }> };
+  };
+  const nvrPkg = nvrCat.catalog.packages.find((pkg) => pkg.id === 'nvr');
+  assert.equal(nvrPkg?.version, '0.1.3');
   assert.ok(nvrState.cameras.length >= 2);
   const nowSec = Math.floor(Date.now() / 1000);
   const mediaSess = (await (
