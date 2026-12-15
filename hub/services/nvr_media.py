@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import http.client
 from itertools import islice
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -22,6 +23,22 @@ from .. import nvr_transport
 from ..security import SecurityBoundaryError
 from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import Renditions, open_regular
+from .nvr_sqlite import open_local_sqlite
+
+try:
+    from .. import log_utils as _log_utils
+except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
+    _log_utils = None
+
+
+def _log(level: int, event: str, **fields: object) -> None:
+    if _log_utils is None:
+        return
+    try:
+        logger = _log_utils.get_service_logger("nvr")
+        _log_utils.log_event(logger, level, event, **fields)
+    except Exception:
+        pass
 
 
 ID = r"[A-Za-z0-9_-]{1,96}"
@@ -31,7 +48,9 @@ VOD_CACHE = r"(aac|none)-(init\.mp4|seg\d+\.m4s)"
 CHUNK = 64 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 UTC = timezone.utc
-_RECORD = "SELECT id,camera_id,file_path,format,started_at,ended_at,duration,file_size FROM recordings"
+_RECORD = ("SELECT id,camera_id,file_path,format,"
+           "CAST(started_at AS TEXT) AS started_at,"
+           "CAST(ended_at AS TEXT) AS ended_at,duration,file_size FROM recordings")
 INDEX_PAGE_SIZE = 100
 MAX_INDEX_PAGE_SIZE = 200
 MAX_TIMELINE_HOURS = 48
@@ -214,11 +233,15 @@ class NvrMedia:
         except SecurityBoundaryError:
             raise _denied() from None
 
-    def _db(self, *, writable=False):
+    def _db(self, *, writable=False, tz=None):
         db = self.engine.database_path
         if db.is_symlink():
             raise _denied()
-        conn = sqlite3.connect(db.absolute().as_uri() + ("?mode=rw" if writable else "?mode=ro"), uri=True, timeout=3)
+        opener = getattr(self.engine, "open_sqlite", None)
+        if callable(opener):
+            conn = opener(db, writable=writable, tz=tz)
+        else:
+            conn = open_local_sqlite(db, writable=writable, tz=tz)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -299,7 +322,14 @@ class NvrMedia:
                 last = batch[-1]["started_at"], batch[-1]["id"]
                 if len(batch) < MAX_INDEX_PAGE_SIZE:
                     return
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            _log(
+                logging.WARNING,
+                "nvr_media_rows_error",
+                exc_type=type(exc).__name__,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                sqlite_errorname=getattr(exc, "sqlite_errorname", None),
+            )
             raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引尚不可用", 503) from None
 
     def _record(self, recording_id, camera_id=None, *, root=None):
@@ -308,7 +338,14 @@ class NvrMedia:
         try:
             with closing(self._db()) as db:
                 rec = db.execute(_RECORD + " WHERE id=?", (recording_id,)).fetchone()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            _log(
+                logging.WARNING,
+                "nvr_media_record_error",
+                exc_type=type(exc).__name__,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                sqlite_errorname=getattr(exc, "sqlite_errorname", None),
+            )
             raise _denied() from None
         if rec is None or (camera_id is not None and rec["camera_id"] != camera_id):
             raise _denied()
@@ -363,7 +400,14 @@ class NvrMedia:
                          + where + " AND ended_at > calendar.a AND started_at < calendar.b) ORDER BY day")
                 result["days"] = [row[0] for row in db.execute(query, (*values, *params))]
             return result
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            _log(
+                logging.WARNING,
+                "nvr_media_days_error",
+                exc_type=type(exc).__name__,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                sqlite_errorname=getattr(exc, "sqlite_errorname", None),
+            )
             raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引尚不可用", 503) from None
 
     @staticmethod
@@ -460,7 +504,14 @@ class NvrMedia:
                 data = json.dumps([identity, last["started_at"], last["id"]], separators=(",", ":")).encode()
                 result["nextCursor"] = base64.urlsafe_b64encode(data).rstrip(b"=").decode()
             return result
-        except (sqlite3.Error, ValueError, OverflowError):
+        except (sqlite3.Error, ValueError, OverflowError) as exc:
+            _log(
+                logging.WARNING,
+                "nvr_media_timeline_error",
+                exc_type=type(exc).__name__,
+                sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+                sqlite_errorname=getattr(exc, "sqlite_errorname", None),
+            )
             raise SecurityBoundaryError("NVR_INDEX_UNAVAILABLE", "录像索引尚不可用", 503) from None
 
     def prepare_download(self, body):

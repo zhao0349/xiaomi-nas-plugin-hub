@@ -316,3 +316,31 @@ class NvrEngineTest(unittest.TestCase):
         self.assertEqual(loaded._yaml(self.library)["cameras"][0]["segment_duration"], "300s")
         self.assertTrue(cfg["cameras"][0]["wall_clock_segments"])
         self.assertNotIn("archive_directory",self.engine._yaml(self.library)["cameras"][0])
+
+    def test_legacy_shm_detection_ignores_symlinks_and_unrelated_files(self):
+        self.engine.configure_storage(self.storage)
+        self.engine.database_path.write_bytes(b"SQLite format 3\x00")
+        db_stat = os.lstat(self.engine.database_path)
+        expected_name = f"sqlite-shm-{db_stat.st_ino:x}-{db_stat.st_dev:x}"
+
+        shm_dir = self.base / "shm"
+        shm_dir.mkdir()
+        matched = shm_dir / expected_name
+        matched.write_bytes(b"\x00" * 32768)
+        unrelated = shm_dir / "sqlite-shm-deadbeef-1234"
+        unrelated.write_bytes(b"\x00" * 64)
+
+        status = self.engine.legacy_shm_status(shm_dir=shm_dir)
+        self.assertEqual(status, {"count": 1, "files": [{"name": expected_name, "sizeBytes": 32768}]})
+
+        result = self.engine.clear_legacy_shm(shm_dir=shm_dir)
+        self.assertEqual(result, {"cleared": 1, "legacyShm": {"count": 0, "files": []}})
+        self.assertFalse(matched.exists())
+        self.assertTrue(unrelated.exists())
+
+        # Symlink with matching name must be ignored, not unlinked.
+        matched.symlink_to(unrelated)
+        self.assertEqual(self.engine.legacy_shm_status(shm_dir=shm_dir), {"count": 0, "files": []})
+        self.assertEqual(self.engine.clear_legacy_shm(shm_dir=shm_dir), {"cleared": 0, "legacyShm": {"count": 0, "files": []}})
+        self.assertTrue(matched.is_symlink())
+        self.assertTrue(unrelated.exists())

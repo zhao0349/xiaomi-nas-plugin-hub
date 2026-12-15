@@ -1,3 +1,1159 @@
+diff --git a/cmd/mibee-nvr/cli.go b/cmd/mibee-nvr/cli.go
+index e55f530..83b3d29 100644
+--- a/cmd/mibee-nvr/cli.go
++++ b/cmd/mibee-nvr/cli.go
+@@ -336,6 +336,8 @@ func dispatchSubcommand(args []string) {
+ 		cmdOffload()
+ 	case "tier-merge":
+ 		cmdTierMerge()
++	case "hub-sql":
++		cmdHubSQL()
+ 	}
+ }
+ 
+diff --git a/cmd/mibee-nvr/hub_sql.go b/cmd/mibee-nvr/hub_sql.go
+new file mode 100644
+index 0000000..ce83840
+--- /dev/null
++++ b/cmd/mibee-nvr/hub_sql.go
+@@ -0,0 +1,809 @@
++package main
++
++import (
++	"bufio"
++	"context"
++	"database/sql/driver"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"math"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"runtime/debug"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++	_ "time/tzdata"
++	"unicode/utf8"
++
++	sqlite "modernc.org/sqlite"
++	sqlite3 "modernc.org/sqlite/lib"
++)
++
++const (
++	hubSQLDefaultIdle    = 30 * time.Second
++	hubSQLDefaultTimeout = 15000
++	hubSQLMaxConcurrency = 16
++	hubSQLMaxTokenBytes  = 16 << 20
++)
++
++var (
++	hubEtcGMTRe    = regexp.MustCompile(`^Etc/GMT([+-])(0|[1-9]|1[0-4])$`)
++	hubFixedOffset = regexp.MustCompile(`^([+-])(\d{2}):(\d{2})$`)
++	hubTZLayouts   = []string{
++		"2006-01-02 15:04:05.999999999",
++		"2006-01-02T15:04:05.999999999",
++		"2006-01-02 15:04:05",
++		"2006-01-02T15:04:05",
++		"2006-01-02 15:04",
++		"2006-01-02T15:04",
++		"2006-01-02",
++	}
++)
++
++type hubSQLReq struct {
++	ID        int64  `json:"id"`
++	Op        string `json:"op"`
++	Path      string `json:"path"`
++	Writable  bool   `json:"writable"`
++	TZ        string `json:"tz"`
++	TimeoutMs int    `json:"timeoutMs"`
++	Conn      int64  `json:"conn"`
++	SQL       string `json:"sql"`
++	Args      []any  `json:"args"`
++}
++
++type hubSQLResp struct {
++	ID        int64    `json:"id"`
++	OK        bool     `json:"ok"`
++	Conn      int64    `json:"conn,omitempty"`
++	Columns   []string `json:"columns,omitempty"`
++	Rows      [][]any  `json:"rows,omitempty"`
++	RowCount  int64    `json:"rowcount"`
++	InTx      bool     `json:"inTx"`
++	Code      int      `json:"code,omitempty"`
++	ErrorName string   `json:"errorName,omitempty"`
++	Error     string   `json:"error,omitempty"`
++}
++
++type hubSQLConn struct {
++	mu   sync.Mutex
++	conn driver.Conn
++	inTx bool
++}
++
++type hubSQLServer struct {
++	outMu   sync.Mutex
++	writer  *bufio.Writer
++	stateMu sync.Mutex
++	conns   map[int64]*hubSQLConn
++	nextID  int64
++	active  int
++	closed  bool
++	idle    time.Duration
++	timer   *time.Timer
++	idleCh  chan struct{}
++}
++
++func cmdHubSQL() {
++	if os.Getenv("GOMEMLIMIT") == "" {
++		debug.SetMemoryLimit(32 << 20)
++	}
++	idle := hubSQLDefaultIdle
++	if raw := strings.TrimSpace(os.Getenv("NVR_HUB_SQL_IDLE_MS")); raw != "" {
++		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
++			idle = time.Duration(ms) * time.Millisecond
++		}
++	}
++	if err := runHubSQL(os.Stdin, os.Stdout, idle, true); err != nil {
++		fmt.Fprintf(os.Stderr, "hub-sql: %v\n", err)
++		os.Exit(1)
++	}
++	os.Exit(0)
++}
++
++func runHubSQL(in io.Reader, out io.Writer, idle time.Duration, exitOnIdle bool) error {
++	srv := &hubSQLServer{
++		writer: bufio.NewWriterSize(out, 64*1024),
++		conns:  make(map[int64]*hubSQLConn),
++		idle:   idle,
++		idleCh: make(chan struct{}),
++	}
++	srv.touchIdleLocked(0, false)
++
++	lines := make(chan []byte, 32)
++	scanErrCh := make(chan error, 1)
++	go func() {
++		defer close(lines)
++		sc := bufio.NewScanner(in)
++		sc.Buffer(make([]byte, 64*1024), hubSQLMaxTokenBytes)
++		for sc.Scan() {
++			raw := append([]byte(nil), sc.Bytes()...)
++			if len(raw) > 0 {
++				lines <- raw
++			}
++		}
++		scanErrCh <- sc.Err()
++	}()
++
++	sem := make(chan struct{}, hubSQLMaxConcurrency)
++	var wg sync.WaitGroup
++
++readLoop:
++	for {
++		select {
++		case <-srv.idleCh:
++			if exitOnIdle {
++				break readLoop
++			}
++		case raw, ok := <-lines:
++			if !ok {
++				break readLoop
++			}
++			var req hubSQLReq
++			dec := json.NewDecoder(strings.NewReader(string(raw)))
++			dec.UseNumber()
++			if err := dec.Decode(&req); err != nil {
++				srv.send(hubSQLResp{
++					ID:        req.ID,
++					OK:        false,
++					RowCount:  -1,
++					Code:      sqlite3.SQLITE_MISUSE,
++					ErrorName: "SQLITE_MISUSE",
++					Error:     fmt.Sprintf("invalid request: %v", err),
++				})
++				continue
++			}
++			srv.beginOp()
++			sem <- struct{}{}
++			wg.Add(1)
++			go func(r hubSQLReq) {
++				defer wg.Done()
++				defer func() { <-sem }()
++				defer srv.endOp()
++				resp := srv.handle(r)
++				srv.send(resp)
++			}(req)
++		}
++	}
++
++	wg.Wait()
++	srv.closeAll()
++	srv.flush()
++	select {
++	case err := <-scanErrCh:
++		return err
++	default:
++		return nil
++	}
++}
++
++func (s *hubSQLServer) touchIdleLocked(deltaActive int, stopTimer bool) {
++	if s.timer != nil {
++		s.timer.Stop()
++		s.timer = nil
++	}
++	s.active += deltaActive
++	if s.closed || s.idle <= 0 || stopTimer {
++		return
++	}
++	if s.active == 0 && len(s.conns) == 0 {
++		s.timer = time.AfterFunc(s.idle, func() {
++			s.stateMu.Lock()
++			defer s.stateMu.Unlock()
++			if !s.closed && s.active == 0 && len(s.conns) == 0 {
++				s.closed = true
++				close(s.idleCh)
++			}
++		})
++	}
++}
++
++func (s *hubSQLServer) beginOp() {
++	s.stateMu.Lock()
++	s.touchIdleLocked(1, true)
++	s.stateMu.Unlock()
++}
++
++func (s *hubSQLServer) endOp() {
++	s.stateMu.Lock()
++	s.touchIdleLocked(-1, false)
++	s.stateMu.Unlock()
++}
++
++func (s *hubSQLServer) send(resp hubSQLResp) {
++	data, err := json.Marshal(resp)
++	if err != nil {
++		fallback, _ := json.Marshal(hubSQLResp{
++			ID:        resp.ID,
++			OK:        false,
++			RowCount:  -1,
++			Code:      sqlite3.SQLITE_INTERNAL,
++			ErrorName: "SQLITE_INTERNAL",
++			Error:     err.Error(),
++		})
++		data = fallback
++	}
++	s.outMu.Lock()
++	_, _ = s.writer.Write(data)
++	_ = s.writer.WriteByte('\n')
++	_ = s.writer.Flush()
++	s.outMu.Unlock()
++}
++
++func (s *hubSQLServer) flush() {
++	s.outMu.Lock()
++	_ = s.writer.Flush()
++	s.outMu.Unlock()
++}
++
++func (s *hubSQLServer) closeAll() {
++	s.stateMu.Lock()
++	if s.timer != nil {
++		s.timer.Stop()
++		s.timer = nil
++	}
++	s.closed = true
++	pending := make([]*hubSQLConn, 0, len(s.conns))
++	for id, c := range s.conns {
++		pending = append(pending, c)
++		delete(s.conns, id)
++	}
++	s.stateMu.Unlock()
++
++	for _, c := range pending {
++		c.mu.Lock()
++		closeConnSafely(c)
++		c.mu.Unlock()
++	}
++}
++
++func closeConnSafely(c *hubSQLConn) {
++	if c.inTx {
++		if ex, ok := c.conn.(driver.ExecerContext); ok {
++			_, _ = ex.ExecContext(context.Background(), "ROLLBACK", nil)
++		}
++		c.inTx = false
++	}
++	_ = c.conn.Close()
++}
++
++func (s *hubSQLServer) handle(req hubSQLReq) hubSQLResp {
++	switch req.Op {
++	case "open":
++		return s.handleOpen(req)
++	case "exec":
++		return s.handleExec(req)
++	case "close":
++		return s.handleClose(req)
++	default:
++		return hubErrResp(req.ID, false, sqlite3.SQLITE_MISUSE, fmt.Errorf("unknown op %q", req.Op))
++	}
++}
++
++func (s *hubSQLServer) handleOpen(req hubSQLReq) hubSQLResp {
++	if strings.TrimSpace(req.Path) == "" {
++		return hubErrResp(req.ID, false, sqlite3.SQLITE_CANTOPEN, errors.New("empty database path"))
++	}
++	absPath, err := filepath.Abs(req.Path)
++	if err != nil {
++		return hubErrResp(req.ID, false, sqlite3.SQLITE_CANTOPEN, err)
++	}
++	timeoutMs := req.TimeoutMs
++	if timeoutMs <= 0 {
++		timeoutMs = hubSQLDefaultTimeout
++	} else if timeoutMs < 100 {
++		timeoutMs = 100
++	} else if timeoutMs > 120000 {
++		timeoutMs = 120000
++	}
++
++	drv := &sqlite.Driver{}
++	if req.TZ != "" {
++		loc, tzErr := hubResolveTZ(req.TZ)
++		if tzErr != nil {
++			return hubErrResp(req.ID, false, sqlite3.SQLITE_ERROR, tzErr)
++		}
++		if err := drv.RegisterDeterministicScalarFunction("local_clock", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
++			if len(args) == 0 || args[0] == nil {
++				return nil, nil
++			}
++			var raw string
++			switch v := args[0].(type) {
++			case string:
++				raw = v
++			case []byte:
++				raw = string(v)
++			default:
++				raw = fmt.Sprint(v)
++			}
++			ts, parseErr := hubParseUTCStamp(raw)
++			if parseErr != nil {
++				return nil, parseErr
++			}
++			return ts.In(loc).Format("15:04"), nil
++		}); err != nil {
++			return hubErrResp(req.ID, false, sqlite3.SQLITE_INTERNAL, err)
++		}
++	}
++
++	mode := "ro"
++	if req.Writable {
++		mode = "rw"
++	}
++	u := url.URL{Scheme: "file", Path: absPath}
++	q := url.Values{}
++	q.Set("mode", mode)
++	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", timeoutMs))
++	if !req.Writable {
++		q.Add("_pragma", "query_only(1)")
++	}
++	u.RawQuery = q.Encode()
++
++	rawConn, err := drv.Open(u.String())
++	if err != nil {
++		return hubSQLiteErrResp(req.ID, false, err)
++	}
++
++	s.stateMu.Lock()
++	if s.closed {
++		s.stateMu.Unlock()
++		_ = rawConn.Close()
++		return hubErrResp(req.ID, false, sqlite3.SQLITE_MISUSE, errors.New("bridge closing"))
++	}
++	s.nextID++
++	id := s.nextID
++	s.conns[id] = &hubSQLConn{conn: rawConn}
++	s.stateMu.Unlock()
++
++	return hubSQLResp{
++		ID:       req.ID,
++		OK:       true,
++		Conn:     id,
++		RowCount: -1,
++		InTx:     false,
++	}
++}
++
++func (s *hubSQLServer) handleClose(req hubSQLReq) hubSQLResp {
++	s.stateMu.Lock()
++	c := s.conns[req.Conn]
++	if c != nil {
++		delete(s.conns, req.Conn)
++	}
++	s.stateMu.Unlock()
++
++	if c != nil {
++		c.mu.Lock()
++		closeConnSafely(c)
++		c.mu.Unlock()
++	}
++	return hubSQLResp{
++		ID:       req.ID,
++		OK:       true,
++		RowCount: -1,
++		InTx:     false,
++	}
++}
++
++func (s *hubSQLServer) handleExec(req hubSQLReq) hubSQLResp {
++	s.stateMu.Lock()
++	c := s.conns[req.Conn]
++	s.stateMu.Unlock()
++	if c == nil {
++		return hubErrResp(req.ID, false, sqlite3.SQLITE_MISUSE, errors.New("unknown connection"))
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	namedArgs, err := convertNamedArgs(req.Args)
++	if err != nil {
++		return hubErrResp(req.ID, c.inTx, sqlite3.SQLITE_MISMATCH, err)
++	}
++
++	kw := sqlLeadingKeyword(req.SQL)
++	if isQueryKeyword(kw) {
++		queryer, ok := c.conn.(driver.QueryerContext)
++		if !ok {
++			return hubErrResp(req.ID, c.inTx, sqlite3.SQLITE_INTERNAL, errors.New("connection lacks QueryContext"))
++		}
++		rows, qErr := queryer.QueryContext(context.Background(), req.SQL, namedArgs)
++		if qErr != nil {
++			return hubSQLiteErrResp(req.ID, c.inTx, qErr)
++		}
++		cols := append([]string(nil), rows.Columns()...)
++		outRows, scanErr := drainRows(rows, len(cols))
++		closeErr := rows.Close()
++		if scanErr != nil {
++			return hubSQLiteErrResp(req.ID, c.inTx, scanErr)
++		}
++		if closeErr != nil {
++			return hubSQLiteErrResp(req.ID, c.inTx, closeErr)
++		}
++		return hubSQLResp{
++			ID:       req.ID,
++			OK:       true,
++			Columns:  cols,
++			Rows:     outRows,
++			RowCount: -1,
++			InTx:     c.inTx,
++		}
++	}
++
++	execer, ok := c.conn.(driver.ExecerContext)
++	if !ok {
++		return hubErrResp(req.ID, c.inTx, sqlite3.SQLITE_INTERNAL, errors.New("connection lacks ExecContext"))
++	}
++	res, eErr := execer.ExecContext(context.Background(), req.SQL, namedArgs)
++	if eErr != nil {
++		if kw == "ROLLBACK" && !isSavepointRollback(req.SQL) && strings.Contains(strings.ToLower(eErr.Error()), "no transaction is active") {
++			c.inTx = false
++			return hubSQLResp{
++				ID:       req.ID,
++				OK:       true,
++				RowCount: -1,
++				InTx:     false,
++			}
++		}
++		return hubSQLiteErrResp(req.ID, c.inTx, eErr)
++	}
++	updateTxState(c, kw, req.SQL)
++
++	var affected int64 = -1
++	if res != nil && isDMLRowCountKeyword(kw) {
++		if n, rErr := res.RowsAffected(); rErr == nil {
++			affected = n
++		}
++	}
++	return hubSQLResp{
++		ID:       req.ID,
++		OK:       true,
++		RowCount: affected,
++		InTx:     c.inTx,
++	}
++}
++
++func drainRows(rows driver.Rows, ncols int) ([][]any, error) {
++	if ncols == 0 {
++		return [][]any{}, nil
++	}
++	dest := make([]driver.Value, ncols)
++	out := make([][]any, 0)
++	for {
++		err := rows.Next(dest)
++		if err == io.EOF {
++			return out, nil
++		}
++		if err != nil {
++			return nil, err
++		}
++		row := make([]any, ncols)
++		for i, v := range dest {
++			row[i] = encodeResultCell(v)
++		}
++		out = append(out, row)
++	}
++}
++
++func encodeResultCell(v driver.Value) any {
++	switch x := v.(type) {
++	case nil:
++		return nil
++	case int64, string, bool:
++		return x
++	case float64:
++		if math.IsNaN(x) || math.IsInf(x, 0) {
++			return nil
++		}
++		return x
++	case []byte:
++		if utf8.Valid(x) {
++			return string(x)
++		}
++		return map[string]string{"__b64__": base64.StdEncoding.EncodeToString(x)}
++	case time.Time:
++		return x.UTC().Format("2006-01-02 15:04:05.999999999")
++	default:
++		return fmt.Sprint(x)
++	}
++}
++
++func convertNamedArgs(args []any) ([]driver.NamedValue, error) {
++	if len(args) == 0 {
++		return nil, nil
++	}
++	out := make([]driver.NamedValue, len(args))
++	for i, raw := range args {
++		val, err := decodeArgValue(raw)
++		if err != nil {
++			return nil, err
++		}
++		out[i] = driver.NamedValue{Ordinal: i + 1, Value: val}
++	}
++	return out, nil
++}
++
++func decodeArgValue(raw any) (driver.Value, error) {
++	switch v := raw.(type) {
++	case nil:
++		return nil, nil
++	case bool:
++		if v {
++			return int64(1), nil
++		}
++		return int64(0), nil
++	case json.Number:
++		s := v.String()
++		if !strings.ContainsAny(s, ".eE") {
++			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
++				return n, nil
++			}
++		}
++		f, err := v.Float64()
++		if err != nil {
++			return nil, err
++		}
++		return f, nil
++	case float64:
++		return v, nil
++	case int64:
++		return v, nil
++	case string:
++		return v, nil
++	case map[string]any:
++		if b64, ok := v["__b64__"].(string); ok {
++			decoded, err := base64.StdEncoding.DecodeString(b64)
++			if err != nil {
++				return nil, err
++			}
++			return decoded, nil
++		}
++		return nil, fmt.Errorf("unsupported object argument")
++	default:
++		return nil, fmt.Errorf("unsupported argument type %T", raw)
++	}
++}
++
++func updateTxState(c *hubSQLConn, kw, sqlText string) {
++	switch kw {
++	case "BEGIN":
++		c.inTx = true
++	case "COMMIT", "END":
++		c.inTx = false
++	case "ROLLBACK":
++		if !isSavepointRollback(sqlText) {
++			c.inTx = false
++		}
++	}
++}
++
++func isSavepointRollback(sqlText string) bool {
++	tokens := strings.Fields(strings.ToUpper(stripSQLPrefix(sqlText)))
++	if len(tokens) >= 2 && tokens[0] == "ROLLBACK" && tokens[1] == "TO" {
++		return true
++	}
++	return len(tokens) >= 3 && tokens[0] == "ROLLBACK" && tokens[1] == "TRANSACTION" && tokens[2] == "TO"
++}
++
++func isQueryKeyword(kw string) bool {
++	switch kw {
++	case "SELECT", "WITH", "PRAGMA", "EXPLAIN", "VALUES":
++		return true
++	default:
++		return false
++	}
++}
++
++func isDMLRowCountKeyword(kw string) bool {
++	switch kw {
++	case "INSERT", "UPDATE", "DELETE", "REPLACE":
++		return true
++	default:
++		return false
++	}
++}
++
++func stripSQLPrefix(sqlText string) string {
++	s := sqlText
++	for len(s) > 0 {
++		s = strings.TrimLeft(s, " \t\r\n")
++		if strings.HasPrefix(s, "--") {
++			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
++				s = s[idx+1:]
++				continue
++			}
++			return ""
++		}
++		if strings.HasPrefix(s, "/*") {
++			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
++				s = s[idx+4:]
++				continue
++			}
++			return ""
++		}
++		return s
++	}
++	return ""
++}
++
++func sqlLeadingKeyword(sqlText string) string {
++	s := stripSQLPrefix(sqlText)
++	if s == "" {
++		return ""
++	}
++	end := 0
++	for end < len(s) {
++		ch := s[end]
++		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
++			end++
++			continue
++		}
++		break
++	}
++	return strings.ToUpper(s[:end])
++}
++
++func hubResolveTZ(name string) (*time.Location, error) {
++	if name == "UTC" || name == "Etc/UTC" || name == "Etc/GMT" || name == "Etc/GMT0" {
++		return time.UTC, nil
++	}
++	if m := hubEtcGMTRe.FindStringSubmatch(name); m != nil {
++		hours, err := strconv.Atoi(m[2])
++		if err == nil && ((m[1] == "-" && hours <= 14) || (m[1] == "+" && hours <= 12)) {
++			sign := 1
++			if m[1] == "+" {
++				sign = -1
++			}
++			return time.FixedZone(name, sign*hours*3600), nil
++		}
++	}
++	if m := hubFixedOffset.FindStringSubmatch(name); m != nil {
++		hh, errH := strconv.Atoi(m[2])
++		mm, errM := strconv.Atoi(m[3])
++		if errH == nil && errM == nil && hh <= 14 && mm < 60 {
++			sign := 1
++			if m[1] == "-" {
++				sign = -1
++			}
++			return time.FixedZone(name, sign*(hh*3600+mm*60)), nil
++		}
++	}
++	loc, err := time.LoadLocation(name)
++	if err != nil {
++		return nil, fmt.Errorf("invalid timezone %q: %w", name, err)
++	}
++	return loc, nil
++}
++
++func hubParseUTCStamp(raw string) (time.Time, error) {
++	s := strings.TrimSpace(raw)
++	if s == "" {
++		return time.Time{}, errors.New("empty timestamp")
++	}
++	if strings.HasSuffix(s, "Z") || strings.HasSuffix(s, "z") {
++		s = s[:len(s)-1]
++	} else if len(s) >= 6 {
++		tail := s[len(s)-6:]
++		if (tail[0] == '+' || tail[0] == '-') && tail[3] == ':' && isDigits(tail[1:3]) && isDigits(tail[4:6]) {
++			s = s[:len(s)-6]
++		}
++	}
++	for _, layout := range hubTZLayouts {
++		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
++			return t, nil
++		}
++	}
++	return time.Time{}, fmt.Errorf("invalid timestamp %q", raw)
++}
++
++func isDigits(s string) bool {
++	for i := 0; i < len(s); i++ {
++		if s[i] < '0' || s[i] > '9' {
++			return false
++		}
++	}
++	return len(s) > 0
++}
++
++func hubSQLiteErrResp(id int64, inTx bool, err error) hubSQLResp {
++	code := sqlite3.SQLITE_ERROR
++	var sqErr *sqlite.Error
++	if errors.As(err, &sqErr) && sqErr.Code() != 0 {
++		code = sqErr.Code()
++	}
++	return hubErrResp(id, inTx, code, err)
++}
++
++func hubErrResp(id int64, inTx bool, code int, err error) hubSQLResp {
++	return hubSQLResp{
++		ID:        id,
++		OK:        false,
++		RowCount:  -1,
++		InTx:      inTx,
++		Code:      code,
++		ErrorName: sqliteErrorName(code),
++		Error:     err.Error(),
++	}
++}
++
++func sqliteErrorName(code int) string {
++	switch code {
++	case sqlite3.SQLITE_BUSY_RECOVERY:
++		return "SQLITE_BUSY_RECOVERY"
++	case sqlite3.SQLITE_BUSY_SNAPSHOT:
++		return "SQLITE_BUSY_SNAPSHOT"
++	case sqlite3.SQLITE_BUSY_TIMEOUT:
++		return "SQLITE_BUSY_TIMEOUT"
++	case sqlite3.SQLITE_READONLY_RECOVERY:
++		return "SQLITE_READONLY_RECOVERY"
++	case sqlite3.SQLITE_READONLY_CANTLOCK:
++		return "SQLITE_READONLY_CANTLOCK"
++	case sqlite3.SQLITE_READONLY_DBMOVED:
++		return "SQLITE_READONLY_DBMOVED"
++	case sqlite3.SQLITE_READONLY_CANTINIT:
++		return "SQLITE_READONLY_CANTINIT"
++	case sqlite3.SQLITE_READONLY_DIRECTORY:
++		return "SQLITE_READONLY_DIRECTORY"
++	case sqlite3.SQLITE_READONLY_ROLLBACK:
++		return "SQLITE_READONLY_ROLLBACK"
++	case sqlite3.SQLITE_CONSTRAINT_UNIQUE:
++		return "SQLITE_CONSTRAINT_UNIQUE"
++	case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
++		return "SQLITE_CONSTRAINT_PRIMARYKEY"
++	case sqlite3.SQLITE_CONSTRAINT_TRIGGER:
++		return "SQLITE_CONSTRAINT_TRIGGER"
++	}
++	switch code & 0xff {
++	case sqlite3.SQLITE_ERROR:
++		return "SQLITE_ERROR"
++	case sqlite3.SQLITE_INTERNAL:
++		return "SQLITE_INTERNAL"
++	case sqlite3.SQLITE_PERM:
++		return "SQLITE_PERM"
++	case sqlite3.SQLITE_ABORT:
++		return "SQLITE_ABORT"
++	case sqlite3.SQLITE_BUSY:
++		return "SQLITE_BUSY"
++	case sqlite3.SQLITE_LOCKED:
++		return "SQLITE_LOCKED"
++	case sqlite3.SQLITE_NOMEM:
++		return "SQLITE_NOMEM"
++	case sqlite3.SQLITE_READONLY:
++		return "SQLITE_READONLY"
++	case sqlite3.SQLITE_INTERRUPT:
++		return "SQLITE_INTERRUPT"
++	case sqlite3.SQLITE_IOERR:
++		return "SQLITE_IOERR"
++	case sqlite3.SQLITE_CORRUPT:
++		return "SQLITE_CORRUPT"
++	case sqlite3.SQLITE_NOTFOUND:
++		return "SQLITE_NOTFOUND"
++	case sqlite3.SQLITE_FULL:
++		return "SQLITE_FULL"
++	case sqlite3.SQLITE_CANTOPEN:
++		return "SQLITE_CANTOPEN"
++	case sqlite3.SQLITE_PROTOCOL:
++		return "SQLITE_PROTOCOL"
++	case sqlite3.SQLITE_SCHEMA:
++		return "SQLITE_SCHEMA"
++	case sqlite3.SQLITE_TOOBIG:
++		return "SQLITE_TOOBIG"
++	case sqlite3.SQLITE_CONSTRAINT:
++		return "SQLITE_CONSTRAINT"
++	case sqlite3.SQLITE_MISMATCH:
++		return "SQLITE_MISMATCH"
++	case sqlite3.SQLITE_MISUSE:
++		return "SQLITE_MISUSE"
++	case sqlite3.SQLITE_NOTADB:
++		return "SQLITE_NOTADB"
++	default:
++		return fmt.Sprintf("SQLITE_CODE_%d", code)
++	}
++}
+diff --git a/cmd/mibee-nvr/hub_sql_test.go b/cmd/mibee-nvr/hub_sql_test.go
+new file mode 100644
+index 0000000..6c29b35
+--- /dev/null
++++ b/cmd/mibee-nvr/hub_sql_test.go
+@@ -0,0 +1,322 @@
++package main
++
++import (
++	"bufio"
++	"encoding/json"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	sqlite3 "modernc.org/sqlite/lib"
++
++	"github.com/Mi-Bee-Studio/MiBeeNvr/internal/storage"
++)
++
++func startHubSQLTestHarness(t *testing.T, idle time.Duration) (func(any) hubSQLResp, func(), <-chan error) {
++	t.Helper()
++	inR, inW := io.Pipe()
++	outR, outW := io.Pipe()
++	done := make(chan error, 1)
++	go func() {
++		done <- runHubSQL(inR, outW, idle, idle > 0)
++		_ = outW.Close()
++		_ = inR.Close()
++	}()
++	var writeMu sync.Mutex
++	var waitMu sync.Mutex
++	waiters := make(map[int64]chan hubSQLResp)
++	go func() {
++		sc := bufio.NewScanner(outR)
++		sc.Buffer(make([]byte, 64*1024), hubSQLMaxTokenBytes)
++		for sc.Scan() {
++			var resp hubSQLResp
++			if err := json.Unmarshal(sc.Bytes(), &resp); err == nil {
++				waitMu.Lock()
++				ch := waiters[resp.ID]
++				delete(waiters, resp.ID)
++				waitMu.Unlock()
++				if ch != nil {
++					ch <- resp
++				}
++			}
++		}
++		waitMu.Lock()
++		for id, ch := range waiters {
++			close(ch)
++			delete(waiters, id)
++		}
++		waitMu.Unlock()
++	}()
++	call := func(req any) hubSQLResp {
++		b, err := json.Marshal(req)
++		if err != nil {
++			t.Fatalf("marshal req: %v", err)
++		}
++		var hdr struct {
++			ID int64 `json:"id"`
++		}
++		_ = json.Unmarshal(b, &hdr)
++		ch := make(chan hubSQLResp, 1)
++		waitMu.Lock()
++		waiters[hdr.ID] = ch
++		waitMu.Unlock()
++		writeMu.Lock()
++		_, err = inW.Write(append(b, '\n'))
++		writeMu.Unlock()
++		if err != nil {
++			t.Fatalf("write req: %v", err)
++		}
++		resp, ok := <-ch
++		if !ok {
++			t.Fatalf("bridge closed before response for id %d", hdr.ID)
++		}
++		return resp
++	}
++	stop := func() {
++		_ = inW.Close()
++		_ = outR.Close()
++		<-done
++	}
++	return call, stop, done
++}
++
++func initTestRecordingDB(t *testing.T, dbPath string) {
++	t.Helper()
++	db, err := storage.New(dbPath)
++	if err != nil {
++		t.Fatalf("storage.New: %v", err)
++	}
++	defer db.Close()
++	if err := db.Init(t.Context()); err != nil {
++		t.Fatalf("db.Init: %v", err)
++	}
++	_, err = db.DB().Exec(
++		`INSERT INTO recordings(id,camera_id,file_path,format,started_at,ended_at,duration,file_size,archived) VALUES(?,?,?,?,?,?,?,?,0)`,
++		"rec1", "cam1", "/nas/pool0/u01/data/clips/01-门口/2026-12-01/14时/clip.mp4",
++		"h264", "2026-12-01 06:04:01.123456789", "2026-12-01 06:04:31", 30.0, 1024,
++	)
++	if err != nil {
++		t.Fatalf("seed recording: %v", err)
++	}
++}
++
++func TestHubSQLBridgeReadWriteAndWAL(t *testing.T) {
++	dir := t.TempDir()
++	dbPath := filepath.Join(dir, "nvr.db")
++	initTestRecordingDB(t, dbPath)
++
++	call, stop, _ := startHubSQLTestHarness(t, 0)
++	defer stop()
++
++	ro := call(map[string]any{"id": 1, "op": "open", "path": dbPath, "writable": false})
++	if !ro.OK {
++		t.Fatalf("ro open failed: %+v", ro)
++	}
++	sel := call(map[string]any{
++		"id":   2,
++		"op":   "exec",
++		"conn": ro.Conn,
++		"sql":  "SELECT id, CAST(started_at AS TEXT) AS started_at FROM recordings WHERE id=?",
++		"args": []any{"rec1"},
++	})
++	if !sel.OK || len(sel.Rows) != 1 || sel.Rows[0][1] != "2026-12-01 06:04:01.123456789" {
++		t.Fatalf("unexpected select result: %+v", sel)
++	}
++	roWrite := call(map[string]any{
++		"id":   3,
++		"op":   "exec",
++		"conn": ro.Conn,
++		"sql":  "UPDATE recordings SET archived=1 WHERE id='rec1'",
++	})
++	if roWrite.OK || (roWrite.Code&0xff) != sqlite3.SQLITE_READONLY {
++		t.Fatalf("expected READONLY on ro conn, got %+v", roWrite)
++	}
++	if r := call(map[string]any{"id": 4, "op": "close", "conn": ro.Conn}); !r.OK {
++		t.Fatalf("ro close failed: %+v", r)
++	}
++
++	rw := call(map[string]any{"id": 5, "op": "open", "path": dbPath, "writable": true})
++	if !rw.OK {
++		t.Fatalf("rw open failed: %+v", rw)
++	}
++	if r := call(map[string]any{"id": 6, "op": "exec", "conn": rw.Conn, "sql": "BEGIN IMMEDIATE"}); !r.OK || !r.InTx {
++		t.Fatalf("begin immediate failed: %+v", r)
++	}
++	if _, err := os.Stat(filepath.Join(dir, "nvr.db-shm")); err != nil {
++		t.Fatalf("expected standard sidecar nvr.db-shm next to database during WAL write txn: %v", err)
++	}
++	if r := call(map[string]any{
++		"id":   7,
++		"op":   "exec",
++		"conn": rw.Conn,
++		"sql":  "CREATE TRIGGER IF NOT EXISTS hub_test_trig AFTER UPDATE ON recordings BEGIN SELECT 1; END",
++	}); !r.OK {
++		t.Fatalf("create trigger failed: %+v", r)
++	}
++	upd := call(map[string]any{
++		"id":   8,
++		"op":   "exec",
++		"conn": rw.Conn,
++		"sql":  "UPDATE recordings SET archived=1, format='hub_untracked' WHERE id=?",
++		"args": []any{"rec1"},
++	})
++	if !upd.OK || upd.RowCount != 1 {
++		t.Fatalf("update failed: %+v", upd)
++	}
++	if r := call(map[string]any{"id": 9, "op": "exec", "conn": rw.Conn, "sql": "COMMIT"}); !r.OK || r.InTx {
++		t.Fatalf("commit failed: %+v", r)
++	}
++	if r := call(map[string]any{"id": 10, "op": "close", "conn": rw.Conn}); !r.OK {
++		t.Fatalf("rw close failed: %+v", r)
++	}
++
++	if _, err := os.Stat(filepath.Join(dir, "nvr.db-shm")); err != nil && !os.IsNotExist(err) {
++		t.Fatalf("unexpected shm stat err: %v", err)
++	}
++}
++
++func TestHubSQLLocalClockAndDST(t *testing.T) {
++	dir := t.TempDir()
++	dbPath := filepath.Join(dir, "nvr.db")
++	initTestRecordingDB(t, dbPath)
++
++	call, stop, _ := startHubSQLTestHarness(t, 0)
++	defer stop()
++
++	// Etc/GMT-8 means UTC+8 -> 06:04 UTC == 14:04 local.
++	op1 := call(map[string]any{"id": 1, "op": "open", "path": dbPath, "writable": false, "tz": "Etc/GMT-8"})
++	if !op1.OK {
++		t.Fatalf("open Etc/GMT-8 failed: %+v", op1)
++	}
++	q1 := call(map[string]any{
++		"id":   2,
++		"op":   "exec",
++		"conn": op1.Conn,
++		"sql":  "SELECT local_clock(CAST(started_at AS TEXT)) FROM recordings WHERE id='rec1'",
++	})
++	if !q1.OK || len(q1.Rows) != 1 || q1.Rows[0][0] != "14:04" {
++		t.Fatalf("unexpected Etc/GMT-8 local_clock: %+v", q1)
++	}
++	_ = call(map[string]any{"id": 3, "op": "close", "conn": op1.Conn})
++
++	// America/New_York DST fall-back repeated hour: 2026-11-01 05:30 UTC (EDT -4 -> 01:30)
++	// and 2026-11-01 06:30 UTC (EST -5 -> 01:30).
++	op2 := call(map[string]any{"id": 4, "op": "open", "path": dbPath, "writable": false, "tz": "America/New_York"})
++	if !op2.OK {
++		t.Fatalf("open America/New_York failed: %+v", op2)
++	}
++	q2 := call(map[string]any{
++		"id":   5,
++		"op":   "exec",
++		"conn": op2.Conn,
++		"sql":  "SELECT local_clock(?), local_clock(?)",
++		"args": []any{"2026-11-01 05:30:00", "2026-11-01 06:30:00"},
++	})
++	if !q2.OK || len(q2.Rows) != 1 || q2.Rows[0][0] != "01:30" || q2.Rows[0][1] != "01:30" {
++		t.Fatalf("unexpected DST repeated-hour result: %+v", q2)
++	}
++	_ = call(map[string]any{"id": 6, "op": "close", "conn": op2.Conn})
++}
++
++func TestHubSQLConcurrentAndErrorCodes(t *testing.T) {
++	dir := t.TempDir()
++	dbPath := filepath.Join(dir, "nvr.db")
++	initTestRecordingDB(t, dbPath)
++
++	call, stop, _ := startHubSQLTestHarness(t, 0)
++	defer stop()
++
++	// Concurrent RW + RO over the same bridge process, plus SQLITE_BUSY -> COMMIT unblock (no HOL deadlock).
++	rw1 := call(map[string]any{"id": 1, "op": "open", "path": dbPath, "writable": true, "timeoutMs": 150})
++	rw2 := call(map[string]any{"id": 2, "op": "open", "path": dbPath, "writable": true, "timeoutMs": 150})
++	rw3 := call(map[string]any{"id": 3, "op": "open", "path": dbPath, "writable": true, "timeoutMs": 3000})
++	if !rw1.OK || !rw2.OK || !rw3.OK {
++		t.Fatalf("open rw1=%+v rw2=%+v rw3=%+v", rw1, rw2, rw3)
++	}
++	if r := call(map[string]any{"id": 4, "op": "exec", "conn": rw1.Conn, "sql": "BEGIN IMMEDIATE"}); !r.OK {
++		t.Fatalf("rw1 BEGIN failed: %+v", r)
++	}
++	busy := call(map[string]any{"id": 5, "op": "exec", "conn": rw2.Conn, "sql": "BEGIN IMMEDIATE"})
++	if busy.OK || (busy.Code&0xff) != sqlite3.SQLITE_BUSY || !strings.HasPrefix(busy.ErrorName, "SQLITE_BUSY") {
++		t.Fatalf("expected SQLITE_BUSY, got %+v", busy)
++	}
++	if r := call(map[string]any{"id": 6, "op": "exec", "conn": rw1.Conn, "sql": "ROLLBACK"}); !r.OK {
++		t.Fatalf("rw1 ROLLBACK failed: %+v", r)
++	}
++	// Verify per-connection concurrency inside one bridge process (no HOL blocking):
++	// hold rw1 write lock, enqueue rw3 BEGIN IMMEDIATE concurrently, then release rw1.
++	if r := call(map[string]any{"id": 100, "op": "exec", "conn": rw1.Conn, "sql": "BEGIN IMMEDIATE"}); !r.OK {
++		t.Fatalf("rw1 second BEGIN failed: %+v", r)
++	}
++	rw3Ch := make(chan hubSQLResp, 1)
++	go func() {
++		rw3Ch <- call(map[string]any{"id": 101, "op": "exec", "conn": rw3.Conn, "sql": "BEGIN IMMEDIATE"})
++	}()
++	time.Sleep(50 * time.Millisecond)
++	if r := call(map[string]any{"id": 102, "op": "exec", "conn": rw1.Conn, "sql": "ROLLBACK"}); !r.OK {
++		t.Fatalf("rw1 second ROLLBACK failed: %+v", r)
++	}
++	rw3Resp := <-rw3Ch
++	if !rw3Resp.OK || !rw3Resp.InTx {
++		t.Fatalf("expected rw3 BEGIN IMMEDIATE to succeed once rw1 rolled back, got %+v", rw3Resp)
++	}
++	if r := call(map[string]any{"id": 103, "op": "exec", "conn": rw3.Conn, "sql": "ROLLBACK"}); !r.OK {
++		t.Fatalf("rw3 ROLLBACK failed: %+v", r)
++	}
++	// Missing DB with mode=ro must fail with SQLITE_CANTOPEN instead of creating file.
++	missingPath := filepath.Join(dir, "does-not-exist.db")
++	missing := call(map[string]any{"id": 7, "op": "open", "path": missingPath, "writable": false})
++	if missing.OK || (missing.Code&0xff) != sqlite3.SQLITE_CANTOPEN {
++		t.Fatalf("expected SQLITE_CANTOPEN for missing DB, got %+v", missing)
++	}
++	_ = call(map[string]any{"id": 8, "op": "close", "conn": rw1.Conn})
++	_ = call(map[string]any{"id": 9, "op": "close", "conn": rw2.Conn})
++	_ = call(map[string]any{"id": 10, "op": "close", "conn": rw3.Conn})
++}
++
++func TestHubSQLIdleExit(t *testing.T) {
++	dir := t.TempDir()
++	dbPath := filepath.Join(dir, "nvr.db")
++	initTestRecordingDB(t, dbPath)
++
++	inR, inW := io.Pipe()
++	outR, outW := io.Pipe()
++	done := make(chan error, 1)
++	go func() {
++		done <- runHubSQL(inR, outW, 300*time.Millisecond, true)
++		_ = outW.Close()
++	}()
++	defer inW.Close()
++	defer outR.Close()
++
++	sc := bufio.NewScanner(outR)
++	openReq, _ := json.Marshal(map[string]any{"id": 1, "op": "open", "path": dbPath, "writable": false})
++	_, _ = inW.Write(append(openReq, '\n'))
++	if !sc.Scan() {
++		t.Fatalf("expected open response: %v", sc.Err())
++	}
++	var op hubSQLResp
++	_ = json.Unmarshal(sc.Bytes(), &op)
++
++	// While connection stays open past idle timeout, bridge must stay alive.
++	time.Sleep(400 * time.Millisecond)
++	closeReq, _ := json.Marshal(map[string]any{"id": 2, "op": "close", "conn": op.Conn})
++	_, _ = inW.Write(append(closeReq, '\n'))
++	if !sc.Scan() {
++		t.Fatalf("expected close response after hold: %v", sc.Err())
++	}
++
++	// Once last connection closes, bridge must auto-exit cleanly after idle window.
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("unexpected error on idle exit: %v", err)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("hub-sql did not exit after idle timeout")
++	}
++}
 diff --git a/internal/api/handlers_camera.go b/internal/api/handlers_camera.go
 index 62c1a5f..c5f0b47 100644
 --- a/internal/api/handlers_camera.go

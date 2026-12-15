@@ -54,6 +54,13 @@ NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因
 - **跨重启关键日志（`/data/plugin/plugin-hub/logs/`）**：仅 `WARNING` 及以上告警/异常，以及标记了 `persist=True` 的关键生命周期事件（如服务启停、安装升级、开机恢复、设备配对与容器操作），写入白名单限定的 `/data/plugin/plugin-hub/logs/<service>.log`（目录权限 `0700`，文件权限 `0600`，单服务按 `256 KiB × 2` 上限双文件轮转，并带 60 秒高频重复告警折叠保护）。
 - **清理归属**：插件执行常规或仅清配置的卸载时保留 `<plugin>.log*`；仅在 `--clean-all`（及对应已卸载残留清理）时清除该插件持久化日志。执行 `withdraw` 卸载 Hub 时，若宿主机仍有受管插件，仅清理 Hub 自身日志（`hub`、`hub-update`、`hub-deploy`）；若已无受管插件，则一并清除白名单持久化日志并移除空目录。
 
+### 4.5 跨进程 SQLite WAL 驱动与权限一致约束
+
+在小米 NAS 上，固件内置 `/usr/lib/libsqlite3.so.0` 会将 WAL 共享内存索引重定向到全局粘滞位目录 `/dev/shm/sqlite-shm-%x-%x`，并且内核默认启用 `fs.protected_regular = 1`；而插件随带的 Go 等静态编译引擎内嵌的是未修改上游 SQLite（使用同目录 `<db>-shm`）。因此凡涉及多进程访问同一份 SQLite WAL 数据库的服务或插件，必须遵守两条边界：
+
+1. **禁止混合驱动与混合 UID 访问同一 WAL 库**：不得一端使用系统 `libsqlite3`（或 `root` 身份）而另一端使用内置 SQLite 的独立二进制（或机主非 `root` 身份），否则既会因 `fs.protected_regular` 触发 `SQLITE_READONLY`，更会因 `-shm` 路径分叉失去 `WAL_WRITE_LOCK` / `WAL_CKPT_LOCK` 互斥导致脑裂。
+2. **统一通过同源引擎桥接并严格失败关闭**：当后端程序因控制面需要与受管引擎共享数据库时，应经由该受管引擎提供的本地桥接通道以同一机主身份和同源 SQLite 驱动访问库文件（如 NVR 服务的 `mibee-nvr hub-sql`），在可执行引擎存在时禁止静默回退到系统 `libsqlite3`。
+
 ## 5. 插件独立性与数据目录红线
 
 - **业务零互调**：第一方插件可按需独立安装与卸载，前端提供返回插件市场的入口，后端彼此无运行期调用依赖。

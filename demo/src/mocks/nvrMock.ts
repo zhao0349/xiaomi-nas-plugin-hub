@@ -199,6 +199,10 @@ export class NvrMock implements DemoEndpointHandler {
         },
         officialIpcNotice: '仅管理机主添加的 RTSP 摄像机，米家摄像机由原厂应用管理。',
       },
+      legacyShm: {
+        count: 0,
+        files: [],
+      },
     };
 
     this.segmentsByKey.clear();
@@ -239,6 +243,11 @@ export class NvrMock implements DemoEndpointHandler {
       return okJson({
         timeZones: ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Tokyo', 'Europe/London', 'America/New_York', 'UTC'],
       });
+    }
+    if (p === '/api/storage/legacy-shm/clear' && req.method === 'POST') {
+      const nextLegacyShm = { count: 0, files: [] };
+      this.state = { ...this.state, legacyShm: nextLegacyShm };
+      return okJson({ cleared: 0, legacyShm: nextLegacyShm });
     }
     if (p === '/api/storage/dirs') {
       if (req.method === 'GET') {

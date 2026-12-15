@@ -324,6 +324,7 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             routes = {
                 "/api/storage/config": ({"recordingDir", "retentionDays", "diskThresholdPercent", "segmentSeconds",
                                         "deviceTimeZone"}, engine.configure_storage),
+                "/api/storage/legacy-shm/clear": (set(), lambda _p: engine.clear_legacy_shm()),
                 "/api/engine/action": ({"action"}, lambda p: engine.action(p.get("action"))),
                 "/api/cameras/probe": (SOURCE_FIELDS | {"cameraId"}, engine.probe_camera),
                 "/api/cameras/save": (SAVE_FIELDS, engine.save_camera),

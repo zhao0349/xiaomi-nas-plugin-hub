@@ -77,6 +77,8 @@ SDK 默认打包生成 `entry.type = unix-http` 的 `bundle-v1` 格式插件包�
 
 状态与业务数据的存放请严格遵循目录分离约定：使用环境变量 `XMHUB_STATE_DIR`（默认指向 `/data/backup/plugins/<id>/state`）存放可重建的配置与状态，使用 `XMHUB_DATA_DIR`（默认指向 `/data/backup/plugins/<id>/data`）存放需要留给机主的数据；正常升级、同 `dataVersion` 降级、默认卸载和重装都会完好保留这两个目录。其中 `--clean-config` 仅清理 `XMHUB_STATE_DIR`，`--clean-all` 会一并清理 `XMHUB_DATA_DIR`（当 `data/` 非空时须清至 `--clean-all` 才会重置数据版本水位）。至于大型媒体文件等业务产出，则应引导保存在机主明确选定的数据池目录中，并在卸载时遵守不误删用户数据的原则。
 
+若插件同时包含 Python 后端与随包分发的独立二进制（如 Go、Rust 或静态构建程序）并打算共用 SQLite WAL 数据库，须格外注意小米 NAS 的固件特性：宿主机 `/usr/lib/libsqlite3.so.0` 会将 WAL `-shm` 改写到粘滞位目录 `/dev/shm/sqlite-shm-%x-%x`，并在 `fs.protected_regular = 1` 下拦截 `root` 访问非 `root` 属主的既有 `-shm` 文件；与此同时，独立二进制内嵌的上游 SQLite 仍使用同目录 `<db>-shm`。混合使用两者会同时引发只读报错与 `-shm` 锁分裂风险。建议保持由单一进程独享或由内嵌相同 SQLite 的组件统一代理全部数据库读写，避免跨驱动、跨 UID 混用 WAL 库。
+
 在本地开发阶段，`dev` 命令会同时拉起前端页面与后端服务，仅监听开发机回环地址，并使用项目内的 `.xmhub-dev/` 保存测试样本；按 `Ctrl+C` 结束调试即可执行打包。机主在开启开发者模式后，既可以在「自定义安装 → 手动安装」上传 `.mihub` 试装，也可以直接上传包结构相同的 `.zip` 开发压缩包（源码目录本身仍应先通过 `pack` 打好包再上传）。版本迭代时记得递增插件的补丁版本号再打包，正式发布前务必用同一签名身份完整演练一遍覆盖安装、沿用已有数据、卸载以及重装流程。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
 
 ## 签名并运行独立软件源
