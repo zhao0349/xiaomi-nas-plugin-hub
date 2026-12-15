@@ -548,8 +548,15 @@ class NvrMedia:
         except (OSError, http.client.HTTPException, UnicodeError):
             raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503) from None
 
-    def _relay(self, handler, path):
-        return nvr_transport.relay(handler, self._connection(), path, self.engine.api_headers(), upstream_method="GET")
+    def _relay(self, handler, path, *, body_filter=None):
+        return nvr_transport.relay(
+            handler,
+            self._connection(),
+            path,
+            self.engine.api_headers(),
+            upstream_method="GET",
+            body_filter=body_filter,
+        )
 
     def _live(self, handler, cam, endpoint, q):
         camera = self._camera(cam)
@@ -570,7 +577,11 @@ class NvrMedia:
                 if audio_only == "1" and not camera["audioEnabled"]:
                     raise SecurityBoundaryError("STREAM_UNAVAILABLE", "该摄像头未启用声音", 409)
                 return self._relay(handler, base + f"/ws?quality={quality}&audio_only={audio_only}")
-            return self._relay(handler, base + f".flv?quality={quality}")
+            return self._relay(
+                handler,
+                base + f".flv?quality={quality}",
+                body_filter=nvr_transport.FlvStreamNormalizer(clear_audio_flag=True),
+            )
         match = re.fullmatch(f"hls/({HLS_ASSET})", endpoint)
         if not match:
             raise _denied()
