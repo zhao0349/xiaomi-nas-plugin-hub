@@ -23,7 +23,52 @@ export function exclusiveEndMs(iso: string): number {
 }
 
 export function playbackLeadSeconds(rate: number, preparationSeconds = 0): number {
-  return Math.max(12, preparationSeconds * 1.5) * rate;
+  return Math.max(20, Math.min(90, preparationSeconds * 2)) * rate;
+}
+
+export function computePlaybackWindowSeconds(
+  segment: Pick<NvrTimelineSegment, 'endTime' | 'durationSec' | 'fileSize'>,
+  startMs: number,
+  rate: number,
+  ahead: boolean,
+): number {
+  const segEndMs = Date.parse(segment.endTime);
+  const remainingInSegSec = Number.isFinite(segEndMs) ? Math.max(0, (segEndMs - startMs) / 1000) : 0;
+  const segDur = Number.isFinite(segment.durationSec) && segment.durationSec > 0 ? segment.durationSec : 0;
+
+  let desired: number;
+  if (!ahead) {
+    if (remainingInSegSec >= 15 && remainingInSegSec <= 45) {
+      desired = Math.ceil(remainingInSegSec);
+    } else if (remainingInSegSec > 0 && remainingInSegSec < 15) {
+      desired = Math.ceil(remainingInSegSec) + (segDur >= 15 && segDur <= 45 ? Math.round(segDur) : 30);
+    } else {
+      desired = 30;
+    }
+  } else {
+    const speed = Math.max(1, Number.isFinite(rate) ? rate : 1);
+    desired = Math.min(240, Math.max(120, Math.round(150 * speed)));
+  }
+
+  const bytesPerSec = segment.fileSize > 0 && segDur > 0 ? segment.fileSize / segDur : 0;
+  // The backend reserves roughly twice the selected original bytes and may
+  // expand to keyframes. Leave room below its 128 MiB preparation ceiling.
+  const budgeted = bytesPerSec > 0
+    ? Math.min(desired, Math.max(1, Math.floor((48 * 1024 * 1024) / bytesPerSec)))
+    : desired;
+
+  let aligned = budgeted;
+  if (ahead && segDur >= 15 && segDur <= 90 && budgeted >= segDur) {
+    const head = remainingInSegSec > 0 && remainingInSegSec < segDur ? Math.ceil(remainingInSegSec) : 0;
+    if (head > 0 && budgeted > head) {
+      const wholeCount = Math.floor((budgeted - head) / segDur);
+      aligned = wholeCount > 0 ? head + wholeCount * segDur : Math.min(budgeted, head);
+    } else {
+      const wholeCount = Math.floor(budgeted / segDur);
+      if (wholeCount > 0) aligned = wholeCount * segDur;
+    }
+  }
+  return Math.max(1, Math.min(600, Math.round(aligned)));
 }
 
 export async function recentPlaybackBounds(firstStart: string | null, lastEnd: string | null, cutoffMs: number,
@@ -64,13 +109,7 @@ export async function loadPlaybackClip(ctx: WorkbenchRuntimeContext, cameraId: s
   if (!segment) return null;
   const startMs = Math.max(ms, Date.parse(segment.startTime));
   if (ceilingMs !== undefined && startMs >= ceilingMs) return null;
-  // Preparing the whole first range delays the very first frame. Begin with
-  // a short slice and do the longer, speed-scaled work alongside playback.
-  const desired = ahead ? Math.min(90, Math.max(24, 36 * rate)) : 12;
-  const bytesPerSec = segment.fileSize / segment.durationSec;
-  // The backend reserves roughly twice the selected original bytes and may
-  // expand to keyframes. Leave room below its 128 MiB preparation ceiling.
-  const seconds = bytesPerSec > 0 ? Math.min(desired, Math.max(1, Math.floor(48 * 1024 * 1024 / bytesPerSec))) : desired;
+  const seconds = computePlaybackWindowSeconds(segment, startMs, rate, ahead);
   const job = await prepareNvrRange(ctx, 'playback', { cameraId, continuous: true,
     from: new Date(startMs).toISOString(), to: new Date(startMs + seconds * 1000).toISOString() }, signal);
   const entries = job.entries ?? [];

@@ -1,6 +1,13 @@
 import type { NvrPreparation } from './nvrState';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from './workbenchClient';
 
+const PREPARATION_POLL_DELAYS_MS = [200, 350, 500, 1000] as const;
+
+export function preparationPollDelayMs(attempt: number): number {
+  const index = Math.max(0, Math.floor(Number.isFinite(attempt) ? attempt : 0));
+  return PREPARATION_POLL_DELAYS_MS[Math.min(index, PREPARATION_POLL_DELAYS_MS.length - 1)];
+}
+
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new DOMException('Cancelled', 'AbortError')); return; }
@@ -28,6 +35,7 @@ export async function prepareNvrRange(
       { timeoutMs: 15000 });
     jobId = result.data?.jobId ?? null;
     const deadline = Date.now() + 600_000;
+    let pollAttempt = 0;
     while (!signal.aborted) {
       if (!result.ok || !result.data) throw new Error(result.error || '准备录像失败');
       const job = result.data;
@@ -36,7 +44,7 @@ export async function prepareNvrRange(
       if (job.state === 'ready') { ready = true; return job; }
       if (job.state === 'failed' || job.state === 'cancelled') throw new Error(job.error?.message || '录像准备已停止');
       if (!jobId || Date.now() >= deadline) throw new Error('准备录像超时，请缩小范围后重试');
-      await pause(1000, signal);
+      await pause(preparationPollDelayMs(pollAttempt++), signal);
       result = await workbenchApiGet<NvrPreparation>(ctx, `/api/recordings/preparations/${encodeURIComponent(jobId)}`,
         { signal, timeoutMs: 15000 });
     }

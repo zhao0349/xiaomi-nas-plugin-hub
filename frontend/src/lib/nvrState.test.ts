@@ -35,9 +35,9 @@ import {
   type NvrFlutterInAppWebViewLike,
   type NvrWindowBridgeEnv,
 } from './nvrDownloadBridge';
-import { NvrMediaSessionManager, attachNvrVideoPlayer, buildFlvMediaDataSource } from './nvrPlayer';
-import { prepareNvrRange } from './nvrPreparation';
-import { exclusiveEndMs, loadPlaybackClip, playbackLeadSeconds, recentPlaybackBounds, seekInPlaybackClip } from './nvrContinuousPlayback';
+import { NvrMediaSessionManager, attachNvrVideoPlayer, buildFlvMediaDataSource, nvrVodBufferPolicy, type NvrVideoPlayerStatus } from './nvrPlayer';
+import { prepareNvrRange, preparationPollDelayMs } from './nvrPreparation';
+import { computePlaybackWindowSeconds, exclusiveEndMs, loadPlaybackClip, playbackLeadSeconds, recentPlaybackBounds, seekInPlaybackClip } from './nvrContinuousPlayback';
 
 function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
   return {
@@ -631,7 +631,7 @@ test('continuous HLS skips gaps across midnight and resumes after the sealed fra
     const body = JSON.parse(String(init?.body));
     assert.equal(body.from, startTime);
     assert.equal(body.continuous, true);
-    assert.equal(Date.parse(body.to) - Date.parse(body.from), 12000);
+    assert.equal(Date.parse(body.to) - Date.parse(body.from), 30000);
     return new Response(JSON.stringify({ok: true, jobId: 'ready-range', state: 'ready',
       mediaUrl: 'media/prepared/ready-range/index.m3u8', resumeFrom,
       entries: [
@@ -1102,4 +1102,160 @@ test('buildFlvMediaDataSource declares video-only live stream so FLVDemuxer does
     url,
     withCredentials: true,
   });
+});
+
+test('computePlaybackWindowSeconds, preparationPollDelayMs and nvrVodBufferPolicy align windows and buffers', () => {
+  assert.deepEqual([0, 1, 2, 3, 10].map(preparationPollDelayMs), [200, 350, 500, 1000, 1000]);
+  assert.deepEqual(nvrVodBufferPolicy(0.5), { backBufferLength: 10, maxBufferLength: 30, maxMaxBufferLength: 60 });
+  assert.deepEqual(nvrVodBufferPolicy(1), { backBufferLength: 10, maxBufferLength: 30, maxMaxBufferLength: 60 });
+  assert.deepEqual(nvrVodBufferPolicy(2), { backBufferLength: 10, maxBufferLength: 60, maxMaxBufferLength: 90 });
+  assert.deepEqual(nvrVodBufferPolicy(4), { backBufferLength: 10, maxBufferLength: 60, maxMaxBufferLength: 90 });
+
+  const start = Date.parse('2026-12-01T10:00:00Z');
+  const seg30 = { endTime: '2026-12-01T10:00:30Z', durationSec: 30, fileSize: 3 * 1024 * 1024 };
+  assert.equal(computePlaybackWindowSeconds(seg30, start, 1, false), 30);
+  assert.equal(computePlaybackWindowSeconds(seg30, start + 25_000, 1, false), 35);
+  assert.equal(computePlaybackWindowSeconds({ endTime: '2026-12-01T10:03:00Z', durationSec: 180, fileSize: 18 * 1024 * 1024 }, start, 1, false), 30);
+  assert.equal(computePlaybackWindowSeconds(seg30, start, 1, true), 150);
+  assert.equal(computePlaybackWindowSeconds(seg30, start, 2, true), 240);
+  assert.equal(computePlaybackWindowSeconds(seg30, start + 20_000, 1, true), 130);
+  const highBitrate = { endTime: '2026-12-01T10:00:30Z', durationSec: 30, fileSize: 120 * 1024 * 1024 };
+  assert.equal(computePlaybackWindowSeconds(highBitrate, start, 1, true), 12);
+});
+
+test('VOD player surfaces NotAllowedError, retries AbortError, syncs unexpected pause, and recovers buffer stalls', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const network = new EventTarget();
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: network });
+  t.after(() => {
+    t.mock.timers.reset();
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  class FakeVodVideo extends EventTarget {
+    currentTime = 0;
+    duration = 30;
+    playbackRate = 1;
+    muted = false;
+    playsInline = false;
+    paused = true;
+    ended = false;
+    readyState = 2;
+    src = '';
+    error: MediaError | null = null;
+    bufferedRanges: Array<[number, number]> = [];
+    buffered = {
+      get length() { return this.owner.bufferedRanges.length; },
+      start: (i: number) => this.bufferedRanges[i][0],
+      end: (i: number) => this.bufferedRanges[i][1],
+      owner: null as unknown as FakeVodVideo,
+    };
+    playImpl: () => Promise<void> = async () => { this.paused = false; };
+    constructor() {
+      super();
+      this.buffered.owner = this;
+    }
+    load() {}
+    pause() { this.paused = true; }
+    play() { return this.playImpl(); }
+    removeAttribute() { this.src = ''; }
+  }
+
+  // 1. NotAllowedError notifies onPlayBlocked instead of staying in fake playing state
+  const blockedVideo = new FakeVodVideo();
+  blockedVideo.playImpl = async () => {
+    throw Object.assign(new Error('gesture required'), { name: 'NotAllowedError' });
+  };
+  let blockedCalls = 0;
+  const blockedHandle = attachNvrVideoPlayer({
+    video: blockedVideo as unknown as HTMLVideoElement,
+    kind: 'mp4',
+    sourceUrl: '/clip.mp4',
+    isLive: false,
+    autoPlay: true,
+    shouldResume: () => true,
+    muted: false,
+    onPlayBlocked: () => { blockedCalls += 1; },
+  });
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(blockedCalls, 1);
+  blockedHandle.destroy();
+
+  // 2. AbortError retries automatically and unexpected pauses sync back after brief auto-resume guard
+  const retryVideo = new FakeVodVideo();
+  let playAttempts = 0;
+  retryVideo.playImpl = async () => {
+    playAttempts += 1;
+    if (playAttempts === 1) throw Object.assign(new Error('interrupted'), { name: 'AbortError' });
+    retryVideo.paused = false;
+  };
+  let unexpectedPauses = 0;
+  const retryHandle = attachNvrVideoPlayer({
+    video: retryVideo as unknown as HTMLVideoElement,
+    kind: 'mp4',
+    sourceUrl: '/clip.mp4',
+    isLive: false,
+    autoPlay: true,
+    shouldResume: () => true,
+    muted: false,
+    onUnexpectedPause: () => { unexpectedPauses += 1; },
+  });
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(playAttempts, 1);
+  t.mock.timers.tick(150);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(playAttempts, 2);
+  assert.equal(retryVideo.paused, false);
+  retryVideo.dispatchEvent(new Event('playing'));
+
+  // External pause #1 auto-resumes after 180ms; external pause #2 within 2s reports unexpected pause
+  retryVideo.pause();
+  retryVideo.dispatchEvent(new Event('pause'));
+  t.mock.timers.tick(180);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(playAttempts, 3);
+  assert.equal(unexpectedPauses, 0);
+
+  retryVideo.pause();
+  retryVideo.dispatchEvent(new Event('pause'));
+  t.mock.timers.tick(180);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(unexpectedPauses, 1);
+  retryHandle.destroy();
+
+  // 3. VOD watchdog jumps small buffered holes, recovers status to playing, and ends stuck tails
+  const wdVideo = new FakeVodVideo();
+  wdVideo.paused = false;
+  wdVideo.currentTime = 10;
+  wdVideo.bufferedRanges = [[10.5, 15]];
+  const statuses: NvrVideoPlayerStatus[] = [];
+  let endedCalls = 0;
+  const wdHandle = attachNvrVideoPlayer({
+    video: wdVideo as unknown as HTMLVideoElement,
+    kind: 'mp4',
+    sourceUrl: '/clip.mp4',
+    isLive: false,
+    autoPlay: true,
+    shouldResume: () => true,
+    muted: false,
+    onStatusChange: (s) => statuses.push(s),
+    onEnded: () => { endedCalls += 1; },
+  });
+  await new Promise<void>((r) => setImmediate(r));
+  wdVideo.dispatchEvent(new Event('playing'));
+  t.mock.timers.tick(2000);
+  assert.equal(statuses.at(-1), 'buffering');
+  t.mock.timers.tick(1000);
+  await new Promise<void>((r) => setImmediate(r));
+  assert.ok(Math.abs(wdVideo.currentTime - 10.55) < 0.001);
+  wdVideo.currentTime = 11.2;
+  t.mock.timers.tick(1000);
+  assert.equal(statuses.at(-1), 'playing');
+
+  wdVideo.currentTime = 29.6;
+  t.mock.timers.tick(4000);
+  assert.equal(endedCalls, 1);
+  wdHandle.destroy();
 });
