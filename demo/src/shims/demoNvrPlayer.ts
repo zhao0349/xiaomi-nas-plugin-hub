@@ -17,9 +17,9 @@ const ACTIVE_CANVAS_BY_VIDEO = new WeakMap<HTMLVideoElement, HTMLCanvasElement>(
 export function nvrVodBufferPolicy(rate: number) {
   const speed = Math.max(0.5, Math.min(4, rate));
   return {
-    backBufferLength: 8,
-    maxBufferLength: Math.ceil(12 * speed),
-    maxMaxBufferLength: Math.ceil(20 * speed),
+    backBufferLength: 10,
+    maxBufferLength: Math.min(60, Math.ceil(30 * Math.max(1, speed))),
+    maxMaxBufferLength: Math.min(90, Math.ceil(60 * Math.max(1, speed))),
   };
 }
 
@@ -146,6 +146,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     sourceUrl,
     isLive,
     autoPlay = true,
+    shouldResume,
     muted,
     playbackRate = 1,
     initialSeekSec = 0,
@@ -232,7 +233,7 @@ export function attachNvrVideoPlayer(options: AttachNvrVideoPlayerOptions): NvrV
     const status: NvrVideoPlayerStatus = 'playing';
     onStatusChange?.(status);
     onLagUpdate?.(isLive ? 0.3 : null);
-    if (autoPlay) {
+    if (shouldResume?.() ?? autoPlay) {
       void video.play().catch(() => {
         // Ignore headless autoplay policies
       });

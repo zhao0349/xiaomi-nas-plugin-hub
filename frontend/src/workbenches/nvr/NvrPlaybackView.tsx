@@ -163,10 +163,9 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
     if (snapshotBusy) return;
     setSnapshotBusy(true);
     try {
-      const active = queue.clips[0];
-      const video = active && queue.players.current.get(active.jobId)?.video;
+      const video = queue.videoRef.current;
       const result = await captureVideoFramePngBlob(
-        video && video.readyState >= 2 ? video : null,
+        queue.activeClip && video && video.readyState >= 2 ? video : null,
         `nvr-vod-${selectedDate}`,
       );
       if (!result.ok || !result.blob) {
@@ -197,10 +196,22 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
           role="button" aria-label={queue.playing ? '暂停回看' : '播放录像'}
           aria-pressed={queue.playing} tabIndex={canPlay ? 0 : -1} data-testid="nvr-playback-stage"
           onClick={toggle} onKeyDown={e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } }}>
-          {queue.clips.map((clip, i) => <NvrPlaybackVideo key={clip.jobId} clip={clip} active={i === 0} playing={queue.playing}
-            rate={queue.rate} muted={queue.muted} players={queue.players} ensureSession={ensureMediaSession}
-            onProgress={queue.progress} onEnded={queue.finished} onError={queue.failed} onBlocked={queue.blocked} />)}
-          {!fs.fullscreen && (!queue.clips.length || !queue.playing || queue.loading) && (() => {
+          <NvrPlaybackVideo
+            clip={queue.activeClip}
+            playing={queue.playing}
+            rate={queue.rate}
+            muted={queue.muted}
+            videoRef={queue.videoRef}
+            playerRef={queue.playerRef}
+            ensureSession={ensureMediaSession}
+            onStatusChange={queue.handlePlayerStatus}
+            onProgress={queue.progress}
+            onEnded={queue.finished}
+            onError={queue.failed}
+            onBlocked={queue.blocked}
+            onUnexpectedPause={queue.unexpectedPause}
+          />
+          {!fs.fullscreen && (!queue.activeClip || !queue.playing || queue.loading) && (() => {
             const hasStatusText = queue.loading || !bounds || !canPlay;
             return (
               <div
@@ -211,6 +222,20 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
               </div>
             );
           })()}
+          {queue.playing && !queue.loading && queue.activeClip && (
+            queue.playerStatus === 'connecting' ||
+            queue.playerStatus === 'buffering' ||
+            queue.playerStatus === 'reconnecting'
+          ) && (
+            <div className="hg-nvr-playback-buffer-pill" role="status" aria-live="polite" data-testid="nvr-playback-buffer-pill">
+              {queue.statusDetail || (queue.playerStatus === 'reconnecting' ? '网络波动，正在恢复播放…' : '正在缓冲录像…')}
+            </div>
+          )}
+          {fs.fullscreen && queue.loading && (
+            <div className="hg-nvr-playback-buffer-pill" role="status" aria-live="polite" data-testid="nvr-playback-buffer-pill">
+              {queue.playing ? '正在加载录像…' : '正在准备回看…'}
+            </div>
+          )}
         </NvrFullscreenStage>
         {bounds && !canPlay && <button type="button" className="hg-btn hg-btn-sm" onClick={onOpenRecordings}>
           到录像管理查看原片</button>}
@@ -227,7 +252,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
             <button type="button" className="hg-btn hg-btn-sm" aria-pressed={queue.muted} data-testid="nvr-playback-mute"
               onClick={() => queue.setMuted(!queue.muted)}><HyperGlassIcon name={queue.muted ? 'volume-off' : 'volume-on'} size={16} />
               {queue.muted ? '开启声音' : '静音'}</button>
-            <button type="button" className="hg-btn hg-btn-sm" disabled={!queue.clips.length || snapshotBusy}
+            <button type="button" className="hg-btn hg-btn-sm" disabled={!queue.activeClip || snapshotBusy}
               data-testid="nvr-playback-snapshot" onClick={() => void snapshot()}>
               <HyperGlassIcon name="snapshot" size={16} />{snapshotBusy ? '抓拍中…' : '抓拍'}
             </button>

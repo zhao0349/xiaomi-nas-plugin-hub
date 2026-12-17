@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { loadPlaybackClip, playbackLeadSeconds, releasePlaybackClip, seekInPlaybackClip, type NvrPlaybackClip } from '../../lib/nvrContinuousPlayback';
 import { playbackSecondsToWallTime } from '../../lib/nvrState';
-import type { NvrVideoPlayerHandle } from '../../lib/nvrPlayer';
+import type { NvrVideoPlayerHandle, NvrVideoPlayerStatus } from '../../lib/nvrPlayer';
 import type { WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 
 type Pending = { request: AbortController; after: NvrPlaybackClip | null };
 
-/** Only the active clip and one upcoming clip may own subscriptions or a player. */
+/** Keep one mounted playback video element while prefetching only the next server job. */
 export function useNvrPlaybackQueue(ctx: WorkbenchRuntimeContext | null, cameraId: string, mediaBase: string | undefined,
   ensureSession: (force?: boolean) => Promise<boolean>, initialMs: number) {
-  const [clips, setClips] = useState<NvrPlaybackClip[]>([]);
-  const clipsRef = useRef<NvrPlaybackClip[]>([]);
-  const players = useRef(new Map<string, { video: HTMLVideoElement; player: NvrVideoPlayerHandle }>());
+  const [activeClip, setActiveClip] = useState<NvrPlaybackClip | null>(null);
+  const activeClipRef = useRef<NvrPlaybackClip | null>(null);
+  const prefetchedRef = useRef<NvrPlaybackClip | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playerRef = useRef<NvrVideoPlayerHandle | null>(null);
   const pending = useRef<Pending | null>(null);
   const ended = useRef(false);
   const noNext = useRef(false);
@@ -21,9 +23,12 @@ export function useNvrPlaybackQueue(ctx: WorkbenchRuntimeContext | null, cameraI
   const [playing, setPlaying] = useState(false);
   const intent = useRef(false);
   const [rate, setRateState] = useState(1);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMutedState] = useState(false);
+  const mutedRef = useRef(false);
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const [playerStatus, setPlayerStatus] = useState<NvrVideoPlayerStatus>('idle');
+  const [statusDetail, setStatusDetail] = useState('');
 
   function updateTime(ms: number) {
     cursor.current = ms;
@@ -33,12 +38,26 @@ export function useNvrPlaybackQueue(ctx: WorkbenchRuntimeContext | null, cameraI
     intent.current = next;
     setPlaying(next);
   }
-  function publish(next: NvrPlaybackClip[]) {
-    if (ctx) for (const clip of clipsRef.current) {
-      if (!next.some(item => item.jobId === clip.jobId)) releasePlaybackClip(ctx, clip.jobId);
+  function setMuted(next: boolean) {
+    mutedRef.current = next;
+    setMutedState(next);
+  }
+  function handlePlayerStatus(status: NvrVideoPlayerStatus, detail = '') {
+    setPlayerStatus(status);
+    setStatusDetail(detail);
+  }
+  function setQueueClips(nextActive: NvrPlaybackClip | null, nextPrefetched: NvrPlaybackClip | null) {
+    const keptIds = new Set<string>();
+    if (nextActive) keptIds.add(nextActive.jobId);
+    if (nextPrefetched) keptIds.add(nextPrefetched.jobId);
+    if (ctx) {
+      for (const old of [activeClipRef.current, prefetchedRef.current]) {
+        if (old && !keptIds.has(old.jobId)) releasePlaybackClip(ctx, old.jobId);
+      }
     }
-    clipsRef.current = next;
-    setClips(next);
+    activeClipRef.current = nextActive;
+    prefetchedRef.current = nextPrefetched;
+    setActiveClip(nextActive);
   }
   function cancelPending() {
     pending.current?.request.abort();
@@ -54,10 +73,11 @@ export function useNvrPlaybackQueue(ctx: WorkbenchRuntimeContext | null, cameraI
     ended.current = false;
     noNext.current = false;
     nextError.current = '';
-    publish([next]);
+    setQueueClips(next, null);
     updateTime(next.startMs);
     setLoading(false);
     setNotice('');
+    handlePlayerStatus(intent.current ? 'connecting' : 'idle', intent.current ? '正在切换下一段录像…' : '');
   }
   async function load(ms: number, after: NvrPlaybackClip | null, ceilingMs?: number, speed = rate) {
     if (!ctx) return;
@@ -75,18 +95,20 @@ export function useNvrPlaybackQueue(ctx: WorkbenchRuntimeContext | null, cameraI
         noNext.current = true;
         if (!after || ended.current) {
           changeIntent(false);
+          handlePlayerStatus('idle');
           setNotice(ceilingMs !== undefined ? '当天没有可回看的录像' : '已到达最后一段录像');
         }
       } else if (!after || ended.current) {
         promote(clip);
       } else {
-        publish([clipsRef.current[0], clip]);
+        setQueueClips(activeClipRef.current, clip);
       }
     } catch (err) {
       if (request.signal.aborted) return;
       const message = err instanceof Error ? err.message : '准备回看失败';
       if (!after || ended.current) {
         changeIntent(false);
+        handlePlayerStatus('error', message);
         setNotice(message);
       } else {
         // Keep the current media playing. Surface the failure only at the
@@ -102,105 +124,140 @@ export function useNvrPlaybackQueue(ctx: WorkbenchRuntimeContext | null, cameraI
   }
   function seek(ms: number, ceilingMs?: number) {
     setNotice('');
-    const first = clipsRef.current[0];
-    for (const clip of clipsRef.current) {
+    const first = activeClipRef.current;
+    const prefetched = prefetchedRef.current;
+    for (const clip of [first, prefetched]) {
+      if (!clip) continue;
       const target = seekInPlaybackClip(clip, ms, ceilingMs);
-      const mounted = players.current.get(clip.jobId);
-      if (!target || mounted?.video.error) continue;
+      if (!target) continue;
+      if (clip === first && videoRef.current?.error) continue;
       if (clip !== first) clearTail();
       ended.current = false;
       noNext.current = false;
       nextError.current = '';
-      if (mounted) {
-        mounted.player.seekTo(target.offset);
-        if (clip !== first) promote(clip);
-        else if (intent.current && mounted.video.paused) void mounted.video.play().catch(() => changeIntent(false));
+      if (clip === first && playerRef.current) {
+        playerRef.current.seekTo(target.offset);
+        if (intent.current && videoRef.current?.paused && videoRef.current.readyState >= 1) {
+          void videoRef.current.play().catch((error: Error) => {
+            if (error.name === 'NotAllowedError' && intent.current) blocked();
+          });
+        }
       } else {
         const positioned = { ...clip, startMs: target.targetMs, initialSeekSec: target.offset };
-        if (clip !== first) promote(positioned);
-        else publish([positioned, ...clipsRef.current.slice(1)]);
+        setQueueClips(positioned, clip === first ? prefetched : null);
+        handlePlayerStatus(intent.current ? 'connecting' : 'idle', intent.current ? '正在定位录像…' : '');
       }
       updateTime(target.targetMs);
       return;
     }
     clearTail();
-    if (first) players.current.get(first.jobId)?.video.pause();
-    publish([]);
+    videoRef.current?.pause();
+    setQueueClips(null, null);
     updateTime(ms);
     if (ctx) {
       setLoading(true);
+      handlePlayerStatus('connecting', '正在准备回看…');
       void load(ms, null, ceilingMs);
     }
   }
   function nextIfNeeded(first: NvrPlaybackClip, speed = rate) {
-    if (!pending.current && !clipsRef.current[1] && !noNext.current && !nextError.current) {
+    if (!pending.current && !prefetchedRef.current && !noNext.current && !nextError.current) {
       void load(first.nextMs, first, undefined, speed);
     }
   }
   function setRate(speed: number) {
     setRateState(speed);
-    const [first, next] = clipsRef.current;
-    const media = first && players.current.get(first.jobId)?.video;
-    if (!media || media.ended) return;
+    const first = activeClipRef.current;
+    const next = prefetchedRef.current;
+    const media = videoRef.current;
+    if (!first || !media || media.ended) return;
     const remaining = first.entries[first.entries.length - 1].mediaEndSec - media.currentTime;
     const lead = playbackLeadSeconds(speed, first.preparationSeconds);
     if (speed < rate && remaining > 2 * lead && (next || pending.current?.after)) {
       cancelPending();
-      if (next) publish([first]);
+      if (next) setQueueClips(first, null);
     } else if (intent.current && remaining <= lead) {
       nextIfNeeded(first, speed);
     }
   }
   function progress(clip: NvrPlaybackClip, mediaSeconds: number) {
-    if (clipsRef.current[0] !== clip) return;
+    if (activeClipRef.current !== clip) return;
     const point = playbackSecondsToWallTime(clip.entries, mediaSeconds);
     if (point) updateTime(point.timeMs);
     const end = clip.entries[clip.entries.length - 1].mediaEndSec;
     if (intent.current && end - mediaSeconds <= playbackLeadSeconds(rate, clip.preparationSeconds)) nextIfNeeded(clip);
   }
   function finished(clip: NvrPlaybackClip) {
-    if (clipsRef.current[0] !== clip) return;
+    if (activeClipRef.current !== clip) return;
     ended.current = true;
     updateTime(clip.nextMs);
-    if (clipsRef.current[1]) promote(clipsRef.current[1]);
+    if (prefetchedRef.current) promote(prefetchedRef.current);
     else if (nextError.current) {
       changeIntent(false);
+      handlePlayerStatus('error', nextError.current);
       setNotice(nextError.current);
     } else {
       // A new original can seal between speculative lookup and the actual
       // playback boundary. Check once at the boundary before reporting EOF.
       noNext.current = false;
       setLoading(true);
+      handlePlayerStatus('connecting', '正在准备下一段录像…');
       nextIfNeeded(clip);
     }
   }
   function failed(clip: NvrPlaybackClip, message: string) {
-    if (!clipsRef.current.includes(clip)) return;
-    if (clipsRef.current[0] !== clip) {
-      nextError.current = message;
-      publish([clipsRef.current[0]]);
-      return;
-    }
+    if (activeClipRef.current !== clip) return;
     clearTail();
-    publish([]);
+    setQueueClips(null, null);
     changeIntent(false);
+    handlePlayerStatus('error', message);
     setNotice(message);
     setLoading(false);
+  }
+  function blocked() {
+    changeIntent(false);
+    handlePlayerStatus('idle');
+    setNotice('播放被客户端暂停，请点击画面继续');
+  }
+  function unexpectedPause() {
+    if (!intent.current) return;
+    changeIntent(false);
+    handlePlayerStatus('idle');
+    setNotice('播放已暂停，请点击画面继续');
   }
   function toggle() {
     const next = !intent.current;
     changeIntent(next);
+    if (next) setNotice('');
+    const video = videoRef.current;
+    if (next && video) {
+      // Android WebView tracks mediaPlaybackRequiresUserGesture per <video> element;
+      // unlock inside the click handler synchronously before async preparation resolves.
+      video.muted = mutedRef.current;
+      if (activeClipRef.current && video.paused && !video.ended && video.readyState >= 1) {
+        void video.play().catch((error: Error) => {
+          if (error.name === 'NotAllowedError' && intent.current) blocked();
+        });
+      } else if (!activeClipRef.current) {
+        void video.play().catch(() => {});
+      }
+    }
     if (next && ended.current) seek(cursor.current);
-    else if (next && !clipsRef.current.length && !pending.current) seek(cursor.current);
+    else if (next && !activeClipRef.current && !pending.current) seek(cursor.current);
   }
   useEffect(() => () => {
     pending.current?.request.abort();
-    if (ctx) for (const clip of clipsRef.current) releasePlaybackClip(ctx, clip.jobId);
-    clipsRef.current = [];
+    if (ctx) {
+      for (const clip of [activeClipRef.current, prefetchedRef.current]) {
+        if (clip) releasePlaybackClip(ctx, clip.jobId);
+      }
+    }
+    activeClipRef.current = null;
+    prefetchedRef.current = null;
   }, [ctx, cameraId]);
-  return { clips, players, timeMs, updateTime, playing, rate, setRate, muted, setMuted, notice, setNotice,
-    loading, seek, toggle, progress, finished, failed, blocked: () => {
-      changeIntent(false);
-      setNotice('播放被客户端暂停，请点击画面继续');
-    } };
+  return {
+    activeClip, videoRef, playerRef, timeMs, updateTime, playing, rate, setRate, muted, setMuted,
+    notice, setNotice, loading, playerStatus, statusDetail, handlePlayerStatus,
+    seek, toggle, progress, finished, failed, blocked, unexpectedPause,
+  };
 }

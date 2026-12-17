@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from hub.security import SecurityBoundaryError
 from hub.services.nvr_media import NvrMedia, inspect_original
 from hub.services.nvr_renditions import VOD_IDLE
-from tests.test_nvr_media import RecordingIndex, Response
+from tests.test_nvr_media import RecordingIndex, Response, SAMPLE_MP4
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "real media tools required")
@@ -63,10 +63,10 @@ class NvrPreparationTests(unittest.TestCase):
         self.addCleanup(mocked.stop)
 
     @staticmethod
-    def make_clip(path, *, frequency=440, width=128):
+    def make_clip(path, *, frequency=440, width=128, duration=2):
         subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-y", "-f", "lavfi", "-i",
                         f"testsrc2=size={width}x96:rate=10", "-f", "lavfi", "-i",
-                        f"sine=frequency={frequency}:sample_rate=8000", "-t", "2", "-c:v", "libx264",
+                        f"sine=frequency={frequency}:sample_rate=8000", "-t", str(duration), "-c:v", "libx264",
                         "-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-bf", "0",
                         "-c:a", "pcm_alaw", "-f", "mov", str(path)], check=True, capture_output=True)
 
@@ -455,3 +455,129 @@ class NvrPreparationTests(unittest.TestCase):
                     reader.join(5)
         self.assertFalse(other.is_alive())
         self.assertEqual(failures, [])
+
+    def test_regular_recording_reuses_whole_file_vod_cache_across_windows(self):
+        long_clip = self.directory / "regular10s.mp4"
+        self.make_clip(long_clip, frequency=520, duration=10)
+        start = self.start + timedelta(hours=1)
+        self.engine.add("clip10", long_clip,
+                        start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                        end=(start + timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S"))
+        self.engine.db.execute("UPDATE recordings SET duration=10.0 WHERE id='clip10'")
+        self.engine.db.commit()
+        manager = self.media.preparations
+        with patch.object(self.media.renditions, "_run", wraps=self.media.renditions._run) as run_mock:
+            first = manager.prepare({
+                "cameraId": "cam",
+                "from": start.isoformat(),
+                "to": (start + timedelta(seconds=5)).isoformat(),
+                "continuous": True,
+            })
+            first_ready = first if first["state"] == "ready" else self.wait_result(first["jobId"])
+            self.assertEqual(first_ready["state"], "ready")
+            second = manager.prepare({
+                "cameraId": "cam",
+                "from": (start + timedelta(seconds=5)).isoformat(),
+                "to": (start + timedelta(seconds=10)).isoformat(),
+                "continuous": True,
+            })
+            self.assertEqual(second["state"], "ready")
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertEqual(manager.refs[first["jobId"]].directories, manager.refs[second["jobId"]].directories)
+            self.assertEqual(first_ready["entries"][0]["recordingId"], "clip10")
+            self.assertEqual(second["entries"][0]["recordingId"], "clip10")
+
+
+class NvrPreparationFastPathTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.engine = RecordingIndex(self.root)
+        self.addCleanup(self.engine.db.close)
+        self.media = NvrMedia(self.engine, self.engine.sandbox)
+        self.addCleanup(self.media.close)
+        cam_dir = self.engine.directory / "cam"
+        cam_dir.mkdir()
+        self.source = cam_dir / "regular30s.mp4"
+        self.source.write_bytes(SAMPLE_MP4)
+        self.start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.engine.add("clip30", self.source, start="2026-01-01 00:00:00", end="2026-01-01 00:00:30")
+
+    def test_whole_file_aac_cache_reused_across_windows_and_fast_returns(self):
+        durations = [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0]
+
+        def fake_run(args, dest, limit, timeout, pass_fds=(), cancel=None, output_fd=None):
+            self.assertNotIn("-ss", args)
+            self.assertNotIn("-t", args)
+            (dest / "init.mp4").write_bytes(b"init")
+            lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD",
+                     "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:0", '#EXT-X-MAP:URI="init.mp4"']
+            for idx, dur in enumerate(durations):
+                (dest / f"seg{idx}.m4s").write_bytes(b"seg")
+                lines.extend((f"#EXTINF:{dur:.6f},", f"seg{idx}.m4s"))
+            lines.append("#EXT-X-ENDLIST")
+            (dest / "index.m3u8").write_text("\n".join(lines) + "\n")
+
+        manager = self.media.preparations
+        with patch.object(self.media, "_vod_mode", return_value="aac"), \
+                patch.object(self.media.renditions, "_run", side_effect=fake_run) as run_mock:
+            first = manager.prepare({
+                "cameraId": "cam",
+                "from": "2026-01-01T00:00:00Z",
+                "to": "2026-01-01T00:00:12Z",
+                "continuous": True,
+            })
+            self.assertEqual(first["state"], "ready")
+            self.assertEqual(first["actualRange"], {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:00:12Z"})
+            self.assertEqual(run_mock.call_count, 1)
+
+            second = manager.prepare({
+                "cameraId": "cam",
+                "from": "2026-01-01T00:00:12Z",
+                "to": "2026-01-01T00:00:30Z",
+                "continuous": True,
+            })
+            self.assertEqual(second["state"], "ready")
+            self.assertEqual(second["actualRange"], {"from": "2026-01-01T00:00:12Z", "to": "2026-01-01T00:00:30Z"})
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertEqual(manager.refs[first["jobId"]].directories, manager.refs[second["jobId"]].directories)
+
+            res = Response()
+            self.media.serve(res, f"/media/prepared/{second['jobId']}/index.m3u8", {})
+            playlist = res.wfile.getvalue().decode()
+            self.assertNotIn("0/seg0.m4s", playlist)
+            self.assertNotIn("0/seg2.m4s", playlist)
+            self.assertIn("0/seg3.m4s", playlist)
+            self.assertIn("0/seg7.m4s", playlist)
+
+    def test_busy_worker_does_not_block_subsequent_prepare_calls(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_run(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+
+        manager = self.media.preparations
+        with patch.object(self.media, "_vod_mode", return_value="aac"), \
+                patch.object(self.media.renditions, "_run", side_effect=slow_run):
+            try:
+                first = manager.prepare({
+                    "cameraId": "cam",
+                    "from": "2026-01-01T00:00:00Z",
+                    "to": "2026-01-01T00:00:12Z",
+                })
+                self.assertIn(first["state"], ("queued", "running"))
+                self.assertTrue(entered.wait(2))
+                started = time.monotonic()
+                second = manager.prepare({
+                    "cameraId": "cam",
+                    "from": "2026-01-01T00:00:12Z",
+                    "to": "2026-01-01T00:00:30Z",
+                })
+                elapsed = time.monotonic() - started
+                self.assertEqual(second["state"], "queued")
+                self.assertLess(elapsed, 0.1)
+            finally:
+                release.set()
+                manager.close()

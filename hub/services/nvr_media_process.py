@@ -20,5 +20,4 @@ if __name__ == "__main__":
         cap = min(v for v in (soft, hard, ceiling) if v != resource.RLIM_INFINITY)
         resource.setrlimit(kind, (cap, cap))
     os.nice(8)
-    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     os.execv(sys.argv[1], sys.argv[1:])

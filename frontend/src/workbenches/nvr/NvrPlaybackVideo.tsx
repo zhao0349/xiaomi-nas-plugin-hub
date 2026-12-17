@@ -1,63 +1,102 @@
 import React, { useEffect, useRef } from 'react';
-import { attachNvrVideoPlayer, type NvrVideoPlayerHandle } from '../../lib/nvrPlayer';
+import { attachNvrVideoPlayer, type NvrVideoPlayerHandle, type NvrVideoPlayerStatus } from '../../lib/nvrPlayer';
 import type { NvrPlaybackClip } from '../../lib/nvrContinuousPlayback';
 
 interface Props {
-  clip: NvrPlaybackClip;
-  active: boolean;
+  clip: NvrPlaybackClip | null;
   playing: boolean;
   rate: number;
   muted: boolean;
-  players: React.MutableRefObject<Map<string, { video: HTMLVideoElement; player: NvrVideoPlayerHandle }>>;
+  videoRef: React.MutableRefObject<HTMLVideoElement | null>;
+  playerRef: React.MutableRefObject<NvrVideoPlayerHandle | null>;
   ensureSession: (force?: boolean) => Promise<boolean>;
+  onStatusChange: (status: NvrVideoPlayerStatus, detail?: string) => void;
   onProgress: (clip: NvrPlaybackClip, seconds: number) => void;
   onEnded: (clip: NvrPlaybackClip) => void;
   onError: (clip: NvrPlaybackClip, reason: string) => void;
   onBlocked: () => void;
+  onUnexpectedPause: () => void;
 }
 
 export function NvrPlaybackVideo(props: Props) {
-  const { clip, active, playing, muted, rate, players } = props;
-  const ref = useRef<HTMLVideoElement>(null);
-  const player = useRef<NvrVideoPlayerHandle | null>(null);
+  const { clip, playing, muted, rate, videoRef, playerRef } = props;
   const latest = useRef(props);
   latest.current = props;
 
-  function applyIntent() {
-    const video = ref.current;
+  function syncPlayState() {
+    const video = videoRef.current;
     const current = latest.current;
-    if (!video) return;
-    if (!current.active || !current.playing) {
+    if (!video || !current.clip) return;
+    if (!current.playing) {
       video.pause();
-    } else if (video.paused && !video.ended && video.readyState >= 2) {
+    } else if (video.paused && !video.ended && video.readyState >= 1) {
       void video.play().catch((error: Error) => {
-        if (error.name === 'NotAllowedError' && latest.current.active && latest.current.playing) {
+        if (error.name === 'NotAllowedError' && latest.current.playing) {
           latest.current.onBlocked();
         }
       });
     }
   }
+
   useEffect(() => {
-    const video = ref.current!;
+    const video = videoRef.current;
+    if (!video || !clip) {
+      playerRef.current = null;
+      return;
+    }
+    video.muted = latest.current.muted;
     const handle = attachNvrVideoPlayer({
-      video, kind: 'hls', sourceUrl: clip.url, isLive: false, autoPlay: false, muted: latest.current.muted,
-      shouldResume: () => latest.current.active && latest.current.playing,
-      playbackRate: latest.current.rate, initialSeekSec: clip.initialSeekSec, ensureSession: latest.current.ensureSession,
+      video,
+      kind: 'hls',
+      sourceUrl: clip.url,
+      isLive: false,
+      autoPlay: latest.current.playing,
+      shouldResume: () => latest.current.playing,
+      playbackRate: latest.current.rate,
+      initialSeekSec: clip.initialSeekSec,
+      muted: latest.current.muted,
+      ensureSession: latest.current.ensureSession,
+      onStatusChange: (status, detail) => latest.current.onStatusChange(status, detail),
+      onPlayBlocked: () => latest.current.onBlocked(),
+      onUnexpectedPause: () => latest.current.onUnexpectedPause(),
       onEnded: () => latest.current.onEnded(clip),
       onMediaError: (reason) => latest.current.onError(clip, reason),
     });
-    player.current = handle;
-    players.current.set(clip.jobId, { video, player: handle });
-    return () => { players.current.delete(clip.jobId); player.current = null; handle.destroy(); };
-  }, [clip, players]);
+    playerRef.current = handle;
+    return () => {
+      if (playerRef.current === handle) playerRef.current = null;
+      handle.destroy();
+    };
+  }, [clip, videoRef, playerRef]);
+
   useEffect(() => {
-    applyIntent();
-  }, [active, playing]);
-  useEffect(() => { player.current?.setMuted(!active || muted); }, [active, muted]);
-  useEffect(() => { player.current?.setPlaybackRate(rate); }, [rate]);
-  return <video ref={ref} className="hg-nvr-video" style={active ? undefined : { display: 'none' }}
-    aria-hidden={!active} data-testid={active ? 'nvr-playback-video' : 'nvr-upcoming-video'}
-    playsInline controls={false} preload="auto" disablePictureInPicture
-    onLoadedData={applyIntent} onCanPlay={applyIntent}
-    onTimeUpdate={event => { if (active) props.onProgress(clip, event.currentTarget.currentTime); }} />;
+    syncPlayState();
+  }, [playing]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video) video.muted = muted;
+    playerRef.current?.setMuted(muted);
+  }, [muted, videoRef, playerRef]);
+
+  useEffect(() => {
+    playerRef.current?.setPlaybackRate(rate);
+  }, [rate, playerRef]);
+
+  return (
+    <video
+      ref={videoRef}
+      className="hg-nvr-video"
+      data-testid="nvr-playback-video"
+      playsInline
+      controls={false}
+      preload="auto"
+      disablePictureInPicture
+      onLoadedData={syncPlayState}
+      onTimeUpdate={(event) => {
+        const active = latest.current.clip;
+        if (active) latest.current.onProgress(active, event.currentTarget.currentTime);
+      }}
+    />
+  );
 }
