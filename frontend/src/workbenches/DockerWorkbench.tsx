@@ -536,7 +536,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         continue;
       }
       publishedOpSigRef.current.set(payload.id, sig);
-      void publish(payload);
+      void publish(payload).then((result) => {
+        if (result === 'failed' && publishedOpSigRef.current.get(payload.id) === sig) {
+          publishedOpSigRef.current.delete(payload.id);
+        }
+      });
     }
   }, [operations, publish]);
 
