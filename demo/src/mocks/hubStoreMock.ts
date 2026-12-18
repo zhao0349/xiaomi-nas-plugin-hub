@@ -289,7 +289,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       categoryLabel: '备份同步',
       status: 'not_installed',
       statusLabel: '未安装',
-      managed: true,
+      managed: false,
       port: 18117,
       summary: '通过阿里云盘开放平台扫码授权，实现 NAS 相册/文档与云端目录的增量同步及双级安全退出。',
       icon: 'icons/aliyundrivesync.png',
@@ -736,8 +736,94 @@ export class HubStoreMock implements DemoEndpointHandler {
     return raw ? `data:image/png;base64,${raw}` : null;
   }
 
+  private resolveCleanTargetPaths(pluginId: string): {
+    configPaths: string[];
+    extraAllPaths: string[];
+  } {
+    const configPaths =
+      pluginId === 'devicemanager'
+        ? ['/data/plugin/xiaomi-device-manager/state']
+        : [`/data/backup/plugins/${pluginId}/state`];
+    if (pluginId === 'motrix' || pluginId === 'qbittorrent') {
+      configPaths.push(`/data/plugin/${pluginId}/engine-config`);
+    }
+    const extraAllPaths =
+      pluginId === 'dockerctl'
+        ? ['/data/backup/plugins/dockerctl/compose', '/data/plugin/dockerctl/bin']
+        : [];
+    return { configPaths, extraAllPaths };
+  }
+
+  private finalizeClearedPackage(pkg: CatalogPackage): void {
+    pkg.storedDataVersion = null;
+    pkg.storedDataVersionExplicit = false;
+    pkg.retainedOnly = false;
+    pkg.statusLabel = '未安装';
+    pkg.residualData = null;
+    if (pkg.marketPackageAvailable === false) {
+      this.packages = this.packages.filter((item) => item.id !== pkg.id);
+    }
+  }
+
   private buildPluginInfo(pkg: CatalogPackage): PluginInfoDetail {
     const cacheCleared = this.cacheClearedByPlugin.has(pkg.id);
+    const isInstalled = pkg.status !== 'not_installed';
+    const isManagedInstalled = pkg.managed && isInstalled;
+    const isExternal = pkg.status === 'external';
+    const sourceLabel = pkg.sourceName || '内置第一方源';
+    const installSource = isExternal
+      ? '外部渠道安装（只读）'
+      : isManagedInstalled
+        ? sourceLabel
+        : pkg.retainedOnly
+          ? `${sourceLabel}（已卸载 · 保留数据）`
+          : `${sourceLabel}（未安装）`;
+    const { configPaths, extraAllPaths } = this.resolveCleanTargetPaths(pkg.id);
+    const managedDataPaths = [...configPaths, ...extraAllPaths];
+    const residualPaths = pkg.residualData?.present
+      ? [...pkg.residualData.configPaths, ...pkg.residualData.extraAllPaths]
+      : [];
+    const storage: PluginInfoDetail['storage'] = isExternal
+      ? null
+      : !isInstalled
+        ? pkg.residualData?.present
+          ? {
+              totalBytes: 24_000_000,
+              appBytes: 0,
+              dataBytes: 24_000_000,
+              cacheBytes: 0,
+              truncated: false,
+              appPaths: [],
+              dataPaths: residualPaths,
+              cachePaths: [],
+              externalUserDataExcluded: true,
+              externalUserDataNote: '不包含 /nas/pool0/u10001/data 中的用户个人数据。',
+              managedContainer: null,
+            }
+          : null
+        : {
+            totalBytes: cacheCleared ? 86_400_000 : 124_800_000,
+            appBytes: 62_400_000,
+            dataBytes: 24_000_000,
+            cacheBytes: cacheCleared ? 0 : 38_400_000,
+            truncated: false,
+            appPaths: [`/data/plugin/${pkg.id}/src`],
+            dataPaths: managedDataPaths,
+            cachePaths: [`/data/plugin/${pkg.id}/cache`],
+            externalUserDataExcluded: true,
+            externalUserDataNote: '不包含 /nas/pool0/u10001/data 中的用户个人数据。',
+            managedContainer:
+              pkg.id === 'qbittorrent' || pkg.id === 'motrix'
+                ? {
+                    present: true,
+                    name: `xiaomi-hub-${pkg.id}`,
+                    state: 'running',
+                    status: 'Up 4 days',
+                    sizeText: '312 MB',
+                    note: '仅访问指定数据池下载目录，已限制内存上限与 PID 配额。',
+                  }
+                : null,
+          };
     return {
       extension: pkg.extension ?? null,
       id: pkg.id,
@@ -748,7 +834,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       minDataVersion: pkg.minDataVersion ?? 1,
       storedDataVersion: pkg.storedDataVersion ?? null,
       storedDataVersionExplicit: Boolean(pkg.storedDataVersionExplicit),
-      retainedOnly: pkg.status === 'not_installed' && Boolean(pkg.residualData?.present),
+      retainedOnly: Boolean(pkg.retainedOnly),
       residualData: pkg.residualData ?? null,
       category: pkg.category,
       categoryLabel: pkg.categoryLabel,
@@ -756,50 +842,40 @@ export class HubStoreMock implements DemoEndpointHandler {
       icon: pkg.icon,
       status: pkg.status,
       statusLabel: pkg.statusLabel,
-      managed: pkg.managed,
+      managed: isManagedInstalled,
       channel: 'stable',
       installedAt: pkg.installedAt ?? null,
-      installSource: pkg.managed ? pkg.sourceName || '内置第一方源' : '手动 / 外部安装',
-      signatureVerified: pkg.signatureStatus === 'official',
-      signatureStatus: pkg.signatureStatus ?? null,
-      signerFingerprint: OFFICIAL_SIGNER,
+      installSource,
+      signatureVerified: isExternal ? false : pkg.signatureStatus === 'official',
+      signatureStatus: isExternal ? null : (pkg.signatureStatus ?? null),
+      signerFingerprint: isExternal ? null : OFFICIAL_SIGNER,
       marketPackageAvailable: pkg.marketPackageAvailable ?? true,
       port: pkg.port,
-      service: `xmhub-${pkg.id}.service`,
-      serviceStatus:
-        pkg.status === 'not_installed' ? '未部署' : pkg.status === 'entry_missing' ? '部署文件缺失（待修复）' : 'running (active)',
-      unixSocket: pkg.id === 'songloft' || pkg.id === 'webdav' ? `/run/xmhub/${pkg.id}.sock` : null,
-      nativeProjected: Boolean(pkg.nativeProjected),
-      nativeProjectionAvailable: Boolean(pkg.nativeProjectionAvailable),
-      nativeProjectionKey: pkg.nativeProjectionKey ?? null,
-      nativeProjectionUrl: pkg.nativeProjected ? `/plugin/10001/pluginhub/apps/${pkg.id}/` : null,
-      installDir: pkg.status === 'not_installed' ? null : `/data/plugin/${pkg.id}/src`,
-      dataDirs: [`/data/plugin/${pkg.id}/state`, `/nas/pool0/u10001/data`],
-      externalUserDataNote: '用户媒体/备份目录位于数据池 /nas/pool0/u10001/data，卸载插件时默认完整保留。',
-      canClearCache: pkg.status !== 'not_installed' && !cacheCleared,
-      storage: {
-        totalBytes: cacheCleared ? 86_400_000 : 124_800_000,
-        appBytes: 62_400_000,
-        dataBytes: 24_000_000,
-        cacheBytes: cacheCleared ? 0 : 38_400_000,
-        truncated: false,
-        appPaths: [`/data/plugin/${pkg.id}/src`],
-        dataPaths: [`/data/plugin/${pkg.id}/state`],
-        cachePaths: [`/data/plugin/${pkg.id}/cache`],
-        externalUserDataExcluded: true,
-        externalUserDataNote: '不包含 /nas/pool0/u10001/data 中的用户个人数据。',
-        managedContainer:
-          pkg.id === 'qbittorrent' || pkg.id === 'motrix'
-            ? {
-                present: true,
-                name: `xiaomi-hub-${pkg.id}`,
-                state: 'running',
-                status: 'Up 4 days',
-                sizeText: '312 MB',
-                note: '仅访问指定数据池下载目录，已限制内存上限与 PID 配额。',
-              }
-            : null,
-      },
+      service: isManagedInstalled ? `xmhub-${pkg.id}.service` : null,
+      serviceStatus: isExternal
+        ? 'external'
+        : pkg.status === 'not_installed'
+          ? 'not_installed'
+          : pkg.status === 'entry_missing'
+            ? '部署文件缺失（待修复）'
+            : 'running (active)',
+      unixSocket:
+        isManagedInstalled && (pkg.id === 'songloft' || pkg.id === 'webdav')
+          ? `/run/xmhub/${pkg.id}.sock`
+          : null,
+      nativeProjected: isManagedInstalled && Boolean(pkg.nativeProjected),
+      nativeProjectionAvailable: isManagedInstalled && Boolean(pkg.nativeProjectionAvailable),
+      nativeProjectionKey:
+        isManagedInstalled && pkg.nativeProjected ? (pkg.nativeProjectionKey ?? null) : null,
+      nativeProjectionUrl:
+        isManagedInstalled && pkg.nativeProjected ? `/plugin/10001/pluginhub/apps/${pkg.id}/` : null,
+      installDir: isManagedInstalled ? `/data/plugin/${pkg.id}/src` : null,
+      dataDirs: isExternal ? [] : !isManagedInstalled ? residualPaths : managedDataPaths,
+      externalUserDataNote: isExternal
+        ? '该插件由外部渠道安装（非本中心托管），仅提供只读信息与安全入口，不统计占用或执行清理/升级。'
+        : '用户媒体/备份目录位于数据池 /nas/pool0/u10001/data，卸载插件时默认完整保留。',
+      canClearCache: isManagedInstalled && !cacheCleared,
+      storage,
     };
   }
 
@@ -1252,8 +1328,12 @@ export class HubStoreMock implements DemoEndpointHandler {
       const id = String(body.id ?? body.pluginId ?? '');
       const pkg = this.packages.find((x) => x.id === id);
       if (!pkg) return errorResponse('未找到目标插件包', 404);
+      if (pkg.status === 'external') {
+        return errorResponse('外部安装插件暂不支持在本中心覆盖安装', 409);
+      }
       pkg.status = 'installed';
       pkg.statusLabel = '已安装';
+      pkg.managed = true;
       pkg.installedVersion = pkg.version;
       pkg.entryUrl = `/demo/${pkg.id}/`;
       pkg.installedAt = pkg.installedAt ?? Date.now();
@@ -1261,6 +1341,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       pkg.storedDataVersionExplicit = true;
       pkg.retainedOnly = false;
       pkg.residualData = null;
+      this.cacheClearedByPlugin.delete(pkg.id);
       this.upsertDemoNotification({
         id: `hub:op:install-${++this.notificationSeq}`,
         ownerPluginId: 'hub',
@@ -1275,15 +1356,31 @@ export class HubStoreMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, package: pkg });
     }
     if (p === '/api/uninstall' && req.method === 'POST') {
-      const body = req.bodyJson<{ id?: string; pluginId?: string; cleanMode?: 'none' | 'config' | 'all' }>();
+      const body = req.bodyJson<{
+        id?: string;
+        pluginId?: string;
+        cleanMode?: string;
+        confirmClean?: boolean;
+      }>();
       const id = String(body.id ?? body.pluginId ?? '');
       const pkg = this.packages.find((x) => x.id === id);
       if (!pkg) return errorResponse('未找到目标插件', 404);
-      if (!pkg.managed) return errorResponse('外部安装插件需由原安装渠道卸载', 400);
+      if (pkg.status === 'external') return errorResponse('外部安装插件需由原安装渠道卸载', 400);
+      if (pkg.status === 'not_installed' || !pkg.managed) {
+        return errorResponse(`插件 ${pkg.id} 当前未安装`, 409);
+      }
       const cleanMode = body.cleanMode ?? 'none';
+      if (cleanMode !== 'none' && cleanMode !== 'config' && cleanMode !== 'all') {
+        return errorResponse('无效的清理模式', 400);
+      }
+      if (cleanMode !== 'none' && body.confirmClean !== true) {
+        return errorResponse('清理安装/卸载需要显式确认（confirmClean=true）', 409);
+      }
       const oldVer = pkg.installedVersion || pkg.version;
+      const isRetainedOnly = pkg.marketPackageAvailable === false;
+      const { configPaths, extraAllPaths } = this.resolveCleanTargetPaths(pkg.id);
       pkg.status = 'not_installed';
-      pkg.statusLabel = '未安装';
+      pkg.managed = false;
       pkg.installedVersion = null;
       pkg.entryUrl = null;
       pkg.installedAt = null;
@@ -1291,24 +1388,39 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (cleanMode === 'none') {
         pkg.storedDataVersion = pkg.dataVersion ?? 1;
         pkg.storedDataVersionExplicit = true;
-        pkg.retainedOnly = true;
+        pkg.retainedOnly = isRetainedOnly;
+        pkg.statusLabel = isRetainedOnly ? '已卸载 · 保留数据' : '未安装';
         pkg.residualData = {
           present: true,
           hasConfig: true,
-          hasAllOnly: true,
-          configPaths: [`/data/plugin/${pkg.id}/state`],
-          extraAllPaths: [`/data/plugin/plugin-hub/logs/${pkg.id}.log`],
+          hasAllOnly: extraAllPaths.length > 0,
+          configPaths,
+          extraAllPaths,
           storedDataVersion: pkg.storedDataVersion,
           dataVersionExplicit: true,
           highestVersion: oldVer,
           requiredCleanModeForReset: 'config',
           isExternal: false,
         };
-      } else {
+      } else if (cleanMode === 'config' && extraAllPaths.length > 0) {
         pkg.storedDataVersion = null;
         pkg.storedDataVersionExplicit = false;
-        pkg.retainedOnly = false;
-        pkg.residualData = null;
+        pkg.retainedOnly = isRetainedOnly;
+        pkg.statusLabel = isRetainedOnly ? '已卸载 · 保留数据' : '未安装';
+        pkg.residualData = {
+          present: true,
+          hasConfig: false,
+          hasAllOnly: true,
+          configPaths: [],
+          extraAllPaths,
+          storedDataVersion: null,
+          dataVersionExplicit: false,
+          highestVersion: null,
+          requiredCleanModeForReset: 'config',
+          isExternal: false,
+        };
+      } else {
+        this.finalizeClearedPackage(pkg);
       }
       this.evictNotificationsByOwner(pkg.id);
       this.upsertDemoNotification({
@@ -1326,15 +1438,39 @@ export class HubStoreMock implements DemoEndpointHandler {
     }
     if (p === '/api/plugin/clean-data' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string; cleanMode?: 'config' | 'all'; confirmClean?: boolean }>();
-      if (!body.confirmClean) {
-        return errorResponse('请确认清理不可逆残留数据', 400);
+      if (body.confirmClean !== true) {
+        return errorResponse('清理安装/卸载需要显式确认（confirmClean=true）', 409);
+      }
+      const cleanMode = body.cleanMode ?? 'config';
+      if (cleanMode !== 'config' && cleanMode !== 'all') {
+        return errorResponse('无效的清理模式', 400);
       }
       const pkg = this.packages.find((x) => x.id === body.id);
       if (!pkg) return errorResponse('未找到目标插件', 404);
-      pkg.storedDataVersion = null;
-      pkg.storedDataVersionExplicit = false;
-      pkg.retainedOnly = false;
-      pkg.residualData = null;
+      if (pkg.status === 'external') {
+        return errorResponse(`插件 ${pkg.id} 由外部渠道安装，暂不支持在本中心清理数据。`, 409);
+      }
+      if (pkg.status !== 'not_installed') {
+        return errorResponse(`插件 ${pkg.id} 当前仍处于已安装状态，请通过卸载弹窗执行清理。`, 409);
+      }
+      if (cleanMode === 'config' && pkg.residualData?.hasAllOnly) {
+        const isRetainedOnly = pkg.marketPackageAvailable === false;
+        pkg.storedDataVersion = null;
+        pkg.storedDataVersionExplicit = false;
+        pkg.retainedOnly = isRetainedOnly;
+        pkg.statusLabel = isRetainedOnly ? '已卸载 · 保留数据' : '未安装';
+        pkg.residualData = {
+          ...pkg.residualData,
+          present: true,
+          hasConfig: false,
+          configPaths: [],
+          storedDataVersion: null,
+          dataVersionExplicit: false,
+          highestVersion: null,
+        };
+      } else {
+        this.finalizeClearedPackage(pkg);
+      }
       this.upsertDemoNotification({
         id: `hub:op:clean-${++this.notificationSeq}`,
         ownerPluginId: 'hub',
@@ -1346,7 +1482,12 @@ export class HubStoreMock implements DemoEndpointHandler {
         percent: 100,
         detail: `已清理 ${pkg.name} 残留数据`,
       });
-      return jsonResponse({ ok: true, id: pkg.id, cleanMode: body.cleanMode ?? 'config' });
+      return jsonResponse({
+        ok: true,
+        id: pkg.id,
+        cleanMode,
+        residualData: pkg.residualData,
+      });
     }
     if (p === '/api/install/cancel' && req.method === 'POST') {
       return jsonResponse({ ok: true });
@@ -1369,6 +1510,9 @@ export class HubStoreMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ id?: string }>();
       const pkg = this.packages.find((x) => x.id === body.id);
       if (!pkg) return errorResponse('未找到目标插件', 404);
+      if (!pkg.managed || pkg.status === 'not_installed') {
+        return errorResponse(`插件 ${pkg.id} 未由社区插件中心托管安装，无法清理缓存`, 400);
+      }
       this.cacheClearedByPlugin.add(pkg.id);
       this.upsertDemoNotification({
         id: `hub:op:cache-${++this.notificationSeq}`,
@@ -1617,11 +1761,20 @@ export class HubStoreMock implements DemoEndpointHandler {
       const targetId = this.manualUploadPreview?.id ?? 'aliyundrivesync';
       const pkg = this.packages.find((x) => x.id === targetId);
       if (pkg) {
+        if (pkg.status === 'external') {
+          return errorResponse('外部安装插件暂不支持在本中心覆盖安装', 409);
+        }
         pkg.status = 'installed';
         pkg.statusLabel = '已安装';
+        pkg.managed = true;
         pkg.installedVersion = pkg.version;
         pkg.entryUrl = `/demo/${pkg.id}/`;
         pkg.installedAt = Date.now();
+        pkg.storedDataVersion = pkg.dataVersion ?? 1;
+        pkg.storedDataVersionExplicit = true;
+        pkg.retainedOnly = false;
+        pkg.residualData = null;
+        this.cacheClearedByPlugin.delete(pkg.id);
         this.upsertDemoNotification({
           id: `hub:op:manual-${++this.notificationSeq}`,
           ownerPluginId: 'hub',
