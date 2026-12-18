@@ -1103,3 +1103,134 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
     409,
   );
 });
+
+test('Demo notification center enforces active 409, anti-resurrection, clearFinished, and Hub owner eviction', async () => {
+  const router = new DemoBackendRouter();
+
+  // Upsert an active NVR notification
+  const activeUpsert = await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'nvr:download:seg-1',
+      ownerPluginId: 'nvr',
+      ownerLabel: '摄像头录像',
+      title: '下载录像 (10:00 – 10:05)',
+      status: 'running',
+      stage: 'preparing',
+      progressMode: 'indeterminate',
+      detail: '正在准备下载文件',
+    }),
+  });
+  assert.equal(activeUpsert.status, 200);
+
+  // Active notification cannot be dismissed (HTTP 409)
+  const activeDismiss = await router.handleFetch('./api/notifications/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'nvr:download:seg-1' }),
+  });
+  assert.equal(activeDismiss.status, 409);
+  const activeDismissBody = (await activeDismiss.json()) as { errorCode?: string };
+  assert.equal(activeDismissBody.errorCode, 'NOTIFICATION_ACTIVE');
+
+  // Cross-owner overwrite is rejected
+  const crossOwner = await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'nvr:download:seg-1',
+      ownerPluginId: 'dockerctl',
+      ownerLabel: 'Docker 控制台',
+      title: 'hijack',
+      status: 'failed',
+    }),
+  });
+  assert.equal(crossOwner.status, 400);
+
+  // Transition to terminal and dismiss
+  const finishUpsert = await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'nvr:download:seg-1',
+      ownerPluginId: 'nvr',
+      ownerLabel: '摄像头录像',
+      title: '下载录像 (10:00 – 10:05)',
+      status: 'succeeded',
+      progressMode: 'determinate',
+      percent: 100,
+    }),
+  });
+  assert.equal(finishUpsert.status, 200);
+
+  const dismissDone = await router.handleFetch('./api/notifications/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'nvr:download:seg-1' }),
+  });
+  assert.equal(dismissDone.status, 200);
+  const dismissDoneBody = (await dismissDone.json()) as {
+    dismissedCount: number;
+    notifications: unknown[];
+  };
+  assert.equal(dismissDoneBody.dismissedCount, 1);
+  assert.equal(dismissDoneBody.notifications.length, 0);
+
+  // Anti-resurrection: stale terminal upsert keeps it dismissed
+  const staleResend = await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'nvr:download:seg-1',
+      ownerPluginId: 'nvr',
+      ownerLabel: '摄像头录像',
+      title: '下载录像 (10:00 – 10:05)',
+      status: 'succeeded',
+      progressMode: 'determinate',
+      percent: 100,
+    }),
+  });
+  assert.equal(staleResend.status, 200);
+  const staleResendBody = (await staleResend.json()) as { notifications: unknown[] };
+  assert.equal(staleResendBody.notifications.length, 0);
+
+  // Hub install & uninstall: uninstalling nvr evicts nvr-owned notifications & emits hub notification
+  await router.handleFetch('./api/notifications/upsert', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'nvr:download:seg-2',
+      ownerPluginId: 'nvr',
+      ownerLabel: '摄像头录像',
+      title: '下载录像 (11:00 – 11:05)',
+      status: 'running',
+      progressMode: 'indeterminate',
+    }),
+  });
+  const uninstallRes = await router.handleFetch('./api/uninstall', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'nvr', cleanMode: 'none' }),
+  });
+  assert.equal(uninstallRes.status, 200);
+
+  const afterUninstall = (await (
+    await router.handleFetch('./api/notifications')
+  ).json()) as {
+    ok: boolean;
+    notifications: Array<{ id: string; ownerPluginId: string }>;
+  };
+  assert.equal(afterUninstall.ok, true);
+  assert.equal(
+    afterUninstall.notifications.some((n) => n.ownerPluginId === 'nvr'),
+    false,
+  );
+  assert.equal(
+    afterUninstall.notifications.some((n) => n.ownerPluginId === 'hub'),
+    true,
+  );
+
+  // clearFinished clears all terminal items
+  const clearAll = (await (
+    await router.handleFetch('./api/notifications/dismiss', {
+      method: 'POST',
+      bodyText: JSON.stringify({ clearFinished: true }),
+    })
+  ).json()) as { ok: boolean; dismissedCount: number; notifications: unknown[] };
+  assert.equal(clearAll.ok, true);
+  assert.equal(clearAll.dismissedCount, 1);
+  assert.equal(clearAll.notifications.length, 0);
+});

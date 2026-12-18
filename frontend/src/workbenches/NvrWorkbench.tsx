@@ -29,7 +29,7 @@ import { NvrRecordingModePicker } from './nvr/NvrRecordingMode';
 import { NvrLiveView } from './nvr/NvrLiveView';
 import { NvrPlaybackView } from './nvr/NvrPlaybackView';
 import { NvrRecordingsView } from './nvr/NvrRecordingsView';
-import { MissingCleanupNotice, useMissingCleanup } from './nvr/NvrMissingCleanup';
+import { useMissingCleanup } from './nvr/NvrMissingCleanup';
 import { NvrStorageEngineView } from './nvr/NvrStorageEngineView';
 
 const EMPTY_LIVE_STATE: NvrStatePayload = {
@@ -354,7 +354,6 @@ export const NvrWorkbench: React.FC = () => {
 
   return (
     <div className="hg-nvr-workbench" data-testid="nvr-workbench">
-      <MissingCleanupNotice cleanup={missingCleanup} />
       {legacyShmCount > 0 ? (
         <div className="hg-nvr-banner is-warn" role="status" data-testid="nvr-legacy-shm-banner">
           <span>

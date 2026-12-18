@@ -608,6 +608,7 @@ class HubInstaller:
         engine_container_checker: Callable[[str], tuple[bool, str]] | None = None,
         container_storage_inspector: Callable[[str], dict[str, Any] | None] | None = None,
         logger: logging.Logger | None = None,
+        on_plugin_lifecycle: Callable[[str, str], None] | None = None,
     ) -> None:
         if not USER_ID_RE.fullmatch(user_id):
             raise HubError(f"Invalid Xiaomi user ID: {user_id!r}")
@@ -621,6 +622,7 @@ class HubInstaller:
         self.docker_bin = docker_bin
         self._engine_container_checker = engine_container_checker
         self._container_storage_inspector = container_storage_inspector
+        self.on_plugin_lifecycle = on_plugin_lifecycle
         self.logger = (
             logger
             if logger is not None
@@ -2473,6 +2475,7 @@ class HubInstaller:
         self._run_cmd(["systemctl", "reload", "nginx"])
         if clean_mode == "all":
             log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
+        self._emit_plugin_lifecycle(package_id, "uninstalled")
         log_utils.log_event(
             self.logger,
             logging.INFO,
@@ -2523,6 +2526,7 @@ class HubInstaller:
         self._prune_or_update_retained_after_clean(package_id)
         if clean_mode == "all":
             log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
+        self._emit_plugin_lifecycle(package_id, "uninstalled")
         log_utils.log_event(
             self.logger,
             logging.INFO,
@@ -3434,6 +3438,57 @@ class HubInstaller:
             "removedPaths": removed_posix,
             "plugin": self.plugin_info(package_id),
         }
+
+    def _emit_plugin_lifecycle(self, plugin_id: str, event: str) -> None:
+        cb = self.on_plugin_lifecycle
+        if cb is None:
+            return
+        try:
+            cb(plugin_id, event)
+        except Exception:
+            pass
+
+    def inspect_plugin_liveness(
+        self,
+        plugin_id: str,
+        *,
+        check_service: bool = True,
+    ) -> tuple[bool, bool | None]:
+        """Return (is_installed, is_service_active_or_none) for notification GC."""
+        if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
+            return False, None
+        state_file = self.state_dir / f"{plugin_id}.json"
+        if not state_file.is_symlink() and state_file.is_file():
+            try:
+                state = self._read_state_file(state_file)
+                raw_uid = str(state.get("userId") or "").strip()
+                norm_uid = (
+                    raw_uid
+                    if raw_uid.startswith("u")
+                    else (f"u{raw_uid}" if raw_uid else "")
+                )
+                if state.get("managed") is True and norm_uid == self.user_id:
+                    manifest = validate_manifest(state.get("manifest"))
+                    if manifest["id"] == plugin_id:
+                        service_name = manifest.get("service")
+                        if check_service and self.execute_system and isinstance(service_name, str) and service_name:
+                            st = self._inspect_service_status(service_name)
+                            if st in ("active", "activating", "reloading"):
+                                return True, True
+                            if st in ("inactive", "failed", "deactivating"):
+                                return True, False
+                            return True, None
+                        return True, None
+            except Exception:
+                pass
+        try:
+            reg = self.registry.load()
+            rec = reg.get(plugin_id)
+            if isinstance(rec, dict) and _is_official_app_installed(rec):
+                return True, None
+        except Exception:
+            pass
+        return False, None
 
     def installed(self) -> dict[str, str]:
         return {

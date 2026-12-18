@@ -5,8 +5,9 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
-import { OperationProgressCard } from '../components/OperationProgressCard';
+import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { operationToNotificationInput } from '../lib/notificationCenter';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -15,7 +16,6 @@ import {
   mergeOperationSnapshot,
   normalizeOperationList,
   normalizeOperationSnapshot,
-  selectVisibleOperations,
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
@@ -224,14 +224,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
   const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const { publish, toast } = useNotificationCenter();
+  const setStatusNotice = useCallback(
+    (msg: string | null) => {
+      if (msg) {
+        toast(msg);
+      }
+    },
+    [toast],
+  );
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [refreshingOverview, setRefreshingOverview] = useState<boolean>(false);
   const overviewSeqRef = useRef(0);
   const topologyRevision = useRef(0);
   const hostPrivilegeRevisionRef = useRef(0);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
-  const [dismissedOpIds, setDismissedOpIds] = useState<string[]>([]);
+  const publishedOpSigRef = useRef<Map<string, string>>(new Map());
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
   const trackedOpIdsRef = useRef(new Set<string>());
   const [hasTrackedOperations, setHasTrackedOperations] = useState(false);
@@ -314,7 +322,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     topologyRevision.current += 1;
     hostPrivilegeRevisionRef.current += 1;
     setOperations([]);
-    setDismissedOpIds([]);
+    publishedOpSigRef.current.clear();
     sessionOpIdsRef.current.clear();
     trackedOpIdsRef.current.clear();
     setHasTrackedOperations(false);
@@ -412,7 +420,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
       }
     },
-    [trackActiveOperation],
+    [setStatusNotice, trackActiveOperation],
   );
 
   useEffect(() => {
@@ -501,15 +509,32 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     trackActiveOperation(op);
     sessionOpIdsRef.current.add(op.operationId);
-    setDismissedOpIds((prev) => prev.filter((id) => id !== op.operationId));
     if (!isOperationActive(op) || trackedOpIdsRef.current.has(op.operationId)) {
       setOperations((prev) => mergeOperationSnapshot(prev, op));
     }
   }, [trackActiveOperation]);
 
-  const handleDismissOperation = useCallback((operationId: string) => {
-    setDismissedOpIds((prev) => (prev.includes(operationId) ? prev : [...prev, operationId]));
-  }, []);
+  useEffect(() => {
+    for (const op of operations) {
+      const payload = operationToNotificationInput(op, {
+        idPrefix: 'dockerctl:op',
+        ownerPluginId: 'dockerctl',
+        ownerLabel: 'Docker 控制台',
+        testIdMap: {
+          pull_image: 'docker-pull-operation-card',
+          container_upgrade: 'docker-container-upgrade-operation-card',
+          compose_engine_install: 'docker-compose-engine-operation-card',
+          compose_up: 'docker-compose-up-operation-card',
+        },
+      });
+      const sig = JSON.stringify(payload);
+      if (publishedOpSigRef.current.get(payload.id) === sig) {
+        continue;
+      }
+      publishedOpSigRef.current.set(payload.id, sig);
+      void publish(payload);
+    }
+  }, [operations, publish]);
 
   useEffect(() => {
     if (!hasTrackedOperations || typeof window === 'undefined') {
@@ -649,64 +674,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const activeComposeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['compose_engine_install'] }),
     [operations],
-  );
-  const visibleContainerUpgradeOps = useMemo(
-    () =>
-      selectVisibleOperations(operations, {
-        dismissedIds: dismissedOpIds,
-        sessionOpIds: sessionOpIdsRef.current,
-        kinds: ['container_upgrade'],
-      }),
-    [dismissedOpIds, operations],
-  );
-  const visiblePullOps = useMemo(
-    () =>
-      selectVisibleOperations(operations, {
-        dismissedIds: dismissedOpIds,
-        sessionOpIds: sessionOpIdsRef.current,
-        kinds: ['pull_image'],
-      }),
-    [dismissedOpIds, operations],
-  );
-  const visibleComposeEngineOps = useMemo(
-    () =>
-      selectVisibleOperations(operations, {
-        dismissedIds: dismissedOpIds,
-        sessionOpIds: sessionOpIdsRef.current,
-        kinds: ['compose_engine_install'],
-      }),
-    [dismissedOpIds, operations],
-  );
-  const visibleComposeUpOps = useMemo(
-    () =>
-      selectVisibleOperations(operations, {
-        dismissedIds: dismissedOpIds,
-        sessionOpIds: sessionOpIdsRef.current,
-        kinds: ['compose_up'],
-      }),
-    [dismissedOpIds, operations],
-  );
-  const backgroundActiveOpsOutsideTab = useMemo(
-    () =>
-      operations.filter((op) => {
-        if (!isOperationActive(op) && op.operationStatus !== 'interrupted') {
-          return false;
-        }
-        if (op.operationStatus === 'interrupted' && dismissedOpIds.includes(op.operationId)) {
-          return false;
-        }
-        if (op.kind === 'container_upgrade') {
-          return activeTab !== 'containers';
-        }
-        if (op.kind === 'pull_image') {
-          return activeTab !== 'images';
-        }
-        if (op.kind === 'compose_engine_install' || op.kind === 'compose_up') {
-          return activeTab !== 'compose';
-        }
-        return false;
-      }),
-    [activeTab, dismissedOpIds, operations],
   );
 
   const handleCopySshCommand = async (cmdText: string, label: string) => {
@@ -2223,25 +2190,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         </div>
       ) : null}
 
-      {statusNotice ? (
-        <div className="hg-modal-info-box" role="status" data-testid="docker-status-notice">
-          {statusNotice}
-        </div>
-      ) : null}
-
-      {backgroundActiveOpsOutsideTab.length > 0 ? (
-        <div className="hg-workbench-stack" data-testid="docker-background-ops-banner">
-          {backgroundActiveOpsOutsideTab.map((op) => (
-            <OperationProgressCard
-              key={op.operationId}
-              operation={op}
-              onDismiss={handleDismissOperation}
-              testId={`docker-bg-op-${op.kind}`}
-            />
-          ))}
-        </div>
-      ) : null}
-
       {/* Main Workbench Panel */}
       <section className="hg-dm-panel">
         <div className="hg-wb-toolbar">
@@ -2317,18 +2265,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {/* Tab 1: Containers */}
         {activeTab === 'containers' ? (
           <div className="hg-dm-docker-list" data-testid="docker-containers-list">
-            {visibleContainerUpgradeOps.length > 0 ? (
-              <div className="hg-workbench-stack" data-testid="docker-upgrade-operation-list">
-                {visibleContainerUpgradeOps.map((op) => (
-                  <OperationProgressCard
-                    key={op.operationId}
-                    operation={op}
-                    onDismiss={handleDismissOperation}
-                    testId={`docker-upgrade-op-${op.target}`}
-                  />
-                ))}
-              </div>
-            ) : null}
             {containers.length === 0 ? (() => {
               const emptyPresentation = resolveDockerContainersEmptyState(liveSnapshotLoaded);
               return (
@@ -2517,19 +2453,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <span>{activePullOrComposeOp?.kind === 'pull_image' ? '正在拉取镜像…' : '拉取镜像'}</span>
               </button>
             </div>
-
-            {visiblePullOps.length > 0 ? (
-              <div className="hg-workbench-stack" data-testid="docker-pull-operation-list">
-                {visiblePullOps.map((op) => (
-                  <OperationProgressCard
-                    key={op.operationId}
-                    operation={op}
-                    onDismiss={handleDismissOperation}
-                    testId="docker-pull-operation-card"
-                  />
-                ))}
-              </div>
-            ) : null}
 
             <div className="hg-dm-docker-list">
               {sortedImages.length === 0 ? (
@@ -2779,18 +2702,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   ) : null}
                 </div>
               </div>
-              {visibleComposeEngineOps.length > 0 ? (
-                <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
-                  {visibleComposeEngineOps.map((op) => (
-                    <OperationProgressCard
-                      key={op.operationId}
-                      operation={op}
-                      onDismiss={handleDismissOperation}
-                      testId="docker-compose-engine-operation-card"
-                    />
-                  ))}
-                </div>
-              ) : null}
               {composeCustomOpen ? (
                 <div
                   className="hg-workbench-stack"
@@ -2863,18 +2774,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </button>
                 </div>
               </div>
-              {visibleComposeUpOps.length > 0 ? (
-                <div className="hg-workbench-stack">
-                  {visibleComposeUpOps.map((op) => (
-                    <OperationProgressCard
-                      key={op.operationId}
-                      operation={op}
-                      onDismiss={handleDismissOperation}
-                      testId="docker-compose-up-operation-card"
-                    />
-                  ))}
-                </div>
-              ) : null}
               <div>
                 <label className="hg-field-label" htmlFor="docker-compose-stack-name-input">
                   编排栈名称（stackName，留空时将尝试从 YAML 顶层 name 字段提取）

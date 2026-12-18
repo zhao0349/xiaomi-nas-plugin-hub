@@ -46,6 +46,11 @@ from .distribution import PluginDistribution
 from .download_bridge import build_download_bridge_capabilities, stage_export_file
 from .installer import HubError, HubInstaller
 from .manifest import MAX_PACKAGE_BYTES
+from .notifications import (
+    NotificationActiveError,
+    NotificationCenter,
+    NotificationValidationError,
+)
 from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
 from .updater import HubUpdater
@@ -483,6 +488,7 @@ class HubWebServer(ThreadingHTTPServer):
         self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
+        self._owns_notification_center = False
         effective_state_dir = state_dir
         if effective_state_dir is None:
             effective_state_dir = getattr(installer, "security_state_dir", None) or getattr(
@@ -500,6 +506,7 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = shared_security_from.secret_key
             self.lan_auth = shared_security_from.lan_auth
             self.revocation_store = shared_security_from.revocation_store
+            self.notification_center = shared_security_from.notification_center
             self.operation_coordinator = shared_security_from.operation_coordinator
         else:
             self.login_concurrency_guard = threading.BoundedSemaphore(2)
@@ -510,6 +517,7 @@ class HubWebServer(ThreadingHTTPServer):
             self.secret_key = b""
             self.lan_auth = LanAuthManager(auth_file=None)
             self.revocation_store = BoundedRevocationStore(max_entries=0, backing_file=None)
+            self.notification_center = NotificationCenter(state_file=None)
             self.operation_coordinator = HubOperationCoordinator(state_file=None)
         else:
             self.login_limiter = LoginRateLimiter(
@@ -530,11 +538,27 @@ class HubWebServer(ThreadingHTTPServer):
                 on_overflow=lambda: self.lan_auth.bump_session_epoch(),
                 epoch_provider=lambda: self.lan_auth.session_epoch,
             )
+            self.notification_center = NotificationCenter(
+                state_file=(effective_state_dir / "notifications-state.json")
+                if effective_state_dir
+                else None,
+                owner_liveness_probe=self._probe_notification_owner_liveness,
+                logger=self.logger,
+            )
             self.operation_coordinator = HubOperationCoordinator(
                 state_file=(effective_state_dir / "operations-state.json")
                 if effective_state_dir
                 else None,
                 logger=self.logger,
+                on_change=self.notification_center.sync_hub_operation,
+            )
+            for boot_op in reversed(self.operation_coordinator.list_operations()):
+                self.notification_center.sync_hub_operation(boot_op)
+            self.installer.on_plugin_lifecycle = (
+                lambda plugin_id, event: self.notification_center.remove_by_owner(
+                    plugin_id,
+                    ongoing_only=(event == "stopped"),
+                )
             )
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
@@ -645,9 +669,34 @@ class HubWebServer(ThreadingHTTPServer):
             try:
                 self.webapp_proxy.start()
                 self._owns_webapp_proxy = True
+                self.notification_center.start_gc_thread()
+                self._owns_notification_center = True
             except Exception:
+                self.notification_center.stop_gc_thread()
+                if self._owns_webapp_proxy and self.webapp_proxy is not None:
+                    self.webapp_proxy.stop()
                 super().server_close()
                 raise
+
+    def _probe_notification_owner_liveness(
+        self,
+        plugin_id: str,
+        check_service: bool,
+    ) -> tuple[bool, bool | None]:
+        effective_check_service = check_service
+        if effective_check_service:
+            for op in self.operation_coordinator.list_operations():
+                if (
+                    op.get("kind") == "plugin_install"
+                    and op.get("target") == plugin_id
+                    and op.get("operationStatus") in ("queued", "running")
+                ):
+                    effective_check_service = False
+                    break
+        return self.installer.inspect_plugin_liveness(
+            plugin_id,
+            check_service=effective_check_service,
+        )
 
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
@@ -715,6 +764,8 @@ class HubWebServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
+            if getattr(self, "_owns_notification_center", False) and getattr(self, "notification_center", None) is not None:
+                self.notification_center.stop_gc_thread()
             if getattr(self, "_owns_webapp_proxy", False) and getattr(self, "webapp_proxy", None) is not None:
                 self.webapp_proxy.stop()
         finally:
@@ -2129,6 +2180,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
             return
+        if req_path == "/api/notifications":
+            self._handle_notifications_get(base_prefix)
+            return
         if req_path in ("/api/diagnostics", "/api/diagnostics/download"):
             session = self._require_auth(mutate=False)
             if not session:
@@ -2982,6 +3036,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path.startswith("/api/web-apps/"):
             self._handle_web_apps_mutation(req_path.removeprefix("/api/web-apps/"))
             return
+        if req_path.startswith("/api/notifications/"):
+            self._handle_notifications_post(req_path.removeprefix("/api/notifications/"))
+            return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
                             "/api/plugin/clean-data", "/api/install/preview", "/api/install/manual",
                             "/api/install/discard", "/api/install/cancel"):
@@ -3230,6 +3287,146 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 err_status,
                 {"ok": False, "errorCode": err_code, "error": err_msg},
+            )
+
+    def _handle_notifications_get(self, base_prefix: str) -> None:
+        if self._has_conflicting_client_identity():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "当前账号无插件中心管理权限"},
+            )
+            return
+        sess = self._verify_session()
+        new_token: str | None = None
+        if sess is None and self._is_trusted_client():
+            new_token, csrf = self._issue_session()
+            sess = {
+                "token": new_token,
+                "csrf": csrf,
+                "channel": "app_proxy",
+                "epoch": self.hub_server.lan_auth.session_epoch,
+            }
+        if sess is None:
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"ok": False, "error": "请从小米智能存储客户端重新打开插件中心"},
+            )
+            return
+        if sess.get("channel") == "lan_setup":
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "PASSWORD_RESET_REQUIRED", "error": "请先设置管理密码"},
+            )
+            return
+        payload: dict[str, Any] = {
+            "ok": True,
+            "notifications": self.hub_server.notification_center.list_visible(),
+            "serverNowMs": self.hub_server.notification_center.now_ms(),
+            "csrfToken": str(sess["csrf"]),
+        }
+        headers: dict[str, str] | None = None
+        if new_token:
+            payload["sessionToken"] = new_token
+            headers = {"Set-Cookie": self._session_cookie(new_token, base_prefix)}
+        self._send_json(HTTPStatus.OK, payload, headers)
+
+    def _handle_notifications_post(self, action: str) -> None:
+        if action not in ("upsert", "heartbeat", "remove", "dismiss"):
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        sess = self._require_auth(mutate=True)
+        if not sess:
+            return
+        center = self.hub_server.notification_center
+        try:
+            if action == "upsert":
+                body = self._read_strict_json_dict(
+                    max_bytes=8192,
+                    allowed_keys={
+                        "id",
+                        "ownerPluginId",
+                        "ownerLabel",
+                        "title",
+                        "status",
+                        "stage",
+                        "progressMode",
+                        "percent",
+                        "detail",
+                        "error",
+                        "actionKind",
+                        "actionTarget",
+                        "linkAction",
+                        "testId",
+                        "leaseMs",
+                    },
+                )
+                item = center.upsert(body)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "notification": item,
+                        "notifications": center.list_visible(),
+                        "serverNowMs": center.now_ms(),
+                    },
+                )
+                return
+            if action == "heartbeat":
+                body = self._read_strict_json_dict(
+                    max_bytes=2048,
+                    allowed_keys={"id", "ownerPluginId"},
+                )
+                nid = self._require_str_field(body, "id") or ""
+                owner_id = self._require_str_field(body, "ownerPluginId", required=False)
+                alive = center.heartbeat(nid, owner_plugin_id=owner_id)
+                self._send_json(HTTPStatus.OK, {"ok": True, "alive": alive})
+                return
+            if action == "remove":
+                body = self._read_strict_json_dict(
+                    max_bytes=2048,
+                    allowed_keys={"id", "ownerPluginId"},
+                )
+                nid = self._require_str_field(body, "id") or ""
+                owner_id = self._require_str_field(body, "ownerPluginId", required=False)
+                removed = center.remove(nid, owner_plugin_id=owner_id)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "removed": removed,
+                        "notifications": center.list_visible(),
+                        "serverNowMs": center.now_ms(),
+                    },
+                )
+                return
+            body = self._read_strict_json_dict(
+                max_bytes=2048,
+                allowed_keys={"id", "clearFinished"},
+            )
+            nid = self._require_str_field(body, "id", required=False)
+            raw_clear = body.get("clearFinished", False)
+            if not isinstance(raw_clear, bool):
+                raise NotificationValidationError("clearFinished 必须为布尔值")
+            dismissed_count = center.dismiss(notification_id=nid, clear_finished=raw_clear)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "dismissedCount": dismissed_count,
+                    "notifications": center.list_visible(),
+                    "serverNowMs": center.now_ms(),
+                },
+            )
+        except NotificationActiveError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"ok": False, "errorCode": "NOTIFICATION_ACTIVE", "error": str(exc)},
+            )
+        except (NotificationValidationError, HubError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_NOTIFICATION", "error": str(exc)},
             )
 
 

@@ -19,6 +19,7 @@ if (typeof document !== 'undefined') {
     const assetBase = normalizeSafeAssetBase(readMicroAppPublicPath()) || undefined;
     mountHyperGlassDeviceManager(document, {
       assetBase,
+      marketPath,
       onReturn:
         !isDesktopApp && marketPath && /^\/(?:plugin\/u?\d+\/pluginhub\/)?$/.test(marketPath)
           ? () => window.location.assign(marketPath)

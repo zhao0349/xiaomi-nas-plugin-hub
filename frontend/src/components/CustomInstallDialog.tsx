@@ -7,6 +7,7 @@ import { ModalStackHost } from './ModalStack';
 import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
 import { MarketSourcesPanel, type SourceConfirmation } from './MarketSourcesPanel';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
+import { useToast } from './NotificationCenterProvider';
 
 interface PackageCompatibility {
   status:
@@ -58,6 +59,7 @@ interface Props {
 export const CustomInstallDialog: React.FC<Props> = ({
   hubUrl, buildHeaders, operations, observe, refresh, onAuthExpired, onClose, hostBusy,
 }) => {
+  const toast = useToast();
   const [preview, setPreview] = useState<PackagePreview | null>(null);
   const [pending, setPending] = useState<'upload' | 'install' | 'discard' | null>(null);
   const [operationId, setOperationId] = useState<string | null>(null);
@@ -142,8 +144,10 @@ export const CustomInstallDialog: React.FC<Props> = ({
       if (op) {
         setOperationId(op.operationId);
         observe(op);
+        toast(`${preview.installedVersion ? '开始更新' : '开始安装'}：${preview.name}`);
       } else {
         setInstalled(true);
+        toast(`已安装 ${preview.name}`);
         refresh();
       }
     } catch (err) {
