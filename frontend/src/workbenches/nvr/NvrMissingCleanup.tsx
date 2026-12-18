@@ -31,6 +31,10 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
   const dismissedIdsRef = useRef<Set<string>>(new Set());
   const publishedSigRef = useRef<Map<string, string>>(new Map());
   const notifIdToRawIdRef = useRef<Map<string, string>>(new Map());
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
+  const dismissQueueRef = useRef<string[]>([]);
+  const drainingDismissRef = useRef(false);
   const refresh = useCallback(async () => {
     if (pending.current) return;
     const request = ++version.current;
@@ -72,10 +76,61 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
     } catch (e) {
       if (request === version.current) setError(e instanceof Error ? e.message : '失效记录清理请求失败');
       return false;
-    } finally { pending.current = false; setBusy(false); }
+    } finally {
+      pending.current = false;
+      setBusy(false);
+      if (dismissQueueRef.current.length > 0 && readyRef.current) {
+        void drainDismissQueue();
+      }
+    }
   }
   const changeRef = useRef(change);
   changeRef.current = change;
+
+  const drainDismissQueue = useCallback(async () => {
+    if (drainingDismissRef.current) return;
+    drainingDismissRef.current = true;
+    try {
+      while (dismissQueueRef.current.length > 0) {
+        if (!readyRef.current || pending.current) {
+          break;
+        }
+        const nextId = dismissQueueRef.current[0];
+        const ok = await changeRef.current('dismiss', nextId);
+        if (dismissQueueRef.current[0] === nextId) {
+          dismissQueueRef.current.shift();
+        }
+        if (!ok) {
+          break;
+        }
+      }
+    } finally {
+      drainingDismissRef.current = false;
+      if (dismissQueueRef.current.length > 0 && readyRef.current && !pending.current) {
+        void drainDismissQueue();
+      }
+    }
+  }, []);
+
+  const enqueueBackendDismiss = useCallback(
+    (targetId: string) => {
+      if (!targetId) return;
+      dismissedIdsRef.current.add(targetId);
+      const nid = toCleanupNotifId(targetId);
+      publishedSigRef.current.delete(nid);
+      if (!dismissQueueRef.current.includes(targetId)) {
+        dismissQueueRef.current.push(targetId);
+      }
+      void drainDismissQueue();
+    },
+    [drainDismissQueue],
+  );
+
+  useEffect(() => {
+    if (ready && dismissQueueRef.current.length > 0 && !pending.current) {
+      void drainDismissQueue();
+    }
+  }, [ready, drainDismissQueue]);
 
   useEffect(() => {
     return registerDismissListener((dismissedIds) => {
@@ -84,12 +139,10 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
         const targetId =
           notifIdToRawIdRef.current.get(nid) ?? nid.slice(MISSING_CLEANUP_NOTIF_PREFIX.length);
         if (!targetId) continue;
-        dismissedIdsRef.current.add(targetId);
-        publishedSigRef.current.delete(nid);
-        void changeRef.current('dismiss', targetId);
+        enqueueBackendDismiss(targetId);
       }
     });
-  }, [registerDismissListener]);
+  }, [enqueueBackendDismiss, registerDismissListener]);
 
   useEffect(() => {
     if (error && error !== prevErrorRef.current) {
@@ -107,7 +160,13 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
         return;
       }
       publishedSigRef.current.set(payload.id, sig);
-      void publish(payload);
+      void publish(payload).then((result) => {
+        if (result === 'dismissed' && payload.status !== 'running' && payload.status !== 'queued') {
+          enqueueBackendDismiss(rawId);
+        } else if (result === 'failed' && publishedSigRef.current.get(payload.id) === sig) {
+          publishedSigRef.current.delete(payload.id);
+        }
+      });
     };
 
     const prevJob = prevJobStatusRef.current;
@@ -128,9 +187,7 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
         });
       } else if (job.status === 'failed') {
         if (dismissedIdsRef.current.has(job.id)) {
-          if (ready && !pending.current) {
-            void changeRef.current('dismiss', job.id);
-          }
+          enqueueBackendDismiss(job.id);
         } else {
           publishIfChanged(job.id, {
             id: jobNotifId,
@@ -168,9 +225,7 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
       }
       prevNoticeIdRef.current = notice.id;
       if (dismissedIdsRef.current.has(notice.id)) {
-        if (ready && !pending.current) {
-          void changeRef.current('dismiss', notice.id);
-        }
+        enqueueBackendDismiss(notice.id);
       } else {
         publishIfChanged(notice.id, {
           id: noticeNotifId,
@@ -188,7 +243,7 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
     } else {
       prevNoticeIdRef.current = null;
     }
-  }, [ctx, job, notice, ready, publish, remove, toast]);
+  }, [ctx, enqueueBackendDismiss, job, notice, publish, remove, toast]);
 
   return { job, notice, ready, busy, error, refresh, start: () => change('start'), dismiss: (id: string) => change('dismiss', id) };
 }
