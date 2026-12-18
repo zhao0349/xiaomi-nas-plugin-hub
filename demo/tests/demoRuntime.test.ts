@@ -374,7 +374,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(diagBody.diagnostics.schemaVersion, 2);
   assert.equal(diagBody.diagnostics.options.windowMinutes, 60);
   assert.equal(diagBody.diagnostics.options.fullLogs, false);
-  assert.equal(diagBody.diagnostics.hub.version, '1.4.1');
+  assert.equal(diagBody.diagnostics.hub.version, '1.5.0');
   assert.equal(diagBody.diagnostics.hub.filesPresence.webAppsJson, true);
   assert.equal(diagBody.diagnostics.hub.webApps.count, 2);
   assert.ok(diagBody.diagnostics.hub.nativeProjectionKeys.includes('xmhubweb12001'));
@@ -627,7 +627,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     catalog: { packages: Array<{ id: string; version: string }> };
   };
   const nvrPkg = nvrCat.catalog.packages.find((pkg) => pkg.id === 'nvr');
-  assert.equal(nvrPkg?.version, '0.1.3');
+  assert.equal(nvrPkg?.version, '0.1.4');
   assert.ok(nvrState.cameras.length >= 2);
   const nowSec = Math.floor(Date.now() / 1000);
   const mediaSess = (await (
