@@ -138,6 +138,112 @@ def _normalize_lease_ms(
     return max(MIN_LEASE_MS, min(MAX_LEASE_MS, int(raw_lease)))
 
 
+def _parse_notification_fields(
+    raw: dict[str, Any],
+    *,
+    allow_unleased: bool | None = None,
+    strict_progress: bool = True,
+) -> dict[str, Any]:
+    nid = _require_clean_str(raw.get("id"), "id", required=True, max_len=96)
+    if not _ID_RE.fullmatch(nid):
+        raise NotificationValidationError("id 格式无效")
+    owner_id = _require_clean_str(raw.get("ownerPluginId"), "ownerPluginId", required=True, max_len=64)
+    if not _OWNER_ID_RE.fullmatch(owner_id):
+        raise NotificationValidationError("ownerPluginId 格式无效")
+    default_owner_label = "插件中心" if owner_id == "hub" else owner_id
+    owner_label = (
+        _require_clean_str(
+            raw.get("ownerLabel"),
+            "ownerLabel",
+            required=False,
+            max_len=64,
+            default=default_owner_label,
+        )
+        or default_owner_label
+    )
+    title = _require_clean_str(raw.get("title"), "title", required=True, max_len=160)
+    status = _require_clean_str(raw.get("status"), "status", required=True, max_len=32)
+    if status not in VALID_NOTIFICATION_STATUSES:
+        raise NotificationValidationError("status 无效")
+    stage = _require_clean_str(raw.get("stage"), "stage", required=False, max_len=120, default="")
+    detail = _require_clean_str(raw.get("detail"), "detail", required=False, max_len=320, default="")
+    error = _require_clean_str(raw.get("error"), "error", required=False, max_len=400, default="") or None
+
+    pct_raw = raw.get("percent")
+    pct_val: float | None = None
+    if pct_raw is not None:
+        if isinstance(pct_raw, bool) or not isinstance(pct_raw, (int, float)) or not math.isfinite(pct_raw):
+            if strict_progress:
+                raise NotificationValidationError("percent 必须为有限数字")
+        else:
+            pct_val = round(max(0.0, min(100.0, float(pct_raw))), 1)
+
+    raw_mode = raw.get("progressMode")
+    if raw_mode is not None:
+        if not isinstance(raw_mode, str) or raw_mode not in VALID_PROGRESS_MODES:
+            if strict_progress:
+                raise NotificationValidationError("progressMode 无效")
+            progress_mode = "determinate" if pct_val is not None else "indeterminate"
+        else:
+            progress_mode = raw_mode
+    else:
+        progress_mode = "determinate" if pct_val is not None else "indeterminate"
+    if progress_mode == "determinate" and pct_val is None:
+        progress_mode = "indeterminate"
+    elif progress_mode == "indeterminate":
+        pct_val = None
+
+    action_kind: str | None = None
+    action_target: str | None = None
+    action_kind_raw = raw.get("actionKind")
+    if action_kind_raw is not None:
+        ak = _require_clean_str(action_kind_raw, "actionKind", required=True, max_len=48)
+        if ak not in VALID_ACTION_KINDS:
+            raise NotificationValidationError("actionKind 不受支持")
+        at = _require_clean_str(raw.get("actionTarget"), "actionTarget", required=True, max_len=96)
+        if not _ID_RE.fullmatch(at):
+            raise NotificationValidationError("actionTarget 格式无效")
+        if status in ACTIVE_NOTIFICATION_STATUSES:
+            action_kind = ak
+            action_target = at
+
+    link_action = _validate_link_action(raw.get("linkAction"))
+
+    test_id: str | None = None
+    test_id_raw = raw.get("testId")
+    if test_id_raw is not None:
+        tid = _require_clean_str(test_id_raw, "testId", required=False, max_len=96)
+        if tid:
+            if not _ID_RE.fullmatch(tid):
+                raise NotificationValidationError("testId 格式无效")
+            test_id = tid
+
+    effective_allow_unleased = (owner_id == "hub") if allow_unleased is None else allow_unleased
+    lease_ms = _normalize_lease_ms(
+        raw.get("leaseMs"),
+        has_key="leaseMs" in raw,
+        status=status,
+        allow_unleased=effective_allow_unleased,
+    )
+    return {
+        "id": nid,
+        "ownerPluginId": owner_id,
+        "ownerLabel": owner_label,
+        "title": title,
+        "status": status,
+        "stage": stage,
+        "progressMode": progress_mode,
+        "percent": pct_val,
+        "detail": detail,
+        "error": error,
+        "actionKind": action_kind,
+        "actionTarget": action_target,
+        "linkAction": link_action,
+        "testId": test_id,
+        "leaseMs": lease_ms,
+    }
+
+
 def build_notification_public_view(rec: dict[str, Any]) -> dict[str, Any]:
     view: dict[str, Any] = {
         "id": str(rec["id"]),
@@ -243,75 +349,8 @@ class NotificationCenter:
             self._persist_locked()
 
     def _coerce_stored_record(self, raw: dict[str, Any], *, now_ms: int) -> dict[str, Any]:
-        nid = _require_clean_str(raw.get("id"), "id", required=True, max_len=96)
-        if not _ID_RE.fullmatch(nid):
-            raise NotificationValidationError("id 格式无效")
-        owner_id = _require_clean_str(raw.get("ownerPluginId"), "ownerPluginId", required=True, max_len=64)
-        if not _OWNER_ID_RE.fullmatch(owner_id):
-            raise NotificationValidationError("ownerPluginId 格式无效")
-        owner_label = _require_clean_str(
-            raw.get("ownerLabel"),
-            "ownerLabel",
-            required=False,
-            max_len=64,
-            default=("插件中心" if owner_id == "hub" else owner_id),
-        )
-        if not owner_label:
-            owner_label = "插件中心" if owner_id == "hub" else owner_id
-        title = _require_clean_str(raw.get("title"), "title", required=True, max_len=160)
-        status = _require_clean_str(raw.get("status"), "status", required=True, max_len=32)
-        if status not in VALID_NOTIFICATION_STATUSES:
-            raise NotificationValidationError("status 无效")
-        stage = _require_clean_str(raw.get("stage"), "stage", required=False, max_len=120, default="")
-        detail = _require_clean_str(raw.get("detail"), "detail", required=False, max_len=320, default="")
-        raw_error = raw.get("error")
-        error = _require_clean_str(raw_error, "error", required=False, max_len=400, default="") or None
-
-        pct_raw = raw.get("percent")
-        pct_val: float | None = None
-        if isinstance(pct_raw, (int, float)) and not isinstance(pct_raw, bool) and math.isfinite(pct_raw):
-            pct_val = round(max(0.0, min(100.0, float(pct_raw))), 1)
-        raw_mode = raw.get("progressMode")
-        if raw_mode in VALID_PROGRESS_MODES:
-            progress_mode = str(raw_mode)
-        else:
-            progress_mode = "determinate" if pct_val is not None else "indeterminate"
-        if progress_mode == "determinate" and pct_val is None:
-            progress_mode = "indeterminate"
-        elif progress_mode == "indeterminate":
-            pct_val = None
-
-        action_kind_raw = raw.get("actionKind")
-        action_kind: str | None = None
-        action_target: str | None = None
-        if action_kind_raw is not None:
-            ak = _require_clean_str(action_kind_raw, "actionKind", required=True, max_len=48)
-            if ak not in VALID_ACTION_KINDS:
-                raise NotificationValidationError("actionKind 不受支持")
-            at = _require_clean_str(raw.get("actionTarget"), "actionTarget", required=True, max_len=96)
-            if not _ID_RE.fullmatch(at):
-                raise NotificationValidationError("actionTarget 格式无效")
-            if status in ACTIVE_NOTIFICATION_STATUSES:
-                action_kind = ak
-                action_target = at
-
-        link_action = _validate_link_action(raw.get("linkAction"))
-
-        test_id_raw = raw.get("testId")
-        test_id: str | None = None
-        if test_id_raw is not None:
-            tid = _require_clean_str(test_id_raw, "testId", required=False, max_len=96)
-            if tid:
-                if not _ID_RE.fullmatch(tid):
-                    raise NotificationValidationError("testId 格式无效")
-                test_id = tid
-
-        lease_ms = _normalize_lease_ms(
-            raw.get("leaseMs"),
-            has_key="leaseMs" in raw,
-            status=status,
-            allow_unleased=(owner_id == "hub"),
-        )
+        base = _parse_notification_fields(raw, allow_unleased=None, strict_progress=False)
+        status = base["status"]
         created_ms = (
             int(raw["createdAtMs"])
             if isinstance(raw.get("createdAtMs"), (int, float)) and not isinstance(raw.get("createdAtMs"), bool)
@@ -335,21 +374,7 @@ class NotificationCenter:
             else updated_ms
         )
         return {
-            "id": nid,
-            "ownerPluginId": owner_id,
-            "ownerLabel": owner_label,
-            "title": title,
-            "status": status,
-            "stage": stage,
-            "progressMode": progress_mode,
-            "percent": pct_val,
-            "detail": detail,
-            "error": error,
-            "actionKind": action_kind,
-            "actionTarget": action_target,
-            "linkAction": link_action,
-            "testId": test_id,
-            "leaseMs": lease_ms,
+            **base,
             "createdAtMs": created_ms,
             "updatedAtMs": updated_ms,
             "finishedAtMs": finished_ms,
@@ -419,78 +444,14 @@ class NotificationCenter:
     ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise NotificationValidationError("通知负载必须为 JSON 对象")
-        nid = _require_clean_str(payload.get("id"), "id", required=True, max_len=96)
-        if not _ID_RE.fullmatch(nid):
-            raise NotificationValidationError("id 格式无效")
-        owner_id = _require_clean_str(payload.get("ownerPluginId"), "ownerPluginId", required=True, max_len=64)
-        if not _OWNER_ID_RE.fullmatch(owner_id):
-            raise NotificationValidationError("ownerPluginId 格式无效")
-        owner_label = _require_clean_str(
-            payload.get("ownerLabel"),
-            "ownerLabel",
-            required=False,
-            max_len=64,
-            default=("插件中心" if owner_id == "hub" else owner_id),
-        )
-        if not owner_label:
-            owner_label = "插件中心" if owner_id == "hub" else owner_id
-        title = _require_clean_str(payload.get("title"), "title", required=True, max_len=160)
-        status = _require_clean_str(payload.get("status"), "status", required=True, max_len=32)
-        if status not in VALID_NOTIFICATION_STATUSES:
-            raise NotificationValidationError("status 无效")
-        stage = _require_clean_str(payload.get("stage"), "stage", required=False, max_len=120, default="")
-        detail = _require_clean_str(payload.get("detail"), "detail", required=False, max_len=320, default="")
-        error = _require_clean_str(payload.get("error"), "error", required=False, max_len=400, default="") or None
-
-        pct_raw = payload.get("percent")
-        pct_val: float | None = None
-        if pct_raw is not None:
-            if isinstance(pct_raw, bool) or not isinstance(pct_raw, (int, float)) or not math.isfinite(pct_raw):
-                raise NotificationValidationError("percent 必须为有限数字")
-            pct_val = round(max(0.0, min(100.0, float(pct_raw))), 1)
-        raw_mode = payload.get("progressMode")
-        if raw_mode is not None:
-            if not isinstance(raw_mode, str) or raw_mode not in VALID_PROGRESS_MODES:
-                raise NotificationValidationError("progressMode 无效")
-            progress_mode = raw_mode
-        else:
-            progress_mode = "determinate" if pct_val is not None else "indeterminate"
-        if progress_mode == "determinate" and pct_val is None:
-            progress_mode = "indeterminate"
-        elif progress_mode == "indeterminate":
-            pct_val = None
-
-        action_kind_raw = payload.get("actionKind")
-        action_kind: str | None = None
-        action_target: str | None = None
-        if action_kind_raw is not None:
-            ak = _require_clean_str(action_kind_raw, "actionKind", required=True, max_len=48)
-            if ak not in VALID_ACTION_KINDS:
-                raise NotificationValidationError("actionKind 不受支持")
-            at = _require_clean_str(payload.get("actionTarget"), "actionTarget", required=True, max_len=96)
-            if not _ID_RE.fullmatch(at):
-                raise NotificationValidationError("actionTarget 格式无效")
-            if status in ACTIVE_NOTIFICATION_STATUSES:
-                action_kind = ak
-                action_target = at
-
-        link_action = _validate_link_action(payload.get("linkAction"))
-
-        test_id_raw = payload.get("testId")
-        test_id: str | None = None
-        if test_id_raw is not None:
-            tid = _require_clean_str(test_id_raw, "testId", required=False, max_len=96)
-            if tid:
-                if not _ID_RE.fullmatch(tid):
-                    raise NotificationValidationError("testId 格式无效")
-                test_id = tid
-
-        lease_ms = _normalize_lease_ms(
-            payload.get("leaseMs"),
-            has_key="leaseMs" in payload,
-            status=status,
+        base = _parse_notification_fields(
+            payload,
             allow_unleased=allow_unleased,
+            strict_progress=True,
         )
+        nid = base["id"]
+        owner_id = base["ownerPluginId"]
+        status = base["status"]
 
         with self._lock:
             now_ms = self._now_ms()
@@ -512,31 +473,14 @@ class NotificationCenter:
             else:
                 finished_ms = updated_ms
 
-            if existing is not None and existing["dismissed"] and status not in ACTIVE_NOTIFICATION_STATUSES:
-                # Anti-resurrection guard: keep dismissed=True against stale terminal updates.
-                dismissed = True
-            elif status in ACTIVE_NOTIFICATION_STATUSES:
-                dismissed = False
-            else:
-                dismissed = False
+            # Anti-resurrection guard: keep dismissed=True against stale terminal updates.
+            dismissed = bool(
+                existing is not None and existing["dismissed"] and status not in ACTIVE_NOTIFICATION_STATUSES
+            )
 
             prev_status = existing["status"] if existing is not None else None
             rec = {
-                "id": nid,
-                "ownerPluginId": owner_id,
-                "ownerLabel": owner_label,
-                "title": title,
-                "status": status,
-                "stage": stage,
-                "progressMode": progress_mode,
-                "percent": pct_val,
-                "detail": detail,
-                "error": error,
-                "actionKind": action_kind,
-                "actionTarget": action_target,
-                "linkAction": link_action,
-                "testId": test_id,
-                "leaseMs": lease_ms,
+                **base,
                 "createdAtMs": created_ms,
                 "updatedAtMs": updated_ms,
                 "finishedAtMs": finished_ms,

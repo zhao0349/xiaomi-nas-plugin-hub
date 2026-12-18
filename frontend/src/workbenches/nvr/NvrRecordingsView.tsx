@@ -5,7 +5,7 @@ import { TimePicker } from '../../components/TimePicker';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { dispatchNvrPreparedDownload, dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import { useNotificationCenter } from '../../components/NotificationCenterProvider';
-import type { NotificationLinkAction } from '../../lib/notificationCenter';
+import { sanitizeNotificationLinkAction, type NotificationLinkAction } from '../../lib/notificationCenter';
 import { prepareNvrRange } from '../../lib/nvrPreparation';
 import { attachNvrVideoPlayer, captureVideoFramePngBlob } from '../../lib/nvrPlayer';
 import { formatClockTime, formatAudioCodecLabel, formatDurationHms, formatStorageCapacity,
@@ -26,24 +26,22 @@ interface RecordingsPage {
 function toSafeLinkAction(href: string | null | undefined, filename?: string): NotificationLinkAction | null {
   const trimmed = typeof href === 'string' ? href.trim() : '';
   if (!trimmed) return null;
-  let safeHref = '';
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    safeHref = trimmed;
-  } else if (typeof window !== 'undefined') {
+  let relHref = trimmed;
+  if (!trimmed.startsWith('/') && typeof window !== 'undefined') {
     try {
       const parsed = new URL(trimmed, window.location.href);
-      if (parsed.origin === window.location.origin) {
-        safeHref = `${parsed.pathname}${parsed.search}${parsed.hash}`;
-      }
+      if (parsed.origin !== window.location.origin) return null;
+      relHref = `${parsed.pathname}${parsed.search}${parsed.hash}`;
     } catch {
       return null;
     }
   }
-  if (!safeHref) return null;
   const cleanDownload = filename?.trim().replace(/[\\/\x00-\x1f\x7f<>"]+/g, '_').slice(0, 128);
-  return cleanDownload
-    ? { label: '直链下载 MP4', href: safeHref, download: cleanDownload }
-    : { label: '直链下载 MP4', href: safeHref };
+  return sanitizeNotificationLinkAction(
+    cleanDownload
+      ? { label: '直链下载 MP4', href: relHref, download: cleanDownload }
+      : { label: '直链下载 MP4', href: relHref },
+  );
 }
 interface NvrRecordingsProps {
   missingCleanup?: MissingCleanup;
