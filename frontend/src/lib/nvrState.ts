@@ -978,3 +978,14 @@ export function selectVisibleNvrPageItems(
   }
   return { compact: false, items: chosen };
 }
+
+/** Shared Chinese notification stage labels published by NVR tasks. */
+export const NVR_NOTIFICATION_STAGES = {
+  preparing: '正在准备',
+  exporting: '正在导出',
+  scanningCleanup: '正在扫描清理',
+  completed: '已完成',
+  downloadFailed: '下载失败',
+  exportFailed: '导出失败',
+  cleanupFailed: '清理失败',
+} as const;

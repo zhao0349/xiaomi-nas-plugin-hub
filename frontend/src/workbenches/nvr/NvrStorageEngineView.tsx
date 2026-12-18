@@ -46,6 +46,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const [deviceTimeZone, setDeviceTimeZone] = useState(savedZone);
   const [savingStorage, setSavingStorage] = useState(false);
   const [engineBusy, setEngineBusy] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const toast = useToast();
 
   useEffect(() => {
@@ -63,30 +64,34 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   const handleSaveStorage = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const dir = selectedRecordingDir.trim();
     const ret = Number(retentionDays);
     const thr = Number(diskThreshold);
     const seconds = Number(segmentSeconds);
     if (!dir) {
-      toast('请先选择专用录像目录');
+      setFormError('请先选择专用录像目录');
       return;
     }
     if (!Number.isInteger(ret) || ret < 1 || ret > 3650) {
-      toast('保留天数需为 1 至 3650 之间的整数');
+      setFormError('保留天数需为 1 至 3650 之间的整数');
       return;
     }
     if (!Number.isInteger(thr) || thr < 50 || thr > 99) {
-      toast('磁盘清理阈值需为 50 至 99 之间的整数');
+      setFormError('磁盘清理阈值需为 50 至 99 之间的整数');
       return;
     }
     if (!Number.isInteger(seconds) || seconds < 30 || seconds > 600) {
-      toast('原片目标时长须为 30 到 600 之间的整数秒');
+      setFormError('原片目标时长须为 30 到 600 之间的整数秒');
       return;
     }
-    if (!deviceTimeZone) { toast('请选择录像时区'); return; }
+    if (!deviceTimeZone) {
+      setFormError('请选择录像时区');
+      return;
+    }
     const config = { recordingDir: dir, retentionDays: ret, diskThresholdPercent: thr, segmentSeconds: seconds, deviceTimeZone };
     if (!runtimeCtx) {
-      toast('未获取到服务端上下文');
+      setFormError('未获取到服务端上下文');
       return;
     }
     setSavingStorage(true);
@@ -98,7 +103,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.storage) {
-        toast(res.error || '保存存储设置失败');
+        setFormError(res.error || '保存存储设置失败');
         return;
       }
       onStorageSaved(res.data.storage);
@@ -109,8 +114,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   };
 
   const handleEngineAction = async (action: 'start' | 'restart' | 'stop') => {
+    setFormError(null);
     if (!runtimeCtx) {
-      toast('未获取到服务端上下文');
+      setFormError('未获取到服务端上下文');
       return;
     }
     setEngineBusy(action);
@@ -122,7 +128,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.engine) {
-        toast(res.error || '引擎操作失败');
+        setFormError(res.error || '引擎操作失败');
         return;
       }
       onEngineUpdated(res.data.engine);
@@ -147,6 +153,11 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   return (
     <div className="hg-nvr-storage-layout" data-testid="nvr-storage-engine-view">
+      {formError ? (
+        <div className="hg-nvr-banner is-error" role="alert">
+          {formError}
+        </div>
+      ) : null}
       <div className="hg-wb-grid-2">
         <form className="hg-dm-panel" noValidate onSubmit={(e) => void handleSaveStorage(e)}>
           <div className="hg-dm-panel-head">

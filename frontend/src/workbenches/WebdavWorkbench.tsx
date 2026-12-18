@@ -112,22 +112,15 @@ export const WebdavWorkbench: React.FC = () => {
   const [connUserInput, setConnUserInput] = useState('');
   const [connPassInput, setConnPassInput] = useState('');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'remote' | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const toast = useToast();
-  const setNotice = useCallback(
-    (msg: string | null) => {
-      if (msg) {
-        toast(msg);
-      }
-    },
-    [toast],
-  );
   const [formState, setFormState] = useState<WebdavTaskFormState>(() =>
     createInitialWebdavTaskForm([]),
   );
   const [savedTasks, setSavedTasks] = useState<SavedWebdavTask[]>([]);
 
   const fetchLiveStatus = useCallback(
-    async (opts?: { signal?: AbortSignal; clearNotice?: boolean; tasksOnly?: boolean }) => {
+    async (opts?: { signal?: AbortSignal; tasksOnly?: boolean }) => {
       if (typeof window === 'undefined') {
         return false;
       }
@@ -151,7 +144,7 @@ export const WebdavWorkbench: React.FC = () => {
           return false;
         }
         if (!res.ok || !res.data) {
-          if (!opts?.tasksOnly) setNotice(res.error || '读取 WebDAV 服务端状态失败');
+          if (!opts?.tasksOnly) setActionError(res.error || '读取 WebDAV 服务端状态失败');
           return false;
         }
         setSavedTasks(Array.isArray(res.data.tasks) ? res.data.tasks : []);
@@ -178,9 +171,7 @@ export const WebdavWorkbench: React.FC = () => {
             remotePlaceholder: firstConn ? `请选择${firstConn.name}中的目录` : '请选择远程目录',
           };
         });
-        if (opts?.clearNotice !== false) {
-          setNotice(null);
-        }
+        setActionError(null);
         return true;
       } finally {
         if (!opts?.tasksOnly && !opts?.signal?.aborted && request === statusRequest.current) {
@@ -188,7 +179,7 @@ export const WebdavWorkbench: React.FC = () => {
         }
       }
     },
-    [setNotice],
+    [],
   );
 
   useEffect(() => {
@@ -334,6 +325,7 @@ export const WebdavWorkbench: React.FC = () => {
       return;
     }
     setMutationBusy(true);
+    setActionError(null);
     try {
       const res = await workbenchApiPost<{ ok?: boolean; task?: SavedWebdavTask }>(
         ctx,
@@ -356,11 +348,15 @@ export const WebdavWorkbench: React.FC = () => {
       setTaskModalOpen(false);
       if (runNow) {
         const run = await workbenchApiPost(ctx, '/api/tasks/action', { taskId: res.data.task.id, action: 'run_now' });
-        await fetchLiveStatus({ clearNotice: false });
-        setNotice(run.ok ? '下载已开始，可在任务列表查看结果。' : `任务已保存，启动失败：${run.error || '请重试'}`);
+        await fetchLiveStatus();
+        if (run.ok) {
+          toast('下载已开始，可在任务列表查看结果。');
+        } else {
+          setActionError(`任务已保存，启动失败：${run.error || '请重试'}`);
+        }
       } else {
-        await fetchLiveStatus({ clearNotice: false });
-        setNotice(`已保存传输任务：${res.data.task.name}`);
+        await fetchLiveStatus();
+        toast(`已保存传输任务：${res.data.task.name}`);
       }
     } finally {
       setMutationBusy(false);
@@ -384,6 +380,7 @@ export const WebdavWorkbench: React.FC = () => {
     }
     setMutationBusy(true);
     setConnModalError(null);
+    setActionError(null);
     try {
       const payload = {
         ...(editingConn ? { id: editingConn.id } : {}),
@@ -401,7 +398,7 @@ export const WebdavWorkbench: React.FC = () => {
       if (!res.ok || !res.data?.connection) {
         setConnModalError(res.error || '保存远程 WebDAV 连接失败');
         if (res.errorCode === 'CONNECTION_NOT_FOUND') {
-          await fetchLiveStatus({ clearNotice: false });
+          await fetchLiveStatus();
         }
         return;
       }
@@ -422,8 +419,11 @@ export const WebdavWorkbench: React.FC = () => {
       setEditingConn(null);
       setConnModalError(null);
       setConnModalOpen(false);
-      const refreshed = await fetchLiveStatus({ clearNotice: false });
-      setNotice(refreshed ? savedNotice : `${savedNotice}。未能读取最新状态，请刷新重试。`);
+      const refreshed = await fetchLiveStatus();
+      toast(savedNotice);
+      if (!refreshed) {
+        setActionError('未能读取最新状态，请刷新重试。');
+      }
     } finally {
       setMutationBusy(false);
     }
@@ -435,16 +435,17 @@ export const WebdavWorkbench: React.FC = () => {
       return;
     }
     setMutationBusy(true);
+    setActionError(null);
     try {
       const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/connections/delete', {
         id: connectionId,
       });
       if (!res.ok) {
-        setNotice(res.error || '删除远程 WebDAV 连接失败');
+        setActionError(res.error || '删除远程 WebDAV 连接失败');
         return;
       }
-      await fetchLiveStatus({ clearNotice: false });
-      setNotice(`已删除远程 WebDAV 连接：${name}`);
+      await fetchLiveStatus();
+      toast(`已删除远程 WebDAV 连接：${name}`);
     } finally {
       setMutationBusy(false);
     }
@@ -456,17 +457,18 @@ export const WebdavWorkbench: React.FC = () => {
       return;
     }
     setMutationBusy(true);
+    setActionError(null);
     try {
       const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/tasks/action', {
         taskId,
         action,
       });
       if (!res.ok) {
-        setNotice(res.error || '操作 WebDAV 任务失败');
+        setActionError(res.error || '操作 WebDAV 任务失败');
         return;
       }
-      await fetchLiveStatus({ clearNotice: false });
-      setNotice(
+      await fetchLiveStatus();
+      toast(
         action === 'run_now' ? `已触发后台同步任务：${taskName}` : `已删除 WebDAV 任务：${taskName}`,
       );
     } finally {
@@ -572,7 +574,7 @@ export const WebdavWorkbench: React.FC = () => {
         ariaLabel="WebDAV 工作台"
         value={page}
         onChange={(nextPage) => {
-          setNotice(null);
+          setActionError(null);
           setPage(nextPage);
         }}
         options={[
@@ -584,6 +586,11 @@ export const WebdavWorkbench: React.FC = () => {
       {page === 'share' && <WebdavSharePanel />}
       {page === 'remote' && <WebdavRemotePanel />}
       {page === 'transfer' && <>
+      {actionError ? (
+        <div className="hg-modal-danger-box" role="alert" data-testid="webdav-action-error">
+          {actionError}
+        </div>
+      ) : null}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
           <div className="hg-dm-panel-title-wrap">

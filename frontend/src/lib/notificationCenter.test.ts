@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   NotificationSyncController,
+  bindGlobalToastHandler,
   createSerialDismissQueue,
   mergeNotificationItem,
   normalizeNotificationItem,
@@ -13,9 +11,11 @@ import {
   sanitizeNotificationLinkAction,
   sortNotifications,
   summarizeNotifications,
+  type GlobalToastHost,
   type NotificationItem,
   type NotificationSyncClient,
 } from './notificationCenter.ts';
+import { NVR_NOTIFICATION_STAGES } from './nvrState.ts';
 import type { OperationSnapshot } from './operationState.ts';
 
 function makeItem(overrides: Partial<NotificationItem> = {}): NotificationItem {
@@ -417,16 +417,40 @@ test('NotificationSyncController guards concurrent POST races, does incremental 
   assert.equal(hbCtrl.getPublishedActiveOwners().has('nvr:live'), false);
 });
 
-test('NVR notification publishers emit Chinese stage labels and unified toast shells stay consistent', () => {
-  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const recordingsSrc = fs.readFileSync(path.join(srcDir, 'workbenches', 'nvr', 'NvrRecordingsView.tsx'), 'utf8');
-  const cleanupSrc = fs.readFileSync(path.join(srcDir, 'workbenches', 'nvr', 'NvrMissingCleanup.tsx'), 'utf8');
-  for (const rawStage of ['preparing', 'exporting', 'dispatched', 'scanning', 'completed', 'failed']) {
-    assert.equal(new RegExp(`stage:\\s*[^\\n]*'${rawStage}'`).test(recordingsSrc), false, `Unexpected raw stage ${rawStage} in NvrRecordingsView`);
-    assert.equal(new RegExp(`stage:\\s*[^\\n]*'${rawStage}'`).test(cleanupSrc), false, `Unexpected raw stage ${rawStage} in NvrMissingCleanup`);
+test('bindGlobalToastHandler stacks live callbacks safely and NVR stages stay Chinese', () => {
+  const host: GlobalToastHost = {};
+  const callsA: string[] = [];
+  const callsB: string[] = [];
+
+  const unbindA = bindGlobalToastHandler(host, (msg) => callsA.push(msg));
+  host.__hgShowToast?.('first');
+  assert.deepEqual(callsA, ['first']);
+
+  // Nested mount overrides active handler, then restores outer callback on unmount.
+  const unbindB = bindGlobalToastHandler(host, (msg) => callsB.push(msg));
+  host.__hgShowToast?.('second');
+  assert.deepEqual(callsB, ['second']);
+
+  unbindB();
+  unbindB(); // idempotent repeat unbind must not remove outer handler
+  host.__hgShowToast?.('restored');
+  assert.deepEqual(callsA, ['first', 'restored']);
+
+  // Out-of-order unmount must not clobber newer callback or resurrect unmounted callback.
+  const callsC: string[] = [];
+  const unbindC = bindGlobalToastHandler(host, (msg) => callsC.push(msg));
+  unbindA();
+  host.__hgShowToast?.('still-c');
+  assert.deepEqual(callsC, ['still-c']);
+  unbindC();
+  assert.equal(host.__hgShowToast, undefined);
+
+  const rawEnglish = new Set(['preparing', 'exporting', 'dispatched', 'scanning', 'completed', 'failed', 'running', 'queued']);
+  const stageValues = Object.values(NVR_NOTIFICATION_STAGES);
+  assert.ok(stageValues.length >= 6);
+  for (const label of stageValues) {
+    assert.ok(label.trim().length > 0);
+    assert.equal(rawEnglish.has(label.toLowerCase()), false, `Unexpected raw English stage: ${label}`);
+    assert.match(label, /[\u4e00-\u9fff]/, `Expected Chinese stage label, got: ${label}`);
   }
-  const dmSrc = fs.readFileSync(path.join(srcDir, 'DeviceManagerApp.tsx'), 'utf8');
-  const shellSrc = fs.readFileSync(path.join(srcDir, 'workbenches', 'WorkbenchShell.tsx'), 'utf8');
-  assert.ok(dmSrc.includes('registerGlobalToast={!context?.shadowHost}'));
-  assert.ok(shellSrc.includes('registerGlobalToast={!themeTarget}'));
 });

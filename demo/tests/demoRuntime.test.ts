@@ -475,6 +475,8 @@ test('Hash routing, image data URL rewriting, inline contexts, and built dist in
     assert.ok(offlineHtml.includes('.hg-webapp-candidate-btn'));
     assert.ok(!/type=["']module["']/i.test(offlineHtml));
     assert.ok(offlineHtml.includes('<style>') && offlineHtml.includes('<script>'));
+    assert.ok(offlineHtml.includes('hg-toast-banner'));
+    assert.equal(offlineHtml.includes('demo-toast'), false);
   }
   if (fs.existsSync(zipPath)) {
     const zipBuf = fs.readFileSync(zipPath);
@@ -1268,25 +1270,74 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   assert.ok(hubUninstallNotif);
   assert.equal(hubUninstallNotif.stage, '已完成');
 
-  // Demo shell uses shared ToastBanner rather than legacy .demo-toast
-  const demoAppSrc = fs.readFileSync(path.join(DEMO_ROOT, 'src', 'DemoApp.tsx'), 'utf8');
-  const demoCssSrc = fs.readFileSync(path.join(DEMO_ROOT, 'src', 'demo.css'), 'utf8');
-  assert.equal(demoAppSrc.includes('demo-toast'), false);
-  assert.equal(demoCssSrc.includes('.demo-toast'), false);
-  assert.ok(demoAppSrc.includes('ToastBanner'));
+  // Demo NVR missing-cleanup follows real cumulative + jobId dismiss contract
+  const cleanupUnconfirmed = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ confirmed: false }),
+  });
+  assert.equal(cleanupUnconfirmed.status, 400);
 
-  // Demo NVR missing-cleanup returns completed job + notice matching frontend notification contract
-  const cleanupStart = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/start', {
+  const cleanupStart1 = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/start', {
     method: 'POST',
     bodyText: JSON.stringify({ confirmed: true }),
   });
-  assert.equal(cleanupStart.status, 200);
-  const cleanupBody = (await cleanupStart.json()) as {
+  assert.equal(cleanupStart1.status, 200);
+  const body1 = (await cleanupStart1.json()) as {
     job: { id: string; status: string; removed: number } | null;
     notice: { id: string; removed: number; runs: number } | null;
   };
-  assert.equal(cleanupBody.job?.status, 'completed');
-  assert.ok(cleanupBody.notice && cleanupBody.notice.id === cleanupBody.job?.id);
+  assert.equal(body1.job?.status, 'completed');
+  assert.equal(body1.job?.removed, 2);
+  assert.equal(body1.notice?.id, body1.job?.id);
+  assert.equal(body1.notice?.runs, 1);
+  assert.equal(body1.notice?.removed, 2);
+
+  const cleanupStatus1 = (await (
+    await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/status')
+  ).json()) as typeof body1;
+  assert.deepEqual(cleanupStatus1.job, body1.job);
+  assert.deepEqual(cleanupStatus1.notice, body1.notice);
+
+  const cleanupStart2 = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ confirmed: true }),
+  });
+  assert.equal(cleanupStart2.status, 200);
+  const body2 = (await cleanupStart2.json()) as typeof body1;
+  assert.ok(body2.job && body1.job && body2.job.id !== body1.job.id);
+  assert.equal(body2.notice?.id, body2.job?.id);
+  assert.equal(body2.notice?.runs, 2);
+  assert.equal(body2.notice?.removed, 4);
+
+  const dismissMissingId = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({}),
+  });
+  assert.equal(dismissMissingId.status, 400);
+
+  const dismissWrongId = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({ jobId: 'cl-other-nonexistent' }),
+  });
+  assert.equal(dismissWrongId.status, 200);
+  const wrongBody = (await dismissWrongId.json()) as typeof body1;
+  assert.equal(wrongBody.job?.id, body2.job?.id);
+  assert.equal(wrongBody.notice?.id, body2.notice?.id);
+
+  const dismissMatched = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/dismiss', {
+    method: 'POST',
+    bodyText: JSON.stringify({ jobId: body2.job?.id }),
+  });
+  assert.equal(dismissMatched.status, 200);
+  const clearedBody = (await dismissMatched.json()) as typeof body1;
+  assert.equal(clearedBody.job, null);
+  assert.equal(clearedBody.notice, null);
+
+  const cleanupStatusAfter = (await (
+    await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/status')
+  ).json()) as typeof body1;
+  assert.equal(cleanupStatusAfter.job, null);
+  assert.equal(cleanupStatusAfter.notice, null);
 
   // clearFinished clears all terminal items
   const clearAll = (await (

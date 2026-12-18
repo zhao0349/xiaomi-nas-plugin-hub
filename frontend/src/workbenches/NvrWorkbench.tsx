@@ -95,6 +95,7 @@ export const NvrWorkbench: React.FC = () => {
     id: string;
     action: 'recording' | 'audio' | 'reprobe' | 'delete';
   } | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
   const toast = useToast();
   const cameraModalTriggerRef = useRef<HTMLElement | null>(null);
   const deleteCameraTriggerRef = useRef<HTMLElement | null>(null);
@@ -254,6 +255,7 @@ export const NvrWorkbench: React.FC = () => {
     patch: { recordingEnabled?: boolean; audioEnabled?: boolean },
   ) => {
     if (!runtimeCtx) return;
+    setCameraError(null);
     setCameraBusy({ id: cam.id, action: patch.recordingEnabled !== undefined ? 'recording' : 'audio' });
     try {
       const res = await workbenchApiPost<{ camera?: NvrCameraItem }>(
@@ -263,7 +265,7 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.camera) {
-        toast(res.error || '切换摄像机设置失败');
+        setCameraError(res.error || '切换摄像机设置失败');
         return;
       }
       updateCamera(res.data.camera);
@@ -274,6 +276,7 @@ export const NvrWorkbench: React.FC = () => {
 
   const handleReprobeCamera = async (cam: NvrCameraItem) => {
     if (!runtimeCtx) return;
+    setCameraError(null);
     setCameraBusy({ id: cam.id, action: 'reprobe' });
     try {
       const res = await workbenchApiPost<{ camera?: NvrCameraItem }>(
@@ -283,7 +286,7 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.camera) {
-        toast(res.error || '重新探测码流失败');
+        setCameraError(res.error || '重新探测码流失败');
         return;
       }
       updateCamera(res.data.camera);
@@ -298,6 +301,7 @@ export const NvrWorkbench: React.FC = () => {
     if (!cam) return;
     setDeletingCamera(null);
     if (!runtimeCtx) return;
+    setCameraError(null);
     setCameraBusy({ id: cam.id, action: 'delete' });
     try {
       const res = await workbenchApiPost<{ id?: string }>(
@@ -307,7 +311,7 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok) {
-        toast(res.error || '删除摄像机失败');
+        setCameraError(res.error || '删除摄像机失败');
         return;
       }
       applyStateMutation((prev) => ({
@@ -523,6 +527,11 @@ export const NvrWorkbench: React.FC = () => {
             <strong>设备分工说明：</strong>
             <span>{state.capabilities.officialIpcNotice}</span>
           </div>
+          {cameraError ? (
+            <div className="hg-nvr-banner is-error" role="alert">
+              {cameraError}
+            </div>
+          ) : null}
 
           {state.cameras.length === 0 ? (
             <div className="hg-dm-panel">

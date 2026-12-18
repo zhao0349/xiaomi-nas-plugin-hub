@@ -66,6 +66,8 @@ export class NvrMock implements DemoEndpointHandler {
   private directories: string[] = [];
   private segmentsByKey = new Map<string, NvrTimelineSegment[]>();
   private removedCount = 2;
+  private cleanupSeq = 0;
+  private cleanupJob: { id: string; status: 'completed'; scanned: number; removed: number } | null = null;
   private cleanupNotice: { id: string; removed: number; runs: number } | null = null;
   private pendingDeleteConfirmation: { cameraId: string; id: string } | null = null;
   private bulkDeletePreviewCount = 0;
@@ -212,6 +214,8 @@ export class NvrMock implements DemoEndpointHandler {
       this.segmentsByKey.set(`${cam.id}|${yesterday}`, makeDaySegments(cam.id, yesterday, codec));
     }
     this.removedCount = 2;
+    this.cleanupSeq = 0;
+    this.cleanupJob = null;
     this.cleanupNotice = null;
     this.pendingDeleteConfirmation = null;
     this.bulkDeletePreviewCount = 0;
@@ -566,19 +570,38 @@ export class NvrMock implements DemoEndpointHandler {
       });
     }
     if (p === '/api/recordings/missing-cleanup/status' && req.method === 'GET') {
-      return okJson({ job: null, notice: this.cleanupNotice });
+      return okJson({ job: this.cleanupJob, notice: this.cleanupNotice });
     }
     if (p === '/api/recordings/missing-cleanup/start' && req.method === 'POST') {
-      const cleanupId = `cl-${Date.now()}`;
-      this.cleanupNotice = { id: cleanupId, removed: this.removedCount, runs: 1 };
+      const body = req.bodyJson<{ confirmed?: unknown }>();
+      if (body.confirmed !== true) {
+        return errorResponse('请先确认清理失效记录', 400);
+      }
+      const cleanupId = `cl-${Date.now()}-${++this.cleanupSeq}`;
+      const prev = this.cleanupNotice;
+      this.cleanupJob = { id: cleanupId, status: 'completed', scanned: 24, removed: this.removedCount };
+      this.cleanupNotice = {
+        id: cleanupId,
+        removed: (prev?.removed ?? 0) + this.removedCount,
+        runs: (prev?.runs ?? 0) + 1,
+      };
       return okJson({
-        job: { id: cleanupId, status: 'completed', scanned: 24, removed: this.removedCount },
+        job: this.cleanupJob,
         notice: this.cleanupNotice,
       });
     }
     if (p === '/api/recordings/missing-cleanup/dismiss' && req.method === 'POST') {
-      this.cleanupNotice = null;
-      return okJson({ job: null, notice: null });
+      const { jobId } = req.bodyJson<{ jobId?: unknown }>();
+      if (typeof jobId !== 'string' || !jobId.trim()) {
+        return errorResponse('需要清理任务编号', 400);
+      }
+      if (this.cleanupNotice?.id === jobId) {
+        this.cleanupNotice = null;
+      }
+      if (this.cleanupJob?.id === jobId) {
+        this.cleanupJob = null;
+      }
+      return okJson({ job: this.cleanupJob, notice: this.cleanupNotice });
     }
     return errorResponse(`Unsupported nvr endpoint: ${req.method} ${p}`, 404);
   }
