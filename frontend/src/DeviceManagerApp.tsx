@@ -1243,14 +1243,8 @@ export const DeviceManagerWorkbench: React.FC<{
     </section>
   );
 
-  return (
-    <div
-      ref={shellRef}
-      className="hg-app-shell hg-dm-workbench"
-      data-page-hidden={pageHidden ? 'true' : 'false'}
-      data-host-channel={hostChannel}
-      data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
-    >
+  const shellContent = (
+    <>
       {/* Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
@@ -1745,6 +1739,23 @@ export const DeviceManagerWorkbench: React.FC<{
           </div>
         </section>
       </main>
+    </>
+  );
+
+  return (
+    <div
+      ref={shellRef}
+      className="hg-app-shell hg-dm-workbench"
+      data-page-hidden={pageHidden ? 'true' : 'false'}
+      data-host-channel={hostChannel}
+    >
+      {hostChannel === 'desktop_micro_app' ? (
+        <div className="hg-desktop-scrollport" data-hg-scroll-container="true">
+          {shellContent}
+        </div>
+      ) : (
+        shellContent
+      )}
 
       <div
         id="toastBanner"

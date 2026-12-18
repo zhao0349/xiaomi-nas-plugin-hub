@@ -58,6 +58,8 @@ import {
   connectCloudSyncAccount,
   createInitialCloudSyncState,
   createInitialWebdavTaskForm,
+  measureDesktopPopoverContainerCoords,
+  resolveDesktopPopoverFixedContainer,
   DOCKER_RESTART_POLICY_OPTIONS,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
@@ -1246,6 +1248,21 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   const indexCss = fs.readFileSync(path.resolve(curDir, '../index.css'), 'utf8');
   const backdrop = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(backdrop, /z-index:\s*190;/);
+  const desktopShellRule =
+    indexCss.match(/\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(desktopShellRule, /contain:\s*layout paint;/);
+  assert.match(desktopShellRule, /overflow:\s*hidden;/);
+  const desktopScrollportRule =
+    indexCss.match(/\.hg-desktop-scrollport\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(desktopScrollportRule, /overflow-y:\s*auto;/);
+  const songloftCss = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/songloft/songloft.css'),
+    'utf8',
+  );
+  assert.match(
+    songloftCss,
+    /\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*>\s*\.hg-desktop-scrollport\s*\{[^}]*scrollbar-gutter:\s*stable;/,
+  );
   const brandLogoRule = indexCss.match(/\.hg-brand-logo\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(brandLogoRule, /object-fit:\s*contain;/);
   const pickerBackdropRule = indexCss.match(/\.hg-picker-sheet-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
@@ -1587,4 +1604,31 @@ test('computeDesktopPopoverLayout clamps edges, flips upward, handles modal back
     { left: 0, top: 0, right: 1280, bottom: 800 },
   );
   assert.equal(scrolledOut.offscreen, true);
+
+  // 5. Fixed container resolution & padding-box coordinate measurement for desktop_micro_app
+  const fakeBackdrop = { getAttribute: () => null };
+  const fakeDesktopShell = { getAttribute: (name: string) => (name === 'data-host-channel' ? 'desktop_micro_app' : null) };
+  const fakeLanShell = { getAttribute: (name: string) => (name === 'data-host-channel' ? 'lan_browser' : null) };
+  assert.equal(resolveDesktopPopoverFixedContainer(fakeBackdrop, fakeDesktopShell), fakeBackdrop);
+  assert.equal(resolveDesktopPopoverFixedContainer(null, fakeDesktopShell), fakeDesktopShell);
+  assert.equal(resolveDesktopPopoverFixedContainer(null, fakeLanShell), null);
+  assert.equal(resolveDesktopPopoverFixedContainer(null, {} as DocumentFragment), null);
+
+  const measured = measureDesktopPopoverContainerCoords({
+    getBoundingClientRect: () => ({ left: 100, top: 50, right: 500, bottom: 350, width: 400, height: 300 }),
+    offsetWidth: 200,
+    offsetHeight: 150,
+    clientLeft: 2,
+    clientTop: 3,
+    clientWidth: 196,
+    clientHeight: 144,
+  });
+  assert.deepEqual(measured, {
+    left: 104,
+    top: 56,
+    right: 496,
+    bottom: 344,
+    scaleX: 2,
+    scaleY: 2,
+  });
 });

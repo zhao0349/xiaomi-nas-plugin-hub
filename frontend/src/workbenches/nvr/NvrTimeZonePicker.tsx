@@ -7,7 +7,11 @@ import {
   isTransientModalLayerTop,
   registerTransientModalLayer,
 } from '../../components/useModalKeyboardFocus';
-import { computeDesktopPopoverLayout } from '../../lib/pluginWorkbenches';
+import {
+  computeDesktopPopoverLayout,
+  measureDesktopPopoverContainerCoords,
+  resolveDesktopPopoverFixedContainer,
+} from '../../lib/pluginWorkbenches';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrDialogLayer, nvrDialogSurface, type NvrDialogSurface } from './NvrDialogLayer';
 
@@ -253,20 +257,14 @@ export function NvrTimeZonePicker({ value, onChange, ctx }: {
         scaleX: 1,
         scaleY: 1,
       };
-      if (modalBackdrop) {
-        const mb = modalBackdrop.getBoundingClientRect();
-        placeLeft = Math.max(placeLeft, mb.left);
-        placeTop = Math.max(placeTop, mb.top);
-        placeRight = Math.min(placeRight, mb.right);
-        placeBottom = Math.min(placeBottom, mb.bottom);
-        containerCoords = {
-          left: mb.left,
-          top: mb.top,
-          right: mb.right,
-          bottom: mb.bottom,
-          scaleX: mb.width / modalBackdrop.offsetWidth || 1,
-          scaleY: mb.height / modalBackdrop.offsetHeight || 1,
-        };
+      const fixedContainer = resolveDesktopPopoverFixedContainer(modalBackdrop, target);
+      if (fixedContainer) {
+        const measured = measureDesktopPopoverContainerCoords(fixedContainer);
+        placeLeft = Math.max(placeLeft, measured.left);
+        placeTop = Math.max(placeTop, measured.top);
+        placeRight = Math.min(placeRight, measured.right);
+        placeBottom = Math.min(placeBottom, measured.bottom);
+        containerCoords = measured;
       }
 
       const trigRect = triggerEl.getBoundingClientRect();

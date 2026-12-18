@@ -92,49 +92,60 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     }
   };
 
+  const shellContent = (
+    <>
+      <header className="hg-topbar">
+        <div className="hg-topbar-inner">
+          <div className="hg-brand-zone">
+            {!hideStandaloneDesktopReturn ? (
+              <button
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-sm hg-btn-return"
+                aria-label="返回插件市场"
+                onClick={handleReturnToMarket}
+                data-return-to-market="true"
+                data-testid="workbench-return-market-btn"
+              >
+                <HyperGlassIcon name="arrow-left" size={15} />
+                <span>
+                  返回<span className="hg-topbar-btn-label">插件市场</span>
+                </span>
+              </button>
+            ) : null}
+            <img className="hg-brand-logo" src={brandIconUrl} alt="" />
+            <h1 className="hg-brand-title" data-testid="workbench-title">
+              {meta.label}
+            </h1>
+          </div>
+        </div>
+      </header>
+
+      <main className="hg-main">
+        <div className="hg-status-strip" role="status" data-testid="workbench-status-strip">
+          <span className="hg-status-chip hg-tabular-nums">受管端口：{meta.port}</span>
+          <span className="hg-status-chip">通道：{formatHostChannelLabel(hostChannel)}</span>
+        </div>
+
+        {children}
+      </main>
+    </>
+  );
+
   return (
     <ThemeProvider themeTarget={themeTarget}>
       <div
         ref={shellRef}
         className="hg-app-shell"
         data-host-channel={hostChannel}
-        data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
         data-testid={`standalone-workbench-${meta.pluginId}`}
       >
-        <header className="hg-topbar">
-          <div className="hg-topbar-inner">
-            <div className="hg-brand-zone">
-              {!hideStandaloneDesktopReturn ? (
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-glass hg-btn-sm hg-btn-return"
-                  aria-label="返回插件市场"
-                  onClick={handleReturnToMarket}
-                  data-return-to-market="true"
-                  data-testid="workbench-return-market-btn"
-                >
-                  <HyperGlassIcon name="arrow-left" size={15} />
-                  <span>
-                    返回<span className="hg-topbar-btn-label">插件市场</span>
-                  </span>
-                </button>
-              ) : null}
-              <img className="hg-brand-logo" src={brandIconUrl} alt="" />
-              <h1 className="hg-brand-title" data-testid="workbench-title">
-                {meta.label}
-              </h1>
-            </div>
+        {hostChannel === 'desktop_micro_app' ? (
+          <div className="hg-desktop-scrollport" data-hg-scroll-container="true">
+            {shellContent}
           </div>
-        </header>
-
-        <main className="hg-main">
-          <div className="hg-status-strip" role="status" data-testid="workbench-status-strip">
-            <span className="hg-status-chip hg-tabular-nums">受管端口：{meta.port}</span>
-            <span className="hg-status-chip">通道：{formatHostChannelLabel(hostChannel)}</span>
-          </div>
-
-          {children}
-        </main>
+        ) : (
+          shellContent
+        )}
       </div>
     </ThemeProvider>
   );

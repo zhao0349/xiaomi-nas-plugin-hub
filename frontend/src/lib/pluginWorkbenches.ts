@@ -245,6 +245,74 @@ export function computeDesktopPopoverLayout(
   };
 }
 
+export interface FixedContainerCandidateLike {
+  getAttribute?: (name: string) => string | null;
+}
+
+/**
+ * Resolves the DOM element acting as the positioning containing block for a portaled
+ * desktop picker popover: the enclosing `.hg-modal-backdrop` when inside a modal, or
+ * `.hg-app-shell[data-host-channel="desktop_micro_app"]` (which uses `contain: layout paint`).
+ * Returns null for standard viewport-fixed hosts (`lan_browser`, `mobile_app_webview`).
+ */
+export function resolveDesktopPopoverFixedContainer(
+  modalBackdrop: HTMLElement | null,
+  portalTarget: Element | DocumentFragment | null,
+): HTMLElement | null;
+export function resolveDesktopPopoverFixedContainer<T extends FixedContainerCandidateLike>(
+  modalBackdrop: T | null,
+  portalTarget: T | DocumentFragment | null,
+): T | null;
+export function resolveDesktopPopoverFixedContainer(
+  modalBackdrop: FixedContainerCandidateLike | null,
+  portalTarget: FixedContainerCandidateLike | DocumentFragment | null,
+): FixedContainerCandidateLike | null {
+  if (modalBackdrop) {
+    return modalBackdrop;
+  }
+  if (
+    portalTarget &&
+    'getAttribute' in portalTarget &&
+    typeof portalTarget.getAttribute === 'function' &&
+    portalTarget.getAttribute('data-host-channel') === 'desktop_micro_app'
+  ) {
+    return portalTarget;
+  }
+  return null;
+}
+
+export interface FixedElementBoxLike {
+  getBoundingClientRect: () => DesktopPopoverRect;
+  offsetWidth: number;
+  offsetHeight: number;
+  clientLeft: number;
+  clientTop: number;
+  clientWidth: number;
+  clientHeight: number;
+}
+
+/**
+ * Measures the padding-box viewport bounds and scale of a fixed positioning container
+ * so portaled popovers align cleanly inside scaled or contained desktop shells.
+ */
+export function measureDesktopPopoverContainerCoords(
+  fixedContainer: FixedElementBoxLike,
+): Required<DesktopPopoverContainer> {
+  const cb = fixedContainer.getBoundingClientRect();
+  const scaleX = cb.width / fixedContainer.offsetWidth || 1;
+  const scaleY = cb.height / fixedContainer.offsetHeight || 1;
+  const left = cb.left + fixedContainer.clientLeft * scaleX;
+  const top = cb.top + fixedContainer.clientTop * scaleY;
+  return {
+    left,
+    top,
+    right: left + fixedContainer.clientWidth * scaleX,
+    bottom: top + fixedContainer.clientHeight * scaleY,
+    scaleX,
+    scaleY,
+  };
+}
+
 export interface NumberStepBounds {
   min?: number;
   max?: number;

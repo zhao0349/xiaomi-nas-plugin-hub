@@ -5,7 +5,9 @@ import {
   cancelMobilePickerDraft,
   computeDesktopPopoverLayout,
   confirmMobilePickerDraft,
+  measureDesktopPopoverContainerCoords,
   openMobilePickerDraft,
+  resolveDesktopPopoverFixedContainer,
   stepWheelIndex,
   updateMobilePickerDraft,
 } from '../lib/pluginWorkbenches';
@@ -312,20 +314,14 @@ export function AdaptivePicker<T extends string = string>({
         scaleX: 1,
         scaleY: 1,
       };
-      if (modalBackdrop) {
-        const mb = modalBackdrop.getBoundingClientRect();
-        placeLeft = Math.max(placeLeft, mb.left);
-        placeTop = Math.max(placeTop, mb.top);
-        placeRight = Math.min(placeRight, mb.right);
-        placeBottom = Math.min(placeBottom, mb.bottom);
-        containerCoords = {
-          left: mb.left,
-          top: mb.top,
-          right: mb.right,
-          bottom: mb.bottom,
-          scaleX: mb.width / modalBackdrop.offsetWidth || 1,
-          scaleY: mb.height / modalBackdrop.offsetHeight || 1,
-        };
+      const fixedContainer = resolveDesktopPopoverFixedContainer(modalBackdrop, portalTarget);
+      if (fixedContainer) {
+        const measured = measureDesktopPopoverContainerCoords(fixedContainer);
+        placeLeft = Math.max(placeLeft, measured.left);
+        placeTop = Math.max(placeTop, measured.top);
+        placeRight = Math.min(placeRight, measured.right);
+        placeBottom = Math.min(placeBottom, measured.bottom);
+        containerCoords = measured;
       }
 
       const trigRect = triggerEl.getBoundingClientRect();
