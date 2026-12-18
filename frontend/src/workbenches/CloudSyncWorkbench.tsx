@@ -7,6 +7,7 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { useToast } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
   CLOUD_SYNC_PROVIDERS,
@@ -124,7 +125,15 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const toast = useToast();
+  const setNotice = useCallback(
+    (msg: string | null) => {
+      if (msg) {
+        toast(msg);
+      }
+    },
+    [toast],
+  );
   const [sessionEpoch, setSessionEpoch] = useState<number>(1);
   const [qrUrl, setQrUrl] = useState<string>('');
   const [cleanupIncomplete, setCleanupIncomplete] = useState<boolean>(false);
@@ -285,7 +294,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         setLoadingStatus(false);
       }
     }
-  }, [applyServerStatus, providerId, providerMeta.providerName]);
+  }, [applyServerStatus, providerId, providerMeta.providerName, setNotice]);
 
   useEffect(() => {
     setState(createInitialCloudSyncState(providerId));
@@ -373,7 +382,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         }
       }
     },
-    [applyServerStatus, providerId, providerMeta.providerName],
+    [applyServerStatus, providerId, providerMeta.providerName, setNotice],
   );
 
   useEffect(() => {
@@ -788,12 +797,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
 
   return (
     <div className="hg-workbench-stack" data-testid={`cloudsync-workbench-${providerId}`}>
-      {notice ? (
-        <div className="hg-modal-info-box" role="status" data-testid="cloudsync-notice">
-          {notice}
-        </div>
-      ) : null}
-
       {/* Top Account & Connection Card */}
       <section className="hg-dm-panel" data-testid="cloudsync-top-card">
         {/* Phase 1: Unconfigured or Changing App ID */}

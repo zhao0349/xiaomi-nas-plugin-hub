@@ -4,6 +4,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { useToast } from '../components/NotificationCenterProvider';
 import { getParentDirectoryPath } from '../lib/folderBrowserState';
 import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
@@ -51,7 +52,15 @@ export function WebdavSharePanel() {
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [notice, setNotice] = useState('');
+  const toast = useToast();
+  const setNotice = useCallback(
+    (msg: string) => {
+      if (msg) {
+        toast(msg);
+      }
+    },
+    [toast],
+  );
   const [browse, setBrowse] = useState<string | null>(null);
   const [children, setChildren] = useState<string[]>([]);
   const [loadingDirs, setLoadingDirs] = useState(false);
@@ -113,7 +122,7 @@ export function WebdavSharePanel() {
         setBusy(false);
       }
     }
-  }, [apply]);
+  }, [apply, setNotice]);
 
   useEffect(() => {
     void refresh();
@@ -301,7 +310,6 @@ export function WebdavSharePanel() {
               onFocus={e => e.target.select()} />
           </details>
         </details>}
-        {notice && <div className="hg-modal-info-box" role="status">{notice}</div>}
       </div>
       {browse !== null && <HyperGlassModal isOpen modalId="dav-share-dir-browser" title="选择共享目录"
         onClose={() => { cancelBrowse(); setBrowse(null); }} footer={<>

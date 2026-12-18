@@ -7,6 +7,7 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { useToast } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
   resolveWorkbenchRuntimeContext,
@@ -111,7 +112,15 @@ export const WebdavWorkbench: React.FC = () => {
   const [connUserInput, setConnUserInput] = useState('');
   const [connPassInput, setConnPassInput] = useState('');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'remote' | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const toast = useToast();
+  const setNotice = useCallback(
+    (msg: string | null) => {
+      if (msg) {
+        toast(msg);
+      }
+    },
+    [toast],
+  );
   const [formState, setFormState] = useState<WebdavTaskFormState>(() =>
     createInitialWebdavTaskForm([]),
   );
@@ -179,7 +188,7 @@ export const WebdavWorkbench: React.FC = () => {
         }
       }
     },
-    [],
+    [setNotice],
   );
 
   useEffect(() => {
@@ -559,12 +568,6 @@ export const WebdavWorkbench: React.FC = () => {
 
   return (
     <div className="hg-workbench-stack" data-testid="webdav-workbench">
-      {notice ? (
-        <div className="hg-modal-info-box" role="status" data-testid="webdav-workbench-notice">
-          {notice}
-        </div>
-      ) : null}
-
       <SegmentedControl
         ariaLabel="WebDAV 工作台"
         value={page}

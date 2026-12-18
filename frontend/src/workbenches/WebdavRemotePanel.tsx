@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
+import { useToast } from '../components/NotificationCenterProvider';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
 import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 
@@ -51,7 +52,7 @@ export function WebdavRemotePanel() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
-  const [copyHint, setCopyHint] = useState('');
+  const toast = useToast();
   const sequence = useRef(0);
   const addressRef = useRef<HTMLInputElement>(null);
 
@@ -99,7 +100,6 @@ export function WebdavRemotePanel() {
     event.preventDefault();
     if (!saved || busy) return;
     setError('');
-    setCopyHint('');
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) return;
     sequence.current++;
@@ -116,6 +116,7 @@ export function WebdavRemotePanel() {
       setSaved(result.data.remote);
       setForm(result.data.remote);
       setToken('');
+      toast('远程访问设置已保存。');
     } finally {
       setBusy(false);
     }
@@ -189,9 +190,9 @@ export function WebdavRemotePanel() {
       {saved?.url && <>
         {field('客户端连接地址', <input className="hg-input" ref={addressRef} readOnly value={saved.url} onFocus={e => e.target.select()} />)}
         <div><button type="button" className="hg-btn" onClick={async () => {
-          try { await navigator.clipboard.writeText(saved.url); setCopyHint('已复制连接地址。'); }
-          catch { addressRef.current?.focus(); addressRef.current?.select(); setCopyHint('已选中，请手动复制地址。'); }
-        }}>复制地址</button> <span role="status">{copyHint}</span></div>
+          try { await navigator.clipboard.writeText(saved.url); toast('已复制连接地址。'); }
+          catch { addressRef.current?.focus(); addressRef.current?.select(); toast('已选中，请手动复制地址。'); }
+        }}>复制地址</button></div>
         <p className="hg-field-hint">用手机关闭 Wi-Fi，在 WebDAV 客户端打开该地址，登录后读取一个文件，即可确认外网访问。</p>
       </>}
     </form>

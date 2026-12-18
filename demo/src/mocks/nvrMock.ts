@@ -569,8 +569,12 @@ export class NvrMock implements DemoEndpointHandler {
       return okJson({ job: null, notice: this.cleanupNotice });
     }
     if (p === '/api/recordings/missing-cleanup/start' && req.method === 'POST') {
-      this.cleanupNotice = { id: `cl-${Date.now()}`, removed: this.removedCount, runs: 1 };
-      return okJson({ job: null, notice: this.cleanupNotice });
+      const cleanupId = `cl-${Date.now()}`;
+      this.cleanupNotice = { id: cleanupId, removed: this.removedCount, runs: 1 };
+      return okJson({
+        job: { id: cleanupId, status: 'completed', scanned: 24, removed: this.removedCount },
+        notice: this.cleanupNotice,
+      });
     }
     if (p === '/api/recordings/missing-cleanup/dismiss' && req.method === 'POST') {
       this.cleanupNotice = null;

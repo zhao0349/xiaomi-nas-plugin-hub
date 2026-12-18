@@ -1853,7 +1853,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           buildHeaders={buildAuthedHeaders}
           operations={hubOperations}
           observe={recordIncomingHubOperation}
-          refresh={() => void fetchCatalog('refresh')}
+          refresh={() => {
+            void fetchCatalog('refresh');
+            void refreshNotifications();
+          }}
           onAuthExpired={clearAuthSession}
           hostBusy={hasActiveHostLifecycleOp}
           onClose={() => {

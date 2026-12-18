@@ -159,6 +159,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         ownerLabel={meta.label}
         hubBasePrefix={marketPath}
         assetBase={assetBase}
+        registerGlobalToast={!themeTarget}
         renderToast={false}
       >
         <div

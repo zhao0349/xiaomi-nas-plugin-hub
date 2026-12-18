@@ -4,6 +4,7 @@ import {
   type FolderCreateSubfolderResponse,
 } from '../../components/FolderBrowserModal';
 import { inferStorageRootPath, normalizeDirectoryPath } from '../../lib/folderBrowserState';
+import { useToast } from '../../components/NotificationCenterProvider';
 import { mergeDirectoryOptions } from '../../lib/pluginWorkbenches';
 import { post, read, useAction, useRead, type EngineState } from './client';
 import { SongloftAccounts } from './accounts';
@@ -20,7 +21,7 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
   const [poolRoot, setPoolRoot] = useState('');
   const [loadingDirs, setLoadingDirs] = useState(false);
   const [dirError, setDirError] = useState<string | null>(null);
-  const [notice, setNotice] = useState('');
+  const toast = useToast();
   const dirBrowseSeqRef = useRef(0);
   const dirBrowseControllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
@@ -46,8 +47,11 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
     if (busy) return;
     const newPath = value.trim().replace(/\/+$/, '');
     if (!newPath) return;
-    setNotice(folders.includes(newPath) ? '该文件夹已在列表中。' : '');
-    if (!folders.includes(newPath)) setFolders([...folders, newPath]);
+    if (folders.includes(newPath)) {
+      toast('该文件夹已在列表中。');
+    } else {
+      setFolders([...folders, newPath]);
+    }
     setPath(''); setBrowsing(false);
   };
   const invalidatePendingBrowse = () => {
@@ -130,7 +134,6 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
       ? typedBrowsePath
       : resolvedPoolRoot;
   const save = () => void run(async () => {
-    setNotice('');
     const saved = await post<Partial<Sources>>('library/sources', { sources: folders, includeVideo: video });
     if (Array.isArray(saved?.sources)) {
       setFolders(saved.sources);
@@ -138,14 +141,14 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
     if (typeof saved?.includeVideo === 'boolean') {
       setVideo(saved.includeVideo);
     }
-    setNotice('音乐源已保存。');
+    toast('音乐源已保存。');
     refresh();
   });
   return <section className="sl-card">
     <div className="sl-heading"><h2>媒体库设置</h2><span className="sl-source-count">{folders.length} 个音乐源</span></div>
     <p>小米云和 DLNA 共用曲库、歌单和音乐引擎。扫描以下文件夹及子目录发现的音乐会加入同一曲库。</p>
     {folders.length > 0 && <ul className="sl-sources">{folders.map(folder => <li key={folder}>
-      <span className="sl-source-path">{folder}</span><button type="button" className="hg-btn hg-btn-sm" disabled={busy} aria-label={'移除音乐源 ' + folder} onClick={() => { setNotice(''); setFolders(folders.filter(p => p !== folder)); }}>移除</button>
+      <span className="sl-source-path">{folder}</span><button type="button" className="hg-btn hg-btn-sm" disabled={busy} aria-label={'移除音乐源 ' + folder} onClick={() => setFolders(folders.filter(p => p !== folder))}>移除</button>
     </li>)}</ul>}
     <form className="sl-row" onSubmit={e => { e.preventDefault(); if (!busy) add(path); }}>
       <input className="hg-input" aria-label="音乐源文件夹路径" placeholder="输入文件夹路径，或浏览 NAS" value={path} disabled={busy} onChange={e => setPath(e.target.value)} />
@@ -166,12 +169,11 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
       {path.trim() && <button type="submit" className="hg-btn" disabled={busy}>添加</button>}
     </form>
     <label className="sl-video-setting"><span><strong>收录视频音轨</strong><small>将音乐源中带音轨的视频加入曲库，通过音箱播放声音。</small></span>
-      <input type="checkbox" role="switch" checked={video} disabled={busy} onChange={e => { setNotice(''); setVideo(e.target.checked); }} /></label>
+      <input type="checkbox" role="switch" checked={video} disabled={busy} onChange={e => setVideo(e.target.checked)} /></label>
     <div className="sl-row"><button className="hg-btn hg-btn-primary" type="button" disabled={busy || !changed}
       onClick={save}>保存音乐源</button>
-      <button className="hg-btn" type="button" disabled={busy || scanning || !config.sources.length || changed} onClick={() => void run(async () => { setNotice(''); await post('library/scan', {}); setNotice('已提交扫描。'); refresh(); })}>重新扫描</button></div>
+      <button className="hg-btn" type="button" disabled={busy || scanning || !config.sources.length || changed} onClick={() => void run(async () => { await post('library/scan', {}); toast('已提交扫描。'); refresh(); })}>重新扫描</button></div>
     {(error || scan.error || scan.data?.error) && <p role="alert" className="hg-modal-danger-box">{error || scan.error || scan.data?.error}</p>}
-    {notice && !error && <p role="status">{notice}</p>}
     {scan.data && <p role="status">{scanning ? `正在扫描 · ${scan.data.scanned_files || 0} / ${scan.data.total_files || 0}` : `曲库共 ${scan.data.local_song_count || 0} 首`}</p>}
     {browsing && (
       <FolderBrowserModal
@@ -203,7 +205,7 @@ function CloudSettings({ revision, refresh, refreshDevices }: { revision: number
   const address = useRead<{ serverUrl: string; suggestedUrls: string[] }>('cloud/settings', revision);
   const savedUrl = address.data?.serverUrl || address.data?.suggestedUrls?.[0] || '';
   const [serverUrl, setServerUrl] = useState(savedUrl);
-  const [notice, setNotice] = useState('');
+  const toast = useToast();
   const { busy, error, run } = useAction();
   useEffect(() => setServerUrl(savedUrl), [savedUrl]);
   return <>
@@ -214,9 +216,8 @@ function CloudSettings({ revision, refresh, refreshDevices }: { revision: number
         e.preventDefault();
         if (busy || !serverUrl.trim()) return;
         void run(async () => {
-          setNotice('');
           await post('settings', { serverUrl: serverUrl.trim() });
-          setNotice('已保存播放地址。');
+          toast('已保存播放地址。');
           refresh();
         });
       }}>
@@ -228,7 +229,6 @@ function CloudSettings({ revision, refresh, refreshDevices }: { revision: number
       </form>}
       {!address.data && !address.error && <p role="status">正在读取 NAS 播放地址…</p>}
       {(error || address.error) && <p role="alert" className="hg-modal-danger-box">{error || address.error}</p>}
-      {notice && !error && <p role="status">{notice}</p>}
     </div>
   </>;
 }

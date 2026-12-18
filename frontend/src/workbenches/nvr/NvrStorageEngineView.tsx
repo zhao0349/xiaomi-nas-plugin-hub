@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { useToast } from '../../components/NotificationCenterProvider';
 import { ProgressBar } from '../../components/ProgressBar';
 import { mibeeNvrBinary } from '../../../../adapters/nvr/spec.json';
 import {
@@ -45,7 +46,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const [deviceTimeZone, setDeviceTimeZone] = useState(savedZone);
   const [savingStorage, setSavingStorage] = useState(false);
   const [engineBusy, setEngineBusy] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const toast = useToast();
 
   useEffect(() => {
     setRetentionDays(String(state.storage.retentionDays || 30));
@@ -62,31 +63,30 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   const handleSaveStorage = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
     const dir = selectedRecordingDir.trim();
     const ret = Number(retentionDays);
     const thr = Number(diskThreshold);
     const seconds = Number(segmentSeconds);
     if (!dir) {
-      setFeedback({ tone: 'error', text: '请先选择专用录像目录' });
+      toast('请先选择专用录像目录');
       return;
     }
     if (!Number.isInteger(ret) || ret < 1 || ret > 3650) {
-      setFeedback({ tone: 'error', text: '保留天数需为 1 至 3650 之间的整数' });
+      toast('保留天数需为 1 至 3650 之间的整数');
       return;
     }
     if (!Number.isInteger(thr) || thr < 50 || thr > 99) {
-      setFeedback({ tone: 'error', text: '磁盘清理阈值需为 50 至 99 之间的整数' });
+      toast('磁盘清理阈值需为 50 至 99 之间的整数');
       return;
     }
     if (!Number.isInteger(seconds) || seconds < 30 || seconds > 600) {
-      setFeedback({ tone: 'error', text: '原片目标时长须为 30 到 600 之间的整数秒' });
+      toast('原片目标时长须为 30 到 600 之间的整数秒');
       return;
     }
-    if (!deviceTimeZone) { setFeedback({ tone: 'error', text: '请选择录像时区' }); return; }
+    if (!deviceTimeZone) { toast('请选择录像时区'); return; }
     const config = { recordingDir: dir, retentionDays: ret, diskThresholdPercent: thr, segmentSeconds: seconds, deviceTimeZone };
     if (!runtimeCtx) {
-      setFeedback({ tone: 'error', text: '未获取到服务端上下文' });
+      toast('未获取到服务端上下文');
       return;
     }
     setSavingStorage(true);
@@ -98,20 +98,19 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.storage) {
-        setFeedback({ tone: 'error', text: res.error || '保存存储设置失败' });
+        toast(res.error || '保存存储设置失败');
         return;
       }
       onStorageSaved(res.data.storage);
-      setFeedback({ tone: 'ok', text: '录像存储策略已保存，引擎将在需要时自动重载生效' });
+      toast('录像存储策略已保存，引擎将在需要时自动重载生效');
     } finally {
       setSavingStorage(false);
     }
   };
 
   const handleEngineAction = async (action: 'start' | 'restart' | 'stop') => {
-    setFeedback(null);
     if (!runtimeCtx) {
-      setFeedback({ tone: 'error', text: '未获取到服务端上下文' });
+      toast('未获取到服务端上下文');
       return;
     }
     setEngineBusy(action);
@@ -123,14 +122,11 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.engine) {
-        setFeedback({ tone: 'error', text: res.error || '引擎操作失败' });
+        toast(res.error || '引擎操作失败');
         return;
       }
       onEngineUpdated(res.data.engine);
-      setFeedback({
-        tone: 'ok',
-        text: `录像引擎已${action === 'stop' ? '停止' : action === 'restart' ? '重启' : '启动'}`,
-      });
+      toast(`录像引擎已${action === 'stop' ? '停止' : action === 'restart' ? '重启' : '启动'}`);
     } finally {
       setEngineBusy(null);
     }
@@ -151,15 +147,6 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   return (
     <div className="hg-nvr-storage-layout" data-testid="nvr-storage-engine-view">
-      {feedback ? (
-        <div
-          className={`hg-nvr-banner ${feedback.tone === 'error' ? 'is-error' : 'is-ok'}`}
-          role={feedback.tone === 'error' ? 'alert' : 'status'}
-        >
-          {feedback.text}
-        </div>
-      ) : null}
-
       <div className="hg-wb-grid-2">
         <form className="hg-dm-panel" noValidate onSubmit={(e) => void handleSaveStorage(e)}>
           <div className="hg-dm-panel-head">

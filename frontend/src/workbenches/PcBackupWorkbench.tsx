@@ -5,6 +5,7 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { useToast } from '../components/NotificationCenterProvider';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -121,8 +122,23 @@ export const PcBackupWorkbench: React.FC = () => {
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const toast = useToast();
+  const setNotice = useCallback(
+    (msg: string | null) => {
+      if (msg) {
+        toast(msg);
+      }
+    },
+    [toast],
+  );
+  const setActionError = useCallback(
+    (msg: string | null) => {
+      if (msg) {
+        toast(msg);
+      }
+    },
+    [toast],
+  );
   const onWindows = typeof navigator !== 'undefined' && (
     /Windows NT/i.test(navigator.userAgent) || /^Win/i.test(navigator.platform)
   );
@@ -246,7 +262,7 @@ export const PcBackupWorkbench: React.FC = () => {
         }
       }
     },
-    [],
+    [setActionError, setNotice],
   );
 
   useEffect(() => {
@@ -494,18 +510,6 @@ export const PcBackupWorkbench: React.FC = () => {
 
   return (
     <div className="hg-workbench-stack" data-testid="pcbackup-workbench">
-      {notice ? (
-        <div className="hg-modal-info-box" role="status" data-testid="pcbackup-notice">
-          {notice}
-        </div>
-      ) : null}
-
-      {actionError ? (
-        <div className="hg-modal-danger-box" role="alert" data-testid="pcbackup-action-error">
-          {actionError}
-        </div>
-      ) : null}
-
       {/* Panel 1: Paired Windows Companion Devices & Release Guidance */}
       <section className="hg-dm-panel" data-testid="pcbackup-devices-panel">
         <div className="hg-dm-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>

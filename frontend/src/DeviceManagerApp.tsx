@@ -1813,6 +1813,7 @@ export const DeviceManagerApp: React.FC<{
         hubBasePrefix={marketPath}
         assetBase={context?.assetBase}
         toastElementId="toastBanner"
+        registerGlobalToast={!context?.shadowHost}
         renderToast={false}
       >
         <DeviceManagerWorkbench context={context} />

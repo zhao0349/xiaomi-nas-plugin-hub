@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import App from '../../frontend/src/App';
 import { DeviceManagerApp } from '../../frontend/src/DeviceManagerApp';
 import { ThemeProvider, ThemeSwitch } from '../../frontend/src/components/ThemeProvider';
+import { ToastBanner } from '../../frontend/src/components/ToastBanner';
 import { HyperGlassModal } from '../../frontend/src/components/HyperGlassModal';
+import { TOAST_AUTO_DISMISS_MS } from '../../frontend/src/lib/notificationCenter';
 import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
 import { DockerWorkbench } from '../../frontend/src/workbenches/DockerWorkbench';
@@ -74,27 +76,61 @@ export const DemoApp: React.FC<DemoAppProps> = ({
       : false,
   );
   const manualCollapseRef = useRef(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<number | null>(null);
+  const [fallbackToast, setFallbackToast] = useState<{ message: string | null; key: number }>({
+    message: null,
+    key: 0,
+  });
+  const fallbackTimerRef = useRef<number | null>(null);
+  const pendingResetToastRef = useRef<string | null>(null);
   const demoMode = useMemo(() => detectDemoMode(), []);
 
-  const showToast = useCallback((message: string) => {
-    setNotice(message);
-    if (typeof window !== 'undefined') {
-      if (noticeTimerRef.current !== null) {
-        window.clearTimeout(noticeTimerRef.current);
-      }
-      noticeTimerRef.current = window.setTimeout(() => {
-        setNotice(null);
-      }, 4200);
+  const dismissFallbackToast = useCallback(() => {
+    if (fallbackTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
     }
+    setFallbackToast((prev) => (prev.message === null ? prev : { ...prev, message: null }));
   }, []);
+
+  const dispatchUnifiedToast = useCallback(
+    (message: string) => {
+      const clean = String(message ?? '').trim();
+      if (!clean) {
+        return;
+      }
+      if (typeof window !== 'undefined') {
+        const globalToast = (window as unknown as { __hgShowToast?: (msg: string) => void }).__hgShowToast;
+        if (typeof globalToast === 'function') {
+          dismissFallbackToast();
+          globalToast(clean);
+          return;
+        }
+        if (fallbackTimerRef.current !== null) {
+          window.clearTimeout(fallbackTimerRef.current);
+        }
+        fallbackTimerRef.current = window.setTimeout(() => {
+          fallbackTimerRef.current = null;
+          setFallbackToast((prev) => (prev.message === null ? prev : { ...prev, message: null }));
+        }, TOAST_AUTO_DISMISS_MS);
+      }
+      setFallbackToast((prev) => ({ message: clean, key: prev.key + 1 }));
+    },
+    [dismissFallbackToast],
+  );
 
   useEffect(() => {
     if (externalNotice?.message) {
-      showToast(externalNotice.message);
+      dispatchUnifiedToast(externalNotice.message);
     }
-  }, [externalNotice?.id, externalNotice?.message, showToast]);
+  }, [externalNotice?.id, externalNotice?.message, dispatchUnifiedToast]);
+
+  useEffect(() => {
+    if (pendingResetToastRef.current) {
+      const msg = pendingResetToastRef.current;
+      pendingResetToastRef.current = null;
+      dispatchUnifiedToast(msg);
+    }
+  }, [resetEpoch, dispatchUnifiedToast]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -156,8 +192,8 @@ export const DemoApp: React.FC<DemoAppProps> = ({
     window.addEventListener('hashchange', onHashChange);
     return () => {
       window.removeEventListener('hashchange', onHashChange);
-      if (noticeTimerRef.current !== null) {
-        window.clearTimeout(noticeTimerRef.current);
+      if (fallbackTimerRef.current !== null) {
+        window.clearTimeout(fallbackTimerRef.current);
       }
     };
   }, []);
@@ -176,8 +212,8 @@ export const DemoApp: React.FC<DemoAppProps> = ({
     router.reset();
     restoreDemoHubSession();
     syncDemoWorkbenchContexts();
+    pendingResetToastRef.current = '已恢复全部默认演示数据';
     setResetEpoch((n) => n + 1);
-    showToast('已恢复全部默认演示数据');
   };
 
   const renderActiveStage = () => {
@@ -393,11 +429,11 @@ export const DemoApp: React.FC<DemoAppProps> = ({
           ) : null}
         </HyperGlassModal>
 
-        {notice ? (
-          <div className="demo-toast" role="status" data-testid="demo-toast">
-            {notice}
-          </div>
-        ) : null}
+        <ToastBanner
+          message={fallbackToast.message}
+          toastKey={fallbackToast.key}
+          onDismiss={dismissFallbackToast}
+        />
       </div>
     </ThemeProvider>
   );

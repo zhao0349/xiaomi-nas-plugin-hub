@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   NotificationSyncController,
   createSerialDismissQueue,
@@ -412,4 +415,18 @@ test('NotificationSyncController guards concurrent POST races, does incremental 
   hbResponses.set('nvr:live', { ok: true, alive: false });
   await hbCtrl.runHeartbeats();
   assert.equal(hbCtrl.getPublishedActiveOwners().has('nvr:live'), false);
+});
+
+test('NVR notification publishers emit Chinese stage labels and unified toast shells stay consistent', () => {
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const recordingsSrc = fs.readFileSync(path.join(srcDir, 'workbenches', 'nvr', 'NvrRecordingsView.tsx'), 'utf8');
+  const cleanupSrc = fs.readFileSync(path.join(srcDir, 'workbenches', 'nvr', 'NvrMissingCleanup.tsx'), 'utf8');
+  for (const rawStage of ['preparing', 'exporting', 'dispatched', 'scanning', 'completed', 'failed']) {
+    assert.equal(new RegExp(`stage:\\s*[^\\n]*'${rawStage}'`).test(recordingsSrc), false, `Unexpected raw stage ${rawStage} in NvrRecordingsView`);
+    assert.equal(new RegExp(`stage:\\s*[^\\n]*'${rawStage}'`).test(cleanupSrc), false, `Unexpected raw stage ${rawStage} in NvrMissingCleanup`);
+  }
+  const dmSrc = fs.readFileSync(path.join(srcDir, 'DeviceManagerApp.tsx'), 'utf8');
+  const shellSrc = fs.readFileSync(path.join(srcDir, 'workbenches', 'WorkbenchShell.tsx'), 'utf8');
+  assert.ok(dmSrc.includes('registerGlobalToast={!context?.shadowHost}'));
+  assert.ok(shellSrc.includes('registerGlobalToast={!themeTarget}'));
 });

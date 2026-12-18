@@ -1257,17 +1257,36 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
     await router.handleFetch('./api/notifications')
   ).json()) as {
     ok: boolean;
-    notifications: Array<{ id: string; ownerPluginId: string }>;
+    notifications: Array<{ id: string; ownerPluginId: string; stage?: string }>;
   };
   assert.equal(afterUninstall.ok, true);
   assert.equal(
     afterUninstall.notifications.some((n) => n.ownerPluginId === 'nvr'),
     false,
   );
-  assert.equal(
-    afterUninstall.notifications.some((n) => n.ownerPluginId === 'hub'),
-    true,
-  );
+  const hubUninstallNotif = afterUninstall.notifications.find((n) => n.ownerPluginId === 'hub');
+  assert.ok(hubUninstallNotif);
+  assert.equal(hubUninstallNotif.stage, '已完成');
+
+  // Demo shell uses shared ToastBanner rather than legacy .demo-toast
+  const demoAppSrc = fs.readFileSync(path.join(DEMO_ROOT, 'src', 'DemoApp.tsx'), 'utf8');
+  const demoCssSrc = fs.readFileSync(path.join(DEMO_ROOT, 'src', 'demo.css'), 'utf8');
+  assert.equal(demoAppSrc.includes('demo-toast'), false);
+  assert.equal(demoCssSrc.includes('.demo-toast'), false);
+  assert.ok(demoAppSrc.includes('ToastBanner'));
+
+  // Demo NVR missing-cleanup returns completed job + notice matching frontend notification contract
+  const cleanupStart = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ confirmed: true }),
+  });
+  assert.equal(cleanupStart.status, 200);
+  const cleanupBody = (await cleanupStart.json()) as {
+    job: { id: string; status: string; removed: number } | null;
+    notice: { id: string; removed: number; runs: number } | null;
+  };
+  assert.equal(cleanupBody.job?.status, 'completed');
+  assert.ok(cleanupBody.notice && cleanupBody.notice.id === cleanupBody.job?.id);
 
   // clearFinished clears all terminal items
   const clearAll = (await (

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { UpsSnapshot } from '../lib/deviceManagerState';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
+import { useToast } from './NotificationCenterProvider';
 
 type UpsReading = { sampledAtMs: number; ups: UpsSnapshot };
 type Pairing = { paired: boolean; clientId?: string };
@@ -58,11 +59,10 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
   const [paused, setPaused] = useState(false);
   const [connection, setConnection] = useState<keyof typeof WINDOWS_STATUS>('checking');
   const codeInput = useRef<HTMLInputElement>(null);
-  const [copyHint, setCopyHint] = useState('');
+  const toast = useToast();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     setConnection('checking');
-    setCopyHint('');
     try {
       const api = new URL(apiRoot, window.location.href);
       if (api.protocol !== 'https:') throw new Error();
@@ -189,13 +189,13 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
     if (!identity) return;
     try {
       await navigator.clipboard.writeText(identity.id);
-      setCopyHint('已复制本机配对码。');
+      toast('已复制本机配对码。');
     } catch {
       codeInput.current?.focus();
       codeInput.current?.select();
       let copied = false;
       try { copied = document.execCommand('copy'); } catch { /* The selected code can be copied manually. */ }
-      setCopyHint(copied ? '已复制本机配对码。' : '配对码已选中，请按 Ctrl+C 复制。');
+      toast(copied ? '已复制本机配对码。' : '配对码已选中，请按 Ctrl+C 复制。');
     }
   };
   const status = WINDOWS_STATUS[identity && paused ? 'paused' : identity && hidden ? 'hidden' : connection];
@@ -215,7 +215,6 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
               </button>
             </div>
           </div>
-          {copyHint && <p className="hg-ups-monitor-feedback" role="status">{copyHint}</p>}
           <div className="hg-ups-monitor-actions">
             {!paused && <button type="button" className="hg-btn hg-btn-glass" onClick={() => {
               setConnection('checking');
@@ -235,13 +234,12 @@ function LanUpsAuthorization({ apiRoot, sessionToken, csrfToken }: Props) {
   const [pairing, setPairing] = useState<Pairing | null>(null);
   const [clientId, setClientId] = useState('');
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const toast = useToast();
   const [busy, setBusy] = useState<'authorize' | 'revoke' | null>(null);
   const [reload, setReload] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     setError('');
-    setNotice('');
     setPairing(null);
     fetch(apiRoot + '/pairing', { cache: 'no-store', credentials: 'same-origin', headers: nativeHeaders(sessionToken), signal: controller.signal })
       .then(async (response) => {
@@ -255,7 +253,6 @@ function LanUpsAuthorization({ apiRoot, sessionToken, csrfToken }: Props) {
   const update = async (action: 'authorize' | 'revoke') => {
     setBusy(action);
     setError('');
-    setNotice('');
     try {
       const response = await fetch(apiRoot + '/pairing', {
         method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -266,7 +263,7 @@ function LanUpsAuthorization({ apiRoot, sessionToken, csrfToken }: Props) {
       if (!response.ok || data?.ok !== true) throw new Error();
       setPairing(data);
       setClientId('');
-      setNotice(action === 'authorize'
+      toast(action === 'authorize'
         ? '授权已保存。请在 Windows 官方客户端重新打开设备管家，查看连接状态。'
         : '已撤销授权，该客户端的只读监测连接已失效。');
     } catch {
@@ -323,7 +320,6 @@ function LanUpsAuthorization({ apiRoot, sessionToken, csrfToken }: Props) {
             <button type="button" className="hg-btn hg-btn-danger-subtle" disabled={busy !== null}
               onClick={() => void update('revoke')}>{busy === 'revoke' ? '正在撤销…' : '撤销授权'}</button>
           </div>}
-          {notice && <p className="hg-ups-monitor-feedback" data-tone="success" role="status">{notice}</p>}
         </>}
       </div>
     </details>

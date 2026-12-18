@@ -79,7 +79,6 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   const [selected, setSelected] = useState<NvrTimelineSegment | null>(null);
   const playingDate = useRef('');
   const [playError, setPlayError] = useState('');
-  const [actionTip, setActionTip] = useState<string | null>(null);
   const video = useRef<HTMLVideoElement>(null);
   const snapshotRunRef = useRef(0);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
@@ -135,7 +134,6 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     setPlayError('');
     setPage(1);
     setDownloadChoice(null);
-    setActionTip(null);
     setExportValidationError('');
     const request = exportRequestRef.current;
     request?.abort();
@@ -214,7 +212,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
       ownerLabel: '摄像头录像',
       title,
       status: 'running',
-      stage: 'preparing',
+      stage: '正在准备',
       progressMode: 'indeterminate',
       detail: `正在准备录像（${label}）的下载文件…`,
       leaseMs: 180_000,
@@ -249,7 +247,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
         ownerLabel: '摄像头录像',
         title,
         status: dispatched.ok ? 'succeeded' : 'failed',
-        stage: dispatched.ok ? 'dispatched' : 'failed',
+        stage: dispatched.ok ? '已完成' : '下载失败',
         progressMode: 'determinate',
         percent: dispatched.ok ? 100 : null,
         detail: msg,
@@ -268,7 +266,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           ownerLabel: '摄像头录像',
           title,
           status: 'failed',
-          stage: 'failed',
+          stage: '下载失败',
           progressMode: 'indeterminate',
           detail: errText,
           error: errText,
@@ -311,7 +309,6 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     const exportNotifId = `nvr:export:${Date.now().toString(36)}`;
     exportNotifIdRef.current = exportNotifId;
     setExportBusy(true);
-    setActionTip(null);
     toast(`开始准备导出：${rangeLabel}`);
     void publish({
       id: exportNotifId,
@@ -319,7 +316,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
       ownerLabel: '摄像头录像',
       title: `导出录像 (${rangeLabel})`,
       status: 'running',
-      stage: 'exporting',
+      stage: '正在导出',
       progressMode: 'indeterminate',
       detail: `正在准备 ${rangeLabel} 的导出文件…`,
       leaseMs: 180_000,
@@ -335,10 +332,11 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
         return;
       }
       if (!result.download) throw new Error('导出文件未就绪');
+      let rangeSummary = '';
       if (result.actualRange) {
         const start = exportTimestamp(result.actualRange.from, zone, offset);
         const end = exportTimestamp(result.actualRange.to, zone, offset);
-        setActionTip(`实际导出 ${start} – ${end}${result.gaps?.length ? '，包含录像空档，文件不填充空白画面' : ''}${hasVisibleOverlap(result) ? '，原片时间戳有重叠，重叠画面已保留' : ''}。`);
+        rangeSummary = `实际导出 ${start} – ${end}${result.gaps?.length ? '，包含录像空档，文件不填充空白画面' : ''}${hasVisibleOverlap(result) ? '，原片时间戳有重叠，重叠画面已保留' : ''}`;
       }
       if (!await ensureMediaSession(false)) throw new Error('媒体授权已失效，请重试下载');
       if (!request.signal.aborted) {
@@ -348,19 +346,20 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           void remove(exportNotifId);
           return;
         }
-        const msg = dispatched.message || dispatched.error || (dispatched.ok ? '已发起导出下载' : '导出下载失败');
-        toast(msg);
+        const dispatchMsg = dispatched.message || dispatched.error || (dispatched.ok ? '已发起导出下载' : '导出下载失败');
+        const detail = rangeSummary ? `${dispatchMsg}（${rangeSummary}）` : dispatchMsg;
+        toast(detail);
         void publish({
           id: exportNotifId,
           ownerPluginId: 'nvr',
           ownerLabel: '摄像头录像',
           title: `导出录像 (${rangeLabel})`,
           status: dispatched.ok ? 'succeeded' : 'failed',
-          stage: dispatched.ok ? 'dispatched' : 'failed',
+          stage: dispatched.ok ? '已完成' : '导出失败',
           progressMode: 'determinate',
           percent: dispatched.ok ? 100 : null,
-          detail: msg,
-          error: dispatched.ok ? null : (dispatched.error || msg),
+          detail,
+          error: dispatched.ok ? null : (dispatched.error || dispatchMsg),
           linkAction: toSafeLinkAction(dispatched.fallbackBrowserUrl, result.download.filename),
         });
       } else {
@@ -378,7 +377,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           ownerLabel: '摄像头录像',
           title: `导出录像 (${rangeLabel})`,
           status: 'failed',
-          stage: 'failed',
+          stage: '导出失败',
           progressMode: 'indeterminate',
           detail: errText,
           error: errText,
@@ -454,7 +453,6 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
       </div>
       {exportValidationError ? <div className="hg-nvr-banner is-error" role="alert">{exportValidationError}</div> : null}
     </section>
-    {actionTip && <p role="status" className="hg-field-hint">{actionTip}</p>}
     <section className="hg-dm-panel">
       <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">当日原始录像</h3>
         <BulkDeleteRecordings key={selectedCameraId} cameraId={selectedCameraId} cameraName={cameras.find(c => c.id === selectedCameraId)?.name || selectedCameraId}
@@ -469,7 +467,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
                 setSelected(null); setPlayError('');
               }
             }
-            setResult(null); refresh(n => n + 1); setActionTip(`已删除 ${count} 条录像记录。`);
+            setResult(null); refresh(n => n + 1); toast(`已删除 ${count} 条录像记录。`);
           }} /></div>
       <RecordingFilters value={filter} onChange={next => { setPage(1); setFilter(next); }} />
       {listError ? <p role="alert" className="hg-nvr-banner is-error">{listError}
