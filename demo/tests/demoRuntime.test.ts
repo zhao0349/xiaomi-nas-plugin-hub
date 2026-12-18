@@ -1145,6 +1145,15 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   });
   assert.equal(crossOwner.status, 400);
 
+  // Heartbeat is alive only for active notifications
+  const activeHb = (await (
+    await router.handleFetch('./api/notifications/heartbeat', {
+      method: 'POST',
+      bodyText: JSON.stringify({ id: 'nvr:download:seg-1', ownerPluginId: 'nvr' }),
+    })
+  ).json()) as { ok: boolean; alive: boolean };
+  assert.equal(activeHb.alive, true);
+
   // Transition to terminal and dismiss
   const finishUpsert = await router.handleFetch('./api/notifications/upsert', {
     method: 'POST',
@@ -1159,6 +1168,43 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
     }),
   });
   assert.equal(finishUpsert.status, 200);
+
+  const terminalHb = (await (
+    await router.handleFetch('./api/notifications/heartbeat', {
+      method: 'POST',
+      bodyText: JSON.stringify({ id: 'nvr:download:seg-1', ownerPluginId: 'nvr' }),
+    })
+  ).json()) as { ok: boolean; alive: boolean };
+  assert.equal(terminalHb.alive, false);
+
+  // remove requires valid ownerPluginId and returns 200 removed=false on mismatch
+  assert.equal(
+    (
+      await router.handleFetch('./api/notifications/remove', {
+        method: 'POST',
+        bodyText: JSON.stringify({ id: 'nvr:download:seg-1' }),
+      })
+    ).status,
+    400,
+  );
+  const mismatchRmRes = await router.handleFetch('./api/notifications/remove', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'nvr:download:seg-1', ownerPluginId: 'dockerctl' }),
+  });
+  assert.equal(mismatchRmRes.status, 200);
+  const mismatchRmBody = (await mismatchRmRes.json()) as { removed: boolean };
+  assert.equal(mismatchRmBody.removed, false);
+
+  // Empty dismiss body returns 400
+  assert.equal(
+    (
+      await router.handleFetch('./api/notifications/dismiss', {
+        method: 'POST',
+        bodyText: JSON.stringify({}),
+      })
+    ).status,
+    400,
+  );
 
   const dismissDone = await router.handleFetch('./api/notifications/dismiss', {
     method: 'POST',

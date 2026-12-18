@@ -1130,6 +1130,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         self,
         mutate: bool = False,
         allow_password_setup: bool = False,
+        record_activity: bool = True,
     ) -> dict[str, Any] | None:
         srv = getattr(self, "server", None)
         if getattr(srv, "health_only", False):
@@ -1181,9 +1182,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     {"ok": False, "error": "安全令牌已失效，请刷新页面后重试"},
                 )
                 return None
-        auto_updater = self._auto_updater()
-        if auto_updater is not None:
-            auto_updater.record_hub_activity()
+        if record_activity:
+            auto_updater = self._auto_updater()
+            if auto_updater is not None:
+                auto_updater.record_hub_activity()
         return sess
 
     def _resolve_static(self, base_dir: Path, rel_url: str) -> Path | None:
@@ -3335,7 +3337,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        sess = self._require_auth(mutate=True)
+        sess = self._require_auth(mutate=True, record_activity=(action != "heartbeat"))
         if not sess:
             return
         center = self.hub_server.notification_center
@@ -3388,7 +3390,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     allowed_keys={"id", "ownerPluginId"},
                 )
                 nid = self._require_str_field(body, "id") or ""
-                owner_id = self._require_str_field(body, "ownerPluginId", required=False)
+                owner_id = self._require_str_field(body, "ownerPluginId", required=True) or ""
                 removed = center.remove(nid, owner_plugin_id=owner_id)
                 self._send_json(
                     HTTPStatus.OK,

@@ -497,6 +497,7 @@ class NotificationServerIntegrationTests(unittest.TestCase):
                 self.assertEqual(up_status, 200)
                 self.assertEqual(up_data["notification"]["status"], "running")
 
+                srv.auto_updater._last_hub_activity_at = 12345.0
                 hb_status, hb_data, _ = json_request(
                     opener.open,
                     f"{base}/api/notifications/heartbeat",
@@ -504,6 +505,23 @@ class NotificationServerIntegrationTests(unittest.TestCase):
                     headers=authed_headers,
                 )
                 self.assertEqual((hb_status, hb_data["alive"]), (200, True))
+                self.assertEqual(srv.auto_updater._last_hub_activity_at, 12345.0)
+
+                missing_owner_rm_status, _, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/remove",
+                    {"id": "devicemanager:task-1"},
+                    headers=authed_headers,
+                )
+                self.assertEqual(missing_owner_rm_status, 400)
+
+                wrong_owner_rm_status, wrong_owner_rm_data, _ = json_request(
+                    opener.open,
+                    f"{base}/api/notifications/remove",
+                    {"id": "devicemanager:task-1", "ownerPluginId": "nvr"},
+                    headers=authed_headers,
+                )
+                self.assertEqual((wrong_owner_rm_status, wrong_owner_rm_data["removed"]), (200, False))
 
                 conflict_status, conflict_data, _ = json_request(
                     opener.open,

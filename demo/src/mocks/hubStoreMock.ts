@@ -1169,25 +1169,38 @@ export class HubStoreMock implements DemoEndpointHandler {
     if (p === '/api/notifications/heartbeat' && req.method === 'POST') {
       const nowMs = Date.now();
       const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
-      const id = String(body.id ?? '').trim();
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!NOTIF_ID_REGEX.test(id)) {
+        return errorResponse('id 格式无效', 400);
+      }
       const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : null;
       const existing = this.notifications.get(id);
-      if (!existing || (ownerFilter && existing.ownerPluginId !== ownerFilter)) {
+      if (
+        !existing ||
+        !isNotificationActive(existing) ||
+        existing.dismissed ||
+        (ownerFilter && existing.ownerPluginId !== ownerFilter)
+      ) {
         return jsonResponse({ ok: true, alive: false });
       }
       existing.lastHeartbeatAtMs = nowMs;
-      return jsonResponse({ ok: true, alive: !existing.dismissed });
+      return jsonResponse({ ok: true, alive: true });
     }
     if (p === '/api/notifications/remove' && req.method === 'POST') {
       const nowMs = Date.now();
       const body = req.bodyJson<{ id?: string; ownerPluginId?: string }>();
-      const id = String(body.id ?? '').trim();
-      const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : null;
-      const existing = this.notifications.get(id);
-      if (existing && ownerFilter && existing.ownerPluginId !== ownerFilter) {
-        return errorResponse('通知归属发布者不匹配', 400);
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!NOTIF_ID_REGEX.test(id)) {
+        return errorResponse('id 格式无效', 400);
       }
-      const removed = Boolean(existing && this.notifications.delete(id));
+      const ownerFilter = typeof body.ownerPluginId === 'string' ? body.ownerPluginId.trim() : '';
+      if (!NOTIF_OWNER_REGEX.test(ownerFilter)) {
+        return errorResponse('ownerPluginId 格式无效', 400);
+      }
+      const existing = this.notifications.get(id);
+      const removed = Boolean(
+        existing && existing.ownerPluginId === ownerFilter && this.notifications.delete(id),
+      );
       return jsonResponse({
         ok: true,
         removed,
@@ -1207,7 +1220,13 @@ export class HubStoreMock implements DemoEndpointHandler {
           }
         }
       } else {
-        const id = String(body.id ?? '').trim();
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (!id) {
+          return errorResponse('必须指定 id 或 clearFinished=true', 400);
+        }
+        if (!NOTIF_ID_REGEX.test(id)) {
+          return errorResponse('id 格式无效', 400);
+        }
         const rec = this.notifications.get(id);
         if (rec) {
           if (isNotificationActive(rec)) {
