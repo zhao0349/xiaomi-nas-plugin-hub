@@ -33,6 +33,12 @@ GITHUB_API = f"https://api.github.com/repos/{PROJECT}"
 CNB_WEB = f"https://cnb.cool/{PROJECT}"
 CNB_API_DEFAULT = "https://api.cnb.cool"
 OFFICIAL_PUBLIC_KEY_REL = ".github/release-signing.pub"
+CNB_MAIN_KEPT_EXACT = frozenset({
+    ".cnb.yml",
+    OFFICIAL_PUBLIC_KEY_REL,
+    "install.sh",
+    "scripts/cnb_mirror_sync.py",
+})
 OFFICIAL_PUBLIC_KEY_SHA256 = "b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a"
 DEFAULT_GITHUB_MIRRORS = (
     "https://ghfast.top",
@@ -924,14 +930,14 @@ def mirror_readme(payload: bytes, stable_tag: str | None = None) -> bytes:
 
 def main_tree(repo: Path, source: str, public_key: Path, *, expected_pub_sha256: str, stable_tag: str | None = None) -> str:
     verify_pinned_public_key(public_key, expected_pub_sha256)
-    kept_exact = {".cnb.yml", OFFICIAL_PUBLIC_KEY_REL, "scripts/cnb_mirror_sync.py"}
+    kept_exact = CNB_MAIN_KEPT_EXACT
     git(repo, "read-tree", "--empty")
     selected = bytearray()
     seen_required: set[str] = set()
     for name, meta in entries(repo, source):
         if name != "README.md" and name not in kept_exact and not license_file(name):
             continue
-        if not meta.startswith(b"100644 blob "):
+        if not meta.startswith((b"100644 blob ", b"100755 blob ")):
             raise MirrorError(f"Unexpected mirror file type: {name}")
         blob_sha = meta.split()[2].decode("ascii")
         if name == "README.md":
@@ -1250,7 +1256,7 @@ def bootstrap_main(
         work.mkdir()
         git(work, "init", "--bare", "--quiet")
 
-        kept_exact = {".cnb.yml", OFFICIAL_PUBLIC_KEY_REL, "scripts/cnb_mirror_sync.py"}
+        kept_exact = CNB_MAIN_KEPT_EXACT
         git(work, "read-tree", "--empty")
         selected = bytearray()
         for item in sorted(p for p in source_root.rglob("*") if p.is_file()):
@@ -1259,7 +1265,8 @@ def bootstrap_main(
                 continue
             payload = mirror_readme(item.read_bytes(), None) if rel == "README.md" else item.read_bytes()
             blob = git(work, "hash-object", "-w", "--stdin", data=payload).strip()
-            selected.extend(b"100644 blob " + blob + b"\t" + rel.encode("utf-8") + b"\0")
+            mode = b"100755 blob " if rel == "install.sh" else b"100644 blob "
+            selected.extend(mode + blob + b"\t" + rel.encode("utf-8") + b"\0")
         git(work, "update-index", "-z", "--index-info", data=bytes(selected))
         tree = git(work, "write-tree").decode("ascii").strip()
 

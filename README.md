@@ -38,11 +38,21 @@
 
 ## 下载、安装与首次设置
 
-首次安装请从 **[RP05 首次安装指南](docs/INSTALL.md)** 入手。指南列出了已测试的固件与客户端范围，并带你完成附件验签、部署市场、设置局域网登录密码，以及打开第一款插件。如果遇到浏览器自签证书警告、客户端找不到市场入口或固定图标未生效等问题，也可以直接翻阅[首次安装常见问题](docs/INSTALL.md#首次安装常见问题)。
+首次安装推荐使用一键在线引导命令。使用 `root` 身份通过 SSH 登录小米 NAS 后，直接运行下面任意一条命令即可开始安装（国内网络优先推荐 CNB 镜像）：
 
-从 Hub 1.2.0 起，插件市场与各款业务插件改为独立发版。安装 Hub 本体时，请从同一版本的稳定版 Release 中下载 `xmhub-bootstrap.tar.gz` 及其分离签名 `.sig`（首次验签所需的发行公钥同样可按安装指南取得并留存复用）。部署完成后，市场会在线拉取项目签名清单，并从对应插件各自的 Release 下载及核验 `.mihub` 安装包；如果 NAS 暂时无法直接连通外网，也可以先在能联网的电脑上打开对应 `plugin-<插件 ID>-v<版本>` 标签下载 `.mihub` 附件，再到市场右上角的「自定义安装 → 手动安装」上传安装——仓内第一方签名包即使在关闭开发者模式时也能正常安装。[GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) · [CNB 镜像 Releases](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/releases)
+```sh
+# 国内网络推荐（CNB 镜像直连）
+curl -fsSL https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/git/raw/main/install.sh | sh
 
-如需自行从源码打包，请参考[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)生成本地签名目录。若要使用 PC 增量备份，先在需要备份的 Windows 电脑上解压并运行一次伴侣程序，之后即可直接从电脑端的 PC 备份工作台一键唤起。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
+# GitHub 原链备选
+curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main/install.sh | sh
+```
+
+引导脚本内嵌了项目官方发行公钥与指纹，会自动优选可用下载源拉取当前稳定版安装包并完成 SHA-256 与 ECDSA 签名核验，随后自动识别机主账号、引导设置局域网登录密码并完成部署与自检；安装完成后会在终端直接打印局域网访问地址与本机 HTTPS 证书指纹。完整交互说明、无 `curl` 备选命令以及离线手工安装流程请见 **[RP05 首次安装指南](docs/INSTALL.md)**；如遇到浏览器自签证书警告、客户端找不到市场入口或固定图标未生效等问题，可先查阅[首次安装常见问题](docs/INSTALL.md#首次安装常见问题)。
+
+从 Hub 1.2.0 起，插件市场与各款业务插件改为独立发版。部署完成后，市场会在线拉取项目签名清单，并从对应插件各自的 Release 自动选源下载及核验 `.mihub` 安装包；如果 NAS 处于离线环境，也可以先在联网电脑上打开对应 `plugin-<插件 ID>-v<版本>` 标签下载 `.mihub` 附件，再到市场右上角的「自定义安装 → 手动安装」上传安装——仓内第一方签名包即使在关闭开发者模式时也能正常安装。[GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) · [CNB 镜像 Releases](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/releases)
+
+如需离线安装 Hub 本体或从源码自行打包，请参阅[首次安装指南（离线步骤）](docs/INSTALL.md#离线安装与手工核验签名)与[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)。若要使用 PC 增量备份，先在需要备份的 Windows 电脑上解压并运行一次伴侣程序，之后即可直接从电脑端的 PC 备份工作台一键唤起。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
 
 ## 开发自己的插件
 
@@ -85,6 +95,7 @@
 
 ```text
 .
+├── install.sh          # 一键在线安装与升级引导脚本（内置官方公钥指纹验签）
 ├── hub/                # Hub 核心底座：安装器、签名校验、部署维护、网关与各插件服务端
 ├── adapters/           # 底座适配及第一方插件打包配置（spec/service/conf/ui）
 ├── frontend/           # React + TypeScript + Vite 前端源码（插件市场与各插件工作台）

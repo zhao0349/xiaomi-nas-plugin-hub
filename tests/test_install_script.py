@@ -1,0 +1,455 @@
+"""Tests for the root self-contained online installer (install.sh)."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import types
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from hub.installer import HubInstaller
+from hub.manifest import catalog_document, copy_catalog_index
+from hub.security import LanAuthManager
+from hub.signing import ensure_signing_key, public_key_der_sha256, sign_detached
+from hub.stable_release import build_stable_release
+from hub.version import HUB_VERSION, parse_version
+from scripts.build_bootstrap import BOOTSTRAP_PATHS, build_archive
+from tests._helpers import build_sample_catalog
+
+
+def _load_install_module() -> types.ModuleType:
+    text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    begin = "# --- XMHUB_INSTALLER_PY_BEGIN ---"
+    end = "# --- XMHUB_INSTALLER_PY_END ---"
+    py_source = text.split(begin, 1)[1].split(end, 1)[0]
+    mod = types.ModuleType("xmhub_install_sh")
+    mod.__file__ = str(REPO_ROOT / "install.sh")
+    sys.modules[mod.__name__] = mod
+    exec(compile(py_source, str(REPO_ROOT / "install.sh"), "exec"), mod.__dict__)
+    return mod
+
+
+def _build_test_bootstrap(
+    work: Path,
+    version: str,
+    signing_key: Path,
+    catalog_dir: Path,
+    fingerprint: str,
+) -> tuple[Path, Path, Path, Path]:
+    src_root = work / f"src-{version}"
+    for rel in BOOTSTRAP_PATHS:
+        src = REPO_ROOT / rel
+        dst = src_root / rel
+        if src.is_dir():
+            shutil.copytree(
+                src,
+                dst,
+                ignore=shutil.ignore_patterns("services", "__pycache__", "*.pyc", "*.pyo"),
+            )
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    (src_root / "hub" / "VERSION").write_text(version + "\n", encoding="ascii")
+
+    source_tar = work / f"source-{version}.tar"
+    with tarfile.open(source_tar, "w") as archive:
+        for rel in BOOTSTRAP_PATHS:
+            archive.add(src_root / rel, arcname=rel)
+
+    archive_path = work / f"xmhub-bootstrap-{version}.tar.gz"
+    sig_path = work / f"xmhub-bootstrap-{version}.tar.gz.sig"
+    build_archive(source_tar, catalog_dir, archive_path, fingerprint)
+    sign_detached(archive_path, signing_key, sig_path)
+
+    manifest_path = work / f"hub-release-{version}.json"
+    manifest_sig_path = work / f"hub-release-{version}.json.sig"
+    manifest_path.write_bytes(build_stable_release(version, archive_path))
+    sign_detached(manifest_path, signing_key, manifest_sig_path)
+    return archive_path, sig_path, manifest_path, manifest_sig_path
+
+
+def _local_deploy_runner(deploy_sh: Path, args, *, password_stdin: str | None = None):
+    stage_root = deploy_sh.parents[1]
+    script = (
+        "import sys; "
+        "sys.path[0] = sys.argv.pop(1); "
+        "from hub.deploy import main; "
+        "sys.exit(main())"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(stage_root), *args, "--json"],
+        input=f"{password_stdin}\n" if password_stdin is not None else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    stdout = (proc.stdout or "").strip()
+    payload = json.loads(stdout.splitlines()[-1]) if stdout else {}
+    if proc.returncode != 0 or payload.get("ok") is False:
+        raise AssertionError(f"deploy failed: rc={proc.returncode} stdout={stdout} stderr={proc.stderr}")
+    return payload
+
+
+class InstallScriptTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _load_install_module()
+        cls._tmp = tempfile.TemporaryDirectory()
+        work = Path(cls._tmp.name)
+        cls.signing_key = work / "keys" / "official.pem"
+        cls.catalog_dir, cls.pub_key, cls.fp = build_sample_catalog(
+            work / "cat", version="1.0.0", signing_key=cls.signing_key,
+        )
+        cls.pub_pem = cls.pub_key.read_text(encoding="ascii")
+        # Strip bundles/ so build_archive treats catalog as metadata-only.
+        cls.meta_catalog = work / "meta-catalog"
+        copy_catalog_index(cls.catalog_dir, cls.meta_catalog)
+
+        cls.archive, cls.archive_sig, cls.manifest, cls.manifest_sig = _build_test_bootstrap(
+            work, HUB_VERSION, cls.signing_key, cls.meta_catalog, cls.fp,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def test_install_script_hygiene_and_pinned_release_key(self) -> None:
+        install_sh = REPO_ROOT / "install.sh"
+        raw = install_sh.read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+
+        repo_pub = (REPO_ROOT / ".github/release-signing.pub").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(self.mod.OFFICIAL_PUBLIC_KEY_PEM, repo_pub)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_pub = Path(tmp) / "pub.pem"
+            tmp_pub.write_text(repo_pub, encoding="ascii")
+            self.assertEqual(public_key_der_sha256(tmp_pub), self.mod.OFFICIAL_PUBLIC_KEY_SHA256)
+
+        sh_bin = shutil.which("sh")
+        if sh_bin:
+            chk = subprocess.run([sh_bin, "-n", str(install_sh)], capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def _make_opener(self, files: dict[str, Path], *, fail_prefix: str | None = None):
+        def opener(url: str, *, timeout: float = 15.0, allowed_proxy_prefixes=()):
+            if fail_prefix and url.startswith(fail_prefix):
+                raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+            if url not in files:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return files[url].open("rb")
+
+        return opener
+
+    def test_fresh_install_auto_owner_mirror_fallback_password_retry_and_cleanup(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            (root / "data/plugin").mkdir(parents=True)
+            (root / "data/plugin/u10001.list").write_text("{}", encoding="utf-8")
+
+            # Generate a dummy self-signed LAN certificate to verify fingerprint printing.
+            cert_path = root / "data/plugin/plugin-hub/tls/lan-cert.pem"
+            cert_path.parent.mkdir(parents=True)
+            key_tmp = work / "lan-key.pem"
+            subprocess.run(
+                [
+                    mod.find_openssl(), "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-keyout", str(key_tmp), "-out", str(cert_path),
+                    "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            tag = f"v{HUB_VERSION}"
+            files = {
+                f"{mod.GITHUB_RAW_CATALOG}/catalog.json": self.meta_catalog / "catalog.json",
+                f"{mod.GITHUB_RAW_CATALOG}/catalog.json.sig": self.meta_catalog / "catalog.json.sig",
+                f"{mod.GITHUB_RAW_STABLE}/{mod.MANIFEST_NAME}": self.manifest,
+                f"{mod.GITHUB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": self.manifest_sig,
+                mod.github_release_asset_url(tag, mod.ARCHIVE_NAME): self.archive,
+                mod.github_release_asset_url(tag, mod.SIGNATURE_NAME): self.archive_sig,
+            }
+            # Fail all CNB URLs so downloader must fall back to GitHub.
+            opener = self._make_opener(files, fail_prefix=mod.CNB_REPOSITORY_URL)
+
+            secret_inputs = iter([
+                "too-short",
+                "first-valid-pw-123",
+                "mismatched-pw-123",
+                "owner-final-password-123",
+                "owner-final-password-123",
+            ])
+            tty_output = io.StringIO()
+            fake_tty = mod.InteractiveTerminal(
+                read_line=lambda: "",
+                read_secret=lambda _prompt: next(secret_inputs),
+                write=tty_output.write,
+                close=lambda: None,
+            )
+
+            stdout_buf = io.StringIO()
+            args = mod.build_parser().parse_args(["--root", str(root)])
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp), \
+                    contextlib.redirect_stdout(stdout_buf), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = mod.run_installer(
+                    args,
+                    opener=opener,
+                    tty_factory=lambda: fake_tty,
+                    deploy_runner=_local_deploy_runner,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(list((root / "data").glob("xmhub-install.*")), [])
+            self.assertIn("密码长度不足 12 个字符", tty_output.getvalue())
+            self.assertIn("两次输入的管理密码不一致", tty_output.getvalue())
+
+            anchor = root / "data/plugin/plugin-hub/trusted-repository-public.pem"
+            self.assertEqual(anchor.read_bytes(), self.pub_key.read_bytes())
+            auth = LanAuthManager(root / "data/plugin/plugin-hub/security/lan-auth.json")
+            self.assertTrue(auth.authenticate_login("owner-final-password-123")[0])
+
+            out_text = stdout_buf.getvalue()
+            self.assertIn("安装完成", out_text)
+            self.assertIn("u10001", out_text)
+            self.assertIn("18443", out_text)
+            self.assertIn("SHA-256 指纹", out_text)
+
+    def test_tampered_manifest_archive_unsafe_tar_and_suppressed_fail_closed(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            (root / "data/plugin").mkdir(parents=True)
+            (root / "data/plugin/u10001.list").write_text("{}", encoding="utf-8")
+            tag = f"v{HUB_VERSION}"
+
+            # 1. --public-key-sha256 mismatch
+            bad_fp_args = mod.build_parser().parse_args(["--root", str(root), "--public-key-sha256", "0" * 64])
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp):
+                with self.assertRaises(mod.InstallerError) as exc:
+                    mod.run_installer(bad_fp_args, opener=lambda *a, **k: None, tty_factory=lambda: None)
+                self.assertEqual(exc.exception.code, "PUBLIC_KEY_FINGERPRINT_MISMATCH")
+
+            # 2. Tampered hub-release.json.sig
+            bad_sig = work / "bad-manifest.sig"
+            bad_sig.write_bytes(b"corrupted-sig")
+            files = {
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_NAME}": self.manifest,
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": bad_sig,
+            }
+            args = mod.build_parser().parse_args(["--root", str(root), "--channel", "cnb"])
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp):
+                with self.assertRaises(mod.InstallerError) as exc:
+                    mod.run_installer(args, opener=self._make_opener(files), tty_factory=lambda: None)
+                self.assertEqual(exc.exception.code, "SIGNATURE_VERIFICATION_FAILED")
+
+            # 3. suppressUpdate: true stops default install
+            sup_manifest = work / "sup-manifest.json"
+            sup_manifest_sig = work / "sup-manifest.json.sig"
+            sup_manifest.write_bytes(build_stable_release(HUB_VERSION, self.archive, suppress_update=True))
+            sign_detached(sup_manifest, self.signing_key, sup_manifest_sig)
+            sup_files = {
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_NAME}": sup_manifest,
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": sup_manifest_sig,
+            }
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp):
+                with self.assertRaises(mod.InstallerError) as exc:
+                    mod.run_installer(args, opener=self._make_opener(sup_files), tty_factory=lambda: None)
+                self.assertEqual(exc.exception.code, "RELEASE_SUPPRESSED")
+
+            # 4. Tampered archive payload fails before extract and cleans temp dir
+            tampered_archive = work / "tampered.tar.gz"
+            raw_bytes = bytearray(self.archive.read_bytes())
+            raw_bytes[-5] ^= 0xFF
+            tampered_archive.write_bytes(bytes(raw_bytes))
+            tampered_files = {
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_NAME}": self.manifest,
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": self.manifest_sig,
+                mod.cnb_release_asset_url(tag, mod.ARCHIVE_NAME): tampered_archive,
+                mod.cnb_release_asset_url(tag, mod.SIGNATURE_NAME): self.archive_sig,
+            }
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp):
+                with self.assertRaises(mod.InstallerError) as exc:
+                    mod.run_installer(args, opener=self._make_opener(tampered_files), tty_factory=lambda: None)
+                self.assertEqual(exc.exception.code, "ARCHIVE_MISMATCH")
+            self.assertEqual(list((root / "data").glob("xmhub-install.*")), [])
+            self.assertFalse((root / "data/plugin/plugin-hub").exists())
+
+            # 5. Archive containing a symlink is rejected by safe_extract_bootstrap
+            evil_tar = work / "evil.tar.gz"
+            with tarfile.open(evil_tar, "w:gz") as tf:
+                link = tarfile.TarInfo("scripts/deploy.sh")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "/etc/passwd"
+                tf.addfile(link)
+            with self.assertRaises(mod.InstallerError) as exc:
+                mod.safe_extract_bootstrap(evil_tar, work / "extract-evil")
+            self.assertEqual(exc.exception.code, "UNSAFE_ARCHIVE_ENTRY")
+
+    def test_rerun_upgrade_repair_downgrade_and_non_official_anchor(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            (root / "data/plugin").mkdir(parents=True)
+            (root / "data/plugin/u10001.list").write_text("{}", encoding="utf-8")
+
+            tag = f"v{HUB_VERSION}"
+            files = {
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_NAME}": self.manifest,
+                f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": self.manifest_sig,
+                mod.cnb_release_asset_url(tag, mod.ARCHIVE_NAME): self.archive,
+                mod.cnb_release_asset_url(tag, mod.SIGNATURE_NAME): self.archive_sig,
+            }
+            opener = self._make_opener(files)
+
+            # Seed an older Hub 1.0.0 installation with a plugin and LAN password.
+            old_deploy = mod.build_parser().parse_args(["--root", str(root), "--channel", "cnb", "--lan-password-stdin"])
+            # Install current first, then downgrade version marker to 1.0.0 to simulate older installed Hub.
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp), \
+                    patch.object(sys, "stdin", io.StringIO("existing-owner-password-123\n")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    mod.run_installer(old_deploy, opener=opener, tty_factory=lambda: None, deploy_runner=_local_deploy_runner),
+                    0,
+                )
+            ver_file = root / "data/plugin/plugin-hub/current/hub/VERSION"
+            ver_file.write_text("1.0.0\n", encoding="ascii")
+            inst = HubInstaller(self.catalog_dir, root / "data/plugin/plugin-hub/trusted-repository-public.pem", "u10001", root=root, execute_system=False)
+            inst.install("demoapp")
+
+            # Re-run when installed < target -> auto upgrades and preserves plugin & password.
+            up_args = mod.build_parser().parse_args(["--root", str(root), "--channel", "cnb"])
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    mod.run_installer(up_args, opener=opener, tty_factory=lambda: None, deploy_runner=_local_deploy_runner),
+                    0,
+                )
+            self.assertEqual(ver_file.read_text(encoding="ascii").strip(), HUB_VERSION)
+            self.assertEqual(inst.installed(), {"demoapp": "1.0.0"})
+            self.assertTrue(LanAuthManager(root / "data/plugin/plugin-hub/security/lan-auth.json").authenticate_login("existing-owner-password-123")[0])
+
+            # Same version without --repair in non-interactive mode exits 0 without touching network archive.
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp), \
+                    contextlib.redirect_stdout(io.StringIO()) as out_same:
+                self.assertEqual(
+                    mod.run_installer(
+                        up_args,
+                        opener=self._make_opener({
+                            f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_NAME}": self.manifest,
+                            f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": self.manifest_sig,
+                        }),
+                        tty_factory=lambda: None,
+                        deploy_runner=lambda *a, **k: self.fail("should not invoke deploy when skipping repair"),
+                    ),
+                    0,
+                )
+            self.assertIn("无需重复安装", out_same.getvalue())
+
+            # Same version with --repair invokes local repair directly without downloading archive.
+            rep_args = mod.build_parser().parse_args(["--root", str(root), "--channel", "cnb", "--repair"])
+            calls: list[list[str]] = []
+
+            def spy_deploy(deploy_sh: Path, d_args, *, password_stdin=None):
+                calls.append(list(d_args))
+                return _local_deploy_runner(deploy_sh, d_args, password_stdin=password_stdin)
+
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    mod.run_installer(
+                        rep_args,
+                        opener=self._make_opener({
+                            f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_NAME}": self.manifest,
+                            f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": self.manifest_sig,
+                        }),
+                        tty_factory=lambda: None,
+                        deploy_runner=spy_deploy,
+                    ),
+                    0,
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "repair")
+
+            # Installed version higher than target refuses downgrade.
+            ver_file.write_text("99.0.0\n", encoding="ascii")
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp):
+                with self.assertRaises(mod.InstallerError) as exc:
+                    mod.run_installer(up_args, opener=opener, tty_factory=lambda: None)
+                self.assertEqual(exc.exception.code, "DOWNGRADE_NOT_SUPPORTED")
+
+            # Non-official trust anchor fails closed before doing anything.
+            other_priv, other_pub = work / "other.key", work / "other.pub"
+            ensure_signing_key(other_priv, other_pub, create=True)
+            (root / "data/plugin/plugin-hub/trusted-repository-public.pem").write_bytes(other_pub.read_bytes())
+            with patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem), \
+                    patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp):
+                with self.assertRaises(mod.InstallerError) as exc:
+                    mod.run_installer(up_args, opener=opener, tty_factory=lambda: None)
+                self.assertEqual(exc.exception.code, "NON_OFFICIAL_TRUST_ANCHOR")
+
+    def test_owner_detection_multi_user_and_override(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin_dir = root / "data/plugin"
+            plugin_dir.mkdir(parents=True)
+            (plugin_dir / "u10001.list").write_text("{}", encoding="utf-8")
+            (plugin_dir / "u10002.list").write_text("{}", encoding="utf-8")
+
+            with self.assertRaises(mod.InstallerError) as exc:
+                mod.resolve_owner_id(root, None, None)
+            self.assertEqual(exc.exception.code, "AMBIGUOUS_USER_ID")
+
+            buf = io.StringIO()
+            tty = mod.InteractiveTerminal(
+                read_line=lambda: "2\n",
+                read_secret=lambda _p: "",
+                write=buf.write,
+                close=lambda: None,
+            )
+            self.assertEqual(mod.resolve_owner_id(root, None, tty), "u10002")
+            self.assertIn("[1] u10001", buf.getvalue())
+            self.assertIn("[2] u10002", buf.getvalue())
+
+            access = root / "data/plugin/plugin-hub/native-access.json"
+            access.parent.mkdir(parents=True)
+            access.write_text('{"user_id": "u10005"}', encoding="utf-8")
+            self.assertEqual(mod.resolve_owner_id(root, None, None), "u10005")
+            self.assertEqual(mod.resolve_owner_id(root, "10099", None), "u10099")
+
+
+if __name__ == "__main__":
+    unittest.main()

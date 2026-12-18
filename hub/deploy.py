@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import ipaddress
 import json
 import logging
 import os
 import platform
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -38,6 +40,7 @@ from .security import LanAuthManager, SecurityBoundaryError, read_regular_file_b
 from .signing import SignatureError, find_openssl, public_key_der_sha256
 
 USER_ID_RE = re.compile(r"^u?[0-9]{1,20}$")
+LIST_FILENAME_RE = re.compile(r"^u([0-9]{1,20})\.list$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 # The signed bootstrap carries the release key's SPKI fingerprint. Source builds leave it empty.
 EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256 = (
@@ -74,6 +77,44 @@ def _normalize_user_id(user_id: str) -> tuple[str, str]:
         raise DeployError("INVALID_USER_ID", f"Invalid Xiaomi NAS user ID: {user_id!r}")
     uid = raw if raw.startswith("u") else f"u{raw}"
     return uid, uid.lstrip("u")
+
+
+def detect_owner_user_ids(resolved_root: Path) -> tuple[str | None, list[str]]:
+    """Detect already-bound Hub owner ID and /data/plugin/u*.list owner candidates."""
+    installed_uid: str | None = None
+    for abs_posix, key_path in (
+        (f"{HUB_BASE_POSIX}/native-access.json", ("user_id",)),
+        (f"{HUB_BASE_POSIX}/native-entry.json", ("info", "user_id")),
+    ):
+        try:
+            target = _safe_target(resolved_root, abs_posix)
+        except DeployError:
+            target = None
+        if target is not None and target.is_file() and not target.is_symlink():
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, SecurityBoundaryError, DeployError):
+                raw = read_regular_file_bytes(target, max_bytes=256 * 1024)
+                obj = json.loads(raw.decode("utf-8"))
+                val: Any = obj
+                for key in key_path:
+                    val = val[key] if isinstance(val, dict) else None
+                if isinstance(val, str):
+                    installed_uid = _normalize_user_id(val)[0]
+                    break
+
+    candidates: list[str] = []
+    try:
+        plugin_dir = _safe_target(resolved_root, "/data/plugin")
+    except DeployError:
+        plugin_dir = None
+    if plugin_dir is not None and plugin_dir.is_dir() and not plugin_dir.is_symlink():
+        for entry in sorted(plugin_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            match = LIST_FILENAME_RE.fullmatch(entry.name)
+            if match:
+                candidates.append(f"u{match.group(1)}")
+    candidates.sort(key=lambda uid: (int(uid[1:]), uid))
+    return installed_uid, candidates
 
 
 def _validate_root(root: Path) -> tuple[Path, bool]:
@@ -1344,8 +1385,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ("upgrade", "Verify new signed catalog against pinned trust anchor and upgrade Hub"),
     ):
         cp = sub.add_parser(cmd_name, help=cmd_help)
-        cp.add_argument("--user-id", required=True, help="NAS owner user ID (e.g. u10001)")
-        cp.add_argument("--catalog", type=Path, required=True, help="Signed catalog directory path")
+        cp.add_argument("--user-id", default=None, help="NAS owner user ID (e.g. u10001; auto-detected if omitted)")
+        cp.add_argument("--catalog", type=Path, default=None, help="Signed catalog directory path (defaults to ./catalog beside deploy.sh)")
         cp.add_argument("--trusted-public-key", type=Path, default=None, help="Out-of-band trusted PEM public key")
         cp.add_argument("--public-key-sha256", default=None, help="Out-of-band trusted DER public key SHA-256 hex digest")
         cp.add_argument("--trust-catalog-key", action="store_true", help="Explicitly trust repository-public.pem from your self-built catalog")
@@ -1358,11 +1399,11 @@ def _build_parser() -> argparse.ArgumentParser:
         add_common(cp)
 
     rep_p = sub.add_parser("repair", help="Verify installed catalog against pinned anchor and repair Hub/plugins")
-    rep_p.add_argument("--user-id", required=True, help="NAS owner user ID (e.g. u10001)")
+    rep_p.add_argument("--user-id", default=None, help="NAS owner user ID (e.g. u10001; auto-detected if omitted)")
     add_common(rep_p)
 
     un_p = sub.add_parser("uninstall", help="Withdraw Hub native entry cleanly while preserving user data")
-    un_p.add_argument("--user-id", required=True, help="NAS owner user ID (e.g. u10001)")
+    un_p.add_argument("--user-id", default=None, help="NAS owner user ID (e.g. u10001; auto-detected if omitted)")
     un_p.add_argument("--clean-security", action="store_true", help="Also clear Hub security state & session signing key")
     un_p.add_argument("--remove-trust-anchor", action="store_true", help="Explicitly remove pinned trust anchor PEM")
     un_p.add_argument(
@@ -1375,18 +1416,196 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _read_install_password(*, from_stdin: bool) -> str:
+def _resolve_cli_user_id(
+    root: Path,
+    explicit_user_id: str | None,
+    *,
+    interactive: bool,
+    as_json: bool,
+) -> str:
+    if explicit_user_id is not None:
+        return _normalize_user_id(explicit_user_id)[0]
+    resolved_root, _ = _validate_root(root)
+    installed_uid, candidates = detect_owner_user_ids(resolved_root)
+    if installed_uid is not None:
+        if not as_json:
+            print(f"已自动沿用已绑定机主账号：{installed_uid}", flush=True)
+        return installed_uid
+    if len(candidates) == 1:
+        if not as_json:
+            print(f"已自动识别机主账号：{candidates[0]}", flush=True)
+        return candidates[0]
+    if len(candidates) > 1:
+        if not interactive:
+            raise DeployError(
+                "AMBIGUOUS_USER_ID",
+                f"检测到多个 NAS 账号（{', '.join(candidates)}），请通过 --user-id 指定机主账号。",
+                details={"candidates": candidates},
+            )
+        print("检测到多个 NAS 用户登记文件，请选择机主账号：", flush=True)
+        for idx, uid in enumerate(candidates, start=1):
+            pool_hint = "（存在数据池目录）" if (resolved_root / "nas" / "pool0" / uid / "data").is_dir() else ""
+            print(f"  [{idx}] {uid}{pool_hint}", flush=True)
+        while True:
+            sys.stdout.write(f"请输入序号 [1-{len(candidates)}]（默认 1）：")
+            sys.stdout.flush()
+            try:
+                raw = sys.stdin.readline()
+            except KeyboardInterrupt as exc:
+                raise DeployError("USER_ID_CANCELLED", "已取消操作。") from exc
+            if raw == "":
+                raise DeployError("USER_ID_CANCELLED", "未能读取账号选择，已取消操作。")
+            choice = raw.strip() or "1"
+            if choice.isdigit():
+                num = int(choice)
+                if 1 <= num <= len(candidates):
+                    return candidates[num - 1]
+            if USER_ID_RE.fullmatch(choice):
+                norm = _normalize_user_id(choice)[0]
+                if norm in candidates:
+                    return norm
+            print("输入无效，请输入列表中的序号或完整账号 ID。", file=sys.stderr, flush=True)
+
+    if not interactive:
+        raise DeployError(
+            "USER_ID_REQUIRED",
+            "未能自动探测到机主账号（未找到 /data/plugin/u*.list），请通过 --user-id 指定。",
+        )
+    print("未在 /data/plugin/ 下找到 u*.list 登记文件。", flush=True)
+    while True:
+        sys.stdout.write("请输入机主账号 ID（例如 u10001）：")
+        sys.stdout.flush()
+        try:
+            raw = sys.stdin.readline()
+        except KeyboardInterrupt as exc:
+            raise DeployError("USER_ID_CANCELLED", "已取消操作。") from exc
+        if raw == "":
+            raise DeployError("USER_ID_CANCELLED", "未能读取机主账号，已取消操作。")
+        try:
+            return _normalize_user_id(raw)[0]
+        except DeployError as exc:
+            print(f"{exc}", file=sys.stderr, flush=True)
+
+
+def _resolve_cli_catalog(explicit_catalog: Path | None) -> Path:
+    if explicit_catalog is not None:
+        return explicit_catalog
+    default_catalog = native_entry.SOURCE / "catalog"
+    manifest = default_catalog / "catalog.json"
+    if (
+        not default_catalog.is_symlink()
+        and default_catalog.is_dir()
+        and not manifest.is_symlink()
+        and manifest.is_file()
+    ):
+        return default_catalog
+    raise DeployError(
+        "CATALOG_REQUIRED",
+        "未指定 --catalog，且部署目录下未找到默认的 catalog/ 目录。",
+    )
+
+
+def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
     if from_stdin and not sys.stdin.isatty():
         return sys.stdin.readline().rstrip("\r\n")
+    attempts = max(1, int(max_attempts))
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
-            password = getpass.getpass("设置局域网管理密码（至少 12 个字符，输入不回显）：")
-            if password != getpass.getpass("再次输入局域网管理密码："):
-                raise DeployError("PASSWORD_MISMATCH", "两次输入的管理密码不一致，请重新运行安装。")
-            return password
+            for attempt in range(1, attempts + 1):
+                remaining = attempts - attempt
+                password = getpass.getpass("设置局域网管理密码（至少 12 个字符，输入不回显）：")
+                try:
+                    LanAuthManager.validate_new_password(password)
+                except SecurityBoundaryError:
+                    if remaining > 0:
+                        print(
+                            f"密码长度不足 12 个字符，请重新输入（还可重试 {remaining} 次）。",
+                            file=sys.stderr,
+                        )
+                        continue
+                    raise DeployError(
+                        "WEAK_PASSWORD",
+                        "连续多次输入的管理密码少于 12 个字符，已取消安装。",
+                    )
+                confirm = getpass.getpass("再次输入局域网管理密码：")
+                if password != confirm:
+                    if remaining > 0:
+                        print(
+                            f"两次输入的管理密码不一致，请重新输入（还可重试 {remaining} 次）。",
+                            file=sys.stderr,
+                        )
+                        continue
+                    raise DeployError(
+                        "PASSWORD_MISMATCH",
+                        "连续多次输入的管理密码不一致，已取消安装。",
+                    )
+                return password
     except (EOFError, KeyboardInterrupt, getpass.GetPassWarning) as exc:
         raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理密码，已取消安装。") from exc
+    raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理密码，已取消安装。")
+
+
+def _detect_lan_ipv4_addresses() -> list[str]:
+    ips: list[str] = []
+    seen: set[str] = set()
+    ip_bin = next((p for p in ("/usr/sbin/ip", "/sbin/ip", shutil.which("ip")) if p and Path(p).is_file()), None)
+    if ip_bin:
+        res = subprocess.run([ip_bin, "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    iface = parts[1].rstrip(":")
+                    if iface == "docker0" or iface.startswith(("veth", "br-")):
+                        continue
+                    ip_str = parts[3].split("/", 1)[0]
+                    with contextlib.suppress(ValueError):
+                        addr = ipaddress.ip_address(ip_str)
+                        if not addr.is_loopback and not addr.is_link_local and ip_str not in seen:
+                            seen.add(ip_str)
+                            ips.append(ip_str)
+    if not ips:
+        for target in ("223.5.5.5", "1.1.1.1"):
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.connect((target, 80))
+                candidate = sock.getsockname()[0]
+                addr = ipaddress.ip_address(candidate)
+                if not addr.is_loopback and not addr.is_link_local and candidate not in seen:
+                    seen.add(candidate)
+                    ips.append(candidate)
+                    break
+            except OSError:
+                continue
+            finally:
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+    return ips
+
+
+def _read_lan_cert_fingerprint(root_str: str | None) -> str | None:
+    if not root_str:
+        return None
+    cert_path = Path(root_str) / HUB_BASE_POSIX.lstrip("/") / "tls" / "lan-cert.pem"
+    if cert_path.is_symlink() or not cert_path.is_file():
+        return None
+    try:
+        openssl = find_openssl()
+    except SignatureError:
+        return None
+    res = subprocess.run(
+        [openssl, "x509", "-in", str(cert_path), "-noout", "-fingerprint", "-sha256"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    line = (res.stdout or "").strip()
+    return line.split("=", 1)[1].strip() if "=" in line else (line or None)
 
 
 def _print_human(result: dict[str, Any]) -> None:
@@ -1403,6 +1622,17 @@ def _print_human(result: dict[str, Any]) -> None:
         print(f"  packages={result['catalog'].get('packageCount')}")
     if "lanPassword" in result:
         print("  局域网管理密码已设置。" if result["lanPassword"] == "configured" else "  已保留现有局域网管理密码。")
+    if result.get("ok") and not result.get("dryRun") and result.get("action") in ("install", "upgrade", "repair"):
+        lan_ips = [] if result.get("isolatedRoot") else _detect_lan_ipv4_addresses()
+        if lan_ips:
+            for ip_addr in lan_ips:
+                print(f"  局域网管理面板：https://{ip_addr}:18443")
+        else:
+            print("  局域网管理面板：https://<NAS内网IP>:18443")
+        cert_fp = _read_lan_cert_fingerprint(result.get("root"))
+        if cert_fp:
+            print(f"  本机 HTTPS 证书 SHA-256 指纹：{cert_fp}")
+        print("  也可在小米智能存储客户端（登录机主账号）点击「社区插件市场」进入。")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1415,12 +1645,19 @@ def main(argv: list[str] | None = None) -> int:
             result = run_preflight(args.root, user_id=args.user_id)
             exit_code = 0 if result["ok"] else 1
         elif args.command == "install":
+            user_id = _resolve_cli_user_id(
+                args.root,
+                args.user_id,
+                interactive=sys.stdin.isatty() and not as_json,
+                as_json=as_json,
+            )
+            catalog_dir = _resolve_cli_catalog(args.catalog)
             password_reader = None
             if args.lan_password_stdin or sys.stdin.isatty():
                 password_reader = lambda: _read_install_password(from_stdin=args.lan_password_stdin)
             result = deploy_install(
-                user_id=args.user_id,
-                catalog_dir=args.catalog,
+                user_id=user_id,
+                catalog_dir=catalog_dir,
                 root=args.root,
                 execute_system=not args.no_system,
                 trusted_public_key=args.trusted_public_key,
@@ -1432,9 +1669,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             exit_code = 0
         elif args.command == "upgrade":
+            user_id = _resolve_cli_user_id(
+                args.root,
+                args.user_id,
+                interactive=sys.stdin.isatty() and not as_json,
+                as_json=as_json,
+            )
+            catalog_dir = _resolve_cli_catalog(args.catalog)
             result = deploy_upgrade(
-                user_id=args.user_id,
-                catalog_dir=args.catalog,
+                user_id=user_id,
+                catalog_dir=catalog_dir,
                 root=args.root,
                 execute_system=not args.no_system,
                 trusted_public_key=args.trusted_public_key,
@@ -1445,16 +1689,28 @@ def main(argv: list[str] | None = None) -> int:
             )
             exit_code = 0
         elif args.command == "repair":
+            user_id = _resolve_cli_user_id(
+                args.root,
+                args.user_id,
+                interactive=sys.stdin.isatty() and not as_json,
+                as_json=as_json,
+            )
             result = deploy_repair(
-                user_id=args.user_id,
+                user_id=user_id,
                 root=args.root,
                 execute_system=not args.no_system,
                 dry_run=bool(args.dry_run),
             )
             exit_code = 0
         else:
+            user_id = _resolve_cli_user_id(
+                args.root,
+                args.user_id,
+                interactive=sys.stdin.isatty() and not as_json,
+                as_json=as_json,
+            )
             result = deploy_uninstall(
-                user_id=args.user_id,
+                user_id=user_id,
                 root=args.root,
                 execute_system=not args.no_system,
                 clean_security=bool(args.clean_security),

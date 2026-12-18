@@ -35,7 +35,7 @@ NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py)
 
 正式版通过[项目 GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 按版本发布。自 [v1.1.0](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/v1.1.0) 起，Hub 安装包、业务插件目录与 Windows 伴侣统一采用项目长期 P-256 发行密钥签名；首次安装指南中固定了该发行公钥的 DER SHA-256 指纹。初次使用时的信任依据来自获取该指南的正式渠道，需要额外确认时也可通过独立渠道向维护者核对指纹。
 
-**首次安装者**请遵循[首次安装指南](INSTALL.md#1-下载并核对签名)，从同一版本 Hub Release 成对下载安装包与签名，并从指南给出的固定入口获取长期发行公钥；在 NAS 的 root SSH 终端用 OpenSSL 核对公钥 DER 指纹和整包签名无误后再执行预检，留存该公钥供后续使用。如果希望先在可信电脑上完成验签与解包，再将解出的完整 `xmhub-deploy` 目录上传到 NAS，上传后直接从指南第 2 步继续即可。
+**首次安装者**推荐直接按[首次安装指南](INSTALL.md#1-一键在线安装)运行一键引导脚本 `install.sh`：脚本内置与 `.github/release-signing.pub` 一致的官方发行公钥及指纹，会自动择优拉取稳定版清单与 `xmhub-bootstrap.tar.gz`，核验字节数、SHA-256 摘要和分离签名后再调用包内安装器。若希望离线手工安装或先在可信电脑上完成验签解包，则请遵循[离线安装与手工核验签名](INSTALL.md#离线安装与手工核验签名)获取成对附件与发行公钥，再上传到 NAS 执行 `deploy.sh`。
 
 Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场索引（含签名清单与图标）。业务插件均按需下载，首次安装时以安装包内置的发行公钥指纹为准，已有设备则继续沿用本机已固定的公钥。
 
@@ -75,7 +75,7 @@ GitHub 正式发布完成后，[CNB 镜像触发工作流](../.github/workflows/
 
 1. **轻量触发与清单传递**：当 `Release`、`Publish signed release`、`Seed Hub stable manifest` 或加速前缀热更新工作流成功完成时，[CNB 构建触发脚本](../scripts/trigger_cnb_mirror.py) 使用 GitHub `cnb-mirror` 环境中的 `CNB_TRIGGER_TOKEN` 调用 `POST /-/build/start`（事件为 `api_trigger_mirror`）拉起 CNB 流水线，并通过 gzip 压缩环境变量传递精简 Release 元数据清单以避开匿名 API 限流，随后轻轮询构建状态（项目签名私钥始终不离开 GitHub 原发行环境）。
 2. **CNB 云原生构建主动拉取与内网直传**：运行在腾讯云内网的 [`.cnb.yml`](../.cnb.yml) 流水线使用 CNB 自动注入的 `CNB_TOKEN`，执行自包含的[CNB 镜像同步脚本](../scripts/cnb_mirror_sync.py)（不依赖 `hub/` 模块）：先按「GitHub 原链直连优先，失败时回退公共 GitHub 加速前缀」的方式并发分片拉取缺失的 Release 附件并核验精确字节数与 SHA-256，再经 CNB OpenAPI 预签名 URL 与腾讯云内网直传并确认永久落库（`ttl=0`）。
-3. **离线验签与精简镜像推送**：同步脚本使用 CNB 仓库内固定的发行公钥 `.github/release-signing.pub`（按指纹校验）离线验证 `catalog` 与 `hub-stable` 分支签名及图标摘要，在确认 CNB Release 附件全部就绪后，按 `catalog` → `hub-stable` → `main` 的顺序推送分支；其中 CNB `main` 为精简镜像，仅保留带下载提示的 `README.md`、许可证文件、`.cnb.yml`、发行公钥与同步脚本，源码浏览与问题反馈仍统一指回 GitHub。
+3. **离线验签与精简镜像推送**：同步脚本使用 CNB 仓库内固定的发行公钥 `.github/release-signing.pub`（按指纹校验）离线验证 `catalog` 与 `hub-stable` 分支签名及图标摘要，在确认 CNB Release 附件全部就绪后，按 `catalog` → `hub-stable` → `main` 的顺序推送分支；其中 CNB `main` 为精简镜像，仅保留带下载提示的 `README.md`、一键安装脚本 `install.sh`、许可证文件、`.cnb.yml`、发行公钥与同步脚本，源码浏览与问题反馈仍统一指回 GitHub。
 
 环境配置与首次初始化说明：
 
@@ -97,10 +97,12 @@ GitHub 正式发布完成后，[CNB 镜像触发工作流](../.github/workflows/
 
 ## 一键部署、日常维护与卸载
 
-日常运维直接调用极薄的 POSIX Shell 包装脚本 [`scripts/deploy.sh`](../scripts/deploy.sh)（内部转发至 [`hub/deploy.py`](../hub/deploy.py)），支持 `--json` 结构化输出，传入非 `/` 的 `--root <dir>` 时会自动禁用宿主机 `systemctl`/`nginx` 方便隔离演练；执行过程受 `/run/lock/xiaomi-plugin-hub-deploy.lock` 排他保护（并发碰撞返回退出码 `2`）。
+日常运维既可使用在线一键引导 [`install.sh`](../install.sh)（自动识别版本差异并在已装同版本时提示修复），也可直接调用部署目录内的 POSIX Shell 包装脚本 [`scripts/deploy.sh`](../scripts/deploy.sh)（内部转发至 [`hub/deploy.py`](../hub/deploy.py)）。`deploy.sh` 在省略 `--user-id` 时会自动探测 `/data/plugin/plugin-hub/native-access.json` 与 `/data/plugin/u*.list`（多账号时交互选择），`install` / `upgrade` 省略 `--catalog` 时会默认使用同级 `./catalog` 目录；此外工具支持 `--json` 结构化输出，传入非 `/` 的 `--root <dir>` 时会自动禁用宿主机 `systemctl`/`nginx` 方便隔离演练，执行过程受 `/run/lock/xiaomi-plugin-hub-deploy.lock` 排他保护（并发碰撞返回退出码 `2`）。
 
 ### 1. 只读预检（不写入设备）
 ```sh
+sh scripts/deploy.sh preflight
+# 或显式指定机主账号：
 sh scripts/deploy.sh preflight --user-id u10001
 ```
 
@@ -122,11 +124,13 @@ CATALOG='/path/to/catalog'
 sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --trust-catalog-key --dry-run
 sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG" --trust-catalog-key
 
-# 正式 Release 已内置官方公钥指纹时，使用该版本的安装器与签名目录
+# 正式 Release 已内置官方公钥指纹时，进入解包目录可直接省略 --user-id 与 --catalog
+sh scripts/deploy.sh install
+# 或显式指定账号与目录：
 sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
 ```
 
-- **局域网管理密码设置**：在交互式 root SSH 终端正式安装时，脚本会隐藏提示输入两次至少 12 个字符的局域网管理密码；自动化无交互安装可通过 `--lan-password-stdin` 从标准输入传入单行密码（`--dry-run` 会跳过此步骤）。如果设备上已有有效密码，后续重复安装、升级或修复都会保留原密码不变。
+- **局域网管理密码设置**：在交互式 root SSH 终端正式安装时，脚本会隐藏提示输入两次至少 12 个字符的局域网管理密码；若长度不足或两次输入不一致，可直接在当前终端重新输入（最多 5 次）而不会中断安装。自动化无交互安装可通过 `--lan-password-stdin` 从标准输入传入单行密码（`--dry-run` 会跳过此步骤）。如果设备上已有有效密码，后续重复安装、升级或修复都会保留原密码不变；安装成功后会直接打印探测到的局域网访问地址与本机 `lan-cert.pem` 指纹。
 - **登录、改密与异常重设**：安装后用同局域网浏览器访问 `https://<NAS-IP>:18443`，输入机主账号 ID 和密码登录；如需修改密码，可在已登录页面右上角菜单点「重置密码」（新写入的记录带校验和，保存后其余局域网会话自动失效）。万一密码文件损坏或缺失，首页会直接展示相同的设密表单，首位通过该表单成功设密的局域网访问者将取得机主访问权（若存储暂时只读不可写，系统会报错并保护既有文件不被覆盖）。
 
 ### 3. 升级、修复、换钥与受控卸载

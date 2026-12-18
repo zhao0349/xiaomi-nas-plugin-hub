@@ -312,7 +312,7 @@ class CnbMirrorSyncTest(unittest.TestCase):
                 github_mirrors=["https://ghfast.top"],
             )
             cat_json = work / "catalog.json"
-            cat_json.write_text(json.dumps(cat_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            cat_json.write_text(json.dumps(cat_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
             cat_sig = work / "catalog.json.sig"
             sign_detached(cat_json, priv, cat_sig)
 
@@ -323,10 +323,12 @@ class CnbMirrorSyncTest(unittest.TestCase):
             _git(work, "clone", str(gh_bare), str(gh_tree))
             _git(gh_tree, "config", "user.name", "Tester")
             _git(gh_tree, "config", "user.email", "tester@example.invalid")
+            _git(gh_tree, "config", "core.autocrlf", "false")
             _git(gh_tree, "checkout", "-b", "main")
             (gh_tree / "README.md").write_text("# Xiaomi NAS Plugin Hub\n\n[指南](docs/INSTALL.md)\n", encoding="utf-8")
             (gh_tree / "LICENSE").write_text("GPLv3\n", encoding="utf-8")
             (gh_tree / "COPYING.md").write_text("Copy\n", encoding="utf-8")
+            (gh_tree / "install.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8", newline="\n")
             (gh_tree / ".cnb.yml").write_text((REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8"), encoding="utf-8")
             (gh_tree / ".github").mkdir()
             shutil.copyfile(pub, gh_tree / sync.OFFICIAL_PUBLIC_KEY_REL)
@@ -335,6 +337,7 @@ class CnbMirrorSyncTest(unittest.TestCase):
             (gh_tree / "hub").mkdir()
             (gh_tree / "hub/secret.py").write_text("should_not_mirror = True\n", encoding="utf-8")
             _git(gh_tree, "add", ".")
+            _git(gh_tree, "update-index", "--chmod=+x", "install.sh")
             _git(gh_tree, "commit", "-m", "main")
             _git(gh_tree, "push", "origin", "main")
 
@@ -474,8 +477,9 @@ class CnbMirrorSyncTest(unittest.TestCase):
             main_files = set(_git(cnb_bare, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines())
             self.assertEqual(
                 main_files,
-                {"README.md", "LICENSE", "COPYING.md", ".cnb.yml", ".github/release-signing.pub", "scripts/cnb_mirror_sync.py"},
+                {"README.md", "LICENSE", "COPYING.md", ".cnb.yml", ".github/release-signing.pub", "install.sh", "scripts/cnb_mirror_sync.py"},
             )
+            self.assertTrue(_git(cnb_bare, "ls-tree", "refs/heads/main", "install.sh").startswith("100755 "))
             cnb_readme = _git(cnb_bare, "show", "refs/heads/main:README.md")
             self.assertIn(f"{sync.CNB_WEB}/-/releases/tag/v1.3.4", cnb_readme)
             self.assertIn(f"{sync.GITHUB}/blob/main/docs/INSTALL.md", cnb_readme)
