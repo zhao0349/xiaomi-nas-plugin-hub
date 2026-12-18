@@ -11,21 +11,21 @@ import {
   NOTIFICATION_ACTIVE_POLL_MS,
   NOTIFICATION_HEARTBEAT_INTERVAL_MS,
   NOTIFICATION_IDLE_POLL_MS,
+  NotificationSyncController,
   TOAST_AUTO_DISMISS_MS,
   createNotificationBroadcastChannel,
   isNotificationActive,
-  mergeNotificationItem,
-  normalizeNotificationItem,
   summarizeNotifications,
   type NotificationItem,
   type NotificationPublishInput,
+  type NotificationPublishResult,
   type NotificationSummary,
 } from '../lib/notificationCenter';
 import { NotificationClient, type NotificationHeaderBuilder } from '../lib/notificationClient';
 import { ToastBanner } from './ToastBanner';
 
 export type NotificationDismissListener = (dismissedIds: readonly string[]) => void;
-export type NotificationPublishResult = 'ok' | 'dismissed' | 'failed';
+export type { NotificationPublishResult };
 
 export interface NotificationCenterContextValue {
   notifications: NotificationItem[];
@@ -104,23 +104,15 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
   });
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const notificationsRef = useRef<NotificationItem[]>(notifications);
-  notificationsRef.current = notifications;
-
   const [panelOpen, setPanelOpen] = useState<boolean>(false);
   const [toastState, setToastState] = useState<{ message: string | null; key: number }>({
     message: null,
     key: 0,
   });
   const toastTimerRef = useRef<number | null>(null);
-  const publishedActiveIdsRef = useRef<Set<string>>(new Set());
-  const locallyDismissedIdsRef = useRef<Set<string>>(new Set());
   const dismissListenersRef = useRef<Set<NotificationDismissListener>>(new Set());
   const broadcastRef = useRef<ReturnType<typeof createNotificationBroadcastChannel>>(null);
   const mountedRef = useRef<boolean>(true);
-  const syncSeqRef = useRef<number>(0);
-  const pollSuspendedRef = useRef<boolean>(pollSuspended);
-  pollSuspendedRef.current = pollSuspended;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -198,19 +190,38 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     }
   }, []);
 
-  const refresh = useCallback(async () => {
-    if (pollSuspendedRef.current || !clientRef.current) {
-      return;
-    }
-    const seq = ++syncSeqRef.current;
-    const res = await clientRef.current.fetchList();
-    if (!mountedRef.current || seq !== syncSeqRef.current) {
-      return;
-    }
-    if (res.ok && res.notifications) {
-      setNotifications(res.notifications);
-    }
-  }, []);
+  const controllerRef = useRef<NotificationSyncController | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = new NotificationSyncController({
+      ownerPluginId,
+      ownerLabel,
+      client: clientRef.current,
+      onNotificationsChange: (items) => {
+        if (mountedRef.current) {
+          setNotifications(items);
+        }
+      },
+      onToast: (msg) => {
+        if (mountedRef.current) {
+          toast(msg);
+        }
+      },
+      onBroadcast: (event) => {
+        broadcastRef.current?.post(event);
+      },
+      onDismissConfirmed: (ids) => {
+        notifyDismissListeners(ids);
+      },
+    });
+  }
+  const controller = controllerRef.current;
+  controller.configure({
+    ownerPluginId,
+    ownerLabel,
+    suspended: pollSuspended,
+  });
+
+  const refresh = useCallback(() => controller.refresh(), [controller]);
 
   useEffect(() => {
     const channel = createNotificationBroadcastChannel(tabIdRef.current);
@@ -220,10 +231,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     }
     const unsubscribe = channel.subscribe((event) => {
       if (event.type === 'dismiss' && event.ids && event.ids.length > 0) {
-        for (const id of event.ids) {
-          locallyDismissedIdsRef.current.add(id);
-        }
-        notifyDismissListeners(event.ids);
+        controller.applyExternalDismiss(event.ids);
       }
       void refresh();
     });
@@ -234,7 +242,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
         broadcastRef.current = null;
       }
     };
-  }, [notifyDismissListeners, refresh]);
+  }, [controller, refresh]);
 
   const hasActiveNotifications = useMemo(
     () => notifications.some((item) => isNotificationActive(item)),
@@ -243,11 +251,11 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
 
   useEffect(() => {
     if (pollSuspended) {
-      setNotifications([]);
+      controller.clearNotifications();
       return;
     }
     void refresh();
-  }, [hubBasePrefix, assetBase, pollSuspended, refresh]);
+  }, [assetBase, controller, hubBasePrefix, pollSuspended, refresh]);
 
   useEffect(() => {
     if (pollSuspended || typeof window === 'undefined') {
@@ -302,176 +310,21 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       return;
     }
     const timer = window.setInterval(() => {
-      const ids = Array.from(publishedActiveIdsRef.current);
-      if (ids.length === 0 || !clientRef.current) {
-        return;
-      }
-      for (const id of ids) {
-        void clientRef.current.heartbeat(id, ownerPluginId);
-      }
+      void controller.runHeartbeats();
     }, NOTIFICATION_HEARTBEAT_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [ownerPluginId, pollSuspended]);
+  }, [controller, pollSuspended]);
 
   const publish = useCallback(
-    async (input: NotificationPublishInput): Promise<NotificationPublishResult> => {
-      const effectiveOwner = input.ownerPluginId ?? ownerPluginId;
-      const effectiveOwnerLabel = input.ownerLabel ?? ownerLabel;
-      const isActive = isNotificationActive({ status: input.status });
-
-      if (!isActive && locallyDismissedIdsRef.current.has(input.id)) {
-        return 'dismissed';
-      }
-
-      const wasActive = publishedActiveIdsRef.current.has(input.id);
-      if (isActive) {
-        locallyDismissedIdsRef.current.delete(input.id);
-        publishedActiveIdsRef.current.add(input.id);
-      } else {
-        publishedActiveIdsRef.current.delete(input.id);
-      }
-
-      if (isActive || wasActive) {
-        const nowMs = Date.now();
-        const optimistic = normalizeNotificationItem({
-          ...input,
-          ownerPluginId: effectiveOwner,
-          ownerLabel: effectiveOwnerLabel,
-          createdAtMs: nowMs,
-          updatedAtMs: nowMs,
-          finishedAtMs: isActive ? null : nowMs,
-        });
-        if (optimistic) {
-          syncSeqRef.current += 1;
-          setNotifications((prev) => mergeNotificationItem(prev, optimistic));
-        }
-      }
-
-      if (!clientRef.current) {
-        return 'failed';
-      }
-      const res = await clientRef.current.upsert({
-        ...input,
-        ownerPluginId: effectiveOwner,
-        ownerLabel: effectiveOwnerLabel,
-      });
-      if (!mountedRef.current) {
-        return res.ok ? 'ok' : 'failed';
-      }
-      if (res.ok && res.notifications) {
-        syncSeqRef.current += 1;
-        setNotifications(res.notifications);
-        broadcastRef.current?.post({ type: 'sync' });
-        return res.notifications.some((item) => item.id === input.id) ? 'ok' : 'dismissed';
-      }
-      return res.ok ? 'ok' : 'failed';
-    },
-    [ownerLabel, ownerPluginId],
+    (input: NotificationPublishInput) => controller.publish(input),
+    [controller],
   );
 
-  const remove = useCallback(
-    async (id: string) => {
-      publishedActiveIdsRef.current.delete(id);
-      locallyDismissedIdsRef.current.delete(id);
-      syncSeqRef.current += 1;
-      setNotifications((prev) => prev.filter((item) => item.id !== id));
-      if (!clientRef.current) {
-        return;
-      }
-      const res = await clientRef.current.remove(id, ownerPluginId);
-      if (!mountedRef.current) {
-        return;
-      }
-      if (res.ok && res.notifications) {
-        syncSeqRef.current += 1;
-        setNotifications(res.notifications);
-        broadcastRef.current?.post({ type: 'sync' });
-      }
-    },
-    [ownerPluginId],
-  );
+  const remove = useCallback((id: string) => controller.remove(id), [controller]);
 
-  const dismiss = useCallback(
-    async (id: string): Promise<boolean> => {
-      const target = notificationsRef.current.find((item) => item.id === id);
-      if (target && isNotificationActive(target)) {
-        return false;
-      }
-      const prevNotifications = notificationsRef.current;
-      locallyDismissedIdsRef.current.add(id);
-      syncSeqRef.current += 1;
-      setNotifications((prev) => prev.filter((item) => item.id !== id));
+  const dismiss = useCallback((id: string) => controller.dismiss(id), [controller]);
 
-      if (!clientRef.current) {
-        notifyDismissListeners([id]);
-        return true;
-      }
-      const res = await clientRef.current.dismiss({ id });
-      if (!mountedRef.current) {
-        return Boolean(res.ok);
-      }
-      if (!res.ok) {
-        locallyDismissedIdsRef.current.delete(id);
-        syncSeqRef.current += 1;
-        setNotifications(prevNotifications);
-        toast(
-          res.error ||
-            (res.conflict ? '进行中的通知暂不可清除' : '清除通知失败，请稍后重试'),
-        );
-        await refresh();
-        return false;
-      }
-      if (res.notifications) {
-        syncSeqRef.current += 1;
-        setNotifications(res.notifications);
-      }
-      notifyDismissListeners([id]);
-      broadcastRef.current?.post({ type: 'dismiss', ids: [id] });
-      return true;
-    },
-    [notifyDismissListeners, refresh, toast],
-  );
-
-  const clearFinished = useCallback(async (): Promise<number> => {
-    const prevNotifications = notificationsRef.current;
-    const clearableIds = prevNotifications
-      .filter((item) => !isNotificationActive(item))
-      .map((item) => item.id);
-    if (clearableIds.length === 0) {
-      return 0;
-    }
-    for (const id of clearableIds) {
-      locallyDismissedIdsRef.current.add(id);
-    }
-    syncSeqRef.current += 1;
-    setNotifications((prev) => prev.filter((item) => isNotificationActive(item)));
-
-    if (!clientRef.current) {
-      notifyDismissListeners(clearableIds);
-      return clearableIds.length;
-    }
-    const res = await clientRef.current.dismiss({ clearFinished: true });
-    if (!mountedRef.current) {
-      return res.ok ? (res.dismissedCount ?? clearableIds.length) : 0;
-    }
-    if (!res.ok) {
-      for (const id of clearableIds) {
-        locallyDismissedIdsRef.current.delete(id);
-      }
-      syncSeqRef.current += 1;
-      setNotifications(prevNotifications);
-      toast(res.error || '清空已结束通知失败，请稍后重试');
-      await refresh();
-      return 0;
-    }
-    if (res.notifications) {
-      syncSeqRef.current += 1;
-      setNotifications(res.notifications);
-    }
-    notifyDismissListeners(clearableIds);
-    broadcastRef.current?.post({ type: 'dismiss', ids: clearableIds });
-    return res.dismissedCount ?? clearableIds.length;
-  }, [notifyDismissListeners, refresh, toast]);
+  const clearFinished = useCallback(() => controller.clearFinished(), [controller]);
 
   const cancelHubDownload = useCallback(
     async (operationId: string): Promise<boolean> => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  NotificationSyncController,
   createSerialDismissQueue,
   mergeNotificationItem,
   normalizeNotificationItem,
@@ -10,6 +11,7 @@ import {
   sortNotifications,
   summarizeNotifications,
   type NotificationItem,
+  type NotificationSyncClient,
 } from './notificationCenter.ts';
 import type { OperationSnapshot } from './operationState.ts';
 
@@ -238,4 +240,176 @@ test('createSerialDismissQueue drains sequentially and halts cleanly without tig
   await queue.drain();
   assert.deepEqual(executed, ['job-a', 'job-b']);
   assert.equal(queue.size(), 0);
+});
+
+test('NotificationSyncController guards concurrent POST races, does incremental rollback, and prunes dead heartbeats', async () => {
+  // 1. Out-of-order concurrent publish(X) returning stale list after dismiss(A)
+  const itemA = makeItem({ id: 'nvr:a', ownerPluginId: 'nvr', status: 'succeeded', updatedAtMs: 100 });
+  const itemB = makeItem({ id: 'nvr:b', ownerPluginId: 'nvr', status: 'succeeded', updatedAtMs: 200 });
+  const itemX = makeItem({ id: 'nvr:x', ownerPluginId: 'nvr', status: 'running', updatedAtMs: 300 });
+
+  let resolveUpsertX!: () => void;
+  let listCalls = 0;
+  let currentServerList: NotificationItem[] = [itemA, itemB];
+  const toasts: string[] = [];
+
+  const raceClient: NotificationSyncClient = {
+    fetchList: async () => {
+      listCalls += 1;
+      return { ok: true, notifications: currentServerList };
+    },
+    upsert: async () => {
+      await new Promise<void>((r) => {
+        resolveUpsertX = r;
+      });
+      // Stale snapshot taken before dismiss(A)
+      return { ok: true, notifications: [itemX, itemA, itemB] };
+    },
+    heartbeat: async () => ({ ok: true, alive: true }),
+    remove: async () => ({ ok: true, notifications: currentServerList }),
+    dismiss: async (opts) => {
+      if (opts.id === 'nvr:a') {
+        currentServerList = [itemX, itemB];
+        return { ok: true, dismissedCount: 1, notifications: [itemX, itemB] };
+      }
+      return { ok: false, error: 'fail' };
+    },
+  };
+
+  let latest: NotificationItem[] = [];
+  const raceCtrl = new NotificationSyncController({
+    ownerPluginId: 'nvr',
+    ownerLabel: '摄像头录像',
+    client: raceClient,
+    onNotificationsChange: (items) => {
+      latest = items;
+    },
+    onToast: (m) => toasts.push(m),
+  });
+
+  await raceCtrl.refresh();
+  const listCallsBefore = listCalls;
+  const pX = raceCtrl.publish({
+    id: 'nvr:x',
+    title: 'X',
+    status: 'running',
+  });
+  const okA = await raceCtrl.dismiss('nvr:a');
+  assert.equal(okA, true);
+  assert.equal(latest.some((i) => i.id === 'nvr:a'), false);
+
+  resolveUpsertX();
+  await pX;
+  await new Promise((r) => setTimeout(r, 10));
+  // A must NOT be resurrected by stale upsert response, and follow-up refresh ran
+  assert.equal(latest.some((i) => i.id === 'nvr:a'), false);
+  assert.equal(listCalls, listCallsBefore + 1);
+
+  // 2. Concurrent dismiss(A) failure & dismiss(B) success: incremental rollback preserves B dismissal
+  let serverAfterBDismiss: NotificationItem[] = [itemA];
+  let failDismissA = true;
+  const rollbackClient: NotificationSyncClient = {
+    fetchList: async () => ({ ok: true, notifications: serverAfterBDismiss }),
+    upsert: async () => ({ ok: true, notifications: serverAfterBDismiss }),
+    heartbeat: async () => ({ ok: true, alive: true }),
+    remove: async () => ({ ok: true, notifications: serverAfterBDismiss }),
+    dismiss: async (opts) => {
+      if (opts.id === 'nvr:a' && failDismissA) {
+        await new Promise((r) => setTimeout(r, 20));
+        return { ok: false, error: '删除 A 失败' };
+      }
+      if (opts.id === 'nvr:b') {
+        serverAfterBDismiss = [itemA];
+        return { ok: true, dismissedCount: 1, notifications: [itemA] };
+      }
+      return { ok: true, dismissedCount: 0, notifications: serverAfterBDismiss };
+    },
+  };
+
+  let rbItems: NotificationItem[] = [];
+  const rbCtrl = new NotificationSyncController({
+    ownerPluginId: 'nvr',
+    ownerLabel: '摄像头录像',
+    client: rollbackClient,
+    onNotificationsChange: (items) => {
+      rbItems = items;
+    },
+    onToast: (m) => toasts.push(m),
+  });
+  currentServerList = [itemA, itemB];
+  serverAfterBDismiss = [itemA, itemB];
+  await rbCtrl.refresh();
+
+  const pDismissA = rbCtrl.dismiss('nvr:a');
+  const pDismissB = rbCtrl.dismiss('nvr:b');
+  const [resA, resB] = await Promise.all([pDismissA, pDismissB]);
+  assert.equal(resA, false);
+  assert.equal(resB, true);
+  assert.equal(rbItems.some((i) => i.id === 'nvr:a'), true);
+  assert.equal(rbItems.some((i) => i.id === 'nvr:b'), false);
+  assert.ok(toasts.includes('删除 A 失败'));
+
+  // 3. publish() failure restores publishedActiveOwners & heartbeat prunes only confirmed dead items
+  let upsertShouldFail = false;
+  const hbCalls: Array<{ id: string; owner: string }> = [];
+  const hbResponses = new Map<string, { ok: boolean; alive: boolean }>();
+
+  const hbClient: NotificationSyncClient = {
+    fetchList: async () => ({ ok: true, notifications: [] }),
+    upsert: async (input) => {
+      if (upsertShouldFail) {
+        return { ok: false, error: 'upsert fail' };
+      }
+      return {
+        ok: true,
+        notifications: [makeItem({ id: input.id, ownerPluginId: input.ownerPluginId || 'nvr', status: input.status })],
+      };
+    },
+    heartbeat: async (id, owner) => {
+      hbCalls.push({ id, owner });
+      return hbResponses.get(id) ?? { ok: true, alive: true };
+    },
+    remove: async () => ({ ok: true, notifications: [] }),
+    dismiss: async () => ({ ok: true, dismissedCount: 0, notifications: [] }),
+  };
+
+  const hbCtrl = new NotificationSyncController({
+    ownerPluginId: 'nvr',
+    ownerLabel: '摄像头录像',
+    client: hbClient,
+    onNotificationsChange: () => {},
+  });
+
+  // New active publish failure -> removed from publishedActiveOwners
+  upsertShouldFail = true;
+  assert.equal(
+    await hbCtrl.publish({ id: 'nvr:new-fail', title: 'new', status: 'running', ownerPluginId: 'nvr' }),
+    'failed',
+  );
+  assert.equal(hbCtrl.getPublishedActiveOwners().has('nvr:new-fail'), false);
+
+  // Active success -> then active-to-terminal failure restores active owner
+  upsertShouldFail = false;
+  assert.equal(
+    await hbCtrl.publish({ id: 'nvr:live', title: 'live', status: 'running', ownerPluginId: 'custom-owner' }),
+    'ok',
+  );
+  assert.equal(hbCtrl.getPublishedActiveOwners().get('nvr:live'), 'custom-owner');
+
+  upsertShouldFail = true;
+  assert.equal(
+    await hbCtrl.publish({ id: 'nvr:live', title: 'live', status: 'succeeded', ownerPluginId: 'custom-owner' }),
+    'failed',
+  );
+  assert.equal(hbCtrl.getPublishedActiveOwners().get('nvr:live'), 'custom-owner');
+
+  // Transient heartbeat failure (ok: false) retains entry; confirmed dead (ok: true, alive: false) prunes entry
+  hbResponses.set('nvr:live', { ok: false, alive: false });
+  await hbCtrl.runHeartbeats();
+  assert.deepEqual(hbCalls, [{ id: 'nvr:live', owner: 'custom-owner' }]);
+  assert.equal(hbCtrl.getPublishedActiveOwners().get('nvr:live'), 'custom-owner');
+
+  hbResponses.set('nvr:live', { ok: true, alive: false });
+  await hbCtrl.runHeartbeats();
+  assert.equal(hbCtrl.getPublishedActiveOwners().has('nvr:live'), false);
 });

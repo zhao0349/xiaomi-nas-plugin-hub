@@ -244,12 +244,15 @@ export class NotificationClient {
     };
   }
 
-  async heartbeat(id: string, ownerPluginId: string): Promise<boolean> {
+  async heartbeat(id: string, ownerPluginId: string): Promise<{ ok: boolean; alive: boolean }> {
     const res = await this.postJson(`${this.notificationsBase}/heartbeat`, {
       id,
       ownerPluginId,
     });
-    return res.ok && res.body?.alive === true;
+    return {
+      ok: res.ok,
+      alive: res.ok && res.body?.alive === true,
+    };
   }
 
   async remove(id: string, ownerPluginId: string): Promise<NotificationMutationResponse> {
