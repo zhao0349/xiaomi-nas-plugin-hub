@@ -1597,13 +1597,8 @@ const HubStoreScreen: React.FC = () => {
       (topModalPayload?.kind === 'diagnostics' && (diagnosticsLoading || diagnosticsDownloading)),
   );
 
-  return (
-    <div
-      ref={shellRef}
-      className="hg-app-shell"
-      data-host-channel={hostChannel}
-      data-hg-scroll-container={hostChannel === 'desktop_micro_app' ? 'true' : undefined}
-    >
+  const shellContent = (
+    <>
       {/* Sticky Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
@@ -1930,6 +1925,22 @@ const HubStoreScreen: React.FC = () => {
           </>
         )}
       </main>
+    </>
+  );
+
+  return (
+    <div
+      ref={shellRef}
+      className="hg-app-shell"
+      data-host-channel={hostChannel}
+    >
+      {hostChannel === 'desktop_micro_app' ? (
+        <div className="hg-desktop-scrollport" data-hg-scroll-container="true">
+          {shellContent}
+        </div>
+      ) : (
+        shellContent
+      )}
 
       {marketVisible && webAppDialogOpen && (
         <WebAppCardDialog

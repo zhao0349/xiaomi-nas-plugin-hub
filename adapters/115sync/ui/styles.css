@@ -367,12 +367,20 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-app-shell[data-host-channel="desktop_micro_app"] {
+  position: relative;
   min-height: 0;
   height: var(--hg-desktop-viewport-height, 100vh);
   max-height: var(--hg-desktop-viewport-height, 100vh);
+  overflow: hidden;
+  contain: layout paint;
+  background-attachment: scroll;
+}
+
+.hg-desktop-scrollport {
+  height: 100%;
+  max-height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
-  background-attachment: scroll;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
 }
@@ -1771,6 +1779,10 @@ input[type="number"]::-webkit-outer-spin-button {
   overflow: hidden;
 }
 
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-modal-dialog {
+  max-height: 100%;
+}
+
 .hg-modal-header {
   padding: 16px 20px;
   border-bottom: 1px solid var(--border-hairline);
@@ -1905,6 +1917,11 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: var(--shadow-modal);
   font-size: 13.5px;
   font-weight: 500;
+}
+
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-toast-banner,
+.hg-app-shell[data-host-channel="desktop_micro_app"] .toast-banner {
+  max-width: calc(100% - 32px);
 }
 
 .toast-banner {
@@ -3271,6 +3288,10 @@ input[type="number"]::-webkit-outer-spin-button {
     border-radius: 22px 22px 0 0;
   }
 
+  .hg-app-shell[data-host-channel="desktop_micro_app"] .hg-modal-dialog {
+    max-height: calc(100% - 16px);
+  }
+
   .hg-modal-footer {
     padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   }
@@ -3621,6 +3642,10 @@ input[type="number"]::-webkit-outer-spin-button {
   padding-bottom: env(safe-area-inset-bottom, 12px);
   will-change: transform;
   animation: hg-picker-sheet-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-picker-sheet {
+  max-height: calc(100% - 16px);
 }
 
 .hg-picker-sheet.is-closing {

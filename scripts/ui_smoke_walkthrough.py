@@ -810,7 +810,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(f"http://127.0.0.1:{gw_p}/C:/plugin/10001/pluginhub/index.html", "#pluginGrid")
             wait_for_market_icons()
             cdp.eval_js("document.documentElement.style.fontSize = '20px';"); set_theme("light")
-            desktop_micro_app_scroll_ok = bool(cdp.eval_js("(()=>{const sc=document.querySelector('[data-host-channel=\"desktop_micro_app\"][data-hg-scroll-container=\"true\"]');if(!sc)return false;const ov=getComputedStyle(sc).overflowY;return (ov==='auto'||ov==='scroll') && sc.clientHeight <= window.innerHeight + 2;})()"))
+            desktop_micro_app_scroll_ok = bool(cdp.eval_js("(()=>{const sh=document.querySelector('.hg-app-shell[data-host-channel=\"desktop_micro_app\"]');const sc=sh?.querySelector(':scope > .hg-desktop-scrollport[data-hg-scroll-container=\"true\"]');if(!sh||!sc)return false;const scs=getComputedStyle(sh);const ov=getComputedStyle(sc).overflowY;return scs.contain.includes('layout') && scs.contain.includes('paint') && scs.overflowY==='hidden' && (ov==='auto'||ov==='scroll') && sc.clientHeight <= window.innerHeight + 2;})()"))
 
             # Verify official app monitor normal state (+2 flat pill, alert non-gradient uniform fill, and 3-bar 36x36 Hub menu icon)
             official_normal_ok = bool(cdp.eval_js("(()=>{const btn=document.querySelector('[data-testid=\"official-apps-normal-trigger\"]');if(!btn||(btn.textContent||'').trim()!=='+2')return false;const s=getComputedStyle(btn);if(s.backgroundImage!=='none'||s.boxShadow!=='none'||s.borderTopWidth!=='0px')return false;if((document.body.innerText||'').includes('未装官方插件'))return false;btn.click();return true;})()"))
@@ -854,6 +854,62 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             hub_more_menu_ok = bool(hub_menu_btn_geometry_ok and hub_menu_theme_ok and diag_check_ok)
             esc()
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+            # Verify modal backdrop blur stays strictly bounded inside a smaller, offset desktop child window even after scrolling.
+            cdp.eval_js("""(()=>{
+                const mv = document.getElementById('marketView');
+                const sc = document.querySelector('.hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollport');
+                if (mv) {
+                    mv.style.margin = '48px 0 0 72px';
+                    mv.style.width = '780px';
+                    mv.style.height = '420px';
+                    mv.style.overflow = 'hidden';
+                }
+                if (sc) sc.scrollTop = 180;
+            })()""")
+            wait_u("""(()=>{
+                const sh = document.querySelector('.hg-app-shell[data-host-channel="desktop_micro_app"]');
+                if (!sh) return false;
+                const r = sh.getBoundingClientRect();
+                return Math.abs(r.left - 72) <= 2 && Math.abs(r.top - 48) <= 2
+                    && Math.abs(r.width - 780) <= 2 && Math.abs(r.height - 420) <= 2;
+            })()""", 5.0)
+            choose_menu_item("hubMoreMenuBtn", "diagnosticsBtn")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-preview\"]') && document.querySelector('.hg-modal-backdrop'))", 5.0)
+            desktop_blur_contained_ok = bool(cdp.eval_js("""(()=>{
+                const sh = document.querySelector('.hg-app-shell[data-host-channel="desktop_micro_app"]');
+                const sc = sh?.querySelector(':scope > .hg-desktop-scrollport');
+                const bd = document.querySelector('.hg-modal-backdrop');
+                const dlg = bd?.querySelector('.hg-modal-dialog');
+                if (!sh || !sc || !bd || !dlg) return false;
+                const cs = getComputedStyle(bd);
+                const bf = cs.backdropFilter || cs.webkitBackdropFilter || '';
+                const sr = sh.getBoundingClientRect(), br = bd.getBoundingClientRect(), dr = dlg.getBoundingClientRect();
+                const boundsMatch = Math.abs(br.left - sr.left) <= 2 && Math.abs(br.top - sr.top) <= 2
+                    && Math.abs(br.right - sr.right) <= 2 && Math.abs(br.bottom - sr.bottom) <= 2;
+                const dialogInside = dr.left >= sr.left - 2 && dr.top >= sr.top - 2
+                    && dr.right <= sr.right + 2 && dr.bottom <= sr.bottom + 2;
+                return bf.includes('blur(') && boundsMatch && dialogInside && sc.style.overflowY === 'hidden';
+            })()"""))
+            esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+            cdp.eval_js("""(()=>{
+                const mv = document.getElementById('marketView');
+                const sc = document.querySelector('.hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollport');
+                if (mv) {
+                    mv.style.removeProperty('margin');
+                    mv.style.removeProperty('width');
+                    mv.style.removeProperty('height');
+                    mv.style.removeProperty('overflow');
+                }
+                if (sc) sc.scrollTop = 0;
+            })()""")
+            wait_u("""(()=>{
+                const sh = document.querySelector('.hg-app-shell[data-host-channel="desktop_micro_app"]');
+                if (!sh) return false;
+                const r = sh.getBoundingClientRect();
+                return Math.abs(r.left) <= 2 && Math.abs(r.top) <= 2 && Math.abs(r.height - window.innerHeight) <= 2;
+            })()""", 5.0)
+            desktop_micro_app_scroll_ok = bool(desktop_micro_app_scroll_ok and desktop_blur_contained_ok)
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-uninstall-trigger-dockerctl")
             wait_u("Boolean(document.querySelector('[role=dialog]'))")
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()

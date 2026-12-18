@@ -76,6 +76,13 @@ export function resolveScrollLockTarget(
     if (desktopContainer) {
       return desktopContainer;
     }
+    // Portaled modals and sheets sit under .hg-app-shell outside .hg-desktop-scrollport.
+    const appShellScrollport = (originEl as HTMLElement)
+      .closest<HTMLElement>('.hg-app-shell')
+      ?.querySelector<HTMLElement>('[data-hg-scroll-container="true"]');
+    if (appShellScrollport) {
+      return appShellScrollport;
+    }
   }
   if (typeof document !== 'undefined' && document.body) {
     return document.body;

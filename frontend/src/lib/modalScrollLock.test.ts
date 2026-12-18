@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   computeScrollbarCompensation,
   createModalScrollLockManager,
+  resolveScrollLockTarget,
   type ScrollLockTargetLike,
 } from './modalScrollLock.ts';
 
@@ -104,4 +105,29 @@ test('modalScrollLock compensates bounded desktop micro-app scroll containers in
   rel();
   assert.equal(innerContainer.style.overflowY, 'auto');
   assert.equal(innerContainer.style.paddingRight, '8px');
+});
+
+test('resolveScrollLockTarget locates desktop scrollport for both nested contents and sibling overlays', () => {
+  const scrollport = { nodeName: 'DIV' } as unknown as HTMLElement;
+  const appShell = {
+    querySelector: (selector: string) =>
+      selector === '[data-hg-scroll-container="true"]' ? scrollport : null,
+  } as unknown as HTMLElement;
+
+  const insideContent = {
+    closest: (selector: string) =>
+      selector === '[data-hg-scroll-container="true"]' ? scrollport : null,
+  } as unknown as HTMLElement;
+  assert.equal(resolveScrollLockTarget(insideContent), scrollport);
+
+  const siblingOverlay = {
+    closest: (selector: string) =>
+      selector === '.hg-app-shell' ? appShell : null,
+  } as unknown as HTMLElement;
+  assert.equal(resolveScrollLockTarget(siblingOverlay), scrollport);
+
+  const outsideDesktop = {
+    closest: () => null,
+  } as unknown as HTMLElement;
+  assert.equal(resolveScrollLockTarget(outsideDesktop), null);
 });
