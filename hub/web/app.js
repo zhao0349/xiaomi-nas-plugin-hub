@@ -7,7 +7,6 @@ const categoryFilterBar = document.getElementById('categoryFilterBar');
 const pluginGrid = document.getElementById('pluginGrid');
 const officialAppList = document.getElementById('officialAppList');
 const summaryBadge = document.getElementById('hubSummaryBadge');
-const toastBanner = document.getElementById('toastBanner');
 
 function readHubToken(metaName, storageKind) {
   const raw = document.querySelector(`meta[name="${metaName}"]`)?.content?.trim() || '';
@@ -605,11 +604,12 @@ function showToast(msg) {
     globalThis.__hgShowToast(msg);
     return;
   }
-  if (toastBanner) {
-    toastBanner.hidden = false;
-    toastBanner.textContent = msg;
-    if (toastBanner.classList) {
-      toastBanner.classList.add('visible');
+  const bannerEl = document.getElementById('toastBanner');
+  if (bannerEl) {
+    bannerEl.hidden = false;
+    bannerEl.textContent = msg;
+    if (bannerEl.classList) {
+      bannerEl.classList.add('visible');
     }
   }
   if (globalThis.__hgToastTimer !== undefined && typeof window.clearTimeout === 'function') {
@@ -620,14 +620,15 @@ function showToast(msg) {
   }
   if (typeof window.setTimeout === 'function') {
     const timerId = window.setTimeout(() => {
-      if (toastBanner) {
-        if (toastBanner.classList) {
-          toastBanner.classList.remove('visible');
+      const currentEl = document.getElementById('toastBanner');
+      if (currentEl) {
+        if (currentEl.classList) {
+          currentEl.classList.remove('visible');
         }
-        toastBanner.hidden = true;
+        currentEl.hidden = true;
       }
       globalThis.__hgToastTimer = undefined;
-    }, 10000);
+    }, 5000);
     showToast.timer = timerId;
     globalThis.__hgToastTimer = timerId;
   }

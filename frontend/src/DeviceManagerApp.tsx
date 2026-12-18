@@ -26,6 +26,12 @@ import {
 } from './lib/deviceManagerState';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { InteractiveChart } from './components/InteractiveChart';
+import { NotificationBell } from './components/NotificationBell';
+import {
+  NotificationCenterProvider,
+  NotificationToastHost,
+  useToast,
+} from './components/NotificationCenterProvider';
 import { ProgressBar } from './components/ProgressBar';
 import { UpsMonitorConnection } from './components/UpsMonitorConnection';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
@@ -170,6 +176,7 @@ export function selectUpsReading(
 
 export interface DeviceManagerMountContext {
   basePath?: string;
+  marketPath?: string;
   session?: string;
   csrf?: string;
   assetBase?: string;
@@ -265,6 +272,52 @@ export function resolveDeviceManagerBasePath(
     }
   }
   return '';
+}
+
+export function resolveDeviceManagerMarketPath(
+  contextMarketPath?: string,
+  basePath?: string,
+  shadowHost?: ShadowRoot | HTMLElement | null,
+): string {
+  const fromCtx = (contextMarketPath ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+  if (
+    fromCtx &&
+    fromCtx !== '__PLUGIN_MARKET_PATH__' &&
+    fromCtx.startsWith('/') &&
+    !fromCtx.startsWith('//') &&
+    !fromCtx.includes('\\') &&
+    !fromCtx.split(/[?#]/)[0].split('/').includes('..')
+  ) {
+    return fromCtx;
+  }
+  const metaRoot: ParentNode | null = shadowHost
+    ? typeof shadowHost.querySelector === 'function'
+      ? shadowHost
+      : null
+    : typeof document !== 'undefined'
+      ? document
+      : null;
+  if (metaRoot) {
+    const metaVal =
+      (metaRoot.querySelector<HTMLMetaElement>('meta[name="plugin-market-path"]')?.content?.trim() ?? '')
+        .replace(/^\/[A-Za-z]:(?=\/|$)/, '');
+    if (
+      metaVal &&
+      metaVal !== '__PLUGIN_MARKET_PATH__' &&
+      metaVal.startsWith('/') &&
+      !metaVal.startsWith('//') &&
+      !metaVal.includes('\\') &&
+      !metaVal.split(/[?#]/)[0].split('/').includes('..')
+    ) {
+      return metaVal;
+    }
+  }
+  const cleanBase = (basePath ?? '').trim();
+  const pluginMatch = cleanBase.match(/^(\/plugin\/[^/]+)\//);
+  if (pluginMatch) {
+    return `${pluginMatch[1]}/pluginhub/`;
+  }
+  return '/';
 }
 
 export function resolveMetaToken(
@@ -868,7 +921,6 @@ export const DeviceManagerWorkbench: React.FC<{
   const [upsPolicySyncState, setUpsPolicySyncState] = useState<UpsPolicySyncState>(
     () => context?.initialPolicySyncState ?? 'idle',
   );
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
@@ -876,7 +928,7 @@ export const DeviceManagerWorkbench: React.FC<{
   );
 
   const controllerRef = useRef<DeviceManagerRuntimeController | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useToast();
 
   // Sync resolved theme to ShadowRoot host element and .dm-shell when embedded in Hub Store
   useEffect(() => {
@@ -900,27 +952,6 @@ export const DeviceManagerWorkbench: React.FC<{
       }
     }
   }, [context?.shadowHost, resolvedTheme]);
-
-  const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
-    if (toastTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    if (typeof window !== 'undefined') {
-      toastTimerRef.current = window.setTimeout(() => {
-        setToastMessage(null);
-        toastTimerRef.current = null;
-      }, 6500);
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(toastTimerRef.current);
-      }
-    };
-  }, []);
 
   // Dual-Channel Polling Lifecycle (2s /api/live, 15s /api/details) + visibilitychange pause
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -1287,6 +1318,7 @@ export const DeviceManagerWorkbench: React.FC<{
               />
               <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新全部'}</span>
             </button>
+            <NotificationBell />
           </div>
         </div>
       </header>
@@ -1757,27 +1789,37 @@ export const DeviceManagerWorkbench: React.FC<{
         shellContent
       )}
 
-      <div
-        id="toastBanner"
-        className={`hg-toast-banner toast-banner${toastMessage ? ' visible' : ''}`}
-        hidden={!toastMessage}
-        role="status"
-        aria-live="polite"
-      >
-        <HyperGlassIcon name="shield-check" size={18} />
-        <span>{toastMessage}</span>
-      </div>
+      <NotificationToastHost id="toastBanner" />
     </div>
   );
 };
 
 export const DeviceManagerApp: React.FC<{
   context?: DeviceManagerMountContext;
-}> = ({ context }) => (
-  <ThemeProvider themeTarget={context?.shadowHost}>
-    <DeviceManagerWorkbench context={context} />
-  </ThemeProvider>
-);
+}> = ({ context }) => {
+  const basePath = useMemo(
+    () => resolveDeviceManagerBasePath(context?.basePath, context?.shadowHost),
+    [context?.basePath, context?.shadowHost],
+  );
+  const marketPath = useMemo(
+    () => resolveDeviceManagerMarketPath(context?.marketPath, basePath, context?.shadowHost),
+    [context?.marketPath, basePath, context?.shadowHost],
+  );
+  return (
+    <ThemeProvider themeTarget={context?.shadowHost}>
+      <NotificationCenterProvider
+        ownerPluginId="devicemanager"
+        ownerLabel="设备管家"
+        hubBasePrefix={marketPath}
+        assetBase={context?.assetBase}
+        toastElementId="toastBanner"
+        renderToast={false}
+      >
+        <DeviceManagerWorkbench context={context} />
+      </NotificationCenterProvider>
+    </ThemeProvider>
+  );
+};
 
 /**
  * Mounts the React HyperGlass DeviceManagerApp inside either the standalone document

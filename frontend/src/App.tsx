@@ -46,7 +46,12 @@ import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordP
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
-import { OperationProgressCard } from './components/OperationProgressCard';
+import { NotificationBell } from './components/NotificationBell';
+import {
+  NotificationCenterProvider,
+  NotificationToastHost,
+  useNotificationCenter,
+} from './components/NotificationCenterProvider';
 import { PluginCard, type PluginCardBusyAction } from './components/PluginCard';
 import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
 import {
@@ -55,7 +60,6 @@ import {
   isOperationActive,
   mergeOperationSnapshot,
   normalizeOperationList,
-  selectVisibleOperations,
   type OperationSnapshot,
 } from './lib/operationState';
 import {
@@ -102,22 +106,6 @@ function getStorageKey(kind: 'session' | 'csrf', hubPrefix: string): string {
   return `hg_${kind}:${hubPrefix || '/'}`;
 }
 
-const INSTALL_STAGE_TEXT: Record<string, string> = {
-  queued: '正在准备',
-  downloading: '正在下载',
-  installing: '正在安装',
-};
-
-function displayHubOperation(op: OperationSnapshot): OperationSnapshot {
-  if (op.kind !== 'plugin_install') return op;
-  return {
-    ...op,
-    stage: INSTALL_STAGE_TEXT[op.stage] || op.stage,
-    // The coordinator copies its initial stage into detail until a worker provides a message.
-    detail: INSTALL_STAGE_TEXT[op.detail] ? '' : op.detail,
-  };
-}
-
 function readInitialToken(metaName: string, kind: 'session' | 'csrf', hubPrefix: string): string {
   const fromMeta = readMetaContent(metaName);
   if (fromMeta) {
@@ -133,26 +121,38 @@ function readInitialToken(metaName: string, kind: 'session' | 'csrf', hubPrefix:
   return '';
 }
 
-const HubStoreScreen: React.FC = () => {
-  const hubPrefix = useMemo(() => {
-    const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
-    const rawMeta =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
-        : '';
-    return resolveHubBasePrefix(pathname, rawMeta);
-  }, []);
+interface HubStoreScreenProps {
+  hubPrefix: string;
+  view: 'checking' | 'market' | LanPasswordView;
+  setView: React.Dispatch<React.SetStateAction<'checking' | 'market' | LanPasswordView>>;
+  authError: string | null;
+  setAuthError: React.Dispatch<React.SetStateAction<string | null>>;
+  sessionToken: string;
+  sessionTokenRef: React.MutableRefObject<string>;
+  csrfTokenRef: React.MutableRefObject<string>;
+  buildAuthedHeaders: (includeJson?: boolean, includeCsrf?: boolean) => Record<string, string>;
+  acceptSession: (newSession: string, newCsrf: string) => void;
+  clearAuthSession: (message?: string) => void;
+  registerAuthCleanup: (fn: () => void) => void;
+}
 
-  const [csrfToken, setCsrfToken] = useState<string>(() =>
-    readInitialToken('csrf-token', 'csrf', hubPrefix),
-  );
-  const [sessionToken, setSessionToken] = useState<string>(() =>
-    readInitialToken('session-token', 'session', hubPrefix),
-  );
-  const sessionTokenRef = useRef<string>(sessionToken);
-  sessionTokenRef.current = sessionToken;
-  const csrfTokenRef = useRef<string>(csrfToken);
-  csrfTokenRef.current = csrfToken;
+const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
+  hubPrefix,
+  view,
+  setView,
+  authError,
+  setAuthError,
+  sessionToken,
+  sessionTokenRef,
+  csrfTokenRef,
+  buildAuthedHeaders,
+  acceptSession,
+  clearAuthSession,
+  registerAuthCleanup,
+}) => {
+  const notificationCenter = useNotificationCenter();
+  const showToast = notificationCenter.toast;
+  const refreshNotifications = notificationCenter.refresh;
   const catalogSeqRef = useRef<number>(0);
   const catalogAbortRef = useRef<AbortController | null>(null);
   const [catalog, setCatalog] = useState<CatalogPayload>({
@@ -163,16 +163,12 @@ const HubStoreScreen: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [view, setView] = useState<'checking' | 'market' | LanPasswordView>('checking');
   const marketVisible = view === 'market';
   const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
 
   const [modalState, setModalState] = useState<ModalStackState<HubModalPayload>>(
     () => createModalStackState<HubModalPayload>(),
@@ -211,8 +207,6 @@ const HubStoreScreen: React.FC = () => {
   const [busyWebAppKey, setBusyWebAppKey] = useState<string | null>(null);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
-  const [dismissedHubOpIds, setDismissedHubOpIds] = useState<string[]>([]);
-  const sessionHubOpIdsRef = useRef<Set<string>>(new Set());
   const prevActiveHubOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
   const pendingHubOpMetaRef = useRef(new Map<string, {
     pluginName: string;
@@ -246,114 +240,7 @@ const HubStoreScreen: React.FC = () => {
   useDesktopScrollViewport(hostChannel, shellRef);
 
   useEffect(() => {
-    if (typeof document === 'undefined' || typeof window === 'undefined') {
-      return;
-    }
-    if (sessionToken) {
-      document.querySelector('meta[name="session-token"]')?.setAttribute('content', sessionToken);
-      try {
-        window.sessionStorage.setItem(getStorageKey('session', hubPrefix), sessionToken);
-      } catch {
-        // Ignore storage quota / privacy mode errors
-      }
-    } else {
-      document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
-      try {
-        window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
-      } catch {
-        // Ignore storage errors
-      }
-    }
-    if (csrfToken) {
-      document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', csrfToken);
-      try {
-        window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), csrfToken);
-      } catch {
-        // Ignore storage quota / privacy mode errors
-      }
-    } else {
-      document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
-      try {
-        window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
-      } catch {
-        // Ignore storage errors
-      }
-    }
-  }, [csrfToken, hubPrefix, sessionToken]);
-
-  const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
-    const win = window as unknown as { __hgToastTimer?: number };
-    if (typeof document !== 'undefined') {
-      const domToast = document.getElementById('toastBanner');
-      if (domToast) {
-        domToast.hidden = false;
-        domToast.textContent = msg;
-        domToast.classList.add('visible');
-      }
-    }
-    if (win.__hgToastTimer !== undefined) {
-      window.clearTimeout(win.__hgToastTimer);
-    }
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    const timerId = window.setTimeout(() => {
-      setToastMessage(null);
-      if (typeof document !== 'undefined') {
-        const domToast = document.getElementById('toastBanner');
-        if (domToast) {
-          domToast.classList.remove('visible');
-          domToast.hidden = true;
-        }
-      }
-      toastTimerRef.current = null;
-      win.__hgToastTimer = undefined;
-    }, 10000);
-    toastTimerRef.current = timerId;
-    win.__hgToastTimer = timerId;
-  }, []);
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const domToast = document.getElementById('toastBanner');
-    if (!domToast) return;
-    if (toastMessage) {
-      domToast.hidden = false;
-      domToast.textContent = toastMessage;
-      domToast.classList.add('visible');
-    } else {
-      domToast.classList.remove('visible');
-      domToast.hidden = true;
-    }
-  }, [toastMessage]);
-
-  useEffect(() => {
-    (window as unknown as { __hgShowToast?: (msg: string) => void }).__hgShowToast = showToast;
-    return () => {
-      delete (window as unknown as { __hgShowToast?: (msg: string) => void }).__hgShowToast;
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
-      }
-    };
-  }, [showToast]);
-
-  const clearAuthSession = useCallback(
-    (message?: string) => {
-      if (typeof document !== 'undefined') {
-        document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
-        document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
-      }
-      if (typeof window !== 'undefined') {
-        try {
-          window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
-          window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
-        } catch {
-          // Ignore storage errors
-        }
-      }
-      sessionTokenRef.current = '';
-      csrfTokenRef.current = '';
+    registerAuthCleanup(() => {
       catalogSeqRef.current += 1;
       catalogAbortRef.current?.abort();
       catalogAbortRef.current = null;
@@ -364,8 +251,6 @@ const HubStoreScreen: React.FC = () => {
       setRefreshing(false);
       setWebAppsLoading(false);
       pluginInfoRequest.current?.abort();
-      setSessionToken('');
-      setCsrfToken('');
       setAboutOpen(false);
       setCustomInstallOpen(false);
       setWebAppDialogOpen(false);
@@ -374,14 +259,8 @@ const HubStoreScreen: React.FC = () => {
       setWebApps([]);
       setModalState(createModalStackState<HubModalPayload>());
       setUninstallCleanMode('none');
-      setView('login');
-      setAuthError(message ?? null);
-      if (message !== undefined) {
-        setErrorMessage(message);
-      }
-    },
-    [hubPrefix],
-  );
+    });
+  }, [registerAuthCleanup, setModalState]);
 
   const fetchCatalog = useCallback(
     async (mode: 'load' | 'refresh' | 'background' = 'load', overrideSessionToken?: string) => {
@@ -444,11 +323,6 @@ const HubStoreScreen: React.FC = () => {
         setCatalog(body.catalog);
         if (Array.isArray(body.operations)) {
           const ops = normalizeOperationList(body.operations);
-          for (const op of ops) {
-            if (isOperationActive(op)) {
-              sessionHubOpIdsRef.current.add(op.operationId);
-            }
-          }
           setHubOperations(ops);
         }
       } catch (err) {
@@ -583,20 +457,57 @@ const HubStoreScreen: React.FC = () => {
     };
   }, [hubMenuOpen]);
 
-  const acceptSession = (newSession: string, newCsrf: string) => {
-    document.querySelector('meta[name="session-token"]')?.setAttribute('content', newSession);
-    document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', newCsrf);
-    try {
-      window.sessionStorage.setItem(getStorageKey('session', hubPrefix), newSession);
-      window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), newCsrf);
-    } catch {
-      // The current page can still use the in-memory session when storage is unavailable.
+  const acceptAndRefresh = useCallback(
+    (newSession: string, newCsrf: string) => {
+      acceptSession(newSession, newCsrf);
+      void refreshNotifications();
+    },
+    [acceptSession, refreshNotifications],
+  );
+
+  const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const newPassword = String(fields.get('newPassword'));
+    const confirmPassword = String(fields.get('confirmPassword'));
+    if (Array.from(newPassword.trim()).length < 12) {
+      setAuthError('新密码至少需要 12 个字符');
+      return;
     }
-    sessionTokenRef.current = newSession;
-    csrfTokenRef.current = newCsrf;
-    setSessionToken(newSession);
-    setCsrfToken(newCsrf);
-    setView('market');
+    if (newPassword !== confirmPassword) {
+      setAuthError('两次输入的新密码不一致');
+      return;
+    }
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const resp = await fetch(hubUrl('api/auth/password'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({ newPassword, confirmPassword }),
+      });
+      const body = await resp.json();
+      if ((view === 'setup' && resp.status === 401) ||
+          (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED')) {
+        window.location.reload();
+        return;
+      }
+      if (resp.status === 401) {
+        clearAuthSession('会话已失效，请重新登录');
+        return;
+      }
+      if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
+        throw new Error(body?.error || '重置密码失败');
+      }
+      acceptAndRefresh(body.sessionToken, body.csrfToken);
+      showToast('新密码已保存');
+      await fetchCatalog('refresh', body.sessionToken);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '重置密码失败');
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -642,7 +553,7 @@ const HubStoreScreen: React.FC = () => {
         throw new Error(errMsg);
       }
 
-      acceptSession(body.sessionToken, body.csrfToken);
+      acceptAndRefresh(body.sessionToken, body.csrfToken);
       showToast('已通过局域网管理认证');
       await fetchCatalog('load', body.sessionToken);
     } catch (err) {
@@ -695,70 +606,6 @@ const HubStoreScreen: React.FC = () => {
     }
   }, [clearAuthSession, hubUrl, showToast]);
 
-  const buildAuthedHeaders = useCallback(
-    (includeJson = false, includeCsrf = false): Record<string, string> => {
-      const headers: Record<string, string> = {};
-      if (includeJson) {
-        headers['Content-Type'] = 'application/json';
-      }
-      const activeSession = sessionTokenRef.current || sessionToken;
-      const activeCsrf = csrfTokenRef.current || csrfToken;
-      if (activeSession) {
-        headers['X-Hub-Session'] = activeSession;
-      }
-      if (includeCsrf && activeCsrf) {
-        headers['X-CSRF-Token'] = activeCsrf;
-      }
-      return headers;
-    },
-    [csrfToken, sessionToken],
-  );
-
-  const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const newPassword = String(fields.get('newPassword'));
-    const confirmPassword = String(fields.get('confirmPassword'));
-    if (Array.from(newPassword.trim()).length < 12) {
-      setAuthError('新密码至少需要 12 个字符');
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      setAuthError('两次输入的新密码不一致');
-      return;
-    }
-    setAuthBusy(true);
-    setAuthError(null);
-    try {
-      const resp = await fetch(hubUrl('api/auth/password'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify({ newPassword, confirmPassword }),
-      });
-      const body = await resp.json();
-      if ((view === 'setup' && resp.status === 401) ||
-          (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED')) {
-        window.location.reload();
-        return;
-      }
-      if (resp.status === 401) {
-        clearAuthSession('会话已失效，请重新登录');
-        return;
-      }
-      if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
-        throw new Error(body?.error || '重置密码失败');
-      }
-      acceptSession(body.sessionToken, body.csrfToken);
-      showToast('新密码已保存');
-      await fetchCatalog('refresh', body.sessionToken);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : '重置密码失败');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
   const clearPluginBusy = useCallback((pkgId: string) => {
     setBusyByPluginId((prev) => {
       const next = { ...prev };
@@ -767,15 +614,13 @@ const HubStoreScreen: React.FC = () => {
     });
   }, []);
 
-  const recordIncomingHubOperation = useCallback((op: OperationSnapshot) => {
-    sessionHubOpIdsRef.current.add(op.operationId);
-    setDismissedHubOpIds((prev) => prev.filter((id) => id !== op.operationId));
-    setHubOperations((prev) => mergeOperationSnapshot(prev, op));
-  }, []);
-
-  const handleDismissHubOperation = useCallback((operationId: string) => {
-    setDismissedHubOpIds((prev) => (prev.includes(operationId) ? prev : [...prev, operationId]));
-  }, []);
+  const recordIncomingHubOperation = useCallback(
+    (op: OperationSnapshot) => {
+      setHubOperations((prev) => mergeOperationSnapshot(prev, op));
+      void refreshNotifications();
+    },
+    [refreshNotifications],
+  );
 
   useEffect(() => {
     const nextMap = new Map<string, OperationSnapshot>();
@@ -827,11 +672,6 @@ const HubStoreScreen: React.FC = () => {
         }
         if (resp.ok && body?.ok && Array.isArray(body.operations)) {
           const nextList = normalizeOperationList(body.operations);
-          for (const op of nextList) {
-            if (isOperationActive(op) || prevActiveHubOpsRef.current.has(op.operationId)) {
-              sessionHubOpIdsRef.current.add(op.operationId);
-            }
-          }
           setHubOperations(nextList);
 
           const finishedOps: OperationSnapshot[] = [];
@@ -862,6 +702,7 @@ const HubStoreScreen: React.FC = () => {
                 showToast(doneOp.error || `${doneOp.title} 未完成`);
               }
             }
+            void refreshNotifications();
             void fetchCatalog('refresh');
           }
           if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
@@ -900,6 +741,7 @@ const HubStoreScreen: React.FC = () => {
     fetchCatalog,
     hasActiveHubOperations,
     hubUrl,
+    refreshNotifications,
     showToast,
   ]);
 
@@ -949,7 +791,17 @@ const HubStoreScreen: React.FC = () => {
             });
             recordIncomingHubOperation(acceptedOp);
           }
-          if (action === 'uninstall') showToast(`${pkg.name} 卸载已转入后台执行`);
+          if (action === 'install') {
+            const startVerb =
+              pkg.status === 'update_available'
+                ? '开始更新'
+                : pkg.status === 'entry_missing'
+                  ? '开始修复部署'
+                  : '开始安装';
+            showToast(`${startVerb}：${pkg.name}`);
+          } else {
+            showToast(`开始卸载：${pkg.name}`);
+          }
           return true;
         }
 
@@ -958,6 +810,7 @@ const HubStoreScreen: React.FC = () => {
             ? `${pkg.name} 已部署完成`
             : formatUninstallSuccessToast(pkg.name, effectiveCleanMode),
         );
+        void refreshNotifications();
         await fetchCatalog('refresh');
         return true;
       } catch (err) {
@@ -974,6 +827,7 @@ const HubStoreScreen: React.FC = () => {
       fetchCatalog,
       hubUrl,
       recordIncomingHubOperation,
+      refreshNotifications,
       showToast,
     ],
   );
@@ -1030,11 +884,12 @@ const HubStoreScreen: React.FC = () => {
             });
             recordIncomingHubOperation(acceptedOp);
           }
-          showToast(`${pkg.name} 残留数据清理已转入后台执行`);
+          showToast(`开始清理：${pkg.name}`);
           return true;
         }
 
         showToast(formatCleanDataSuccessToast(pkg.name, cleanMode));
+        void refreshNotifications();
         await fetchCatalog('refresh');
         return true;
       } catch (err) {
@@ -1051,6 +906,7 @@ const HubStoreScreen: React.FC = () => {
       fetchCatalog,
       hubUrl,
       recordIncomingHubOperation,
+      refreshNotifications,
       showToast,
     ],
   );
@@ -1110,6 +966,7 @@ const HubStoreScreen: React.FC = () => {
       fetchCatalog,
       hubUrl,
       recordIncomingHubOperation,
+      refreshNotifications,
       showToast,
     ],
   );
@@ -1201,12 +1058,13 @@ const HubStoreScreen: React.FC = () => {
           if (acceptedOp) {
             recordIncomingHubOperation(acceptedOp);
           }
-          showToast(`「${pkg.name}」缓存清理已转入后台执行`);
+          showToast(`开始清理缓存：${pkg.name}`);
           return;
         }
         if (body.plugin) {
           setPluginInfoDetail(body.plugin);
         }
+        void refreshNotifications();
         showToast(
           `已清理「${pkg.name}」缓存 ${formatStorageBytes(body.freedBytes ?? 0)}（配置与 /nas/pool0 用户数据未受影响）`,
         );
@@ -1368,6 +1226,7 @@ const HubStoreScreen: React.FC = () => {
       const result = await response.json();
       if (response.status === 401) clearAuthSession(result.error);
       if (!response.ok || !result.ok) throw new Error(result.error || '取消安装失败');
+      void refreshNotifications();
     } catch (err) {
       showToast(err instanceof Error ? err.message : '取消安装失败');
     }
@@ -1468,12 +1327,25 @@ const HubStoreScreen: React.FC = () => {
     if (!diagnosticsSnapshot || diagnosticsDownloading) {
       return;
     }
+    const filename = diagnosticsSnapshot.filename;
+    const notifId = `hub:diagnostics:${Date.now().toString(36)}`;
+    const notifTitle = `导出诊断文件：${filename}`;
     setDiagnosticsDownloading(true);
     setDiagnosticsDownloadNotice(null);
+    showToast(`开始导出诊断文件：${filename}`);
+    void notificationCenter.publish({
+      id: notifId,
+      title: notifTitle,
+      status: 'running',
+      stage: '正在打包并传输诊断快照',
+      progressMode: 'indeterminate',
+      testId: 'hub-diagnostics-notification-card',
+      leaseMs: 90_000,
+    });
     try {
       const assetBase = readMicroAppPublicPath() || undefined;
       const dispatched = await dispatchNasDownload({
-        filename: diagnosticsSnapshot.filename,
+        filename,
         browserDownloadUrl: hubUrl(
           buildDiagnosticsDownloadEndpoint(diagnosticsIncludeLogs, diagnosticsWindowMinutes),
         ),
@@ -1505,15 +1377,44 @@ const HubStoreScreen: React.FC = () => {
           return body;
         },
       });
+      const resultText = dispatched.message || dispatched.error || '下载诊断文件失败';
       setDiagnosticsDownloadNotice({
         tone: dispatched.ok ? 'info' : 'error',
-        text: dispatched.message || dispatched.error || '下载诊断文件失败',
+        text: resultText,
       });
-      showToast(
-        dispatched.ok
-          ? `已发起完整诊断文件下载：${diagnosticsSnapshot.filename}`
-          : dispatched.message || dispatched.error || '下载诊断文件失败',
-      );
+      if (dispatched.ok) {
+        void notificationCenter.publish({
+          id: notifId,
+          title: notifTitle,
+          status: 'succeeded',
+          stage: '已完成',
+          detail: resultText,
+          testId: 'hub-diagnostics-notification-card',
+        });
+        showToast(`已导出诊断文件：${filename}`);
+      } else {
+        void notificationCenter.publish({
+          id: notifId,
+          title: notifTitle,
+          status: 'failed',
+          stage: '导出失败',
+          error: resultText,
+          testId: 'hub-diagnostics-notification-card',
+        });
+        showToast(resultText);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '下载诊断文件失败';
+      setDiagnosticsDownloadNotice({ tone: 'error', text: errMsg });
+      void notificationCenter.publish({
+        id: notifId,
+        title: notifTitle,
+        status: 'failed',
+        stage: '导出失败',
+        error: errMsg,
+        testId: 'hub-diagnostics-notification-card',
+      });
+      showToast(errMsg);
     } finally {
       setDiagnosticsDownloading(false);
     }
@@ -1526,6 +1427,7 @@ const HubStoreScreen: React.FC = () => {
     diagnosticsWindowMinutes,
     hubPrefix,
     hubUrl,
+    notificationCenter,
     showToast,
   ]);
 
@@ -1560,15 +1462,6 @@ const HubStoreScreen: React.FC = () => {
   const hasActiveHostLifecycleOp = useMemo(
     () => activeHubOps.some((op) => op.kind !== 'plugin_clear_cache'),
     [activeHubOps],
-  );
-  const visibleHubOperations = useMemo(
-    () =>
-      selectVisibleOperations(hubOperations.filter(op => op.errorCode !== 'INSTALL_CANCELLED'), {
-        dismissedIds: dismissedHubOpIds,
-        sessionOpIds: sessionHubOpIdsRef.current,
-        excludeKinds: ['plugin_projection'],
-      }),
-    [dismissedHubOpIds, hubOperations],
   );
 
   const resolveEffectiveBusyAction = useCallback(
@@ -1631,6 +1524,8 @@ const HubStoreScreen: React.FC = () => {
                   <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新状态'}</span>
                 </button>
               )}
+
+              {marketVisible && <NotificationBell />}
 
               <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef}>
                 <button
@@ -1778,23 +1673,6 @@ const HubStoreScreen: React.FC = () => {
             </section>
 
             {catalog.sourceError && <p className="hg-source-error" role="status">{catalog.sourceError}</p>}
-            {visibleHubOperations.length > 0 ? (
-              <section
-                className="hg-workbench-stack"
-                style={{ marginBottom: 14 }}
-                aria-label="插件后台操作进度"
-                data-testid="hub-operations-strip"
-              >
-                {visibleHubOperations.map((op) => (
-                  <OperationProgressCard
-                    key={op.operationId}
-                    operation={displayHubOperation(op)}
-                    onDismiss={handleDismissHubOperation}
-                    testId={`hub-operation-card-${op.target || op.kind}`}
-                  />
-                ))}
-              </section>
-            ) : null}
           </>
         )}
 
@@ -2575,22 +2453,179 @@ const HubStoreScreen: React.FC = () => {
         }}
       />
 
-      {/* Toast Notification Banner (fallback when #toastBanner is not in host HTML) */}
-      {toastMessage &&
-        (typeof document === 'undefined' || !document.getElementById('toastBanner')) && (
-          <div className="hg-toast-banner" role="status" aria-live="polite">
-            <HyperGlassIcon name="shield-check" size={18} />
-            <span>{toastMessage}</span>
-          </div>
-        )}
+      <NotificationToastHost id="toastBanner" />
     </div>
+  );
+};
+
+const HubStoreRoot: React.FC = () => {
+  const hubPrefix = useMemo(() => {
+    const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+    const rawMeta =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLMetaElement>('meta[name="plugin-base-path"]')?.content
+        : '';
+    return resolveHubBasePrefix(pathname, rawMeta);
+  }, []);
+  const assetBase = useMemo(() => readMicroAppPublicPath() || undefined, []);
+
+  const [csrfToken, setCsrfToken] = useState<string>(() =>
+    readInitialToken('csrf-token', 'csrf', hubPrefix),
+  );
+  const [sessionToken, setSessionToken] = useState<string>(() =>
+    readInitialToken('session-token', 'session', hubPrefix),
+  );
+  const sessionTokenRef = useRef<string>(sessionToken);
+  sessionTokenRef.current = sessionToken;
+  const csrfTokenRef = useRef<string>(csrfToken);
+  csrfTokenRef.current = csrfToken;
+
+  const [view, setView] = useState<'checking' | 'market' | LanPasswordView>('checking');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const authCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      return;
+    }
+    if (sessionToken) {
+      document.querySelector('meta[name="session-token"]')?.setAttribute('content', sessionToken);
+      try {
+        window.sessionStorage.setItem(getStorageKey('session', hubPrefix), sessionToken);
+      } catch {
+        // Ignore storage quota / privacy mode errors
+      }
+    } else {
+      document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
+      try {
+        window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    if (csrfToken) {
+      document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', csrfToken);
+      try {
+        window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), csrfToken);
+      } catch {
+        // Ignore storage quota / privacy mode errors
+      }
+    } else {
+      document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
+      try {
+        window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [csrfToken, hubPrefix, sessionToken]);
+
+  const buildAuthedHeaders = useCallback(
+    (includeJson = false, includeCsrf = false): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (includeJson) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const activeSession = sessionTokenRef.current || sessionToken;
+      const activeCsrf = csrfTokenRef.current || csrfToken;
+      if (activeSession) {
+        headers['X-Hub-Session'] = activeSession;
+      }
+      if (includeCsrf && activeCsrf) {
+        headers['X-CSRF-Token'] = activeCsrf;
+      }
+      return headers;
+    },
+    [csrfToken, sessionToken],
+  );
+
+  const acceptSession = useCallback(
+    (newSession: string, newCsrf: string) => {
+      if (typeof document !== 'undefined') {
+        document.querySelector('meta[name="session-token"]')?.setAttribute('content', newSession);
+        document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', newCsrf);
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.sessionStorage.setItem(getStorageKey('session', hubPrefix), newSession);
+          window.sessionStorage.setItem(getStorageKey('csrf', hubPrefix), newCsrf);
+        } catch {
+          // The current page can still use the in-memory session when storage is unavailable.
+        }
+      }
+      sessionTokenRef.current = newSession;
+      csrfTokenRef.current = newCsrf;
+      setSessionToken(newSession);
+      setCsrfToken(newCsrf);
+      setView('market');
+    },
+    [hubPrefix],
+  );
+
+  const clearAuthSession = useCallback(
+    (message?: string) => {
+      if (typeof document !== 'undefined') {
+        document.querySelector('meta[name="session-token"]')?.setAttribute('content', '');
+        document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', '');
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.sessionStorage.removeItem(getStorageKey('session', hubPrefix));
+          window.sessionStorage.removeItem(getStorageKey('csrf', hubPrefix));
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      sessionTokenRef.current = '';
+      csrfTokenRef.current = '';
+      authCleanupRef.current?.();
+      setSessionToken('');
+      setCsrfToken('');
+      setView('login');
+      setAuthError(message ?? null);
+    },
+    [hubPrefix],
+  );
+
+  const registerAuthCleanup = useCallback((fn: () => void) => {
+    authCleanupRef.current = fn;
+  }, []);
+
+  return (
+    <NotificationCenterProvider
+      ownerPluginId="hub"
+      ownerLabel="插件中心"
+      hubBasePrefix={hubPrefix}
+      assetBase={assetBase}
+      getHeaders={buildAuthedHeaders}
+      onAuthExpired={clearAuthSession}
+      toastElementId="toastBanner"
+      registerGlobalToast
+      renderToast={false}
+      pollSuspended={view !== 'market'}
+    >
+      <HubStoreScreen
+        hubPrefix={hubPrefix}
+        view={view}
+        setView={setView}
+        authError={authError}
+        setAuthError={setAuthError}
+        sessionToken={sessionToken}
+        sessionTokenRef={sessionTokenRef}
+        csrfTokenRef={csrfTokenRef}
+        buildAuthedHeaders={buildAuthedHeaders}
+        acceptSession={acceptSession}
+        clearAuthSession={clearAuthSession}
+        registerAuthCleanup={registerAuthCleanup}
+      />
+    </NotificationCenterProvider>
   );
 };
 
 export function App(): React.ReactElement {
   return (
     <ThemeProvider>
-      <HubStoreScreen />
+      <HubStoreRoot />
     </ThemeProvider>
   );
 }

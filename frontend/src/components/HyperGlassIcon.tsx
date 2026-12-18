@@ -79,7 +79,8 @@ export type HyperGlassIconName =
   | 'calendar'
   | 'snapshot'
   | 'stop-square'
-  | 'record-dot';
+  | 'record-dot'
+  | 'bell';
 
 export interface HyperGlassIconProps {
   name: HyperGlassIconName;
@@ -960,6 +961,19 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             <circle cx="12" cy="12" r="8" fill="currentColor" fillOpacity={toneOpacity} />
             <circle cx="12" cy="12" r="8" />
             <circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none" />
+          </>
+        );
+
+      case 'bell':
+        return (
+          <>
+            <path
+              d="M6 10a6 6 0 1 1 12 0c0 4.2 1.6 6 2.5 7H3.5C4.4 16 6 14.2 6 10Z"
+              fill="currentColor"
+              fillOpacity={toneOpacity}
+            />
+            <path d="M6 10a6 6 0 1 1 12 0c0 4.2 1.6 6 2.5 7H3.5C4.4 16 6 14.2 6 10Z" />
+            <path d="M9.5 17a2.5 2.5 0 0 0 5 0" />
           </>
         );
     }

@@ -1,6 +1,11 @@
 import React, { StrictMode, useMemo, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { HyperGlassIcon, type HyperGlassIconName } from '../components/HyperGlassIcon';
+import { NotificationBell } from '../components/NotificationBell';
+import {
+  NotificationCenterProvider,
+  NotificationToastHost,
+} from '../components/NotificationCenterProvider';
 import { ThemeProvider } from '../components/ThemeProvider';
 import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
 import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
@@ -8,6 +13,7 @@ import type { StandaloneWorkbenchPluginId } from '../lib/pluginWorkbenches';
 import {
   PLUGIN_SESSION_HEADER_MAP,
   buildEndpointUrl,
+  readMicroAppPublicPath,
   resolveWorkbenchRuntimeContext,
   setInlineWorkbenchRuntimeContext,
 } from '../lib/workbenchClient';
@@ -68,6 +74,17 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     hostChannel === 'desktop_micro_app';
 
   const brandIconUrl = resolveWorkbenchBrandIconUrl(meta.pluginId, meta.iconFile);
+  const runtimeCtx = resolveWorkbenchRuntimeContext(meta.pluginId);
+  const metaMarketPath =
+    typeof document !== 'undefined'
+      ? document.querySelector<HTMLMetaElement>('meta[name="plugin-market-path"]')?.content?.trim() ?? ''
+      : '';
+  const cleanMetaMarket =
+    metaMarketPath && metaMarketPath !== '__PLUGIN_MARKET_PATH__' && metaMarketPath.startsWith('/')
+      ? metaMarketPath
+      : '';
+  const marketPath = runtimeCtx?.marketPath || cleanMetaMarket || '/';
+  const assetBase = runtimeCtx?.assetBase || readMicroAppPublicPath() || undefined;
 
   const handleReturnToMarket = () => {
     if (typeof onReturn === 'function') {
@@ -117,6 +134,10 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               {meta.label}
             </h1>
           </div>
+
+          <div className="hg-topbar-actions">
+            <NotificationBell />
+          </div>
         </div>
       </header>
 
@@ -133,20 +154,29 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
   return (
     <ThemeProvider themeTarget={themeTarget}>
-      <div
-        ref={shellRef}
-        className="hg-app-shell"
-        data-host-channel={hostChannel}
-        data-testid={`standalone-workbench-${meta.pluginId}`}
+      <NotificationCenterProvider
+        ownerPluginId={meta.pluginId}
+        ownerLabel={meta.label}
+        hubBasePrefix={marketPath}
+        assetBase={assetBase}
+        renderToast={false}
       >
-        {hostChannel === 'desktop_micro_app' ? (
-          <div className="hg-desktop-scrollport" data-hg-scroll-container="true">
-            {shellContent}
-          </div>
-        ) : (
-          shellContent
-        )}
-      </div>
+        <div
+          ref={shellRef}
+          className="hg-app-shell"
+          data-host-channel={hostChannel}
+          data-testid={`standalone-workbench-${meta.pluginId}`}
+        >
+          {hostChannel === 'desktop_micro_app' ? (
+            <div className="hg-desktop-scrollport" data-hg-scroll-container="true">
+              {shellContent}
+            </div>
+          ) : (
+            shellContent
+          )}
+          <NotificationToastHost />
+        </div>
+      </NotificationCenterProvider>
     </ThemeProvider>
   );
 };

@@ -1058,7 +1058,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("""document.querySelector('[data-testid="docker-images-view"] input').focus()""")
             cdp.call("Input.insertText", {"text": "alpine:latest"})
             cdp.eval_js("""document.querySelector('[data-testid="docker-pull-image-btn"]').click()""")
-            wait_u("""Boolean(document.querySelector('[data-testid="docker-pull-operation-card"]'))""")
+            wait_u("""Boolean(document.querySelector('[data-testid="hg-notification-badge"]'))""")
+            cdp.eval_js("""document.querySelector('[data-testid="hg-notification-bell-btn"]')?.click()""")
+            wait_u("""Boolean(document.querySelector('[data-testid="hg-notification-panel"] [data-testid="docker-pull-operation-card"]'))""")
+            esc()
+            wait_u("""Boolean(!document.querySelector('[data-testid="hg-notification-panel"]'))""")
             finish_pull.set()
             wait_u("""Boolean(document.querySelector('[data-testid="docker-image-row-alpine"]'))""")
 

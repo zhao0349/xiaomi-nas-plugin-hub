@@ -480,10 +480,12 @@ class HubOperationCoordinator:
         wall_clock: Callable[[], float] = time.time,
         max_retained: int = 32,
         logger: logging.Logger | None = None,
+        on_change: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._state_file = state_file
         self._wall_clock = wall_clock
         self._max_retained = max(4, int(max_retained))
+        self._on_change = on_change
         self._logger = (
             logger
             if logger is not None
@@ -558,6 +560,15 @@ class HubOperationCoordinator:
                 return None
             return {"ok": True, **build_operation_public_view(op, include_result=True)}
 
+    def _notify_change(self, op_snapshot: dict[str, Any] | None) -> None:
+        cb = self._on_change
+        if cb is None or op_snapshot is None:
+            return
+        try:
+            cb(op_snapshot)
+        except Exception:
+            pass
+
     def update_progress(
         self,
         operation_id: str,
@@ -569,6 +580,7 @@ class HubOperationCoordinator:
     ) -> None:
         """Update in-memory operation progress without touching disk flash."""
         now_ms = int(self._wall_clock() * 1000)
+        snapshot: dict[str, Any] | None = None
         with self._lock:
             op = self._operations.get(operation_id)
             if op is None or op["status"] not in ACTIVE_OP_STATUSES:
@@ -584,6 +596,8 @@ class HubOperationCoordinator:
             if detail is not None:
                 op["detail"] = detail
             op["updatedAtMs"] = now_ms
+            snapshot = build_operation_public_view(op, include_result=False)
+        self._notify_change(snapshot)
 
     def run_operation(
         self,
@@ -646,6 +660,8 @@ class HubOperationCoordinator:
             self._op_events[op_id] = done_ev
             self._prune_locked()
             self._persist_locked()
+            created_snapshot = build_operation_public_view(self._operations[op_id], include_result=False)
+        self._notify_change(created_snapshot)
 
         result_box: list[dict[str, Any]] = []
         exc_box: list[BaseException] = []
@@ -658,6 +674,7 @@ class HubOperationCoordinator:
                 enriched.setdefault("operationId", op_id)
                 enriched.setdefault("operationStatus", "succeeded")
                 result_box.append(enriched)
+                done_snapshot: dict[str, Any] | None = None
                 with self._lock:
                     op = self._operations.get(op_id)
                     if op is not None:
@@ -669,10 +686,12 @@ class HubOperationCoordinator:
                         op["updatedAtMs"] = finish_ms
                         op["finishedAtMs"] = finish_ms
                         op["result"] = copy.deepcopy(enriched)
+                        done_snapshot = build_operation_public_view(op, include_result=False)
                     for scope in scopes:
                         if self._held_scopes.get(scope) == op_id:
                             self._held_scopes.pop(scope, None)
                     self._persist_locked()
+                self._notify_change(done_snapshot)
             except BaseException as exc:
                 finish_ms = int(self._wall_clock() * 1000)
                 exc_box.append(exc)
@@ -702,6 +721,7 @@ class HubOperationCoordinator:
                     err_status = int(raw_status) if raw_status is not None else None
                     err_code = str(getattr(exc, "code", None) or "PLUGIN_OPERATION_FAILED")
                     err_msg = str(exc) or "插件操作未完成"
+                fail_snapshot: dict[str, Any] | None = None
                 with self._lock:
                     op = self._operations.get(op_id)
                     if op is not None:
@@ -714,10 +734,12 @@ class HubOperationCoordinator:
                         op["errorStatus"] = int(err_status) if err_status is not None else None
                         op["errorCode"] = err_code
                         op["errorMessage"] = err_msg
+                        fail_snapshot = build_operation_public_view(op, include_result=False)
                     for scope in scopes:
                         if self._held_scopes.get(scope) == op_id:
                             self._held_scopes.pop(scope, None)
                     self._persist_locked()
+                self._notify_change(fail_snapshot)
             finally:
                 done_ev.set()
 
@@ -731,6 +753,7 @@ class HubOperationCoordinator:
         try:
             worker.start()
         except Exception as exc:
+            spawn_fail_snapshot: dict[str, Any] | None = None
             with self._lock:
                 for scope in scopes:
                     if self._held_scopes.get(scope) == op_id:
@@ -744,7 +767,9 @@ class HubOperationCoordinator:
                     op["finishedAtMs"] = finish_ms
                     op["errorCode"] = "THREAD_SPAWN_FAILED"
                     op["errorMessage"] = "无法启动后台操作线程"
+                    spawn_fail_snapshot = build_operation_public_view(op, include_result=False)
                 self._persist_locked()
+            self._notify_change(spawn_fail_snapshot)
             done_ev.set()
             raise exc
         if done_ev.wait(timeout=max(0.0, float(wait_timeout_sec))):

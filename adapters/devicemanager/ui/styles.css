@@ -1898,30 +1898,116 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--text-secondary);
 }
 
+.hg-toast-host {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 260;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.hg-toast-host[hidden] {
+  display: none;
+}
+
 .hg-toast-banner,
 .toast-banner {
   position: fixed;
-  bottom: 24px;
-  right: 24px;
+  left: 50%;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
   z-index: 260;
-  max-width: calc(100vw - 32px);
+  max-width: min(520px, calc(100vw - 32px));
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 18px;
-  border-radius: 14px;
+  padding: 11px 18px;
+  border-radius: 18px;
   background: var(--surface-glass-3-fallback);
   color: var(--text-primary);
   border: 1px solid var(--border-hairline);
-  box-shadow: var(--shadow-modal);
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
   font-size: 13.5px;
   font-weight: 500;
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.hg-toast-host > .hg-toast-banner,
+.hg-toast-host > .toast-banner {
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  transform: none;
+  max-width: min(520px, 100%);
+}
+
+.hg-toast-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+@supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
+  .hg-toast-banner,
+  .toast-banner {
+    background: var(--surface-glass-3);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+  }
+}
+
+@keyframes hg-toast-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 22px, 0) scale(0.9);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -3px, 0) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hg-toast-out {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.92);
+  }
+}
+
+.hg-toast-banner.is-entering {
+  animation: hg-toast-in 280ms cubic-bezier(0.22, 1.28, 0.36, 1) forwards;
+}
+
+.hg-toast-banner.is-exiting {
+  pointer-events: none;
+  animation: hg-toast-out 200ms cubic-bezier(0.4, 0, 1, 1) forwards;
 }
 
 .hg-app-shell[data-host-channel="desktop_micro_app"] .hg-toast-banner,
 .hg-app-shell[data-host-channel="desktop_micro_app"] .toast-banner {
-  max-width: calc(100% - 32px);
+  max-width: min(520px, calc(100% - 32px));
+}
+
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-toast-host > .hg-toast-banner,
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-toast-host > .toast-banner {
+  max-width: min(520px, 100%);
 }
 
 .toast-banner {
@@ -1930,6 +2016,10 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .toast-banner.visible {
   display: inline-flex;
+}
+
+.toast-banner[hidden] {
+  display: none;
 }
 
 .hg-lan-auth-card {
@@ -3300,12 +3390,19 @@ input[type="number"]::-webkit-outer-spin-button {
     max-width: 100%;
   }
 
+  .hg-toast-host {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
   .hg-toast-banner,
   .toast-banner {
-    left: 16px;
-    right: 16px;
-    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - 32px);
     justify-content: center;
+  }
+
+  .hg-toast-host > .hg-toast-banner,
+  .hg-toast-host > .toast-banner {
+    max-width: min(520px, 100%);
   }
 
   .hg-docker-container-row {
@@ -3734,7 +3831,11 @@ input[type="number"]::-webkit-outer-spin-button {
 :root.no-backdrop-blur .toast-banner,
 :root[data-glass-capability="fallback"] .toast-banner,
 :host-context(.no-backdrop-blur) .toast-banner,
-:host-context([data-glass-capability="fallback"]) .toast-banner {
+:host-context([data-glass-capability="fallback"]) .toast-banner,
+:root.no-backdrop-blur .hg-notif-popover,
+:root[data-glass-capability="fallback"] .hg-notif-popover,
+:host-context(.no-backdrop-blur) .hg-notif-popover,
+:host-context([data-glass-capability="fallback"]) .hg-notif-popover {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   background: var(--surface-glass-3-fallback);
@@ -3770,7 +3871,8 @@ input[type="number"]::-webkit-outer-spin-button {
   .hg-picker-popover,
   .hg-picker-sheet,
   .hg-toast-banner,
-  .toast-banner {
+  .toast-banner,
+  .hg-notif-popover {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--surface-glass-3-fallback);
@@ -3781,7 +3883,10 @@ input[type="number"]::-webkit-outer-spin-button {
   .hg-picker-sheet-backdrop,
   .hg-picker-sheet-backdrop.is-closing,
   .hg-picker-sheet,
-  .hg-picker-sheet.is-closing {
+  .hg-picker-sheet.is-closing,
+  .hg-toast-banner.is-entering,
+  .hg-toast-banner.is-exiting,
+  .hg-notif-active-ring {
     animation: none !important;
   }
 }
@@ -5829,6 +5934,223 @@ html {
 
   .hg-nvr-timeline-track {
     height: 44px;
+  }
+}
+
+/* ============================================================================
+ * Global Shared Notification Bell & Panel
+ * ============================================================================ */
+
+.hg-notif-bell-btn {
+  position: relative;
+  overflow: visible;
+}
+
+.hg-notif-active-ring {
+  position: absolute;
+  inset: -2px;
+  border-radius: 12px;
+  border: 2px solid transparent;
+  border-top-color: var(--accent-primary);
+  border-right-color: var(--accent-telemetry);
+  pointer-events: none;
+  animation: hg-spin-anim 1.15s linear infinite;
+}
+
+.hg-notif-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  z-index: 2;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  color: #FFFFFF;
+  border: 1.5px solid var(--bg-canvas);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.24);
+  pointer-events: none;
+}
+
+.hg-notif-badge.is-primary {
+  background: var(--btn-primary-bg-color, #1664FF);
+}
+
+.hg-notif-badge.is-danger {
+  background: var(--btn-danger-bg-color, #DC2626);
+}
+
+.hg-notif-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(392px, calc(100vw - 96px));
+  max-height: min(460px, calc(100vh - 88px));
+  max-height: min(460px, calc(100dvh - 88px));
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--surface-glass-3-fallback);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 82;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+@supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
+  .hg-notif-popover {
+    background: var(--surface-glass-3);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+  }
+}
+
+.hg-app-shell[data-host-channel="desktop_micro_app"] .hg-notif-popover {
+  max-height: min(460px, calc(var(--hg-desktop-viewport-height, 100vh) - 88px));
+}
+
+.hg-notif-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.hg-notif-popover-title-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hg-notif-popover-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hg-notif-popover-count {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.hg-notif-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  padding-right: 2px;
+}
+
+.hg-notif-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.hg-notif-item {
+  padding: 10px 12px;
+  gap: 7px;
+}
+
+.hg-notif-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hg-notif-owner-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-glass-1);
+  border: 1px solid var(--border-hairline);
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-notif-item-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hg-notif-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hg-notif-cancel-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--status-danger-bg);
+  color: var(--status-danger-text);
+  font-size: 12px;
+}
+
+.hg-notif-cancel-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.hg-notif-link-row {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+@media (max-width: 640px) {
+  .hg-notif-popover {
+    position: fixed;
+    top: 58px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-height: min(440px, calc(100vh - 76px));
+    max-height: min(440px, calc(100dvh - 76px));
+  }
+
+  .hg-app-shell[data-host-channel="desktop_micro_app"] .hg-notif-popover {
+    max-height: min(440px, calc(var(--hg-desktop-viewport-height, 100vh) - 76px));
+  }
+
+  .hg-notif-popover .hg-btn-sm {
+    min-height: 32px;
+    padding: 0 10px;
   }
 }
 

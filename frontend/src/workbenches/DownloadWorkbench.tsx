@@ -6,8 +6,9 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
-import { OperationProgressCard } from '../components/OperationProgressCard';
+import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { operationToNotificationInput } from '../lib/notificationCenter';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -107,7 +108,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
   const [savePath, setSavePath] = useState<string>('');
-  const [notice, setNotice] = useState<string | null>(null);
+  const { publish, toast } = useNotificationCenter();
+  const setNotice = useCallback(
+    (msg: string | null) => {
+      if (msg) {
+        toast(msg);
+      }
+    },
+    [toast],
+  );
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
   const [poolReady, setPoolReady] = useState<boolean>(false);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
@@ -148,7 +157,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
   const [natModalError, setNatModalError] = useState<string | null>(null);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
-  const [dismissedOpIds, setDismissedOpIds] = useState<string[]>([]);
+  const publishedOpSigRef = useRef<Map<string, string>>(new Map());
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
   const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
@@ -231,7 +240,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setLoadingStatus(false);
       }
     }
-  }, [isQb, providerId]);
+  }, [isQb, providerId, setNotice]);
 
   useEffect(() => {
     setFilter('all');
@@ -264,7 +273,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNatAckChecked(false);
     setNatModalError(null);
     setOperations([]);
-    setDismissedOpIds([]);
+    publishedOpSigRef.current.clear();
     sessionOpIdsRef.current.clear();
     prevActiveOpsRef.current.clear();
     void fetchLiveStatus();
@@ -303,13 +312,32 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     sessionOpIdsRef.current.add(op.operationId);
-    setDismissedOpIds((prev) => prev.filter((id) => id !== op.operationId));
     setOperations((prev) => mergeOperationSnapshot(prev, op));
   }, []);
 
-  const handleDismissOperation = useCallback((operationId: string) => {
-    setDismissedOpIds((prev) => (prev.includes(operationId) ? prev : [...prev, operationId]));
-  }, []);
+  useEffect(() => {
+    const visibleOps = selectVisibleOperations(operations, {
+      sessionOpIds: sessionOpIdsRef.current,
+    });
+    for (const op of visibleOps) {
+      const payload = operationToNotificationInput(op, {
+        idPrefix: `${providerId}:op`,
+        ownerPluginId: providerId,
+        ownerLabel: isQb ? 'qBittorrent' : 'Motrix',
+        testId: 'download-engine-operation-card',
+      });
+      const sig = JSON.stringify(payload);
+      if (publishedOpSigRef.current.get(payload.id) === sig) {
+        continue;
+      }
+      publishedOpSigRef.current.set(payload.id, sig);
+      void publish(payload).then((result) => {
+        if (result === 'failed' && publishedOpSigRef.current.get(payload.id) === sig) {
+          publishedOpSigRef.current.delete(payload.id);
+        }
+      });
+    }
+  }, [isQb, operations, providerId, publish]);
 
   useEffect(() => {
     const nextMap = new Map<string, OperationSnapshot>();
@@ -524,15 +552,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const activeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
     [operations],
-  );
-  const visibleEngineOps = useMemo(
-    () =>
-      selectVisibleOperations(operations, {
-        dismissedIds: dismissedOpIds,
-        sessionOpIds: sessionOpIdsRef.current,
-        kinds: ['engine_deploy'],
-      }),
-    [dismissedOpIds, operations],
   );
 
   const handleDeployManagedEngine = async () => {
@@ -1007,12 +1026,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   return (
     <div className="hg-workbench-stack" data-testid={`download-workbench-${providerId}`}>
-      {notice ? (
-        <div className="hg-modal-info-box" role="status" data-testid="download-workbench-notice">
-          {notice}
-        </div>
-      ) : null}
-
       {/* Top Overview & Global Speed Stepper Controls */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
@@ -1207,18 +1220,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             >
               {engineSnapshot.managedEngine.idleIoHardening.summary}
             </p>
-          ) : null}
-          {visibleEngineOps.length > 0 ? (
-            <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
-              {visibleEngineOps.map((op) => (
-                <OperationProgressCard
-                  key={op.operationId}
-                  operation={op}
-                  onDismiss={handleDismissOperation}
-                  testId="download-engine-operation-card"
-                />
-              ))}
-            </div>
           ) : null}
           {engineConfigExpanded ? (
             <div className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
