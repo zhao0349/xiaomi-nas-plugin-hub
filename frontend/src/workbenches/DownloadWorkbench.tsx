@@ -16,6 +16,7 @@ import {
   isOperationActive,
   mergeOperationSnapshot,
   normalizeOperationList,
+  selectVisibleOperations,
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
@@ -315,7 +316,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   }, []);
 
   useEffect(() => {
-    for (const op of operations) {
+    const visibleOps = selectVisibleOperations(operations, {
+      sessionOpIds: sessionOpIdsRef.current,
+    });
+    for (const op of visibleOps) {
       const payload = operationToNotificationInput(op, {
         idPrefix: `${providerId}:op`,
         ownerPluginId: providerId,

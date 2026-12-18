@@ -16,6 +16,7 @@ import {
   mergeOperationSnapshot,
   normalizeOperationList,
   normalizeOperationSnapshot,
+  selectVisibleOperations,
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
@@ -515,7 +516,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   }, [trackActiveOperation]);
 
   useEffect(() => {
-    for (const op of operations) {
+    const visibleOps = selectVisibleOperations(operations, {
+      sessionOpIds: sessionOpIdsRef.current,
+    });
+    for (const op of visibleOps) {
       const payload = operationToNotificationInput(op, {
         idPrefix: 'dockerctl:op',
         ownerPluginId: 'dockerctl',
