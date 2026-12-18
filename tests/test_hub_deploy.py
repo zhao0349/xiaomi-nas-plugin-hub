@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import shutil
@@ -758,6 +759,94 @@ class HubDeployTest(unittest.TestCase):
             (logs_dir / "hub.log").write_text("hub\n", encoding="utf-8")
             native_entry.withdraw(root)
             self.assertFalse(logs_dir.exists())
+
+    def test_read_install_password_retries_weak_and_mismatched_inputs(self) -> None:
+        prompts = iter([
+            "short",
+            "valid-pass-1234",
+            "mismatch-pass-12",
+            "final-valid-pass-123",
+            "final-valid-pass-123",
+        ])
+        stderr_buf = io.StringIO()
+        with patch("hub.deploy.getpass.getpass", side_effect=lambda _p="": next(prompts)), \
+                contextlib.redirect_stderr(stderr_buf):
+            pw = deploy_mod._read_install_password(from_stdin=False, max_attempts=5)
+        self.assertEqual(pw, "final-valid-pass-123")
+        self.assertIn("密码长度不足 12 个字符", stderr_buf.getvalue())
+        self.assertIn("两次输入的管理密码不一致", stderr_buf.getvalue())
+
+        with patch("hub.deploy.getpass.getpass", side_effect=lambda _p="": "short"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(deploy_mod.DeployError) as exc:
+                deploy_mod._read_install_password(from_stdin=False, max_attempts=2)
+            self.assertEqual(exc.exception.code, "WEAK_PASSWORD")
+
+    def test_cli_auto_detects_user_id_default_catalog_and_cert_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "nas"
+            (root / "data/plugin").mkdir(parents=True)
+
+            # Missing u*.list in non-interactive mode fails with USER_ID_REQUIRED
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_missing = deploy_mod.main(["repair", "--root", str(root), "--json"])
+            self.assertNotEqual(rc_missing, 0)
+
+            (root / "data/plugin/u10001.list").write_text("{}", encoding="utf-8")
+            (root / "data/plugin/u10002.list").write_text("{}", encoding="utf-8")
+
+            # Multiple users in non-interactive mode fails with AMBIGUOUS_USER_ID
+            ambig_out = io.StringIO()
+            with contextlib.redirect_stdout(ambig_out):
+                rc_ambig = deploy_mod.main(["install", "--root", str(root), "--catalog", str(self._cat_v1), "--json"])
+            self.assertNotEqual(rc_ambig, 0)
+            self.assertEqual(json.loads(ambig_out.getvalue())["errorCode"], "AMBIGUOUS_USER_ID")
+
+            # Interactive selection chooses user 2 cleanly
+            fake_stdin = io.StringIO("2\n")
+            with patch.object(sys, "stdin", fake_stdin), \
+                    patch.object(fake_stdin, "isatty", return_value=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                selected = deploy_mod._resolve_cli_user_id(root, None, interactive=True, as_json=False)
+            self.assertEqual(selected, "u10002")
+
+            # Single user + omitted --catalog inside unpacked deploy dir succeeds and prints cert summary
+            (root / "data/plugin/u10002.list").unlink()
+            unpacked = work / "unpacked"
+            unpacked.mkdir()
+            shutil.copytree(self._cat_v1, unpacked / "catalog")
+            cert_path = root / "data/plugin/plugin-hub/tls/lan-cert.pem"
+            cert_path.parent.mkdir(parents=True)
+            subprocess.run(
+                [
+                    deploy_mod.find_openssl(), "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-keyout", str(work / "lan-key.pem"), "-out", str(cert_path),
+                    "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            # Missing catalog/ beside SOURCE raises CATALOG_REQUIRED
+            with self.assertRaises(deploy_mod.DeployError) as cat_exc:
+                with patch.object(deploy_mod.native_entry, "SOURCE", work / "no-catalog"):
+                    deploy_mod._resolve_cli_catalog(None)
+            self.assertEqual(cat_exc.exception.code, "CATALOG_REQUIRED")
+
+            human_out = io.StringIO()
+            with patch.object(deploy_mod.native_entry, "SOURCE", unpacked), \
+                    patch.object(deploy_mod, "EMBEDDED_OFFICIAL_PUBLIC_KEY_SHA256", self._fp_v1), \
+                    patch.object(deploy_mod.native_entry, "install", return_value=None), \
+                    patch.object(sys, "stdin", io.StringIO("auto-detected-password-123\n")), \
+                    contextlib.redirect_stdout(human_out):
+                rc_ok = deploy_mod.main(["install", "--root", str(root), "--lan-password-stdin"])
+            self.assertEqual(rc_ok, 0)
+            out_text = human_out.getvalue()
+            self.assertIn("已自动识别机主账号：u10001", out_text)
+            self.assertIn("局域网管理面板：", out_text)
+            self.assertIn("本机 HTTPS 证书 SHA-256 指纹：", out_text)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,8 @@
 | :--- | :--- |
 | `test_hub_server.py` | Hub HTTP 服务、LAN TLS 与认证限流、CSRF、数据池沙箱、所有内置插件的闭环及 Unix Socket 代理 |
 | `test_hub_installer.py` | `.mihub` 解包与 ZIP-Slip 防护、Ed25519 验签、注册表冲突回退、全插件安装/卸载与 `--clean-*` 分级清理 |
-| `test_hub_deploy.py` | `hub.deploy` 只读预检、首次部署公钥钉扎、带锁安装与升级回退、修复与卸载边界 |
+| `test_hub_deploy.py` | `hub.deploy` 只读预检、首次部署公钥钉扎、带锁安装与升级回退、账号自动识别、密码重试与卸载边界 |
+| `test_install_script.py` | 根目录 `install.sh` 一键引导脚本的官方公钥绑定、多源回退、验签解包、账号探测、升降级/修复分流与安全防线 |
 | `test_hub_update.py` | 稳定版指针校验与一键签名升级（含镜像清单核验） |
 | `test_hub_diagnostics.py` | 诊断导出 Schema v2 白名单、`systemctl show`/Socket/`/healthz` 探活、日志脱敏与体积预算、CLI 与 HTTP 契约一致性 |
 | `test_native_entry.py` | 小米原生入口投影、`hub_bridge` / CGI 路由隔离、每插件网关令牌、`systemd` 开机恢复与 bridge NAT 边界 |

@@ -1,7 +1,14 @@
 name: Mirror releases to CNB
-run-name: CNB release mirror ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.display_title }}
+run-name: CNB release mirror ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.display_title || github.ref_name }}
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'install.sh'
+      - 'README.md'
+      - 'scripts/cnb_mirror_sync.py'
+      - '.cnb.yml'
   workflow_run:
     workflows: [Release, Publish signed release, Seed Hub stable manifest, Update catalog mirrors]
     branches: [main]
@@ -46,7 +53,8 @@ jobs:
   trigger:
     if: >-
       github.repository == 'zhao0349/xiaomi-nas-plugin-hub' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'workflow_dispatch' &&
         github.event.workflow_run.head_repository.full_name == github.repository &&
