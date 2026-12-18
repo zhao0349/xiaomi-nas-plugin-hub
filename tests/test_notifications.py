@@ -238,6 +238,14 @@ class NotificationCenterTests(unittest.TestCase):
                     "status": "interrupted",
                 }
             )
+            center.upsert(
+                {
+                    "id": "hub:op:orphan-active",
+                    "ownerPluginId": "hub",
+                    "title": "残留孤立 Hub 任务",
+                    "status": "running",
+                }
+            )
 
             # Dismiss done-ok and confirm persistence & anti-resurrection on reload
             self.assertEqual(center.dismiss(notification_id="nvr:done-ok"), 1)
@@ -246,8 +254,9 @@ class NotificationCenterTests(unittest.TestCase):
             self.assertNotIn("nvr:done-ok", visible_ids)
             self.assertIn("nvr:done-err", visible_ids)
             self.assertIn("hub:op:interrupted-1", visible_ids)
-            # Active non-Hub record on disk was dropped on Hub restart recovery
+            # Active records (both plugin and orphan Hub) on disk are dropped on Hub restart recovery
             self.assertNotIn("nvr:active", visible_ids)
+            self.assertNotIn("hub:op:orphan-active", visible_ids)
 
             # Stale terminal upsert keeps dismissed=True (no resurrection)
             reloaded.upsert(

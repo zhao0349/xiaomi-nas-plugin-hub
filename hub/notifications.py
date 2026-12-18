@@ -226,8 +226,9 @@ class NotificationCenter:
             except NotificationValidationError:
                 dirty = True
                 continue
-            # Non-Hub active notifications have no in-process owner across Hub restarts; treat as orphaned.
-            if rec["ownerPluginId"] != "hub" and rec["status"] in ACTIVE_NOTIFICATION_STATUSES:
+            # Active notifications have no surviving in-process owner across Hub restarts; drop stale active records
+            # (Hub operations are rebuilt from operation_coordinator immediately on startup).
+            if rec["status"] in ACTIVE_NOTIFICATION_STATUSES:
                 dirty = True
                 continue
             # Drop expired non-interrupted terminal items on load.
