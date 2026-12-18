@@ -15,6 +15,11 @@ import {
 import { resolveWorkbenchRuntimeContext } from '../../frontend/src/lib/workbenchClient.ts';
 import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/pluginWorkbenches.ts';
 import { summarizeDiagnosticsReport, type DiagnosticsReport } from '../../frontend/src/lib/diagnosticsClient.ts';
+import {
+  derivePluginCardModel,
+  type CatalogPackage,
+  type PluginInfoDetail,
+} from '../../frontend/src/lib/pluginCardState.ts';
 
 const DEMO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -27,13 +32,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
     ok: boolean;
     catalog: {
       categories: Array<{ id: string; label: string }>;
-      packages: Array<{
-        id: string;
-        status: string;
-        icon: string;
-        nativeProjectionKey?: string | null;
-        residualData?: { present: boolean } | null;
-      }>;
+      packages: CatalogPackage[];
       officialApps: Array<{ id: string; status: string; healthy?: boolean; system?: boolean }>;
     };
   };
@@ -51,7 +50,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.ok(catData.catalog.officialApps.some((a) => a.healthy === true && a.system === true));
   assert.ok(catData.catalog.officialApps.some((a) => a.healthy === true && a.system === false));
 
-  // Install, uninstall preserving residualData, and clean-data
+  // Install, uninstall preserving residualData (must still allow direct reinstall), and clean-data
   const installRes = await router.handleFetch('./api/install', {
     method: 'POST',
     bodyText: JSON.stringify({ id: 'aliyundrivesync' }),
@@ -67,8 +66,54 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(uninstKeep.status, 200);
   const afterUninst = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
   const aliyunRetained = afterUninst.catalog.packages.find((p) => p.id === 'aliyundrivesync');
-  assert.equal(aliyunRetained?.status, 'not_installed');
-  assert.equal(aliyunRetained?.residualData?.present, true);
+  assert.ok(aliyunRetained);
+  assert.equal(aliyunRetained.status, 'not_installed');
+  assert.equal(aliyunRetained.marketPackageAvailable, true);
+  assert.equal(aliyunRetained.retainedOnly, false);
+  assert.equal(aliyunRetained.residualData?.present, true);
+  assert.equal(aliyunRetained.residualData?.hasAllOnly, false);
+
+  const aliyunCardVm = derivePluginCardModel(aliyunRetained);
+  assert.equal(aliyunCardVm.footer.layout, 'not-installed');
+  if (aliyunCardVm.footer.layout === 'not-installed') {
+    assert.equal(aliyunCardVm.footer.canInstall, true);
+    assert.equal(aliyunCardVm.footer.canCleanData, true);
+  }
+
+  const aliyunInfoKeep = (await (await router.handleFetch('./api/plugin/info?id=aliyundrivesync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(aliyunInfoKeep.ok, true);
+  assert.equal(aliyunInfoKeep.plugin.retainedOnly, false);
+  assert.equal(aliyunInfoKeep.plugin.managed, false);
+  assert.equal(aliyunInfoKeep.plugin.residualData?.present, true);
+  assert.equal(aliyunInfoKeep.plugin.storage?.appBytes, 0);
+  assert.ok((aliyunInfoKeep.plugin.storage?.dataBytes ?? 0) > 0);
+
+  // Direct reinstall without cleaning data must succeed
+  const directReinstallRes = await router.handleFetch('./api/install', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'aliyundrivesync' }),
+  });
+  assert.equal(directReinstallRes.status, 200);
+  const afterDirectReinstall = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  const aliyunReinstalled = afterDirectReinstall.catalog.packages.find((p) => p.id === 'aliyundrivesync');
+  assert.equal(aliyunReinstalled?.status, 'installed');
+  assert.equal(aliyunReinstalled?.residualData, null);
+
+  // Clean-data rejects installed plugins (409), and works after keep-data uninstall
+  const cleanInstalledRes = await router.handleFetch('./api/plugin/clean-data', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'devicemanager', cleanMode: 'config', confirmClean: true }),
+  });
+  assert.equal(cleanInstalledRes.status, 409);
+
+  const uninstKeepAgain = await router.handleFetch('./api/uninstall', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'aliyundrivesync', cleanMode: 'none' }),
+  });
+  assert.equal(uninstKeepAgain.status, 200);
 
   const cleanRes = await router.handleFetch('./api/plugin/clean-data', {
     method: 'POST',
@@ -76,7 +121,21 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   });
   assert.equal(cleanRes.status, 200);
   const afterClean = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
-  assert.equal(afterClean.catalog.packages.find((p) => p.id === 'aliyundrivesync')?.residualData, null);
+  const aliyunAfterClean = afterClean.catalog.packages.find((p) => p.id === 'aliyundrivesync');
+  assert.ok(aliyunAfterClean);
+  assert.equal(aliyunAfterClean.residualData, null);
+  assert.equal(aliyunAfterClean.retainedOnly, false);
+  const aliyunAfterCleanVm = derivePluginCardModel(aliyunAfterClean);
+  assert.equal(aliyunAfterCleanVm.footer.layout, 'not-installed');
+  if (aliyunAfterCleanVm.footer.layout === 'not-installed') {
+    assert.equal(aliyunAfterCleanVm.footer.canInstall, true);
+    assert.equal(aliyunAfterCleanVm.footer.canCleanData, false);
+  }
+  const aliyunInfoCleaned = (await (await router.handleFetch('./api/plugin/info?id=aliyundrivesync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(aliyunInfoCleaned.plugin.storage, null);
 
   // Plugin info & clear cache
   const infoRes = await router.handleFetch('./api/plugin/info?id=dockerctl');
@@ -89,6 +148,66 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   });
   const infoCleared = (await (await router.handleFetch('./api/plugin/info?id=dockerctl')).json()) as typeof infoBody;
   assert.equal(infoCleared.plugin.canClearCache, false);
+
+  // dockerctl two-tier cleanup: keep-data uninstall -> config clean leaves tier-2 -> all clean -> direct reinstall
+  const dkUninstKeep = await router.handleFetch('./api/uninstall', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl', cleanMode: 'none' }),
+  });
+  assert.equal(dkUninstKeep.status, 200);
+  const dkAfterKeep = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  const dkKeepPkg = dkAfterKeep.catalog.packages.find((p) => p.id === 'dockerctl');
+  assert.ok(dkKeepPkg);
+  assert.equal(dkKeepPkg.retainedOnly, false);
+  assert.equal(dkKeepPkg.residualData?.hasConfig, true);
+  assert.equal(dkKeepPkg.residualData?.hasAllOnly, true);
+  const dkKeepVm = derivePluginCardModel(dkKeepPkg);
+  assert.equal(dkKeepVm.footer.layout, 'not-installed');
+  if (dkKeepVm.footer.layout === 'not-installed') {
+    assert.equal(dkKeepVm.footer.canInstall, true);
+    assert.equal(dkKeepVm.footer.canCleanData, true);
+  }
+
+  const dkCleanTier1 = await router.handleFetch('./api/plugin/clean-data', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl', cleanMode: 'config', confirmClean: true }),
+  });
+  assert.equal(dkCleanTier1.status, 200);
+  const dkAfterTier1 = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  const dkTier1Pkg = dkAfterTier1.catalog.packages.find((p) => p.id === 'dockerctl');
+  assert.ok(dkTier1Pkg);
+  assert.equal(dkTier1Pkg.retainedOnly, false);
+  assert.equal(dkTier1Pkg.storedDataVersion, null);
+  assert.equal(dkTier1Pkg.residualData?.present, true);
+  assert.equal(dkTier1Pkg.residualData?.hasConfig, false);
+  assert.equal(dkTier1Pkg.residualData?.hasAllOnly, true);
+  const dkTier1Vm = derivePluginCardModel(dkTier1Pkg);
+  assert.equal(dkTier1Vm.footer.layout, 'not-installed');
+  if (dkTier1Vm.footer.layout === 'not-installed') {
+    assert.equal(dkTier1Vm.footer.canInstall, true);
+    assert.equal(dkTier1Vm.footer.canCleanData, true);
+  }
+
+  const dkCleanTier2 = await router.handleFetch('./api/plugin/clean-data', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl', cleanMode: 'all', confirmClean: true }),
+  });
+  assert.equal(dkCleanTier2.status, 200);
+  const dkAfterTier2 = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(dkAfterTier2.catalog.packages.find((p) => p.id === 'dockerctl')?.residualData, null);
+  const dkInfoAfterTier2 = (await (await router.handleFetch('./api/plugin/info?id=dockerctl')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(dkInfoAfterTier2.plugin.storage, null);
+
+  const dkReinstall = await router.handleFetch('./api/install', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(dkReinstall.status, 200);
+  const dkAfterReinstall = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(dkAfterReinstall.catalog.packages.find((p) => p.id === 'dockerctl')?.status, 'installed');
 
   // Diagnostics & Hub Update
   const diagRes = await router.handleFetch('./api/diagnostics?includeLogs=0');
