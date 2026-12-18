@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { useNotificationCenter } from '../../components/NotificationCenterProvider';
-import type { NotificationPublishInput } from '../../lib/notificationCenter';
+import {
+  createSerialDismissQueue,
+  type NotificationPublishInput,
+  type SerialDismissQueue,
+} from '../../lib/notificationCenter';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 
 interface CleanupJob {
@@ -33,8 +37,20 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
   const notifIdToRawIdRef = useRef<Map<string, string>>(new Map());
   const readyRef = useRef(ready);
   readyRef.current = ready;
-  const dismissQueueRef = useRef<string[]>([]);
-  const drainingDismissRef = useRef(false);
+  const changeRef = useRef<(action: 'start' | 'dismiss', jobId?: string) => Promise<boolean>>(
+    async () => false,
+  );
+  const dismissQueueRef = useRef<SerialDismissQueue | null>(null);
+  if (dismissQueueRef.current === null) {
+    dismissQueueRef.current = createSerialDismissQueue({
+      canRun: () => readyRef.current && !pending.current,
+      runItem: (id) => changeRef.current('dismiss', id),
+      onItemFailed: (id) => {
+        dismissedIdsRef.current.delete(id);
+      },
+    });
+  }
+  const dismissQueue = dismissQueueRef.current;
   const refresh = useCallback(async () => {
     if (pending.current) return;
     const request = ++version.current;
@@ -79,38 +95,12 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
     } finally {
       pending.current = false;
       setBusy(false);
-      if (dismissQueueRef.current.length > 0 && readyRef.current) {
-        void drainDismissQueue();
+      if (action === 'start' && dismissQueue.size() > 0 && readyRef.current) {
+        void dismissQueue.drain();
       }
     }
   }
-  const changeRef = useRef(change);
   changeRef.current = change;
-
-  const drainDismissQueue = useCallback(async () => {
-    if (drainingDismissRef.current) return;
-    drainingDismissRef.current = true;
-    try {
-      while (dismissQueueRef.current.length > 0) {
-        if (!readyRef.current || pending.current) {
-          break;
-        }
-        const nextId = dismissQueueRef.current[0];
-        const ok = await changeRef.current('dismiss', nextId);
-        if (dismissQueueRef.current[0] === nextId) {
-          dismissQueueRef.current.shift();
-        }
-        if (!ok) {
-          break;
-        }
-      }
-    } finally {
-      drainingDismissRef.current = false;
-      if (dismissQueueRef.current.length > 0 && readyRef.current && !pending.current) {
-        void drainDismissQueue();
-      }
-    }
-  }, []);
 
   const enqueueBackendDismiss = useCallback(
     (targetId: string) => {
@@ -118,19 +108,16 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
       dismissedIdsRef.current.add(targetId);
       const nid = toCleanupNotifId(targetId);
       publishedSigRef.current.delete(nid);
-      if (!dismissQueueRef.current.includes(targetId)) {
-        dismissQueueRef.current.push(targetId);
-      }
-      void drainDismissQueue();
+      dismissQueue.enqueue(targetId);
     },
-    [drainDismissQueue],
+    [dismissQueue],
   );
 
   useEffect(() => {
-    if (ready && dismissQueueRef.current.length > 0 && !pending.current) {
-      void drainDismissQueue();
+    if (ready && dismissQueue.size() > 0 && !pending.current) {
+      void dismissQueue.drain();
     }
-  }, [ready, drainDismissQueue]);
+  }, [ready, dismissQueue]);
 
   useEffect(() => {
     return registerDismissListener((dismissedIds) => {

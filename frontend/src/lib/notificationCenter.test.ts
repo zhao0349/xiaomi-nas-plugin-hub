@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  createSerialDismissQueue,
   mergeNotificationItem,
   normalizeNotificationItem,
   operationToNotificationInput,
@@ -201,4 +202,40 @@ test('operationToNotificationInput sanitizes ID and clamps total ID length to 96
   assert.match(payload.id, /^[A-Za-z0-9:._-]+$/);
   assert.equal(payload.testId, 'docker-pull-operation-card');
   assert.equal(payload.leaseMs, 180_000);
+});
+
+test('createSerialDismissQueue drains sequentially and halts cleanly without tight retry on first-item failure', async () => {
+  const executed: string[] = [];
+  const failed: string[] = [];
+  let failFirst = true;
+
+  const queue = createSerialDismissQueue({
+    canRun: () => true,
+    runItem: async (id) => {
+      executed.push(id);
+      if (id === 'job-a' && failFirst) {
+        failFirst = false;
+        return false;
+      }
+      return true;
+    },
+    onItemFailed: (id) => failed.push(id),
+  });
+
+  queue.enqueue('job-a');
+  queue.enqueue('job-a'); // duplicate ignored while queued
+  queue.enqueue('job-b');
+  await queue.drain();
+  // Let any microtask in finally settle to ensure job-b did NOT run right after failure
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(executed, ['job-a']);
+  assert.deepEqual(failed, ['job-a']);
+  assert.equal(queue.size(), 1);
+  assert.equal(queue.isDraining(), false);
+
+  // Subsequent drain resumes cleanly with remaining job-b
+  await queue.drain();
+  assert.deepEqual(executed, ['job-a', 'job-b']);
+  assert.equal(queue.size(), 0);
 });

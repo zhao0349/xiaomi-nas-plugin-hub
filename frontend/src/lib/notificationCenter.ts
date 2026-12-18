@@ -441,3 +441,74 @@ export function createNotificationBroadcastChannel(
     return null;
   }
 }
+
+export interface SerialDismissQueue {
+  enqueue(id: string): void;
+  drain(): Promise<void>;
+  size(): number;
+  isDraining(): boolean;
+}
+
+export function createSerialDismissQueue(opts: {
+  canRun: () => boolean;
+  runItem: (id: string) => Promise<boolean>;
+  onItemFailed?: (id: string) => void;
+}): SerialDismissQueue {
+  const queue: string[] = [];
+  let activeDrain: Promise<void> | null = null;
+  let drainToken = 0;
+
+  const drain = (): Promise<void> => {
+    if (activeDrain) {
+      return activeDrain;
+    }
+    const myToken = ++drainToken;
+    activeDrain = (async () => {
+      let stoppedOnFailure = false;
+      try {
+        while (queue.length > 0 && opts.canRun()) {
+          const nextId = queue[0];
+          let ok = false;
+          try {
+            ok = await opts.runItem(nextId);
+          } catch {
+            ok = false;
+          }
+          if (queue[0] === nextId) {
+            queue.shift();
+          }
+          if (!ok) {
+            stoppedOnFailure = true;
+            opts.onItemFailed?.(nextId);
+            break;
+          }
+        }
+      } finally {
+        if (drainToken === myToken) {
+          activeDrain = null;
+        }
+        if (!stoppedOnFailure && queue.length > 0 && opts.canRun()) {
+          void drain();
+        }
+      }
+    })();
+    return activeDrain;
+  };
+
+  return {
+    enqueue(id: string) {
+      if (!id || queue.includes(id)) {
+        return;
+      }
+      queue.push(id);
+      void drain();
+    },
+    drain,
+    size() {
+      return queue.length;
+    },
+    isDraining() {
+      return activeDrain !== null;
+    },
+  };
+}
