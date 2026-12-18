@@ -961,7 +961,6 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--text-secondary);
   font-size: 13.5px;
   font-weight: 500;
-  border-radius: 18px;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1929,14 +1928,13 @@ input[type="number"]::-webkit-outer-spin-button {
   align-items: center;
   gap: 10px;
   padding: 11px 18px;
-  border-radius: 999px;
+  border-radius: 18px;
   background: var(--surface-glass-3-fallback);
   color: var(--text-primary);
   border: 1px solid var(--border-hairline);
   box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
   font-size: 13.5px;
   font-weight: 500;
-  border-radius: 18px;
   cursor: pointer;
   pointer-events: auto;
   user-select: none;
