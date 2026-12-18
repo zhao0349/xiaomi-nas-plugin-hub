@@ -6134,9 +6134,13 @@ html {
 }
 
 @media (max-width: 640px) {
+  .hg-notif-wrap {
+    position: static;
+  }
+
   .hg-notif-popover {
-    position: fixed;
-    top: 58px;
+    position: absolute;
+    top: calc(100% + 6px);
     left: 12px;
     right: 12px;
     width: auto;

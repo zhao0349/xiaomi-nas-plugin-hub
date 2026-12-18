@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { useToast } from '../../components/NotificationCenterProvider';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
 import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import {
@@ -47,7 +48,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
   const [bounds, setBounds] = useState<Bounds | null>(null);
   const [days, setDays] = useState<string[]>([]);
   const [metaError, setMetaError] = useState('');
-  const [snapshotNotice, setSnapshotNotice] = useState('');
+  const toast = useToast();
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const fs = useNvrFullscreen();
   const [revision, setRevision] = useState(0);
@@ -169,7 +170,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
         `nvr-vod-${selectedDate}`,
       );
       if (!result.ok || !result.blob) {
-        setSnapshotNotice(result.error || '抓拍失败');
+        toast(result.error || '抓拍失败');
         return;
       }
       const dispatched = await dispatchNvrSnapshotDownload({
@@ -178,7 +179,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
         runtimeCtx,
         downloadBridge: capabilities.downloadBridge,
       });
-      setSnapshotNotice(
+      toast(
         dispatched.ok
           ? dispatched.dispatchedVia === 'browser_blob'
             ? `已抓拍 ${result.filename}`
@@ -263,7 +264,6 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
             </button>
           </div>
         </div>
-        {snapshotNotice && <div role="status" className="hg-nvr-notice-box">{snapshotNotice}</div>}
         {metaError && <div role="alert" className="hg-nvr-banner is-error">{metaError}
           <button type="button" className="hg-btn hg-btn-sm" onClick={() => setRevision(i => i + 1)}>重新读取</button></div>}
         {queue.notice && <div role="status" className="hg-nvr-notice-box">{queue.notice}

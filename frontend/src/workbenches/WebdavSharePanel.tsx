@@ -4,6 +4,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { useToast } from '../components/NotificationCenterProvider';
 import { getParentDirectoryPath } from '../lib/folderBrowserState';
 import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
@@ -51,7 +52,8 @@ export function WebdavSharePanel() {
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [panelError, setPanelError] = useState('');
+  const toast = useToast();
   const [browse, setBrowse] = useState<string | null>(null);
   const [children, setChildren] = useState<string[]>([]);
   const [loadingDirs, setLoadingDirs] = useState(false);
@@ -88,7 +90,7 @@ export function WebdavSharePanel() {
   const refresh = useCallback(async () => {
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
-      setNotice('无法连接插件，请从 Hub 或小米智能存储中打开工作台。');
+      setPanelError('无法连接插件，请从 Hub 或小米智能存储中打开工作台。');
       return;
     }
     refreshControllerRef.current?.abort();
@@ -96,14 +98,15 @@ export function WebdavSharePanel() {
     refreshControllerRef.current = controller;
     const reqId = ++refreshRequestRef.current;
     setBusy(true);
+    setPanelError('');
     try {
       const res = await workbenchApiGet<{ share: Share }>(ctx, '/api/share', { signal: controller.signal });
       if (controller.signal.aborted || reqId !== refreshRequestRef.current || !mountedRef.current) return;
       if (res.ok && res.data?.share) {
         apply(res.data.share);
-        setNotice('');
+        setPanelError('');
       } else {
-        setNotice(res.error || '读取共享状态失败，请重试。');
+        setPanelError(res.error || '读取共享状态失败，请重试。');
       }
     } finally {
       if (refreshControllerRef.current === controller) {
@@ -177,7 +180,7 @@ export function WebdavSharePanel() {
     refreshControllerRef.current?.abort();
     const reqId = ++refreshRequestRef.current;
     setBusy(true);
-    setNotice('');
+    setPanelError('');
     try {
       const body = enabled ? {
         enabled, directory, username, password, readOnly, port: Number(port),
@@ -187,9 +190,9 @@ export function WebdavSharePanel() {
       if (!mountedRef.current || reqId !== refreshRequestRef.current) return;
       if (res.ok && res.data?.share) {
         apply(res.data.share);
-        if (!res.data.share.error) setNotice(enabled ? '共享设置已生效。' : '共享已停止。');
+        if (!res.data.share.error) toast(enabled ? '共享设置已生效。' : '共享已停止。');
       } else {
-        setNotice(res.error || '保存共享设置失败。');
+        setPanelError(res.error || '保存共享设置失败。');
       }
     } finally {
       if (reqId === refreshRequestRef.current && mountedRef.current) {
@@ -201,11 +204,11 @@ export function WebdavSharePanel() {
   const copyAddress = async () => {
     try {
       await navigator.clipboard.writeText(share.address);
-      setNotice('已复制 HTTPS 地址。');
+      toast('已复制 HTTPS 地址。');
     } catch {
       addressInput.current?.focus();
       addressInput.current?.select();
-      setNotice('已选中地址，可以通过系统菜单复制。');
+      toast('已选中地址，可以通过系统菜单复制。');
     }
   };
 
@@ -229,6 +232,7 @@ export function WebdavSharePanel() {
         </span>
       </div>
       <div className="hg-workbench-stack" style={{ gap: 14 }}>
+        {panelError && <div className="hg-modal-danger-box" role="alert">{panelError}</div>}
         {share.error && <div className="hg-modal-danger-box" role="alert">{share.error}</div>}
         {share.running && <div className="hg-modal-info-box">
           <label className="hg-field-label" htmlFor="dav-share-address">客户端连接地址 · {share.username} · {share.readOnly ? '只读' : '读写'}</label>
@@ -301,7 +305,6 @@ export function WebdavSharePanel() {
               onFocus={e => e.target.select()} />
           </details>
         </details>}
-        {notice && <div className="hg-modal-info-box" role="status">{notice}</div>}
       </div>
       {browse !== null && <HyperGlassModal isOpen modalId="dav-share-dir-browser" title="选择共享目录"
         onClose={() => { cancelBrowse(); setBrowse(null); }} footer={<>

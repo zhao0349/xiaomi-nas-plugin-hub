@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { useNotificationCenter } from '../../components/NotificationCenterProvider';
+import { NVR_NOTIFICATION_STAGES } from '../../lib/nvrState';
 import {
   createSerialDismissQueue,
   type NotificationPublishInput,
@@ -84,6 +85,8 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
           toast(`${runs > 1 ? '累计' : ''}已清除 ${removed} 条失效录像记录`);
         } else if (next.job?.status === 'failed') {
           toast(`失效录像记录清理失败：${next.job.error || '请重新检查录像库。'}`);
+        } else if (!next.job && next.notice) {
+          toast(`${next.notice.runs > 1 ? '累计' : ''}已清除 ${next.notice.removed} 条失效录像记录`);
         } else {
           toast('开始清理失效录像记录');
         }
@@ -166,7 +169,7 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
           ownerLabel: '摄像头录像',
           title: '清理失效录像记录',
           status: 'running',
-          stage: 'scanning',
+          stage: NVR_NOTIFICATION_STAGES.scanningCleanup,
           progressMode: 'indeterminate',
           detail: `正在清理失效录像记录，已检查 ${job.scanned} 条。`,
           leaseMs: 180_000,
@@ -182,7 +185,7 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
             ownerLabel: '摄像头录像',
             title: '清理失效录像记录',
             status: 'failed',
-            stage: 'failed',
+            stage: NVR_NOTIFICATION_STAGES.cleanupFailed,
             progressMode: 'indeterminate',
             detail: '失效录像记录清理失败，请重新检查录像库。',
             error: job.error || '请重新检查录像库。',
@@ -220,7 +223,7 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
           ownerLabel: '摄像头录像',
           title: '清理失效录像记录',
           status: 'succeeded',
-          stage: 'completed',
+          stage: NVR_NOTIFICATION_STAGES.completed,
           progressMode: 'determinate',
           percent: 100,
           detail: `${notice.runs > 1 ? '累计' : ''}已清除 ${notice.removed} 条失效录像记录`,

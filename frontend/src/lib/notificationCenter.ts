@@ -811,3 +811,52 @@ export class NotificationSyncController {
     );
   }
 }
+
+export interface GlobalToastHost {
+  __hgShowToast?: (message: string) => void;
+}
+
+const globalToastStacks = new WeakMap<GlobalToastHost, Array<(message: string) => void>>();
+
+/** Bind a global Toast callback onto `target`, restoring the previous live callback on unbind. */
+export function bindGlobalToastHandler(
+  target: GlobalToastHost | null | undefined,
+  handler: (message: string) => void,
+): () => void {
+  if (!target) {
+    return () => {};
+  }
+  let stack = globalToastStacks.get(target);
+  if (!stack) {
+    stack = [];
+    globalToastStacks.set(target, stack);
+  }
+  stack.push(handler);
+  target.__hgShowToast = handler;
+  let active = true;
+  return () => {
+    if (!active) {
+      return;
+    }
+    active = false;
+    const currentStack = globalToastStacks.get(target);
+    if (!currentStack) {
+      if (target.__hgShowToast === handler) {
+        delete target.__hgShowToast;
+      }
+      return;
+    }
+    const idx = currentStack.lastIndexOf(handler);
+    if (idx !== -1) {
+      currentStack.splice(idx, 1);
+    }
+    if (currentStack.length > 0) {
+      target.__hgShowToast = currentStack[currentStack.length - 1];
+    } else {
+      globalToastStacks.delete(target);
+      if (target.__hgShowToast === handler) {
+        delete target.__hgShowToast;
+      }
+    }
+  };
+}

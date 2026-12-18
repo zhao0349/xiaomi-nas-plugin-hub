@@ -7,6 +7,7 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { useToast } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
   CLOUD_SYNC_PROVIDERS,
@@ -124,7 +125,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const toast = useToast();
   const [sessionEpoch, setSessionEpoch] = useState<number>(1);
   const [qrUrl, setQrUrl] = useState<string>('');
   const [cleanupIncomplete, setCleanupIncomplete] = useState<boolean>(false);
@@ -271,10 +273,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       }
 
       if (!statusRes.ok || !statusRes.data || statusRes.data.ok !== true) {
-        setNotice(statusRes.error ?? `读取${providerMeta.providerName}状态失败。`);
+        setActionError(statusRes.error ?? `读取${providerMeta.providerName}状态失败。`);
         return false;
       }
 
+      setActionError(null);
       applyServerStatus(statusRes.data, { preserveAppIdInput: true });
       return true;
     } finally {
@@ -300,7 +303,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     setLogoutActionError(null);
     setNewTaskModalOpen(false);
     setFolderPickerOpen(false);
-    setNotice(null);
+    setActionError(null);
     setSessionEpoch(1);
     setQrUrl('');
     setCleanupIncomplete(false);
@@ -362,9 +365,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         }
         applyServerStatus(res.data);
         if (res.data.pollStatus === 'authorized' && res.data.activeAccount) {
-          setNotice(`已完成扫码授权：${res.data.activeAccount.accountName}`);
+          toast(`已完成扫码授权：${res.data.activeAccount.accountName}`);
         } else if (res.data.pollStatus === 'expired') {
-          setNotice(`${providerMeta.providerName}授权二维码已过期，请点击重新获取。`);
+          toast(`${providerMeta.providerName}授权二维码已过期，请点击重新获取。`);
         }
       } finally {
         if (qrPollControllerRef.current === controller) {
@@ -373,7 +376,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         }
       }
     },
-    [applyServerStatus, providerId, providerMeta.providerName],
+    [applyServerStatus, providerId, providerMeta.providerName, toast],
   );
 
   useEffect(() => {
@@ -403,15 +406,16 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     invalidatePendingStatus();
     invalidatePendingQrPoll();
     setMutationBusy(true);
+    setActionError(null);
     try {
       const res = await workbenchApiPost<LiveCloudSyncStatusPayload>(ctx, '/api/auth/qr/start', {});
       if (!mountedRef.current) return;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? `刷新${providerMeta.providerName}扫码授权码失败。`);
+        setActionError(res.error ?? `刷新${providerMeta.providerName}扫码授权码失败。`);
         return;
       }
       applyServerStatus(res.data);
-      setNotice(`已刷新${providerMeta.providerName}授权二维码，请使用手机客户端扫码登录。`);
+      toast(`已刷新${providerMeta.providerName}授权二维码，请使用手机客户端扫码登录。`);
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -421,6 +425,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
 
   const handleOpenChangeAppId = () => {
     invalidatePendingQrPoll();
+    setActionError(null);
     setHadPreviousConnection(state.phase === 'connected' || Boolean(state.activeAccount));
     setState((prev) => openChangeAppIdFlow(prev));
   };
@@ -428,6 +433,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const handleVerifyAndContinue = async () => {
     invalidatePendingStatus();
     invalidatePendingQrPoll();
+    setActionError(null);
     const raw = state.appIdInput.trim();
     setState((prev) => startVerifyAppId(prev, raw));
 
@@ -438,7 +444,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       setState((prev) => resolveVerifyAppIdFailure(prev, 'network_error'));
-      setNotice(formatBackendUnavailableMessage(`${providerMeta.providerName} App ID 服务端预校验`));
+      setActionError(formatBackendUnavailableMessage(`${providerMeta.providerName} App ID 服务端预校验`));
       return;
     }
     setMutationBusy(true);
@@ -455,11 +461,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         setState((prev) =>
           resolveVerifyAppIdFailure(prev, isInvalid ? 'invalid_app_id' : 'network_error'),
         );
-        setNotice(res.error ?? `${providerMeta.providerName} App ID 校验失败。`);
+        setActionError(res.error ?? `${providerMeta.providerName} App ID 校验失败。`);
         return;
       }
       applyServerStatus(res.data);
-      setNotice(`App ID「${raw}」已通过服务端校验并保存，请扫描下方二维码登录。`);
+      toast(`App ID「${raw}」已通过服务端校验并保存，请扫描下方二维码登录。`);
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -470,6 +476,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const handleExceptionPrimaryAction = async (
     action: 'change_app_id' | 'rescan_qr' | 'retry_connect',
   ) => {
+    setActionError(null);
     if (action === 'change_app_id') {
       handleOpenChangeAppId();
       return;
@@ -477,7 +484,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     if (action === 'rescan_qr') {
       const ctx = resolveWorkbenchRuntimeContext(providerId);
       if (!ctx) {
-        setNotice(formatBackendUnavailableMessage(`重新获取${providerMeta.providerName}扫码授权码`));
+        setActionError(formatBackendUnavailableMessage(`重新获取${providerMeta.providerName}扫码授权码`));
         return;
       }
       await handleStartLiveQrSession(ctx);
@@ -486,7 +493,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     // retry_connect
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatBackendUnavailableMessage(`${providerMeta.providerName}连接重连`));
+      setActionError(formatBackendUnavailableMessage(`${providerMeta.providerName}连接重连`));
       return;
     }
     invalidatePendingStatus();
@@ -499,11 +506,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       );
       if (!mountedRef.current) return;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? `重试连接${providerMeta.providerName}失败。`);
+        setActionError(res.error ?? `重试连接${providerMeta.providerName}失败。`);
         return;
       }
       applyServerStatus(res.data);
-      setNotice(`已重新检查${providerMeta.providerName}连接状态。`);
+      toast(`已重新检查${providerMeta.providerName}连接状态。`);
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -562,7 +569,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       }
       setLogoutActionError(null);
       applyServerStatus(res.data);
-      setNotice(
+      toast(
         wipeLocalData
           ? `已清理本地同步任务、断点与缓存，并安全退出${providerMeta.providerName}账号。`
           : `已暂停同步任务并保留断点进度，已退出${providerMeta.providerName}账号。`,
@@ -608,7 +615,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           }).state;
           return next.logoutModalOpen ? { ...next, logoutBusy: true } : next;
         });
-        setNotice(previewOutcome.notice);
+        toast(previewOutcome.notice);
         await fetchLiveStatus();
       } finally {
         if (mountedRef.current) {
@@ -673,7 +680,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       setNewTaskError(null);
       setNewTaskModalOpen(false);
       await fetchLiveStatus();
-      setNotice(`已创建同步任务「${newTaskName.trim()}」`);
+      toast(`已创建同步任务「${newTaskName.trim()}」`);
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -693,6 +700,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     setMutationBusy(true);
+    setActionError(null);
     try {
       const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks/action', {
         taskId,
@@ -702,7 +710,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       });
       if (!mountedRef.current) return;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? '更新同步任务失败。');
+        setActionError(res.error ?? '更新同步任务失败。');
         return;
       }
       await fetchLiveStatus();
@@ -712,7 +720,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         run_now: '已触发立即同步',
         delete: '已删除同步任务',
       };
-      setNotice(labelMap[action]);
+      toast(labelMap[action]);
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -788,9 +796,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
 
   return (
     <div className="hg-workbench-stack" data-testid={`cloudsync-workbench-${providerId}`}>
-      {notice ? (
-        <div className="hg-modal-info-box" role="status" data-testid="cloudsync-notice">
-          {notice}
+      {actionError ? (
+        <div className="hg-modal-danger-box" role="alert" data-testid="cloudsync-action-error">
+          {actionError}
         </div>
       ) : null}
 
@@ -1011,7 +1019,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     onClick={() => {
                       const ctx = resolveWorkbenchRuntimeContext(providerId);
                       if (!ctx) {
-                        setNotice(formatBackendUnavailableMessage(`刷新${providerMeta.providerName}扫码授权码`));
+                        setActionError(formatBackendUnavailableMessage(`刷新${providerMeta.providerName}扫码授权码`));
                         return;
                       }
                       void handleStartLiveQrSession(ctx);
@@ -1068,7 +1076,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   onClick={() => {
                     const ctx = resolveWorkbenchRuntimeContext(providerId);
                     if (!ctx) {
-                      setNotice(`当前尚未连接后端会话，无法刷新${providerMeta.providerName}扫码授权码。`);
+                      setActionError(`当前尚未连接后端会话，无法刷新${providerMeta.providerName}扫码授权码。`);
                       return;
                     }
                     void handleStartLiveQrSession(ctx);

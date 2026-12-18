@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
+import { useToast } from '../../components/NotificationCenterProvider';
 import { detectFrontendHostChannel } from '../../lib/navigation';
 import type { NasDownloadBridgeCapabilities } from '../../lib/nasDownload';
 import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
@@ -176,7 +177,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   const [lagSec, setLagSec] = useState<number | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [wsAudioNotice, setWsAudioNotice] = useState<string | null>(null);
-  const [actionTip, setActionTip] = useState<string | null>(null);
+  const toast = useToast();
   const [snapshotBusy, setSnapshotBusy] = useState<boolean>(false);
   const [retryNonce, setRetryNonce] = useState<number>(0);
   const [audioRetryNonce, setAudioRetryNonce] = useState(0);
@@ -423,7 +424,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     if (snapshotBusy) {
       return;
     }
-    setActionTip(null);
     setSnapshotBusy(true);
     try {
       const captured = await captureVideoFramePngBlob(
@@ -431,7 +431,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         activeCamera?.name || 'nvr-live',
       );
       if (!captured.ok || !captured.blob) {
-        setActionTip(captured.error || '抓拍失败');
+        toast(captured.error || '抓拍失败');
         return;
       }
       const dispatched = await dispatchNvrSnapshotDownload({
@@ -440,7 +440,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         runtimeCtx,
         downloadBridge,
       });
-      setActionTip(
+      toast(
         dispatched.ok
           ? dispatched.dispatchedVia === 'browser_blob'
             ? `已抓拍并保存 ${captured.filename}`
@@ -450,7 +450,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     } finally {
       setSnapshotBusy(false);
     }
-  }, [activeCamera?.name, downloadBridge, runtimeCtx, snapshotBusy]);
+  }, [activeCamera?.name, downloadBridge, runtimeCtx, snapshotBusy, toast]);
 
   if (!activeCamera) {
     return (
@@ -651,8 +651,6 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               </div>
             </div>
           ) : null}
-
-          {actionTip ? <div className="hg-nvr-banner is-info">{actionTip}</div> : null}
 
           {/* Controls Bar */}
           <div className="hg-nvr-controls-bar">

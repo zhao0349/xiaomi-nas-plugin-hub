@@ -13,9 +13,11 @@ import {
   NOTIFICATION_IDLE_POLL_MS,
   NotificationSyncController,
   TOAST_AUTO_DISMISS_MS,
+  bindGlobalToastHandler,
   createNotificationBroadcastChannel,
   isNotificationActive,
   summarizeNotifications,
+  type GlobalToastHost,
   type NotificationItem,
   type NotificationPublishInput,
   type NotificationPublishResult,
@@ -159,13 +161,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     if (!registerGlobalToast || typeof window === 'undefined') {
       return;
     }
-    const win = window as unknown as { __hgShowToast?: (msg: string) => void };
-    win.__hgShowToast = toast;
-    return () => {
-      if (win.__hgShowToast === toast) {
-        delete win.__hgShowToast;
-      }
-    };
+    return bindGlobalToastHandler(window as unknown as GlobalToastHost, toast);
   }, [registerGlobalToast, toast]);
 
   useEffect(

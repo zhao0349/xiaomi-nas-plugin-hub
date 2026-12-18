@@ -4,6 +4,7 @@ import {
   normalizeDockerHostPrivilegeChallenge, type DockerHostPrivilegeChallenge,
 } from '../lib/pluginWorkbenches';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
+import { useToast } from './NotificationCenterProvider';
 
 type Action = 'request' | 'revoke';
 interface ModeStatus {
@@ -28,12 +29,11 @@ export function useInstallDeveloperMode(request: Request) {
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [copyMessage, setCopyMessage] = useState('');
+  const toast = useToast();
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     setBusy(true);
     setError('');
-    setCopyMessage('');
     try {
       const result = await request('developer-mode', undefined, signal);
       if (!result.developerMode) throw new Error('无法读取开发者模式状态。');
@@ -114,7 +114,6 @@ export function useInstallDeveloperMode(request: Request) {
   async function update(path: string, payload: object) {
     setBusy(true);
     setError('');
-    setCopyMessage('');
     try {
       const result = await request(`developer-mode/${path}`, payload);
       if (!result.developerMode) throw new Error('无法读取更新后的授权状态。');
@@ -142,13 +141,13 @@ export function useInstallDeveloperMode(request: Request) {
     if (!status?.sshApproveCommand) return;
     try {
       await navigator.clipboard.writeText(status.sshApproveCommand);
-      setCopyMessage('命令已复制。');
+      toast('命令已复制。');
     } catch {
-      setCopyMessage('请选中并复制上方命令。');
+      toast('请选中并复制上方命令。');
     }
   }
   return {
-    status, action, checked, busy, error, expired, remaining, canSubmit, copyMessage,
+    status, action, checked, busy, error, expired, remaining, canSubmit,
     ready: Boolean(challenge), refresh, open, close, acknowledge, copyCommand,
     cancelPending: () => update('pending/cancel', {}),
     submit: () => canSubmit && action && challenge && update(action, buildHostPrivilegeChallengeTriplet(challenge)),
@@ -193,7 +192,6 @@ export function DeveloperModeControl({ mode, disabled }: { mode: Mode; disabled:
             <button type="button" className="hg-btn hg-btn-sm" disabled={mode.busy || disabled}
               onClick={() => void mode.cancelPending()}>取消申请</button>
           </div>
-          {mode.copyMessage && <p role="status">{mode.copyMessage}</p>}
         </div>
       )}
       {!mode.action && mode.error && (

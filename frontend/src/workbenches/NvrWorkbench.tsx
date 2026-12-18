@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderBrowserModal, type FolderCreateSubfolderResponse } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { useToast } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
   EMPTY_NAS_DIRECTORIES,
@@ -94,7 +95,8 @@ export const NvrWorkbench: React.FC = () => {
     id: string;
     action: 'recording' | 'audio' | 'reprobe' | 'delete';
   } | null>(null);
-  const [cameraNotice, setCameraNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const toast = useToast();
   const cameraModalTriggerRef = useRef<HTMLElement | null>(null);
   const deleteCameraTriggerRef = useRef<HTMLElement | null>(null);
 
@@ -252,8 +254,8 @@ export const NvrWorkbench: React.FC = () => {
     cam: NvrCameraItem,
     patch: { recordingEnabled?: boolean; audioEnabled?: boolean },
   ) => {
-    setCameraNotice(null);
     if (!runtimeCtx) return;
+    setCameraError(null);
     setCameraBusy({ id: cam.id, action: patch.recordingEnabled !== undefined ? 'recording' : 'audio' });
     try {
       const res = await workbenchApiPost<{ camera?: NvrCameraItem }>(
@@ -263,7 +265,7 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.camera) {
-        setCameraNotice({ tone: 'error', text: res.error || '切换摄像机设置失败' });
+        setCameraError(res.error || '切换摄像机设置失败');
         return;
       }
       updateCamera(res.data.camera);
@@ -273,8 +275,8 @@ export const NvrWorkbench: React.FC = () => {
   };
 
   const handleReprobeCamera = async (cam: NvrCameraItem) => {
-    setCameraNotice(null);
     if (!runtimeCtx) return;
+    setCameraError(null);
     setCameraBusy({ id: cam.id, action: 'reprobe' });
     try {
       const res = await workbenchApiPost<{ camera?: NvrCameraItem }>(
@@ -284,11 +286,11 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.camera) {
-        setCameraNotice({ tone: 'error', text: res.error || '重新探测码流失败' });
+        setCameraError(res.error || '重新探测码流失败');
         return;
       }
       updateCamera(res.data.camera);
-      setCameraNotice({ tone: 'ok', text: `已完成「${cam.name}」的码流重新探测` });
+      toast(`已完成「${cam.name}」的码流重新探测`);
     } finally {
       setCameraBusy(null);
     }
@@ -298,8 +300,8 @@ export const NvrWorkbench: React.FC = () => {
     const cam = deletingCamera;
     if (!cam) return;
     setDeletingCamera(null);
-    setCameraNotice(null);
     if (!runtimeCtx) return;
+    setCameraError(null);
     setCameraBusy({ id: cam.id, action: 'delete' });
     try {
       const res = await workbenchApiPost<{ id?: string }>(
@@ -309,14 +311,14 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok) {
-        setCameraNotice({ tone: 'error', text: res.error || '删除摄像机失败' });
+        setCameraError(res.error || '删除摄像机失败');
         return;
       }
       applyStateMutation((prev) => ({
         ...prev,
         cameras: prev.cameras.filter((c) => c.id !== cam.id),
       }));
-      setCameraNotice({ tone: 'ok', text: `已删除摄像机「${cam.name}」（磁盘已有历史录像文件保留）` });
+      toast(`已删除摄像机「${cam.name}」（磁盘已有历史录像文件保留）`);
     } finally {
       setCameraBusy(null);
     }
@@ -525,13 +527,9 @@ export const NvrWorkbench: React.FC = () => {
             <strong>设备分工说明：</strong>
             <span>{state.capabilities.officialIpcNotice}</span>
           </div>
-
-          {cameraNotice ? (
-            <div
-              className={`hg-nvr-banner ${cameraNotice.tone === 'error' ? 'is-error' : 'is-ok'}`}
-              role={cameraNotice.tone === 'error' ? 'alert' : 'status'}
-            >
-              {cameraNotice.text}
+          {cameraError ? (
+            <div className="hg-nvr-banner is-error" role="alert">
+              {cameraError}
             </div>
           ) : null}
 
@@ -691,7 +689,7 @@ export const NvrWorkbench: React.FC = () => {
                 : [...prev.cameras, savedCam],
             };
           });
-          setCameraNotice({ tone: 'ok', text: `已保存摄像机「${savedCam.name}」` });
+          toast(`已保存摄像机「${savedCam.name}」`);
         }}
       />
 
