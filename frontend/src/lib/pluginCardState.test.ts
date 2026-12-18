@@ -421,6 +421,35 @@ test('PluginCard and residual clean options handle uninstalled, retained-only, a
   assert.ok(notInstalledNoResidual.includes('hg-card-menu-trigger-motrix'));
   assert.ok(!notInstalledNoResidual.includes('hg-projection-toggle-motrix'));
 
+  const marketKeepDataPkg: CatalogPackage = {
+    ...samplePackages[4],
+    marketPackageAvailable: true,
+    retainedOnly: false,
+    statusLabel: '未安装',
+    residualData: {
+      present: true,
+      hasConfig: true,
+      hasAllOnly: false,
+      configPaths: ['/data/backup/plugins/motrix/state', '/data/plugin/motrix/engine-config'],
+      extraAllPaths: [],
+      storedDataVersion: 1,
+      dataVersionExplicit: true,
+      highestVersion: '0.3.30-hub.1',
+      requiredCleanModeForReset: 'config',
+      isExternal: false,
+    },
+  };
+  const marketKeepDataVm = derivePluginCardModel(marketKeepDataPkg);
+  assert.equal(marketKeepDataVm.footer.layout, 'not-installed');
+  if (marketKeepDataVm.footer.layout === 'not-installed') {
+    assert.equal(marketKeepDataVm.footer.canInstall, true);
+    assert.equal(marketKeepDataVm.footer.canCleanData, true);
+  }
+  const marketKeepDataCard = renderCard(marketKeepDataPkg);
+  assert.ok(marketKeepDataCard.includes('安装'));
+  assert.ok(marketKeepDataCard.includes('hg-card-menu-trigger-motrix'));
+  assert.ok(!marketKeepDataCard.includes('仅保留本地数据'));
+
   const dockerResidualOpts = getResidualCleanOptions('dockerctl', {
     present: true,
     hasConfig: false,

@@ -822,6 +822,20 @@ class HubInstallerTest(unittest.TestCase):
 
                 dk_inst.install("dockerctl")
                 self._seed_docker_clean_fixtures(work / "nas-dk")
+                dk_inst.uninstall("dockerctl", clean_mode="none")
+                dk_pkg_after_keep = next(p for p in dk_inst.catalog_status()["packages"] if p["id"] == "dockerctl")
+                self.assertEqual(dk_pkg_after_keep["status"], "not_installed")
+                self.assertTrue(dk_pkg_after_keep["marketPackageAvailable"])
+                self.assertFalse(dk_pkg_after_keep["retainedOnly"])
+                self.assertTrue(dk_pkg_after_keep["residualData"]["present"])
+                self.assertFalse(dk_inst.plugin_info("dockerctl")["retainedOnly"])
+
+                dk_inst.install("dockerctl")
+                self.assertEqual(
+                    (work / "nas-dk/data/backup/plugins/dockerctl/state/ui.json").read_text(encoding="utf-8"),
+                    '{"theme":"dark"}',
+                )
+
                 dk_inst.uninstall("dockerctl", clean_mode="config")
                 dk_info_after = dk_inst.plugin_info("dockerctl")
                 self.assertTrue(dk_info_after["residualData"]["present"])
