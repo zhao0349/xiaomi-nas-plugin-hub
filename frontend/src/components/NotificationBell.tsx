@@ -93,7 +93,12 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
         onClick={handleToggle}
       >
         {summary.activeCount > 0 ? (
-          <span className="hg-notif-active-ring" aria-hidden="true" />
+          <span className="hg-notif-active-fx" aria-hidden="true">
+            <span className="hg-notif-active-glow">
+              <span className="hg-notif-active-glow-ring" />
+            </span>
+            <span className="hg-notif-active-ring" />
+          </span>
         ) : null}
         <HyperGlassIcon name="bell" size={18} />
         {summary.totalCount > 0 ? (
