@@ -37,6 +37,17 @@
   --accent-primary: #1664FF;
   --accent-primary-hover: #0E53DB;
   --accent-telemetry: #FF6900;
+  --hg-task-progress-gradient: linear-gradient(90deg, #1664FF 0%, #0EA5E9 52%, #7C3AED 100%);
+  --hg-notif-flow-gradient: conic-gradient(
+    from 0deg,
+    #1664FF 0deg,
+    #0EA5E9 85deg,
+    #38BDF8 145deg,
+    #7C3AED 230deg,
+    #4F46E5 295deg,
+    #1664FF 360deg
+  );
+  --hg-notif-glow-opacity: 0.58;
   --status-system-text: #0B4FD4;
 
   /* Calibrated Light Mode Status Tokens (Icon/Dot vs Deepened Label Text >= 6.1:1) */
@@ -182,6 +193,17 @@
   --accent-primary: #3B82F6;
   --accent-primary-hover: #2563EB;
   --accent-telemetry: #FF7A1A;
+  --hg-task-progress-gradient: linear-gradient(90deg, #3B82F6 0%, #38BDF8 50%, #A78BFA 100%);
+  --hg-notif-flow-gradient: conic-gradient(
+    from 0deg,
+    #3B82F6 0deg,
+    #38BDF8 90deg,
+    #67E8F9 145deg,
+    #A78BFA 230deg,
+    #6366F1 295deg,
+    #3B82F6 360deg
+  );
+  --hg-notif-glow-opacity: 0.72;
   --status-system-text: #60A5FA;
 
   /* Calibrated Dark Mode Status Tokens (vs #141B29 composite base) */
@@ -2108,9 +2130,12 @@ input[type="number"]::-webkit-outer-spin-button {
   transition: width 220ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms ease;
 }
 
-.hg-progress-tone-normal,
-.hg-progress-tone-primary {
+.hg-progress-tone-normal {
   background: linear-gradient(90deg, var(--accent-primary), #38BDF8);
+}
+
+.hg-progress-tone-primary {
+  background: var(--hg-task-progress-gradient);
 }
 
 .hg-progress-tone-ok {
@@ -3886,7 +3911,9 @@ input[type="number"]::-webkit-outer-spin-button {
   .hg-picker-sheet.is-closing,
   .hg-toast-banner.is-entering,
   .hg-toast-banner.is-exiting,
-  .hg-notif-active-ring {
+  .hg-notif-active-ring,
+  .hg-notif-active-ring::before,
+  .hg-notif-active-glow-ring::before {
     animation: none !important;
   }
 }
@@ -4787,7 +4814,7 @@ input[type="number"]::-webkit-outer-spin-button {
   bottom: 0;
   width: 38%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent-primary), var(--accent-telemetry));
+  background: var(--hg-task-progress-gradient);
   animation: hgOpIndeterminate 1.4s ease-in-out infinite;
 }
 
@@ -5946,15 +5973,81 @@ html {
   overflow: visible;
 }
 
-.hg-notif-active-ring {
-  position: absolute;
-  inset: -2px;
-  border-radius: 12px;
-  border: 2px solid transparent;
-  border-top-color: var(--accent-primary);
-  border-right-color: var(--accent-telemetry);
-  pointer-events: none;
-  animation: hg-spin-anim 1.15s linear infinite;
+.hg-notif-bell-btn > svg {
+  position: relative;
+  z-index: 1;
+}
+
+.hg-notif-active-fx {
+  display: none;
+}
+
+.hg-btn.hg-btn-glass.hg-notif-bell-btn.is-active {
+  border-color: var(--accent-primary);
+}
+
+@supports ((-webkit-mask-composite: xor) or (mask-composite: exclude)) {
+  .hg-btn.hg-btn-glass.hg-notif-bell-btn.is-active,
+  .hg-btn.hg-btn-glass.hg-notif-bell-btn.is-active:hover:not(:disabled) {
+    border-color: transparent;
+  }
+
+  .hg-notif-active-fx {
+    display: block;
+    position: absolute;
+    inset: -1px;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .hg-notif-active-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 10px;
+    padding: 2px;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    -webkit-mask-clip: content-box, border-box;
+    -webkit-mask-origin: content-box, border-box;
+    -webkit-mask-composite: xor;
+    mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    mask-clip: content-box, border-box;
+    mask-origin: content-box, border-box;
+    mask-composite: exclude;
+  }
+
+  .hg-notif-active-glow {
+    position: absolute;
+    inset: -1px;
+    pointer-events: none;
+    filter: blur(2px);
+    opacity: var(--hg-notif-glow-opacity);
+  }
+
+  .hg-notif-active-glow-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 11px;
+    padding: 2px;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    -webkit-mask-clip: content-box, border-box;
+    -webkit-mask-origin: content-box, border-box;
+    -webkit-mask-composite: xor;
+    mask-image: linear-gradient(#fff 0 0), linear-gradient(#fff 0 0);
+    mask-clip: content-box, border-box;
+    mask-origin: content-box, border-box;
+    mask-composite: exclude;
+  }
+
+  .hg-notif-active-ring::before,
+  .hg-notif-active-glow-ring::before {
+    content: "";
+    position: absolute;
+    inset: -50%;
+    background: var(--hg-notif-flow-gradient);
+    animation: hg-spin-anim 2.8s linear infinite;
+  }
 }
 
 .hg-notif-badge {
