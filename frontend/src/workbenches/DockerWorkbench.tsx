@@ -695,10 +695,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   );
 
   const handleCopySshCommand = async (cmdText: string, label: string) => {
+    const cleanCmd = cmdText.trim();
+    if (!cleanCmd) {
+      setStatusNotice(`当前没有可复制的${label}，请先刷新状态`);
+      return;
+    }
     let copied = false;
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cmdText);
+        await navigator.clipboard.writeText(cleanCmd);
         copied = true;
       }
     } catch {
@@ -712,7 +717,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
           document.activeElement) as HTMLElement | null;
       const textarea = document.createElement('textarea');
-      textarea.value = cmdText;
+      textarea.value = cleanCmd;
       textarea.setAttribute('readonly', '');
       textarea.style.position = 'fixed';
       textarea.style.top = '-9999px';
@@ -721,6 +726,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       try {
         document.body.appendChild(textarea);
         textarea.select();
+        textarea.setSelectionRange?.(0, cleanCmd.length);
         copied = typeof document.execCommand === 'function' && document.execCommand('copy');
       } catch {
         copied = false;
@@ -741,7 +747,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(`已复制${label}到剪贴板，请在 root SSH 终端执行`);
       return;
     }
-    setStatusNotice(`请手动复制${label}：${cmdText}`);
+    setStatusNotice(`请手动复制${label}：${cleanCmd}`);
   };
 
   // Drive live 3s / 1s confirmation countdown and 300s challenge expiry independently per open dialog
