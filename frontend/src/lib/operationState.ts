@@ -2,7 +2,6 @@ export type OperationStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'i
 export type OperationProgressMode = 'determinate' | 'indeterminate';
 
 export const OPERATION_POLL_INTERVAL_MS = 1200;
-export const RECENT_TERMINAL_OP_WINDOW_MS = 5 * 60 * 1000;
 
 export interface OperationSnapshot {
   operationId: string;
@@ -183,60 +182,4 @@ export function findConflictingOperation(
     }
   }
   return null;
-}
-
-export function selectVisibleOperations(
-  operations: readonly OperationSnapshot[],
-  opts?: {
-    dismissedIds?: ReadonlySet<string> | readonly string[];
-    sessionOpIds?: ReadonlySet<string>;
-    kinds?: readonly string[];
-    excludeKinds?: readonly string[];
-    nowMs?: number;
-    recentWindowMs?: number;
-  },
-): OperationSnapshot[] {
-  const dismissed =
-    opts?.dismissedIds instanceof Set
-      ? opts.dismissedIds
-      : new Set(opts?.dismissedIds ?? []);
-  const sessionOps = opts?.sessionOpIds;
-  const kinds = opts?.kinds;
-  const excludeKinds = opts?.excludeKinds;
-  const nowMs = opts?.nowMs ?? Date.now();
-  const recentWindowMs = opts?.recentWindowMs ?? RECENT_TERMINAL_OP_WINDOW_MS;
-
-  const seenTerminalBuckets = new Set<string>();
-  const visible: OperationSnapshot[] = [];
-  for (const op of operations) {
-    if (kinds && !kinds.includes(op.kind)) {
-      continue;
-    }
-    if (excludeKinds && excludeKinds.includes(op.kind)) {
-      continue;
-    }
-    if (isOperationActive(op)) {
-      visible.push(op);
-      continue;
-    }
-    if (dismissed.has(op.operationId)) {
-      continue;
-    }
-    if (op.operationStatus === 'interrupted') {
-      visible.push(op);
-      continue;
-    }
-    const ts = op.finishedAtMs ?? op.updatedAtMs;
-    const isSessionOp = Boolean(sessionOps?.has(op.operationId));
-    const isRecent = ts > 0 && nowMs >= ts && nowMs - ts <= recentWindowMs;
-    if (!isSessionOp && !isRecent) {
-      continue;
-    }
-    const bucketKey = op.resourceKey || op.kind || op.operationId;
-    if (!seenTerminalBuckets.has(bucketKey)) {
-      seenTerminalBuckets.add(bucketKey);
-      visible.push(op);
-    }
-  }
-  return visible;
 }
