@@ -32,6 +32,7 @@ import {
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
   computeChallengeRemainingSec,
+  computeScrollTargetTop,
   type DockerContainerItem,
   type DockerImageItem,
   type DockerImageSortOrder,
@@ -51,6 +52,7 @@ import {
   normalizeDockerVolumesPayload,
   parseContainerUpgradeConfirmPayload,
   parseHostPrivilegeConfirmPayload,
+  prefersReducedMotion,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
   sortDockerImages,
@@ -195,6 +197,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     () => initialLiveSnapshot?.hostPrivilege ?? null,
   );
   const [hostPrivPanelOpen, setHostPrivPanelOpen] = useState(false);
+  const hostPrivBannerRef = useRef<HTMLDivElement | null>(null);
+  const lastHandledRevealSeqRef = useRef(0);
+  const [hostPrivRevealSeq, setHostPrivRevealSeq] = useState(0);
+  const [hostPrivBannerHighlighted, setHostPrivBannerHighlighted] = useState(false);
   const [hostPrivRequestModal, setHostPrivRequestModal] = useState<HostPrivRequestModalState>(() =>
     createClosedRequestModalState(),
   );
@@ -322,6 +328,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeEngine(initialLiveSnapshot?.composeEngine ?? null);
     setHostPrivilege(initialLiveSnapshot?.hostPrivilege ?? null);
     setHostPrivPanelOpen(false);
+    lastHandledRevealSeqRef.current = 0;
+    setHostPrivRevealSeq(0);
+    setHostPrivBannerHighlighted(false);
     setHostPrivConfirm(null);
     setComposeCustomOpen(false);
     setComposeCustomUrl('');
@@ -686,16 +695,59 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   );
 
   const handleCopySshCommand = async (cmdText: string, label: string) => {
+    const cleanCmd = cmdText.trim();
+    if (!cleanCmd) {
+      setStatusNotice(`当前没有可复制的${label}，请先刷新状态`);
+      return;
+    }
+    let copied = false;
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cmdText);
-        setStatusNotice(`已复制${label}到剪贴板，请在 root SSH 终端执行`);
-        return;
+        await navigator.clipboard.writeText(cleanCmd);
+        copied = true;
       }
     } catch {
-      // Fallback notice below
+      copied = false;
     }
-    setStatusNotice(`请手动复制${label}：${cmdText}`);
+    if (!copied && typeof document !== 'undefined' && document.body) {
+      const rootNode = hostPrivBannerRef.current?.getRootNode?.() as
+        | (Document | ShadowRoot)
+        | undefined;
+      const prevFocused =
+        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
+          document.activeElement) as HTMLElement | null;
+      const textarea = document.createElement('textarea');
+      textarea.value = cleanCmd;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      textarea.style.opacity = '0';
+      try {
+        document.body.appendChild(textarea);
+        textarea.select();
+        textarea.setSelectionRange?.(0, cleanCmd.length);
+        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        if (textarea.parentNode) {
+          textarea.parentNode.removeChild(textarea);
+        }
+        if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
+          try {
+            prevFocused.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus restoration errors
+          }
+        }
+      }
+    }
+    if (copied) {
+      setStatusNotice(`已复制${label}到剪贴板，请在 root SSH 终端执行`);
+      return;
+    }
+    setStatusNotice(`请手动复制${label}：${cleanCmd}`);
   };
 
   // Drive live 3s / 1s confirmation countdown and 300s challenge expiry independently per open dialog
@@ -1017,11 +1069,133 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       hostPrivilegeRevisionRef.current += 1;
       setHostPrivilege(nextHp);
       setHostPrivPanelOpen(true);
-      setStatusNotice(
-        `已提交宿主级权限申请并生成一次性授权码 ${nextHp.pendingCode}（10 分钟内有效）。请在 NAS 的 root SSH 终端执行页面展示的命令，完成后点击「刷新状态」。`,
-      );
+      if (nextHp.state === 'PENDING') {
+        setHostPrivRevealSeq((prev) => prev + 1);
+        setStatusNotice(
+          nextHp.pendingCode
+            ? `已生成一次性授权码 ${nextHp.pendingCode}（10 分钟内有效），请在顶部高亮栏复制 SSH 命令完成授权。`
+            : '已提交宿主级权限申请，请在顶部高亮栏查看并复制 SSH 命令完成授权。',
+        );
+      } else {
+        setStatusNotice('宿主级权限状态已更新。');
+      }
+    } else {
+      setStatusNotice('宿主级权限申请已提交，正在刷新最新状态…');
+      void fetchLiveOverview({ clearNoticeOnSuccess: false });
     }
   };
+
+  useEffect(() => {
+    if (
+      hostPrivRevealSeq <= 0 ||
+      hostPrivRevealSeq === lastHandledRevealSeqRef.current ||
+      hostPrivilege?.state !== 'PENDING' ||
+      hostPrivRequestModal.open ||
+      typeof window === 'undefined'
+    ) {
+      return undefined;
+    }
+    let cancelled = false;
+    let highlightTimer: number | null = null;
+    let cleanupAnimListener: (() => void) | null = null;
+    const rafId = window.requestAnimationFrame(() => {
+      if (cancelled) {
+        return;
+      }
+      const bannerEl = hostPrivBannerRef.current;
+      if (!bannerEl) {
+        return;
+      }
+      // Mark consumed only when rAF actually executes so cancelled/remounted setups do not drop the scroll.
+      lastHandledRevealSeqRef.current = hostPrivRevealSeq;
+      // Focus with preventScroll before measuring/scrolling so scrollTo always has the final say on position
+      // (avoiding permanent sticky-topbar occlusion on legacy WebViews that ignore FocusOptions).
+      try {
+        bannerEl.focus({ preventScroll: true });
+      } catch {
+        // Do not fall back to parameterless focus(), which would force a native jump scroll.
+      }
+      const reducedMotion = prefersReducedMotion();
+      const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
+      const measureStickyTopbarHeight = (root: HTMLElement | null): number => {
+        const topbar = root?.querySelector<HTMLElement>('.hg-topbar');
+        if (!topbar) {
+          return 0;
+        }
+        const pos = window.getComputedStyle?.(topbar)?.position;
+        if (pos && pos !== 'sticky' && pos !== 'fixed') {
+          return 0;
+        }
+        return topbar.getBoundingClientRect().height;
+      };
+      const scrollContainer = bannerEl.closest<HTMLElement>('[data-hg-scroll-container="true"]');
+      if (scrollContainer) {
+        const containerTop = scrollContainer.getBoundingClientRect().top;
+        const targetTop = computeScrollTargetTop({
+          elementTop: bannerEl.getBoundingClientRect().top,
+          containerTop,
+          currentScrollTop: scrollContainer.scrollTop,
+          stickyHeaderHeight: measureStickyTopbarHeight(scrollContainer),
+          gapPx: 14,
+        });
+        if (typeof scrollContainer.scrollTo === 'function') {
+          try {
+            scrollContainer.scrollTo({ top: targetTop, behavior });
+          } catch {
+            scrollContainer.scrollTop = targetTop;
+          }
+        } else {
+          scrollContainer.scrollTop = targetTop;
+        }
+      } else {
+        const currentY =
+          window.scrollY ?? window.pageYOffset ?? document.documentElement?.scrollTop ?? 0;
+        const targetTop = computeScrollTargetTop({
+          elementTop: bannerEl.getBoundingClientRect().top,
+          containerTop: 0,
+          currentScrollTop: currentY,
+          stickyHeaderHeight: measureStickyTopbarHeight(
+            bannerEl.closest<HTMLElement>('.hg-app-shell'),
+          ),
+          gapPx: 14,
+        });
+        try {
+          window.scrollTo({ top: targetTop, behavior });
+        } catch {
+          window.scrollTo(0, targetTop);
+        }
+      }
+      if (!reducedMotion) {
+        setHostPrivBannerHighlighted(true);
+        const finishHighlight = () => {
+          if (highlightTimer !== null) {
+            window.clearTimeout(highlightTimer);
+            highlightTimer = null;
+          }
+          cleanupAnimListener?.();
+          cleanupAnimListener = null;
+          setHostPrivBannerHighlighted(false);
+        };
+        const onAnimEnd = (event: AnimationEvent) => {
+          if (event.target === bannerEl && event.animationName === 'hg-warn-banner-arrive') {
+            finishHighlight();
+          }
+        };
+        bannerEl.addEventListener('animationend', onAnimEnd);
+        cleanupAnimListener = () => bannerEl.removeEventListener('animationend', onAnimEnd);
+        highlightTimer = window.setTimeout(finishHighlight, 1350);
+      }
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      cleanupAnimListener?.();
+      if (highlightTimer !== null) {
+        window.clearTimeout(highlightTimer);
+      }
+      setHostPrivBannerHighlighted(false);
+    };
+  }, [hostPrivRevealSeq, hostPrivilege?.state, hostPrivRequestModal.open]);
 
   const handleOpenHostPrivilegeRevokeModal = async (triggerElementId?: string) => {
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
@@ -2045,8 +2219,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       {hostPrivilege &&
       (hostPrivilege.state === 'PENDING' || hostPrivilege.state === 'ENABLED') ? (
         <div
+          ref={hostPrivBannerRef}
+          tabIndex={-1}
           className={
-            hostPrivilege.state === 'ENABLED' ? 'hg-modal-danger-box' : 'hg-modal-info-box'
+            hostPrivilege.state === 'ENABLED'
+              ? 'hg-modal-danger-box'
+              : `hg-modal-warn-box${hostPrivBannerHighlighted ? ' is-attention-highlight' : ''}`
           }
           role="status"
           data-testid="docker-host-privilege-banner"
@@ -2067,9 +2245,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <span>
                     授权验证码：
                     <code
-                      className="hg-tabular-nums"
+                      className="hg-tabular-nums hg-host-priv-code-chip"
                       data-testid="docker-host-privilege-pending-code"
-                      style={{ fontWeight: 700, marginLeft: 4 }}
                     >
                       {hostPrivilege.pendingCode}
                     </code>
@@ -2085,7 +2262,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               {hostPrivilege.state === 'PENDING' ? (
                 <div style={{ fontSize: 12.5 }}>
                   请在 NAS 的 root SSH 终端执行：
-                  <code className="hg-tabular-nums" style={{ marginLeft: 6, wordBreak: 'break-all' }}>
+                  <code className="hg-tabular-nums hg-host-priv-cmd-code">
                     {hostPrivilege.sshApproveCommand}
                   </code>
                 </div>
