@@ -133,10 +133,25 @@ class HubNotificationReporter:
 
         self._cond = threading.Condition()
         self._entries: dict[str, dict[str, Any]] = {}
+        self._gen_seq = 0
+        self._latest_gen: dict[str, int] = {}
         self._delivered_gen: dict[str, int] = {}
         self._thread: threading.Thread | None = None
         self._closing = False
         self._sending = False
+
+    @staticmethod
+    def _record_bounded_gen(
+        store: dict[str, int],
+        nid: str,
+        gen: int,
+        *,
+        limit: int = 256,
+    ) -> None:
+        store.pop(nid, None)
+        store[nid] = gen
+        while len(store) > limit:
+            store.pop(next(iter(store)))
 
     def _ensure_worker_locked(self) -> None:
         if self._thread is not None or not self._enabled or self._closing:
@@ -176,15 +191,15 @@ class HubNotificationReporter:
         test_id: str | None = None,
         lease_ms: int | None = None,
         link_action: dict[str, str] | None = None,
-    ) -> None:
+    ) -> int:
         if not self._enabled:
-            return
+            return 0
         nid = _sanitize_notification_id(notification_id)
         if not nid:
-            return
+            return 0
         clean_status = str(status or "").strip()
         if clean_status not in VALID_STATUSES:
-            return
+            return 0
         clean_title = str(title or nid).strip()[:160] or nid
         clean_stage = str(stage or "").strip()[:120]
         clean_detail = str(detail or "").strip()[:320]
@@ -233,7 +248,7 @@ class HubNotificationReporter:
         now = self._mono_clock()
         with self._cond:
             if self._closing:
-                return
+                return 0
             existing = self._entries.get(nid)
             immediate = (
                 existing is None
@@ -270,7 +285,9 @@ class HubNotificationReporter:
             else:
                 attempts = 0
                 due_at = base_due_at
-            gen = (int(existing["gen"]) + 1) if existing is not None else 1
+            self._gen_seq += 1
+            gen = self._gen_seq
+            self._record_bounded_gen(self._latest_gen, nid, gen)
             self._entries[nid] = {
                 "kind": "upsert",
                 "payload": payload,
@@ -285,19 +302,21 @@ class HubNotificationReporter:
             }
             self._ensure_worker_locked()
             self._cond.notify_all()
+            return gen
 
-    def remove(self, notification_id: str) -> None:
+    def remove(self, notification_id: str) -> int:
         if not self._enabled:
-            return
+            return 0
         nid = _sanitize_notification_id(notification_id)
         if not nid:
-            return
+            return 0
         now = self._mono_clock()
         with self._cond:
             if self._closing:
-                return
-            existing = self._entries.get(nid)
-            gen = (int(existing["gen"]) + 1) if existing is not None else 1
+                return 0
+            self._gen_seq += 1
+            gen = self._gen_seq
+            self._record_bounded_gen(self._latest_gen, nid, gen)
             self._entries[nid] = {
                 "kind": "remove",
                 "payload": {"id": nid, "ownerPluginId": self._owner_plugin_id},
@@ -312,6 +331,7 @@ class HubNotificationReporter:
             }
             self._ensure_worker_locked()
             self._cond.notify_all()
+            return gen
 
     def report_operation(
         self,
@@ -321,19 +341,19 @@ class HubNotificationReporter:
         test_id: str | None = None,
         test_id_map: dict[str, str] | None = None,
         lease_ms: int | None = None,
-    ) -> None:
+    ) -> int:
         if not self._enabled or not isinstance(op, dict):
-            return
+            return 0
         raw_op_id = str(op.get("operationId") or "").strip()
         if not raw_op_id:
-            return
+            return 0
         safe_op_id = _sanitize_notification_id(raw_op_id)
         nid = f"{id_prefix}:{safe_op_id}"[:96]
         kind = str(op.get("kind") or "").strip()
         status = str(op.get("operationStatus") or op.get("status") or "running").strip()
         title = str(op.get("title") or op.get("target") or kind or "后台任务").strip()
         mapped_test_id = test_id_map.get(kind, test_id) if test_id_map else test_id
-        self.upsert(
+        return self.upsert(
             nid,
             title=title,
             status=status,
@@ -450,9 +470,7 @@ class HubNotificationReporter:
                             cur["attempts"] = int(cur["attempts"]) + 1
                             cur["due_at"] = done_at + self._retry_backoff_sec[idx]
                     elif ok:
-                        self._delivered_gen[nid] = sent_gen
-                        while len(self._delivered_gen) > 256:
-                            self._delivered_gen.pop(next(iter(self._delivered_gen)))
+                        self._record_bounded_gen(self._delivered_gen, nid, sent_gen)
                         if action == "remove" or cur["status"] in TERMINAL_STATUSES:
                             self._entries.pop(nid, None)
                         else:
@@ -486,7 +504,13 @@ class HubNotificationReporter:
                         cur["due_at"] = max(float(cur["due_at"]), done_at + self._retry_backoff_sec[idx])
                 self._cond.notify_all()
 
-    def wait_delivered(self, notification_id: str, timeout: float = 1.5) -> bool:
+    def wait_delivered(
+        self,
+        notification_id: str,
+        timeout: float = 1.5,
+        *,
+        target_gen: int | None = None,
+    ) -> bool:
         if not self._enabled:
             return True
         nid = _sanitize_notification_id(notification_id)
@@ -494,12 +518,15 @@ class HubNotificationReporter:
             return True
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._cond:
-            cur = self._entries.get(nid)
-            if cur is None:
-                return self._delivered_gen.get(nid, 0) > 0
-            target_gen = int(cur["gen"])
+            expected = (
+                int(target_gen)
+                if target_gen is not None
+                else int(self._latest_gen.get(nid, 0))
+            )
+            if expected <= 0:
+                return False
             while True:
-                if self._delivered_gen.get(nid, 0) >= target_gen:
+                if self._delivered_gen.get(nid, 0) >= expected:
                     return True
                 if nid not in self._entries:
                     return False

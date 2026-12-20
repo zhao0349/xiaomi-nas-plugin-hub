@@ -5947,6 +5947,11 @@ class DownloadBackend:
                 },
             )
             status_payload = self.get_managed_engine_status()
+            engine_label = "qBittorrent" if self.provider_id == "qbittorrent" else "Motrix"
+            self._update_engine_operation_progress(
+                op_id,
+                detail=f"受管 {engine_label} 引擎容器（{cname}）已部署并启动",
+            )
             res = {
                 "ok": True,
                 "operationId": op_id,

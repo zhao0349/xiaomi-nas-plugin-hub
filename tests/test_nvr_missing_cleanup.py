@@ -453,10 +453,11 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         self.assertTrue(rep1.flush(timeout=2.0))
         self.assertIn(nid, {i["id"] for i in center1.list_visible()})
 
-        # Stop Hub before NVR shuts down (simulating reboot/upgrade order)
+        # Stop Hub before NVR shuts down (simulating reboot/upgrade order); repeated close() must remain idempotent
         srv1.stop()
         svc1.close()
         rep1.close(timeout=0.5)
+        svc1.close()
 
         state_file = self.engine.state_dir / "missing-recording-cleanup.json"
         persisted = json.loads(state_file.read_text(encoding="utf-8"))

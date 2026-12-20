@@ -825,13 +825,24 @@ class _InternalNotificationHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _drain_small_body(self, max_bytes: int = 8192) -> None:
+        if self.headers.get_all("Transfer-Encoding"):
+            self.close_connection = True
+            return
+        cl_values = self.headers.get_all("Content-Length") or []
+        if not cl_values:
+            return
+        if len(cl_values) != 1:
+            self.close_connection = True
+            return
+        raw_cl = cl_values[0].strip()
+        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+            self.close_connection = True
+            return
         try:
-            raw_cl = (self.headers.get("Content-Length") or "").strip()
-            if raw_cl.isdigit():
-                remaining = min(max_bytes, int(raw_cl))
-                if remaining > 0:
-                    self.rfile.read(remaining)
-        except OSError:
+            remaining = min(max_bytes, int(raw_cl))
+            if remaining > 0:
+                self.rfile.read(remaining)
+        except (OSError, ValueError):
             self.close_connection = True
 
     def _read_strict_json(

@@ -719,6 +719,22 @@ class InternalNotificationChannelTests(unittest.TestCase):
                 b'{"pad":"' + b"x" * 9000 + b'"}',
             )
             self.assertEqual(status, 400)
+
+            # Non-ASCII digit Content-Length (ISO-8859-1 '\xb2') must not raise unhandled ValueError
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as raw_sock:
+                raw_sock.sendall(
+                    b"GET /internal/notifications/upsert HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Content-Length: \xb2\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                raw_resp = b""
+                while True:
+                    chunk = raw_sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+            self.assertTrue(raw_resp.startswith(b"HTTP/1.0 405 ") or raw_resp.startswith(b"HTTP/1.1 405 "), raw_resp[:120])
         finally:
             srv.stop()
 
@@ -966,6 +982,44 @@ class InternalNotificationChannelTests(unittest.TestCase):
         self.assertFalse(closer.is_alive())
         self.assertEqual(hb_calls.count("upsert"), 1)
 
+        # wait_delivered must compare against monotonic target_gen and return False if dropped after prior running delivery
+        wd_fail_terminal = [False]
+        wd_allow_finish = [False]
+
+        def wd_transport(action: str, payload: dict[str, object]) -> tuple[bool, dict[str, object] | None]:
+            if payload.get("status") == "interrupted" and wd_fail_terminal[0]:
+                return False, None
+            if payload.get("status") == "succeeded" and not wd_allow_finish[0]:
+                return False, None
+            return True, {"ok": True}
+
+        wd_reporter = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            progress_min_interval_sec=0.0,
+            retry_backoff_sec=(0.01,),
+            transport=wd_transport,
+        )
+        try:
+            gen_run = wd_reporter.upsert("nvr:wd-1", title="清理", status="running", stage="扫描中")
+            self.assertTrue(wd_reporter.wait_delivered("nvr:wd-1", timeout=2.0, target_gen=gen_run))
+            wd_fail_terminal[0] = True
+            gen_int = wd_reporter.upsert("nvr:wd-1", title="清理", status="interrupted", stage="服务重启中断")
+            self.assertGreater(gen_int, gen_run)
+            self.assertFalse(wd_reporter.wait_delivered("nvr:wd-1", timeout=2.0, target_gen=gen_int))
+            # Even with default target_gen, dropped interrupted must stay False (never reuse running's gen)
+            self.assertFalse(wd_reporter.wait_delivered("nvr:wd-1", timeout=0.2))
+            # Re-enqueue with same ID uses strictly greater monotonic gen and waits properly
+            gen_reuse = wd_reporter.upsert("nvr:wd-1", title="清理", status="succeeded", stage="已完成", percent=100)
+            self.assertGreater(gen_reuse, gen_int)
+            self.assertFalse(wd_reporter.wait_delivered("nvr:wd-1", timeout=0.05, target_gen=gen_reuse))
+            wd_allow_finish[0] = True
+            gen_reuse2 = wd_reporter.upsert("nvr:wd-1", title="清理", status="succeeded", stage="已完成", percent=100)
+            self.assertGreater(gen_reuse2, gen_reuse)
+            self.assertTrue(wd_reporter.wait_delivered("nvr:wd-1", timeout=2.0, target_gen=gen_reuse2))
+        finally:
+            wd_reporter.close(timeout=2.0)
+
     def test_runtime_dir_0750_preserved_and_bind_failure_closes_hub_server(self) -> None:
         from hub.server import HubUnixWebServer
 
@@ -1024,3 +1078,15 @@ class InternalNotificationChannelTests(unittest.TestCase):
                         self.assertEqual(stat.S_IMODE(os.lstat(runtime_dir / "notifications.sock").st_mode), 0o600)
                     finally:
                         hub_srv.server_close()
+
+                    fail_hub_sock = runtime_dir / "fail-http.sock"
+                    with patch("hub.server.InternalNotificationServer", side_effect=OSError("simulated bind failure")):
+                        with self.assertRaisesRegex(OSError, "simulated bind failure"):
+                            HubUnixWebServer(
+                                fail_hub_sock,
+                                installer=inst,
+                                admin_users={"u10001"},
+                                cgi_proxy_token="hub-cgi-tok",
+                                socket_group=os.getegid(),
+                            )
+                    self.assertFalse(fail_hub_sock.exists())

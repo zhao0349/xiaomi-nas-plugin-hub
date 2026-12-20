@@ -5749,6 +5749,10 @@ class DockerCtlBackend:
                         except (OSError, SecurityBoundaryError):
                             pass
                     raise
+                self._update_operation_progress(
+                    op_id,
+                    detail=f"Compose 编排栈 {cleaned_stack} 已部署并提交正式配置",
+                )
                 res = {
                     "ok": True,
                     "stackName": cleaned_stack,

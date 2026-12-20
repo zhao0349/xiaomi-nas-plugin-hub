@@ -51,6 +51,7 @@ class MissingRecordingCleanup:
         self._notifier = notification_reporter or HubNotificationReporter("nvr", "摄像头录像")
         self._interrupted_save_pending = False
         self._interrupted_notif_id: str | None = None
+        self._interrupted_notif_gen = 0
         job = self.state["job"]
         if job and job["status"] == "running":
             job.update(status="failed", error="上次清理因服务重启中断，已提交的清理仍然有效。")
@@ -98,9 +99,9 @@ class MissingRecordingCleanup:
             test_id="nvr-missing-job",
         )
 
-    def _report_interrupted(self, job_snapshot: dict) -> None:
+    def _report_interrupted(self, job_snapshot: dict) -> int:
         err = str(job_snapshot.get("error") or "上次清理因服务重启中断，已提交的清理仍然有效。")
-        self._notifier.upsert(
+        return self._notifier.upsert(
             self._notif_id(job_snapshot["id"]),
             title="清理失效录像记录",
             status="interrupted",
@@ -130,6 +131,7 @@ class MissingRecordingCleanup:
             self.state["job"] = job
             self._interrupted_save_pending = False
             self._interrupted_notif_id = None
+            self._interrupted_notif_gen = 0
             job_snapshot = job.copy()
             self._save()
             # Enqueue before spawning worker so fast completion/failure cannot be overwritten by "running".
@@ -160,16 +162,26 @@ class MissingRecordingCleanup:
         with self.lock:
             pending_save = self._interrupted_save_pending
             interrupted_nid = self._interrupted_notif_id
+            interrupted_gen = self._interrupted_notif_gen
         if pending_save and interrupted_nid:
-            delivered = self._notifier.wait_delivered(interrupted_nid, timeout=1.5)
+            delivered = self._notifier.wait_delivered(
+                interrupted_nid,
+                timeout=1.5,
+                target_gen=interrupted_gen if interrupted_gen > 0 else None,
+            )
             if delivered:
                 with self.lock:
                     if self._interrupted_save_pending:
                         self._save()
                         self._interrupted_save_pending = False
                         self._interrupted_notif_id = None
+                        self._interrupted_notif_gen = 0
             if self._owns_notifier:
                 self._notifier.close(timeout=0.5 if delivered else 0.2)
+                with self.lock:
+                    self._interrupted_save_pending = False
+                    self._interrupted_notif_id = None
+                    self._interrupted_notif_gen = 0
         elif self._owns_notifier:
             self._notifier.close(timeout=1.5)
 
@@ -201,7 +213,7 @@ class MissingRecordingCleanup:
                     # Keep status="running" on disk until interrupted notification is confirmed delivered.
                     self._interrupted_save_pending = True
                     self._interrupted_notif_id = self._notif_id(job_snapshot["id"])
-                    self._report_interrupted(job_snapshot)
+                    self._interrupted_notif_gen = self._report_interrupted(job_snapshot)
                 else:
                     self._save()
                     self._report_failed(job_snapshot["id"], error)

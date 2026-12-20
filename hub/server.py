@@ -695,14 +695,13 @@ class HubWebServer(ThreadingHTTPServer):
                 self.notification_center.start_gc_thread()
                 self._owns_notification_center = True
             except Exception:
-                self.notification_center.stop_gc_thread()
-                if self._owns_internal_notification_server and self.internal_notification_server is not None:
-                    self.internal_notification_server.stop()
-                elif self.internal_notification_server is not None:
+                if (
+                    not self._owns_internal_notification_server
+                    and self.internal_notification_server is not None
+                ):
                     self.internal_notification_server.server_close()
-                if self._owns_webapp_proxy and self.webapp_proxy is not None:
-                    self.webapp_proxy.stop()
-                super().server_close()
+                    self.internal_notification_server = None
+                self.server_close()
                 raise
 
     def _probe_notification_owner_liveness(
@@ -803,6 +802,7 @@ class HubWebServer(ThreadingHTTPServer):
         finally:
             super().server_close()
             if self.socket_path is not None and self._bound_unix_socket:
+                self._bound_unix_socket = False
                 try:
                     st = os.lstat(self.socket_path)
                     if stat.S_ISSOCK(st.st_mode) and (
