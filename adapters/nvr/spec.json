@@ -34,6 +34,7 @@
     "hub/log_utils.py",
     "hub/security.py",
     "hub/download_bridge.py",
+    "hub/notification_reporter.py",
     "hub/operations.py",
     "hub/nvr_transport.py",
     "hub/services/nvr_sqlite.py",

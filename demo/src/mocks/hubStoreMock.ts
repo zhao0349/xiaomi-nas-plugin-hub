@@ -723,6 +723,10 @@ export class HubStoreMock implements DemoEndpointHandler {
     return { ok: true, item: normalized };
   }
 
+  publishPluginNotification(payload: Record<string, unknown>): void {
+    this.upsertDemoNotification(payload, Date.now());
+  }
+
   getCatalogPackages(): readonly CatalogPackage[] {
     return this.packages;
   }

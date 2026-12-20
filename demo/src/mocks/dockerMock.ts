@@ -20,9 +20,32 @@ export class DockerMock implements DemoEndpointHandler {
   private composeEngine!: DockerComposeEngineStatus;
   private hostPrivilege!: DockerHostPrivilegeStatus;
   private pendingChallengeNonce = '';
+  private opSeq = 0;
+  private readonly onNotify?: (payload: Record<string, unknown>) => void;
 
-  constructor() {
+  constructor(onNotify?: (payload: Record<string, unknown>) => void) {
+    this.onNotify = onNotify;
     this.reset();
+  }
+
+  private notifyOpSucceeded(
+    title: string,
+    detail: string,
+    testId: string,
+  ): void {
+    const opId = `demo-dk-op-${Date.now()}-${++this.opSeq}`;
+    this.onNotify?.({
+      id: `dockerctl:op:${opId}`,
+      ownerPluginId: 'dockerctl',
+      ownerLabel: 'Docker 控制台',
+      title,
+      status: 'succeeded',
+      stage: '已完成',
+      progressMode: 'determinate',
+      percent: 100,
+      detail,
+      testId,
+    });
   }
 
   reset(): void {
@@ -309,6 +332,11 @@ export class DockerMock implements DemoEndpointHandler {
       const summary = running
         ? `容器 ${target.name} 已按 ${nextImage} 重建并通过健康稳定性核验（旧镜像已保留）。`
         : `容器 ${target.name} 升级前处于停止状态，已按新镜像原地重建并保持停止（旧镜像已保留）。`;
+      this.notifyOpSucceeded(
+        `升级容器 ${target.name}`,
+        summary,
+        'docker-container-upgrade-operation-card',
+      );
       return jsonResponse({
         ok: true,
         accepted: false,
@@ -344,7 +372,13 @@ export class DockerMock implements DemoEndpointHandler {
         createdAtLabel: '今日创建',
         inUse: false,
       });
-      return jsonResponse({ ok: true, pulledImage: `${repository}:${tag}` });
+      const pulledRef = `${repository}:${tag}`;
+      this.notifyOpSucceeded(
+        `拉取镜像 ${pulledRef}`,
+        `已完成镜像拉取：${pulledRef}`,
+        'docker-pull-operation-card',
+      );
+      return jsonResponse({ ok: true, pulledImage: pulledRef });
     }
     if (p === '/api/images/remove' && req.method === 'POST') {
       const body = req.bodyJson<{ image?: string }>();
@@ -360,6 +394,11 @@ export class DockerMock implements DemoEndpointHandler {
       if (!this.composeStacks.some((s) => s.name === stackName)) {
         this.composeStacks.unshift({ name: stackName, updatedAt: Date.now() });
       }
+      this.notifyOpSucceeded(
+        `部署 Compose 栈 ${stackName}`,
+        `已验证并部署 Compose 编排栈：${stackName}`,
+        'docker-compose-up-operation-card',
+      );
       return jsonResponse({ ok: true, accepted: false, stackName });
     }
     if (p === '/api/compose/engine/install' && req.method === 'POST') {
@@ -370,6 +409,11 @@ export class DockerMock implements DemoEndpointHandler {
         managedInstalled: true,
         canUninstallManaged: true,
       };
+      this.notifyOpSucceeded(
+        '安装受管 Compose 引擎',
+        '已完成受管 Compose 引擎安装与校验',
+        'docker-compose-engine-operation-card',
+      );
       return jsonResponse({ ok: true, accepted: false, composeEngine: this.composeEngine });
     }
     if (p === '/api/compose/engine/uninstall' && req.method === 'POST') {

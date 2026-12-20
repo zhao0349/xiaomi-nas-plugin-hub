@@ -47,6 +47,8 @@ from .download_bridge import build_download_bridge_capabilities, stage_export_fi
 from .installer import HubError, HubInstaller
 from .manifest import MAX_PACKAGE_BYTES
 from .notifications import (
+    DEFAULT_INTERNAL_NOTIFICATION_SOCKET,
+    InternalNotificationServer,
     NotificationActiveError,
     NotificationCenter,
     NotificationValidationError,
@@ -444,6 +446,7 @@ class HubWebServer(ThreadingHTTPServer):
         shared_security_from: HubWebServer | None = None,
         lan_tls_cert_path: Path | None = None,
         lan_tls_port: int | None = None,
+        internal_notification_socket: str | Path | tuple[str, int] | None = None,
         pool_mount: Path | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -489,6 +492,8 @@ class HubWebServer(ThreadingHTTPServer):
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
         self._owns_notification_center = False
+        self._owns_internal_notification_server = False
+        self.internal_notification_server: InternalNotificationServer | None = None
         effective_state_dir = state_dir
         if effective_state_dir is None:
             effective_state_dir = getattr(installer, "security_state_dir", None) or getattr(
@@ -614,10 +619,12 @@ class HubWebServer(ThreadingHTTPServer):
             self.lan_internal_proxy_token = shared_security_from.lan_internal_proxy_token
             self.web_app_store = shared_security_from.web_app_store
             self.webapp_proxy = shared_security_from.webapp_proxy
+            self.internal_notification_server = shared_security_from.internal_notification_server
         elif health_only:
             self.lan_internal_proxy_token = ""
             self.web_app_store = None
             self.webapp_proxy = None
+            self.internal_notification_server = None
         else:
             self.lan_internal_proxy_token = secrets.token_urlsafe(32)
             extra_ports = {self.lan_tls_port}
@@ -666,13 +673,33 @@ class HubWebServer(ThreadingHTTPServer):
                     lan_internal_token=self.lan_internal_proxy_token,
                     logger=self.logger,
                 )
+            notif_addr: str | Path | tuple[str, int] | None = internal_notification_socket
+            if notif_addr is None and self.is_unix_socket and self.socket_path is not None:
+                notif_addr = (
+                    Path(DEFAULT_INTERNAL_NOTIFICATION_SOCKET)
+                    if self.socket_path == Path(DEFAULT_UNIX_SOCKET)
+                    else (self.socket_path.parent / "notifications.sock")
+                )
+            if notif_addr is not None:
+                self.internal_notification_server = InternalNotificationServer(
+                    notif_addr,
+                    center=self.notification_center,
+                    logger=self.logger,
+                )
             try:
                 self.webapp_proxy.start()
                 self._owns_webapp_proxy = True
+                if self.internal_notification_server is not None:
+                    self.internal_notification_server.start()
+                    self._owns_internal_notification_server = True
                 self.notification_center.start_gc_thread()
                 self._owns_notification_center = True
             except Exception:
                 self.notification_center.stop_gc_thread()
+                if self._owns_internal_notification_server and self.internal_notification_server is not None:
+                    self.internal_notification_server.stop()
+                elif self.internal_notification_server is not None:
+                    self.internal_notification_server.server_close()
                 if self._owns_webapp_proxy and self.webapp_proxy is not None:
                     self.webapp_proxy.stop()
                 super().server_close()
@@ -766,6 +793,11 @@ class HubWebServer(ThreadingHTTPServer):
         try:
             if getattr(self, "_owns_notification_center", False) and getattr(self, "notification_center", None) is not None:
                 self.notification_center.stop_gc_thread()
+            if (
+                getattr(self, "_owns_internal_notification_server", False)
+                and getattr(self, "internal_notification_server", None) is not None
+            ):
+                self.internal_notification_server.stop()
             if getattr(self, "_owns_webapp_proxy", False) and getattr(self, "webapp_proxy", None) is not None:
                 self.webapp_proxy.stop()
         finally:
@@ -800,6 +832,7 @@ class HubUnixWebServer(HubWebServer):
         state_dir: Path | None = None,
         lan_tls_cert_path: Path | None = None,
         lan_tls_port: int | None = None,
+        internal_notification_socket: str | Path | tuple[str, int] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(
@@ -816,6 +849,7 @@ class HubUnixWebServer(HubWebServer):
             state_dir=state_dir,
             lan_tls_cert_path=lan_tls_cert_path,
             lan_tls_port=lan_tls_port,
+            internal_notification_socket=internal_notification_socket,
             logger=logger,
         )
 

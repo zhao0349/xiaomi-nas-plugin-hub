@@ -7,7 +7,6 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
-import { operationToNotificationInput } from '../lib/notificationCenter';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -16,7 +15,6 @@ import {
   mergeOperationSnapshot,
   normalizeOperationList,
   normalizeOperationSnapshot,
-  selectVisibleOperations,
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
@@ -225,7 +223,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
   const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
-  const { publish, toast } = useNotificationCenter();
+  const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
+  const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
+  notifActiveCountRef.current = notifSummary.activeCount;
   const setStatusNotice = useCallback(
     (msg: string | null) => {
       if (msg) {
@@ -240,7 +240,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const topologyRevision = useRef(0);
   const hostPrivilegeRevisionRef = useRef(0);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
-  const publishedOpSigRef = useRef<Map<string, string>>(new Map());
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
   const trackedOpIdsRef = useRef(new Set<string>());
   const [hasTrackedOperations, setHasTrackedOperations] = useState(false);
@@ -323,7 +322,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     topologyRevision.current += 1;
     hostPrivilegeRevisionRef.current += 1;
     setOperations([]);
-    publishedOpSigRef.current.clear();
     sessionOpIdsRef.current.clear();
     trackedOpIdsRef.current.clear();
     setHasTrackedOperations(false);
@@ -513,36 +511,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     if (!isOperationActive(op) || trackedOpIdsRef.current.has(op.operationId)) {
       setOperations((prev) => mergeOperationSnapshot(prev, op));
     }
-  }, [trackActiveOperation]);
-
-  useEffect(() => {
-    const visibleOps = selectVisibleOperations(operations, {
-      sessionOpIds: sessionOpIdsRef.current,
-    });
-    for (const op of visibleOps) {
-      const payload = operationToNotificationInput(op, {
-        idPrefix: 'dockerctl:op',
-        ownerPluginId: 'dockerctl',
-        ownerLabel: 'Docker 控制台',
-        testIdMap: {
-          pull_image: 'docker-pull-operation-card',
-          container_upgrade: 'docker-container-upgrade-operation-card',
-          compose_engine_install: 'docker-compose-engine-operation-card',
-          compose_up: 'docker-compose-up-operation-card',
-        },
-      });
-      const sig = JSON.stringify(payload);
-      if (publishedOpSigRef.current.get(payload.id) === sig) {
-        continue;
-      }
-      publishedOpSigRef.current.set(payload.id, sig);
-      void publish(payload).then((result) => {
-        if (result === 'failed' && publishedOpSigRef.current.get(payload.id) === sig) {
-          publishedOpSigRef.current.delete(payload.id);
-        }
-      });
-    }
-  }, [operations, publish]);
+    void refreshNotifications();
+  }, [refreshNotifications, trackActiveOperation]);
 
   useEffect(() => {
     if (!hasTrackedOperations || typeof window === 'undefined') {
@@ -573,6 +543,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }
       const updates = new Map<string, OperationSnapshot | null>();
       let refreshNeeded = false;
+      let notifRefreshNeeded = false;
       for (const { id, res } of details) {
         if (res.status === 404 && res.errorCode === 'OPERATION_NOT_FOUND') {
           trackedOpIdsRef.current.delete(id);
@@ -580,6 +551,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           updates.set(id, null);
           setStatusNotice('后台任务记录已过期，无法取得最终状态');
           refreshNeeded = true;
+          notifRefreshNeeded = true;
           continue;
         }
         const operation = res.ok ? normalizeOperationSnapshot(res.data) : null;
@@ -588,9 +560,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         updates.set(id, operation);
         if (isOperationActive(operation)) {
+          if (notifActiveCountRef.current === 0) {
+            notifRefreshNeeded = true;
+          }
           continue;
         }
         trackedOpIdsRef.current.delete(id);
+        notifRefreshNeeded = true;
         const pendingCtx = pendingOpContextRef.current.get(operation.operationId);
         pendingOpContextRef.current.delete(operation.operationId);
         if (operation.operationStatus === 'succeeded') {
@@ -647,6 +623,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (updates.size > 0) {
         setOperations((prev) => mergeOperationDetails(prev, updates));
       }
+      if (notifRefreshNeeded) {
+        void refreshNotifications();
+      }
       if (refreshNeeded) {
         await fetchLiveOverview({ clearNoticeOnSuccess: false, signal: controller.signal });
       }
@@ -673,7 +652,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [fetchLiveOverview, hasTrackedOperations]);
+  }, [fetchLiveOverview, hasTrackedOperations, refreshNotifications]);
 
   const activePullOrComposeOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['pull_image', 'compose_up', 'container_upgrade'] }),
@@ -1324,6 +1303,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setUpgradeTarget(null);
       setUpgradeHighRiskConfirm(null);
       setUpgradeHighRiskChecked(false);
+      void refreshNotifications();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(summary);
     } finally {
@@ -1438,6 +1418,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         return;
       }
       setPullInput('');
+      void refreshNotifications();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(`已完成镜像拉取：${res.data.pulledImage || trimmed}`);
     } finally {
@@ -1560,6 +1541,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setStatusNotice(`已转入后台部署 Compose 栈：${resolvedStack}`);
         return;
       }
+      void refreshNotifications();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(`已验证并部署 Compose 编排栈：${resolvedStack}`);
     } finally {
@@ -1667,6 +1649,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           setComposeEngine(nextEng);
         }
       }
+      void refreshNotifications();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setComposeCustomOpen(false);
       setStatusNotice(

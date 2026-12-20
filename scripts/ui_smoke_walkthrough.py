@@ -27,6 +27,7 @@ from scripts.chromium_cdp import CDPClient, find_chromium_binary
 
 from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
+from hub.notification_reporter import HubNotificationReporter
 from hub.registry import atomic_write_json
 from hub.security import DataPoolSandbox
 from hub.server import HubWebServer
@@ -543,7 +544,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             (pool_mount / "u10001" / "data" / d).mkdir(parents=True, exist_ok=True)
 
         kw_proxy = {"user_id": "u10001", "admin_users": {"u10001", "10001"}, "dev": False, "trusted_proxy": True, "proxy_token": proxy_tok, "require_account_header": True}
-        hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app")
+        hub_app = HubWebServer(("127.0.0.1", 0), installer=installer, admin_users={"u10001", "10001"}, trusted_proxy=True, proxy_token=proxy_tok, require_account_header=True, state_dir=root / "h_app", internal_notification_socket=("127.0.0.1", 0))
+        assert hub_app.internal_notification_server is not None
+        notif_addr = hub_app.internal_notification_server.server_address
+        assert isinstance(notif_addr, tuple)
+        notif_reporters: list[HubNotificationReporter] = []
         hub_lan = HubWebServer(("127.0.0.1", 0), installer=installer, admin_users={"u10001", "10001"}, trusted_proxy=False, shared_security_from=hub_app)
         password = "walkthrough-owner-password"
         hub_lan.lan_auth.reset_password(password)
@@ -637,7 +642,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return 0, "aaa111: Pull complete\n", ""
             return 0, "", ""
 
-        dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0), ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui", **kw_proxy)
+        dk_notifier = HubNotificationReporter("dockerctl", "Docker 控制台", tcp_address=notif_addr)
+        notif_reporters.append(dk_notifier)
+        dk_srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=root / "dk_s", compose_dir=root / "dk_c", pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_dk, http_long_op_wait_sec=0, notification_reporter=dk_notifier), ui_dir=REPO_ROOT / "adapters" / "dockerctl" / "ui", **kw_proxy)
         pcb_b = PcBackupBackend(state_dir=root / "pcb_s", pool_mount=pool_mount, owner_id="u10001")
         pairing_doc = pcb_b.create_pairing(nas_url="https://127.0.0.1:18443", cert_sha256="b" * 64, label="Smoke")
         import base64 as _b64
@@ -661,11 +668,15 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         wd_b.create_task(name="相册同步", direction="upload", connection_id=wd_c["id"], nas_path="/nas/pool0/u10001/data/Photos", remote_path="/Backup", schedule="6h")
         wd_srv = WebdavHTTPServer(("127.0.0.1", 0), backend=wd_b, ui_dir=REPO_ROOT / "adapters" / "webdav" / "ui", **kw_proxy)
         qb_driver = WalkthroughDownloadDriver()
-        qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=qb_driver)
+        qb_notifier = HubNotificationReporter("qbittorrent", "qBittorrent", tcp_address=notif_addr)
+        notif_reporters.append(qb_notifier)
+        qb_b = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb_s", pool_mount=pool_mount, owner_id="u10001", driver=qb_driver, notification_reporter=qb_notifier)
         active_task = qb_b.create_task(source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso", save_path="/nas/pool0/u10001/data/MediaLibrary")
         qb_b.create_task(source_uri="https://mirrors.example.org/missing-check/ArchLinux-2026.torrent", save_path="/nas/pool0/u10001/data/Documents")
         qb_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=qb_b, ui_dir=REPO_ROOT / "adapters" / "qbittorrent" / "ui", **kw_proxy)
-        mx_b = DownloadBackend(provider_id="motrix", state_dir=root / "mx_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver())
+        mx_notifier = HubNotificationReporter("motrix", "Motrix", tcp_address=notif_addr)
+        notif_reporters.append(mx_notifier)
+        mx_b = DownloadBackend(provider_id="motrix", state_dir=root / "mx_s", pool_mount=pool_mount, owner_id="u10001", driver=WalkthroughDownloadDriver(), notification_reporter=mx_notifier)
         mx_srv = DownloadHTTPServer(("127.0.0.1", 0), backend=mx_b, ui_dir=REPO_ROOT / "adapters" / "motrix" / "ui", **kw_proxy)
         gw_115 = WalkthroughCloudGateway("115sync")
         c115_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=root / "115_s", pool_mount=pool_mount, owner_id="u10001", gateway=gw_115), ui_dir=REPO_ROOT / "adapters" / "115sync" / "ui", **kw_proxy)
@@ -1347,6 +1358,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             try: proc.wait(timeout=5)
             except subprocess.TimeoutExpired: proc.kill()
             for s in servers: s.shutdown(); s.server_close()
+            for rep in notif_reporters: rep.close(timeout=1.0)
             nvr_media.close()
             nvr_engine.close()
 

@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from hub.notification_reporter import HubNotificationReporter
+from hub.notifications import InternalNotificationServer, NotificationCenter
 from hub.operations import DockerPullProgressParser
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
 from hub.services import dockerctl_service
@@ -2698,6 +2700,112 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertEqual((ctx_busy.exception.code, ctx_busy.exception.status), ("PULL_IN_PROGRESS", 429))
             finally:
                 dk._pull_semaphore.release()
+
+    def test_backend_notification_reporter_lifecycle_confirm_remove_and_restart(self) -> None:
+        center = NotificationCenter()
+        srv = InternalNotificationServer(("127.0.0.1", 0), center)
+        srv.start()
+        self.addCleanup(srv.stop)
+        port = srv.server_port
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+            compose_dir = root / "compose"
+            compose_dir.mkdir(parents=True)
+
+            # Seed one old succeeded op and one active running op to verify only newly interrupted ops report
+            atomic_write_private_json(
+                state_dir / "operations-state.json",
+                {
+                    "version": 1,
+                    "operations": [
+                        {
+                            "operationId": "dk-op-old-done",
+                            "kind": "pull_image",
+                            "target": "old:1",
+                            "title": "拉取镜像 old:1",
+                            "operationStatus": "succeeded",
+                            "stage": "已完成",
+                            "progressMode": "determinate",
+                            "percent": 100.0,
+                            "startedAtMs": 1000,
+                            "updatedAtMs": 2000,
+                            "finishedAtMs": 2000,
+                        },
+                        {
+                            "operationId": "dk-op-interrupted",
+                            "kind": "pull_image",
+                            "target": "busybox:latest",
+                            "title": "拉取镜像 busybox:latest",
+                            "operationStatus": "running",
+                            "stage": "下载中",
+                            "progressMode": "indeterminate",
+                            "startedAtMs": 3000,
+                            "updatedAtMs": 3500,
+                        },
+                    ],
+                },
+                mode=0o600,
+            )
+
+            rep = HubNotificationReporter(
+                "dockerctl",
+                "Docker 控制台",
+                tcp_address=("127.0.0.1", port),
+                progress_min_interval_sec=0.0,
+            )
+            self.addCleanup(rep.close, 2.0)
+            dk = DockerCtlBackend(
+                state_dir=state_dir,
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                notification_reporter=rep,
+                require_pool_ready=False,
+            )
+            self.addCleanup(dk.close)
+
+            self.assertTrue(rep.flush(timeout=2.0))
+            boot_ids = {i["id"]: i for i in center.list_visible()}
+            self.assertNotIn("dockerctl:op:dk-op-old-done", boot_ids)
+            self.assertEqual(boot_ids["dockerctl:op:dk-op-interrupted"]["status"], "interrupted")
+
+            # Active -> progress -> succeeded
+            op_id, _ = dk._create_operation(kind="pull_image", target="alpine:3.20")
+            self.assertTrue(rep.flush(timeout=2.0))
+            dk._update_operation_progress(op_id, stage="下载中", progress_mode="determinate", percent=55, detail="55%")
+            self.assertTrue(rep.flush(timeout=2.0))
+            mid = {i["id"]: i for i in center.list_visible()}
+            self.assertEqual(mid[f"dockerctl:op:{op_id}"]["percent"], 55.0)
+            dk._finish_operation_success(op_id, {"ok": True})
+            self.assertTrue(rep.flush(timeout=2.0))
+            done = {i["id"]: i for i in center.list_visible()}
+            self.assertEqual(done[f"dockerctl:op:{op_id}"]["status"], "succeeded")
+
+            # Confirmation-required exception removes notification rather than leaving failed alert
+            confirm_op_id, _ = dk._create_operation(kind="compose_up", target="stack-a")
+            self.assertTrue(rep.flush(timeout=2.0))
+            self.assertIn(f"dockerctl:op:{confirm_op_id}", {i["id"] for i in center.list_visible()})
+            dk._finish_operation_error(
+                confirm_op_id,
+                dockerctl_service.HostPrivilegeConfirmationRequired(
+                    "需要确认",
+                    findings=[],
+                    action_kind="compose_up",
+                ),
+            )
+            self.assertTrue(rep.flush(timeout=2.0))
+            self.assertNotIn(f"dockerctl:op:{confirm_op_id}", {i["id"] for i in center.list_visible()})
+
+            # Normal failure reports failed
+            fail_op_id, _ = dk._create_operation(kind="pull_image", target="bad:img")
+            dk._finish_operation_error(fail_op_id, SecurityBoundaryError("PULL_FAILED", "拉取失败", 502))
+            self.assertTrue(rep.flush(timeout=2.0))
+            failed_items = {i["id"]: i for i in center.list_visible()}
+            self.assertEqual(failed_items[f"dockerctl:op:{fail_op_id}"]["status"], "failed")
 
 
 

@@ -54,15 +54,18 @@ export class DemoBackendRouter {
   readonly plugins: Record<string, DemoEndpointHandler>;
 
   constructor() {
+    const onNotify = (payload: Record<string, unknown>) => {
+      this.hubStore.publishPluginNotification(payload);
+    };
     this.plugins = {
       devicemanager: new DeviceManagerMock(),
       songloft: new SongloftMock(),
-      dockerctl: new DockerMock(),
-      nvr: new NvrMock(),
+      dockerctl: new DockerMock(onNotify),
+      nvr: new NvrMock(onNotify),
       pcbackup: new PcBackupMock(),
       webdav: new WebdavMock(),
-      qbittorrent: new DownloadMock('qbittorrent'),
-      motrix: new DownloadMock('motrix'),
+      qbittorrent: new DownloadMock('qbittorrent', onNotify),
+      motrix: new DownloadMock('motrix', onNotify),
       '115sync': new CloudSyncMock('115sync'),
       aliyundrivesync: new CloudSyncMock('aliyundrivesync'),
     };

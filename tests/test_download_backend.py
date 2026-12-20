@@ -22,6 +22,8 @@ from typing import Any
 from unittest import mock
 
 import hub.services.download_service as dl_mod
+from hub.notification_reporter import HubNotificationReporter
+from hub.notifications import InternalNotificationServer, NotificationCenter
 from hub.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json
 from hub.services.download_service import (
     MANAGED_CONTAINER_LABEL_KEY,
@@ -1809,6 +1811,91 @@ class DownloadBackendTest(unittest.TestCase):
                     save_path="/nas/pool0/u10001/data/medialibrary",
                 )
             self.assertEqual((ctx_dl_case.exception.code, ctx_dl_case.exception.status), ("SUBFOLDER_CASE_CONFLICT", 409))
+
+    def test_backend_notification_reporter_lifecycle_and_restart(self) -> None:
+        center = NotificationCenter()
+        srv = InternalNotificationServer(("127.0.0.1", 0), center)
+        srv.start()
+        self.addCleanup(srv.stop)
+        port = srv.server_port
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "qb-state"
+            state_dir.mkdir(parents=True)
+            atomic_write_private_json(
+                state_dir / "operations-state.json",
+                {
+                    "version": 1,
+                    "operations": [
+                        {
+                            "operationId": "dl-op-old-done",
+                            "kind": "engine_deploy",
+                            "target": "old:1",
+                            "title": "部署受管 qBittorrent 引擎",
+                            "operationStatus": "succeeded",
+                            "stage": "已完成",
+                            "progressMode": "determinate",
+                            "percent": 100.0,
+                            "startedAtMs": 1000,
+                            "updatedAtMs": 2000,
+                            "finishedAtMs": 2000,
+                        },
+                        {
+                            "operationId": "dl-op-interrupted",
+                            "kind": "engine_deploy",
+                            "target": "new:1",
+                            "title": "部署受管 qBittorrent 引擎",
+                            "operationStatus": "running",
+                            "stage": "拉取镜像",
+                            "progressMode": "indeterminate",
+                            "startedAtMs": 3000,
+                            "updatedAtMs": 3500,
+                        },
+                    ],
+                },
+                mode=0o600,
+            )
+            rep = HubNotificationReporter(
+                "qbittorrent",
+                "qBittorrent",
+                tcp_address=("127.0.0.1", port),
+                progress_min_interval_sec=0.0,
+            )
+            self.addCleanup(rep.close, 2.0)
+            qb = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                driver=StubDownloadDriver(),
+                notification_reporter=rep,
+                require_pool_ready=False,
+            )
+            self.addCleanup(qb.close)
+
+            self.assertTrue(rep.flush(timeout=2.0))
+            boot = {i["id"]: i for i in center.list_visible()}
+            self.assertNotIn("qbittorrent:op:dl-op-old-done", boot)
+            self.assertEqual(boot["qbittorrent:op:dl-op-interrupted"]["status"], "interrupted")
+
+            op_id, _ = qb._create_engine_operation(kind="engine_deploy", target="img:latest")
+            self.assertTrue(rep.flush(timeout=2.0))
+            qb._update_engine_operation_progress(op_id, stage="下载镜像", progress_mode="determinate", percent=60, detail="60%")
+            self.assertTrue(rep.flush(timeout=2.0))
+            mid = {i["id"]: i for i in center.list_visible()}
+            self.assertEqual(mid[f"qbittorrent:op:{op_id}"]["percent"], 60.0)
+            qb._finish_engine_operation_success(op_id, {"ok": True})
+            self.assertTrue(rep.flush(timeout=2.0))
+            done = {i["id"]: i for i in center.list_visible()}
+            self.assertEqual(done[f"qbittorrent:op:{op_id}"]["status"], "succeeded")
+
+            fail_op_id, _ = qb._create_engine_operation(kind="engine_deploy", target="bad:img")
+            qb._finish_engine_operation_error(fail_op_id, SecurityBoundaryError("PULL_FAILED", "部署失败", 502))
+            self.assertTrue(rep.flush(timeout=2.0))
+            failed = {i["id"]: i for i in center.list_visible()}
+            self.assertEqual(failed[f"qbittorrent:op:{fail_op_id}"]["status"], "failed")
 
 
 if __name__ == "__main__":
