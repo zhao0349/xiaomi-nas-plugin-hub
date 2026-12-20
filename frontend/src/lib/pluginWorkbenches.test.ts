@@ -476,6 +476,7 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   const pendingHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpPending } }));
   assert.ok(pendingHtml.includes('data-testid="docker-host-privilege-banner"'));
   assert.ok(pendingHtml.includes('class="hg-modal-warn-box"'));
+  assert.ok(pendingHtml.includes('tabindex="-1"'));
   assert.ok(pendingHtml.includes('hg-host-priv-code-chip'));
   assert.ok(pendingHtml.includes('hg-host-priv-cmd-code'));
   assert.ok(pendingHtml.includes('ABCD1234'));

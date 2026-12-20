@@ -1980,6 +1980,15 @@ input[type="number"]::-webkit-outer-spin-button {
   animation: hg-warn-banner-arrive 1.2s ease-out 1;
 }
 
+.hg-modal-warn-box:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hg-modal-warn-box:focus-visible {
+  outline: 2px solid var(--status-warn-icon);
+  outline-offset: 2px;
+}
+
 .hg-modal-danger-box {
   min-width: 0;
   max-width: 100%;

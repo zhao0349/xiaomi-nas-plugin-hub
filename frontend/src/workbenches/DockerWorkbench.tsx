@@ -1028,10 +1028,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setHostPrivPanelOpen(true);
       if (nextHp.state === 'PENDING') {
         setHostPrivRevealSeq((prev) => prev + 1);
+        setStatusNotice(
+          nextHp.pendingCode
+            ? `已生成一次性授权码 ${nextHp.pendingCode}（10 分钟内有效），请在顶部高亮栏复制 SSH 命令完成授权。`
+            : '已提交宿主级权限申请，请在顶部高亮栏查看并复制 SSH 命令完成授权。',
+        );
+      } else {
+        setStatusNotice('宿主级权限状态已更新。');
       }
-      setStatusNotice(
-        `已生成一次性授权码 ${nextHp.pendingCode}（10 分钟内有效），请在顶部高亮栏复制 SSH 命令完成授权。`,
-      );
     }
   };
 
@@ -1045,60 +1049,103 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     ) {
       return undefined;
     }
-    lastHandledRevealSeqRef.current = hostPrivRevealSeq;
+    let cancelled = false;
     let highlightTimer: number | null = null;
+    let cleanupAnimListener: (() => void) | null = null;
     const rafId = window.requestAnimationFrame(() => {
+      if (cancelled) {
+        return;
+      }
       const bannerEl = hostPrivBannerRef.current;
       if (!bannerEl) {
         return;
       }
+      // Mark consumed only when rAF actually executes so cancelled/remounted setups do not drop the scroll.
+      lastHandledRevealSeqRef.current = hostPrivRevealSeq;
+      try {
+        bannerEl.focus({ preventScroll: true });
+      } catch {
+        try {
+          bannerEl.focus();
+        } catch {
+          // Ignore focus errors in restricted environments
+        }
+      }
       const reducedMotion = prefersReducedMotion();
       const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
+      const measureStickyTopbarHeight = (root: HTMLElement | null): number => {
+        const topbar = root?.querySelector<HTMLElement>('.hg-topbar');
+        if (!topbar) {
+          return 0;
+        }
+        const pos = window.getComputedStyle?.(topbar)?.position;
+        if (pos && pos !== 'sticky' && pos !== 'fixed') {
+          return 0;
+        }
+        return topbar.getBoundingClientRect().height;
+      };
       const scrollContainer = bannerEl.closest<HTMLElement>('[data-hg-scroll-container="true"]');
       if (scrollContainer) {
         const containerTop = scrollContainer.getBoundingClientRect().top;
-        const stickyHeaderHeight =
-          scrollContainer.querySelector<HTMLElement>('.hg-topbar')?.getBoundingClientRect().height ??
-          0;
         const targetTop = computeScrollTargetTop({
           elementTop: bannerEl.getBoundingClientRect().top,
           containerTop,
           currentScrollTop: scrollContainer.scrollTop,
-          stickyHeaderHeight,
+          stickyHeaderHeight: measureStickyTopbarHeight(scrollContainer),
           gapPx: 14,
         });
         if (typeof scrollContainer.scrollTo === 'function') {
-          scrollContainer.scrollTo({ top: targetTop, behavior });
+          try {
+            scrollContainer.scrollTo({ top: targetTop, behavior });
+          } catch {
+            scrollContainer.scrollTop = targetTop;
+          }
         } else {
           scrollContainer.scrollTop = targetTop;
         }
       } else {
         const currentY =
           window.scrollY ?? window.pageYOffset ?? document.documentElement?.scrollTop ?? 0;
-        const stickyHeaderHeight =
-          bannerEl
-            .closest<HTMLElement>('.hg-app-shell')
-            ?.querySelector<HTMLElement>('.hg-topbar')
-            ?.getBoundingClientRect().height ?? 0;
         const targetTop = computeScrollTargetTop({
           elementTop: bannerEl.getBoundingClientRect().top,
           containerTop: 0,
           currentScrollTop: currentY,
-          stickyHeaderHeight,
+          stickyHeaderHeight: measureStickyTopbarHeight(
+            bannerEl.closest<HTMLElement>('.hg-app-shell'),
+          ),
           gapPx: 14,
         });
-        window.scrollTo({ top: targetTop, behavior });
+        try {
+          window.scrollTo({ top: targetTop, behavior });
+        } catch {
+          window.scrollTo(0, targetTop);
+        }
       }
       if (!reducedMotion) {
         setHostPrivBannerHighlighted(true);
-        highlightTimer = window.setTimeout(() => {
-          highlightTimer = null;
+        const finishHighlight = () => {
+          if (highlightTimer !== null) {
+            window.clearTimeout(highlightTimer);
+            highlightTimer = null;
+          }
+          cleanupAnimListener?.();
+          cleanupAnimListener = null;
           setHostPrivBannerHighlighted(false);
-        }, 1250);
+        };
+        const onAnimEnd = (event: AnimationEvent) => {
+          if (event.target === bannerEl && event.animationName === 'hg-warn-banner-arrive') {
+            finishHighlight();
+          }
+        };
+        bannerEl.addEventListener('animationend', onAnimEnd);
+        cleanupAnimListener = () => bannerEl.removeEventListener('animationend', onAnimEnd);
+        highlightTimer = window.setTimeout(finishHighlight, 1350);
       }
     });
     return () => {
+      cancelled = true;
       window.cancelAnimationFrame(rafId);
+      cleanupAnimListener?.();
       if (highlightTimer !== null) {
         window.clearTimeout(highlightTimer);
       }
@@ -2129,6 +2176,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       (hostPrivilege.state === 'PENDING' || hostPrivilege.state === 'ENABLED') ? (
         <div
           ref={hostPrivBannerRef}
+          tabIndex={-1}
           className={
             hostPrivilege.state === 'ENABLED'
               ? 'hg-modal-danger-box'
