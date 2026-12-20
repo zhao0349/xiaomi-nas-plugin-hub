@@ -483,6 +483,22 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         self.assertEqual(items2[nid]["stage"], "服务重启中断")
         self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["job"]["status"], "failed")
 
+        # Closing an injected enabled reporter before svc.close() returns gen=0; must not match earlier running delivery
+        rep3 = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            tcp_address=("127.0.0.1", srv2.server_port),
+            progress_min_interval_sec=0.0,
+        )
+        svc3 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep3)
+        svc3.batch_pause = 2.0
+        started3 = svc3.start({"confirmed": True})
+        self.assertTrue(rep3.flush(timeout=2.0))
+        self.assertIn(f"nvr:missing-cleanup:{started3['job']['id']}", {i["id"] for i in center2.list_visible()})
+        rep3.close(timeout=1.0)
+        svc3.close()
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["job"]["status"], "running")
+
     def test_nvr_media_forwards_notification_reporter(self):
         rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
         media = NvrMedia(self.engine, self.sandbox, notification_reporter=rep)

@@ -167,7 +167,7 @@ class MissingRecordingCleanup:
             delivered = self._notifier.wait_delivered(
                 interrupted_nid,
                 timeout=1.5,
-                target_gen=interrupted_gen if interrupted_gen > 0 else None,
+                target_gen=interrupted_gen,
             )
             if delivered:
                 with self.lock:

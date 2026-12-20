@@ -1360,9 +1360,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             try: proc.wait(timeout=5)
             except subprocess.TimeoutExpired: proc.kill()
             for s in servers: s.shutdown(); s.server_close()
-            for rep in notif_reporters: rep.close(timeout=1.0)
             nvr_media.close()
             nvr_engine.close()
+            for rep in notif_reporters: rep.close(timeout=1.0)
 
 
 def main() -> int:
