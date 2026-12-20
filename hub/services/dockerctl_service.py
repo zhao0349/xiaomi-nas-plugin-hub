@@ -3577,7 +3577,7 @@ class DockerCtlBackend:
             self._prune_operations_locked()
             self._persist_operations_locked()
             view = self._public_operation_view(record, include_result=False)
-        self._report_operation_notification(view)
+            self._report_operation_notification(view)
         return op_id, done_ev
 
     def _update_operation_progress(
@@ -3609,7 +3609,7 @@ class DockerCtlBackend:
                 op["detail"] = detail
             op["updatedAtMs"] = now_ms
             view = self._public_operation_view(op, include_result=False)
-        self._report_operation_notification(view)
+            self._report_operation_notification(view)
 
     def _find_active_operation(
         self,
@@ -3645,9 +3645,9 @@ class DockerCtlBackend:
                 op["result"] = compact_result
                 self._persist_operations_locked()
                 view = self._public_operation_view(op, include_result=False)
+                self._report_operation_notification(view)
             if ev is not None:
                 ev.set()
-        self._report_operation_notification(view)
 
     def _finish_operation_error(self, op_id: str, exc: Exception) -> None:
         now_ms = int(self.wall_clock() * 1000)
@@ -3682,14 +3682,13 @@ class DockerCtlBackend:
                     op["errorStatus"] = int(HTTPStatus.INTERNAL_SERVER_ERROR)
                     op["errorDetails"] = None
                 self._persist_operations_locked()
-                if not needs_confirm:
+                if needs_confirm:
+                    self._remove_operation_notification(op_id)
+                else:
                     view = self._public_operation_view(op, include_result=False)
+                    self._report_operation_notification(view)
             if ev is not None:
                 ev.set()
-        if needs_confirm:
-            self._remove_operation_notification(op_id)
-        else:
-            self._report_operation_notification(view)
 
     def get_operation(self, operation_id: str) -> dict[str, Any]:
         cleaned = (operation_id or "").strip()

@@ -133,6 +133,7 @@ class HubNotificationReporter:
 
         self._cond = threading.Condition()
         self._entries: dict[str, dict[str, Any]] = {}
+        self._delivered_gen: dict[str, int] = {}
         self._thread: threading.Thread | None = None
         self._closing = False
         self._sending = False
@@ -252,11 +253,23 @@ class HubNotificationReporter:
                 if existing is not None and existing["kind"] == "upsert"
                 else None
             )
-            due_at = (
+            in_backoff = (
+                existing is not None
+                and existing["kind"] == "upsert"
+                and bool(existing["dirty"])
+                and int(existing["attempts"]) > 0
+            )
+            base_due_at = (
                 now
                 if immediate
                 else max(now, float(last_sent_at) + self._progress_min_interval_sec)
             )
+            if in_backoff and clean_status in ACTIVE_STATUSES:
+                attempts = int(existing["attempts"])
+                due_at = max(base_due_at, float(existing["due_at"]))
+            else:
+                attempts = 0
+                due_at = base_due_at
             gen = (int(existing["gen"]) + 1) if existing is not None else 1
             self._entries[nid] = {
                 "kind": "upsert",
@@ -268,7 +281,7 @@ class HubNotificationReporter:
                 "due_at": due_at,
                 "last_sent_at": last_sent_at,
                 "last_hb_at": last_hb_at,
-                "attempts": 0,
+                "attempts": attempts,
             }
             self._ensure_worker_locked()
             self._cond.notify_all()
@@ -424,6 +437,8 @@ class HubNotificationReporter:
                         if ok and isinstance(resp, dict) and resp.get("alive") is True:
                             cur["last_hb_at"] = done_at
                             cur["attempts"] = 0
+                        elif self._closing:
+                            self._entries.pop(nid, None)
                         elif ok and isinstance(resp, dict) and resp.get("alive") is False:
                             # Hub lost the active notification (e.g., after restart); re-push snapshot immediately.
                             cur["dirty"] = True
@@ -435,6 +450,9 @@ class HubNotificationReporter:
                             cur["attempts"] = int(cur["attempts"]) + 1
                             cur["due_at"] = done_at + self._retry_backoff_sec[idx]
                     elif ok:
+                        self._delivered_gen[nid] = sent_gen
+                        while len(self._delivered_gen) > 256:
+                            self._delivered_gen.pop(next(iter(self._delivered_gen)))
                         if action == "remove" or cur["status"] in TERMINAL_STATUSES:
                             self._entries.pop(nid, None)
                         else:
@@ -456,7 +474,39 @@ class HubNotificationReporter:
                             else:
                                 cur["attempts"] = attempt + 1
                                 cur["due_at"] = done_at + self._retry_backoff_sec[attempt]
+                elif cur is not None and not ok and action == "upsert":
+                    if (
+                        not self._closing
+                        and cur["kind"] == "upsert"
+                        and cur["status"] in ACTIVE_STATUSES
+                        and bool(cur["dirty"])
+                    ):
+                        idx = min(int(cur["attempts"]), len(self._retry_backoff_sec) - 1)
+                        cur["attempts"] = int(cur["attempts"]) + 1
+                        cur["due_at"] = max(float(cur["due_at"]), done_at + self._retry_backoff_sec[idx])
                 self._cond.notify_all()
+
+    def wait_delivered(self, notification_id: str, timeout: float = 1.5) -> bool:
+        if not self._enabled:
+            return True
+        nid = _sanitize_notification_id(notification_id)
+        if not nid:
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            cur = self._entries.get(nid)
+            if cur is None:
+                return self._delivered_gen.get(nid, 0) > 0
+            target_gen = int(cur["gen"])
+            while True:
+                if self._delivered_gen.get(nid, 0) >= target_gen:
+                    return True
+                if nid not in self._entries:
+                    return False
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._cond.wait(timeout=rem)
 
     def flush(self, timeout: float = 1.5) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))

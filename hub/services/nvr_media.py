@@ -200,7 +200,7 @@ def _stream_file(handler, path, mime, download=False, *, expected=None):
 
 
 class NvrMedia:
-    def __init__(self, engine, sandbox):
+    def __init__(self, engine, sandbox, *, notification_reporter=None):
         from .nvr_history import RecordingHistory
         from .nvr_missing_cleanup import MissingRecordingCleanup
         from .nvr_preparations import Preparations
@@ -210,7 +210,11 @@ class NvrMedia:
         self.renditions = Renditions(engine, sandbox)
         self.preparations = Preparations(self)
         self.history = RecordingHistory(self)
-        self.missing_cleanup = MissingRecordingCleanup(engine, sandbox)
+        self.missing_cleanup = MissingRecordingCleanup(
+            engine,
+            sandbox,
+            notification_reporter=notification_reporter,
+        )
 
     def close(self):
         self.missing_cleanup.close()

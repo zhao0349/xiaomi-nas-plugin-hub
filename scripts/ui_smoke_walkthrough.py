@@ -683,7 +683,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         ali_srv = CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=root / "ali_s", pool_mount=pool_mount, owner_id="u10001", gateway=WalkthroughCloudGateway("aliyundrivesync")), ui_dir=REPO_ROOT / "adapters" / "aliyundrivesync" / "ui", **kw_proxy)
         nvr_sandbox = DataPoolSandbox(pool_mount, "u10001", require_ready=True)
         nvr_engine = ManagedNvrEngine(root / "nvr_s", nvr_sandbox, root / "unused-nvr-bin")
-        nvr_media = NvrMedia(nvr_engine, nvr_sandbox)
+        nvr_notifier = HubNotificationReporter("nvr", "摄像头录像", tcp_address=notif_addr)
+        notif_reporters.append(nvr_notifier)
+        nvr_media = NvrMedia(nvr_engine, nvr_sandbox, notification_reporter=nvr_notifier)
         nvr_srv = NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters" / "nvr" / "ui", **kw_proxy)
         gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port, "nvr": nvr_srv.server_port}, proxy_token=proxy_tok)
 

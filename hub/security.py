@@ -2061,6 +2061,8 @@ def prepare_unix_socket_path(
     socket_path: str | Path,
     socket_group: str | int | None = None,
     default_dedicated_socket: str | Path | None = None,
+    *,
+    manage_existing_dir: bool = True,
 ) -> Path:
     sock_file = Path(socket_path)
     sock_dir = sock_file.parent
@@ -2105,7 +2107,7 @@ def prepare_unix_socket_path(
             dedicated_dirs.add(Path(default_dedicated_socket).parent)
         if runtime_dir_env:
             dedicated_dirs.update(Path(p) for p in runtime_dir_env.split(":") if p)
-        if sock_dir in dedicated_dirs:
+        if manage_existing_dir and sock_dir in dedicated_dirs:
             if gid is not None and hasattr(os, "chown"):
                 os.chown(sock_dir, -1, gid)
             try:

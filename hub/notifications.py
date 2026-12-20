@@ -1056,7 +1056,7 @@ class InternalNotificationServer(ThreadingHTTPServer):
 
     def server_bind(self) -> None:
         if self.is_unix_socket and self.socket_path is not None:
-            prepare_unix_socket_path(self.socket_path, socket_group="")
+            prepare_unix_socket_path(self.socket_path, socket_group="", manage_existing_dir=False)
             old_umask = os.umask(0o177)
             try:
                 socketserver.TCPServer.server_bind(self)

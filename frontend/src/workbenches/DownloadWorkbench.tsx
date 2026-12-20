@@ -109,6 +109,25 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
   const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
   notifActiveCountRef.current = notifSummary.activeCount;
+  const followUpNotifTimerRef = useRef<number | null>(null);
+  const scheduleNotificationRefresh = useCallback(() => {
+    void refreshNotifications();
+    if (typeof window !== 'undefined') {
+      if (followUpNotifTimerRef.current !== null) {
+        window.clearTimeout(followUpNotifTimerRef.current);
+      }
+      followUpNotifTimerRef.current = window.setTimeout(() => {
+        followUpNotifTimerRef.current = null;
+        void refreshNotifications();
+      }, 300);
+    }
+  }, [refreshNotifications]);
+  useEffect(() => () => {
+    if (followUpNotifTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(followUpNotifTimerRef.current);
+      followUpNotifTimerRef.current = null;
+    }
+  }, []);
   const setNotice = useCallback(
     (msg: string | null) => {
       if (msg) {
@@ -311,8 +330,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     sessionOpIdsRef.current.add(op.operationId);
     setOperations((prev) => mergeOperationSnapshot(prev, op));
-    void refreshNotifications();
-  }, [refreshNotifications]);
+    scheduleNotificationRefresh();
+  }, [scheduleNotificationRefresh]);
 
   useEffect(() => {
     const nextMap = new Map<string, OperationSnapshot>();
@@ -368,7 +387,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }
 
         if (finishedOps.length > 0) {
-          void refreshNotifications();
+          scheduleNotificationRefresh();
           for (const doneOp of finishedOps) {
             if (doneOp.operationStatus === 'succeeded') {
               setEngineConfigExpanded(false);
@@ -413,7 +432,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications]);
+  }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications, scheduleNotificationRefresh]);
 
   const hasActiveTasks = hasActiveDownloadTasks(tasks);
 
@@ -562,6 +581,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         const conflictOp = extractActiveOperationFromPayload(res.data);
         if (conflictOp) {
           recordIncomingOperation(conflictOp);
+        } else {
+          scheduleNotificationRefresh();
         }
         setNotice(res.error || '受管下载引擎部署失败');
         return;
@@ -579,7 +600,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           setEngineSnapshot(nextSnap);
         }
       }
-      void refreshNotifications();
+      scheduleNotificationRefresh();
       await fetchLiveStatus();
       setEngineConfigExpanded(false);
       setNotice(`受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器已部署并启动`);

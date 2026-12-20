@@ -680,13 +680,13 @@ class HubWebServer(ThreadingHTTPServer):
                     if self.socket_path == Path(DEFAULT_UNIX_SOCKET)
                     else (self.socket_path.parent / "notifications.sock")
                 )
-            if notif_addr is not None:
-                self.internal_notification_server = InternalNotificationServer(
-                    notif_addr,
-                    center=self.notification_center,
-                    logger=self.logger,
-                )
             try:
+                if notif_addr is not None:
+                    self.internal_notification_server = InternalNotificationServer(
+                        notif_addr,
+                        center=self.notification_center,
+                        logger=self.logger,
+                    )
                 self.webapp_proxy.start()
                 self._owns_webapp_proxy = True
                 if self.internal_notification_server is not None:

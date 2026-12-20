@@ -5986,7 +5986,10 @@ html {
   border-color: var(--accent-primary);
 }
 
-@supports ((-webkit-mask-composite: xor) or (mask-composite: exclude)) {
+@supports (
+  ((-webkit-mask-composite: xor) or (mask-composite: exclude)) and
+  (background: conic-gradient(from 0deg, #000, #fff))
+) {
   .hg-btn.hg-btn-glass.hg-notif-bell-btn.is-active,
   .hg-btn.hg-btn-glass.hg-notif-bell-btn.is-active:hover:not(:disabled) {
     border-color: transparent;
@@ -5995,14 +5998,20 @@ html {
   .hg-notif-active-fx {
     display: block;
     position: absolute;
-    inset: -1px;
+    top: -1px;
+    right: -1px;
+    bottom: -1px;
+    left: -1px;
     pointer-events: none;
     z-index: 0;
   }
 
   .hg-notif-active-ring {
     position: absolute;
-    inset: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     border-radius: 10px;
     padding: 2px;
     overflow: hidden;
@@ -6018,7 +6027,10 @@ html {
 
   .hg-notif-active-glow {
     position: absolute;
-    inset: -1px;
+    top: -1px;
+    right: -1px;
+    bottom: -1px;
+    left: -1px;
     pointer-events: none;
     filter: blur(2px);
     opacity: var(--hg-notif-glow-opacity);
@@ -6026,7 +6038,10 @@ html {
 
   .hg-notif-active-glow-ring {
     position: absolute;
-    inset: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     border-radius: 11px;
     padding: 2px;
     overflow: hidden;
@@ -6044,7 +6059,10 @@ html {
   .hg-notif-active-glow-ring::before {
     content: "";
     position: absolute;
-    inset: -50%;
+    top: -50%;
+    right: -50%;
+    bottom: -50%;
+    left: -50%;
     background: var(--hg-notif-flow-gradient);
     animation: hg-spin-anim 2.8s linear infinite;
   }

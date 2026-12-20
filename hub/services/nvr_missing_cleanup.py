@@ -49,6 +49,8 @@ class MissingRecordingCleanup:
         self.worker = None
         self._owns_notifier = notification_reporter is None
         self._notifier = notification_reporter or HubNotificationReporter("nvr", "摄像头录像")
+        self._interrupted_save_pending = False
+        self._interrupted_notif_id: str | None = None
         job = self.state["job"]
         if job and job["status"] == "running":
             job.update(status="failed", error="上次清理因服务重启中断，已提交的清理仍然有效。")
@@ -126,13 +128,15 @@ class MissingRecordingCleanup:
                 return self.status()
             job = {"id": secrets.token_hex(16), "status": "running", "scanned": 0, "removed": 0}
             self.state["job"] = job
+            self._interrupted_save_pending = False
+            self._interrupted_notif_id = None
             job_snapshot = job.copy()
             self._save()
+            # Enqueue before spawning worker so fast completion/failure cannot be overwritten by "running".
+            self._report_running(job_snapshot)
             self.worker = threading.Thread(target=self._run, name="nvr-missing-cleanup", daemon=True)
             self.worker.start()
-            result = self.status()
-        self._report_running(job_snapshot)
-        return result
+            return self.status()
 
     def dismiss(self, body):
         job_id = body.get("jobId")
@@ -153,7 +157,20 @@ class MissingRecordingCleanup:
             worker = self.worker
         if worker:
             worker.join()
-        if self._owns_notifier:
+        with self.lock:
+            pending_save = self._interrupted_save_pending
+            interrupted_nid = self._interrupted_notif_id
+        if pending_save and interrupted_nid:
+            delivered = self._notifier.wait_delivered(interrupted_nid, timeout=1.5)
+            if delivered:
+                with self.lock:
+                    if self._interrupted_save_pending:
+                        self._save()
+                        self._interrupted_save_pending = False
+                        self._interrupted_notif_id = None
+            if self._owns_notifier:
+                self._notifier.close(timeout=0.5 if delivered else 0.2)
+        elif self._owns_notifier:
             self._notifier.close(timeout=1.5)
 
     def _run(self):
@@ -180,11 +197,14 @@ class MissingRecordingCleanup:
             with self.lock:
                 self.state["job"].update(status="failed", error=error)
                 job_snapshot = self.state["job"].copy()
-                self._save()
-            if stopped:
-                self._report_interrupted(job_snapshot)
-            else:
-                self._report_failed(job_snapshot["id"], error)
+                if stopped:
+                    # Keep status="running" on disk until interrupted notification is confirmed delivered.
+                    self._interrupted_save_pending = True
+                    self._interrupted_notif_id = self._notif_id(job_snapshot["id"])
+                    self._report_interrupted(job_snapshot)
+                else:
+                    self._save()
+                    self._report_failed(job_snapshot["id"], error)
             _log(
                 logging.WARNING,
                 "nvr_missing_cleanup_failed",
@@ -203,7 +223,7 @@ class MissingRecordingCleanup:
             self.state["notice"] = {"id": job["id"], "removed": previous["removed"] + job["removed"],
                                     "runs": previous["runs"] + 1}
             self._save()
-        self._report_completed(job_id, removed_count)
+            self._report_completed(job_id, removed_count)
         if removed_count > 0:
             _log(logging.INFO, "nvr_missing_cleanup_completed", removed=removed_count)
 
@@ -248,7 +268,7 @@ class MissingRecordingCleanup:
                 job_snapshot = self.state["job"].copy()
                 if removed:
                     self._save()
-            self._report_running(job_snapshot)
+                self._report_running(job_snapshot)
             last = rows[-1][0]
             if self.stop.wait(self.batch_pause * len(rows) / self.batch_size):
                 raise InterruptedError()

@@ -864,3 +864,164 @@ class InternalNotificationChannelTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_reporter_preserves_backoff_on_progress_and_drops_heartbeat_on_close(self) -> None:
+        now = [100.0]
+        calls: list[tuple[str, dict[str, object], float]] = []
+        call_ev = threading.Event()
+        fail_active = [True]
+
+        def fake_transport(action: str, payload: dict[str, object]) -> tuple[bool, dict[str, object] | None]:
+            calls.append((action, dict(payload), now[0]))
+            call_ev.set()
+            if fail_active[0] and payload.get("status") != "succeeded":
+                return False, None
+            return True, {"ok": True, "alive": True}
+
+        reporter = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            progress_min_interval_sec=0.0,
+            retry_backoff_sec=(10.0, 10.0),
+            mono_clock=lambda: now[0],
+            transport=fake_transport,
+        )
+        try:
+            reporter.upsert("nvr:backoff-1", title="清理失效录像记录", status="running", stage="扫描中", detail="step 1")
+            self.assertTrue(call_ev.wait(timeout=2.0))
+            deadline = time.monotonic() + 2.0
+            while reporter._sending and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(calls), 1)
+
+            # Active progress ticks during backoff must not reset attempts or trigger early retry
+            call_ev.clear()
+            now[0] = 101.0
+            reporter.upsert("nvr:backoff-1", title="清理失效录像记录", status="running", stage="扫描中", detail="step 2")
+            now[0] = 102.0
+            reporter.upsert("nvr:backoff-1", title="清理失效录像记录", status="running", stage="扫描中", detail="step 3")
+            self.assertFalse(call_ev.wait(timeout=0.12))
+            self.assertEqual(len(calls), 1)
+
+            # Once backoff elapses, the latest coalesced snapshot is sent
+            now[0] = 110.5
+            with reporter._cond:
+                reporter._cond.notify_all()
+            self.assertTrue(call_ev.wait(timeout=2.0))
+            deadline = time.monotonic() + 2.0
+            while reporter._sending and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][1]["detail"], "step 3")
+
+            # Transitioning to a terminal state overrides active backoff immediately
+            call_ev.clear()
+            fail_active[0] = False
+            now[0] = 111.0
+            reporter.upsert(
+                "nvr:backoff-1",
+                title="清理失效录像记录",
+                status="succeeded",
+                stage="已完成",
+                percent=100,
+                detail="done",
+            )
+            self.assertTrue(call_ev.wait(timeout=2.0))
+            self.assertTrue(reporter.flush(timeout=2.0))
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[2][1]["status"], "succeeded")
+        finally:
+            reporter.close(timeout=2.0)
+
+        # Heartbeat returning alive=False during close() must not re-queue a shutdown re-push
+        hb_calls: list[str] = []
+        hb_entered = threading.Event()
+        release_hb = threading.Event()
+
+        def hb_transport(action: str, payload: dict[str, object]) -> tuple[bool, dict[str, object] | None]:
+            hb_calls.append(action)
+            if action == "upsert":
+                return True, {"ok": True}
+            if action == "heartbeat":
+                hb_entered.set()
+                release_hb.wait(timeout=2.0)
+                return True, {"ok": True, "alive": False}
+            return True, {"ok": True}
+
+        hb_reporter = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            heartbeat_interval_sec=0.05,
+            transport=hb_transport,
+        )
+        hb_reporter.upsert("nvr:hb-close", title="运行中任务", status="running", stage="扫描中")
+        self.assertTrue(hb_entered.wait(timeout=2.0))
+        closer = threading.Thread(target=hb_reporter.close, kwargs={"timeout": 2.0})
+        closer.start()
+        deadline = time.monotonic() + 2.0
+        while not hb_reporter._closing and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release_hb.set()
+        closer.join(timeout=2.0)
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(hb_calls.count("upsert"), 1)
+
+    def test_runtime_dir_0750_preserved_and_bind_failure_closes_hub_server(self) -> None:
+        from hub.server import HubUnixWebServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            catalog_dir, pub_key, _ = build_sample_catalog(
+                work / "repo",
+                plugin_id="devicemanager",
+                version="1.0.1",
+                first_party_socket_bridge=True,
+            )
+            inst = HubInstaller(catalog_dir, pub_key, "u10001", root=work / "nas", execute_system=False)
+
+            # Bind failure on InternalNotificationServer must still clean up parent ThreadingHTTPServer socket
+            from http.server import ThreadingHTTPServer
+
+            with patch("hub.server.InternalNotificationServer", side_effect=OSError("simulated bind failure")), \
+                    patch.object(ThreadingHTTPServer, "server_close", autospec=True, wraps=ThreadingHTTPServer.server_close) as close_spy:
+                with self.assertRaisesRegex(OSError, "simulated bind failure"):
+                    HubWebServer(
+                        ("127.0.0.1", 0),
+                        installer=inst,
+                        admin_users={"u10001"},
+                        trusted_proxy=True,
+                        cgi_proxy_token="hub-cgi-tok",
+                        internal_notification_socket=("127.0.0.1", 0),
+                    )
+                self.assertEqual(close_spy.call_count, 1)
+
+            if os.name == "posix" and hasattr(socket, "AF_UNIX"):
+                runtime_dir = work / "runtime"
+                runtime_dir.mkdir(mode=0o750)
+                os.chmod(runtime_dir, 0o750)
+                with patch.dict(os.environ, {"RUNTIME_DIRECTORY": str(runtime_dir)}):
+                    center = NotificationCenter()
+                    standalone_sock = runtime_dir / "notifications.sock"
+                    standalone_srv = InternalNotificationServer(standalone_sock, center)
+                    standalone_srv.start()
+                    try:
+                        self.assertEqual(stat.S_IMODE(os.lstat(runtime_dir).st_mode), 0o750)
+                        self.assertEqual(stat.S_IMODE(os.lstat(standalone_sock).st_mode), 0o600)
+                    finally:
+                        standalone_srv.stop()
+
+                    hub_sock = runtime_dir / "http.sock"
+                    hub_srv = HubUnixWebServer(
+                        hub_sock,
+                        installer=inst,
+                        admin_users={"u10001"},
+                        trusted_proxy=True,
+                        cgi_proxy_token="hub-cgi-tok",
+                        socket_group=os.getegid(),
+                    )
+                    try:
+                        self.assertEqual(stat.S_IMODE(os.lstat(runtime_dir).st_mode), 0o750)
+                        self.assertEqual(stat.S_IMODE(os.lstat(hub_sock).st_mode), 0o660)
+                        self.assertEqual(stat.S_IMODE(os.lstat(runtime_dir / "notifications.sock").st_mode), 0o600)
+                    finally:
+                        hub_srv.server_close()

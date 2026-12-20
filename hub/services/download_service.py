@@ -5112,7 +5112,7 @@ class DownloadBackend:
                 op["detail"] = detail
             op["updatedAtMs"] = now_ms
             view = self._public_engine_op_view(op, include_result=False, include_ok=False)
-        self._report_engine_op_notification(view)
+            self._report_engine_op_notification(view)
 
     def _find_active_engine_operation(
         self,
@@ -5166,7 +5166,7 @@ class DownloadBackend:
                 include_result=False,
                 include_ok=False,
             )
-        self._report_engine_op_notification(view)
+            self._report_engine_op_notification(view)
         return op_id, ev
 
     def _finish_engine_operation_success(self, op_id: str, result: dict[str, Any]) -> None:
@@ -5184,10 +5184,10 @@ class DownloadBackend:
                 op["result"] = copy.deepcopy(result)
                 self._persist_engine_operations_locked()
                 view = self._public_engine_op_view(op, include_result=False, include_ok=False)
+                self._report_engine_op_notification(view)
             ev = self._engine_op_events.get(op_id)
         if ev is not None:
             ev.set()
-        self._report_engine_op_notification(view)
 
     def _finish_engine_operation_error(self, op_id: str, exc: Exception) -> None:
         code = exc.code if isinstance(exc, SecurityBoundaryError) else "ENGINE_OPERATION_FAILED"
@@ -5211,10 +5211,10 @@ class DownloadBackend:
                 op["httpStatus"] = status
                 self._persist_engine_operations_locked()
                 view = self._public_engine_op_view(op, include_result=False, include_ok=False)
+                self._report_engine_op_notification(view)
             ev = self._engine_op_events.get(op_id)
         if ev is not None:
             ev.set()
-        self._report_engine_op_notification(view)
 
     def get_engine_operation(self, operation_id: str) -> dict[str, Any]:
         cleaned = (operation_id or "").strip()

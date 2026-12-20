@@ -24,6 +24,7 @@ node_modules/
 .opencode/
 .DS_Store
 Thumbs.db
+.idea/
 
 # Demo site and offline package build output
 demo/dist/
