@@ -695,14 +695,51 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   );
 
   const handleCopySshCommand = async (cmdText: string, label: string) => {
+    let copied = false;
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(cmdText);
-        setStatusNotice(`已复制${label}到剪贴板，请在 root SSH 终端执行`);
-        return;
+        copied = true;
       }
     } catch {
-      // Fallback notice below
+      copied = false;
+    }
+    if (!copied && typeof document !== 'undefined' && document.body) {
+      const rootNode = hostPrivBannerRef.current?.getRootNode?.() as
+        | (Document | ShadowRoot)
+        | undefined;
+      const prevFocused =
+        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
+          document.activeElement) as HTMLElement | null;
+      const textarea = document.createElement('textarea');
+      textarea.value = cmdText;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      textarea.style.opacity = '0';
+      try {
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        if (textarea.parentNode) {
+          textarea.parentNode.removeChild(textarea);
+        }
+        if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
+          try {
+            prevFocused.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus restoration errors
+          }
+        }
+      }
+    }
+    if (copied) {
+      setStatusNotice(`已复制${label}到剪贴板，请在 root SSH 终端执行`);
+      return;
     }
     setStatusNotice(`请手动复制${label}：${cmdText}`);
   };
@@ -1036,6 +1073,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       } else {
         setStatusNotice('宿主级权限状态已更新。');
       }
+    } else {
+      setStatusNotice('宿主级权限申请已提交，正在刷新最新状态…');
+      void fetchLiveOverview({ clearNoticeOnSuccess: false });
     }
   };
 
@@ -1062,14 +1102,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }
       // Mark consumed only when rAF actually executes so cancelled/remounted setups do not drop the scroll.
       lastHandledRevealSeqRef.current = hostPrivRevealSeq;
+      // Focus with preventScroll before measuring/scrolling so scrollTo always has the final say on position
+      // (avoiding permanent sticky-topbar occlusion on legacy WebViews that ignore FocusOptions).
       try {
         bannerEl.focus({ preventScroll: true });
       } catch {
-        try {
-          bannerEl.focus();
-        } catch {
-          // Ignore focus errors in restricted environments
-        }
+        // Do not fall back to parameterless focus(), which would force a native jump scroll.
       }
       const reducedMotion = prefersReducedMotion();
       const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
