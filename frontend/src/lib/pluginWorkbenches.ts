@@ -95,6 +95,32 @@ export function prefersReducedMotion(): boolean {
   }
 }
 
+export interface ScrollTargetPositionInput {
+  elementTop: number;
+  containerTop: number;
+  currentScrollTop: number;
+  stickyHeaderHeight: number;
+  gapPx?: number;
+}
+
+export function computeScrollTargetTop(input: ScrollTargetPositionInput): number {
+  const elementTop = Number.isFinite(input.elementTop) ? input.elementTop : 0;
+  const containerTop = Number.isFinite(input.containerTop) ? input.containerTop : 0;
+  const currentScrollTop = Number.isFinite(input.currentScrollTop) ? input.currentScrollTop : 0;
+  const stickyHeaderHeight =
+    Number.isFinite(input.stickyHeaderHeight) && input.stickyHeaderHeight > 0
+      ? input.stickyHeaderHeight
+      : 0;
+  const gapPx =
+    typeof input.gapPx === 'number' && Number.isFinite(input.gapPx) && input.gapPx >= 0
+      ? input.gapPx
+      : 14;
+  return Math.max(
+    0,
+    Math.round(currentScrollTop + (elementTop - containerTop) - stickyHeaderHeight - gapPx),
+  );
+}
+
 export interface MobilePickerDraftState<T extends string = string> {
   isOpen: boolean;
   committedValue: T;

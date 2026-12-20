@@ -51,6 +51,7 @@ import {
   cancelMobilePickerDraft,
   canSaveWebdavTask,
   computeChallengeRemainingSec,
+  computeScrollTargetTop,
   computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
   computeWheelViewport,
@@ -474,10 +475,26 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.ok(!renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('data-testid="docker-host-privilege-banner"'));
   const pendingHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpPending } }));
   assert.ok(pendingHtml.includes('data-testid="docker-host-privilege-banner"'));
+  assert.ok(pendingHtml.includes('class="hg-modal-warn-box"'));
+  assert.ok(pendingHtml.includes('hg-host-priv-code-chip'));
+  assert.ok(pendingHtml.includes('hg-host-priv-cmd-code'));
   assert.ok(pendingHtml.includes('ABCD1234'));
   const enabledHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpEnabled } }));
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-banner"'));
+  assert.ok(enabledHtml.includes('class="hg-modal-danger-box"'));
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-revoke-btn"'));
+  assert.equal(
+    computeScrollTargetTop({ elementTop: -320, containerTop: 0, currentScrollTop: 520, stickyHeaderHeight: 60, gapPx: 14 }),
+    126,
+  );
+  assert.equal(
+    computeScrollTargetTop({ elementTop: -260, containerTop: 44, currentScrollTop: 480, stickyHeaderHeight: 56, gapPx: 14 }),
+    106,
+  );
+  assert.equal(
+    computeScrollTargetTop({ elementTop: 50, containerTop: 0, currentScrollTop: 0, stickyHeaderHeight: 60, gapPx: 14 }),
+    0,
+  );
   assert.ok(renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: clamped })).includes('data-testid="docker-unconfirmed-compose-banner"'));
   const dockerProtectedHtml = renderToStaticMarkup(
     React.createElement(DockerWorkbench, {
