@@ -216,10 +216,12 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         hub_index_html = (REPO_ROOT / "hub" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertRegex(hub_index_html, r'<link\b[^>]*\brel="icon"[^>]*\bhref="\./icon\.png\?v=[a-f0-9]+"')
+        self.assertRegex(hub_index_html, r'<link\b[^>]*\brel="stylesheet"[^>]*\bhref="\./styles\.css\?v=[a-f0-9]+"')
         webapp_shell_html = (REPO_ROOT / "hub" / "web" / "webapp-shell.html").read_text(encoding="utf-8")
         self.assertRegex(webapp_shell_html, r'<link\b[^>]*\brel="icon"[^>]*\bhref="\./icon\.png"')
         dm_index_html = (REPO_ROOT / "adapters" / "devicemanager" / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertRegex(dm_index_html, r'<link\b[^>]*\brel="icon"[^>]*\bhref="\./icon\.svg\?v=[a-f0-9]+"')
+        self.assertRegex(dm_index_html, r'<link\b[^>]*\brel="stylesheet"[^>]*\bhref="\./styles\.css\?v=[a-f0-9]+"')
 
         for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
             with self.subTest(plugin=pid):
@@ -245,7 +247,7 @@ class FrontendBuildGateTest(unittest.TestCase):
                 self.assertIn('data-workbench-root="true"', html)
                 self.assertIn('data-m5c-workbench-root="true"', html)
                 self.assertIn("./theme-init.js", html)
-                self.assertIn("./styles.css", html)
+                self.assertRegex(html, r'<link\b[^>]*\brel="stylesheet"[^>]*\bhref="\./styles\.css\?v=[a-f0-9]+"')
                 self.assertIn(f"./assets/{pid}.js", html)
                 self.assertIn("data-return-to-market", html)
                 self.assertNotRegex(html, r"<style\b")

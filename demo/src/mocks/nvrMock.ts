@@ -71,8 +71,10 @@ export class NvrMock implements DemoEndpointHandler {
   private cleanupNotice: { id: string; removed: number; runs: number } | null = null;
   private pendingDeleteConfirmation: { cameraId: string; id: string } | null = null;
   private bulkDeletePreviewCount = 0;
+  private readonly onNotify?: (payload: Record<string, unknown>) => void;
 
-  constructor() {
+  constructor(onNotify?: (payload: Record<string, unknown>) => void) {
+    this.onNotify = onNotify;
     this.reset();
   }
 
@@ -585,6 +587,18 @@ export class NvrMock implements DemoEndpointHandler {
         removed: (prev?.removed ?? 0) + this.removedCount,
         runs: (prev?.runs ?? 0) + 1,
       };
+      this.onNotify?.({
+        id: `nvr:missing-cleanup:${cleanupId}`,
+        ownerPluginId: 'nvr',
+        ownerLabel: '摄像头录像',
+        title: '清理失效录像记录',
+        status: 'succeeded',
+        stage: '已完成',
+        progressMode: 'determinate',
+        percent: 100,
+        detail: `已清除 ${this.removedCount} 条失效录像记录`,
+        testId: 'nvr-missing-notice',
+      });
       return okJson({
         job: this.cleanupJob,
         notice: this.cleanupNotice,

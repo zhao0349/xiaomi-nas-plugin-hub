@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
+from ..notification_reporter import HubNotificationReporter
 from ..operations import (
     ACTIVE_OP_STATUSES,
     DockerPullProgressParser,
@@ -2146,6 +2147,7 @@ class DownloadBackend:
         cmd_runner: Callable[[list[str], float], tuple[int, str, str]] = _default_sys_cmd_runner,
         disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
         http_long_op_wait_sec: float = 3.0,
+        notification_reporter: HubNotificationReporter | None = None,
     ) -> None:
         if provider_id not in VALID_DOWNLOAD_PROVIDERS:
             raise ValueError(f"Unsupported download provider: {provider_id!r}")
@@ -2183,11 +2185,18 @@ class DownloadBackend:
         self._engine_op_order: list[str] = []
         self._engine_op_events: dict[str, threading.Event] = {}
         self._engine_op_threads: set[threading.Thread] = set()
-        for item in reconcile_interrupted_operations(
+        self._owns_notifier = notification_reporter is None
+        owner_label = "qBittorrent" if provider_id == "qbittorrent" else "Motrix"
+        self._notifier = notification_reporter or HubNotificationReporter(provider_id, owner_label)
+        interrupted_ids: list[str] = []
+        reconciled_ops = reconcile_interrupted_operations(
             self.operations_state_file,
             wall_clock=self.wall_clock,
             max_records=MAX_RETAINED_ENGINE_OPERATIONS,
-        ):
+            interrupted_ids=interrupted_ids,
+        )
+        interrupted_id_set = set(interrupted_ids)
+        for item in reconciled_ops:
             oid = item["operationId"]
             self._engine_operations[oid] = {
                 **item,
@@ -2196,6 +2205,8 @@ class DownloadBackend:
                 "errorMessage": item.get("error") or "",
             }
             self._engine_op_order.append(oid)
+            if oid in interrupted_id_set:
+                self._report_engine_op_notification(item)
         self.sandbox = DataPoolSandbox(
             pool_mount=pool_mount,
             owner_id=owner_id,
@@ -2258,6 +2269,17 @@ class DownloadBackend:
                 break
             if t.is_alive():
                 t.join(timeout=rem)
+        if self._owns_notifier:
+            self._notifier.close(timeout=1.5)
+
+    def _report_engine_op_notification(self, op_view: dict[str, Any] | None) -> None:
+        if not op_view:
+            return
+        self._notifier.report_operation(
+            op_view,
+            id_prefix=f"{self.provider_id}:op",
+            test_id="download-engine-operation-card",
+        )
 
     def _reconciler_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -5073,6 +5095,7 @@ class DownloadBackend:
         if not op_id:
             return
         now_ms = int(self.wall_clock() * 1000)
+        view: dict[str, Any] | None = None
         with self._engine_ops_lock:
             op = self._engine_operations.get(op_id)
             if op is None or op["status"] not in ACTIVE_OP_STATUSES:
@@ -5088,6 +5111,8 @@ class DownloadBackend:
             if detail is not None:
                 op["detail"] = detail
             op["updatedAtMs"] = now_ms
+            view = self._public_engine_op_view(op, include_result=False, include_ok=False)
+            self._report_engine_op_notification(view)
 
     def _find_active_engine_operation(
         self,
@@ -5136,10 +5161,17 @@ class DownloadBackend:
                 self._engine_operations.pop(oldest, None)
                 self._engine_op_events.pop(oldest, None)
             self._persist_engine_operations_locked()
+            view = self._public_engine_op_view(
+                self._engine_operations[op_id],
+                include_result=False,
+                include_ok=False,
+            )
+            self._report_engine_op_notification(view)
         return op_id, ev
 
     def _finish_engine_operation_success(self, op_id: str, result: dict[str, Any]) -> None:
         now_ms = int(self.wall_clock() * 1000)
+        view: dict[str, Any] | None = None
         with self._engine_ops_lock:
             op = self._engine_operations.get(op_id)
             if op is not None:
@@ -5151,6 +5183,8 @@ class DownloadBackend:
                 op["finishedAtMs"] = now_ms
                 op["result"] = copy.deepcopy(result)
                 self._persist_engine_operations_locked()
+                view = self._public_engine_op_view(op, include_result=False, include_ok=False)
+                self._report_engine_op_notification(view)
             ev = self._engine_op_events.get(op_id)
         if ev is not None:
             ev.set()
@@ -5160,6 +5194,7 @@ class DownloadBackend:
         msg = exc.message if isinstance(exc, SecurityBoundaryError) else str(exc)
         status = exc.status if isinstance(exc, SecurityBoundaryError) else int(HTTPStatus.INTERNAL_SERVER_ERROR)
         now_ms = int(self.wall_clock() * 1000)
+        view: dict[str, Any] | None = None
         with self._engine_ops_lock:
             op = self._engine_operations.get(op_id)
             if op is not None:
@@ -5175,6 +5210,8 @@ class DownloadBackend:
                 op["errorStatus"] = status
                 op["httpStatus"] = status
                 self._persist_engine_operations_locked()
+                view = self._public_engine_op_view(op, include_result=False, include_ok=False)
+                self._report_engine_op_notification(view)
             ev = self._engine_op_events.get(op_id)
         if ev is not None:
             ev.set()
@@ -5910,6 +5947,11 @@ class DownloadBackend:
                 },
             )
             status_payload = self.get_managed_engine_status()
+            engine_label = "qBittorrent" if self.provider_id == "qbittorrent" else "Motrix"
+            self._update_engine_operation_progress(
+                op_id,
+                detail=f"受管 {engine_label} 引擎容器（{cname}）已部署并启动",
+            )
             res = {
                 "ok": True,
                 "operationId": op_id,

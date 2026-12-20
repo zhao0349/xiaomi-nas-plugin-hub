@@ -8,7 +8,6 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
-import { operationToNotificationInput } from '../lib/notificationCenter';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -16,7 +15,6 @@ import {
   isOperationActive,
   mergeOperationSnapshot,
   normalizeOperationList,
-  selectVisibleOperations,
   type OperationSnapshot,
 } from '../lib/operationState';
 import {
@@ -108,7 +106,28 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
   const [savePath, setSavePath] = useState<string>('');
-  const { publish, toast } = useNotificationCenter();
+  const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
+  const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
+  notifActiveCountRef.current = notifSummary.activeCount;
+  const followUpNotifTimerRef = useRef<number | null>(null);
+  const scheduleNotificationRefresh = useCallback(() => {
+    void refreshNotifications();
+    if (typeof window !== 'undefined') {
+      if (followUpNotifTimerRef.current !== null) {
+        window.clearTimeout(followUpNotifTimerRef.current);
+      }
+      followUpNotifTimerRef.current = window.setTimeout(() => {
+        followUpNotifTimerRef.current = null;
+        void refreshNotifications();
+      }, 300);
+    }
+  }, [refreshNotifications]);
+  useEffect(() => () => {
+    if (followUpNotifTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(followUpNotifTimerRef.current);
+      followUpNotifTimerRef.current = null;
+    }
+  }, []);
   const setNotice = useCallback(
     (msg: string | null) => {
       if (msg) {
@@ -157,7 +176,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [natAckChecked, setNatAckChecked] = useState<boolean>(false);
   const [natModalError, setNatModalError] = useState<string | null>(null);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
-  const publishedOpSigRef = useRef<Map<string, string>>(new Map());
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
   const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
@@ -273,7 +291,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNatAckChecked(false);
     setNatModalError(null);
     setOperations([]);
-    publishedOpSigRef.current.clear();
     sessionOpIdsRef.current.clear();
     prevActiveOpsRef.current.clear();
     void fetchLiveStatus();
@@ -313,31 +330,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     sessionOpIdsRef.current.add(op.operationId);
     setOperations((prev) => mergeOperationSnapshot(prev, op));
-  }, []);
-
-  useEffect(() => {
-    const visibleOps = selectVisibleOperations(operations, {
-      sessionOpIds: sessionOpIdsRef.current,
-    });
-    for (const op of visibleOps) {
-      const payload = operationToNotificationInput(op, {
-        idPrefix: `${providerId}:op`,
-        ownerPluginId: providerId,
-        ownerLabel: isQb ? 'qBittorrent' : 'Motrix',
-        testId: 'download-engine-operation-card',
-      });
-      const sig = JSON.stringify(payload);
-      if (publishedOpSigRef.current.get(payload.id) === sig) {
-        continue;
-      }
-      publishedOpSigRef.current.set(payload.id, sig);
-      void publish(payload).then((result) => {
-        if (result === 'failed' && publishedOpSigRef.current.get(payload.id) === sig) {
-          publishedOpSigRef.current.delete(payload.id);
-        }
-      });
-    }
-  }, [isQb, operations, providerId, publish]);
+    scheduleNotificationRefresh();
+  }, [scheduleNotificationRefresh]);
 
   useEffect(() => {
     const nextMap = new Map<string, OperationSnapshot>();
@@ -393,6 +387,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }
 
         if (finishedOps.length > 0) {
+          scheduleNotificationRefresh();
           for (const doneOp of finishedOps) {
             if (doneOp.operationStatus === 'succeeded') {
               setEngineConfigExpanded(false);
@@ -406,7 +401,12 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           }
         }
 
-        if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
+        const hasRunning = nextList.some((op) => isOperationActive(op));
+        if (hasRunning && finishedOps.length === 0 && notifActiveCountRef.current === 0) {
+          void refreshNotifications();
+        }
+
+        if (hasRunning && !cancelled) {
           timerId = window.setTimeout(() => {
             void pollOnce();
           }, OPERATION_POLL_INTERVAL_MS);
@@ -432,7 +432,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [fetchLiveStatus, hasActiveOperations, isQb, providerId]);
+  }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications, scheduleNotificationRefresh]);
 
   const hasActiveTasks = hasActiveDownloadTasks(tasks);
 
@@ -581,6 +581,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         const conflictOp = extractActiveOperationFromPayload(res.data);
         if (conflictOp) {
           recordIncomingOperation(conflictOp);
+        } else {
+          scheduleNotificationRefresh();
         }
         setNotice(res.error || '受管下载引擎部署失败');
         return;
@@ -598,6 +600,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           setEngineSnapshot(nextSnap);
         }
       }
+      scheduleNotificationRefresh();
       await fetchLiveStatus();
       setEngineConfigExpanded(false);
       setNotice(`受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器已部署并启动`);

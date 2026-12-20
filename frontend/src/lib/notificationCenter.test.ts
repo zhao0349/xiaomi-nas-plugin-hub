@@ -3,10 +3,8 @@ import test from 'node:test';
 import {
   NotificationSyncController,
   bindGlobalToastHandler,
-  createSerialDismissQueue,
   mergeNotificationItem,
   normalizeNotificationItem,
-  operationToNotificationInput,
   resolveHubNotificationsBase,
   sanitizeNotificationLinkAction,
   sortNotifications,
@@ -16,7 +14,6 @@ import {
   type NotificationSyncClient,
 } from './notificationCenter.ts';
 import { NVR_NOTIFICATION_STAGES } from './nvrState.ts';
-import type { OperationSnapshot } from './operationState.ts';
 
 function makeItem(overrides: Partial<NotificationItem> = {}): NotificationItem {
   return {
@@ -176,73 +173,6 @@ test('resolveHubNotificationsBase supports LAN, proxy, micro-app assetBase, and 
 
   // Malicious prefix falls back cleanly to relative path
   assert.equal(resolveHubNotificationsBase('https://evil.example/hub').notificationsBase, './api/notifications');
-});
-
-test('operationToNotificationInput sanitizes ID and clamps total ID length to 96 characters', () => {
-  const longBadOpId = `op/${'x'.repeat(120)}?bad=1`;
-  const op: OperationSnapshot = {
-    operationId: longBadOpId,
-    kind: 'pull_image',
-    target: 'alpine:latest',
-    resourceKey: 'image:alpine:latest',
-    title: '拉取镜像 alpine:latest',
-    operationStatus: 'running',
-    stage: '拉取中',
-    progressMode: 'determinate',
-    percent: 42,
-    detail: '1/2 层已完成',
-    startedAtMs: 1000,
-    updatedAtMs: 2000,
-    finishedAtMs: null,
-    errorCode: null,
-    error: null,
-  };
-  const payload = operationToNotificationInput(op, {
-    idPrefix: 'dockerctl:op',
-    ownerPluginId: 'dockerctl',
-    ownerLabel: 'Docker 控制台',
-    testIdMap: { pull_image: 'docker-pull-operation-card' },
-  });
-  assert.ok(payload.id.length <= 96);
-  assert.match(payload.id, /^[A-Za-z0-9:._-]+$/);
-  assert.equal(payload.testId, 'docker-pull-operation-card');
-  assert.equal(payload.leaseMs, 180_000);
-});
-
-test('createSerialDismissQueue drains sequentially and halts cleanly without tight retry on first-item failure', async () => {
-  const executed: string[] = [];
-  const failed: string[] = [];
-  let failFirst = true;
-
-  const queue = createSerialDismissQueue({
-    canRun: () => true,
-    runItem: async (id) => {
-      executed.push(id);
-      if (id === 'job-a' && failFirst) {
-        failFirst = false;
-        return false;
-      }
-      return true;
-    },
-    onItemFailed: (id) => failed.push(id),
-  });
-
-  queue.enqueue('job-a');
-  queue.enqueue('job-a'); // duplicate ignored while queued
-  queue.enqueue('job-b');
-  await queue.drain();
-  // Let any microtask in finally settle to ensure job-b did NOT run right after failure
-  await new Promise((r) => setTimeout(r, 15));
-
-  assert.deepEqual(executed, ['job-a']);
-  assert.deepEqual(failed, ['job-a']);
-  assert.equal(queue.size(), 1);
-  assert.equal(queue.isDraining(), false);
-
-  // Subsequent drain resumes cleanly with remaining job-b
-  await queue.drain();
-  assert.deepEqual(executed, ['job-a', 'job-b']);
-  assert.equal(queue.size(), 0);
 });
 
 test('NotificationSyncController guards concurrent POST races, does incremental rollback, and prunes dead heartbeats', async () => {

@@ -11,6 +11,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+from hub.notification_reporter import HubNotificationReporter
+from hub.notifications import InternalNotificationServer, NotificationCenter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.nvr_engine import ManagedNvrEngine
 from hub.services.nvr_media import NvrMedia
@@ -302,3 +304,204 @@ class MissingRecordingCleanupTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError) as ctx:
                 pool._exec(7, "SELECT 1", [], timeout_sec=1.0)
         self.assertEqual(getattr(ctx.exception, "sqlite_errorname", None), "NVR_SQL_BRIDGE_EXITED")
+
+    def test_backend_notification_reporter_lifecycle_and_restart_interrupt(self):
+        center = NotificationCenter()
+        srv = InternalNotificationServer(("127.0.0.1", 0), center)
+        srv.start()
+        self.addCleanup(srv.stop)
+        port = srv.server_port
+
+        def make_reporter():
+            rep = HubNotificationReporter(
+                "nvr",
+                "摄像头录像",
+                tcp_address=("127.0.0.1", port),
+                progress_min_interval_sec=0.0,
+            )
+            self.addCleanup(rep.close, 2.0)
+            return rep
+
+        # 1. Normal completion reports running -> succeeded with single-run removed count
+        rep1 = make_reporter()
+        svc1 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep1)
+        self.addCleanup(svc1.close)
+        done = self.run_scan(svc1)
+        self.assertTrue(rep1.flush(timeout=2.0))
+        items = {i["id"]: i for i in center.list_visible()}
+        nid1 = f"nvr:missing-cleanup:{done['job']['id']}"
+        self.assertIn(nid1, items)
+        self.assertEqual(items[nid1]["ownerPluginId"], "nvr")
+        self.assertEqual(items[nid1]["status"], "succeeded")
+        self.assertEqual(items[nid1]["detail"], "已清除 2 条失效录像记录")
+
+        # 2. Failure reports failed
+        rep2 = make_reporter()
+        svc2 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep2)
+        self.addCleanup(svc2.close)
+        with patch.object(self.engine, "open_sqlite", side_effect=make_sqlite_error(8, "SQLITE_READONLY", "ro")):
+            failed = self.run_scan(svc2)
+        self.assertTrue(rep2.flush(timeout=2.0))
+        items = {i["id"]: i for i in center.list_visible()}
+        nid2 = f"nvr:missing-cleanup:{failed['job']['id']}"
+        self.assertEqual(items[nid2]["status"], "failed")
+
+        # 3. Graceful close during active scan reports interrupted
+        rep3 = make_reporter()
+        svc3 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep3)
+        svc3.batch_pause = 2.0
+        started = svc3.start({"confirmed": True})
+        svc3.close()
+        self.assertTrue(rep3.flush(timeout=2.0))
+        items = {i["id"]: i for i in center.list_visible()}
+        nid3 = f"nvr:missing-cleanup:{started['job']['id']}"
+        self.assertEqual(items[nid3]["status"], "interrupted")
+        self.assertEqual(items[nid3]["stage"], "服务重启中断")
+
+        # 4. Restart recovery on persisted running job reports interrupted
+        state_file = self.engine.state_dir / "missing-recording-cleanup.json"
+        state_file.write_text(
+            json.dumps(
+                {
+                    "job": {"id": "persisted-run-1", "status": "running", "scanned": 12, "removed": 1},
+                    "notice": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        rep4 = make_reporter()
+        svc4 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep4)
+        self.addCleanup(svc4.close)
+        self.assertTrue(rep4.flush(timeout=2.0))
+        items = {i["id"]: i for i in center.list_visible()}
+        self.assertEqual(items["nvr:missing-cleanup:persisted-run-1"]["status"], "interrupted")
+        self.assertEqual(items["nvr:missing-cleanup:persisted-run-1"]["stage"], "服务重启中断")
+
+    def test_start_enqueues_running_before_fast_worker_terminal(self):
+        import threading
+
+        center = NotificationCenter()
+        srv = InternalNotificationServer(("127.0.0.1", 0), center)
+        srv.start()
+        self.addCleanup(srv.stop)
+        rep = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            tcp_address=("127.0.0.1", srv.server_port),
+            progress_min_interval_sec=0.0,
+        )
+        self.addCleanup(rep.close, 2.0)
+
+        events: list[tuple[str, str]] = []
+        orig_upsert = rep.upsert
+
+        def record_upsert(nid, **kwargs):
+            events.append((nid, kwargs.get("status")))
+            return orig_upsert(nid, **kwargs)
+
+        orig_thread_start = threading.Thread.start
+
+        def run_inline(thread_self):
+            if thread_self.name == "nvr-missing-cleanup":
+                thread_self._target(*thread_self._args, **thread_self._kwargs)
+            else:
+                orig_thread_start(thread_self)
+
+        svc = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep)
+        self.addCleanup(svc.close)
+
+        # Reproduce instant failure completing before start() returns
+        with patch.object(rep, "upsert", side_effect=record_upsert), \
+                patch.object(threading.Thread, "start", run_inline), \
+                patch.object(self.engine, "open_sqlite", side_effect=make_sqlite_error(8, "SQLITE_READONLY", "ro")):
+            res_fail = svc.start({"confirmed": True})
+            svc.worker = None
+        fail_nid = f"nvr:missing-cleanup:{res_fail['job']['id']}"
+        self.assertEqual([st for nid, st in events if nid == fail_nid], ["running", "failed"])
+        self.assertTrue(rep.flush(timeout=2.0))
+        self.assertEqual({i["id"]: i for i in center.list_visible()}[fail_nid]["status"], "failed")
+
+        # Reproduce instant success completing before start() returns
+        events.clear()
+        with patch.object(rep, "upsert", side_effect=record_upsert), \
+                patch.object(threading.Thread, "start", run_inline), \
+                patch.object(self.engine, "recording_indexes", return_value=[]):
+            res_ok = svc.start({"confirmed": True})
+            svc.worker = None
+        ok_nid = f"nvr:missing-cleanup:{res_ok['job']['id']}"
+        self.assertEqual([st for nid, st in events if nid == ok_nid], ["running", "succeeded"])
+        self.assertTrue(rep.flush(timeout=2.0))
+        self.assertEqual({i["id"]: i for i in center.list_visible()}[ok_nid]["status"], "succeeded")
+
+    def test_hub_down_close_retains_running_and_redelivers_interrupted_on_restart(self):
+        center1 = NotificationCenter()
+        srv1 = InternalNotificationServer(("127.0.0.1", 0), center1)
+        srv1.start()
+        port1 = srv1.server_port
+        rep1 = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            tcp_address=("127.0.0.1", port1),
+            progress_min_interval_sec=0.0,
+            retry_backoff_sec=(0.02, 0.02),
+        )
+        svc1 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep1)
+        svc1.batch_pause = 2.0
+        started = svc1.start({"confirmed": True})
+        job_id = started["job"]["id"]
+        nid = f"nvr:missing-cleanup:{job_id}"
+        self.assertTrue(rep1.flush(timeout=2.0))
+        self.assertIn(nid, {i["id"] for i in center1.list_visible()})
+
+        # Stop Hub before NVR shuts down (simulating reboot/upgrade order); repeated close() must remain idempotent
+        srv1.stop()
+        svc1.close()
+        rep1.close(timeout=0.5)
+        svc1.close()
+
+        state_file = self.engine.state_dir / "missing-recording-cleanup.json"
+        persisted = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["job"]["status"], "running")
+
+        # Restart Hub and NVR; persisted "running" job must redeliver "interrupted" and finalize on disk
+        center2 = NotificationCenter()
+        srv2 = InternalNotificationServer(("127.0.0.1", 0), center2)
+        srv2.start()
+        self.addCleanup(srv2.stop)
+        rep2 = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            tcp_address=("127.0.0.1", srv2.server_port),
+            progress_min_interval_sec=0.0,
+        )
+        self.addCleanup(rep2.close, 2.0)
+        svc2 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep2)
+        self.addCleanup(svc2.close)
+        self.assertTrue(rep2.flush(timeout=2.0))
+        items2 = {i["id"]: i for i in center2.list_visible()}
+        self.assertEqual(items2[nid]["status"], "interrupted")
+        self.assertEqual(items2[nid]["stage"], "服务重启中断")
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["job"]["status"], "failed")
+
+        # Closing an injected enabled reporter before svc.close() returns gen=0; must not match earlier running delivery
+        rep3 = HubNotificationReporter(
+            "nvr",
+            "摄像头录像",
+            tcp_address=("127.0.0.1", srv2.server_port),
+            progress_min_interval_sec=0.0,
+        )
+        svc3 = MissingRecordingCleanup(self.engine, self.sandbox, notification_reporter=rep3)
+        svc3.batch_pause = 2.0
+        started3 = svc3.start({"confirmed": True})
+        self.assertTrue(rep3.flush(timeout=2.0))
+        self.assertIn(f"nvr:missing-cleanup:{started3['job']['id']}", {i["id"] for i in center2.list_visible()})
+        rep3.close(timeout=1.0)
+        svc3.close()
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["job"]["status"], "running")
+
+    def test_nvr_media_forwards_notification_reporter(self):
+        rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        media = NvrMedia(self.engine, self.sandbox, notification_reporter=rep)
+        self.addCleanup(media.close)
+        self.assertIs(media.missing_cleanup._notifier, rep)
+        self.assertFalse(media.missing_cleanup._owns_notifier)

@@ -1,5 +1,3 @@
-import { isOperationActive, type OperationSnapshot } from './operationState.ts';
-
 export type NotificationStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'interrupted';
 export type NotificationProgressMode = 'determinate' | 'indeterminate';
 export type NotificationActionKind = 'hub_cancel_download';
@@ -354,36 +352,6 @@ export function resolveHubNotificationsBase(
   };
 }
 
-export function operationToNotificationInput(
-  op: OperationSnapshot,
-  opts: {
-    idPrefix: string;
-    ownerPluginId: string;
-    ownerLabel: string;
-    testId?: string;
-    testIdMap?: Readonly<Record<string, string>>;
-    leaseMs?: number | null;
-  },
-): NotificationPublishInput {
-  const mappedTestId = opts.testIdMap?.[op.kind] ?? opts.testId ?? null;
-  const safeOpId = String(op.operationId ?? '').replace(/[^A-Za-z0-9:._-]/g, '_');
-  const id = `${opts.idPrefix}:${safeOpId}`.slice(0, 96);
-  return {
-    id,
-    ownerPluginId: opts.ownerPluginId,
-    ownerLabel: opts.ownerLabel,
-    title: op.title,
-    status: op.operationStatus,
-    stage: op.stage,
-    progressMode: op.progressMode,
-    percent: op.percent,
-    detail: op.detail,
-    error: op.error,
-    testId: mappedTestId,
-    leaseMs: opts.leaseMs !== undefined ? opts.leaseMs : isOperationActive(op) ? 180_000 : null,
-  };
-}
-
 export interface NotificationBroadcastChannelHandle {
   post: (event: Omit<NotificationBroadcastEvent, 'sourceTabId' | 'ts'>) => void;
   subscribe: (listener: (event: NotificationBroadcastEvent) => void) => () => void;
@@ -442,77 +410,6 @@ export function createNotificationBroadcastChannel(
   }
 }
 
-export interface SerialDismissQueue {
-  enqueue(id: string): void;
-  drain(): Promise<void>;
-  size(): number;
-  isDraining(): boolean;
-}
-
-export function createSerialDismissQueue(opts: {
-  canRun: () => boolean;
-  runItem: (id: string) => Promise<boolean>;
-  onItemFailed?: (id: string) => void;
-}): SerialDismissQueue {
-  const queue: string[] = [];
-  let activeDrain: Promise<void> | null = null;
-  let drainToken = 0;
-
-  const drain = (): Promise<void> => {
-    if (activeDrain) {
-      return activeDrain;
-    }
-    const myToken = ++drainToken;
-    activeDrain = (async () => {
-      let stoppedOnFailure = false;
-      try {
-        while (queue.length > 0 && opts.canRun()) {
-          const nextId = queue[0];
-          let ok = false;
-          try {
-            ok = await opts.runItem(nextId);
-          } catch {
-            ok = false;
-          }
-          if (queue[0] === nextId) {
-            queue.shift();
-          }
-          if (!ok) {
-            stoppedOnFailure = true;
-            opts.onItemFailed?.(nextId);
-            break;
-          }
-        }
-      } finally {
-        if (drainToken === myToken) {
-          activeDrain = null;
-        }
-        if (!stoppedOnFailure && queue.length > 0 && opts.canRun()) {
-          void drain();
-        }
-      }
-    })();
-    return activeDrain;
-  };
-
-  return {
-    enqueue(id: string) {
-      if (!id || queue.includes(id)) {
-        return;
-      }
-      queue.push(id);
-      void drain();
-    },
-    drain,
-    size() {
-      return queue.length;
-    },
-    isDraining() {
-      return activeDrain !== null;
-    },
-  };
-}
-
 export type NotificationPublishResult = 'ok' | 'dismissed' | 'failed';
 
 export interface NotificationSyncListResponse {
@@ -543,7 +440,6 @@ export interface NotificationSyncControllerOptions {
   onNotificationsChange: (items: NotificationItem[]) => void;
   onToast?: (message: string) => void;
   onBroadcast?: (event: Omit<NotificationBroadcastEvent, 'sourceTabId' | 'ts'>) => void;
-  onDismissConfirmed?: (ids: readonly string[]) => void;
 }
 
 export class NotificationSyncController {
@@ -599,7 +495,6 @@ export class NotificationSyncController {
     if (filtered.length !== this.notifications.length) {
       this.commitNotifications(filtered);
     }
-    this.opts.onDismissConfirmed?.(ids);
   }
 
   private commitNotifications(next: NotificationItem[]): void {
@@ -744,7 +639,6 @@ export class NotificationSyncController {
         void this.refresh();
       }
     }
-    this.opts.onDismissConfirmed?.([id]);
     this.opts.onBroadcast?.({ type: 'dismiss', ids: [id] });
     return true;
   }
@@ -787,7 +681,6 @@ export class NotificationSyncController {
         void this.refresh();
       }
     }
-    this.opts.onDismissConfirmed?.(clearableIds);
     this.opts.onBroadcast?.({ type: 'dismiss', ids: clearableIds });
     return res.dismissedCount ?? clearableIds.length;
   }

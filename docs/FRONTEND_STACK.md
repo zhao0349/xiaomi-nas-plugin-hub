@@ -17,7 +17,7 @@
    - `ThemeProvider` / `ThemeSwitch` + `<head>` 外置脚本 `theme-init.js`：控制 `自动跟随 / 浅色 / 深色`，通过同源 `localStorage` 键 `xiaomi_nas_ui_theme` 持久化并同步 `<meta name="theme-color">`。
    - `SegmentedControl`：行内分段控制器，用于列表筛选、趋势指标切换及备份方向等短选项。
    - `ModalStack`：三段式模态弹窗与焦点栈管理，固定顶栏 `[✕]`、中部独立滚动、底栏唯一操作区；支持多层嵌套，`Tab` 焦点锁在顶层，按 `Esc` 或点遮罩一次只关闭顶层并把焦点送回原触发按钮。
-   - `NotificationCenterProvider` / `NotificationBell` / `ToastBanner`：跨 Hub、设备管家与全部独立工作台共享的集中式通知中心与全局底部 Toast 组件，统一对接 Hub 后端 `/api/notifications` 生命周期管理、租约心跳与 `BroadcastChannel` 跨标签页消除同步；进行中任务禁止清除，终态保留 24 小时并防复活持久化，`ToastBanner` 提供 5 秒自动消失与点击即关提示，且统一挂载在 `.hg-app-shell` 下、桌面有界滚动容器（`.hg-desktop-scrollport`）之外。
+   - `NotificationCenterProvider` / `NotificationBell` / `ToastBanner`：跨 Hub、设备管家与全部独立工作台共享的集中式通知中心与全局底部 Toast 组件，统一对接 Hub 后端 `/api/notifications` 完成列表展示、`BroadcastChannel` 跨标签页消除同步与会话绑定型下载/导出任务上报；NVR 失效录像清理、Docker 后台操作及受管下载引擎部署等服务端后台长任务则改由插件后端通过私有本机 Unix Socket 直推 Hub 并自行续租，前端不再代报或维持其心跳（进行中任务禁止清除，终态保留 24 小时并防复活持久化，`ToastBanner` 提供 5 秒自动消失与点击即关提示，且统一挂载在 `.hg-app-shell` 下、桌面有界滚动容器（`.hg-desktop-scrollport`）之外）。
    - 基础控件：带异步锁定与旋转指示的状态按钮（`Button`）、语义徽标（`Badge`）与双层纯矢量图标（`HyperGlassIcon`）。
 2. **监控与图表**：
    - `ProgressBar`：严格区分容量占用（A）、任务完成度（B，分离 `100% · 正在确认` 与 `已完成`）与 UPS 300s 复核倒计时（C）。

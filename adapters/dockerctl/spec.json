@@ -19,6 +19,7 @@
     "hub/download_labels.py",
     "hub/security.py",
     "hub/root_approval.py",
+    "hub/notification_reporter.py",
     "hub/operations.py",
     "hub/services/docker_container_upgrade.py",
     "hub/services/dockerctl_service.py"

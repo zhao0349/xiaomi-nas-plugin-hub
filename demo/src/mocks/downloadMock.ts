@@ -16,9 +16,15 @@ export class DownloadMock implements DemoEndpointHandler {
   private running = true;
   private exists = true;
   private bridgeNatActive = true;
+  private opSeq = 0;
+  private readonly onNotify?: (payload: Record<string, unknown>) => void;
 
-  constructor(providerId: 'qbittorrent' | 'motrix') {
+  constructor(
+    providerId: 'qbittorrent' | 'motrix',
+    onNotify?: (payload: Record<string, unknown>) => void,
+  ) {
     this.providerId = providerId;
+    this.onNotify = onNotify;
     this.reset();
   }
 
@@ -212,6 +218,20 @@ export class DownloadMock implements DemoEndpointHandler {
     if (p === '/api/engine/deploy' && req.method === 'POST') {
       this.exists = true;
       this.running = true;
+      const engineLabel = this.providerId === 'qbittorrent' ? 'qBittorrent' : 'Motrix';
+      const opId = `demo-dl-op-${Date.now()}-${++this.opSeq}`;
+      this.onNotify?.({
+        id: `${this.providerId}:op:${opId}`,
+        ownerPluginId: this.providerId,
+        ownerLabel: engineLabel,
+        title: `部署受管 ${engineLabel} 引擎`,
+        status: 'succeeded',
+        stage: '已完成',
+        progressMode: 'determinate',
+        percent: 100,
+        detail: `受管 ${engineLabel} 下载引擎容器已部署并启动`,
+        testId: 'download-engine-operation-card',
+      });
       return jsonResponse({ ok: true, accepted: false, engineStatus: this.engineStatusPayload() });
     }
     if (p === '/api/engine/action' && req.method === 'POST') {

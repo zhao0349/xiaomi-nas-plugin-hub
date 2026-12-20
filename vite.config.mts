@@ -153,8 +153,7 @@ export default defineConfig({
           stripTrailingWhitespace(bundlePath);
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
-          const versionedAssets = [`assets/${pluginId}.js`, pluginId === "motrix" ? "icon.png" : "icon.svg"];
-          if (["nvr", "devicemanager", "songloft", "dockerctl"].includes(pluginId)) versionedAssets.push("styles.css");
+          const versionedAssets = [`assets/${pluginId}.js`, "styles.css", pluginId === "motrix" ? "icon.png" : "icon.svg"];
           versionDirectAssets(uiOutDir, versionedAssets);
         }
 

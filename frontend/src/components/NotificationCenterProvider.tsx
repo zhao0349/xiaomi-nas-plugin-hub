@@ -26,7 +26,6 @@ import {
 import { NotificationClient, type NotificationHeaderBuilder } from '../lib/notificationClient';
 import { ToastBanner } from './ToastBanner';
 
-export type NotificationDismissListener = (dismissedIds: readonly string[]) => void;
 export type { NotificationPublishResult };
 
 export interface NotificationCenterContextValue {
@@ -42,7 +41,6 @@ export interface NotificationCenterContextValue {
   dismiss: (id: string) => Promise<boolean>;
   clearFinished: () => Promise<number>;
   cancelHubDownload: (operationId: string) => Promise<boolean>;
-  registerDismissListener: (listener: NotificationDismissListener) => () => void;
   toastBannerId?: string;
   toastMessage: string | null;
   toastKey: number;
@@ -112,7 +110,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     key: 0,
   });
   const toastTimerRef = useRef<number | null>(null);
-  const dismissListenersRef = useRef<Set<NotificationDismissListener>>(new Set());
   const broadcastRef = useRef<ReturnType<typeof createNotificationBroadcastChannel>>(null);
   const mountedRef = useRef<boolean>(true);
 
@@ -173,19 +170,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     [],
   );
 
-  const notifyDismissListeners = useCallback((ids: readonly string[]) => {
-    if (ids.length === 0) {
-      return;
-    }
-    for (const listener of dismissListenersRef.current) {
-      try {
-        listener(ids);
-      } catch {
-        // Ignore individual listener errors
-      }
-    }
-  }, []);
-
   const controllerRef = useRef<NotificationSyncController | null>(null);
   if (controllerRef.current === null) {
     controllerRef.current = new NotificationSyncController({
@@ -204,9 +188,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       },
       onBroadcast: (event) => {
         broadcastRef.current?.post(event);
-      },
-      onDismissConfirmed: (ids) => {
-        notifyDismissListeners(ids);
       },
     });
   }
@@ -343,13 +324,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     [refresh, toast],
   );
 
-  const registerDismissListener = useCallback((listener: NotificationDismissListener) => {
-    dismissListenersRef.current.add(listener);
-    return () => {
-      dismissListenersRef.current.delete(listener);
-    };
-  }, []);
-
   const summary = useMemo(() => summarizeNotifications(notifications), [notifications]);
 
   const value = useMemo<NotificationCenterContextValue>(
@@ -366,7 +340,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       dismiss,
       clearFinished,
       cancelHubDownload,
-      registerDismissListener,
       toastBannerId: toastElementId,
       toastMessage: toastState.message,
       toastKey: toastState.key,
@@ -380,7 +353,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       panelOpen,
       publish,
       refresh,
-      registerDismissListener,
       remove,
       summary,
       toast,
@@ -438,7 +410,6 @@ export function useNotificationCenter(): NotificationCenterContextValue {
     dismiss: async () => false,
     clearFinished: async () => 0,
     cancelHubDownload: async () => false,
-    registerDismissListener: () => () => {},
     toastMessage: null,
     toastKey: 0,
   };

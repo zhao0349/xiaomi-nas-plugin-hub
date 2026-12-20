@@ -1530,6 +1530,7 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   assert.equal(hubUninstallNotif.stage, '已完成');
 
   // Demo NVR missing-cleanup follows real cumulative + jobId dismiss contract
+  // and pushes single-run notifications directly to HubStoreMock
   const cleanupUnconfirmed = await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/start', {
     method: 'POST',
     bodyText: JSON.stringify({ confirmed: false }),
@@ -1550,6 +1551,19 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   assert.equal(body1.notice?.id, body1.job?.id);
   assert.equal(body1.notice?.runs, 1);
   assert.equal(body1.notice?.removed, 2);
+
+  const afterCleanup1 = (await (
+    await router.handleFetch('./api/notifications')
+  ).json()) as {
+    notifications: Array<{ id: string; ownerPluginId: string; status: string; detail: string }>;
+  };
+  const cleanupNotif1 = afterCleanup1.notifications.find(
+    (n) => n.id === `nvr:missing-cleanup:${body1.job?.id}`,
+  );
+  assert.ok(cleanupNotif1);
+  assert.equal(cleanupNotif1.ownerPluginId, 'nvr');
+  assert.equal(cleanupNotif1.status, 'succeeded');
+  assert.equal(cleanupNotif1.detail, '已清除 2 条失效录像记录');
 
   const cleanupStatus1 = (await (
     await router.handleFetch('/demo/nvr/api/recordings/missing-cleanup/status')
@@ -1598,7 +1612,37 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   assert.equal(cleanupStatusAfter.job, null);
   assert.equal(cleanupStatusAfter.notice, null);
 
-  // clearFinished clears all terminal items
+  // Docker & Download mocks push backend notifications directly to HubStoreMock
+  const pullRes = await router.handleFetch('/demo/dockerctl/api/images/pull', {
+    method: 'POST',
+    bodyText: JSON.stringify({ image: 'alpine:3.20' }),
+  });
+  assert.equal(pullRes.status, 200);
+
+  const deployRes = await router.handleFetch('/demo/qbittorrent/api/engine/deploy', {
+    method: 'POST',
+    bodyText: JSON.stringify({}),
+  });
+  assert.equal(deployRes.status, 200);
+
+  const afterPluginPushes = (await (
+    await router.handleFetch('./api/notifications')
+  ).json()) as {
+    notifications: Array<{ id: string; ownerPluginId: string; status: string; title: string }>;
+  };
+  assert.ok(
+    afterPluginPushes.notifications.some(
+      (n) => n.ownerPluginId === 'dockerctl' && n.title === '拉取镜像 alpine:3.20' && n.status === 'succeeded',
+    ),
+  );
+  assert.ok(
+    afterPluginPushes.notifications.some(
+      (n) => n.ownerPluginId === 'qbittorrent' && n.title === '部署受管 qBittorrent 引擎' && n.status === 'succeeded',
+    ),
+  );
+
+  // clearFinished clears all terminal items:
+  // 1 hub uninstall + 2 nvr cleanup + 1 docker pull + 1 qbittorrent deploy = 5
   const clearAll = (await (
     await router.handleFetch('./api/notifications/dismiss', {
       method: 'POST',
@@ -1606,6 +1650,6 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
     })
   ).json()) as { ok: boolean; dismissedCount: number; notifications: unknown[] };
   assert.equal(clearAll.ok, true);
-  assert.equal(clearAll.dismissedCount, 1);
+  assert.equal(clearAll.dismissedCount, 5);
   assert.equal(clearAll.notifications.length, 0);
 });

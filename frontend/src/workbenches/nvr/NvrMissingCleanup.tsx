@@ -1,12 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { useNotificationCenter } from '../../components/NotificationCenterProvider';
-import { NVR_NOTIFICATION_STAGES } from '../../lib/nvrState';
-import {
-  createSerialDismissQueue,
-  type NotificationPublishInput,
-  type SerialDismissQueue,
-} from '../../lib/notificationCenter';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 
 interface CleanupJob {
@@ -15,14 +9,12 @@ interface CleanupJob {
 interface CleanupNotice { id: string; removed: number; runs: number }
 type Result = { job: CleanupJob | null; notice: CleanupNotice | null };
 const base = '/api/recordings/missing-cleanup/';
-const MISSING_CLEANUP_NOTIF_PREFIX = 'nvr:missing-cleanup:';
-
-function toCleanupNotifId(rawId: string): string {
-  return `${MISSING_CLEANUP_NOTIF_PREFIX}${rawId.replace(/[^A-Za-z0-9:._-]/g, '_')}`.slice(0, 96);
-}
 
 export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
-  const { publish, remove, toast, registerDismissListener } = useNotificationCenter();
+  const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
+  const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
+  notifActiveCountRef.current = notifSummary.activeCount;
+  const followUpRefreshTimerRef = useRef<number | null>(null);
   const [job, setJob] = useState<CleanupJob | null>(null);
   const [notice, setNotice] = useState<CleanupNotice | null>(null);
   const [ready, setReady] = useState(false);
@@ -31,27 +23,7 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
   const pending = useRef(false);
   const version = useRef(0);
   const prevJobStatusRef = useRef<{ id: string; status: CleanupJob['status'] } | null>(null);
-  const prevNoticeIdRef = useRef<string | null>(null);
   const prevErrorRef = useRef('');
-  const dismissedIdsRef = useRef<Set<string>>(new Set());
-  const publishedSigRef = useRef<Map<string, string>>(new Map());
-  const notifIdToRawIdRef = useRef<Map<string, string>>(new Map());
-  const readyRef = useRef(ready);
-  readyRef.current = ready;
-  const changeRef = useRef<(action: 'start' | 'dismiss', jobId?: string) => Promise<boolean>>(
-    async () => false,
-  );
-  const dismissQueueRef = useRef<SerialDismissQueue | null>(null);
-  if (dismissQueueRef.current === null) {
-    dismissQueueRef.current = createSerialDismissQueue({
-      canRun: () => readyRef.current && !pending.current,
-      runItem: (id) => changeRef.current('dismiss', id),
-      onItemFailed: (id) => {
-        dismissedIdsRef.current.delete(id);
-      },
-    });
-  }
-  const dismissQueue = dismissQueueRef.current;
   const refresh = useCallback(async () => {
     if (pending.current) return;
     const request = ++version.current;
@@ -61,11 +33,20 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
       if (request !== version.current) return;
       if (!r.ok || !r.data) throw new Error(r.error || '无法读取失效记录清理状态');
       setJob(r.data.job); setNotice(r.data.notice); setReady(true); setError('');
+      if (r.data.job?.status === 'running' && notifActiveCountRef.current === 0) {
+        void refreshNotifications();
+      }
     } catch (e) {
       if (request === version.current) { setReady(false); setError(e instanceof Error ? e.message : '读取清理状态失败'); }
     }
-  }, [ctx]);
-  useEffect(() => () => { version.current++; }, [refresh]);
+  }, [ctx, refreshNotifications]);
+  useEffect(() => () => {
+    version.current++;
+    if (followUpRefreshTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(followUpRefreshTimerRef.current);
+      followUpRefreshTimerRef.current = null;
+    }
+  }, [refresh]);
 
   async function change(action: 'start' | 'dismiss', jobId?: string) {
     if (pending.current || !ready || (action === 'start' && job?.status === 'running') || !ctx) return false;
@@ -79,14 +60,22 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
       if (request !== version.current) return false;
       setJob(next.job); setNotice(next.notice);
       if (action === 'start') {
+        void refreshNotifications();
+        if (typeof window !== 'undefined') {
+          if (followUpRefreshTimerRef.current !== null) {
+            window.clearTimeout(followUpRefreshTimerRef.current);
+          }
+          followUpRefreshTimerRef.current = window.setTimeout(() => {
+            followUpRefreshTimerRef.current = null;
+            void refreshNotifications();
+          }, 300);
+        }
         if (next.job?.status === 'completed') {
-          const runs = next.notice?.id === next.job.id ? next.notice.runs : 1;
-          const removed = next.notice?.id === next.job.id ? next.notice.removed : next.job.removed;
-          toast(`${runs > 1 ? '累计' : ''}已清除 ${removed} 条失效录像记录`);
+          toast(`已清除 ${next.job.removed} 条失效录像记录`);
         } else if (next.job?.status === 'failed') {
           toast(`失效录像记录清理失败：${next.job.error || '请重新检查录像库。'}`);
         } else if (!next.job && next.notice) {
-          toast(`${next.notice.runs > 1 ? '累计' : ''}已清除 ${next.notice.removed} 条失效录像记录`);
+          toast(`已清除 ${next.notice.removed} 条失效录像记录`);
         } else {
           toast('开始清理失效录像记录');
         }
@@ -98,41 +87,8 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
     } finally {
       pending.current = false;
       setBusy(false);
-      if (action === 'start' && dismissQueue.size() > 0 && readyRef.current) {
-        void dismissQueue.drain();
-      }
     }
   }
-  changeRef.current = change;
-
-  const enqueueBackendDismiss = useCallback(
-    (targetId: string) => {
-      if (!targetId) return;
-      dismissedIdsRef.current.add(targetId);
-      const nid = toCleanupNotifId(targetId);
-      publishedSigRef.current.delete(nid);
-      dismissQueue.enqueue(targetId);
-    },
-    [dismissQueue],
-  );
-
-  useEffect(() => {
-    if (ready && dismissQueue.size() > 0 && !pending.current) {
-      void dismissQueue.drain();
-    }
-  }, [ready, dismissQueue]);
-
-  useEffect(() => {
-    return registerDismissListener((dismissedIds) => {
-      for (const nid of dismissedIds) {
-        if (!nid.startsWith(MISSING_CLEANUP_NOTIF_PREFIX)) continue;
-        const targetId =
-          notifIdToRawIdRef.current.get(nid) ?? nid.slice(MISSING_CLEANUP_NOTIF_PREFIX.length);
-        if (!targetId) continue;
-        enqueueBackendDismiss(targetId);
-      }
-    });
-  }, [enqueueBackendDismiss, registerDismissListener]);
 
   useEffect(() => {
     if (error && error !== prevErrorRef.current) {
@@ -142,98 +98,22 @@ export function useMissingCleanup(ctx: WorkbenchRuntimeContext | null) {
   }, [error, toast]);
 
   useEffect(() => {
-    if (!ctx) return;
-    const publishIfChanged = (rawId: string, payload: NotificationPublishInput) => {
-      notifIdToRawIdRef.current.set(payload.id, rawId);
-      const sig = JSON.stringify(payload);
-      if (publishedSigRef.current.get(payload.id) === sig) {
-        return;
-      }
-      publishedSigRef.current.set(payload.id, sig);
-      void publish(payload).then((result) => {
-        if (result === 'dismissed' && payload.status !== 'running' && payload.status !== 'queued') {
-          enqueueBackendDismiss(rawId);
-        } else if (result === 'failed' && publishedSigRef.current.get(payload.id) === sig) {
-          publishedSigRef.current.delete(payload.id);
-        }
-      });
-    };
-
     const prevJob = prevJobStatusRef.current;
     if (job) {
-      const jobNotifId = toCleanupNotifId(job.id);
-      if (job.status === 'running') {
-        publishIfChanged(job.id, {
-          id: jobNotifId,
-          ownerPluginId: 'nvr',
-          ownerLabel: '摄像头录像',
-          title: '清理失效录像记录',
-          status: 'running',
-          stage: NVR_NOTIFICATION_STAGES.scanningCleanup,
-          progressMode: 'indeterminate',
-          detail: `正在清理失效录像记录，已检查 ${job.scanned} 条。`,
-          leaseMs: 180_000,
-          testId: 'nvr-missing-job',
-        });
-      } else if (job.status === 'failed') {
-        if (dismissedIdsRef.current.has(job.id)) {
-          enqueueBackendDismiss(job.id);
-        } else {
-          publishIfChanged(job.id, {
-            id: jobNotifId,
-            ownerPluginId: 'nvr',
-            ownerLabel: '摄像头录像',
-            title: '清理失效录像记录',
-            status: 'failed',
-            stage: NVR_NOTIFICATION_STAGES.cleanupFailed,
-            progressMode: 'indeterminate',
-            detail: '失效录像记录清理失败，请重新检查录像库。',
-            error: job.error || '请重新检查录像库。',
-            testId: 'nvr-missing-job',
-          });
-        }
-        if (prevJob && prevJob.id === job.id && prevJob.status === 'running') {
+      if (prevJob && prevJob.id === job.id && prevJob.status === 'running') {
+        if (job.status === 'failed') {
+          void refreshNotifications();
           toast(`失效录像记录清理失败：${job.error || '请重新检查录像库。'}`);
+        } else if (job.status === 'completed') {
+          void refreshNotifications();
+          toast(`已清除 ${job.removed} 条失效录像记录`);
         }
-      } else if (job.status === 'completed' && prevJob && prevJob.id === job.id && prevJob.status === 'running') {
-        const runs = notice?.id === job.id ? notice.runs : 1;
-        const removed = notice?.id === job.id ? notice.removed : job.removed;
-        toast(`${runs > 1 ? '累计' : ''}已清除 ${removed} 条失效录像记录`);
       }
       prevJobStatusRef.current = { id: job.id, status: job.status };
     } else {
       prevJobStatusRef.current = null;
     }
-
-    if (notice) {
-      const noticeNotifId = toCleanupNotifId(notice.id);
-      if (prevNoticeIdRef.current && prevNoticeIdRef.current !== notice.id) {
-        const prevNotifId = toCleanupNotifId(prevNoticeIdRef.current);
-        publishedSigRef.current.delete(prevNotifId);
-        notifIdToRawIdRef.current.delete(prevNotifId);
-        void remove(prevNotifId);
-      }
-      prevNoticeIdRef.current = notice.id;
-      if (dismissedIdsRef.current.has(notice.id)) {
-        enqueueBackendDismiss(notice.id);
-      } else {
-        publishIfChanged(notice.id, {
-          id: noticeNotifId,
-          ownerPluginId: 'nvr',
-          ownerLabel: '摄像头录像',
-          title: '清理失效录像记录',
-          status: 'succeeded',
-          stage: NVR_NOTIFICATION_STAGES.completed,
-          progressMode: 'determinate',
-          percent: 100,
-          detail: `${notice.runs > 1 ? '累计' : ''}已清除 ${notice.removed} 条失效录像记录`,
-          testId: 'nvr-missing-notice',
-        });
-      }
-    } else {
-      prevNoticeIdRef.current = null;
-    }
-  }, [ctx, enqueueBackendDismiss, job, notice, publish, remove, toast]);
+  }, [job, refreshNotifications, toast]);
 
   return { job, notice, ready, busy, error, refresh, start: () => change('start'), dismiss: (id: string) => change('dismiss', id) };
 }

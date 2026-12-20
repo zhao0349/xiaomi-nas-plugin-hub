@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterator, Mapping
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY
+from ..notification_reporter import HubNotificationReporter
 from .docker_container_upgrade import (
     BACKUP_NAME_MARKER,
     NO_HEALTHCHECK_STABILITY_SEC,
@@ -3338,6 +3339,7 @@ class DockerCtlBackend:
         sleep_fn: Callable[[float], None] = time.sleep,
         upgrade_poll_interval_sec: float = UPGRADE_POLL_INTERVAL_SEC,
         no_healthcheck_stability_sec: float = NO_HEALTHCHECK_STABILITY_SEC,
+        notification_reporter: HubNotificationReporter | None = None,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.compose_dir = ensure_private_dir(compose_dir, mode=0o700)
@@ -3402,11 +3404,17 @@ class DockerCtlBackend:
         self._op_order: list[str] = []
         self._op_events: dict[str, threading.Event] = {}
         self._op_threads: set[threading.Thread] = set()
-        for item in reconcile_interrupted_operations(
+        self._owns_notifier = notification_reporter is None
+        self._notifier = notification_reporter or HubNotificationReporter("dockerctl", "Docker 控制台")
+        interrupted_ids: list[str] = []
+        reconciled_ops = reconcile_interrupted_operations(
             self.operations_state_file,
             wall_clock=self.wall_clock,
             max_records=MAX_RETAINED_OPERATIONS,
-        ):
+            interrupted_ids=interrupted_ids,
+        )
+        interrupted_id_set = set(interrupted_ids)
+        for item in reconciled_ops:
             oid = item["operationId"]
             self._operations[oid] = {
                 **item,
@@ -3414,6 +3422,8 @@ class DockerCtlBackend:
                 "errorMessage": item.get("error"),
             }
             self._op_order.append(oid)
+            if oid in interrupted_id_set:
+                self._report_operation_notification(item)
         self._pulled_at_map: dict[str, int] = self._load_image_meta()
 
     def get_host_privilege_status(self) -> dict[str, Any]:
@@ -3457,6 +3467,28 @@ class DockerCtlBackend:
             if th is not cur and th.is_alive():
                 rem = max(0.0, deadline - time.monotonic())
                 th.join(timeout=rem)
+        if self._owns_notifier:
+            self._notifier.close(timeout=1.5)
+
+    _DOCKER_NOTIF_TEST_IDS: dict[str, str] = {
+        "pull_image": "docker-pull-operation-card",
+        "container_upgrade": "docker-container-upgrade-operation-card",
+        "compose_engine_install": "docker-compose-engine-operation-card",
+        "compose_up": "docker-compose-up-operation-card",
+    }
+
+    def _report_operation_notification(self, op_view: dict[str, Any] | None) -> None:
+        if not op_view:
+            return
+        self._notifier.report_operation(
+            op_view,
+            id_prefix="dockerctl:op",
+            test_id_map=self._DOCKER_NOTIF_TEST_IDS,
+        )
+
+    def _remove_operation_notification(self, op_id: str) -> None:
+        safe_op_id = re.sub(r"[^A-Za-z0-9:._-]", "_", str(op_id or ""))
+        self._notifier.remove(f"dockerctl:op:{safe_op_id}"[:96])
 
     def _get_engine_client(self) -> DockerEngineClient:
         if self._engine_client is None:
@@ -3544,6 +3576,8 @@ class DockerCtlBackend:
             self._op_events[op_id] = done_ev
             self._prune_operations_locked()
             self._persist_operations_locked()
+            view = self._public_operation_view(record, include_result=False)
+            self._report_operation_notification(view)
         return op_id, done_ev
 
     def _update_operation_progress(
@@ -3558,6 +3592,7 @@ class DockerCtlBackend:
         if not op_id:
             return
         now_ms = int(self.wall_clock() * 1000)
+        view: dict[str, Any] | None = None
         with self._ops_lock:
             op = self._operations.get(op_id)
             if op is None or op["status"] not in ACTIVE_OP_STATUSES:
@@ -3573,6 +3608,8 @@ class DockerCtlBackend:
             if detail is not None:
                 op["detail"] = detail
             op["updatedAtMs"] = now_ms
+            view = self._public_operation_view(op, include_result=False)
+            self._report_operation_notification(view)
 
     def _find_active_operation(
         self,
@@ -3594,6 +3631,7 @@ class DockerCtlBackend:
     def _finish_operation_success(self, op_id: str, result: dict[str, Any]) -> None:
         now_ms = int(self.wall_clock() * 1000)
         compact_result = self._compact_operation_result(result)
+        view: dict[str, Any] | None = None
         with self._ops_lock:
             op = self._operations.get(op_id)
             ev = self._op_events.get(op_id)
@@ -3606,11 +3644,18 @@ class DockerCtlBackend:
                 op["finishedAtMs"] = now_ms
                 op["result"] = compact_result
                 self._persist_operations_locked()
+                view = self._public_operation_view(op, include_result=False)
+                self._report_operation_notification(view)
             if ev is not None:
                 ev.set()
 
     def _finish_operation_error(self, op_id: str, exc: Exception) -> None:
         now_ms = int(self.wall_clock() * 1000)
+        needs_confirm = isinstance(
+            exc,
+            (HostPrivilegeConfirmationRequired, ContainerUpgradeConfirmationRequired),
+        )
+        view: dict[str, Any] | None = None
         with self._ops_lock:
             op = self._operations.get(op_id)
             ev = self._op_events.get(op_id)
@@ -3621,7 +3666,7 @@ class DockerCtlBackend:
                 op["percent"] = None
                 op["updatedAtMs"] = now_ms
                 op["finishedAtMs"] = now_ms
-                if isinstance(exc, (HostPrivilegeConfirmationRequired, ContainerUpgradeConfirmationRequired)):
+                if needs_confirm:
                     op["errorCode"] = exc.code
                     op["errorMessage"] = exc.message
                     op["errorStatus"] = int(exc.status)
@@ -3637,6 +3682,11 @@ class DockerCtlBackend:
                     op["errorStatus"] = int(HTTPStatus.INTERNAL_SERVER_ERROR)
                     op["errorDetails"] = None
                 self._persist_operations_locked()
+                if needs_confirm:
+                    self._remove_operation_notification(op_id)
+                else:
+                    view = self._public_operation_view(op, include_result=False)
+                    self._report_operation_notification(view)
             if ev is not None:
                 ev.set()
 
@@ -5699,6 +5749,10 @@ class DockerCtlBackend:
                         except (OSError, SecurityBoundaryError):
                             pass
                     raise
+                self._update_operation_progress(
+                    op_id,
+                    detail=f"Compose 编排栈 {cleaned_stack} 已部署并提交正式配置",
+                )
                 res = {
                     "ok": True,
                     "stackName": cleaned_stack,
