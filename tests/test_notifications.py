@@ -1015,7 +1015,6 @@ class InternalNotificationChannelTests(unittest.TestCase):
                         hub_sock,
                         installer=inst,
                         admin_users={"u10001"},
-                        trusted_proxy=True,
                         cgi_proxy_token="hub-cgi-tok",
                         socket_group=os.getegid(),
                     )
