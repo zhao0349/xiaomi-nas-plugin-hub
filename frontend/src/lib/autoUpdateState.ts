@@ -52,6 +52,51 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function normalizePausedTarget(raw: unknown): AutoUpdatePausedTarget | null {
+  if (!isPlainObject(raw) || typeof raw.targetKey !== 'string') {
+    return null;
+  }
+  const targetKey = raw.targetKey.trim();
+  if (!targetKey) {
+    return null;
+  }
+  const targetName =
+    typeof raw.targetName === 'string' && raw.targetName.trim() ? raw.targetName.trim() : targetKey;
+  return {
+    targetKey,
+    targetName,
+    version: typeof raw.version === 'string' ? raw.version : '',
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    pausedAt: typeof raw.pausedAt === 'number' && Number.isFinite(raw.pausedAt) ? raw.pausedAt : null,
+  };
+}
+
+function normalizeHistoryItem(raw: unknown): AutoUpdateHistoryItem | null {
+  if (!isPlainObject(raw) || typeof raw.status !== 'string') {
+    return null;
+  }
+  const status = raw.status.trim();
+  if (!status) {
+    return null;
+  }
+  const targetId = typeof raw.targetId === 'string' ? raw.targetId.trim() : '';
+  const targetName =
+    typeof raw.targetName === 'string' && raw.targetName.trim() ? raw.targetName.trim() : targetId;
+  if (!targetName) {
+    return null;
+  }
+  return {
+    timestamp: typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) ? raw.timestamp : 0,
+    targetType: raw.targetType === 'hub' ? 'hub' : 'plugin',
+    targetId,
+    targetName,
+    fromVersion: typeof raw.fromVersion === 'string' ? raw.fromVersion : '',
+    toVersion: typeof raw.toVersion === 'string' ? raw.toVersion : '',
+    status: status as AutoUpdateHistoryStatus,
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+  };
+}
+
 export function extractAutoUpdateStatusPayload(raw: unknown): AutoUpdateStatusPayload | null {
   if (!isPlainObject(raw)) {
     return null;
@@ -103,10 +148,14 @@ export function extractAutoUpdateStatusPayload(raw: unknown): AutoUpdateStatusPa
       lastOutcome:
         summary.lastOutcome === null || summary.lastOutcome === undefined
           ? null
-          : (summary.lastOutcome as unknown as AutoUpdateHistoryItem),
+          : normalizeHistoryItem(summary.lastOutcome),
     },
-    pausedTargets: pausedTargets as AutoUpdatePausedTarget[],
-    history: history as AutoUpdateHistoryItem[],
+    pausedTargets: pausedTargets
+      .map(normalizePausedTarget)
+      .filter((item): item is AutoUpdatePausedTarget => item !== null),
+    history: history
+      .map(normalizeHistoryItem)
+      .filter((item): item is AutoUpdateHistoryItem => item !== null),
   };
 }
 
@@ -130,7 +179,7 @@ export function formatVersionTransition(fromVersion: string, toVersion: string):
   return toVersion || fromVersion || '--';
 }
 
-export function autoUpdateHistoryStatusMeta(status: AutoUpdateHistoryStatus): {
+export function autoUpdateHistoryStatusMeta(status: AutoUpdateHistoryStatus | string): {
   label: string;
   tone: 'success' | 'danger' | 'neutral' | 'info';
 } {
@@ -143,6 +192,8 @@ export function autoUpdateHistoryStatusMeta(status: AutoUpdateHistoryStatus): {
       return { label: '已跳过', tone: 'neutral' };
     case 'deferred':
       return { label: '已推迟', tone: 'info' };
+    default:
+      return { label: '已记录', tone: 'neutral' };
   }
 }
 

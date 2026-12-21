@@ -97,7 +97,31 @@ test('formatAutoUpdateSummary surfaces cold-start hint, paused targets, and late
     })
   );
   assert.equal(autoUpdateHistoryStatusMeta('deferred').label, '已推迟');
+  assert.deepEqual(autoUpdateHistoryStatusMeta('unknown_future_status'), {
+    label: '已记录',
+    tone: 'neutral',
+  });
   assert.match(outcome.outcomeHint, /Hub 本体 1\.3\.4 → 1\.3\.5 · 已更新/);
+
+  const unknownOutcome = formatAutoUpdateSummary(
+    sampleStatus({
+      config: { autoUpdateHub: true, autoUpdatePlugins: false, includeThirdPartySources: false },
+      summary: {
+        text: '',
+        lastOutcome: {
+          timestamp: 1760000000,
+          targetType: 'plugin',
+          targetId: 'webdav',
+          targetName: 'WebDAV',
+          fromVersion: '1.0.0',
+          toVersion: '1.0.1',
+          status: 'unknown_future_status' as AutoUpdateStatusPayload['history'][number]['status'],
+          reason: '未知状态',
+        },
+      },
+    }),
+  );
+  assert.match(unknownOutcome.outcomeHint, /WebDAV 1\.0\.0 → 1\.0\.1 · 已记录/);
 });
 
 test('extractAutoUpdateStatusPayload strips response envelope fields and rejects invalid payloads', () => {
@@ -187,4 +211,54 @@ test('extractAutoUpdateStatusPayload strips response envelope fields and rejects
     }),
     null,
   );
+
+  const sanitizedCollections = extractAutoUpdateStatusPayload({
+    ...base,
+    summary: { text: 'ok', lastOutcome: {} },
+    pausedTargets: [
+      null,
+      'invalid',
+      { version: '1.0.0' },
+      { targetKey: 'plugin:nvr', version: '0.2.0', reason: '连续失败', pausedAt: 1760000200, extra: 1 },
+    ],
+    history: [
+      null,
+      123,
+      { targetName: '缺少状态' },
+      {
+        timestamp: 1760000300,
+        targetType: 'plugin',
+        targetId: 'songloft',
+        targetName: '小爱点歌台',
+        fromVersion: '0.1.0',
+        toVersion: '0.1.1',
+        status: 'future_state',
+        reason: '测试未知枚举',
+        extra: true,
+      },
+    ],
+  });
+  assert.ok(sanitizedCollections);
+  assert.equal(sanitizedCollections.summary.lastOutcome, null);
+  assert.deepEqual(sanitizedCollections.pausedTargets, [
+    {
+      targetKey: 'plugin:nvr',
+      targetName: 'plugin:nvr',
+      version: '0.2.0',
+      reason: '连续失败',
+      pausedAt: 1760000200,
+    },
+  ]);
+  assert.deepEqual(sanitizedCollections.history, [
+    {
+      timestamp: 1760000300,
+      targetType: 'plugin',
+      targetId: 'songloft',
+      targetName: '小爱点歌台',
+      fromVersion: '0.1.0',
+      toVersion: '0.1.1',
+      status: 'future_state',
+      reason: '测试未知枚举',
+    },
+  ]);
 });
