@@ -1580,6 +1580,15 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.ok(nvrControlsSrc.includes('className="nvr-player-bar-backdrop"'));
   assert.ok(nvrControlsSrc.includes('visible={shown}'));
   assert.ok(nvrControlsSrc.includes('if (active !== backdrop)'));
+  assert.match(
+    nvrControlsSrc,
+    /onKeyDown=\{\(event\)\s*=>\s*\{\s*if\s*\(!visible\)\s*return;\s*event\.stopPropagation\(\);\s*\}\}/,
+  );
+  const backdropKeyDownBlock =
+    nvrControlsSrc.match(/const handleBackdropKeyDown = [\s\S]*?revealAndResetTimer\(\);\s*\}\s*\};/)?.[0] ?? '';
+  assert.match(backdropKeyDownBlock, /event\.defaultPrevented/);
+  assert.match(backdropKeyDownBlock, /event\.altKey\s*\|\|\s*event\.ctrlKey\s*\|\|\s*event\.metaKey/);
+  assert.match(backdropKeyDownBlock, /if\s*\(dur\s*<=\s*0\)\s*\{\s*return;\s*\}/);
   const nvrStageSrc = fs.readFileSync(
     path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
     'utf8',
@@ -2140,6 +2149,31 @@ test('NVR fullscreen window shortcut helper handles Shadow DOM retargeting, comp
       { shown: false, hasScrubber: true, muteDisabled: false },
     ),
     { kind: 'seek-delta', deltaSec: 5 },
+  );
+
+  // Modifier keys and arrow keys without valid scrubber duration are ignored
+  for (const mod of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+    assert.deepEqual(
+      resolveNvrFullscreenWindowShortcut(
+        { key: 'ArrowLeft', ...mod, target: shadowHost, composedPath: backdropPath },
+        { shown: false, hasScrubber: true, muteDisabled: false },
+      ),
+      { kind: 'ignore' },
+    );
+  }
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'ArrowLeft', target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: false, muteDisabled: false },
+    ),
+    { kind: 'ignore' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'ArrowRight', target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: false, muteDisabled: false },
+    ),
+    { kind: 'ignore' },
   );
 
   // Fallback when composedPath is absent uses target.closest(...)

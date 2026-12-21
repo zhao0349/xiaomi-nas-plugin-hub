@@ -556,7 +556,10 @@ export function NvrPlayerControlBar({
         event.stopPropagation();
         onInteraction?.();
       }}
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (!visible) return;
+        event.stopPropagation();
+      }}
       onPointerDown={(event) => {
         if (!visible) return;
         if (event.pointerType === 'mouse' || event.pointerType === 'touch') {
@@ -901,7 +904,13 @@ export function NvrPlayerFullscreenOverlay({
   };
 
   const handleBackdropKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (event.nativeEvent?.isComposing) {
+    if (
+      event.defaultPrevented ||
+      event.nativeEvent?.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    ) {
       return;
     }
     if (event.key === ' ' || event.key === 'Enter') {
@@ -914,21 +923,15 @@ export function NvrPlayerFullscreenOverlay({
         bar.onTogglePlay();
       }
       revealAndResetTimer();
-    } else if (event.key === 'ArrowLeft' && bar.scrubber) {
+    } else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && bar.scrubber) {
+      const dur = Number.isFinite(bar.scrubber.duration) && bar.scrubber.duration > 0 ? bar.scrubber.duration : 0;
+      if (dur <= 0) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
-      const dur = Number.isFinite(bar.scrubber.duration) && bar.scrubber.duration > 0 ? bar.scrubber.duration : 0;
-      if (dur > 0) {
-        bar.scrubber.onSeek(Math.max(0, bar.scrubber.currentTime - 5));
-      }
-      revealAndResetTimer();
-    } else if (event.key === 'ArrowRight' && bar.scrubber) {
-      event.preventDefault();
-      event.stopPropagation();
-      const dur = Number.isFinite(bar.scrubber.duration) && bar.scrubber.duration > 0 ? bar.scrubber.duration : 0;
-      if (dur > 0) {
-        bar.scrubber.onSeek(Math.min(dur, bar.scrubber.currentTime + 5));
-      }
+      const delta = event.key === 'ArrowLeft' ? -5 : 5;
+      bar.scrubber.onSeek(Math.max(0, Math.min(dur, bar.scrubber.currentTime + delta)));
       revealAndResetTimer();
     } else if ((event.key === 'm' || event.key === 'M') && !bar.mute.disabled) {
       event.preventDefault();
