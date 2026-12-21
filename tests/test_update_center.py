@@ -760,7 +760,6 @@ class UpdateCenterTest(unittest.TestCase):
                             for path, payload in (
                                 ("/api/install", {"id": "dockerctl"}),
                                 ("/api/uninstall", {"id": "dockerctl"}),
-                                ("/api/hub-update/install", {"version": "9.9.9"}),
                             ):
                                 st_cf, doc_cf, _ = json_request(
                                     urllib.request.urlopen,
@@ -782,20 +781,14 @@ class UpdateCenterTest(unittest.TestCase):
                             release.set()
                             srv.update_center._worker_thread.join(timeout=2.0)
 
-                        # Legacy /api/hub-update/install also rejects when a plugin operation is active
-                        with patch.object(
-                            srv.operation_coordinator,
-                            "list_operations",
-                            return_value=[{"operationId": "op-busy", "operationStatus": "running"}],
-                        ):
-                            st_hub_cf, doc_hub_cf, _ = json_request(
-                                urllib.request.urlopen,
-                                base + "/api/hub-update/install",
-                                {"version": "9.9.9"},
-                                headers=mut_hdrs,
-                            )
-                            self.assertEqual(st_hub_cf, 409)
-                            self.assertEqual(doc_hub_cf["errorCode"], "OPERATION_IN_PROGRESS")
+                        # Legacy /api/hub-update/install has been retired
+                        st_legacy, _, _ = json_request(
+                            urllib.request.urlopen,
+                            base + "/api/hub-update/install",
+                            {"version": "9.9.9"},
+                            headers=mut_hdrs,
+                        )
+                        self.assertEqual(st_legacy, 404)
                 finally:
                     srv.shutdown()
 

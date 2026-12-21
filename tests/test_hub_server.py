@@ -1010,13 +1010,12 @@ class HubServerTest(unittest.TestCase):
                                     headers = {"Cookie": c_cookie, "X-CSRF-Token": c_csrf}
                                     self.assertEqual(json_request(urllib.request.urlopen, f"{api}/{writes[pid]}", {}, headers=headers)[0], 400, pid)
                                     if pid == "webdav":
-                                        status, before, _ = json_request(urllib.request.urlopen, f"{api}/status", headers=headers)
+                                        status, created, _ = json_request(urllib.request.urlopen, f"{api}/directories/mkdir", {"target": "nas", "name": "HubProxyDir"}, headers=headers)
                                         self.assertEqual(status, 200)
-                                        enabled = not before["settings"]["httpsEnabled"]
-                                        status, changed, _ = json_request(urllib.request.urlopen, f"{api}/settings", {"httpsEnabled": enabled}, headers=headers)
-                                        self.assertEqual((status, changed["settings"]["httpsEnabled"]), (200, enabled))
+                                        self.assertEqual(created["path"], "/nas/pool0/u10001/data/HubProxyDir")
                                         status, after, _ = json_request(urllib.request.urlopen, f"{api}/status", headers=headers)
-                                        self.assertEqual((status, after["settings"]["httpsEnabled"]), (200, enabled))
+                                        self.assertEqual(status, 200)
+                                        self.assertIn("/nas/pool0/u10001/data/HubProxyDir", after["nasDirectories"])
                                     self.assertEqual(page_request({"USER": "u10001", "REQUEST_URI": f"{app}/api/{writes[pid]}", "REQUEST_METHOD": "POST", "HTTP_COOKIE": c_cookie, "HTTP_X_CSRF_TOKEN": c_csrf, "CONTENT_LENGTH": "2"}, io.BytesIO(b"{}"), access, inst.state_dir, nas_root=inst.root)[0], 401)
                         finally:
                             market.shutdown()

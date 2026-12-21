@@ -109,8 +109,6 @@ class LocalMusic:
     def get(self, path, params):
         if path == "devices":
             return self.discover(params.get("refresh") == "1")
-        if path in ("playlists", "songs"):
-            return self.api.library.get("/api/library/" + path, params)
         if path == "player":
             player = self._player(field(params, "deviceId"))
             snap = player.snapshot()

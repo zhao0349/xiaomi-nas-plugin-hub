@@ -2142,13 +2142,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(HTTPStatus.OK, {"ok": True, **update})
             return
-        if req_path == "/api/hub-update/auto":
-            if self._require_auth(mutate=False):
-                if auto_updater is None:
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "自动更新服务未启用"})
-                else:
-                    self._send_json(HTTPStatus.OK, {"ok": True, **auto_updater.status()})
-            return
         if req_path == "/api/developer-mode":
             if self._require_auth(mutate=False):
                 self._send_json(HTTPStatus.OK, {"ok": True, "developerMode": self.hub_server.developer_mode.get_status()})
@@ -2573,53 +2566,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
         except OSError:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "无法保存更新中心状态"})
-
-    def _handle_hub_update(self, *, install: bool) -> None:
-        if not self._require_auth(mutate=True):
-            return
-        try:
-            body = self._read_strict_json_dict(max_bytes=1024, allowed_keys={"version"} if install else set())
-            if install:
-                version = self._require_str_field(body, "version")
-                if not version:
-                    raise HubError("Missing version")
-                uc = self.hub_server.update_center
-                if uc is not None and uc.has_active_batch():
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {
-                            "ok": False,
-                            "errorCode": "OPERATION_IN_PROGRESS",
-                            "error": "批量更新正在进行中，请等待完成或取消后再操作。",
-                        },
-                    )
-                    return
-                active_ops = [
-                    op for op in self.hub_server.operation_coordinator.list_operations()
-                    if isinstance(op, dict) and op.get("operationStatus") in ("queued", "running")
-                ]
-                if active_ops:
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {
-                            "ok": False,
-                            "errorCode": "OPERATION_IN_PROGRESS",
-                            "error": "存在冲突的插件操作正在进行，请等待当前任务完成。",
-                        },
-                    )
-                    return
-                result = self.hub_server.hub_updater.install(version)
-            else:
-                result = self.hub_server.hub_updater.check()
-        except SecurityBoundaryError as exc:
-            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-        except HubError:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": "更新请求参数无效"})
-        else:
-            auto_updater = self._auto_updater()
-            if auto_updater is not None:
-                auto_updater.clear_pause("hub")
-            self._send_json(HTTPStatus.ACCEPTED if install else HTTPStatus.OK, {"ok": True, **result})
 
     def _handle_auto_update_config(self) -> None:
         if not self._require_auth(mutate=True):
@@ -3211,9 +3157,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         if req_path == "/api/hub-update/auto":
             self._handle_auto_update_config()
-            return
-        if req_path in ("/api/hub-update/check", "/api/hub-update/install"):
-            self._handle_hub_update(install=req_path == "/api/hub-update/install")
             return
         if req_path.startswith("/api/sources/"):
             self._handle_sources(req_path.removeprefix("/api/sources/"))

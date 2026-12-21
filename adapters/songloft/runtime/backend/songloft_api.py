@@ -282,8 +282,6 @@ class Songloft:
             return self.state(local=True)
         if path.startswith("/api/local/"):
             return self.local.get(path[len("/api/local/"):], query)
-        if path == "/api/state":
-            return self.state()
         if path == "/api/cloud/settings":
             return self.cloud_settings()
         if path == "/api/storage/dirs":
@@ -301,8 +299,6 @@ class Songloft:
             return {"devices": [{"id": d["deviceID"], "name": d.get("alias") or d.get("name") or d["deviceID"],
                                  "accountId": group["account_id"]}
                                 for group in groups for d in group.get("devices") or []]}
-        if path in ("/api/playlists", "/api/songs"):
-            return self.library.get("/api/library/" + path.rsplit("/", 1)[-1], query)
         if path == "/api/player":
             device = {"account_id": field(query, "accountId"), "device_id": field(query, "deviceId")}
             state = self.miot("/player/status?" + urlencode(device))["data"]
@@ -337,8 +333,6 @@ class Songloft:
                 with self._state_lock:
                     self._scan_maybe_active = True
             return res
-        if path == "/api/local/settings":
-            return self.settings(data, local=True)
         if path.startswith("/api/local/"):
             return self.local.post(path[len("/api/local/"):], data)
         if path == "/api/settings":
@@ -354,12 +348,6 @@ class Songloft:
                 "path": created,
                 "directories": self.sandbox.list_directories(parent),
             }
-        if path == "/api/scan":
-            with self.settings_lock:
-                res = self.library.post("/api/library/scan", {})
-            with self._state_lock:
-                self._scan_maybe_active = True
-            return res
         if path in ("/api/engine/start", "/api/engine/stop"):
             if path.endswith("/start"):
                 self.engine.start()

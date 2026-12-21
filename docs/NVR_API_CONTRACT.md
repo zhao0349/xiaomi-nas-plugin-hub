@@ -89,7 +89,7 @@
 | GET `/api/recordings/missing-cleanup/status` | 无 | 获取后台清理任务 `job` 和待确认通知 `notice`。读取保留通知 |
 | POST `/api/recordings/missing-cleanup/start` | `{confirmed:true}` | 启动全库检查并立即返回 `job,notice`。已有任务运行时返回该任务，保留已有通知 |
 | POST `/api/recordings/missing-cleanup/dismiss` | `{jobId}` | 手动清除与编号匹配的通知或已结束任务，返回当前 `job,notice` |
-| GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认 100，最多 200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息 |
+| GET `/api/recordings/timeline` | `cameraId, date=YYYY-MM-DD` 或 `cameraId, from, to`；可选 `limit`（默认 100，最多 200）、`cursor` | `cameraId,from,to,segments,coverage,gaps,totalRecordings,nextCursor,hasMore` 及设备日历信息。当前工作台前端已改用 `/api/recordings/{bounds,days,coverage,locate,list}`，本接口为兼容直接 API 调用方保留 |
 | POST `/api/recordings/prepare-download` | `{recordingId,mode:"original"}` 或 `{recordingId,mode:"compat_aac"}` | `{ok,fileServicePath,filename,size,mtime,mimeType,browserDownloadUrl}` |
 | POST `/api/recordings/prepare-playback` | `{cameraId,from,to,continuous?}`，RFC3339，最多 10 分钟 | 准备任务，见下文 |
 | POST `/api/recordings/prepare-export` | `{cameraId,from,to}`，同上 | 准备独立 MP4；不改写原片 |

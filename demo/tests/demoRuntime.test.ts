@@ -437,36 +437,38 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(nvrSnapPrepBody.ok, true);
   assert.equal(nvrSnapPrepBody.filename, 'cam1.png');
   assert.equal(nvrSnapPrepBody.fileServicePath, '/pool0/data/PluginHub-Exports/nvr-snapshots/cam1.png');
+  // Retired legacy Hub update routes return 404
   const updRes = await router.handleFetch('./api/hub-update/check', { method: 'POST', bodyText: '{}' });
-  assert.equal(((await updRes.json()) as { status: string }).status, 'available');
+  assert.equal(updRes.status, 404);
+  const autoGetRes = await router.handleFetch('./api/hub-update/auto');
+  assert.equal(autoGetRes.status, 404);
 
-  // Auto-update config & status
-  const autoInitial = (await (await router.handleFetch('./api/hub-update/auto')).json()) as {
-    ok: boolean;
-    config: { autoUpdateHub: boolean; autoUpdatePlugins: boolean; includeThirdPartySources: boolean };
-    idleProfile: { windowLabel: string };
-    history: unknown[];
-  };
-  assert.equal(autoInitial.ok, true);
-  assert.equal(autoInitial.config.autoUpdateHub, false);
-  assert.equal(autoInitial.config.autoUpdatePlugins, false);
-  assert.equal(autoInitial.config.includeThirdPartySources, false);
-  assert.ok(autoInitial.history.length >= 1);
-
+  // Auto-update config & status via /api/updates
   const updatesSnapshot = (await (await router.handleFetch('./api/updates')).json()) as {
     ok: boolean;
-    auto?: Record<string, unknown> | null;
+    auto?: {
+      config: { autoUpdateHub: boolean; autoUpdatePlugins: boolean; includeThirdPartySources: boolean };
+      idleProfile: { windowLabel: string };
+      history: unknown[];
+    } | null;
   };
   assert.equal(updatesSnapshot.ok, true);
   assert.ok(updatesSnapshot.auto);
   assert.equal('ok' in updatesSnapshot.auto, false);
+  assert.equal(updatesSnapshot.auto.config.autoUpdateHub, false);
+  assert.equal(updatesSnapshot.auto.config.autoUpdatePlugins, false);
+  assert.equal(updatesSnapshot.auto.config.includeThirdPartySources, false);
+  assert.ok(updatesSnapshot.auto.history.length >= 1);
 
   const autoUpdated = (await (
     await router.handleFetch('./api/hub-update/auto', {
       method: 'POST',
       bodyText: JSON.stringify({ autoUpdateHub: true, autoUpdatePlugins: true, includeThirdPartySources: true }),
     })
-  ).json()) as typeof autoInitial;
+  ).json()) as {
+    ok: boolean;
+    config: { autoUpdateHub: boolean; autoUpdatePlugins: boolean; includeThirdPartySources: boolean };
+  };
   assert.equal(autoUpdated.ok, true);
   assert.equal(autoUpdated.config.autoUpdateHub, true);
   assert.equal(autoUpdated.config.autoUpdatePlugins, true);
@@ -476,9 +478,9 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   router.reset();
   const afterReset = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
   assert.equal(afterReset.catalog.packages.find((p) => p.id === 'aliyundrivesync')?.status, 'not_installed');
-  const autoAfterReset = (await (await router.handleFetch('./api/hub-update/auto')).json()) as typeof autoInitial;
-  assert.equal(autoAfterReset.config.autoUpdateHub, false);
-  assert.equal(autoAfterReset.config.autoUpdatePlugins, false);
+  const autoAfterReset = (await (await router.handleFetch('./api/updates')).json()) as typeof updatesSnapshot;
+  assert.equal(autoAfterReset.auto?.config.autoUpdateHub, false);
+  assert.equal(autoAfterReset.auto?.config.autoUpdatePlugins, false);
 
   // Custom Web app cards CRUD, discovery, probe, pin, and reset
   const waList = (await (await router.handleFetch('./api/web-apps')).json()) as {

@@ -2072,9 +2072,6 @@ export class HubStoreMock implements DemoEndpointHandler {
     if (p === '/api/hub-update' && req.method === 'GET') {
       return jsonResponse({ ok: true, currentVersion: this.hubVersion, status: 'idle' });
     }
-    if (p === '/api/hub-update/auto' && req.method === 'GET') {
-      return jsonResponse(this.autoUpdatePayload());
-    }
     if (p === '/api/hub-update/auto' && req.method === 'POST') {
       const body = req.bodyJson<{
         autoUpdateHub?: boolean;
@@ -2091,25 +2088,6 @@ export class HubStoreMock implements DemoEndpointHandler {
         this.autoUpdateConfig.includeThirdPartySources = body.includeThirdPartySources;
       }
       return jsonResponse(this.autoUpdatePayload());
-    }
-    if (p === '/api/hub-update/check' && req.method === 'POST') {
-      this.lastUpdateCheckAt = Math.floor(Date.now() / 1000);
-      const hasUpd = this.compareSemver(this.hubLatestVersion, this.hubVersion) > 0;
-      return jsonResponse({
-        ok: true,
-        currentVersion: this.hubVersion,
-        latestVersion: hasUpd ? this.hubLatestVersion : this.hubVersion,
-        status: hasUpd ? 'available' : 'up_to_date',
-      });
-    }
-    if (p === '/api/hub-update/install' && req.method === 'POST') {
-      this.hubVersion = this.hubLatestVersion;
-      return jsonResponse({
-        ok: true,
-        currentVersion: this.hubVersion,
-        latestVersion: this.hubLatestVersion,
-        status: 'succeeded',
-      });
     }
     if (p === '/api/sources' && req.method === 'GET') {
       return jsonResponse({ ok: true, sources: this.sources });
