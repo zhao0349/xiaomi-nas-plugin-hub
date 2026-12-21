@@ -549,6 +549,75 @@ class HubServerTest(unittest.TestCase):
                 finally:
                     srv.shutdown()
 
+    def test_auth_security_refreshes_from_disk_after_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            valid_file = work / "valid-lan-auth.json"
+            LanAuthManager(valid_file).reset_password("backup-owner-pass-2026")
+            valid_bytes = valid_file.read_bytes()
+
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "nas", execute_system=False)
+            auth_file = inst.security_state_dir / "lan-auth.json"
+            auth_file.parent.mkdir(parents=True, exist_ok=True)
+            auth_file.write_bytes(b"{invalid")
+            if os.name == "posix":
+                os.chmod(auth_file, 0o600)
+
+            app_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_users={"u10001"},
+                trusted_proxy=True,
+                cgi_proxy_token="hub-cgi-tok",
+            )
+            start_test_server(app_srv)
+            try:
+                base = f"http://127.0.0.1:{app_srv.server_address[1]}/plugin/u10001/pluginhub"
+                app_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "hub-cgi-tok"}
+
+                def _fetch_session() -> str:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/index.html", headers=app_hdrs),
+                        timeout=5,
+                    ) as resp:
+                        html = resp.read().decode("utf-8")
+                    match = re.search(r'name="session-token" content="([^"]+)"', html)
+                    self.assertIsNotNone(match)
+                    return match.group(1)  # type: ignore[union-attr]
+
+                sess = _fetch_session()
+                st_bad, doc_bad, _ = json_request(
+                    urllib.request.urlopen,
+                    f"{base}/api/auth/security",
+                    headers={**app_hdrs, "X-Hub-Session": sess},
+                )
+                self.assertEqual(st_bad, 200)
+                self.assertEqual(doc_bad["ok"], True)
+                self.assertEqual(doc_bad["customPasswordConfigured"], False)
+                self.assertEqual(doc_bad["corrupted"], True)
+
+                auth_file.write_bytes(valid_bytes)
+                if os.name == "posix":
+                    os.chmod(auth_file, 0o600)
+                st_ok, doc_ok, _ = json_request(
+                    urllib.request.urlopen,
+                    f"{base}/api/auth/security",
+                    headers={**app_hdrs, "X-Hub-Session": sess},
+                )
+                self.assertEqual((st_ok, doc_ok), (200, {"ok": True, "customPasswordConfigured": True}))
+
+                fresh_sess = _fetch_session()
+                with patch("hub.security.read_regular_file_bytes", side_effect=PermissionError):
+                    st_err, doc_err, _ = json_request(
+                        urllib.request.urlopen,
+                        f"{base}/api/auth/security",
+                        headers={**app_hdrs, "X-Hub-Session": fresh_sess},
+                    )
+                self.assertEqual((st_err, doc_err.get("errorCode")), (503, "AUTH_CONFIG_UNAVAILABLE"))
+            finally:
+                app_srv.shutdown()
+                app_srv.server_close()
+
     def test_bounded_revocation_store_overflow_epoch_and_persist_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             clock = FakeClock(boottime=600.0)

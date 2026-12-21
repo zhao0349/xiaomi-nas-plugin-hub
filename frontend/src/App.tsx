@@ -548,7 +548,8 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
 
   const fetchAuthSecurity = useCallback(
-    async (overrideSessionToken?: string) => {
+    async (opts?: { overrideSessionToken?: string; manual?: boolean }) => {
+      const manual = opts?.manual === true;
       const reqSeq = ++authSecuritySeqRef.current;
       authSecurityAbortRef.current?.abort();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -557,7 +558,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       try {
         const headers: Record<string, string> = {};
         const activeSession =
-          overrideSessionToken !== undefined ? overrideSessionToken : sessionTokenRef.current;
+          opts?.overrideSessionToken !== undefined
+            ? opts.overrideSessionToken
+            : sessionTokenRef.current;
         if (activeSession) {
           headers['X-Hub-Session'] = activeSession;
         }
@@ -576,6 +579,17 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           return;
         }
         if (!resp.ok) {
+          if (manual) {
+            const errBody = (await resp.json().catch(() => null)) as { error?: unknown } | null;
+            if (reqSeq !== authSecuritySeqRef.current) {
+              return;
+            }
+            const serverErr =
+              errBody && typeof errBody.error === 'string' && errBody.error.trim()
+                ? errBody.error.trim()
+                : '';
+            showToast(serverErr || `密码状态检测失败 (${resp.status})`);
+          }
           return;
         }
         const body = (await resp.json().catch(() => null)) as unknown;
@@ -585,9 +599,23 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         const normalized = normalizeHubAuthSecurityStatus(body);
         if (normalized) {
           setAuthSecurity(normalized);
+          if (manual) {
+            showToast(
+              normalized.corrupted
+                ? normalized.error || '管理密码记录仍处于异常状态'
+                : '局域网管理密码配置已恢复正常',
+            );
+          }
+        } else if (manual) {
+          showToast('密码状态检测返回异常，请稍后重试');
         }
       } catch {
-        // Ignore transient or aborted probes so the market view remains accessible.
+        if (controller?.signal.aborted || reqSeq !== authSecuritySeqRef.current) {
+          return;
+        }
+        if (manual) {
+          showToast('密码状态检测失败，请检查网络连接后重试');
+        }
       } finally {
         if (authSecurityAbortRef.current === controller) {
           authSecurityAbortRef.current = null;
@@ -597,7 +625,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
       }
     },
-    [clearAuthSession, hubUrl],
+    [clearAuthSession, hubUrl, showToast],
   );
 
   useEffect(() => () => {
@@ -728,7 +756,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       }
       acceptAndRefresh(body.sessionToken, body.csrfToken);
       showToast('新密码已保存');
-      void fetchAuthSecurity(body.sessionToken);
+      void fetchAuthSecurity({ overrideSessionToken: body.sessionToken });
       await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '重置密码失败');
@@ -1988,6 +2016,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     void fetchCatalog('refresh');
                     void fetchWebApps();
                     void fetchUpdates();
+                    void fetchAuthSecurity();
                   }}
                 >
                   <HyperGlassIcon
@@ -2237,7 +2266,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     type="button"
                     className="hg-btn"
                     disabled={authSecurityChecking}
-                    onClick={() => void fetchAuthSecurity()}
+                    onClick={() => void fetchAuthSecurity({ manual: true })}
                     data-testid="hub-auth-security-recheck-btn"
                   >
                     {authSecurityChecking ? '正在检测…' : '重新检测'}

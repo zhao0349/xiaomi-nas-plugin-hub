@@ -463,6 +463,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setNetworkModalError(null);
     setRemoveTopologyTarget(null);
     setRemoveTopologyError(null);
+    setRemoveContainerTarget(null);
+    setRemoveContainerError(null);
+    setProtectedRestartTarget(null);
+    setProtectedRestartChecked(false);
+    setProtectedRestartError(null);
     setComposeStacks(initialLiveSnapshot?.composeStacks ?? []);
     setUnconfirmedComposeDeployments(initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
     setPendingContainerUpgrades(initialLiveSnapshot?.pendingContainerUpgrades ?? []);
@@ -747,6 +752,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       signal?: AbortSignal;
       clearNoticeOnSuccess?: boolean;
       showRefreshSpinner?: boolean;
+      silentErrors?: boolean;
       targets?: 'both' | 'volumes' | 'networks';
     }) => {
       if (typeof window === 'undefined') {
@@ -841,7 +847,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           syncRemoveTopologyTarget(nextVolumes, nextNetworks);
         }
         if (errors.length > 0) {
-          setStatusNotice(`${errors.join('；')}，请稍后重试`);
+          if (!opts?.silentErrors) {
+            setStatusNotice(`${errors.join('；')}，请稍后重试`);
+          }
           return false;
         }
         if (opts?.clearNoticeOnSuccess !== false) {
@@ -2163,6 +2171,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setContainers(nextContainers);
         const validIds = new Set(nextContainers.map((c) => c.id));
         setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+        void fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'both', silentErrors: true });
       } else {
         await fetchLiveOverview({ clearNoticeOnSuccess: false });
         if (!mountedRef.current) {
@@ -4870,6 +4879,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         title={removeContainerTarget ? `确认删除容器 · ${removeContainerTarget.name}` : '确认删除容器'}
         subtitle="删除操作仅移除容器实例本身，挂载目录、命名数据卷与本地镜像均会保留"
         closeDisabled={mutationBusy}
+        triggerElementId={
+          removeContainerTarget
+            ? `docker-remove-container-btn-${removeContainerTarget.name}`
+            : undefined
+        }
         backdropTestId="docker-remove-container-modal"
         dialogTestId="docker-remove-container-dialog"
         closeAriaLabel="关闭删除容器确认弹窗"
@@ -4978,6 +4992,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         title={protectedRestartTarget ? `高影响操作确认 · 重启 ${protectedRestartTarget.name}` : '高影响操作确认'}
         subtitle="该容器为小米 NAS 原厂核心守护容器，重启期间原厂服务将短暂中断"
         closeDisabled={mutationBusy}
+        triggerElementId={
+          protectedRestartTarget
+            ? `docker-protected-restart-btn-${protectedRestartTarget.name}`
+            : undefined
+        }
         backdropTestId="docker-protected-restart-modal"
         dialogTestId="docker-protected-restart-dialog"
         closeAriaLabel="关闭核心容器重启确认弹窗"

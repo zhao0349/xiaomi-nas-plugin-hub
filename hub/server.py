@@ -2149,6 +2149,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path == "/api/auth/security":
             if not self._require_auth(mutate=False):
                 return
+            try:
+                self.hub_server.lan_auth.refresh_from_disk()
+            except SecurityBoundaryError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {
