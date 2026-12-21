@@ -161,6 +161,13 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
   const selectedDate = deviceDate(queue.timeMs, zone, offset);
   const playbackClock = canPlay ? formatDeviceClockTime(queue.timeMs, zone, offset) : '--:--:--';
   const hasStatusText = queue.loading || !bounds || !canPlay;
+  const showBufferPill =
+    queue.playing &&
+    !queue.loading &&
+    Boolean(queue.activeClip) &&
+    (queue.playerStatus === 'connecting' ||
+      queue.playerStatus === 'buffering' ||
+      queue.playerStatus === 'reconnecting');
   async function snapshot() {
     if (snapshotBusy) return;
     setSnapshotBusy(true);
@@ -198,7 +205,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
           controls={fs}
           paused={!queue.playing}
           showInlinePlay={canPlay && !queue.loading && Boolean(bounds)}
-          hideFullscreenCenterButton={queue.loading}
+          hideFullscreenCenterButton={queue.loading || showBufferPill}
           role={canPlay ? 'button' : undefined}
           aria-label={canPlay ? (queue.playing ? '暂停回看' : '播放录像') : undefined}
           aria-pressed={canPlay ? queue.playing : undefined}
@@ -261,11 +268,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
               {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : '近 30 天暂无录像'}
             </div>
           )}
-          {queue.playing && !queue.loading && queue.activeClip && (
-            queue.playerStatus === 'connecting' ||
-            queue.playerStatus === 'buffering' ||
-            queue.playerStatus === 'reconnecting'
-          ) && (
+          {showBufferPill && (
             <div className="hg-nvr-playback-buffer-pill" role="status" aria-live="polite" data-testid="nvr-playback-buffer-pill">
               {queue.statusDetail || (queue.playerStatus === 'reconnecting' ? '网络波动，正在恢复播放…' : '正在缓冲录像…')}
             </div>

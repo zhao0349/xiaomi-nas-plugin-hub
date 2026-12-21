@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
   type KeyboardEvent,
@@ -10,9 +11,24 @@ import {
 } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import {
+  isTransientModalLayerTop,
+  registerTransientModalLayer,
+} from '../../components/useModalKeyboardFocus';
+import {
   computeRotatedTrackFraction,
   type NvrFullscreenRotation,
 } from '../../lib/nvrFullscreenOrientation';
+
+function isFocusVisibleTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element) || typeof target.matches !== 'function') {
+    return false;
+  }
+  try {
+    return target.matches(':focus-visible');
+  } catch {
+    return true;
+  }
+}
 
 const AUTO_HIDE_MS = 3000;
 const SPEED_HOVER_CLOSE_MS = 180;
@@ -100,6 +116,7 @@ function NvrSpeedMenu({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const closeTimerRef = useRef<number | null>(null);
   const openedByHoverAtRef = useRef<number>(0);
+  const menuLayerId = `nvr-speed-menu-${useId()}`;
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -129,6 +146,7 @@ function NvrSpeedMenu({
     if (!open) return undefined;
     const doc = wrapRef.current?.ownerDocument ?? document;
     const targetWin = doc.defaultView ?? window;
+    const unregisterLayer = registerTransientModalLayer(menuLayerId);
 
     const handleOutsidePointerDown = (event: globalThis.PointerEvent) => {
       const wrap = wrapRef.current;
@@ -142,7 +160,7 @@ function NvrSpeedMenu({
     };
 
     const handleEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || !isTransientModalLayerTop(menuLayerId)) return;
       event.preventDefault();
       event.stopPropagation();
       clearCloseTimer();
@@ -155,8 +173,9 @@ function NvrSpeedMenu({
     return () => {
       doc.removeEventListener('pointerdown', handleOutsidePointerDown, true);
       targetWin.removeEventListener('keydown', handleEscape, true);
+      unregisterLayer();
     };
-  }, [clearCloseTimer, open]);
+  }, [clearCloseTimer, menuLayerId, open]);
 
   const handlePointerEnter = (event: PointerEvent<HTMLDivElement>) => {
     if (event.pointerType !== 'mouse' || disabled) return;
@@ -233,9 +252,14 @@ function NvrSpeedMenu({
     <div
       ref={wrapRef}
       className="nvr-speed-menu-wrap"
-      data-nvr-speed-menu-open={open ? 'true' : undefined}
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          clearCloseTimer();
+          setOpen(false);
+        }
+      }}
     >
       <button
         ref={triggerRef}
@@ -307,6 +331,7 @@ export function NvrPlayerControlBar({
   const [dragSec, setDragSec] = useState(0);
   const [hoveringBar, setHoveringBar] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [focusWithin, setFocusWithin] = useState(false);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
 
@@ -321,8 +346,8 @@ export function NvrPlayerControlBar({
     safeDuration > 0 ? Math.max(0, Math.min(100, (displayTime / safeDuration) * 100)) : 0;
 
   useEffect(() => {
-    onHoldVisibilityChange?.(dragging || hoveringBar || menuOpen);
-  }, [dragging, hoveringBar, menuOpen, onHoldVisibilityChange]);
+    onHoldVisibilityChange?.(dragging || hoveringBar || menuOpen || focusWithin);
+  }, [dragging, focusWithin, hoveringBar, menuOpen, onHoldVisibilityChange]);
 
   useEffect(() => () => {
     onHoldVisibilityChange?.(false);
@@ -418,8 +443,22 @@ export function NvrPlayerControlBar({
   return (
     <div
       className={`nvr-player-bar is-${variant}${scrubber ? ' has-scrubber' : ''}`}
-      onClick={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.stopPropagation();
+        onInteraction?.();
+      }}
       onKeyDown={(event) => event.stopPropagation()}
+      onFocus={(event) => {
+        if (isFocusVisibleTarget(event.target)) {
+          setFocusWithin(true);
+          onInteraction?.();
+        }
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setFocusWithin(false);
+        }
+      }}
       onPointerEnter={(event) => {
         if (event.pointerType === 'mouse') {
           setHoveringBar(true);
@@ -448,6 +487,7 @@ export function NvrPlayerControlBar({
           onPointerMove={handleTrackPointerMove}
           onPointerUp={(event) => finishTrackDrag(event, true)}
           onPointerCancel={(event) => finishTrackDrag(event, false)}
+          onLostPointerCapture={(event) => finishTrackDrag(event, false)}
           onKeyDown={handleTrackKeyDown}
         >
           <div className="nvr-player-rail">
@@ -542,8 +582,12 @@ export function NvrPlayerControlBar({
             aria-pressed={config.fullscreen.active}
             aria-label={fsLabel}
             title={fsLabel}
+            data-nvr-fs-trigger="true"
             data-testid={config.fullscreen.testId}
-            onClick={config.fullscreen.onToggle}
+            onClick={(event) => {
+              event.stopPropagation();
+              config.fullscreen.onToggle();
+            }}
           >
             <HyperGlassIcon
               name={config.fullscreen.active ? 'fullscreen-exit' : 'fullscreen'}

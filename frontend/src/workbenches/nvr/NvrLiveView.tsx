@@ -763,7 +763,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                     className="hg-btn hg-btn-sm"
                     onClick={() => {
                       resumePlaybackIntent();
-                      setQualityPref('sub');
+                      handleSelectQuality('sub');
                     }}
                   >
                     切至流畅子码流

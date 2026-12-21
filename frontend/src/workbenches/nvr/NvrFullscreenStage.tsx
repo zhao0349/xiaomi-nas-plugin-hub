@@ -40,6 +40,7 @@ export function useNvrFullscreen() {
   const debounceTimerRef = useRef<number | null>(null);
   const layerId = `nvr-fullscreen-${useId()}`;
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const restoreSelectorRef = useRef<string | null>(null);
   const wasFullscreenRef = useRef(false);
   const win = stage?.ownerDocument.defaultView;
   const touch = detectTouchMobileDevice(win);
@@ -53,34 +54,50 @@ export function useNvrFullscreen() {
         doc.activeElement) as HTMLElement | null;
     if (active && active !== doc.body && active !== doc.documentElement) {
       previousFocusRef.current = active;
+      restoreSelectorRef.current = el.contains(active)
+        ? active.matches('[data-nvr-fs-trigger="true"]')
+          ? '[data-nvr-fs-trigger="true"]'
+          : '.nvr-player-viewport[tabindex="0"]'
+        : null;
+    } else {
+      restoreSelectorRef.current = null;
     }
   }, []);
 
   const restorePreviousFocus = useCallback(() => {
     const target = previousFocusRef.current;
+    const fallbackSelector = restoreSelectorRef.current;
     previousFocusRef.current = null;
-    if (!target || !target.isConnected || typeof target.focus !== 'function') {
+    restoreSelectorRef.current = null;
+    const focusTarget =
+      target && target.isConnected
+        ? target
+        : stage?.isConnected
+          ? stage.querySelector<HTMLElement>(fallbackSelector ?? '[data-nvr-fs-trigger="true"]') ??
+            stage.querySelector<HTMLElement>('.nvr-player-viewport[tabindex="0"]')
+          : null;
+    if (!focusTarget || !focusTarget.isConnected || typeof focusTarget.focus !== 'function') {
       return;
     }
-    target.focus({ preventScroll: true });
+    focusTarget.focus({ preventScroll: true });
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
       window.requestAnimationFrame(() => {
-        if (!target.isConnected) return;
-        const root = target.getRootNode?.() as (Document | ShadowRoot) | null;
+        if (!focusTarget.isConnected) return;
+        const root = focusTarget.getRootNode?.() as (Document | ShadowRoot) | null;
         const active =
           ((root && 'activeElement' in root ? root.activeElement : null) ??
-            target.ownerDocument.activeElement) as Element | null;
+            focusTarget.ownerDocument.activeElement) as Element | null;
         if (
           !active ||
-          active === target.ownerDocument.body ||
-          active === target.ownerDocument.documentElement ||
+          active === focusTarget.ownerDocument.body ||
+          active === focusTarget.ownerDocument.documentElement ||
           (root instanceof ShadowRoot && active === root.host)
         ) {
-          target.focus({ preventScroll: true });
+          focusTarget.focus({ preventScroll: true });
         }
       });
     }
-  }, []);
+  }, [stage]);
 
   useEffect(() => {
     const isFullscreen = mode !== 'inline';
@@ -117,9 +134,6 @@ export function useNvrFullscreen() {
         return;
       }
       if (event.key === 'Escape') {
-        if (stage.querySelector('[data-nvr-speed-menu-open="true"]')) {
-          return;
-        }
         event.preventDefault();
         event.stopPropagation();
         setMode('inline');
