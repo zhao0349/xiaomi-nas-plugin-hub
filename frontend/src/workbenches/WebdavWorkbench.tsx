@@ -149,7 +149,7 @@ export const WebdavWorkbench: React.FC = () => {
           connections?: RawBackendWebdavConnection[];
           tasks?: SavedWebdavTask[];
           nasDirectories?: string[];
-        }>(ctx, '/api/status', { signal: opts?.signal });
+        }>(ctx, opts?.tasksOnly ? '/api/tasks' : '/api/status', { signal: opts?.signal });
         if (opts?.signal?.aborted || request !== statusRequest.current) {
           return false;
         }
@@ -205,18 +205,85 @@ export const WebdavWorkbench: React.FC = () => {
 
   const hasRunningTask = savedTasks.some((task) => task.status === 'running');
   useEffect(() => {
-    if (!hasRunningTask || loadingStatus || mutationBusy) return;
-    const controller = new AbortController();
-    const poll = async () => {
-      if (!document.hidden) {
-        await fetchLiveStatus({ signal: controller.signal, tasksOnly: true });
+    if (!hasRunningTask || loadingStatus || mutationBusy || typeof window === 'undefined') {
+      return;
+    }
+    let cancelled = false;
+    let timer: number | null = null;
+    let activeController: AbortController | null = null;
+    let refreshOnVisible = false;
+
+    const clearScheduled = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(poll, 2500);
     };
-    let timer = window.setTimeout(poll, 2500);
+
+    const scheduleNext = () => {
+      clearScheduled();
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      timer = window.setTimeout(() => {
+        void pollOnce();
+      }, 2500);
+    };
+
+    const pollOnce = async () => {
+      clearScheduled();
+      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        await fetchLiveStatus({ signal: controller.signal, tasksOnly: true });
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
+        if (!cancelled) {
+          if (refreshOnVisible) {
+            refreshOnVisible = false;
+            void pollOnce();
+          } else {
+            scheduleNext();
+          }
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined') {
+        return;
+      }
+      if (document.hidden) {
+        clearScheduled();
+        activeController?.abort();
+        return;
+      }
+      if (activeController) {
+        refreshOnVisible = true;
+      } else {
+        void pollOnce();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      scheduleNext();
+    }
+
     return () => {
-      controller.abort();
-      window.clearTimeout(timer);
+      cancelled = true;
+      clearScheduled();
+      activeController?.abort();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [fetchLiveStatus, hasRunningTask, loadingStatus, mutationBusy]);
 

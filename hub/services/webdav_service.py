@@ -968,6 +968,14 @@ class WebdavBackend:
             return True, "正在执行 WebDAV 文件传输任务"
         return False, ""
 
+    def list_connections(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._public_connection_view(c) for c in self._state["connections"]]
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._public_task_view_locked(t) for t in self._state["tasks"]]
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -2207,14 +2215,12 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/connections":
             if not self._require_auth(mutate=False):
                 return
-            st = self.wd_server.backend.get_status()
-            self._send_json(HTTPStatus.OK, {"ok": True, "connections": st["connections"]})
+            self._send_json(HTTPStatus.OK, {"ok": True, "connections": self.wd_server.backend.list_connections()})
             return
         if sub_path == "/api/tasks":
             if not self._require_auth(mutate=False):
                 return
-            st = self.wd_server.backend.get_status()
-            self._send_json(HTTPStatus.OK, {"ok": True, "tasks": st["tasks"]})
+            self._send_json(HTTPStatus.OK, {"ok": True, "tasks": self.wd_server.backend.list_tasks()})
             return
         if sub_path == "/api/entries":
             if not self._require_auth(mutate=False):

@@ -186,6 +186,12 @@ export class WebdavMock implements DemoEndpointHandler {
         nasDirectories: this.nasDirectories,
       });
     }
+    if (p === '/api/connections' && req.method === 'GET') {
+      return jsonResponse({ ok: true, connections: this.connections });
+    }
+    if (p === '/api/tasks' && req.method === 'GET') {
+      return jsonResponse({ ok: true, tasks: this.tasks });
+    }
     if (p === '/api/tasks' && req.method === 'POST') {
       const body = req.bodyJson<Record<string, unknown>>();
       const conn = this.connections.find((c) => c.id === body.connectionId) ?? this.connections[0];

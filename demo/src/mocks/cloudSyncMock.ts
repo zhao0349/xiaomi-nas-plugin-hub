@@ -140,6 +140,9 @@ export class CloudSyncMock implements DemoEndpointHandler {
     if (p === '/api/status' && req.method === 'GET') {
       return jsonResponse(this.statusPayload());
     }
+    if (p === '/api/tasks' && req.method === 'GET') {
+      return jsonResponse({ ok: true, tasks: this.activeAccount ? this.tasks : [] });
+    }
     if (p === '/api/directories' && req.method === 'GET') {
       return jsonResponse({ ok: true, directories: this.directories });
     }

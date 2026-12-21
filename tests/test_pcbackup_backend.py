@@ -654,12 +654,45 @@ class PcBackupBackendTest(unittest.TestCase):
                 for forbidden_path in ("/api/companion/pairings", "/api/companion/devices/revoke", "/api/jobs", "/api/jobs/action", "/api/directories/mkdir"):
                     st_f, df = _http_post_json(f"{base}{forbidden_path}", {}, tok_a)
                     self.assertEqual((st_f, df["errorCode"]), (403, "COMPANION_ROUTE_FORBIDDEN"))
-                for forbidden_get in ("/api/status", "/api/jobs", "/api/companion/devices", "/api/directories"):
+                for forbidden_get in ("/api/status", "/api/jobs", "/api/jobs?mode=light", "/api/companion/devices", "/api/directories"):
                     try:
                         _NO_PROXY_OPEN(urllib.request.Request(f"{base}{forbidden_get}", headers=tok_a), timeout=5)
                         self.fail(f"Expected 403 for {forbidden_get}")
                     except urllib.error.HTTPError as exc:
                         self.assertEqual(exc.code, 403)
+                        exc.close()
+
+                # Admin GET /api/jobs supports ?mode=light without disk scan while preserving full 7-field contract
+                with mock.patch.object(
+                    backend.sandbox,
+                    "list_directories",
+                    side_effect=AssertionError("unexpected disk scan"),
+                ):
+                    with _NO_PROXY_OPEN(urllib.request.Request(f"{base}/api/jobs?mode=light", headers=get_hdrs), timeout=5) as resp_light:
+                        self.assertEqual(resp_light.status, 200)
+                        light_doc = json.loads(resp_light.read().decode("utf-8"))
+                self.assertEqual(set(light_doc.keys()), {"ok", "jobs", "devices"})
+                self.assertEqual((light_doc["ok"], light_doc["jobs"][0]["id"]), (True, jid_a))
+                self.assertTrue(any(d["deviceId"] == doc_a["deviceId"] for d in light_doc["devices"]))
+
+                for full_url in (f"{base}/api/jobs", f"{base}/api/jobs?mode=full"):
+                    with _NO_PROXY_OPEN(urllib.request.Request(full_url, headers=get_hdrs), timeout=5) as resp_full:
+                        self.assertEqual(resp_full.status, 200)
+                        full_doc = json.loads(resp_full.read().decode("utf-8"))
+                    self.assertTrue(
+                        {"ok", "poolReady", "jobs", "devices", "directories", "lanTlsCertSha256", "lanTlsPort", "companionRelease"}.issubset(
+                            full_doc.keys()
+                        )
+                    )
+
+                for bad_url in (f"{base}/api/jobs?mode=bad", f"{base}/api/jobs?mode=light&mode=full"):
+                    try:
+                        _NO_PROXY_OPEN(urllib.request.Request(bad_url, headers=get_hdrs), timeout=5)
+                        self.fail(f"Expected 400 for {bad_url}")
+                    except urllib.error.HTTPError as exc:
+                        self.assertEqual(exc.code, 400)
+                        bad_doc = json.loads(exc.read().decode("utf-8"))
+                        self.assertEqual(bad_doc["errorCode"], "INVALID_MODE")
                         exc.close()
 
                 # Browser Origin rejected on companion route
