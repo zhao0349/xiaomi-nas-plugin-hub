@@ -40,7 +40,7 @@ index 75e0a65..1d3daf0 100644
  
  // SetListenerPort publishes the port selected by the HTTP listener to every
 diff --git a/internal/handlers/music.go b/internal/handlers/music.go
-index 7bd73c4..63a3504 100644
+index 7bd73c4..02137a5 100644
 --- a/internal/handlers/music.go
 +++ b/internal/handlers/music.go
 @@ -12,6 +12,7 @@ import (
@@ -63,7 +63,7 @@ index 7bd73c4..63a3504 100644
  
  	if song.CoverURL != "" {
  		proxyRemoteCover(w, r, h.urlResolver, song.CoverURL, false)
-@@ -2475,7 +2481,23 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
+@@ -2475,7 +2481,26 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
  	}
  	targetFormat, bitrate, trackIndex, normalize := opts.targetFormat, opts.bitrate, opts.trackIndex, opts.normalize
  	srcPath := song.FilePath
@@ -75,9 +75,12 @@ index 7bd73c4..63a3504 100644
 +	if stereo {
 +		// The L06A accepts surround FLAC but loses parts of the mix during playback.
 +		// Both MIoT and DLNA fetch this route. Keep the scanner and downloads on the original.
-+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
++		tcCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 +		defer cancel()
-+		path, err := h.cacheService.GetOrTranscode(ctx, srcPath, song, services.HubStereoFLAC, 0, -1, false)
++		sk := playactivity.SessionFromContext(r.Context())
++		trackedCtx, release := h.trackActivity(tcCtx, sk, song.ID, playactivity.CatTranscode)
++		defer release()
++		path, err := h.cacheService.GetOrTranscode(trackedCtx, srcPath, song, services.HubStereoFLAC, 0, -1, false)
 +		if err != nil {
 +			slog.Warn("speaker stereo conversion failed", "songId", song.ID, "error", err)
 +			respondError(w, http.StatusInternalServerError, "could not prepare stereo FLAC for speaker", nil)
@@ -88,7 +91,7 @@ index 7bd73c4..63a3504 100644
  		// CUE track: FilePath 指向共享的整轨音频，必须经 ffmpeg 按需提取对应片段。
  		// APE 不支持 stream copy，自动转为 FLAC。
  		if targetFormat == "" || services.NormalizeFormat(targetFormat) == "ape" {
-@@ -2540,7 +2562,12 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
+@@ -2540,7 +2565,12 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
  		return
  	}
  

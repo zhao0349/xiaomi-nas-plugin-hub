@@ -69,7 +69,7 @@
         "adapters/songloft/patches/speaker-seek.patch",
         "adapters/songloft/patches/library-scan.patch"
       ],
-      "sha256": "cf751ded81c2e0c69d7647d0fe05ab6ec41af4b482813cf0931bea43a3f336f0",
+      "sha256": "03468f54cb05b851d80c8e68e7372bf8efcb4e2d88e77767bf72bcac0be482d7",
       "license": "Apache-2.0",
       "notices": "adapters/songloft/licenses"
     },
