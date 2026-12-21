@@ -65,6 +65,7 @@ export class NotificationClient {
   private prefixKey = '/';
   private notificationsBase = './api/notifications';
   private cancelDownloadUrl = './api/install/cancel';
+  private cancelBatchUpdateUrl = './api/updates/batch/cancel';
   private cachedSessionToken = '';
   private cachedCsrfToken = '';
   private getHeaders?: NotificationHeaderBuilder;
@@ -90,6 +91,7 @@ export class NotificationClient {
     this.prefixKey = resolved.prefixKey;
     this.notificationsBase = resolved.notificationsBase;
     this.cancelDownloadUrl = resolved.cancelDownloadUrl;
+    this.cancelBatchUpdateUrl = resolved.cancelBatchUpdateUrl;
     this.getHeaders = options.getHeaders;
     this.onAuthExpired = options.onAuthExpired;
   }
@@ -297,6 +299,14 @@ export class NotificationClient {
 
   async cancelHubDownload(operationId: string): Promise<{ ok: boolean; error?: string }> {
     const res = await this.postJson(this.cancelDownloadUrl, { operationId });
+    return {
+      ok: res.ok,
+      error: typeof res.body?.error === 'string' ? res.body.error : undefined,
+    };
+  }
+
+  async cancelHubBatchUpdate(): Promise<{ ok: boolean; error?: string }> {
+    const res = await this.postJson(this.cancelBatchUpdateUrl, {});
     return {
       ok: res.ok,
       error: typeof res.body?.error === 'string' ? res.body.error : undefined,

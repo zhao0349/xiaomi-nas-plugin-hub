@@ -41,6 +41,7 @@ export interface NotificationCenterContextValue {
   dismiss: (id: string) => Promise<boolean>;
   clearFinished: () => Promise<number>;
   cancelHubDownload: (operationId: string) => Promise<boolean>;
+  cancelHubBatchUpdate: () => Promise<boolean>;
   toastBannerId?: string;
   toastMessage: string | null;
   toastKey: number;
@@ -324,6 +325,24 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     [refresh, toast],
   );
 
+  const cancelHubBatchUpdate = useCallback(async (): Promise<boolean> => {
+    if (!clientRef.current) {
+      return false;
+    }
+    const res = await clientRef.current.cancelHubBatchUpdate();
+    if (!mountedRef.current) {
+      return res.ok;
+    }
+    if (!res.ok) {
+      toast(res.error || '取消批量更新失败');
+      return false;
+    }
+    toast('已请求取消剩余批量更新');
+    await refresh();
+    broadcastRef.current?.post({ type: 'sync' });
+    return true;
+  }, [refresh, toast]);
+
   const summary = useMemo(() => summarizeNotifications(notifications), [notifications]);
 
   const value = useMemo<NotificationCenterContextValue>(
@@ -340,11 +359,13 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       dismiss,
       clearFinished,
       cancelHubDownload,
+      cancelHubBatchUpdate,
       toastBannerId: toastElementId,
       toastMessage: toastState.message,
       toastKey: toastState.key,
     }),
     [
+      cancelHubBatchUpdate,
       cancelHubDownload,
       clearFinished,
       dismiss,
@@ -410,6 +431,7 @@ export function useNotificationCenter(): NotificationCenterContextValue {
     dismiss: async () => false,
     clearFinished: async () => 0,
     cancelHubDownload: async () => false,
+    cancelHubBatchUpdate: async () => false,
     toastMessage: null,
     toastKey: 0,
   };

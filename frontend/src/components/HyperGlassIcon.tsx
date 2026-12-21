@@ -80,7 +80,8 @@ export type HyperGlassIconName =
   | 'snapshot'
   | 'stop-square'
   | 'record-dot'
-  | 'bell';
+  | 'bell'
+  | 'eye-off';
 
 export interface HyperGlassIconProps {
   name: HyperGlassIconName;
@@ -974,6 +975,18 @@ export const HyperGlassIcon: React.FC<HyperGlassIconProps> = ({
             />
             <path d="M6 10a6 6 0 1 1 12 0c0 4.2 1.6 6 2.5 7H3.5C4.4 16 6 14.2 6 10Z" />
             <path d="M9.5 17a2.5 2.5 0 0 0 5 0" />
+          </>
+        );
+
+      case 'eye-off':
+        return (
+          <>
+            <path
+              d="M3 12s3.5-6 9-6c1.5 0 2.9.4 4.1 1.1M21 12s-3.5 6-9 6c-1.5 0-2.9-.4-4.1-1.1"
+              fill="none"
+            />
+            <circle cx="12" cy="12" r="2.8" fill="currentColor" fillOpacity={toneOpacity} />
+            <line x1="4" y1="4" x2="20" y2="20" />
           </>
         );
     }

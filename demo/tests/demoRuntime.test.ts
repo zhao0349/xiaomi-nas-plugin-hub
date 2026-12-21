@@ -1653,3 +1653,95 @@ test('Demo notification center enforces active 409, anti-resurrection, clearFini
   assert.equal(clearAll.dismissedCount, 5);
   assert.equal(clearAll.notifications.length, 0);
 });
+
+test('UpdateCenter mock coordinates ignores, single checks, batch start/cancel, and reset', async () => {
+  const router = new DemoBackendRouter();
+  const initial = (await (await router.handleFetch('./api/updates')).json()) as {
+    ok: boolean;
+    badgeCount: number;
+    hub: { hasUpdate: boolean; currentVersion: string; latestVersion: string };
+    plugins: Array<{ id: string; hasUpdate: boolean; ignored: boolean }>;
+    batch: { status: string; cancelRequested: boolean } | null;
+  };
+  assert.equal(initial.ok, true);
+  assert.equal(initial.hub.hasUpdate, true);
+  assert.equal(initial.badgeCount, 2); // Hub + dockerctl
+
+  // Version ignore hides update from /api/catalog and reduces badgeCount
+  const ignVer = (await (
+    await router.handleFetch('./api/updates/ignore', {
+      method: 'POST',
+      bodyText: JSON.stringify({ target: 'plugin:dockerctl', mode: 'version', version: '1.0.2' }),
+    })
+  ).json()) as typeof initial;
+  assert.equal(ignVer.badgeCount, 1);
+
+  const catIgnored = (await (await router.handleFetch('./api/catalog')).json()) as {
+    catalog: { packages: Array<{ id: string; status: string; updateIgnored?: boolean }> };
+  };
+  const dkIgnored = catIgnored.catalog.packages.find((p) => p.id === 'dockerctl');
+  assert.equal(dkIgnored?.status, 'installed');
+  assert.equal(dkIgnored?.updateIgnored, true);
+
+  const chkIgnoredVer = (await (
+    await router.handleFetch('./api/updates/check', {
+      method: 'POST',
+      bodyText: JSON.stringify({ target: 'plugin:dockerctl' }),
+    })
+  ).json()) as { checkOutcome: { kind: string; message: string } };
+  assert.equal(chkIgnoredVer.checkOutcome.kind, 'ignored_version');
+  assert.equal(chkIgnoredVer.checkOutcome.message, '最新版本为 1.0.2，已配置为忽略该版本');
+
+  // Permanent ignore blocks check until clearPermanentIgnore=true
+  await router.handleFetch('./api/updates/ignore', {
+    method: 'POST',
+    bodyText: JSON.stringify({ target: 'plugin:dockerctl', mode: 'all' }),
+  });
+  const blockedRes = await router.handleFetch('./api/updates/check', {
+    method: 'POST',
+    bodyText: JSON.stringify({ target: 'plugin:dockerctl' }),
+  });
+  assert.equal(blockedRes.status, 409);
+  const cleared = (await (
+    await router.handleFetch('./api/updates/check', {
+      method: 'POST',
+      bodyText: JSON.stringify({ target: 'plugin:dockerctl', clearPermanentIgnore: true }),
+    })
+  ).json()) as { badgeCount: number; checkOutcome: { kind: string } };
+  assert.equal(cleared.checkOutcome.kind, 'update_available');
+  assert.equal(cleared.badgeCount, 2);
+
+  // Batch start (Hub + dockerctl) creates aggregate notification, cancel stops it cleanly
+  const startRes = await router.handleFetch('./api/updates/batch/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ targets: ['plugin:dockerctl', 'hub'] }),
+  });
+  assert.equal(startRes.status, 202);
+  const startBody = (await startRes.json()) as {
+    batch: { batchId: string; status: string; items: Array<{ targetKey: string }> };
+  };
+  assert.equal(startBody.batch.status, 'waiting_hub_restart');
+  assert.deepEqual(
+    startBody.batch.items.map((it) => it.targetKey),
+    ['hub', 'plugin:dockerctl'],
+  );
+
+  const notifs = (await (await router.handleFetch('./api/notifications')).json()) as {
+    notifications: Array<{ id: string; actionKind: string | null }>;
+  };
+  const agg = notifs.notifications.find((n) => n.id === `hub:batch-update:${startBody.batch.batchId}`);
+  assert.ok(agg);
+  assert.equal(agg.actionKind, 'hub_cancel_batch_update');
+
+  const cancelBody = (await (
+    await router.handleFetch('./api/updates/batch/cancel', { method: 'POST', bodyText: '{}' })
+  ).json()) as { batch: { status: string; cancelRequested: boolean } };
+  assert.equal(cancelBody.batch.status, 'cancelled');
+  assert.equal(cancelBody.batch.cancelRequested, true);
+
+  // Reset restores clean initial snapshot
+  router.reset();
+  const afterReset = (await (await router.handleFetch('./api/updates')).json()) as typeof initial;
+  assert.equal(afterReset.badgeCount, 2);
+  assert.equal(afterReset.batch, null);
+});

@@ -172,6 +172,7 @@ class MarketSources:
         self.settings = self.directory / "subscriptions.json"
         self.developer_mode = DeveloperModeStore(installer.security_state_dir)
         self.snapshots: dict[str, tuple[float, dict, str | None]] = {}
+        self.last_checked_at: dict[str, int] = {}
         self.state_lock = threading.RLock()
 
     def list(self) -> list[Source]:
@@ -322,6 +323,7 @@ class MarketSources:
                     return {"schemaVersion": 1, "packages": []}, None
                 self._cache(source.id, payload, signature)
                 self.snapshots[source.id] = (time.monotonic() + 120, catalog, None)
+                self.last_checked_at[source.id] = int(time.time())
             return catalog, None
         except SOURCE_ERRORS:
             with self.state_lock:
@@ -330,6 +332,7 @@ class MarketSources:
                 catalog, _ = self.cached_snapshot(source)
                 error = "暂时无法获取或验证清单，显示上次已验证的清单或本机安装记录。"
                 self.snapshots[source.id] = (time.monotonic() + 30, catalog, error)
+                self.last_checked_at[source.id] = int(time.time())
                 return catalog, error
 
     def inspect(self, raw_url: str, confirmed_fingerprint: str | None = None) -> Source:

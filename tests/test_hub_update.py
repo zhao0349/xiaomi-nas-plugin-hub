@@ -368,3 +368,36 @@ class HubUpdateTest(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(updater._github_mirrors_for_root(root, anchor), [])
+
+    def test_saved_status_handles_empty_or_removed_state_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hub_root = root / "data/plugin/plugin-hub"
+            update_dir = hub_root / "update"
+            update_dir.mkdir(parents=True)
+            state_file = update_dir / "status.json"
+
+            class _MiniInstaller:
+                def __init__(self):
+                    self.root = root
+                    self.hub_root = hub_root
+
+            hu = updater.HubUpdater(_MiniInstaller())
+
+            state_file.write_text("{}", encoding="utf-8")
+            self.assertEqual(hu._saved_status(), {"status": "idle"})
+
+            state_file.write_text(json.dumps({"status": "installing"}), encoding="utf-8")
+
+            def _remove_and_inactive():
+                state_file.unlink(missing_ok=True)
+                return False
+
+            with patch.object(hu, "_update_unit_active", side_effect=_remove_and_inactive):
+                self.assertEqual(hu._saved_status(), {"status": "idle"})
+
+            state_file.write_text(
+                json.dumps({"status": "available", "manifestSha256": "abc", "latestVersion": "not-a-version"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(hu._saved_status(), {"status": "idle"})
