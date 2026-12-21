@@ -44,6 +44,7 @@ import {
   formatBatchTerminalToast,
   formatSingleCheckToast,
   isBatchActive,
+  isHubDisconnectError,
   type SingleCheckOutcome,
   type UnifiedUpdateEntry,
   type UpdateCenterSnapshot,
@@ -447,23 +448,29 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     };
   }, [fetchCatalog]);
 
-  const ingestUpdateSnapshot = useCallback((body: Record<string, unknown> | null): UpdateCenterSnapshot | null => {
-    if (!body || !body.hub || !Array.isArray(body.plugins)) {
-      return null;
-    }
-    const snap: UpdateCenterSnapshot = {
-      checking: Boolean(body.checking),
-      lastCheckedAt: typeof body.lastCheckedAt === 'number' ? body.lastCheckedAt : null,
-      badgeCount: typeof body.badgeCount === 'number' ? body.badgeCount : 0,
-      sourceError: typeof body.sourceError === 'string' ? body.sourceError : null,
-      hub: body.hub as UpdateCenterSnapshot['hub'],
-      plugins: body.plugins as UpdateCenterSnapshot['plugins'],
-      batch: (body.batch as UpdateCenterSnapshot['batch']) ?? null,
-      auto: (body.auto as UpdateCenterSnapshot['auto']) ?? null,
-    };
-    setUpdateSnapshot(snap);
-    return snap;
-  }, []);
+  const ingestUpdateSnapshot = useCallback(
+    (body: Record<string, unknown> | null, advanceSeq = true): UpdateCenterSnapshot | null => {
+      if (!body || !body.hub || !Array.isArray(body.plugins)) {
+        return null;
+      }
+      if (advanceSeq) {
+        updatesSeqRef.current += 1;
+      }
+      const snap: UpdateCenterSnapshot = {
+        checking: Boolean(body.checking),
+        lastCheckedAt: typeof body.lastCheckedAt === 'number' ? body.lastCheckedAt : null,
+        badgeCount: typeof body.badgeCount === 'number' ? body.badgeCount : 0,
+        sourceError: typeof body.sourceError === 'string' ? body.sourceError : null,
+        hub: body.hub as UpdateCenterSnapshot['hub'],
+        plugins: body.plugins as UpdateCenterSnapshot['plugins'],
+        batch: (body.batch as UpdateCenterSnapshot['batch']) ?? null,
+        auto: (body.auto as UpdateCenterSnapshot['auto']) ?? null,
+      };
+      setUpdateSnapshot(snap);
+      return snap;
+    },
+    [],
+  );
 
   const fetchUpdates = useCallback(async () => {
     const reqSeq = ++updatesSeqRef.current;
@@ -483,17 +490,20 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         return null;
       }
       const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (reqSeq !== updatesSeqRef.current) {
+        return null;
+      }
       if (!resp.ok || !body?.ok) {
         if (
-          [502, 503, 504].includes(resp.status) &&
-          prevBatchStatusRef.current === 'waiting_hub_restart'
+          prevBatchStatusRef.current === 'waiting_hub_restart' &&
+          isHubDisconnectError(resp.status, body)
         ) {
           setReconnectingHub(true);
         }
         return null;
       }
       setReconnectingHub(false);
-      const snap = ingestUpdateSnapshot(body);
+      const snap = ingestUpdateSnapshot(body, false);
       if (snap) {
         const prevStatus = prevBatchStatusRef.current;
         const nextStatus = snap.batch?.status ?? null;
@@ -513,6 +523,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       }
       return snap;
     } catch {
+      if (reqSeq !== updatesSeqRef.current) {
+        return null;
+      }
       if (prevBatchStatusRef.current === 'waiting_hub_restart') {
         setReconnectingHub(true);
       }
@@ -528,21 +541,36 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     void fetchUpdates();
   }, [fetchUpdates, fetchWebApps, marketVisible]);
 
+  const updatePollActive =
+    marketVisible &&
+    (isBatchActive(updateSnapshot?.batch) || reconnectingHub || Boolean(updateSnapshot?.checking));
+  const updatePollDelayMs = isBatchActive(updateSnapshot?.batch) || reconnectingHub ? 1500 : 2000;
+
   useEffect(() => {
-    if (!marketVisible) {
+    if (!updatePollActive) {
       return;
     }
-    const batchActive = isBatchActive(updateSnapshot?.batch) || reconnectingHub;
-    const isChecking = Boolean(updateSnapshot?.checking);
-    if (!batchActive && !isChecking) {
-      return;
-    }
-    const delayMs = batchActive ? 1500 : 2000;
-    const timer = window.setTimeout(() => {
-      void fetchUpdates();
-    }, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [fetchUpdates, marketVisible, reconnectingHub, updateSnapshot?.batch, updateSnapshot?.checking]);
+    let cancelled = false;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) {
+        return;
+      }
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        void fetchUpdates().finally(() => {
+          scheduleNext();
+        });
+      }, updatePollDelayMs);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [fetchUpdates, updatePollActive, updatePollDelayMs]);
 
   useEffect(() => {
     if (!marketVisible || !catalog.sourcesRefreshing || loading || refreshing) return;
@@ -1460,14 +1488,16 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         return;
       }
       if (!resp.ok || !body?.ok) {
-        if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
-          if (targets.includes('hub')) {
-            prevBatchStatusRef.current = 'waiting_hub_restart';
-            setReconnectingHub(true);
-            return;
-          }
+        if (targets.includes('hub') && isHubDisconnectError(resp.status, body)) {
+          prevBatchStatusRef.current = 'waiting_hub_restart';
+          setReconnectingHub(true);
+          return;
         }
         showToast(typeof body?.error === 'string' ? body.error : '无法启动批量更新');
+        if (targets.includes('hub')) {
+          void fetchUpdates();
+          void refreshNotifications();
+        }
         return;
       }
       const snap = ingestUpdateSnapshot(body);
@@ -1484,7 +1514,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     } finally {
       setBatchUpdateBusy(false);
     }
-  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
+  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, fetchUpdates, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
 
   const handleCancelBatchUpdate = useCallback(async () => {
     if (batchUpdateBusy) {
@@ -1516,7 +1546,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     } finally {
       setBatchUpdateBusy(false);
     }
-  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
+  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, fetchUpdates, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
 
   const handleUpdateAutoConfig = useCallback(async (patch: Partial<AutoUpdateConfig>) => {
     if (autoUpdateSaving) {
@@ -2298,12 +2328,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           coveredByNestedModal={Boolean(confirmCheckIgnored)}
           iconUrl={safeHubIconUrl}
           onCheckAll={handleCheckAllUpdates}
-          onCheckSingle={async (entry: UnifiedUpdateEntry) => {
+          onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
             requestSingleUpdateCheck(
               entry.item.targetKey,
               entry.item.name,
               entry.item.ignoreRule?.mode ?? null,
-              `hg-uc-menu-btn-${entry.item.targetKey}`,
+              triggerElementId,
             );
           }}
           onSetIgnore={handleSetUpdateIgnore}

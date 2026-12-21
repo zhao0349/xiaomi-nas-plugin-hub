@@ -40,6 +40,13 @@ def _validate_target_key(target_key: str) -> tuple[str, str]:
     raise HubError("更新目标标识无效。", code="INVALID_REQUEST", status_code=400)
 
 
+def _canonical_target_key(target_key: str) -> tuple[str, str, str]:
+    """Validate target key and return (target_type, target_id, canonical_key)."""
+    target_type, target_id = _validate_target_key(target_key)
+    canonical_key = "hub" if target_type == "hub" else f"plugin:{target_id}"
+    return target_type, target_id, canonical_key
+
+
 def _safe_compare_semver(left: str, right: str) -> int | None:
     try:
         return compare_semver(left, right)
@@ -89,7 +96,9 @@ class UpdateCenter:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
+        self._worker_batch_id: str | None = None
         self._hub_watch_thread: threading.Thread | None = None
+        self._hub_watch_batch_id: str | None = None
 
         self._ignores: dict[str, dict[str, Any]] = self._load_ignores()
         self._batch: dict[str, Any] | None = self._load_batch()
@@ -113,7 +122,7 @@ class UpdateCenter:
         rules: dict[str, dict[str, Any]] = {}
         for key, rec in raw["rules"].items():
             try:
-                _validate_target_key(key)
+                _target_type, _target_id, canonical_key = _canonical_target_key(key)
             except HubError:
                 continue
             if not isinstance(rec, dict):
@@ -122,11 +131,11 @@ class UpdateCenter:
             ignored_at = rec.get("ignoredAt")
             ts = int(ignored_at) if isinstance(ignored_at, (int, float)) and not isinstance(ignored_at, bool) else 0
             if mode == "all":
-                rules[key] = {"mode": "all", "ignoredAt": ts}
+                rules[canonical_key] = {"mode": "all", "ignoredAt": ts}
             elif mode == "version" and isinstance(rec.get("version"), str):
                 ver = rec["version"].strip()
                 if _safe_compare_semver(ver, ver) == 0:
-                    rules[key] = {"mode": "version", "version": ver, "ignoredAt": ts}
+                    rules[canonical_key] = {"mode": "version", "version": ver, "ignoredAt": ts}
         return rules
 
     def _persist_ignores_locked(self) -> None:
@@ -170,8 +179,9 @@ class UpdateCenter:
             return copy.deepcopy(self._ignores)
 
     def is_ignored(self, target_key: str, candidate_version: str | None) -> bool:
+        key = target_key.strip() if isinstance(target_key, str) else target_key
         with self._lock:
-            rule = self._ignores.get(target_key)
+            rule = self._ignores.get(key)
             if not rule:
                 return False
             if rule["mode"] == "all":
@@ -188,12 +198,13 @@ class UpdateCenter:
     def _prune_superseded_version_ignore_locked(self, target_key: str, latest_version: str | None) -> bool:
         if not latest_version:
             return False
-        rule = self._ignores.get(target_key)
+        key = target_key.strip() if isinstance(target_key, str) else target_key
+        rule = self._ignores.get(key)
         if not rule or rule.get("mode") != "version":
             return False
         cmp = _safe_compare_semver(str(latest_version).strip(), str(rule["version"]))
         if cmp is not None and cmp > 0:
-            self._ignores.pop(target_key, None)
+            self._ignores.pop(key, None)
             return True
         return False
 
@@ -203,7 +214,7 @@ class UpdateCenter:
         mode: str,
         version: str | None = None,
     ) -> dict[str, Any]:
-        target_type, target_id = _validate_target_key(target_key)
+        target_type, target_id, canonical_key = _canonical_target_key(target_key)
         if mode not in ("none", "version", "all"):
             raise HubError("忽略模式无效。", code="INVALID_REQUEST", status_code=400)
 
@@ -221,14 +232,14 @@ class UpdateCenter:
         with self._lock:
             now = int(self.wall_clock())
             if mode == "none":
-                removed = self._ignores.pop(target_key, None)
+                removed = self._ignores.pop(canonical_key, None)
                 if removed is not None:
                     self._persist_ignores_locked()
             elif mode == "all":
-                self._ignores[target_key] = {"mode": "all", "ignoredAt": now}
+                self._ignores[canonical_key] = {"mode": "all", "ignoredAt": now}
                 self._persist_ignores_locked()
             else:
-                self._ignores[target_key] = {
+                self._ignores[canonical_key] = {
                     "mode": "version",
                     "version": norm_version,
                     "ignoredAt": now,
@@ -340,18 +351,9 @@ class UpdateCenter:
                 channel="online",
                 source_id=bound,
                 clean_mode="none",
+                hub_version=target_hub_version or HUB_VERSION,
             )
         except HubError as exc:
-            if (
-                exc.code == "PLUGIN_INCOMPATIBLE"
-                and target_hub_version
-                and isinstance(pkg.get("extension"), dict)
-                and isinstance(pkg["extension"].get("minHubVersion"), str)
-            ):
-                min_hub = pkg["extension"]["minHubVersion"].strip()
-                hub_cmp = _safe_compare_hub(target_hub_version, min_hub)
-                if hub_cmp is not None and hub_cmp >= 0:
-                    return True, "", False
             return False, str(exc), False
 
         if str(compat.get("status") or "").startswith("incompatible_"):
@@ -600,9 +602,9 @@ class UpdateCenter:
         *,
         clear_permanent_ignore: bool = False,
     ) -> dict[str, Any]:
-        target_type, target_id = _validate_target_key(target_key)
+        target_type, target_id, canonical_key = _canonical_target_key(target_key)
         with self._lock:
-            rule = copy.deepcopy(self._ignores.get(target_key))
+            rule = copy.deepcopy(self._ignores.get(canonical_key))
             if rule and rule.get("mode") == "all":
                 if not clear_permanent_ignore:
                     raise HubError(
@@ -610,7 +612,7 @@ class UpdateCenter:
                         code="PERMANENT_IGNORE_ACTIVE",
                         status_code=409,
                     )
-                self._ignores.pop(target_key, None)
+                self._ignores.pop(canonical_key, None)
                 self._persist_ignores_locked()
                 rule = None
 
@@ -672,6 +674,15 @@ class UpdateCenter:
                         "ignoredVersion": None,
                         "message": "暂无可获取的公开稳定版。",
                     }
+                elif st == "installing":
+                    outcome = {
+                        "kind": "installing",
+                        "targetKey": "hub",
+                        "targetName": "Hub 本体",
+                        "latestVersion": str(latest) if latest else None,
+                        "ignoredVersion": None,
+                        "message": str(res.get("message") or "Hub 更新正在进行中"),
+                    }
                 else:
                     outcome = {
                         "kind": "up_to_date",
@@ -699,7 +710,7 @@ class UpdateCenter:
             return {
                 "checkOutcome": {
                     "kind": "manual_only",
-                    "targetKey": target_key,
+                    "targetKey": canonical_key,
                     "targetName": name,
                     "latestVersion": None,
                     "ignoredVersion": None,
@@ -717,7 +728,7 @@ class UpdateCenter:
                     return {
                         "checkOutcome": {
                             "kind": "source_unavailable",
-                            "targetKey": target_key,
+                            "targetKey": canonical_key,
                             "targetName": name,
                             "latestVersion": None,
                             "ignoredVersion": None,
@@ -735,7 +746,7 @@ class UpdateCenter:
             return {
                 "checkOutcome": {
                     "kind": "failed",
-                    "targetKey": target_key,
+                    "targetKey": canonical_key,
                     "targetName": name,
                     "latestVersion": None,
                     "ignoredVersion": None,
@@ -749,7 +760,7 @@ class UpdateCenter:
         if not pkg or (self.online_catalog and pkg.get("sourceId") != bound):
             outcome = {
                 "kind": "source_unavailable",
-                "targetKey": target_key,
+                "targetKey": canonical_key,
                 "targetName": name,
                 "latestVersion": None,
                 "ignoredVersion": None,
@@ -758,7 +769,7 @@ class UpdateCenter:
         elif pkg.get("suppressUpdate") is True:
             outcome = {
                 "kind": "suppressed",
-                "targetKey": target_key,
+                "targetKey": canonical_key,
                 "targetName": name,
                 "latestVersion": str(pkg.get("version") or installed_ver),
                 "ignoredVersion": None,
@@ -772,7 +783,7 @@ class UpdateCenter:
                     if cmp is not None and cmp <= 0:
                         outcome = {
                             "kind": "ignored_version",
-                            "targetKey": target_key,
+                            "targetKey": canonical_key,
                             "targetName": name,
                             "latestVersion": latest,
                             "ignoredVersion": str(rule["version"]),
@@ -780,11 +791,11 @@ class UpdateCenter:
                         }
                     else:
                         with self._lock:
-                            if self._prune_superseded_version_ignore_locked(target_key, latest):
+                            if self._prune_superseded_version_ignore_locked(canonical_key, latest):
                                 self._persist_ignores_locked()
                         outcome = {
                             "kind": "update_available",
-                            "targetKey": target_key,
+                            "targetKey": canonical_key,
                             "targetName": name,
                             "latestVersion": latest,
                             "ignoredVersion": None,
@@ -793,7 +804,7 @@ class UpdateCenter:
                 else:
                     outcome = {
                         "kind": "update_available",
-                        "targetKey": target_key,
+                        "targetKey": canonical_key,
                         "targetName": name,
                         "latestVersion": latest,
                         "ignoredVersion": None,
@@ -802,7 +813,7 @@ class UpdateCenter:
             else:
                 outcome = {
                     "kind": "up_to_date",
-                    "targetKey": target_key,
+                    "targetKey": canonical_key,
                     "targetName": name,
                     "latestVersion": latest,
                     "ignoredVersion": None,
@@ -1069,6 +1080,8 @@ class UpdateCenter:
             "items": ordered_items,
         }
         with self._lock:
+            if self._batch and self._batch.get("status") in ACTIVE_BATCH_STATUSES:
+                raise HubError("已有批量更新任务正在进行中。", code="OPERATION_IN_PROGRESS", status_code=409)
             self._batch = batch
             if includes_hub:
                 ordered_items[0]["status"] = "running"
@@ -1130,7 +1143,11 @@ class UpdateCenter:
 
     def _start_hub_watch(self, batch_id: str) -> None:
         with self._lock:
-            if self._hub_watch_thread is not None and self._hub_watch_thread.is_alive():
+            if (
+                self._hub_watch_thread is not None
+                and self._hub_watch_thread.is_alive()
+                and self._hub_watch_batch_id == batch_id
+            ):
                 return
 
             def _watch() -> None:
@@ -1159,12 +1176,17 @@ class UpdateCenter:
                         return
 
             t = threading.Thread(target=_watch, name=f"hub-batch-watch-{batch_id[-6:]}", daemon=True)
+            self._hub_watch_batch_id = batch_id
             self._hub_watch_thread = t
             t.start()
 
     def _start_plugin_queue_thread(self, batch_id: str) -> None:
         with self._lock:
-            if self._worker_thread is not None and self._worker_thread.is_alive():
+            if (
+                self._worker_thread is not None
+                and self._worker_thread.is_alive()
+                and self._worker_batch_id == batch_id
+            ):
                 return
             t = threading.Thread(
                 target=self._run_plugin_queue,
@@ -1172,6 +1194,7 @@ class UpdateCenter:
                 name=f"hub-batch-{batch_id[-6:]}",
                 daemon=True,
             )
+            self._worker_batch_id = batch_id
             self._worker_thread = t
             t.start()
 
@@ -1511,9 +1534,8 @@ class UpdateCenter:
                                     it["status"] = "cancelled"
                                     it["stage"] = "已取消"
                                     it["detail"] = "用户取消了剩余更新"
-                            cur["status"] = "cancelled"
-                        else:
-                            cur["status"] = "completed"
+                        has_cancelled = any(it.get("status") == "cancelled" for it in cur["items"])
+                        cur["status"] = "cancelled" if has_cancelled else "completed"
                         cur["currentTarget"] = None
                         cur["updatedAt"] = now
                         cur["finishedAt"] = now

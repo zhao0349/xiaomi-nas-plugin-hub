@@ -8,6 +8,7 @@ import {
   formatSingleCheckToast,
   formatUpdateSummaryText,
   isBatchActive,
+  isHubDisconnectError,
   partitionUpdateItems,
   type BatchUpdateSnapshot,
   type UpdateCenterSnapshot,
@@ -123,8 +124,39 @@ test('formatSingleCheckToast reports ignored version accurately', () => {
     }),
     '最新版本为 1.2.0，已配置为忽略该版本',
   );
+  assert.equal(
+    formatSingleCheckToast({
+      kind: 'installing',
+      targetKey: 'hub',
+      targetName: 'Hub 本体',
+      latestVersion: '1.5.1',
+      ignoredVersion: null,
+      message: 'Hub 更新正在进行中',
+    }),
+    'Hub 更新正在进行中',
+  );
   assert.equal(formatIgnoreRuleLabel({ mode: 'all' }), '已永久忽略更新');
   assert.equal(formatIgnoreRuleLabel({ mode: 'version', version: '1.2.0' }), '已忽略 1.2.0');
+});
+
+test('isHubDisconnectError distinguishes gateway disconnect from structured backend errors', () => {
+  assert.equal(isHubDisconnectError(502, null), true);
+  assert.equal(isHubDisconnectError(503, undefined), true);
+  assert.equal(isHubDisconnectError(504, {}), true);
+  assert.equal(
+    isHubDisconnectError(503, {
+      ok: false,
+      errorCode: 'UPDATE_SERVICE_UNAVAILABLE',
+      error: '当前环境未启用 NAS 系统更新服务。',
+    }),
+    false,
+  );
+  assert.equal(
+    isHubDisconnectError(503, { ok: false, error: '更新中心未启用' }),
+    false,
+  );
+  assert.equal(isHubDisconnectError(409, null), false);
+  assert.equal(isHubDisconnectError(500, null), false);
 });
 
 test('batch progress, summary text, and terminal toast', () => {

@@ -34,7 +34,7 @@ interface Props {
   coveredByNestedModal?: boolean;
   iconUrl: (relPath: string) => string;
   onCheckAll: () => Promise<void>;
-  onCheckSingle: (entry: UnifiedUpdateEntry) => Promise<void>;
+  onCheckSingle: (entry: UnifiedUpdateEntry, triggerElementId: string) => Promise<void>;
   onSetIgnore: (targetKey: string, mode: UpdateIgnoreMode, version?: string) => Promise<void>;
   onStartBatch: (targets: string[]) => Promise<void>;
   onCancelBatch: () => Promise<void>;
@@ -158,7 +158,7 @@ export function UpdateCenterDialog({
   const selectedTargets = eligibleKeys.filter((k) => selectedKeys.has(k));
   const allSelected = eligibleKeys.length > 0 && selectedTargets.length === eligibleKeys.length;
   const someSelected = selectedTargets.length > 0 && !allSelected;
-  const checkDisabled = checkingAll || Boolean(snapshot?.checking) || activeBatch || batchBusy;
+  const checkDisabled = checkingAll || Boolean(snapshot?.checking) || activeBatch || batchBusy || reconnectingHub;
 
   const autoState = snapshot?.auto ?? null;
   const autoConfig: AutoUpdateConfig = autoState?.config ?? {
@@ -169,7 +169,7 @@ export function UpdateCenterDialog({
   const autoDisabled = autoSaving || !autoState;
 
   const triggerBatch = (targets: string[]) => {
-    if (targets.length === 0 || activeBatch || batchBusy) {
+    if (targets.length === 0 || activeBatch || batchBusy || reconnectingHub) {
       return;
     }
     if (targets.includes('hub')) {
@@ -232,7 +232,9 @@ export function UpdateCenterDialog({
       checkingTargetKey === key ||
       ignoringTargetKey === key ||
       activeBatch ||
-      batchBusy;
+      batchBusy ||
+      reconnectingHub;
+    const menuBtnId = `hg-uc-menu-btn-${key}`;
     const targetVer =
       entry.kind === 'hub'
         ? entry.item.latestVersion
@@ -241,6 +243,7 @@ export function UpdateCenterDialog({
     return (
       <div className="hg-card-menu-wrap" ref={isOpen ? menuWrapRef : undefined}>
         <button
+          id={menuBtnId}
           type="button"
           className="hg-btn hg-btn-glass hg-btn-sm"
           aria-haspopup="menu"
@@ -267,7 +270,7 @@ export function UpdateCenterDialog({
                 disabled={rowBusy}
                 onClick={() => {
                   setOpenMenuKey(null);
-                  void onCheckSingle(entry);
+                  void onCheckSingle(entry, menuBtnId);
                 }}
               >
                 <HyperGlassIcon name="refresh" size={14} />
@@ -382,7 +385,7 @@ export function UpdateCenterDialog({
               type="button"
               className="hg-btn hg-btn-danger"
               data-testid="hg-uc-cancel-batch-btn"
-              disabled={batchBusy || Boolean(batch?.cancelRequested)}
+              disabled={batchBusy || Boolean(batch?.cancelRequested) || reconnectingHub}
               onClick={() => void onCancelBatch()}
             >
               <span>{batch?.cancelRequested ? '正在取消…' : '取消剩余更新'}</span>
@@ -392,7 +395,7 @@ export function UpdateCenterDialog({
               type="button"
               className="hg-btn hg-btn-primary"
               data-testid="hg-uc-batch-start-btn"
-              disabled={selectedTargets.length === 0 || batchBusy}
+              disabled={selectedTargets.length === 0 || batchBusy || reconnectingHub}
               onClick={() => triggerBatch(selectedTargets)}
             >
               <HyperGlassIcon name={batchBusy ? 'spinner' : 'upgrade-arrow'} size={15} className={batchBusy ? 'hg-spin' : undefined} />
@@ -429,6 +432,7 @@ export function UpdateCenterDialog({
               type="button"
               className="hg-btn hg-btn-primary hg-btn-sm"
               data-testid="hg-uc-hub-confirm-submit"
+              disabled={batchBusy || reconnectingHub || activeBatch}
               onClick={() => {
                 const targets = confirmHubBatch;
                 setConfirmHubBatch(null);
@@ -548,7 +552,7 @@ export function UpdateCenterDialog({
                     testId="hg-uc-select-all"
                     checked={allSelected}
                     indeterminate={someSelected}
-                    disabled={activeBatch || batchBusy}
+                    disabled={activeBatch || batchBusy || reconnectingHub}
                     onChange={toggleAll}
                     label={<span>待更新（{pendingUpdates.length}）</span>}
                   />
@@ -567,7 +571,7 @@ export function UpdateCenterDialog({
                   const fromVer =
                     entry.kind === 'hub' ? entry.item.currentVersion : entry.item.installedVersion;
                   const toVer = entry.item.latestVersion || fromVer;
-                  const canSelect = entry.item.eligible && !activeBatch && !batchBusy;
+                  const canSelect = entry.item.eligible && !activeBatch && !batchBusy && !reconnectingHub;
                   const isOpen = openMenuKey === key;
 
                   return (
@@ -607,7 +611,7 @@ export function UpdateCenterDialog({
                           <button
                             type="button"
                             className="hg-btn hg-btn-primary hg-btn-sm"
-                            disabled={activeBatch || batchBusy || (entry.kind === 'plugin' && Boolean(entry.item.requiresHubUpgrade))}
+                            disabled={activeBatch || batchBusy || reconnectingHub || (entry.kind === 'plugin' && Boolean(entry.item.requiresHubUpgrade))}
                             title={
                               entry.kind === 'plugin' && entry.item.requiresHubUpgrade
                                 ? '需先更新 Hub 或与 Hub 一并勾选批量更新'
@@ -666,10 +670,12 @@ export function UpdateCenterDialog({
                         <div className="hg-uc-row-actions">
                           {entry.item.canCheck && (
                             <button
+                              id={`hg-uc-check-btn-${key}`}
                               type="button"
                               className="hg-btn hg-btn-glass hg-btn-sm"
-                              disabled={checkingTargetKey === key || activeBatch}
-                              onClick={() => void onCheckSingle(entry)}
+                              data-testid={`hg-uc-check-btn-${key}`}
+                              disabled={checkingTargetKey === key || activeBatch || batchBusy || reconnectingHub}
+                              onClick={() => void onCheckSingle(entry, `hg-uc-check-btn-${key}`)}
                             >
                               检查
                             </button>
@@ -677,7 +683,7 @@ export function UpdateCenterDialog({
                           <button
                             type="button"
                             className="hg-btn hg-btn-glass hg-btn-sm"
-                            disabled={ignoringTargetKey === key}
+                            disabled={ignoringTargetKey === key || reconnectingHub}
                             onClick={() => void onSetIgnore(key, 'none')}
                           >
                             取消忽略

@@ -117,6 +117,7 @@ export interface SingleCheckOutcome {
     | 'ignored_version'
     | 'up_to_date'
     | 'no_release'
+    | 'installing'
     | 'manual_only'
     | 'source_unavailable'
     | 'suppressed'
@@ -131,6 +132,25 @@ export interface SingleCheckOutcome {
 export type UnifiedUpdateEntry =
   | { kind: 'hub'; item: HubUpdateItem }
   | { kind: 'plugin'; item: PluginUpdateItem };
+
+export function isHubDisconnectError(
+  status: number,
+  body: Record<string, unknown> | null | undefined,
+): boolean {
+  if (status !== 502 && status !== 503 && status !== 504) {
+    return false;
+  }
+  if (!body) {
+    return true;
+  }
+  if (typeof body.errorCode === 'string' && body.errorCode.length > 0) {
+    return false;
+  }
+  if (body.ok === false && typeof body.error === 'string' && body.error.length > 0) {
+    return false;
+  }
+  return true;
+}
 
 export function isBatchActive(
   batch: Pick<BatchUpdateSnapshot, 'status'> | null | undefined,

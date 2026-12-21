@@ -2142,9 +2142,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(HTTPStatus.OK, {"ok": True, **update})
             return
-        if req_path.startswith("/api/updates/"):
-            self._handle_updates_mutation(req_path.removeprefix("/api/updates/"))
-            return
         if req_path == "/api/hub-update/auto":
             if self._require_auth(mutate=False):
                 if auto_updater is None:

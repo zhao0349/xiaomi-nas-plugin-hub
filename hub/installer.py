@@ -1733,14 +1733,20 @@ class HubInstaller:
                            code="DEVELOPER_MODE_REQUIRED", status_code=403)
         return ("official" if fingerprint == self._publisher_fingerprint() else "thirdParty"), fingerprint
 
-    def _check_install_target_requirements(self, manifest: dict[str, Any]) -> None:
+    def _check_install_target_requirements(
+        self,
+        manifest: dict[str, Any],
+        *,
+        hub_version: str | None = None,
+    ) -> None:
         package_id = manifest["id"]
         if extension := manifest.get("extension"):
             if package_id in (*MANAGED_APP_PROJECTION_IDS, "pluginhub", "plugin-hub", "communitystore", "www") or (
                 manifest["pluginId"] in (11002, *MANAGED_APP_PROJECTION_IDS.values())
             ):
                 raise HubError("插件与内置入口的标识冲突。", code="PLUGIN_RESOURCE_CONFLICT", status_code=409)
-            if compare_semver(HUB_VERSION, extension["minHubVersion"]) < 0:
+            effective_hub_version = hub_version if hub_version is not None else HUB_VERSION
+            if compare_semver(effective_hub_version, extension["minHubVersion"]) < 0:
                 raise HubError(f"此插件需要 Hub {extension['minHubVersion']} 或更高版本。",
                                code="PLUGIN_INCOMPATIBLE", status_code=409)
             if self.execute_system and extension["architecture"] == "linux-arm64" and (
@@ -1809,10 +1815,11 @@ class HubInstaller:
         channel: str = "manual",
         source_id: str | None = None,
         clean_mode: str = "none",
+        hub_version: str | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
             raise HubError(f"Invalid cleanMode: {clean_mode!r}")
-        self._check_install_target_requirements(manifest)
+        self._check_install_target_requirements(manifest, hub_version=hub_version)
         package_id = manifest["id"]
         previous_state = self._load_installed_state_checked(manifest, fingerprint)
         previous_source = self.installed_source(previous_state) if previous_state else None
