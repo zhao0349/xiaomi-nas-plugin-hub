@@ -1565,13 +1565,153 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   );
   assert.equal(nvrTimelineCss.includes('.nvr-stage-play-icon polygon'), false);
   assert.equal(nvrTimelineCss.includes('.nvr-fs-center-btn.is-paused'), false);
+  const nvrBarShownRule =
+    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-shown\s*\{[^}]*\}/)?.[0] ?? '';
   const nvrBarHiddenRule =
     nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-hidden\s*\{[^}]*\}/)?.[0] ?? '';
+  const backdropRootPropPattern =
+    /\b(?:opacity|filter|clip-path|mask-image|-webkit-mask-image|isolation|mix-blend-mode)\b/i;
+  for (const [label, rule] of [
+    ['.nvr-player-bar.is-fullscreen', nvrFullscreenBarRule],
+    ['.nvr-player-bar.is-fullscreen.is-shown', nvrBarShownRule],
+    ['.nvr-player-bar.is-fullscreen.is-hidden', nvrBarHiddenRule],
+    ['.nvr-player-bar-backdrop', nvrBackdropRule],
+    ['.nvr-player-bar-blur-layers', nvrBlurLayersRule],
+  ] as const) {
+    assert.ok(rule.length > 0, `nvrTimeline.css missing rule ${label}`);
+    assert.equal(
+      backdropRootPropPattern.test(rule),
+      false,
+      `nvrTimeline.css ancestor rule ${label} must not set Backdrop Root properties: ${rule}`,
+    );
+  }
+  assert.match(nvrBarShownRule, /visibility:\s*visible;/);
+  assert.match(nvrBarShownRule, /pointer-events:\s*auto;/);
   assert.match(nvrBarHiddenRule, /pointer-events:\s*none;/);
   assert.match(nvrBarHiddenRule, /visibility:\s*hidden;/);
+  assert.equal(nvrTimelineCss.includes('@property'), false);
+
+  const parseCssRuleBlocks = (css: string): Array<{ selectors: string[]; body: string }> => {
+    const blocks: Array<{ selectors: string[]; body: string }> = [];
+    const rulePattern = /([^{};]+)\{([^{}]*)\}/g;
+    for (const match of css.matchAll(rulePattern)) {
+      const selectorText = (match[1] ?? '').trim();
+      if (!selectorText || selectorText.startsWith('@')) continue;
+      const selectors = selectorText
+        .split(',')
+        .map((part) => part.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      blocks.push({ selectors, body: match[2] ?? '' });
+    }
+    return blocks;
+  };
+  const allCssRules = parseCssRuleBlocks(nvrTimelineCss);
+  const shownOpacityLeaves = [
+    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
+    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
+    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
+  ];
+  const shownOpacityRule = allCssRules.find((rule) =>
+    shownOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
+  );
+  assert.ok(shownOpacityRule, 'nvrTimeline.css missing shown leaf opacity rule');
+  assert.match(shownOpacityRule.body, /\bopacity:\s*1;/);
+  assert.match(shownOpacityRule.body, /\btransition:\s*opacity\s+200ms\b/);
+  assert.equal(
+    shownOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
+    false,
+  );
+  const shownDisabledTrackRule = allCssRules.find((rule) =>
+    rule.selectors.includes(
+      '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track[aria-disabled="true"]',
+    ),
+  );
+  assert.ok(shownDisabledTrackRule, 'nvrTimeline.css missing shown disabled track rule');
+  assert.match(shownDisabledTrackRule.body, /\bopacity:\s*0\.45;/);
+  assert.equal(/\btransition\s*:/i.test(shownDisabledTrackRule.body), false);
+
+  const hiddenOpacityLeaves = [
+    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
+    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
+    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
+  ];
+  const hiddenOpacityRule = allCssRules.find((rule) =>
+    hiddenOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
+  );
+  assert.ok(hiddenOpacityRule, 'nvrTimeline.css missing hidden leaf opacity rule');
+  assert.match(hiddenOpacityRule.body, /\bopacity:\s*0;/);
+  assert.match(hiddenOpacityRule.body, /\btransition:\s*opacity\s+180ms\s+ease-out;/);
+  assert.equal(
+    hiddenOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
+    false,
+  );
+
+  const progressiveBlurSupportsMatch = nvrTimelineCss.match(
+    /@supports\s*\(\s*\(\(backdrop-filter:\s*blur\(8px\)\)/,
+  );
+  const progressiveBlurSupportsStart = progressiveBlurSupportsMatch?.index ?? -1;
+  assert.ok(progressiveBlurSupportsStart >= 0, 'missing progressive blur @supports block');
+  const extractBalancedBlock = (source: string, openBraceIndex: number): string => {
+    let depth = 0;
+    for (let idx = openBraceIndex; idx < source.length; idx += 1) {
+      if (source[idx] === '{') depth += 1;
+      else if (source[idx] === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(openBraceIndex + 1, idx);
+      }
+    }
+    return '';
+  };
+  const progressiveBlurSupportsBlock = extractBalancedBlock(
+    nvrTimelineCss,
+    nvrTimelineCss.indexOf('{', progressiveBlurSupportsStart),
+  );
+  assert.ok(progressiveBlurSupportsBlock.includes('.nvr-player-bar-blur-layer:nth-child(1)'));
+  const supportsRules = parseCssRuleBlocks(progressiveBlurSupportsBlock);
+  const shownBlurTransitionRule = supportsRules.find((rule) =>
+    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer'),
+  );
+  assert.ok(shownBlurTransitionRule, 'missing shown blur-layer backdrop-filter transition rule');
+  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+200ms\b/);
+  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+200ms\b/);
+  assert.equal(/\bopacity\b/i.test(shownBlurTransitionRule.body), false);
+  assert.equal(
+    /(?:^|[;\s{])(?:-webkit-)?backdrop-filter\s*:/i.test(shownBlurTransitionRule.body),
+    false,
+  );
+  const hiddenBlurTransitionRule = supportsRules.find((rule) =>
+    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer'),
+  );
+  assert.ok(hiddenBlurTransitionRule, 'missing hidden blur-layer backdrop-filter transition rule');
+  assert.match(hiddenBlurTransitionRule.body, /(?:^|[;\s{])backdrop-filter:\s*blur\(0px\);/);
+  assert.match(hiddenBlurTransitionRule.body, /-webkit-backdrop-filter:\s*blur\(0px\);/);
+  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+180ms\s+ease-out\b/);
+  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+180ms\s+ease-out\b/);
+  assert.equal(/\bopacity\b/i.test(hiddenBlurTransitionRule.body), false);
+
   const reducedMotionBlock =
     nvrTimelineCss.split('@media (prefers-reduced-motion: reduce)')[1] ?? '';
-  assert.match(reducedMotionBlock, /\.nvr-player-bar\.is-fullscreen[\s\S]*transition:\s*none;/);
+  const reducedMotionTransitionRule = reducedMotionBlock.slice(
+    0,
+    reducedMotionBlock.indexOf('}') + 1,
+  );
+  assert.match(reducedMotionTransitionRule, /transition:\s*none;/);
+  assert.match(reducedMotionTransitionRule, /\.nvr-player-bar\.is-fullscreen\b/);
+  for (const selector of [
+    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
+    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
+    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
+    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer',
+    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
+    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
+    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
+    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer',
+  ]) {
+    assert.ok(
+      reducedMotionTransitionRule.includes(selector),
+      `prefers-reduced-motion missing leaf selector ${selector}`,
+    );
+  }
 
   const nvrControlsSrc = fs.readFileSync(
     path.resolve(curDir, '../workbenches/nvr/NvrPlayerControls.tsx'),
