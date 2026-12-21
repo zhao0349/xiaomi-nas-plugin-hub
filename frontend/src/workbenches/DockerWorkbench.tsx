@@ -6,7 +6,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
-import { SegmentedControl } from '../components/SegmentedControl';
+import { SegmentedControl, type SegmentedOption } from '../components/SegmentedControl';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -128,6 +128,46 @@ function createClosedRevokeModalState(): HostPrivRevokeModalState {
     ...createClosedChallengeModalBase(),
     triggerElementId: undefined,
   };
+}
+
+export type DockerLogTailOption = '100' | '200' | '500';
+export const DEFAULT_DOCKER_LOG_TAIL: DockerLogTailOption = '200';
+export const DOCKER_LOG_TAIL_OPTIONS: ReadonlyArray<SegmentedOption> = [
+  { id: '100', label: '100 行', testId: 'docker-logs-tail-100' },
+  { id: '200', label: '200 行', testId: 'docker-logs-tail-200' },
+  { id: '500', label: '500 行', testId: 'docker-logs-tail-500' },
+];
+
+export type DockerTabRefreshScope = 'overview' | 'images' | 'topology';
+
+export function resolveDockerTabRefreshScope(
+  activeTab: 'containers' | 'images' | 'compose' | 'volumes',
+  liveSnapshotLoaded: boolean,
+): DockerTabRefreshScope {
+  if (!liveSnapshotLoaded) {
+    return 'overview';
+  }
+  if (activeTab === 'images') {
+    return 'images';
+  }
+  if (activeTab === 'volumes') {
+    return 'topology';
+  }
+  return 'overview';
+}
+
+export function normalizeDockerContainersList(raw: unknown): DockerContainerItem[] | null {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  return normalizeDockerOverviewPayload({ containers: raw })?.containers ?? null;
+}
+
+export function normalizeDockerImagesList(raw: unknown): DockerImageItem[] | null {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  return normalizeDockerOverviewPayload({ containers: [], images: raw })?.images ?? null;
 }
 
 export interface DockerLiveSnapshotSeed {
@@ -279,6 +319,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [composeStackName, setComposeStackName] = useState('');
   const [composeYaml, setComposeYaml] = useState('');
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
+  const [logTail, setLogTail] = useState<DockerLogTailOption>(DEFAULT_DOCKER_LOG_TAIL);
+  const [logRefreshNonce, setLogRefreshNonce] = useState<number>(0);
   const [liveLogsText, setLiveLogsText] = useState<string | null>(null);
   const [liveLogsLoading, setLiveLogsLoading] = useState<boolean>(false);
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
@@ -313,9 +355,39 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   );
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [refreshingOverview, setRefreshingOverview] = useState<boolean>(false);
+  const [refreshingComposeEngine, setRefreshingComposeEngine] = useState<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const overviewControllerRef = useRef<AbortController | null>(null);
+  const imagesControllerRef = useRef<AbortController | null>(null);
+  const topologyControllerRef = useRef<AbortController | null>(null);
+  const composeEngineControllerRef = useRef<AbortController | null>(null);
+  const toolbarRefreshSeqRef = useRef(0);
   const overviewSeqRef = useRef(0);
+  const imagesSeqRef = useRef(0);
+  const topologySeqRef = useRef(0);
+  const composeEngineSeqRef = useRef(0);
+  const containersRevisionRef = useRef(0);
+  const imagesRevisionRef = useRef(0);
   const topologyRevision = useRef(0);
+  const composeEngineRevisionRef = useRef(0);
   const hostPrivilegeRevisionRef = useRef(0);
+  const imageSortRef = useRef<DockerImageSortOrder>(imageSort);
+  imageSortRef.current = imageSort;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      overviewControllerRef.current?.abort();
+      overviewControllerRef.current = null;
+      imagesControllerRef.current?.abort();
+      imagesControllerRef.current = null;
+      topologyControllerRef.current?.abort();
+      topologyControllerRef.current = null;
+      composeEngineControllerRef.current?.abort();
+      composeEngineControllerRef.current = null;
+    };
+  }, []);
   const [operations, setOperations] = useState<OperationSnapshot[]>([]);
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
   const trackedOpIdsRef = useRef(new Set<string>());
@@ -395,14 +467,32 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setPullInput('');
     setComposeStackName('');
     setComposeYaml('');
+    overviewControllerRef.current?.abort();
+    overviewControllerRef.current = null;
+    imagesControllerRef.current?.abort();
+    imagesControllerRef.current = null;
+    topologyControllerRef.current?.abort();
+    topologyControllerRef.current = null;
+    composeEngineControllerRef.current?.abort();
+    composeEngineControllerRef.current = null;
     setLogContainer(null);
+    setLogTail(DEFAULT_DOCKER_LOG_TAIL);
+    setLogRefreshNonce(0);
     setLiveLogsText(null);
     setLiveLogsLoading(false);
     setStatusNotice(null);
     setMutationBusy(false);
     setRefreshingOverview(false);
+    setRefreshingComposeEngine(false);
+    toolbarRefreshSeqRef.current += 1;
     overviewSeqRef.current += 1;
+    imagesSeqRef.current += 1;
+    topologySeqRef.current += 1;
+    composeEngineSeqRef.current += 1;
+    containersRevisionRef.current += 1;
+    imagesRevisionRef.current += 1;
     topologyRevision.current += 1;
+    composeEngineRevisionRef.current += 1;
     hostPrivilegeRevisionRef.current += 1;
     setOperations([]);
     sessionOpIdsRef.current.clear();
@@ -419,6 +509,34 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   }, []);
 
+  const syncRemoveTopologyTarget = useCallback(
+    (
+      nextVolumes: DockerVolumeItem[] | null,
+      nextNetworks: DockerNetworkItem[] | null,
+    ) => {
+      setRemoveTopologyTarget((target) => {
+        if (!target) {
+          return null;
+        }
+        if (target.kind === 'volume') {
+          if (nextVolumes === null) {
+            return target;
+          }
+          const volume = nextVolumes.find((v) => v.name === target.volume.name);
+          return volume ? { kind: 'volume', volume } : null;
+        }
+        if (nextNetworks === null) {
+          return target;
+        }
+        const network = nextNetworks.find((n) =>
+          target.network.id ? n.id === target.network.id : n.name === target.network.name,
+        );
+        return network ? { kind: 'network', network } : null;
+      });
+    },
+    [],
+  );
+
   const fetchLiveOverview = useCallback(
     async (opts?: {
       signal?: AbortSignal;
@@ -431,22 +549,37 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (!ctx) {
         return false;
       }
+      overviewControllerRef.current?.abort();
+      const controller = new AbortController();
+      overviewControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
       const seq = ++overviewSeqRef.current;
+      const toolbarSeq = ++toolbarRefreshSeqRef.current;
+      const containersRev = containersRevisionRef.current;
+      const imagesRev = imagesRevisionRef.current;
       const topoRev = topologyRevision.current;
+      const composeEngineRev = composeEngineRevisionRef.current;
       const hpRev = hostPrivilegeRevisionRef.current;
       setRefreshingOverview(true);
       try {
         const res = await workbenchApiGet<Record<string, unknown>>(
           ctx,
           '/api/overview',
-          { timeoutMs: 8000, signal: opts?.signal },
+          { timeoutMs: 8000, signal: controller.signal },
         );
-        if (opts?.signal?.aborted || seq !== overviewSeqRef.current) {
+        if (controller.signal.aborted || seq !== overviewSeqRef.current || !mountedRef.current) {
           return false;
         }
-        const currentTopology = topoRev === topologyRevision.current;
-        const currentHostPrivilege = hpRev === hostPrivilegeRevisionRef.current;
-        if (!res.ok || !res.data) {
+        if (!res.ok || !res.data || res.data.ok !== true) {
           setStatusNotice(
             res.timedOut
               ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
@@ -460,29 +593,28 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           return false;
         }
         setLiveSnapshotLoaded(true);
-        setContainers(normalized.containers);
-        setImages(normalized.images);
-        if (currentTopology) {
+        if (containersRev === containersRevisionRef.current) {
+          containersRevisionRef.current += 1;
+          setContainers(normalized.containers);
+        }
+        if (imagesRev === imagesRevisionRef.current) {
+          imagesRevisionRef.current += 1;
+          setImages(normalized.images);
+        }
+        if (topoRev === topologyRevision.current) {
+          topologyRevision.current += 1;
           setVolumes(normalized.volumes);
           setNetworks(normalized.networks);
-          setRemoveTopologyTarget((target) => {
-            if (target?.kind === 'volume') {
-              const volume = normalized.volumes.find((v) => v.name === target.volume.name);
-              return volume ? { kind: 'volume', volume } : null;
-            }
-            if (target?.kind === 'network') {
-              const network = normalized.networks.find((n) => target.network.id
-                ? n.id === target.network.id : n.name === target.network.name);
-              return network ? { kind: 'network', network } : null;
-            }
-            return null;
-          });
+          syncRemoveTopologyTarget(normalized.volumes, normalized.networks);
         }
         setComposeStacks(normalized.composeStacks);
         setUnconfirmedComposeDeployments(normalized.unconfirmedComposeDeployments);
         setPendingContainerUpgrades(normalized.pendingContainerUpgrades);
-        setComposeEngine(normalized.composeEngine);
-        if (currentHostPrivilege) {
+        if (composeEngineRev === composeEngineRevisionRef.current) {
+          composeEngineRevisionRef.current += 1;
+          setComposeEngine(normalized.composeEngine);
+        }
+        if (hpRev === hostPrivilegeRevisionRef.current) {
           hostPrivilegeRevisionRef.current += 1;
           applyHostPrivilegeSnapshot(normalized.hostPrivilege);
         }
@@ -498,12 +630,286 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         return true;
       } finally {
-        if (seq === overviewSeqRef.current) {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (overviewControllerRef.current === controller) {
+          overviewControllerRef.current = null;
+        }
+        if (toolbarSeq === toolbarRefreshSeqRef.current && mountedRef.current) {
           setRefreshingOverview(false);
         }
       }
     },
-    [applyHostPrivilegeSnapshot, setStatusNotice, trackActiveOperation],
+    [applyHostPrivilegeSnapshot, setStatusNotice, syncRemoveTopologyTarget, trackActiveOperation],
+  );
+
+  const fetchLiveImages = useCallback(
+    async (opts?: {
+      signal?: AbortSignal;
+      clearNoticeOnSuccess?: boolean;
+      showRefreshSpinner?: boolean;
+      sortOrder?: DockerImageSortOrder;
+    }) => {
+      if (typeof window === 'undefined') {
+        return false;
+      }
+      const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+      if (!ctx) {
+        return false;
+      }
+      imagesControllerRef.current?.abort();
+      const controller = new AbortController();
+      imagesControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const seq = ++imagesSeqRef.current;
+      const imagesRev = imagesRevisionRef.current;
+      const toolbarSeq = opts?.showRefreshSpinner ? ++toolbarRefreshSeqRef.current : null;
+      if (toolbarSeq !== null) {
+        setRefreshingOverview(true);
+      }
+      const sortOrder = opts?.sortOrder ?? imageSortRef.current;
+      try {
+        const res = await workbenchApiGet<{ ok?: boolean; images?: unknown[]; error?: string }>(
+          ctx,
+          `/api/images?sort=${encodeURIComponent(sortOrder)}`,
+          { timeoutMs: 8000, signal: controller.signal },
+        );
+        if (controller.signal.aborted || seq !== imagesSeqRef.current || !mountedRef.current) {
+          return false;
+        }
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          setStatusNotice(
+            res.timedOut
+              ? '读取 Docker 镜像列表超时，请稍后重试'
+              : res.error || `读取 Docker 镜像列表失败 (${res.status || '异常'})`,
+          );
+          return false;
+        }
+        const nextImages = normalizeDockerImagesList(res.data.images);
+        if (!nextImages) {
+          setStatusNotice('读取 Docker 镜像列表返回格式异常');
+          return false;
+        }
+        if (imagesRev === imagesRevisionRef.current) {
+          imagesRevisionRef.current += 1;
+          setImages(nextImages);
+        }
+        if (opts?.clearNoticeOnSuccess !== false) {
+          setStatusNotice(null);
+        }
+        return true;
+      } finally {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (imagesControllerRef.current === controller) {
+          imagesControllerRef.current = null;
+        }
+        if (toolbarSeq !== null && toolbarSeq === toolbarRefreshSeqRef.current && mountedRef.current) {
+          setRefreshingOverview(false);
+        }
+      }
+    },
+    [setStatusNotice],
+  );
+
+  const fetchLiveTopology = useCallback(
+    async (opts?: {
+      signal?: AbortSignal;
+      clearNoticeOnSuccess?: boolean;
+      showRefreshSpinner?: boolean;
+      targets?: 'both' | 'volumes' | 'networks';
+    }) => {
+      if (typeof window === 'undefined') {
+        return false;
+      }
+      const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+      if (!ctx) {
+        return false;
+      }
+      const targets = opts?.targets ?? 'both';
+      const wantVolumes = targets === 'both' || targets === 'volumes';
+      const wantNetworks = targets === 'both' || targets === 'networks';
+      topologyControllerRef.current?.abort();
+      const controller = new AbortController();
+      topologyControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const seq = ++topologySeqRef.current;
+      const topoRev = topologyRevision.current;
+      const toolbarSeq = opts?.showRefreshSpinner ? ++toolbarRefreshSeqRef.current : null;
+      if (toolbarSeq !== null) {
+        setRefreshingOverview(true);
+      }
+      try {
+        const volumesPromise = wantVolumes
+          ? workbenchApiGet<{ ok?: boolean; volumes?: unknown[]; error?: string }>(
+              ctx,
+              '/api/volumes',
+              { timeoutMs: 8000, signal: controller.signal },
+            )
+          : null;
+        const networksPromise = wantNetworks
+          ? workbenchApiGet<{ ok?: boolean; networks?: unknown[]; error?: string }>(
+              ctx,
+              '/api/networks',
+              { timeoutMs: 8000, signal: controller.signal },
+            )
+          : null;
+        const [volRes, netRes] = await Promise.all([volumesPromise, networksPromise]);
+        if (controller.signal.aborted || seq !== topologySeqRef.current || !mountedRef.current) {
+          return false;
+        }
+        const errors: string[] = [];
+        let nextVolumes: DockerVolumeItem[] | null = null;
+        let nextNetworks: DockerNetworkItem[] | null = null;
+        if (wantVolumes) {
+          if (
+            !volRes ||
+            !volRes.ok ||
+            !volRes.data ||
+            volRes.data.ok !== true ||
+            !Array.isArray(volRes.data.volumes)
+          ) {
+            errors.push(
+              volRes?.timedOut ? '读取存储卷列表超时' : volRes?.error || '读取存储卷列表失败',
+            );
+          } else {
+            nextVolumes = normalizeDockerVolumesPayload(volRes.data.volumes);
+          }
+        }
+        if (wantNetworks) {
+          if (
+            !netRes ||
+            !netRes.ok ||
+            !netRes.data ||
+            netRes.data.ok !== true ||
+            !Array.isArray(netRes.data.networks)
+          ) {
+            errors.push(
+              netRes?.timedOut ? '读取网络列表超时' : netRes?.error || '读取网络列表失败',
+            );
+          } else {
+            nextNetworks = normalizeDockerNetworksPayload(netRes.data.networks);
+          }
+        }
+        if (topoRev === topologyRevision.current && (nextVolumes !== null || nextNetworks !== null)) {
+          topologyRevision.current += 1;
+          if (nextVolumes !== null) {
+            setVolumes(nextVolumes);
+          }
+          if (nextNetworks !== null) {
+            setNetworks(nextNetworks);
+          }
+          syncRemoveTopologyTarget(nextVolumes, nextNetworks);
+        }
+        if (errors.length > 0) {
+          setStatusNotice(`${errors.join('；')}，请稍后重试`);
+          return false;
+        }
+        if (opts?.clearNoticeOnSuccess !== false) {
+          setStatusNotice(null);
+        }
+        return true;
+      } finally {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (topologyControllerRef.current === controller) {
+          topologyControllerRef.current = null;
+        }
+        if (toolbarSeq !== null && toolbarSeq === toolbarRefreshSeqRef.current && mountedRef.current) {
+          setRefreshingOverview(false);
+        }
+      }
+    },
+    [setStatusNotice, syncRemoveTopologyTarget],
+  );
+
+  const fetchLiveComposeEngine = useCallback(
+    async (opts?: {
+      signal?: AbortSignal;
+      clearNoticeOnSuccess?: boolean;
+      showSpinner?: boolean;
+    }) => {
+      if (typeof window === 'undefined') {
+        return false;
+      }
+      const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+      if (!ctx) {
+        return false;
+      }
+      composeEngineControllerRef.current?.abort();
+      const controller = new AbortController();
+      composeEngineControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const seq = ++composeEngineSeqRef.current;
+      const engRev = composeEngineRevisionRef.current;
+      if (opts?.showSpinner) {
+        setRefreshingComposeEngine(true);
+      }
+      try {
+        const res = await workbenchApiGet<{ ok?: boolean; composeEngine?: unknown; error?: string }>(
+          ctx,
+          '/api/compose/engine',
+          { timeoutMs: 8000, signal: controller.signal },
+        );
+        if (controller.signal.aborted || seq !== composeEngineSeqRef.current || !mountedRef.current) {
+          return false;
+        }
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          setStatusNotice(
+            res.timedOut
+              ? '探测 Compose 引擎状态超时，请稍后重试'
+              : res.error || `探测 Compose 引擎状态失败 (${res.status || '异常'})`,
+          );
+          return false;
+        }
+        const nextEng = normalizeDockerComposeEnginePayload(res.data.composeEngine);
+        if (!nextEng) {
+          setStatusNotice('探测 Compose 引擎状态返回格式异常');
+          return false;
+        }
+        if (engRev === composeEngineRevisionRef.current) {
+          composeEngineRevisionRef.current += 1;
+          setComposeEngine(nextEng);
+        }
+        if (opts?.clearNoticeOnSuccess !== false) {
+          setStatusNotice(null);
+        }
+        return true;
+      } finally {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (composeEngineControllerRef.current === controller) {
+          composeEngineControllerRef.current = null;
+        }
+        if (seq === composeEngineSeqRef.current && mountedRef.current) {
+          setRefreshingComposeEngine(false);
+        }
+      }
+    },
+    [setStatusNotice],
   );
 
   const fetchHostPrivilegeStatus = useCallback(
@@ -620,7 +1026,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     const controller = new AbortController();
     setLiveLogsLoading(true);
     setLiveLogsText(null);
-    const logsPath = `/api/containers/logs?id=${encodeURIComponent(logContainer.id)}&tail=200`;
+    const logsPath = `/api/containers/logs?id=${encodeURIComponent(logContainer.id)}&tail=${logTail}`;
     void workbenchApiGet<{ ok?: boolean; logs?: string; error?: string }>(ctx, logsPath, {
       timeoutMs: 6000,
       signal: controller.signal,
@@ -629,7 +1035,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         return;
       }
       setLiveLogsLoading(false);
-      if (!res.ok || !res.data) {
+      if (!res.ok || !res.data || res.data.ok !== true) {
         setLiveLogsText(
           res.timedOut
             ? '读取容器实时日志超时，请稍后重试。'
@@ -646,7 +1052,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     return () => {
       controller.abort();
     };
-  }, [logContainer]);
+  }, [logContainer, logTail, logRefreshNonce]);
 
   // Probe live backend /api/overview when mounted under valid standalone/gateway route
   useEffect(() => {
@@ -720,7 +1126,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         return;
       }
       const updates = new Map<string, OperationSnapshot | null>();
-      let refreshNeeded = false;
+      let refreshScope: 'none' | 'images' | 'compose_engine' | 'overview' = 'none';
+      const mergeRefreshScope = (
+        current: 'none' | 'images' | 'compose_engine' | 'overview',
+        next: 'images' | 'compose_engine' | 'overview',
+      ): 'images' | 'compose_engine' | 'overview' => (current === 'none' || current === next ? next : 'overview');
       let notifRefreshNeeded = false;
       let terminalNotifRefreshNeeded = false;
       for (const { id, res } of details) {
@@ -729,7 +1139,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           pendingOpContextRef.current.delete(id);
           updates.set(id, null);
           setStatusNotice('后台任务记录已过期，无法取得最终状态');
-          refreshNeeded = true;
+          refreshScope = mergeRefreshScope(refreshScope, 'overview');
           terminalNotifRefreshNeeded = true;
           continue;
         }
@@ -749,10 +1159,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         const pendingCtx = pendingOpContextRef.current.get(operation.operationId);
         pendingOpContextRef.current.delete(operation.operationId);
         if (operation.operationStatus === 'succeeded') {
-          refreshNeeded = true;
           if (operation.kind === 'pull_image') {
+            refreshScope = mergeRefreshScope(refreshScope, 'images');
             setStatusNotice(`已完成镜像拉取：${operation.target}`);
           } else if (operation.kind === 'container_upgrade') {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
             const rawRes =
               res.data && typeof res.data.result === 'object' && res.data.result !== null
                 ? (res.data.result as Record<string, unknown>)
@@ -763,10 +1174,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 : operation.detail || `容器 ${operation.target} 升级完成`;
             setStatusNotice(summary);
           } else if (operation.kind === 'compose_up') {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
             setStatusNotice(`已验证并部署 Compose 编排栈：${operation.target}`);
           } else if (operation.kind === 'compose_engine_install') {
+            refreshScope = mergeRefreshScope(refreshScope, 'compose_engine');
             setComposeCustomOpen(false);
             setStatusNotice('已完成受管 Compose 引擎在线安装与校验');
+          } else {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
           }
         } else if (
           operation.errorCode === 'HOST_PRIVILEGE_CONFIRM_REQUIRED' &&
@@ -795,7 +1210,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             setStatusNotice(operation.error || '后台操作需要宿主级权限二次确认');
           }
         } else {
-          refreshNeeded = true;
+          if (operation.kind === 'pull_image') {
+            refreshScope = mergeRefreshScope(refreshScope, 'images');
+          } else if (operation.kind === 'compose_engine_install') {
+            refreshScope = mergeRefreshScope(refreshScope, 'compose_engine');
+          } else {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
+          }
           setStatusNotice(operation.error || '后台任务未完成');
         }
       }
@@ -807,7 +1228,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       } else if (notifRefreshNeeded) {
         void refreshNotifications();
       }
-      if (refreshNeeded) {
+      if (refreshScope === 'images') {
+        await fetchLiveImages({ clearNoticeOnSuccess: false, signal: controller.signal });
+      } else if (refreshScope === 'compose_engine') {
+        await fetchLiveComposeEngine({ clearNoticeOnSuccess: false, signal: controller.signal });
+      } else if (refreshScope === 'overview') {
         await fetchLiveOverview({ clearNoticeOnSuccess: false, signal: controller.signal });
       }
       if (cancelled) {
@@ -833,7 +1258,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh]);
+  }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh]);
 
   const activePullOrComposeOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['pull_image', 'compose_up', 'container_upgrade'] }),
@@ -1612,7 +2037,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setStatusNotice(res.error || '更新容器重启策略失败');
         return;
       }
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      const updatedId = target?.id ?? id;
+      containersRevisionRef.current += 1;
+      setContainers((prev) =>
+        prev.map((item) => (item.id === updatedId ? { ...item, restartPolicy: nextPolicy } : item)),
+      );
       setStatusNotice(`已更新容器「${target?.name ?? id}」重启策略为 ${nextPolicy}`);
     } finally {
       setMutationBusy(false);
@@ -1642,7 +2071,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setStatusNotice(res.error || `${actionVerb}容器失败`);
         return;
       }
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      const nextContainers = normalizeDockerContainersList(res.data?.containers);
+      if (nextContainers) {
+        containersRevisionRef.current += 1;
+        setContainers(nextContainers);
+        const validIds = new Set(nextContainers.map((c) => c.id));
+        setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+      } else {
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      }
       setStatusNotice(`已${actionVerb}容器「${container.name}」`);
     } finally {
       setMutationBusy(false);
@@ -1795,16 +2232,26 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     setMutationBusy(true);
     try {
-      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/containers/action', {
-        ids: selectedIds,
-        action,
-      });
+      const res = await workbenchApiPost<{ ok?: boolean; containers?: unknown[] }>(
+        ctx,
+        '/api/containers/action',
+        {
+          ids: selectedIds,
+          action,
+        },
+      );
       if (!res.ok) {
         setStatusNotice(res.error || `${label}失败`);
         return;
       }
       setSelectedIds([]);
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      const nextContainers = normalizeDockerContainersList(res.data?.containers);
+      if (nextContainers) {
+        containersRevisionRef.current += 1;
+        setContainers(nextContainers);
+      } else {
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      }
       setStatusNotice(`已完成${label}`);
     } finally {
       setMutationBusy(false);
@@ -1854,7 +2301,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }
       setPullInput('');
       scheduleNotificationRefresh();
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      await fetchLiveImages({ clearNoticeOnSuccess: false });
       setStatusNotice(`已完成镜像拉取：${res.data.pulledImage || trimmed}`);
     } finally {
       setMutationBusy(false);
@@ -1870,14 +2317,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     setMutationBusy(true);
     try {
-      const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/images/remove', {
+      const res = await workbenchApiPost<{
+        ok?: boolean;
+        removedImage?: string;
+        images?: unknown[];
+      }>(ctx, '/api/images/remove', {
         image: ref,
       });
       if (!res.ok) {
         setStatusNotice(res.error || '删除镜像失败');
         return;
       }
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      const nextImages = normalizeDockerImagesList(res.data?.images);
+      if (nextImages) {
+        imagesRevisionRef.current += 1;
+        setImages(nextImages);
+      } else {
+        await fetchLiveImages({ clearNoticeOnSuccess: false });
+      }
       setStatusNotice(`已删除镜像：${ref}`);
     } finally {
       setMutationBusy(false);
@@ -2082,14 +2539,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             : '自定义 Compose 引擎安装已转入后台执行，可随时查看进度',
         );
         return;
-      } else if (res.data.composeEngine) {
-        const nextEng = normalizeDockerComposeEnginePayload(res.data.composeEngine);
+      } else {
+        const nextEng = res.data.composeEngine
+          ? normalizeDockerComposeEnginePayload(res.data.composeEngine)
+          : null;
         if (nextEng) {
+          composeEngineRevisionRef.current += 1;
           setComposeEngine(nextEng);
+        } else {
+          await fetchLiveComposeEngine({ clearNoticeOnSuccess: false });
         }
       }
       scheduleNotificationRefresh();
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setComposeCustomOpen(false);
       setStatusNotice(
         sourceMode === 'official'
@@ -2143,10 +2604,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setStatusNotice(res.error || '卸载受管 Compose 引擎失败');
         return;
       }
-      if (res.data.composeEngine) {
-        setComposeEngine(normalizeDockerComposeEnginePayload(res.data.composeEngine));
+      const nextEng = res.data.composeEngine
+        ? normalizeDockerComposeEnginePayload(res.data.composeEngine)
+        : null;
+      if (nextEng) {
+        composeEngineRevisionRef.current += 1;
+        setComposeEngine(nextEng);
+      } else {
+        await fetchLiveComposeEngine({ clearNoticeOnSuccess: false });
       }
-      await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(`已卸载受管 Compose 引擎（所有 Compose 编排栈与 YAML 定义均已保留）`);
     } finally {
       setMutationBusy(false);
@@ -2190,7 +2656,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (!res.ok || !res.data) {
         setVolumeModalError(res.error || '新建存储卷失败');
         if (res.errorCode === 'VOLUME_ALREADY_EXISTS') {
-          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+          await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'volumes' });
         }
         return;
       }
@@ -2198,7 +2664,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         topologyRevision.current++;
         setVolumes(normalizeDockerVolumesPayload(res.data.volumes));
       } else {
-        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'volumes' });
       }
       setCreateVolumeModalOpen(false);
       setNewVolumeName('');
@@ -2261,7 +2727,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (!res.ok || !res.data) {
         setNetworkModalError(res.error || '新建网络失败');
         if (res.errorCode === 'NETWORK_ALREADY_EXISTS') {
-          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+          await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'networks' });
         }
         return;
       }
@@ -2269,7 +2735,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         topologyRevision.current++;
         setNetworks(normalizeDockerNetworksPayload(res.data.networks));
       } else {
-        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'networks' });
       }
       setCreateNetworkModalOpen(false);
       setNewNetworkName('');
@@ -2342,7 +2808,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }>(ctx, endpoint, payload);
       if (!res.ok || !res.data) {
         if (res.status === 403 || res.status === 404 || res.status === 409) {
-          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+          await fetchLiveTopology({
+            clearNoticeOnSuccess: false,
+            targets: isVolume ? 'volumes' : 'networks',
+          });
         }
         if (res.status === 404) {
           setRemoveTopologyTarget(null);
@@ -2358,12 +2827,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         if (Array.isArray(res.data.volumes)) {
           setVolumes(normalizeDockerVolumesPayload(res.data.volumes));
         } else {
-          await fetchLiveOverview({ clearNoticeOnSuccess: false });
+          await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'volumes' });
         }
       } else if (Array.isArray(res.data.networks)) {
         setNetworks(normalizeDockerNetworksPayload(res.data.networks));
       } else {
-        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'networks' });
       }
       setRemoveTopologyTarget(null);
       setRemoveTopologyError(null);
@@ -2655,7 +3124,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               type="button"
               className="hg-btn"
               disabled={refreshingOverview || mutationBusy}
-              onClick={() => void fetchLiveOverview()}
+              onClick={() => {
+                const scope = resolveDockerTabRefreshScope(activeTab, liveSnapshotLoaded);
+                if (scope === 'images') {
+                  void fetchLiveImages({ showRefreshSpinner: true });
+                } else if (scope === 'topology') {
+                  void fetchLiveTopology({ showRefreshSpinner: true, targets: 'both' });
+                } else {
+                  void fetchLiveOverview();
+                }
+              }}
               data-testid="docker-refresh-btn"
             >
               <HyperGlassIcon name="refresh" size={14} className={refreshingOverview ? 'hg-spin' : ''} />
@@ -3104,6 +3582,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   ) : null}
                 </div>
                 <div className="hg-wb-actions">
+                  <button
+                    type="button"
+                    className="hg-btn"
+                    disabled={refreshingComposeEngine || Boolean(activeComposeEngineOp) || mutationBusy}
+                    onClick={() => void fetchLiveComposeEngine({ showSpinner: true })}
+                    data-testid="docker-compose-engine-refresh-btn"
+                  >
+                    <HyperGlassIcon
+                      name="refresh"
+                      size={14}
+                      className={refreshingComposeEngine ? 'hg-spin' : ''}
+                    />
+                    <span>{refreshingComposeEngine ? '探测中…' : '重新探测'}</span>
+                  </button>
                   {!composeCustomOpen && (
                     <button
                       type="button"
@@ -3521,11 +4013,37 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         )}
       >
         {logContainer ? (
-          <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
-            {liveLogsLoading
-              ? '正在读取容器实时日志…'
-              : (liveLogsText ?? '尚未连接到容器实时日志接口，暂无法读取容器日志。')}
-          </pre>
+          <div className="hg-workbench-stack" style={{ gap: 10 }}>
+            <div className="hg-wb-toolbar" data-testid="docker-logs-toolbar">
+              <SegmentedControl
+                role="radiogroup"
+                ariaLabel="容器日志显示行数"
+                dataTestId="docker-logs-tail-segmented"
+                value={logTail}
+                onChange={(nextId) => {
+                  if (nextId === '100' || nextId === '200' || nextId === '500') {
+                    setLogTail(nextId);
+                  }
+                }}
+                options={DOCKER_LOG_TAIL_OPTIONS}
+              />
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={liveLogsLoading}
+                onClick={() => setLogRefreshNonce((prev) => prev + 1)}
+                data-testid="docker-logs-refresh-btn"
+              >
+                <HyperGlassIcon name="refresh" size={14} className={liveLogsLoading ? 'hg-spin' : ''} />
+                <span>{liveLogsLoading ? '读取中…' : '刷新日志'}</span>
+              </button>
+            </div>
+            <pre className="hg-recessed-code hg-tabular-nums" data-testid="docker-logs-output">
+              {liveLogsLoading
+                ? '正在读取容器实时日志…'
+                : (liveLogsText ?? '尚未连接到容器实时日志接口，暂无法读取容器日志。')}
+            </pre>
+          </div>
         ) : null}
       </HyperGlassModal>
 
