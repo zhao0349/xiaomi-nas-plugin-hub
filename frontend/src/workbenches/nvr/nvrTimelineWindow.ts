@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { formatClockTime } from '../../lib/nvrState';
 
 export type CoverageLoader = (
   fromMs: number, toMs: number, signal: AbortSignal,
@@ -27,6 +28,25 @@ export function deviceDate(ms: number, zone: string | null | undefined, offset: 
     catch { /* The firmware may expose a fixed offset without an IANA name. */ }
   }
   return new Date(ms + offset * 60_000).toISOString().slice(0, 10);
+}
+
+export function formatDeviceClockTime(
+  ms: number,
+  deviceTimeZone?: string | null,
+  deviceUtcOffsetMinutes?: number | null,
+): string {
+  if (!Number.isFinite(ms)) return '--:--:--';
+  const iso = new Date(ms).toISOString();
+  const offset = deviceUtcOffsetMinutes ?? 0;
+  // Preserve the device offset fallback for firmware timezone labels unknown to Intl.
+  const wall = offset
+    ? new Date(ms + offset * 60_000).toISOString().slice(0, -1)
+      + (offset < 0 ? '-' : '+')
+      + String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0')
+      + ':'
+      + String(Math.abs(offset) % 60).padStart(2, '0')
+    : iso;
+  return formatClockTime(wall, deviceTimeZone);
 }
 // Calendar arithmetic here uses a date-only UTC surrogate, independent of the viewing device's zone.
 export function recentDates(today: string) {

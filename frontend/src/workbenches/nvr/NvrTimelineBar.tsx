@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { formatClockTime } from '../../lib/nvrState';
-import { axisScale, clamp, deviceDate, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
+import { axisScale, clamp, deviceDate, formatDeviceClockTime, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
 
 export interface NvrTimelineBarProps {
   timeMs: number;
@@ -134,16 +133,10 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
   }, []);
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
-  const clock = useCallback((ms: number) => {
-    if (!Number.isFinite(ms)) return '--:--:--';
-    const iso = new Date(ms).toISOString();
-    const offset = deviceUtcOffsetMinutes ?? 0;
-    // Preserve the device offset fallback for firmware timezone labels unknown to Intl.
-    const wall = offset ? new Date(ms + offset * 60_000).toISOString().slice(0, -1)
-      + (offset < 0 ? '-' : '+') + String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0')
-      + ':' + String(Math.abs(offset) % 60).padStart(2, '0') : iso;
-    return formatClockTime(wall, deviceTimeZone);
-  }, [deviceTimeZone, deviceUtcOffsetMinutes]);
+  const clock = useCallback(
+    (ms: number) => formatDeviceClockTime(ms, deviceTimeZone, deviceUtcOffsetMinutes),
+    [deviceTimeZone, deviceUtcOffsetMinutes],
+  );
   const ticks = useMemo(() => {
     if (!Number.isFinite(center)) return [];
     const [hh, mm, ss] = clock(center).split(':').map(Number);

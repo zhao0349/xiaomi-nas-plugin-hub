@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  NVR_LIVE_QUALITY_STORAGE_KEY,
   applyLiveAudioModeSelection,
   applyLiveTransportModeSelection,
   buildNvrPageNumbers,
@@ -9,16 +10,19 @@ import {
   buildSaveCameraRequestBody,
   findNextSegmentAfter,
   formatClockTime,
+  isNvrQualityMode,
   recordingLocalTimeToIso,
   playbackSecondsToWallTime,
   wallTimeToPlaybackSeconds,
   findSegmentAtDaySeconds,
+  readStoredNvrLiveQuality,
   resolveLiveSettingsHints,
   resolveLiveStreamPlan,
   resolveNvrMediaUrl,
   resolvePlaybackSegmentSource,
   resolveRtspEditPasswordPolicy,
   selectVisibleNvrPageItems,
+  writeStoredNvrLiveQuality,
   type NvrCameraDraft,
   type NvrCameraItem,
   type NvrTimelinePayload,
@@ -1584,4 +1588,120 @@ test('nvrFullscreenOrientation detects mobile touch, gravity landscape direction
     computeRotatedTrackFraction({ clientX: 10, clientY: 10, rect: { left: 0, top: 0, width: 0, height: 0 }, rotation: 'cw' }),
     0,
   );
+});
+
+test('NVR live quality persistence and hints handle auto/main/sub, missing sub-stream, and storage errors', () => {
+  assert.equal(isNvrQualityMode('auto'), true);
+  assert.equal(isNvrQualityMode('main'), true);
+  assert.equal(isNvrQualityMode('sub'), true);
+  assert.equal(isNvrQualityMode('uhd'), false);
+  assert.equal(isNvrQualityMode(null), false);
+
+  const mem = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => mem.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      mem.set(key, value);
+    },
+    removeItem: (key: string) => {
+      mem.delete(key);
+    },
+  };
+
+  assert.equal(readStoredNvrLiveQuality(storage), 'auto');
+  writeStoredNvrLiveQuality('main', storage);
+  assert.equal(mem.get(NVR_LIVE_QUALITY_STORAGE_KEY), 'main');
+  assert.equal(readStoredNvrLiveQuality(storage), 'main');
+  writeStoredNvrLiveQuality('sub', storage);
+  assert.equal(mem.get(NVR_LIVE_QUALITY_STORAGE_KEY), 'sub');
+  assert.equal(readStoredNvrLiveQuality(storage), 'sub');
+  writeStoredNvrLiveQuality('auto', storage);
+  assert.equal(mem.has(NVR_LIVE_QUALITY_STORAGE_KEY), false);
+  assert.equal(readStoredNvrLiveQuality(storage), 'auto');
+
+  mem.set(NVR_LIVE_QUALITY_STORAGE_KEY, 'corrupt-value');
+  assert.equal(readStoredNvrLiveQuality(storage), 'auto');
+
+  const throwingStorage = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('quota');
+    },
+    removeItem: () => {
+      throw new Error('blocked');
+    },
+  };
+  assert.equal(readStoredNvrLiveQuality(throwingStorage), 'auto');
+  assert.doesNotThrow(() => writeStoredNvrLiveQuality('sub', throwingStorage));
+  assert.doesNotThrow(() => writeStoredNvrLiveQuality('auto', throwingStorage));
+
+  const dualCam = makeCamera();
+  const basePlanOpts = {
+    camera: dualCam,
+    hostChannel: 'lan_browser' as const,
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: false,
+    preferredAudioMode: 'hls_aac' as const,
+    preferredTransport: 'hls' as const,
+    hasFfmpeg: true,
+  };
+  const autoHints = resolveLiveSettingsHints({
+    camera: dualCam,
+    plan: resolveLiveStreamPlan({ ...basePlanOpts, qualityPref: 'auto' }),
+    hasFfmpeg: true,
+    qualityPref: 'auto',
+  });
+  assert.match(autoHints.qualityHint || '', /智能|移动端流畅开播/);
+
+  const mainHints = resolveLiveSettingsHints({
+    camera: dualCam,
+    plan: resolveLiveStreamPlan({ ...basePlanOpts, qualityPref: 'main' }),
+    hasFfmpeg: true,
+    qualityPref: 'main',
+  });
+  assert.match(mainHints.qualityHint || '', /记住主码流/);
+
+  const subHints = resolveLiveSettingsHints({
+    camera: dualCam,
+    plan: resolveLiveStreamPlan({ ...basePlanOpts, qualityPref: 'sub' }),
+    hasFfmpeg: true,
+    qualityPref: 'sub',
+  });
+  assert.match(subHints.qualityHint || '', /记住子码流/);
+
+  const hevcFallbackPlan = resolveLiveStreamPlan({
+    ...basePlanOpts,
+    canPlayHevc: false,
+    qualityPref: 'main',
+  });
+  assert.equal(hevcFallbackPlan.hevcFallbackToSub, true);
+  assert.match(
+    resolveLiveSettingsHints({
+      camera: dualCam,
+      plan: hevcFallbackPlan,
+      hasFfmpeg: true,
+      qualityPref: 'main',
+    }).qualityHint || '',
+    /HEVC/,
+  );
+
+  const mainOnlyCam = makeCamera({ subUrlMasked: '', hasSubCredentials: false });
+  const mainOnlySubPrefHints = resolveLiveSettingsHints({
+    camera: mainOnlyCam,
+    plan: resolveLiveStreamPlan({ ...basePlanOpts, camera: mainOnlyCam, qualityPref: 'sub' }),
+    hasFfmpeg: true,
+    qualityPref: 'sub',
+  });
+  assert.match(mainOnlySubPrefHints.qualityHint || '', /未配置子码流.*不影响其他摄像机/);
+
+  const mainOnlyAutoHints = resolveLiveSettingsHints({
+    camera: mainOnlyCam,
+    plan: resolveLiveStreamPlan({ ...basePlanOpts, camera: mainOnlyCam, qualityPref: 'auto' }),
+    hasFfmpeg: true,
+    qualityPref: 'auto',
+  });
+  assert.match(mainOnlyAutoHints.qualityHint || '', /未配置子码流.*高清主码流/);
 });
