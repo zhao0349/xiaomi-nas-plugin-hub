@@ -1,6 +1,42 @@
 import React, { useEffect, useRef } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { cycleFocusIndex, type ModalStackEntry } from '../lib/modalStack';
+
+/**
+ * Resolves the element ID to restore focus to when a modal layer is popped.
+ * Prefers an explicit override, falling back to the popped top entry's `triggerElementId`.
+ */
+export function resolvePoppedTriggerId<TPayload = unknown>(
+  prevStack: ReadonlyArray<ModalStackEntry<TPayload>>,
+  nextStack: ReadonlyArray<ModalStackEntry<TPayload>>,
+  explicitTriggerId: string | null | undefined,
+): string | null {
+  if (nextStack.length >= prevStack.length) {
+    return null;
+  }
+  if (typeof explicitTriggerId === 'string' && explicitTriggerId.trim()) {
+    return explicitTriggerId;
+  }
+  return prevStack[prevStack.length - 1]?.triggerElementId ?? null;
+}
+
+/**
+ * Focuses an element with `{ preventScroll: true }` and never falls back to parameterless `focus()`,
+ * avoiding abrupt jump scrolls that override smooth scroll positioning.
+ */
+export function focusElementWithoutScroll(
+  el: { focus?: (options?: FocusOptions) => void } | null | undefined,
+): boolean {
+  if (!el || typeof el.focus !== 'function') {
+    return false;
+  }
+  try {
+    el.focus({ preventScroll: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
@@ -37,7 +73,7 @@ export function ModalStackHost<TPayload = unknown>({
     | null
   >(null);
   const topDialogRef = useRef<HTMLDivElement | null>(null);
-  const prevStackLengthRef = useRef<number>(stack.length);
+  const prevStackRef = useRef<ReadonlyArray<ModalStackEntry<TPayload>>>(stack);
   const busyRef = useRef<boolean>(busy);
   busyRef.current = busy;
   const onPopTopRef = useRef(onPopTop);
@@ -68,19 +104,22 @@ export function ModalStackHost<TPayload = unknown>({
     }
   }, [stack.length]);
 
-  // Restore focus to the trigger control when a modal layer is popped
+  // Restore focus to the trigger control when a modal layer is popped without triggering jump scrolling
   useEffect(() => {
-    if (stack.length < prevStackLengthRef.current && lastRestoredTriggerId) {
+    const targetTriggerId = resolvePoppedTriggerId(
+      prevStackRef.current,
+      stack,
+      lastRestoredTriggerId,
+    );
+    if (targetTriggerId) {
       const rootNode = rootNodeRef.current;
       const triggerEl =
-        rootNode?.getElementById?.(lastRestoredTriggerId) ??
-        (typeof document !== 'undefined' ? document.getElementById(lastRestoredTriggerId) : null);
-      if (triggerEl && typeof triggerEl.focus === 'function') {
-        triggerEl.focus();
-      }
+        rootNode?.getElementById?.(targetTriggerId) ??
+        (typeof document !== 'undefined' ? document.getElementById(targetTriggerId) : null);
+      focusElementWithoutScroll(triggerEl);
     }
-    prevStackLengthRef.current = stack.length;
-  }, [stack.length, lastRestoredTriggerId]);
+    prevStackRef.current = stack;
+  }, [stack, lastRestoredTriggerId]);
 
   // Lock background scroll while any modal is open (scrollbar-width compensated)
   useEffect(() => {
@@ -117,9 +156,9 @@ export function ModalStackHost<TPayload = unknown>({
       const preferred =
         dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
         focusables[0];
-      preferred.focus();
+      focusElementWithoutScroll(preferred);
     } else {
-      dialogNode.focus({ preventScroll: true });
+      focusElementWithoutScroll(dialogNode);
     }
   }, [topModalId]);
 

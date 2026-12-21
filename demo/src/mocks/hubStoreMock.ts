@@ -1266,6 +1266,26 @@ export class HubStoreMock implements DemoEndpointHandler {
     return this.liveDeveloperMode();
   }
 
+  private developerModeConflictResponse(kind: 'request' | 'revoke'): Response | null {
+    const state = this.liveDeveloperMode().state;
+    if (kind === 'request' && state === 'ENABLED') {
+      return errorResponse('开发者模式已开启', 409, {
+        errorCode: 'DEVELOPER_MODE_ALREADY_ENABLED',
+      });
+    }
+    if (kind === 'request' && state === 'PENDING') {
+      return errorResponse('已有开发者模式申请等待批准', 409, {
+        errorCode: 'DEVELOPER_MODE_ALREADY_PENDING',
+      });
+    }
+    if (kind === 'revoke' && state !== 'ENABLED') {
+      return errorResponse('开发者模式尚未开启', 409, {
+        errorCode: 'DEVELOPER_MODE_NOT_ENABLED',
+      });
+    }
+    return null;
+  }
+
   private buildDiagnosticsReport(includeLogs: boolean, windowMinutes: number, fullLogs: boolean) {
     const mkSvc = (unit: string, activeState = 'active', subState = 'running') => ({
       unit,
@@ -2261,6 +2281,8 @@ export class HubStoreMock implements DemoEndpointHandler {
       req.method === 'POST'
     ) {
       const kind = p.includes('/request/') ? ('request' as const) : ('revoke' as const);
+      const conflict = this.developerModeConflictResponse(kind);
+      if (conflict) return conflict;
       const triplet = buildHostPrivilegeChallengeTriplet({
         challengeId: `dev-${Date.now()}`,
         kind,
@@ -2285,6 +2307,8 @@ export class HubStoreMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, confirmed: true });
     }
     if (p === '/api/developer-mode/request' && req.method === 'POST') {
+      const conflict = this.developerModeConflictResponse('request');
+      if (conflict) return conflict;
       const nowMs = Date.now();
       const pendingCode = 'XMHUBDEV9';
       this.setDeveloperMode({
@@ -2303,16 +2327,28 @@ export class HubStoreMock implements DemoEndpointHandler {
       });
       return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
     }
-    if (
-      (p === '/api/developer-mode/revoke' ||
-        p === '/api/developer-mode/pending/cancel' ||
-        p === '/api/developer-mode/request/cancel' ||
-        p === '/api/developer-mode/revoke/cancel') &&
-      req.method === 'POST'
-    ) {
-      if (p === '/api/developer-mode/revoke' || p === '/api/developer-mode/pending/cancel') {
+    if (p === '/api/developer-mode/revoke' && req.method === 'POST') {
+      const conflict = this.developerModeConflictResponse('revoke');
+      if (conflict) return conflict;
+      this.setDeveloperMode(this.createDisabledDeveloperMode(Date.now()));
+      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
+    }
+    if (p === '/api/developer-mode/pending/cancel' && req.method === 'POST') {
+      const current = this.liveDeveloperMode();
+      if (current.state === 'ENABLED') {
+        return errorResponse('开发者模式已开启，请使用关闭确认弹窗', 409, {
+          errorCode: 'DEVELOPER_MODE_ENABLED_REQUIRES_REVOKE',
+        });
+      }
+      if (current.state === 'PENDING') {
         this.setDeveloperMode(this.createDisabledDeveloperMode(Date.now()));
       }
+      return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
+    }
+    if (
+      (p === '/api/developer-mode/request/cancel' || p === '/api/developer-mode/revoke/cancel') &&
+      req.method === 'POST'
+    ) {
       return jsonResponse({ ok: true, developerMode: this.developerModePayload() });
     }
     if (p === '/api/install/preview' && req.method === 'POST') {

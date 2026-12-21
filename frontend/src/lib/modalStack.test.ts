@@ -8,6 +8,10 @@ import {
   getTopModal,
   cycleFocusIndex,
 } from './modalStack';
+import {
+  resolvePoppedTriggerId,
+  focusElementWithoutScroll,
+} from '../components/ModalStack';
 
 test('ModalStack pushes nested modals and pops only the topmost layer on Escape/backdrop', () => {
   let state = createModalStackState<{ pkgId: string }>();
@@ -60,4 +64,38 @@ test('cycleFocusIndex wraps forward and backward within focusable controls', () 
   assert.equal(cycleFocusIndex(0, 3, true), 2);
   assert.equal(cycleFocusIndex(2, 3, true), 1);
   assert.equal(cycleFocusIndex(0, 0, false), -1);
+});
+
+test('resolvePoppedTriggerId respects explicit override and falls back to popped entry trigger', () => {
+  const outer = { id: 'upload', title: '自定义安装', triggerElementId: 'hubMoreMenuBtn' };
+  const inner = { id: 'developer-mode', title: '开启开发者模式', triggerElementId: 'install-developer-mode-switch' };
+
+  assert.equal(resolvePoppedTriggerId([outer, inner], [outer], 'install-developer-mode-banner'), 'install-developer-mode-banner');
+  assert.equal(resolvePoppedTriggerId([outer, inner], [outer], null), 'install-developer-mode-switch');
+  assert.equal(resolvePoppedTriggerId([outer], [], null), 'hubMoreMenuBtn');
+  assert.equal(resolvePoppedTriggerId([outer], [outer, inner], 'ignored'), null);
+});
+
+test('focusElementWithoutScroll always passes preventScroll and never falls back to parameterless focus', () => {
+  const calls: Array<FocusOptions | undefined> = [];
+  const ok = focusElementWithoutScroll({
+    focus(opts?: FocusOptions) {
+      calls.push(opts);
+    },
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(calls, [{ preventScroll: true }]);
+
+  const legacyCalls: Array<FocusOptions | undefined> = [];
+  const legacyOk = focusElementWithoutScroll({
+    focus(opts?: FocusOptions) {
+      legacyCalls.push(opts);
+      if (opts !== undefined) {
+        throw new TypeError('options not supported');
+      }
+    },
+  });
+  assert.equal(legacyOk, false);
+  assert.deepEqual(legacyCalls, [{ preventScroll: true }]);
+  assert.equal(focusElementWithoutScroll(null), false);
 });

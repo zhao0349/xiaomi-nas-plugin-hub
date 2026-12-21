@@ -83,12 +83,12 @@ def main(
 
     args = parser.parse_args(argv)
     effective_state_dir = getattr(args, "state_dir", state_dir)
-    os.umask(0o077)
     store = (
         DeveloperModeStore(effective_state_dir)
         if euid_getter is None
         else DeveloperModeStore(effective_state_dir, euid_getter=euid_getter)
     )
+    old_umask = None if args.action == "status" else os.umask(0o077)
     try:
         if args.action == "status":
             status = store.get_status()
@@ -125,6 +125,9 @@ def main(
     except SecurityBoundaryError as exc:
         print(json.dumps({"ok": False, "errorCode": exc.code, "error": exc.message}, ensure_ascii=False), file=sys.stderr)
         return 1
+    finally:
+        if old_umask is not None:
+            os.umask(old_umask)
     print(json.dumps({"ok": True, "developerMode": status}, ensure_ascii=False, indent=2))
     return 0
 

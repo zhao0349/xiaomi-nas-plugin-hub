@@ -80,6 +80,13 @@ export function useInstallDeveloperMode(request: Request) {
   const modalSeqRef = useRef(0);
   const confirmSentRef = useRef(false);
   const mountedRef = useRef(true);
+  const requestRef = useRef(request);
+  requestRef.current = request;
+  const activeChallengeRef = useRef<{
+    action: Action;
+    challenge: DockerHostPrivilegeChallenge;
+    expiresAtMs: number;
+  } | null>(null);
   const toast = useToast();
 
   useEffect(() => {
@@ -88,6 +95,16 @@ export function useInstallDeveloperMode(request: Request) {
       mountedRef.current = false;
       fetchSeqRef.current += 1;
       modalSeqRef.current += 1;
+      const active = activeChallengeRef.current;
+      activeChallengeRef.current = null;
+      if (active && Date.now() < active.expiresAtMs) {
+        void requestRef
+          .current(
+            `developer-mode/${active.action}/cancel`,
+            buildHostPrivilegeChallengeTriplet(active.challenge),
+          )
+          .catch(() => {});
+      }
     };
   }, []);
 
@@ -119,6 +136,7 @@ export function useInstallDeveloperMode(request: Request) {
 
   const resetModalState = useCallback(() => {
     confirmSentRef.current = false;
+    activeChallengeRef.current = null;
     setAction(null);
     setChallenge(null);
     setReceivedAt(0);
@@ -438,6 +456,11 @@ export function useInstallDeveloperMode(request: Request) {
         throw new Error('无法取得授权凭证，请关闭弹窗后重试。');
       }
       const start = Date.now();
+      activeChallengeRef.current = {
+        action: nextAction,
+        challenge: next,
+        expiresAtMs: start + next.ttlSec * 1000,
+      };
       setReceivedAt(start);
       setNow(start);
       setChallenge(next);
@@ -446,8 +469,9 @@ export function useInstallDeveloperMode(request: Request) {
         return;
       }
       const code = extractApiErrorCode(err);
+      activeChallengeRef.current = null;
+      setInvalidated(true);
       if (isDeveloperModeStateConflict(code)) {
-        setInvalidated(true);
         void refresh({ reason: 'conflict' });
       }
       setModalError(err instanceof Error ? err.message : '发起授权失败');
@@ -496,6 +520,7 @@ export function useInstallDeveloperMode(request: Request) {
       const code = extractApiErrorCode(err);
       const isInv = isDeveloperModeChallengeInvalidatedError(code);
       if (isInv) {
+        activeChallengeRef.current = null;
         setInvalidated(true);
       }
       if (isDeveloperModeStateConflict(code)) {
@@ -575,6 +600,7 @@ export function useInstallDeveloperMode(request: Request) {
       const code = extractApiErrorCode(err);
       const isInv = isDeveloperModeChallengeInvalidatedError(code);
       if (isInv) {
+        activeChallengeRef.current = null;
         setInvalidated(true);
       }
       if (isDeveloperModeStateConflict(code)) {
@@ -599,9 +625,6 @@ export function useInstallDeveloperMode(request: Request) {
         `developer-mode/${activeAction}/cancel`,
         buildHostPrivilegeChallengeTriplet(activeChallenge),
       ).catch(() => {});
-    }
-    if (mountedRef.current && shouldCancel) {
-      void refresh({ reason: 'silent' });
     }
   };
 

@@ -204,7 +204,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
   return (
     <ModalStackHost
       stack={stack}
-      lastRestoredTriggerId={mode.status?.state === 'PENDING' ? 'install-developer-mode-banner' : 'install-developer-mode-switch'}
+      lastRestoredTriggerId={stack.length === 1 && mode.status?.state === 'PENDING' ? 'install-developer-mode-banner' : null}
       onPopTop={() => mode.action ? void mode.close() : void close()}
       busy={mode.action ? mode.submitting : busy}
       renderBody={({ entry }) => entry.id === 'developer-mode' ? <DeveloperModeWarning mode={mode} /> : (
