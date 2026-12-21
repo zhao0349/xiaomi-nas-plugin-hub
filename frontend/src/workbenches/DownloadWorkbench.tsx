@@ -191,11 +191,32 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     const taskChange = taskChangeRef.current;
     setLoadingStatus(true);
     try {
-      const res = await workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
+      const applyOperations = (rawOps: unknown) => {
+        if (!Array.isArray(rawOps)) {
+          return;
+        }
+        const nextOps = normalizeOperationList(rawOps);
+        for (const op of nextOps) {
+          if (isOperationActive(op)) {
+            sessionOpIdsRef.current.add(op.operationId);
+          }
+        }
+        setOperations(nextOps);
+      };
+      const statusPromise = workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
         signal: request.signal,
       });
-      if (request.signal.aborted) return false;
+      const enginePromise = workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
+        timeoutMs: 8000,
+        signal: request.signal,
+      });
+      const res = await statusPromise;
+      if (request.signal.aborted || !mountedRef.current) {
+        request.abort();
+        return false;
+      }
       if (!res.ok || !res.data || res.data.ok !== true) {
+        request.abort();
         setNotice(res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`);
         return false;
       }
@@ -217,29 +238,16 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       setNasDirectories(dirs);
       setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
       setLiveLoaded(true);
-      if (Array.isArray(payload.operations)) {
-        const nextOps = normalizeOperationList(payload.operations);
-        for (const op of nextOps) {
-          if (isOperationActive(op)) {
-            sessionOpIdsRef.current.add(op.operationId);
-          }
-        }
-        setOperations(nextOps);
+      if (taskChange === taskChangeRef.current) {
+        applyOperations(payload.operations);
       }
-      const engRes = await workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
-        timeoutMs: 8000,
-        signal: request.signal,
-      });
-      if (request.signal.aborted) return false;
+      const engRes = await enginePromise;
+      if (request.signal.aborted || !mountedRef.current) {
+        return false;
+      }
       if (engRes.ok && engRes.data) {
-        if (Array.isArray(engRes.data.operations)) {
-          const engOps = normalizeOperationList(engRes.data.operations);
-          for (const op of engOps) {
-            if (isOperationActive(op)) {
-              sessionOpIdsRef.current.add(op.operationId);
-            }
-          }
-          setOperations(engOps);
+        if (taskChange === taskChangeRef.current) {
+          applyOperations(engRes.data.operations);
         }
         const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
         if (normalizedEng) {
@@ -255,7 +263,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     } finally {
       if (statusRequestRef.current === request) {
         statusRequestRef.current = null;
-        setLoadingStatus(false);
+        if (mountedRef.current) {
+          setLoadingStatus(false);
+        }
       }
     }
   }, [isQb, providerId, setNotice]);

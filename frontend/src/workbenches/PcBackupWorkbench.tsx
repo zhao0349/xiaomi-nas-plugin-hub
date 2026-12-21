@@ -28,6 +28,35 @@ import {
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
 
+export const PCBACKUP_JOB_POLL_INTERVAL_MS = 3000;
+
+export function hasActivePcBackupJobs(
+  jobs: ReadonlyArray<{
+    status?: string;
+    phase?: string;
+    pendingCommand?: { status?: string } | null;
+  }>,
+): boolean {
+  return jobs.some((job) => {
+    if (job.status === 'transferring' || job.status === 'confirming') {
+      return true;
+    }
+    if (
+      job.phase === 'scanning' ||
+      job.phase === 'hashing' ||
+      job.phase === 'planning' ||
+      job.phase === 'transferring' ||
+      job.phase === 'retrying' ||
+      job.phase === 'resuming' ||
+      job.phase === 'confirming'
+    ) {
+      return true;
+    }
+    const cmdStatus = job.pendingCommand?.status;
+    return cmdStatus === 'dispatched' || cmdStatus === 'acknowledged' || cmdStatus === 'running';
+  });
+}
+
 const DEFAULT_RELEASE_INFO: PcBackupCompanionReleaseInfo = {
   available: false,
   version: '0.1.0',
@@ -120,7 +149,22 @@ export const PcBackupWorkbench: React.FC = () => {
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
+  const mountedRef = useRef<boolean>(true);
+  const statusSeqRef = useRef<number>(0);
+  const statusControllerRef = useRef<AbortController | null>(null);
+  const jobsControllerRef = useRef<AbortController | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusControllerRef.current?.abort();
+      statusControllerRef.current = null;
+      jobsControllerRef.current?.abort();
+      jobsControllerRef.current = null;
+    };
+  }, []);
   const [actionError, setActionError] = useState<string | null>(null);
   const toast = useToast();
   const onWindows = typeof navigator !== 'undefined' && (
@@ -194,6 +238,22 @@ export const PcBackupWorkbench: React.FC = () => {
       if (!ctx) {
         return false;
       }
+      statusControllerRef.current?.abort();
+      jobsControllerRef.current?.abort();
+      jobsControllerRef.current = null;
+      const controller = new AbortController();
+      statusControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const reqSeq = ++statusSeqRef.current;
       setLoadingStatus(true);
       try {
         const res = await workbenchApiGet<{
@@ -205,11 +265,11 @@ export const PcBackupWorkbench: React.FC = () => {
           lanTlsPort?: number;
           companionRelease?: PcBackupCompanionReleaseInfo;
           directories?: string[];
-        }>(ctx, '/api/status', { signal: opts?.signal });
-        if (opts?.signal?.aborted) {
+        }>(ctx, '/api/status', { signal: controller.signal });
+        if (controller.signal.aborted || reqSeq !== statusSeqRef.current || !mountedRef.current) {
           return false;
         }
-        if (!res.ok || !res.data) {
+        if (!res.ok || !res.data || res.data.ok !== true) {
           setActionError(res.error || '读取 PC 备份服务端状态失败');
           return false;
         }
@@ -238,8 +298,83 @@ export const PcBackupWorkbench: React.FC = () => {
         setActionError(null);
         return true;
       } finally {
-        if (!opts?.signal?.aborted) {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (statusControllerRef.current === controller) {
+          statusControllerRef.current = null;
+        }
+        if (reqSeq === statusSeqRef.current && mountedRef.current) {
           setLoadingStatus(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const fetchLiveJobsLight = useCallback(
+    async (opts?: {
+      signal?: AbortSignal;
+      silent?: boolean;
+      advanceSeq?: boolean;
+    }): Promise<PcBackupJobItem[] | null> => {
+      if (typeof window === 'undefined') {
+        return null;
+      }
+      const ctx = resolveWorkbenchRuntimeContext('pcbackup');
+      if (!ctx) {
+        return null;
+      }
+      if (opts?.advanceSeq) {
+        statusSeqRef.current += 1;
+        statusControllerRef.current?.abort();
+        statusControllerRef.current = null;
+        if (mountedRef.current) {
+          setLoadingStatus(false);
+        }
+      }
+      jobsControllerRef.current?.abort();
+      const controller = new AbortController();
+      jobsControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const reqSeq = statusSeqRef.current;
+      try {
+        const res = await workbenchApiGet<{
+          ok?: boolean;
+          jobs?: PcBackupJobItem[];
+          devices?: PcBackupDeviceItem[];
+        }>(ctx, '/api/jobs?mode=light', { signal: controller.signal });
+        if (controller.signal.aborted || reqSeq !== statusSeqRef.current || !mountedRef.current) {
+          return null;
+        }
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          if (!opts?.silent) {
+            setActionError(res.error || '读取 PC 备份任务状态失败');
+          }
+          return null;
+        }
+        const nextJobs = Array.isArray(res.data.jobs) ? res.data.jobs : [];
+        setJobs(nextJobs);
+        if (Array.isArray(res.data.devices)) {
+          setDevices(res.data.devices);
+        }
+        if (!opts?.silent) {
+          setActionError(null);
+        }
+        return nextJobs;
+      } catch {
+        return null;
+      } finally {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (jobsControllerRef.current === controller) {
+          jobsControllerRef.current = null;
         }
       }
     },
@@ -256,6 +391,97 @@ export const PcBackupWorkbench: React.FC = () => {
       controller.abort();
     };
   }, [fetchLiveStatus]);
+
+  const hasActiveJobs = hasActivePcBackupJobs(jobs);
+  useEffect(() => {
+    if (!hasActiveJobs || loadingStatus || mutationBusy || typeof window === 'undefined') {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    let activeController: AbortController | null = null;
+    let refreshOnVisible = false;
+
+    const clearScheduled = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearScheduled();
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      timerId = window.setTimeout(() => {
+        void pollOnce();
+      }, PCBACKUP_JOB_POLL_INTERVAL_MS);
+    };
+
+    const pollOnce = async () => {
+      clearScheduled();
+      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      const controller = new AbortController();
+      activeController = controller;
+      let shouldContinue = true;
+      try {
+        const nextJobs = await fetchLiveJobsLight({ signal: controller.signal, silent: true });
+        if (cancelled || controller.signal.aborted) {
+          return;
+        }
+        if (nextJobs !== null) {
+          shouldContinue = hasActivePcBackupJobs(nextJobs);
+        }
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
+        if (!cancelled && shouldContinue) {
+          if (refreshOnVisible) {
+            refreshOnVisible = false;
+            void pollOnce();
+          } else {
+            scheduleNext();
+          }
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined') {
+        return;
+      }
+      if (document.hidden) {
+        clearScheduled();
+        activeController?.abort();
+        return;
+      }
+      if (activeController) {
+        refreshOnVisible = true;
+      } else {
+        void pollOnce();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      scheduleNext();
+    }
+
+    return () => {
+      cancelled = true;
+      clearScheduled();
+      activeController?.abort();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [fetchLiveJobsLight, hasActiveJobs, loadingStatus, mutationBusy]);
 
   const handleOpenPairingModal = () => {
     setActionError(null);
@@ -417,7 +643,7 @@ export const PcBackupWorkbench: React.FC = () => {
         setActionError(res.error || '操作 PC 备份任务失败');
         return;
       }
-      await fetchLiveStatus();
+      await fetchLiveJobsLight({ advanceSeq: true });
       const msgMap: Record<typeof action, string> = {
         trigger: '已向 Windows 伴侣下发立即增量备份指令（具体执行进度由伴侣回传）',
         full_verify: '已下发完整哈希校验扫描指令（将忽略本地缓存重新核验文件摘要）',

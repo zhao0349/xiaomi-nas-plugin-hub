@@ -1370,6 +1370,25 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
   ).json()) as { ok: boolean; connection: { url: string } };
   assert.equal(oneDriveConn.connection.url, 'https://onedrive.live.com');
 
+  const wdTasksGet = await router.handleFetch('/demo/webdav/api/tasks');
+  assert.equal(wdTasksGet.status, 200);
+  const wdTasksBody = (await wdTasksGet.json()) as { ok: boolean; tasks: unknown[] };
+  assert.equal(wdTasksBody.ok, true);
+  assert.ok(Array.isArray(wdTasksBody.tasks));
+  const wdConnsGet = await router.handleFetch('/demo/webdav/api/connections');
+  assert.equal(wdConnsGet.status, 200);
+  const wdConnsBody = (await wdConnsGet.json()) as { ok: boolean; connections: unknown[] };
+  assert.equal(wdConnsBody.ok, true);
+  assert.ok(Array.isArray(wdConnsBody.connections));
+
+  for (const csUrl of ['/demo/115sync/api/tasks', '/demo/aliyundrivesync/api/tasks']) {
+    const csTasksGet = await router.handleFetch(csUrl);
+    assert.equal(csTasksGet.status, 200);
+    const csTasksBody = (await csTasksGet.json()) as { ok: boolean; tasks: unknown[] };
+    assert.equal(csTasksBody.ok, true);
+    assert.ok(Array.isArray(csTasksBody.tasks));
+  }
+
   // PCBackup nasTargetPath and scheduleLabel
   const pcbJobRes = (await (
     await router.handleFetch('/demo/pcbackup/api/jobs', {
@@ -1385,6 +1404,24 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
   assert.equal(pcbJobRes.ok, true);
   assert.equal(pcbJobRes.job.nasTargetPath, '/nas/pool0/u10001/data/PCBackups/Workstation');
   assert.equal(pcbJobRes.job.scheduleLabel, '每 24 小时增量同步');
+
+  const pcbJobsFull = await router.handleFetch('/demo/pcbackup/api/jobs');
+  assert.equal(pcbJobsFull.status, 200);
+  const pcbJobsFullBody = (await pcbJobsFull.json()) as Record<string, unknown>;
+  assert.equal(pcbJobsFullBody.ok, true);
+  for (const field of ['poolReady', 'jobs', 'devices', 'directories', 'lanTlsCertSha256', 'lanTlsPort', 'companionRelease']) {
+    assert.equal(field in pcbJobsFullBody, true, `missing ${field} on full GET /api/jobs`);
+  }
+  const pcbJobsLight = await router.handleFetch('/demo/pcbackup/api/jobs?mode=light');
+  assert.equal(pcbJobsLight.status, 200);
+  const pcbJobsLightBody = (await pcbJobsLight.json()) as Record<string, unknown>;
+  assert.equal(pcbJobsLightBody.ok, true);
+  assert.ok(Array.isArray(pcbJobsLightBody.jobs));
+  assert.ok(Array.isArray(pcbJobsLightBody.devices));
+  assert.equal('directories' in pcbJobsLightBody, false);
+  const pcbJobsInvalid = await router.handleFetch('/demo/pcbackup/api/jobs?mode=invalid');
+  assert.equal(pcbJobsInvalid.status, 400);
+  assert.equal(((await pcbJobsInvalid.json()) as { errorCode?: string }).errorCode, 'INVALID_MODE');
 
   // Songloft beforeId / afterId reorder & error checks
   const moveBefore = await router.handleFetch('/demo/songloft/api/library/songs/move', {

@@ -144,19 +144,37 @@ export class PcBackupMock implements DemoEndpointHandler {
     };
   }
 
+  private fullStatusPayload() {
+    return {
+      ok: true,
+      poolReady: true,
+      jobs: this.jobs,
+      devices: this.devices,
+      lanTlsCertSha256: '9d4e7f2b1c8a5e03b2f4d1a6c9e807124b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e',
+      lanTlsPort: 18443,
+      companionRelease: this.companionRelease,
+      directories: this.nasDirectories,
+    };
+  }
+
   handle(req: DemoRequestContext): Response {
     const p = req.path;
     if (p === '/api/status' && req.method === 'GET') {
-      return jsonResponse({
-        ok: true,
-        poolReady: true,
-        jobs: this.jobs,
-        devices: this.devices,
-        lanTlsCertSha256: '9d4e7f2b1c8a5e03b2f4d1a6c9e807124b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e',
-        lanTlsPort: 18443,
-        companionRelease: this.companionRelease,
-        directories: this.nasDirectories,
-      });
+      return jsonResponse(this.fullStatusPayload());
+    }
+    if (p === '/api/jobs' && req.method === 'GET') {
+      const modes = req.searchParams.getAll('mode');
+      if (modes.length > 1) {
+        return errorResponse('mode 参数仅支持 light 或 full', 400, { errorCode: 'INVALID_MODE' });
+      }
+      const mode = (modes[0] ?? '').trim();
+      if (mode === 'light') {
+        return jsonResponse({ ok: true, jobs: this.jobs, devices: this.devices });
+      }
+      if (mode && mode !== 'full') {
+        return errorResponse('mode 参数仅支持 light 或 full', 400, { errorCode: 'INVALID_MODE' });
+      }
+      return jsonResponse(this.fullStatusPayload());
     }
     if (p === '/api/companion/pairings' && req.method === 'POST') {
       const body = req.bodyJson<{ nasUrl?: string; label?: string }>();

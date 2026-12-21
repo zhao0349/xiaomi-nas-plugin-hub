@@ -4229,28 +4229,40 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 {"ok": True, "devices": self.pb_server.backend.list_devices()},
             )
             return
-        if sub_path in ("/api/status", "/api/jobs"):
+        if sub_path == "/api/status":
             if not self._require_auth(mutate=False):
                 return
-            pool_ready = self.pb_server.backend.sandbox.is_pool_ready()
-            cert_fp, tls_port = self._resolve_lan_tls_cert_info()
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "poolReady": pool_ready,
-                    "jobs": self.pb_server.backend.list_jobs(),
-                    "devices": self.pb_server.backend.list_devices(),
-                    "lanTlsCertSha256": cert_fp,
-                    "lanTlsPort": tls_port,
-                    "companionRelease": self._companion_release_info(),
-                    "directories": (
-                        self.pb_server.backend.sandbox.list_directories()
-                        if pool_ready
-                        else []
-                    ),
-                },
-            )
+            self._send_json(HTTPStatus.OK, self._build_full_status_payload())
+            return
+        if sub_path == "/api/jobs":
+            if not self._require_auth(mutate=False):
+                return
+            params = urllib.parse.parse_qs(query, keep_blank_values=True)
+            raw_modes = params.get("mode")
+            if raw_modes is not None and len(raw_modes) > 1:
+                raise SecurityBoundaryError(
+                    "INVALID_MODE",
+                    "mode 参数仅支持 light 或 full",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            mode = (raw_modes[0] if raw_modes else "").strip()
+            if mode == "light":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "jobs": self.pb_server.backend.list_jobs(),
+                        "devices": self.pb_server.backend.list_devices(),
+                    },
+                )
+                return
+            if mode not in ("", "full"):
+                raise SecurityBoundaryError(
+                    "INVALID_MODE",
+                    "mode 参数仅支持 light 或 full",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            self._send_json(HTTPStatus.OK, self._build_full_status_payload())
             return
         if sub_path == "/api/directories":
             if not self._require_auth(mutate=False):
@@ -4263,6 +4275,24 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             )
             return
         super().handle_api_get(base_prefix, sub_path, query)
+
+    def _build_full_status_payload(self) -> dict[str, Any]:
+        pool_ready = self.pb_server.backend.sandbox.is_pool_ready()
+        cert_fp, tls_port = self._resolve_lan_tls_cert_info()
+        return {
+            "ok": True,
+            "poolReady": pool_ready,
+            "jobs": self.pb_server.backend.list_jobs(),
+            "devices": self.pb_server.backend.list_devices(),
+            "lanTlsCertSha256": cert_fp,
+            "lanTlsPort": tls_port,
+            "companionRelease": self._companion_release_info(),
+            "directories": (
+                self.pb_server.backend.sandbox.list_directories()
+                if pool_ready
+                else []
+            ),
+        }
 
     def handle_api_post(self, base_prefix: str, sub_path: str) -> None:
         if sub_path == "/api/select-folder":

@@ -28,10 +28,10 @@ import {
   serializeTimeParts,
   splitTimeParts,
 } from './timePickerState.ts';
-import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
+import { CloudSyncWorkbench, hasActiveCloudSyncTasks } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
-import { PcBackupWorkbench } from '../workbenches/PcBackupWorkbench.tsx';
+import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
 import {
@@ -957,6 +957,14 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   const cloudLiveHtml = renderToStaticMarkup(React.createElement(CloudSyncWorkbench, { providerId: '115sync' }));
   assert.ok(cloudLiveHtml.includes('data-testid="cloudsync-workbench-115sync"'));
   assertNoDemoComparisonCopy(cloudLiveHtml, 'CloudSyncWorkbench');
+  assert.equal(hasActiveCloudSyncTasks([]), false);
+  assert.equal(hasActiveCloudSyncTasks([{ status: 'queued' }]), true);
+  assert.equal(hasActiveCloudSyncTasks([{ status: 'transferring' }]), true);
+  assert.equal(hasActiveCloudSyncTasks([{ status: 'confirming' }]), true);
+  assert.equal(
+    hasActiveCloudSyncTasks([{ status: 'completed' }, { status: 'paused' }, { status: 'failed' }]),
+    false,
+  );
 
   let state = createInitialCloudSyncState('115sync');
   const origApp = state.savedAppId;
@@ -1118,6 +1126,41 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-companion-release-box"'));
   assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
   assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
+  assert.equal(hasActivePcBackupJobs([]), false);
+  assert.equal(hasActivePcBackupJobs([{ status: 'transferring', phase: 'queued' }]), true);
+  assert.equal(hasActivePcBackupJobs([{ status: 'confirming', phase: 'confirming' }]), true);
+  assert.equal(hasActivePcBackupJobs([{ status: 'error', phase: 'scanning' }]), true);
+  assert.equal(
+    hasActivePcBackupJobs([{ status: 'completed', phase: 'hashing' }]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'queued', pendingCommand: { status: 'dispatched' } },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'queued', pendingCommand: { status: 'acknowledged' } },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'queued', pendingCommand: { status: 'running' } },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'completed', pendingCommand: { status: 'completed' } },
+      { status: 'paused', phase: 'paused', pendingCommand: null },
+      { status: 'completed', phase: 'completed_with_warnings', pendingCommand: null },
+      { status: 'error', phase: 'queued', pendingCommand: null },
+    ]),
+    false,
+  );
 });
 
 test('FolderBrowserModal empty state, directory drilldown merge, cross-platform validation & case conflict guards', () => {

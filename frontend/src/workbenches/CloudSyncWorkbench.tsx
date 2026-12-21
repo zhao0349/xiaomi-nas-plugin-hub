@@ -45,6 +45,19 @@ import {
   workbenchApiPost,
 } from '../lib/workbenchClient';
 
+export const CLOUDSYNC_TASK_POLL_INTERVAL_MS = 2500;
+
+export function hasActiveCloudSyncTasks(
+  tasks: ReadonlyArray<{ status?: string }>,
+): boolean {
+  return tasks.some(
+    (task) =>
+      task.status === 'queued' ||
+      task.status === 'transferring' ||
+      task.status === 'confirming',
+  );
+}
+
 interface LiveCloudSyncStatusPayload {
   ok?: boolean;
   providerId?: string;
@@ -142,6 +155,12 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const pollInFlightRef = useRef<boolean>(false);
   const statusControllerRef = useRef<AbortController | null>(null);
   const statusSeqRef = useRef<number>(0);
+  const tasksControllerRef = useRef<AbortController | null>(null);
+  const tasksSeqRef = useRef<number>(0);
+  const activeAccountIdRef = useRef<string | null>(state.activeAccount?.accountId ?? null);
+  const sessionEpochRef = useRef<number>(sessionEpoch);
+  activeAccountIdRef.current = state.activeAccount?.accountId ?? null;
+  sessionEpochRef.current = sessionEpoch;
   const qrPollControllerRef = useRef<AbortController | null>(null);
   const qrPollSeqRef = useRef<number>(0);
   const dirBrowseControllerRef = useRef<AbortController | null>(null);
@@ -152,6 +171,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     return () => {
       mountedRef.current = false;
       statusControllerRef.current?.abort();
+      tasksControllerRef.current?.abort();
       qrPollControllerRef.current?.abort();
       dirBrowseControllerRef.current?.abort();
     };
@@ -159,8 +179,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
 
   const invalidatePendingStatus = useCallback(() => {
     statusSeqRef.current += 1;
+    tasksSeqRef.current += 1;
     statusControllerRef.current?.abort();
     statusControllerRef.current = null;
+    tasksControllerRef.current?.abort();
+    tasksControllerRef.current = null;
     if (mountedRef.current) {
       setLoadingStatus(false);
     }
@@ -290,6 +313,92 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     }
   }, [applyServerStatus, providerId, providerMeta.providerName]);
 
+  const fetchLiveTasks = useCallback(
+    async (opts?: {
+      signal?: AbortSignal;
+      silent?: boolean;
+      advanceStatusSeq?: boolean;
+    }): Promise<CloudSyncTask[] | null> => {
+      const ctx = resolveWorkbenchRuntimeContext(providerId);
+      const expectedAccountId = activeAccountIdRef.current;
+      const expectedEpoch = sessionEpochRef.current;
+      if (!ctx || !expectedAccountId) {
+        return null;
+      }
+      if (opts?.advanceStatusSeq) {
+        statusSeqRef.current += 1;
+        statusControllerRef.current?.abort();
+        statusControllerRef.current = null;
+        if (mountedRef.current) {
+          setLoadingStatus(false);
+        }
+      }
+      tasksControllerRef.current?.abort();
+      const controller = new AbortController();
+      tasksControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const reqStatusSeq = statusSeqRef.current;
+      const reqTaskSeq = ++tasksSeqRef.current;
+      try {
+        const res = await workbenchApiGet<{ ok?: boolean; tasks?: CloudSyncTask[] }>(
+          ctx,
+          '/api/tasks',
+          { signal: controller.signal },
+        );
+        if (
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          reqTaskSeq !== tasksSeqRef.current ||
+          reqStatusSeq !== statusSeqRef.current ||
+          activeAccountIdRef.current !== expectedAccountId ||
+          sessionEpochRef.current !== expectedEpoch
+        ) {
+          return null;
+        }
+        if (!res.ok || !res.data || res.data.ok !== true || !Array.isArray(res.data.tasks)) {
+          if (!opts?.silent) {
+            setActionError(res.error ?? `读取${providerMeta.providerName}任务列表失败。`);
+          }
+          return null;
+        }
+        const nextTasks = res.data.tasks.filter(
+          (task) => !task.accountId || task.accountId === expectedAccountId,
+        );
+        setState((prev) => {
+          if (prev.activeAccount?.accountId !== expectedAccountId) {
+            return prev;
+          }
+          return {
+            ...prev,
+            tasksByAccountId: {
+              ...prev.tasksByAccountId,
+              [expectedAccountId]: nextTasks,
+            },
+          };
+        });
+        if (!opts?.silent) {
+          setActionError(null);
+        }
+        return nextTasks;
+      } finally {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (tasksControllerRef.current === controller) {
+          tasksControllerRef.current = null;
+        }
+      }
+    },
+    [providerId, providerMeta.providerName],
+  );
+
   useEffect(() => {
     setState(createInitialCloudSyncState(providerId));
     setGuideExpanded(false);
@@ -327,7 +436,101 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   ]);
 
   const activeTasks = getActiveAccountTasks(state);
+  const hasActiveTasks =
+    state.phase === 'connected' &&
+    Boolean(state.activeAccount) &&
+    hasActiveCloudSyncTasks(activeTasks);
   const logoutModalPresentation = getCloudLogoutModalPresentation(state);
+
+  useEffect(() => {
+    if (!hasActiveTasks || loadingStatus || mutationBusy || typeof window === 'undefined') {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    let activeController: AbortController | null = null;
+    let refreshOnVisible = false;
+
+    const clearScheduled = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearScheduled();
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      timerId = window.setTimeout(() => {
+        void pollOnce();
+      }, CLOUDSYNC_TASK_POLL_INTERVAL_MS);
+    };
+
+    const pollOnce = async () => {
+      clearScheduled();
+      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      const controller = new AbortController();
+      activeController = controller;
+      let shouldContinue = true;
+      try {
+        const nextTasks = await fetchLiveTasks({ signal: controller.signal, silent: true });
+        if (cancelled || controller.signal.aborted) {
+          return;
+        }
+        if (nextTasks !== null) {
+          shouldContinue = hasActiveCloudSyncTasks(nextTasks);
+        }
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
+        if (!cancelled && shouldContinue) {
+          if (refreshOnVisible) {
+            refreshOnVisible = false;
+            void pollOnce();
+          } else {
+            scheduleNext();
+          }
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined') {
+        return;
+      }
+      if (document.hidden) {
+        clearScheduled();
+        activeController?.abort();
+        return;
+      }
+      if (activeController) {
+        refreshOnVisible = true;
+      } else {
+        void pollOnce();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      scheduleNext();
+    }
+
+    return () => {
+      cancelled = true;
+      clearScheduled();
+      activeController?.abort();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [fetchLiveTasks, hasActiveTasks, loadingStatus, mutationBusy, providerId]);
 
   const liveQrMatrix = useMemo(() => {
     if (!qrUrl || qrUrl.startsWith('data:image/')) {
@@ -679,7 +882,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       }
       setNewTaskError(null);
       setNewTaskModalOpen(false);
-      await fetchLiveStatus();
+      await fetchLiveTasks({ advanceStatusSeq: true });
       toast(`已创建同步任务「${newTaskName.trim()}」`);
     } finally {
       if (mountedRef.current) {
@@ -713,7 +916,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         setActionError(res.error ?? '更新同步任务失败。');
         return;
       }
-      await fetchLiveStatus();
+      await fetchLiveTasks({ advanceStatusSeq: true });
       const labelMap: Record<typeof action, string> = {
         pause: '已暂停同步任务',
         resume: '已恢复同步任务',

@@ -235,7 +235,9 @@ export function WebdavSharePanel() {
         {panelError && <div className="hg-modal-danger-box" role="alert">{panelError}</div>}
         {share.error && <div className="hg-modal-danger-box" role="alert">{share.error}</div>}
         {share.running && <div className="hg-modal-info-box">
-          <label className="hg-field-label" htmlFor="dav-share-address">客户端连接地址 · {share.username} · {share.readOnly ? '只读' : '读写'}</label>
+          <label className="hg-field-label" htmlFor="dav-share-address">
+            {['客户端连接地址', share.username.trim(), share.readOnly ? '只读' : '读写'].filter(Boolean).join(' · ')}
+          </label>
           <div className="hg-folder-new-row">
             <input id="dav-share-address" ref={addressInput} className={field} readOnly value={share.address} />
             <button className="hg-btn" type="button" onClick={() => void copyAddress()}>复制地址</button>

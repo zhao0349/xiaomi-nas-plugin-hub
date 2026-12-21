@@ -283,6 +283,17 @@ class WebdavBackendTest(unittest.TestCase):
                             self.assertTrue(t_list[0]["serverConfirmedCompleted"])
                             break
                         time.sleep(0.02)
+                    with mock.patch.object(
+                        backend.sandbox,
+                        "list_directories",
+                        side_effect=AssertionError("unexpected disk scan"),
+                    ):
+                        light_tasks = _http_req_json(f"{toks['base']}/api/tasks", get_h)
+                        light_conns = _http_req_json(f"{toks['base']}/api/connections", get_h)
+                    self.assertEqual((light_tasks[0], light_tasks[1]["ok"]), (200, True))
+                    self.assertEqual(light_tasks[1]["tasks"][0]["id"], tid)
+                    self.assertEqual((light_conns[0], light_conns[1]["ok"]), (200, True))
+                    self.assertEqual(light_conns[1]["connections"][0]["id"], cid)
                     for cli_args in rclone_calls:
                         self.assertNotIn("super-secret-dav-password-2026", " ".join(cli_args))
                     self.assertEqual(backend.run_or_delete_task(task_id=tid, action="delete")["deletedTaskId"], tid)

@@ -14,7 +14,7 @@
 
 | 方法与路径 | 输入 | 成功响应或行为 |
 | --- | --- | --- |
-| GET `/api/status`、GET `/api/jobs` | 无 | 两者均返回 `poolReady, jobs, devices, directories, lanTlsCertSha256, lanTlsPort, companionRelease`。数据池未就绪时目录数组为空。发行信息以 `companionRelease.available` 指示当前是否有可用下载 |
+| GET `/api/status`、GET `/api/jobs` | 无，或 `/api/jobs?mode=full` / `/api/jobs?mode=light` | 无参及 `mode=full` 均返回完整 7 字段（`poolReady, jobs, devices, directories, lanTlsCertSha256, lanTlsPort, companionRelease`），数据池未就绪时目录数组为空，发行信息以 `companionRelease.available` 指示当前是否有可用下载。传入 `?mode=light` 时跳过 NAS 目录扫描以及证书和发行清单读取，仅返回纯内存读取的 `jobs, devices`；其余 `mode` 值或重复参数返回 400 `INVALID_MODE` |
 | GET `/api/companion/devices` | 无 | `devices[]` 含设备标识、名称、版本、`lastSeenAt, online, revoked, authorizedSources`。通常每 30 秒心跳，在线判定窗口为 90 秒 |
 | POST `/api/companion/pairings` | `{nasUrl?, label?}`；显式地址为纯 `https://host[:port]`，省略时根据当前 Host 与 LAN TLS 端口构造 | `pairingId, nasUrl, certSha256, expiresAt, ttlSec, pairingBundle`。配对串以 `XMHUB-PAIR-V1:` 开头，有效期 600 秒，只能兑换一次 |
 | POST `/api/companion/devices/revoke` | `{deviceId}` | `device`；设备令牌失效，已备份文件保留 |
