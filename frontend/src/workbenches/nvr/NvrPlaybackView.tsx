@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { useToast } from '../../components/NotificationCenterProvider';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
@@ -10,10 +9,11 @@ import {
 } from '../../lib/nvrState';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrPlaybackVideo } from './NvrPlaybackVideo';
-import { NvrFullscreenStage, NvrPlayIcon, useNvrFullscreen } from './NvrFullscreenStage';
+import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
+import { NVR_PLAYBACK_RATES } from './NvrPlayerControls';
 import { captureVideoFramePngBlob } from '../../lib/nvrPlayer';
 import { NvrTimelineBar } from './NvrTimelineBar';
-import { deviceDate } from './nvrTimelineWindow';
+import { deviceDate, formatDeviceClockTime } from './nvrTimelineWindow';
 import { useNvrPlaybackQueue } from './useNvrPlaybackQueue';
 
 export interface NvrPlaybackViewProps {
@@ -33,7 +33,6 @@ interface Bounds {
 }
 
 const DAY = 86_400_000;
-const SPEEDS = [.5, 1, 2, 4];
 function shiftDate(date: string, days: number) {
   return new Date(Date.parse(date + 'T00:00:00Z') + days * DAY).toISOString().slice(0, 10);
 }
@@ -160,6 +159,8 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
   const toggle = () => { if (bounds?.firstStart) queue.toggle(); };
   const canPlay = Boolean(bounds?.firstStart);
   const selectedDate = deviceDate(queue.timeMs, zone, offset);
+  const playbackClock = canPlay ? formatDeviceClockTime(queue.timeMs, zone, offset) : '--:--:--';
+  const hasStatusText = queue.loading || !bounds || !canPlay;
   async function snapshot() {
     if (snapshotBusy) return;
     setSnapshotBusy(true);
@@ -193,13 +194,53 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
   return (
     <div className="hg-nvr-playback-main">
       <div className="hg-dm-panel hg-nvr-stage-card">
-        <NvrFullscreenStage controls={fs} paused={!queue.playing} onTogglePlayback={toggle}
+        <NvrFullscreenStage
+          controls={fs}
+          paused={!queue.playing}
+          showInlinePlay={canPlay && !queue.loading && Boolean(bounds)}
+          hideFullscreenCenterButton={queue.loading}
           role={canPlay ? 'button' : undefined}
           aria-label={canPlay ? (queue.playing ? '暂停回看' : '播放录像') : undefined}
           aria-pressed={canPlay ? queue.playing : undefined}
-          tabIndex={canPlay ? 0 : -1} data-testid="nvr-playback-stage"
+          tabIndex={canPlay ? 0 : -1}
+          data-testid="nvr-playback-stage"
           onClick={canPlay ? toggle : undefined}
-          onKeyDown={canPlay ? e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } } : undefined}>
+          onKeyDown={canPlay ? e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } } : undefined}
+          bar={{
+            playing: queue.playing,
+            canPlay,
+            onTogglePlay: toggle,
+            playTestId: 'nvr-playback-play-toggle-btn',
+            leftSlot: (
+              <time className="nvr-player-time hg-tabular-nums" aria-label="当前回看时间">
+                {playbackClock}
+              </time>
+            ),
+            snapshot: {
+              busy: snapshotBusy,
+              disabled: !queue.activeClip || snapshotBusy,
+              onClick: () => void snapshot(),
+              testId: 'nvr-playback-snapshot',
+            },
+            speed: {
+              rate: queue.rate,
+              rates: NVR_PLAYBACK_RATES,
+              disabled: !canPlay,
+              testIdPrefix: 'nvr-playback-rate',
+              onSelectRate: queue.setRate,
+            },
+            mute: {
+              muted: queue.muted,
+              onToggleMute: () => queue.setMuted(!queue.muted),
+              testId: 'nvr-playback-mute',
+            },
+            fullscreen: {
+              active: fs.fullscreen,
+              onToggle: () => void (fs.fullscreen ? fs.exitFullscreen() : fs.toggleFullscreen()),
+              testId: 'nvr-playback-fullscreen-btn',
+            },
+          }}
+        >
           <NvrPlaybackVideo
             clip={queue.activeClip}
             playing={queue.playing}
@@ -215,17 +256,11 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
             onBlocked={queue.blocked}
             onUnexpectedPause={queue.unexpectedPause}
           />
-          {!fs.fullscreen && (!queue.activeClip || !queue.playing || queue.loading) && (() => {
-            const hasStatusText = queue.loading || !bounds || !canPlay;
-            return (
-              <div
-                className={`hg-nvr-playback-overlay${hasStatusText ? ' is-status' : ''}`}
-                aria-hidden="true"
-              >
-                {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : !canPlay ? '近 30 天暂无录像' : <NvrPlayIcon />}
-              </div>
-            );
-          })()}
+          {!fs.fullscreen && hasStatusText && (
+            <div className="hg-nvr-playback-overlay is-status" aria-hidden="true">
+              {queue.loading ? (queue.playing ? '正在准备回看，准备就绪后播放…' : '正在准备回看，准备就绪后暂停…') : !bounds ? '正在读取录像…' : '近 30 天暂无录像'}
+            </div>
+          )}
           {queue.playing && !queue.loading && queue.activeClip && (
             queue.playerStatus === 'connecting' ||
             queue.playerStatus === 'buffering' ||
@@ -243,30 +278,6 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
         </NvrFullscreenStage>
         {bounds && !canPlay && <button type="button" className="hg-btn hg-btn-sm" onClick={onOpenRecordings}>
           到录像管理查看原片</button>}
-        <div className="hg-nvr-controls-bar">
-          <div className="hg-nvr-controls-group" role="group" aria-label="回看倍速">
-            {SPEEDS.map(speed => <button key={speed} type="button" aria-pressed={queue.rate === speed}
-              className={`hg-btn hg-btn-sm hg-tabular-nums${queue.rate === speed ? ' hg-btn-primary' : ''}`}
-              data-testid={`nvr-playback-rate-${speed}`} onClick={() => queue.setRate(speed)}>{speed}×</button>)}
-          </div>
-          <div className="hg-nvr-controls-group">
-            <button type="button" className="hg-btn hg-btn-sm" disabled={!canPlay} onClick={toggle}>
-              <HyperGlassIcon name={queue.playing ? 'pause' : 'play'} size={16} />{queue.playing ? '暂停' : '播放'}
-            </button>
-            <button type="button" className="hg-btn hg-btn-sm" aria-pressed={queue.muted} data-testid="nvr-playback-mute"
-              onClick={() => queue.setMuted(!queue.muted)}><HyperGlassIcon name={queue.muted ? 'volume-off' : 'volume-on'} size={16} />
-              {queue.muted ? '开启声音' : '静音'}</button>
-            <button type="button" className="hg-btn hg-btn-sm" disabled={!queue.activeClip || snapshotBusy}
-              data-testid="nvr-playback-snapshot" onClick={() => void snapshot()}>
-              <HyperGlassIcon name="snapshot" size={16} />{snapshotBusy ? '抓拍中…' : '抓拍'}
-            </button>
-            <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fs.fullscreen} data-testid="nvr-playback-fullscreen-btn"
-              onClick={() => void fs.toggleFullscreen()}>
-              <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={16} />
-              {fs.fullscreen ? '退出全屏' : '全屏'}
-            </button>
-          </div>
-        </div>
         {metaError && <div role="alert" className="hg-nvr-banner is-error">{metaError}
           <button type="button" className="hg-btn hg-btn-sm" onClick={() => setRevision(i => i + 1)}>重新读取</button></div>}
         {queue.notice && <div role="status" className="hg-nvr-notice-box">{queue.notice}

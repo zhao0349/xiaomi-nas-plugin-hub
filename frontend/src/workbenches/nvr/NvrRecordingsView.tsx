@@ -14,7 +14,7 @@ import { NVR_NOTIFICATION_STAGES, formatClockTime, formatAudioCodecLabel, format
   type NvrCameraItem, type NvrCapabilities } from '../../lib/nvrState';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
 import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
-import { NvrOriginalFullscreenOverlay } from './NvrOriginalFullscreenOverlay';
+import { NVR_PLAYBACK_RATES } from './NvrPlayerControls';
 import { RecordingFilters, initialRecordingFilter, filterDate, pad } from './NvrRecordingFilters';
 import { RecordingPages } from './NvrRecordingPages';
 import { ForgetRecording } from './NvrForgetRecording';
@@ -53,7 +53,6 @@ interface NvrRecordingsProps {
   ensureMediaSession: (force?: boolean) => Promise<boolean>;
   deviceTimeZone?: string | null;
 }
-const ORIGINAL_RATES = [0.5, 1, 2, 4] as const;
 const hasVisibleOverlap = (job: NvrPreparation) => job.overlaps?.some((range) =>
   Date.parse(range.endTime) - Date.parse(range.startTime) >= 1000);
 const exportClock = (minute: number) => `${pad(Math.floor(minute / 60))}:${pad(minute % 60)}:00`;
@@ -246,10 +245,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     setOrigMuted(nextMuted);
   };
 
-  const cycleOriginalRate = () => {
-    const currentRate = video.current?.playbackRate || origRate;
-    const idx = ORIGINAL_RATES.findIndex((r) => Math.abs(r - currentRate) < 0.01);
-    const nextRate = ORIGINAL_RATES[(idx + 1) % ORIGINAL_RATES.length];
+  const setOriginalRate = (nextRate: number) => {
     if (video.current) video.current.playbackRate = nextRate;
     playerHandleRef.current?.setPlaybackRate(nextRate);
     setOrigRate(nextRate);
@@ -504,28 +500,63 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
         <NvrFullscreenStage
           controls={fs}
           paused={!origPlaying}
-          onTogglePlayback={toggleOriginalPlay}
+          showInlinePlay
           className="nvr-original-stage"
-          fullscreenOverlay={
-            <NvrOriginalFullscreenOverlay
-              rotation={fs.rotation}
-              playing={origPlaying}
-              currentTime={origTime}
-              duration={origDuration}
-              muted={origMuted}
-              rate={origRate}
-              onExitFullscreen={() => void fs.exitFullscreen()}
-              onSeek={seekOriginal}
-              onTogglePlay={toggleOriginalPlay}
-              onToggleMute={toggleOriginalMute}
-              onCycleRate={cycleOriginalRate}
-            />
-          }
+          role="button"
+          tabIndex={0}
+          aria-label={origPlaying ? '暂停原片' : '播放原片'}
+          aria-pressed={origPlaying}
+          data-testid="nvr-original-stage"
+          onClick={toggleOriginalPlay}
+          onKeyDown={(e) => {
+            if (e.key === ' ' || e.key === 'Enter') {
+              e.preventDefault();
+              toggleOriginalPlay();
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              seekOriginal(origTime - 5);
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              seekOriginal(origTime + 5);
+            }
+          }}
+          bar={{
+            playing: origPlaying,
+            canPlay: Boolean(selected),
+            onTogglePlay: toggleOriginalPlay,
+            playTestId: 'nvr-original-play-toggle-btn',
+            scrubber: {
+              currentTime: origTime,
+              duration: origDuration,
+              onSeek: seekOriginal,
+            },
+            snapshot: {
+              busy: snapshotBusy,
+              disabled: snapshotBusy || Boolean(playError),
+              onClick: () => void handleSnapshot(),
+              testId: 'nvr-original-snapshot-btn',
+            },
+            speed: {
+              rate: origRate,
+              rates: NVR_PLAYBACK_RATES,
+              testIdPrefix: 'nvr-original-rate',
+              onSelectRate: setOriginalRate,
+            },
+            mute: {
+              muted: origMuted,
+              onToggleMute: toggleOriginalMute,
+              testId: 'nvr-original-mute-btn',
+            },
+            fullscreen: {
+              active: fs.fullscreen,
+              onToggle: () => void (fs.fullscreen ? fs.exitFullscreen() : fs.toggleFullscreen()),
+              testId: 'nvr-original-fullscreen-btn',
+            },
+          }}
         >
           <video
             ref={video}
-            controls={!fs.fullscreen}
-            controlsList="nodownload nofullscreen"
+            controls={false}
             playsInline
             preload="metadata"
             aria-label="录像原片"
@@ -559,29 +590,21 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           />
         </NvrFullscreenStage>
       ) : (
-        <div className="nvr-original-stage">
+        <div className="nvr-original-stage is-empty">
           <span>选择下方录像即可播放</span>
         </div>
       )}
-      {selected && <div className="hg-nvr-controls-group">
-        <button type="button" className="hg-btn hg-btn-sm" disabled={snapshotBusy || Boolean(playError)}
-          data-testid="nvr-original-snapshot-btn" onClick={() => void handleSnapshot()}>
-          <HyperGlassIcon name="snapshot" size={16} />
-          {snapshotBusy ? '抓拍中…' : '抓拍'}
-        </button>
-        <button type="button" className="hg-btn hg-btn-sm" disabled={preparingDownload !== null}
-          data-testid="nvr-original-download-btn" onClick={() => handleClickSegmentDownload(selected)}>
-          <HyperGlassIcon name="download-install" size={14} />
-          {preparingDownload?.id === selected.id ? '准备中…' : '下载当前原片'}
-        </button>
-        <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fs.fullscreen}
-          data-testid="nvr-original-fullscreen-btn" onClick={() => void fs.toggleFullscreen()}>
-          <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={15} />
-          {fs.fullscreen ? '退出全屏' : '全屏'}
-        </button>
-      </div>}
+      {selected && (
+        <div className="nvr-original-meta-row">
+          <p className="hg-field-hint">{selected.displayName ?? (clock(selected.startTime) + ' – ' + clock(selected.endTime))}</p>
+          <button type="button" className="hg-btn hg-btn-sm" disabled={preparingDownload !== null}
+            data-testid="nvr-original-download-btn" onClick={() => handleClickSegmentDownload(selected)}>
+            <HyperGlassIcon name="download-install" size={14} />
+            {preparingDownload?.id === selected.id ? '准备中…' : '下载当前原片'}
+          </button>
+        </div>
+      )}
       {playError && <p className="hg-nvr-banner is-error" role="alert">{playError}</p>}
-      {selected && <p className="hg-field-hint">{selected.displayName ?? (clock(selected.startTime) + ' – ' + clock(selected.endTime))}</p>}
       {selected && (selected.audioKnown === false || isG711AudioCodec(selected.audioCodec)) &&
         <p className="hg-field-hint">{selected.audioKnown === false ? '原片音轨尚未识别。' : '部分浏览器无法播放原片的 G.711 音轨。'}如需兼容音频，可点击上方「下载当前原片」或在下方列表中选择 AAC 兼容版。</p>}
     </section>

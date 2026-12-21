@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
-import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import {
   isTransientModalLayerTop,
   registerTransientModalLayer,
@@ -13,6 +12,14 @@ import {
   type NvrFullscreenRotation,
   type NvrLandscapeDirection,
 } from '../../lib/nvrFullscreenOrientation';
+import {
+  NvrPlayIcon,
+  NvrPlayerControlBar,
+  NvrPlayerFullscreenOverlay,
+  type NvrPlayerBarConfig,
+} from './NvrPlayerControls';
+
+export { NvrPlayIcon };
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -110,6 +117,9 @@ export function useNvrFullscreen() {
         return;
       }
       if (event.key === 'Escape') {
+        if (stage.querySelector('[data-nvr-speed-menu-open="true"]')) {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         setMode('inline');
@@ -327,52 +337,71 @@ type StageProps = HTMLAttributes<HTMLDivElement> & {
   controls: ReturnType<typeof useNvrFullscreen>;
   paused: boolean;
   showInlinePlay?: boolean;
-  fullscreenOverlay?: ReactNode;
-  onTogglePlayback: () => void;
+  bar?: NvrPlayerBarConfig;
+  hideFullscreenCenterButton?: boolean;
   children: ReactNode;
 };
 
-export function NvrPlayIcon() {
-  return <HyperGlassIcon name="play" size={64} className="nvr-stage-play-icon" />;
-}
-
-export function NvrFullscreenStage({ controls, paused, showInlinePlay, fullscreenOverlay, onTogglePlayback, children, className = '',
-  ...inlineProps }: StageProps) {
-  const { stageRef, fullscreen, exitFullscreen, touch, rotation } = controls;
-  const gesture = useRef<HTMLButtonElement>(null);
+export function NvrFullscreenStage({
+  controls,
+  paused,
+  showInlinePlay,
+  bar,
+  hideFullscreenCenterButton,
+  children,
+  className = '',
+  ...inlineProps
+}: StageProps) {
+  const { stageRef, fullscreen, touch, rotation } = controls;
   const inlineClickable = !fullscreen && Boolean(inlineProps.onClick);
-  useEffect(() => {
-    if (fullscreen && !fullscreenOverlay) gesture.current?.focus({ preventScroll: true });
-  }, [fullscreen, fullscreenOverlay]);
-  return <div {...inlineProps} {...(fullscreen && {
-    onClick: undefined, onKeyDown: undefined, role: undefined, tabIndex: undefined,
-    'aria-label': undefined, 'aria-pressed': undefined,
-  })} ref={stageRef}
-    data-nvr-rotate={fullscreen && rotation !== 'none' ? rotation : undefined}
-    className={`hg-nvr-stage-box ${className}${fullscreen ? ' is-nvr-fullscreen' : ''}${touch ? ' is-nvr-touch' : ''}${inlineClickable ? ' is-nvr-clickable' : ''}`}>
-    <div className="nvr-fullscreen-frame">
-      {children}
-      {fullscreen ? (fullscreenOverlay ?? <>
-        <button type="button" className="nvr-fullscreen-gesture" aria-label={paused ? '播放' : '暂停'}
-          ref={gesture} onClick={onTogglePlayback}>
-          {paused && <NvrPlayIcon />}
-        </button>
-        {paused && <button type="button" className="nvr-fullscreen-exit" aria-label="退出全屏"
-          onClick={() => void exitFullscreen()}>
-          <HyperGlassIcon name="fullscreen-exit" size={28} className="nvr-exit-underlay" />
-          <HyperGlassIcon name="fullscreen-exit" size={28} />
-        </button>}
-      </>) : paused && showInlinePlay && (
-        inlineProps.onClick ? (
-          <span className="nvr-inline-play" aria-hidden="true">
-            <NvrPlayIcon />
-          </span>
-        ) : (
-          <button type="button" className="nvr-inline-play" aria-label="播放" onClick={onTogglePlayback}>
-            <NvrPlayIcon />
-          </button>
-        )
-      )}
+  const { 'data-testid': testId, ...viewportInlineProps } = inlineProps as HTMLAttributes<HTMLDivElement> & {
+    'data-testid'?: string;
+  };
+  return (
+    <div
+      ref={stageRef}
+      data-testid={testId}
+      data-nvr-rotate={fullscreen && rotation !== 'none' ? rotation : undefined}
+      className={`nvr-player-shell ${className}${fullscreen ? ' is-nvr-fullscreen' : ''}${touch ? ' is-nvr-touch' : ''}`}
+    >
+      <div className="nvr-fullscreen-frame">
+        <div
+          {...(!fullscreen ? viewportInlineProps : {})}
+          className={`nvr-player-viewport${inlineClickable ? ' is-nvr-clickable' : ''}`}
+        >
+          {children}
+          {!fullscreen && paused && showInlinePlay ? (
+            inlineProps.onClick ? (
+              <span className="nvr-inline-play" aria-hidden="true">
+                <NvrPlayIcon />
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="nvr-inline-play"
+                aria-label="播放"
+                onClick={bar?.onTogglePlay}
+              >
+                <NvrPlayIcon />
+              </button>
+            )
+          ) : null}
+        </div>
+        {fullscreen && bar ? (
+          <NvrPlayerFullscreenOverlay
+            rotation={rotation}
+            bar={bar}
+            hideCenterButton={hideFullscreenCenterButton}
+            initialTouch={touch}
+          />
+        ) : !fullscreen && bar ? (
+          <NvrPlayerControlBar
+            variant="docked"
+            config={bar}
+            rotation="none"
+          />
+        ) : null}
+      </div>
     </div>
-  </div>;
+  );
 }

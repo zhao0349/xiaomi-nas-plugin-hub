@@ -9,6 +9,46 @@ export type NvrLiveTransportMode = 'hls' | 'flv';
 export type NvrQualityMode = 'auto' | 'main' | 'sub';
 export type NvrDownloadMode = 'original' | 'compat_aac';
 
+export const NVR_LIVE_QUALITY_STORAGE_KEY = 'xiaomi_nas_nvr_live_quality';
+
+export function isNvrQualityMode(val: unknown): val is NvrQualityMode {
+  return val === 'auto' || val === 'main' || val === 'sub';
+}
+
+export function readStoredNvrLiveQuality(
+  storage?: Pick<Storage, 'getItem'> | null,
+): NvrQualityMode {
+  try {
+    const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    const saved = target?.getItem(NVR_LIVE_QUALITY_STORAGE_KEY);
+    if (saved === 'main' || saved === 'sub') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors in restricted WebViews.
+  }
+  return 'auto';
+}
+
+export function writeStoredNvrLiveQuality(
+  mode: NvrQualityMode,
+  storage?: Pick<Storage, 'setItem' | 'removeItem'> | null,
+): void {
+  try {
+    const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    if (!target) {
+      return;
+    }
+    if (mode === 'auto') {
+      target.removeItem(NVR_LIVE_QUALITY_STORAGE_KEY);
+    } else {
+      target.setItem(NVR_LIVE_QUALITY_STORAGE_KEY, mode);
+    }
+  } catch {
+    // Ignore storage quota or access errors in restricted WebViews.
+  }
+}
+
 export interface NvrEngineState {
   status: NvrEngineStatus;
   pid: number | null;
@@ -641,8 +681,25 @@ export function resolveLiveSettingsHints(options: {
   camera: NvrCameraItem;
   plan: NvrLiveStreamPlan;
   hasFfmpeg: boolean;
-}): { audioHint: string | null; transportHint: string | null } {
-  const { camera, plan, hasFfmpeg } = options;
+  qualityPref?: NvrQualityMode;
+}): { qualityHint: string | null; audioHint: string | null; transportHint: string | null } {
+  const { camera, plan, hasFfmpeg, qualityPref } = options;
+
+  let qualityHint: string | null;
+  if (!plan.hasSubStream) {
+    qualityHint =
+      qualityPref === 'sub'
+        ? '该摄像机未配置子码流，已自动使用高清主码流（不影响其他摄像机的客户端偏好）'
+        : '该摄像机未配置子码流，当前仅可使用高清主码流';
+  } else if (plan.hevcFallbackToSub) {
+    qualityHint = '当前浏览器不支持 HEVC 硬解，已自动切换至流畅子码流预览';
+  } else if (qualityPref === 'main') {
+    qualityHint = '已在本客户端记住主码流偏好，下次打开自动应用';
+  } else if (qualityPref === 'sub') {
+    qualityHint = '已在本客户端记住子码流偏好，下次打开自动应用';
+  } else {
+    qualityHint = '当前策略：移动端流畅开播，电脑端/局域网高清开播';
+  }
 
   let audioHint: string | null = null;
   if (!plan.hasAudioTrack) {
@@ -672,7 +729,7 @@ export function resolveLiveSettingsHints(options: {
     transportHint = '切换为低延迟 HTTP-FLV 将自动联动使用 WS G.711 低开销音频';
   }
 
-  return { audioHint, transportHint };
+  return { qualityHint, audioHint, transportHint };
 }
 
 export function resolvePlaybackSegmentSource(
