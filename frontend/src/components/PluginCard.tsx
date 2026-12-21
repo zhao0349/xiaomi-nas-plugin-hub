@@ -20,6 +20,8 @@ export interface PluginCardProps {
   onRequestUninstall: (pkg: CatalogPackage, triggerId: string) => void;
   onRequestCleanData?: (pkg: CatalogPackage, triggerId: string) => void;
   onToggleProjection: (pkg: CatalogPackage, nextEnabled: boolean) => void;
+  onCheckUpdate?: (pkg: CatalogPackage, triggerId: string) => void;
+  onSetUpdateIgnore?: (pkg: CatalogPackage, mode: 'none' | 'version' | 'all') => void;
   onOpenInfo: (pkg: CatalogPackage, triggerId: string) => void;
   onOpenPlugin: (pkg: CatalogPackage) => void;
   onShowSignature: (message: string) => void;
@@ -61,6 +63,8 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   onRequestUninstall,
   onRequestCleanData,
   onToggleProjection,
+  onCheckUpdate,
+  onSetUpdateIgnore,
   onOpenInfo,
   onOpenPlugin,
   onShowSignature,
@@ -124,6 +128,75 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               <HyperGlassIcon name="pin" size={15} />
               <span>{pkg.nativeProjected ? '取消固定原生入口' : '固定到原生入口'}</span>
             </button>
+          )}
+
+          {opts.showPin && onCheckUpdate && (
+            <button
+              id={`hg-check-update-${pkg.id}`}
+              type="button"
+              role="menuitem"
+              className="hg-card-menu-item"
+              disabled={isAnyBusy}
+              onClick={() => {
+                setMenuOpen(false);
+                onCheckUpdate(pkg, menuTriggerId);
+              }}
+            >
+              <HyperGlassIcon name="refresh" size={15} />
+              <span>检查更新</span>
+            </button>
+          )}
+
+          {opts.showPin && onSetUpdateIgnore && (
+            pkg.ignoreRule ? (
+              <button
+                id={`hg-unignore-update-${pkg.id}`}
+                type="button"
+                role="menuitem"
+                className="hg-card-menu-item"
+                disabled={isAnyBusy}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onSetUpdateIgnore(pkg, 'none');
+                }}
+              >
+                <HyperGlassIcon name="check-circle" size={15} />
+                <span>取消忽略更新</span>
+              </button>
+            ) : (
+              <>
+                {pkg.status === 'update_available' && (
+                  <button
+                    id={`hg-ignore-version-${pkg.id}`}
+                    type="button"
+                    role="menuitem"
+                    className="hg-card-menu-item"
+                    disabled={isAnyBusy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onSetUpdateIgnore(pkg, 'version');
+                    }}
+                  >
+                    <HyperGlassIcon name="eye-off" size={15} />
+                    <span>忽略此版本</span>
+                  </button>
+                )}
+                <button
+                  id={`hg-ignore-all-${pkg.id}`}
+                  type="button"
+                  role="menuitem"
+                  className="hg-card-menu-item"
+                  disabled={isAnyBusy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onSetUpdateIgnore(pkg, 'all');
+                  }}
+                >
+                  <HyperGlassIcon name="eye-off" size={15} />
+                  <span>永久忽略更新</span>
+                </button>
+              </>
+            )
           )}
 
           <button

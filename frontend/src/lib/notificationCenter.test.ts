@@ -148,12 +148,14 @@ test('resolveHubNotificationsBase supports LAN, proxy, micro-app assetBase, and 
     prefixKey: '/',
     notificationsBase: '/api/notifications',
     cancelDownloadUrl: '/api/install/cancel',
+    cancelBatchUpdateUrl: '/api/updates/batch/cancel',
   });
 
   assert.deepEqual(resolveHubNotificationsBase('/plugin/u10001/pluginhub/'), {
     prefixKey: '/plugin/u10001/pluginhub',
     notificationsBase: '/plugin/u10001/pluginhub/api/notifications',
     cancelDownloadUrl: '/plugin/u10001/pluginhub/api/install/cancel',
+    cancelBatchUpdateUrl: '/plugin/u10001/pluginhub/api/updates/batch/cancel',
   });
 
   assert.deepEqual(
@@ -162,6 +164,7 @@ test('resolveHubNotificationsBase supports LAN, proxy, micro-app assetBase, and 
       prefixKey: '/',
       notificationsBase: 'http://nas.local/plugin/u10001/pluginhub/api/notifications',
       cancelDownloadUrl: 'http://nas.local/plugin/u10001/pluginhub/api/install/cancel',
+      cancelBatchUpdateUrl: 'http://nas.local/plugin/u10001/pluginhub/api/updates/batch/cancel',
     },
   );
 
@@ -169,6 +172,7 @@ test('resolveHubNotificationsBase supports LAN, proxy, micro-app assetBase, and 
     prefixKey: '/',
     notificationsBase: './api/notifications',
     cancelDownloadUrl: './api/install/cancel',
+    cancelBatchUpdateUrl: './api/updates/batch/cancel',
   });
 
   // Malicious prefix falls back cleanly to relative path

@@ -36,7 +36,20 @@ import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
+import { HyperGlassModal } from './components/HyperGlassModal';
+import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
+import type { AutoUpdateConfig } from './lib/autoUpdateState';
+import {
+  formatBatchTerminalToast,
+  formatSingleCheckToast,
+  isBatchActive,
+  isHubDisconnectError,
+  type SingleCheckOutcome,
+  type UnifiedUpdateEntry,
+  type UpdateCenterSnapshot,
+  type UpdateIgnoreMode,
+} from './lib/updateCenterState';
 import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
@@ -195,6 +208,24 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   } | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
+  const [confirmCheckIgnored, setConfirmCheckIgnored] = useState<{
+    targetKey: string;
+    targetName: string;
+    isHub: boolean;
+    triggerElementId: string;
+  } | null>(null);
+  const [updateSnapshot, setUpdateSnapshot] = useState<UpdateCenterSnapshot | null>(null);
+  const [checkingUpdatesAll, setCheckingUpdatesAll] = useState(false);
+  const [checkingTargetKey, setCheckingTargetKey] = useState<string | null>(null);
+  const [ignoringTargetKey, setIgnoringTargetKey] = useState<string | null>(null);
+  const [batchUpdateBusy, setBatchUpdateBusy] = useState(false);
+  const [reconnectingHub, setReconnectingHub] = useState(false);
+  const [autoUpdateSaving, setAutoUpdateSaving] = useState(false);
+  const [autoUpdateError, setAutoUpdateError] = useState('');
+  const prevBatchStatusRef = useRef<string | null>(null);
+  const prevUpdatesCheckingRef = useRef<boolean>(false);
+  const updatesSeqRef = useRef<number>(0);
   const [customInstallOpen, setCustomInstallOpen] = useState(false);
   const webAppsSeqRef = useRef<number>(0);
   const webAppsAbortRef = useRef<AbortController | null>(null);
@@ -252,6 +283,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       setWebAppsLoading(false);
       pluginInfoRequest.current?.abort();
       setAboutOpen(false);
+      setUpdateCenterOpen(false);
+      setConfirmCheckIgnored(null);
+      setUpdateSnapshot(null);
+      setReconnectingHub(false);
       setCustomInstallOpen(false);
       setWebAppDialogOpen(false);
       setEditingWebApp(null);
@@ -413,12 +448,129 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     };
   }, [fetchCatalog]);
 
+  const ingestUpdateSnapshot = useCallback(
+    (body: Record<string, unknown> | null, advanceSeq = true): UpdateCenterSnapshot | null => {
+      if (!body || !body.hub || !Array.isArray(body.plugins)) {
+        return null;
+      }
+      if (advanceSeq) {
+        updatesSeqRef.current += 1;
+      }
+      const snap: UpdateCenterSnapshot = {
+        checking: Boolean(body.checking),
+        lastCheckedAt: typeof body.lastCheckedAt === 'number' ? body.lastCheckedAt : null,
+        badgeCount: typeof body.badgeCount === 'number' ? body.badgeCount : 0,
+        sourceError: typeof body.sourceError === 'string' ? body.sourceError : null,
+        hub: body.hub as UpdateCenterSnapshot['hub'],
+        plugins: body.plugins as UpdateCenterSnapshot['plugins'],
+        batch: (body.batch as UpdateCenterSnapshot['batch']) ?? null,
+        auto: (body.auto as UpdateCenterSnapshot['auto']) ?? null,
+      };
+      setUpdateSnapshot(snap);
+      return snap;
+    },
+    [],
+  );
+
+  const fetchUpdates = useCallback(async () => {
+    const reqSeq = ++updatesSeqRef.current;
+    try {
+      const resp = await fetch(hubUrl('api/updates'), {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: buildAuthedHeaders(false, false),
+      });
+      if (reqSeq !== updatesSeqRef.current) {
+        return null;
+      }
+      if (resp.status === 401) {
+        const body = (await resp.json().catch(() => null)) as { error?: string } | null;
+        clearAuthSession(body?.error || '登录会话已失效，请重新登录。');
+        return null;
+      }
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (reqSeq !== updatesSeqRef.current) {
+        return null;
+      }
+      if (!resp.ok || !body?.ok) {
+        if (
+          prevBatchStatusRef.current === 'waiting_hub_restart' &&
+          isHubDisconnectError(resp.status, body)
+        ) {
+          setReconnectingHub(true);
+        }
+        return null;
+      }
+      setReconnectingHub(false);
+      const snap = ingestUpdateSnapshot(body, false);
+      if (snap) {
+        const prevStatus = prevBatchStatusRef.current;
+        const nextStatus = snap.batch?.status ?? null;
+        const wasActive = prevStatus === 'running' || prevStatus === 'waiting_hub_restart';
+        const nowActive = isBatchActive(snap.batch);
+        prevBatchStatusRef.current = nextStatus;
+        if (wasActive && !nowActive && snap.batch) {
+          showToast(formatBatchTerminalToast(snap.batch));
+          void refreshNotifications();
+          void fetchCatalog('refresh');
+        }
+        const wasChecking = prevUpdatesCheckingRef.current;
+        prevUpdatesCheckingRef.current = snap.checking;
+        if (wasChecking && !snap.checking) {
+          void fetchCatalog('background');
+        }
+      }
+      return snap;
+    } catch {
+      if (reqSeq !== updatesSeqRef.current) {
+        return null;
+      }
+      if (prevBatchStatusRef.current === 'waiting_hub_restart') {
+        setReconnectingHub(true);
+      }
+      return null;
+    }
+  }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
+
   useEffect(() => {
     if (!marketVisible) {
       return;
     }
     void fetchWebApps();
-  }, [fetchWebApps, marketVisible]);
+    void fetchUpdates();
+  }, [fetchUpdates, fetchWebApps, marketVisible]);
+
+  const updatePollActive =
+    marketVisible &&
+    (isBatchActive(updateSnapshot?.batch) || reconnectingHub || Boolean(updateSnapshot?.checking));
+  const updatePollDelayMs = isBatchActive(updateSnapshot?.batch) || reconnectingHub ? 1500 : 2000;
+
+  useEffect(() => {
+    if (!updatePollActive) {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) {
+        return;
+      }
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        void fetchUpdates().finally(() => {
+          scheduleNext();
+        });
+      }, updatePollDelayMs);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [fetchUpdates, updatePollActive, updatePollDelayMs]);
 
   useEffect(() => {
     if (!marketVisible || !catalog.sourcesRefreshing || loading || refreshing) return;
@@ -704,6 +856,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             }
             void refreshNotifications();
             void fetchCatalog('refresh');
+            void fetchUpdates();
           }
           if (nextList.some((op) => isOperationActive(op)) && !cancelled) {
             timerId = window.setTimeout(() => {
@@ -812,6 +965,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         );
         void refreshNotifications();
         await fetchCatalog('refresh');
+        void fetchUpdates();
         return true;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '执行插件操作失败');
@@ -891,6 +1045,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         showToast(formatCleanDataSuccessToast(pkg.name, cleanMode));
         void refreshNotifications();
         await fetchCatalog('refresh');
+        void fetchUpdates();
         return true;
       } catch (err) {
         showToast(err instanceof Error ? err.message : '清理残留数据失败');
@@ -1187,6 +1342,242 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     [buildAuthedHeaders, clearAuthSession, fetchWebApps, hubUrl, showToast],
   );
 
+  const handleCheckAllUpdates = useCallback(async () => {
+    if (checkingUpdatesAll) {
+      return;
+    }
+    setCheckingUpdatesAll(true);
+    try {
+      const resp = await fetch(hubUrl('api/updates/check'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({ scope: 'all' }),
+      });
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (resp.status === 401) {
+        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
+        return;
+      }
+      if (!resp.ok || !body?.ok) {
+        showToast(typeof body?.error === 'string' ? body.error : '检查更新失败，请稍后重试');
+        return;
+      }
+      const snap = ingestUpdateSnapshot(body);
+      prevUpdatesCheckingRef.current = Boolean(snap?.checking);
+      void fetchCatalog('background');
+      if (snap) {
+        showToast(snap.badgeCount > 0 ? `发现 ${snap.badgeCount} 项可用更新` : '已完成更新检查');
+      }
+    } catch {
+      showToast('检查更新失败，请检查网络连接');
+    } finally {
+      setCheckingUpdatesAll(false);
+    }
+  }, [buildAuthedHeaders, checkingUpdatesAll, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, showToast]);
+
+  const executeSingleUpdateCheck = useCallback(async (targetKey: string, clearPermanentIgnore = false) => {
+    setCheckingTargetKey(targetKey);
+    showToast('已发起更新检查');
+    try {
+      const resp = await fetch(hubUrl('api/updates/check'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({
+          target: targetKey,
+          ...(clearPermanentIgnore ? { clearPermanentIgnore: true } : {}),
+        }),
+      });
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (resp.status === 401) {
+        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
+        return;
+      }
+      if (!resp.ok || !body?.ok) {
+        showToast(typeof body?.error === 'string' ? body.error : '检查更新失败，请稍后重试');
+        return;
+      }
+      ingestUpdateSnapshot(body);
+      void fetchCatalog('background');
+      if (body.checkOutcome && typeof body.checkOutcome === 'object') {
+        showToast(formatSingleCheckToast(body.checkOutcome as SingleCheckOutcome));
+      }
+    } catch {
+      showToast('检查更新失败，请检查网络连接');
+    } finally {
+      setCheckingTargetKey(null);
+    }
+  }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, showToast]);
+
+  const requestSingleUpdateCheck = useCallback((
+    targetKey: string,
+    targetName: string,
+    ignoreMode: 'version' | 'all' | null | undefined,
+    triggerElementId: string,
+  ) => {
+    if (ignoreMode === 'all') {
+      setConfirmCheckIgnored({
+        targetKey,
+        targetName,
+        isHub: targetKey === 'hub',
+        triggerElementId,
+      });
+      return;
+    }
+    void executeSingleUpdateCheck(targetKey, false);
+  }, [executeSingleUpdateCheck]);
+
+  const handleSetUpdateIgnore = useCallback(async (
+    targetKey: string,
+    mode: UpdateIgnoreMode,
+    version?: string,
+  ) => {
+    setIgnoringTargetKey(targetKey);
+    try {
+      const resp = await fetch(hubUrl('api/updates/ignore'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({
+          target: targetKey,
+          mode,
+          ...(mode === 'version' && version ? { version } : {}),
+        }),
+      });
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (resp.status === 401) {
+        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
+        return;
+      }
+      if (!resp.ok || !body?.ok) {
+        showToast(typeof body?.error === 'string' ? body.error : '更新忽略设置失败');
+        return;
+      }
+      ingestUpdateSnapshot(body);
+      void fetchCatalog('background');
+      if (mode === 'none') {
+        showToast('已取消忽略更新');
+      } else if (mode === 'all') {
+        showToast('已永久忽略更新');
+      } else {
+        showToast(version ? `已忽略版本 ${version}` : '已忽略此版本');
+      }
+    } catch {
+      showToast('保存忽略设置失败，请稍后重试');
+    } finally {
+      setIgnoringTargetKey(null);
+    }
+  }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, showToast]);
+
+  const handleStartBatchUpdate = useCallback(async (targets: string[]) => {
+    if (targets.length === 0 || batchUpdateBusy) {
+      return;
+    }
+    setBatchUpdateBusy(true);
+    try {
+      const resp = await fetch(hubUrl('api/updates/batch/start'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({ targets }),
+      });
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (resp.status === 401) {
+        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
+        return;
+      }
+      if (!resp.ok || !body?.ok) {
+        if (targets.includes('hub') && isHubDisconnectError(resp.status, body)) {
+          prevBatchStatusRef.current = 'waiting_hub_restart';
+          setReconnectingHub(true);
+          return;
+        }
+        showToast(typeof body?.error === 'string' ? body.error : '无法启动批量更新');
+        if (targets.includes('hub')) {
+          void fetchUpdates();
+          void refreshNotifications();
+        }
+        return;
+      }
+      const snap = ingestUpdateSnapshot(body);
+      prevBatchStatusRef.current = snap?.batch?.status ?? null;
+      void refreshNotifications();
+      showToast(targets.includes('hub') ? '已启动批量更新，Hub 重启后将自动续跑' : `已开始批量更新（共 ${targets.length} 项）`);
+    } catch {
+      if (targets.includes('hub')) {
+        prevBatchStatusRef.current = 'waiting_hub_restart';
+        setReconnectingHub(true);
+      } else {
+        showToast('启动批量更新失败，请检查网络连接');
+      }
+    } finally {
+      setBatchUpdateBusy(false);
+    }
+  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, fetchUpdates, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
+
+  const handleCancelBatchUpdate = useCallback(async () => {
+    if (batchUpdateBusy) {
+      return;
+    }
+    setBatchUpdateBusy(true);
+    try {
+      const resp = await fetch(hubUrl('api/updates/batch/cancel'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify({}),
+      });
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (resp.status === 401) {
+        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
+        return;
+      }
+      if (!resp.ok || !body?.ok) {
+        showToast(typeof body?.error === 'string' ? body.error : '取消批量更新失败');
+        return;
+      }
+      const snap = ingestUpdateSnapshot(body);
+      prevBatchStatusRef.current = snap?.batch?.status ?? null;
+      void refreshNotifications();
+      showToast('已请求取消剩余批量更新');
+    } catch {
+      showToast('取消批量更新失败，请稍后重试');
+    } finally {
+      setBatchUpdateBusy(false);
+    }
+  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, fetchUpdates, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
+
+  const handleUpdateAutoConfig = useCallback(async (patch: Partial<AutoUpdateConfig>) => {
+    if (autoUpdateSaving) {
+      return;
+    }
+    setAutoUpdateSaving(true);
+    setAutoUpdateError('');
+    try {
+      const resp = await fetch(hubUrl('api/hub-update/auto'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthedHeaders(true, true),
+        body: JSON.stringify(patch),
+      });
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (resp.status === 401) {
+        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
+        return;
+      }
+      if (!resp.ok || !body?.ok) {
+        throw new Error(typeof body?.error === 'string' ? body.error : '保存自动更新设置失败');
+      }
+      updatesSeqRef.current += 1;
+      setUpdateSnapshot((prev) => (prev ? { ...prev, auto: body as unknown as UpdateCenterSnapshot['auto'] } : prev));
+    } catch (err) {
+      setAutoUpdateError(err instanceof Error ? err.message : '保存自动更新设置失败');
+    } finally {
+      setAutoUpdateSaving(false);
+    }
+  }, [autoUpdateSaving, buildAuthedHeaders, clearAuthSession, hubUrl]);
+
   const handleRequestUninstall = useCallback((pkg: CatalogPackage, triggerId: string) => {
     setUninstallCleanMode('none');
     setModalState((prev) =>
@@ -1460,8 +1851,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     [hubOperations],
   );
   const hasActiveHostLifecycleOp = useMemo(
-    () => activeHubOps.some((op) => op.kind !== 'plugin_clear_cache'),
-    [activeHubOps],
+    () =>
+      activeHubOps.some((op) => op.kind !== 'plugin_clear_cache') ||
+      isBatchActive(updateSnapshot?.batch) ||
+      reconnectingHub,
+    [activeHubOps, reconnectingHub, updateSnapshot?.batch],
   );
 
   const resolveEffectiveBusyAction = useCallback(
@@ -1514,6 +1908,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   onClick={() => {
                     void fetchCatalog('refresh');
                     void fetchWebApps();
+                    void fetchUpdates();
                   }}
                 >
                   <HyperGlassIcon
@@ -1524,6 +1919,51 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   <span className="hg-refresh-text">{refreshing ? '正在刷新…' : '刷新状态'}</span>
                 </button>
               )}
+
+              {marketVisible && (() => {
+                const ucBadgeCount = updateSnapshot?.badgeCount ?? 0;
+                const ucBadgeText = ucBadgeCount > 99 ? '99+' : ucBadgeCount > 0 ? String(ucBadgeCount) : '';
+                const ucActive = isBatchActive(updateSnapshot?.batch) || reconnectingHub;
+                return (
+                  <button
+                    id="updateCenterBtn"
+                    data-testid="hg-update-center-btn"
+                    type="button"
+                    className={`hg-btn hg-btn-glass hg-btn-topbar-compact hg-notif-bell-btn hg-update-center-btn${
+                      ucActive ? ' is-active' : ''
+                    }`}
+                    aria-haspopup="dialog"
+                    aria-expanded={updateCenterOpen}
+                    aria-label={ucBadgeCount > 0 ? `更新中心（${ucBadgeCount} 项可用更新）` : '更新中心'}
+                    onClick={() => {
+                      setUpdateCenterOpen(true);
+                      void fetchUpdates();
+                    }}
+                  >
+                    {ucActive ? (
+                      <span className="hg-notif-active-fx" aria-hidden="true">
+                        <span className="hg-notif-active-glow">
+                          <span className="hg-notif-active-glow-ring" />
+                        </span>
+                        <span className="hg-notif-active-ring" />
+                      </span>
+                    ) : null}
+                    <HyperGlassIcon
+                      name={ucActive ? 'spinner' : 'upgrade-arrow'}
+                      size={18}
+                      className={ucActive ? 'hg-spin' : undefined}
+                    />
+                    {ucBadgeText ? (
+                      <span
+                        className="hg-notif-badge is-primary hg-tabular-nums"
+                        data-testid="hg-update-center-badge"
+                      >
+                        {ucBadgeText}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })()}
 
               {marketVisible && <NotificationBell />}
 
@@ -1778,6 +2218,21 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         onRequestUninstall={handleRequestUninstall}
                         onRequestCleanData={handleRequestCleanData}
                         onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
+                        onCheckUpdate={(target, triggerId) =>
+                          requestSingleUpdateCheck(
+                            `plugin:${target.id}`,
+                            target.name,
+                            target.ignoreRule?.mode ?? null,
+                            triggerId,
+                          )
+                        }
+                        onSetUpdateIgnore={(target, mode) =>
+                          void handleSetUpdateIgnore(
+                            `plugin:${target.id}`,
+                            mode,
+                            mode === 'version' ? target.version : undefined,
+                          )
+                        }
                         onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
                         onOpenPlugin={(target) => void handleOpenPlugin(target)}
                         onShowSignature={showToast}
@@ -1856,6 +2311,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           refresh={() => {
             void fetchCatalog('refresh');
             void refreshNotifications();
+            void fetchUpdates();
           }}
           onAuthExpired={clearAuthSession}
           hostBusy={hasActiveHostLifecycleOp}
@@ -1865,9 +2321,80 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }}
         />
       )}
+      {marketVisible && updateCenterOpen && (
+        <UpdateCenterDialog
+          snapshot={updateSnapshot}
+          checkingAll={checkingUpdatesAll}
+          checkingTargetKey={checkingTargetKey}
+          ignoringTargetKey={ignoringTargetKey}
+          batchBusy={batchUpdateBusy}
+          reconnectingHub={reconnectingHub}
+          coveredByNestedModal={Boolean(confirmCheckIgnored)}
+          iconUrl={safeHubIconUrl}
+          onCheckAll={handleCheckAllUpdates}
+          onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
+            requestSingleUpdateCheck(
+              entry.item.targetKey,
+              entry.item.name,
+              entry.item.ignoreRule?.mode ?? null,
+              triggerElementId,
+            );
+          }}
+          onSetIgnore={handleSetUpdateIgnore}
+          onStartBatch={handleStartBatchUpdate}
+          onCancelBatch={handleCancelBatchUpdate}
+          onUpdateAutoConfig={handleUpdateAutoConfig}
+          autoSaving={autoUpdateSaving}
+          autoError={autoUpdateError}
+          onClose={() => setUpdateCenterOpen(false)}
+        />
+      )}
+      {marketVisible && confirmCheckIgnored && (
+        <HyperGlassModal
+          isOpen
+          modalId="confirm-check-ignored"
+          nested={updateCenterOpen}
+          triggerElementId={confirmCheckIgnored.triggerElementId}
+          ariaLabel="确认取消永久忽略并检查更新"
+          closeAriaLabel="关闭确认"
+          title="确认取消永久忽略并检查更新？"
+          onClose={() => setConfirmCheckIgnored(null)}
+          footer={
+            <>
+              <button
+                type="button"
+                data-autofocus="true"
+                className="hg-btn hg-btn-glass"
+                onClick={() => setConfirmCheckIgnored(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                data-testid="hg-confirm-check-ignored-btn"
+                onClick={() => {
+                  const targetKey = confirmCheckIgnored.targetKey;
+                  setConfirmCheckIgnored(null);
+                  void executeSingleUpdateCheck(targetKey, true);
+                }}
+              >
+                确认继续
+              </button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, color: 'var(--text-primary)', lineHeight: 1.55 }}>
+            {confirmCheckIgnored.isHub
+              ? '当前 Hub 已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'
+              : '当前插件已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'}
+          </p>
+        </HyperGlassModal>
+      )}
       {marketVisible && aboutOpen && (
         <HubAboutDialog
           apiUrl={hubUrl('api/hub-update')}
+          currentVersion={updateSnapshot?.hub.currentVersion}
           buildHeaders={buildAuthedHeaders}
           onAuthExpired={clearAuthSession}
           onClose={() => setAboutOpen(false)}

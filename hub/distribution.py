@@ -184,6 +184,40 @@ class PluginDistribution:
         if action == "refresh" and source.enabled:
             self.sources.snapshot(source, force=True)
 
+    def refresh_source_by_id(self, source_id: str, *, force: bool = True) -> tuple[dict[str, Any], str | None]:
+        source = next((s for s in self.sources.list() if s.id == source_id), None)
+        if source is None or not source.enabled:
+            raise HubError("绑定的软件源已停用或移除。", code="SOURCE_UNAVAILABLE", status_code=409)
+        return self.sources.snapshot(source, force=force)
+
+    def refresh_all_enabled_sources(
+        self,
+        *,
+        force: bool = True,
+        skip_source_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> dict[str, str | None]:
+        results: dict[str, str | None] = {}
+        for source in self.sources.list():
+            if not source.enabled or source.id in skip_source_ids:
+                continue
+            _doc, err = self.sources.snapshot(source, force=force)
+            results[source.id] = err
+        return results
+
+    def last_source_check_at(self) -> int | None:
+        enabled_ids = {s.id for s in self.sources.list() if s.enabled}
+        with self.sources.state_lock:
+            stamps = [
+                int(ts)
+                for sid, ts in self.sources.last_checked_at.items()
+                if sid in enabled_ids and isinstance(ts, (int, float)) and ts > 0
+            ]
+        return max(stamps) if stamps else None
+
+    def is_refreshing(self) -> bool:
+        with self._refresh_lock:
+            return self._refresh_thread is not None and self._refresh_thread.is_alive()
+
     def _start_catalog_refresh(self, sources: list[Source]) -> bool:
         with self._refresh_lock:
             if self._refresh_thread is not None and self._refresh_thread.is_alive():

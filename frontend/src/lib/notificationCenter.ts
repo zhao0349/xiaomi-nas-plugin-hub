@@ -1,6 +1,6 @@
 export type NotificationStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'interrupted';
 export type NotificationProgressMode = 'determinate' | 'indeterminate';
-export type NotificationActionKind = 'hub_cancel_download';
+export type NotificationActionKind = 'hub_cancel_download' | 'hub_cancel_batch_update';
 
 export interface NotificationLinkAction {
   label: string;
@@ -166,8 +166,9 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
   const percent = progressMode === 'determinate' ? rawPercent : null;
 
   const actionKind: NotificationActionKind | null =
-    isNotificationActive({ status }) && obj.actionKind === 'hub_cancel_download'
-      ? 'hub_cancel_download'
+    isNotificationActive({ status }) &&
+    (obj.actionKind === 'hub_cancel_download' || obj.actionKind === 'hub_cancel_batch_update')
+      ? obj.actionKind
       : null;
   const actionTarget =
     actionKind && typeof obj.actionTarget === 'string' && obj.actionTarget.trim()
@@ -301,6 +302,7 @@ export function resolveHubNotificationsBase(
   prefixKey: string;
   notificationsBase: string;
   cancelDownloadUrl: string;
+  cancelBatchUpdateUrl: string;
 } {
   let raw = (hubBasePrefix ?? '').trim().replace(/^\/[A-Za-z]:(?=\/|$)/, '');
   if (/^__[A-Z0-9_]+__$/.test(raw)) {
@@ -334,6 +336,7 @@ export function resolveHubNotificationsBase(
       prefixKey: '/',
       notificationsBase: joinAsset('./api/notifications'),
       cancelDownloadUrl: joinAsset('./api/install/cancel'),
+      cancelBatchUpdateUrl: joinAsset('./api/updates/batch/cancel'),
     };
   }
   if (raw === '/') {
@@ -341,6 +344,7 @@ export function resolveHubNotificationsBase(
       prefixKey: '/',
       notificationsBase: joinAsset('/api/notifications'),
       cancelDownloadUrl: joinAsset('/api/install/cancel'),
+      cancelBatchUpdateUrl: joinAsset('/api/updates/batch/cancel'),
     };
   }
   const trimmed = raw.replace(/\/+$/, '');
@@ -349,6 +353,7 @@ export function resolveHubNotificationsBase(
     prefixKey,
     notificationsBase: joinAsset(`${trimmed}/api/notifications`),
     cancelDownloadUrl: joinAsset(`${trimmed}/api/install/cancel`),
+    cancelBatchUpdateUrl: joinAsset(`${trimmed}/api/updates/batch/cancel`),
   };
 }
 
