@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   autoUpdateHistoryStatusMeta,
+  extractAutoUpdateStatusPayload,
   formatAutoUpdateSummary,
   formatAutoUpdateTimestamp,
   formatVersionTransition,
@@ -97,4 +98,47 @@ test('formatAutoUpdateSummary surfaces cold-start hint, paused targets, and late
   );
   assert.equal(autoUpdateHistoryStatusMeta('deferred').label, '已推迟');
   assert.match(outcome.outcomeHint, /Hub 本体 1\.3\.4 → 1\.3\.5 · 已更新/);
+});
+
+test('extractAutoUpdateStatusPayload strips response envelope fields and rejects invalid payloads', () => {
+  const base = sampleStatus({
+    config: { autoUpdateHub: true, autoUpdatePlugins: false, includeThirdPartySources: true },
+    lastCheckAt: 1760000100,
+    nextCheckAt: 1760003700,
+  });
+  const extracted = extractAutoUpdateStatusPayload({
+    ok: true,
+    extraEnvelopeField: 'ignored',
+    ...base,
+  });
+  assert.ok(extracted);
+  assert.equal('ok' in extracted, false);
+  assert.equal('extraEnvelopeField' in extracted, false);
+  assert.deepEqual(extracted.config, base.config);
+  assert.deepEqual(extracted.idleProfile, base.idleProfile);
+  assert.equal(extracted.lastCheckAt, 1760000100);
+  assert.equal(extracted.nextCheckAt, 1760003700);
+  assert.deepEqual(extracted.summary, base.summary);
+  assert.deepEqual(extracted.pausedTargets, base.pausedTargets);
+  assert.deepEqual(extracted.history, base.history);
+
+  const normalizedTimestamps = extractAutoUpdateStatusPayload({
+    ...base,
+    lastCheckAt: Number.NaN,
+    nextCheckAt: 'invalid',
+  });
+  assert.ok(normalizedTimestamps);
+  assert.equal(normalizedTimestamps.lastCheckAt, null);
+  assert.equal(normalizedTimestamps.nextCheckAt, null);
+
+  assert.equal(extractAutoUpdateStatusPayload(null), null);
+  assert.equal(extractAutoUpdateStatusPayload([]), null);
+  assert.equal(extractAutoUpdateStatusPayload({ ok: true }), null);
+  assert.equal(
+    extractAutoUpdateStatusPayload({
+      ...base,
+      config: { autoUpdateHub: 'yes', autoUpdatePlugins: false, includeThirdPartySources: false },
+    }),
+    null,
+  );
 });

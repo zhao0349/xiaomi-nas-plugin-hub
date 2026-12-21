@@ -1068,7 +1068,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       },
       plugins,
       batch: this.batchUpdate ? structuredClone(this.batchUpdate) : null,
-      auto: this.autoUpdatePayload(),
+      auto: this.autoUpdateStatus(),
     };
   }
 
@@ -1124,11 +1124,10 @@ export class HubStoreMock implements DemoEndpointHandler {
     }
   }
 
-  private autoUpdatePayload() {
+  private autoUpdateStatus() {
     const enabled = this.autoUpdateConfig.autoUpdateHub || this.autoUpdateConfig.autoUpdatePlugins;
     const nowSec = Math.floor(Date.now() / 1000);
     return {
-      ok: true,
       config: { ...this.autoUpdateConfig },
       idleProfile: {
         learning: false,
@@ -1147,6 +1146,13 @@ export class HubStoreMock implements DemoEndpointHandler {
       },
       pausedTargets: [],
       history: this.autoUpdateHistory,
+    };
+  }
+
+  private autoUpdatePayload() {
+    return {
+      ok: true,
+      ...this.autoUpdateStatus(),
     };
   }
 

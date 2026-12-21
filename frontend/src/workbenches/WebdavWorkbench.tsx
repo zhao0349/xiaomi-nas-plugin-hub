@@ -82,6 +82,16 @@ function sameDirectoryEndpoint(left: WebdavConnection | null, right: WebdavConne
   return left?.id === right?.id && left?.url === right?.url && left?.username === right?.username;
 }
 
+export function formatWebdavConnectionMeta(conn: Pick<WebdavConnection, 'url' | 'username'>): {
+  url: string;
+  username: string;
+  showSeparator: boolean;
+} {
+  const url = conn.url.trim();
+  const username = conn.username.trim();
+  return { url, username, showSeparator: Boolean(url && username) };
+}
+
 export const WebdavWorkbench: React.FC = () => {
   const [availableConnections, setAvailableConnections] = useState<WebdavConnection[]>([]);
   const [page, setPage] = useState('transfer');
@@ -658,15 +668,19 @@ export const WebdavWorkbench: React.FC = () => {
                       {PROVIDERS[conn.provider ?? 'webdav']}
                     </span>
                   </div>
-                  <div className="hg-dm-docker-meta hg-tabular-nums">
-                    <span>{conn.url}</span>
-                    {conn.username ? (
-                      <>
-                        <span>·</span>
-                        <span>账号：{conn.username}</span>
-                      </>
-                    ) : null}
-                  </div>
+                  {(() => {
+                    const meta = formatWebdavConnectionMeta(conn);
+                    if (!meta.url && !meta.username) {
+                      return null;
+                    }
+                    return (
+                      <div className="hg-dm-docker-meta hg-tabular-nums">
+                        {meta.url ? <span>{meta.url}</span> : null}
+                        {meta.showSeparator ? <span>·</span> : null}
+                        {meta.username ? <span>账号：{meta.username}</span> : null}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div className="hg-wb-actions">
                   <button

@@ -39,7 +39,7 @@ import { HubAboutDialog } from './components/HubAboutDialog';
 import { HyperGlassModal } from './components/HyperGlassModal';
 import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
-import type { AutoUpdateConfig } from './lib/autoUpdateState';
+import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
 import {
   formatBatchTerminalToast,
   formatSingleCheckToast,
@@ -464,7 +464,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         hub: body.hub as UpdateCenterSnapshot['hub'],
         plugins: body.plugins as UpdateCenterSnapshot['plugins'],
         batch: (body.batch as UpdateCenterSnapshot['batch']) ?? null,
-        auto: (body.auto as UpdateCenterSnapshot['auto']) ?? null,
+        auto: extractAutoUpdateStatusPayload(body.auto),
       };
       setUpdateSnapshot(snap);
       return snap;
@@ -1569,8 +1569,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       if (!resp.ok || !body?.ok) {
         throw new Error(typeof body?.error === 'string' ? body.error : '保存自动更新设置失败');
       }
+      const nextAuto = extractAutoUpdateStatusPayload(body);
+      if (!nextAuto) {
+        throw new Error('自动更新设置返回格式异常');
+      }
       updatesSeqRef.current += 1;
-      setUpdateSnapshot((prev) => (prev ? { ...prev, auto: body as unknown as UpdateCenterSnapshot['auto'] } : prev));
+      setUpdateSnapshot((prev) => (prev ? { ...prev, auto: nextAuto } : prev));
     } catch (err) {
       setAutoUpdateError(err instanceof Error ? err.message : '保存自动更新设置失败');
     } finally {

@@ -48,6 +48,42 @@ export interface AutoUpdateStatusPayload {
   history: AutoUpdateHistoryItem[];
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function extractAutoUpdateStatusPayload(raw: unknown): AutoUpdateStatusPayload | null {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const { config, idleProfile, lastCheckAt, nextCheckAt, summary, pausedTargets, history } = raw;
+  if (
+    !isPlainObject(config) ||
+    typeof config.autoUpdateHub !== 'boolean' ||
+    typeof config.autoUpdatePlugins !== 'boolean' ||
+    typeof config.includeThirdPartySources !== 'boolean' ||
+    !isPlainObject(idleProfile) ||
+    !isPlainObject(summary) ||
+    !Array.isArray(pausedTargets) ||
+    !Array.isArray(history)
+  ) {
+    return null;
+  }
+  return {
+    config: {
+      autoUpdateHub: config.autoUpdateHub,
+      autoUpdatePlugins: config.autoUpdatePlugins,
+      includeThirdPartySources: config.includeThirdPartySources,
+    },
+    idleProfile: idleProfile as unknown as AutoUpdateIdleProfile,
+    lastCheckAt: typeof lastCheckAt === 'number' && Number.isFinite(lastCheckAt) ? lastCheckAt : null,
+    nextCheckAt: typeof nextCheckAt === 'number' && Number.isFinite(nextCheckAt) ? nextCheckAt : null,
+    summary: summary as unknown as AutoUpdateStatusPayload['summary'],
+    pausedTargets: pausedTargets as AutoUpdatePausedTarget[],
+    history: history as AutoUpdateHistoryItem[],
+  };
+}
+
 export function formatAutoUpdateTimestamp(epochSec: number | null | undefined): string {
   if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) {
     return '暂无记录';

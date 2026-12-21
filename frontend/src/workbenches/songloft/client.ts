@@ -17,7 +17,14 @@ export interface EngineState {
   serverUrl: string;
   suggestedUrls: string[];
   engineError?: string;
-  scan?: { status: string; scanned_files: number; total_files: number; local_song_count: number; error?: string };
+  scan?: {
+    status: string;
+    scanned_files: number;
+    total_files: number;
+    local_song_count: number;
+    failed_files?: number;
+    error?: string;
+  };
 }
 
 function context() {

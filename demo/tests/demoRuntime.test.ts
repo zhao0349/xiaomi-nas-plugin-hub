@@ -453,12 +453,21 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(autoInitial.config.includeThirdPartySources, false);
   assert.ok(autoInitial.history.length >= 1);
 
+  const updatesSnapshot = (await (await router.handleFetch('./api/updates')).json()) as {
+    ok: boolean;
+    auto?: Record<string, unknown> | null;
+  };
+  assert.equal(updatesSnapshot.ok, true);
+  assert.ok(updatesSnapshot.auto);
+  assert.equal('ok' in updatesSnapshot.auto, false);
+
   const autoUpdated = (await (
     await router.handleFetch('./api/hub-update/auto', {
       method: 'POST',
       bodyText: JSON.stringify({ autoUpdateHub: true, autoUpdatePlugins: true, includeThirdPartySources: true }),
     })
   ).json()) as typeof autoInitial;
+  assert.equal(autoUpdated.ok, true);
   assert.equal(autoUpdated.config.autoUpdateHub, true);
   assert.equal(autoUpdated.config.autoUpdatePlugins, true);
   assert.equal(autoUpdated.config.includeThirdPartySources, true);
@@ -576,6 +585,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.ok((await coverRes.text()).includes('<svg'));
   for (const slUrl of [
     '/demo/songloft/api/local/state',
+    '/demo/songloft/api/library/scan/progress',
     '/demo/songloft/api/player',
     '/demo/songloft/api/library/playlists',
     '/demo/songloft/api/library/songs?playlistId=1',
@@ -583,8 +593,19 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     '/demo/songloft/api/devices',
     '/demo/songloft/api/local/devices',
   ]) {
-    const slPayload = (await (await router.handleFetch(slUrl)).json()) as { ok?: boolean; total?: number };
+    const slPayload = (await (await router.handleFetch(slUrl)).json()) as {
+      ok?: boolean;
+      total?: number;
+      failed_files?: number;
+      scan?: { failed_files?: number };
+    };
     assert.equal(slPayload.ok, true, `${slUrl} missing ok:true`);
+    if (slUrl === '/demo/songloft/api/local/state') {
+      assert.equal(slPayload.scan?.failed_files, 0);
+    }
+    if (slUrl === '/demo/songloft/api/library/scan/progress') {
+      assert.equal(slPayload.failed_files, 0);
+    }
     if (slUrl.includes('/library/songs')) {
       assert.ok((slPayload.total ?? 0) >= 6);
     }
