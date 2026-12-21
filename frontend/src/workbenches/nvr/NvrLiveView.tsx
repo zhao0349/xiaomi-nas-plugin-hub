@@ -262,6 +262,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     hasFfmpeg,
   ]);
 
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const audioChannelRef = useRef(plan?.audioChannel);
+  audioChannelRef.current = plan?.audioChannel;
+
   // Attach primary single-view video stream
   useEffect(() => {
     playerHandleRef.current?.destroy();
@@ -309,7 +314,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         sourceUrl: url,
         isLive: true,
         shouldResume: () => wantsPlayback.current,
-        muted: muted || plan.audioChannel === 'ws_audio',
+        muted: mutedRef.current || audioChannelRef.current === 'ws_audio',
         ensureSession: ensureMediaSession,
         onStatusChange: (st, detail) => {
           setPlayerStatus(st);
@@ -344,6 +349,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   // Sync mute state on video without restarting stream when videoMediaPath didn't change
   useEffect(() => {
     const videoMuted = muted || plan?.audioChannel === 'ws_audio';
+    if (videoRef.current) videoRef.current.muted = videoMuted;
     playerHandleRef.current?.setMuted(videoMuted);
   }, [muted, plan?.audioChannel]);
 

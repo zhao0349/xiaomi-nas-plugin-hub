@@ -20,11 +20,12 @@ import {
 } from '../../lib/nvrFullscreenOrientation';
 
 function isFocusVisibleTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element) || typeof target.matches !== 'function') {
+  const candidate = target as { matches?: (selector: string) => boolean } | null;
+  if (!candidate || typeof candidate.matches !== 'function') {
     return false;
   }
   try {
-    return target.matches(':focus-visible');
+    return candidate.matches(':focus-visible');
   } catch {
     return true;
   }
@@ -278,7 +279,12 @@ function NvrSpeedMenu({
       </button>
 
       {open ? (
-        <div role="menu" aria-label="播放倍速" className="nvr-speed-menu">
+        <div
+          role="menu"
+          aria-label="播放倍速"
+          className="nvr-speed-menu"
+          onMouseDown={(event) => event.preventDefault()}
+        >
           {rates.map((item, idx) => {
             const active = Math.abs(item - rate) < 0.01;
             return (
@@ -448,9 +454,15 @@ export function NvrPlayerControlBar({
         onInteraction?.();
       }}
       onKeyDown={(event) => event.stopPropagation()}
+      onPointerDown={(event) => {
+        if (event.pointerType === 'mouse' || event.pointerType === 'touch') {
+          setFocusWithin(false);
+        }
+      }}
       onFocus={(event) => {
-        if (isFocusVisibleTarget(event.target)) {
-          setFocusWithin(true);
+        const visible = isFocusVisibleTarget(event.target);
+        setFocusWithin(visible);
+        if (visible) {
           onInteraction?.();
         }
       }}

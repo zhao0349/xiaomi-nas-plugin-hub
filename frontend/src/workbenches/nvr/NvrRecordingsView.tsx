@@ -89,6 +89,8 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   const [origDuration, setOrigDuration] = useState(0);
   const [origMuted, setOrigMuted] = useState(false);
   const [origRate, setOrigRate] = useState(1);
+  const origRateRef = useRef(1);
+  origRateRef.current = origRate;
   const snapshotRunRef = useRef(0);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const playerPanel = useRef<HTMLElement>(null);
@@ -158,6 +160,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     snapshotRunRef.current += 1;
     setOrigPlaying(false);
     setOrigTime(0);
+    origRateRef.current = 1;
     setOrigRate(1);
     setOrigMuted(video.current?.muted ?? false);
     setOrigDuration(selected?.durationSec && Number.isFinite(selected.durationSec) ? selected.durationSec : 0);
@@ -176,6 +179,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
       if (!url || !await ensureMediaSession()) throw new Error('无法访问录像原片，请刷新后重试');
       if (!active) return;
       handle = attachNvrVideoPlayer({ video: target, kind: 'mp4', sourceUrl: url, isLive: false, muted: target.muted,
+        playbackRate: origRateRef.current,
         ensureSession: ensureMediaSession, onMediaError: reason => { if (active) setPlayError(reason); } });
       playerHandleRef.current = handle;
     })().catch(e => { if (active) setPlayError(e instanceof Error ? e.message : '播放失败'); });
@@ -246,6 +250,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   };
 
   const setOriginalRate = (nextRate: number) => {
+    origRateRef.current = nextRate;
     if (video.current) video.current.playbackRate = nextRate;
     playerHandleRef.current?.setPlaybackRate(nextRate);
     setOrigRate(nextRate);
