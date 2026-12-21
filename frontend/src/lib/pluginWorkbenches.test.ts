@@ -516,6 +516,16 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
     }),
   );
   assert.ok(pendingExpiredHtml.includes('授权码可能已过期，请刷新状态或重新申请'));
+  const pendingFractionHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      initialLiveSnapshot: {
+        containers: [],
+        hostPrivilege: { ...hpPending!, pendingRemainingSec: 590.9 },
+      },
+    }),
+  );
+  assert.ok(pendingFractionHtml.includes('剩余有效期 590 秒'));
+  assert.ok(!pendingFractionHtml.includes('590.9'));
   const enabledHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpEnabled } }));
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-banner"'));
   assert.ok(enabledHtml.includes('class="hg-modal-danger-box"'));
@@ -1368,6 +1378,10 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   const dockerWorkbenchSrc = fs.readFileSync(
     path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
     'utf8',
+  );
+  assert.ok(
+    dockerWorkbenchSrc.includes("'/api/host-privilege'"),
+    "DockerWorkbench missing endpoint '/api/host-privilege'",
   );
   for (const endpoint of [
     '/api/host-privilege/request/init',

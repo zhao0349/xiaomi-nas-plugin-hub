@@ -96,6 +96,9 @@ interface HostPrivRevokeModalState extends HostPrivChallengeModalState {
   triggerElementId?: string;
 }
 
+type HostPrivSyncReason = 'manual' | 'silent' | 'expiry' | 'conflict';
+type HostPrivSyncUiMode = 'idle' | 'manual' | 'expiry';
+
 function createClosedChallengeModalBase(): HostPrivChallengeModalState {
   return {
     open: false,
@@ -205,19 +208,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [hostPrivPendingDeadlineMs, setHostPrivPendingDeadlineMs] = useState<number | null>(() =>
     computeHostPrivilegePendingDeadlineMs(initialLiveSnapshot?.hostPrivilege, Date.now()),
   );
-  const [hostPrivPendingRemainingSec, setHostPrivPendingRemainingSec] = useState<number>(() =>
-    initialLiveSnapshot?.hostPrivilege?.state === 'PENDING'
-      ? initialLiveSnapshot.hostPrivilege.pendingRemainingSec
-      : 0,
-  );
-  const [refreshingHostPrivilege, setRefreshingHostPrivilege] = useState<boolean>(false);
-  const refreshingHostPrivilegeRef = useRef<boolean>(false);
+  const [hostPrivPendingRemainingSec, setHostPrivPendingRemainingSec] = useState<number>(() => {
+    const nowMs = Date.now();
+    return computeHostPrivilegePendingRemainingSec(
+      nowMs,
+      computeHostPrivilegePendingDeadlineMs(initialLiveSnapshot?.hostPrivilege, nowMs),
+    );
+  });
+  const [hostPrivSyncUiMode, setHostPrivSyncUiMode] = useState<HostPrivSyncUiMode>('idle');
+  const hostPrivInFlightSeqsRef = useRef<Set<number>>(new Set());
   const hostPrivFetchSeqRef = useRef(0);
   const hostPrivLastSyncAtRef = useRef<number>(Date.now());
   const hostPrivExpiredSyncCodeRef = useRef<string | null>(null);
   const applyHostPrivilegeSnapshot = useCallback(
     (nextHp: DockerHostPrivilegeStatus | null, receivedAtMs = Date.now()) => {
       hostPrivLastSyncAtRef.current = receivedAtMs;
+      hostPrivilegeRef.current = nextHp;
       setHostPrivilege(nextHp);
       if (nextHp && nextHp.state === 'PENDING') {
         if (
@@ -228,7 +234,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         const deadlineMs = computeHostPrivilegePendingDeadlineMs(nextHp, receivedAtMs);
         setHostPrivPendingDeadlineMs(deadlineMs);
-        setHostPrivPendingRemainingSec(deadlineMs !== null ? nextHp.pendingRemainingSec : 0);
+        setHostPrivPendingRemainingSec(
+          computeHostPrivilegePendingRemainingSec(receivedAtMs, deadlineMs),
+        );
       } else {
         hostPrivExpiredSyncCodeRef.current = null;
         setHostPrivPendingDeadlineMs(null);
@@ -372,8 +380,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeEngine(initialLiveSnapshot?.composeEngine ?? null);
     applyHostPrivilegeSnapshot(initialLiveSnapshot?.hostPrivilege ?? null);
     hostPrivFetchSeqRef.current += 1;
-    refreshingHostPrivilegeRef.current = false;
-    setRefreshingHostPrivilege(false);
+    hostPrivInFlightSeqsRef.current.clear();
+    setHostPrivSyncUiMode('idle');
     setHostPrivPanelOpen(false);
     lastHandledRevealSeqRef.current = 0;
     setHostPrivRevealSeq(0);
@@ -475,6 +483,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setPendingContainerUpgrades(normalized.pendingContainerUpgrades);
         setComposeEngine(normalized.composeEngine);
         if (currentHostPrivilege) {
+          hostPrivilegeRevisionRef.current += 1;
           applyHostPrivilegeSnapshot(normalized.hostPrivilege);
         }
         if (Array.isArray(res.data.operations)) {
@@ -501,19 +510,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     async (opts?: {
       signal?: AbortSignal;
       clearNoticeOnSuccess?: boolean;
-      manual?: boolean;
-      fromExpiry?: boolean;
-      silent?: boolean;
+      reason?: HostPrivSyncReason;
     }): Promise<DockerHostPrivilegeStatus | null> => {
+      const reason: HostPrivSyncReason = opts?.reason ?? 'silent';
       if (typeof window === 'undefined') {
         return null;
       }
-      if (opts?.silent && refreshingHostPrivilegeRef.current) {
+      if (reason === 'silent' && hostPrivInFlightSeqsRef.current.size > 0) {
         return null;
       }
       const ctx = resolveWorkbenchRuntimeContext('dockerctl');
       if (!ctx) {
-        if (opts?.manual) {
+        if (reason === 'manual') {
           setStatusNotice(formatBackendUnavailableMessage('刷新宿主级权限状态'));
         }
         return null;
@@ -521,8 +529,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       const seq = ++hostPrivFetchSeqRef.current;
       const hpRev = hostPrivilegeRevisionRef.current;
       const prevState = hostPrivilegeRef.current?.state ?? null;
-      refreshingHostPrivilegeRef.current = true;
-      setRefreshingHostPrivilege(true);
+      hostPrivInFlightSeqsRef.current.add(seq);
+      if (reason === 'manual' || reason === 'expiry') {
+        setHostPrivSyncUiMode(reason);
+      }
       try {
         const res = await workbenchApiGet<{ ok?: boolean; hostPrivilege?: unknown }>(
           ctx,
@@ -537,7 +547,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           return null;
         }
         if (!res.ok || !res.data) {
-          if (opts?.manual) {
+          if (reason === 'manual') {
             setStatusNotice(
               res.timedOut
                 ? '刷新宿主级权限状态超时，请稍后重试'
@@ -548,7 +558,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         const nextHp = normalizeDockerHostPrivilegePayload(res.data.hostPrivilege);
         if (!nextHp) {
-          if (opts?.manual) {
+          if (reason === 'manual') {
             setStatusNotice('刷新宿主级权限状态返回格式异常');
           }
           return null;
@@ -560,15 +570,19 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           void fetchLiveOverview({ clearNoticeOnSuccess: false });
         }
 
-        if (prevState === 'PENDING' && nextHp.state === 'ENABLED') {
+        if (reason === 'conflict') {
+          // Keep the caller's 409 error notice intact while syncing authoritative state.
+        } else if (prevState === 'PENDING' && nextHp.state === 'ENABLED') {
           setStatusNotice('检测到宿主级权限已通过 root SSH 批准开启。');
         } else if (prevState === 'PENDING' && nextHp.state === 'DISABLED') {
-          if (opts?.fromExpiry || opts?.silent) {
+          if (reason === 'expiry') {
             setStatusNotice('宿主级权限 SSH 授权码已过期，当前维持普通编排模式。');
-          } else if (opts?.manual) {
+          } else if (reason === 'silent') {
+            setStatusNotice('宿主级权限待审批申请已过期或取消，当前维持普通编排模式。');
+          } else if (reason === 'manual') {
             setStatusNotice('当前没有待审批的宿主级权限申请，维持普通编排模式。');
           }
-        } else if (opts?.manual && nextHp.state === 'PENDING') {
+        } else if (reason === 'manual' && nextHp.state === 'PENDING') {
           setStatusNotice(
             `已刷新状态，当前仍等待 root SSH 批准（剩余有效期 ${nextHp.pendingRemainingSec} 秒）。`,
           );
@@ -577,9 +591,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         return nextHp;
       } finally {
+        hostPrivInFlightSeqsRef.current.delete(seq);
         if (seq === hostPrivFetchSeqRef.current) {
-          refreshingHostPrivilegeRef.current = false;
-          setRefreshingHostPrivilege(false);
+          setHostPrivSyncUiMode('idle');
         }
       }
     },
@@ -987,7 +1001,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const refreshHostPrivilegeOnConflict = (errorCode: string | null | undefined) => {
     if (isHostPrivilegeStateConflict(errorCode)) {
-      void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, silent: true });
+      void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, reason: 'conflict' });
     }
   };
 
@@ -1014,7 +1028,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         }
         if (hostPrivExpiredSyncCodeRef.current !== activeCode) {
           hostPrivExpiredSyncCodeRef.current = activeCode;
-          void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, fromExpiry: true });
+          void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, reason: 'expiry' });
         }
       }
     };
@@ -1048,13 +1062,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      if (refreshingHostPrivilegeRef.current) {
+      if (hostPrivInFlightSeqsRef.current.size > 0) {
         return;
       }
       if (Date.now() - hostPrivLastSyncAtRef.current < minElapsedMs) {
         return;
       }
-      void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, silent: true });
+      void fetchHostPrivilegeStatus({ clearNoticeOnSuccess: false, reason: 'silent' });
     };
     const intervalId = window.setInterval(
       () => maybeCalibrate(HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS - 1000),
@@ -2477,7 +2491,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     >
                       {hostPrivPendingRemainingSec > 0
                         ? ` · 剩余有效期 ${hostPrivPendingRemainingSec} 秒`
-                        : refreshingHostPrivilege
+                        : hostPrivSyncUiMode === 'expiry' || hostPrivSyncUiMode === 'manual'
                           ? ' · 授权码已到期，正在同步状态…'
                           : ' · 授权码可能已过期，请刷新状态或重新申请'}
                     </span>
@@ -2519,11 +2533,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-sm"
-                    disabled={refreshingHostPrivilege || refreshingOverview || mutationBusy}
-                    onClick={() => void fetchHostPrivilegeStatus({ manual: true })}
+                    disabled={hostPrivSyncUiMode === 'manual' || refreshingOverview || mutationBusy}
+                    onClick={() => void fetchHostPrivilegeStatus({ reason: 'manual' })}
                     data-testid="docker-host-privilege-refresh-btn"
                   >
-                    <span>{refreshingHostPrivilege ? '刷新中…' : '刷新状态'}</span>
+                    <span>{hostPrivSyncUiMode === 'manual' ? '刷新中…' : '刷新状态'}</span>
                   </button>
                   <button
                     type="button"
