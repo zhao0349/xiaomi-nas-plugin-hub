@@ -110,7 +110,21 @@ export const WebdavWorkbench: React.FC = () => {
   const dirBrowseSeqRef = useRef(0);
   const remoteConnection = useRef<WebdavConnection | null>(null);
   const statusRequest = useRef(0);
+  const mountedRef = useRef(true);
+  const statusControllerRef = useRef<AbortController | null>(null);
+  const tasksControllerRef = useRef<AbortController | null>(null);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusControllerRef.current?.abort();
+      statusControllerRef.current = null;
+      tasksControllerRef.current?.abort();
+      tasksControllerRef.current = null;
+    };
+  }, []);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [taskModalError, setTaskModalError] = useState<string | null>(null);
@@ -130,7 +144,7 @@ export const WebdavWorkbench: React.FC = () => {
   const [savedTasks, setSavedTasks] = useState<SavedWebdavTask[]>([]);
 
   const fetchLiveStatus = useCallback(
-    async (opts?: { signal?: AbortSignal; tasksOnly?: boolean }) => {
+    async (opts?: { signal?: AbortSignal; tasksOnly?: boolean; advanceSeq?: boolean; silent?: boolean }) => {
       if (typeof window === 'undefined') {
         return false;
       }
@@ -138,9 +152,39 @@ export const WebdavWorkbench: React.FC = () => {
       if (!ctx) {
         return false;
       }
+      const tasksOnly = Boolean(opts?.tasksOnly);
+      const advanceSeq = !tasksOnly || Boolean(opts?.advanceSeq);
+      const silent = opts?.silent ?? (tasksOnly && !opts?.advanceSeq);
       // A background task read must never supersede a manual refresh or a mutation readback.
-      const request = opts?.tasksOnly ? statusRequest.current : ++statusRequest.current;
-      if (!opts?.tasksOnly) setLoadingStatus(true);
+      if (advanceSeq) {
+        statusRequest.current += 1;
+        statusControllerRef.current?.abort();
+        statusControllerRef.current = null;
+        if (tasksOnly && mountedRef.current) {
+          setLoadingStatus(false);
+        }
+      }
+      const controller = new AbortController();
+      if (tasksOnly) {
+        tasksControllerRef.current?.abort();
+        tasksControllerRef.current = controller;
+      } else {
+        tasksControllerRef.current?.abort();
+        tasksControllerRef.current = null;
+        statusControllerRef.current = controller;
+        setLoadingStatus(true);
+      }
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const request = statusRequest.current;
       try {
         const res = await workbenchApiGet<{
           ok?: boolean;
@@ -149,16 +193,23 @@ export const WebdavWorkbench: React.FC = () => {
           connections?: RawBackendWebdavConnection[];
           tasks?: SavedWebdavTask[];
           nasDirectories?: string[];
-        }>(ctx, opts?.tasksOnly ? '/api/tasks' : '/api/status', { signal: opts?.signal });
-        if (opts?.signal?.aborted || request !== statusRequest.current) {
+        }>(ctx, tasksOnly ? '/api/tasks' : '/api/status', { signal: controller.signal });
+        if (controller.signal.aborted || request !== statusRequest.current || !mountedRef.current) {
           return false;
         }
-        if (!res.ok || !res.data) {
-          if (!opts?.tasksOnly) setActionError(res.error || '读取 WebDAV 服务端状态失败');
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          if (!silent) {
+            setActionError(res.error || (tasksOnly ? '读取 WebDAV 任务状态失败' : '读取 WebDAV 服务端状态失败'));
+          }
           return false;
         }
         setSavedTasks(Array.isArray(res.data.tasks) ? res.data.tasks : []);
-        if (opts?.tasksOnly) return true;
+        if (tasksOnly) {
+          if (!silent) {
+            setActionError(null);
+          }
+          return true;
+        }
         setSettingsLoaded(true);
         setPoolReady(Boolean(res.data.poolReady));
         const mappedConns: WebdavConnection[] = Array.isArray(res.data.connections)
@@ -184,7 +235,15 @@ export const WebdavWorkbench: React.FC = () => {
         setActionError(null);
         return true;
       } finally {
-        if (!opts?.tasksOnly && !opts?.signal?.aborted && request === statusRequest.current) {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (tasksOnly) {
+          if (tasksControllerRef.current === controller) {
+            tasksControllerRef.current = null;
+          }
+        } else if (statusControllerRef.current === controller) {
+          statusControllerRef.current = null;
+        }
+        if (!tasksOnly && request === statusRequest.current && mountedRef.current) {
           setLoadingStatus(false);
         }
       }
@@ -544,7 +603,7 @@ export const WebdavWorkbench: React.FC = () => {
         setActionError(res.error || '操作 WebDAV 任务失败');
         return;
       }
-      await fetchLiveStatus();
+      await fetchLiveStatus({ tasksOnly: true, advanceSeq: true });
       toast(
         action === 'run_now' ? `已触发后台同步任务：${taskName}` : `已删除 WebDAV 任务：${taskName}`,
       );

@@ -151,12 +151,18 @@ export const PcBackupWorkbench: React.FC = () => {
   const dirBrowseSeqRef = useRef(0);
   const mountedRef = useRef<boolean>(true);
   const statusSeqRef = useRef<number>(0);
+  const statusControllerRef = useRef<AbortController | null>(null);
+  const jobsControllerRef = useRef<AbortController | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      statusControllerRef.current?.abort();
+      statusControllerRef.current = null;
+      jobsControllerRef.current?.abort();
+      jobsControllerRef.current = null;
     };
   }, []);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -232,6 +238,21 @@ export const PcBackupWorkbench: React.FC = () => {
       if (!ctx) {
         return false;
       }
+      statusControllerRef.current?.abort();
+      jobsControllerRef.current?.abort();
+      jobsControllerRef.current = null;
+      const controller = new AbortController();
+      statusControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
       const reqSeq = ++statusSeqRef.current;
       setLoadingStatus(true);
       try {
@@ -244,11 +265,11 @@ export const PcBackupWorkbench: React.FC = () => {
           lanTlsPort?: number;
           companionRelease?: PcBackupCompanionReleaseInfo;
           directories?: string[];
-        }>(ctx, '/api/status', { signal: opts?.signal });
-        if (opts?.signal?.aborted || reqSeq !== statusSeqRef.current || !mountedRef.current) {
+        }>(ctx, '/api/status', { signal: controller.signal });
+        if (controller.signal.aborted || reqSeq !== statusSeqRef.current || !mountedRef.current) {
           return false;
         }
-        if (!res.ok || !res.data) {
+        if (!res.ok || !res.data || res.data.ok !== true) {
           setActionError(res.error || '读取 PC 备份服务端状态失败');
           return false;
         }
@@ -277,7 +298,11 @@ export const PcBackupWorkbench: React.FC = () => {
         setActionError(null);
         return true;
       } finally {
-        if (!opts?.signal?.aborted && reqSeq === statusSeqRef.current && mountedRef.current) {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (statusControllerRef.current === controller) {
+          statusControllerRef.current = null;
+        }
+        if (reqSeq === statusSeqRef.current && mountedRef.current) {
           setLoadingStatus(false);
         }
       }
@@ -298,14 +323,35 @@ export const PcBackupWorkbench: React.FC = () => {
       if (!ctx) {
         return null;
       }
-      const reqSeq = opts?.advanceSeq ? ++statusSeqRef.current : statusSeqRef.current;
+      if (opts?.advanceSeq) {
+        statusSeqRef.current += 1;
+        statusControllerRef.current?.abort();
+        statusControllerRef.current = null;
+        if (mountedRef.current) {
+          setLoadingStatus(false);
+        }
+      }
+      jobsControllerRef.current?.abort();
+      const controller = new AbortController();
+      jobsControllerRef.current = controller;
+      const onExternalAbort = () => {
+        controller.abort();
+      };
+      if (opts?.signal) {
+        if (opts.signal.aborted) {
+          controller.abort();
+        } else {
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const reqSeq = statusSeqRef.current;
       try {
         const res = await workbenchApiGet<{
           ok?: boolean;
           jobs?: PcBackupJobItem[];
           devices?: PcBackupDeviceItem[];
-        }>(ctx, '/api/jobs?mode=light', { signal: opts?.signal });
-        if (opts?.signal?.aborted || reqSeq !== statusSeqRef.current || !mountedRef.current) {
+        }>(ctx, '/api/jobs?mode=light', { signal: controller.signal });
+        if (controller.signal.aborted || reqSeq !== statusSeqRef.current || !mountedRef.current) {
           return null;
         }
         if (!res.ok || !res.data || res.data.ok !== true) {
@@ -325,6 +371,11 @@ export const PcBackupWorkbench: React.FC = () => {
         return nextJobs;
       } catch {
         return null;
+      } finally {
+        opts?.signal?.removeEventListener('abort', onExternalAbort);
+        if (jobsControllerRef.current === controller) {
+          jobsControllerRef.current = null;
+        }
       }
     },
     [],

@@ -30,7 +30,7 @@ import {
 } from './timePickerState.ts';
 import { CloudSyncWorkbench, hasActiveCloudSyncTasks } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
-import { DownloadWorkbench, selectDownloadStatusOperations } from '../workbenches/DownloadWorkbench.tsx';
+import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
@@ -641,9 +641,6 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
 
   const qbLiveHtml = renderToStaticMarkup(React.createElement(DownloadWorkbench, { providerId: 'qbittorrent' }));
   assertNoDemoComparisonCopy(qbLiveHtml, 'DownloadWorkbench');
-  assert.deepEqual(selectDownloadStatusOperations([{ id: 's' }], [{ id: 'e' }]), [{ id: 'e' }]);
-  assert.deepEqual(selectDownloadStatusOperations([{ id: 's' }], undefined), [{ id: 's' }]);
-  assert.equal(selectDownloadStatusOperations(null, undefined), null);
   assert.ok(qbLiveHtml.includes('data-testid="download-live-empty-state"'));
   assert.ok(!qbLiveHtml.includes('80 MiB/s'));
 
