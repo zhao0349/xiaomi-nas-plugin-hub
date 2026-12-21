@@ -1462,6 +1462,82 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);
   assert.match(timePickerCss, /backdrop-filter:/);
 
+  const nvrTimelineCss = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/nvr/nvrTimeline.css'),
+    'utf8',
+  );
+  const nvrFullscreenBarRule =
+    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.ok(nvrFullscreenBarRule.length > 0);
+  assert.equal(/backdrop-filter/i.test(nvrFullscreenBarRule), false);
+  const nvrBlurLayersRule =
+    nvrTimelineCss.match(/\.nvr-player-bar-blur-layers\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(nvrBlurLayersRule, /display:\s*none;/);
+  assert.match(
+    nvrTimelineCss,
+    /@supports\s*\([\s\S]*backdrop-filter:\s*blur\(8px\)[\s\S]*mask-image:\s*linear-gradient\([\s\S]*\.nvr-player-shell:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*block;\s*\}/,
+  );
+  for (let layer = 1; layer <= 5; layer += 1) {
+    const layerRule =
+      nvrTimelineCss.match(
+        new RegExp(`\\.nvr-player-bar-blur-layer:nth-child\\(${layer}\\)\\s*\\{[^}]*\\}`),
+      )?.[0] ?? '';
+    assert.match(layerRule, /backdrop-filter:\s*blur\(/);
+    assert.match(layerRule, /mask-image:\s*linear-gradient\(/);
+    assert.match(layerRule, /-webkit-mask-image:\s*linear-gradient\(/);
+  }
+  const coarseMediaBlock = nvrTimelineCss.split('@media (pointer: coarse)')[1] ?? '';
+  assert.match(
+    coarseMediaBlock,
+    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
+  );
+  for (const selector of [
+    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':host-context(.no-backdrop-blur) .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':host-context([data-glass-capability="fallback"]) .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':root.no-backdrop-blur .nvr-inline-play',
+    ':root[data-glass-capability="fallback"] .nvr-fs-center-btn',
+    ':host-context(.no-backdrop-blur) .nvr-speed-menu',
+    ':host-context([data-glass-capability="fallback"]) .nvr-speed-menu',
+  ]) {
+    assert.ok(nvrTimelineCss.includes(selector), `nvrTimeline.css missing fallback selector ${selector}`);
+  }
+  const reducedTransparencyBlock =
+    nvrTimelineCss.split('@media (prefers-reduced-transparency: reduce)')[1] ?? '';
+  assert.match(
+    reducedTransparencyBlock,
+    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
+  );
+  assert.match(reducedTransparencyBlock, /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*backdrop-filter:\s*none\s*!important;/);
+  assert.match(reducedTransparencyBlock, /\.nvr-speed-menu\s*\{[^}]*backdrop-filter:\s*none\s*!important;/);
+  assert.match(
+    nvrTimelineCss,
+    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*backdrop-filter:\s*blur\(12px\)/,
+  );
+  assert.equal(nvrTimelineCss.includes('.nvr-stage-play-icon polygon'), false);
+  assert.equal(nvrTimelineCss.includes('.nvr-fs-center-btn.is-paused'), false);
+  const nvrBarHiddenRule =
+    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-hidden\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(nvrBarHiddenRule, /pointer-events:\s*none;/);
+  assert.match(nvrBarHiddenRule, /visibility:\s*hidden;/);
+  const reducedMotionBlock =
+    nvrTimelineCss.split('@media (prefers-reduced-motion: reduce)')[1] ?? '';
+  assert.match(reducedMotionBlock, /\.nvr-player-bar\.is-fullscreen[\s\S]*transition:\s*none;/);
+
+  const nvrControlsSrc = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/nvr/NvrPlayerControls.tsx'),
+    'utf8',
+  );
+  assert.ok(nvrControlsSrc.includes('className="nvr-player-bar-backdrop"'));
+  assert.ok(nvrControlsSrc.includes('visible={shown}'));
+  assert.ok(nvrControlsSrc.includes('if (active !== backdrop)'));
+  const nvrStageSrc = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
+    'utf8',
+  );
+  assert.ok(nvrStageSrc.includes("!el.closest('[inert]')"));
+
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
   assert.equal(
