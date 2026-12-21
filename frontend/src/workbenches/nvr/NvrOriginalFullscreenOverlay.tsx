@@ -118,19 +118,10 @@ export function NvrOriginalFullscreenOverlay({
   };
 
   const handleBackdropClick = () => {
-    setControlsVisible((prev) => {
-      const next = !prev;
-      if (next && playing && !dragging) {
-        clearHideTimer();
-        hideTimerRef.current = window.setTimeout(() => {
-          hideTimerRef.current = null;
-          setControlsVisible(false);
-        }, AUTO_HIDE_MS);
-      } else {
-        clearHideTimer();
-      }
-      return next;
-    });
+    if (!playing || dragging) {
+      return;
+    }
+    setControlsVisible((prev) => !prev);
   };
 
   const handleBackdropKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -195,13 +186,6 @@ export function NvrOriginalFullscreenOverlay({
       onSeek(target);
     }
     setControlsVisible(true);
-    if (playing) {
-      clearHideTimer();
-      hideTimerRef.current = window.setTimeout(() => {
-        hideTimerRef.current = null;
-        setControlsVisible(false);
-      }, AUTO_HIDE_MS);
-    }
   };
 
   const handleTrackKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -229,7 +213,7 @@ export function NvrOriginalFullscreenOverlay({
     }
   };
 
-  const rateLabel = Number.isInteger(rate) ? `${rate}×` : `${rate}×`;
+  const rateLabel = `${rate}×`;
 
   return (
     <div className={`nvr-orig-fs-layer${shown ? ' is-visible' : ''}`}>
@@ -237,7 +221,7 @@ export function NvrOriginalFullscreenOverlay({
         ref={backdropRef}
         type="button"
         className="nvr-orig-fs-backdrop"
-        aria-label={shown ? '隐藏播放控制条' : '显示播放控制条'}
+        aria-label={playing ? (shown ? '隐藏播放控制条' : '显示播放控制条') : '播放控制条已显示'}
         onClick={handleBackdropClick}
         onKeyDown={handleBackdropKeyDown}
       />

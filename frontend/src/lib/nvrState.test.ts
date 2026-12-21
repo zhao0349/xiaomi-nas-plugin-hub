@@ -1290,8 +1290,8 @@ test('live stream audio/transport selection auto-couples soft conflicts and surf
   assert.equal(mutedHls.effectiveAudioMode, 'hls_aac');
   assert.equal(mutedHls.hasAudioTrack, true);
 
-  // Muted H.264 sub on FLV predicts ws_audio
-  const mutedFlv = resolveLiveStreamPlan({
+  // Muted H.264 sub with preferredAudioMode=hls_aac and preferredTransport=flv stays consistent across mute/unmute
+  const mutedHlsOverFlv = resolveLiveStreamPlan({
     camera: hevcCam,
     qualityPref: 'sub',
     hostChannel: 'lan_browser',
@@ -1302,8 +1302,50 @@ test('live stream audio/transport selection auto-couples soft conflicts and surf
     preferredTransport: 'flv',
     hasFfmpeg: true,
   });
+  const unmutedHlsOverFlv = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  assert.equal(mutedHlsOverFlv.transport, 'hls');
+  assert.equal(mutedHlsOverFlv.effectiveAudioMode, 'hls_aac');
+  assert.equal(unmutedHlsOverFlv.transport, mutedHlsOverFlv.transport);
+  assert.equal(unmutedHlsOverFlv.effectiveAudioMode, mutedHlsOverFlv.effectiveAudioMode);
+  assert.equal(mutedHlsOverFlv.canSelectFlv, true);
+
+  // Muted and unmuted H.264 sub on FLV + WS G.711 both stay on FLV + ws_audio
+  const mutedFlv = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: false,
+    preferredAudioMode: 'ws_audio',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  const unmutedFlv = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'ws_audio',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
   assert.equal(mutedFlv.transport, 'flv');
   assert.equal(mutedFlv.effectiveAudioMode, 'ws_audio');
+  assert.equal(unmutedFlv.transport, 'flv');
+  assert.equal(unmutedFlv.effectiveAudioMode, 'ws_audio');
 
   // Selecting FLV while hls_aac is active auto-switches audio to ws_audio (regardless of mute)
   assert.deepEqual(applyLiveTransportModeSelection('flv', 'hls_aac', mutedHls), {
@@ -1339,6 +1381,7 @@ test('live stream audio/transport selection auto-couples soft conflicts and surf
     hasFfmpeg: true,
   });
   assert.equal(hevcMain.canUseFlv, false);
+  assert.equal(hevcMain.canSelectFlv, false);
   assert.equal(applyLiveTransportModeSelection('flv', 'hls_aac', hevcMain), null);
   assert.match(resolveLiveSettingsHints({ camera: hevcCam, plan: hevcMain, hasFfmpeg: true }).transportHint || '', /HEVC/);
 
@@ -1383,7 +1426,7 @@ test('live stream audio/transport selection auto-couples soft conflicts and surf
   assert.equal(subNoAudioPlan.effectiveAudioMode, 'ws_audio');
   assert.equal(applyLiveAudioModeSelection('hls_aac', 'hls', subNoAudioPlan), null);
 
-  // Camera with audio disabled disables both audio modes and surfaces clear hint
+  // Camera with audio disabled disables both audio modes, keeps FLV selectable, and normalizes hls_aac->ws_audio
   const audioOffCam = makeCamera({ audioEnabled: false });
   const audioOffPlan = resolveLiveStreamPlan({
     camera: audioOffCam,
@@ -1397,17 +1440,46 @@ test('live stream audio/transport selection auto-couples soft conflicts and surf
     hasFfmpeg: true,
   });
   assert.equal(audioOffPlan.hasAudioTrack, false);
+  assert.equal(audioOffPlan.canSelectFlv, true);
   assert.equal(audioOffPlan.effectiveAudioMode, null);
   assert.equal(applyLiveAudioModeSelection('ws_audio', 'hls', audioOffPlan), null);
+  assert.deepEqual(applyLiveTransportModeSelection('flv', 'hls_aac', audioOffPlan), {
+    audioMode: 'ws_audio',
+    transportMode: 'flv',
+  });
   assert.match(resolveLiveSettingsHints({ camera: audioOffCam, plan: audioOffPlan, hasFfmpeg: true }).audioHint || '', /未启用声音/);
 
-  // Sub stream has audio, main stream lacks audio, no FFmpeg -> neither mode usable
+  // Sub stream has audio, main stream lacks audio, with FFmpeg -> HLS+AAC only (FLV disabled with accurate hint)
   const subOnlyAudioCam = makeCamera({
     probed: {
       ...hevcCam.probed!,
       main: { ...hevcCam.probed!.main, audioCodec: null, audioSampleRate: null, audioChannels: null },
     },
   });
+  const subOnlyFfmpegPlan = resolveLiveStreamPlan({
+    camera: subOnlyAudioCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  assert.equal(subOnlyFfmpegPlan.canUseFlv, true);
+  assert.equal(subOnlyFfmpegPlan.canSelectFlv, false);
+  assert.equal(subOnlyFfmpegPlan.canUseHlsAac, true);
+  assert.equal(subOnlyFfmpegPlan.canUseWsAudio, false);
+  assert.equal(subOnlyFfmpegPlan.transport, 'hls');
+  assert.equal(subOnlyFfmpegPlan.effectiveAudioMode, 'hls_aac');
+  assert.equal(applyLiveTransportModeSelection('flv', 'hls_aac', subOnlyFfmpegPlan), null);
+  assert.match(
+    resolveLiveSettingsHints({ camera: subOnlyAudioCam, plan: subOnlyFfmpegPlan, hasFfmpeg: true }).transportHint || '',
+    /仅支持 HLS \+ AAC/,
+  );
+
+  // Sub stream has audio, main stream lacks audio, no FFmpeg -> neither mode usable
   const unusablePlan = resolveLiveStreamPlan({
     camera: subOnlyAudioCam,
     qualityPref: 'sub',

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import {
   isTransientModalLayerTop,
@@ -16,6 +16,8 @@ import {
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const GRAVITY_DEBOUNCE_MS = 250;
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 function isStageNativeFullscreen(el: HTMLDivElement): boolean {
   return el.matches(':fullscreen') || el.ownerDocument.fullscreenElement === el;
@@ -26,6 +28,9 @@ export function useNvrFullscreen() {
   const [mode, setMode] = useState<'inline' | 'native' | 'window'>('inline');
   const [portrait, setPortrait] = useState<boolean>(false);
   const [fallbackDirection, setFallbackDirection] = useState<NvrLandscapeDirection>('cw');
+  const currentDirectionRef = useRef<NvrLandscapeDirection>('cw');
+  const pendingDirectionRef = useRef<NvrLandscapeDirection | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
   const layerId = `nvr-fullscreen-${useId()}`;
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasFullscreenRef = useRef(false);
@@ -168,8 +173,14 @@ export function useNvrFullscreen() {
     };
   }, [stage, win, touch, mode]);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!fullscreen) {
+      if (debounceTimerRef.current !== null && win) {
+        win.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingDirectionRef.current = null;
+      currentDirectionRef.current = 'cw';
       setFallbackDirection('cw');
       setPortrait(false);
       return;
@@ -198,39 +209,62 @@ export function useNvrFullscreen() {
     if (!win || !fullscreen || !touch || !portrait) {
       return;
     }
+    // Intentionally passive: do not call DeviceMotionEvent.requestPermission() on iOS 13+
+    // to avoid interrupting fullscreen playback with a system motion permission prompt.
+    // iOS Safari rotates natively in LAN browser mode; portrait-locked WebViews fall back to cw 90deg.
+    // isIosGravityInverted still corrects sign inversion when motion events fire without prompting.
     const isIos = isIosGravityInverted(win.navigator);
     let hasMotionSignal = false;
+    const clearPending = () => {
+      if (debounceTimerRef.current !== null) {
+        win.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingDirectionRef.current = null;
+    };
+    const scheduleDirection = (next: NvrLandscapeDirection | null) => {
+      if (!next || next === currentDirectionRef.current) {
+        clearPending();
+        return;
+      }
+      if (pendingDirectionRef.current === next) {
+        return;
+      }
+      clearPending();
+      pendingDirectionRef.current = next;
+      debounceTimerRef.current = win.setTimeout(() => {
+        debounceTimerRef.current = null;
+        pendingDirectionRef.current = null;
+        currentDirectionRef.current = next;
+        setFallbackDirection(next);
+      }, GRAVITY_DEBOUNCE_MS);
+    };
     const onMotion = (event: DeviceMotionEvent) => {
       const accel = event.accelerationIncludingGravity;
       if (!accel) return;
       if (typeof accel.x === 'number' && Number.isFinite(accel.x) && typeof accel.y === 'number' && Number.isFinite(accel.y)) {
         hasMotionSignal = true;
       }
-      const next = resolveGravityLandscapeDirection({
+      scheduleDirection(resolveGravityLandscapeDirection({
         kind: 'motion',
         x: accel.x,
         y: accel.y,
         z: accel.z,
         isIos,
-      });
-      if (next) {
-        setFallbackDirection(next);
-      }
+      }));
     };
     const onOrientation = (event: DeviceOrientationEvent) => {
       if (hasMotionSignal) return;
-      const next = resolveGravityLandscapeDirection({
+      scheduleDirection(resolveGravityLandscapeDirection({
         kind: 'orientation',
         beta: event.beta,
         gamma: event.gamma,
-      });
-      if (next) {
-        setFallbackDirection(next);
-      }
+      }));
     };
     win.addEventListener('devicemotion', onMotion, { passive: true });
     win.addEventListener('deviceorientation', onOrientation, { passive: true });
     return () => {
+      clearPending();
       win.removeEventListener('devicemotion', onMotion);
       win.removeEventListener('deviceorientation', onOrientation);
     };
@@ -238,30 +272,47 @@ export function useNvrFullscreen() {
 
   const rotation: NvrFullscreenRotation = fullscreen && touch && portrait ? fallbackDirection : 'none';
 
-  async function toggleFullscreen() {
+  const exitFullscreen = useCallback(async () => {
     if (!stage) return;
-    if (mode === 'window') { setMode('inline'); return; }
-    const doc = stage.ownerDocument;
-    if (mode === 'native') {
-      if (isStageNativeFullscreen(stage)) {
-        try { await doc.exitFullscreen(); }
-        catch { /* The browser may have handled Escape first. */ }
-      }
+    if (mode === 'window') {
+      setMode('inline');
       return;
     }
+    const doc = stage.ownerDocument;
+    if (mode === 'native' && isStageNativeFullscreen(stage)) {
+      try { await doc.exitFullscreen(); }
+      catch { /* The browser may have handled Escape first. */ }
+    }
+  }, [mode, stage]);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (!stage) return;
+    if (mode !== 'inline') {
+      await exitFullscreen();
+      return;
+    }
+    const doc = stage.ownerDocument;
+    const targetWin = doc.defaultView;
     capturePreviousFocus(stage);
     if (doc.fullscreenEnabled && stage.requestFullscreen) {
       try {
         await stage.requestFullscreen();
         if (isStageNativeFullscreen(stage)) {
+          if (detectTouchMobileDevice(targetWin)) {
+            setPortrait(isPortraitViewport(targetWin));
+          }
           setMode('native');
           return;
         }
       } catch { /* Embedded browsers may restrict the native API. */ }
     }
+    if (detectTouchMobileDevice(targetWin)) {
+      setPortrait(isPortraitViewport(targetWin));
+    }
     setMode('window');
-  }
-  return { stageRef, fullscreen, touch, rotation, toggleFullscreen };
+  }, [capturePreviousFocus, exitFullscreen, mode, stage]);
+
+  return { stageRef, fullscreen, touch, rotation, toggleFullscreen, exitFullscreen };
 }
 
 type StageProps = HTMLAttributes<HTMLDivElement> & {

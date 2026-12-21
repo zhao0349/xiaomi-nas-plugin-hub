@@ -408,16 +408,17 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   ]);
 
   const canControlPlayback = engineStatus === 'running' && Boolean(activeCamera?.enabled);
+  const isActiveOrLoading =
+    !userPaused &&
+    (!paused ||
+      playerStatus === 'connecting' ||
+      playerStatus === 'buffering' ||
+      playerStatus === 'reconnecting');
+  const displayPaused = !isActiveOrLoading;
 
   const togglePlayback = () => {
     if (!canControlPlayback) return;
     const video = videoRef.current;
-    const isActiveOrLoading =
-      !userPaused &&
-      (!paused ||
-        playerStatus === 'connecting' ||
-        playerStatus === 'buffering' ||
-        playerStatus === 'reconnecting');
     if (isActiveOrLoading) {
       wantsPlayback.current = false;
       setUserPaused(true);
@@ -614,13 +615,13 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
 
           <NvrFullscreenStage
             controls={fs}
-            paused={paused}
+            paused={displayPaused}
             showInlinePlay={userPaused}
             onTogglePlayback={togglePlayback}
             role={canControlPlayback ? 'button' : undefined}
             tabIndex={canControlPlayback ? 0 : -1}
-            aria-label={canControlPlayback ? (paused ? '继续直播' : '暂停直播') : undefined}
-            aria-pressed={canControlPlayback ? !paused : undefined}
+            aria-label={canControlPlayback ? (displayPaused ? '继续直播' : '暂停直播') : undefined}
+            aria-pressed={canControlPlayback ? !displayPaused : undefined}
             data-testid="nvr-live-stage"
             onClick={canControlPlayback ? togglePlayback : undefined}
             onKeyDown={canControlPlayback ? (e) => {
@@ -715,8 +716,8 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                 onClick={togglePlayback}
                 data-testid="nvr-live-play-toggle-btn"
               >
-                <HyperGlassIcon name={paused ? 'play' : 'pause'} size={15} />
-                <span>{paused ? '继续直播' : '暂停'}</span>
+                <HyperGlassIcon name={displayPaused ? 'play' : 'pause'} size={15} />
+                <span>{displayPaused ? '继续直播' : '暂停'}</span>
               </button>
               <button
                 type="button"
@@ -827,7 +828,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                     type="button"
                     className={`hg-btn hg-btn-sm ${plan?.transport === 'flv' ? 'hg-btn-primary' : ''}`}
                     aria-pressed={plan?.transport === 'flv'}
-                    disabled={!plan?.canUseFlv}
+                    disabled={!plan?.canSelectFlv}
                     title={settingsHints.transportHint ?? '使用低延迟 HTTP-FLV'}
                     onClick={() => handleSelectTransport('flv')}
                   >

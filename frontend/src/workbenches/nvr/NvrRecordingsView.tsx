@@ -53,6 +53,7 @@ interface NvrRecordingsProps {
   ensureMediaSession: (force?: boolean) => Promise<boolean>;
   deviceTimeZone?: string | null;
 }
+const ORIGINAL_RATES = [0.5, 1, 2, 4] as const;
 const hasVisibleOverlap = (job: NvrPreparation) => job.overlaps?.some((range) =>
   Date.parse(range.endTime) - Date.parse(range.startTime) >= 1000);
 const exportClock = (minute: number) => `${pad(Math.floor(minute / 60))}:${pad(minute % 60)}:00`;
@@ -158,7 +159,11 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     snapshotRunRef.current += 1;
     setOrigPlaying(false);
     setOrigTime(0);
+    setOrigRate(1);
     setOrigDuration(selected?.durationSec && Number.isFinite(selected.durationSec) ? selected.durationSec : 0);
+    if (video.current) {
+      video.current.playbackRate = 1;
+    }
     if (!selected || !video.current || !runtimeCtx) {
       playerHandleRef.current = null;
       return;
@@ -183,11 +188,9 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
 
   useEffect(() => {
     if (!selected && fs.fullscreen) {
-      void fs.toggleFullscreen();
+      void fs.exitFullscreen();
     }
-  }, [selected, fs.fullscreen, fs.toggleFullscreen]);
-
-  const ORIGINAL_RATES = [0.5, 1, 2, 4];
+  }, [selected, fs.fullscreen, fs.exitFullscreen]);
 
   const syncOriginalFromVideo = (target: HTMLVideoElement | null) => {
     if (!target) return;

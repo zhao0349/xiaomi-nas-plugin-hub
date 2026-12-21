@@ -259,7 +259,6 @@ span.nvr-inline-play {
   white-space: nowrap;
 }
 @media (orientation: portrait) {
-  .is-nvr-fullscreen.is-nvr-touch > .nvr-fullscreen-frame,
   .is-nvr-fullscreen.is-nvr-touch[data-nvr-rotate="cw"] > .nvr-fullscreen-frame {
     --nvr-fs-safe-top: env(safe-area-inset-right, 0px);
     --nvr-fs-safe-right: env(safe-area-inset-bottom, 0px);
