@@ -110,10 +110,14 @@ test('extractAutoUpdateStatusPayload strips response envelope fields and rejects
     ok: true,
     extraEnvelopeField: 'ignored',
     ...base,
+    idleProfile: { ...base.idleProfile, extraIdleField: 'ignored' },
+    summary: { ...base.summary, extraSummaryField: 'ignored' },
   });
   assert.ok(extracted);
   assert.equal('ok' in extracted, false);
   assert.equal('extraEnvelopeField' in extracted, false);
+  assert.equal('extraIdleField' in extracted.idleProfile, false);
+  assert.equal('extraSummaryField' in extracted.summary, false);
   assert.deepEqual(extracted.config, base.config);
   assert.deepEqual(extracted.idleProfile, base.idleProfile);
   assert.equal(extracted.lastCheckAt, 1760000100);
@@ -138,6 +142,48 @@ test('extractAutoUpdateStatusPayload strips response envelope fields and rejects
     extractAutoUpdateStatusPayload({
       ...base,
       config: { autoUpdateHub: 'yes', autoUpdatePlugins: false, includeThirdPartySources: false },
+    }),
+    null,
+  );
+  assert.equal(
+    extractAutoUpdateStatusPayload({
+      ...base,
+      idleProfile: { ...base.idleProfile, windowLabel: undefined },
+    }),
+    null,
+  );
+  assert.equal(
+    extractAutoUpdateStatusPayload({
+      ...base,
+      idleProfile: { ...base.idleProfile, learning: 'true' },
+    }),
+    null,
+  );
+  assert.equal(
+    extractAutoUpdateStatusPayload({
+      ...base,
+      idleProfile: { ...base.idleProfile, sampleHours: Number.NaN },
+    }),
+    null,
+  );
+  assert.equal(
+    extractAutoUpdateStatusPayload({
+      ...base,
+      summary: { lastOutcome: null },
+    }),
+    null,
+  );
+  assert.equal(
+    extractAutoUpdateStatusPayload({
+      ...base,
+      summary: { text: 123, lastOutcome: null },
+    }),
+    null,
+  );
+  assert.equal(
+    extractAutoUpdateStatusPayload({
+      ...base,
+      summary: { text: 'ok', lastOutcome: 'bad' },
     }),
     null,
   );

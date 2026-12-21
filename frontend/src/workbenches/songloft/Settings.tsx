@@ -200,7 +200,7 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
       <button className="hg-btn" type="button" disabled={busy || scanning || !config.sources.length || changed} onClick={() => void run(async () => { await post('library/scan', {}); toast('已提交扫描。'); refresh(); })}>重新扫描</button></div>
     {(error || scan.error || scan.data?.error) && <p role="alert" className="hg-modal-danger-box">{error || scan.error || scan.data?.error}</p>}
     {scanFailureMessage && (
-      <p role="alert" className="hg-modal-warn-box" data-testid="songloft-scan-failed-files">
+      <p role={scanning ? 'status' : 'alert'} className="hg-modal-warn-box" data-testid="songloft-scan-failed-files">
         {scanFailureMessage}
       </p>
     )}

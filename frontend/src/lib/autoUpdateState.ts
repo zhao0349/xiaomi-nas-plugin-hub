@@ -63,7 +63,19 @@ export function extractAutoUpdateStatusPayload(raw: unknown): AutoUpdateStatusPa
     typeof config.autoUpdatePlugins !== 'boolean' ||
     typeof config.includeThirdPartySources !== 'boolean' ||
     !isPlainObject(idleProfile) ||
+    typeof idleProfile.learning !== 'boolean' ||
+    typeof idleProfile.sampleHours !== 'number' ||
+    !Number.isFinite(idleProfile.sampleHours) ||
+    typeof idleProfile.requiredSampleHours !== 'number' ||
+    !Number.isFinite(idleProfile.requiredSampleHours) ||
+    !Array.isArray(idleProfile.windowHours) ||
+    !idleProfile.windowHours.every((h) => typeof h === 'number' && Number.isFinite(h)) ||
+    typeof idleProfile.windowLabel !== 'string' ||
+    typeof idleProfile.currentlyIdle !== 'boolean' ||
+    typeof idleProfile.idleReason !== 'string' ||
     !isPlainObject(summary) ||
+    typeof summary.text !== 'string' ||
+    (summary.lastOutcome !== null && summary.lastOutcome !== undefined && !isPlainObject(summary.lastOutcome)) ||
     !Array.isArray(pausedTargets) ||
     !Array.isArray(history)
   ) {
@@ -75,10 +87,24 @@ export function extractAutoUpdateStatusPayload(raw: unknown): AutoUpdateStatusPa
       autoUpdatePlugins: config.autoUpdatePlugins,
       includeThirdPartySources: config.includeThirdPartySources,
     },
-    idleProfile: idleProfile as unknown as AutoUpdateIdleProfile,
+    idleProfile: {
+      learning: idleProfile.learning,
+      sampleHours: idleProfile.sampleHours,
+      requiredSampleHours: idleProfile.requiredSampleHours,
+      windowHours: [...idleProfile.windowHours],
+      windowLabel: idleProfile.windowLabel,
+      currentlyIdle: idleProfile.currentlyIdle,
+      idleReason: idleProfile.idleReason,
+    },
     lastCheckAt: typeof lastCheckAt === 'number' && Number.isFinite(lastCheckAt) ? lastCheckAt : null,
     nextCheckAt: typeof nextCheckAt === 'number' && Number.isFinite(nextCheckAt) ? nextCheckAt : null,
-    summary: summary as unknown as AutoUpdateStatusPayload['summary'],
+    summary: {
+      text: summary.text,
+      lastOutcome:
+        summary.lastOutcome === null || summary.lastOutcome === undefined
+          ? null
+          : (summary.lastOutcome as unknown as AutoUpdateHistoryItem),
+    },
     pausedTargets: pausedTargets as AutoUpdatePausedTarget[],
     history: history as AutoUpdateHistoryItem[],
   };
