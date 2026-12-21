@@ -35,6 +35,7 @@ import {
   DockerWorkbench,
   normalizeDockerContainersList,
   normalizeDockerImagesList,
+  resolveDockerContainerRemoveEligibility,
   resolveDockerTabRefreshScope,
 } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
@@ -1637,6 +1638,98 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
   assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));
   assert.ok(html.includes('data-testid="docker-managed-badge-xiaomi-hub-qbittorrent"'));
   assert.ok(html.includes('data-testid="docker-compose-badge-immich-web"'));
+
+  // Container remove eligibility & protected restart SSR button states
+  assert.deepEqual(
+    resolveDockerContainerRemoveEligibility({
+      name: 'miot_central',
+      state: 'exited',
+      protectedSystem: true,
+    }),
+    { allowed: false, reason: '系统核心容器 miot_central 受保护，禁止删除' },
+  );
+  assert.equal(
+    resolveDockerContainerRemoveEligibility({
+      name: 'jellyfin-hw',
+      state: 'running',
+    }).allowed,
+    false,
+  );
+  assert.equal(
+    resolveDockerContainerRemoveEligibility({
+      name: 'immich-web',
+      state: 'restarting',
+    }).allowed,
+    false,
+  );
+  assert.deepEqual(
+    resolveDockerContainerRemoveEligibility({
+      name: 'watchtower-once',
+      state: 'exited',
+    }),
+    { allowed: true, reason: '' },
+  );
+  assert.equal(
+    resolveDockerContainerRemoveEligibility({
+      name: 'xiaomi-hub-qbittorrent',
+      state: 'exited',
+      managedByHub: true,
+    }).allowed,
+    true,
+  );
+
+  const opsSsrHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      initialLiveSnapshot: {
+        containers: [
+          {
+            id: 'c-miot-central',
+            name: 'miot_central',
+            image: 'registry.mi.com/nas/miot-central:2.4.1',
+            state: 'running',
+            statusText: '运行中',
+            ports: 'host',
+            cpuPercent: 1.5,
+            memoryText: '128 MB',
+            restartPolicy: 'always',
+            protectedSystem: true,
+          },
+          {
+            id: 'c-jellyfin',
+            name: 'jellyfin-hw',
+            image: 'jellyfin/jellyfin:10.9.11',
+            state: 'running',
+            statusText: '运行中',
+            ports: '8096',
+            cpuPercent: 8.0,
+            memoryText: '512 MB',
+            restartPolicy: 'unless-stopped',
+          },
+          {
+            id: 'c-watchtower',
+            name: 'watchtower-once',
+            image: 'containrrr/watchtower:latest',
+            state: 'exited',
+            statusText: '已停止',
+            ports: '无端口映射',
+            cpuPercent: 0,
+            memoryText: '0 MB',
+            restartPolicy: 'no',
+          },
+        ],
+      },
+    }),
+  );
+  const buttonTagByTestId = (testId: string) => {
+    const m = opsSsrHtml.match(new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`));
+    assert.ok(m, `missing button ${testId}`);
+    return m[0];
+  };
+  assert.ok(!/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-protected-restart-btn-miot_central')));
+  assert.ok(/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-toggle-btn-miot_central')));
+  assert.ok(/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-remove-container-btn-miot_central')));
+  assert.ok(/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-remove-container-btn-jellyfin-hw')));
+  assert.ok(!/\bdisabled(?:=|\b)/.test(buttonTagByTestId('docker-remove-container-btn-watchtower-once')));
 });
 
 test('Shared WheelPicker, MobilePickerSheet, and TimePicker state + SSR', () => {

@@ -549,6 +549,131 @@ class HubServerTest(unittest.TestCase):
                 finally:
                     srv.shutdown()
 
+    def test_auth_security_refreshes_from_disk_after_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            valid_file = work / "valid-lan-auth.json"
+            LanAuthManager(valid_file).reset_password("backup-owner-pass-2026")
+            valid_bytes = valid_file.read_bytes()
+
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=work / "nas", execute_system=False)
+            auth_file = inst.security_state_dir / "lan-auth.json"
+            auth_file.parent.mkdir(parents=True, exist_ok=True)
+            auth_file.write_bytes(b"{invalid")
+            if os.name == "posix":
+                os.chmod(auth_file, 0o600)
+
+            app_srv = HubWebServer(
+                ("127.0.0.1", 0),
+                installer=inst,
+                admin_users={"u10001"},
+                trusted_proxy=True,
+                cgi_proxy_token="hub-cgi-tok",
+            )
+            start_test_server(app_srv)
+            try:
+                base = f"http://127.0.0.1:{app_srv.server_address[1]}/plugin/u10001/pluginhub"
+                app_hdrs = {"X-Xiaomi-Authenticated-User": "u10001", "X-Xiaomi-Proxy-Token": "hub-cgi-tok"}
+
+                def _fetch_session() -> str:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/index.html", headers=app_hdrs),
+                        timeout=5,
+                    ) as resp:
+                        html = resp.read().decode("utf-8")
+                    match = re.search(r'name="session-token" content="([^"]+)"', html)
+                    self.assertIsNotNone(match)
+                    return match.group(1)  # type: ignore[union-attr]
+
+                sess = _fetch_session()
+                st_bad, doc_bad, _ = json_request(
+                    urllib.request.urlopen,
+                    f"{base}/api/auth/security",
+                    headers={**app_hdrs, "X-Hub-Session": sess},
+                )
+                self.assertEqual(st_bad, 200)
+                self.assertEqual(doc_bad["ok"], True)
+                self.assertEqual(doc_bad["customPasswordConfigured"], False)
+                self.assertEqual(doc_bad["corrupted"], True)
+                self.assertNotIn("sessionToken", doc_bad)
+
+                auth_file.write_bytes(valid_bytes)
+                if os.name == "posix":
+                    os.chmod(auth_file, 0o600)
+                st_ok, doc_ok, ok_hdrs = json_request(
+                    urllib.request.urlopen,
+                    f"{base}/api/auth/security",
+                    headers={**app_hdrs, "X-Hub-Session": sess},
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(doc_ok["ok"], True)
+                self.assertEqual(doc_ok["customPasswordConfigured"], True)
+                self.assertNotIn("corrupted", doc_ok)
+                rotated_sess = doc_ok.get("sessionToken")
+                rotated_csrf = doc_ok.get("csrfToken")
+                self.assertTrue(isinstance(rotated_sess, str) and bool(rotated_sess))
+                self.assertTrue(isinstance(rotated_csrf, str) and bool(rotated_csrf))
+                self.assertNotEqual(rotated_sess, sess)
+                self.assertIn("Set-Cookie", ok_hdrs)
+
+                self.assertEqual(
+                    json_request(
+                        urllib.request.urlopen,
+                        f"{base}/api/catalog",
+                        headers={**app_hdrs, "X-Hub-Session": sess},
+                    )[0],
+                    401,
+                )
+                self.assertEqual(
+                    json_request(
+                        urllib.request.urlopen,
+                        f"{base}/api/catalog",
+                        headers={**app_hdrs, "X-Hub-Session": rotated_sess},
+                    )[0],
+                    200,
+                )
+
+                with patch("hub.security.read_regular_file_bytes", side_effect=PermissionError):
+                    st_err, doc_err, _ = json_request(
+                        urllib.request.urlopen,
+                        f"{base}/api/auth/security",
+                        headers={**app_hdrs, "X-Hub-Session": rotated_sess},
+                    )
+                self.assertEqual((st_err, doc_err.get("errorCode")), (503, "AUTH_CONFIG_UNAVAILABLE"))
+
+                # LAN direct sessions must NOT auto-rotate when lan-auth.json changes on disk.
+                lan_srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_users={"u10001"}, trusted_proxy=False)
+                start_test_server(lan_srv)
+                try:
+                    lbase = f"http://127.0.0.1:{lan_srv.server_address[1]}/plugin/u10001/pluginhub"
+                    st_login, lan_auth, _ = json_request(
+                        urllib.request.urlopen,
+                        f"{lbase}/api/auth/login",
+                        {"userId": "u10001", "password": "backup-owner-pass-2026"},
+                    )
+                    self.assertEqual(st_login, 200)
+                    alt_file = work / "alt-lan-auth.json"
+                    LanAuthManager(alt_file).reset_password("rotated-owner-pass-2026")
+                    auth_file.write_bytes(alt_file.read_bytes())
+                    if os.name == "posix":
+                        os.chmod(auth_file, 0o600)
+                    st_lan, doc_lan, hdrs_lan = json_request(
+                        urllib.request.urlopen,
+                        f"{lbase}/api/auth/security",
+                        headers={"X-Hub-Session": lan_auth["sessionToken"]},
+                    )
+                    self.assertEqual(st_lan, 200)
+                    self.assertEqual(doc_lan, {"ok": True, "customPasswordConfigured": True})
+                    self.assertNotIn("sessionToken", doc_lan)
+                    self.assertNotIn("csrfToken", doc_lan)
+                    self.assertIsNone(hdrs_lan.get("Set-Cookie"))
+                finally:
+                    lan_srv.shutdown()
+                    lan_srv.server_close()
+            finally:
+                app_srv.shutdown()
+                app_srv.server_close()
+
     def test_bounded_revocation_store_overflow_epoch_and_persist_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             clock = FakeClock(boottime=600.0)

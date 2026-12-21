@@ -2147,15 +2147,29 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "developerMode": self.hub_server.developer_mode.get_status()})
             return
         if req_path == "/api/auth/security":
-            if not self._require_auth(mutate=False):
+            sess = self._require_auth(mutate=False)
+            if not sess:
                 return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    **self.hub_server.lan_auth.public_status(),
-                },
-            )
+            try:
+                self.hub_server.lan_auth.refresh_from_disk()
+            except SecurityBoundaryError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                return
+            payload: dict[str, Any] = {
+                "ok": True,
+                **self.hub_server.lan_auth.public_status(),
+            }
+            extra_headers: dict[str, str] | None = None
+            if (
+                sess.get("channel") == "app_proxy"
+                and sess.get("epoch") != self.hub_server.lan_auth.session_epoch
+                and self._is_trusted_client()
+            ):
+                new_token, new_csrf = self._issue_session("app_proxy")
+                payload["sessionToken"] = new_token
+                payload["csrfToken"] = new_csrf
+                extra_headers = {"Set-Cookie": self._session_cookie(new_token, base_prefix)}
+            self._send_json(HTTPStatus.OK, payload, extra_headers)
             return
         if req_path == "/api/sources":
             if self._require_auth(mutate=False):

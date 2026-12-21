@@ -32,6 +32,11 @@ import {
   type PluginCleanMode,
   type PluginInfoDetail,
 } from './lib/pluginCardState';
+import {
+  normalizeHubAuthSecurityStatus,
+  resolveAuthSecurityRecoveryHint,
+  type HubAuthSecurityStatus,
+} from './lib/authSecurityState';
 import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
@@ -229,6 +234,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [customInstallOpen, setCustomInstallOpen] = useState(false);
   const webAppsSeqRef = useRef<number>(0);
   const webAppsAbortRef = useRef<AbortController | null>(null);
+  const [authSecurity, setAuthSecurity] = useState<HubAuthSecurityStatus | null>(null);
+  const [authSecurityChecking, setAuthSecurityChecking] = useState<boolean>(false);
+  const authSecuritySeqRef = useRef<number>(0);
+  const authSecurityAbortRef = useRef<AbortController | null>(null);
   const [webApps, setWebApps] = useState<WebAppCardItem[]>([]);
   const [webAppReservedPorts, setWebAppReservedPorts] = useState<number[]>([18119, 18443]);
   const [webAppsLoading, setWebAppsLoading] = useState<boolean>(false);
@@ -278,6 +287,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       webAppsSeqRef.current += 1;
       webAppsAbortRef.current?.abort();
       webAppsAbortRef.current = null;
+      authSecuritySeqRef.current += 1;
+      authSecurityAbortRef.current?.abort();
+      authSecurityAbortRef.current = null;
+      setAuthSecurity(null);
+      setAuthSecurityChecking(false);
       setLoading(false);
       setRefreshing(false);
       setWebAppsLoading(false);
@@ -533,13 +547,125 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     }
   }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
 
+  const acceptAndRefresh = useCallback(
+    (newSession: string, newCsrf: string) => {
+      acceptSession(newSession, newCsrf);
+      void refreshNotifications();
+    },
+    [acceptSession, refreshNotifications],
+  );
+
+  const fetchAuthSecurity = useCallback(
+    async (opts?: { overrideSessionToken?: string; manual?: boolean }) => {
+      const manual = opts?.manual === true;
+      const reqSeq = ++authSecuritySeqRef.current;
+      authSecurityAbortRef.current?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      authSecurityAbortRef.current = controller;
+      setAuthSecurityChecking(true);
+      try {
+        const headers: Record<string, string> = {};
+        const activeSession =
+          opts?.overrideSessionToken !== undefined
+            ? opts.overrideSessionToken
+            : sessionTokenRef.current;
+        if (activeSession) {
+          headers['X-Hub-Session'] = activeSession;
+        }
+        const resp = await fetch(hubUrl('api/auth/security'), {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers,
+          signal: controller?.signal,
+        });
+        if (reqSeq !== authSecuritySeqRef.current) {
+          return;
+        }
+        if (resp.status === 401) {
+          clearAuthSession();
+          return;
+        }
+        if (!resp.ok) {
+          if (manual) {
+            const errBody = (await resp.json().catch(() => null)) as { error?: unknown } | null;
+            if (reqSeq !== authSecuritySeqRef.current) {
+              return;
+            }
+            const serverErr =
+              errBody && typeof errBody.error === 'string' && errBody.error.trim()
+                ? errBody.error.trim()
+                : '';
+            showToast(serverErr || `密码状态检测失败 (${resp.status})`);
+          }
+          return;
+        }
+        const body = (await resp.json().catch(() => null)) as unknown;
+        if (reqSeq !== authSecuritySeqRef.current) {
+          return;
+        }
+        const normalized = normalizeHubAuthSecurityStatus(body);
+        if (normalized) {
+          if (
+            typeof body === 'object' &&
+            body !== null &&
+            !Array.isArray(body)
+          ) {
+            const rawSession = (body as { sessionToken?: unknown }).sessionToken;
+            const rawCsrf = (body as { csrfToken?: unknown }).csrfToken;
+            if (
+              typeof rawSession === 'string' &&
+              rawSession.trim() &&
+              typeof rawCsrf === 'string' &&
+              rawCsrf.trim()
+            ) {
+              acceptAndRefresh(rawSession, rawCsrf);
+            }
+          }
+          setAuthSecurity(normalized);
+          if (manual) {
+            showToast(
+              normalized.corrupted
+                ? normalized.error || '管理密码记录仍处于异常状态'
+                : '局域网管理密码配置已恢复正常',
+            );
+          }
+        } else if (manual) {
+          showToast('密码状态检测返回异常，请稍后重试');
+        }
+      } catch {
+        if (controller?.signal.aborted || reqSeq !== authSecuritySeqRef.current) {
+          return;
+        }
+        if (manual) {
+          showToast('密码状态检测失败，请检查网络连接后重试');
+        }
+      } finally {
+        if (authSecurityAbortRef.current === controller) {
+          authSecurityAbortRef.current = null;
+        }
+        if (reqSeq === authSecuritySeqRef.current) {
+          setAuthSecurityChecking(false);
+        }
+      }
+    },
+    [acceptAndRefresh, clearAuthSession, hubUrl, showToast],
+  );
+
+  useEffect(() => () => {
+    authSecuritySeqRef.current += 1;
+    authSecurityAbortRef.current?.abort();
+    authSecurityAbortRef.current = null;
+  }, []);
+
   useEffect(() => {
     if (!marketVisible) {
       return;
     }
     void fetchWebApps();
     void fetchUpdates();
-  }, [fetchUpdates, fetchWebApps, marketVisible]);
+    void fetchAuthSecurity();
+  }, [fetchAuthSecurity, fetchUpdates, fetchWebApps, marketVisible]);
 
   const updatePollActive =
     marketVisible &&
@@ -609,14 +735,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     };
   }, [hubMenuOpen]);
 
-  const acceptAndRefresh = useCallback(
-    (newSession: string, newCsrf: string) => {
-      acceptSession(newSession, newCsrf);
-      void refreshNotifications();
-    },
-    [acceptSession, refreshNotifications],
-  );
-
   const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
@@ -654,6 +772,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       }
       acceptAndRefresh(body.sessionToken, body.csrfToken);
       showToast('新密码已保存');
+      void fetchAuthSecurity({ overrideSessionToken: body.sessionToken });
       await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '重置密码失败');
@@ -1913,6 +2032,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     void fetchCatalog('refresh');
                     void fetchWebApps();
                     void fetchUpdates();
+                    void fetchAuthSecurity();
                   }}
                 >
                   <HyperGlassIcon
@@ -2117,6 +2237,59 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             </section>
 
             {catalog.sourceError && <p className="hg-source-error" role="status">{catalog.sourceError}</p>}
+
+            {authSecurity?.corrupted ? (
+              <div
+                className="hg-modal-danger-box"
+                role="alert"
+                data-testid="hub-auth-security-alert"
+                style={{
+                  marginTop: 0,
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, flex: '1 1 260px', minWidth: 0 }}>
+                  <span style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true">
+                    <HyperGlassIcon name="alert-triangle" size={18} />
+                  </span>
+                  <div style={{ minWidth: 0, lineHeight: 1.55 }}>
+                    <div style={{ fontWeight: 600 }}>局域网管理密码记录异常</div>
+                    <div style={{ marginTop: 2 }}>{authSecurity.error}</div>
+                    <div style={{ marginTop: 4, fontSize: 12.5, opacity: 0.92 }}>
+                      {resolveAuthSecurityRecoveryHint(capabilities.entryMode)}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+                  {capabilities.entryMode === 'lan-direct' ? (
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-danger"
+                      onClick={() => {
+                        setAuthError(null);
+                        setView('reset');
+                      }}
+                      data-testid="hub-auth-security-reset-btn"
+                    >
+                      立即重置密码
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="hg-btn"
+                    disabled={authSecurityChecking}
+                    onClick={() => void fetchAuthSecurity({ manual: true })}
+                    data-testid="hub-auth-security-recheck-btn"
+                  >
+                    {authSecurityChecking ? '正在检测…' : '重新检测'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </>
         )}
 
