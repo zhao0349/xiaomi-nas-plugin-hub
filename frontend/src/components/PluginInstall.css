@@ -47,6 +47,21 @@
 .hg-manual-install-body p { margin: 0; line-height: 1.6; }
 .hg-install-description { grid-column: 1 / -1; }
 .hg-manual-install-body .hg-install-error { color: var(--status-danger-text); }
+.hg-dev-mode-banner {
+  margin-top: 2px;
+  display: grid;
+  gap: 8px;
+}
+.hg-dev-mode-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.hg-dev-mode-banner-note {
+  font-size: 12.5px;
+  line-height: 1.55;
+}
 .hg-package-picker { overflow: hidden; }
 .hg-package-picker input {
   position: absolute;

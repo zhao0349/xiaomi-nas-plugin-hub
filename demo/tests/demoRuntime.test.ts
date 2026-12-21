@@ -1975,3 +1975,84 @@ test('UpdateCenter mock coordinates ignores, single checks, batch start/cancel, 
   assert.equal(afterReset.badgeCount, 2);
   assert.equal(afterReset.batch, null);
 });
+
+test('Hub developer mode mock enforces PENDING countdown, expiry, demo SSH approval, and revoke', async () => {
+  const router = new DemoBackendRouter();
+  const states: string[] = [];
+  const unsubscribe = router.hubStore.subscribeDeveloperMode((s) => states.push(s));
+
+  const initRes = (await (await router.handleFetch('/api/developer-mode')).json()) as {
+    ok: boolean;
+    developerMode: {
+      state: string;
+      enabled: boolean;
+      pendingCode: string;
+      pendingRemainingSec: number;
+      sshRequestCommand: string;
+      sshRevokeCommand: string;
+    };
+  };
+  assert.equal(initRes.ok, true);
+  assert.equal(initRes.developerMode.state, 'DISABLED');
+  assert.equal(initRes.developerMode.enabled, false);
+  assert.equal(initRes.developerMode.pendingRemainingSec, 0);
+  assert.ok(initRes.developerMode.sshRequestCommand.includes('hub.developer_mode request'));
+  assert.ok(initRes.developerMode.sshRevokeCommand.includes('hub.developer_mode revoke'));
+
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    const reqRes = (await (
+      await router.handleFetch('/api/developer-mode/request', { method: 'POST', bodyText: '{}' })
+    ).json()) as {
+      ok: boolean;
+      developerMode: {
+        state: string;
+        pendingCode: string;
+        pendingRemainingSec: number;
+        sshApproveCommand: string;
+      };
+    };
+    assert.equal(reqRes.ok, true);
+    assert.equal(reqRes.developerMode.state, 'PENDING');
+    assert.ok(reqRes.developerMode.pendingCode.length > 0);
+    assert.equal(reqRes.developerMode.pendingRemainingSec, 600);
+    assert.ok(reqRes.developerMode.sshApproveCommand.includes(reqRes.developerMode.pendingCode));
+
+    fakeNow += 125_000;
+    const midRes = (await (await router.handleFetch('/api/developer-mode')).json()) as {
+      developerMode: { state: string; pendingRemainingSec: number };
+    };
+    assert.equal(midRes.developerMode.state, 'PENDING');
+    assert.equal(midRes.developerMode.pendingRemainingSec, 475);
+
+    fakeNow += 480_000;
+    const expRes = (await (await router.handleFetch('/api/developer-mode')).json()) as {
+      developerMode: { state: string; pendingCode: string; pendingRemainingSec: number };
+    };
+    assert.equal(expRes.developerMode.state, 'DISABLED');
+    assert.equal(expRes.developerMode.pendingCode, '');
+    assert.equal(expRes.developerMode.pendingRemainingSec, 0);
+
+    await router.handleFetch('/api/developer-mode/request', { method: 'POST', bodyText: '{}' });
+    assert.equal(router.hubStore.getDeveloperModeState(), 'PENDING');
+    const approved = router.hubStore.approveDeveloperModeForDemo();
+    assert.equal(approved.state, 'ENABLED');
+    assert.equal(approved.enabled, true);
+    assert.equal(approved.enabledVia, 'ssh_approve');
+    assert.equal(approved.expiresAtMs, null);
+
+    const revRes = (await (
+      await router.handleFetch('/api/developer-mode/revoke', { method: 'POST', bodyText: '{}' })
+    ).json()) as {
+      developerMode: { state: string; enabled: boolean };
+    };
+    assert.equal(revRes.developerMode.state, 'DISABLED');
+    assert.equal(revRes.developerMode.enabled, false);
+    assert.deepEqual(states, ['PENDING', 'DISABLED', 'PENDING', 'ENABLED', 'DISABLED']);
+  } finally {
+    Date.now = realNow;
+    unsubscribe();
+  }
+});

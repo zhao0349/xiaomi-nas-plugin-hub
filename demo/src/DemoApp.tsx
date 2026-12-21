@@ -14,6 +14,7 @@ import { PcBackupWorkbench } from '../../frontend/src/workbenches/PcBackupWorkbe
 import { SongloftWorkbench } from '../../frontend/src/workbenches/SongloftWorkbench';
 import { WebdavWorkbench } from '../../frontend/src/workbenches/WebdavWorkbench';
 import { WorkbenchShell, type StandaloneWorkbenchMeta } from '../../frontend/src/workbenches/WorkbenchShell';
+import type { DeveloperModeState } from '../../frontend/src/lib/developerModeState';
 import type { DemoBackendRouter } from './mocks/router';
 import { parseHashRoute, DEMO_ROUTE_NAV_ITEMS, type DemoRouteId } from './routes';
 import {
@@ -70,6 +71,15 @@ export const DemoApp: React.FC<DemoAppProps> = ({
     typeof window !== 'undefined' ? parseHashRoute(window.location.hash) : 'market',
   );
   const [resetEpoch, setResetEpoch] = useState(0);
+  const [devModeState, setDevModeState] = useState<DeveloperModeState>(() =>
+    router.hubStore.getDeveloperModeState(),
+  );
+  useEffect(() => {
+    setDevModeState(router.hubStore.getDeveloperModeState());
+    return router.hubStore.subscribeDeveloperMode((nextState) => {
+      setDevModeState(nextState);
+    });
+  }, [router]);
   const [collapsed, setCollapsed] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 360px)').matches
@@ -341,6 +351,22 @@ export const DemoApp: React.FC<DemoAppProps> = ({
         <div className="demo-stage" data-testid={`demo-stage-${route}`}>
           {renderActiveStage()}
         </div>
+
+        {route === 'market' && devModeState === 'PENDING' ? (
+          <button
+            type="button"
+            className="hg-btn hg-btn-primary hg-btn-sm demo-ssh-approve-pill"
+            data-testid="demo-approve-dev-mode-btn"
+            onClick={() => {
+              router.hubStore.approveDeveloperModeForDemo();
+              dispatchUnifiedToast(
+                '演示模式：已模拟 root SSH 批准开发者模式，请点击弹窗内「刷新状态」同步。',
+              );
+            }}
+          >
+            模拟 SSH 批准（开发模式）
+          </button>
+        ) : null}
 
         <HyperGlassModal
           isOpen={Boolean(webAppPreview)}

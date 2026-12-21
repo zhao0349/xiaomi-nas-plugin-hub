@@ -2694,6 +2694,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     self._logger(),
                     logging.INFO,
                     "developer_mode_action",
+                    source="web",
                     action=safe_route,
                     state=safe_dev_state,
                     persist=True,
