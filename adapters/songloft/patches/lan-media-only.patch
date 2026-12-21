@@ -1,6 +1,8 @@
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 75e0a65..1d3daf0 100644
 --- a/internal/app/app.go
 +++ b/internal/app/app.go
-@@ -12,6 +12,7 @@
+@@ -12,6 +12,7 @@ import (
  	"net/http"
  	"os"
  	"path/filepath"
@@ -8,7 +10,7 @@
  	"runtime"
  	"strconv"
  	"strings"
-@@ -619,6 +620,10 @@
+@@ -627,6 +628,10 @@ func (a *App) onMusicPathConfigChanged(scanHandler *handlers.ScanHandler) {
  }
  
  // BuildHandler 构建 HTTP Handler（含 BasePath 处理），供外部自行绑定 http.Server
@@ -19,7 +21,7 @@
  func (a *App) BuildHandler() http.Handler {
  	var handler http.Handler = a.router
  	if a.config.BasePath != "" {
-@@ -629,7 +634,16 @@
+@@ -637,7 +642,16 @@ func (a *App) BuildHandler() http.Handler {
  		})
  		handler = mux
  	}
@@ -37,9 +39,74 @@
  }
  
  // SetListenerPort publishes the port selected by the HTTP listener to every
+diff --git a/internal/handlers/music.go b/internal/handlers/music.go
+index 7bd73c4..63a3504 100644
+--- a/internal/handlers/music.go
++++ b/internal/handlers/music.go
+@@ -12,6 +12,7 @@ import (
+ 	"io"
+ 	"log/slog"
+ 	"math"
++	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"os"
+@@ -1507,6 +1508,11 @@ func (h *SongHandler) GetSongCover(w http.ResponseWriter, r *http.Request) {
+ 		h.serveLocalCover(w, r, song)
+ 		return
+ 	}
++	// Hub requests indexed local artwork without invoking network cover providers.
++	if r.URL.Query().Get("local_only") == "1" {
++		http.NotFound(w, r)
++		return
++	}
+ 
+ 	if song.CoverURL != "" {
+ 		proxyRemoteCover(w, r, h.urlResolver, song.CoverURL, false)
+@@ -2475,7 +2481,23 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
+ 	}
+ 	targetFormat, bitrate, trackIndex, normalize := opts.targetFormat, opts.bitrate, opts.trackIndex, opts.normalize
+ 	srcPath := song.FilePath
+-	if song.CueSourcePath != "" {
++	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
++	lan := net.ParseIP(peer)
++	stereo := lan != nil && !lan.IsLoopback() && !opts.videoIntent && targetFormat == "" &&
++		services.IsMultichannelFLAC(srcPath)
++	if stereo {
++		// The L06A accepts surround FLAC but loses parts of the mix during playback.
++		// Both MIoT and DLNA fetch this route. Keep the scanner and downloads on the original.
++		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
++		defer cancel()
++		path, err := h.cacheService.GetOrTranscode(ctx, srcPath, song, services.HubStereoFLAC, 0, -1, false)
++		if err != nil {
++			slog.Warn("speaker stereo conversion failed", "songId", song.ID, "error", err)
++			respondError(w, http.StatusInternalServerError, "could not prepare stereo FLAC for speaker", nil)
++			return
++		}
++		srcPath = path
++	} else if song.CueSourcePath != "" {
+ 		// CUE track: FilePath 指向共享的整轨音频，必须经 ffmpeg 按需提取对应片段。
+ 		// APE 不支持 stream copy，自动转为 FLAC。
+ 		if targetFormat == "" || services.NormalizeFormat(targetFormat) == "ape" {
+@@ -2540,7 +2562,12 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
+ 		return
+ 	}
+ 
+-	w.Header().Set("Cache-Control", "public, max-age=31536000")
++	if stereo {
++		w.Header().Set("Cache-Control", "private, no-cache")
++		w.Header().Set("Content-Type", "audio/flac")
++	} else {
++		w.Header().Set("Cache-Control", "public, max-age=31536000")
++	}
+ 	if opts.videoIntent {
+ 		// 视频画面播放:按容器真实类型给 Content-Type(如 video/mp4),供 Web <video> 与 DLNA 正确识别;
+ 		// videoIntent 下上游已禁用转码,srcPath 一定是原容器。未知扩展名交由 http.ServeFile 决定。
+diff --git a/internal/middleware/auth.go b/internal/middleware/auth.go
+index e5ca7b6..924629f 100644
 --- a/internal/middleware/auth.go
 +++ b/internal/middleware/auth.go
-@@ -2,10 +2,18 @@
+@@ -2,10 +2,18 @@ package middleware
  
  import (
  	"context"
@@ -58,7 +125,7 @@
  
  	"songloft/internal/contextkeys"
  	"songloft/internal/services"
-@@ -71,8 +79,35 @@
+@@ -76,8 +84,35 @@ type PublicPathChecker interface {
  	IsPublicPath(path string) bool
  }
  
@@ -94,82 +161,23 @@
  	return func(next http.Handler) http.Handler {
  		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
  			// 检查是否为公开路径（如插件 publicPaths 声明的 Subsonic /rest/* 端点）
-@@ -81,6 +116,11 @@
- 					next.ServeHTTP(w, r)
- 					return
+@@ -88,6 +123,11 @@ func AuthMiddleware(authService *services.AuthService, publicPathCheckers ...Pub
  				}
-+			}
-+
+ 			}
+ 
 +			if validHubSpeakerTicket(r, key) {
 +				next.ServeHTTP(w, r)
 +				return
- 			}
- 
++			}
++
  			var tokenString string
---- a/internal/handlers/music.go
-+++ b/internal/handlers/music.go
-@@ -11,6 +11,7 @@
- 	"io"
- 	"log/slog"
- 	"math"
-+	"net"
- 	"net/http"
- 	"net/url"
- 	"os"
-@@ -1375,6 +1376,11 @@
- 		h.serveLocalCover(w, r, song)
- 		return
- 	}
-+	// Hub requests indexed local artwork without invoking network cover providers.
-+	if r.URL.Query().Get("local_only") == "1" {
-+		http.NotFound(w, r)
-+		return
-+	}
  
- 	if song.CoverURL != "" {
- 		proxyRemoteCover(w, r, h.urlResolver, song.CoverURL, false)
-@@ -2325,7 +2331,23 @@
- 	}
- 	targetFormat, bitrate, trackIndex, normalize := opts.targetFormat, opts.bitrate, opts.trackIndex, opts.normalize
- 	srcPath := song.FilePath
--	if song.CueSourcePath != "" {
-+	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
-+	lan := net.ParseIP(peer)
-+	stereo := lan != nil && !lan.IsLoopback() && !opts.videoIntent && targetFormat == "" &&
-+		services.IsMultichannelFLAC(srcPath)
-+	if stereo {
-+		// The L06A accepts surround FLAC but loses parts of the mix during playback.
-+		// Both MIoT and DLNA fetch this route. Keep the scanner and downloads on the original.
-+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
-+		defer cancel()
-+		path, err := h.cacheService.GetOrTranscode(ctx, srcPath, song, services.HubStereoFLAC, 0, -1, false)
-+		if err != nil {
-+			slog.Warn("speaker stereo conversion failed", "songId", song.ID, "error", err)
-+			respondError(w, http.StatusInternalServerError, "could not prepare stereo FLAC for speaker", nil)
-+			return
-+		}
-+		srcPath = path
-+	} else if song.CueSourcePath != "" {
- 		// CUE track: FilePath 指向共享的整轨音频，必须经 ffmpeg 按需提取对应片段。
- 		// APE 不支持 stream copy，自动转为 FLAC。
- 		if targetFormat == "" || services.NormalizeFormat(targetFormat) == "ape" {
-@@ -2390,7 +2412,12 @@
- 		return
- 	}
- 
--	w.Header().Set("Cache-Control", "public, max-age=31536000")
-+	if stereo {
-+		w.Header().Set("Cache-Control", "private, no-cache")
-+		w.Header().Set("Content-Type", "audio/flac")
-+	} else {
-+		w.Header().Set("Cache-Control", "public, max-age=31536000")
-+	}
- 	if opts.videoIntent {
- 		// 视频画面播放:按容器真实类型给 Content-Type(如 video/mp4),供 Web <video> 与 DLNA 正确识别;
- 		// videoIntent 下上游已禁用转码,srcPath 一定是原容器。未知扩展名交由 http.ServeFile 决定。
+ 			// 优先从 Authorization 头获取 token
+diff --git a/internal/services/cache_service_transcode.go b/internal/services/cache_service_transcode.go
+index c09ef15..8b96416 100644
 --- a/internal/services/cache_service_transcode.go
 +++ b/internal/services/cache_service_transcode.go
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,7 @@ import (
  	"encoding/json"
  	"errors"
  	"fmt"
@@ -177,11 +185,10 @@
  	"log/slog"
  	"os"
  	"path/filepath"
-@@ -14,6 +15,28 @@
- 	"songloft/internal/mediaexec"
+@@ -15,6 +16,28 @@ import (
  	"songloft/internal/models"
  )
-+
+ 
 +// HubStereoFLAC identifies a seekable, two-channel rendition in the existing transcode cache.
 +const HubStereoFLAC = "speaker-stereo.flac"
 +
@@ -203,10 +210,11 @@
 +	return string(b[:4]) == "fLaC" && b[4]&0x7f == 0 && b[5] == 0 && b[6] == 0 && b[7] == 34 &&
 +		(b[20]>>1)&7 >= 2
 +}
- 
++
  var ErrUnsupportedTranscodeFormat = errors.New("unsupported transcode format")
  
-@@ -246,12 +269,12 @@
+ // loudnormFilter 是音量均衡（EBU R128）的 ffmpeg 滤镜串，songloft-org/songloft#315。
+@@ -287,12 +310,12 @@ func (c *CacheService) doTranscode(ctx context.Context, srcPath string, song *mo
  	tmpPath := tmp.Name()
  	tmp.Close()
  
@@ -220,7 +228,7 @@
  	finalPath := filepath.Join(dir, finalName)
  	if _, err := os.Stat(finalPath); err == nil {
  		os.Remove(finalPath)
-@@ -371,6 +394,11 @@
+@@ -435,6 +458,11 @@ func (c *CacheService) transcodedFileName(song *models.Song, targetFormat string
  		base += "." + key
  	}
  	base += transcodeCacheMarker
@@ -232,7 +240,7 @@
  	if normalize {
  		base += c.normalizeLoudnessTag() + "."
  	}
-@@ -623,6 +651,8 @@
+@@ -726,6 +754,8 @@ func ffmpegArgs(targetFormat string, bitrate int) (encoder string, qualityArgs [
  			return "aac", []string{"-b:a", bitrateArg}, "ipod", nil
  		}
  		return "aac", []string{"-b:a", "256k"}, "ipod", nil

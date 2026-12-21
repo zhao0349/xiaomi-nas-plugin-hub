@@ -18,7 +18,7 @@ Songloft 使用 Apache-2.0 许可证。本插件通过 Go 1.26.2 编译 Linux AR
 
 `miot-renderer-handoff.js` 依据云端设备列表与 NAS 本地邻居表中的硬件地址匹配同一台单音箱，并在空闲状态屏蔽其他控制器引起的云端误报，在转由 DLNA 播放时取消旧云队列、清理缓存与续播锚点；当设备配置缺少硬件地址且账号在线时，按需刷新一次设备列表补全匹配信息。
 
-派生版本为 `2026.12.4.1-hub.4`，保留同一插件标识和账号存储。构建时按 Songloft 的算法重算入口与包内容摘要，再核对派生 ZIP 的 SHA-256。离线构建的 `--songloft-assets` 使用上游原包。MIoT 的许可证、前端和字体声明随包保留。
+派生版本为 `2026.12.21.0-hub.1`，保留同一插件标识和账号存储。构建时按 Songloft 的算法重算入口与包内容摘要，再核对派生 ZIP 的 SHA-256。离线构建的 `--songloft-assets` 使用上游原包。MIoT 的许可证、前端和字体声明随包保留。
 
 要复现引擎和安装包，在对应版本的 Hub 源码根目录运行以下命令。需要 Git、Python 3.11 或更高版本、OpenSSL、Go 1.26.2，以及项目构建的前端文件。
 
@@ -28,4 +28,4 @@ python scripts/build_catalog.py --plugins songloft --output artifacts/songloft-c
 
 构建脚本从锁定的源码快照和标签解析子模块取回代码，依次应用锁定清单中的补丁，按 `go.sum` 验证模块，再核对引擎和 MIoT 包的 SHA-256。版本、来源和摘要位于仓库根目录的 `upstreams.lock.json`。已安装插件在 `licenses/rebuild/` 中保留了这份清单、补丁及构建实现。
 
-[Songloft v2.13.14](https://github.com/songloft-org/songloft/tree/v2.13.14) · [MIoT v2026.12.4.1](https://github.com/songloft-org/songloft-plugin-miot/tree/v2026.12.4.1)
+[Songloft v2.13.16](https://github.com/songloft-org/songloft/tree/v2.13.16) · [MIoT v2026.12.21.0](https://github.com/songloft-org/songloft-plugin-miot/tree/v2026.12.21.0)
