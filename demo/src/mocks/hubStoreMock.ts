@@ -549,6 +549,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private authenticated = true;
   private authUserId = 'u10001';
   private authTokenSeq = 0;
+  private authConfigCorrupted = false;
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
@@ -638,6 +639,7 @@ export class HubStoreMock implements DemoEndpointHandler {
     this.authenticated = true;
     this.authUserId = 'u10001';
     this.authTokenSeq = 0;
+    this.authConfigCorrupted = false;
     this.packages = buildInitialPackages(nowMs);
     this.officialApps = [
       { id: 'mi-photos', name: '小米相册', status: 'running', healthy: true, installed: true, version: '3.2.1', system: true },
@@ -766,6 +768,10 @@ export class HubStoreMock implements DemoEndpointHandler {
 
   publishPluginNotification(payload: Record<string, unknown>): void {
     this.upsertDemoNotification(payload, Date.now());
+  }
+
+  setAuthConfigCorrupted(corrupted: boolean): void {
+    this.authConfigCorrupted = Boolean(corrupted);
   }
 
   getCatalogPackages(): readonly CatalogPackage[] {
@@ -1439,6 +1445,20 @@ export class HubStoreMock implements DemoEndpointHandler {
     if (!this.authenticated) {
       return errorResponse('登录会话已失效，请重新验证管理员身份', 401);
     }
+    if (p === '/api/auth/security' && req.method === 'GET') {
+      if (this.authConfigCorrupted) {
+        return jsonResponse({
+          ok: true,
+          customPasswordConfigured: false,
+          corrupted: true,
+          error: '管理密码记录损坏，请重新设置密码',
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        customPasswordConfigured: true,
+      });
+    }
     if (p === '/api/auth/password' && req.method === 'POST') {
       const body = req.bodyJson<{ newPassword?: unknown; confirmPassword?: unknown }>();
       const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
@@ -1449,6 +1469,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (newPassword !== confirmPassword) {
         return errorResponse('两次输入的新密码不一致', 400);
       }
+      this.authConfigCorrupted = false;
       this.authTokenSeq += 1;
       return jsonResponse({
         ok: true,

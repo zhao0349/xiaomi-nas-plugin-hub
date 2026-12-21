@@ -32,6 +32,11 @@ import {
   type PluginCleanMode,
   type PluginInfoDetail,
 } from './lib/pluginCardState';
+import {
+  normalizeHubAuthSecurityStatus,
+  resolveAuthSecurityRecoveryHint,
+  type HubAuthSecurityStatus,
+} from './lib/authSecurityState';
 import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
@@ -229,6 +234,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [customInstallOpen, setCustomInstallOpen] = useState(false);
   const webAppsSeqRef = useRef<number>(0);
   const webAppsAbortRef = useRef<AbortController | null>(null);
+  const [authSecurity, setAuthSecurity] = useState<HubAuthSecurityStatus | null>(null);
+  const [authSecurityChecking, setAuthSecurityChecking] = useState<boolean>(false);
+  const authSecuritySeqRef = useRef<number>(0);
+  const authSecurityAbortRef = useRef<AbortController | null>(null);
   const [webApps, setWebApps] = useState<WebAppCardItem[]>([]);
   const [webAppReservedPorts, setWebAppReservedPorts] = useState<number[]>([18119, 18443]);
   const [webAppsLoading, setWebAppsLoading] = useState<boolean>(false);
@@ -278,6 +287,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       webAppsSeqRef.current += 1;
       webAppsAbortRef.current?.abort();
       webAppsAbortRef.current = null;
+      authSecuritySeqRef.current += 1;
+      authSecurityAbortRef.current?.abort();
+      authSecurityAbortRef.current = null;
+      setAuthSecurity(null);
+      setAuthSecurityChecking(false);
       setLoading(false);
       setRefreshing(false);
       setWebAppsLoading(false);
@@ -533,13 +547,73 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     }
   }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
 
+  const fetchAuthSecurity = useCallback(
+    async (overrideSessionToken?: string) => {
+      const reqSeq = ++authSecuritySeqRef.current;
+      authSecurityAbortRef.current?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      authSecurityAbortRef.current = controller;
+      setAuthSecurityChecking(true);
+      try {
+        const headers: Record<string, string> = {};
+        const activeSession =
+          overrideSessionToken !== undefined ? overrideSessionToken : sessionTokenRef.current;
+        if (activeSession) {
+          headers['X-Hub-Session'] = activeSession;
+        }
+        const resp = await fetch(hubUrl('api/auth/security'), {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers,
+          signal: controller?.signal,
+        });
+        if (reqSeq !== authSecuritySeqRef.current) {
+          return;
+        }
+        if (resp.status === 401) {
+          clearAuthSession();
+          return;
+        }
+        if (!resp.ok) {
+          return;
+        }
+        const body = (await resp.json().catch(() => null)) as unknown;
+        if (reqSeq !== authSecuritySeqRef.current) {
+          return;
+        }
+        const normalized = normalizeHubAuthSecurityStatus(body);
+        if (normalized) {
+          setAuthSecurity(normalized);
+        }
+      } catch {
+        // Ignore transient or aborted probes so the market view remains accessible.
+      } finally {
+        if (authSecurityAbortRef.current === controller) {
+          authSecurityAbortRef.current = null;
+        }
+        if (reqSeq === authSecuritySeqRef.current) {
+          setAuthSecurityChecking(false);
+        }
+      }
+    },
+    [clearAuthSession, hubUrl],
+  );
+
+  useEffect(() => () => {
+    authSecuritySeqRef.current += 1;
+    authSecurityAbortRef.current?.abort();
+    authSecurityAbortRef.current = null;
+  }, []);
+
   useEffect(() => {
     if (!marketVisible) {
       return;
     }
     void fetchWebApps();
     void fetchUpdates();
-  }, [fetchUpdates, fetchWebApps, marketVisible]);
+    void fetchAuthSecurity();
+  }, [fetchAuthSecurity, fetchUpdates, fetchWebApps, marketVisible]);
 
   const updatePollActive =
     marketVisible &&
@@ -654,6 +728,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       }
       acceptAndRefresh(body.sessionToken, body.csrfToken);
       showToast('新密码已保存');
+      void fetchAuthSecurity(body.sessionToken);
       await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '重置密码失败');
@@ -2117,6 +2192,59 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             </section>
 
             {catalog.sourceError && <p className="hg-source-error" role="status">{catalog.sourceError}</p>}
+
+            {authSecurity?.corrupted ? (
+              <div
+                className="hg-modal-danger-box"
+                role="alert"
+                data-testid="hub-auth-security-alert"
+                style={{
+                  marginTop: 0,
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, flex: '1 1 260px', minWidth: 0 }}>
+                  <span style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true">
+                    <HyperGlassIcon name="alert-triangle" size={18} />
+                  </span>
+                  <div style={{ minWidth: 0, lineHeight: 1.55 }}>
+                    <div style={{ fontWeight: 600 }}>局域网管理密码记录异常</div>
+                    <div style={{ marginTop: 2 }}>{authSecurity.error}</div>
+                    <div style={{ marginTop: 4, fontSize: 12.5, opacity: 0.92 }}>
+                      {resolveAuthSecurityRecoveryHint(capabilities.entryMode)}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+                  {capabilities.entryMode === 'lan-direct' ? (
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-danger"
+                      onClick={() => {
+                        setAuthError(null);
+                        setView('reset');
+                      }}
+                      data-testid="hub-auth-security-reset-btn"
+                    >
+                      立即重置密码
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="hg-btn"
+                    disabled={authSecurityChecking}
+                    onClick={() => void fetchAuthSecurity()}
+                    data-testid="hub-auth-security-recheck-btn"
+                  >
+                    {authSecurityChecking ? '正在检测…' : '重新检测'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </>
         )}
 

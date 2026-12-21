@@ -156,6 +156,24 @@ export function resolveDockerTabRefreshScope(
   return 'overview';
 }
 
+export function resolveDockerContainerRemoveEligibility(
+  container: Pick<DockerContainerItem, 'name' | 'state' | 'protectedSystem' | 'managedByHub'>,
+): { allowed: boolean; reason: string } {
+  if (container.protectedSystem || isProtectedDockerContainer(container.name)) {
+    return {
+      allowed: false,
+      reason: '系统核心容器 miot_central 受保护，禁止删除',
+    };
+  }
+  if (container.state === 'running' || container.state === 'restarting') {
+    return {
+      allowed: false,
+      reason: '容器正在运行，请先停止后再删除',
+    };
+  }
+  return { allowed: true, reason: '' };
+}
+
 export function normalizeDockerContainersList(raw: unknown): DockerContainerItem[] | null {
   if (!Array.isArray(raw)) {
     return null;
@@ -221,6 +239,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     | null
   >(null);
   const [removeTopologyError, setRemoveTopologyError] = useState<string | null>(null);
+  const [removeContainerTarget, setRemoveContainerTarget] = useState<DockerContainerItem | null>(null);
+  const [removeContainerError, setRemoveContainerError] = useState<string | null>(null);
+  const [protectedRestartTarget, setProtectedRestartTarget] = useState<DockerContainerItem | null>(null);
+  const [protectedRestartChecked, setProtectedRestartChecked] = useState(false);
+  const [protectedRestartError, setProtectedRestartError] = useState<string | null>(null);
   const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(
     () => initialLiveSnapshot?.composeStacks ?? [],
   );
@@ -2086,6 +2109,146 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
+  const handleOpenRemoveContainerModal = (container: DockerContainerItem) => {
+    const eligibility = resolveDockerContainerRemoveEligibility(container);
+    if (!eligibility.allowed) {
+      setStatusNotice(eligibility.reason);
+      return;
+    }
+    setRemoveContainerTarget(container);
+    setRemoveContainerError(null);
+  };
+
+  const handleCloseRemoveContainerModal = () => {
+    if (mutationBusy) {
+      return;
+    }
+    setRemoveContainerTarget(null);
+    setRemoveContainerError(null);
+  };
+
+  const handleConfirmRemoveContainer = async () => {
+    if (!removeContainerTarget) {
+      return;
+    }
+    const target = containers.find((c) => c.id === removeContainerTarget.id) ?? removeContainerTarget;
+    const eligibility = resolveDockerContainerRemoveEligibility(target);
+    if (!eligibility.allowed) {
+      setRemoveContainerError(eligibility.reason);
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setRemoveContainerError(formatBackendUnavailableMessage(`删除容器「${target.name}」`));
+      return;
+    }
+    setMutationBusy(true);
+    setRemoveContainerError(null);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; containers?: unknown[] }>(
+        ctx,
+        '/api/containers/action',
+        { id: target.id, action: 'remove' },
+      );
+      if (!mountedRef.current) {
+        return;
+      }
+      if (!res.ok) {
+        setRemoveContainerError(res.error || '删除容器失败');
+        return;
+      }
+      const nextContainers = normalizeDockerContainersList(res.data?.containers);
+      if (nextContainers) {
+        containersRevisionRef.current += 1;
+        setContainers(nextContainers);
+        const validIds = new Set(nextContainers.map((c) => c.id));
+        setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+      } else {
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        if (!mountedRef.current) {
+          return;
+        }
+      }
+      if (logContainer?.id === target.id) {
+        setLogContainer(null);
+      }
+      setRemoveContainerTarget(null);
+      setRemoveContainerError(null);
+      setStatusNotice(`已删除容器「${target.name}」（挂载目录与数据卷已保留）`);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
+    }
+  };
+
+  const handleOpenProtectedRestartModal = (container: DockerContainerItem) => {
+    setProtectedRestartTarget(container);
+    setProtectedRestartChecked(false);
+    setProtectedRestartError(null);
+  };
+
+  const handleCloseProtectedRestartModal = () => {
+    if (mutationBusy) {
+      return;
+    }
+    setProtectedRestartTarget(null);
+    setProtectedRestartChecked(false);
+    setProtectedRestartError(null);
+  };
+
+  const handleConfirmProtectedRestart = async () => {
+    if (!protectedRestartTarget) {
+      return;
+    }
+    if (!protectedRestartChecked) {
+      setProtectedRestartError('请先勾选高影响确认复选框后再继续');
+      return;
+    }
+    const target = protectedRestartTarget;
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setProtectedRestartError(formatBackendUnavailableMessage(`重启核心容器「${target.name}」`));
+      return;
+    }
+    setMutationBusy(true);
+    setProtectedRestartError(null);
+    try {
+      const res = await workbenchApiPost<{ ok?: boolean; containers?: unknown[] }>(
+        ctx,
+        '/api/containers/action',
+        { id: target.id, action: 'restart', confirmProtectedRestart: true },
+      );
+      if (!mountedRef.current) {
+        return;
+      }
+      if (!res.ok) {
+        setProtectedRestartError(res.error || '重启系统核心容器失败');
+        return;
+      }
+      const nextContainers = normalizeDockerContainersList(res.data?.containers);
+      if (nextContainers) {
+        containersRevisionRef.current += 1;
+        setContainers(nextContainers);
+        const validIds = new Set(nextContainers.map((c) => c.id));
+        setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+      } else {
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        if (!mountedRef.current) {
+          return;
+        }
+      }
+      setProtectedRestartTarget(null);
+      setProtectedRestartChecked(false);
+      setProtectedRestartError(null);
+      setStatusNotice(`已发起系统核心容器「${target.name}」重启，原厂服务将在数秒内恢复`);
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
+    }
+  };
+
   const handleOpenUpgradeModal = (container: DockerContainerItem) => {
     const eligibility = resolveDockerContainerUpgradeEligibility(container);
     if (!eligibility.supported) {
@@ -2241,6 +2404,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         },
       );
       if (!res.ok) {
+        if (action === 'restart' && res.errorCode === 'PROTECTED_CONTAINER_CONFIRM_REQUIRED') {
+          const protectedItem = containers.find(
+            (c) =>
+              selectedIds.includes(c.id) &&
+              (Boolean(c.protectedSystem) || isProtectedDockerContainer(c.name)),
+          );
+          if (protectedItem) {
+            handleOpenProtectedRestartModal(protectedItem);
+            return;
+          }
+        }
         setStatusNotice(res.error || `${label}失败`);
         return;
       }
@@ -3199,6 +3373,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 Boolean(container.protectedSystem) ||
                 isProtectedDockerContainer(container.name);
               const upgradeEligibility = resolveDockerContainerUpgradeEligibility(container);
+              const removeEligibility = resolveDockerContainerRemoveEligibility(container);
               const isChecked = selectedIds.includes(container.id);
               return (
                 <div
@@ -3300,6 +3475,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             : '启动'}
                         </span>
                       </button>
+                      {isProtected ? (
+                        <button
+                          id={`docker-protected-restart-btn-${container.name}`}
+                          type="button"
+                          className="hg-btn"
+                          disabled={mutationBusy || Boolean(activePullOrComposeOp)}
+                          title="重启小米 NAS 系统核心守护容器 miot_central（需高影响二次确认）"
+                          onClick={() => handleOpenProtectedRestartModal(container)}
+                          data-testid={`docker-protected-restart-btn-${container.name}`}
+                        >
+                          <HyperGlassIcon name="refresh" size={15} />
+                          <span>重启</span>
+                        </button>
+                      ) : null}
                       <button
                         id={`docker-upgrade-btn-${container.name}`}
                         type="button"
@@ -3314,6 +3503,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       >
                         <HyperGlassIcon name="upgrade-arrow" size={15} />
                         <span>升级</span>
+                      </button>
+                      <button
+                        id={`docker-remove-container-btn-${container.name}`}
+                        type="button"
+                        className="hg-btn hg-btn-danger-subtle"
+                        disabled={!removeEligibility.allowed || mutationBusy || Boolean(activePullOrComposeOp)}
+                        title={removeEligibility.reason || `删除已停止容器 ${container.name}（保留数据卷与挂载目录）`}
+                        onClick={() => handleOpenRemoveContainerModal(container)}
+                        data-testid={`docker-remove-container-btn-${container.name}`}
+                      >
+                        <HyperGlassIcon name="trash-uninstall" size={15} />
+                        <span>删除</span>
                       </button>
                     </div>
                   </div>
@@ -4660,6 +4861,199 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             </div>
           );
         })() : null}
+      </HyperGlassModal>
+
+      {/* 3-Zone Remove Docker Container Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={removeContainerTarget !== null}
+        modalId="docker-remove-container-modal"
+        title={removeContainerTarget ? `确认删除容器 · ${removeContainerTarget.name}` : '确认删除容器'}
+        subtitle="删除操作仅移除容器实例本身，挂载目录、命名数据卷与本地镜像均会保留"
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-remove-container-modal"
+        dialogTestId="docker-remove-container-dialog"
+        closeAriaLabel="关闭删除容器确认弹窗"
+        onClose={handleCloseRemoveContainerModal}
+        footer={({ onRequestClose }) => {
+          const liveTarget = removeContainerTarget
+            ? containers.find((c) => c.id === removeContainerTarget.id) ?? removeContainerTarget
+            : null;
+          const blocked = !liveTarget || !resolveDockerContainerRemoveEligibility(liveTarget).allowed;
+          return (
+            <>
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={mutationBusy}
+                onClick={onRequestClose}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-danger"
+                disabled={mutationBusy || blocked}
+                onClick={() => void handleConfirmRemoveContainer()}
+                data-testid="docker-remove-container-confirm-btn"
+              >
+                {mutationBusy ? '正在删除…' : '确认删除'}
+              </button>
+            </>
+          );
+        }}
+      >
+        {removeContainerTarget ? (() => {
+          const liveTarget =
+            containers.find((c) => c.id === removeContainerTarget.id) ?? removeContainerTarget;
+          const eligibility = resolveDockerContainerRemoveEligibility(liveTarget);
+          return (
+            <div className="hg-workbench-stack" style={{ gap: 12 }}>
+              <div className="hg-modal-danger-box" role="alert">
+                删除后将永久移除该容器实例的配置与容器可写层，操作不可撤销；已挂载的宿主机目录、命名 Docker 存储卷及本地镜像均会保留。
+              </div>
+
+              <div className="hg-modal-info-box hg-tabular-nums" style={{ overflowWrap: 'anywhere' }}>
+                <div>
+                  <strong>容器名称：</strong>
+                  <span>{liveTarget.name}</span>
+                </div>
+                <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                  <strong>容器 ID：</strong>
+                  <span>{liveTarget.id}</span>
+                </div>
+                <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                  <strong>当前镜像：</strong>
+                  <span>{liveTarget.image}</span>
+                </div>
+                <div style={{ marginTop: 4 }}>
+                  <strong>当前状态：</strong>
+                  <span>
+                    {liveTarget.state === 'running'
+                      ? '运行中'
+                      : liveTarget.state === 'restarting'
+                        ? '重启中'
+                        : '已停止'}
+                  </span>
+                </div>
+                {liveTarget.managedByHub ? (
+                  <div style={{ marginTop: 6 }}>
+                    <strong>托管提示：</strong>
+                    <span>该容器由 Plugin Hub 托管，建议优先在对应插件工作台管理或卸载。</span>
+                  </div>
+                ) : null}
+                {liveTarget.composeProject ? (
+                  <div style={{ marginTop: 6 }}>
+                    <strong>编排提示：</strong>
+                    <span>
+                      该容器属于 Compose 编排栈「{liveTarget.composeProject}」，本次操作仅删除容器实例，不清理编排文件或卷数据。
+                    </span>
+                  </div>
+                ) : null}
+                {!eligibility.allowed ? (
+                  <div style={{ marginTop: 6 }}>
+                    <strong>当前不可删除：</strong>
+                    <span>{eligibility.reason}</span>
+                  </div>
+                ) : null}
+              </div>
+
+              {removeContainerError ? (
+                <div
+                  className="hg-modal-danger-box"
+                  role="alert"
+                  data-testid="docker-remove-container-error"
+                >
+                  {removeContainerError}
+                </div>
+              ) : null}
+            </div>
+          );
+        })() : null}
+      </HyperGlassModal>
+
+      {/* 3-Zone Protected Container Restart Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={protectedRestartTarget !== null}
+        modalId="docker-protected-restart-modal"
+        title={protectedRestartTarget ? `高影响操作确认 · 重启 ${protectedRestartTarget.name}` : '高影响操作确认'}
+        subtitle="该容器为小米 NAS 原厂核心守护容器，重启期间原厂服务将短暂中断"
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-protected-restart-modal"
+        dialogTestId="docker-protected-restart-dialog"
+        closeAriaLabel="关闭核心容器重启确认弹窗"
+        onClose={handleCloseProtectedRestartModal}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              disabled={mutationBusy}
+              onClick={onRequestClose}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-danger"
+              disabled={mutationBusy || !protectedRestartChecked}
+              onClick={() => void handleConfirmProtectedRestart()}
+              data-testid="docker-protected-restart-confirm-btn"
+            >
+              {mutationBusy ? '正在重启…' : '确认重启'}
+            </button>
+          </>
+        )}
+      >
+        {protectedRestartTarget ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            <div className="hg-modal-danger-box" role="alert">
+              重启 miot_central 属于高影响操作，可能导致小米 NAS 原厂应用与 MiOT 守护服务短暂中断，已连接的客户端可能短暂重连。该容器仍受保护，禁止停止或删除。
+            </div>
+
+            <div className="hg-modal-info-box hg-tabular-nums" style={{ overflowWrap: 'anywhere' }}>
+              <div>
+                <strong>目标容器：</strong>
+                <span>{protectedRestartTarget.name}</span>
+              </div>
+              <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                <strong>容器 ID：</strong>
+                <span>{protectedRestartTarget.id}</span>
+              </div>
+              <div style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                <strong>当前镜像：</strong>
+                <span>{protectedRestartTarget.image}</span>
+              </div>
+              <div style={{ marginTop: 4 }}>
+                <strong>当前状态：</strong>
+                <span>{protectedRestartTarget.statusText}</span>
+              </div>
+            </div>
+
+            <HyperGlassCheckbox
+              id="docker-protected-restart-confirm-checkbox"
+              checked={protectedRestartChecked}
+              disabled={mutationBusy}
+              onChange={(checked) => {
+                setProtectedRestartChecked(checked);
+                if (checked) {
+                  setProtectedRestartError(null);
+                }
+              }}
+              label="我已了解重启 miot_central 将导致小米 NAS 原厂服务短暂中断，确认继续重启"
+              testId="docker-protected-restart-confirm-checkbox"
+            />
+
+            {protectedRestartError ? (
+              <div
+                className="hg-modal-danger-box"
+                role="alert"
+                data-testid="docker-protected-restart-error"
+              >
+                {protectedRestartError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </HyperGlassModal>
 
       {/* 3-Zone Standalone Container Safe Upgrade Modal */}

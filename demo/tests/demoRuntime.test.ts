@@ -625,6 +625,52 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     bodyText: JSON.stringify({ id: 'c-miot-central', action: 'stop' }),
   });
   assert.equal(dkStopMiot.status, 403);
+  const dkRemoveMiot = await router.handleFetch('/demo/dockerctl/api/containers/action', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'c-miot-central', action: 'remove', confirmProtectedRestart: true }),
+  });
+  assert.equal(dkRemoveMiot.status, 403);
+  assert.equal(((await dkRemoveMiot.json()) as { errorCode?: string }).errorCode, 'PROTECTED_CONTAINER');
+  const dkRestartMiotUnconfirmed = await router.handleFetch('/demo/dockerctl/api/containers/action', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'c-miot-central', action: 'restart' }),
+  });
+  assert.equal(dkRestartMiotUnconfirmed.status, 409);
+  assert.equal(
+    ((await dkRestartMiotUnconfirmed.json()) as { errorCode?: string }).errorCode,
+    'PROTECTED_CONTAINER_CONFIRM_REQUIRED',
+  );
+  const dkRestartMiotBadFlag = await router.handleFetch('/demo/dockerctl/api/containers/action', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'c-miot-central', action: 'restart', confirmProtectedRestart: 'yes' }),
+  });
+  assert.equal(dkRestartMiotBadFlag.status, 400);
+  assert.equal(((await dkRestartMiotBadFlag.json()) as { errorCode?: string }).errorCode, 'INVALID_FIELD_TYPE');
+  const dkRestartMiotOk = await router.handleFetch('/demo/dockerctl/api/containers/action', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'c-miot-central', action: 'restart', confirmProtectedRestart: true }),
+  });
+  assert.equal(dkRestartMiotOk.status, 200);
+  assert.equal(((await dkRestartMiotOk.json()) as { ok?: boolean }).ok, true);
+  const dkRemoveRunning = await router.handleFetch('/demo/dockerctl/api/containers/action', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'c-jellyfin', action: 'remove' }),
+  });
+  assert.equal(dkRemoveRunning.status, 409);
+  assert.equal(((await dkRemoveRunning.json()) as { errorCode?: string }).errorCode, 'CONTAINER_IN_USE');
+  const dkRemoveStopped = await router.handleFetch('/demo/dockerctl/api/containers/action', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'c-watchtower', action: 'remove' }),
+  });
+  assert.equal(dkRemoveStopped.status, 200);
+  const dkRemoveStoppedBody = (await dkRemoveStopped.json()) as {
+    ok: boolean;
+    action: string;
+    containers: Array<{ id: string }>;
+  };
+  assert.equal(dkRemoveStoppedBody.ok, true);
+  assert.equal(dkRemoveStoppedBody.action, 'remove');
+  assert.equal(dkRemoveStoppedBody.containers.some((c) => c.id === 'c-watchtower'), false);
   const dkVol = await router.handleFetch('/demo/dockerctl/api/volumes/create', {
     method: 'POST',
     bodyText: JSON.stringify({ name: 'test_vol' }),
@@ -1191,6 +1237,7 @@ test('Demo Hub auth loop supports logout, login, password reset validation, and 
   assert.equal(afterLogoutSession.userId, null);
 
   assert.equal((await router.handleFetch('./api/catalog')).status, 401);
+  assert.equal((await router.handleFetch('./api/auth/security')).status, 401);
   assert.equal(
     (
       await router.handleFetch('./api/auth/password', {
@@ -1236,6 +1283,18 @@ test('Demo Hub auth loop supports logout, login, password reset validation, and 
   assert.ok(loginBody.sessionToken.startsWith('demo-hub-session-'));
   assert.ok(loginBody.csrfToken.startsWith('demo-hub-csrf-'));
   assert.equal((await router.handleFetch('./api/catalog')).status, 200);
+  const healthySecRes = await router.handleFetch('./api/auth/security');
+  assert.equal(healthySecRes.status, 200);
+  assert.deepEqual(await healthySecRes.json(), { ok: true, customPasswordConfigured: true });
+  router.hubStore.setAuthConfigCorrupted(true);
+  const corruptedSecRes = await router.handleFetch('./api/auth/security');
+  assert.equal(corruptedSecRes.status, 200);
+  assert.deepEqual(await corruptedSecRes.json(), {
+    ok: true,
+    customPasswordConfigured: false,
+    corrupted: true,
+    error: '管理密码记录损坏，请重新设置密码',
+  });
 
   assert.equal(
     (
@@ -1271,6 +1330,9 @@ test('Demo Hub auth loop supports logout, login, password reset validation, and 
   assert.equal(pwdBody.ok, true);
   assert.notEqual(pwdBody.sessionToken, loginBody.sessionToken);
   assert.notEqual(pwdBody.csrfToken, loginBody.csrfToken);
+  const recoveredSecRes = await router.handleFetch('./api/auth/security');
+  assert.equal(recoveredSecRes.status, 200);
+  assert.deepEqual(await recoveredSecRes.json(), { ok: true, customPasswordConfigured: true });
 
   await router.handleFetch('./api/auth/logout', { method: 'POST', bodyText: '{}' });
   assert.equal((await router.handleFetch('./api/catalog')).status, 401);

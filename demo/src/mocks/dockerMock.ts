@@ -365,20 +365,98 @@ export class DockerMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, containerId: targetId, restartPolicy: nextPolicy ?? 'no' });
     }
     if (p === '/api/containers/action' && req.method === 'POST') {
-      const body = req.bodyJson<{ id?: string; ids?: string[]; action?: 'start' | 'stop' | 'restart' }>();
-      const ids = body.ids ?? (body.id ? [body.id] : []);
-      for (const id of ids) {
-        const target = this.containers.find((c) => c.id === id);
-        if (!target) continue;
-        if (target.protectedSystem || isProtectedDockerContainer(target.name)) {
-          return errorResponse('miot_central 为小米 NAS 系统核心容器，禁止停止或删除', 403);
-        }
-        const start = body.action === 'start' || body.action === 'restart';
-        target.state = start ? 'running' : 'exited';
-        target.statusText = start ? '运行中 · 刚刚操作' : '已停止 · 刚刚操作';
-        target.cpuPercent = start ? 2.8 : 0;
+      const body = req.bodyJson<{
+        id?: unknown;
+        ids?: unknown;
+        action?: unknown;
+        confirmProtectedRestart?: unknown;
+      }>();
+      const action = typeof body.action === 'string' ? body.action : '';
+      if (!['start', 'stop', 'restart', 'remove'].includes(action)) {
+        return errorResponse('不支持的容器生命周期操作', 400, { errorCode: 'INVALID_ACTION' });
       }
-      return jsonResponse({ ok: true, containers: this.containers });
+      if (
+        body.confirmProtectedRestart !== undefined &&
+        typeof body.confirmProtectedRestart !== 'boolean'
+      ) {
+        return errorResponse('字段 confirmProtectedRestart 必须为布尔值', 400, {
+          errorCode: 'INVALID_FIELD_TYPE',
+        });
+      }
+      const confirmProtectedRestart = body.confirmProtectedRestart === true;
+      const rawIds: string[] = [];
+      if (typeof body.id === 'string' && body.id.trim()) {
+        rawIds.push(body.id.trim());
+      }
+      if (Array.isArray(body.ids)) {
+        for (const item of body.ids) {
+          if (typeof item === 'string' && item.trim()) {
+            rawIds.push(item.trim());
+          }
+        }
+      }
+      if (rawIds.length === 0 || rawIds.length > 32) {
+        return errorResponse('请指定 1 到 32 个目标容器', 400, { errorCode: 'INVALID_TARGETS' });
+      }
+
+      const matchedTargets: DockerContainerItem[] = [];
+      for (const ref of rawIds) {
+        const target = this.containers.find((c) => c.id === ref || c.name === ref);
+        const isProtected =
+          Boolean(target?.protectedSystem) ||
+          (target ? isProtectedDockerContainer(target.name) : false) ||
+          isProtectedDockerContainer(ref);
+        if (isProtected && (action === 'stop' || action === 'remove')) {
+          return errorResponse(
+            '系统核心守护容器 miot_central 受保护，禁止通过名称或容器 ID 停止或删除',
+            403,
+            { errorCode: 'PROTECTED_CONTAINER' },
+          );
+        }
+        if (isProtected && action === 'restart' && !confirmProtectedRestart) {
+          return errorResponse(
+            '重启小米 NAS 核心守护容器 miot_central 属于高影响操作，须由机主明确确认（confirmProtectedRestart: true）后方可执行',
+            409,
+            { errorCode: 'PROTECTED_CONTAINER_CONFIRM_REQUIRED' },
+          );
+        }
+        if (!target) {
+          continue;
+        }
+        if (action === 'remove' && (target.state === 'running' || target.state === 'restarting')) {
+          return errorResponse('目标资源正在被运行中的容器占用，请先停止关联容器', 409, {
+            errorCode: 'CONTAINER_IN_USE',
+          });
+        }
+        matchedTargets.push(target);
+      }
+
+      if (action === 'remove') {
+        const removedIds = new Set(matchedTargets.map((t) => t.id));
+        const removedNames = new Set(matchedTargets.map((t) => t.name));
+        this.containers = this.containers.filter((c) => !removedIds.has(c.id));
+        this.volumes = this.volumes.map((v) => {
+          const nextContainers = v.containers.filter((name) => !removedNames.has(name));
+          return { ...v, containers: nextContainers, inUse: nextContainers.length > 0 };
+        });
+        this.networks = this.networks.map((n) => {
+          const nextContainers = n.containers.filter((name) => !removedNames.has(name));
+          return { ...n, containers: nextContainers, inUse: nextContainers.length > 0 };
+        });
+      } else {
+        for (const target of matchedTargets) {
+          const start = action === 'start' || action === 'restart';
+          target.state = start ? 'running' : 'exited';
+          target.statusText =
+            action === 'restart'
+              ? '运行中 · 刚刚重启'
+              : start
+                ? '运行中 · 刚刚操作'
+                : '已停止 · 刚刚操作';
+          target.cpuPercent = start ? (target.protectedSystem ? 1.8 : 2.8) : 0;
+        }
+      }
+      return jsonResponse({ ok: true, action, targets: rawIds, containers: this.containers });
     }
     if (p === '/api/containers/upgrade' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string; targetImage?: string; forceRecreate?: boolean }>();
