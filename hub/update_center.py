@@ -582,7 +582,10 @@ class UpdateCenter:
                 pass
             else:
                 if self.auto_updater is not None:
-                    self.auto_updater.clear_pause("hub")
+                    try:
+                        self.auto_updater.clear_pause("hub")
+                    except OSError:
+                        pass
 
         if self.online_catalog:
             managed = self.installer._load_valid_managed_states()
@@ -634,7 +637,10 @@ class UpdateCenter:
                 }
             else:
                 if self.auto_updater is not None:
-                    self.auto_updater.clear_pause("hub")
+                    try:
+                        self.auto_updater.clear_pause("hub")
+                    except OSError:
+                        pass
                 st = str(res.get("status") or "")
                 latest = res.get("latestVersion")
                 if st == "available" and latest:
