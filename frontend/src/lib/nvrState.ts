@@ -240,7 +240,12 @@ export interface NvrLiveStreamPlan {
   transport: NvrLiveTransportMode;
   canUseFlv: boolean;
   hasSubStream: boolean;
+  hasSelectedStreamAudio: boolean;
+  hasMainAudio: boolean;
+  canUseHlsAac: boolean;
+  canUseWsAudio: boolean;
   hasAudioTrack: boolean;
+  effectiveAudioMode: NvrLiveAudioMode | null;
   audioChannel: 'none' | 'hls_aac' | 'ws_audio';
   videoMediaPath: string;
   audioWsMediaPath: string | null;
@@ -523,26 +528,45 @@ export function resolveLiveStreamPlan(options: {
   const canUseFlv = !isHevcVideoCodec(videoCodec);
   const hasSelectedStreamAudio = isStreamAudioAvailable(camera, effectiveQuality);
   const hasMainAudio = isStreamAudioAvailable(camera, 'main');
-  const hasAudioTrack = hasSelectedStreamAudio || hasMainAudio;
+  const canUseHlsAac = hasSelectedStreamAudio && hasFfmpeg;
+  const canUseWsAudio = hasMainAudio;
+  const hasAudioTrack = canUseHlsAac || canUseWsAudio;
 
   let transport: NvrLiveTransportMode =
     preferredTransport === 'flv' && canUseFlv ? 'flv' : 'hls';
 
   let audioChannel: 'none' | 'hls_aac' | 'ws_audio' = 'none';
   if (audioWanted && hasAudioTrack) {
-    if (preferredAudioMode === 'ws_audio') {
+    if (preferredAudioMode === 'ws_audio' && canUseWsAudio) {
       audioChannel = 'ws_audio';
-    } else if (hasSelectedStreamAudio && hasFfmpeg) {
+    } else if (canUseHlsAac) {
       // Container-synced HLS+AAC is the default unmuted live path.
       transport = 'hls';
       audioChannel = 'hls_aac';
-    } else if (hasMainAudio) {
+    } else if (canUseWsAudio) {
       audioChannel = 'ws_audio';
       fallbackNotice =
         fallbackNotice ??
         (!hasSelectedStreamAudio
           ? '流畅子码流未携带音轨，已自动改用主码流 WebSocket 音频通道'
           : 'NAS 暂未检测到 FFmpeg 音频转码支持，已自动改用 WebSocket 音频通道');
+    }
+  }
+
+  let effectiveAudioMode: NvrLiveAudioMode | null = null;
+  if (hasAudioTrack) {
+    if (audioChannel === 'hls_aac') {
+      effectiveAudioMode = 'hls_aac';
+    } else if (audioChannel === 'ws_audio') {
+      effectiveAudioMode = 'ws_audio';
+    } else if (preferredAudioMode === 'ws_audio' && canUseWsAudio) {
+      effectiveAudioMode = 'ws_audio';
+    } else if (transport === 'flv' && canUseWsAudio) {
+      effectiveAudioMode = 'ws_audio';
+    } else if (canUseHlsAac) {
+      effectiveAudioMode = 'hls_aac';
+    } else if (canUseWsAudio) {
+      effectiveAudioMode = 'ws_audio';
     }
   }
 
@@ -565,12 +589,96 @@ export function resolveLiveStreamPlan(options: {
     transport,
     canUseFlv,
     hasSubStream,
+    hasSelectedStreamAudio,
+    hasMainAudio,
+    canUseHlsAac,
+    canUseWsAudio,
     hasAudioTrack,
+    effectiveAudioMode,
     audioChannel,
     videoMediaPath,
     audioWsMediaPath,
     fallbackNotice,
   };
+}
+
+export function applyLiveAudioModeSelection(
+  nextAudio: NvrLiveAudioMode,
+  currentTransport: NvrLiveTransportMode,
+  plan: Pick<NvrLiveStreamPlan, 'canUseHlsAac' | 'canUseWsAudio'>,
+): { audioMode: NvrLiveAudioMode; transportMode: NvrLiveTransportMode } | null {
+  if (nextAudio === 'hls_aac') {
+    if (!plan.canUseHlsAac) {
+      return null;
+    }
+    return {
+      audioMode: 'hls_aac',
+      transportMode: currentTransport === 'flv' ? 'hls' : currentTransport,
+    };
+  }
+  if (!plan.canUseWsAudio) {
+    return null;
+  }
+  return {
+    audioMode: 'ws_audio',
+    transportMode: currentTransport,
+  };
+}
+
+export function applyLiveTransportModeSelection(
+  nextTransport: NvrLiveTransportMode,
+  currentAudio: NvrLiveAudioMode,
+  plan: Pick<NvrLiveStreamPlan, 'canUseFlv' | 'canUseWsAudio'>,
+): { audioMode: NvrLiveAudioMode; transportMode: NvrLiveTransportMode } | null {
+  if (nextTransport === 'flv') {
+    if (!plan.canUseFlv) {
+      return null;
+    }
+    return {
+      audioMode: currentAudio === 'hls_aac' && plan.canUseWsAudio ? 'ws_audio' : currentAudio,
+      transportMode: 'flv',
+    };
+  }
+  return {
+    audioMode: currentAudio,
+    transportMode: 'hls',
+  };
+}
+
+export function resolveLiveSettingsHints(options: {
+  camera: NvrCameraItem;
+  plan: NvrLiveStreamPlan;
+  hasFfmpeg: boolean;
+}): { audioHint: string | null; transportHint: string | null } {
+  const { camera, plan, hasFfmpeg } = options;
+
+  let audioHint: string | null = null;
+  if (!plan.hasAudioTrack) {
+    if (!camera.audioEnabled) {
+      audioHint = '该摄像机未启用声音，可在「摄像机」页开启';
+    } else if (plan.hasSelectedStreamAudio && !hasFfmpeg) {
+      audioHint = '未检测到 FFmpeg 且主码流无音轨，暂无法开启声音';
+    } else {
+      audioHint = '当前码流未检测到可用音轨';
+    }
+  } else if (!plan.canUseHlsAac) {
+    audioHint = !hasFfmpeg
+      ? '未检测到 FFmpeg，暂不支持 HLS + AAC，开声将使用 WS G.711'
+      : '当前码流未携带音轨，暂不支持 HLS + AAC，开声将使用主码流 WS G.711';
+  } else if (!plan.canUseWsAudio) {
+    audioHint = '主码流未携带音轨，暂不支持 WS G.711';
+  } else if (plan.transport === 'flv') {
+    audioHint = '当前为低延迟 HTTP-FLV；切换为 HLS + AAC 将自动切回标准 HLS';
+  }
+
+  let transportHint: string | null = null;
+  if (!plan.canUseFlv) {
+    transportHint = '当前码流为 HEVC 编码，浏览器暂不支持 HTTP-FLV';
+  } else if (plan.effectiveAudioMode === 'hls_aac') {
+    transportHint = '切换为低延迟 HTTP-FLV 将自动联动使用 WS G.711 低开销音频';
+  }
+
+  return { audioHint, transportHint };
 }
 
 export function resolvePlaybackSegmentSource(

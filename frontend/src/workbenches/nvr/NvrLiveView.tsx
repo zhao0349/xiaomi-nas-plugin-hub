@@ -12,10 +12,12 @@ import {
   type NvrVideoPlayerStatus,
 } from '../../lib/nvrPlayer';
 import {
+  applyLiveAudioModeSelection,
+  applyLiveTransportModeSelection,
   buildNvrWebSocketUrl,
   detectBrowserHevcSupport,
   hasConfiguredSubStream,
-  isStreamAudioAvailable,
+  resolveLiveSettingsHints,
   resolveLiveStreamPlan,
   resolveNvrMediaUrl,
   type NvrCameraItem,
@@ -162,6 +164,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   const wsAudioRef = useRef<NvrWsAudioPlayer | null>(null);
   const wantsPlayback = useRef(true);
   const [paused, setPaused] = useState(true);
+  const [userPaused, setUserPaused] = useState(false);
 
   const [selectedCameraId, setSelectedCameraId] = useState<string>(
     () => cameras.find((c) => c.enabled)?.id ?? cameras[0]?.id ?? '',
@@ -219,6 +222,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
 
   useEffect(() => {
     wantsPlayback.current = true;
+    setUserPaused(false);
     setPaused(true);
   }, [activeCamera?.id, viewMode]);
 
@@ -403,21 +407,51 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     ensureMediaSession,
   ]);
 
+  const canControlPlayback = engineStatus === 'running' && Boolean(activeCamera?.enabled);
+
   const togglePlayback = () => {
+    if (!canControlPlayback) return;
     const video = videoRef.current;
-    if (!paused) {
+    const isActiveOrLoading =
+      !userPaused &&
+      (!paused ||
+        playerStatus === 'connecting' ||
+        playerStatus === 'buffering' ||
+        playerStatus === 'reconnecting');
+    if (isActiveOrLoading) {
       wantsPlayback.current = false;
+      setUserPaused(true);
       wsAudioRef.current?.setMuted(true);
       video?.pause();
       setPaused(true);
       return;
     }
-    if (!video || !playerHandleRef.current) return;
     wantsPlayback.current = true;
+    setUserPaused(false);
+    if (!playerHandleRef.current) {
+      setRetryNonce((n) => n + 1);
+      return;
+    }
     playerHandleRef.current.jumpToLiveEdge();
-    if (video.paused) {
+    if (video?.paused) {
       void video.play().catch(() => setPaused(true));
     }
+  };
+
+  const handleSelectAudioMode = (nextAudio: NvrLiveAudioMode) => {
+    if (!plan) return;
+    const next = applyLiveAudioModeSelection(nextAudio, transportMode, plan);
+    if (!next) return;
+    setAudioMode(next.audioMode);
+    setTransportMode(next.transportMode);
+  };
+
+  const handleSelectTransport = (nextTransport: NvrLiveTransportMode) => {
+    if (!plan) return;
+    const next = applyLiveTransportModeSelection(nextTransport, audioMode, plan);
+    if (!next) return;
+    setAudioMode(next.audioMode);
+    setTransportMode(next.transportMode);
   };
 
   const handleSnapshot = useCallback(async () => {
@@ -460,11 +494,12 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     );
   }
 
-  const userPaused = paused && !wantsPlayback.current;
   const badge = userPaused ? { cls: 'hg-pill-neutral', label: '已暂停' } : STATUS_BADGE_MAP[playerStatus];
   const gridCameras = cameras.filter((c) => c.enabled).slice(0, 4);
-  const canToggleAudio =
-    plan?.hasAudioTrack || isStreamAudioAvailable(activeCamera, plan?.effectiveQuality ?? 'main');
+  const canToggleAudio = Boolean(plan?.hasAudioTrack);
+  const settingsHints = plan
+    ? resolveLiveSettingsHints({ camera: activeCamera, plan, hasFfmpeg })
+    : { audioHint: null, transportHint: null };
 
   return (
     <div className="hg-nvr-live-root" data-testid="nvr-live-view">
@@ -558,6 +593,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                   className="hg-btn hg-btn-sm hg-btn-primary"
                   onClick={() => {
                     wantsPlayback.current = true;
+                    setUserPaused(false);
                     playerHandleRef.current?.jumpToLiveEdge();
                   }}
                 >
@@ -576,7 +612,24 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
             </button>
           </div>
 
-          <NvrFullscreenStage controls={fs} paused={paused} showInlinePlay={userPaused} onTogglePlayback={togglePlayback}>
+          <NvrFullscreenStage
+            controls={fs}
+            paused={paused}
+            showInlinePlay={userPaused}
+            onTogglePlayback={togglePlayback}
+            role={canControlPlayback ? 'button' : undefined}
+            tabIndex={canControlPlayback ? 0 : -1}
+            aria-label={canControlPlayback ? (paused ? '继续直播' : '暂停直播') : undefined}
+            aria-pressed={canControlPlayback ? !paused : undefined}
+            data-testid="nvr-live-stage"
+            onClick={canControlPlayback ? togglePlayback : undefined}
+            onKeyDown={canControlPlayback ? (e) => {
+              if (e.key === ' ' || e.key === 'Enter') {
+                e.preventDefault();
+                togglePlayback();
+              }
+            } : undefined}
+          >
             <video
               ref={videoRef}
               className="hg-nvr-video"
@@ -611,8 +664,8 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               >
                 重新连接音频
               </button>
-              {plan && hasFfmpeg && isStreamAudioAvailable(activeCamera, plan.effectiveQuality) ? (
-                <button type="button" className="hg-btn hg-btn-sm" onClick={() => setAudioMode('hls_aac')}>
+              {plan?.canUseHlsAac ? (
+                <button type="button" className="hg-btn hg-btn-sm" onClick={() => handleSelectAudioMode('hls_aac')}>
                   改用兼容有声（HLS+AAC）
                 </button>
               ) : null}
@@ -634,7 +687,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-sm"
-                    onClick={() => setTransportMode('hls')}
+                    onClick={() => handleSelectTransport('hls')}
                   >
                     切回标准 HLS
                   </button>
@@ -655,11 +708,16 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
           {/* Controls Bar */}
           <div className="hg-nvr-controls-bar">
             <div className="hg-nvr-controls-group">
-              {userPaused && (
-                <button type="button" className="hg-btn hg-btn-sm" onClick={togglePlayback}>
-                  继续直播
-                </button>
-              )}
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={!canControlPlayback}
+                onClick={togglePlayback}
+                data-testid="nvr-live-play-toggle-btn"
+              >
+                <HyperGlassIcon name={paused ? 'play' : 'pause'} size={15} />
+                <span>{paused ? '继续直播' : '暂停'}</span>
+              </button>
               <button
                 type="button"
                 className={`hg-btn hg-btn-sm ${!muted ? 'hg-btn-primary' : ''}`}
@@ -734,20 +792,24 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                 <div className="hg-nvr-controls-group">
                   <button
                     type="button"
-                    className={`hg-btn hg-btn-sm ${audioMode === 'hls_aac' ? 'hg-btn-primary' : ''}`}
-                    disabled={!hasFfmpeg}
-                    onClick={() => setAudioMode('hls_aac')}
+                    className={`hg-btn hg-btn-sm ${plan?.effectiveAudioMode === 'hls_aac' ? 'hg-btn-primary' : ''}`}
+                    aria-pressed={plan?.effectiveAudioMode === 'hls_aac'}
+                    disabled={!plan?.canUseHlsAac}
+                    onClick={() => handleSelectAudioMode('hls_aac')}
                   >
                     兼容有声（HLS + AAC）
                   </button>
                   <button
                     type="button"
-                    className={`hg-btn hg-btn-sm ${audioMode === 'ws_audio' ? 'hg-btn-primary' : ''}`}
-                    onClick={() => setAudioMode('ws_audio')}
+                    className={`hg-btn hg-btn-sm ${plan?.effectiveAudioMode === 'ws_audio' ? 'hg-btn-primary' : ''}`}
+                    aria-pressed={plan?.effectiveAudioMode === 'ws_audio'}
+                    disabled={!plan?.canUseWsAudio}
+                    onClick={() => handleSelectAudioMode('ws_audio')}
                   >
                     低开销音频（WS G.711）
                   </button>
                 </div>
+                {settingsHints.audioHint ? <p className="hg-field-hint">{settingsHints.audioHint}</p> : null}
               </div>
 
               <div className="hg-nvr-setting-item">
@@ -755,27 +817,24 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                 <div className="hg-nvr-controls-group">
                   <button
                     type="button"
-                    className={`hg-btn hg-btn-sm ${transportMode === 'hls' ? 'hg-btn-primary' : ''}`}
-                    onClick={() => setTransportMode('hls')}
+                    className={`hg-btn hg-btn-sm ${plan?.transport === 'hls' ? 'hg-btn-primary' : ''}`}
+                    aria-pressed={plan?.transport === 'hls'}
+                    onClick={() => handleSelectTransport('hls')}
                   >
                     标准（HLS）
                   </button>
                   <button
                     type="button"
-                    className={`hg-btn hg-btn-sm ${transportMode === 'flv' ? 'hg-btn-primary' : ''}`}
-                    disabled={!plan?.canUseFlv || (!muted && audioMode === 'hls_aac')}
-                    title={
-                      !plan?.canUseFlv
-                        ? 'HEVC 编码暂不支持浏览器 HTTP-FLV MSE'
-                        : !muted && audioMode === 'hls_aac'
-                          ? 'HLS+AAC 模式固定使用 HLS 协议'
-                          : '使用低延迟 HTTP-FLV'
-                    }
-                    onClick={() => setTransportMode('flv')}
+                    className={`hg-btn hg-btn-sm ${plan?.transport === 'flv' ? 'hg-btn-primary' : ''}`}
+                    aria-pressed={plan?.transport === 'flv'}
+                    disabled={!plan?.canUseFlv}
+                    title={settingsHints.transportHint ?? '使用低延迟 HTTP-FLV'}
+                    onClick={() => handleSelectTransport('flv')}
                   >
                     低延迟（HTTP-FLV）
                   </button>
                 </div>
+                {settingsHints.transportHint ? <p className="hg-field-hint">{settingsHints.transportHint}</p> : null}
               </div>
             </div>
           ) : null}

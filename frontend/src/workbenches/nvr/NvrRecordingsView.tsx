@@ -7,12 +7,14 @@ import { dispatchNvrPreparedDownload, dispatchNvrSnapshotDownload } from '../../
 import { useNotificationCenter } from '../../components/NotificationCenterProvider';
 import { sanitizeNotificationLinkAction, type NotificationLinkAction } from '../../lib/notificationCenter';
 import { prepareNvrRange } from '../../lib/nvrPreparation';
-import { attachNvrVideoPlayer, captureVideoFramePngBlob } from '../../lib/nvrPlayer';
+import { attachNvrVideoPlayer, captureVideoFramePngBlob, type NvrVideoPlayerHandle } from '../../lib/nvrPlayer';
 import { NVR_NOTIFICATION_STAGES, formatClockTime, formatAudioCodecLabel, formatDurationHms, formatStorageCapacity,
   isG711AudioCodec, recordingLocalTimeToIso, resolveNvrMediaUrl,
   type NvrTimelineSegment, type NvrDownloadMode, type NvrPrepareDownloadResponse, type NvrPreparation,
   type NvrCameraItem, type NvrCapabilities } from '../../lib/nvrState';
 import { workbenchApiGet, workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
+import { NvrOriginalFullscreenOverlay } from './NvrOriginalFullscreenOverlay';
 import { RecordingFilters, initialRecordingFilter, filterDate, pad } from './NvrRecordingFilters';
 import { RecordingPages } from './NvrRecordingPages';
 import { ForgetRecording } from './NvrForgetRecording';
@@ -80,6 +82,13 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   const playingDate = useRef('');
   const [playError, setPlayError] = useState('');
   const video = useRef<HTMLVideoElement>(null);
+  const playerHandleRef = useRef<NvrVideoPlayerHandle | null>(null);
+  const fs = useNvrFullscreen();
+  const [origPlaying, setOrigPlaying] = useState(false);
+  const [origTime, setOrigTime] = useState(0);
+  const [origDuration, setOrigDuration] = useState(0);
+  const [origMuted, setOrigMuted] = useState(false);
+  const [origRate, setOrigRate] = useState(1);
   const snapshotRunRef = useRef(0);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const playerPanel = useRef<HTMLElement>(null);
@@ -147,19 +156,100 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   }, [selectedCameraId, remove, toast]);
   useEffect(() => {
     snapshotRunRef.current += 1;
-    if (!selected || !video.current || !runtimeCtx) return;
+    setOrigPlaying(false);
+    setOrigTime(0);
+    setOrigDuration(selected?.durationSec && Number.isFinite(selected.durationSec) ? selected.durationSec : 0);
+    if (!selected || !video.current || !runtimeCtx) {
+      playerHandleRef.current = null;
+      return;
+    }
     const url = resolveNvrMediaUrl(runtimeCtx, selected.playUrl, capabilities.mediaBasePath);
     let active = true;
-    let handle: ReturnType<typeof attachNvrVideoPlayer> | undefined;
+    let handle: NvrVideoPlayerHandle | undefined;
     const target = video.current;
     void (async () => {
       if (!url || !await ensureMediaSession()) throw new Error('无法访问录像原片，请刷新后重试');
       if (!active) return;
       handle = attachNvrVideoPlayer({ video: target, kind: 'mp4', sourceUrl: url, isLive: false, muted: target.muted,
         ensureSession: ensureMediaSession, onMediaError: reason => { if (active) setPlayError(reason); } });
+      playerHandleRef.current = handle;
     })().catch(e => { if (active) setPlayError(e instanceof Error ? e.message : '播放失败'); });
-    return () => { active = false; handle?.destroy(); };
+    return () => {
+      active = false;
+      if (playerHandleRef.current === handle) playerHandleRef.current = null;
+      handle?.destroy();
+    };
   }, [selected, runtimeCtx, ensureMediaSession, capabilities.mediaBasePath]);
+
+  useEffect(() => {
+    if (!selected && fs.fullscreen) {
+      void fs.toggleFullscreen();
+    }
+  }, [selected, fs.fullscreen, fs.toggleFullscreen]);
+
+  const ORIGINAL_RATES = [0.5, 1, 2, 4];
+
+  const syncOriginalFromVideo = (target: HTMLVideoElement | null) => {
+    if (!target) return;
+    setOrigPlaying(!target.paused && !target.ended);
+    if (Number.isFinite(target.currentTime)) setOrigTime(target.currentTime);
+    if (Number.isFinite(target.duration) && target.duration > 0) setOrigDuration(target.duration);
+    setOrigMuted(target.muted);
+    if (Number.isFinite(target.playbackRate) && target.playbackRate > 0) setOrigRate(target.playbackRate);
+  };
+
+  const toggleOriginalPlay = () => {
+    const target = video.current;
+    if (!target || !selected) return;
+    if (target.paused || target.ended) {
+      if (target.ended) {
+        try {
+          target.currentTime = 0;
+        } catch {
+          // Ignore seek errors on unready media elements.
+        }
+        playerHandleRef.current?.seekTo(0);
+        setOrigTime(0);
+      }
+      void target.play().catch(() => setOrigPlaying(false));
+    } else {
+      target.pause();
+    }
+  };
+
+  const seekOriginal = (sec: number) => {
+    const target = video.current;
+    const maxDur = target && Number.isFinite(target.duration) && target.duration > 0
+      ? target.duration
+      : origDuration;
+    const clamped = maxDur > 0 ? Math.max(0, Math.min(maxDur, sec)) : Math.max(0, sec);
+    if (target) {
+      try {
+        target.currentTime = clamped;
+      } catch {
+        // Ignore seek errors on unready media elements.
+      }
+    }
+    playerHandleRef.current?.seekTo(clamped);
+    setOrigTime(clamped);
+  };
+
+  const toggleOriginalMute = () => {
+    const target = video.current;
+    const nextMuted = !(target ? target.muted : origMuted);
+    if (target) target.muted = nextMuted;
+    playerHandleRef.current?.setMuted(nextMuted);
+    setOrigMuted(nextMuted);
+  };
+
+  const cycleOriginalRate = () => {
+    const currentRate = video.current?.playbackRate || origRate;
+    const idx = ORIGINAL_RATES.findIndex((r) => Math.abs(r - currentRate) < 0.01);
+    const nextRate = ORIGINAL_RATES[(idx + 1) % ORIGINAL_RATES.length];
+    if (video.current) video.current.playbackRate = nextRate;
+    playerHandleRef.current?.setPlaybackRate(nextRate);
+    setOrigRate(nextRate);
+  };
 
   const handleSnapshot = async () => {
     if (snapshotBusy || !selected) return;
@@ -406,12 +496,69 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
             options={cameras.map(c => ({ value: c.id, label: c.name }))} value={selectedCameraId}
             onChange={id => { setCamera(id); setSelected(null); setPlayError(''); setPage(1); }} />
         ) : <span className="hg-field-hint">{cameras[0]?.name ?? '暂无摄像机'}</span>}</div>
-      <div className="nvr-original-stage">
-        {selected ? <video ref={video} controls controlsList="nodownload"
-          playsInline preload="metadata" aria-label="录像原片"
-          onPlaying={() => setPlayError('')} />
-          : <span>选择下方录像即可播放</span>}
-      </div>
+      {selected ? (
+        <NvrFullscreenStage
+          controls={fs}
+          paused={!origPlaying}
+          onTogglePlayback={toggleOriginalPlay}
+          className="nvr-original-stage"
+          fullscreenOverlay={
+            <NvrOriginalFullscreenOverlay
+              rotation={fs.rotation}
+              playing={origPlaying}
+              currentTime={origTime}
+              duration={origDuration}
+              muted={origMuted}
+              rate={origRate}
+              onExitFullscreen={() => void fs.toggleFullscreen()}
+              onSeek={seekOriginal}
+              onTogglePlay={toggleOriginalPlay}
+              onToggleMute={toggleOriginalMute}
+              onCycleRate={cycleOriginalRate}
+            />
+          }
+        >
+          <video
+            ref={video}
+            controls={!fs.fullscreen}
+            controlsList="nodownload nofullscreen"
+            playsInline
+            preload="metadata"
+            aria-label="录像原片"
+            onPlay={(e) => syncOriginalFromVideo(e.currentTarget)}
+            onPlaying={(e) => {
+              setPlayError('');
+              syncOriginalFromVideo(e.currentTarget);
+            }}
+            onPause={(e) => syncOriginalFromVideo(e.currentTarget)}
+            onEnded={(e) => {
+              setOrigPlaying(false);
+              syncOriginalFromVideo(e.currentTarget);
+            }}
+            onTimeUpdate={(e) => {
+              if (Number.isFinite(e.currentTarget.currentTime)) {
+                setOrigTime(e.currentTarget.currentTime);
+              }
+            }}
+            onLoadedMetadata={(e) => syncOriginalFromVideo(e.currentTarget)}
+            onDurationChange={(e) => {
+              if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                setOrigDuration(e.currentTarget.duration);
+              }
+            }}
+            onVolumeChange={(e) => setOrigMuted(e.currentTarget.muted)}
+            onRateChange={(e) => {
+              if (Number.isFinite(e.currentTarget.playbackRate) && e.currentTarget.playbackRate > 0) {
+                setOrigRate(e.currentTarget.playbackRate);
+              }
+            }}
+          />
+        </NvrFullscreenStage>
+      ) : (
+        <div className="nvr-original-stage">
+          <span>选择下方录像即可播放</span>
+        </div>
+      )}
       {selected && <div className="hg-nvr-controls-group">
         <button type="button" className="hg-btn hg-btn-sm" disabled={snapshotBusy || Boolean(playError)}
           data-testid="nvr-original-snapshot-btn" onClick={() => void handleSnapshot()}>
@@ -422,6 +569,11 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           data-testid="nvr-original-download-btn" onClick={() => handleClickSegmentDownload(selected)}>
           <HyperGlassIcon name="download-install" size={14} />
           {preparingDownload?.id === selected.id ? '准备中…' : '下载当前原片'}
+        </button>
+        <button type="button" className="hg-btn hg-btn-sm" aria-pressed={fs.fullscreen}
+          data-testid="nvr-original-fullscreen-btn" onClick={() => void fs.toggleFullscreen()}>
+          <HyperGlassIcon name={fs.fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={15} />
+          {fs.fullscreen ? '退出全屏' : '全屏'}
         </button>
       </div>}
       {playError && <p className="hg-nvr-banner is-error" role="alert">{playError}</p>}

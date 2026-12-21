@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyLiveAudioModeSelection,
+  applyLiveTransportModeSelection,
   buildNvrPageNumbers,
   buildNvrWebSocketUrl,
   buildProbeCameraRequestBody,
@@ -11,6 +13,7 @@ import {
   playbackSecondsToWallTime,
   wallTimeToPlaybackSeconds,
   findSegmentAtDaySeconds,
+  resolveLiveSettingsHints,
   resolveLiveStreamPlan,
   resolveNvrMediaUrl,
   resolvePlaybackSegmentSource,
@@ -20,6 +23,13 @@ import {
   type NvrCameraItem,
   type NvrTimelinePayload,
 } from './nvrState';
+import {
+  computeRotatedTrackFraction,
+  detectTouchMobileDevice,
+  isIosGravityInverted,
+  isPortraitViewport,
+  resolveGravityLandscapeDirection,
+} from './nvrFullscreenOrientation';
 import {
   WS_AUDIO_CODEC_ALAW,
   WS_AUDIO_CODEC_ULAW,
@@ -1258,4 +1268,248 @@ test('VOD player surfaces NotAllowedError, retries AbortError, syncs unexpected 
   t.mock.timers.tick(4000);
   assert.equal(endedCalls, 1);
   wdHandle.destroy();
+});
+
+test('live stream audio/transport selection auto-couples soft conflicts and surfaces hard limits', () => {
+  const hevcCam = makeCamera(); // main=hevc+pcm_alaw, sub=h264+pcm_alaw
+
+  // Muted H.264 sub with FFmpeg predicts hls_aac
+  const mutedHls = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: false,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'hls',
+    hasFfmpeg: true,
+  });
+  assert.equal(mutedHls.canUseHlsAac, true);
+  assert.equal(mutedHls.canUseWsAudio, true);
+  assert.equal(mutedHls.effectiveAudioMode, 'hls_aac');
+  assert.equal(mutedHls.hasAudioTrack, true);
+
+  // Muted H.264 sub on FLV predicts ws_audio
+  const mutedFlv = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: false,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  assert.equal(mutedFlv.transport, 'flv');
+  assert.equal(mutedFlv.effectiveAudioMode, 'ws_audio');
+
+  // Selecting FLV while hls_aac is active auto-switches audio to ws_audio (regardless of mute)
+  assert.deepEqual(applyLiveTransportModeSelection('flv', 'hls_aac', mutedHls), {
+    audioMode: 'ws_audio',
+    transportMode: 'flv',
+  });
+
+  // Selecting hls_aac while FLV is active auto-switches transport back to hls
+  assert.deepEqual(applyLiveAudioModeSelection('hls_aac', 'flv', mutedFlv), {
+    audioMode: 'hls_aac',
+    transportMode: 'hls',
+  });
+
+  // Hints explain auto-coupling when both options are capable
+  const hlsHints = resolveLiveSettingsHints({ camera: hevcCam, plan: mutedHls, hasFfmpeg: true });
+  assert.equal(hlsHints.audioHint, null);
+  assert.match(hlsHints.transportHint || '', /WS G\.711/);
+
+  const flvHints = resolveLiveSettingsHints({ camera: hevcCam, plan: mutedFlv, hasFfmpeg: true });
+  assert.match(flvHints.audioHint || '', /HLS/);
+  assert.equal(flvHints.transportHint, null);
+
+  // HEVC main stream rejects FLV selection and surfaces codec hint
+  const hevcMain = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'main',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'hls',
+    hasFfmpeg: true,
+  });
+  assert.equal(hevcMain.canUseFlv, false);
+  assert.equal(applyLiveTransportModeSelection('flv', 'hls_aac', hevcMain), null);
+  assert.match(resolveLiveSettingsHints({ camera: hevcCam, plan: hevcMain, hasFfmpeg: true }).transportHint || '', /HEVC/);
+
+  // Without FFmpeg, hls_aac is disabled and unmuting falls back to ws_audio
+  const noFfmpegPlan = resolveLiveStreamPlan({
+    camera: hevcCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'hls',
+    hasFfmpeg: false,
+  });
+  assert.equal(noFfmpegPlan.canUseHlsAac, false);
+  assert.equal(noFfmpegPlan.canUseWsAudio, true);
+  assert.equal(noFfmpegPlan.effectiveAudioMode, 'ws_audio');
+  assert.equal(applyLiveAudioModeSelection('hls_aac', 'hls', noFfmpegPlan), null);
+  assert.match(resolveLiveSettingsHints({ camera: hevcCam, plan: noFfmpegPlan, hasFfmpeg: false }).audioHint || '', /FFmpeg/);
+
+  // Sub stream missing audio disables hls_aac while keeping ws_audio via main stream
+  const subNoAudioCam = makeCamera({
+    probed: {
+      ...hevcCam.probed!,
+      sub: { ...hevcCam.probed!.sub, audioCodec: null, audioSampleRate: null, audioChannels: null },
+    },
+  });
+  const subNoAudioPlan = resolveLiveStreamPlan({
+    camera: subNoAudioCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: false,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'hls',
+    hasFfmpeg: true,
+  });
+  assert.equal(subNoAudioPlan.canUseHlsAac, false);
+  assert.equal(subNoAudioPlan.canUseWsAudio, true);
+  assert.equal(subNoAudioPlan.effectiveAudioMode, 'ws_audio');
+  assert.equal(applyLiveAudioModeSelection('hls_aac', 'hls', subNoAudioPlan), null);
+
+  // Camera with audio disabled disables both audio modes and surfaces clear hint
+  const audioOffCam = makeCamera({ audioEnabled: false });
+  const audioOffPlan = resolveLiveStreamPlan({
+    camera: audioOffCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'ws_audio',
+    preferredTransport: 'flv',
+    hasFfmpeg: true,
+  });
+  assert.equal(audioOffPlan.hasAudioTrack, false);
+  assert.equal(audioOffPlan.effectiveAudioMode, null);
+  assert.equal(applyLiveAudioModeSelection('ws_audio', 'hls', audioOffPlan), null);
+  assert.match(resolveLiveSettingsHints({ camera: audioOffCam, plan: audioOffPlan, hasFfmpeg: true }).audioHint || '', /未启用声音/);
+
+  // Sub stream has audio, main stream lacks audio, no FFmpeg -> neither mode usable
+  const subOnlyAudioCam = makeCamera({
+    probed: {
+      ...hevcCam.probed!,
+      main: { ...hevcCam.probed!.main, audioCodec: null, audioSampleRate: null, audioChannels: null },
+    },
+  });
+  const unusablePlan = resolveLiveStreamPlan({
+    camera: subOnlyAudioCam,
+    qualityPref: 'sub',
+    hostChannel: 'lan_browser',
+    viewportWidth: 1280,
+    canPlayHevc: true,
+    audioWanted: true,
+    preferredAudioMode: 'hls_aac',
+    preferredTransport: 'hls',
+    hasFfmpeg: false,
+  });
+  assert.equal(unusablePlan.hasAudioTrack, false);
+  assert.equal(unusablePlan.canUseHlsAac, false);
+  assert.equal(unusablePlan.canUseWsAudio, false);
+  assert.equal(unusablePlan.effectiveAudioMode, null);
+  assert.match(
+    resolveLiveSettingsHints({ camera: subOnlyAudioCam, plan: unusablePlan, hasFfmpeg: false }).audioHint || '',
+    /FFmpeg/,
+  );
+});
+
+test('nvrFullscreenOrientation detects mobile touch, gravity landscape direction, and rotated scrubbing', () => {
+  // Phone touch screen
+  assert.equal(
+    detectTouchMobileDevice({
+      navigator: { maxTouchPoints: 5 },
+      matchMedia: (q) => ({ matches: q === '(any-pointer: coarse)' }),
+    }),
+    true,
+  );
+  // Regular desktop
+  assert.equal(
+    detectTouchMobileDevice({
+      navigator: { maxTouchPoints: 0 },
+      matchMedia: (q) => ({ matches: q === '(hover: hover) and (pointer: fine)' }),
+    }),
+    false,
+  );
+  // Touchscreen laptop with fine hoverable pointer must NOT trigger portrait 90deg CSS rotation
+  assert.equal(
+    detectTouchMobileDevice({
+      navigator: { maxTouchPoints: 10 },
+      matchMedia: (q) => ({ matches: q === '(hover: hover) and (pointer: fine)' || q === '(any-pointer: coarse)' }),
+    }),
+    false,
+  );
+
+  // Portrait viewport check
+  assert.equal(isPortraitViewport({ innerWidth: 390, innerHeight: 844 }), true);
+  assert.equal(isPortraitViewport({ innerWidth: 844, innerHeight: 390 }), false);
+  assert.equal(
+    isPortraitViewport({
+      innerWidth: 0,
+      innerHeight: 0,
+      matchMedia: (q) => ({ matches: q === '(orientation: portrait)' }),
+    }),
+    true,
+  );
+
+  // iOS gravity inversion detection
+  assert.equal(isIosGravityInverted({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)' }), true);
+  assert.equal(isIosGravityInverted({ userAgent: 'Mozilla/5.0 (Linux; Android 14)' }), false);
+  assert.equal(isIosGravityInverted({ platform: 'MacIntel', maxTouchPoints: 5 }), true);
+
+  // DeviceMotion landscape detection (Android & iOS)
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'motion', x: 9.2, y: 0.4, isIos: false }), 'cw');
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'motion', x: -9.2, y: -0.4, isIos: false }), 'ccw');
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'motion', x: -9.2, y: -0.4, isIos: true }), 'cw');
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'motion', x: 9.2, y: 0.4, isIos: true }), 'ccw');
+  // Upright or flat returns null so caller keeps prior direction or defaults to 'cw'
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'motion', x: 0.3, y: 9.5, isIos: false }), null);
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'motion', x: 0.1, y: 0.2, isIos: false }), null);
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'motion', x: null, y: 0 }), null);
+
+  // DeviceOrientation fallback
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'orientation', beta: 0, gamma: -80 }), 'cw');
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'orientation', beta: 0, gamma: 80 }), 'ccw');
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'orientation', beta: 85, gamma: 0 }), null);
+  assert.equal(resolveGravityLandscapeDirection({ kind: 'orientation', beta: 5, gamma: 5 }), null);
+
+  // Rotated progress track fraction mapping and clamping
+  const rect = { left: 100, top: 200, width: 400, height: 300 };
+  assert.equal(computeRotatedTrackFraction({ clientX: 100, clientY: 250, rect, rotation: 'none' }), 0);
+  assert.equal(computeRotatedTrackFraction({ clientX: 300, clientY: 250, rect, rotation: 'none' }), 0.5);
+  assert.equal(computeRotatedTrackFraction({ clientX: 600, clientY: 250, rect, rotation: 'none' }), 1);
+  assert.equal(computeRotatedTrackFraction({ clientX: 50, clientY: 250, rect, rotation: 'none' }), 0);
+
+  // cw (+90deg): local X runs top -> bottom along clientY
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 200, rect, rotation: 'cw' }), 0);
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 350, rect, rotation: 'cw' }), 0.5);
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 500, rect, rotation: 'cw' }), 1);
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 600, rect, rotation: 'cw' }), 1);
+
+  // ccw (-90deg): local X runs bottom -> top along clientY
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 500, rect, rotation: 'ccw' }), 0);
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 350, rect, rotation: 'ccw' }), 0.5);
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 200, rect, rotation: 'ccw' }), 1);
+  assert.equal(computeRotatedTrackFraction({ clientX: 200, clientY: 100, rect, rotation: 'ccw' }), 1);
+
+  // Zero-sized track safely returns 0
+  assert.equal(
+    computeRotatedTrackFraction({ clientX: 10, clientY: 10, rect: { left: 0, top: 0, width: 0, height: 0 }, rotation: 'cw' }),
+    0,
+  );
 });
