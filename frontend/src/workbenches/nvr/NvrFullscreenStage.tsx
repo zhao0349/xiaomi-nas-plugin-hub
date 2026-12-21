@@ -165,7 +165,7 @@ export function useNvrFullscreen() {
     let locked = false;
     void orientation.lock('landscape').then(() => {
       locked = true;
-      if (!active && !stage?.matches(':fullscreen')) orientation.unlock();
+      if (!active && (!stage || !isStageNativeFullscreen(stage))) orientation.unlock();
     }).catch(() => { /* The portrait layout also works with rotation locked. */ });
     return () => {
       active = false;
@@ -278,10 +278,18 @@ export function useNvrFullscreen() {
       setMode('inline');
       return;
     }
-    const doc = stage.ownerDocument;
-    if (mode === 'native' && isStageNativeFullscreen(stage)) {
-      try { await doc.exitFullscreen(); }
-      catch { /* The browser may have handled Escape first. */ }
+    if (mode === 'native') {
+      const doc = stage.ownerDocument;
+      if (isStageNativeFullscreen(stage)) {
+        try {
+          await doc.exitFullscreen();
+        } catch {
+          /* The browser may have handled Escape first. */
+        }
+      }
+      if (!isStageNativeFullscreen(stage)) {
+        setMode('inline');
+      }
     }
   }, [mode, stage]);
 

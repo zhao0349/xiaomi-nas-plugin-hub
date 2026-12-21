@@ -160,6 +160,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     setOrigPlaying(false);
     setOrigTime(0);
     setOrigRate(1);
+    setOrigMuted(video.current?.muted ?? false);
     setOrigDuration(selected?.durationSec && Number.isFinite(selected.durationSec) ? selected.durationSec : 0);
     if (video.current) {
       video.current.playbackRate = 1;

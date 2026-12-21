@@ -48,6 +48,7 @@ export function NvrOriginalFullscreenOverlay({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [dragging, setDragging] = useState(false);
   const [dragSec, setDragSec] = useState(0);
+  const layerRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLButtonElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -59,6 +60,7 @@ export function NvrOriginalFullscreenOverlay({
     : Math.max(0, safeDuration > 0 ? Math.min(safeDuration, currentTime) : currentTime);
   const progressPct = safeDuration > 0 ? Math.max(0, Math.min(100, (displayTime / safeDuration) * 100)) : 0;
   const shown = !playing || controlsVisible || dragging;
+  const wasShownRef = useRef(shown);
 
   const clearHideTimer = useCallback(() => {
     if (hideTimerRef.current !== null) {
@@ -81,6 +83,22 @@ export function NvrOriginalFullscreenOverlay({
   useEffect(() => {
     backdropRef.current?.focus({ preventScroll: true });
   }, []);
+
+  useEffect(() => {
+    if (wasShownRef.current && !shown) {
+      const layer = layerRef.current;
+      const backdrop = backdropRef.current;
+      if (layer && backdrop) {
+        const root = layer.getRootNode?.() as (Document | ShadowRoot) | null;
+        const active = (root && 'activeElement' in root ? root.activeElement : null) ??
+          layer.ownerDocument.activeElement;
+        if (!active || !layer.contains(active)) {
+          backdrop.focus({ preventScroll: true });
+        }
+      }
+    }
+    wasShownRef.current = shown;
+  }, [shown]);
 
   useEffect(() => {
     if (!playing || dragging) {
@@ -216,7 +234,7 @@ export function NvrOriginalFullscreenOverlay({
   const rateLabel = `${rate}×`;
 
   return (
-    <div className={`nvr-orig-fs-layer${shown ? ' is-visible' : ''}`}>
+    <div ref={layerRef} className={`nvr-orig-fs-layer${shown ? ' is-visible' : ''}`}>
       <button
         ref={backdropRef}
         type="button"

@@ -258,31 +258,29 @@ span.nvr-inline-play {
   color: rgba(255, 255, 255, 0.92);
   white-space: nowrap;
 }
-@media (orientation: portrait) {
-  .is-nvr-fullscreen.is-nvr-touch[data-nvr-rotate="cw"] > .nvr-fullscreen-frame {
-    --nvr-fs-safe-top: env(safe-area-inset-right, 0px);
-    --nvr-fs-safe-right: env(safe-area-inset-bottom, 0px);
-    --nvr-fs-safe-bottom: env(safe-area-inset-left, 0px);
-    --nvr-fs-safe-left: env(safe-area-inset-top, 0px);
-    inset: 50% auto auto 50%;
-    width: 100vh;
-    height: 100vw;
-    width: 100dvh;
-    height: 100dvw;
-    transform: translate(-50%, -50%) rotate(90deg);
-  }
-  .is-nvr-fullscreen.is-nvr-touch[data-nvr-rotate="ccw"] > .nvr-fullscreen-frame {
-    --nvr-fs-safe-top: env(safe-area-inset-left, 0px);
-    --nvr-fs-safe-right: env(safe-area-inset-top, 0px);
-    --nvr-fs-safe-bottom: env(safe-area-inset-right, 0px);
-    --nvr-fs-safe-left: env(safe-area-inset-bottom, 0px);
-    inset: 50% auto auto 50%;
-    width: 100vh;
-    height: 100vw;
-    width: 100dvh;
-    height: 100dvw;
-    transform: translate(-50%, -50%) rotate(-90deg);
-  }
+.is-nvr-fullscreen.is-nvr-touch[data-nvr-rotate="cw"] > .nvr-fullscreen-frame {
+  --nvr-fs-safe-top: env(safe-area-inset-right, 0px);
+  --nvr-fs-safe-right: env(safe-area-inset-bottom, 0px);
+  --nvr-fs-safe-bottom: env(safe-area-inset-left, 0px);
+  --nvr-fs-safe-left: env(safe-area-inset-top, 0px);
+  inset: 50% auto auto 50%;
+  width: 100vh;
+  height: 100vw;
+  width: 100dvh;
+  height: 100dvw;
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+.is-nvr-fullscreen.is-nvr-touch[data-nvr-rotate="ccw"] > .nvr-fullscreen-frame {
+  --nvr-fs-safe-top: env(safe-area-inset-left, 0px);
+  --nvr-fs-safe-right: env(safe-area-inset-top, 0px);
+  --nvr-fs-safe-bottom: env(safe-area-inset-right, 0px);
+  --nvr-fs-safe-left: env(safe-area-inset-bottom, 0px);
+  inset: 50% auto auto 50%;
+  width: 100vh;
+  height: 100vw;
+  width: 100dvh;
+  height: 100dvw;
+  transform: translate(-50%, -50%) rotate(-90deg);
 }
 
 .hg-nvr-axis {
