@@ -1646,9 +1646,10 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     false,
   );
 
-  const progressiveBlurSupportsStart = nvrTimelineCss.indexOf(
-    '@supports (\n  ((backdrop-filter: blur(8px))',
+  const progressiveBlurSupportsMatch = nvrTimelineCss.match(
+    /@supports\s*\(\s*\(\(backdrop-filter:\s*blur\(8px\)\)/,
   );
+  const progressiveBlurSupportsStart = progressiveBlurSupportsMatch?.index ?? -1;
   assert.ok(progressiveBlurSupportsStart >= 0, 'missing progressive blur @supports block');
   const extractBalancedBlock = (source: string, openBraceIndex: number): string => {
     let depth = 0;
