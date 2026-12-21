@@ -248,6 +248,34 @@ export class DockerMock implements DemoEndpointHandler {
     this.pendingChallengeNonce = '';
   }
 
+  private liveHostPrivilege(): DockerHostPrivilegeStatus {
+    if (this.hostPrivilege.state === 'PENDING') {
+      const expMs = this.hostPrivilege.pendingExpiresAtMs;
+      const nowMs = Date.now();
+      if (expMs !== null && nowMs < expMs) {
+        return {
+          ...this.hostPrivilege,
+          pendingRemainingSec: Math.max(1, Math.ceil((expMs - nowMs) / 1000)),
+        };
+      }
+      this.hostPrivilege = {
+        state: 'DISABLED',
+        enabled: false,
+        pendingCode: '',
+        pendingExpiresAtMs: null,
+        pendingRemainingSec: 0,
+        enabledAtMs: null,
+        expiresAtMs: null,
+        enabledVia: null,
+        updatedAtMs: nowMs,
+        sshApproveCommand: '',
+        sshRequestCommand: 'sudo xmhub-dockerctl-hostpriv request',
+        sshRevokeCommand: 'sudo xmhub-dockerctl-hostpriv revoke',
+      };
+    }
+    return { ...this.hostPrivilege };
+  }
+
   private overviewPayload() {
     return {
       ok: true,
@@ -259,7 +287,7 @@ export class DockerMock implements DemoEndpointHandler {
       unconfirmedComposeDeployments: [],
       pendingContainerUpgrades: [],
       composeEngine: this.composeEngine,
-      hostPrivilege: this.hostPrivilege,
+      hostPrivilege: this.liveHostPrivilege(),
       operations: [],
     };
   }
@@ -268,6 +296,9 @@ export class DockerMock implements DemoEndpointHandler {
     const p = req.path;
     if (p === '/api/overview' && req.method === 'GET') {
       return jsonResponse(this.overviewPayload());
+    }
+    if (p === '/api/host-privilege' && req.method === 'GET') {
+      return jsonResponse({ ok: true, hostPrivilege: this.liveHostPrivilege() });
     }
     if (p === '/api/operations' && req.method === 'GET') {
       return jsonResponse({ ok: true, operations: [] });

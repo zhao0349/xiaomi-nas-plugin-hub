@@ -792,6 +792,8 @@ export type DockerHostPrivilegeChallengeKind = 'request' | 'revoke';
 export const HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC = 3;
 export const HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC = 1;
 export const HOST_PRIVILEGE_CHALLENGE_TTL_SEC = 300;
+export const HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS = 30_000;
+export const HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS = 3_000;
 
 export type DockerComposeDigestTrustSource =
   | 'official_trusted'
@@ -1067,6 +1069,32 @@ export function computeChallengeRemainingSec(nowMs: number, targetMs: number): n
     return 0;
   }
   return Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+}
+
+export function computeHostPrivilegePendingDeadlineMs(
+  status: Pick<DockerHostPrivilegeStatus, 'state' | 'pendingRemainingSec'> | null | undefined,
+  receivedAtMs: number,
+): number | null {
+  if (
+    !status ||
+    status.state !== 'PENDING' ||
+    !Number.isFinite(receivedAtMs) ||
+    !Number.isFinite(status.pendingRemainingSec) ||
+    status.pendingRemainingSec <= 0
+  ) {
+    return null;
+  }
+  return receivedAtMs + Math.floor(status.pendingRemainingSec) * 1000;
+}
+
+export function computeHostPrivilegePendingRemainingSec(
+  nowMs: number,
+  deadlineMs: number | null,
+): number {
+  if (deadlineMs === null) {
+    return 0;
+  }
+  return computeChallengeRemainingSec(nowMs, deadlineMs);
 }
 
 export function canSubmitHostPrivilegeRequest(params: {

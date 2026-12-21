@@ -40,6 +40,8 @@ import {
 } from './workbenchClient';
 import {
   HOST_PRIVILEGE_CHALLENGE_TTL_SEC,
+  HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
+  HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   STANDALONE_WORKBENCH_PLUGIN_IDS,
@@ -51,6 +53,8 @@ import {
   cancelMobilePickerDraft,
   canSaveWebdavTask,
   computeChallengeRemainingSec,
+  computeHostPrivilegePendingDeadlineMs,
+  computeHostPrivilegePendingRemainingSec,
   computeScrollTargetTop,
   computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
@@ -360,6 +364,26 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.equal(HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC, 3);
   assert.equal(HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC, 1);
   assert.equal(HOST_PRIVILEGE_CHALLENGE_TTL_SEC, 300);
+  assert.ok(HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS >= 15_000);
+  assert.ok(HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS >= 1_000);
+
+  // Relative pending countdown ignores skewed server absolute timestamps.
+  const baseReceivedMs = 1_700_000_000_000;
+  const skewedBehindDeadline = computeHostPrivilegePendingDeadlineMs(
+    { state: 'PENDING', pendingRemainingSec: 590.9 },
+    baseReceivedMs,
+  );
+  assert.equal(skewedBehindDeadline, baseReceivedMs + 590_000);
+  assert.equal(computeHostPrivilegePendingRemainingSec(baseReceivedMs, skewedBehindDeadline), 590);
+  assert.equal(computeHostPrivilegePendingRemainingSec(baseReceivedMs + 1_000, skewedBehindDeadline), 589);
+  assert.equal(computeHostPrivilegePendingRemainingSec(baseReceivedMs + 589_001, skewedBehindDeadline), 1);
+  assert.equal(computeHostPrivilegePendingRemainingSec(baseReceivedMs + 590_000, skewedBehindDeadline), 0);
+  assert.equal(computeHostPrivilegePendingRemainingSec(baseReceivedMs + 600_000, skewedBehindDeadline), 0);
+  assert.equal(computeHostPrivilegePendingRemainingSec(baseReceivedMs, null), 0);
+  assert.equal(computeHostPrivilegePendingDeadlineMs({ state: 'DISABLED', pendingRemainingSec: 590 }, baseReceivedMs), null);
+  assert.equal(computeHostPrivilegePendingDeadlineMs({ state: 'ENABLED', pendingRemainingSec: 590 }, baseReceivedMs), null);
+  assert.equal(computeHostPrivilegePendingDeadlineMs({ state: 'PENDING', pendingRemainingSec: 0 }, baseReceivedMs), null);
+  assert.equal(computeHostPrivilegePendingDeadlineMs(null, baseReceivedMs), null);
 
   const reqChallenge = normalizeDockerHostPrivilegeChallenge(
     {
@@ -475,11 +499,33 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.ok(!renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpDisabled } })).includes('data-testid="docker-host-privilege-banner"'));
   const pendingHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpPending } }));
   assert.ok(pendingHtml.includes('data-testid="docker-host-privilege-banner"'));
+  assert.ok(pendingHtml.includes('data-testid="docker-host-privilege-pending-countdown"'));
+  assert.ok(pendingHtml.includes('剩余有效期 590 秒'));
+  assert.ok(pendingHtml.includes('data-testid="docker-host-privilege-refresh-btn"'));
   assert.ok(pendingHtml.includes('class="hg-modal-warn-box"'));
   assert.ok(pendingHtml.includes('tabindex="-1"'));
   assert.ok(pendingHtml.includes('hg-host-priv-code-chip'));
   assert.ok(pendingHtml.includes('hg-host-priv-cmd-code'));
   assert.ok(pendingHtml.includes('ABCD1234'));
+  const pendingExpiredHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      initialLiveSnapshot: {
+        containers: [],
+        hostPrivilege: { ...hpPending!, pendingRemainingSec: 0 },
+      },
+    }),
+  );
+  assert.ok(pendingExpiredHtml.includes('授权码可能已过期，请刷新状态或重新申请'));
+  const pendingFractionHtml = renderToStaticMarkup(
+    React.createElement(DockerWorkbench, {
+      initialLiveSnapshot: {
+        containers: [],
+        hostPrivilege: { ...hpPending!, pendingRemainingSec: 590.9 },
+      },
+    }),
+  );
+  assert.ok(pendingFractionHtml.includes('剩余有效期 590 秒'));
+  assert.ok(!pendingFractionHtml.includes('590.9'));
   const enabledHtml = renderToStaticMarkup(React.createElement(DockerWorkbench, { initialLiveSnapshot: { containers: [], hostPrivilege: hpEnabled } }));
   assert.ok(enabledHtml.includes('data-testid="docker-host-privilege-banner"'));
   assert.ok(enabledHtml.includes('class="hg-modal-danger-box"'));
@@ -1332,6 +1378,10 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   const dockerWorkbenchSrc = fs.readFileSync(
     path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
     'utf8',
+  );
+  assert.ok(
+    dockerWorkbenchSrc.includes("'/api/host-privilege'"),
+    "DockerWorkbench missing endpoint '/api/host-privilege'",
   );
   for (const endpoint of [
     '/api/host-privilege/request/init',
