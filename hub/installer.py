@@ -3546,7 +3546,11 @@ class HubInstaller:
         return result
 
     def catalog_status(
-        self, *, market_prefix: str | None = None, verified_catalog: dict[str, Any] | None = None
+        self,
+        *,
+        market_prefix: str | None = None,
+        verified_catalog: dict[str, Any] | None = None,
+        ignore_rules: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Return verified catalog enriched with unified categories, navigation, install status, and official app coexistence."""
         catalog = verified_catalog
@@ -3706,12 +3710,53 @@ class HubInstaller:
                     has_update = compare_semver(str(pkg["version"]), installed_ver) > 0
                 except ValueError:
                     has_update = False
-                if has_update:
+                raw_rule = (ignore_rules or {}).get(f"plugin:{pkg_id}")
+                active_rule: dict[str, Any] | None = None
+                update_ignored = False
+                if isinstance(raw_rule, dict):
+                    mode = raw_rule.get("mode")
+                    if mode == "all":
+                        active_rule = {
+                            "mode": "all",
+                            "ignoredAt": raw_rule.get("ignoredAt"),
+                        }
+                        if has_update:
+                            update_ignored = True
+                    elif mode == "version" and isinstance(raw_rule.get("version"), str):
+                        ignored_ver = str(raw_rule["version"])
+                        if has_update:
+                            try:
+                                if compare_semver(str(pkg["version"]), ignored_ver) <= 0:
+                                    active_rule = {
+                                        "mode": "version",
+                                        "version": ignored_ver,
+                                        "ignoredAt": raw_rule.get("ignoredAt"),
+                                    }
+                                    update_ignored = True
+                            except ValueError:
+                                pass
+                        else:
+                            try:
+                                if compare_semver(installed_ver, ignored_ver) < 0:
+                                    active_rule = {
+                                        "mode": "version",
+                                        "version": ignored_ver,
+                                        "ignoredAt": raw_rule.get("ignoredAt"),
+                                    }
+                            except ValueError:
+                                pass
+                if has_update and not update_ignored:
                     pkg["status"] = "update_available"
                     pkg["statusLabel"] = "可更新"
+                    pkg["updateIgnored"] = False
                 else:
                     pkg["status"] = "installed"
                     pkg["statusLabel"] = "已安装"
+                    if has_update and update_ignored:
+                        pkg["updateIgnored"] = True
+                        pkg["rawUpdateAvailable"] = True
+                if active_rule is not None:
+                    pkg["ignoreRule"] = active_rule
 
             residual = self._inspect_residual_data(
                 pkg_id,

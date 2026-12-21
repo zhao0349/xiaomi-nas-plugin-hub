@@ -393,6 +393,8 @@ def build_operation_public_view(
         "updatedAtMs": updated_ms,
         "finishedAtMs": int(finished_ms) if finished_ms is not None else None,
     }
+    if op.get("suppressNotification") is True:
+        view["suppressNotification"] = True
     if status == "succeeded" and include_result and op.get("result") is not None:
         view["result"] = copy.deepcopy(op["result"])
     elif status in ("failed", "interrupted"):
@@ -611,6 +613,7 @@ class HubOperationCoordinator:
         runner_fn: Callable[[str], dict[str, Any]],
         wait_timeout_sec: float | None = None,
         error_mapper: Callable[[BaseException], tuple[int, str, str]] | None = None,
+        suppress_notification: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         scopes = sorted({s.strip() for s in lock_scopes if s and s.strip()})
         now_ms = int(self._wall_clock() * 1000)
@@ -655,6 +658,7 @@ class HubOperationCoordinator:
                 "errorStatus": None,
                 "errorCode": None,
                 "errorMessage": None,
+                **({"suppressNotification": True} if suppress_notification else {}),
             }
             self._op_order.append(op_id)
             self._op_events[op_id] = done_ev

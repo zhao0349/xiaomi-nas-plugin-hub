@@ -421,12 +421,14 @@ class AutoUpdater:
         plugin_health_prober: Callable[[str], dict[str, Any]] | None = None,
         deploy_lock_factory: Callable[[Path], Any] | None = None,
         tick_interval_sec: float = PROFILE_SAMPLE_INTERVAL_SEC,
+        update_center: Any | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.installer = installer
         self.hub_updater = hub_updater
         self.distribution = distribution
         self.operation_coordinator = operation_coordinator
+        self.update_center = update_center
         self.online_catalog = bool(online_catalog)
         self.wall_clock = wall_clock
         self.monotonic_clock = monotonic_clock
@@ -775,6 +777,8 @@ class AutoUpdater:
         ]
         if active_ops:
             return False, "存在进行中的插件操作", cooldown
+        if self.update_center is not None and self.update_center.has_active_batch():
+            return False, "存在进行中的手动批量更新", cooldown
         try:
             if self.hub_updater.status().get("status") == "installing":
                 return False, "Hub 更新正在进行中", cooldown
@@ -862,6 +866,8 @@ class AutoUpdater:
         sample: dict[str, float] | None,
     ) -> tuple[bool, bool]:
         """Return (attempted_or_started_hub, has_pending_work)."""
+        if self.update_center is not None and self.update_center.is_ignored("hub", None):
+            return False, False
         try:
             release = self.hub_updater.inspect_release()
         except SecurityBoundaryError:
@@ -871,6 +877,8 @@ class AutoUpdater:
         if release.get("suppressed"):
             return False, False
         target_ver = str(release["version"])
+        if self.update_center is not None and self.update_center.is_ignored("hub", target_ver):
+            return False, False
         if not release.get("autoUpdateAllowed"):
             log_utils.log_event(self._logger, logging.DEBUG, "auto_update_skipped", target="hub", to_version=target_ver, reason="auto_update_disabled")
             with self._lock:
@@ -1024,6 +1032,9 @@ class AutoUpdater:
             target_ver = str(pkg["version"])
             from_ver = str(manifest["version"])
             plugin_name = str(manifest.get("name") or plugin_id)
+
+            if self.update_center is not None and self.update_center.is_ignored(target_key, target_ver):
+                continue
 
             if pkg.get("autoUpdate") is False:
                 with self._lock:

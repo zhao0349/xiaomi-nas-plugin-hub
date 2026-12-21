@@ -553,6 +553,39 @@ export class HubStoreMock implements DemoEndpointHandler {
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
   private hubVersion = '1.5.0';
+  private hubLatestVersion = '1.5.1';
+  private lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
+  private updateIgnores = new Map<string, { mode: 'version' | 'all'; version?: string; ignoredAt: number }>();
+  private batchUpdate: {
+    batchId: string;
+    status: 'running' | 'waiting_hub_restart' | 'completed' | 'cancelled' | 'failed';
+    createdAt: number;
+    updatedAt: number;
+    finishedAt: number | null;
+    cancelRequested: boolean;
+    currentTarget: string | null;
+    hubFromVersion: string | null;
+    hubTargetVersion: string | null;
+    items: Array<{
+      targetKey: string;
+      targetType: 'hub' | 'plugin';
+      targetId: string;
+      name: string;
+      sourceId: string;
+      sourceName: string;
+      fromVersion: string;
+      toVersion: string;
+      status: 'queued' | 'running' | 'waiting_restart' | 'succeeded' | 'failed' | 'skipped' | 'cancelled' | 'interrupted';
+      stage: string;
+      detail: string;
+      percent: number | null;
+      progressMode: 'determinate' | 'indeterminate';
+      errorCode?: string | null;
+      error?: string | null;
+      operationId?: string | null;
+    }>;
+  } | null = null;
+  private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private autoUpdateConfig = {
     autoUpdateHub: false,
     autoUpdatePlugins: false,
@@ -614,7 +647,15 @@ export class HubStoreMock implements DemoEndpointHandler {
       { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4', system: true },
     ];
     this.cacheClearedByPlugin.clear();
+    if (this.batchTimer !== null) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
     this.hubVersion = '1.5.0';
+    this.hubLatestVersion = '1.5.1';
+    this.lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
+    this.updateIgnores.clear();
+    this.batchUpdate = null;
     this.autoUpdateConfig = {
       autoUpdateHub: false,
       autoUpdatePlugins: false,
@@ -881,6 +922,206 @@ export class HubStoreMock implements DemoEndpointHandler {
       canClearCache: isManagedInstalled && !cacheCleared,
       storage,
     };
+  }
+
+  private compareSemver(a: string, b: string): number {
+    const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
+    const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i += 1) {
+      const da = pa[i] ?? 0;
+      const db = pb[i] ?? 0;
+      if (da !== db) return da < db ? -1 : 1;
+    }
+    return 0;
+  }
+
+  private applyIgnoreToPackage(pkg: CatalogPackage): CatalogPackage {
+    if (!pkg.managed || !pkg.installedVersion) {
+      return pkg;
+    }
+    const rawHasUpdate = this.compareSemver(pkg.version, pkg.installedVersion) > 0;
+    const rule = this.updateIgnores.get(`plugin:${pkg.id}`) ?? null;
+    let effectiveRule: { mode: 'version' | 'all'; version?: string; ignoredAt?: number } | null = null;
+    let updateIgnored = false;
+    if (rule) {
+      if (rule.mode === 'all') {
+        effectiveRule = { ...rule };
+        updateIgnored = rawHasUpdate;
+      } else if (rule.mode === 'version' && rule.version) {
+        if (rawHasUpdate && this.compareSemver(pkg.version, rule.version) <= 0) {
+          effectiveRule = { ...rule };
+          updateIgnored = true;
+        } else if (!rawHasUpdate && this.compareSemver(pkg.installedVersion, rule.version) < 0) {
+          effectiveRule = { ...rule };
+        }
+      }
+    }
+    if (rawHasUpdate && updateIgnored) {
+      return {
+        ...pkg,
+        status: 'installed',
+        statusLabel: '已安装',
+        updateIgnored: true,
+        rawUpdateAvailable: true,
+        ignoreRule: effectiveRule,
+      };
+    }
+    if (effectiveRule) {
+      return { ...pkg, ignoreRule: effectiveRule };
+    }
+    return pkg;
+  }
+
+  private buildUpdatesSnapshot() {
+    const hubHasUpdate = this.compareSemver(this.hubLatestVersion, this.hubVersion) > 0;
+    const hubRule = this.updateIgnores.get('hub') ?? null;
+    let hubEffectiveRule: { mode: 'version' | 'all'; version?: string; ignoredAt?: number } | null = null;
+    let hubIgnored = false;
+    if (hubRule) {
+      if (hubRule.mode === 'all') {
+        hubEffectiveRule = { ...hubRule };
+        hubIgnored = true;
+      } else if (hubRule.mode === 'version' && hubRule.version) {
+        if (hubHasUpdate && this.compareSemver(this.hubLatestVersion, hubRule.version) <= 0) {
+          hubEffectiveRule = { ...hubRule };
+          hubIgnored = true;
+        } else if (!hubHasUpdate && this.compareSemver(this.hubVersion, hubRule.version) < 0) {
+          hubEffectiveRule = { ...hubRule };
+        }
+      }
+    }
+
+    const plugins = this.packages
+      .filter((pkg) => pkg.managed && Boolean(pkg.installedVersion))
+      .map((pkg) => {
+        const installedVersion = String(pkg.installedVersion);
+        const hasUpdate = this.compareSemver(pkg.version, installedVersion) > 0;
+        const rule = this.updateIgnores.get(`plugin:${pkg.id}`) ?? null;
+        let effectiveRule: { mode: 'version' | 'all'; version?: string; ignoredAt?: number } | null = null;
+        let ignored = false;
+        if (rule) {
+          if (rule.mode === 'all') {
+            effectiveRule = { ...rule };
+            ignored = hasUpdate ? true : true;
+          } else if (rule.mode === 'version' && rule.version) {
+            if (hasUpdate && this.compareSemver(pkg.version, rule.version) <= 0) {
+              effectiveRule = { ...rule };
+              ignored = true;
+            } else if (!hasUpdate && this.compareSemver(installedVersion, rule.version) < 0) {
+              effectiveRule = { ...rule };
+            }
+          }
+        }
+        return {
+          targetKey: `plugin:${pkg.id}`,
+          id: pkg.id,
+          name: pkg.name,
+          icon: pkg.icon,
+          categoryLabel: pkg.categoryLabel,
+          installedVersion,
+          latestVersion: pkg.version,
+          sourceId: pkg.sourceId || 'official',
+          sourceName: pkg.sourceName || '内置第一方源',
+          sourceIssue: pkg.sourceIssue ?? null,
+          signatureStatus: pkg.signatureStatus ?? 'official',
+          hasUpdate,
+          ignored: hasUpdate ? ignored : effectiveRule?.mode === 'all',
+          ignoreRule: effectiveRule,
+          suppressed: false,
+          eligible: hasUpdate,
+          ineligibleReason: '',
+          requiresHubUpgrade: false,
+          canCheck: true,
+        };
+      });
+
+    const badgeCount =
+      (hubHasUpdate && !hubIgnored ? 1 : 0) +
+      plugins.filter((p) => p.hasUpdate && !p.ignored && p.eligible).length;
+
+    return {
+      ok: true,
+      checking: false,
+      lastCheckedAt: this.lastUpdateCheckAt,
+      badgeCount,
+      sourceError: null,
+      hub: {
+        targetKey: 'hub' as const,
+        id: 'hub' as const,
+        name: 'Hub 本体',
+        currentVersion: this.hubVersion,
+        latestVersion: hubHasUpdate ? this.hubLatestVersion : this.hubVersion,
+        status: hubHasUpdate ? ('available' as const) : ('up_to_date' as const),
+        message: '',
+        error: null,
+        checkedAt: this.lastUpdateCheckAt,
+        refreshing: false,
+        hasUpdate: hubHasUpdate,
+        ignored: hubHasUpdate ? hubIgnored : hubEffectiveRule?.mode === 'all',
+        ignoreRule: hubEffectiveRule,
+        suppressed: false,
+        autoUpdateAllowed: true,
+        eligible: hubHasUpdate,
+        ineligibleReason: '',
+        canCheck: true,
+      },
+      plugins,
+      batch: this.batchUpdate ? structuredClone(this.batchUpdate) : null,
+      auto: this.autoUpdatePayload(),
+    };
+  }
+
+  private pushBatchAggregateNotification(): void {
+    const batch = this.batchUpdate;
+    if (!batch) return;
+    const total = batch.items.length;
+    const done = batch.items.filter((it) => it.status === 'succeeded').length;
+    const cancelled = batch.items.filter((it) => it.status === 'cancelled').length;
+    const active = batch.status === 'running' || batch.status === 'waiting_hub_restart';
+    if (active) {
+      const cur = batch.items.find((it) => it.status === 'running') ?? batch.items[0];
+      this.upsertDemoNotification({
+        id: `hub:batch-update:${batch.batchId}`,
+        ownerPluginId: 'hub',
+        ownerLabel: '插件中心',
+        title: `批量更新（${done + 1}/${total}）：${cur?.name || '更新中'}`,
+        status: 'running',
+        stage: cur?.stage || '正在更新',
+        progressMode: batch.status === 'waiting_hub_restart' ? 'indeterminate' : 'determinate',
+        percent: batch.status === 'waiting_hub_restart' ? null : Math.round(((done + 0.4) / Math.max(1, total)) * 100),
+        detail: batch.status === 'waiting_hub_restart' ? '升级期间面板会短暂重连，重启后自动续跑。' : cur?.detail || '',
+        actionKind: batch.cancelRequested ? null : 'hub_cancel_batch_update',
+        actionTarget: batch.cancelRequested ? null : batch.batchId,
+        testId: 'hub-batch-update-notification',
+      });
+    } else if (batch.status === 'cancelled') {
+      this.upsertDemoNotification({
+        id: `hub:batch-update:${batch.batchId}`,
+        ownerPluginId: 'hub',
+        ownerLabel: '插件中心',
+        title: `批量更新已取消（成功 ${done}，已取消 ${cancelled}）`,
+        status: 'succeeded',
+        stage: '已取消剩余更新',
+        progressMode: 'indeterminate',
+        percent: null,
+        detail: `已完成 ${done} 项，已取消 ${cancelled} 项。`,
+        testId: 'hub-batch-update-notification',
+      });
+    } else {
+      this.upsertDemoNotification({
+        id: `hub:batch-update:${batch.batchId}`,
+        ownerPluginId: 'hub',
+        ownerLabel: '插件中心',
+        title: `批量更新已完成（共 ${done} 项）`,
+        status: 'succeeded',
+        stage: '已完成',
+        progressMode: 'indeterminate',
+        percent: null,
+        detail: `全部 ${done} 项组件已更新至目标版本。`,
+        testId: 'hub-batch-update-notification',
+      });
+    }
   }
 
   private autoUpdatePayload() {
@@ -1214,7 +1455,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         ok: true,
         catalog: {
           categories: CATEGORIES,
-          packages: this.packages,
+          packages: this.packages.map((pkg) => this.applyIgnoreToPackage(pkg)),
           officialApps: this.officialApps,
         },
         operations: [],
@@ -1346,6 +1587,10 @@ export class HubStoreMock implements DemoEndpointHandler {
       pkg.retainedOnly = false;
       pkg.residualData = null;
       this.cacheClearedByPlugin.delete(pkg.id);
+      const rule = this.updateIgnores.get(`plugin:${pkg.id}`);
+      if (rule && rule.mode === 'version' && rule.version && this.compareSemver(pkg.version, rule.version) >= 0) {
+        this.updateIgnores.delete(`plugin:${pkg.id}`);
+      }
       this.upsertDemoNotification({
         id: `hub:op:install-${++this.notificationSeq}`,
         ownerPluginId: 'hub',
@@ -1427,6 +1672,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         this.finalizeClearedPackage(pkg);
       }
       this.evictNotificationsByOwner(pkg.id);
+      this.updateIgnores.delete(`plugin:${pkg.id}`);
       this.upsertDemoNotification({
         id: `hub:op:uninstall-${++this.notificationSeq}`,
         ownerPluginId: 'hub',
@@ -1583,6 +1829,240 @@ export class HubStoreMock implements DemoEndpointHandler {
         browserDownloadUrl: `api/diagnostics/download?${q}`,
       });
     }
+    if (p === '/api/updates' && req.method === 'GET') {
+      return jsonResponse(this.buildUpdatesSnapshot());
+    }
+    if (p === '/api/updates/check' && req.method === 'POST') {
+      const body = req.bodyJson<{ scope?: string; target?: string; clearPermanentIgnore?: boolean }>();
+      this.lastUpdateCheckAt = Math.floor(Date.now() / 1000);
+      if (body.target) {
+        const key = String(body.target).trim();
+        let rule = this.updateIgnores.get(key) ?? null;
+        if (rule?.mode === 'all') {
+          if (!body.clearPermanentIgnore) {
+            return jsonResponse(
+              {
+                ok: false,
+                errorCode: 'PERMANENT_IGNORE_ACTIVE',
+                error: '当前已配置为永久忽略更新，需确认取消后再检查。',
+              },
+              409,
+            );
+          }
+          this.updateIgnores.delete(key);
+          rule = null;
+        }
+        if (key === 'hub') {
+          const hasUpd = this.compareSemver(this.hubLatestVersion, this.hubVersion) > 0;
+          let outcome;
+          if (hasUpd && rule?.mode === 'version' && rule.version && this.compareSemver(this.hubLatestVersion, rule.version) <= 0) {
+            outcome = {
+              kind: 'ignored_version',
+              targetKey: 'hub',
+              targetName: 'Hub 本体',
+              latestVersion: this.hubLatestVersion,
+              ignoredVersion: rule.version,
+              message: `最新版本为 ${this.hubLatestVersion}，已配置为忽略该版本`,
+            };
+          } else if (hasUpd) {
+            outcome = {
+              kind: 'update_available',
+              targetKey: 'hub',
+              targetName: 'Hub 本体',
+              latestVersion: this.hubLatestVersion,
+              ignoredVersion: null,
+              message: `Hub 发现新版本 ${this.hubLatestVersion}`,
+            };
+          } else {
+            outcome = {
+              kind: 'up_to_date',
+              targetKey: 'hub',
+              targetName: 'Hub 本体',
+              latestVersion: this.hubVersion,
+              ignoredVersion: null,
+              message: 'Hub 已是最新版本',
+            };
+          }
+          return jsonResponse({ ...this.buildUpdatesSnapshot(), checkOutcome: outcome });
+        }
+        const pid = key.replace(/^plugin:/, '');
+        const pkg = this.packages.find((x) => x.id === pid);
+        if (!pkg || !pkg.managed || !pkg.installedVersion) {
+          return errorResponse('未找到已安装的受管插件。', 404);
+        }
+        const hasUpd = this.compareSemver(pkg.version, pkg.installedVersion) > 0;
+        let outcome;
+        if (hasUpd && rule?.mode === 'version' && rule.version && this.compareSemver(pkg.version, rule.version) <= 0) {
+          outcome = {
+            kind: 'ignored_version',
+            targetKey: key,
+            targetName: pkg.name,
+            latestVersion: pkg.version,
+            ignoredVersion: rule.version,
+            message: `最新版本为 ${pkg.version}，已配置为忽略该版本`,
+          };
+        } else if (hasUpd) {
+          outcome = {
+            kind: 'update_available',
+            targetKey: key,
+            targetName: pkg.name,
+            latestVersion: pkg.version,
+            ignoredVersion: null,
+            message: `${pkg.name} 发现新版本 ${pkg.version}`,
+          };
+        } else {
+          outcome = {
+            kind: 'up_to_date',
+            targetKey: key,
+            targetName: pkg.name,
+            latestVersion: pkg.version,
+            ignoredVersion: null,
+            message: `${pkg.name} 已是最新版本`,
+          };
+        }
+        return jsonResponse({ ...this.buildUpdatesSnapshot(), checkOutcome: outcome });
+      }
+      return jsonResponse(this.buildUpdatesSnapshot());
+    }
+    if (p === '/api/updates/ignore' && req.method === 'POST') {
+      const body = req.bodyJson<{ target?: string; mode?: string; version?: string }>();
+      const key = String(body.target || '').trim();
+      const mode = String(body.mode || '');
+      if (!key || !['none', 'version', 'all'].includes(mode)) {
+        return errorResponse('忽略参数无效', 400);
+      }
+      if (mode === 'none') {
+        this.updateIgnores.delete(key);
+      } else if (mode === 'all') {
+        this.updateIgnores.set(key, { mode: 'all', ignoredAt: Math.floor(Date.now() / 1000) });
+      } else {
+        this.updateIgnores.set(key, {
+          mode: 'version',
+          version: String(body.version || '').trim(),
+          ignoredAt: Math.floor(Date.now() / 1000),
+        });
+      }
+      return jsonResponse(this.buildUpdatesSnapshot());
+    }
+    if (p === '/api/updates/batch/start' && req.method === 'POST') {
+      const body = req.bodyJson<{ targets?: string[] }>();
+      const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+      if (rawTargets.length === 0) {
+        return errorResponse('请至少选择一项要更新的组件。', 400);
+      }
+      if (this.batchUpdate && (this.batchUpdate.status === 'running' || this.batchUpdate.status === 'waiting_hub_restart')) {
+        return errorResponse('已有批量更新任务正在进行中。', 409);
+      }
+      const unique = Array.from(new Set(rawTargets.map((t) => String(t).trim())));
+      const includesHub = unique.includes('hub');
+      const items: NonNullable<typeof this.batchUpdate>['items'] = [];
+      if (includesHub) {
+        items.push({
+          targetKey: 'hub',
+          targetType: 'hub',
+          targetId: 'hub',
+          name: 'Hub 本体',
+          sourceId: 'official',
+          sourceName: '内置第一方源',
+          fromVersion: this.hubVersion,
+          toVersion: this.hubLatestVersion,
+          status: 'running',
+          stage: '正在启动 Hub 更新服务',
+          detail: '',
+          percent: null,
+          progressMode: 'indeterminate',
+        });
+      }
+      for (const key of unique) {
+        if (key === 'hub') continue;
+        const pid = key.replace(/^plugin:/, '');
+        const pkg = this.packages.find((x) => x.id === pid);
+        if (!pkg || !pkg.installedVersion) continue;
+        items.push({
+          targetKey: key,
+          targetType: 'plugin',
+          targetId: pkg.id,
+          name: pkg.name,
+          sourceId: pkg.sourceId || 'official',
+          sourceName: pkg.sourceName || '内置第一方源',
+          fromVersion: pkg.installedVersion,
+          toVersion: pkg.version,
+          status: includesHub ? 'queued' : items.length === 0 ? 'running' : 'queued',
+          stage: includesHub ? '排队中' : items.length === 0 ? '正在下载' : '排队中',
+          detail: '',
+          percent: includesHub ? null : items.length === 0 ? 45 : null,
+          progressMode: includesHub ? 'indeterminate' : items.length === 0 ? 'determinate' : 'indeterminate',
+        });
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      this.batchUpdate = {
+        batchId: `demo-batch-${Date.now()}`,
+        status: includesHub ? 'waiting_hub_restart' : 'running',
+        createdAt: nowSec,
+        updatedAt: nowSec,
+        finishedAt: null,
+        cancelRequested: false,
+        currentTarget: items[0]?.targetKey ?? null,
+        hubFromVersion: includesHub ? this.hubVersion : null,
+        hubTargetVersion: includesHub ? this.hubLatestVersion : null,
+        items,
+      };
+      this.pushBatchAggregateNotification();
+      const createdBatchId = this.batchUpdate.batchId;
+      const timer = setTimeout(() => {
+        if (!this.batchUpdate || this.batchUpdate.batchId !== createdBatchId) return;
+        if (this.batchUpdate.cancelRequested) return;
+        for (const it of this.batchUpdate.items) {
+          if (it.status === 'cancelled') continue;
+          it.status = 'succeeded';
+          it.stage = '已完成';
+          it.percent = 100;
+          it.progressMode = 'determinate';
+          if (it.targetType === 'hub') {
+            this.hubVersion = it.toVersion;
+          } else {
+            const targetPkg = this.packages.find((x) => x.id === it.targetId);
+            if (targetPkg) {
+              targetPkg.installedVersion = targetPkg.version;
+              targetPkg.status = 'installed';
+              targetPkg.statusLabel = '已安装';
+            }
+          }
+        }
+        this.batchUpdate.status = 'completed';
+        this.batchUpdate.currentTarget = null;
+        this.batchUpdate.finishedAt = Math.floor(Date.now() / 1000);
+        this.batchTimer = null;
+        this.pushBatchAggregateNotification();
+      }, 1000);
+      if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      this.batchTimer = timer;
+      return jsonResponse(this.buildUpdatesSnapshot(), 202);
+    }
+    if (p === '/api/updates/batch/cancel' && req.method === 'POST') {
+      if (this.batchTimer !== null) {
+        clearTimeout(this.batchTimer);
+        this.batchTimer = null;
+      }
+      if (this.batchUpdate && (this.batchUpdate.status === 'running' || this.batchUpdate.status === 'waiting_hub_restart')) {
+        this.batchUpdate.cancelRequested = true;
+        for (const it of this.batchUpdate.items) {
+          if (it.status === 'queued' || it.status === 'running') {
+            it.status = 'cancelled';
+            it.stage = '已取消';
+            it.percent = null;
+            it.progressMode = 'indeterminate';
+          }
+        }
+        this.batchUpdate.status = 'cancelled';
+        this.batchUpdate.currentTarget = null;
+        this.batchUpdate.finishedAt = Math.floor(Date.now() / 1000);
+        this.pushBatchAggregateNotification();
+      }
+      return jsonResponse(this.buildUpdatesSnapshot());
+    }
     if (p === '/api/hub-update' && req.method === 'GET') {
       return jsonResponse({ ok: true, currentVersion: this.hubVersion, status: 'idle' });
     }
@@ -1607,19 +2087,21 @@ export class HubStoreMock implements DemoEndpointHandler {
       return jsonResponse(this.autoUpdatePayload());
     }
     if (p === '/api/hub-update/check' && req.method === 'POST') {
+      this.lastUpdateCheckAt = Math.floor(Date.now() / 1000);
+      const hasUpd = this.compareSemver(this.hubLatestVersion, this.hubVersion) > 0;
       return jsonResponse({
         ok: true,
         currentVersion: this.hubVersion,
-        latestVersion: '1.5.1',
-        status: 'available',
+        latestVersion: hasUpd ? this.hubLatestVersion : this.hubVersion,
+        status: hasUpd ? 'available' : 'up_to_date',
       });
     }
     if (p === '/api/hub-update/install' && req.method === 'POST') {
-      this.hubVersion = '1.5.1';
+      this.hubVersion = this.hubLatestVersion;
       return jsonResponse({
         ok: true,
         currentVersion: this.hubVersion,
-        latestVersion: '1.5.1',
+        latestVersion: this.hubLatestVersion,
         status: 'succeeded',
       });
     }

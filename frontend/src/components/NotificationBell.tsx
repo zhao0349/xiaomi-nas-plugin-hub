@@ -28,6 +28,7 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
     dismiss,
     clearFinished,
     cancelHubDownload,
+    cancelHubBatchUpdate,
   } = useNotificationCenter();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -165,8 +166,13 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                   active &&
                   item.actionKind === 'hub_cancel_download' &&
                   Boolean(item.actionTarget);
+                const canCancelBatch =
+                  active &&
+                  item.actionKind === 'hub_cancel_batch_update' &&
+                  Boolean(item.actionTarget);
+                const canCancelAction = canCancelDownload || canCancelBatch;
                 const isConfirmingCancel =
-                  canCancelDownload && confirmCancelId === item.id;
+                  canCancelAction && confirmCancelId === item.id;
                 const isCancellingThis = cancellingId === item.id;
 
                 return (
@@ -212,7 +218,7 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                       </div>
 
                       <div className="hg-notif-item-actions">
-                        {canCancelDownload && !isConfirmingCancel ? (
+                        {canCancelAction && !isConfirmingCancel ? (
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm hg-btn-glass"
@@ -220,7 +226,7 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                             data-testid={`hg-notification-cancel-btn-${item.id}`}
                             onClick={() => setConfirmCancelId(item.id)}
                           >
-                            取消
+                            {canCancelBatch ? '取消剩余' : '取消'}
                           </button>
                         ) : null}
                         {!active ? (
@@ -275,7 +281,11 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
 
                     {isConfirmingCancel && item.actionTarget ? (
                       <div className="hg-notif-cancel-confirm">
-                        <span>确认取消下载？临时文件将被删除。</span>
+                        <span>
+                          {canCancelBatch
+                            ? '确认取消剩余的批量更新吗？已进入安装阶段的插件会安全完成，未开始的任务将被取消。'
+                            : '确认取消下载？临时文件将被删除。'}
+                        </span>
                         <div className="hg-notif-cancel-actions">
                           <button
                             type="button"
@@ -283,7 +293,7 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                             disabled={isCancellingThis}
                             onClick={() => setConfirmCancelId(null)}
                           >
-                            继续下载
+                            {canCancelBatch ? '继续更新' : '继续下载'}
                           </button>
                           <button
                             type="button"
@@ -292,7 +302,11 @@ export const NotificationBell: React.FC<{ className?: string }> = ({ className =
                             onClick={async () => {
                               setCancellingId(item.id);
                               try {
-                                await cancelHubDownload(item.actionTarget!);
+                                if (canCancelBatch) {
+                                  await cancelHubBatchUpdate();
+                                } else {
+                                  await cancelHubDownload(item.actionTarget!);
+                                }
                               } finally {
                                 setCancellingId(null);
                                 setConfirmCancelId(null);

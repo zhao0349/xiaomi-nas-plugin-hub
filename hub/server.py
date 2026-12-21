@@ -55,6 +55,7 @@ from .notifications import (
 )
 from .operations import HubOperationCoordinator, OperationConflictError
 from .signing import find_openssl
+from .update_center import UpdateCenter
 from .updater import HubUpdater
 from .version import HUB_VERSION
 from .native_entry import (
@@ -493,6 +494,7 @@ class HubWebServer(ThreadingHTTPServer):
         self._bound_socket_identity: tuple[int, int] | None = None
         self._owns_notification_center = False
         self._owns_internal_notification_server = False
+        self._owns_update_center = False
         self.internal_notification_server: InternalNotificationServer | None = None
         effective_state_dir = state_dir
         if effective_state_dir is None:
@@ -559,12 +561,7 @@ class HubWebServer(ThreadingHTTPServer):
             )
             for boot_op in reversed(self.operation_coordinator.list_operations()):
                 self.notification_center.sync_hub_operation(boot_op)
-            self.installer.on_plugin_lifecycle = (
-                lambda plugin_id, event: self.notification_center.remove_by_owner(
-                    plugin_id,
-                    ongoing_only=(event == "stopped"),
-                )
-            )
+            self.installer.on_plugin_lifecycle = self._handle_plugin_lifecycle
         if isinstance(address, (str, Path)):
             if not hasattr(socket, "AF_UNIX"):
                 raise RuntimeError("AF_UNIX sockets are not supported on this platform")
@@ -585,6 +582,24 @@ class HubWebServer(ThreadingHTTPServer):
         super().__init__(bind_addr, HubRequestHandler)
         self.distribution = (shared_security_from.distribution if shared_security_from
                              else PluginDistribution(installer, server=not health_only))
+        self.update_center: UpdateCenter | None = (
+            shared_security_from.update_center
+            if shared_security_from is not None
+            else (
+                None
+                if health_only
+                else UpdateCenter(
+                    installer=installer,
+                    hub_updater=self.hub_updater,
+                    distribution=self.distribution,
+                    operation_coordinator=self.operation_coordinator,
+                    notification_center=self.notification_center,
+                    online_catalog=self.online_catalog,
+                    logger=self.logger,
+                )
+            )
+        )
+        self._owns_update_center = self.update_center is not None and shared_security_from is None
         self.auto_updater = (
             shared_security_from.auto_updater
             if shared_security_from is not None
@@ -597,10 +612,14 @@ class HubWebServer(ThreadingHTTPServer):
                     distribution=self.distribution,
                     operation_coordinator=self.operation_coordinator,
                     online_catalog=self.online_catalog,
+                    update_center=self.update_center,
                     logger=self.logger,
                 )
             )
         )
+        if self.update_center is not None and shared_security_from is None:
+            self.update_center.auto_updater = self.auto_updater
+            self.update_center.reconcile_on_boot()
         self.lan_tls_cert_path = Path(lan_tls_cert_path) if lan_tls_cert_path is not None else None
         if lan_tls_port is not None:
             self.lan_tls_port = int(lan_tls_port)
@@ -704,6 +723,14 @@ class HubWebServer(ThreadingHTTPServer):
                 self.server_close()
                 raise
 
+    def _handle_plugin_lifecycle(self, plugin_id: str, event: str) -> None:
+        self.notification_center.remove_by_owner(
+            plugin_id,
+            ongoing_only=(event == "stopped"),
+        )
+        if event == "uninstalled" and getattr(self, "update_center", None) is not None:
+            self.update_center.on_plugin_uninstalled(plugin_id)
+
     def _probe_notification_owner_liveness(
         self,
         plugin_id: str,
@@ -790,6 +817,8 @@ class HubWebServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
+            if getattr(self, "_owns_update_center", False) and getattr(self, "update_center", None) is not None:
+                self.update_center.stop()
             if getattr(self, "_owns_notification_center", False) and getattr(self, "notification_center", None) is not None:
                 self.notification_center.stop_gc_thread()
             if (
@@ -2091,6 +2120,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if req_path == "/api/updates":
+            if self._require_auth(mutate=False):
+                uc = self.hub_server.update_center
+                if uc is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "更新中心未启用"})
+                else:
+                    try:
+                        snap = uc.snapshot(trigger_background_refresh=self.hub_server.online_catalog)
+                    except SecurityBoundaryError as exc:
+                        self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                    else:
+                        self._send_json(HTTPStatus.OK, {"ok": True, **snap})
+            return
         if req_path == "/api/hub-update":
             if self._require_auth(mutate=False):
                 try:
@@ -2099,6 +2141,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
                 else:
                     self._send_json(HTTPStatus.OK, {"ok": True, **update})
+            return
+        if req_path.startswith("/api/updates/"):
+            self._handle_updates_mutation(req_path.removeprefix("/api/updates/"))
             return
         if req_path == "/api/hub-update/auto":
             if self._require_auth(mutate=False):
@@ -2133,11 +2178,23 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             try:
                 source, source_error = self.hub_server.distribution.catalog(cached=True) if self.hub_server.online_catalog else (None, None)
                 prefix = base_prefix if session["channel"] == "lan_direct" else None
-                status_data = self.hub_server.installer.catalog_status(market_prefix=prefix, verified_catalog=source)
+                uc = self.hub_server.update_center
+                ignore_rules = uc.get_ignore_rules() if uc is not None else None
+                status_data = self.hub_server.installer.catalog_status(
+                    market_prefix=prefix,
+                    verified_catalog=source,
+                    ignore_rules=ignore_rules,
+                )
                 if source is not None:
                     status_data["sourcesRefreshing"] = source["sourcesRefreshing"]
                 if source_error:
                     status_data["sourceError"] = source_error
+                if uc is not None and self.hub_server.online_catalog:
+                    hub_perm_ignored = bool(ignore_rules and ignore_rules.get("hub", {}).get("mode") == "all")
+                    self.hub_server.hub_updater.cached_release_status(
+                        start_background_refresh=True,
+                        skip_refresh=hub_perm_ignored,
+                    )
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -2446,6 +2503,79 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
                 _skip_error_log=True,
             )
+
+    def _handle_updates_mutation(self, action: str) -> None:
+        if not self._require_auth(mutate=True):
+            return
+        uc = self.hub_server.update_center
+        if uc is None:
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "更新中心未启用"})
+            return
+        try:
+            if action == "check":
+                body = self._read_strict_json_dict(
+                    max_bytes=1024,
+                    allowed_keys={"scope", "target", "clearPermanentIgnore"},
+                )
+                target = body.get("target")
+                if target is not None:
+                    if not isinstance(target, str) or not target.strip():
+                        raise HubError("更新目标格式无效。", code="INVALID_REQUEST", status_code=400)
+                    clear_perm = body.get("clearPermanentIgnore", False)
+                    if not isinstance(clear_perm, bool):
+                        raise HubError("clearPermanentIgnore 必须为布尔值。", code="INVALID_REQUEST", status_code=400)
+                    result = uc.check_target(target.strip(), clear_permanent_ignore=clear_perm)
+                else:
+                    scope = body.get("scope", "all")
+                    if scope not in ("all", None):
+                        raise HubError("不支持的检查范围。", code="INVALID_REQUEST", status_code=400)
+                    result = uc.check_all()
+                self._send_json(HTTPStatus.OK, {"ok": True, **result})
+                return
+            if action == "ignore":
+                body = self._read_strict_json_dict(
+                    max_bytes=1024,
+                    allowed_keys={"target", "mode", "version"},
+                )
+                target = self._require_str_field(body, "target")
+                mode = self._require_str_field(body, "mode")
+                raw_ver = body.get("version")
+                version: str | None = None
+                if raw_ver is not None:
+                    if not isinstance(raw_ver, str):
+                        raise HubError("version 必须为字符串。", code="INVALID_REQUEST", status_code=400)
+                    version = raw_ver.strip() or None
+                result = uc.set_ignore(target, mode, version)
+                self._send_json(HTTPStatus.OK, {"ok": True, **result})
+                return
+            if action == "batch/start":
+                body = self._read_strict_json_dict(
+                    max_bytes=4096,
+                    allowed_keys={"targets"},
+                )
+                targets = body.get("targets")
+                if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+                    raise HubError("targets 必须为字符串数组。", code="INVALID_REQUEST", status_code=400)
+                result = uc.start_batch(targets)
+                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, **result})
+                return
+            if action == "batch/cancel":
+                self._read_strict_json_dict(max_bytes=512, allowed_keys=set())
+                result = uc.cancel_batch()
+                self._send_json(HTTPStatus.OK, {"ok": True, **result})
+                return
+            self._drain_small_request_body()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+        except HubError as exc:
+            self._send_json(
+                exc.status_code or HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": exc.code or "INVALID_REQUEST", "error": str(exc)},
+            )
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except OSError:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "无法保存更新中心状态"})
 
     def _handle_hub_update(self, *, install: bool) -> None:
         if not self._require_auth(mutate=True):
@@ -3054,6 +3184,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_lan_session(base_prefix, self.hub_server.lan_auth.session_epoch)
             return
+        if req_path.startswith("/api/updates/"):
+            self._handle_updates_mutation(req_path.removeprefix("/api/updates/"))
+            return
         if req_path == "/api/hub-update/auto":
             self._handle_auto_update_config()
             return
@@ -3289,8 +3422,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if "host:lifecycle" in op_scopes:
                 # An independent update worker can replace the catalog and restart this process.
                 with _deploy_lock(self.hub_server.installer.root):
-                    return op_runner(op_id)
-            return op_runner(op_id)
+                    res_inner = op_runner(op_id)
+            else:
+                res_inner = op_runner(op_id)
+            if req_path in ("/api/install", "/api/install/manual"):
+                uc = self.hub_server.update_center
+                if uc is not None and isinstance(res_inner, dict):
+                    inst_ver = res_inner.get("version")
+                    if isinstance(inst_ver, str) and inst_ver:
+                        uc.on_plugin_installed(pkg_id, inst_ver)
+                au = self._auto_updater()
+                if au is not None:
+                    au.clear_pause(f"plugin:{pkg_id}")
+            return res_inner
 
         try:
             status_code, res = self.hub_server.operation_coordinator.run_operation(
@@ -3706,6 +3850,8 @@ def main(argv: list[str] | None = None) -> int:
                 register_active_server(None)
                 if unix_srv is not None and unix_srv.auto_updater is not None:
                     unix_srv.auto_updater.stop()
+                if unix_srv is not None and unix_srv.update_center is not None:
+                    unix_srv.update_center.stop()
                 try:
                     if unix_srv is not None:
                         unix_srv.server_close()
@@ -3768,6 +3914,8 @@ def main(argv: list[str] | None = None) -> int:
             register_active_server(None)
             if srv is not None and srv.auto_updater is not None:
                 srv.auto_updater.stop()
+            if srv is not None and srv.update_center is not None:
+                srv.update_center.stop()
             if srv is not None:
                 srv.server_close()
         return 0

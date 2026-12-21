@@ -63,7 +63,7 @@ ACTIVE_NOTIFICATION_STATUSES = frozenset({"queued", "running"})
 TERMINAL_NOTIFICATION_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
 VALID_NOTIFICATION_STATUSES = ACTIVE_NOTIFICATION_STATUSES | TERMINAL_NOTIFICATION_STATUSES
 VALID_PROGRESS_MODES = frozenset({"determinate", "indeterminate"})
-VALID_ACTION_KINDS = frozenset({"hub_cancel_download"})
+VALID_ACTION_KINDS = frozenset({"hub_cancel_download", "hub_cancel_batch_update"})
 
 _ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
 _OWNER_ID_RE = re.compile(r"^(?:hub|[a-z0-9][a-z0-9-]{0,63})$")
@@ -525,6 +525,16 @@ class NotificationCenter:
     def upsert(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._upsert_internal(payload, allow_unleased=False)
 
+    def upsert_hub_notification(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Publish or update a Hub-owned unleased notification (e.g. batch update aggregate)."""
+        hub_payload = {
+            **payload,
+            "ownerPluginId": "hub",
+            "ownerLabel": str(payload.get("ownerLabel") or "插件中心"),
+            "leaseMs": None,
+        }
+        return self._upsert_internal(hub_payload, allow_unleased=True)
+
     def heartbeat(self, notification_id: str, *, owner_plugin_id: str | None = None) -> bool:
         nid = _require_clean_str(notification_id, "id", required=True, max_len=96)
         if not _ID_RE.fullmatch(nid):
@@ -611,6 +621,8 @@ class NotificationCenter:
 
     def sync_hub_operation(self, op_view: dict[str, Any]) -> None:
         if not isinstance(op_view, dict):
+            return
+        if op_view.get("suppressNotification") is True:
             return
         kind = str(op_view.get("kind") or "").strip()
         if kind == "plugin_projection":

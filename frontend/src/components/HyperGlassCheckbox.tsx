@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 
 export interface HyperGlassCheckboxProps {
   id?: string;
   checked: boolean;
+  indeterminate?: boolean;
   disabled?: boolean;
   onChange: (checked: boolean) => void;
   label?: React.ReactNode;
@@ -14,6 +15,7 @@ export interface HyperGlassCheckboxProps {
 export const HyperGlassCheckbox: React.FC<HyperGlassCheckboxProps> = ({
   id,
   checked,
+  indeterminate = false,
   disabled = false,
   onChange,
   label,
@@ -21,12 +23,20 @@ export const HyperGlassCheckbox: React.FC<HyperGlassCheckboxProps> = ({
   testId,
   className = '',
 }) => {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (inputRef.current) {
+      inputRef.current.indeterminate = indeterminate;
+    }
+  }, [indeterminate]);
+
   return (
     <label
       htmlFor={id}
       className={`hg-check-label ${disabled ? 'is-disabled' : ''} ${className}`.trim()}
     >
       <input
+        ref={inputRef}
         id={id}
         type="checkbox"
         className="hg-check-input"
@@ -37,7 +47,7 @@ export const HyperGlassCheckbox: React.FC<HyperGlassCheckboxProps> = ({
         data-testid={testId}
       />
       <span className="hg-check-box" aria-hidden="true">
-        {checked ? '✓' : ''}
+        {checked ? '✓' : indeterminate ? '−' : ''}
       </span>
       {label !== undefined && label !== null ? (
         <span className="hg-check-copy">{label}</span>

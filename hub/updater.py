@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -386,6 +387,15 @@ class HubUpdater:
     def __init__(self, installer):
         self.installer = installer
         self._lock = threading.RLock()
+        self._cache_lock = threading.RLock()
+        self._cached_release: dict | None = None
+        self._cache_expires_mono: float = 0.0
+        self._last_checked_at: int | None = None
+        self._last_check_error: str | None = None
+        self._bg_refresh_thread: threading.Thread | None = None
+        self._bg_refreshing: bool = False
+        self._wall_clock: Callable[[], float] = time.time
+        self._monotonic_clock: Callable[[], float] = time.monotonic
 
     @property
     def _state_file(self) -> Path:
@@ -436,9 +446,190 @@ class HubUpdater:
         with self._lock:
             return self._public_status(self._saved_status())
 
+    def _record_release_cache(
+        self,
+        release: tuple[dict, str, str] | None,
+        *,
+        error: str | None = None,
+        ttl_sec: float | None = None,
+    ) -> dict:
+        now_wall = int(self._wall_clock())
+        now_mono = float(self._monotonic_clock())
+        effective_ttl = (30.0 if error else 120.0) if ttl_sec is None else max(0.0, float(ttl_sec))
+        with self._cache_lock:
+            self._last_checked_at = now_wall
+            self._cache_expires_mono = now_mono + effective_ttl
+            if error is not None:
+                self._last_check_error = error
+                if self._cached_release is None:
+                    self._cached_release = {
+                        "status": "failed",
+                        "latestVersion": None,
+                        "manifestSha256": None,
+                        "suppressed": False,
+                        "autoUpdateAllowed": False,
+                        "checkedAt": now_wall,
+                        "error": error,
+                        "message": error,
+                    }
+                return dict(self._cached_release)
+            self._last_check_error = None
+            if not release:
+                info = {
+                    "status": "no_release",
+                    "latestVersion": None,
+                    "manifestSha256": None,
+                    "suppressed": False,
+                    "autoUpdateAllowed": False,
+                    "checkedAt": now_wall,
+                    "error": None,
+                    "message": "CNB 与 GitHub 均未找到 Hub 稳定版清单。",
+                }
+            else:
+                manifest, _, digest = release
+                version = manifest["version"]
+                suppressed = stable_release.is_update_suppressed(manifest)
+                auto_allowed = stable_release.is_auto_update_allowed(manifest)
+                has_update = (not suppressed) and (parse_version(version) > parse_version(HUB_VERSION))
+                info = {
+                    "status": "available" if has_update else "up_to_date",
+                    "latestVersion": None if suppressed else version,
+                    "manifestSha256": digest if has_update else None,
+                    "suppressed": suppressed,
+                    "autoUpdateAllowed": auto_allowed,
+                    "checkedAt": now_wall,
+                    "error": None,
+                    "message": "",
+                }
+            self._cached_release = info
+            return dict(info)
+
+    def _refresh_release_cache_sync(self) -> dict:
+        try:
+            release = _stable_release(_trust_anchor(self.installer.root), root=self.installer.root)
+        except HubUpdateError as exc:
+            return self._record_release_cache(None, error=exc.message)
+        except Exception:
+            return self._record_release_cache(None, error="无法获取或验证 Hub 稳定版清单，请稍后重试。")
+        return self._record_release_cache(release)
+
+    def _start_background_refresh(self) -> bool:
+        with self._cache_lock:
+            if self._bg_refresh_thread is not None and self._bg_refresh_thread.is_alive():
+                return True
+            self._bg_refreshing = True
+
+            def _worker() -> None:
+                try:
+                    self._refresh_release_cache_sync()
+                finally:
+                    with self._cache_lock:
+                        self._bg_refreshing = False
+
+            t = threading.Thread(target=_worker, name="hub-release-refresh", daemon=True)
+            self._bg_refresh_thread = t
+            t.start()
+            return True
+
+    def stop_background_refresh(self) -> None:
+        with self._cache_lock:
+            t = self._bg_refresh_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+
+    def cached_release_status(
+        self,
+        *,
+        start_background_refresh: bool = False,
+        skip_refresh: bool = False,
+    ) -> dict:
+        """Return cached signed Hub release state without blocking on network IO."""
+        with self._lock:
+            saved = self._saved_status()
+        now_mono = float(self._monotonic_clock())
+        refreshing = False
+        with self._cache_lock:
+            cached = dict(self._cached_release) if self._cached_release is not None else None
+            last_checked = self._last_checked_at
+            last_error = self._last_check_error
+            expired = cached is None or now_mono >= self._cache_expires_mono
+            refreshing = self._bg_refreshing or (
+                self._bg_refresh_thread is not None and self._bg_refresh_thread.is_alive()
+            )
+        if last_checked is None and isinstance(saved.get("checkedAt"), (int, float)):
+            last_checked = int(saved["checkedAt"])
+
+        if saved.get("status") == "installing":
+            return {
+                "currentVersion": HUB_VERSION,
+                "latestVersion": saved.get("latestVersion"),
+                "status": "installing",
+                "message": saved.get("message") or "",
+                "checkedAt": last_checked,
+                "refreshing": False,
+                "manifestSha256": saved.get("manifestSha256"),
+                "suppressed": False,
+                "autoUpdateAllowed": False,
+                "error": None,
+            }
+
+        if (
+            start_background_refresh
+            and not skip_refresh
+            and expired
+            and not refreshing
+        ):
+            refreshing = self._start_background_refresh()
+
+        if cached is not None:
+            status = str(cached["status"])
+            latest = cached.get("latestVersion")
+            digest = cached.get("manifestSha256")
+            if status == "available" and latest:
+                try:
+                    if parse_version(str(latest)) <= parse_version(HUB_VERSION):
+                        status = "up_to_date"
+                        digest = None
+                except ValueError:
+                    pass
+            return {
+                "currentVersion": HUB_VERSION,
+                "latestVersion": latest,
+                "status": status,
+                "message": cached.get("message") or saved.get("message") or "",
+                "checkedAt": last_checked,
+                "refreshing": refreshing,
+                "manifestSha256": digest,
+                "suppressed": bool(cached.get("suppressed")),
+                "autoUpdateAllowed": bool(cached.get("autoUpdateAllowed")),
+                "error": last_error,
+            }
+
+        # Seed view from persisted status.json before the first online lookup finishes.
+        saved_status = str(saved.get("status") or "idle")
+        if saved_status == "available" and not saved.get("manifestSha256"):
+            saved_status = "idle"
+        return {
+            "currentVersion": HUB_VERSION,
+            "latestVersion": saved.get("latestVersion"),
+            "status": saved_status,
+            "message": saved.get("message") or "",
+            "checkedAt": last_checked,
+            "refreshing": refreshing,
+            "manifestSha256": saved.get("manifestSha256"),
+            "suppressed": False,
+            "autoUpdateAllowed": True,
+            "error": saved.get("message") if saved_status == "failed" else None,
+        }
+
     def inspect_release(self) -> dict | None:
         """Fetch and verify the signed stable Hub release pointer without mutating update/status.json."""
-        release = _stable_release(_trust_anchor(self.installer.root), root=self.installer.root)
+        try:
+            release = _stable_release(_trust_anchor(self.installer.root), root=self.installer.root)
+        except HubUpdateError as exc:
+            self._record_release_cache(None, error=exc.message)
+            raise
+        self._record_release_cache(release)
         if not release:
             return None
         manifest, _, digest = release
@@ -457,20 +648,30 @@ class HubUpdater:
             state = self.status()
             if state["status"] == "installing":
                 return state
+            checked_at = int(self._wall_clock())
             try:
                 release = _stable_release(_trust_anchor(self.installer.root), root=self.installer.root)
             except HubUpdateError as exc:
-                atomic_write_private_json(self._state_file, {"status": "failed", "message": exc.message})
+                self._record_release_cache(None, error=exc.message)
+                atomic_write_private_json(
+                    self._state_file,
+                    {"status": "failed", "message": exc.message, "checkedAt": checked_at},
+                )
                 raise
+            self._record_release_cache(release)
             if not release:
-                state = {"status": "no_release", "message": "CNB 与 GitHub 均未找到 Hub 稳定版清单。"}
+                state = {
+                    "status": "no_release",
+                    "message": "CNB 与 GitHub 均未找到 Hub 稳定版清单。",
+                    "checkedAt": checked_at,
+                }
             else:
                 manifest, _, digest = release
                 if stable_release.is_update_suppressed(manifest):
-                    state = {"status": "up_to_date"}
+                    state = {"status": "up_to_date", "checkedAt": checked_at}
                 else:
                     version = manifest["version"]
-                    state = {"latestVersion": version}
+                    state = {"latestVersion": version, "checkedAt": checked_at}
                     if parse_version(version) > parse_version(HUB_VERSION):
                         state.update(status="available", manifestSha256=digest)
                     else:
@@ -553,6 +754,47 @@ class HubUpdater:
                 "hub_update_dispatched",
                 version=version,
                 trigger="auto",
+                persist=True,
+            )
+            return self._public_status(pending)
+
+    def install_for_batch(self, version: str, manifest_sha256: str) -> dict:
+        """Start a manual Hub upgrade as the first step of a persisted batch update."""
+        with self._lock:
+            state = self._saved_status()
+            if state["status"] == "installing":
+                raise HubUpdateError("UPDATE_IN_PROGRESS", "Hub 更新正在进行中。", 409)
+            if parse_version(version) <= parse_version(HUB_VERSION):
+                raise HubUpdateError("UPDATE_NOT_AVAILABLE", "当前 Hub 已是最新版本。", 409)
+            pending = {
+                "status": "installing",
+                "latestVersion": version,
+                "manifestSha256": manifest_sha256,
+                "trigger": "batch",
+                "checkedAt": int(self._wall_clock()),
+            }
+            atomic_write_private_json(self._state_file, pending)
+            try:
+                self._start_update_service()
+            except (OSError, subprocess.SubprocessError, HubUpdateError) as exc:
+                log_utils.log_event(
+                    getattr(self.installer, "logger", None),
+                    logging.ERROR,
+                    "hub_update_service_start_failed",
+                    version=version,
+                    trigger="batch",
+                    exc_type=type(exc).__name__,
+                    persist=True,
+                )
+                message = "无法启动 NAS 系统更新服务，请查看服务状态后重试。"
+                atomic_write_private_json(self._state_file, {"status": "failed", "message": message})
+                raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", message, 503) from exc
+            log_utils.log_event(
+                getattr(self.installer, "logger", None),
+                logging.INFO,
+                "hub_update_dispatched",
+                version=version,
+                trigger="batch",
                 persist=True,
             )
             return self._public_status(pending)

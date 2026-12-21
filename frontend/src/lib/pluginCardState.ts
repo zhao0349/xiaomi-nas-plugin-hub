@@ -215,6 +215,13 @@ export interface CatalogPackage {
   nativeProjected?: boolean;
   nativeProjectionKey?: string | null;
   nativeProjectionAvailable?: boolean;
+  updateIgnored?: boolean;
+  rawUpdateAvailable?: boolean;
+  ignoreRule?: {
+    mode: 'version' | 'all';
+    version?: string;
+    ignoredAt?: number;
+  } | null;
 }
 
 export interface CatalogPayload {
