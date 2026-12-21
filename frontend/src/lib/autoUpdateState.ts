@@ -48,6 +48,117 @@ export interface AutoUpdateStatusPayload {
   history: AutoUpdateHistoryItem[];
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizePausedTarget(raw: unknown): AutoUpdatePausedTarget | null {
+  if (!isPlainObject(raw) || typeof raw.targetKey !== 'string') {
+    return null;
+  }
+  const targetKey = raw.targetKey.trim();
+  if (!targetKey) {
+    return null;
+  }
+  const targetName =
+    typeof raw.targetName === 'string' && raw.targetName.trim() ? raw.targetName.trim() : targetKey;
+  return {
+    targetKey,
+    targetName,
+    version: typeof raw.version === 'string' ? raw.version : '',
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    pausedAt: typeof raw.pausedAt === 'number' && Number.isFinite(raw.pausedAt) ? raw.pausedAt : null,
+  };
+}
+
+function normalizeHistoryItem(raw: unknown): AutoUpdateHistoryItem | null {
+  if (!isPlainObject(raw) || typeof raw.status !== 'string') {
+    return null;
+  }
+  const status = raw.status.trim();
+  if (!status) {
+    return null;
+  }
+  const targetId = typeof raw.targetId === 'string' ? raw.targetId.trim() : '';
+  const targetName =
+    typeof raw.targetName === 'string' && raw.targetName.trim() ? raw.targetName.trim() : targetId;
+  if (!targetName) {
+    return null;
+  }
+  return {
+    timestamp: typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) ? raw.timestamp : 0,
+    targetType: raw.targetType === 'hub' ? 'hub' : 'plugin',
+    targetId,
+    targetName,
+    fromVersion: typeof raw.fromVersion === 'string' ? raw.fromVersion : '',
+    toVersion: typeof raw.toVersion === 'string' ? raw.toVersion : '',
+    status: status as AutoUpdateHistoryStatus,
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+  };
+}
+
+export function extractAutoUpdateStatusPayload(raw: unknown): AutoUpdateStatusPayload | null {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const { config, idleProfile, lastCheckAt, nextCheckAt, summary, pausedTargets, history } = raw;
+  if (
+    !isPlainObject(config) ||
+    typeof config.autoUpdateHub !== 'boolean' ||
+    typeof config.autoUpdatePlugins !== 'boolean' ||
+    typeof config.includeThirdPartySources !== 'boolean' ||
+    !isPlainObject(idleProfile) ||
+    typeof idleProfile.learning !== 'boolean' ||
+    typeof idleProfile.sampleHours !== 'number' ||
+    !Number.isFinite(idleProfile.sampleHours) ||
+    typeof idleProfile.requiredSampleHours !== 'number' ||
+    !Number.isFinite(idleProfile.requiredSampleHours) ||
+    !Array.isArray(idleProfile.windowHours) ||
+    !idleProfile.windowHours.every((h) => typeof h === 'number' && Number.isFinite(h)) ||
+    typeof idleProfile.windowLabel !== 'string' ||
+    typeof idleProfile.currentlyIdle !== 'boolean' ||
+    typeof idleProfile.idleReason !== 'string' ||
+    !isPlainObject(summary) ||
+    typeof summary.text !== 'string' ||
+    (summary.lastOutcome !== null && summary.lastOutcome !== undefined && !isPlainObject(summary.lastOutcome)) ||
+    !Array.isArray(pausedTargets) ||
+    !Array.isArray(history)
+  ) {
+    return null;
+  }
+  return {
+    config: {
+      autoUpdateHub: config.autoUpdateHub,
+      autoUpdatePlugins: config.autoUpdatePlugins,
+      includeThirdPartySources: config.includeThirdPartySources,
+    },
+    idleProfile: {
+      learning: idleProfile.learning,
+      sampleHours: idleProfile.sampleHours,
+      requiredSampleHours: idleProfile.requiredSampleHours,
+      windowHours: [...idleProfile.windowHours],
+      windowLabel: idleProfile.windowLabel,
+      currentlyIdle: idleProfile.currentlyIdle,
+      idleReason: idleProfile.idleReason,
+    },
+    lastCheckAt: typeof lastCheckAt === 'number' && Number.isFinite(lastCheckAt) ? lastCheckAt : null,
+    nextCheckAt: typeof nextCheckAt === 'number' && Number.isFinite(nextCheckAt) ? nextCheckAt : null,
+    summary: {
+      text: summary.text,
+      lastOutcome:
+        summary.lastOutcome === null || summary.lastOutcome === undefined
+          ? null
+          : normalizeHistoryItem(summary.lastOutcome),
+    },
+    pausedTargets: pausedTargets
+      .map(normalizePausedTarget)
+      .filter((item): item is AutoUpdatePausedTarget => item !== null),
+    history: history
+      .map(normalizeHistoryItem)
+      .filter((item): item is AutoUpdateHistoryItem => item !== null),
+  };
+}
+
 export function formatAutoUpdateTimestamp(epochSec: number | null | undefined): string {
   if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) {
     return '暂无记录';
@@ -68,7 +179,7 @@ export function formatVersionTransition(fromVersion: string, toVersion: string):
   return toVersion || fromVersion || '--';
 }
 
-export function autoUpdateHistoryStatusMeta(status: AutoUpdateHistoryStatus): {
+export function autoUpdateHistoryStatusMeta(status: AutoUpdateHistoryStatus | string): {
   label: string;
   tone: 'success' | 'danger' | 'neutral' | 'info';
 } {
@@ -81,6 +192,8 @@ export function autoUpdateHistoryStatusMeta(status: AutoUpdateHistoryStatus): {
       return { label: '已跳过', tone: 'neutral' };
     case 'deferred':
       return { label: '已推迟', tone: 'info' };
+    default:
+      return { label: '已记录', tone: 'neutral' };
   }
 }
 

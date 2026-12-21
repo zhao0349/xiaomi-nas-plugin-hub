@@ -267,6 +267,7 @@ export class SongloftMock implements DemoEndpointHandler {
           scanned_files: this.songs.length,
           total_files: this.songs.length,
           local_song_count: this.songs.length,
+          failed_files: 0,
         },
       });
     }
@@ -496,6 +497,7 @@ export class SongloftMock implements DemoEndpointHandler {
         scanned_files: this.songs.length,
         total_files: this.songs.length,
         local_song_count: this.songs.length,
+        failed_files: 0,
       });
     }
     if (p === '/api/cloud/settings' && req.method === 'GET') {

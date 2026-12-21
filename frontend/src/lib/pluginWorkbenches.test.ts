@@ -32,7 +32,8 @@ import { CloudSyncWorkbench } from '../workbenches/CloudSyncWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import { PcBackupWorkbench } from '../workbenches/PcBackupWorkbench.tsx';
-import { WebdavWorkbench } from '../workbenches/WebdavWorkbench.tsx';
+import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
+import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -248,6 +249,36 @@ test('WebDAV route form, boundary spaces, and live SSR empty state without seed 
   assert.equal(extractWebdavUrlOrigin('https://DAV.Example.COM:443/dav'), 'https://dav.example.com:443');
   assert.equal(extractWebdavUrlOrigin('http://192.168.1.20/webdav'), 'http://192.168.1.20:80');
   assert.equal(extractWebdavUrlOrigin('ftp://192.168.1.20/webdav'), null);
+
+  assert.deepEqual(
+    formatWebdavConnectionMeta({ url: 'https://dav.example.com/dav', username: 'alice' }),
+    { url: 'https://dav.example.com/dav', username: 'alice', showSeparator: true },
+  );
+  assert.deepEqual(
+    formatWebdavConnectionMeta({ url: 'https://dav.example.com/dav', username: '  ' }),
+    { url: 'https://dav.example.com/dav', username: '', showSeparator: false },
+  );
+  assert.deepEqual(
+    formatWebdavConnectionMeta({ url: '  ', username: 'alice' }),
+    { url: '', username: 'alice', showSeparator: false },
+  );
+  assert.deepEqual(
+    formatWebdavConnectionMeta({ url: '', username: '' }),
+    { url: '', username: '', showSeparator: false },
+  );
+
+  assert.equal(formatScanFailureMessage(undefined, false), null);
+  assert.equal(formatScanFailureMessage({ status: 'idle', failed_files: 0 }, false), null);
+  assert.equal(formatScanFailureMessage({ status: 'idle', failed_files: -1 }, false), null);
+  assert.equal(formatScanFailureMessage({ status: 'idle', failed_files: Number.NaN }, false), null);
+  assert.equal(
+    formatScanFailureMessage({ status: 'scanning', failed_files: 2 }, true),
+    '当前扫描已有 2 个文件失败，请稍后检查对应音频文件。',
+  );
+  assert.equal(
+    formatScanFailureMessage({ status: 'idle', failed_files: 3.9 }, false),
+    '最近一次扫描有 3 个文件失败，可能因格式不支持或文件损坏，请检查音乐源目录。',
+  );
 
   const origWithSecret = { url: 'https://dav.home.example.com/dav', username: 'alice', hasPassword: true };
   const keepPolicy = resolveWebdavEditPasswordPolicy(origWithSecret, {

@@ -10,7 +10,31 @@ import { post, read, useAction, useRead, type EngineState } from './client';
 import { SongloftAccounts } from './accounts';
 
 interface Sources { sources: string[]; includeVideo: boolean }
-interface ScanProgress { status: string; scanned_files?: number; total_files?: number; local_song_count?: number; error?: string }
+export interface ScanProgress {
+  status: string;
+  scanned_files?: number;
+  total_files?: number;
+  local_song_count?: number;
+  failed_files?: number;
+  error?: string;
+}
+
+export function formatScanFailureMessage(
+  scan: ScanProgress | null | undefined,
+  scanning: boolean,
+): string | null {
+  const raw = scan?.failed_files;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return null;
+  }
+  const failedFiles = Math.floor(raw);
+  if (failedFiles <= 0) {
+    return null;
+  }
+  return scanning
+    ? `当前扫描已有 ${failedFiles} 个文件失败，请稍后检查对应音频文件。`
+    : `最近一次扫描有 ${failedFiles} 个文件失败，可能因格式不支持或文件损坏，请检查音乐源目录。`;
+}
 
 function MusicSources({ config, revision, refresh }: { config: Sources; revision: number; refresh: () => void }) {
   const [folders, setFolders] = useState(config.sources);
@@ -42,6 +66,7 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
   }, [configKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const scan = useRead<ScanProgress>('library/scan/progress', revision, 4500);
   const scanning = ['scanning','importing','splitting_cue','creating_playlists','cancelling'].includes(scan.data?.status || '');
+  const scanFailureMessage = formatScanFailureMessage(scan.data, scanning);
   const changed = video !== config.includeVideo || JSON.stringify(folders) !== JSON.stringify(config.sources);
   const add = (value: string) => {
     if (busy) return;
@@ -174,6 +199,11 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
       onClick={save}>保存音乐源</button>
       <button className="hg-btn" type="button" disabled={busy || scanning || !config.sources.length || changed} onClick={() => void run(async () => { await post('library/scan', {}); toast('已提交扫描。'); refresh(); })}>重新扫描</button></div>
     {(error || scan.error || scan.data?.error) && <p role="alert" className="hg-modal-danger-box">{error || scan.error || scan.data?.error}</p>}
+    {scanFailureMessage && (
+      <p role={scanning ? 'status' : 'alert'} className="hg-modal-warn-box" data-testid="songloft-scan-failed-files">
+        {scanFailureMessage}
+      </p>
+    )}
     {scan.data && <p role="status">{scanning ? `正在扫描 · ${scan.data.scanned_files || 0} / ${scan.data.total_files || 0}` : `曲库共 ${scan.data.local_song_count || 0} 首`}</p>}
     {browsing && (
       <FolderBrowserModal
