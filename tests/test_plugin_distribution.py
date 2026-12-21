@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -126,6 +127,86 @@ class MarketInstallTest(unittest.TestCase):
             status, denied = adding.result(timeout=5)
         self.assertEqual((status, denied["errorCode"]), (403, "DEVELOPER_MODE_REQUIRED"))
         self.assertEqual([source["id"] for source in self.api("sources")[1]["sources"]], ["official"])
+
+    def test_developer_mode_cli_parity(self):
+        state_dir = self.installer.security_state_dir
+        status = DeveloperModeStore(state_dir).get_status()
+        self.assertEqual(status["sshRequestCommand"], "cd /data/plugin/plugin-hub/current && python3 -m hub.developer_mode request")
+        self.assertEqual(status["sshRevokeCommand"], "cd /data/plugin/plugin-hub/current && python3 -m hub.developer_mode revoke")
+
+        def get_umask():
+            cur = os.umask(0o022)
+            os.umask(cur)
+            return cur
+
+        saved_umask = os.umask(0o022)
+        try:
+            def run_cli(argv, *, uid=0):
+                out, err = io.StringIO(), io.StringIO()
+                with patch("hub.developer_mode._dev_log") as log_mock, \
+                        redirect_stdout(out), redirect_stderr(err):
+                    rc = approve_developer_mode(argv, euid_getter=lambda: uid)
+                self.assertEqual(get_umask(), 0o022)
+                return rc, out.getvalue(), err.getvalue(), log_mock
+
+            # status subcommand works for non-root and accepts --state-dir before or after subcommand
+            rc, out, _, _ = run_cli(["--state-dir", str(state_dir), "status"], uid=1000)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["developerMode"]["state"], "DISABLED")
+
+            # request rejects non-root, succeeds as root, and logs persistent CLI audit event
+            rc, _, err, log_mock = run_cli(["request", "--state-dir", str(state_dir)], uid=1000)
+            self.assertEqual((rc, json.loads(err)["errorCode"]), (1, "ROOT_REQUIRED"))
+            log_mock.assert_not_called()
+
+            rc, out, _, log_mock = run_cli(["request", "--state-dir", str(state_dir)], uid=0)
+            self.assertEqual(rc, 0)
+            pending = json.loads(out)["developerMode"]
+            self.assertEqual(pending["state"], "PENDING")
+            code = pending["pendingCode"]
+            log_mock.assert_called_once()
+            self.assertEqual(log_mock.call_args.kwargs["source"], "cli")
+            self.assertEqual(log_mock.call_args.kwargs["action"], "request")
+            self.assertEqual(log_mock.call_args.kwargs["state"], "PENDING")
+            self.assertTrue(log_mock.call_args.kwargs["persist"])
+
+            # approve validates --ttl-hours and supports bounded expiry
+            for bad_ttl in ("0", "-1", "99999"):
+                rc, _, err, _ = run_cli(
+                    ["approve", "--code", code, "--ttl-hours", bad_ttl, "--state-dir", str(state_dir)],
+                    uid=0,
+                )
+                self.assertEqual((rc, json.loads(err)["errorCode"]), (1, "INVALID_TTL_HOURS"))
+
+            rc, out, _, log_mock = run_cli(
+                ["--state-dir", str(state_dir), "approve", "--code", code, "--ttl-hours", "2"],
+                uid=0,
+            )
+            self.assertEqual(rc, 0)
+            enabled = json.loads(out)["developerMode"]
+            self.assertEqual(enabled["state"], "ENABLED")
+            self.assertEqual(enabled["enabledVia"], "ssh_approve")
+            self.assertIsInstance(enabled["expiresAtMs"], int)
+            self.assertAlmostEqual(
+                (enabled["expiresAtMs"] - enabled["enabledAtMs"]) / 3600000.0, 2.0, delta=0.01
+            )
+            self.assertEqual(log_mock.call_args.kwargs["action"], "approve")
+            self.assertEqual(log_mock.call_args.kwargs["source"], "cli")
+            self.assertTrue(log_mock.call_args.kwargs["persist"])
+
+            # revoke rejects non-root and resets ENABLED -> DISABLED as root
+            rc, _, err, log_mock = run_cli(["revoke", "--state-dir", str(state_dir)], uid=1000)
+            self.assertEqual((rc, json.loads(err)["errorCode"]), (1, "ROOT_REQUIRED"))
+            log_mock.assert_not_called()
+
+            rc, out, _, log_mock = run_cli(["revoke", "--state-dir", str(state_dir)], uid=0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["developerMode"]["state"], "DISABLED")
+            self.assertEqual(log_mock.call_args.kwargs["action"], "revoke")
+            self.assertEqual(log_mock.call_args.kwargs["source"], "cli")
+            self.assertTrue(log_mock.call_args.kwargs["persist"])
+        finally:
+            os.umask(saved_umask)
 
     def api(self, path, body=None):
         status, response, _ = json_request(urllib.request.urlopen, self.base + "/api/" + path, body, headers=self.headers)
