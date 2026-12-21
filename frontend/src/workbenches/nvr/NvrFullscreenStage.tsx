@@ -338,7 +338,7 @@ export function NvrPlayIcon() {
 
 export function NvrFullscreenStage({ controls, paused, showInlinePlay, fullscreenOverlay, onTogglePlayback, children, className = '',
   ...inlineProps }: StageProps) {
-  const { stageRef, fullscreen, toggleFullscreen, touch, rotation } = controls;
+  const { stageRef, fullscreen, exitFullscreen, touch, rotation } = controls;
   const gesture = useRef<HTMLButtonElement>(null);
   const inlineClickable = !fullscreen && Boolean(inlineProps.onClick);
   useEffect(() => {
@@ -358,7 +358,7 @@ export function NvrFullscreenStage({ controls, paused, showInlinePlay, fullscree
           {paused && <NvrPlayIcon />}
         </button>
         {paused && <button type="button" className="nvr-fullscreen-exit" aria-label="退出全屏"
-          onClick={() => void toggleFullscreen()}>
+          onClick={() => void exitFullscreen()}>
           <HyperGlassIcon name="fullscreen-exit" size={28} className="nvr-exit-underlay" />
           <HyperGlassIcon name="fullscreen-exit" size={28} />
         </button>}

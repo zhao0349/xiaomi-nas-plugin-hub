@@ -416,6 +416,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       playerStatus === 'reconnecting');
   const displayPaused = !isActiveOrLoading;
 
+  const resumePlaybackIntent = () => {
+    wantsPlayback.current = true;
+    setUserPaused(false);
+  };
+
   const togglePlayback = () => {
     if (!canControlPlayback) return;
     const video = videoRef.current;
@@ -427,8 +432,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       setPaused(true);
       return;
     }
-    wantsPlayback.current = true;
-    setUserPaused(false);
+    resumePlaybackIntent();
     if (!playerHandleRef.current) {
       setRetryNonce((n) => n + 1);
       return;
@@ -593,8 +597,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-primary"
                   onClick={() => {
-                    wantsPlayback.current = true;
-                    setUserPaused(false);
+                    resumePlaybackIntent();
                     playerHandleRef.current?.jumpToLiveEdge();
                   }}
                 >
@@ -680,7 +683,10 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
-                  onClick={() => setRetryNonce((n) => n + 1)}
+                  onClick={() => {
+                    resumePlaybackIntent();
+                    setRetryNonce((n) => n + 1);
+                  }}
                 >
                   重试播放
                 </button>
@@ -688,7 +694,10 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-sm"
-                    onClick={() => handleSelectTransport('hls')}
+                    onClick={() => {
+                      resumePlaybackIntent();
+                      handleSelectTransport('hls');
+                    }}
                   >
                     切回标准 HLS
                   </button>
@@ -697,7 +706,10 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-sm"
-                    onClick={() => setQualityPref('sub')}
+                    onClick={() => {
+                      resumePlaybackIntent();
+                      setQualityPref('sub');
+                    }}
                   >
                     切至流畅子码流
                   </button>

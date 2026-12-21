@@ -514,7 +514,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
               duration={origDuration}
               muted={origMuted}
               rate={origRate}
-              onExitFullscreen={() => void fs.toggleFullscreen()}
+              onExitFullscreen={() => void fs.exitFullscreen()}
               onSeek={seekOriginal}
               onTogglePlay={toggleOriginalPlay}
               onToggleMute={toggleOriginalMute}
