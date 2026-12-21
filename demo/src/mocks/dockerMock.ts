@@ -1,11 +1,13 @@
 import {
   buildHostPrivilegeChallengeTriplet,
   isProtectedDockerContainer,
+  sortDockerImages,
   type DockerComposeEngineStatus,
   type DockerComposeStackItem,
   type DockerContainerItem,
   type DockerHostPrivilegeStatus,
   type DockerImageItem,
+  type DockerImageSortOrder,
   type DockerNetworkItem,
   type DockerVolumeItem,
 } from '../../../frontend/src/lib/pluginWorkbenches';
@@ -297,6 +299,25 @@ export class DockerMock implements DemoEndpointHandler {
     if (p === '/api/overview' && req.method === 'GET') {
       return jsonResponse(this.overviewPayload());
     }
+    if (p === '/api/images' && req.method === 'GET') {
+      const sortOrder = req.searchParams.get('sort') ?? 'pulled_desc';
+      if (sortOrder !== 'pulled_desc' && sortOrder !== 'pulled_asc' && sortOrder !== 'created_desc') {
+        return errorResponse('不支持的镜像排序方式', 400, { errorCode: 'INVALID_SORT_ORDER' });
+      }
+      return jsonResponse({
+        ok: true,
+        images: sortDockerImages(this.images, sortOrder as DockerImageSortOrder),
+      });
+    }
+    if (p === '/api/volumes' && req.method === 'GET') {
+      return jsonResponse({ ok: true, volumes: this.volumes });
+    }
+    if (p === '/api/networks' && req.method === 'GET') {
+      return jsonResponse({ ok: true, networks: this.networks });
+    }
+    if (p === '/api/compose/engine' && req.method === 'GET') {
+      return jsonResponse({ ok: true, composeEngine: this.composeEngine });
+    }
     if (p === '/api/host-privilege' && req.method === 'GET') {
       return jsonResponse({ ok: true, hostPrivilege: this.liveHostPrivilege() });
     }
@@ -305,19 +326,43 @@ export class DockerMock implements DemoEndpointHandler {
     }
     if (p === '/api/containers/logs' && req.method === 'GET') {
       const cid = req.searchParams.get('id') ?? 'c-jellyfin';
+      const rawTail = req.searchParams.get('tail') || '200';
+      if (!/^-?\d+$/.test(rawTail.trim())) {
+        return errorResponse('tail 参数必须为整数', 400, { errorCode: 'INVALID_TAIL' });
+      }
+      const parsedTail = Number.parseInt(rawTail.trim(), 10);
+      if (!Number.isSafeInteger(parsedTail)) {
+        return errorResponse('tail 参数必须为整数', 400, { errorCode: 'INVALID_TAIL' });
+      }
+      const boundedTail = Math.max(1, Math.min(500, parsedTail));
       const c = this.containers.find((x) => x.id === cid || x.name === cid) ?? this.containers[0];
       const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+      const lines: string[] = [];
+      for (let idx = 1; idx <= 496; idx += 1) {
+        lines.push(`[${now}] INFO  [${c.name}] Heartbeat tick #${String(idx).padStart(3, '0')}`);
+      }
+      lines.push(`[${now}] INFO  Container ${c.name} (${c.id}) image=${c.image}`);
+      lines.push(`[${now}] INFO  Bound ports: ${c.ports}`);
+      lines.push(`[${now}] INFO  RestartPolicy=${c.restartPolicy} Status=${c.statusText}`);
+      lines.push(`[${now}] INFO  Memory footprint ${c.memoryText} · Healthcheck passing`);
       return jsonResponse({
         ok: true,
-        logs: `[${now}] INFO  Container ${c.name} (${c.id}) image=${c.image}\n[${now}] INFO  Bound ports: ${c.ports}\n[${now}] INFO  RestartPolicy=${c.restartPolicy} Status=${c.statusText}\n[${now}] INFO  Memory footprint ${c.memoryText} · Healthcheck passing`,
+        containerId: c.id,
+        logs: lines.slice(-boundedTail).join('\n'),
       });
     }
     if (p === '/api/containers/restart-policy' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string; restartPolicy?: DockerContainerItem['restartPolicy'] }>();
-      this.containers = this.containers.map((c) =>
-        c.id === body.id ? { ...c, restartPolicy: body.restartPolicy ?? c.restartPolicy } : c,
-      );
-      return jsonResponse({ ok: true });
+      const targetId = String(body.id ?? '');
+      let nextPolicy = body.restartPolicy;
+      this.containers = this.containers.map((c) => {
+        if (c.id === targetId) {
+          nextPolicy = body.restartPolicy ?? c.restartPolicy;
+          return { ...c, restartPolicy: nextPolicy };
+        }
+        return c;
+      });
+      return jsonResponse({ ok: true, containerId: targetId, restartPolicy: nextPolicy ?? 'no' });
     }
     if (p === '/api/containers/action' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string; ids?: string[]; action?: 'start' | 'stop' | 'restart' }>();
@@ -413,11 +458,16 @@ export class DockerMock implements DemoEndpointHandler {
     }
     if (p === '/api/images/remove' && req.method === 'POST') {
       const body = req.bodyJson<{ image?: string }>();
+      const removedImage = String(body.image ?? '');
       this.images = this.images.filter((img) => {
         const ref = img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
-        return ref !== body.image && img.id !== body.image;
+        return ref !== removedImage && img.id !== removedImage;
       });
-      return jsonResponse({ ok: true });
+      return jsonResponse({
+        ok: true,
+        removedImage,
+        images: sortDockerImages(this.images, 'pulled_desc'),
+      });
     }
     if (p === '/api/compose/up' && req.method === 'POST') {
       const body = req.bodyJson<{ stackName?: string }>();

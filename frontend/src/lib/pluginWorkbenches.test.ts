@@ -29,7 +29,14 @@ import {
   splitTimeParts,
 } from './timePickerState.ts';
 import { CloudSyncWorkbench, hasActiveCloudSyncTasks } from '../workbenches/CloudSyncWorkbench.tsx';
-import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
+import {
+  DEFAULT_DOCKER_LOG_TAIL,
+  DOCKER_LOG_TAIL_OPTIONS,
+  DockerWorkbench,
+  normalizeDockerContainersList,
+  normalizeDockerImagesList,
+  resolveDockerTabRefreshScope,
+} from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
@@ -340,6 +347,28 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.equal(sortDockerImages(images, 'pulled_desc')[0].id, '2');
   assert.equal(sortDockerImages(images, 'pulled_asc')[0].id, '1');
   assert.equal(sortDockerImages(images, 'created_desc')[0].id, '1');
+
+  assert.equal(DEFAULT_DOCKER_LOG_TAIL, '200');
+  assert.deepEqual(DOCKER_LOG_TAIL_OPTIONS.map((opt) => opt.id), ['100', '200', '500']);
+  assert.equal(resolveDockerTabRefreshScope('images', false), 'overview');
+  assert.equal(resolveDockerTabRefreshScope('volumes', false), 'overview');
+  assert.equal(resolveDockerTabRefreshScope('images', true), 'images');
+  assert.equal(resolveDockerTabRefreshScope('volumes', true), 'topology');
+  assert.equal(resolveDockerTabRefreshScope('containers', true), 'overview');
+  assert.equal(resolveDockerTabRefreshScope('compose', true), 'overview');
+  assert.equal(normalizeDockerContainersList(null), null);
+  assert.equal(normalizeDockerContainersList('bad'), null);
+  const normContainers = normalizeDockerContainersList([
+    { id: 'c1', name: 'web1', image: 'nginx:1.25', state: 'running', cpuPercent: Number.NaN },
+  ]);
+  assert.ok(normContainers !== null);
+  assert.equal(normContainers[0].cpuPercent, 0);
+  assert.equal(normalizeDockerImagesList(undefined), null);
+  const normImages = normalizeDockerImagesList([
+    { id: 'sha256:9', repository: 'nginx', tag: '1.25', pulledAtMs: Number.POSITIVE_INFINITY },
+  ]);
+  assert.ok(normImages !== null);
+  assert.equal(normImages[0].pulledAtMs, 0);
 
   assert.equal(normalizeDockerOverviewPayload(null), null);
   const clamped = normalizeDockerOverviewPayload({

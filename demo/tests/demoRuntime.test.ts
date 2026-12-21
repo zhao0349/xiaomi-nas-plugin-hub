@@ -629,6 +629,67 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   });
   assert.equal(dkVol.status, 200);
 
+  // 3a. Docker: fine-grained GET routes, log tail bounds, and remove image payload
+  const dkImagesAsc = (await (
+    await router.handleFetch('/demo/dockerctl/api/images?sort=pulled_asc')
+  ).json()) as { ok: boolean; images: Array<{ id: string; pulledAtMs: number }> };
+  assert.equal(dkImagesAsc.ok, true);
+  assert.ok(dkImagesAsc.images.length >= 2);
+  assert.ok(dkImagesAsc.images[0].pulledAtMs <= dkImagesAsc.images[1].pulledAtMs);
+  const dkImagesBad = await router.handleFetch('/demo/dockerctl/api/images?sort=bad');
+  assert.equal(dkImagesBad.status, 400);
+  assert.equal(((await dkImagesBad.json()) as { errorCode?: string }).errorCode, 'INVALID_SORT_ORDER');
+
+  const dkVolumesRes = (await (await router.handleFetch('/demo/dockerctl/api/volumes')).json()) as {
+    ok: boolean;
+    volumes: Array<{ name: string }>;
+  };
+  assert.equal(dkVolumesRes.ok, true);
+  assert.ok(dkVolumesRes.volumes.some((v) => v.name === 'test_vol'));
+
+  const dkNetworksRes = (await (await router.handleFetch('/demo/dockerctl/api/networks')).json()) as {
+    ok: boolean;
+    networks: Array<{ name: string }>;
+  };
+  assert.equal(dkNetworksRes.ok, true);
+  assert.ok(dkNetworksRes.networks.some((n) => n.name === 'bridge'));
+
+  const dkEngineRes = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/engine')
+  ).json()) as { ok: boolean; composeEngine: { available: boolean } };
+  assert.equal(dkEngineRes.ok, true);
+  assert.equal(dkEngineRes.composeEngine.available, true);
+
+  const dkLogs100 = (await (
+    await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100')
+  ).json()) as { ok: boolean; containerId: string; logs: string };
+  assert.equal(dkLogs100.ok, true);
+  assert.equal(dkLogs100.containerId, 'c-jellyfin');
+  assert.equal(dkLogs100.logs.split('\n').length, 100);
+  assert.ok(dkLogs100.logs.includes('jellyfin-hw'));
+  assert.ok(dkLogs100.logs.includes('Healthcheck passing'));
+
+  const dkLogs500 = (await (
+    await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=500')
+  ).json()) as { ok: boolean; logs: string };
+  assert.equal(dkLogs500.ok, true);
+  assert.equal(dkLogs500.logs.split('\n').length, 500);
+
+  const dkLogsBad = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=abc');
+  assert.equal(dkLogsBad.status, 400);
+  assert.equal(((await dkLogsBad.json()) as { errorCode?: string }).errorCode, 'INVALID_TAIL');
+
+  const dkRemoveImg = (await (
+    await router.handleFetch('/demo/dockerctl/api/images/remove', {
+      method: 'POST',
+      bodyText: JSON.stringify({ image: 'containrrr/watchtower:latest' }),
+    })
+  ).json()) as { ok: boolean; removedImage: string; images: Array<{ repository: string }> };
+  assert.equal(dkRemoveImg.ok, true);
+  assert.equal(dkRemoveImg.removedImage, 'containrrr/watchtower:latest');
+  assert.ok(Array.isArray(dkRemoveImg.images));
+  assert.ok(!dkRemoveImg.images.some((img) => img.repository === 'containrrr/watchtower'));
+
   // 3b. Docker: lightweight GET /api/host-privilege lifecycle, dynamic remaining seconds & expiry
   const hpInitRes = (await (await router.handleFetch('/demo/dockerctl/api/host-privilege')).json()) as {
     ok: boolean;
