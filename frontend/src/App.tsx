@@ -547,6 +547,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     }
   }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
 
+  const acceptAndRefresh = useCallback(
+    (newSession: string, newCsrf: string) => {
+      acceptSession(newSession, newCsrf);
+      void refreshNotifications();
+    },
+    [acceptSession, refreshNotifications],
+  );
+
   const fetchAuthSecurity = useCallback(
     async (opts?: { overrideSessionToken?: string; manual?: boolean }) => {
       const manual = opts?.manual === true;
@@ -598,6 +606,22 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
         const normalized = normalizeHubAuthSecurityStatus(body);
         if (normalized) {
+          if (
+            typeof body === 'object' &&
+            body !== null &&
+            !Array.isArray(body)
+          ) {
+            const rawSession = (body as { sessionToken?: unknown }).sessionToken;
+            const rawCsrf = (body as { csrfToken?: unknown }).csrfToken;
+            if (
+              typeof rawSession === 'string' &&
+              rawSession.trim() &&
+              typeof rawCsrf === 'string' &&
+              rawCsrf.trim()
+            ) {
+              acceptAndRefresh(rawSession, rawCsrf);
+            }
+          }
           setAuthSecurity(normalized);
           if (manual) {
             showToast(
@@ -625,7 +649,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
       }
     },
-    [clearAuthSession, hubUrl, showToast],
+    [acceptAndRefresh, clearAuthSession, hubUrl, showToast],
   );
 
   useEffect(() => () => {
@@ -710,14 +734,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       ownerDoc.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [hubMenuOpen]);
-
-  const acceptAndRefresh = useCallback(
-    (newSession: string, newCsrf: string) => {
-      acceptSession(newSession, newCsrf);
-      void refreshNotifications();
-    },
-    [acceptSession, refreshNotifications],
-  );
 
   const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();

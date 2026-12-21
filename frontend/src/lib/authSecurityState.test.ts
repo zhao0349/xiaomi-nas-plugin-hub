@@ -18,6 +18,20 @@ test('normalizeHubAuthSecurityStatus handles healthy, corrupted, and malformed p
   assert.deepEqual(
     normalizeHubAuthSecurityStatus({
       ok: true,
+      customPasswordConfigured: true,
+      sessionToken: 'tok',
+      csrfToken: 'csrf',
+    }),
+    {
+      customPasswordConfigured: true,
+      corrupted: false,
+      error: '',
+    },
+  );
+
+  assert.deepEqual(
+    normalizeHubAuthSecurityStatus({
+      ok: true,
       customPasswordConfigured: false,
       corrupted: true,
       error: '  管理密码记录损坏，请重新设置密码  ',
