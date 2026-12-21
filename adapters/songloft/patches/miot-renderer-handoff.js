@@ -1,6 +1,8 @@
 // The LAN player already owns the transport. Retire only the corresponding
 // single-speaker queue without sending a Stop or Pause to the speaker.
 const hubMacSyncPromises = new Map();
+const hubMacSyncCooldownUntil = new Map();
+const HUB_MAC_SYNC_COOLDOWN_MS = 60 * 1000;
 
 function hubRendererMac(raw) {
   const mac = String(raw || "").toLowerCase().replace(/[:-]/g, "");
@@ -24,9 +26,23 @@ async function hubEnsureRendererMacs(config, service, targetAccountId, timeoutMs
     const devices = account.devices || [];
     const needs = devices.length === 0 || devices.some(device => !hubRendererMac(device.hub_renderer_mac));
     if (!needs) continue;
+    const now = Date.now();
     let pending = hubMacSyncPromises.get(account.id);
     if (!pending) {
-      pending = Promise.resolve(service.getDevices(account.id)).catch(() => {});
+      if ((hubMacSyncCooldownUntil.get(account.id) || 0) > now) continue;
+      pending = Promise.resolve()
+        .then(() => service.getDevices(account.id))
+        .then(() => {
+          hubMacSyncCooldownUntil.set(account.id, Date.now() + HUB_MAC_SYNC_COOLDOWN_MS);
+        })
+        .catch(() => {
+          // Leave cooldown unset on rejected sync so the next handoff can retry.
+        })
+        .finally(() => {
+          if (hubMacSyncPromises.get(account.id) === pending) {
+            hubMacSyncPromises.delete(account.id);
+          }
+        });
       hubMacSyncPromises.set(account.id, pending);
     }
     tasks.push(pending);

@@ -463,6 +463,62 @@ class LocalQueueTest(unittest.TestCase):
               await hubReleaseToDlna(managers, config, service, "aabbccddeeff", cached, inflight, rawInflight);
               assert.equal(updated.length, 1);
               assert.equal(updated[0][2].resume_state, "");
+
+              // 3. MAC sync deduplicates in-flight calls, retries after rejection, and respects cooldown.
+              const realNow = Date.now;
+              try {
+                let fakeNow = 1_000_000;
+                Date.now = () => fakeNow;
+                const retryAccount = { id: "acc-retry", devices: [{ device_id: "dev-r" }] };
+                const retryConfig = {
+                  getAccounts: async () => [retryAccount],
+                  getDevices: async () => retryAccount.devices,
+                  updateDevice: async () => {},
+                };
+                let calls = 0;
+                let releaseFirst;
+                const retryService = {
+                  getClient: () => ({}),
+                  getDevices: () => {
+                    calls += 1;
+                    if (calls === 1) {
+                      return new Promise((_, reject) => { releaseFirst = () => reject(new Error("transient")); });
+                    }
+                    if (calls === 2) {
+                      return Promise.resolve(retryAccount.devices);
+                    }
+                    retryAccount.devices[0].hub_renderer_mac = "ccddeeff0011";
+                    return Promise.resolve(retryAccount.devices);
+                  },
+                };
+                const inflightA = hubEnsureRendererMacs(retryConfig, retryService, "acc-retry");
+                const inflightB = hubEnsureRendererMacs(retryConfig, retryService, "acc-retry");
+                await Promise.resolve();
+                await Promise.resolve();
+                assert.equal(calls, 1);
+                releaseFirst();
+                await Promise.all([inflightA, inflightB]);
+                assert.equal(hubMacSyncPromises.has("acc-retry"), false);
+                assert.equal(hubMacSyncCooldownUntil.has("acc-retry"), false);
+
+                // Rejection did not set cooldown, so the next call retries immediately.
+                await hubEnsureRendererMacs(retryConfig, retryService, "acc-retry");
+                assert.equal(calls, 2);
+                assert.equal(hubMacSyncPromises.has("acc-retry"), false);
+
+                // A resolved call that still lacks a MAC enters cooldown for 60s.
+                fakeNow += HUB_MAC_SYNC_COOLDOWN_MS - 1;
+                await hubEnsureRendererMacs(retryConfig, retryService, "acc-retry");
+                assert.equal(calls, 2);
+
+                // After cooldown expires, a subsequent sync runs and populates the MAC.
+                fakeNow += 2;
+                await hubEnsureRendererMacs(retryConfig, retryService, "acc-retry");
+                assert.equal(calls, 3);
+                assert.equal(retryAccount.devices[0].hub_renderer_mac, "ccddeeff0011");
+              } finally {
+                Date.now = realNow;
+              }
             }
             run().catch(err => { console.error(err); process.exit(1); });
             """,

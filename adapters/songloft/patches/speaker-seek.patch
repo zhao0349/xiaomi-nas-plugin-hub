@@ -1,35 +1,40 @@
 diff --git a/internal/handlers/music.go b/internal/handlers/music.go
-index 02137a5..6f08aec 100644
+index 02137a5..ab680d9 100644
 --- a/internal/handlers/music.go
 +++ b/internal/handlers/music.go
-@@ -2483,8 +2483,24 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
+@@ -2483,8 +2483,29 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
  	srcPath := song.FilePath
  	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
  	lan := net.ParseIP(peer)
 -	stereo := lan != nil && !lan.IsLoopback() && !opts.videoIntent && targetFormat == "" &&
 -		services.IsMultichannelFLAC(srcPath)
 +	speaker := lan != nil && !lan.IsLoopback() && !opts.videoIntent
++	cueSpan := 0.0
++	if song.CueSourcePath != "" && song.CueEndSeconds > song.CueStartSeconds {
++		cueSpan = song.CueEndSeconds - song.CueStartSeconds
++	}
 +	// MIoT restarts the URI with an absolute seek in seconds. HEAD and Range
 +	// must describe exactly the same audio segment as GET.
 +	offset := 0
-+	if speaker {
++	if speaker && targetFormat == "" && !normalize {
 +		value, err := strconv.Atoi(r.URL.Query().Get("seek"))
 +		maxSeek := math.Ceil(song.Duration)
-+		if song.CueSourcePath != "" && song.CueEndSeconds > song.CueStartSeconds {
-+			if cueSpan := song.CueEndSeconds - song.CueStartSeconds; cueSpan < maxSeek {
-+				maxSeek = cueSpan
-+			}
++		if cueSpan > 0 && cueSpan < maxSeek {
++			maxSeek = cueSpan
 +		}
 +		if err == nil && value > 0 && float64(value) <= maxSeek-0.001 {
 +			offset = value
 +		}
 +	}
-+	stereo := speaker && (offset > 0 || song.IsVideo ||
-+		(targetFormat == "" && services.IsMultichannelFLAC(srcPath)))
++	if speaker && cueSpan > 0 && opts.seekSeconds > cueSpan-0.001 {
++		opts.seekSeconds = 0
++	}
++	stereo := speaker && targetFormat == "" && !normalize &&
++		(offset > 0 || song.IsVideo || services.IsMultichannelFLAC(srcPath))
  	if stereo {
  		// The L06A accepts surround FLAC but loses parts of the mix during playback.
  		// Both MIoT and DLNA fetch this route. Keep the scanner and downloads on the original.
-@@ -2493,13 +2509,14 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
+@@ -2493,13 +2514,14 @@ func (h *SongHandler) serveLocal(w http.ResponseWriter, r *http.Request, song *m
  		sk := playactivity.SessionFromContext(r.Context())
  		trackedCtx, release := h.trackActivity(tcCtx, sk, song.ID, playactivity.CatTranscode)
  		defer release()

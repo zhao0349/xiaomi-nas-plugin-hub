@@ -69,14 +69,14 @@
         "adapters/songloft/patches/speaker-seek.patch",
         "adapters/songloft/patches/library-scan.patch"
       ],
-      "sha256": "03468f54cb05b851d80c8e68e7372bf8efcb4e2d88e77767bf72bcac0be482d7",
+      "sha256": "e05bb92e6563802dd5738b1064228b232aa68d5d74e3e782822dce79759cb6a2",
       "license": "Apache-2.0",
       "notices": "adapters/songloft/licenses"
     },
     "songloftMiot": {
       "version": "v2026.12.21.0",
       "hubVersion": "2026.12.21.0-hub.1",
-      "hubSha256": "770279f85516b36b4addb5f332e3b0d74759d42dc218f67305651ab99d4d8a81",
+      "hubSha256": "0e1740a4981a5c409624c2254ab5d5687c5c5dcb6106b9e9cdb464884abc8640",
       "patch": "adapters/songloft/patches/miot-short-track.js",
       "additionalPatches": ["adapters/songloft/patches/miot-observed-position.js", "adapters/songloft/patches/miot-l06a-offset.js", "adapters/songloft/patches/miot-paused-seek.js", "adapters/songloft/patches/miot-renderer-handoff.js"],
       "source": "https://github.com/songloft-org/songloft-plugin-miot/tree/745b4899ef24cc017f6335ce993a18be42578936",
