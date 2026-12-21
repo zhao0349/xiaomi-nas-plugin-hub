@@ -608,6 +608,53 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   });
   assert.equal(dkVol.status, 200);
 
+  // 3b. Docker: lightweight GET /api/host-privilege lifecycle, dynamic remaining seconds & expiry
+  const hpInitRes = (await (await router.handleFetch('/demo/dockerctl/api/host-privilege')).json()) as {
+    ok: boolean;
+    hostPrivilege: { state: string; pendingCode: string; pendingRemainingSec: number };
+  };
+  assert.equal(hpInitRes.ok, true);
+  assert.equal(hpInitRes.hostPrivilege.state, 'DISABLED');
+  assert.equal(hpInitRes.hostPrivilege.pendingRemainingSec, 0);
+
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    const hpReq = (await (
+      await router.handleFetch('/demo/dockerctl/api/host-privilege/request', {
+        method: 'POST',
+        bodyText: '{}',
+      })
+    ).json()) as {
+      ok: boolean;
+      hostPrivilege: { state: string; pendingCode: string; pendingRemainingSec: number };
+    };
+    assert.equal(hpReq.ok, true);
+    assert.equal(hpReq.hostPrivilege.state, 'PENDING');
+    assert.ok(hpReq.hostPrivilege.pendingCode.length > 0);
+    assert.equal(hpReq.hostPrivilege.pendingRemainingSec, 600);
+
+    fakeNow += 125_000;
+    const hpMid = (await (await router.handleFetch('/demo/dockerctl/api/host-privilege')).json()) as {
+      ok: boolean;
+      hostPrivilege: { state: string; pendingRemainingSec: number };
+    };
+    assert.equal(hpMid.hostPrivilege.state, 'PENDING');
+    assert.equal(hpMid.hostPrivilege.pendingRemainingSec, 475);
+
+    fakeNow += 480_000;
+    const hpExpired = (await (await router.handleFetch('/demo/dockerctl/api/host-privilege')).json()) as {
+      ok: boolean;
+      hostPrivilege: { state: string; pendingCode: string; pendingRemainingSec: number };
+    };
+    assert.equal(hpExpired.hostPrivilege.state, 'DISABLED');
+    assert.equal(hpExpired.hostPrivilege.pendingCode, '');
+    assert.equal(hpExpired.hostPrivilege.pendingRemainingSec, 0);
+  } finally {
+    Date.now = realNow;
+  }
+
   // 4. NVR: ok:true envelope, Unix-seconds media session, bounds, days, list, prepare-playback
   const nvrState = (await (await router.handleFetch('/demo/nvr/api/state')).json()) as {
     ok: boolean;
