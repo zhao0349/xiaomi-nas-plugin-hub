@@ -1462,6 +1462,139 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);
   assert.match(timePickerCss, /backdrop-filter:/);
 
+  const nvrTimelineCss = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/nvr/nvrTimeline.css'),
+    'utf8',
+  );
+  const nvrFullscreenBarRule =
+    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.ok(nvrFullscreenBarRule.length > 0);
+  assert.equal(/backdrop-filter/i.test(nvrFullscreenBarRule), false);
+  const nvrBackdropRule =
+    nvrTimelineCss.match(/\.nvr-player-bar-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(nvrBackdropRule, /--nvr-bar-scrim-fallback:\s*linear-gradient\(/);
+  assert.match(nvrBackdropRule, /--nvr-bar-scrim-blur:\s*linear-gradient\(/);
+  const nvrBlurLayersRule =
+    nvrTimelineCss.match(/\.nvr-player-bar-blur-layers\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(nvrBlurLayersRule, /display:\s*none;/);
+  assert.match(
+    nvrTimelineCss,
+    /@supports\s*\([\s\S]*backdrop-filter:\s*blur\(8px\)[\s\S]*mask-image:\s*linear-gradient\([\s\S]*\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*block;\s*\}/,
+  );
+  assert.match(
+    nvrTimelineCss,
+    /\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-blur\);\s*\}/,
+  );
+  for (let layer = 1; layer <= 5; layer += 1) {
+    const layerRule =
+      nvrTimelineCss.match(
+        new RegExp(`\\.nvr-player-bar-blur-layer:nth-child\\(${layer}\\)\\s*\\{[^}]*\\}`),
+      )?.[0] ?? '';
+    assert.match(layerRule, /backdrop-filter:\s*blur\(/);
+    assert.match(layerRule, /mask-image:\s*linear-gradient\(/);
+    assert.match(layerRule, /-webkit-mask-image:\s*linear-gradient\(/);
+  }
+  const coarseMediaBlock = nvrTimelineCss.split('@media (pointer: coarse)')[1] ?? '';
+  assert.match(
+    coarseMediaBlock,
+    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
+  );
+  assert.match(
+    coarseMediaBlock,
+    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
+  );
+  for (const selector of [
+    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':host-context(.no-backdrop-blur) .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':host-context([data-glass-capability="fallback"]) .nvr-player-shell .nvr-player-bar-blur-layers',
+    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim',
+    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-scrim',
+    ':root.no-backdrop-blur .nvr-inline-play',
+    ':root[data-glass-capability="fallback"] .nvr-fs-center-btn',
+    ':host-context(.no-backdrop-blur) .nvr-speed-menu',
+    ':host-context([data-glass-capability="fallback"]) .nvr-speed-menu',
+  ]) {
+    assert.ok(nvrTimelineCss.includes(selector), `nvrTimeline.css missing fallback selector ${selector}`);
+  }
+  const fallbackScrimBlock =
+    nvrTimelineCss.split(':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim')[1] ?? '';
+  assert.match(
+    fallbackScrimBlock,
+    /background:\s*var\(--nvr-bar-scrim-fallback\);/,
+  );
+  const reducedTransparencyBlock =
+    nvrTimelineCss.split('@media (prefers-reduced-transparency: reduce)')[1] ?? '';
+  assert.match(
+    reducedTransparencyBlock,
+    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
+  );
+  assert.match(
+    reducedTransparencyBlock,
+    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
+  );
+  assert.match(
+    reducedTransparencyBlock,
+    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);[^}]*backdrop-filter:\s*none\s*!important;/,
+  );
+  assert.equal(
+    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*\bbackground:/.test(
+      reducedTransparencyBlock,
+    ),
+    false,
+  );
+  assert.match(reducedTransparencyBlock, /\.nvr-speed-menu\s*\{[^}]*backdrop-filter:\s*none\s*!important;/);
+  const nvrInlinePlayRule =
+    nvrTimelineCss.match(/\.nvr-inline-play\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
+  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
+  assert.match(nvrInlinePlayRule, /background:\s*var\(--nvr-center-btn-bg\);/);
+  const nvrFsCenterRule =
+    nvrTimelineCss.match(/\.nvr-fs-center-btn\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
+  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
+  assert.match(nvrFsCenterRule, /background:\s*var\(--nvr-center-btn-bg\);/);
+  assert.match(nvrTimelineCss, /\.nvr-fs-center-btn:hover\s*\{[^}]*background:\s*var\(--nvr-center-btn-bg-hover\);/);
+  assert.match(
+    nvrTimelineCss,
+    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.62\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.78\);[^}]*backdrop-filter:\s*blur\(12px\)/,
+  );
+  assert.match(
+    fallbackScrimBlock,
+    /\.nvr-inline-play,\s*[\s\S]*?--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[\s\S]*?--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/,
+  );
+  assert.equal(nvrTimelineCss.includes('.nvr-stage-play-icon polygon'), false);
+  assert.equal(nvrTimelineCss.includes('.nvr-fs-center-btn.is-paused'), false);
+  const nvrBarHiddenRule =
+    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-hidden\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(nvrBarHiddenRule, /pointer-events:\s*none;/);
+  assert.match(nvrBarHiddenRule, /visibility:\s*hidden;/);
+  const reducedMotionBlock =
+    nvrTimelineCss.split('@media (prefers-reduced-motion: reduce)')[1] ?? '';
+  assert.match(reducedMotionBlock, /\.nvr-player-bar\.is-fullscreen[\s\S]*transition:\s*none;/);
+
+  const nvrControlsSrc = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/nvr/NvrPlayerControls.tsx'),
+    'utf8',
+  );
+  assert.ok(nvrControlsSrc.includes('className="nvr-player-bar-backdrop"'));
+  assert.ok(nvrControlsSrc.includes('visible={shown}'));
+  assert.ok(nvrControlsSrc.includes('if (active !== backdrop)'));
+  assert.match(
+    nvrControlsSrc,
+    /onKeyDown=\{\(event\)\s*=>\s*\{\s*if\s*\(!visible\)\s*return;\s*event\.stopPropagation\(\);\s*\}\}/,
+  );
+  const backdropKeyDownBlock =
+    nvrControlsSrc.match(/const handleBackdropKeyDown = [\s\S]*?revealAndResetTimer\(\);\s*\}\s*\};/)?.[0] ?? '';
+  assert.match(backdropKeyDownBlock, /event\.defaultPrevented/);
+  assert.match(backdropKeyDownBlock, /event\.altKey\s*\|\|\s*event\.ctrlKey\s*\|\|\s*event\.metaKey/);
+  assert.match(backdropKeyDownBlock, /if\s*\(dur\s*<=\s*0\)\s*\{\s*return;\s*\}/);
+  const nvrStageSrc = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
+    'utf8',
+  );
+  assert.ok(nvrStageSrc.includes("!el.closest('[inert], [aria-hidden=\"true\"]')"));
+
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
   assert.equal(
@@ -1895,4 +2028,164 @@ test('computeDesktopPopoverLayout clamps edges, flips upward, handles modal back
     scaleX: 2,
     scaleY: 2,
   });
+});
+
+test('NVR fullscreen window shortcut helper handles Shadow DOM retargeting, composing, and key repeat', async () => {
+  const { hasMatchingElementInPath, resolveNvrFullscreenWindowShortcut } = await import(
+    '../workbenches/nvr/NvrPlayerControls'
+  );
+  const makeNode = (tokens: string[]) => ({
+    matches: (selector: string) =>
+      selector
+        .split(',')
+        .map((part) => part.trim())
+        .some((part) => {
+          if (part === 'button:not(.nvr-fs-backdrop)') {
+            return tokens.includes('button') && !tokens.includes('.nvr-fs-backdrop');
+          }
+          return tokens.includes(part);
+        }),
+  });
+  const shadowHost = {
+    matches: () => false,
+    closest: () => null,
+  } as unknown as EventTarget;
+
+  // Retargeted input / contenteditable inside Shadow DOM ignored even when controls are hidden
+  const inputEvent = {
+    key: ' ',
+    target: shadowHost,
+    composedPath: () => [makeNode(['input']) as unknown as EventTarget, shadowHost],
+  };
+  assert.equal(hasMatchingElementInPath(inputEvent, 'input'), true);
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(inputEvent, { shown: false, hasScrubber: true, muteDisabled: false }),
+    { kind: 'ignore' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      {
+        key: 'm',
+        target: shadowHost,
+        composedPath: () => [makeNode(['[contenteditable="true"]']) as unknown as EventTarget, shadowHost],
+      },
+      { shown: false, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'ignore' },
+  );
+
+  // Internal interactive controls exempted while controls are shown
+  for (const token of ['.nvr-fs-center-btn', '.nvr-player-bar', '.nvr-speed-menu']) {
+    const tokens = token === '.nvr-fs-center-btn' ? ['button', token] : [token];
+    assert.deepEqual(
+      resolveNvrFullscreenWindowShortcut(
+        {
+          key: ' ',
+          target: shadowHost,
+          composedPath: () => [makeNode(tokens) as unknown as EventTarget, shadowHost],
+        },
+        { shown: true, hasScrubber: true, muteDisabled: false },
+      ),
+      { kind: 'ignore' },
+    );
+  }
+
+  // Backdrop inside Shadow DOM is excluded from button exemption and handles shortcuts
+  const backdropPath = () => [makeNode(['button', '.nvr-fs-backdrop']) as unknown as EventTarget, shadowHost];
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: ' ', target: shadowHost, composedPath: backdropPath },
+      { shown: true, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'toggle-play' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'm', target: shadowHost, composedPath: backdropPath },
+      { shown: true, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'toggle-mute' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'ArrowLeft', target: shadowHost, composedPath: backdropPath },
+      { shown: true, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'seek-delta', deltaSec: -5 },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'ArrowRight', target: shadowHost, composedPath: backdropPath },
+      { shown: true, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'seek-delta', deltaSec: 5 },
+  );
+
+  // Composing events ignored; repeat suppressed on Space/M but allowed on arrows
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: ' ', isComposing: true, target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'ignore' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: ' ', repeat: true, target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'consume-repeat' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'M', repeat: true, target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'consume-repeat' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'ArrowRight', repeat: true, target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'seek-delta', deltaSec: 5 },
+  );
+
+  // Modifier keys and arrow keys without valid scrubber duration are ignored
+  for (const mod of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+    assert.deepEqual(
+      resolveNvrFullscreenWindowShortcut(
+        { key: 'ArrowLeft', ...mod, target: shadowHost, composedPath: backdropPath },
+        { shown: false, hasScrubber: true, muteDisabled: false },
+      ),
+      { kind: 'ignore' },
+    );
+  }
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'ArrowLeft', target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: false, muteDisabled: false },
+    ),
+    { kind: 'ignore' },
+  );
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: 'ArrowRight', target: shadowHost, composedPath: backdropPath },
+      { shown: false, hasScrubber: false, muteDisabled: false },
+    ),
+    { kind: 'ignore' },
+  );
+
+  // Fallback when composedPath is absent uses target.closest(...)
+  const lightInputTarget = {
+    closest: (selector: string) => (selector.includes('input') ? {} : null),
+  } as unknown as EventTarget;
+  assert.equal(hasMatchingElementInPath({ target: lightInputTarget }, 'input'), true);
+  assert.deepEqual(
+    resolveNvrFullscreenWindowShortcut(
+      { key: ' ', target: lightInputTarget },
+      { shown: false, hasScrubber: true, muteDisabled: false },
+    ),
+    { kind: 'ignore' },
+  );
 });

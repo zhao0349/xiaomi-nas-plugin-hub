@@ -31,6 +31,97 @@ function isFocusVisibleTarget(target: EventTarget | null): boolean {
   }
 }
 
+const EDITABLE_SHORTCUT_TARGET_SELECTOR =
+  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]';
+const INTERACTIVE_SHORTCUT_CONTROL_SELECTOR =
+  'button:not(.nvr-fs-backdrop), a, [role="slider"], [role="menuitemradio"], .nvr-player-bar, .nvr-speed-menu';
+
+export interface NvrKeyboardEventLike {
+  key: string;
+  defaultPrevented?: boolean;
+  isComposing?: boolean;
+  repeat?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  target?: EventTarget | null;
+  composedPath?: () => EventTarget[];
+}
+
+export type NvrFullscreenShortcutAction =
+  | { kind: 'ignore' }
+  | { kind: 'consume-repeat' }
+  | { kind: 'toggle-play' }
+  | { kind: 'seek-delta'; deltaSec: -5 | 5 }
+  | { kind: 'toggle-mute' };
+
+export function hasMatchingElementInPath(
+  event: Pick<NvrKeyboardEventLike, 'target' | 'composedPath'>,
+  selector: string,
+): boolean {
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  if (path.length > 0) {
+    return path.some((node) => {
+      const candidate = node as { matches?: (sel: string) => boolean } | null;
+      if (!candidate || typeof candidate.matches !== 'function') {
+        return false;
+      }
+      try {
+        return candidate.matches(selector);
+      } catch {
+        return false;
+      }
+    });
+  }
+  const target = event.target as { closest?: (sel: string) => unknown } | null;
+  if (!target || typeof target.closest !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(target.closest(selector));
+  } catch {
+    return false;
+  }
+}
+
+export function resolveNvrFullscreenWindowShortcut(
+  event: NvrKeyboardEventLike,
+  options: {
+    shown: boolean;
+    hasScrubber: boolean;
+    muteDisabled: boolean;
+  },
+): NvrFullscreenShortcutAction {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey
+  ) {
+    return { kind: 'ignore' };
+  }
+  if (hasMatchingElementInPath(event, EDITABLE_SHORTCUT_TARGET_SELECTOR)) {
+    return { kind: 'ignore' };
+  }
+  if (options.shown && hasMatchingElementInPath(event, INTERACTIVE_SHORTCUT_CONTROL_SELECTOR)) {
+    return { kind: 'ignore' };
+  }
+  if (event.key === ' ') {
+    return event.repeat ? { kind: 'consume-repeat' } : { kind: 'toggle-play' };
+  }
+  if (event.key === 'ArrowLeft' && options.hasScrubber) {
+    return { kind: 'seek-delta', deltaSec: -5 };
+  }
+  if (event.key === 'ArrowRight' && options.hasScrubber) {
+    return { kind: 'seek-delta', deltaSec: 5 };
+  }
+  if ((event.key === 'm' || event.key === 'M') && !options.muteDisabled) {
+    return event.repeat ? { kind: 'consume-repeat' } : { kind: 'toggle-mute' };
+  }
+  return { kind: 'ignore' };
+}
+
 const AUTO_HIDE_MS = 3000;
 const SPEED_HOVER_CLOSE_MS = 180;
 const SPEED_HOVER_CLICK_GUARD_MS = 350;
@@ -47,8 +138,8 @@ export function formatMediaClock(rawSeconds: number): string {
   return h > 0 ? `${String(h).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-export function NvrPlayIcon() {
-  return <HyperGlassIcon name="play" size={64} className="nvr-stage-play-icon" />;
+export function NvrPlayIcon({ size = 30 }: { size?: number } = {}) {
+  return <HyperGlassIcon name="play" size={size} className="nvr-stage-play-icon" />;
 }
 
 export interface NvrPlayerScrubberProps {
@@ -320,6 +411,7 @@ function NvrSpeedMenu({
 
 export interface NvrPlayerControlBarProps {
   variant: 'docked' | 'fullscreen';
+  visible?: boolean;
   config: NvrPlayerBarConfig;
   rotation: NvrFullscreenRotation;
   onInteraction?: () => void;
@@ -328,6 +420,7 @@ export interface NvrPlayerControlBarProps {
 
 export function NvrPlayerControlBar({
   variant,
+  visible = true,
   config,
   rotation,
   onInteraction,
@@ -350,6 +443,13 @@ export function NvrPlayerControlBar({
     : Math.max(0, safeDuration > 0 ? Math.min(safeDuration, currentTime) : currentTime);
   const progressPct =
     safeDuration > 0 ? Math.max(0, Math.min(100, (displayTime / safeDuration) * 100)) : 0;
+
+  useEffect(() => {
+    if (!visible) {
+      setHoveringBar(false);
+      setFocusWithin(false);
+    }
+  }, [visible]);
 
   useEffect(() => {
     onHoldVisibilityChange?.(dragging || hoveringBar || menuOpen || focusWithin);
@@ -448,21 +548,29 @@ export function NvrPlayerControlBar({
 
   return (
     <div
-      className={`nvr-player-bar is-${variant}${scrubber ? ' has-scrubber' : ''}`}
+      className={`nvr-player-bar is-${variant}${variant === 'fullscreen' ? (visible ? ' is-shown' : ' is-hidden') : ''}${scrubber ? ' has-scrubber' : ''}`}
+      inert={!visible}
+      aria-hidden={!visible || undefined}
       onClick={(event) => {
+        if (!visible) return;
         event.stopPropagation();
         onInteraction?.();
       }}
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (!visible) return;
+        event.stopPropagation();
+      }}
       onPointerDown={(event) => {
+        if (!visible) return;
         if (event.pointerType === 'mouse' || event.pointerType === 'touch') {
           setFocusWithin(false);
         }
       }}
       onFocus={(event) => {
-        const visible = isFocusVisibleTarget(event.target);
-        setFocusWithin(visible);
-        if (visible) {
+        if (!visible) return;
+        const visibleFocus = isFocusVisibleTarget(event.target);
+        setFocusWithin(visibleFocus);
+        if (visibleFocus) {
           onInteraction?.();
         }
       }}
@@ -472,6 +580,7 @@ export function NvrPlayerControlBar({
         }
       }}
       onPointerEnter={(event) => {
+        if (!visible) return;
         if (event.pointerType === 'mouse') {
           setHoveringBar(true);
           onInteraction?.();
@@ -483,6 +592,18 @@ export function NvrPlayerControlBar({
         }
       }}
     >
+      {variant === 'fullscreen' ? (
+        <div className="nvr-player-bar-backdrop" aria-hidden="true">
+          <div className="nvr-player-bar-blur-layers">
+            <div className="nvr-player-bar-blur-layer" />
+            <div className="nvr-player-bar-blur-layer" />
+            <div className="nvr-player-bar-blur-layer" />
+            <div className="nvr-player-bar-blur-layer" />
+            <div className="nvr-player-bar-blur-layer" />
+          </div>
+          <div className="nvr-player-bar-scrim" />
+        </div>
+      ) : null}
       {scrubber ? (
         <div
           ref={trackRef}
@@ -561,7 +682,7 @@ export function NvrPlayerControlBar({
             <NvrSpeedMenu
               rate={config.speed.rate}
               rates={config.speed.rates ?? NVR_PLAYBACK_RATES}
-              disabled={config.speed.disabled}
+              disabled={Boolean(config.speed.disabled) || !visible}
               testIdPrefix={config.speed.testIdPrefix}
               onSelectRate={config.speed.onSelectRate}
               onOpenChange={setMenuOpen}
@@ -661,6 +782,9 @@ export function NvrPlayerFullscreenOverlay({
     scheduleHide();
   }, [scheduleHide]);
 
+  const latestShortcutStateRef = useRef({ bar, shown, revealAndResetTimer });
+  latestShortcutStateRef.current = { bar, shown, revealAndResetTimer };
+
   useEffect(() => {
     backdropRef.current?.focus({ preventScroll: true });
   }, []);
@@ -674,13 +798,62 @@ export function NvrPlayerFullscreenOverlay({
         const active =
           ((root && 'activeElement' in root ? root.activeElement : null) ??
             layer.ownerDocument.activeElement) as Element | null;
-        if (!active || !layer.contains(active)) {
+        if (active !== backdrop) {
           backdrop.focus({ preventScroll: true });
         }
       }
     }
     wasShownRef.current = shown;
   }, [shown]);
+
+  useEffect(() => {
+    const layer = layerRef.current;
+    const targetWin = layer?.ownerDocument.defaultView ?? (typeof window !== 'undefined' ? window : null);
+    if (!targetWin) return undefined;
+    const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      const { bar: currentBar, shown: isShown, revealAndResetTimer: reveal } = latestShortcutStateRef.current;
+      const dur =
+        currentBar.scrubber &&
+        Number.isFinite(currentBar.scrubber.duration) &&
+        currentBar.scrubber.duration > 0
+          ? currentBar.scrubber.duration
+          : 0;
+      const action = resolveNvrFullscreenWindowShortcut(event, {
+        shown: isShown,
+        hasScrubber: dur > 0,
+        muteDisabled: Boolean(currentBar.mute.disabled),
+      });
+      switch (action.kind) {
+        case 'ignore':
+          return;
+        case 'consume-repeat':
+          event.preventDefault();
+          return;
+        case 'toggle-play':
+          event.preventDefault();
+          if (currentBar.canPlay) {
+            currentBar.onTogglePlay();
+          }
+          reveal();
+          return;
+        case 'seek-delta':
+          event.preventDefault();
+          if (currentBar.scrubber && dur > 0) {
+            const next = Math.max(0, Math.min(dur, currentBar.scrubber.currentTime + action.deltaSec));
+            currentBar.scrubber.onSeek(next);
+          }
+          reveal();
+          return;
+        case 'toggle-mute':
+          event.preventDefault();
+          currentBar.mute.onToggleMute();
+          reveal();
+          return;
+      }
+    };
+    targetWin.addEventListener('keydown', handleWindowKeyDown);
+    return () => targetWin.removeEventListener('keydown', handleWindowKeyDown);
+  }, []);
 
   useEffect(() => {
     if (!bar.playing || barHeld) {
@@ -731,28 +904,41 @@ export function NvrPlayerFullscreenOverlay({
   };
 
   const handleBackdropKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (
+      event.defaultPrevented ||
+      event.nativeEvent?.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    ) {
+      return;
+    }
     if (event.key === ' ' || event.key === 'Enter') {
       event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       if (bar.canPlay) {
         bar.onTogglePlay();
       }
       revealAndResetTimer();
-    } else if (event.key === 'ArrowLeft' && bar.scrubber) {
-      event.preventDefault();
+    } else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && bar.scrubber) {
       const dur = Number.isFinite(bar.scrubber.duration) && bar.scrubber.duration > 0 ? bar.scrubber.duration : 0;
-      if (dur > 0) {
-        bar.scrubber.onSeek(Math.max(0, bar.scrubber.currentTime - 5));
+      if (dur <= 0) {
+        return;
       }
-      revealAndResetTimer();
-    } else if (event.key === 'ArrowRight' && bar.scrubber) {
       event.preventDefault();
-      const dur = Number.isFinite(bar.scrubber.duration) && bar.scrubber.duration > 0 ? bar.scrubber.duration : 0;
-      if (dur > 0) {
-        bar.scrubber.onSeek(Math.min(dur, bar.scrubber.currentTime + 5));
-      }
+      event.stopPropagation();
+      const delta = event.key === 'ArrowLeft' ? -5 : 5;
+      bar.scrubber.onSeek(Math.max(0, Math.min(dur, bar.scrubber.currentTime + delta)));
       revealAndResetTimer();
     } else if ((event.key === 'm' || event.key === 'M') && !bar.mute.disabled) {
       event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       bar.mute.onToggleMute();
       revealAndResetTimer();
     }
@@ -796,34 +982,37 @@ export function NvrPlayerFullscreenOverlay({
             revealAndResetTimer();
           }}
         >
-          <NvrPlayIcon />
+          <NvrPlayIcon size={34} />
         </button>
       ) : null}
 
-      {!hideCenterButton && bar.canPlay && bar.playing && shown && touchMode ? (
+      {!hideCenterButton && bar.canPlay && bar.playing && touchMode ? (
         <button
           type="button"
-          className="nvr-fs-center-btn"
+          className={`nvr-fs-center-btn is-playing-toggle${shown ? ' is-shown' : ' is-hidden'}`}
+          inert={!shown}
+          aria-hidden={!shown || undefined}
+          tabIndex={shown ? 0 : -1}
           aria-label={playLabel}
           onClick={(event) => {
+            if (!shown) return;
             event.stopPropagation();
             bar.onTogglePlay();
             revealAndResetTimer();
           }}
         >
-          <HyperGlassIcon name="pause" size={40} />
+          <HyperGlassIcon name="pause" size={34} />
         </button>
       ) : null}
 
-      {shown ? (
-        <NvrPlayerControlBar
-          variant="fullscreen"
-          config={bar}
-          rotation={rotation}
-          onInteraction={revealAndResetTimer}
-          onHoldVisibilityChange={setBarHeld}
-        />
-      ) : null}
+      <NvrPlayerControlBar
+        variant="fullscreen"
+        visible={shown}
+        config={bar}
+        rotation={rotation}
+        onInteraction={revealAndResetTimer}
+        onHoldVisibilityChange={setBarHeld}
+      />
     </div>
   );
 }

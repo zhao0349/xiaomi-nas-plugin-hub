@@ -140,7 +140,9 @@ export function useNvrFullscreen() {
         return;
       }
       if (event.key === 'Tab') {
-        const focusables = Array.from(stage.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        const focusables = Array.from(stage.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => !el.closest('[inert], [aria-hidden="true"]'),
+        );
         if (focusables.length === 0) {
           event.preventDefault();
           stage.focus({ preventScroll: true });
