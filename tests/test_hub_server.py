@@ -711,15 +711,21 @@ class HubServerTest(unittest.TestCase):
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/uninstall", {"id": "devicemanager"}, headers=hdrs)[0], 200)
                     anchor = inst.hub_root / "trusted-repository-public.pem"
                     anchor.write_bytes(self._full_pub_key.read_bytes())
-                    with patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "fixture", "d" * 64)), patch.object(lan_srv.hub_updater, "_start_update_service") as start:
+                    with (
+                        patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "fixture", "d" * 64)),
+                        patch.object(lan_srv.hub_updater, "_start_update_service") as start,
+                        patch.object(lan_srv.hub_updater, "_update_unit_active", return_value=True),
+                    ):
                         check_st, check_doc, _ = json_request(open_fn, f"{lbase}/api/updates/check", {"target": "hub"}, headers=hdrs)
                         self.assertEqual((check_st, check_doc["checkOutcome"]["kind"]), (200, "update_available"))
                         self.assertEqual(json_request(open_fn, f"{lbase}/api/updates/batch/start", {"targets": ["hub"]}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
                         self.assertEqual(json_request(open_fn, f"{lbase}/api/updates/batch/start", {"targets": ["hub"], "url": "other"}, headers=hdrs)[0], 400)
                         start.assert_not_called()
                         status, batch_doc, _ = json_request(open_fn, f"{lbase}/api/updates/batch/start", {"targets": ["hub"]}, headers=hdrs)
-                        self.assertEqual((status, batch_doc["batch"]["status"]), (202, "waiting_hub_restart"))
+                        self.assertEqual((status, batch_doc["batch"]["status"], batch_doc["hub"]["status"]), (202, "waiting_hub_restart", "installing"))
                         start.assert_called_once_with()
+                        assert lan_srv.update_center is not None
+                        lan_srv.update_center.stop()
                     lan_srv.revocation_store.revoke("1.u10001.exp", 1)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/logout", {}, headers=hdrs)[0], 200)
                     self.assertTrue(lan_srv.revocation_store.is_revoked(auth["sessionToken"]))
