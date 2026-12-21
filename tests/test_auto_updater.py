@@ -1471,14 +1471,24 @@ class HubAutoUpdateHTTPAndDiagnosticsTests(unittest.TestCase):
                     sess_hdrs = {"X-Hub-Session": auth["sessionToken"]}
                     mut_hdrs = {**sess_hdrs, "X-CSRF-Token": auth["csrfToken"]}
 
-                    # Requires auth
-                    st401, _, _ = json_request(urllib.request.urlopen, base + "/api/hub-update/auto")
+                    # Retired GET /api/hub-update/auto returns 404; POST still requires auth
+                    st_get_retired, _, _ = json_request(
+                        urllib.request.urlopen,
+                        base + "/api/hub-update/auto",
+                        headers=sess_hdrs,
+                    )
+                    self.assertEqual(st_get_retired, 404)
+                    st401, _, _ = json_request(
+                        urllib.request.urlopen,
+                        base + "/api/hub-update/auto",
+                        {"autoUpdateHub": True},
+                    )
                     self.assertEqual(st401, 401)
 
-                    # Default state GET
-                    st_get, doc_get, _ = json_request(urllib.request.urlopen, base + "/api/hub-update/auto", headers=sess_hdrs)
+                    # Default state via GET /api/updates
+                    st_get, doc_get, _ = json_request(urllib.request.urlopen, base + "/api/updates", headers=sess_hdrs)
                     self.assertEqual((st_get, doc_get["ok"]), (200, True))
-                    self.assertFalse(doc_get["config"]["autoUpdateHub"])
+                    self.assertFalse(doc_get["auto"]["config"]["autoUpdateHub"])
 
                     # POST requires CSRF
                     st403, _, _ = json_request(
@@ -1521,7 +1531,12 @@ class HubAutoUpdateHTTPAndDiagnosticsTests(unittest.TestCase):
                             "reason": "test",
                         }
                     with patch.object(srv.hub_updater, "check", return_value={"currentVersion": HUB_VERSION, "status": "up_to_date"}):
-                        st_chk, _, _ = json_request(urllib.request.urlopen, base + "/api/hub-update/check", {}, headers=mut_hdrs)
+                        st_chk, _, _ = json_request(
+                            urllib.request.urlopen,
+                            base + "/api/updates/check",
+                            {"target": "hub"},
+                            headers=mut_hdrs,
+                        )
                         self.assertEqual(st_chk, 200)
                     self.assertEqual(srv.auto_updater.status()["pausedTargets"], [])
                 finally:

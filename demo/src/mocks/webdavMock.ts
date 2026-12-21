@@ -180,7 +180,6 @@ export class WebdavMock implements DemoEndpointHandler {
       return jsonResponse({
         ok: true,
         poolReady: true,
-        settings: { httpsEnabled: true, readOnlyGuest: true },
         connections: this.connections,
         tasks: this.tasks,
         nasDirectories: this.nasDirectories,

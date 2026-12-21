@@ -750,16 +750,10 @@ class WebdavBackend:
                     t["nextRunAt"] = now + interval
                 tasks.append(t)
             return {
-                "httpsEnabled": bool(loaded.get("httpsEnabled", True)),
-                "httpsPort": 5006,
-                "readOnlyGuest": bool(loaded.get("readOnlyGuest", False)),
                 "connections": list(loaded.get("connections") or []),
                 "tasks": tasks,
             }
         return {
-            "httpsEnabled": True,
-            "httpsPort": 5006,
-            "readOnlyGuest": False,
             "connections": [],
             "tasks": [],
         }
@@ -981,44 +975,10 @@ class WebdavBackend:
             return {
                 "ok": True,
                 "poolReady": self.sandbox.is_pool_ready(),
-                "settings": {
-                    "httpsEnabled": bool(self._state["httpsEnabled"]),
-                    "httpsPort": 5006,
-                    "readOnlyGuest": bool(self._state["readOnlyGuest"]),
-                    "sandboxRoot": self.sandbox.default_logical_root,
-                },
                 "connections": [self._public_connection_view(c) for c in self._state["connections"]],
                 "tasks": [self._public_task_view_locked(t) for t in self._state["tasks"]],
                 "nasDirectories": self.sandbox.list_directories(),
             }
-
-    def update_settings(
-        self,
-        *,
-        https_enabled: bool | None = None,
-        read_only_guest: bool | None = None,
-    ) -> dict[str, Any]:
-        with self._lock:
-            prev_https = bool(self._state["httpsEnabled"])
-            prev_guest = bool(self._state["readOnlyGuest"])
-            if https_enabled is not None:
-                self._state["httpsEnabled"] = bool(https_enabled)
-            if read_only_guest is not None:
-                self._state["readOnlyGuest"] = bool(read_only_guest)
-            try:
-                self._persist_locked()
-            except Exception:
-                self._state["httpsEnabled"] = prev_https
-                self._state["readOnlyGuest"] = prev_guest
-                raise
-            _log(
-                logging.INFO,
-                "webdav_settings_changed",
-                persist=True,
-                https_enabled=bool(self._state["httpsEnabled"]),
-                read_only_guest=bool(self._state["readOnlyGuest"]),
-            )
-            return self.get_status()["settings"]
 
     def upsert_connection(
         self,
@@ -2265,22 +2225,6 @@ class WebdavRequestHandler(ZeroTrustPluginRequestHandler):
                     "serverHost", "serverPort", "token",
                 })
                 self._send_json(HTTPStatus.OK, {"ok": True, "remote": backend.configure_remote(body)})
-            return
-        if sub_path == "/api/settings":
-            if not self._require_auth(mutate=True):
-                return
-            body = self._read_json_object(allowed_keys={"httpsEnabled", "readOnlyGuest"})
-            https_val = body.get("httpsEnabled")
-            guest_val = body.get("readOnlyGuest")
-            if https_val is not None and not isinstance(https_val, bool):
-                raise SecurityBoundaryError("INVALID_BOOLEAN", "httpsEnabled 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
-            if guest_val is not None and not isinstance(guest_val, bool):
-                raise SecurityBoundaryError("INVALID_BOOLEAN", "readOnlyGuest 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
-            settings = self.wd_server.backend.update_settings(
-                https_enabled=https_val,
-                read_only_guest=guest_val,
-            )
-            self._send_json(HTTPStatus.OK, {"ok": True, "settings": settings})
             return
 
         if sub_path == "/api/connections":

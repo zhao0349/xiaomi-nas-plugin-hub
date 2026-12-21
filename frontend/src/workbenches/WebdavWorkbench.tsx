@@ -189,7 +189,6 @@ export const WebdavWorkbench: React.FC = () => {
         const res = await workbenchApiGet<{
           ok?: boolean;
           poolReady?: boolean;
-          settings?: { httpsEnabled?: boolean; readOnlyGuest?: boolean };
           connections?: RawBackendWebdavConnection[];
           tasks?: SavedWebdavTask[];
           nasDirectories?: string[];

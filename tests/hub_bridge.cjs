@@ -57,7 +57,7 @@ assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'catalog/%2e%2e/s
 assert.throws(() => nav.resourceUrl('/plugin/10001/pluginhub', 'https://evil.example/x'), /Invalid Hub resource path/);
 
 async function verifyHubBridge() {
-  // 3. createPluginCard opens plugins with a <button>, and resolveSafePluginUrl rejects /api/
+  // 3. legacy createPluginCard is removed, and resolveSafePluginUrl rejects /api/
   const basicMarket = { hidden: false };
   const { shadow: s1, container: c1 } = makeShadowHost();
   const basicCtx = vm.createContext({
@@ -72,14 +72,7 @@ async function verifyHubBridge() {
     fetch() { return new Promise(() => {}); },
   });
   vm.runInContext(hubAppSource, basicCtx);
-  const card = basicCtx.createPluginCard({ installedVersion: '1.0.0', entryUrl: '/plugin/10001/pluginhub/apps/demo/index.html#/' });
-  const findOpen = (node) => {
-    if (node.textContent === '打开插件') return node;
-    for (const child of node.children || []) { const hit = findOpen(child); if (hit) return hit; }
-  };
-  const openBtn = findOpen(card);
-  assert.equal(openBtn.tagName, 'BUTTON');
-  assert.equal(openBtn.href, undefined);
+  assert.equal(basicCtx.createPluginCard, undefined, 'legacy createPluginCard must be removed');
   assert.equal(
     basicCtx.resolveSafePluginUrl('/plugin/10001/pluginhub/apps/demo/index.html#/'),
     '/plugin/10001/pluginhub/apps/demo/index.html#/',
@@ -249,18 +242,18 @@ async function verifyHubBridge() {
     },
   });
   vm.runInContext(hubAppSource, dynCtx);
+  assert.equal(dynCtx.refreshCatalog, undefined, 'legacy refreshCatalog must be removed');
+  assert.equal(dynCtx.runMutation, undefined, 'legacy runMutation must be removed');
   metaTokens['session-token'] = 'fresh-hub-sess';
   metaTokens['csrf-token'] = 'fresh-hub-csrf';
-  await dynCtx.refreshCatalog();
-  assert.equal(hubCalls[hubCalls.length - 1].options.headers['X-Hub-Session'], 'fresh-hub-sess');
-  await dynCtx.runMutation('install', { id: 'dockerctl', name: 'Docker' }, { disabled: false, textContent: '安装' });
-  const mutCall = hubCalls.find((c) => c.url.endsWith('/api/install'));
-  assert.equal(mutCall.options.headers['X-CSRF-Token'], 'fresh-hub-csrf');
 
   await dynCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', installedVersion: '1.0', entryUrl: '/plugin/10001/pcbackup/index.html#/' });
   assert.equal(hubCalls[hubCalls.length - 1].options.headers, undefined);
   await dynCtx.openManagedPlugin({ id: 'devicemanager', name: 'DM', installedVersion: '1.0', entryUrl: '/plugin/10001/pluginhub/apps/devicemanager/index.html#/' });
   assert.equal(hubCalls[hubCalls.length - 1].options.headers['X-Hub-Session'], 'fresh-hub-sess');
+  metaTokens['session-token'] = 'rotated-hub-sess';
+  await dynCtx.openManagedPlugin({ id: 'devicemanager', name: 'DM', installedVersion: '2.0', entryUrl: '/plugin/10001/pluginhub/apps/devicemanager/index.html#/' });
+  assert.equal(hubCalls[hubCalls.length - 1].options.headers['X-Hub-Session'], 'rotated-hub-sess');
 
   // 6. 3-way hostChannel switch: desktop_micro_app (cross-realm rawWindow + assetBase), mobile_app_webview (iframe), lan_browser (top-level assign)
   assert.equal(nav.hostChannel({ location: { pathname: '/plugin/10001/pluginhub/' }, __MICRO_APP_ENVIRONMENT__: true }), 'desktop_micro_app');

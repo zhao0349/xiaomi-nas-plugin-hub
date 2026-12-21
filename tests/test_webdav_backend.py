@@ -259,9 +259,11 @@ class WebdavBackendTest(unittest.TestCase):
                         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 5006)))]
                     return real_getaddrinfo(host, port, *args, **kwargs)
 
-                with self.subTest("settings_remote_dirs_and_singleflight_rclone_sync"), \
+                with self.subTest("settings_retired_remote_dirs_and_singleflight_rclone_sync"), \
                         mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_stub_remote_dav_dns):
-                    self.assertEqual(_http_req_json(f"{toks['base']}/api/settings", post_h, {"httpsEnabled": True, "readOnlyGuest": True})[1]["settings"]["readOnlyGuest"], True)
+                    st_set, _, _ = _http_req_json(f"{toks['base']}/api/settings", post_h, {"httpsEnabled": True, "readOnlyGuest": True})
+                    self.assertEqual(st_set, 404)
+                    self.assertNotIn("settings", _http_req_json(f"{toks['base']}/api/status", get_h)[1])
                     self.assertEqual(_http_req_json(f"{toks['base']}/api/directories?target=remote&connectionId={cid}&parent=/", get_h)[1]["directories"], ["/Archive", "/Backup"])
                     _, body_t, _ = _http_req_json(f"{toks['base']}/api/tasks", post_h, {
                         "name": "相册同步", "direction": "upload", "connectionId": cid,
@@ -486,9 +488,6 @@ class WebdavBackendTest(unittest.TestCase):
 
                 with mock.patch.object(wd, "_persist_locked", side_effect=OSError(errno.ENOSPC, "full")):
                     with self.assertRaises(OSError):
-                        wd.update_settings(https_enabled=False, read_only_guest=True)
-                    self.assertTrue(wd.get_status()["settings"]["httpsEnabled"])
-                    with self.assertRaises(OSError):
                         wd.upsert_connection(name="Ghost", url="https://93.184.216.34/g", username="g", password="gp")
                     self.assertEqual([c["id"] for c in wd._state["connections"]], [conn["id"]])
                     with self.assertRaises(OSError):
@@ -675,6 +674,33 @@ class WebdavBackendTest(unittest.TestCase):
             _verify_share_certificate({"certificatePem": "PEM", "port": 5006}, "dav.example.com")
         self.assertEqual(fake_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
         fake_ctx.wrap_socket.assert_called_once_with(sock_obj, server_hostname="dav.example.com")
+
+    def test_webdav_legacy_settings_state_file_ignored_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            state_dir = work / "state"
+            pool_mount = work / "pool"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir.mkdir(parents=True)
+            (state_dir / "webdav-state.json").write_text(
+                json.dumps(
+                    {
+                        "httpsEnabled": False,
+                        "httpsPort": 5006,
+                        "readOnlyGuest": True,
+                        "connections": [],
+                        "tasks": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            wd = WebdavBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            try:
+                status = wd.get_status()
+                self.assertTrue(status["ok"])
+                self.assertNotIn("settings", status)
+            finally:
+                wd.close()
 
 
 if __name__ == "__main__":

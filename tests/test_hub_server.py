@@ -701,22 +701,31 @@ class HubServerTest(unittest.TestCase):
                     hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
                     update_url = f"{lbase}/api/hub-update"
                     self.assertEqual(json_request(open_fn, update_url, headers=hdrs)[1]["currentVersion"], HUB_VERSION)
-                    anchor = inst.hub_root / "trusted-repository-public.pem"
-                    anchor.write_bytes(self._full_pub_key.read_bytes())
-                    with patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "fixture", "d" * 64)), patch.object(lan_srv.hub_updater, "_start_update_service") as start:
-                        self.assertEqual(json_request(open_fn, f"{update_url}/check", {}, headers=hdrs)[1]["status"], "available")
-                        self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
-                        self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0", "url": "other"}, headers=hdrs)[0], 400)
-                        start.assert_not_called()
-                        status, update, _ = json_request(open_fn, f"{update_url}/install", {"version": "99.0.0"}, headers=hdrs)
-                        self.assertEqual((status, update["status"]), (202, "installing"))
-                        start.assert_called_once_with()
+                    self.assertEqual(json_request(open_fn, f"{update_url}/check", {}, headers=hdrs)[0], 404)
+                    self.assertEqual(json_request(open_fn, f"{update_url}/install", {"version": "99.0.0"}, headers=hdrs)[0], 404)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
                     with _deploy_lock(nas_root):
                         status, conflict, _ = json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)
                         self.assertEqual((status, conflict["errorCode"]), (409, "DEPLOY_LOCKED"))
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/install", {"id": "devicemanager"}, headers=hdrs)[0], 200)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/uninstall", {"id": "devicemanager"}, headers=hdrs)[0], 200)
+                    anchor = inst.hub_root / "trusted-repository-public.pem"
+                    anchor.write_bytes(self._full_pub_key.read_bytes())
+                    with (
+                        patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "fixture", "d" * 64)),
+                        patch.object(lan_srv.hub_updater, "_start_update_service") as start,
+                        patch.object(lan_srv.hub_updater, "_update_unit_active", return_value=True),
+                    ):
+                        check_st, check_doc, _ = json_request(open_fn, f"{lbase}/api/updates/check", {"target": "hub"}, headers=hdrs)
+                        self.assertEqual((check_st, check_doc["checkOutcome"]["kind"]), (200, "update_available"))
+                        self.assertEqual(json_request(open_fn, f"{lbase}/api/updates/batch/start", {"targets": ["hub"]}, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
+                        self.assertEqual(json_request(open_fn, f"{lbase}/api/updates/batch/start", {"targets": ["hub"], "url": "other"}, headers=hdrs)[0], 400)
+                        start.assert_not_called()
+                        status, batch_doc, _ = json_request(open_fn, f"{lbase}/api/updates/batch/start", {"targets": ["hub"]}, headers=hdrs)
+                        self.assertEqual((status, batch_doc["batch"]["status"], batch_doc["hub"]["status"]), (202, "waiting_hub_restart", "installing"))
+                        start.assert_called_once_with()
+                        assert lan_srv.update_center is not None
+                        lan_srv.update_center.stop()
                     lan_srv.revocation_store.revoke("1.u10001.exp", 1)
                     self.assertEqual(json_request(open_fn, f"{lbase}/api/auth/logout", {}, headers=hdrs)[0], 200)
                     self.assertTrue(lan_srv.revocation_store.is_revoked(auth["sessionToken"]))
@@ -1010,13 +1019,14 @@ class HubServerTest(unittest.TestCase):
                                     headers = {"Cookie": c_cookie, "X-CSRF-Token": c_csrf}
                                     self.assertEqual(json_request(urllib.request.urlopen, f"{api}/{writes[pid]}", {}, headers=headers)[0], 400, pid)
                                     if pid == "webdav":
-                                        status, before, _ = json_request(urllib.request.urlopen, f"{api}/status", headers=headers)
+                                        status, created, _ = json_request(urllib.request.urlopen, f"{api}/connections", {"name": "Hub Proxy DAV", "url": "https://dav.example.com/backup"}, headers=headers)
                                         self.assertEqual(status, 200)
-                                        enabled = not before["settings"]["httpsEnabled"]
-                                        status, changed, _ = json_request(urllib.request.urlopen, f"{api}/settings", {"httpsEnabled": enabled}, headers=headers)
-                                        self.assertEqual((status, changed["settings"]["httpsEnabled"]), (200, enabled))
+                                        conn_id = created["connection"]["id"]
                                         status, after, _ = json_request(urllib.request.urlopen, f"{api}/status", headers=headers)
-                                        self.assertEqual((status, after["settings"]["httpsEnabled"]), (200, enabled))
+                                        self.assertEqual(status, 200)
+                                        self.assertTrue(any(c["id"] == conn_id and c["name"] == "Hub Proxy DAV" for c in after["connections"]))
+                                        status, deleted, _ = json_request(urllib.request.urlopen, f"{api}/connections/delete", {"id": conn_id}, headers=headers)
+                                        self.assertEqual((status, deleted["deletedConnectionId"]), (200, conn_id))
                                     self.assertEqual(page_request({"USER": "u10001", "REQUEST_URI": f"{app}/api/{writes[pid]}", "REQUEST_METHOD": "POST", "HTTP_COOKIE": c_cookie, "HTTP_X_CSRF_TOKEN": c_csrf, "CONTENT_LENGTH": "2"}, io.BytesIO(b"{}"), access, inst.state_dir, nas_root=inst.root)[0], 401)
                         finally:
                             market.shutdown()

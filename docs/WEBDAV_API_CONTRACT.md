@@ -24,14 +24,13 @@
 | POST `/api/share/configure` | `enabled, directory, username, password?, readOnly, port, certificateMode`。证书模式为 `selfSigned` 或 `custom`，更新自有证书时一并提交 `certificatePem, privateKeyPem`。单独提交 `{"enabled":false}` 可停止共享 | `share` 为保存后的状态。使用 `running` 和 `error` 判断是否已监听；空密码沿用已有密码 |
 | GET / POST `/api/remote` | GET 读取现态。POST 传 `mode`（`off / ddns / frp`）。启用时填 `publicHost, publicPort, token`。DDNS 使用 `provider, family, zoneId?`，frp 使用 `serverHost, serverPort` | `remote` 含公开配置及 `status, message, url, updatedAt, hasToken`。相同服务可留空沿用已存令牌 |
 
-文件服务独立提供 WebDAV 协议。工作台的账号、网盘凭据和下载任务仍由 Hub 管理会话访问。首次安装和旧版升级均须由机主主动启用共享；原有 `httpsEnabled` 和 `readOnlyGuest` 设置不会开放端口。
+文件服务独立提供 WebDAV 协议。工作台的账号、网盘凭据和下载任务仍由 Hub 管理会话访问。首次安装和旧版升级均须由机主主动启用共享；历史状态文件中的旧 `httpsEnabled` 和 `readOnlyGuest` 字段会被忽略且不会开放端口。
 
-## 设置与远端连接
+## 远端连接
 
 | 方法与路径 | 输入 | 成功响应及含义 |
 | --- | --- | --- |
-| GET `/api/status` | 无 | `poolReady, settings, connections[], tasks[], nasDirectories[]`，目录为机主数据根下的逻辑路径 |
-| POST `/api/settings` | `{httpsEnabled?, readOnlyGuest?}`，提供的设置值使用布尔类型 | `settings` 含 `httpsEnabled, httpsPort, readOnlyGuest, sandboxRoot`。`httpsPort` 固定为 5006。旧接口保留偏好以兼容存量客户端。实际共享配置通过 `/api/share/configure` 管理 |
+| GET `/api/status` | 无 | `poolReady, connections[], tasks[], nasDirectories[]`，目录为机主数据根下的逻辑路径 |
 | GET `/api/connections` | 无 | `connections[]`，每项含 `id, name, provider, url, username, hasPassword` |
 | POST `/api/connections` | `{id?, name, provider?, url?, username?, password?, credential?}`；新增省略 `id`，修改传既有 ID。不同服务的授权字段见下文 | `connection`，字段同连接列表。API 仅公开是否已保存密码。协议、主机、端口或账号变更时，按凭据重输规则处理 |
 | POST `/api/connections/delete` | `{id}` | `deletedConnectionId`。仍被任务引用时返回 409，应先处理引用该连接的任务 |
