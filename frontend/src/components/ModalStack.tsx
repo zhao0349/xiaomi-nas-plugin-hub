@@ -1,6 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { cycleFocusIndex, type ModalStackEntry } from '../lib/modalStack';
+import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
+import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
 /**
  * Resolves the element ID to restore focus to when a modal layer is popped.
@@ -37,8 +39,6 @@ export function focusElementWithoutScroll(
     return false;
   }
 }
-import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
-import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
 export interface ModalRenderProps<TPayload = unknown> {
   entry: ModalStackEntry<TPayload>;
@@ -74,6 +74,9 @@ export function ModalStackHost<TPayload = unknown>({
   >(null);
   const topDialogRef = useRef<HTMLDivElement | null>(null);
   const prevStackRef = useRef<ReadonlyArray<ModalStackEntry<TPayload>>>(stack);
+  const latestStackRef = useRef<ReadonlyArray<ModalStackEntry<TPayload>>>(stack);
+  latestStackRef.current = stack;
+  const stackKey = stack.map((entry) => `${entry.id}:${entry.triggerElementId ?? ''}`).join('|');
   const busyRef = useRef<boolean>(busy);
   busyRef.current = busy;
   const onPopTopRef = useRef(onPopTop);
@@ -106,9 +109,10 @@ export function ModalStackHost<TPayload = unknown>({
 
   // Restore focus to the trigger control when a modal layer is popped without triggering jump scrolling
   useEffect(() => {
+    const currentStack = latestStackRef.current;
     const targetTriggerId = resolvePoppedTriggerId(
       prevStackRef.current,
-      stack,
+      currentStack,
       lastRestoredTriggerId,
     );
     if (targetTriggerId) {
@@ -118,8 +122,8 @@ export function ModalStackHost<TPayload = unknown>({
         (typeof document !== 'undefined' ? document.getElementById(targetTriggerId) : null);
       focusElementWithoutScroll(triggerEl);
     }
-    prevStackRef.current = stack;
-  }, [stack, lastRestoredTriggerId]);
+    prevStackRef.current = currentStack;
+  }, [stackKey, lastRestoredTriggerId]);
 
   // Lock background scroll while any modal is open (scrollbar-width compensated)
   useEffect(() => {

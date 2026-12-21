@@ -157,7 +157,7 @@ export function useInstallDeveloperMode(request: Request) {
       const options: RefreshOptions | undefined = isSignal
         ? undefined
         : (optsOrSignal as RefreshOptions | undefined);
-      const reason: SyncReason = isSignal ? 'initial' : options?.reason ?? 'manual';
+      const reason: SyncReason = isSignal ? 'initial' : options?.reason ?? 'silent';
       const signal: AbortSignal | undefined = isSignal
         ? (optsOrSignal as AbortSignal)
         : options?.signal;
@@ -429,6 +429,7 @@ export function useInstallDeveloperMode(request: Request) {
     const nextAction: Action = current.state === 'ENABLED' ? 'revoke' : 'request';
     const seq = ++modalSeqRef.current;
     confirmSentRef.current = false;
+    activeChallengeRef.current = null;
     setAction(nextAction);
     setChallenge(null);
     setReceivedAt(0);

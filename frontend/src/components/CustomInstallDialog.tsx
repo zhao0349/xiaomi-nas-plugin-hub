@@ -3,7 +3,7 @@ import { extractActiveOperationFromPayload, isOperationActive, type OperationSna
 import type { ExtensionMetadata } from '../lib/pluginCardState';
 import { PluginRequirements } from './PluginRequirements';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { ModalStackHost } from './ModalStack';
+import { ModalStackHost, focusElementWithoutScroll } from './ModalStack';
 import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
 import { DeveloperModeApiError } from '../lib/developerModeState';
 import { MarketSourcesPanel, type SourceConfirmation } from './MarketSourcesPanel';
@@ -104,6 +104,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
     return result;
   }, [hubUrl, buildHeaders, observe, onAuthExpired]);
   const mode = useInstallDeveloperMode(request);
+  const dialogBusy = busy || mode.mutationBusy;
 
   const developerEnabled = mode.status?.state === 'ENABLED';
   const canSubmitDataCompat =
@@ -160,10 +161,10 @@ export const CustomInstallDialog: React.FC<Props> = ({
   }
 
   async function close() {
-    if (busy) return;
+    if (dialogBusy) return;
     if (sourceConfirmation) {
       setSourceConfirmation(null);
-      sourceConfirmation.trigger.focus();
+      focusElementWithoutScroll(sourceConfirmation.trigger);
       return;
     }
     if (preview && !operationId && !complete) {
@@ -206,7 +207,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
       stack={stack}
       lastRestoredTriggerId={stack.length === 1 && mode.status?.state === 'PENDING' ? 'install-developer-mode-banner' : null}
       onPopTop={() => mode.action ? void mode.close() : void close()}
-      busy={mode.action ? mode.submitting : busy}
+      busy={mode.action ? mode.submitting : dialogBusy}
       renderBody={({ entry }) => entry.id === 'developer-mode' ? <DeveloperModeWarning mode={mode} /> : (
         <div className="hg-manual-install-body">
           {preview ? (
@@ -325,7 +326,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
               onAuthExpired={onAuthExpired} refresh={refresh}
               developerEnabled={developerEnabled} refreshMode={mode.refresh}
               confirmation={sourceConfirmation} setConfirmation={setSourceConfirmation}
-              disabled={busy || mode.mutationBusy} action={sourceAction} setAction={setSourceAction} />
+              disabled={dialogBusy} action={sourceAction} setAction={setSourceAction} />
           </>}
           {complete && <p role="status">已安装「{preview?.name}」。</p>}
           {preview && (error || operationFailed) && <p className="hg-install-error" role="alert">{error || operation?.error || '插件安装未完成'}</p>}
@@ -341,7 +342,7 @@ export const CustomInstallDialog: React.FC<Props> = ({
       ) : (
         <>
           {!complete && !operationFailed && (
-            <button type="button" className="hg-btn hg-btn-glass" disabled={busy}
+            <button type="button" className="hg-btn hg-btn-glass" disabled={dialogBusy}
               onClick={() => void close()}>{preview ? '取消' : '关闭'}</button>
           )}
           {preview && (
