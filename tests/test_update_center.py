@@ -738,10 +738,11 @@ class UpdateCenterTest(unittest.TestCase):
 
                         # Batch start & cancel
                         started = threading.Event()
+                        release = threading.Event()
 
                         def _slow_install_online(_pid, **_kw):
                             started.set()
-                            time.sleep(0.2)
+                            release.wait(timeout=2.0)
                             return {"ok": True, "id": "dockerctl", "version": "1.0.1"}
 
                         with patch.object(srv.distribution, "install_online", side_effect=_slow_install_online):
@@ -753,7 +754,22 @@ class UpdateCenterTest(unittest.TestCase):
                             )
                             self.assertEqual(st_bs, 202)
                             self.assertEqual(doc_bs["batch"]["status"], "running")
-                            started.wait(timeout=2.0)
+                            self.assertTrue(started.wait(timeout=2.0))
+
+                            # Reverse mutual exclusion while batch is active
+                            for path, payload in (
+                                ("/api/install", {"id": "dockerctl"}),
+                                ("/api/uninstall", {"id": "dockerctl"}),
+                                ("/api/hub-update/install", {"version": "9.9.9"}),
+                            ):
+                                st_cf, doc_cf, _ = json_request(
+                                    urllib.request.urlopen,
+                                    base + path,
+                                    payload,
+                                    headers=mut_hdrs,
+                                )
+                                self.assertEqual(st_cf, 409, path)
+                                self.assertEqual(doc_cf["errorCode"], "OPERATION_IN_PROGRESS", path)
 
                             st_bc, doc_bc, _ = json_request(
                                 urllib.request.urlopen,
@@ -763,7 +779,23 @@ class UpdateCenterTest(unittest.TestCase):
                             )
                             self.assertEqual(st_bc, 200)
                             self.assertTrue(doc_bc["batch"]["cancelRequested"])
+                            release.set()
                             srv.update_center._worker_thread.join(timeout=2.0)
+
+                        # Legacy /api/hub-update/install also rejects when a plugin operation is active
+                        with patch.object(
+                            srv.operation_coordinator,
+                            "list_operations",
+                            return_value=[{"operationId": "op-busy", "operationStatus": "running"}],
+                        ):
+                            st_hub_cf, doc_hub_cf, _ = json_request(
+                                urllib.request.urlopen,
+                                base + "/api/hub-update/install",
+                                {"version": "9.9.9"},
+                                headers=mut_hdrs,
+                            )
+                            self.assertEqual(st_hub_cf, 409)
+                            self.assertEqual(doc_hub_cf["errorCode"], "OPERATION_IN_PROGRESS")
                 finally:
                     srv.shutdown()
 
@@ -971,6 +1003,67 @@ class UpdateCenterTest(unittest.TestCase):
                 self.assertNotIn("已取消", visible[0]["title"])
             finally:
                 uc2.stop()
+
+    def test_batch_uses_actual_installed_version_for_item_and_ignore_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _installer, _hub_updater, dist, _notif, _ops, uc = self._make_env(tmp)
+
+            def _install_newer(pid, _src, _op_id, _progress, _ev):
+                uc.set_ignore(f"plugin:{pid}", "version", "1.2.1")
+                return {"ok": True, "id": pid, "version": "1.2.1"}
+
+            dist.install_handler = _install_newer
+            try:
+                uc.start_batch(["plugin:nvr"])
+                batch = self._wait_batch_terminal(uc)
+                self.assertEqual(batch["status"], "completed")
+                item = batch["items"][0]
+                self.assertEqual(item["toVersion"], "1.2.1")
+                self.assertEqual(item["detail"], "已更新至 1.2.1")
+                self.assertNotIn("plugin:nvr", uc.get_ignore_rules())
+            finally:
+                uc.stop()
+
+    def test_check_target_uses_refresh_source_return_value_without_snapshots_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _installer, _hub_updater, dist, _notif, _ops, uc = self._make_env(tmp)
+            try:
+                with patch.object(dist, "refresh_source_by_id", return_value=({"packages": []}, "源拉取失败")):
+                    res = uc.check_target("plugin:nvr")
+                self.assertEqual(res["checkOutcome"]["kind"], "failed")
+                self.assertEqual(res["checkOutcome"]["message"], "源拉取失败")
+                self.assertEqual(dist.sources.snapshots, {})
+            finally:
+                uc.stop()
+
+    def test_auto_updater_clears_version_ignore_immediately_on_plugin_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_root, installer, hub_updater, dist, _notif, ops, uc = self._make_env(tmp)
+            au = AutoUpdater(
+                installer=installer,
+                hub_updater=hub_updater,
+                distribution=dist,
+                operation_coordinator=ops,
+                online_catalog=True,
+                deploy_lock_factory=lambda _root: nullcontext(),
+                plugin_health_prober=lambda _pid: {"deferUpdate": False, "lastUserActivityAt": None},
+                update_center=uc,
+            )
+
+            def _install_newer(pid, _src, _op_id, _progress, _ev):
+                uc.set_ignore(f"plugin:{pid}", "version", "1.2.1")
+                return {"ok": True, "id": pid, "version": "1.2.1"}
+
+            dist.install_handler = _install_newer
+            au._state["pendingExecutionNotBefore"] = 0
+            try:
+                with patch.object(au, "_current_idle_evaluation", return_value=(True, "", 0.0)):
+                    au._evaluate_plugin_updates(now=time.time(), sample=None, include_third_party=True)
+                self.assertNotIn("plugin:nvr", uc.get_ignore_rules())
+                persisted = json.loads((hub_root / "update" / "update-ignores.json").read_text(encoding="utf-8"))
+                self.assertNotIn("plugin:nvr", persisted.get("rules", {}))
+            finally:
+                uc.stop()
 
 
 if __name__ == "__main__":

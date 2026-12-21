@@ -1569,6 +1569,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       if (!resp.ok || !body?.ok) {
         throw new Error(typeof body?.error === 'string' ? body.error : '保存自动更新设置失败');
       }
+      updatesSeqRef.current += 1;
       setUpdateSnapshot((prev) => (prev ? { ...prev, auto: body as unknown as UpdateCenterSnapshot['auto'] } : prev));
     } catch (err) {
       setAutoUpdateError(err instanceof Error ? err.message : '保存自动更新设置失败');
@@ -1850,8 +1851,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     [hubOperations],
   );
   const hasActiveHostLifecycleOp = useMemo(
-    () => activeHubOps.some((op) => op.kind !== 'plugin_clear_cache'),
-    [activeHubOps],
+    () =>
+      activeHubOps.some((op) => op.kind !== 'plugin_clear_cache') ||
+      isBatchActive(updateSnapshot?.batch) ||
+      reconnectingHub,
+    [activeHubOps, reconnectingHub, updateSnapshot?.batch],
   );
 
   const resolveEffectiveBusyAction = useCallback(

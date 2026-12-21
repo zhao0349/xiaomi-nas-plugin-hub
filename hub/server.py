@@ -2583,6 +2583,31 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 version = self._require_str_field(body, "version")
                 if not version:
                     raise HubError("Missing version")
+                uc = self.hub_server.update_center
+                if uc is not None and uc.has_active_batch():
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "errorCode": "OPERATION_IN_PROGRESS",
+                            "error": "批量更新正在进行中，请等待完成或取消后再操作。",
+                        },
+                    )
+                    return
+                active_ops = [
+                    op for op in self.hub_server.operation_coordinator.list_operations()
+                    if isinstance(op, dict) and op.get("operationStatus") in ("queued", "running")
+                ]
+                if active_ops:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "errorCode": "OPERATION_IN_PROGRESS",
+                            "error": "存在冲突的插件操作正在进行，请等待当前任务完成。",
+                        },
+                    )
+                    return
                 result = self.hub_server.hub_updater.install(version)
             else:
                 result = self.hub_server.hub_updater.check()
@@ -3414,6 +3439,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             op_title = f"清理插件缓存 {pkg_id}"
             op_stage = "清理受管缓存目录"
             op_runner = lambda _op_id: self.hub_server.installer.clear_plugin_cache(pkg_id)
+
+        if "host:lifecycle" in op_scopes:
+            uc = self.hub_server.update_center
+            if uc is not None and uc.has_active_batch():
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "errorCode": "OPERATION_IN_PROGRESS",
+                        "error": "批量更新正在进行中，请等待完成或取消后再操作。",
+                    },
+                )
+                return
 
         def run_plugin_operation(op_id: str) -> dict[str, Any]:
             if "host:lifecycle" in op_scopes:

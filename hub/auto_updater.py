@@ -1249,7 +1249,7 @@ class AutoUpdater:
                     to_version=to_ver,
                     persist=True,
                 )
-                self.operation_coordinator.run_operation(
+                _status_code, op_res = self.operation_coordinator.run_operation(
                     kind="plugin_install",
                     target=pid,
                     resource_key=target_key,
@@ -1291,6 +1291,10 @@ class AutoUpdater:
                     )
                     self._persist_state_locked()
             else:
+                raw_ver = op_res.get("version") if isinstance(op_res, dict) else None
+                installed_ver = raw_ver.strip() if isinstance(raw_ver, str) and raw_ver.strip() else to_ver
+                if self.update_center is not None:
+                    self.update_center.on_plugin_installed(pid, installed_ver)
                 with self._lock:
                     self._state["failures"].pop(target_key, None)
                     self._append_history_locked(
@@ -1298,7 +1302,7 @@ class AutoUpdater:
                         target_id=pid,
                         target_name=name,
                         from_version=from_ver,
-                        to_version=to_ver,
+                        to_version=installed_ver,
                         status="succeeded",
                         reason="空闲时段自动更新成功",
                     )
@@ -1309,7 +1313,7 @@ class AutoUpdater:
                     "auto_update_plugin_succeeded",
                     target=pid,
                     from_version=from_ver,
-                    to_version=to_ver,
+                    to_version=installed_ver,
                     persist=True,
                 )
 

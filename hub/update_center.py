@@ -722,7 +722,7 @@ class UpdateCenter:
         refresh_err: str | None = None
         if self.online_catalog:
             try:
-                self.distribution.refresh_source_by_id(bound, force=True)
+                _doc, err = self.distribution.refresh_source_by_id(bound, force=True)
             except HubError as exc:
                 if exc.code == "SOURCE_UNAVAILABLE":
                     return {
@@ -738,9 +738,8 @@ class UpdateCenter:
                     }
                 refresh_err = str(exc)
             else:
-                snap_entry = self.distribution.sources.snapshots.get(bound)
-                if snap_entry and snap_entry[2]:
-                    refresh_err = str(snap_entry[2])
+                if err:
+                    refresh_err = str(err)
 
         if refresh_err:
             return {
@@ -1328,7 +1327,7 @@ class UpdateCenter:
                     return self.installer.install(_pid, clean_mode="none")
 
             try:
-                self.operation_coordinator.run_operation(
+                _status_code, op_res = self.operation_coordinator.run_operation(
                     kind="plugin_install",
                     target=pid,
                     resource_key=f"plugin:{pid}",
@@ -1430,12 +1429,14 @@ class UpdateCenter:
                         snap = None
                 self._push_batch_notification(snap)
             else:
+                raw_ver = op_res.get("version") if isinstance(op_res, dict) else None
+                installed_ver = raw_ver.strip() if isinstance(raw_ver, str) and raw_ver.strip() else target_ver
                 if self.auto_updater is not None:
                     try:
                         self.auto_updater.clear_pause(f"plugin:{pid}")
                     except Exception:
                         pass
-                self.on_plugin_installed(pid, target_ver)
+                self.on_plugin_installed(pid, installed_ver)
                 with self._lock:
                     cur_batch = self._batch
                     if cur_batch and cur_batch.get("batchId") == batch_id:
@@ -1446,7 +1447,8 @@ class UpdateCenter:
                         if cur_item is not None:
                             cur_item["status"] = "succeeded"
                             cur_item["stage"] = "已完成"
-                            cur_item["detail"] = f"已更新至 {target_ver}"
+                            cur_item["toVersion"] = installed_ver
+                            cur_item["detail"] = f"已更新至 {installed_ver}"
                             cur_item["percent"] = 100.0
                             cur_item["progressMode"] = "determinate"
                             cur_item["operationId"] = None

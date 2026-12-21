@@ -417,22 +417,30 @@ class HubUpdater:
 
     def _saved_status(self) -> dict:
         state = read_private_json(self._state_file, default={"status": "idle"})
-        if state["status"] == "installing":
+        if not isinstance(state, dict) or not isinstance(state.get("status"), str):
+            state = {"status": "idle"}
+        if state.get("status") == "installing":
             try:
                 active = self._update_unit_active()
             except (OSError, subprocess.SubprocessError) as exc:
                 raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "未能查询系统更新服务状态。", 503) from exc
             if not active:
                 # The worker may have published its result just before systemd exited.
-                state = read_private_json(self._state_file)
-                if state["status"] == "installing":
+                state = read_private_json(self._state_file, default={"status": "idle"})
+                if not isinstance(state, dict) or not isinstance(state.get("status"), str):
+                    state = {"status": "idle"}
+                if state.get("status") == "installing":
                     state.update(status="failed", message="上次 Hub 更新已中断，请重新检查更新。")
                     atomic_write_private_json(self._state_file, state)
-        if state["status"] == "available":
-            if not state.get("manifestSha256"):
+        if state.get("status") == "available":
+            latest = state.get("latestVersion")
+            if not state.get("manifestSha256") or not isinstance(latest, str):
                 return {"status": "idle"}  # Cached by a version predating signed release pointers.
-            if parse_version(state["latestVersion"]) <= parse_version(HUB_VERSION):
-                return {"status": "up_to_date", "latestVersion": state["latestVersion"]}
+            try:
+                if parse_version(latest) <= parse_version(HUB_VERSION):
+                    return {"status": "up_to_date", "latestVersion": latest}
+            except ValueError:
+                return {"status": "idle"}
         return state
 
     @staticmethod
