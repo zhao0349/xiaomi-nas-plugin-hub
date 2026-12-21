@@ -74,6 +74,8 @@
 }
 .is-nvr-fullscreen video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .nvr-inline-play {
+  --nvr-center-btn-bg: rgba(11, 17, 28, 0.84);
+  --nvr-center-btn-bg-hover: rgba(15, 23, 38, 0.92);
   position: absolute;
   top: 50%;
   left: 50%;
@@ -85,7 +87,7 @@
   padding: 0;
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 999px;
-  background: rgba(11, 17, 28, 0.84);
+  background: var(--nvr-center-btn-bg);
   color: #F8FAFC;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 6px 24px rgba(0, 0, 0, 0.44);
   cursor: pointer;
@@ -131,6 +133,8 @@ button.nvr-inline-play:focus-visible {
   -webkit-tap-highlight-color: transparent;
 }
 .nvr-fs-center-btn {
+  --nvr-center-btn-bg: rgba(11, 17, 28, 0.84);
+  --nvr-center-btn-bg-hover: rgba(15, 23, 38, 0.92);
   position: absolute;
   top: 50%;
   left: 50%;
@@ -143,7 +147,7 @@ button.nvr-inline-play:focus-visible {
   padding: 0;
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 999px;
-  background: rgba(11, 17, 28, 0.84);
+  background: var(--nvr-center-btn-bg);
   color: #F8FAFC;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 8px 28px rgba(0, 0, 0, 0.48);
   cursor: pointer;
@@ -187,7 +191,7 @@ button.nvr-inline-play:focus-visible {
   button.nvr-inline-play:hover,
   .nvr-fs-center-btn:hover {
     transform: translate(-50%, -50%) scale(1.06);
-    background: rgba(15, 23, 38, 0.78);
+    background: var(--nvr-center-btn-bg-hover);
     border-color: rgba(255, 255, 255, 0.28);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 10px 30px rgba(0, 0, 0, 0.54);
   }
@@ -237,6 +241,24 @@ button.nvr-inline-play:focus-visible {
   z-index: 1;
 }
 .nvr-player-bar-backdrop {
+  --nvr-bar-scrim-fallback: linear-gradient(
+    180deg,
+    rgba(9, 13, 22, 0) 0%,
+    rgba(9, 13, 22, 0.08) 20%,
+    rgba(9, 13, 22, 0.26) 42%,
+    rgba(9, 13, 22, 0.54) 66%,
+    rgba(9, 13, 22, 0.76) 86%,
+    rgba(9, 13, 22, 0.86) 100%
+  );
+  --nvr-bar-scrim-blur: linear-gradient(
+    180deg,
+    rgba(9, 13, 22, 0) 0%,
+    rgba(9, 13, 22, 0.06) 22%,
+    rgba(9, 13, 22, 0.20) 44%,
+    rgba(9, 13, 22, 0.44) 68%,
+    rgba(9, 13, 22, 0.66) 88%,
+    rgba(9, 13, 22, 0.76) 100%
+  );
   position: absolute;
   inset-inline: 0;
   bottom: 0;
@@ -263,33 +285,17 @@ button.nvr-inline-play:focus-visible {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background: linear-gradient(
-    180deg,
-    rgba(9, 13, 22, 0) 0%,
-    rgba(9, 13, 22, 0.08) 20%,
-    rgba(9, 13, 22, 0.26) 42%,
-    rgba(9, 13, 22, 0.54) 66%,
-    rgba(9, 13, 22, 0.76) 86%,
-    rgba(9, 13, 22, 0.86) 100%
-  );
+  background: var(--nvr-bar-scrim-fallback);
 }
 @supports (
   ((backdrop-filter: blur(8px)) or (-webkit-backdrop-filter: blur(8px))) and
   ((mask-image: linear-gradient(transparent, #000)) or (-webkit-mask-image: linear-gradient(transparent, #000)))
 ) {
-  .nvr-player-shell:not(.is-nvr-touch):not([data-nvr-rotate]) .nvr-player-bar-blur-layers {
+  .nvr-player-shell:where(:not(.is-nvr-touch):not([data-nvr-rotate])) .nvr-player-bar-blur-layers {
     display: block;
   }
-  .nvr-player-shell:not(.is-nvr-touch):not([data-nvr-rotate]) .nvr-player-bar-scrim {
-    background: linear-gradient(
-      180deg,
-      rgba(9, 13, 22, 0) 0%,
-      rgba(9, 13, 22, 0.06) 22%,
-      rgba(9, 13, 22, 0.20) 44%,
-      rgba(9, 13, 22, 0.44) 68%,
-      rgba(9, 13, 22, 0.66) 88%,
-      rgba(9, 13, 22, 0.76) 100%
-    );
+  .nvr-player-shell:where(:not(.is-nvr-touch):not([data-nvr-rotate])) .nvr-player-bar-scrim {
+    background: var(--nvr-bar-scrim-blur);
   }
   .nvr-player-bar-blur-layer:nth-child(1) {
     backdrop-filter: blur(0.75px);
@@ -546,7 +552,8 @@ button.nvr-inline-play:focus-visible {
 @supports ((backdrop-filter: blur(12px)) or (-webkit-backdrop-filter: blur(12px))) {
   .nvr-inline-play,
   .nvr-fs-center-btn {
-    background: rgba(11, 17, 28, 0.62);
+    --nvr-center-btn-bg: rgba(11, 17, 28, 0.62);
+    --nvr-center-btn-bg-hover: rgba(15, 23, 38, 0.78);
     backdrop-filter: blur(12px) saturate(140%);
     -webkit-backdrop-filter: blur(12px) saturate(140%);
   }
@@ -566,15 +573,7 @@ button.nvr-inline-play:focus-visible {
 :root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-scrim,
 :host-context(.no-backdrop-blur) .nvr-player-shell .nvr-player-bar-scrim,
 :host-context([data-glass-capability="fallback"]) .nvr-player-shell .nvr-player-bar-scrim {
-  background: linear-gradient(
-    180deg,
-    rgba(9, 13, 22, 0) 0%,
-    rgba(9, 13, 22, 0.08) 20%,
-    rgba(9, 13, 22, 0.26) 42%,
-    rgba(9, 13, 22, 0.54) 66%,
-    rgba(9, 13, 22, 0.76) 86%,
-    rgba(9, 13, 22, 0.86) 100%
-  );
+  background: var(--nvr-bar-scrim-fallback);
 }
 :root.no-backdrop-blur .nvr-inline-play,
 :root[data-glass-capability="fallback"] .nvr-inline-play,
@@ -584,9 +583,10 @@ button.nvr-inline-play:focus-visible {
 :root[data-glass-capability="fallback"] .nvr-fs-center-btn,
 :host-context(.no-backdrop-blur) .nvr-fs-center-btn,
 :host-context([data-glass-capability="fallback"]) .nvr-fs-center-btn {
+  --nvr-center-btn-bg: rgba(11, 17, 28, 0.84);
+  --nvr-center-btn-bg-hover: rgba(15, 23, 38, 0.92);
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  background: rgba(11, 17, 28, 0.84);
 }
 :root.no-backdrop-blur .nvr-speed-menu,
 :root[data-glass-capability="fallback"] .nvr-speed-menu,
@@ -601,21 +601,14 @@ button.nvr-inline-play:focus-visible {
     display: none !important;
   }
   .nvr-player-shell .nvr-player-bar-scrim {
-    background: linear-gradient(
-      180deg,
-      rgba(9, 13, 22, 0) 0%,
-      rgba(9, 13, 22, 0.08) 20%,
-      rgba(9, 13, 22, 0.26) 42%,
-      rgba(9, 13, 22, 0.54) 66%,
-      rgba(9, 13, 22, 0.76) 86%,
-      rgba(9, 13, 22, 0.86) 100%
-    );
+    background: var(--nvr-bar-scrim-fallback);
   }
   .nvr-inline-play,
   .nvr-fs-center-btn {
+    --nvr-center-btn-bg: rgba(11, 17, 28, 0.84);
+    --nvr-center-btn-bg-hover: rgba(15, 23, 38, 0.92);
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
-    background: rgba(11, 17, 28, 0.84);
   }
   .nvr-speed-menu {
     backdrop-filter: none !important;
@@ -694,15 +687,7 @@ button.nvr-inline-play:focus-visible {
     display: none !important;
   }
   .nvr-player-shell .nvr-player-bar-scrim {
-    background: linear-gradient(
-      180deg,
-      rgba(9, 13, 22, 0) 0%,
-      rgba(9, 13, 22, 0.08) 20%,
-      rgba(9, 13, 22, 0.26) 42%,
-      rgba(9, 13, 22, 0.54) 66%,
-      rgba(9, 13, 22, 0.76) 86%,
-      rgba(9, 13, 22, 0.86) 100%
-    );
+    background: var(--nvr-bar-scrim-fallback);
   }
   .nvr-player-track {
     height: 34px;

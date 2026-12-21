@@ -31,6 +31,97 @@ function isFocusVisibleTarget(target: EventTarget | null): boolean {
   }
 }
 
+const EDITABLE_SHORTCUT_TARGET_SELECTOR =
+  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]';
+const INTERACTIVE_SHORTCUT_CONTROL_SELECTOR =
+  'button:not(.nvr-fs-backdrop), a, [role="slider"], [role="menuitemradio"], .nvr-player-bar, .nvr-speed-menu';
+
+export interface NvrKeyboardEventLike {
+  key: string;
+  defaultPrevented?: boolean;
+  isComposing?: boolean;
+  repeat?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  target?: EventTarget | null;
+  composedPath?: () => EventTarget[];
+}
+
+export type NvrFullscreenShortcutAction =
+  | { kind: 'ignore' }
+  | { kind: 'consume-repeat' }
+  | { kind: 'toggle-play' }
+  | { kind: 'seek-delta'; deltaSec: -5 | 5 }
+  | { kind: 'toggle-mute' };
+
+export function hasMatchingElementInPath(
+  event: Pick<NvrKeyboardEventLike, 'target' | 'composedPath'>,
+  selector: string,
+): boolean {
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  if (path.length > 0) {
+    return path.some((node) => {
+      const candidate = node as { matches?: (sel: string) => boolean } | null;
+      if (!candidate || typeof candidate.matches !== 'function') {
+        return false;
+      }
+      try {
+        return candidate.matches(selector);
+      } catch {
+        return false;
+      }
+    });
+  }
+  const target = event.target as { closest?: (sel: string) => unknown } | null;
+  if (!target || typeof target.closest !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(target.closest(selector));
+  } catch {
+    return false;
+  }
+}
+
+export function resolveNvrFullscreenWindowShortcut(
+  event: NvrKeyboardEventLike,
+  options: {
+    shown: boolean;
+    hasScrubber: boolean;
+    muteDisabled: boolean;
+  },
+): NvrFullscreenShortcutAction {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey
+  ) {
+    return { kind: 'ignore' };
+  }
+  if (hasMatchingElementInPath(event, EDITABLE_SHORTCUT_TARGET_SELECTOR)) {
+    return { kind: 'ignore' };
+  }
+  if (options.shown && hasMatchingElementInPath(event, INTERACTIVE_SHORTCUT_CONTROL_SELECTOR)) {
+    return { kind: 'ignore' };
+  }
+  if (event.key === ' ') {
+    return event.repeat ? { kind: 'consume-repeat' } : { kind: 'toggle-play' };
+  }
+  if (event.key === 'ArrowLeft' && options.hasScrubber) {
+    return { kind: 'seek-delta', deltaSec: -5 };
+  }
+  if (event.key === 'ArrowRight' && options.hasScrubber) {
+    return { kind: 'seek-delta', deltaSec: 5 };
+  }
+  if ((event.key === 'm' || event.key === 'M') && !options.muteDisabled) {
+    return event.repeat ? { kind: 'consume-repeat' } : { kind: 'toggle-mute' };
+  }
+  return { kind: 'ignore' };
+}
+
 const AUTO_HIDE_MS = 3000;
 const SPEED_HOVER_CLOSE_MS = 180;
 const SPEED_HOVER_CLICK_GUARD_MS = 350;
@@ -717,56 +808,44 @@ export function NvrPlayerFullscreenOverlay({
     const targetWin = layer?.ownerDocument.defaultView ?? (typeof window !== 'undefined' ? window : null);
     if (!targetWin) return undefined;
     const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (target && typeof target.closest === 'function') {
-        if (target.closest('input, textarea, select, [contenteditable="true"]')) {
-          return;
-        }
-      }
       const { bar: currentBar, shown: isShown, revealAndResetTimer: reveal } = latestShortcutStateRef.current;
-      if (
-        isShown &&
-        target &&
-        typeof target.closest === 'function' &&
-        target.closest(
-          'button:not(.nvr-fs-backdrop), a, [role="slider"], [role="menuitemradio"], .nvr-player-bar, .nvr-speed-menu',
-        )
-      ) {
-        return;
-      }
-      if (event.key === ' ') {
-        event.preventDefault();
-        if (currentBar.canPlay) {
-          currentBar.onTogglePlay();
-        }
-        reveal();
-      } else if (event.key === 'ArrowLeft' && currentBar.scrubber) {
-        const dur =
-          Number.isFinite(currentBar.scrubber.duration) && currentBar.scrubber.duration > 0
-            ? currentBar.scrubber.duration
-            : 0;
-        if (dur > 0) {
+      const dur =
+        currentBar.scrubber &&
+        Number.isFinite(currentBar.scrubber.duration) &&
+        currentBar.scrubber.duration > 0
+          ? currentBar.scrubber.duration
+          : 0;
+      const action = resolveNvrFullscreenWindowShortcut(event, {
+        shown: isShown,
+        hasScrubber: dur > 0,
+        muteDisabled: Boolean(currentBar.mute.disabled),
+      });
+      switch (action.kind) {
+        case 'ignore':
+          return;
+        case 'consume-repeat':
           event.preventDefault();
-          currentBar.scrubber.onSeek(Math.max(0, currentBar.scrubber.currentTime - 5));
-          reveal();
-        }
-      } else if (event.key === 'ArrowRight' && currentBar.scrubber) {
-        const dur =
-          Number.isFinite(currentBar.scrubber.duration) && currentBar.scrubber.duration > 0
-            ? currentBar.scrubber.duration
-            : 0;
-        if (dur > 0) {
+          return;
+        case 'toggle-play':
           event.preventDefault();
-          currentBar.scrubber.onSeek(Math.min(dur, currentBar.scrubber.currentTime + 5));
+          if (currentBar.canPlay) {
+            currentBar.onTogglePlay();
+          }
           reveal();
-        }
-      } else if ((event.key === 'm' || event.key === 'M') && !currentBar.mute.disabled) {
-        event.preventDefault();
-        currentBar.mute.onToggleMute();
-        reveal();
+          return;
+        case 'seek-delta':
+          event.preventDefault();
+          if (currentBar.scrubber && dur > 0) {
+            const next = Math.max(0, Math.min(dur, currentBar.scrubber.currentTime + action.deltaSec));
+            currentBar.scrubber.onSeek(next);
+          }
+          reveal();
+          return;
+        case 'toggle-mute':
+          event.preventDefault();
+          currentBar.mute.onToggleMute();
+          reveal();
+          return;
       }
     };
     targetWin.addEventListener('keydown', handleWindowKeyDown);
@@ -822,9 +901,15 @@ export function NvrPlayerFullscreenOverlay({
   };
 
   const handleBackdropKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.nativeEvent?.isComposing) {
+      return;
+    }
     if (event.key === ' ' || event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       if (bar.canPlay) {
         bar.onTogglePlay();
       }
@@ -848,6 +933,9 @@ export function NvrPlayerFullscreenOverlay({
     } else if ((event.key === 'm' || event.key === 'M') && !bar.mute.disabled) {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       bar.mute.onToggleMute();
       revealAndResetTimer();
     }
