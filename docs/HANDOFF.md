@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **公开发布基线**：Hub `v1.5.0`（新增 `install.sh` 一键在线引导安装与首次部署简化、顶栏集中式通知中心与统一底部毛玻璃 Toast、桌面端微应用浮层边界修复，以及 NVR 受管引擎 `v0.15.0-hub.11` 与手机端历史回放流畅度重构，随版分发 SDK），全部十款第一方插件均已同步发布新版并列于[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)，[PC 备份 1.7.3](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.3) 随包提供正式 Windows 伴侣 `0.2.0` 的签名清单。[本版发行说明](releases/v1.5.0.md) · [维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
+- **公开发布基线**：Hub `v1.6.0`（新增独立更新中心与一键批量更新/跨重启续跑/版本忽略、插件后台长任务后端直推通知通道、开发者模式 SSH 授权体验与 CLI 对齐、NVR 三视图统一播放器与全屏渐进模糊过渡、Docker 容器删除与局部刷新、全站轻量化轮询，以及小爱点歌台升级上游 `v2.13.16` 与 MIoT `v2026.12.21.0`，随版分发 SDK），全部十款第一方插件均已同步发布新版并列于[正式签名清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)，[PC 备份 1.7.4](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugin-pcbackup-v1.7.4) 随包提供正式 Windows 伴侣 `0.2.0` 的签名清单。[本版发行说明](releases/v1.6.0.md) · [维护者发布步骤](DEPLOYMENT.md#维护者发布-hub-或单个插件)
 - **实机验证基线**：RP05（固件 `1.0.10.499`）已完成市场一键升级、原有九款第一方插件与两款外源样板的普通重启恢复、自定义安装与软件源管理、NVR 录制回放及蜂窝下载，以及正式 Windows 伴侣 `0.2.0` 的验签、SmartScreen、登录自启与 SMB 暂存目录隔离验证。逐项已测结论与已知边界见 [验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
 
 ## 下一步行动
