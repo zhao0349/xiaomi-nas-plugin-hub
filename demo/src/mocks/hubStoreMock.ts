@@ -80,8 +80,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'devicemanager',
       name: '设备管家',
-      version: '1.0.2',
-      installedVersion: '1.0.2',
+      version: '1.0.3',
+      installedVersion: '1.0.3',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -109,8 +109,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'dockerctl',
       name: 'Docker 控制台',
-      version: '1.0.2',
-      installedVersion: '1.0.1',
+      version: '1.0.3',
+      installedVersion: '1.0.2',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -138,8 +138,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'nvr',
       name: '摄像头录像',
-      version: '0.1.4',
-      installedVersion: '0.1.4',
+      version: '0.1.5',
+      installedVersion: '0.1.5',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -167,8 +167,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'songloft',
       name: '小爱点歌台',
-      version: '0.1.11',
-      installedVersion: '0.1.11',
+      version: '0.1.12',
+      installedVersion: '0.1.12',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -196,8 +196,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'pcbackup',
       name: 'PC 备份',
-      version: '1.7.3',
-      installedVersion: '1.7.3',
+      version: '1.7.4',
+      installedVersion: '1.7.4',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -225,8 +225,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'webdav',
       name: 'WebDAV 文件桥',
-      version: '0.2.6',
-      installedVersion: '0.2.6',
+      version: '0.2.7',
+      installedVersion: '0.2.7',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -254,8 +254,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'motrix',
       name: 'Motrix 下载',
-      version: '0.3.32',
-      installedVersion: '0.3.32',
+      version: '0.3.33',
+      installedVersion: '0.3.33',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -283,7 +283,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'aliyundrivesync',
       name: '阿里云盘备份',
-      version: '0.1.11',
+      version: '0.1.12',
       installedVersion: null,
       dataVersion: 1,
       minDataVersion: 1,
@@ -312,8 +312,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: '115sync',
       name: '115 云备份',
-      version: '0.1.11',
-      installedVersion: '0.1.11',
+      version: '0.1.12',
+      installedVersion: '0.1.12',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -341,8 +341,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'qbittorrent',
       name: 'qB 下载',
-      version: '0.1.2',
-      installedVersion: '0.1.2',
+      version: '0.1.3',
+      installedVersion: '0.1.3',
       category: 'download',
       categoryLabel: '离线下载',
       status: 'external',
@@ -558,8 +558,8 @@ export class HubStoreMock implements DemoEndpointHandler {
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
-  private hubVersion = '1.5.0';
-  private hubLatestVersion = '1.5.1';
+  private hubVersion = '1.6.0';
+  private hubLatestVersion = '1.6.1';
   private lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
   private updateIgnores = new Map<string, { mode: 'version' | 'all'; version?: string; ignoredAt: number }>();
   private batchUpdate: {
@@ -672,8 +672,8 @@ export class HubStoreMock implements DemoEndpointHandler {
       clearTimeout(this.batchTimer);
       this.batchTimer = null;
     }
-    this.hubVersion = '1.5.0';
-    this.hubLatestVersion = '1.5.1';
+    this.hubVersion = '1.6.0';
+    this.hubLatestVersion = '1.6.1';
     this.lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
     this.updateIgnores.clear();
     this.batchUpdate = null;
@@ -2357,7 +2357,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         token,
         id: 'aliyundrivesync',
         name: '阿里云盘备份 (手动包预览)',
-        version: '0.1.11',
+        version: '0.1.12',
       };
       return jsonResponse({
         ok: true,
@@ -2365,7 +2365,7 @@ export class HubStoreMock implements DemoEndpointHandler {
           token,
           id: 'aliyundrivesync',
           name: '阿里云盘备份',
-          version: '0.1.11',
+          version: '0.1.12',
           dataVersion: 1,
           minDataVersion: 1,
           compatibility: {

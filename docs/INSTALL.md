@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main
 | 常用参数 | 说明 |
 | --- | --- |
 | `--user-id u10001` | 显式指定机主账号 ID，跳过自动识别与选择菜单 |
-| `--version 1.5.0` | 安装指定版本的稳定版 Release，而不是追踪当前最新稳定版 |
+| `--version 1.6.0` | 安装指定版本的稳定版 Release，而不是追踪当前最新稳定版 |
 | `--channel auto \| cnb \| github` | 限定下载渠道（默认 `auto` 自动探测并回退） |
 | `--repair` | 本机已安装目标版本时直接执行修复，不再询问确认 |
 | `--dry-run` | 执行下载、验签与预演检查，但不对设备写入任何改动 |

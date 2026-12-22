@@ -374,7 +374,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(diagBody.diagnostics.schemaVersion, 2);
   assert.equal(diagBody.diagnostics.options.windowMinutes, 60);
   assert.equal(diagBody.diagnostics.options.fullLogs, false);
-  assert.equal(diagBody.diagnostics.hub.version, '1.5.0');
+  assert.equal(diagBody.diagnostics.hub.version, '1.6.0');
   assert.equal(diagBody.diagnostics.hub.filesPresence.webAppsJson, true);
   assert.equal(diagBody.diagnostics.hub.webApps.count, 2);
   assert.ok(diagBody.diagnostics.hub.nativeProjectionKeys.includes('xmhubweb12001'));
@@ -804,7 +804,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     catalog: { packages: Array<{ id: string; version: string }> };
   };
   const nvrPkg = nvrCat.catalog.packages.find((pkg) => pkg.id === 'nvr');
-  assert.equal(nvrPkg?.version, '0.1.4');
+  assert.equal(nvrPkg?.version, '0.1.5');
   assert.ok(nvrState.cameras.length >= 2);
   const nowSec = Math.floor(Date.now() / 1000);
   const mediaSess = (await (
@@ -1901,7 +1901,7 @@ test('UpdateCenter mock coordinates ignores, single checks, batch start/cancel, 
   const ignVer = (await (
     await router.handleFetch('./api/updates/ignore', {
       method: 'POST',
-      bodyText: JSON.stringify({ target: 'plugin:dockerctl', mode: 'version', version: '1.0.2' }),
+      bodyText: JSON.stringify({ target: 'plugin:dockerctl', mode: 'version', version: '1.0.3' }),
     })
   ).json()) as typeof initial;
   assert.equal(ignVer.badgeCount, 1);
@@ -1920,7 +1920,7 @@ test('UpdateCenter mock coordinates ignores, single checks, batch start/cancel, 
     })
   ).json()) as { checkOutcome: { kind: string; message: string } };
   assert.equal(chkIgnoredVer.checkOutcome.kind, 'ignored_version');
-  assert.equal(chkIgnoredVer.checkOutcome.message, '最新版本为 1.0.2，已配置为忽略该版本');
+  assert.equal(chkIgnoredVer.checkOutcome.message, '最新版本为 1.0.3，已配置为忽略该版本');
 
   // Permanent ignore blocks check until clearPermanentIgnore=true
   await router.handleFetch('./api/updates/ignore', {
