@@ -204,6 +204,49 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
         self.assertEqual(parsed_acct["accountCookies"]["passToken"], "pt_ok")
         self.assertNotIn("serviceToken", parsed_acct["cloudCookies"])
 
+        # account.xiaomi.com URL containing i.mi.com in query string must still be treated as account-only
+        acct_qs_curl = (
+            "curl 'https://account.xiaomi.com/pass/serviceLogin?sid=i.mi.com&callback=https%3A%2F%2Fi.mi.com%2Fsts' "
+            "-H 'Cookie: userId=123456789; passToken=pt_ok; serviceToken=acct_only'"
+        )
+        parsed_acct_qs = auth.parse_curl_or_manual_credentials({"curlText": acct_qs_curl})
+        self.assertEqual(parsed_acct_qs["accountCookies"]["passToken"], "pt_ok")
+        self.assertNotIn("serviceToken", parsed_acct_qs["cloudCookies"])
+
+        # i.mi.com URL with account.xiaomi.com in Referer header must keep cloudCookies.serviceToken
+        cloud_ref_curl = (
+            "curl 'https://i.mi.com/status/lite/profile' "
+            "-H 'Referer: https://account.xiaomi.com/' "
+            "-H 'Cookie: userId=123456789; passToken=pt_ok; serviceToken=cloud_st'"
+        )
+        parsed_cloud_ref = auth.parse_curl_or_manual_credentials({"curlText": cloud_ref_curl})
+        self.assertEqual(parsed_cloud_ref["cloudCookies"]["serviceToken"], "cloud_st")
+
+        # Redirect cookie routing must require exact/subdomain boundary for account.xiaomi.com
+        seen_cookies: dict[str, str] = {}
+
+        def fake_redirect(url: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0):
+            seen_cookies[url] = (headers or {}).get("Cookie", "")
+            resp = email.message.Message()
+            if "evilaccount.xiaomi.com" in url:
+                resp.add_header("Set-Cookie", "passToken=hijack; Path=/")
+                resp.add_header("Location", "https://cn.account.xiaomi.com/pass")
+                return 302, resp, b""
+            return 200, resp, b""
+
+        ac_jar = {"passToken": "orig_pt"}
+        cc_jar = {"serviceToken": "cloud_st"}
+        auth.follow_redirects_collecting_cookies(
+            "https://evilaccount.xiaomi.com/step",
+            account_cookies=ac_jar,
+            cloud_cookies=cc_jar,
+            http_fn=fake_redirect,
+        )
+        self.assertNotIn("passToken", seen_cookies["https://evilaccount.xiaomi.com/step"])
+        self.assertEqual(ac_jar["passToken"], "orig_pt")
+        self.assertEqual(cc_jar["passToken"], "hijack")
+        self.assertIn("passToken=orig_pt", seen_cookies["https://cn.account.xiaomi.com/pass"])
+
     def test_cold_silent_renew_and_network_vs_auth_distinction(self) -> None:
         calls: list[str] = []
 

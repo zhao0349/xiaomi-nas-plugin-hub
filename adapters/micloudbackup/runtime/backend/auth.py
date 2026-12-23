@@ -73,6 +73,82 @@ def is_allowed_xiaomi_https_url(url: str) -> bool:
     )
 
 
+def _is_account_host(host: str) -> bool:
+    """Return True only for account.xiaomi.com or its subdomains."""
+    normalized = host.lower().rstrip(".")
+    return normalized == "account.xiaomi.com" or normalized.endswith(".account.xiaomi.com")
+
+
+_CURL_OPTIONS_WITH_ARG = frozenset(
+    {
+        "-H",
+        "--header",
+        "-b",
+        "--cookie",
+        "-X",
+        "--request",
+        "-d",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-urlencode",
+        "--data-ascii",
+        "-A",
+        "--user-agent",
+        "-e",
+        "--referer",
+        "-u",
+        "--user",
+        "-o",
+        "--output",
+        "-F",
+        "--form",
+        "-x",
+        "--proxy",
+        "--resolve",
+        "--connect-to",
+    }
+)
+
+
+def _extract_curl_target_host(tokens: list[str], normalized: str) -> str:
+    """Extract the target request hostname from a parsed or raw cURL command."""
+    target_url = ""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--url", "-Uri", "-uri") and i + 1 < len(tokens):
+            target_url = tokens[i + 1]
+            break
+        if tok.startswith("--url="):
+            target_url = tok.split("=", 1)[1]
+            break
+        if tok in _CURL_OPTIONS_WITH_ARG and i + 1 < len(tokens):
+            i += 2
+            continue
+        if tok.startswith(("http://", "https://")):
+            target_url = tok
+            break
+        i += 1
+    if not target_url:
+        prefix = re.split(
+            r"(?:^|\s)(?:-H|--header|-b|--cookie)\s|\bcookie\s*:",
+            normalized,
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+        match = re.search(r"https?://[^\s'\"<>]+", prefix, re.I)
+        if match:
+            target_url = match.group(0)
+    if not target_url:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(target_url)
+    except ValueError:
+        return ""
+    return (parsed.hostname or "").lower().rstrip(".")
+
+
 def is_allowed_download_https_url(url: str, *, allow_insecure_test: bool = False) -> bool:
     """Validate media block CDN URLs (HTTPS non-private host in production)."""
     try:
@@ -255,12 +331,12 @@ def follow_redirects_collecting_cookies(
         if not allow_url_fn(url):
             raise MiCloudError("UNTRUSTED_REDIRECT", "登录跳转地址不在小米官方域名白名单内", 502)
         parsed = urllib.parse.urlsplit(url)
-        host = (parsed.hostname or "").lower()
-        send_cookies = account_cookies if host.endswith("account.xiaomi.com") else cloud_cookies
+        is_account = _is_account_host(parsed.hostname or "")
+        send_cookies = account_cookies if is_account else cloud_cookies
         hdrs = {"Cookie": format_cookie_header(send_cookies)} if send_cookies else {}
         status, resp_headers, _ = http_fn(url, headers=hdrs, timeout=timeout)
         got = parse_set_cookie_pairs(resp_headers)
-        if host.endswith("account.xiaomi.com"):
+        if is_account:
             account_cookies.update(got)
         else:
             cloud_cookies.update(got)
@@ -371,8 +447,8 @@ def parse_curl_or_manual_credentials(payload: dict[str, Any]) -> dict[str, Any]:
         if not extracted:
             raise MiCloudError("CREDENTIALS_PARSE_FAILED", "未能从粘贴的 cURL 命令中识别出 Cookie 字段", 400)
 
-        head_before_cookie = normalized.split("cookie", 1)[0].lower()
-        from_account_only = "account.xiaomi.com" in head_before_cookie and "i.mi.com" not in head_before_cookie
+        target_host = _extract_curl_target_host(tokens, normalized)
+        from_account_only = _is_account_host(target_host)
         for k, v in extracted.items():
             if k in ("passToken", "deviceId"):
                 account_cookies[k] = v
