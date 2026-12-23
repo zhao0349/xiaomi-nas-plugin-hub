@@ -9,6 +9,7 @@ import { formatOpenModeLabel } from '../../frontend/src/lib/webApps';
 import { CloudSyncWorkbench } from '../../frontend/src/workbenches/CloudSyncWorkbench';
 import { DockerWorkbench } from '../../frontend/src/workbenches/DockerWorkbench';
 import { DownloadWorkbench } from '../../frontend/src/workbenches/DownloadWorkbench';
+import { MiCloudBackupWorkbench } from '../../frontend/src/workbenches/MiCloudBackupWorkbench';
 import { NvrWorkbench } from '../../frontend/src/workbenches/NvrWorkbench';
 import { PcBackupWorkbench } from '../../frontend/src/workbenches/PcBackupWorkbench';
 import { SongloftWorkbench } from '../../frontend/src/workbenches/SongloftWorkbench';
@@ -37,6 +38,7 @@ const WORKBENCH_METAS: Record<Exclude<DemoRouteId, 'market' | 'devicemanager'>, 
   motrix: { pluginId: 'motrix', label: 'Motrix 下载', icon: 'plugin-download', iconFile: 'icon.png', port: 18123 },
   '115sync': { pluginId: '115sync', label: '115 云备份', icon: 'plugin-backup', port: 18115 },
   aliyundrivesync: { pluginId: 'aliyundrivesync', label: '阿里云盘备份', icon: 'plugin-backup', port: 18117 },
+  micloudbackup: { pluginId: 'micloudbackup', label: '小米云备份', icon: 'plugin-backup', port: 18128 },
 };
 
 function detectDemoMode(): 'online' | 'offline' {
@@ -263,6 +265,8 @@ export const DemoApp: React.FC<DemoAppProps> = ({
         case '115sync':
         case 'aliyundrivesync':
           return <CloudSyncWorkbench providerId={route} />;
+        case 'micloudbackup':
+          return <MiCloudBackupWorkbench />;
       }
     };
     return (

@@ -590,6 +590,7 @@ FIRST_PARTY_PLUGIN_IDS = frozenset(
         "aliyundrivesync",
         "nvr",
         "songloft",
+        "micloudbackup",
     }
 )
 

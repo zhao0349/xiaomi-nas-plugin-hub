@@ -62,6 +62,7 @@ STANDALONE_WORKBENCH_PLUGIN_IDS = (
     "motrix",
     "115sync",
     "aliyundrivesync",
+    "micloudbackup",
 )
 
 

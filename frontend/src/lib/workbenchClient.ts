@@ -1,7 +1,7 @@
 import type { StandaloneWorkbenchPluginId } from './pluginWorkbenches';
 
 // SDK unix-http plugins use the Hub session. Only the legacy bridges issue plugin-specific tokens.
-export const PLUGIN_SESSION_HEADER_MAP: Record<string, string> & Record<Exclude<StandaloneWorkbenchPluginId, 'songloft'>, string> = {
+export const PLUGIN_SESSION_HEADER_MAP: Record<string, string> & Record<Exclude<StandaloneWorkbenchPluginId, 'songloft' | 'micloudbackup'>, string> = {
   nvr: 'X-Nvr-Session',
   dockerctl: 'X-Dockerctl-Session',
   pcbackup: 'X-Pcbackup-Session',

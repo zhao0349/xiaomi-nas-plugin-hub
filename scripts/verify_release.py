@@ -58,6 +58,9 @@ FORBIDDEN_NAMES = {
     "mibee-nvr.yaml",
     "nvr.db",
     "cloudsync-state.json",
+    "micloudbackup-state.json",
+    "micloudbackup-secrets.json",
+    "micloudbackup.db",
 }
 EXCLUDED_DIRS = {
     ".git",
@@ -405,6 +408,21 @@ def verify_release_catalog(
                 for name in required:
                     if not (stage / name).is_file():
                         raise VerificationError(f"First-party runtime missing {name} in {pkg['bundle']}")
+            if pkg_id == "micloudbackup":
+                for name in (
+                    "sdk_http.py",
+                    "backend/app.py",
+                    "backend/auth.py",
+                    "backend/crypto_openssl.py",
+                    "backend/e2ee.py",
+                    "backend/exif.py",
+                    "backend/gallery.py",
+                    "backend/ledger.py",
+                    "backend/paths.py",
+                    "backend/service.py",
+                ):
+                    if not (stage / "runtime" / name).is_file():
+                        raise VerificationError(f"MiCloudBackup runtime missing {name}")
             if pkg_id == "songloft":
                 for name in ("sdk_http.py", "backend/app.py", "backend/engine.py", "backend/songloft_api.py"):
                     if not (stage / "runtime" / name).is_file():

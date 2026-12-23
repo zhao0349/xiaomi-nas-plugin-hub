@@ -9,7 +9,7 @@ on:
         type: choice
         required: true
         default: hub
-        options: [hub, devicemanager, dockerctl, pcbackup, motrix, webdav, qbittorrent, 115sync, aliyundrivesync, nvr, songloft, windows-companion]
+        options: [hub, devicemanager, dockerctl, pcbackup, motrix, webdav, qbittorrent, 115sync, aliyundrivesync, nvr, songloft, micloudbackup, windows-companion]
       publish:
         description: Publish the signed release (leave unchecked for a rehearsal)
         type: boolean

@@ -3,6 +3,7 @@ import { DeviceManagerMock } from './deviceManagerMock';
 import { DockerMock } from './dockerMock';
 import { DownloadMock } from './downloadMock';
 import { HubStoreMock } from './hubStoreMock';
+import { MiCloudBackupMock } from './micloudBackupMock';
 import { NvrMock } from './nvrMock';
 import { PcBackupMock } from './pcBackupMock';
 import { SongloftMock } from './songloftMock';
@@ -17,7 +18,7 @@ export interface DemoFetchInput {
   signal?: AbortSignal;
 }
 
-const PLUGIN_ROUTE_REGEX = /\/demo\/(devicemanager|dockerctl|nvr|songloft|pcbackup|webdav|qbittorrent|motrix|115sync|aliyundrivesync)(\/.*)?$/;
+const PLUGIN_ROUTE_REGEX = /\/demo\/(devicemanager|dockerctl|nvr|songloft|pcbackup|webdav|qbittorrent|motrix|115sync|aliyundrivesync|micloudbackup)(\/.*)?$/;
 const HUB_API_REGEX = /(\/api\/.*)$/;
 
 function parseTarget(rawUrl: string): {
@@ -68,6 +69,7 @@ export class DemoBackendRouter {
       motrix: new DownloadMock('motrix', onNotify),
       '115sync': new CloudSyncMock('115sync'),
       aliyundrivesync: new CloudSyncMock('aliyundrivesync'),
+      micloudbackup: new MiCloudBackupMock(),
     };
   }
 

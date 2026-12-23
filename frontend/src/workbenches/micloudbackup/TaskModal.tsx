@@ -1,0 +1,636 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { FolderBrowserModal } from '../../components/FolderBrowserModal';
+import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
+import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { TimePicker } from '../../components/TimePicker';
+import { mcbGet, mcbPost } from './client';
+import type {
+  MiCloudAccountSummary,
+  MiCloudAlbumItem,
+  MiCloudDirPreset,
+  MiCloudPrivateAlbumSummary,
+  MiCloudSchedule,
+  MiCloudTaskSummary,
+} from './types';
+
+interface AlbumsResp {
+  albums: MiCloudAlbumItem[];
+  privateAlbum: MiCloudPrivateAlbumSummary;
+}
+
+interface StorageDirsResp {
+  root: string;
+  parent: string;
+  directories: string[];
+}
+
+const SCHEDULE_OPTIONS = [
+  { value: 'manual' as MiCloudSchedule, label: '仅手动执行' },
+  { value: '1h' as MiCloudSchedule, label: '每 1 小时' },
+  { value: '6h' as MiCloudSchedule, label: '每 6 小时' },
+  { value: '12h' as MiCloudSchedule, label: '每 12 小时' },
+  { value: '24h' as MiCloudSchedule, label: '每 24 小时' },
+  { value: 'daily' as MiCloudSchedule, label: '每日定时' },
+];
+
+const DIR_PRESET_OPTIONS = [
+  { value: 'album_flat' as MiCloudDirPreset, label: '相册名 / 文件名' },
+  { value: 'album_ym' as MiCloudDirPreset, label: '相册名 / YYYY / MM / 文件名' },
+];
+
+export interface TaskModalProps {
+  isOpen: boolean;
+  editingTask: MiCloudTaskSummary | null;
+  accounts: MiCloudAccountSummary[];
+  defaultDataRoot: string;
+  onClose: () => void;
+  onSaved: () => void;
+}
+
+export function TaskModal({
+  isOpen,
+  editingTask,
+  accounts,
+  defaultDataRoot,
+  onClose,
+  onSaved,
+}: TaskModalProps) {
+  const [name, setName] = useState('');
+  const [accountId, setAccountId] = useState('');
+  const [targetDir, setTargetDir] = useState('');
+  const [selectedAlbums, setSelectedAlbums] = useState<string[]>([]);
+  const [selectedShared, setSelectedShared] = useState<string[]>([]);
+  const [dirPreset, setDirPreset] = useState<MiCloudDirPreset>('album_flat');
+  const [schedule, setSchedule] = useState<MiCloudSchedule>('manual');
+  const [dailyTime, setDailyTime] = useState('03:00');
+  const [speedLimitKBps, setSpeedLimitKBps] = useState('0');
+  const [exifBackfillJpeg, setExifBackfillJpeg] = useState(false);
+  const [enabled, setEnabled] = useState(true);
+
+  // Private Album (1000) state
+  const [includePrivate, setIncludePrivate] = useState(false);
+  const [privateConfirmed, setPrivateConfirmed] = useState(false);
+  const [privateConfirmOpen, setPrivateConfirmOpen] = useState(false);
+  const [privateParentPath, setPrivateParentPath] = useState('');
+  const [privateFolderName, setPrivateFolderName] = useState('私密相册');
+  const [privateHideDot, setPrivateHideDot] = useState(true);
+
+  // Albums loading
+  const [albums, setAlbums] = useState<MiCloudAlbumItem[]>([]);
+  const [privateAlbumInfo, setPrivateAlbumInfo] = useState<MiCloudPrivateAlbumSummary | null>(null);
+  const [albumsLoading, setAlbumsLoading] = useState(false);
+  const [albumsError, setAlbumsError] = useState('');
+  const [hideEmpty, setHideEmpty] = useState(true);
+  const [albumSearch, setAlbumSearch] = useState('');
+
+  // Nested folder browser state
+  const [browseTarget, setBrowseTarget] = useState<'main' | 'private' | null>(null);
+  const [browseDirs, setBrowseDirs] = useState<string[]>([]);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!isOpen) {
+      setBrowseTarget(null);
+      setPrivateConfirmOpen(false);
+      return;
+    }
+    setError('');
+    setAlbumsError('');
+    setAlbumSearch('');
+    if (editingTask) {
+      setName(editingTask.name);
+      setAccountId(editingTask.accountId);
+      setTargetDir(editingTask.targetDir);
+      setSelectedAlbums(editingTask.selectedAlbumIds.filter((id) => id !== '1000'));
+      setSelectedShared(editingTask.selectedSharedAlbumIds);
+      setDirPreset(editingTask.dirPreset);
+      setSchedule(editingTask.schedule);
+      setDailyTime(editingTask.dailyTime || '03:00');
+      setSpeedLimitKBps(String(editingTask.speedLimitKBps || 0));
+      setExifBackfillJpeg(Boolean(editingTask.exifBackfillJpeg));
+      setEnabled(Boolean(editingTask.enabled));
+      setIncludePrivate(Boolean(editingTask.includePrivateAlbum));
+      setPrivateConfirmed(Boolean(editingTask.includePrivateAlbum));
+      setPrivateParentPath(editingTask.privateParentPath || editingTask.targetDir);
+      setPrivateFolderName(editingTask.privateFolderName || '私密相册');
+      setPrivateHideDot(Boolean(editingTask.privateHideDot));
+    } else {
+      const firstAcct = accounts[0]?.accountId || '';
+      const defaultDir = `${defaultDataRoot.replace(/\/+$/, '')}/小米云相册`;
+      setName('小米云相册备份');
+      setAccountId(firstAcct);
+      setTargetDir(defaultDir);
+      setSelectedAlbums([]);
+      setSelectedShared([]);
+      setDirPreset('album_flat');
+      setSchedule('daily');
+      setDailyTime('03:00');
+      setSpeedLimitKBps('0');
+      setExifBackfillJpeg(false);
+      setEnabled(true);
+      setIncludePrivate(false);
+      setPrivateConfirmed(false);
+      setPrivateParentPath(defaultDir);
+      setPrivateFolderName('私密相册');
+      setPrivateHideDot(true);
+    }
+  }, [isOpen, editingTask, accounts, defaultDataRoot]);
+
+  const loadAlbums = useCallback(async (aid: string, refresh: boolean) => {
+    if (!aid) {
+      setAlbums([]);
+      setPrivateAlbumInfo(null);
+      return;
+    }
+    setAlbumsLoading(true);
+    setAlbumsError('');
+    try {
+      const resp = await mcbGet<AlbumsResp>(
+        `accounts/albums?accountId=${encodeURIComponent(aid)}&refresh=${refresh ? '1' : '0'}`,
+      );
+      setAlbums((resp.albums || []).filter((a) => a.albumId !== '1000'));
+      setPrivateAlbumInfo(resp.privateAlbum || null);
+    } catch (e) {
+      setAlbumsError(e instanceof Error ? e.message : '读取云相册列表失败');
+    } finally {
+      setAlbumsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOpen && accountId) {
+      void loadAlbums(accountId, false);
+    }
+  }, [isOpen, accountId, loadAlbums]);
+
+  const handleBrowseDir = useCallback(async (dirPath: string) => {
+    setBrowseLoading(true);
+    setBrowseError(null);
+    try {
+      const resp = await mcbGet<StorageDirsResp>(`storage/dirs?parent=${encodeURIComponent(dirPath)}`);
+      setBrowseDirs(resp.directories || []);
+    } catch (e) {
+      setBrowseError(e instanceof Error ? e.message : '读取目录失败');
+    } finally {
+      setBrowseLoading(false);
+    }
+  }, []);
+
+  const handleCreateSubfolder = useCallback(async (parentPath: string, folder: string) => {
+    try {
+      const resp = await mcbPost<{ path: string; directories: string[] }>('storage/mkdir', {
+        parent: parentPath,
+        name: folder,
+      });
+      setBrowseDirs(resp.directories || []);
+      return { ok: true, path: resp.path, directories: resp.directories };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : '创建目录失败' };
+    }
+  }, []);
+
+  const visibleAlbums = useMemo(() => {
+    const kw = albumSearch.trim().toLowerCase();
+    return albums.filter((a) => {
+      if (hideEmpty && a.count === 0) return false;
+      if (kw && !a.name.toLowerCase().includes(kw)) return false;
+      return true;
+    });
+  }, [albums, hideEmpty, albumSearch]);
+
+  const toggleAlbum = (album: MiCloudAlbumItem, checked: boolean) => {
+    if (album.isShared) {
+      setSelectedShared((prev) =>
+        checked ? Array.from(new Set([...prev, album.albumId])) : prev.filter((id) => id !== album.albumId),
+      );
+    } else {
+      setSelectedAlbums((prev) =>
+        checked ? Array.from(new Set([...prev, album.albumId])) : prev.filter((id) => id !== album.albumId),
+      );
+    }
+  };
+
+  const privateFolderValidationError = useMemo(() => {
+    if (!includePrivate) return '';
+    if (!privateFolderName) return '请输入私密相册子文件夹名称';
+    if (privateFolderName !== privateFolderName.trim()) return '子文件夹名称首尾不能包含空白字符';
+    if (privateFolderName.includes('.')) {
+      return '子文件夹名称禁止包含点号（.）；如需隐藏目录，请勾选「存为隐藏目录」由系统自动添加前缀';
+    }
+    if (/[\\/<>:"|?*]/.test(privateFolderName)) return '子文件夹名称包含非法字符';
+    return '';
+  }, [includePrivate, privateFolderName]);
+
+  const effectivePrivatePreview = useMemo(() => {
+    const parent = (privateParentPath || targetDir || defaultDataRoot).replace(/\/+$/, '');
+    if (!privateFolderName.trim()) return '';
+    const eff = privateHideDot ? `.${privateFolderName}` : privateFolderName;
+    return `${parent}/${eff}`;
+  }, [privateParentPath, targetDir, defaultDataRoot, privateFolderName, privateHideDot]);
+
+  const handleSave = async () => {
+    setError('');
+    if (includePrivate && privateFolderValidationError) {
+      setError(privateFolderValidationError);
+      return;
+    }
+    setSaving(true);
+    try {
+      await mcbPost('tasks/save', {
+        id: editingTask?.id || undefined,
+        name: name.trim(),
+        accountId,
+        taskType: 'gallery',
+        targetDir: targetDir.trim(),
+        selectedAlbumIds: selectedAlbums,
+        selectedSharedAlbumIds: selectedShared,
+        includePrivateAlbum: includePrivate,
+        privateAlbumConfirmed: privateConfirmed,
+        privateParentPath: (privateParentPath || targetDir).trim(),
+        privateFolderName,
+        privateHideDot,
+        dirPreset,
+        schedule,
+        dailyTime,
+        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        exifBackfillJpeg,
+        enabled,
+      });
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const accountOptions = useMemo(
+    () => accounts.map((a) => ({ value: a.accountId, label: `${a.nickname}（${a.maskedUserId}）` })),
+    [accounts],
+  );
+
+  return (
+    <>
+      <HyperGlassModal
+        isOpen={isOpen}
+        modalId="mcb-task-modal"
+        size="wide"
+        coveredByNestedModal={Boolean(browseTarget || privateConfirmOpen)}
+        title={editingTask ? `编辑备份任务：${editingTask.name}` : '新建云相册备份任务'}
+        subtitle="配置保存时不会在存储池自动创建目录，实际写入文件时才按需创建。"
+        onClose={onClose}
+        dialogTestId="mcb-task-dialog"
+        footer={
+          <div className="mcb-field-row">
+            <button type="button" className="hg-btn" onClick={onClose} disabled={saving}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => void handleSave()}
+              disabled={saving || !name.trim() || !accountId || !targetDir.trim() || Boolean(privateFolderValidationError)}
+              data-testid="mcb-task-save-btn"
+            >
+              {saving ? '保存中…' : '保存任务'}
+            </button>
+          </div>
+        }
+      >
+        <div className="mcb-form-stack">
+          {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
+
+          <div className="mcb-field-row">
+            <label className="mcb-field mcb-grow">
+              <span className="mcb-field-label">任务名称</span>
+              <input
+                type="text"
+                className="hg-input"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如：主力手机相册备份"
+                data-testid="mcb-task-name-input"
+              />
+            </label>
+            <div className="mcb-field mcb-grow">
+              <span className="mcb-field-label">所属小米账号</span>
+              <AdaptivePicker
+                sheetTitle="选择小米账号"
+                variant="wheel"
+                options={accountOptions}
+                value={accountId}
+                onChange={(next) => {
+                  setAccountId(next);
+                  setSelectedAlbums([]);
+                  setSelectedShared([]);
+                }}
+                disabled={Boolean(editingTask)}
+              />
+            </div>
+          </div>
+
+          <div className="mcb-field">
+            <span className="mcb-field-label">NAS 备份目标目录</span>
+            <div className="mcb-field-row">
+              <input
+                type="text"
+                className="hg-input mcb-grow"
+                value={targetDir}
+                onChange={(e) => setTargetDir(e.target.value)}
+                placeholder={`${defaultDataRoot}/小米云相册`}
+                data-testid="mcb-task-dir-input"
+              />
+              <button
+                type="button"
+                className="hg-btn"
+                id="mcb-browse-main"
+                onClick={() => setBrowseTarget('main')}
+              >
+                浏览目录
+              </button>
+            </div>
+          </div>
+
+          <div className="mcb-album-box">
+            <div className="mcb-field-row" style={{ justifyContent: 'space-between' }}>
+              <span className="mcb-field-label">选择要备份的普通/共享相册（已排除私密相册）</span>
+              <div className="mcb-field-row">
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  onClick={() => void loadAlbums(accountId, true)}
+                  disabled={albumsLoading || !accountId}
+                >
+                  {albumsLoading ? '刷新中…' : '刷新相册'}
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  onClick={() => {
+                    setSelectedAlbums(visibleAlbums.filter((a) => !a.isShared).map((a) => a.albumId));
+                    setSelectedShared(visibleAlbums.filter((a) => a.isShared).map((a) => a.albumId));
+                  }}
+                >
+                  全选可见
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  onClick={() => {
+                    setSelectedAlbums([]);
+                    setSelectedShared([]);
+                  }}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+            <div className="mcb-field-row">
+              <input
+                type="text"
+                className="hg-input mcb-grow"
+                value={albumSearch}
+                onChange={(e) => setAlbumSearch(e.target.value)}
+                placeholder="筛选相册名称…"
+              />
+              <HyperGlassCheckbox
+                checked={hideEmpty}
+                onChange={setHideEmpty}
+                label="隐藏空相册"
+              />
+            </div>
+            {albumsError ? <p className="mcb-field-error">{albumsError}</p> : null}
+            <div className="mcb-album-list">
+              {visibleAlbums.length === 0 ? (
+                <p className="mcb-field-hint">{albumsLoading ? '正在加载云相册列表…' : '暂无匹配相册'}</p>
+              ) : (
+                visibleAlbums.map((alb) => {
+                  const checked = alb.isShared
+                    ? selectedShared.includes(alb.albumId)
+                    : selectedAlbums.includes(alb.albumId);
+                  return (
+                    <div key={alb.albumId} className="mcb-album-item">
+                      <HyperGlassCheckbox
+                        checked={checked}
+                        onChange={(v) => toggleAlbum(alb, v)}
+                        label={
+                          <span>
+                            {alb.name}
+                            {alb.isShared ? '（共享）' : ''}
+                          </span>
+                        }
+                      />
+                      <span className="mcb-badge">{alb.count}</span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <div className="mcb-private-card">
+            <HyperGlassCheckbox
+              checked={includePrivate}
+              onChange={(checked) => {
+                if (checked && !privateConfirmed) {
+                  setPrivateConfirmOpen(true);
+                } else {
+                  setIncludePrivate(checked);
+                }
+              }}
+              label={
+                <span>
+                  包含私密相册（ID: 1000
+                  {privateAlbumInfo?.present ? `，约 ${privateAlbumInfo.count} 项` : ''}）
+                </span>
+              }
+              testId="mcb-private-checkbox"
+            />
+            {includePrivate ? (
+              <div className="mcb-form-stack">
+                <div className="mcb-field">
+                  <span className="mcb-field-label">私密相册父目录</span>
+                  <div className="mcb-field-row">
+                    <input
+                      type="text"
+                      className="hg-input mcb-grow"
+                      value={privateParentPath}
+                      onChange={(e) => setPrivateParentPath(e.target.value)}
+                      data-testid="mcb-private-parent-input"
+                    />
+                    <button
+                      type="button"
+                      className="hg-btn"
+                      id="mcb-browse-private"
+                      onClick={() => setBrowseTarget('private')}
+                    >
+                      选择父目录
+                    </button>
+                  </div>
+                </div>
+                <div className="mcb-field-row">
+                  <label className="mcb-field mcb-grow">
+                    <span className="mcb-field-label">子文件夹名称（禁止输入点号 `.`）</span>
+                    <input
+                      type="text"
+                      className="hg-input"
+                      value={privateFolderName}
+                      onChange={(e) => setPrivateFolderName(e.target.value)}
+                      placeholder="例如：私密相册"
+                      data-testid="mcb-private-folder-input"
+                    />
+                  </label>
+                  <HyperGlassCheckbox
+                    checked={privateHideDot}
+                    onChange={setPrivateHideDot}
+                    label="存为隐藏目录（自动加 . 前缀）"
+                    testId="mcb-private-hidedot-checkbox"
+                  />
+                </div>
+                {privateFolderValidationError ? (
+                  <p className="mcb-field-error" role="alert" data-testid="mcb-private-folder-error">
+                    {privateFolderValidationError}
+                  </p>
+                ) : effectivePrivatePreview ? (
+                  <div className="mcb-preview-path">生效路径预览：{effectivePrivatePreview}</div>
+                ) : null}
+              </div>
+            ) : (
+              <p className="mcb-field-hint">
+                私密相册默认不勾选，且已从「全选普通相册」中隔离；启用后可单独指定父目录与隐藏文件夹名。
+              </p>
+            )}
+          </div>
+
+          <div className="mcb-field-row">
+            <div className="mcb-field mcb-grow">
+              <span className="mcb-field-label">目录组织方式</span>
+              <AdaptivePicker
+                sheetTitle="目录组织方式"
+                variant="wheel"
+                options={DIR_PRESET_OPTIONS}
+                value={dirPreset}
+                onChange={(v) => setDirPreset(v)}
+              />
+            </div>
+            <div className="mcb-field mcb-grow">
+              <span className="mcb-field-label">定时同步策略</span>
+              <AdaptivePicker
+                sheetTitle="定时同步策略"
+                variant="wheel"
+                options={SCHEDULE_OPTIONS}
+                value={schedule}
+                onChange={(v) => setSchedule(v)}
+              />
+            </div>
+            {schedule === 'daily' ? (
+              <div className="mcb-field">
+                <TimePicker
+                  label="执行时间"
+                  value={dailyTime}
+                  onChange={setDailyTime}
+                />
+              </div>
+            ) : null}
+          </div>
+
+          <div className="mcb-field-row">
+            <div className="mcb-field">
+              <span className="mcb-field-label">下载限速（0 为不限速）</span>
+              <HyperGlassNumberInput
+                value={speedLimitKBps}
+                onChange={setSpeedLimitKBps}
+                min={0}
+                max={1048576}
+                step={512}
+                unit="KB/s"
+                stepperLabel="下载限速"
+              />
+            </div>
+            <HyperGlassCheckbox
+              checked={enabled}
+              onChange={setEnabled}
+              label="启用此任务（定时触发）"
+            />
+          </div>
+
+          <div className="mcb-field">
+            <HyperGlassCheckbox
+              checked={exifBackfillJpeg}
+              onChange={setExifBackfillJpeg}
+              label="为缺少拍摄时间的 JPEG 补写 EXIF DateTimeOriginal（默认关闭）"
+              testId="mcb-exif-checkbox"
+            />
+            {exifBackfillJpeg ? (
+              <p className="hg-modal-warn-box" style={{ margin: 0 }}>
+                仅对缺少 DateTimeOriginal 的 JPEG 生效（不修改视频/HEIC/RAW）。改写文件字节会导致本地文件 SHA-1 与云端不一致，后续去重将仅依赖本地同步账本。
+              </p>
+            ) : null}
+          </div>
+        </div>
+      </HyperGlassModal>
+
+      <HyperGlassModal
+        isOpen={privateConfirmOpen}
+        nested
+        modalId="mcb-private-confirm"
+        title="确认启用私密相册备份"
+        onClose={() => setPrivateConfirmOpen(false)}
+        footer={
+          <div className="mcb-field-row">
+            <button type="button" className="hg-btn" onClick={() => setPrivateConfirmOpen(false)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => {
+                setPrivateConfirmed(true);
+                setIncludePrivate(true);
+                setPrivateConfirmOpen(false);
+              }}
+              data-testid="mcb-private-confirm-btn"
+            >
+              我已知晓，确认启用
+            </button>
+          </div>
+        }
+      >
+        <p className="hg-modal-warn-box">
+          私密相册中的媒体文件解密后将以明文形式备份到您指定的 NAS 目录。请确认该目录访问权限符合您的预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。
+        </p>
+      </HyperGlassModal>
+
+      {browseTarget ? (
+        <FolderBrowserModal
+          modalId="mcb-folder-browser"
+          title={browseTarget === 'main' ? '选择备份目标目录' : '选择私密相册父目录'}
+          storageLabel="机主数据池"
+          directories={browseDirs}
+          initialPath={browseTarget === 'main' ? targetDir || defaultDataRoot : privateParentPath || targetDir || defaultDataRoot}
+          rootPath={defaultDataRoot}
+          triggerElementId={browseTarget === 'main' ? 'mcb-browse-main' : 'mcb-browse-private'}
+          loadingDirectories={browseLoading}
+          loadError={browseError}
+          onBrowseDirectory={handleBrowseDir}
+          onCreateSubfolder={handleCreateSubfolder}
+          onCancel={() => setBrowseTarget(null)}
+          onConfirm={(selected) => {
+            if (browseTarget === 'main') {
+              setTargetDir(selected);
+            } else {
+              setPrivateParentPath(selected);
+            }
+            setBrowseTarget(null);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}

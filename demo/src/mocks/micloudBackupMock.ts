@@ -1,0 +1,498 @@
+import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+
+interface MockAccount {
+  accountId: string;
+  maskedUserId: string;
+  nickname: string;
+  status: string;
+  loginMethod: string;
+  quotaUsedBytes: number;
+  quotaTotalBytes: number;
+  quotaLevel: string;
+  quotaStatus: string;
+  e2eeStatus: string;
+  e2eeUnlocked: boolean;
+  maxAppKeyVersion: string | null;
+  localMaxAppKeyVersion: string | null;
+  lastCheckAt: number;
+  lastError: string;
+}
+
+interface MockTask {
+  id: string;
+  name: string;
+  accountId: string;
+  accountLabel: string;
+  taskType: 'gallery';
+  targetDir: string;
+  selectedAlbumIds: string[];
+  selectedSharedAlbumIds: string[];
+  includePrivateAlbum: boolean;
+  privateParentPath: string;
+  privateFolderName: string;
+  privateHideDot: boolean;
+  privateEffectivePath: string;
+  dirPreset: 'album_flat' | 'album_ym';
+  schedule: 'manual' | '1h' | '6h' | '12h' | '24h' | 'daily';
+  dailyTime: string;
+  speedLimitKBps: number;
+  exifBackfillJpeg: boolean;
+  enabled: boolean;
+  syncedCount: number;
+  failedCount: number;
+  lastRunAt: number | null;
+  lastRunStatus: string;
+  lastRunMessage: string;
+  runtimeState: 'idle' | 'queued' | 'running';
+  progress: {
+    phase: string;
+    currentFile: string;
+    downloaded: number;
+    skipped: number;
+    failed: number;
+    bytes: number;
+  } | null;
+}
+
+const DEMO_DATA_ROOT = '/nas/pool0/u10001/data';
+const DEMO_QR_SVG =
+  'data:image/svg+xml;base64,' +
+  btoa(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">' +
+      '<rect width="160" height="160" fill="#fff"/>' +
+      '<rect x="16" y="16" width="40" height="40" fill="none" stroke="#111" stroke-width="8"/>' +
+      '<rect x="28" y="28" width="16" height="16" fill="#111"/>' +
+      '<rect x="104" y="16" width="40" height="40" fill="none" stroke="#111" stroke-width="8"/>' +
+      '<rect x="116" y="28" width="16" height="16" fill="#111"/>' +
+      '<rect x="16" y="104" width="40" height="40" fill="none" stroke="#111" stroke-width="8"/>' +
+      '<rect x="28" y="116" width="16" height="16" fill="#111"/>' +
+      '<rect x="72" y="72" width="16" height="16" fill="#ff6900"/>' +
+      '<rect x="104" y="104" width="14" height="14" fill="#111"/>' +
+      '<rect x="126" y="126" width="18" height="18" fill="#111"/>' +
+      '</svg>',
+  );
+
+function validateDemoPrivateFolder(parent: string, folderName: string, hideDot: boolean): { ok: true; effectivePath: string } | { ok: false; error: string; code: string } {
+  if (!folderName) return { ok: false, code: 'PRIVATE_FOLDER_INVALID', error: '私密相册子文件夹名称不能为空' };
+  if (folderName !== folderName.trim()) return { ok: false, code: 'PRIVATE_FOLDER_INVALID', error: '子文件夹名称首尾不能包含空白字符' };
+  if (folderName.includes('.')) {
+    return {
+      ok: false,
+      code: 'PRIVATE_FOLDER_DOT_FORBIDDEN',
+      error: '子文件夹名称禁止包含点号（.）；如需隐藏目录，请勾选「存为隐藏目录」由系统自动添加前缀',
+    };
+  }
+  if (/[\\/<>:"|?*]/.test(folderName)) {
+    return { ok: false, code: 'INVALID_SUBFOLDER_NAME', error: '子文件夹名称包含非法字符' };
+  }
+  const eff = hideDot ? `.${folderName}` : folderName;
+  if (eff === '.' || eff === '..' || eff.startsWith('.xmhub-') || eff.startsWith('.xiaomi-')) {
+    return { ok: false, code: 'RESERVED_INTERNAL_DIR_DENIED', error: '生效目录名命中系统保留前缀' };
+  }
+  if (eff.length > 120) {
+    return { ok: false, code: 'PRIVATE_FOLDER_TOO_LONG', error: '生效目录名过长' };
+  }
+  return { ok: true, effectivePath: `${parent.replace(/\/+$/, '')}/${eff}` };
+}
+
+export class MiCloudBackupMock implements DemoEndpointHandler {
+  private accounts: MockAccount[] = [];
+  private tasks: MockTask[] = [];
+  private runs: Array<Record<string, unknown>> = [];
+  private failedByTask = new Map<string, Array<Record<string, unknown>>>();
+  private dirs = new Set<string>();
+  private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
+  private seq = 1;
+
+  constructor() {
+    this.reset();
+  }
+
+  reset(): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.seq = 1;
+    this.qrFlows.clear();
+    this.dirs = new Set<string>([
+      `${DEMO_DATA_ROOT}/小米云相册`,
+      `${DEMO_DATA_ROOT}/小米云相册/备用`,
+      `${DEMO_DATA_ROOT}/我的照片`,
+    ]);
+    this.accounts = [
+      {
+        accountId: 'mi_demo_main',
+        maskedUserId: '***1001',
+        nickname: '主力小米账号（演示）',
+        status: 'ok',
+        loginMethod: 'qr',
+        quotaUsedBytes: Math.round(18.5 * 1024 ** 3),
+        quotaTotalBytes: 50 * 1024 ** 3,
+        quotaLevel: 'FirstLevel',
+        quotaStatus: 'none',
+        e2eeStatus: 'open',
+        e2eeUnlocked: true,
+        maxAppKeyVersion: '1000000000000001',
+        localMaxAppKeyVersion: '1000000000000001',
+        lastCheckAt: now - 300,
+        lastError: '',
+      },
+      {
+        accountId: 'mi_demo_family',
+        maskedUserId: '***3310',
+        nickname: '家庭备用账号（演示）',
+        status: 'ok',
+        loginMethod: 'password',
+        quotaUsedBytes: Math.round(12.3 * 1024 ** 3),
+        quotaTotalBytes: 50 * 1024 ** 3,
+        quotaLevel: 'FirstLevel',
+        quotaStatus: 'none',
+        e2eeStatus: 'open',
+        e2eeUnlocked: false,
+        maxAppKeyVersion: '1000000000000001',
+        localMaxAppKeyVersion: null,
+        lastCheckAt: now - 900,
+        lastError: '',
+      },
+    ];
+    this.tasks = [
+      {
+        id: 'task_demo_1',
+        name: '主力相册每日备份',
+        accountId: 'mi_demo_main',
+        accountLabel: '主力小米账号（演示）',
+        taskType: 'gallery',
+        targetDir: `${DEMO_DATA_ROOT}/小米云相册`,
+        selectedAlbumIds: ['1', '2'],
+        selectedSharedAlbumIds: [],
+        includePrivateAlbum: true,
+        privateParentPath: `${DEMO_DATA_ROOT}/小米云相册`,
+        privateFolderName: '私密归档',
+        privateHideDot: true,
+        privateEffectivePath: `${DEMO_DATA_ROOT}/小米云相册/.私密归档`,
+        dirPreset: 'album_flat',
+        schedule: 'daily',
+        dailyTime: '03:00',
+        speedLimitKBps: 0,
+        exifBackfillJpeg: false,
+        enabled: true,
+        syncedCount: 1520,
+        failedCount: 1,
+        lastRunAt: now - 3600 * 5,
+        lastRunStatus: 'partial',
+        lastRunMessage: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
+        runtimeState: 'idle',
+        progress: null,
+      },
+    ];
+    this.failedByTask = new Map([
+      [
+        'task_demo_1',
+        [
+          {
+            itemId: '999000111',
+            albumId: '1',
+            isShared: false,
+            fileName: 'VID_20261220_190211.mp4',
+            errorCode: 'BLOCK_DOWNLOAD_FAILED',
+            errorMessage: '模拟分块网络超时（已重试 3 次）',
+            attempts: 3,
+            updatedAt: now - 3600 * 5,
+          },
+        ],
+      ],
+    ]);
+    this.runs = [
+      {
+        runId: 'run_demo_1',
+        taskId: 'task_demo_1',
+        accountId: 'mi_demo_main',
+        taskName: '主力相册每日备份',
+        triggerType: 'schedule',
+        status: 'partial',
+        startedAt: now - 3600 * 5 - 120,
+        finishedAt: now - 3600 * 5,
+        downloadedCount: 12,
+        skippedCount: 1508,
+        failedCount: 1,
+        bytesTransferred: 148 * 1024 * 1024,
+        message: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
+      },
+    ];
+  }
+
+  async handle(req: DemoRequestContext): Promise<Response> {
+    const p = req.path;
+    const m = req.method;
+
+    if (m === 'GET' && p === '/api/state') {
+      const active = this.tasks.find((t) => t.runtimeState === 'running');
+      return jsonResponse({
+        ok: true,
+        defaultDataRoot: DEMO_DATA_ROOT,
+        queue: { activeTaskId: active?.id ?? null, queuedTaskIds: [] },
+        accounts: this.accounts,
+        tasks: this.tasks,
+        recentRuns: this.runs,
+      });
+    }
+
+    if (m === 'GET' && p === '/api/accounts/albums') {
+      return jsonResponse({
+        ok: true,
+        cached: false,
+        albums: [
+          { albumId: '1', name: '相机', count: 1280, isShared: false, isSystem: true },
+          { albumId: '2', name: '屏幕截图', count: 240, isShared: false, isSystem: true },
+          { albumId: '20000000000000001', name: '屏幕录制', count: 2, isShared: false, isSystem: false },
+          { albumId: '980000111222', name: '旅行共享', count: 38, isShared: true, isSystem: false },
+          { albumId: '20000000000000002', name: '空相册示例', count: 0, isShared: false, isSystem: false },
+        ],
+        privateAlbum: { present: true, albumId: '1000', name: '私密相册', count: 12 },
+      });
+    }
+
+    if (m === 'GET' && p === '/api/storage/dirs') {
+      const parent = (req.searchParams.get('parent') || DEMO_DATA_ROOT).replace(/\/+$/, '');
+      const prefix = `${parent}/`;
+      const dirs = Array.from(this.dirs).filter((d) => {
+        if (!d.startsWith(prefix)) return false;
+        const rest = d.slice(prefix.length);
+        return rest.length > 0 && !rest.includes('/');
+      });
+      return jsonResponse({ ok: true, root: DEMO_DATA_ROOT, parent, directories: dirs.sort() });
+    }
+
+    if (m === 'POST' && p === '/api/storage/mkdir') {
+      const body = req.bodyJson<{ parent?: string; name?: string }>();
+      const parent = (body.parent || DEMO_DATA_ROOT).replace(/\/+$/, '');
+      const name = String(body.name || '').trim();
+      if (!name || name.startsWith('.') || /[\\/]/.test(name)) {
+        return errorResponse('目录名不合法', 400, { errorCode: 'INVALID_SUBFOLDER_NAME' });
+      }
+      const full = `${parent}/${name}`;
+      this.dirs.add(full);
+      return jsonResponse({ ok: true, path: full, directories: Array.from(this.dirs).filter((d) => d.startsWith(`${parent}/`)) });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/login-qr/start') {
+      const body = req.bodyJson<{ reloginAccountId?: string }>();
+      const flowId = `demo_qr_${this.seq++}`;
+      this.qrFlows.set(flowId, { polls: 0, createdAt: Date.now(), reloginId: body.reloginAccountId });
+      return jsonResponse({ ok: true, flowId, status: 'waiting', qrDataUrl: DEMO_QR_SVG, timeoutSec: 300 });
+    }
+
+    if (m === 'GET' && p === '/api/accounts/login-qr/status') {
+      const flowId = req.searchParams.get('flowId') || '';
+      const flow = this.qrFlows.get(flowId);
+      if (!flow) return errorResponse('扫码会话不存在', 404, { errorCode: 'QR_FLOW_NOT_FOUND' });
+      flow.polls += 1;
+      if (flow.polls === 1) return jsonResponse({ ok: true, flowId, status: 'waiting', error: null, account: null });
+      if (flow.polls === 2) return jsonResponse({ ok: true, flowId, status: 'scanned', error: null, account: null });
+      this.qrFlows.delete(flowId);
+      const acct: MockAccount = {
+        accountId: flow.reloginId || `mi_demo_${this.seq++}`,
+        maskedUserId: '***8888',
+        nickname: '新扫码账号（演示）',
+        status: 'ok',
+        loginMethod: 'qr',
+        quotaUsedBytes: 5 * 1024 ** 3,
+        quotaTotalBytes: 50 * 1024 ** 3,
+        quotaLevel: 'FirstLevel',
+        quotaStatus: 'none',
+        e2eeStatus: 'open',
+        e2eeUnlocked: false,
+        maxAppKeyVersion: '1000000000000001',
+        localMaxAppKeyVersion: null,
+        lastCheckAt: Math.floor(Date.now() / 1000),
+        lastError: '',
+      };
+      if (!this.accounts.some((a) => a.accountId === acct.accountId)) {
+        this.accounts.push(acct);
+      }
+      return jsonResponse({ ok: true, flowId, status: 'completed', error: null, account: acct });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/login-qr/cancel') {
+      const body = req.bodyJson<{ flowId?: string }>();
+      if (body.flowId) this.qrFlows.delete(body.flowId);
+      return jsonResponse({ ok: true, cancelled: true });
+    }
+
+    if (m === 'POST' && (p === '/api/accounts/login-password/start' || p === '/api/accounts/import-credentials')) {
+      const acct: MockAccount = {
+        accountId: `mi_demo_${this.seq++}`,
+        maskedUserId: '***7777',
+        nickname: p.includes('import') ? '导入账号（演示）' : '密码登录账号（演示）',
+        status: 'ok',
+        loginMethod: p.includes('import') ? 'import' : 'password',
+        quotaUsedBytes: 8 * 1024 ** 3,
+        quotaTotalBytes: 50 * 1024 ** 3,
+        quotaLevel: 'FirstLevel',
+        quotaStatus: 'none',
+        e2eeStatus: 'close',
+        e2eeUnlocked: true,
+        maxAppKeyVersion: null,
+        localMaxAppKeyVersion: null,
+        lastCheckAt: Math.floor(Date.now() / 1000),
+        lastError: '',
+      };
+      this.accounts.push(acct);
+      return jsonResponse({ ok: true, status: 'completed', account: acct });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/refresh') {
+      const body = req.bodyJson<{ accountId?: string }>();
+      const acct = this.accounts.find((a) => a.accountId === body.accountId);
+      if (!acct) return errorResponse('账号不存在', 404, { errorCode: 'ACCOUNT_NOT_FOUND' });
+      acct.lastCheckAt = Math.floor(Date.now() / 1000);
+      return jsonResponse({ ok: true, account: acct });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/delete') {
+      const body = req.bodyJson<{ accountId?: string; deleteTasks?: boolean }>();
+      this.accounts = this.accounts.filter((a) => a.accountId !== body.accountId);
+      if (body.deleteTasks !== false) {
+        this.tasks = this.tasks.filter((t) => t.accountId !== body.accountId);
+      }
+      return jsonResponse({ ok: true, deleted: true, deletedTaskIds: [] });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/e2ee/push') {
+      return jsonResponse({ ok: true, pushed: true });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/e2ee/unlock') {
+      const body = req.bodyJson<{ accountId?: string; code?: string }>();
+      if (!/^\d{6}$/.test(String(body.code || '').trim())) {
+        return errorResponse('请输入 6 位纯数字验证码', 400, { errorCode: 'E2EE_INVALID_CODE' });
+      }
+      const acct = this.accounts.find((a) => a.accountId === body.accountId);
+      if (!acct) return errorResponse('账号不存在', 404, { errorCode: 'ACCOUNT_NOT_FOUND' });
+      acct.e2eeUnlocked = true;
+      acct.localMaxAppKeyVersion = acct.maxAppKeyVersion;
+      return jsonResponse({ ok: true, account: acct });
+    }
+
+    if (m === 'POST' && p === '/api/tasks/save') {
+      const body = req.bodyJson<Record<string, unknown>>();
+      const includePrivate = Boolean(body.includePrivateAlbum);
+      let privateEffectivePath = '';
+      if (includePrivate) {
+        const res = validateDemoPrivateFolder(
+          String(body.privateParentPath || body.targetDir || DEMO_DATA_ROOT),
+          String(body.privateFolderName || ''),
+          Boolean(body.privateHideDot ?? true),
+        );
+        if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
+        privateEffectivePath = res.effectivePath;
+      }
+      const selectedAlbums = Array.isArray(body.selectedAlbumIds)
+        ? body.selectedAlbumIds.map(String).filter((id) => id !== '1000')
+        : [];
+      const selectedShared = Array.isArray(body.selectedSharedAlbumIds)
+        ? body.selectedSharedAlbumIds.map(String)
+        : [];
+      if (selectedAlbums.length === 0 && selectedShared.length === 0 && !includePrivate) {
+        return errorResponse('请至少选择一个相册或启用私密相册备份', 400, { errorCode: 'TASK_NO_ALBUMS' });
+      }
+      const acct = this.accounts.find((a) => a.accountId === body.accountId);
+      const id = String(body.id || `task_demo_${this.seq++}`);
+      const task: MockTask = {
+        id,
+        name: String(body.name || '未命名任务'),
+        accountId: String(body.accountId || ''),
+        accountLabel: acct?.nickname || '演示账号',
+        taskType: 'gallery',
+        targetDir: String(body.targetDir || `${DEMO_DATA_ROOT}/小米云相册`),
+        selectedAlbumIds: selectedAlbums,
+        selectedSharedAlbumIds: selectedShared,
+        includePrivateAlbum: includePrivate,
+        privateParentPath: String(body.privateParentPath || ''),
+        privateFolderName: String(body.privateFolderName || ''),
+        privateHideDot: Boolean(body.privateHideDot ?? true),
+        privateEffectivePath,
+        dirPreset: (body.dirPreset === 'album_ym' ? 'album_ym' : 'album_flat'),
+        schedule: (body.schedule as MockTask['schedule']) || 'manual',
+        dailyTime: String(body.dailyTime || '03:00'),
+        speedLimitKBps: Number(body.speedLimitKBps || 0),
+        exifBackfillJpeg: Boolean(body.exifBackfillJpeg),
+        enabled: Boolean(body.enabled ?? true),
+        syncedCount: 0,
+        failedCount: 0,
+        lastRunAt: null,
+        lastRunStatus: '',
+        lastRunMessage: '',
+        runtimeState: 'idle',
+        progress: null,
+      };
+      const idx = this.tasks.findIndex((t) => t.id === id);
+      if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
+      else this.tasks.push(task);
+      return jsonResponse({ ok: true, task, privateEffectivePath });
+    }
+
+    if (m === 'POST' && p === '/api/tasks/delete') {
+      const body = req.bodyJson<{ taskId?: string }>();
+      this.tasks = this.tasks.filter((t) => t.id !== body.taskId);
+      if (body.taskId) this.failedByTask.delete(body.taskId);
+      return jsonResponse({ ok: true, deleted: true });
+    }
+
+    if (m === 'POST' && (p === '/api/tasks/run' || p === '/api/tasks/retry-failed')) {
+      const body = req.bodyJson<{ taskId?: string }>();
+      const task = this.tasks.find((t) => t.id === body.taskId);
+      if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
+      const now = Math.floor(Date.now() / 1000);
+      task.lastRunAt = now;
+      task.lastRunStatus = 'succeeded';
+      if (p === '/api/tasks/retry-failed') {
+        this.failedByTask.set(task.id, []);
+        task.failedCount = 0;
+        task.lastRunMessage = '失败项重试完成：全部已恢复';
+      } else {
+        task.syncedCount += 3;
+        task.lastRunMessage = '备份完成：新增 3，跳过 12';
+      }
+      this.runs.unshift({
+        runId: `run_demo_${this.seq++}`,
+        taskId: task.id,
+        accountId: task.accountId,
+        taskName: task.name,
+        triggerType: p.includes('retry') ? 'retry' : 'manual',
+        status: 'succeeded',
+        startedAt: now - 5,
+        finishedAt: now,
+        downloadedCount: p.includes('retry') ? 1 : 3,
+        skippedCount: p.includes('retry') ? 0 : 12,
+        failedCount: 0,
+        bytesTransferred: 18 * 1024 * 1024,
+        message: task.lastRunMessage,
+      });
+      return jsonResponse({ ok: true, queued: true, taskId: task.id });
+    }
+
+    if (m === 'POST' && p === '/api/tasks/stop') {
+      return jsonResponse({ ok: true, stopped: true });
+    }
+
+    if (m === 'GET' && p === '/api/tasks/failed') {
+      const taskId = req.searchParams.get('taskId') || '';
+      return jsonResponse({ ok: true, taskId, items: this.failedByTask.get(taskId) || [] });
+    }
+
+    if (m === 'POST' && p === '/api/tasks/clear-failed') {
+      const body = req.bodyJson<{ taskId?: string }>();
+      if (body.taskId) {
+        this.failedByTask.set(body.taskId, []);
+        const task = this.tasks.find((t) => t.id === body.taskId);
+        if (task) task.failedCount = 0;
+      }
+      return jsonResponse({ ok: true, cleared: 1 });
+    }
+
+    if (m === 'GET' && p === '/api/runs') {
+      return jsonResponse({ ok: true, runs: this.runs });
+    }
+
+    return errorResponse(`Unsupported micloudbackup endpoint: ${m} ${p}`, 404);
+  }
+}

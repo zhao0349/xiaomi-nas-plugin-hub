@@ -37,7 +37,7 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
     };
   };
   assert.equal(catData.ok, true);
-  assert.equal(catData.catalog.packages.length, 10);
+  assert.equal(catData.catalog.packages.length, 11);
 
   const byId = new Map(catData.catalog.packages.map((p) => [p.id, p]));
   assert.equal(byId.get('devicemanager')?.status, 'installed');
@@ -863,6 +863,45 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     })
   ).json()) as { pairingBundle: string };
   assert.ok(pairRes.pairingBundle.includes('demo-one-time-pair-token'));
+
+  // 11: micloudbackup state, albums excluding 1000, two-stage private folder check, failed retry
+  const mcbState = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    ok: boolean;
+    accounts: Array<{ accountId: string; e2eeUnlocked: boolean }>;
+    tasks: Array<{ id: string; failedCount: number }>;
+  };
+  assert.equal(mcbState.ok, true);
+  assert.equal(mcbState.accounts.length, 2);
+  const mcbAlbums = (await (await router.handleFetch('/demo/micloudbackup/api/accounts/albums?accountId=mi_demo_main')).json()) as {
+    ok: boolean;
+    albums: Array<{ albumId: string }>;
+    privateAlbum: { present: boolean; albumId: string };
+  };
+  assert.equal(mcbAlbums.ok, true);
+  assert.equal(mcbAlbums.albums.some((a) => a.albumId === '1000'), false);
+  assert.equal(mcbAlbums.privateAlbum.present, true);
+  const mcbBadDot = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: 'bad',
+      accountId: 'mi_demo_main',
+      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      includePrivateAlbum: true,
+      privateAlbumConfirmed: true,
+      privateParentPath: '/nas/pool0/u10001/data/小米云相册',
+      privateFolderName: '../escape',
+      privateHideDot: true,
+    }),
+  });
+  assert.equal(mcbBadDot.status, 400);
+  const mcbRetry = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/retry-failed', {
+      method: 'POST',
+      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+    })
+  ).json()) as { ok: boolean; queued: boolean };
+  assert.equal(mcbRetry.ok, true);
+  assert.equal(mcbRetry.queued, true);
 });
 
 test('Hash routing, image data URL rewriting, inline contexts, and built dist invariants', () => {

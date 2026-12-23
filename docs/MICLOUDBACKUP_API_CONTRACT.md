@@ -1,0 +1,83 @@
+# 小米云备份（`micloudbackup`）接口与架构契约
+
+本文档定义第一方插件「小米云备份（`micloudbackup`）」首期（云相册备份）的部署参数、安全边界、核心协议约定与后端 HTTP API 契约。
+
+- **定位**：直接从小米云服务（`i.mi.com` 及区域站点）拉取相册与视频备份到小米 NAS，不经过用户电脑或手机中转；支持多小米账号常驻、高可用冷换签、端到端加密（高级数据保护）6 位验证码解锁与私密相册（`1000`）隔离存储。
+- **阶段范围**：首期开放**云相册**备份任务，后端模块按账号鉴权、E2EE 解密、KSS 分块传输、本地账本与任务调度解耦，为后续按需扩展录音、云笔记等数据源预留清晰边界。
+
+## 1. 插件身份与部署契约
+
+| 字段 | 约定值 | 说明 |
+| :--- | :--- | :--- |
+| 插件 ID | `micloudbackup` | 全局唯一标识 |
+| 显示名称 | `小米云备份` | 市场与工作台标题 |
+| `pluginId` / `sortid` | `11007` | 原生投影键为 `xmhubapp11007` |
+| 通信方式 | `entry: {"type": "unix-http"}` | 复用 Hub `plugin_sdk/runtime.py` 鉴权代理 |
+| 回环参考端口 | `18128` | 实际业务流量经 Unix Socket 转发 |
+| Unix Socket | `/run/xmhub-micloudbackup/http.sock` | 权限 `0600`，`RuntimeDirectoryMode=0700` |
+| 程序目录 | `/data/plugin/micloudbackup/current` | 只读代码与静态前端产物 |
+| 持久状态目录 | `/data/backup/plugins/micloudbackup/state` | 权限 `0700`，保存配置、凭据与 SQLite 账本（`0600`） |
+| 最低 Hub 版本 | `1.3.2` | 复用 `unix-http` 宿主运行时 |
+| 运行依赖 | Python `3.12` 标准库 + 系统 `libcrypto` / `openssl` CLI | 零 `.so` wheel 与零 `pip` 现场依赖 |
+
+## 2. 安全、隐私与平台约束
+
+1. **鉴权与隔离**：所有 `/api/*` 请求均由 Hub 网关和 `sdk_http.py` 强制校验 `REMOTE_USER == owner`，仅机主可访问。多小米账号之间严格隔离 `passToken`、`serviceToken`、`trust_device_auth_token`、E2EE `appKey`、同步账本与任务配置；任何接口响应与日志均**禁止**回显明文凭据、密钥、6 位验证码或带签名的媒体下载链接。
+2. **数据池边界与延迟建目录**：所有用户可选的目标目录均经 `hub.security.DataPoolSandbox` 严格限制在 `/nas/pool0/<owner>/data` 内，拒绝宿主机系统分区、`/data`、`/nas/pool0/*/bak`、跨机主目录与符号链接逃逸。配置保存与只读浏览**不会**在存储池中自动创建目录，仅在首次实际写入文件时延迟创建，避免无谓唤醒休眠机械盘。
+3. **私密相册（`1000`）剥离与双阶段路径校验**：
+   - `/api/accounts/albums` 会将 `albumId == "1000"` 从普通相册列表中剥离，单独放在 `privateAlbum` 字段返回，避免「全选普通相册」意外同步私密内容。
+   - 启用私密相册备份默认不勾选，首次开启须经前端二次确认并随保存请求提交 `privateAlbumConfirmed: true`。
+   - 私密相册目标目录由「父目录选择（`privateParentPath`）+ 子文件夹名称（`privateFolderName`）+ 自动加点隐藏开关（`privateHideDot`）」构成，后端执行**严格双阶段校验**：
+     - **第一阶段（原始输入）**：复用 `validate_subfolder_name()` 校验非法字符、控制字符、Windows 保留名及长度，并额外拒绝输入中出现**任何点号 `.`**（防止用户输入 `.`、`..`、`.foo` 或拼接后形成路径穿越）。
+     - **第二阶段（生效名称）**：按 `privateHideDot` 决定生效目录名（如 `.<folderName>`），再次校验字符长度（`<= 120`）与 UTF-8 字节数（`<= 255`），拒绝 `.`、`..`、受保护暂存目录名（如 `.xiaomi-plugin-hub-staging`、`.xmhub-*`），检查父目录下大小写不敏感重名冲突（`SUBFOLDER_CASE_CONFLICT`），并经 `DataPoolSandbox` 复核最终路径满足 `final_path.parent == parent_host` 且 `final_path.name == effective_name`。
+4. **单机主闪存保护与 SQLite 兼容性**：大文件 4 MiB 分块下载与流式解密直接在目标目录的隐藏暂存子目录（`.xmhub-micloud-tmp/`）中完成，校验通过后通过同目录 `os.replace` 原子晋升并清理暂存（跨边界异常时回退流式复制），不占用 `/data` eMMC 或 `/tmp` `tmpfs`。同步账本使用单进程、单 UID SQLite，强制 `PRAGMA journal_mode=DELETE`（**严禁 WAL**），规避小米 NAS 系统 `libsqlite3` 的 `/dev/shm` `-shm` 权限兼容性问题。
+5. **无损归档与可选 JPEG EXIF 补写**：默认严格保持云端原始字节不变（仅同步文件系统 `mtime = dateTaken`），云端删除文件不会删除 NAS 已备份文件。任务另提供默认关闭的「为缺少拍摄时间的 JPEG 补写 EXIF」开关（仅作用于缺少 `DateTimeOriginal` 的 JPEG 图片，不改视频/HEIC/RAW，且在界面显著提示修改字节会导致本地 SHA-1 与云端不一致）。
+
+## 3. 核心协议与加密约定
+
+1. **登录与无感冷换签**：
+   - **扫码登录（主路径）**：直接请求 `account.xiaomi.com/pass/serviceLogin?sid=i.mi.com&_json=true&_locale=zh_CN` 与 `longPolling/loginUrl` 获取可复用 `passToken`，轮询确认后跳过未签名跳转链，立即通过 `pc_silent`（携带 `trust_device_auth_token`）与 `i.mi.com/api/user/login` 冷换签获取 `serviceToken`。
+   - **账号密码登录**：支持图形验证码与短信/邮箱二次验证（优先 `trust=true`），同样经冷换签获取 `serviceToken`。
+   - **导入 cURL / `passToken`（兜底）**：兼容 bash、PowerShell 与 cmd 风格的 DevTools cURL 或手动填写 `userId` + `passToken`，通过实时校验后才会落盘。
+   - **Cookie 保护**：解析 `Set-Cookie` 时过滤空值、`EXPIRED` 与 `Max-Age=0`，防止异常回包覆盖有效 `passToken`；冷换签具备单账号互斥锁与失败冷却，严格区分瞬时网络故障与凭据失效。
+2. **端到端加密（Keybag）解锁与分块解密**：
+   - 通过 `GET /mic/keybag/v1/getEncInfo` 获取 `e2eeStatus`、`zone`（覆盖 15 个 HSM 区域公钥）、`serverSignZone`、`nonce` 与 `maxAppkey.appKeyVersion`；处理 `/common/check` 的 `code: 308` 区域重定向。
+   - `POST /mic/keybag/v1/keybagCaptchaPush` 向机主小米设备推送 6 位验证码；用户输入后使用临时 RSA-2048 密钥对（OAEP-SHA1 + AES-256-GCM(AAD)）调用 `getAppkeyTokenByCaptcha` 与分页 `getAppkeyByToken`（每页 5 条），同时拉取并持久化 `gallery` 与 `micloud` 两个命名空间的全部历史版本密钥。
+   - 现代分块接口 `/gallery/{image|video}/storage` 与 `/gallery/share/{image|video}/storage` 下，历史未开启 E2EE 的文件携带 `kss.secure_key`（流式 RC4），开启 E2EE 后的文件携带 `encryptInfo`（解包 `recordKey` 并严格校验末尾 4 字节**大端序 CRC32**，按块使用 `calcBlockIv(recordIV, blockIndex)` 执行 AES-256-CTR）。每个 4 MiB 分块和最终整文件均校验明文 SHA-1；私密相册（`1000`）复用同一把 `gallery` `appKey`。
+
+## 4. HTTP API 契约
+
+所有接口挂载在插件根路径的 `/api/` 下，返回 `Content-Type: application/json; charset=utf-8` 与 `Cache-Control: no-store`。成功响应均包含 `{"ok": true, ...}`，失败响应包含 `{"ok": false, "error": "中文说明", "errorCode"?: "CODE"}`。POST 请求体须为 JSON 对象（上限 `64 KiB`）。
+
+### 4.1 状态与账号管理
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`）、全部任务摘要及最近运行记录。 |
+| `POST /api/accounts/login-qr/start` | 可选 `{"reloginAccountId"?: "..."}`。启动异步扫码会话，返回 `flowId`、`qrDataUrl`、`timeoutSec` 与 `status: "waiting"`。 |
+| `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error`）；完成后附带 `account` 摘要。 |
+| `POST /api/accounts/login-qr/cancel` | 请求 `{"flowId": "..."}`，立即取消并清理扫码会话。 |
+| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status: "completed" | "captcha_required" | "twofa_required"`；如需图形验证码返回 `captchaDataUrl`，如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。 |
+| `POST /api/accounts/login-password/verify` | 请求 `{"flowId": "...", "code": "..."}`，提交短信或邮箱二次验证码完成登录。 |
+| `POST /api/accounts/import-credentials` | 请求 `{"curlText"?: "...", "userId"?: "...", "passToken"?: "...", "deviceId"?: "...", "trustDeviceAuthToken"?: "...", "serviceToken"?: "...", "reloginAccountId"?: "..."}`。实时验证通过后保存或更新账号。 |
+| `POST /api/accounts/refresh` | 请求 `{"accountId": "..."}`。刷新账号资料、配额与 E2EE 状态（必要时触发冷换签）。 |
+| `POST /api/accounts/delete` | 请求 `{"accountId": "...", "deleteTasks"?: true}`。移除账号凭据、E2EE 密钥与可选关联任务（**不会**删除 NAS 上已备份的媒体文件）。 |
+| `POST /api/accounts/e2ee/push` | 请求 `{"accountId": "..."}`。向机主小米设备推送 6 位 E2EE 验证码。 |
+| `POST /api/accounts/e2ee/unlock` | 请求 `{"accountId": "...", "code": "123456"}`。提交 6 位验证码并拉取 `gallery` 与 `micloud` 密钥。常见错误码：`E2EE_CODE_WRONG`（`14000000`）、`E2EE_CODE_EXPIRED`（`32002`）、`E2EE_RATE_LIMITED`（`10000000`）。 |
+| `GET /api/accounts/albums?accountId=...&refresh=0|1` | 返回普通与共享相册列表 `albums`（**不含 `1000`**）以及独立的 `privateAlbum: {present, albumId: "1000", name, count}`。 |
+
+### 4.2 存储目录与备份任务
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/storage/dirs?parent=...` | 只读浏览 `/nas/pool0/<owner>/data` 下的直接子目录，不自动创建目录。 |
+| `POST /api/storage/mkdir` | 请求 `{"parent": "...", "name": "..."}`。经 `validate_subfolder_name` 与 `DataPoolSandbox` 校验后创建子目录。 |
+| `POST /api/tasks/save` | 新建或更新云相册备份任务。字段：`id?`、`name`、`accountId`、`taskType: "gallery"`、`targetDir`、`selectedAlbumIds`（自动剔除 `"1000"`）、`selectedSharedAlbumIds`、`includePrivateAlbum`、`privateAlbumConfirmed`、`privateParentPath`、`privateFolderName`、`privateHideDot`、`dirPreset`（`"album_flat"` / `"album_ym"`）、`schedule`（`"manual"` / `"1h"` / `"6h"` / `"12h"` / `"24h"` / `"daily"`）、`dailyTime`（`HH:MM`）、`speedLimitKBps`（`0..1048576`）、`exifBackfillJpeg`（默认 `false`）、`enabled`。返回 `task` 与校验后的 `privateEffectivePath`。 |
+| `POST /api/tasks/delete` | 请求 `{"taskId": "..."}`。若任务正在运行则先停止，再删除任务配置与账本记录（不删除已备份媒体文件）。 |
+| `POST /api/tasks/run` | 请求 `{"taskId": "..."}`。将任务加入全局串行队列（同一时刻仅运行 1 个任务，单文件下载并发 2 个 4 MiB 分块）。 |
+| `POST /api/tasks/stop` | 请求 `{"taskId": "..."}`。取消排队中或通知停止运行中的任务。 |
+| `GET /api/tasks/failed?taskId=...` | 返回该任务当前的失败文件列表（文件名、相册名、错误码/原因、重试次数、时间）。 |
+| `POST /api/tasks/retry-failed` | 请求 `{"taskId": "..."}`。将失败列表中的文件重新入队重试（云端已删除 `50050` 自动标记跳过）。 |
+| `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空任务失败列表，不影响已同步账本与游标。 |
+| `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）。 |
+| `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |

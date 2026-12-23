@@ -1,0 +1,388 @@
+"""Single-process SQLite sync ledger for Xiaomi Cloud Backup.
+
+Explicitly uses `PRAGMA journal_mode=DELETE` (never WAL) to avoid the RP05
+system libsqlite3 `/dev/shm` shared-memory redirection quirk.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_RUNS_RETAINED = 200
+
+
+class AccountLedger:
+    """Thread-safe SQLite ledger storing sync cursors, synced items, failures, and run history."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        try:
+            if os.name == "posix":
+                os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA journal_mode=DELETE;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA busy_timeout=5000;")
+            cur.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS task_cursors (
+                    task_id TEXT NOT NULL,
+                    album_id TEXT NOT NULL,
+                    sync_tag TEXT NOT NULL DEFAULT '0',
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (task_id, album_id)
+                );
+                CREATE TABLE IF NOT EXISTS synced_items (
+                    task_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    album_id TEXT NOT NULL,
+                    is_shared INTEGER NOT NULL DEFAULT 0,
+                    file_name TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    sha1 TEXT NOT NULL DEFAULT '',
+                    date_taken_ms INTEGER NOT NULL DEFAULT 0,
+                    synced_at INTEGER NOT NULL,
+                    PRIMARY KEY (task_id, item_id)
+                );
+                CREATE TABLE IF NOT EXISTS failed_items (
+                    task_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    album_id TEXT NOT NULL,
+                    is_shared INTEGER NOT NULL DEFAULT 0,
+                    file_name TEXT NOT NULL,
+                    error_code TEXT NOT NULL,
+                    error_message TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 1,
+                    item_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (task_id, item_id)
+                );
+                CREATE TABLE IF NOT EXISTS sync_runs (
+                    run_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    task_name TEXT NOT NULL,
+                    trigger_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER,
+                    downloaded_count INTEGER NOT NULL DEFAULT 0,
+                    skipped_count INTEGER NOT NULL DEFAULT 0,
+                    failed_count INTEGER NOT NULL DEFAULT 0,
+                    bytes_transferred INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            self._conn.commit()
+        try:
+            if os.name == "posix":
+                os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
+
+    def journal_mode(self) -> str:
+        with self._lock:
+            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            return str(row[0]).lower() if row else ""
+
+    def get_cursor(self, task_id: str, album_id: str) -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT sync_tag FROM task_cursors WHERE task_id = ? AND album_id = ?",
+                (task_id, str(album_id)),
+            ).fetchone()
+            return str(row["sync_tag"]) if row else "0"
+
+    def set_cursor(self, task_id: str, album_id: str, sync_tag: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO task_cursors (task_id, album_id, sync_tag, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(task_id, album_id) DO UPDATE SET sync_tag = excluded.sync_tag, updated_at = excluded.updated_at
+                """,
+                (task_id, str(album_id), str(sync_tag), int(time.time())),
+            )
+            self._conn.commit()
+
+    def is_item_synced(self, task_id: str, item_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM synced_items WHERE task_id = ? AND item_id = ?",
+                (task_id, str(item_id)),
+            ).fetchone()
+            return row is not None
+
+    def count_synced(self, task_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM synced_items WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def record_synced_item(
+        self,
+        *,
+        task_id: str,
+        item_id: str,
+        album_id: str,
+        is_shared: bool,
+        file_name: str,
+        rel_path: str,
+        size_bytes: int,
+        sha1: str,
+        date_taken_ms: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO synced_items (
+                    task_id, item_id, album_id, is_shared, file_name, rel_path,
+                    size_bytes, sha1, date_taken_ms, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, item_id) DO UPDATE SET
+                    rel_path = excluded.rel_path,
+                    size_bytes = excluded.size_bytes,
+                    sha1 = excluded.sha1,
+                    synced_at = excluded.synced_at
+                """,
+                (
+                    task_id,
+                    str(item_id),
+                    str(album_id),
+                    1 if is_shared else 0,
+                    file_name,
+                    rel_path,
+                    int(size_bytes),
+                    sha1.lower(),
+                    int(date_taken_ms or 0),
+                    int(time.time()),
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM failed_items WHERE task_id = ? AND item_id = ?",
+                (task_id, str(item_id)),
+            )
+            self._conn.commit()
+
+    def record_failed_item(
+        self,
+        *,
+        task_id: str,
+        item_id: str,
+        album_id: str,
+        is_shared: bool,
+        file_name: str,
+        error_code: str,
+        error_message: str,
+        attempts: int,
+        item_json: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO failed_items (
+                    task_id, item_id, album_id, is_shared, file_name,
+                    error_code, error_message, attempts, item_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, item_id) DO UPDATE SET
+                    error_code = excluded.error_code,
+                    error_message = excluded.error_message,
+                    attempts = excluded.attempts,
+                    item_json = excluded.item_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    task_id,
+                    str(item_id),
+                    str(album_id),
+                    1 if is_shared else 0,
+                    file_name,
+                    error_code,
+                    error_message[:300],
+                    int(attempts),
+                    item_json,
+                    int(time.time()),
+                ),
+            )
+            self._conn.commit()
+
+    def count_failed(self, task_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM failed_items WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_failed_items(self, task_id: str, *, include_payload: bool = False, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT item_id, album_id, is_shared, file_name, error_code, error_message,
+                       attempts, item_json, updated_at
+                FROM failed_items
+                WHERE task_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (task_id, max(1, min(int(limit), 500))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            entry: dict[str, Any] = {
+                "itemId": str(r["item_id"]),
+                "albumId": str(r["album_id"]),
+                "isShared": bool(r["is_shared"]),
+                "fileName": str(r["file_name"]),
+                "errorCode": str(r["error_code"]),
+                "errorMessage": str(r["error_message"]),
+                "attempts": int(r["attempts"]),
+                "updatedAt": int(r["updated_at"]),
+            }
+            if include_payload:
+                entry["itemJson"] = str(r["item_json"])
+            out.append(entry)
+        return out
+
+    def remove_failed_item(self, task_id: str, item_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM failed_items WHERE task_id = ? AND item_id = ?",
+                (task_id, str(item_id)),
+            )
+            self._conn.commit()
+
+    def clear_failed_items(self, task_id: str) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def delete_task_records(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM sync_runs WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+
+    def record_run_start(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        account_id: str,
+        task_name: str,
+        trigger_type: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO sync_runs (
+                    run_id, task_id, account_id, task_name, trigger_type, status, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?)
+                """,
+                (run_id, task_id, account_id, task_name, trigger_type, int(time.time())),
+            )
+            self._conn.commit()
+
+    def record_run_finish(
+        self,
+        *,
+        run_id: str,
+        status: str,
+        downloaded_count: int,
+        skipped_count: int,
+        failed_count: int,
+        bytes_transferred: int,
+        message: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE sync_runs
+                SET status = ?, finished_at = ?, downloaded_count = ?, skipped_count = ?,
+                    failed_count = ?, bytes_transferred = ?, message = ?
+                WHERE run_id = ?
+                """,
+                (
+                    status,
+                    int(time.time()),
+                    int(downloaded_count),
+                    int(skipped_count),
+                    int(failed_count),
+                    int(bytes_transferred),
+                    str(message or "")[:400],
+                    run_id,
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM sync_runs WHERE run_id NOT IN (
+                    SELECT run_id FROM sync_runs ORDER BY started_at DESC LIMIT ?
+                )
+                """,
+                (MAX_RUNS_RETAINED,),
+            )
+            self._conn.commit()
+
+    def list_runs(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit), MAX_RUNS_RETAINED))
+        with self._lock:
+            if task_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM sync_runs WHERE task_id = ?
+                    ORDER BY started_at DESC LIMIT ?
+                    """,
+                    (task_id, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM sync_runs ORDER BY started_at DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        return [
+            {
+                "runId": str(r["run_id"]),
+                "taskId": str(r["task_id"]),
+                "accountId": str(r["account_id"]),
+                "taskName": str(r["task_name"]),
+                "triggerType": str(r["trigger_type"]),
+                "status": str(r["status"]),
+                "startedAt": int(r["started_at"]),
+                "finishedAt": int(r["finished_at"]) if r["finished_at"] is not None else None,
+                "downloadedCount": int(r["downloaded_count"]),
+                "skippedCount": int(r["skipped_count"]),
+                "failedCount": int(r["failed_count"]),
+                "bytesTransferred": int(r["bytes_transferred"]),
+                "message": str(r["message"]),
+            }
+            for r in rows
+        ]
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass

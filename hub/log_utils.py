@@ -53,6 +53,7 @@ SERVICE_LOG_FILENAMES: dict[str, str] = {
     "nvr": "nvr.log",
     "pcbackup": "pcbackup.log",
     "songloft": "songloft.log",
+    "micloudbackup": "micloudbackup.log",
 }
 
 HUB_OWN_LOG_SERVICES: tuple[str, ...] = ("hub", "hub-update", "hub-deploy")
@@ -67,6 +68,7 @@ PLUGIN_LOG_SERVICE_IDS: tuple[str, ...] = (
     "nvr",
     "pcbackup",
     "songloft",
+    "micloudbackup",
 )
 ALLOWED_PERSISTENT_LOG_FILENAMES: frozenset[str] = frozenset(SERVICE_LOG_FILENAMES.values())
 
