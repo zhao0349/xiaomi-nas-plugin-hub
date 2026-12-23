@@ -9,7 +9,7 @@ HEIC, PNG, or RAW files.
 from __future__ import annotations
 
 import struct
-from datetime import datetime, timezone
+from datetime import datetime
 
 _SOI = b"\xff\xd8"
 _EXIF_HEADER = b"Exif\x00\x00"
@@ -56,7 +56,7 @@ def _has_datetime_original_in_tiff(tiff: bytes) -> bool:
 
 
 def _build_minimal_exif_app1(date_taken_ms: int) -> bytes:
-    dt = datetime.fromtimestamp(date_taken_ms / 1000.0, tz=timezone.utc)
+    dt = datetime.fromtimestamp(date_taken_ms / 1000.0).astimezone()
     dt_bytes = dt.strftime("%Y:%m:%d %H:%M:%S\x00").encode("ascii")  # 20 bytes
     # Big-endian TIFF layout:
     # 0..7:   header ("MM", 0x002a, IFD0 offset=8)

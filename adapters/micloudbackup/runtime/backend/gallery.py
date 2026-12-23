@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import os
+import re
 import shutil
 import threading
 import time
@@ -37,6 +38,10 @@ class TaskCancelledError(RuntimeError):
     """Raised when an active sync task is cancelled by the owner."""
 
 
+class _BlockAbortedError(RuntimeError):
+    """Internal signal to abort sibling block downloads after another block fails."""
+
+
 class _RateLimiter:
     """Thread-safe token bucket limiter for KB/s download throttling."""
 
@@ -46,13 +51,20 @@ class _RateLimiter:
         self._tokens = float(self._bps)
         self._last = time.monotonic()
 
-    def consume(self, n_bytes: int, cancel_event: threading.Event | None = None) -> None:
+    def consume(
+        self,
+        n_bytes: int,
+        cancel_event: threading.Event | None = None,
+        abort_event: threading.Event | None = None,
+    ) -> None:
         if self._bps <= 0 or n_bytes <= 0:
             return
         remaining = float(n_bytes)
         while remaining > 0:
             if cancel_event is not None and cancel_event.is_set():
                 raise TaskCancelledError("任务已停止")
+            if abort_event is not None and abort_event.is_set():
+                raise _BlockAbortedError("同文件其他分块已失败")
             with self._lock:
                 now = time.monotonic()
                 elapsed = max(0.0, now - self._last)
@@ -65,8 +77,22 @@ class _RateLimiter:
                 self._tokens = 0.0
                 sleep_sec = min(0.5, deficit / self._bps)
                 remaining = deficit
-            if cancel_event is not None:
+            if cancel_event is not None and abort_event is not None:
+                step = min(0.2, sleep_sec)
+                deadline = time.monotonic() + sleep_sec
+                while True:
+                    if cancel_event.wait(step):
+                        raise TaskCancelledError("任务已停止")
+                    if abort_event.is_set():
+                        raise _BlockAbortedError("同文件其他分块已失败")
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    step = min(0.2, left)
+            elif cancel_event is not None:
                 cancel_event.wait(sleep_sec)
+            elif abort_event is not None:
+                abort_event.wait(sleep_sec)
             else:
                 time.sleep(sleep_sec)
 
@@ -208,9 +234,11 @@ def iter_all_items_batches(
 ) -> Iterator[tuple[list[dict[str, Any]], str, bool]]:
     """Yield (items, next_sync_tag, is_last_page) from /gallery/allitems for one album."""
     cur_tag = str(sync_tag or "0")
+    seen_tags: set[str] = set()
     for _ in range(10000):
         if cancel_event is not None and cancel_event.is_set():
             raise TaskCancelledError("任务已停止")
+        seen_tags.add(cur_tag)
         q = urllib.parse.urlencode(
             {
                 "ts": _millis(),
@@ -231,7 +259,7 @@ def iter_all_items_batches(
         last_page = bool(data.get("lastPage", True))
         next_tag = str(data.get("syncTag") or cur_tag)
         yield list(content), next_tag, last_page
-        if last_page or not content or next_tag == cur_tag:
+        if last_page or next_tag == cur_tag or next_tag in seen_tags:
             break
         cur_tag = next_tag
 
@@ -245,9 +273,11 @@ def iter_shared_album_items(
 ) -> Iterator[list[dict[str, Any]]]:
     """Yield batches of media items from a shared album."""
     cur_tag = "0"
+    seen_tags: set[str] = set()
     for _ in range(5000):
         if cancel_event is not None and cancel_event.is_set():
             raise TaskCancelledError("任务已停止")
+        seen_tags.add(cur_tag)
         q = urllib.parse.urlencode({"tag": cur_tag, "limit": max(1, min(int(limit), 100))})
         safe_aid = urllib.parse.quote(str(shared_album_id), safe="")
         st, payload = client.get_json(f"/gallery/share/album/{safe_aid}/images?{q}")
@@ -261,7 +291,7 @@ def iter_shared_album_items(
             yield list(content)
         last_page = bool(data.get("lastPage", True))
         next_tag = str(data.get("syncTag") or cur_tag)
-        if last_page or not content or next_tag == cur_tag:
+        if last_page or next_tag == cur_tag or next_tag in seen_tags:
             break
         cur_tag = next_tag
 
@@ -407,8 +437,15 @@ def download_and_decrypt_item(
     _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
 
     limiter = _RateLimiter(speed_limit_kbps)
-    block_paths: list[Path] = [staging_dir / f"{item_id}.b{idx}.part" for idx in range(len(blocks))]
-    merged_tmp = staging_dir / f"{item_id}.merged.tmp"
+    cleaned_tmp_id = re.sub(r"[^A-Za-z0-9_-]", "_", item_id)[:48] or "item"
+    if cleaned_tmp_id != item_id:
+        suffix = hashlib.sha1(item_id.encode("utf-8", errors="replace")).hexdigest()[:10]
+        safe_tmp_id = f"{cleaned_tmp_id}_{suffix}"
+    else:
+        safe_tmp_id = cleaned_tmp_id
+    block_paths: list[Path] = [staging_dir / f"{safe_tmp_id}.b{idx}.part" for idx in range(len(blocks))]
+    merged_tmp = staging_dir / f"{safe_tmp_id}.merged.tmp"
+    abort_event = threading.Event()
 
     def _download_one_block(idx: int, blk: dict[str, Any], out_path: Path) -> int:
         urls = blk.get("urls") or []
@@ -419,6 +456,8 @@ def download_and_decrypt_item(
         for url in urls:
             if cancel_event is not None and cancel_event.is_set():
                 raise TaskCancelledError("任务已停止")
+            if abort_event.is_set():
+                raise _BlockAbortedError("同文件其他分块已失败")
             try:
                 rc4 = Rc4Stream(secure_key) if secure_key else None
                 aes = (
@@ -438,10 +477,12 @@ def download_and_decrypt_item(
                             while True:
                                 if cancel_event is not None and cancel_event.is_set():
                                     raise TaskCancelledError("任务已停止")
+                                if abort_event.is_set():
+                                    raise _BlockAbortedError("同文件其他分块已失败")
                                 raw_chunk = resp.read(CHUNK_SIZE)
                                 if not raw_chunk:
                                     break
-                                limiter.consume(len(raw_chunk), cancel_event)
+                                limiter.consume(len(raw_chunk), cancel_event, abort_event)
                                 data = rc4.update(raw_chunk) if rc4 else raw_chunk
                                 if aes is not None:
                                     data = aes.update(data)
@@ -458,6 +499,8 @@ def download_and_decrypt_item(
                                 h_blk.update(tail)
                                 wf.write(tail)
                                 written += len(tail)
+                                if on_bytes is not None:
+                                    on_bytes(len(tail))
                     finally:
                         resp.close()
                 finally:
@@ -466,7 +509,7 @@ def download_and_decrypt_item(
                 if blk_expected_sha1 and h_blk.hexdigest().lower() != blk_expected_sha1:
                     raise MiCloudError("BLOCK_SHA1_MISMATCH", f"第 {idx} 个分块明文 SHA-1 校验失败", 502)
                 return written
-            except (TaskCancelledError, E2eeError):
+            except (TaskCancelledError, E2eeError, _BlockAbortedError):
                 raise
             except Exception as exc:
                 last_err = exc
@@ -484,8 +527,14 @@ def download_and_decrypt_item(
                     pool.submit(_download_one_block, idx, blk, block_paths[idx])
                     for idx, blk in enumerate(blocks)
                 ]
-                for fut in concurrent.futures.as_completed(futs):
-                    total_bytes += fut.result()
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        total_bytes += fut.result()
+                except BaseException:
+                    abort_event.set()
+                    for f in futs:
+                        f.cancel()
+                    raise
 
         # Merge blocks sequentially and verify full-file plaintext SHA-1
         h_full = hashlib.sha1()

@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -260,7 +261,20 @@ class MiCloudBackupService:
             "lastError": str(meta.get("lastError") or ""),
         }
 
-    def _public_task_view(self, task_id: str) -> dict[str, Any]:
+    def _snapshot_queue(self) -> tuple[str | None, dict[str, Any] | None, list[str]]:
+        with self._queue_cond:
+            active = self._active_job
+            active_tid = str(active["taskId"]) if active is not None else None
+            active_progress = dict(active["progress"]) if active is not None else None
+            queued_ids = [str(j["taskId"]) for j in self._queue]
+        return active_tid, active_progress, queued_ids
+
+    def _public_task_view(
+        self,
+        task_id: str,
+        *,
+        queue_snapshot: tuple[str | None, dict[str, Any] | None, list[str]] | None = None,
+    ) -> dict[str, Any]:
         t = self._tasks[task_id]
         account_id = str(t.get("accountId") or "")
         synced_count = 0
@@ -272,13 +286,12 @@ class MiCloudBackupService:
                 failed_count = ledger.count_failed(task_id)
             except Exception:
                 pass
-        active = self._active_job
-        queued_ids = [j["taskId"] for j in self._queue]
+        active_tid, active_progress, queued_ids = queue_snapshot or self._snapshot_queue()
         runtime_state = "idle"
         progress: dict[str, Any] | None = None
-        if active is not None and active["taskId"] == task_id:
+        if active_tid == task_id:
             runtime_state = "running"
-            progress = dict(active["progress"])
+            progress = dict(active_progress) if active_progress is not None else None
         elif task_id in queued_ids:
             runtime_state = "queued"
         return {
@@ -320,10 +333,11 @@ class MiCloudBackupService:
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
+            snap = self._snapshot_queue()
             accounts = [self._public_account_view(aid) for aid in sorted(self._accounts_meta)]
-            tasks = [self._public_task_view(tid) for tid in sorted(self._tasks)]
-            active_task_id = self._active_job["taskId"] if self._active_job else None
-            queued_task_ids = [j["taskId"] for j in self._queue]
+            tasks = [self._public_task_view(tid, queue_snapshot=snap) for tid in sorted(self._tasks)]
+            active_task_id = snap[0]
+            queued_task_ids = snap[2]
         runs = self.list_runs(limit=30)
         return {
             "defaultDataRoot": self.sandbox.default_logical_root,
@@ -352,7 +366,18 @@ class MiCloudBackupService:
             raise MiCloudError("AUTH_MISSING_USER", "登录响应缺少 userId", 502)
 
         with self._lock:
-            existing_id = relogin_account_id if (relogin_account_id and relogin_account_id in self._accounts_meta) else None
+            existing_id: str | None = None
+            if relogin_account_id:
+                if relogin_account_id not in self._accounts_meta:
+                    raise MiCloudError("ACCOUNT_NOT_FOUND", "要重新登录的账号不存在", 404)
+                expected_uid = str((self._accounts_meta[relogin_account_id]).get("userId") or "").strip()
+                if expected_uid and expected_uid != user_id:
+                    raise MiCloudError(
+                        "RELOGIN_USER_MISMATCH",
+                        "重新登录的小米账号与原账号不一致，请使用原账号登录",
+                        409,
+                    )
+                existing_id = relogin_account_id
             if existing_id is None:
                 for aid, meta in self._accounts_meta.items():
                     if str(meta.get("userId") or "") == user_id:
@@ -489,16 +514,75 @@ class MiCloudBackupService:
                     self._save_config_locked()
             raise
 
-    def delete_account(self, account_id: str, *, delete_tasks: bool = True) -> dict[str, Any]:
+    def _wait_tasks_idle(
+        self,
+        task_ids: set[str],
+        *,
+        account_id: str | None = None,
+        timeout: float = 15.0,
+    ) -> bool:
+        """Wait until none of the matching tasks/account are actively running.
+
+        Caller MUST NOT hold self._lock.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._queue_cond:
+            while True:
+                active = self._active_job
+                if active is None:
+                    return True
+                active_tid = str(active.get("taskId") or "")
+                active_aid = str(active.get("accountId") or "")
+                if active_tid not in task_ids and (account_id is None or active_aid != account_id):
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._queue_cond.wait(timeout=remaining)
+
+    def _wait_task_idle(self, task_id: str, timeout: float = 15.0) -> bool:
+        return self._wait_tasks_idle({task_id}, timeout=timeout)
+
+    def delete_account(self, account_id: str, *, delete_tasks: bool = True, wait_timeout: float = 15.0) -> dict[str, Any]:
         with self._lock:
             if account_id not in self._accounts_meta:
                 raise MiCloudError("ACCOUNT_NOT_FOUND", "指定的小米账号不存在", 404)
-            to_delete_tasks = [tid for tid, t in self._tasks.items() if t.get("accountId") == account_id]
-        if delete_tasks:
-            for tid in to_delete_tasks:
-                self.delete_task(tid)
+            acct_task_ids = [tid for tid, t in self._tasks.items() if t.get("accountId") == account_id]
+        acct_task_set = set(acct_task_ids)
+        # Stop queued/active jobs outside self._lock and wait for worker exit.
+        with self._queue_cond:
+            self._queue = collections.deque(
+                j
+                for j in self._queue
+                if str(j.get("accountId") or "") != account_id and str(j.get("taskId") or "") not in acct_task_set
+            )
+            if self._active_job is not None and (
+                str(self._active_job.get("accountId") or "") == account_id
+                or str(self._active_job.get("taskId") or "") in acct_task_set
+            ):
+                self._active_job["cancel"].set()
+        if not self._wait_tasks_idle(acct_task_set, account_id=account_id, timeout=wait_timeout):
+            raise MiCloudError("TASK_STOPPING", "该账号仍有正在停止中的备份任务，请稍后重试", 409)
+
         with self._lock:
-            self._accounts_meta.pop(account_id, None)
+            with self._queue_cond:
+                current_task_ids = [tid for tid, t in self._tasks.items() if t.get("accountId") == account_id]
+                current_task_set = set(current_task_ids)
+                if self._active_job is not None and (
+                    str(self._active_job.get("accountId") or "") == account_id
+                    or str(self._active_job.get("taskId") or "") in current_task_set
+                ):
+                    raise MiCloudError("TASK_STOPPING", "该账号仍有正在停止中的备份任务，请稍后重试", 409)
+                self._queue = collections.deque(
+                    j
+                    for j in self._queue
+                    if str(j.get("accountId") or "") != account_id
+                    and str(j.get("taskId") or "") not in current_task_set
+                )
+                if delete_tasks:
+                    for tid in current_task_ids:
+                        self._tasks.pop(tid, None)
+                self._accounts_meta.pop(account_id, None)
             self._sessions.pop(account_id, None)
             self._e2ee_keys.pop(account_id, None)
             self._clients.pop(account_id, None)
@@ -514,7 +598,7 @@ class MiCloudBackupService:
                     pass
             self._save_config_locked()
             self._save_secrets_locked()
-        return {"deleted": True, "deletedTaskIds": to_delete_tasks if delete_tasks else []}
+        return {"deleted": True, "deletedTaskIds": current_task_ids if delete_tasks else []}
 
     def e2ee_push(self, account_id: str) -> dict[str, Any]:
         client = self._get_client(account_id)
@@ -707,6 +791,8 @@ class MiCloudBackupService:
                 if task_id not in self._tasks:
                     raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
                 prev = self._tasks[task_id]
+                if str(prev.get("accountId") or "") != account_id:
+                    raise MiCloudError("TASK_ACCOUNT_IMMUTABLE", "编辑已有备份任务时不支持更换所属小米账号", 400)
             self._tasks[task_id] = {
                 "id": task_id,
                 "name": name,
@@ -736,10 +822,19 @@ class MiCloudBackupService:
             view = self._public_task_view(task_id)
         return {"task": view, "privateEffectivePath": private_effective_path}
 
-    def delete_task(self, task_id: str) -> dict[str, Any]:
-        self.stop_task(task_id)
+    def delete_task(self, task_id: str, *, wait_timeout: float = 15.0) -> dict[str, Any]:
         with self._lock:
-            task = self._tasks.pop(task_id, None)
+            if task_id not in self._tasks:
+                raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
+        self.stop_task(task_id)
+        if not self._wait_task_idle(task_id, timeout=wait_timeout):
+            raise MiCloudError("TASK_STOPPING", "任务正在停止中，请稍后重试", 409)
+        with self._lock:
+            with self._queue_cond:
+                if self._active_job is not None and self._active_job["taskId"] == task_id:
+                    raise MiCloudError("TASK_STOPPING", "任务正在停止中，请稍后重试", 409)
+                self._queue = collections.deque(j for j in self._queue if j["taskId"] != task_id)
+                task = self._tasks.pop(task_id, None)
             if task is None:
                 raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
             account_id = str(task.get("accountId") or "")
@@ -787,15 +882,19 @@ class MiCloudBackupService:
 
     def enqueue_task(self, task_id: str, *, mode: str = "sync", trigger_type: str = "manual") -> dict[str, Any]:
         with self._lock:
-            if task_id not in self._tasks:
+            task = self._tasks.get(task_id)
+            if task is None:
                 raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
-        with self._queue_cond:
-            if self._active_job is not None and self._active_job["taskId"] == task_id:
-                return {"queued": False, "alreadyRunning": True, "taskId": task_id}
-            if any(j["taskId"] == task_id for j in self._queue):
-                return {"queued": False, "alreadyQueued": True, "taskId": task_id}
-            self._queue.append({"taskId": task_id, "mode": mode, "triggerType": trigger_type})
-            self._queue_cond.notify_all()
+            account_id = str(task.get("accountId") or "")
+            with self._queue_cond:
+                if self._active_job is not None and self._active_job["taskId"] == task_id:
+                    return {"queued": False, "alreadyRunning": True, "taskId": task_id}
+                if any(j["taskId"] == task_id for j in self._queue):
+                    return {"queued": False, "alreadyQueued": True, "taskId": task_id}
+                self._queue.append(
+                    {"taskId": task_id, "accountId": account_id, "mode": mode, "triggerType": trigger_type}
+                )
+                self._queue_cond.notify_all()
         return {"queued": True, "taskId": task_id, "mode": mode}
 
     def stop_task(self, task_id: str) -> dict[str, Any]:
@@ -819,6 +918,7 @@ class MiCloudBackupService:
             cancel_ev = threading.Event()
             self._active_job = {
                 "taskId": job["taskId"],
+                "accountId": str(job.get("accountId") or ""),
                 "mode": job["mode"],
                 "triggerType": job["triggerType"],
                 "cancel": cancel_ev,
@@ -908,6 +1008,16 @@ class MiCloudBackupService:
         for attempt in range(1, MAX_ITEM_ATTEMPTS + 1):
             if cancel_event.is_set():
                 raise TaskCancelledError("任务已停止")
+            in_flight_lock = threading.Lock()
+            in_flight_bytes = 0
+
+            def _on_chunk_bytes(delta: int) -> None:
+                nonlocal in_flight_bytes
+                with in_flight_lock:
+                    in_flight_bytes += int(delta)
+                    cur = in_flight_bytes
+                self._update_progress(bytes=stats["bytes"] + cur)
+
             try:
                 res = download_and_decrypt_item(
                     client,
@@ -921,7 +1031,7 @@ class MiCloudBackupService:
                     speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
                     exif_backfill_jpeg=bool(task.get("exifBackfillJpeg", False)),
                     cancel_event=cancel_event,
-                    on_bytes=lambda b: self._update_progress(bytes=stats["bytes"] + b),
+                    on_bytes=_on_chunk_bytes,
                 )
                 ledger.record_synced_item(
                     task_id=task_id,
@@ -965,6 +1075,7 @@ class MiCloudBackupService:
                 raise
             except Exception as exc:
                 last_exc = exc
+            self._update_progress(bytes=stats["bytes"])
             if attempt < MAX_ITEM_ATTEMPTS and self._retry_backoff_sec > 0:
                 cancel_event.wait(self._retry_backoff_sec * attempt)
 
@@ -1031,6 +1142,8 @@ class MiCloudBackupService:
                         cancel_event=cancel_event,
                         stats=stats,
                     )
+                if stats["failed"] > 0:
+                    status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
                 message = f"失败项重试完成：成功 {stats['downloaded']}，跳过 {stats['skipped']}，仍失败 {stats['failed']}"
             else:
                 selected_personal = set(task.get("selectedAlbumIds") or [])
@@ -1084,8 +1197,9 @@ class MiCloudBackupService:
                             )
 
                 if stats["failed"] > 0:
-                    status = "partial"
-                    message = f"备份完成（部分失败）：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
+                    status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
+                    label = "备份失败" if status == "failed" else "备份完成（部分失败）"
+                    message = f"{label}：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
                 else:
                     message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
         except TaskCancelledError:
@@ -1111,15 +1225,18 @@ class MiCloudBackupService:
             message = f"备份异常中止：{type(exc).__name__}"
             self._log(logging.ERROR, "task_run_exception", task_id=task_id, exc_type=type(exc).__name__)
 
-        ledger.record_run_finish(
-            run_id=run_id,
-            status=status,
-            downloaded_count=stats["downloaded"],
-            skipped_count=stats["skipped"],
-            failed_count=stats["failed"],
-            bytes_transferred=stats["bytes"],
-            message=message,
-        )
+        try:
+            ledger.record_run_finish(
+                run_id=run_id,
+                status=status,
+                downloaded_count=stats["downloaded"],
+                skipped_count=stats["skipped"],
+                failed_count=stats["failed"],
+                bytes_transferred=stats["bytes"],
+                message=message,
+            )
+        except sqlite3.Error as exc:
+            self._log(logging.WARNING, "run_finish_ledger_error", task_id=task_id, exc_type=type(exc).__name__)
         with self._lock:
             if task_id in self._tasks:
                 self._tasks[task_id]["lastRunAt"] = _now_ts()
@@ -1134,7 +1251,10 @@ class MiCloudBackupService:
                     self._queue_cond.wait(timeout=1.0)
                 if self._stop_event.is_set():
                     return
-            self.run_next_job_sync()
+            try:
+                self.run_next_job_sync()
+            except Exception as exc:
+                self._log(logging.ERROR, "worker_loop_error", exc_type=type(exc).__name__)
 
     def _scheduler_loop(self) -> None:
         while not self._stop_event.wait(30.0):

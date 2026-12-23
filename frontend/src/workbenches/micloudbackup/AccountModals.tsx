@@ -53,6 +53,7 @@ export function AccountLoginModal({
   const [qrStatus, setQrStatus] = useState<string>('');
   const pollTimerRef = useRef<number | null>(null);
   const activeFlowRef = useRef<string>('');
+  const qrReqSeqRef = useRef(0);
 
   // Password state
   const [accountInput, setAccountInput] = useState('');
@@ -71,6 +72,7 @@ export function AccountLoginModal({
   const [manualDeviceId, setManualDeviceId] = useState('');
 
   const stopQrPolling = useCallback((cancelRemote: boolean) => {
+    qrReqSeqRef.current += 1;
     if (pollTimerRef.current !== null) {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -116,6 +118,7 @@ export function AccountLoginModal({
 
   const startQr = useCallback(async () => {
     stopQrPolling(true);
+    const seq = qrReqSeqRef.current;
     setError('');
     setBusy(true);
     setQrStatus('loading');
@@ -123,6 +126,10 @@ export function AccountLoginModal({
       const resp = await mcbPost<QrStartResp>('accounts/login-qr/start', {
         reloginAccountId: reloginAccount?.accountId,
       });
+      if (qrReqSeqRef.current !== seq) {
+        void mcbPost('accounts/login-qr/cancel', { flowId: resp.flowId }).catch(() => {});
+        return;
+      }
       setQrFlowId(resp.flowId);
       activeFlowRef.current = resp.flowId;
       setQrDataUrl(resp.qrDataUrl || '');
@@ -146,10 +153,13 @@ export function AccountLoginModal({
         }
       }, 2000);
     } catch (e) {
+      if (qrReqSeqRef.current !== seq) return;
       setQrStatus('error');
       setError(e instanceof Error ? e.message : '获取二维码失败');
     } finally {
-      setBusy(false);
+      if (qrReqSeqRef.current === seq) {
+        setBusy(false);
+      }
     }
   }, [onSuccess, reloginAccount?.accountId, stopQrPolling]);
 
@@ -165,6 +175,7 @@ export function AccountLoginModal({
       stopQrPolling(true);
       setQrFlowId('');
       setQrStatus('');
+      setBusy(false);
     }
     setError('');
     setTab(nextTab);

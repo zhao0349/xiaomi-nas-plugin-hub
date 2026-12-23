@@ -357,6 +357,8 @@ def _fetch_image_data_url(
     cookies: dict[str, str],
     http_fn: Callable[..., tuple[int, Any, bytes]] = default_http_request,
     allow_url_fn: Callable[[str], bool] = is_allowed_xiaomi_https_url,
+    *,
+    update_cookies: bool = False,
 ) -> str:
     if not allow_url_fn(url):
         return ""
@@ -364,6 +366,8 @@ def _fetch_image_data_url(
         st, headers, body = http_fn(url, headers={"Cookie": format_cookie_header(cookies)}, timeout=10.0)
     except (OSError, urllib.error.URLError, TimeoutError):
         return ""
+    if update_cookies and headers is not None:
+        cookies.update(parse_set_cookie_pairs(headers))
     if st != 200 or not body or len(body) > MAX_QR_IMAGE_BYTES:
         return ""
     mime = ""
@@ -646,10 +650,42 @@ class MiCloudClient:
         return st, payload
 
     def open_download_stream(self, url: str, timeout: float = 90.0) -> Any:
-        if not self._allow_download_url(url):
-            raise MiCloudError("UNTRUSTED_DOWNLOAD_URL", "媒体分块下载地址不在安全允许范围", 502)
-        req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_UA})
-        return urllib.request.urlopen(req, timeout=timeout)
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        cur_url = url
+        for _ in range(MAX_REDIRECTS + 1):
+            if not self._allow_download_url(cur_url):
+                raise MiCloudError("UNTRUSTED_DOWNLOAD_URL", "媒体分块下载地址不在安全允许范围", 502)
+            req = urllib.request.Request(cur_url, headers={"User-Agent": DEFAULT_UA})
+            try:
+                resp = opener.open(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (301, 302, 303, 307, 308):
+                    loc = ""
+                    if exc.headers is not None:
+                        loc = exc.headers.get("Location") or exc.headers.get("location") or ""
+                    exc.close()
+                    if not loc:
+                        raise MiCloudError(
+                            "BLOCK_HTTP_ERROR",
+                            f"分块下载重定向缺少 Location（HTTP {exc.code}）",
+                            502,
+                        ) from exc
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    continue
+                status = exc.code
+                exc.close()
+                raise MiCloudError("BLOCK_HTTP_ERROR", f"分块下载 HTTP {status}", 502) from exc
+            if resp.status not in (301, 302, 303, 307, 308):
+                return resp
+            loc = ""
+            if resp.headers is not None:
+                loc = resp.headers.get("Location") or resp.headers.get("location") or ""
+            status = resp.status
+            resp.close()
+            if not loc:
+                raise MiCloudError("BLOCK_HTTP_ERROR", f"分块下载重定向缺少 Location（HTTP {status}）", 502)
+            cur_url = urllib.parse.urljoin(cur_url, loc)
+        raise MiCloudError("TOO_MANY_REDIRECTS", "媒体分块下载重定向次数过多", 502)
 
     def send_auto_renewal(self) -> bool:
         try:
@@ -1114,7 +1150,13 @@ class PasswordLoginManager:
         if res.get("captchaUrl"):
             raw_cap = str(res["captchaUrl"])
             cap_url = raw_cap if raw_cap.startswith("http") else f"{self._account_base}{raw_cap}"
-            cap_data_url = _fetch_image_data_url(cap_url, ac, http_fn=self._http_fn, allow_url_fn=self._allow_url_fn)
+            cap_data_url = _fetch_image_data_url(
+                cap_url,
+                ac,
+                http_fn=self._http_fn,
+                allow_url_fn=self._allow_url_fn,
+                update_cookies=True,
+            )
             with self._lock:
                 self._flows[cur_flow_id] = {
                     "flowId": cur_flow_id,

@@ -161,7 +161,7 @@ def compute_target_rel_path(preset: str, album_dir: str, file_name: str, date_ta
     """Return relative path segments below the task root directory."""
     if preset == "album_ym":
         if date_taken_ms and date_taken_ms > 0:
-            dt = datetime.fromtimestamp(date_taken_ms / 1000.0, tz=timezone.utc)
+            dt = datetime.fromtimestamp(date_taken_ms / 1000.0).astimezone()
         else:
             dt = datetime.fromtimestamp(0, tz=timezone.utc)
         return (album_dir, f"{dt.year:04d}", f"{dt.month:02d}", file_name)

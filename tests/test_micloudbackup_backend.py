@@ -14,10 +14,14 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import importlib.util
 
@@ -760,6 +764,403 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual((pool_mount / "u10001" / "data" / "Nested" / "PrivParent" / ".MySecret" / "p1.jpg").read_bytes(), plain)
             finally:
                 svc.close()
+
+    def test_download_redirect_ssrf_and_valid_https_follow(self) -> None:
+        client = auth.MiCloudClient(
+            {"userId": "123456", "accountCookies": {"passToken": "pt"}, "cloudCookies": {"serviceToken": "st"}},
+        )
+
+        class _FakeOpener:
+            def __init__(self, handler_fn):
+                self._handler = handler_fn
+
+            def open(self, req: Any, timeout: float = 90.0):
+                return self._handler(req.full_url, timeout)
+
+        # 302 redirect to loopback MUST be rejected with UNTRUSTED_DOWNLOAD_URL
+        def _to_loopback(url: str, _timeout: float):
+            if url == "https://cdn.example.com/b0":
+                hdrs = email.message.Message()
+                hdrs.add_header("Location", "http://127.0.0.1:18120/secret")
+                raise urllib.error.HTTPError(url, 302, "Found", hdrs, io.BytesIO(b""))
+            raise AssertionError(f"Unexpected request to {url}")
+
+        with mock.patch.object(auth.urllib.request, "build_opener", return_value=_FakeOpener(_to_loopback)):
+            with self.assertRaises(auth.MiCloudError) as ctx:
+                client.open_download_stream("https://cdn.example.com/b0")
+            self.assertEqual(ctx.exception.code, "UNTRUSTED_DOWNLOAD_URL")
+
+        # Valid 302 redirect to another public HTTPS CDN MUST succeed
+        def _to_cdn2(url: str, _timeout: float):
+            if url == "https://cdn.example.com/b0":
+                hdrs = email.message.Message()
+                hdrs.add_header("Location", "https://cdn2.example.com/b0")
+                raise urllib.error.HTTPError(url, 302, "Found", hdrs, io.BytesIO(b""))
+            if url == "https://cdn2.example.com/b0":
+                return _make_fake_response(b"ok-bytes")
+            raise AssertionError(f"Unexpected request to {url}")
+
+        with mock.patch.object(auth.urllib.request, "build_opener", return_value=_FakeOpener(_to_cdn2)):
+            resp = client.open_download_stream("https://cdn.example.com/b0")
+            try:
+                self.assertEqual(resp.read(), b"ok-bytes")
+            finally:
+                resp.close()
+
+    def test_password_captcha_preserves_set_cookie(self) -> None:
+        seen_auth2_cookies: list[str] = []
+        tiny_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+        def _fake_http(
+            url: str,
+            *,
+            method: str = "GET",
+            headers: dict[str, str] | None = None,
+            data: bytes | None = None,
+            timeout: float = 30.0,
+        ):
+            cookie_hdr = (headers or {}).get("Cookie", "")
+            msg = email.message.Message()
+            if "/pass/serviceLogin?" in url:
+                body = (
+                    "&&&START&&&"
+                    + json.dumps({"sid": "i.mi.com", "callback": "https://i.mi.com/sts", "_sign": "sig", "qs": "qs"})
+                ).encode("utf-8")
+                return 200, msg, body
+            if "/pass/serviceLoginAuth2" in url:
+                seen_auth2_cookies.append(cookie_hdr)
+                if "ick=cap_cookie_123" not in cookie_hdr:
+                    body = ("&&&START&&&" + json.dumps({"captchaUrl": "/pass/getCode?t=1"})).encode("utf-8")
+                    return 200, msg, body
+                body = ("&&&START&&&" + json.dumps({"code": 0, "userId": "123456", "passToken": "pt_ok"})).encode("utf-8")
+                return 200, msg, body
+            if "/pass/getCode" in url:
+                msg.add_header("Content-Type", "image/png")
+                msg.add_header("Set-Cookie", "ick=cap_cookie_123; Path=/")
+                return 200, msg, tiny_png
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mgr = auth.PasswordLoginManager(on_completed=lambda s, _rid: {"userId": s["userId"]})
+        mgr._http_fn = _fake_http
+        r1 = mgr.start("user@example.com", "pw")
+        self.assertEqual(r1["status"], "captcha_required")
+        self.assertTrue(r1["captchaDataUrl"].startswith("data:image/png;base64,"))
+        # Second attempt MUST send the `ick` cookie captured from /pass/getCode
+        r2 = mgr.start("user@example.com", "pw", captcha_code="ABCD", flow_id=r1["flowId"])
+        self.assertEqual(r2["status"], "completed")
+        self.assertGreaterEqual(len(seen_auth2_cookies), 2)
+        self.assertIn("ick=cap_cookie_123", seen_auth2_cookies[1])
+
+    def test_relogin_mismatch_and_task_account_immutable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, {}),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid1 = svc.import_credentials({"userId": "111111111", "passToken": "pt1"})["account"]["accountId"]
+                aid2 = svc.import_credentials({"userId": "222222222", "passToken": "pt2"})["account"]["accountId"]
+
+                # Relogin with a different userId MUST be rejected with 409 RELOGIN_USER_MISMATCH
+                with self.assertRaises(auth.MiCloudError) as ctx:
+                    svc.import_credentials({"userId": "999888777", "passToken": "pt_other", "reloginAccountId": aid1})
+                self.assertEqual(ctx.exception.code, "RELOGIN_USER_MISMATCH")
+                self.assertEqual(ctx.exception.status, 409)
+                self.assertEqual(svc._accounts_meta[aid1]["userId"], "111111111")
+
+                # Editing an existing task with a different accountId MUST be rejected with 400
+                saved = svc.save_task({
+                    "name": "t1",
+                    "accountId": aid1,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                tid = saved["task"]["id"]
+                with self.assertRaises(auth.MiCloudError) as ctx2:
+                    svc.save_task({
+                        "id": tid,
+                        "name": "t1",
+                        "accountId": aid2,
+                        "targetDir": "/nas/pool0/u10001/data/Mi",
+                        "selectedAlbumIds": ["1"],
+                        "dirPreset": "album_flat",
+                        "schedule": "manual",
+                    })
+                self.assertEqual(ctx2.exception.code, "TASK_ACCOUNT_IMMUTABLE")
+                self.assertEqual(ctx2.exception.status, 400)
+            finally:
+                svc.close()
+
+    def test_retry_failed_status_empty_page_and_progress_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+            big_payload = os.urandom(3 * 64 * 1024 + 500)
+            media_store = {
+                "big1": {
+                    "item": {"id": "big1", "groupId": "1", "type": "image", "mimeType": "image/jpeg", "fileName": "big.jpg", "size": len(big_payload), "sha1": hashlib.sha1(big_payload).hexdigest(), "dateTaken": 1700000000000},
+                    "wire_blocks": [big_payload],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(big_payload).hexdigest(), "urls": ["mock://big1/0"], "size": len(big_payload)}]}},
+                },
+                "bad1": {
+                    "item": {"id": "bad1", "groupId": "1", "type": "image", "mimeType": "image/jpeg", "fileName": "bad.jpg", "size": 10, "sha1": hashlib.sha1(b"0123456789").hexdigest(), "dateTaken": 1700000000000},
+                    "wire_blocks": [b"0123456789"],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(b"0123456789").hexdigest(), "urls": ["mock://bad1/0"], "size": 10}]}},
+                },
+            }
+
+            client_holder: dict[str, _FakeMiCloudClient] = {}
+
+            def _factory(s: dict[str, Any], cb: Any):
+                c = _FakeMiCloudClient(s, cb, app_key_b64, media_store)
+                c.fail_always.add("bad1")
+                client_holder["c"] = c
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                tid = svc.save_task({
+                    "name": "t_prog",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                observed_bytes: list[int] = []
+                orig_update = svc._update_progress
+
+                def _spy_update(**kw: Any) -> None:
+                    if "bytes" in kw:
+                        observed_bytes.append(int(kw["bytes"]))
+                    orig_update(**kw)
+
+                svc._update_progress = _spy_update  # type: ignore[method-assign]
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                # Progress bytes must strictly increase across multiple 64 KiB chunks
+                self.assertGreaterEqual(max(observed_bytes), len(big_payload))
+                self.assertGreater(len(set(b for b in observed_bytes if b > 0)), 2)
+
+                # Retry when ALL failed items still fail MUST record status == "failed"
+                svc.enqueue_task(tid, mode="retry_failed", trigger_type="retry")
+                self.assertTrue(svc.run_next_job_sync())
+                runs = svc.list_runs(task_id=tid, limit=5)
+                self.assertEqual(runs[0]["status"], "failed")
+                self.assertEqual(runs[0]["failedCount"], 1)
+
+                # Empty page with lastPage=False and advancing syncTag must continue paging
+                pages = [
+                    (200, {"code": 0, "data": {"content": [], "syncTag": "10", "lastPage": False}}),
+                    (200, {"code": 0, "data": {"content": [{"id": "x1"}], "syncTag": "20", "lastPage": True}}),
+                ]
+                idx = {"i": 0}
+
+                class _EmptyPageClient:
+                    def get_json(self, _path: str):
+                        res = pages[idx["i"]]
+                        idx["i"] += 1
+                        return res
+
+                batches = list(gallery.iter_all_items_batches(_EmptyPageClient(), album_id="1", sync_tag="0"))
+                self.assertEqual(len(batches), 2)
+                self.assertEqual(batches[0][0], [])
+                self.assertEqual(batches[1][0], [{"id": "x1"}])
+            finally:
+                svc.close()
+
+    def test_gallery_temp_id_sanitization_and_multiblock_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            dest = pool_mount / "u10001" / "data" / "album"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+
+            bad_payload = b"hello"
+            item = {
+                "id": "../escape/x",
+                "type": "image",
+                "mimeType": "image/jpeg",
+                "fileName": "safe.jpg",
+                "size": len(bad_payload),
+                "sha1": hashlib.sha1(bad_payload).hexdigest(),
+                "dateTaken": 1700000000000,
+            }
+            block_abort_seen = threading.Event()
+            block_started = threading.Event()
+
+            class _SlowFailClient:
+                def get_json(self, _path: str):
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {
+                                "blocks": [
+                                    {"sha1": "deadbeef", "urls": ["mock://b0"], "size": 5},
+                                    {"sha1": "deadbeef", "urls": ["mock://b1"], "size": 5},
+                                ]
+                            }
+                        },
+                    }
+
+                def open_download_stream(self, url: str, timeout: float = 90.0):
+                    if url == "mock://b0":
+                        raise RuntimeError("boom")
+                    block_started.set()
+
+                    class _SlowResp:
+                        status = 200
+                        _reads = 0
+
+                        def read(self, _n: int) -> bytes:
+                            self._reads += 1
+                            if self._reads == 1:
+                                return b"a"
+                            time.sleep(0.05)
+                            if self._reads > 20:
+                                return b""
+                            return b"a"
+
+                        def close(self) -> None:
+                            block_abort_seen.set()
+
+                    return _SlowResp()
+
+            t0 = time.monotonic()
+            with self.assertRaises(auth.MiCloudError):
+                gallery.download_and_decrypt_item(
+                    _SlowFailClient(),
+                    item,
+                    is_shared=False,
+                    gallery_keys={},
+                    sandbox=sandbox,
+                    dest_dir=dest,
+                    final_filename="safe.jpg",
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8)
+            self.assertFalse((dest / "escape").exists())
+            self.assertFalse((dest.parent / "escape").exists())
+
+    def test_delete_account_while_running_keeps_worker_alive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+            plain = b"media-bytes-123"
+            slow_entered = threading.Event()
+            release_slow = threading.Event()
+            media_store = {
+                "slow1": {
+                    "item": {"id": "slow1", "groupId": "1", "type": "image", "mimeType": "image/jpeg", "fileName": "s1.jpg", "size": len(plain), "sha1": hashlib.sha1(plain).hexdigest(), "dateTaken": 1700000000000},
+                    "wire_blocks": [plain],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(plain).hexdigest(), "urls": ["mock://slow1/0"], "size": len(plain)}]}},
+                },
+                "fast2": {
+                    "item": {"id": "fast2", "groupId": "1", "type": "image", "mimeType": "image/jpeg", "fileName": "f2.jpg", "size": len(plain), "sha1": hashlib.sha1(plain).hexdigest(), "dateTaken": 1700000000000},
+                    "wire_blocks": [plain],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(plain).hexdigest(), "urls": ["mock://fast2/0"], "size": len(plain)}]}},
+                },
+            }
+
+            class _SlowClient(_FakeMiCloudClient):
+                def open_download_stream(self, url: str, timeout: float = 90.0):
+                    if "slow1" in url:
+                        slow_entered.set()
+                        release_slow.wait(timeout=3.0)
+                    return super().open_download_stream(url, timeout=timeout)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _SlowClient(s, cb, app_key_b64, media_store),
+                start_scheduler=True,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid1 = svc.import_credentials({"userId": "111111111", "passToken": "pt1"})["account"]["accountId"]
+                aid2 = svc.import_credentials({"userId": "222222222", "passToken": "pt2"})["account"]["accountId"]
+                tid1 = svc.save_task({
+                    "name": "t1",
+                    "accountId": aid1,
+                    "targetDir": "/nas/pool0/u10001/data/A1",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+                tid2 = svc.save_task({
+                    "name": "t2",
+                    "accountId": aid2,
+                    "targetDir": "/nas/pool0/u10001/data/A2",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                svc.enqueue_task(tid1)
+                self.assertTrue(slow_entered.wait(timeout=5.0))
+
+                # Short timeout while job is still blocked MUST return 409 TASK_STOPPING
+                with self.assertRaises(auth.MiCloudError) as ctx:
+                    svc.delete_account(aid1, wait_timeout=0.05)
+                self.assertEqual(ctx.exception.code, "TASK_STOPPING")
+                self.assertEqual(ctx.exception.status, 409)
+
+                # Once released, deleting account1 completes cleanly and worker stays alive
+                release_slow.set()
+                del_res = svc.delete_account(aid1, wait_timeout=5.0)
+                self.assertTrue(del_res["deleted"])
+                self.assertIsNotNone(svc._worker_thread)
+                self.assertTrue(svc._worker_thread.is_alive())
+
+                # Subsequent job on account2 still executes on the same worker thread
+                svc.enqueue_task(tid2)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if svc.list_runs(task_id=tid2, limit=1):
+                        if svc.list_runs(task_id=tid2, limit=1)[0]["status"] == "succeeded":
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(svc._worker_thread.is_alive())
+                self.assertEqual(svc.list_runs(task_id=tid2, limit=1)[0]["status"], "succeeded")
+            finally:
+                release_slow.set()
+                svc.close()
+
+    def test_album_ym_and_exif_use_local_timezone(self) -> None:
+        ts_ms = 1767222000000  # 2025-12-31 23:00:00 UTC (2026-01-01 07:00:00 in UTC+8)
+        expected_dt = datetime.fromtimestamp(ts_ms / 1000.0).astimezone()
+        rel = paths.compute_target_rel_path("album_ym", "相机", "a.jpg", ts_ms)
+        self.assertEqual(rel, ("相机", f"{expected_dt.year:04d}", f"{expected_dt.month:02d}", "a.jpg"))
+
+        minimal_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xda\x00\x02\xff\xd9"
+        patched, modified = exif.ensure_jpeg_datetime_original(minimal_jpeg, ts_ms)
+        self.assertTrue(modified)
+        self.assertIn(expected_dt.strftime("%Y:%m:%d %H:%M:%S").encode("ascii"), patched)
 
 
 if __name__ == "__main__":

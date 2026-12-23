@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
@@ -94,12 +94,26 @@ export function TaskModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  const accountsRef = useRef(accounts);
+  accountsRef.current = accounts;
+  const wasOpenRef = useRef(false);
+  const initializedTaskIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (!isOpen) {
+      wasOpenRef.current = false;
+      initializedTaskIdRef.current = null;
       setBrowseTarget(null);
       setPrivateConfirmOpen(false);
       return;
     }
+    const nextTaskId = editingTask?.id ?? null;
+    if (wasOpenRef.current && initializedTaskIdRef.current === nextTaskId) {
+      return;
+    }
+    wasOpenRef.current = true;
+    initializedTaskIdRef.current = nextTaskId;
+
     setError('');
     setAlbumsError('');
     setAlbumSearch('');
@@ -121,7 +135,7 @@ export function TaskModal({
       setPrivateFolderName(editingTask.privateFolderName || '私密相册');
       setPrivateHideDot(Boolean(editingTask.privateHideDot));
     } else {
-      const firstAcct = accounts[0]?.accountId || '';
+      const firstAcct = accountsRef.current[0]?.accountId || '';
       const defaultDir = `${defaultDataRoot.replace(/\/+$/, '')}/小米云相册`;
       setName('小米云相册备份');
       setAccountId(firstAcct);
@@ -140,7 +154,13 @@ export function TaskModal({
       setPrivateFolderName('私密相册');
       setPrivateHideDot(true);
     }
-  }, [isOpen, editingTask, accounts, defaultDataRoot]);
+  }, [isOpen, editingTask, defaultDataRoot]);
+
+  useEffect(() => {
+    if (isOpen && !editingTask && !accountId && accounts.length > 0) {
+      setAccountId(accounts[0].accountId);
+    }
+  }, [isOpen, editingTask, accountId, accounts]);
 
   const loadAlbums = useCallback(async (aid: string, refresh: boolean) => {
     if (!aid) {

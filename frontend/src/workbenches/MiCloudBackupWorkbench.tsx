@@ -41,6 +41,7 @@ export function MiCloudBackupWorkbench() {
   const [failedTask, setFailedTask] = useState<MiCloudTaskSummary | null>(null);
   const [failedItems, setFailedItems] = useState<MiCloudFailedItem[]>([]);
   const [failedLoading, setFailedLoading] = useState(false);
+  const [modalBusy, setModalBusy] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -555,12 +556,21 @@ export function MiCloudBackupWorkbench() {
             <button
               type="button"
               className="hg-btn"
+              disabled={modalBusy}
               onClick={async () => {
-                if (!failedTask) return;
-                await mcbPost('tasks/clear-failed', { taskId: failedTask.id });
-                setFailedTask(null);
-                showNotice('已清空失败项列表');
-                void refreshState(true);
+                if (!failedTask || modalBusy) return;
+                setModalBusy(true);
+                setError('');
+                try {
+                  await mcbPost('tasks/clear-failed', { taskId: failedTask.id });
+                  setFailedTask(null);
+                  showNotice('已清空失败项列表');
+                  void refreshState(true);
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : '清空失败列表失败');
+                } finally {
+                  setModalBusy(false);
+                }
               }}
             >
               清空列表
@@ -568,12 +578,21 @@ export function MiCloudBackupWorkbench() {
             <button
               type="button"
               className="hg-btn hg-btn-primary"
+              disabled={modalBusy}
               onClick={async () => {
-                if (!failedTask) return;
-                await mcbPost('tasks/retry-failed', { taskId: failedTask.id });
-                setFailedTask(null);
-                showNotice('已将失败文件加入重试队列');
-                void refreshState(true);
+                if (!failedTask || modalBusy) return;
+                setModalBusy(true);
+                setError('');
+                try {
+                  await mcbPost('tasks/retry-failed', { taskId: failedTask.id });
+                  setFailedTask(null);
+                  showNotice('已将失败文件加入重试队列');
+                  void refreshState(true);
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : '重试失败项失败');
+                } finally {
+                  setModalBusy(false);
+                }
               }}
               data-testid="mcb-retry-failed-btn"
             >
@@ -606,21 +625,30 @@ export function MiCloudBackupWorkbench() {
         onClose={() => setConfirmDeleteAccount(null)}
         footer={
           <div className="mcb-field-row">
-            <button type="button" className="hg-btn" onClick={() => setConfirmDeleteAccount(null)}>
+            <button type="button" className="hg-btn" disabled={modalBusy} onClick={() => setConfirmDeleteAccount(null)}>
               取消
             </button>
             <button
               type="button"
               className="hg-btn hg-btn-primary"
+              disabled={modalBusy}
               onClick={async () => {
-                if (!confirmDeleteAccount) return;
-                await mcbPost('accounts/delete', {
-                  accountId: confirmDeleteAccount.accountId,
-                  deleteTasks: true,
-                });
-                setConfirmDeleteAccount(null);
-                showNotice('已移除账号及其凭据（NAS 已备份文件保持不变）');
-                void refreshState(true);
+                if (!confirmDeleteAccount || modalBusy) return;
+                setModalBusy(true);
+                setError('');
+                try {
+                  await mcbPost('accounts/delete', {
+                    accountId: confirmDeleteAccount.accountId,
+                    deleteTasks: true,
+                  });
+                  setConfirmDeleteAccount(null);
+                  showNotice('已移除账号及其凭据（NAS 已备份文件保持不变）');
+                  void refreshState(true);
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : '移除账号失败');
+                } finally {
+                  setModalBusy(false);
+                }
               }}
             >
               确认移除
@@ -640,18 +668,27 @@ export function MiCloudBackupWorkbench() {
         onClose={() => setConfirmDeleteTask(null)}
         footer={
           <div className="mcb-field-row">
-            <button type="button" className="hg-btn" onClick={() => setConfirmDeleteTask(null)}>
+            <button type="button" className="hg-btn" disabled={modalBusy} onClick={() => setConfirmDeleteTask(null)}>
               取消
             </button>
             <button
               type="button"
               className="hg-btn hg-btn-primary"
+              disabled={modalBusy}
               onClick={async () => {
-                if (!confirmDeleteTask) return;
-                await mcbPost('tasks/delete', { taskId: confirmDeleteTask.id });
-                setConfirmDeleteTask(null);
-                showNotice('已删除备份任务（NAS 已备份文件保持不变）');
-                void refreshState(true);
+                if (!confirmDeleteTask || modalBusy) return;
+                setModalBusy(true);
+                setError('');
+                try {
+                  await mcbPost('tasks/delete', { taskId: confirmDeleteTask.id });
+                  setConfirmDeleteTask(null);
+                  showNotice('已删除备份任务（NAS 已备份文件保持不变）');
+                  void refreshState(true);
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : '删除任务失败');
+                } finally {
+                  setModalBusy(false);
+                }
               }}
             >
               确认删除

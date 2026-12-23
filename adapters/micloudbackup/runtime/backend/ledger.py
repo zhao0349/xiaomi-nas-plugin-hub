@@ -338,7 +338,7 @@ class AccountLedger:
             self._conn.execute(
                 """
                 DELETE FROM sync_runs WHERE run_id NOT IN (
-                    SELECT run_id FROM sync_runs ORDER BY started_at DESC LIMIT ?
+                    SELECT run_id FROM sync_runs ORDER BY started_at DESC, rowid DESC LIMIT ?
                 )
                 """,
                 (MAX_RUNS_RETAINED,),
@@ -352,13 +352,13 @@ class AccountLedger:
                 rows = self._conn.execute(
                     """
                     SELECT * FROM sync_runs WHERE task_id = ?
-                    ORDER BY started_at DESC LIMIT ?
+                    ORDER BY started_at DESC, rowid DESC LIMIT ?
                     """,
                     (task_id, lim),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM sync_runs ORDER BY started_at DESC LIMIT ?",
+                    "SELECT * FROM sync_runs ORDER BY started_at DESC, rowid DESC LIMIT ?",
                     (lim,),
                 ).fetchall()
         return [
