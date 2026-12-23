@@ -27,6 +27,7 @@ const PLUGIN_BRAND_ICONS: Record<string, string> = {
   webdav: "assets/icons/webdav.svg",
   "115sync": "assets/icons/115sync.svg",
   aliyundrivesync: "assets/icons/aliyundrivesync.svg",
+  micloudbackup: "assets/icons/micloudbackup.svg",
   nvr: "assets/icons/nvr.svg",
   songloft: "assets/icons/songloft.svg",
   qbittorrent: "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
@@ -121,6 +122,7 @@ export default defineConfig({
           "motrix",
           "115sync",
           "aliyundrivesync",
+          "micloudbackup",
         ];
         for (const pluginId of plugins) {
           const uiOutDir = path.resolve(__dirname, "adapters", pluginId, "ui");

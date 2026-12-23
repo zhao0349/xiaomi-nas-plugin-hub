@@ -124,6 +124,7 @@ jobs:
           # and this exclusion should be removed in the same change.
           ui_smoke_excluded_dirs = (
               "adapters/songloft/",
+              "adapters/micloudbackup/",
           )
 
           def needs_windows(path: str) -> bool:
@@ -364,7 +365,7 @@ jobs:
           cd "${NAS_ROOT}/data/plugin/plugin-hub/current"
           test ! -e hub/services
           test ! -e "${NAS_ROOT}/data/plugin/plugin-hub/catalog/bundles"
-          for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync nvr songloft; do
+          for plugin in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync nvr songloft micloudbackup; do
             python3 -m hub.cli \
               --catalog-dir "${WORK_DIR}/catalog" \
               --public-key "${NAS_ROOT}/data/plugin/plugin-hub/trusted-repository-public.pem" \
@@ -394,7 +395,9 @@ jobs:
 
           test -s "${NAS_ROOT}/data/plugin/songloft/current/sdk_http.py"
           test -s "${NAS_ROOT}/data/plugin/songloft/current/backend/app.py"
-          for ui_key in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync nvr songloft; do
+          test -s "${NAS_ROOT}/data/plugin/micloudbackup/current/sdk_http.py"
+          test -s "${NAS_ROOT}/data/plugin/micloudbackup/current/backend/app.py"
+          for ui_key in devicemanager dockerctl pcbackup motrix webdav qbittorrent 115sync aliyundrivesync nvr songloft micloudbackup; do
             test -f "${NAS_ROOT}/data/plugin/www/u10001/${ui_key}/index.html"
             test -f "${NAS_ROOT}/home/u10001/plugin/${ui_key}/src/ui/index.html"
           done
@@ -406,7 +409,7 @@ jobs:
             --root "${NAS_ROOT}" \
             --no-system \
             status > "${WORK_DIR}/status.json"
-          python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert len(s["catalog"]["packages"]) == 10 and all(p["status"] == "installed" for p in s["catalog"]["packages"])' "${WORK_DIR}/status.json"
+          python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert len(s["catalog"]["packages"]) == 11 and all(p["status"] == "installed" for p in s["catalog"]["packages"])' "${WORK_DIR}/status.json"
 
           python3 -m hub.cli \
             --catalog-dir "${NAS_ROOT}/data/plugin/plugin-hub/catalog" \
@@ -415,7 +418,7 @@ jobs:
             --root "${NAS_ROOT}" \
             --no-system \
             diagnostics --output "${WORK_DIR}/diagnostics.json"
-          python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 2; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert bool(d["hub"]["version"]); assert isinstance(d["hub"]["services"]["hub"], dict); assert len(d["plugins"]["packages"]) == 10' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
+          python3 -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding="utf-8")); assert p.stat().st_size <= 524288; assert d["schemaVersion"] == 2; assert d["logs"]["enabled"] is False; assert d["hub"]["trustAnchor"]["sha256"] == sys.argv[2]; assert bool(d["hub"]["version"]); assert isinstance(d["hub"]["services"]["hub"], dict); assert len(d["plugins"]["packages"]) == 11' "${WORK_DIR}/diagnostics.json" "${PUB_FP}"
 
           # Only the test client is staged from source. Both NAS services run from the repaired installation.
           cd "${WORK_DIR}"

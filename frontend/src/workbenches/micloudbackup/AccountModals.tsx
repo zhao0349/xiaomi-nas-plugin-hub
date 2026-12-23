@@ -1,0 +1,569 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { HyperGlassTextarea } from '../../components/HyperGlassTextarea';
+import { SegmentedControl } from '../../components/SegmentedControl';
+import { mcbGet, mcbPost } from './client';
+import type { MiCloudAccountSummary } from './types';
+
+type LoginTab = 'qr' | 'password' | 'import';
+
+interface QrStartResp {
+  flowId: string;
+  status: string;
+  qrDataUrl: string;
+  timeoutSec: number;
+}
+
+interface QrStatusResp {
+  flowId: string;
+  status: 'waiting' | 'scanned' | 'completed' | 'expired' | 'error' | 'cancelled';
+  error: string | null;
+  account: MiCloudAccountSummary | null;
+}
+
+interface PasswordStartResp {
+  status: 'completed' | 'captcha_required' | 'twofa_required';
+  flowId?: string;
+  captchaDataUrl?: string;
+  channel?: 'phone' | 'email';
+  maskedTarget?: string;
+  account?: MiCloudAccountSummary;
+}
+
+export interface AccountLoginModalProps {
+  isOpen: boolean;
+  reloginAccount: MiCloudAccountSummary | null;
+  onClose: () => void;
+  onSuccess: (account: MiCloudAccountSummary) => void;
+}
+
+export function AccountLoginModal({
+  isOpen,
+  reloginAccount,
+  onClose,
+  onSuccess,
+}: AccountLoginModalProps) {
+  const [tab, setTab] = useState<LoginTab>('qr');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  // QR state
+  const [qrFlowId, setQrFlowId] = useState('');
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [qrStatus, setQrStatus] = useState<string>('');
+  const pollTimerRef = useRef<number | null>(null);
+  const activeFlowRef = useRef<string>('');
+  const qrReqSeqRef = useRef(0);
+
+  // Password state
+  const [accountInput, setAccountInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [captchaUrl, setCaptchaUrl] = useState('');
+  const [captchaCode, setCaptchaCode] = useState('');
+  const [pwFlowId, setPwFlowId] = useState('');
+  const [twofaChannel, setTwofaChannel] = useState<'phone' | 'email' | null>(null);
+  const [twofaTarget, setTwofaTarget] = useState('');
+  const [twofaCode, setTwofaCode] = useState('');
+
+  // Import state
+  const [curlText, setCurlText] = useState('');
+  const [manualUid, setManualUid] = useState('');
+  const [manualPassToken, setManualPassToken] = useState('');
+  const [manualDeviceId, setManualDeviceId] = useState('');
+
+  const stopQrPolling = useCallback((cancelRemote: boolean) => {
+    qrReqSeqRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    const fid = activeFlowRef.current;
+    activeFlowRef.current = '';
+    if (cancelRemote && fid) {
+      void mcbPost('accounts/login-qr/cancel', { flowId: fid }).catch(() => {});
+    }
+  }, []);
+
+  const resetAll = useCallback(() => {
+    stopQrPolling(true);
+    setError('');
+    setBusy(false);
+    setQrFlowId('');
+    setQrDataUrl('');
+    setQrStatus('');
+    setAccountInput('');
+    setPasswordInput('');
+    setCaptchaUrl('');
+    setCaptchaCode('');
+    setPwFlowId('');
+    setTwofaChannel(null);
+    setTwofaTarget('');
+    setTwofaCode('');
+    setCurlText('');
+    setManualUid('');
+    setManualPassToken('');
+    setManualDeviceId('');
+  }, [stopQrPolling]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      resetAll();
+      return;
+    }
+    setTab('qr');
+    return () => {
+      stopQrPolling(true);
+    };
+  }, [isOpen, resetAll, stopQrPolling]);
+
+  const startQr = useCallback(async () => {
+    stopQrPolling(true);
+    const seq = qrReqSeqRef.current;
+    setError('');
+    setBusy(true);
+    setQrStatus('loading');
+    try {
+      const resp = await mcbPost<QrStartResp>('accounts/login-qr/start', {
+        reloginAccountId: reloginAccount?.accountId,
+      });
+      if (qrReqSeqRef.current !== seq) {
+        void mcbPost('accounts/login-qr/cancel', { flowId: resp.flowId }).catch(() => {});
+        return;
+      }
+      setQrFlowId(resp.flowId);
+      activeFlowRef.current = resp.flowId;
+      setQrDataUrl(resp.qrDataUrl || '');
+      setQrStatus('waiting');
+      pollTimerRef.current = window.setInterval(async () => {
+        const fid = activeFlowRef.current;
+        if (!fid) return;
+        try {
+          const st = await mcbGet<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(fid)}`);
+          if (activeFlowRef.current !== fid) return;
+          setQrStatus(st.status);
+          if (st.status === 'completed' && st.account) {
+            stopQrPolling(false);
+            onSuccess(st.account);
+          } else if (st.status === 'expired' || st.status === 'error') {
+            stopQrPolling(false);
+            setError(st.error || '扫码登录未完成，请重试');
+          }
+        } catch {
+          // Keep polling quietly on transient network hiccup
+        }
+      }, 2000);
+    } catch (e) {
+      if (qrReqSeqRef.current !== seq) return;
+      setQrStatus('error');
+      setError(e instanceof Error ? e.message : '获取二维码失败');
+    } finally {
+      if (qrReqSeqRef.current === seq) {
+        setBusy(false);
+      }
+    }
+  }, [onSuccess, reloginAccount?.accountId, stopQrPolling]);
+
+  useEffect(() => {
+    if (isOpen && tab === 'qr' && !qrFlowId && !qrStatus) {
+      void startQr();
+    }
+  }, [isOpen, tab, qrFlowId, qrStatus, startQr]);
+
+  const handleTabChange = (next: string) => {
+    const nextTab = next as LoginTab;
+    if (nextTab !== 'qr') {
+      stopQrPolling(true);
+      setQrFlowId('');
+      setQrStatus('');
+      setBusy(false);
+    }
+    setError('');
+    setTab(nextTab);
+  };
+
+  const handlePasswordSubmit = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      const resp = await mcbPost<PasswordStartResp>('accounts/login-password/start', {
+        account: accountInput.trim(),
+        password: passwordInput,
+        captchaCode: captchaCode.trim(),
+        flowId: pwFlowId || undefined,
+        reloginAccountId: reloginAccount?.accountId,
+      });
+      if (resp.status === 'completed' && resp.account) {
+        onSuccess(resp.account);
+      } else if (resp.status === 'captcha_required') {
+        setPwFlowId(resp.flowId || '');
+        setCaptchaUrl(resp.captchaDataUrl || '');
+        setCaptchaCode('');
+      } else if (resp.status === 'twofa_required') {
+        setPwFlowId(resp.flowId || '');
+        setTwofaChannel(resp.channel || 'phone');
+        setTwofaTarget(resp.maskedTarget || '');
+        setTwofaCode('');
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '登录失败，请检查账号和密码');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTwofaVerify = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      const resp = await mcbPost<{ account: MiCloudAccountSummary }>('accounts/login-password/verify', {
+        flowId: pwFlowId,
+        code: twofaCode.trim(),
+      });
+      onSuccess(resp.account);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '二次验证失败，请重试');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportSubmit = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      const resp = await mcbPost<{ account: MiCloudAccountSummary }>('accounts/import-credentials', {
+        curlText: curlText.trim() || undefined,
+        userId: manualUid.trim() || undefined,
+        passToken: manualPassToken.trim() || undefined,
+        deviceId: manualDeviceId.trim() || undefined,
+        reloginAccountId: reloginAccount?.accountId,
+      });
+      onSuccess(resp.account);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '导入凭据验证失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const footer = (
+    <div className="mcb-field-row">
+      <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
+        取消
+      </button>
+      {tab === 'qr' ? (
+        <button
+          type="button"
+          className="hg-btn hg-btn-primary"
+          onClick={() => void startQr()}
+          disabled={busy}
+          data-testid="mcb-qr-refresh-btn"
+        >
+          刷新二维码
+        </button>
+      ) : tab === 'password' ? (
+        twofaChannel ? (
+          <button
+            type="button"
+            className="hg-btn hg-btn-primary"
+            onClick={() => void handleTwofaVerify()}
+            disabled={busy || !twofaCode.trim()}
+            data-testid="mcb-2fa-submit-btn"
+          >
+            {busy ? '验证中…' : '提交验证码'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="hg-btn hg-btn-primary"
+            onClick={() => void handlePasswordSubmit()}
+            disabled={busy || !accountInput.trim() || !passwordInput}
+            data-testid="mcb-pw-submit-btn"
+          >
+            {busy ? '登录中…' : '登录'}
+          </button>
+        )
+      ) : (
+        <button
+          type="button"
+          className="hg-btn hg-btn-primary"
+          onClick={() => void handleImportSubmit()}
+          disabled={busy || (!curlText.trim() && (!manualUid.trim() || !manualPassToken.trim()))}
+          data-testid="mcb-import-submit-btn"
+        >
+          {busy ? '校验并保存…' : '验证并导入'}
+        </button>
+      )}
+    </div>
+  );
+
+  return (
+    <HyperGlassModal
+      isOpen={isOpen}
+      modalId="mcb-login-modal"
+      title={reloginAccount ? `重新登录：${reloginAccount.nickname}` : '添加小米账号'}
+      subtitle="凭据仅存储在 NAS 本地 0600 文件中，支持多账号独立隔离。"
+      onClose={onClose}
+      footer={footer}
+      dialogTestId="mcb-login-dialog"
+    >
+      <div className="mcb-form-stack">
+        <SegmentedControl
+          options={[
+            { id: 'qr', label: '扫码登录' },
+            { id: 'password', label: '账号密码' },
+            { id: 'import', label: '导入 cURL / passToken' },
+          ]}
+          value={tab}
+          onChange={handleTabChange}
+          ariaLabel="登录方式"
+        />
+
+        {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
+
+        {tab === 'qr' ? (
+          <div className="mcb-qr-wrap">
+            {qrDataUrl ? (
+              <img className="mcb-qr-img" src={qrDataUrl} alt="小米账号登录二维码" />
+            ) : (
+              <p className="mcb-field-hint">{qrStatus === 'loading' ? '正在获取登录二维码…' : '暂未获取到二维码'}</p>
+            )}
+            <p className="mcb-field-hint" role="status">
+              {qrStatus === 'waiting' && '请使用小米手机「扫一扫」或「设置 → 小米账号」扫码确认'}
+              {qrStatus === 'scanned' && '已扫码，请在手机上点击「确认登录」'}
+              {qrStatus === 'expired' && '二维码已过期，请点击下方「刷新二维码」'}
+              {qrStatus === 'error' && '未能完成扫码登录，请刷新二维码或改用其他方式'}
+              {qrStatus === 'loading' && '正在连接小米登录服务…'}
+            </p>
+          </div>
+        ) : null}
+
+        {tab === 'password' ? (
+          twofaChannel ? (
+            <div className="mcb-form-stack">
+              <p className="hg-modal-info-box">
+                该账号已开启安全验证，验证码已发送至{twofaChannel === 'phone' ? '手机' : '邮箱'}（{twofaTarget || '已绑定目标'}）。
+              </p>
+              <label className="mcb-field">
+                <span className="mcb-field-label">二次验证码</span>
+                <input
+                  type="text"
+                  className="hg-input mcb-code-input"
+                  value={twofaCode}
+                  onChange={(e) => setTwofaCode(e.target.value)}
+                  placeholder="请输入验证码"
+                  autoComplete="one-time-code"
+                  data-testid="mcb-2fa-input"
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="mcb-form-stack">
+              <label className="mcb-field">
+                <span className="mcb-field-label">小米账号</span>
+                <input
+                  type="text"
+                  className="hg-input"
+                  value={accountInput}
+                  onChange={(e) => setAccountInput(e.target.value)}
+                  placeholder="手机号 / 邮箱 / 小米 ID"
+                  autoComplete="username"
+                  data-testid="mcb-pw-account-input"
+                />
+              </label>
+              <label className="mcb-field">
+                <span className="mcb-field-label">密码</span>
+                <input
+                  type="password"
+                  className="hg-input"
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="输入小米账号密码"
+                  autoComplete="current-password"
+                  data-testid="mcb-pw-password-input"
+                />
+              </label>
+              {captchaUrl ? (
+                <div className="mcb-field">
+                  <span className="mcb-field-label">图形验证码</span>
+                  <div className="mcb-field-row">
+                    <img className="mcb-captcha-img" src={captchaUrl} alt="图形验证码" />
+                    <input
+                      type="text"
+                      className="hg-input mcb-grow"
+                      value={captchaCode}
+                      onChange={(e) => setCaptchaCode(e.target.value)}
+                      placeholder="输入图中字符"
+                    />
+                  </div>
+                </div>
+              ) : null}
+              <p className="mcb-field-hint">
+                密码仅用于向小米官方接口计算哈希并换取会话令牌，NAS 不会保存明文密码。
+              </p>
+            </div>
+          )
+        ) : null}
+
+        {tab === 'import' ? (
+          <div className="mcb-form-stack">
+            <label className="mcb-field">
+              <span className="mcb-field-label">粘贴 DevTools cURL（可选，推荐）</span>
+              <HyperGlassTextarea
+                rows={4}
+                variant="code"
+                value={curlText}
+                onChange={(e) => setCurlText(e.target.value)}
+                placeholder="在浏览器登录 i.mi.com 后，复制任意请求的 cURL (bash/cmd/PowerShell) 粘贴到这里"
+                data-testid="mcb-import-curl-input"
+              />
+            </label>
+            <p className="mcb-field-hint">或手动填写 userId 与 passToken（兼容只导出部分 Cookie 的场景）：</p>
+            <div className="mcb-field-row">
+              <label className="mcb-field mcb-grow">
+                <span className="mcb-field-label">userId</span>
+                <input
+                  type="text"
+                  className="hg-input"
+                  value={manualUid}
+                  onChange={(e) => setManualUid(e.target.value)}
+                  placeholder="数字 ID"
+                />
+              </label>
+              <label className="mcb-field mcb-grow">
+                <span className="mcb-field-label">deviceId（可选）</span>
+                <input
+                  type="text"
+                  className="hg-input"
+                  value={manualDeviceId}
+                  onChange={(e) => setManualDeviceId(e.target.value)}
+                  placeholder="留空自动生成"
+                />
+              </label>
+            </div>
+            <label className="mcb-field">
+              <span className="mcb-field-label">passToken</span>
+              <input
+                type="password"
+                className="hg-input"
+                value={manualPassToken}
+                onChange={(e) => setManualPassToken(e.target.value)}
+                placeholder="粘贴 passToken"
+              />
+            </label>
+          </div>
+        ) : null}
+      </div>
+    </HyperGlassModal>
+  );
+}
+
+export interface E2eeUnlockModalProps {
+  account: MiCloudAccountSummary | null;
+  onClose: () => void;
+  onUnlocked: (account: MiCloudAccountSummary) => void;
+}
+
+export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModalProps) {
+  const [code, setCode] = useState('');
+  const [pushed, setPushed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setCode('');
+    setPushed(false);
+    setError('');
+    setBusy(false);
+  }, [account?.accountId]);
+
+  const handlePush = async () => {
+    if (!account) return;
+    setError('');
+    setBusy(true);
+    try {
+      await mcbPost('accounts/e2ee/push', { accountId: account.accountId });
+      setPushed(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '推送验证码失败，请重试');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnlock = async () => {
+    if (!account) return;
+    setError('');
+    setBusy(true);
+    try {
+      const resp = await mcbPost<{ account: MiCloudAccountSummary }>('accounts/e2ee/unlock', {
+        accountId: account.accountId,
+        code: code.trim(),
+      });
+      onUnlocked(resp.account);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '解锁失败，请核对 6 位验证码');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <HyperGlassModal
+      isOpen={Boolean(account)}
+      modalId="mcb-e2ee-modal"
+      title={`解锁端到端加密：${account?.nickname || ''}`}
+      subtitle="此账号已开启小米云「高级数据保护」，需通过推送至您小米设备的 6 位验证码获取解密密钥。"
+      onClose={onClose}
+      dialogTestId="mcb-e2ee-dialog"
+      footer={
+        <div className="mcb-field-row">
+          <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="hg-btn hg-btn-primary"
+            onClick={() => void handleUnlock()}
+            disabled={busy || !/^\d{6}$/.test(code.trim())}
+            data-testid="mcb-e2ee-submit-btn"
+          >
+            {busy ? '正在解锁…' : '验证并解锁'}
+          </button>
+        </div>
+      }
+    >
+      <div className="mcb-form-stack">
+        {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
+        <div className="hg-modal-info-box">
+          <strong>第 1 步</strong>：点击下方按钮向您已登录的小米手机或平板推送 6 位验证码。解锁成功后，密钥仅保存在 NAS 本地 0600 状态文件中，仅当云端密钥版本更新时才需再次验证。
+        </div>
+        <div className="mcb-field-row">
+          <button
+            type="button"
+            className="hg-btn"
+            onClick={() => void handlePush()}
+            disabled={busy}
+            data-testid="mcb-e2ee-push-btn"
+          >
+            {pushed ? '重新推送 6 位验证码' : '推送 6 位验证码到设备'}
+          </button>
+          {pushed ? <span className="mcb-badge mcb-badge-success">已推送</span> : null}
+        </div>
+        <label className="mcb-field">
+          <span className="mcb-field-label">第 2 步：输入 6 位数字验证码</span>
+          <input
+            type="text"
+            inputMode="numeric"
+            maxLength={6}
+            className="hg-input mcb-code-input"
+            value={code}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            placeholder="000000"
+            data-testid="mcb-e2ee-code-input"
+          />
+        </label>
+      </div>
+    </HyperGlassModal>
+  );
+}

@@ -53,6 +53,7 @@
 | `test_nvr_preparations.py` | `nvr` | 有限历史多片段拼接准备、`ffmpeg` / `ffprobe` 解码验证、重叠截断、共享任务租约与导出描述符限额（部分导出用例仅 POSIX） |
 | `test_nvr_missing_cleanup.py` | `nvr` | 拷贝至新库后旧库保持未跟踪、缺失清理通知确认及离线存储池索引保留 |
 | `test_songloft_local_queue.py` | `songloft` | DLNA 播放队列循环/随机状态、跨端切歌状态交接与 MIoT 空闲保护 |
+| `test_micloudbackup_backend.py` | `micloudbackup` | OpenSSL 加密原语与 E2EE 密钥解包、Cookie 过滤与冷换签、私密相册双阶段路径校验、JPEG EXIF 补写、非 WAL 账本与端到端离线同步 |
 
 ### 3. 发版、镜像同步、SDK 与仓库门禁
 

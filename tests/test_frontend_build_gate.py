@@ -22,6 +22,7 @@ STANDALONE_WORKBENCH_PLUGIN_IDS = (
     "motrix",
     "115sync",
     "aliyundrivesync",
+    "micloudbackup",
 )
 
 
@@ -176,6 +177,7 @@ class FrontendBuildGateTest(unittest.TestCase):
                 'pluginId:"aliyundrivesync"',
                 "cloudsync-workbench-",
             ),
+            "micloudbackup": ("standalone-workbench-", 'pluginId:"micloudbackup"', "mcb-workbench"),
         }
         forbidden_if_foreign = {
             "songloft": ('pluginId:"songloft"', "sl-workbench"),
@@ -187,6 +189,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             "motrix": ('pluginId:"motrix"',),
             "115sync": ('pluginId:"115sync"',),
             "aliyundrivesync": ('pluginId:"aliyundrivesync"',),
+            "micloudbackup": ('pluginId:"micloudbackup"', "mcb-workbench"),
         }
         hub_store_js = (REPO_ROOT / "hub" / "web" / "assets" / "hub-store.js").read_text(
             encoding="utf-8"

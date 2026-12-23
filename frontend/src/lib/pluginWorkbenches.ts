@@ -7,7 +7,8 @@ export type StandaloneWorkbenchPluginId =
   | 'qbittorrent'
   | 'motrix'
   | '115sync'
-  | 'aliyundrivesync';
+  | 'aliyundrivesync'
+  | 'micloudbackup';
 
 export const STANDALONE_WORKBENCH_PLUGIN_IDS: readonly StandaloneWorkbenchPluginId[] = [
   'songloft',
@@ -19,6 +20,7 @@ export const STANDALONE_WORKBENCH_PLUGIN_IDS: readonly StandaloneWorkbenchPlugin
   'motrix',
   '115sync',
   'aliyundrivesync',
+  'micloudbackup',
 ] as const;
 
 export function isStandaloneWorkbenchPluginId(

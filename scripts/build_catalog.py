@@ -266,7 +266,7 @@ def build_plugin_bundle(
                          bundle_sha256=sha256_digest(bundle_path), icon_sha256=sha256_digest(icon), channel=channel)
 
 
-ALL_PLUGIN_IDS = ["devicemanager", "dockerctl", "pcbackup", "motrix", "webdav", "qbittorrent", "115sync", "aliyundrivesync", "nvr", "songloft"]
+ALL_PLUGIN_IDS = ["devicemanager", "dockerctl", "pcbackup", "motrix", "webdav", "qbittorrent", "115sync", "aliyundrivesync", "nvr", "songloft", "micloudbackup"]
 MANAGED_CATALOG_ENTRIES = frozenset({
     "bundles",
     "icons",

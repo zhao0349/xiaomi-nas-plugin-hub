@@ -82,6 +82,7 @@ ALLOWED_DIAGNOSTIC_UNITS: frozenset[str] = frozenset({
     "xiaomi-aliyundrive-sync.service",
     "xiaomi-nvr.service",
     "xmhub-songloft.service",
+    "xmhub-micloudbackup.service",
 })
 
 EXTERNAL_SERVICE_UNIT_RE = re.compile(r"^xmhub-[a-z0-9][a-z0-9-]{2,39}\.service$")

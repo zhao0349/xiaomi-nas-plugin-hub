@@ -1,0 +1,602 @@
+"""Xiaomi Cloud Gallery API and streaming 4 MiB block download/decrypt pipeline."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import os
+import shutil
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from hub.security import DataPoolSandbox
+
+from auth import MiCloudClient, MiCloudError
+from crypto_openssl import Aes256CtrStream, Rc4Stream
+from e2ee import E2eeError, calc_block_iv, unwrap_record_key
+from exif import ensure_jpeg_datetime_original
+from paths import sanitize_id_segment
+
+SYSTEM_ALBUM_NAMES: dict[str, str] = {
+    "1": "相机",
+    "2": "屏幕截图",
+    "1000": "私密相册",
+}
+PRIVATE_ALBUM_ID = "1000"
+CHUNK_SIZE = 64 * 1024
+TEMP_STAGING_DIR_NAME = ".xmhub-micloud-tmp"
+
+
+class ItemDeletedOnCloudError(RuntimeError):
+    """Raised when the cloud returns code 50050 (deleted / unavailable item)."""
+
+
+class TaskCancelledError(RuntimeError):
+    """Raised when an active sync task is cancelled by the owner."""
+
+
+class _BlockAbortedError(RuntimeError):
+    """Internal signal to abort sibling block downloads after another block fails."""
+
+
+class _RateLimiter:
+    """Thread-safe token bucket limiter for KB/s download throttling."""
+
+    def __init__(self, kbps: int) -> None:
+        self._bps = max(0, int(kbps)) * 1024
+        self._lock = threading.Lock()
+        self._tokens = float(self._bps)
+        self._last = time.monotonic()
+
+    def consume(
+        self,
+        n_bytes: int,
+        cancel_event: threading.Event | None = None,
+        abort_event: threading.Event | None = None,
+    ) -> None:
+        if self._bps <= 0 or n_bytes <= 0:
+            return
+        remaining = float(n_bytes)
+        while remaining > 0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            if abort_event is not None and abort_event.is_set():
+                raise _BlockAbortedError("同文件其他分块已失败")
+            with self._lock:
+                now = time.monotonic()
+                elapsed = max(0.0, now - self._last)
+                self._last = now
+                self._tokens = min(float(self._bps), self._tokens + elapsed * self._bps)
+                if self._tokens >= remaining:
+                    self._tokens -= remaining
+                    return
+                deficit = remaining - self._tokens
+                self._tokens = 0.0
+                sleep_sec = min(0.5, deficit / self._bps)
+                remaining = deficit
+            if cancel_event is not None and abort_event is not None:
+                step = min(0.2, sleep_sec)
+                deadline = time.monotonic() + sleep_sec
+                while True:
+                    if cancel_event.wait(step):
+                        raise TaskCancelledError("任务已停止")
+                    if abort_event.is_set():
+                        raise _BlockAbortedError("同文件其他分块已失败")
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    step = min(0.2, left)
+            elif cancel_event is not None:
+                cancel_event.wait(sleep_sec)
+            elif abort_event is not None:
+                abort_event.wait(sleep_sec)
+            else:
+                time.sleep(sleep_sec)
+
+
+def _millis() -> int:
+    return int(time.time() * 1000)
+
+
+def fetch_profile_and_quota(client: MiCloudClient) -> dict[str, Any]:
+    """Fetch profile nickname and camelCase quota fields from Xiaomi Cloud."""
+    nickname = ""
+    quota_used: int | None = None
+    quota_total: int | None = None
+    quota_level = ""
+    quota_status = ""
+
+    st_p, prof = client.get_json("/status/lite/profile")
+    if st_p == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if st_p == 200 and prof.get("code") == 0:
+        pdata = prof.get("data") or {}
+        if isinstance(pdata, dict):
+            nickname = str(pdata.get("nickname") or "").strip()
+
+    st_d, det = client.get_json("/status/lite/alldetail")
+    if st_d == 200 and det.get("code") == 0:
+        ddata = det.get("data") or {}
+        if isinstance(ddata, dict):
+            raw_used = ddata.get("used")
+            raw_total = ddata.get("totalQuota")
+            if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool):
+                quota_used = int(raw_used)
+            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool):
+                quota_total = int(raw_total)
+            quota_level = str(ddata.get("level") or "")
+            quota_status = str(ddata.get("quotaStatus") or "")
+
+    return {
+        "nickname": nickname,
+        "quotaUsedBytes": quota_used,
+        "quotaTotalBytes": quota_total,
+        "quotaLevel": quota_level,
+        "quotaStatus": quota_status,
+    }
+
+
+def _fetch_album_pages(client: MiCloudClient, is_shared: bool) -> list[dict[str, Any]]:
+    albums: list[dict[str, Any]] = []
+    page_num = 0
+    for _ in range(100):
+        q = urllib.parse.urlencode(
+            {
+                "ts": _millis(),
+                "pageNum": page_num,
+                "pageSize": 50,
+                "isShared": "true" if is_shared else "false",
+                "numOfThumbnails": 0,
+            }
+        )
+        st, payload = client.get_json(f"/gallery/user/album/list?{q}")
+        if st == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if st != 200 or payload.get("code") != 0:
+            raise MiCloudError("ALBUM_LIST_FAILED", f"获取相册列表失败（HTTP {st}, code={payload.get('code')}）", 502)
+        data = payload.get("data") or {}
+        batch = data.get("albums") or []
+        albums.extend(batch)
+        if data.get("isLastPage", True) or not batch:
+            break
+        page_num += 1
+    return albums
+
+
+def list_albums(client: MiCloudClient) -> dict[str, Any]:
+    """Return regular/shared albums explicitly excluding Private Album (1000)."""
+    personal = _fetch_album_pages(client, is_shared=False)
+    shared = _fetch_album_pages(client, is_shared=True)
+
+    normal_albums: list[dict[str, Any]] = []
+    private_summary: dict[str, Any] = {
+        "present": False,
+        "albumId": PRIVATE_ALBUM_ID,
+        "name": "私密相册",
+        "count": 0,
+    }
+    for entry in personal:
+        aid = str(entry.get("albumId") or "").strip()
+        if not aid:
+            continue
+        count = int(entry.get("mediaCount") or 0)
+        name = SYSTEM_ALBUM_NAMES.get(aid) or str(entry.get("name") or f"相册_{aid[-6:]}").strip()
+        if aid == PRIVATE_ALBUM_ID:
+            private_summary = {
+                "present": True,
+                "albumId": PRIVATE_ALBUM_ID,
+                "name": name or "私密相册",
+                "count": count,
+            }
+            continue
+        normal_albums.append(
+            {
+                "albumId": aid,
+                "name": name,
+                "count": count,
+                "isShared": False,
+                "isSystem": aid in SYSTEM_ALBUM_NAMES,
+            }
+        )
+
+    for entry in shared:
+        aid = str(entry.get("albumId") or "").strip()
+        if not aid:
+            continue
+        count = int(entry.get("mediaCount") or 0)
+        name = str(entry.get("name") or f"共享相册_{aid[-6:]}").strip()
+        normal_albums.append(
+            {
+                "albumId": aid,
+                "name": name,
+                "count": count,
+                "isShared": True,
+                "isSystem": False,
+            }
+        )
+
+    return {
+        "albums": normal_albums,
+        "privateAlbum": private_summary,
+    }
+
+
+def iter_all_items_batches(
+    client: MiCloudClient,
+    *,
+    album_id: str,
+    sync_tag: str = "0",
+    limit: int = 100,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[tuple[list[dict[str, Any]], str, bool]]:
+    """Yield (items, next_sync_tag, is_last_page) from /gallery/allitems for one album."""
+    cur_tag = str(sync_tag or "0")
+    seen_tags: set[str] = set()
+    for _ in range(10000):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        seen_tags.add(cur_tag)
+        q = urllib.parse.urlencode(
+            {
+                "ts": _millis(),
+                "groupId": str(album_id),
+                "tag": cur_tag,
+                "limit": max(1, min(int(limit), 100)),
+                "simpleResult": "false",
+                "withThumbnail": "false",
+            }
+        )
+        st, payload = client.get_json(f"/gallery/allitems?{q}")
+        if st == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if st != 200 or payload.get("code") != 0:
+            raise MiCloudError("GALLERY_LIST_FAILED", f"拉取云相册列表失败（HTTP {st}, code={payload.get('code')}）", 502)
+        data = payload.get("data") or {}
+        content = data.get("content") or []
+        last_page = bool(data.get("lastPage", True))
+        next_tag = str(data.get("syncTag") or cur_tag)
+        yield list(content), next_tag, last_page
+        if last_page or next_tag == cur_tag or next_tag in seen_tags:
+            break
+        cur_tag = next_tag
+
+
+def iter_shared_album_items(
+    client: MiCloudClient,
+    shared_album_id: str,
+    *,
+    limit: int = 100,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """Yield batches of media items from a shared album."""
+    cur_tag = "0"
+    seen_tags: set[str] = set()
+    for _ in range(5000):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        seen_tags.add(cur_tag)
+        q = urllib.parse.urlencode({"tag": cur_tag, "limit": max(1, min(int(limit), 100))})
+        safe_aid = urllib.parse.quote(str(shared_album_id), safe="")
+        st, payload = client.get_json(f"/gallery/share/album/{safe_aid}/images?{q}")
+        if st == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if st != 200 or payload.get("code") != 0:
+            raise MiCloudError("SHARED_ALBUM_LIST_FAILED", f"拉取共享相册失败（HTTP {st}, code={payload.get('code')}）", 502)
+        data = payload.get("data") or {}
+        content = data.get("content") or []
+        if content:
+            yield list(content)
+        last_page = bool(data.get("lastPage", True))
+        next_tag = str(data.get("syncTag") or cur_tag)
+        if last_page or next_tag == cur_tag or next_tag in seen_tags:
+            break
+        cur_tag = next_tag
+
+
+def _fetch_storage_meta(client: MiCloudClient, item: dict[str, Any], *, is_shared: bool) -> dict[str, Any]:
+    item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
+    item_type = str(item.get("type") or "image").lower()
+    kind = "video" if item_type == "video" else "image"
+    if is_shared:
+        q = urllib.parse.urlencode({"sharedGalleryId": item_id, "ts": _millis()})
+        path = f"/gallery/share/{kind}/storage?{q}"
+    else:
+        q = urllib.parse.urlencode({"id": item_id, "ts": _millis()})
+        path = f"/gallery/{kind}/storage?{q}"
+    st, payload = client.get_json(path)
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    code = payload.get("code")
+    if code == 50050:
+        raise ItemDeletedOnCloudError("云端文件已删除")
+    if st != 200 or (code not in (0, None)):
+        raise MiCloudError("STORAGE_META_FAILED", f"获取媒体分块信息失败（HTTP {st}, code={code}）", 502)
+    data = payload.get("data") if "code" in payload else payload
+    if not isinstance(data, dict) or not isinstance(data.get("kss"), dict):
+        raise MiCloudError("STORAGE_META_INVALID", "云端返回的 KSS 分块结构无效", 502)
+    return data
+
+
+def _file_sha1(path: Path) -> str:
+    h = hashlib.sha1()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _apply_owner_mode(path: Path, owner_ids: tuple[int, int] | None, *, is_dir: bool = False) -> None:
+    if os.name != "posix" or owner_ids is None:
+        return
+    try:
+        os.chmod(path, 0o770 if is_dir else 0o660)
+        if os.geteuid() == 0:
+            os.chown(path, owner_ids[0], owner_ids[1])
+    except OSError:
+        pass
+
+
+def _choose_final_path(dest_dir: Path, desired_name: str, item_id: str, expected_sha1: str) -> tuple[Path, bool]:
+    """Return (target_path, already_identical)."""
+    candidate = dest_dir / desired_name
+    if not candidate.exists():
+        return candidate, False
+    if candidate.is_file() and expected_sha1:
+        try:
+            if _file_sha1(candidate) == expected_sha1.lower():
+                return candidate, True
+        except OSError:
+            pass
+    safe_iid = sanitize_id_segment(item_id, default="item")
+    dot = desired_name.rfind(".")
+    suffix = f"_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_{safe_iid}"
+    if 0 < dot:
+        alt_name = f"{desired_name[:dot]}{suffix}{desired_name[dot:]}"
+    else:
+        alt_name = f"{desired_name}{suffix}"
+    alt = dest_dir / alt_name
+    if not alt.exists():
+        return alt, False
+    counter = 1
+    while counter < 1000:
+        if 0 < dot:
+            numbered = dest_dir / f"{desired_name[:dot]}{suffix}_{counter}{desired_name[dot:]}"
+        else:
+            numbered = dest_dir / f"{desired_name}{suffix}_{counter}"
+        if not numbered.exists():
+            return numbered, False
+        counter += 1
+    return dest_dir / f"{safe_iid}_{desired_name}", False
+
+
+def download_and_decrypt_item(
+    client: MiCloudClient,
+    item: dict[str, Any],
+    *,
+    is_shared: bool,
+    gallery_keys: dict[int, str],
+    sandbox: DataPoolSandbox,
+    dest_dir: Path,
+    final_filename: str,
+    ensure_dest_dir: Callable[[], Path] | None = None,
+    speed_limit_kbps: int = 0,
+    exif_backfill_jpeg: bool = False,
+    cancel_event: threading.Event | None = None,
+    on_bytes: Callable[[int], None] | None = None,
+) -> dict[str, Any]:
+    """Stream-download, decrypt (RC4 / E2EE AES-256-CTR), verify SHA-1, and atomically commit."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("任务已停止")
+
+    item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
+    expected_sha1 = str(item.get("sha1") or "").strip().lower()
+    expected_size = int(item.get("size") or 0)
+    date_taken_raw = item.get("dateTaken")
+    date_taken_ms = int(date_taken_raw) if isinstance(date_taken_raw, (int, float)) and date_taken_raw > 0 else 0
+    mime_type = str(item.get("mimeType") or "").lower()
+
+    sandbox.assert_pool_space_available(expected_size)
+    meta = _fetch_storage_meta(client, item, is_shared=is_shared)
+    kss = meta["kss"]
+    blocks = kss.get("blocks") or []
+    if not blocks:
+        raise MiCloudError("STORAGE_NO_BLOCKS", "媒体文件缺少分块列表", 502)
+
+    secure_key_hex = str(kss.get("secure_key") or "").strip()
+    secure_key = bytes.fromhex(secure_key_hex) if secure_key_hex else b""
+    encrypt_info = meta.get("encryptInfo")
+    record_key: bytes | None = None
+    record_iv: bytes | None = None
+    if isinstance(encrypt_info, dict) and encrypt_info.get("encryptedRecordKey"):
+        record_key, record_iv = unwrap_record_key(encrypt_info, gallery_keys)
+
+    # Create destination and hidden staging dir lazily on actual file write via sandbox when provided.
+    owner_ids = sandbox.data_owner_ids()
+    if ensure_dest_dir is not None:
+        dest_dir = ensure_dest_dir()
+    else:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        _apply_owner_mode(dest_dir, owner_ids, is_dir=True)
+
+    final_path, already_exists = _choose_final_path(dest_dir, final_filename, item_id, expected_sha1)
+    if already_exists:
+        return {
+            "status": "skipped_duplicate",
+            "path": final_path,
+            "bytes": 0,
+            "sha1": expected_sha1,
+        }
+
+    staging_dir = dest_dir / TEMP_STAGING_DIR_NAME
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
+
+    limiter = _RateLimiter(speed_limit_kbps)
+    safe_tmp_id = sanitize_id_segment(item_id, default="item")
+    block_paths: list[Path] = [staging_dir / f"{safe_tmp_id}.b{idx}.part" for idx in range(len(blocks))]
+    merged_tmp = staging_dir / f"{safe_tmp_id}.merged.tmp"
+    abort_event = threading.Event()
+
+    def _download_one_block(idx: int, blk: dict[str, Any], out_path: Path) -> int:
+        urls = blk.get("urls") or []
+        if not urls:
+            raise MiCloudError("BLOCK_NO_URL", f"第 {idx} 个分块缺少下载地址", 502)
+        blk_expected_sha1 = str(blk.get("sha1") or "").strip().lower()
+        last_err: Exception | None = None
+        for url in urls:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            if abort_event.is_set():
+                raise _BlockAbortedError("同文件其他分块已失败")
+            try:
+                rc4 = Rc4Stream(secure_key) if secure_key else None
+                aes = (
+                    Aes256CtrStream(record_key, calc_block_iv(record_iv, idx))
+                    if (record_key and record_iv)
+                    else None
+                )
+                h_blk = hashlib.sha1()
+                written = 0
+                try:
+                    resp = client.open_download_stream(str(url), timeout=90.0)
+                    try:
+                        status = getattr(resp, "status", 200)
+                        if status < 200 or status >= 300:
+                            raise MiCloudError("BLOCK_HTTP_ERROR", f"分块下载 HTTP {status}", 502)
+                        with out_path.open("wb") as wf:
+                            while True:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise TaskCancelledError("任务已停止")
+                                if abort_event.is_set():
+                                    raise _BlockAbortedError("同文件其他分块已失败")
+                                raw_chunk = resp.read(CHUNK_SIZE)
+                                if not raw_chunk:
+                                    break
+                                limiter.consume(len(raw_chunk), cancel_event, abort_event)
+                                data = rc4.update(raw_chunk) if rc4 else raw_chunk
+                                if aes is not None:
+                                    data = aes.update(data)
+                                if data:
+                                    h_blk.update(data)
+                                    wf.write(data)
+                                    written += len(data)
+                                    if on_bytes is not None:
+                                        on_bytes(len(data))
+                            tail = rc4.finalize() if rc4 else b""
+                            if aes is not None:
+                                tail = aes.update(tail) + aes.finalize()
+                            if tail:
+                                h_blk.update(tail)
+                                wf.write(tail)
+                                written += len(tail)
+                                if on_bytes is not None:
+                                    on_bytes(len(tail))
+                    finally:
+                        resp.close()
+                finally:
+                    if aes is not None:
+                        aes.close()
+                if blk_expected_sha1 and h_blk.hexdigest().lower() != blk_expected_sha1:
+                    raise MiCloudError("BLOCK_SHA1_MISMATCH", f"第 {idx} 个分块明文 SHA-1 校验失败", 502)
+                return written
+            except (TaskCancelledError, E2eeError, _BlockAbortedError):
+                raise
+            except Exception as exc:
+                last_err = exc
+                continue
+        raise MiCloudError("BLOCK_DOWNLOAD_FAILED", f"第 {idx} 个分块下载失败：{last_err}", 502)
+
+    try:
+        total_bytes = 0
+        workers = min(2, len(blocks))
+        if workers == 1:
+            total_bytes = _download_one_block(0, blocks[0], block_paths[0])
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [
+                    pool.submit(_download_one_block, idx, blk, block_paths[idx])
+                    for idx, blk in enumerate(blocks)
+                ]
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        total_bytes += fut.result()
+                except BaseException:
+                    abort_event.set()
+                    for f in futs:
+                        f.cancel()
+                    raise
+
+        # Merge blocks sequentially and verify full-file plaintext SHA-1
+        h_full = hashlib.sha1()
+        with merged_tmp.open("wb") as wf:
+            for bp in block_paths:
+                with bp.open("rb") as rf:
+                    while True:
+                        buf = rf.read(CHUNK_SIZE)
+                        if not buf:
+                            break
+                        h_full.update(buf)
+                        wf.write(buf)
+        full_sha1 = h_full.hexdigest().lower()
+        if expected_sha1 and full_sha1 != expected_sha1:
+            raise MiCloudError("FILE_SHA1_MISMATCH", "整文件明文 SHA-1 校验失败", 502)
+
+        exif_modified = False
+        is_jpeg = mime_type == "image/jpeg" or final_path.suffix.lower() in (".jpg", ".jpeg")
+        if exif_backfill_jpeg and is_jpeg and date_taken_ms > 0 and total_bytes <= 64 * 1024 * 1024:
+            raw_img = merged_tmp.read_bytes()
+            patched, modified = ensure_jpeg_datetime_original(raw_img, date_taken_ms)
+            if modified:
+                merged_tmp.write_bytes(patched)
+                exif_modified = True
+                total_bytes = len(patched)
+
+        if date_taken_ms > 0:
+            ts = date_taken_ms / 1000.0
+            try:
+                os.utime(merged_tmp, (ts, ts))
+            except OSError:
+                pass
+        _apply_owner_mode(merged_tmp, owner_ids, is_dir=False)
+
+        try:
+            os.replace(merged_tmp, final_path)
+        except OSError:
+            shutil.copyfile(merged_tmp, final_path)
+            _apply_owner_mode(final_path, owner_ids, is_dir=False)
+            if date_taken_ms > 0:
+                ts = date_taken_ms / 1000.0
+                try:
+                    os.utime(final_path, (ts, ts))
+                except OSError:
+                    pass
+            try:
+                merged_tmp.unlink()
+            except OSError:
+                pass
+
+        return {
+            "status": "downloaded",
+            "path": final_path,
+            "bytes": total_bytes,
+            "sha1": full_sha1,
+            "exifModified": exif_modified,
+        }
+    finally:
+        for tmp_file in (*block_paths, merged_tmp):
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except OSError:
+                pass
+        try:
+            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                staging_dir.rmdir()
+        except OSError:
+            pass

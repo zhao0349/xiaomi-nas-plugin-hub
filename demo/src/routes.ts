@@ -9,7 +9,8 @@ export type DemoRouteId =
   | 'qbittorrent'
   | 'motrix'
   | '115sync'
-  | 'aliyundrivesync';
+  | 'aliyundrivesync'
+  | 'micloudbackup';
 
 export const DEMO_ROUTE_NAV_ITEMS: ReadonlyArray<{ id: DemoRouteId; label: string }> = [
   { id: 'market', label: '插件市场' },
@@ -23,6 +24,7 @@ export const DEMO_ROUTE_NAV_ITEMS: ReadonlyArray<{ id: DemoRouteId; label: strin
   { id: 'motrix', label: 'Motrix' },
   { id: '115sync', label: '115 云备份' },
   { id: 'aliyundrivesync', label: '阿里云盘备份' },
+  { id: 'micloudbackup', label: '小米云备份' },
 ];
 
 const VALID_ROUTE_SET = new Set<string>(DEMO_ROUTE_NAV_ITEMS.map((item) => item.id));

@@ -1,0 +1,44 @@
+{
+  "id": "micloudbackup",
+  "name": "小米云备份",
+  "version": "0.1.0",
+  "category": "backup",
+  "summary": "直连拉取小米云相册与视频备份到 NAS，支持多账号、端到端加密解锁与私密相册隔离",
+  "pluginId": 11007,
+  "port": 18128,
+  "releaseRoot": "/data/plugin/micloudbackup",
+  "uiKey": "micloudbackup",
+  "iconSource": "assets/micloudbackup.png",
+  "iconName": "micloudbackup.icon",
+  "runtime": {
+    "runtime/backend": "backend",
+    "ui": "ui"
+  },
+  "vendorModules": ["hub/log_utils.py", "hub/security.py"],
+  "ui": "ui",
+  "serviceTemplate": "xmhub-micloudbackup.service",
+  "service": "xmhub-micloudbackup.service",
+  "nginxTemplate": "xmhub-micloudbackup.conf",
+  "nginx": "xmhub-micloudbackup.conf",
+  "healthPath": "/healthz",
+  "entry": {"type": "unix-http"},
+  "extension": {
+    "author": "Xiaomi NAS Plugin Hub",
+    "source": "https://github.com/zhao0349/xiaomi-nas-plugin-hub",
+    "license": "GPL-3.0-only",
+    "minHubVersion": "1.3.2",
+    "architecture": "linux-arm64"
+  },
+  "registry": {
+    "icon": "/icon/micloudbackup.icon?v=0.1.0",
+    "frontend": {
+      "title": "小米云备份",
+      "desc": "直连小米云服务备份相册与视频到 NAS",
+      "type": "url",
+      "permission": ["admin"],
+      "dev_type": [1, 2, 3, 4],
+      "sortid": 11007
+    },
+    "info": {"tags": ["cloud", "backup"], "publisher": "community", "ext": {"admin": true}}
+  }
+}
