@@ -49,7 +49,8 @@ class MiCloudError(RuntimeError):
 def _is_ip_non_public(hostname: str) -> bool:
     try:
         addr = ipaddress.ip_address(hostname.strip("[]"))
-        return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified
+        addr = getattr(addr, "ipv4_mapped", None) or addr
+        return (not addr.is_global) or addr.is_multicast
     except ValueError:
         return False
 

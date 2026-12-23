@@ -206,6 +206,8 @@ class MiCloudBackupService:
 
     def _get_ledger(self, account_id: str) -> AccountLedger:
         with self._lock:
+            if account_id not in self._accounts_meta:
+                raise MiCloudError("ACCOUNT_NOT_FOUND", "指定的小米账号不存在", 404)
             ledger = self._ledgers.get(account_id)
             if ledger is None:
                 if not _SAFE_ID_RE.fullmatch(account_id):
@@ -582,6 +584,12 @@ class MiCloudBackupService:
                 if delete_tasks:
                     for tid in current_task_ids:
                         self._tasks.pop(tid, None)
+                else:
+                    now_ts = _now_ts()
+                    for tid in current_task_ids:
+                        if tid in self._tasks:
+                            self._tasks[tid]["enabled"] = False
+                            self._tasks[tid]["updatedAt"] = now_ts
                 self._accounts_meta.pop(account_id, None)
             self._sessions.pop(account_id, None)
             self._e2ee_keys.pop(account_id, None)
@@ -791,7 +799,8 @@ class MiCloudBackupService:
                 if task_id not in self._tasks:
                     raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
                 prev = self._tasks[task_id]
-                if str(prev.get("accountId") or "") != account_id:
+                prev_aid = str(prev.get("accountId") or "")
+                if prev_aid != account_id and prev_aid in self._accounts_meta:
                     raise MiCloudError("TASK_ACCOUNT_IMMUTABLE", "编辑已有备份任务时不支持更换所属小米账号", 400)
             self._tasks[task_id] = {
                 "id": task_id,
@@ -886,6 +895,12 @@ class MiCloudBackupService:
             if task is None:
                 raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
             account_id = str(task.get("accountId") or "")
+            if account_id not in self._accounts_meta:
+                raise MiCloudError(
+                    "ACCOUNT_NOT_FOUND",
+                    "该任务所属小米账号已移除，请先编辑任务重新绑定账号",
+                    404,
+                )
             with self._queue_cond:
                 if self._active_job is not None and self._active_job["taskId"] == task_id:
                     return {"queued": False, "alreadyRunning": True, "taskId": task_id}
@@ -1096,9 +1111,9 @@ class MiCloudBackupService:
     def _execute_job(self, task_id: str, mode: str, trigger_type: str, cancel_event: threading.Event) -> None:
         with self._lock:
             task = dict(self._tasks.get(task_id) or {})
-        if not task:
-            return
-        account_id = str(task["accountId"])
+            account_id = str(task.get("accountId") or "")
+            if not task or account_id not in self._accounts_meta:
+                return
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         ledger = self._get_ledger(account_id)
         ledger.record_run_start(
@@ -1261,9 +1276,12 @@ class MiCloudBackupService:
             now = _now_ts()
             dt_now = datetime.fromtimestamp(now)
             with self._lock:
+                valid_accounts = set(self._accounts_meta.keys())
                 snapshot = [dict(t) for t in self._tasks.values()]
             for task in snapshot:
                 if not task.get("enabled", True):
+                    continue
+                if str(task.get("accountId") or "") not in valid_accounts:
                     continue
                 schedule = str(task.get("schedule") or "manual")
                 last_run = int(task.get("lastRunAt") or 0)

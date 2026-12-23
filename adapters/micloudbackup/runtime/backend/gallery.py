@@ -5,7 +5,6 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import os
-import re
 import shutil
 import threading
 import time
@@ -19,6 +18,7 @@ from auth import MiCloudClient, MiCloudError
 from crypto_openssl import Aes256CtrStream, Rc4Stream
 from e2ee import E2eeError, calc_block_iv, unwrap_record_key
 from exif import ensure_jpeg_datetime_original
+from paths import sanitize_id_segment
 
 SYSTEM_ALBUM_NAMES: dict[str, str] = {
     "1": "相机",
@@ -353,8 +353,9 @@ def _choose_final_path(dest_dir: Path, desired_name: str, item_id: str, expected
                 return candidate, True
         except OSError:
             pass
+    safe_iid = sanitize_id_segment(item_id, default="item")
     dot = desired_name.rfind(".")
-    suffix = f"_{item_id[-6:]}" if len(item_id) >= 6 else f"_{item_id}"
+    suffix = f"_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_{safe_iid}"
     if 0 < dot:
         alt_name = f"{desired_name[:dot]}{suffix}{desired_name[dot:]}"
     else:
@@ -371,7 +372,7 @@ def _choose_final_path(dest_dir: Path, desired_name: str, item_id: str, expected
         if not numbered.exists():
             return numbered, False
         counter += 1
-    return dest_dir / f"{item_id}_{desired_name}", False
+    return dest_dir / f"{safe_iid}_{desired_name}", False
 
 
 def download_and_decrypt_item(
@@ -437,12 +438,7 @@ def download_and_decrypt_item(
     _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
 
     limiter = _RateLimiter(speed_limit_kbps)
-    cleaned_tmp_id = re.sub(r"[^A-Za-z0-9_-]", "_", item_id)[:48] or "item"
-    if cleaned_tmp_id != item_id:
-        suffix = hashlib.sha1(item_id.encode("utf-8", errors="replace")).hexdigest()[:10]
-        safe_tmp_id = f"{cleaned_tmp_id}_{suffix}"
-    else:
-        safe_tmp_id = cleaned_tmp_id
+    safe_tmp_id = sanitize_id_segment(item_id, default="item")
     block_paths: list[Path] = [staging_dir / f"{safe_tmp_id}.b{idx}.part" for idx in range(len(blocks))]
     merged_tmp = staging_dir / f"{safe_tmp_id}.merged.tmp"
     abort_event = threading.Event()

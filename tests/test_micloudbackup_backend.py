@@ -1162,6 +1162,102 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         self.assertTrue(modified)
         self.assertIn(expected_dt.strftime("%Y:%m:%d %H:%M:%S").encode("ascii"), patched)
 
+    def test_orphan_task_prevents_zombie_db_and_allows_rebind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, {}),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid1 = svc.import_credentials({"userId": "111111111", "passToken": "pt1"})["account"]["accountId"]
+                aid2 = svc.import_credentials({"userId": "222222222", "passToken": "pt2"})["account"]["accountId"]
+                tid1 = svc.save_task({
+                    "name": "orphan",
+                    "accountId": aid1,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "1h",
+                    "enabled": True,
+                })["task"]["id"]
+                db1 = svc._ledgers_dir / f"{aid1}.db"
+                self.assertTrue(svc._get_ledger(aid1))
+                self.assertTrue(db1.exists())
+
+                svc.delete_account(aid1, delete_tasks=False)
+                self.assertFalse(db1.exists())
+                self.assertIn(tid1, svc._tasks)
+                self.assertFalse(svc._tasks[tid1]["enabled"])
+
+                # Accessing deleted account ledger/task MUST fail closed without recreating DB
+                for fn in (
+                    lambda: svc._get_ledger(aid1),
+                    lambda: svc.enqueue_task(tid1),
+                    lambda: svc.list_failed_items(tid1),
+                ):
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        fn()
+                    self.assertEqual(ctx.exception.code, "ACCOUNT_NOT_FOUND")
+                    self.assertEqual(ctx.exception.status, 404)
+                self.assertFalse(db1.exists())
+
+                # Rebinding orphan task to a live account MUST succeed
+                rebound = svc.save_task({
+                    "id": tid1,
+                    "name": "orphan",
+                    "accountId": aid2,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "1h",
+                    "enabled": True,
+                })["task"]
+                self.assertEqual(rebound["accountId"], aid2)
+                self.assertTrue(svc.enqueue_task(tid1)["queued"])
+            finally:
+                svc.close()
+
+    def test_id_segment_sanitization_and_non_public_ip_blocking(self) -> None:
+        raw_bad = "../escape/x"
+        safe_seg = paths.sanitize_id_segment(raw_bad)
+        self.assertNotIn("/", safe_seg)
+        self.assertNotIn("..", safe_seg)
+        alb = paths.sanitize_album_dir_name("..", raw_bad)
+        self.assertNotIn("/", alb)
+        self.assertNotIn("..", alb)
+        media = paths.sanitize_media_filename("", raw_bad, "image/jpeg")
+        self.assertNotIn("/", media)
+        self.assertNotIn("..", media)
+        self.assertTrue(media.endswith(".jpg"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            (dest / "dup.jpg").write_bytes(b"existing")
+            alt, same = gallery._choose_final_path(dest, "dup.jpg", raw_bad, "00" * 20)
+            self.assertFalse(same)
+            self.assertEqual(alt.parent, dest)
+            self.assertNotIn("..", alt.name)
+
+        for blocked in (
+            "https://100.64.0.1/a",
+            "https://224.0.0.1/a",
+            "https://[ff02::1]/a",
+            "https://[::ffff:100.64.0.1]/a",
+            "https://127.0.0.1/a",
+            "https://169.254.169.254/latest",
+        ):
+            self.assertFalse(auth.is_allowed_download_https_url(blocked), msg=blocked)
+        for allowed in ("https://8.8.8.8/a", "https://[2606:4700::1]/a"):
+            self.assertTrue(auth.is_allowed_download_https_url(allowed), msg=allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

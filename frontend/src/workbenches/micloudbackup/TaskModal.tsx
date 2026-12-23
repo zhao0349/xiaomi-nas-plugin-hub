@@ -98,11 +98,17 @@ export function TaskModal({
   accountsRef.current = accounts;
   const wasOpenRef = useRef(false);
   const initializedTaskIdRef = useRef<string | null>(null);
+  const albumsReqSeqRef = useRef(0);
+
+  const editingHasLiveAccount = Boolean(
+    editingTask && accounts.some((a) => a.accountId === editingTask.accountId),
+  );
 
   useEffect(() => {
     if (!isOpen) {
       wasOpenRef.current = false;
       initializedTaskIdRef.current = null;
+      albumsReqSeqRef.current += 1;
       setBrowseTarget(null);
       setPrivateConfirmOpen(false);
       return;
@@ -118,8 +124,9 @@ export function TaskModal({
     setAlbumsError('');
     setAlbumSearch('');
     if (editingTask) {
+      const live = accountsRef.current.some((a) => a.accountId === editingTask.accountId);
       setName(editingTask.name);
-      setAccountId(editingTask.accountId);
+      setAccountId(live ? editingTask.accountId : accountsRef.current[0]?.accountId || '');
       setTargetDir(editingTask.targetDir);
       setSelectedAlbums(editingTask.selectedAlbumIds.filter((id) => id !== '1000'));
       setSelectedShared(editingTask.selectedSharedAlbumIds);
@@ -157,15 +164,17 @@ export function TaskModal({
   }, [isOpen, editingTask, defaultDataRoot]);
 
   useEffect(() => {
-    if (isOpen && !editingTask && !accountId && accounts.length > 0) {
+    if (isOpen && (!editingTask || !editingHasLiveAccount) && !accountId && accounts.length > 0) {
       setAccountId(accounts[0].accountId);
     }
-  }, [isOpen, editingTask, accountId, accounts]);
+  }, [isOpen, editingTask, editingHasLiveAccount, accountId, accounts]);
 
   const loadAlbums = useCallback(async (aid: string, refresh: boolean) => {
+    const seq = ++albumsReqSeqRef.current;
     if (!aid) {
       setAlbums([]);
       setPrivateAlbumInfo(null);
+      setAlbumsLoading(false);
       return;
     }
     setAlbumsLoading(true);
@@ -174,12 +183,16 @@ export function TaskModal({
       const resp = await mcbGet<AlbumsResp>(
         `accounts/albums?accountId=${encodeURIComponent(aid)}&refresh=${refresh ? '1' : '0'}`,
       );
+      if (albumsReqSeqRef.current !== seq) return;
       setAlbums((resp.albums || []).filter((a) => a.albumId !== '1000'));
       setPrivateAlbumInfo(resp.privateAlbum || null);
     } catch (e) {
+      if (albumsReqSeqRef.current !== seq) return;
       setAlbumsError(e instanceof Error ? e.message : '读取云相册列表失败');
     } finally {
-      setAlbumsLoading(false);
+      if (albumsReqSeqRef.current === seq) {
+        setAlbumsLoading(false);
+      }
     }
   }, []);
 
@@ -350,8 +363,11 @@ export function TaskModal({
                   setSelectedAlbums([]);
                   setSelectedShared([]);
                 }}
-                disabled={Boolean(editingTask)}
+                disabled={editingHasLiveAccount}
               />
+              {editingTask && !editingHasLiveAccount ? (
+                <span className="mcb-field-hint">原所属小米账号已移除，请重新选择账号并确认相册后保存。</span>
+              ) : null}
             </div>
           </div>
 

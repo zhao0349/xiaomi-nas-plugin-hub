@@ -10,6 +10,7 @@ Private Album (1000) hidden-folder validation contract:
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 import re
 from datetime import datetime, timezone
@@ -118,31 +119,46 @@ def validate_private_album_target(
     return effective_name, target_logical, target_host
 
 
+def sanitize_id_segment(raw_id: str, *, default: str = "item", max_len: int = 48) -> str:
+    """Normalize an external ID into a single safe ASCII filename/dir segment."""
+    raw = str(raw_id or "")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", raw)[:max_len].strip("_")
+    if not cleaned:
+        cleaned = default
+    if cleaned != raw:
+        suffix = hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:10]
+        head_max = max(1, max_len - len(suffix) - 1)
+        return f"{cleaned[:head_max]}_{suffix}"
+    return cleaned
+
+
 def sanitize_album_dir_name(name: str, album_id: str) -> str:
     """Convert a cloud album name into a single safe SMB/Linux directory segment."""
+    safe_aid = sanitize_id_segment(album_id, default="album")
     cleaned = _WINDOWS_ILLEGAL_RE.sub("_", str(name or "")).strip(" .")
     if not cleaned or cleaned in (".", ".."):
-        cleaned = f"album_{album_id}"
+        cleaned = f"album_{safe_aid}"
     while len(cleaned.encode("utf-8")) > 180 or len(cleaned) > 100:
         cleaned = cleaned[:-1].rstrip(" .")
     if cleaned.startswith("."):
-        cleaned = cleaned.lstrip(".") or f"album_{album_id}"
+        cleaned = cleaned.lstrip(".") or f"album_{safe_aid}"
     if cleaned in RESERVED_INTERNAL_DIR_NAMES:
-        cleaned = f"{cleaned}_{album_id[-4:]}"
+        cleaned = f"{cleaned}_{safe_aid[-4:]}"
     try:
         validate_subfolder_name(cleaned)
     except SecurityBoundaryError:
-        cleaned = f"album_{album_id}"
+        cleaned = f"album_{safe_aid}"
     return cleaned
 
 
 def sanitize_media_filename(name: str, item_id: str, mime_type: str = "") -> str:
     """Produce a safe single-segment filename preserving extension."""
+    safe_iid = sanitize_id_segment(item_id, default="item")
     raw = str(name or "").strip()
     cleaned = _WINDOWS_ILLEGAL_RE.sub("_", raw).strip(" .")
     if not cleaned or cleaned in (".", ".."):
         ext = _MIME_EXT_MAP.get(str(mime_type or "").lower()) or mimetypes.guess_extension(mime_type or "") or ".bin"
-        return f"media_{item_id}{ext}"
+        return f"media_{safe_iid}{ext}"
     if len(cleaned) > 180 or len(cleaned.encode("utf-8")) > 220:
         dot = cleaned.rfind(".")
         if 0 < dot and len(cleaned) - dot <= 12:
@@ -153,7 +169,7 @@ def sanitize_media_filename(name: str, item_id: str, mime_type: str = "") -> str
             stem = cleaned
         while stem and (len(stem + ext) > 180 or len((stem + ext).encode("utf-8")) > 220):
             stem = stem[:-1]
-        cleaned = (stem or f"media_{item_id[-8:]}") + ext
+        cleaned = (stem or f"media_{safe_iid[-8:]}") + ext
     return cleaned
 
 

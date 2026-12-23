@@ -352,6 +352,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       this.accounts = this.accounts.filter((a) => a.accountId !== body.accountId);
       if (body.deleteTasks !== false) {
         this.tasks = this.tasks.filter((t) => t.accountId !== body.accountId);
+      } else {
+        this.tasks = this.tasks.map((t) => (t.accountId === body.accountId ? { ...t, enabled: false } : t));
       }
       return jsonResponse({ ok: true, deleted: true, deletedTaskIds: [] });
     }
@@ -397,7 +399,11 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const acct = this.accounts.find((a) => a.accountId === body.accountId);
       const id = String(body.id || `task_demo_${this.seq++}`);
       const idx = this.tasks.findIndex((t) => t.id === id);
-      if (idx >= 0 && this.tasks[idx].accountId !== String(body.accountId || '')) {
+      if (
+        idx >= 0 &&
+        this.tasks[idx].accountId !== String(body.accountId || '') &&
+        this.accounts.some((a) => a.accountId === this.tasks[idx].accountId)
+      ) {
         return errorResponse('编辑已有备份任务时不支持更换所属小米账号', 400, {
           errorCode: 'TASK_ACCOUNT_IMMUTABLE',
         });
