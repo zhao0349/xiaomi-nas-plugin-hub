@@ -57,14 +57,14 @@
 | `POST /api/accounts/login-qr/start` | 可选 `{"reloginAccountId"?: "..."}`。启动异步扫码会话，返回 `flowId`、`qrDataUrl`、`timeoutSec` 与 `status: "waiting"`。 |
 | `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error`）；完成后附带 `account` 摘要。 |
 | `POST /api/accounts/login-qr/cancel` | 请求 `{"flowId": "..."}`，立即取消并清理扫码会话。 |
-| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status: "completed" | "captcha_required" | "twofa_required"`；如需图形验证码返回 `captchaDataUrl`，如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。 |
+| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status`（`"completed"` / `"captcha_required"` / `"twofa_required"`）；如需图形验证码返回 `captchaDataUrl`，如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。 |
 | `POST /api/accounts/login-password/verify` | 请求 `{"flowId": "...", "code": "..."}`，提交短信或邮箱二次验证码完成登录。 |
 | `POST /api/accounts/import-credentials` | 请求 `{"curlText"?: "...", "userId"?: "...", "passToken"?: "...", "deviceId"?: "...", "trustDeviceAuthToken"?: "...", "serviceToken"?: "...", "reloginAccountId"?: "..."}`。实时验证通过后保存或更新账号。 |
 | `POST /api/accounts/refresh` | 请求 `{"accountId": "..."}`。刷新账号资料、配额与 E2EE 状态（必要时触发冷换签）。 |
 | `POST /api/accounts/delete` | 请求 `{"accountId": "...", "deleteTasks"?: true}`。移除账号凭据、E2EE 密钥与可选关联任务（**不会**删除 NAS 上已备份的媒体文件）。 |
 | `POST /api/accounts/e2ee/push` | 请求 `{"accountId": "..."}`。向机主小米设备推送 6 位 E2EE 验证码。 |
 | `POST /api/accounts/e2ee/unlock` | 请求 `{"accountId": "...", "code": "123456"}`。提交 6 位验证码并拉取 `gallery` 与 `micloud` 密钥。常见错误码：`E2EE_CODE_WRONG`（`14000000`）、`E2EE_CODE_EXPIRED`（`32002`）、`E2EE_RATE_LIMITED`（`10000000`）。 |
-| `GET /api/accounts/albums?accountId=...&refresh=0|1` | 返回普通与共享相册列表 `albums`（**不含 `1000`**）以及独立的 `privateAlbum: {present, albumId: "1000", name, count}`。 |
+| `GET /api/accounts/albums?accountId=...&refresh={0,1}` | 返回普通与共享相册列表 `albums`（**不含 `1000`**）以及独立的 `privateAlbum: {present, albumId: "1000", name, count}`；`refresh=0` 优先返回缓存，`refresh=1` 强制向云端重新拉取。 |
 
 ### 4.2 存储目录与备份任务
 
