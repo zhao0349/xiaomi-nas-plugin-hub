@@ -48,6 +48,10 @@ class CompanionVerificationError(RuntimeError):
     """Raised when companion artifact verification fails."""
 
 
+def _path_present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
 def _ensure_regular(path: Path, label: str) -> Path:
     if path.is_symlink() or not path.is_file():
         raise CompanionVerificationError(f"Missing or invalid regular file ({label}): {path}")
@@ -98,8 +102,8 @@ def verify_companion_release(
 
     manifest_path = release_dir / "companion-release.json"
     manifest_sig = release_dir / "companion-release.json.sig"
-    has_manifest = manifest_path.exists() or manifest_path.is_symlink()
-    has_manifest_sig = manifest_sig.exists() or manifest_sig.is_symlink()
+    has_manifest = _path_present(manifest_path)
+    has_manifest_sig = _path_present(manifest_sig)
     if has_manifest != has_manifest_sig:
         raise CompanionVerificationError(
             "Incomplete legacy companion manifest pair: provide both companion-release.json and companion-release.json.sig"
@@ -109,7 +113,7 @@ def verify_companion_release(
     if public_key is None:
         # A caller-provided pin can also authenticate the key from an older bundle.
         public_key = REPO_ROOT / ".github/release-signing.pub"
-        if expected_public_key_sha256 and legacy_key.exists():
+        if expected_public_key_sha256 and _path_present(legacy_key):
             public_key = legacy_key
     pub_pem = _ensure_regular(public_key, "verifying public key")
 
@@ -126,7 +130,7 @@ def verify_companion_release(
             )
 
     if not has_manifest:
-        if (release_dir / "SHA256SUMS.txt").exists() or (release_dir / "companion-public.sha256").exists():
+        if _path_present(release_dir / "SHA256SUMS.txt") or _path_present(release_dir / "companion-public.sha256"):
             raise CompanionVerificationError(
                 "Legacy SHA256SUMS.txt or companion-public.sha256 requires companion-release.json"
             )
@@ -216,7 +220,7 @@ def verify_companion_release(
             f"ZIP size mismatch: manifest={art.get('size')}, actual={actual_zip_size}"
         )
 
-    if (release_dir / "SHA256SUMS.txt").exists() or (release_dir / "companion-public.sha256").exists():
+    if _path_present(release_dir / "SHA256SUMS.txt") or _path_present(release_dir / "companion-public.sha256"):
         sums_file = _ensure_regular(release_dir / "SHA256SUMS.txt", "SHA256SUMS.txt")
         pin_file = _ensure_regular(release_dir / "companion-public.sha256", "companion-public.sha256")
         if (pin_file.read_text(encoding="utf-8").strip().lower() != actual_pub_fp

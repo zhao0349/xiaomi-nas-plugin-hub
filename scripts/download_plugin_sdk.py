@@ -85,7 +85,7 @@ def download_sdk(version: str, output: Path) -> dict:
         try:
             _fetch(sdk_tag, archive_sig.name, archive_sig)
         except FileNotFoundError:
-            return _download_legacy_sdk(version, directory, key, output)
+            return _download_legacy_sdk(version, directory, key, output, sdk_tag=sdk_tag, sdk_sig_name=archive_sig.name)
 
         try:
             _fetch(sdk_tag, archive.name, archive)
@@ -107,7 +107,15 @@ def download_sdk(version: str, output: Path) -> dict:
         return record
 
 
-def _download_legacy_sdk(version: str, directory: Path, key: Path, output: Path) -> dict:
+def _download_legacy_sdk(
+    version: str,
+    directory: Path,
+    key: Path,
+    output: Path,
+    *,
+    sdk_tag: str,
+    sdk_sig_name: str,
+) -> dict:
     archive = directory / f"xmhub-plugin-{version}.pyz"
     metadata = archive.with_suffix(".json")
     signature = metadata.with_suffix(".json.sig")
@@ -116,6 +124,11 @@ def _download_legacy_sdk(version: str, directory: Path, key: Path, output: Path)
         try:
             _fetch(tag, asset.name, asset)
         except FileNotFoundError as exc:
+            if asset == metadata:
+                raise ValueError(
+                    f"未找到 SDK {version}：发行页既不存在 {sdk_tag}/{sdk_sig_name}，"
+                    f"也不存在旧版 {tag}/{metadata.name}，请核对版本号与附件。"
+                ) from exc
             raise ValueError(str(exc)) from exc
     _verify_detached(key, signature, metadata)
     record = json.loads(metadata.read_bytes())

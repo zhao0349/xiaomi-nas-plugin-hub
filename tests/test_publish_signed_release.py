@@ -92,6 +92,13 @@ class PublishWorkflowTest(unittest.TestCase):
                 self.assertTrue(published_hub)
                 self.assertEqual(set(git(source, "ls-tree", "--name-only", published_hub).splitlines()),
                                  set(workflow.STABLE_FILES))
+                # Re-signing the same Hub version and policy with a fresh ECDSA nonce must not push a new commit.
+                resigned = base / "resigned-stable"
+                resigned.mkdir()
+                shutil.copyfile(archive, resigned / workflow.BOOTSTRAP)
+                workflow.prepare_stable_files(resigned, hub_version, private)
+                workflow.promote_stable(resigned, public, "owner/repo")
+                self.assertEqual(workflow.branch_head(workflow.STABLE_REF), published_hub)
                 # Reject replacing archive for the same Hub version.
                 other = base / "other-bootstrap"
                 other.mkdir()

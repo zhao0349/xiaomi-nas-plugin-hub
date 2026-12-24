@@ -174,7 +174,7 @@ def check_hub_publication(repo: str, version: str, key: Path) -> None:
             raise ValueError(f"Hub v{version} must be newer than hub-stable")
 
 
-def promote_stable(directory: Path, key: Path, repo: str, *, legacy_seed: bool = False) -> None:
+def promote_stable(directory: Path, key: Path, repo: str) -> None:
     """Publish the already verified public pair as a single fast-forward-only ref update."""
     payload, sig = (directory / name for name in STABLE_FILES)
     verify_detached(payload, sig, key)
@@ -195,15 +195,13 @@ def promote_stable(directory: Path, key: Path, repo: str, *, legacy_seed: bool =
                 k: proposed[k] for k in STABLE_CORE_FIELDS
             }:
                 raise ValueError("Refusing to change the bootstrap advertised for an existing Hub version")
-            if legacy_seed and valid_signature and previous == proposed:
-                return  # Legacy tags have no canonical manifest signature; avoid re-signing churn.
+            if valid_signature and previous == proposed:
+                return  # Avoid redundant commits when re-signing an already-promoted Hub release.
             if command("git", "rev-parse", f"{head}^{{tree}}") == tree:
                 return
         else:
             newest = newest_public_hub(repo)
             if newest is not None and newest > version:
-                if legacy_seed:
-                    raise ValueError("A newer Hub was published; select it to initialize hub-stable")
                 return  # A later public tag already superseded this retry.
         parent = ["-p", head] if head else []
         tip = command("git", "-c", "user.name=Plugin Hub Releases", "-c", "user.email=release@users.noreply.github.com",

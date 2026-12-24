@@ -10,7 +10,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -172,7 +172,7 @@ def verify_batch_candidate(
     current: Path | None,
     candidate: Path,
     assets: Sequence[Path],
-    tag: str,
+    tag: str | Mapping[str, str],
     public_key: Path,
 ) -> None:
     """Verify that a catalog candidate updates only the supplied signed plugin assets."""
@@ -184,15 +184,24 @@ def verify_batch_candidate(
     seen_ids: set[str] = set()
     expected = previous
     for asset in assets:
-        recovered, _ = entry_from_asset(asset, tag, public_key, None)
-        pid = recovered["id"]
+        if isinstance(tag, Mapping):
+            prelim, _ = entry_from_asset(asset, None, public_key, None)
+            pid = prelim["id"]
+            if pid not in tag:
+                raise ValueError(f"Missing expected release tag for plugin {pid}")
+            expected_tag = tag[pid]
+            entry_from_asset(asset, expected_tag, public_key, None)
+        else:
+            expected_tag = tag
+            recovered, _ = entry_from_asset(asset, expected_tag, public_key, None)
+            pid = recovered["id"]
         if pid in seen_ids:
             raise ValueError(f"Duplicate plugin asset in batch candidate: {pid}")
         seen_ids.add(pid)
         entry = proposed_by_id.get(pid)
-        if entry is None or entry.get("releaseTag") != tag:
+        if entry is None or entry.get("releaseTag") != expected_tag:
             raise ValueError("Expected exactly one plugin for the published release tag")
-        _verified_icon(entry, asset, tag, public_key)
+        _verified_icon(entry, asset, expected_tag, public_key)
         expected = _with_plugin(expected, entry)
     if expected is previous:
         if proposed != previous:
@@ -207,7 +216,7 @@ def make_batch_candidate(
     *,
     current: Path | None,
     items: Sequence[tuple[dict, Path]],
-    tag: str,
+    tag: str | Mapping[str, str],
     public_key: Path,
     signing_key: Path,
     output: Path,
@@ -224,7 +233,15 @@ def make_batch_candidate(
         if pid in seen_ids:
             raise ValueError(f"Duplicate plugin item in batch candidate: {pid}")
         seen_ids.add(pid)
-        icon = _verified_icon(entry, asset, tag, public_key)
+        if isinstance(tag, Mapping):
+            if pid not in tag:
+                raise ValueError(f"Missing expected release tag for plugin {pid}")
+            expected_tag = tag[pid]
+        else:
+            expected_tag = tag
+        if entry.get("releaseTag") != expected_tag:
+            raise ValueError(f"Catalog entry releaseTag differs from expected tag for {pid}")
+        icon = _verified_icon(entry, asset, expected_tag, public_key)
         updated = _with_plugin(proposed, entry)
         if updated is not proposed:
             proposed = updated

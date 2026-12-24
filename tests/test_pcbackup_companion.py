@@ -545,6 +545,19 @@ class PcBackupCompanionTest(unittest.TestCase):
             with self.assertRaises(CompanionVerificationError):
                 verify_companion_release(release_dir=rel_dir)  # Project key rejects this temporary signer.
 
+            # Dangling symlink for legacy SHA256SUMS.txt must fail closed in 2-file mode.
+            dangling = rel_dir / "SHA256SUMS.txt"
+            try:
+                os.symlink(root / "nonexistent-sums.txt", dangling)
+            except OSError:
+                pass
+            else:
+                try:
+                    with self.assertRaises(CompanionVerificationError):
+                        verify_companion_release(release_dir=rel_dir, public_key=verifying_key)
+                finally:
+                    dangling.unlink()
+
             # Tamper detection on ZIP
             zip_p = rel_dir / doc["artifact"]["filename"]
             zip_p.write_bytes(zip_p.read_bytes() + b"\x00")

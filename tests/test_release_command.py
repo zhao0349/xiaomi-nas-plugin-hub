@@ -75,6 +75,13 @@ class ReleaseCommandTest(unittest.TestCase):
                         download_plugin_sdk.download_sdk(legacy_ver, installed)
                     self.assertEqual(installed.read_bytes(), b"previous SDK")
 
+                # 3. Missing version error mentions both sdk-vX.Y.Z and legacy vX.Y.Z paths.
+                with self.assertRaises(ValueError) as missing_ctx:
+                    download_plugin_sdk.download_sdk("9.9.9", installed)
+                self.assertIn("sdk-v9.9.9", str(missing_ctx.exception))
+                self.assertIn("v9.9.9", str(missing_ctx.exception))
+                self.assertEqual(installed.read_bytes(), b"previous SDK")
+
     def test_select_obsolete_plugin_assets_keeps_active_and_latest_two(self):
         assets = [
             "devicemanager-1.0.0.mihub",
@@ -313,6 +320,94 @@ class ReleaseCommandTest(unittest.TestCase):
                 # Prior sibling commit SHA link is preserved in Release body.
                 self.assertIn(f"/tree/{commit1}/adapters/dockerctl", releases["plugins"]["body"])
 
+                # 4b. Policy-only update on a plugin already on rolling `plugins` Release updates catalog without rebuilding.
+                dm_spec_data = json.loads(spec_path.read_text(encoding="utf-8"))
+                dm_spec_data["autoUpdate"] = False
+                dm_spec_data["suppressUpdate"] = True
+                spec_path.write_text(json.dumps(dm_spec_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                git_raw(source, "add", str(spec_path))
+                git_raw(source, "commit", "-qm", "suppress dm 9.0.2")
+                git_raw(source, "push", "-q", "origin", "main")
+                policy_commit = git_raw(source, "rev-parse", "HEAD")
+                with patch.object(actions_release, "build_plugin_release", side_effect=AssertionError("must not rebuild")):
+                    run_stage("plugins-changed", policy_commit, label="dm-policy")
+                cat_pol = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
+                dm_pol_entry = next(p for p in cat_pol["packages"] if p["id"] == "devicemanager")
+                self.assertIs(dm_pol_entry["autoUpdate"], False)
+                self.assertIs(dm_pol_entry["suppressUpdate"], True)
+                self.assertEqual(dm_pol_entry["releaseTag"], "plugins")
+                # Policy-only update keeps the plugin's original build commit SHA link.
+                self.assertIn(f"/tree/{new_commit}/adapters/devicemanager", releases["plugins"]["body"])
+                self.assertNotIn(f"/tree/{policy_commit}/adapters/devicemanager", releases["plugins"]["body"])
+
+                # 4c. Legacy-tag policy-only update (alone and mixed with rolling bump) keeps legacy releaseTag
+                #     and does NOT upload the legacy .mihub onto the rolling `plugins` Release.
+                legacy_ver = "2.0.0"
+                legacy_tag = f"plugin-dockerctl-v{legacy_ver}"
+                dk_spec_path = source / "adapters/dockerctl/spec.json"
+                dk_spec = json.loads(dk_spec_path.read_text(encoding="utf-8"))
+                dk_spec["version"] = legacy_ver
+                dk_spec_path.write_text(json.dumps(dk_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                git_raw(source, "add", str(dk_spec_path))
+                git_raw(source, "commit", "-qm", "legacy dockerctl")
+                git_raw(source, "push", "-q", "origin", "main")
+                legacy_commit = git_raw(source, "rev-parse", "HEAD")
+                legacy_built = work / "legacy-dk-build"
+                legacy_entry = actions_release.build_plugin_release("dockerctl", legacy_tag, private, legacy_built)
+                legacy_asset = legacy_built / legacy_entry["assetName"]
+                legacy_rdir = _record_dir(legacy_tag)
+                shutil.copyfile(legacy_asset, legacy_rdir / legacy_asset.name)
+                releases[legacy_tag] = {
+                    "tagName": legacy_tag, "targetCommitish": legacy_commit, "isDraft": False, "body": "",
+                    "assets": [{"name": legacy_asset.name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(legacy_asset)}],
+                }
+                # Point catalog's dockerctl entry at the legacy tag.
+                cur_cat_head = git_raw(remote, "rev-parse", "refs/heads/catalog")
+                cur_cat_dir = work / "cur-cat-legacy"
+                with tempfile.TemporaryDirectory(dir=work) as exp_tmp:
+                    workflow.export_index(cur_cat_head, cur_cat_dir, cwd=source)
+                leg_cand_dir = work / "leg-cand"
+                actions_release.make_batch_candidate(
+                    current=cur_cat_dir, items=[(legacy_entry, legacy_asset)],
+                    tag={"dockerctl": legacy_tag}, public_key=public, signing_key=private, output=leg_cand_dir,
+                )
+                workflow.promote_catalog(leg_cand_dir, cur_cat_head, public, "Seed legacy dockerctl", repo_dir=source)
+                # Flip policy on legacy dockerctl without version bump.
+                dk_spec["suppressUpdate"] = True
+                dk_spec_path.write_text(json.dumps(dk_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                git_raw(source, "add", str(dk_spec_path))
+                git_raw(source, "commit", "-qm", "suppress legacy dockerctl")
+                git_raw(source, "push", "-q", "origin", "main")
+                leg_pol_commit = git_raw(source, "rev-parse", "HEAD")
+                with patch.object(actions_release, "build_plugin_release", side_effect=AssertionError("must not rebuild")):
+                    run_stage("plugins-changed", leg_pol_commit, label="dk-legacy-policy")
+                cat_leg = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
+                dk_leg_entry = next(p for p in cat_leg["packages"] if p["id"] == "dockerctl")
+                self.assertEqual(dk_leg_entry["releaseTag"], legacy_tag)
+                self.assertIs(dk_leg_entry["suppressUpdate"], True)
+                self.assertNotIn(legacy_asset.name, {a["name"] for a in releases["plugins"]["assets"]})
+
+                # Also verify mixed batch: rolling bump (pcbackup) + legacy policy change (dockerctl).
+                dk_spec["autoUpdate"] = False
+                dk_spec_path.write_text(json.dumps(dk_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                pcb_spec_path = source / "adapters/pcbackup/spec.json"
+                pcb_spec = json.loads(pcb_spec_path.read_text(encoding="utf-8"))
+                pcb_spec["version"] = "9.1.0"
+                pcb_spec_path.write_text(json.dumps(pcb_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                git_raw(source, "add", str(dk_spec_path), str(pcb_spec_path))
+                git_raw(source, "commit", "-qm", "mixed rolling and legacy policy")
+                git_raw(source, "push", "-q", "origin", "main")
+                mixed_commit = git_raw(source, "rev-parse", "HEAD")
+                run_stage("plugins-changed", mixed_commit, label="mixed-batch")
+                cat_mixed = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
+                mixed_by_id = {p["id"]: p for p in cat_mixed["packages"]}
+                self.assertEqual(mixed_by_id["pcbackup"]["version"], "9.1.0")
+                self.assertEqual(mixed_by_id["pcbackup"]["releaseTag"], "plugins")
+                self.assertEqual(mixed_by_id["dockerctl"]["releaseTag"], legacy_tag)
+                self.assertIs(mixed_by_id["dockerctl"]["autoUpdate"], False)
+                self.assertNotIn(legacy_asset.name, {a["name"] for a in releases["plugins"]["assets"]})
+
                 head_commit = git_raw(source, "rev-parse", "HEAD")
                 # 5. Hub release publishes ONLY 2 assets (bootstrap + sig), pushing hub-release.json* to hub-stable.
                 hub_ver = (source / "hub/VERSION").read_text(encoding="ascii").strip()
@@ -348,6 +443,194 @@ class ReleaseCommandTest(unittest.TestCase):
                 )
                 self.assertTrue((comp_stage / "companion-release.json").is_file())
                 self.assertTrue(verify_companion_release(release_dir=comp_stage / "assets", public_key=public)["ok"])
+
+    def test_partial_sdk_and_companion_draft_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source, remote = work / "src", work / "remote.git"
+            source.mkdir()
+            for directory in ("scripts", "hub", "plugin_sdk", "companion"):
+                shutil.copytree(REPO_ROOT / directory, source / directory,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for name in ("LICENSE", "COPYING.md", ".gitattributes"):
+                shutil.copyfile(REPO_ROOT / name, source / name)
+            private = work / "signing.pem"
+            public = source / ".github/release-signing.pub"
+            ensure_signing_key(private, public, create=True)
+
+            def git_raw(cwd, *args):
+                return subprocess.check_output(
+                    ["git", "-c", "core.autocrlf=false", "-c", "user.name=Fixture",
+                     "-c", "user.email=test@example.test", *args],
+                    cwd=cwd, text=True, encoding="utf-8",
+                ).strip()
+
+            git_raw(work, "init", "-q", "--bare", str(remote))
+            git_raw(source, "init", "-q", "-b", "main")
+            git_raw(source, "remote", "add", "origin", str(remote))
+            git_raw(source, "add", ".")
+            git_raw(source, "commit", "-qm", "initial")
+            git_raw(source, "push", "-q", "origin", "main")
+            commit = git_raw(source, "rev-parse", "HEAD")
+
+            drafts: dict[str, dict] = {}
+
+            def _dir(tag: str) -> Path:
+                d = work / "gh" / tag
+                d.mkdir(parents=True, exist_ok=True)
+                return d
+
+            def fake_output(*args, cwd=source, stdin=None):
+                if args[0] == "git":
+                    return git_raw(cwd, *args[1:])
+                if args[0] == "gh" and args[1] == "release":
+                    verb, tag = args[2], args[3]
+                    rdir = _dir(tag)
+                    if verb == "download":
+                        dest = Path(args[args.index("--dir") + 1])
+                        dest.mkdir(parents=True, exist_ok=True)
+                        pat = args[args.index("--pattern") + 1]
+                        shutil.copy2(rdir / pat, dest / pat)
+                        return ""
+                    if verb == "upload":
+                        for f in (a for a in args if isinstance(a, Path)):
+                            shutil.copyfile(f, rdir / f.name)
+                            drafts[tag]["assets"].append({
+                                "name": f.name, "state": "uploaded", "digest": "sha256:" + sha256_digest(f),
+                            })
+                        return ""
+                    if verb == "edit":
+                        drafts[tag]["isDraft"] = False
+                        return ""
+                raise AssertionError(f"Unexpected output call: {args}")
+
+            def fake_existing(tag: str):
+                return json.loads(json.dumps(drafts[tag])) if tag in drafts else None
+
+            def public_url(url: str, **_):
+                tag, name = url.rsplit("/", 2)[1:]
+                return (_dir(tag) / name).open("rb")
+
+            # Prepare SDK archive + sig
+            sdk_ver = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+            sdk_tag = f"sdk-v{sdk_ver}"
+            sdk_arch_name, sdk_sig_name = sdk.release_names(sdk_ver)
+            orig_sdk = work / "orig-sdk"
+            orig_sdk.mkdir()
+            sdk.build_release(orig_sdk, source, sdk_ver, commit, private)
+
+            # Prepare Companion ZIP + sig
+            onedir = work / "onedir" / "xiaomi-pcbackup-companion"
+            (onedir / "_internal").mkdir(parents=True)
+            (onedir / "_internal" / "meta.json").write_text("{}", encoding="utf-8")
+            (onedir / "xiaomi-pcbackup-companion.exe").write_bytes(b"MZ-g")
+            (onedir / "xiaomi-pcbackup-cli.exe").write_bytes(b"MZ-c")
+            orig_comp = work / "orig-comp"
+            comp_doc = package_and_sign_companion_dir(
+                onedir_path=onedir, output_dir=orig_comp, signing_key=private,
+                version=actions_release.COMPANION_VERSION, signing_mode="release-key",
+            )
+            comp_zip = orig_comp / comp_doc["artifact"]["filename"]
+            comp_tag = f"companion-v{actions_release.COMPANION_VERSION}"
+            comp_zip_name, comp_sig_name = actions_release.COMPANION_ZIP, actions_release.COMPANION_ZIP + ".sig"
+
+            with (contextlib.chdir(source),
+                  patch.object(actions_release, "ROOT", source),
+                  patch.object(actions_release, "OFFICIAL", public),
+                  patch.object(actions_release, "output", side_effect=fake_output),
+                  patch.object(actions_release, "existing_release", side_effect=fake_existing),
+                  patch.object(workflow.urllib.request, "urlopen", side_effect=public_url),
+                  patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"})):
+
+                # SDK archive-only draft -> reuses archive and uploads missing sig.
+                rdir = _dir(sdk_tag)
+                shutil.copyfile(orig_sdk / sdk_arch_name, rdir / sdk_arch_name)
+                drafts[sdk_tag] = {
+                    "tagName": sdk_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [{"name": sdk_arch_name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(orig_sdk / sdk_arch_name)}],
+                }
+                st = work / "st-sdk-arch"
+                ns = argparse.Namespace(target="plugin-sdk", output=st, signing_key=private,
+                                        rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, tempfile.TemporaryDirectory(dir=work) as p_tmp:
+                    actions_release.assemble(ns, commit, Path(s_tmp))
+                    actions_release.publish("plugin-sdk", commit, st, Path(p_tmp))
+                self.assertFalse(drafts[sdk_tag]["isDraft"])
+                self.assertEqual({a["name"] for a in drafts[sdk_tag]["assets"]}, {sdk_arch_name, sdk_sig_name})
+
+                # SDK sig-only draft with matching sig succeeds; mismatched sig fails closed.
+                (rdir / sdk_arch_name).unlink()
+                shutil.copyfile(orig_sdk / sdk_sig_name, rdir / sdk_sig_name)
+                drafts[sdk_tag] = {
+                    "tagName": sdk_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [{"name": sdk_sig_name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(orig_sdk / sdk_sig_name)}],
+                }
+                st2 = work / "st-sdk-sig"
+                ns2 = argparse.Namespace(target="plugin-sdk", output=st2, signing_key=private,
+                                         rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, tempfile.TemporaryDirectory(dir=work) as p_tmp:
+                    actions_release.assemble(ns2, commit, Path(s_tmp))
+                    actions_release.publish("plugin-sdk", commit, st2, Path(p_tmp))
+                self.assertEqual({a["name"] for a in drafts[sdk_tag]["assets"]}, {sdk_arch_name, sdk_sig_name})
+
+                (rdir / sdk_sig_name).write_bytes(b"corrupted-sig")
+                drafts[sdk_tag] = {
+                    "tagName": sdk_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [{"name": sdk_sig_name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(rdir / sdk_sig_name)}],
+                }
+                st_bad = work / "st-sdk-bad"
+                ns_bad = argparse.Namespace(target="plugin-sdk", output=st_bad, signing_key=private,
+                                            rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, self.assertRaises(Exception):
+                    actions_release.assemble(ns_bad, commit, Path(s_tmp))
+
+                # Companion ZIP-only draft -> reuses ZIP without requiring --companion-zip and uploads missing sig.
+                cdir = _dir(comp_tag)
+                shutil.copyfile(comp_zip, cdir / comp_zip_name)
+                drafts[comp_tag] = {
+                    "tagName": comp_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [{"name": comp_zip_name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(comp_zip)}],
+                }
+                cst = work / "st-comp-zip"
+                cns = argparse.Namespace(target="windows-companion", output=cst, signing_key=private,
+                                         rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, tempfile.TemporaryDirectory(dir=work) as p_tmp:
+                    actions_release.assemble(cns, commit, Path(s_tmp))
+                    actions_release.publish("windows-companion", commit, cst, Path(p_tmp))
+                self.assertFalse(drafts[comp_tag]["isDraft"])
+                self.assertEqual({a["name"] for a in drafts[comp_tag]["assets"]}, {comp_zip_name, comp_sig_name})
+
+                # Companion sig-only draft with matching sig succeeds; mismatched sig fails closed.
+                (cdir / comp_zip_name).unlink()
+                shutil.copyfile(orig_comp / comp_sig_name, cdir / comp_sig_name)
+                drafts[comp_tag] = {
+                    "tagName": comp_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [{"name": comp_sig_name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(orig_comp / comp_sig_name)}],
+                }
+                cst2 = work / "st-comp-sig"
+                cns2 = argparse.Namespace(target="windows-companion", output=cst2, signing_key=private,
+                                          rehearsal=False, companion_zip=comp_zip, rclone_bin=None, mibee_nvr_bin=None)
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, tempfile.TemporaryDirectory(dir=work) as p_tmp:
+                    actions_release.assemble(cns2, commit, Path(s_tmp))
+                    actions_release.publish("windows-companion", commit, cst2, Path(p_tmp))
+                self.assertEqual({a["name"] for a in drafts[comp_tag]["assets"]}, {comp_zip_name, comp_sig_name})
+
+                (cdir / comp_sig_name).write_bytes(b"corrupted-sig")
+                drafts[comp_tag] = {
+                    "tagName": comp_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [{"name": comp_sig_name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(cdir / comp_sig_name)}],
+                }
+                cst_bad = work / "st-comp-bad"
+                cns_bad = argparse.Namespace(target="windows-companion", output=cst_bad, signing_key=private,
+                                             rehearsal=False, companion_zip=comp_zip, rclone_bin=None, mibee_nvr_bin=None)
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp, self.assertRaises(Exception):
+                    actions_release.assemble(cns_bad, commit, Path(s_tmp))
 
     def test_release_info_embeds_per_component_release_notes_when_present(self):
         with tempfile.TemporaryDirectory() as tmp:

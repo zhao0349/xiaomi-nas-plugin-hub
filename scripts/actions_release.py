@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from companion.pcbackup import __version__ as COMPANION_VERSION
 from hub.manifest import PLUGIN_ID_RE, SEMVER_RE, compare_semver
-from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, sha256_digest, verify_detached
+from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, sha256_digest, sign_detached, verify_detached
 from hub.version import parse_version
 from scripts import build_plugin_sdk as sdk
 from scripts import publish_signed_release as publication
@@ -186,6 +186,26 @@ def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path]
     output("gh", "release", "upload", tag, "-R", REPOSITORY, *missing)
 
 
+def _validate_spec_policy(spec: dict) -> None:
+    for field in ("autoUpdate", "suppressUpdate"):
+        if field in spec and type(spec[field]) is not bool:
+            raise ValueError(f"Plugin {spec.get('id')!r} {field} must be a JSON boolean")
+
+
+def _apply_spec_policy(entry: dict, spec: dict) -> dict:
+    _validate_spec_policy(spec)
+    updated = dict(entry)
+    if spec.get("autoUpdate") is False:
+        updated["autoUpdate"] = False
+    else:
+        updated.pop("autoUpdate", None)
+    if spec.get("suppressUpdate") is True:
+        updated["suppressUpdate"] = True
+    else:
+        updated.pop("suppressUpdate", None)
+    return updated
+
+
 def select_plugin_ids(target: str, current_catalog: dict | None, *, source: Path = ROOT) -> list[str]:
     if target != PLUGINS_TARGET:
         if target not in ALL_PLUGIN_IDS:
@@ -195,6 +215,7 @@ def select_plugin_ids(target: str, current_catalog: dict | None, *, source: Path
     selected: list[str] = []
     for pid in ALL_PLUGIN_IDS:
         spec = _load_plugin_spec(source, pid)
+        _validate_spec_policy(spec)
         old = current_by_id.get(pid)
         if old is None:
             selected.append(pid)
@@ -266,7 +287,8 @@ def render_plugins_release_body(
     for match in _PLUGIN_ROW_COMMIT_RE.finditer(existing_body or ""):
         commits_by_id[match.group(1)] = match.group(2)
     for item in updated_plugins:
-        commits_by_id[item["id"]] = commit
+        if not item.get("policyOnly"):
+            commits_by_id[item["id"]] = commit
 
     lines = [
         "第一方插件统一在此滚动发布，每款插件保留最近 2 个版本的 `.mihub` 附件。",
@@ -299,6 +321,8 @@ def render_plugins_release_body(
     if updated_plugins:
         notes_sections: list[str] = []
         for item in updated_plugins:
+            if item.get("policyOnly"):
+                continue
             pid = item["id"]
             ver = item["version"]
             label = item.get("name") or pid
@@ -335,54 +359,69 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
 
     assets = args.output / "assets"
     assets.mkdir(parents=True)
+    current_by_id = {pkg["id"]: pkg for pkg in (current_doc or {}).get("packages", [])}
     previous = None if args.rehearsal else existing_release(PLUGINS_TAG)
     uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
     items: list[tuple[dict, Path]] = []
     planned: list[dict] = []
     for pid in selected_ids:
         spec = _load_plugin_spec(ROOT, pid)
+        _validate_spec_policy(spec)
         version = spec["version"]
         channel = plugin_channel(ROOT, pid)
         asset_name = f"{pid}-{version}.mihub"
         asset_path = assets / asset_name
-        if asset_name in uploaded:
-            output("gh", "release", "download", PLUGINS_TAG, "--repo", REPOSITORY,
+        old = current_by_id.get(pid)
+        is_policy_only = (not args.rehearsal) and old is not None and old["version"] == version
+        if is_policy_only:
+            item_tag = old["releaseTag"]
+            output("gh", "release", "download", item_tag, "--repo", REPOSITORY,
                    "--pattern", asset_name, "--dir", assets, "--clobber")
+            entry, _ = entry_from_asset(asset_path, item_tag, public_key, old.get("channel") or channel)
         else:
-            built = work / f"plugin-{pid}"
-            build_plugin_release(pid, PLUGINS_TAG, key, built,
-                                 rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
-            shutil.copyfile(built / asset_name, asset_path)
-        entry, _ = entry_from_asset(asset_path, PLUGINS_TAG, public_key, channel)
+            item_tag = PLUGINS_TAG
+            if asset_name in uploaded:
+                output("gh", "release", "download", PLUGINS_TAG, "--repo", REPOSITORY,
+                       "--pattern", asset_name, "--dir", assets, "--clobber")
+            else:
+                built = work / f"plugin-{pid}"
+                build_plugin_release(pid, PLUGINS_TAG, key, built,
+                                     rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
+                shutil.copyfile(built / asset_name, asset_path)
+            entry, _ = entry_from_asset(asset_path, PLUGINS_TAG, public_key, channel)
+        entry = _apply_spec_policy(entry, spec)
         items.append((entry, asset_path))
         planned.append({
             "id": pid,
             "name": spec["name"],
             "version": version,
             "assetName": asset_name,
-            "channel": channel,
+            "channel": entry["channel"],
+            "releaseTag": item_tag,
+            "policyOnly": is_policy_only,
         })
 
+    tag_map = {item["id"]: item["releaseTag"] for item in planned}
     catalog_current = publication.export_index(head, work / "catalog-base", cwd=ROOT) if (head and not args.rehearsal) else None
     if args.rehearsal and head:
         # In rehearsal mode, read the official catalog to verify the batch shape,
         # then sign a standalone rehearsal candidate using the ephemeral key.
         make_batch_candidate(
-            current=None, items=items, tag=PLUGINS_TAG, public_key=public_key,
+            current=None, items=items, tag=tag_map, public_key=public_key,
             signing_key=key, output=args.output / "catalog",
         )
         verify_batch_candidate(
             current=None, candidate=args.output / "catalog",
-            assets=[p for _, p in items], tag=PLUGINS_TAG, public_key=public_key,
+            assets=[p for _, p in items], tag=tag_map, public_key=public_key,
         )
     else:
         make_batch_candidate(
-            current=catalog_current, items=items, tag=PLUGINS_TAG, public_key=public_key,
+            current=catalog_current, items=items, tag=tag_map, public_key=public_key,
             signing_key=key, output=args.output / "catalog",
         )
         verify_batch_candidate(
             current=catalog_current, candidate=args.output / "catalog",
-            assets=[p for _, p in items], tag=PLUGINS_TAG, public_key=public_key,
+            assets=[p for _, p in items], tag=tag_map, public_key=public_key,
         )
 
     plan = {"tag": PLUGINS_TAG, "baseCatalog": head or "", "commit": commit, "plugins": planned}
@@ -448,16 +487,33 @@ def assemble(args, commit: str, work: Path) -> None:
         for name in publication.STABLE_FILES:
             shutil.move(stable_work / name, stable_out / name)
     elif args.target == SDK_TARGET:
-        sdk.build_release(assets, ROOT, tag.removeprefix("sdk-v"), commit, key)
+        archive_name, sig_name = names
+        if archive_name in uploaded:
+            output("gh", "release", "download", tag, "--repo", REPOSITORY,
+                   "--pattern", archive_name, "--dir", assets, "--clobber")
+            sign_detached(assets / archive_name, key, assets / sig_name)
+        else:
+            sdk.build_release(assets, ROOT, tag.removeprefix("sdk-v"), commit, key)
+            if sig_name in uploaded:
+                output("gh", "release", "download", tag, "--repo", REPOSITORY,
+                       "--pattern", sig_name, "--dir", assets, "--clobber")
     elif args.target == COMPANION_TARGET:
-        if not args.companion_zip or args.companion_zip.name != COMPANION_ZIP:
-            raise ValueError(f"Expected the Windows-tested {COMPANION_ZIP}")
-        shutil.copyfile(args.companion_zip, work / COMPANION_ZIP)
-        sign_companion_zip(work / COMPANION_ZIP, signing_key=key, signing_mode=mode, download_url=_companion_url(tag))
+        zip_name, sig_name = names
+        if zip_name in uploaded:
+            output("gh", "release", "download", tag, "--repo", REPOSITORY,
+                   "--pattern", zip_name, "--dir", work, "--clobber")
+        else:
+            if not args.companion_zip or args.companion_zip.name != zip_name:
+                raise ValueError(f"Expected the Windows-tested {zip_name}")
+            shutil.copyfile(args.companion_zip, work / zip_name)
+        sign_companion_zip(work / zip_name, signing_key=key, signing_mode=mode, download_url=_companion_url(tag))
         for name in names:
             shutil.move(work / name, assets / name)
         shutil.move(work / "companion-release.json", args.output / "companion-release.json")
         _verify_companion_manifest(args.output / "companion-release.json", tag, mode)
+        if sig_name in uploaded and zip_name not in uploaded:
+            output("gh", "release", "download", tag, "--repo", REPOSITORY,
+                   "--pattern", sig_name, "--dir", assets, "--clobber")
 
     if {p.name for p in assets.iterdir()} != set(names):
         raise ValueError(f"Unexpected assets for {tag}")
@@ -488,6 +544,7 @@ def _publish_plugins(commit: str, staged: Path, work: Path) -> None:
     if not assets.is_dir() or {p.name for p in assets.iterdir()} != expected_names:
         raise ValueError(f"Unexpected assets for {PLUGINS_TAG}")
     asset_paths = [assets / item["assetName"] for item in sorted(planned, key=lambda p: p["id"])]
+    tag_map = {item["id"]: item.get("releaseTag", PLUGINS_TAG) for item in planned}
 
     current_head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
     current_dir = publication.export_index(current_head, work / "catalog-current", cwd=ROOT) if current_head else None
@@ -506,64 +563,80 @@ def _publish_plugins(commit: str, staged: Path, work: Path) -> None:
             raise ValueError("CATALOG_BASE_CHANGED: catalog advanced; re-run Release workflow")
     else:
         verify_batch_candidate(
-            current=current_dir, candidate=candidate_dir, assets=asset_paths, tag=PLUGINS_TAG, public_key=OFFICIAL,
+            current=current_dir, candidate=candidate_dir, assets=asset_paths, tag=tag_map, public_key=OFFICIAL,
         )
         if current_dir is not None and _read_index(current_dir, OFFICIAL) == proposed_doc:
             already_published = True
 
-    existing = existing_release(PLUGINS_TAG)
-    existing_body = (existing or {}).get("body") or ""
-    body = render_plugins_release_body(proposed_doc, existing_body, planned, commit, source_root=ROOT)
-    if existing is None:
-        ensure_source_tag(ROOT, PLUGINS_TAG, commit, allow_existing_move=True)
-        output(
-            "gh", "release", "create", PLUGINS_TAG, "-R", REPOSITORY, "--verify-tag", "--target", commit,
-            "--latest=false", "--prerelease=false", "--title", PLUGINS_TITLE, "--notes", body, *asset_paths,
-        )
-    else:
-        existing_by_name = {a["name"]: a for a in existing.get("assets", [])}
-        missing: list[Path] = []
-        for path in asset_paths:
-            item = existing_by_name.get(path.name)
-            if item is None:
-                missing.append(path)
-                continue
-            if item["state"].lower() != "uploaded" or item["digest"] != "sha256:" + sha256_digest(path):
-                raise ValueError(f"Existing {PLUGINS_TAG} attachment differs from the signed run: {path.name}")
-        if missing:
-            output("gh", "release", "upload", PLUGINS_TAG, "-R", REPOSITORY, *missing)
-        if existing.get("isDraft"):
+    rolling_items = [item for item in planned if item.get("releaseTag", PLUGINS_TAG) == PLUGINS_TAG]
+    rolling_asset_paths = [assets / item["assetName"] for item in sorted(rolling_items, key=lambda p: p["id"])]
+    existing = None
+    existing_body = ""
+    body = ""
+    if rolling_items:
+        existing = existing_release(PLUGINS_TAG)
+        existing_body = (existing or {}).get("body") or ""
+        body = render_plugins_release_body(proposed_doc, existing_body, rolling_items, commit, source_root=ROOT)
+        if existing is None:
+            ensure_source_tag(ROOT, PLUGINS_TAG, commit, allow_existing_move=True)
             output(
-                "gh", "release", "edit", PLUGINS_TAG, "-R", REPOSITORY,
-                "--draft=false", "--latest=false", "--prerelease=false",
+                "gh", "release", "create", PLUGINS_TAG, "-R", REPOSITORY, "--verify-tag", "--target", commit,
+                "--latest=false", "--prerelease=false", "--title", PLUGINS_TITLE, "--notes", body, *rolling_asset_paths,
             )
+        else:
+            existing_by_name = {a["name"]: a for a in existing.get("assets", [])}
+            missing: list[Path] = []
+            for path in rolling_asset_paths:
+                item = existing_by_name.get(path.name)
+                if item is None:
+                    missing.append(path)
+                    continue
+                if item["state"].lower() != "uploaded" or item["digest"] != "sha256:" + sha256_digest(path):
+                    raise ValueError(f"Existing {PLUGINS_TAG} attachment differs from the signed run: {path.name}")
+            if missing:
+                output("gh", "release", "upload", PLUGINS_TAG, "-R", REPOSITORY, *missing)
+            if existing.get("isDraft"):
+                output(
+                    "gh", "release", "edit", PLUGINS_TAG, "-R", REPOSITORY,
+                    "--draft=false", "--latest=false", "--prerelease=false",
+                )
 
-    publication.confirm_public_assets(REPOSITORY, PLUGINS_TAG, assets)
+    assets_by_tag: dict[str, list[Path]] = {}
+    for item in planned:
+        rel_tag = item.get("releaseTag", PLUGINS_TAG)
+        assets_by_tag.setdefault(rel_tag, []).append(assets / item["assetName"])
+    for idx, (rel_tag, paths) in enumerate(sorted(assets_by_tag.items())):
+        confirm_dir = work / f"confirm-{idx}"
+        confirm_dir.mkdir()
+        for path in paths:
+            shutil.copyfile(path, confirm_dir / path.name)
+        publication.confirm_public_assets(REPOSITORY, rel_tag, confirm_dir)
 
     if not already_published:
         summary = ", ".join(f"{item['id']} {item['version']}" for item in planned)
         publication.promote_catalog(candidate_dir, current_head, OFFICIAL, f"Publish {summary}", repo_dir=ROOT)
 
-    refreshed_head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
-    active_doc = _read_index(
-        publication.export_index(refreshed_head, work / "catalog-after", cwd=ROOT), OFFICIAL
-    ) if refreshed_head else proposed_doc
-    active_by_id = {pkg["id"]: pkg.get("assetName") or f"{pkg['id']}-{pkg['version']}.mihub"
-                    for pkg in active_doc.get("packages", [])}
-    latest_release = existing_release(PLUGINS_TAG)
-    if latest_release is not None:
-        asset_names = [a["name"] for a in latest_release.get("assets", []) if a["state"].lower() == "uploaded"]
-        for obsolete in select_obsolete_plugin_assets(asset_names, active_by_id, keep=PLUGINS_KEEP_VERSIONS):
-            try:
-                output("gh", "release", "delete-asset", PLUGINS_TAG, obsolete, "-R", REPOSITORY, "--yes")
-            except RuntimeError as exc:
-                print(f"Warning: failed to prune obsolete asset {obsolete}: {exc}", file=sys.stderr)
-        final_body = render_plugins_release_body(active_doc, existing_body, planned, commit, source_root=ROOT)
-        if existing is not None or final_body != body:
-            output(
-                "gh", "release", "edit", PLUGINS_TAG, "-R", REPOSITORY,
-                "--title", PLUGINS_TITLE, "--notes", final_body,
-            )
+    if rolling_items:
+        refreshed_head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
+        active_doc = _read_index(
+            publication.export_index(refreshed_head, work / "catalog-after", cwd=ROOT), OFFICIAL
+        ) if refreshed_head else proposed_doc
+        active_by_id = {pkg["id"]: pkg.get("assetName") or f"{pkg['id']}-{pkg['version']}.mihub"
+                        for pkg in active_doc.get("packages", [])}
+        latest_release = existing_release(PLUGINS_TAG)
+        if latest_release is not None:
+            asset_names = [a["name"] for a in latest_release.get("assets", []) if a["state"].lower() == "uploaded"]
+            for obsolete in select_obsolete_plugin_assets(asset_names, active_by_id, keep=PLUGINS_KEEP_VERSIONS):
+                try:
+                    output("gh", "release", "delete-asset", PLUGINS_TAG, obsolete, "-R", REPOSITORY, "--yes")
+                except RuntimeError as exc:
+                    print(f"Warning: failed to prune obsolete asset {obsolete}: {exc}", file=sys.stderr)
+            final_body = render_plugins_release_body(active_doc, existing_body, rolling_items, commit, source_root=ROOT)
+            if existing is not None or final_body != body:
+                output(
+                    "gh", "release", "edit", PLUGINS_TAG, "-R", REPOSITORY,
+                    "--title", PLUGINS_TITLE, "--notes", final_body,
+                )
     print(f"Published {PLUGINS_TAG} ({len(planned)} plugin(s))")
 
 

@@ -208,3 +208,56 @@ class CatalogCandidateTest(unittest.TestCase):
                     current=batch1, candidate=tampered, assets=[dm2_asset],
                     tag=PLUGINS_RELEASE_TAG, public_key=pub,
                 )
+
+    def test_batch_candidate_supports_mixed_rolling_and_legacy_policy_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key, pub = work / "private.pem", work / "public.pem"
+            ensure_signing_key(key, pub, create=True)
+
+            def build(pid, version, tag):
+                adapter = work / f"adapter-{pid}-{version}-{tag}"
+                shutil.copytree(REPO_ROOT / "adapters" / pid, adapter)
+                spec = json.loads((adapter / "spec.json").read_bytes())
+                spec["version"] = version
+                (adapter / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+                built = work / f"build-{pid}-{version}-{tag}"
+                entry = build_plugin_bundle(adapter, built, key, release_tag=tag)
+                return entry, built / "bundles" / entry["assetName"]
+
+            legacy_tag = "plugin-dockerctl-v2.0.0"
+            dk_entry, dk_asset = build("dockerctl", "2.0.0", legacy_tag)
+            dm1_entry, dm1_asset = build("devicemanager", "1.0.0", legacy_tag.replace("dockerctl-v2.0.0", "devicemanager-v1.0.0"))
+            initial = work / "initial"
+            make_batch_candidate(
+                current=None,
+                items=[(dk_entry, dk_asset), (dm1_entry, dm1_asset)],
+                tag={"dockerctl": legacy_tag, "devicemanager": "plugin-devicemanager-v1.0.0"},
+                public_key=pub,
+                signing_key=key,
+                output=initial,
+            )
+
+            dm2_entry, dm2_asset = build("devicemanager", "1.1.0", PLUGINS_RELEASE_TAG)
+            dk_policy_entry = {**dk_entry, "suppressUpdate": True}
+            tag_map = {"devicemanager": PLUGINS_RELEASE_TAG, "dockerctl": legacy_tag}
+            mixed = work / "mixed"
+            make_batch_candidate(
+                current=initial,
+                items=[(dm2_entry, dm2_asset), (dk_policy_entry, dk_asset)],
+                tag=tag_map,
+                public_key=pub,
+                signing_key=key,
+                output=mixed,
+            )
+            verify_batch_candidate(
+                current=initial,
+                candidate=mixed,
+                assets=[dm2_asset, dk_asset],
+                tag=tag_map,
+                public_key=pub,
+            )
+            pkgs = {p["id"]: p for p in load_verified_catalog(mixed, pub)["packages"]}
+            self.assertEqual(pkgs["devicemanager"]["releaseTag"], PLUGINS_RELEASE_TAG)
+            self.assertEqual(pkgs["dockerctl"]["releaseTag"], legacy_tag)
+            self.assertIs(pkgs["dockerctl"]["suppressUpdate"], True)
