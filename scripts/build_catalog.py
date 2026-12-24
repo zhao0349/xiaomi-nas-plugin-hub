@@ -435,6 +435,9 @@ def build_catalog(
     }
 
 
+PLUGINS_RELEASE_TAG = "plugins"
+
+
 def build_plugin_release(
     plugin_id: str, release_tag: str, signing_key: Path, output_dir: Path, *,
     rclone_bin: Path | None = None, mibee_nvr_bin: Path | None = None,
@@ -444,9 +447,9 @@ def build_plugin_release(
     if plugin_id not in ALL_PLUGIN_IDS:
         raise ValueError(f"Unknown plugin adapter {plugin_id!r}")
     spec = json.loads((REPO_ROOT / "adapters" / plugin_id / "spec.json").read_text(encoding="utf-8"))
-    expected_tag = f"plugin-{plugin_id}-v{spec['version']}"
-    if spec["id"] != plugin_id or release_tag != expected_tag:
-        raise ValueError(f"Expected release tag {expected_tag!r} for {plugin_id}")
+    legacy_tag = f"plugin-{plugin_id}-v{spec['version']}"
+    if spec["id"] != plugin_id or release_tag not in {PLUGINS_RELEASE_TAG, legacy_tag}:
+        raise ValueError(f"Expected release tag {PLUGINS_RELEASE_TAG!r} or {legacy_tag!r} for {plugin_id}")
     if output_dir.is_symlink() or (output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir()))):
         raise ValueError("Use a new or empty plugin release output directory")
     output_dir = output_dir.resolve()
@@ -454,7 +457,8 @@ def build_plugin_release(
     with tempfile.TemporaryDirectory(prefix=".plugin-release-", dir=output_dir.parent) as tmp:
         work = Path(tmp)
         catalog = work / "catalog"
-        info = build_catalog(catalog, signing_key, plugin_ids=[plugin_id], release_tag=release_tag,
+        info = build_catalog(catalog, signing_key, adapters_root=REPO_ROOT / "adapters",
+                             plugin_ids=[plugin_id], release_tag=release_tag,
                              rclone_bin=rclone_bin, mibee_nvr_bin=mibee_nvr_bin, songloft_assets=songloft_assets)
         require_p256_public_key(catalog / "repository-public.pem")
         verify_release_catalog(catalog, repo_root=None)

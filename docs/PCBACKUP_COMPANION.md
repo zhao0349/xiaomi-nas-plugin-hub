@@ -35,7 +35,7 @@
 ## 4. 便携产物与签名验真
 
 - **产物结构**：通过 `PyInstaller --onedir` 构建为便携目录 `xiaomi-pcbackup-companion-<version>-win-x64.zip`，解压即包含共享 `_internal/` 依赖的双入口——桌面图形端 `xiaomi-pcbackup-companion.exe`（无控制台黑窗、高 DPI 缩放、4 面板视图、系统托盘、`HKCU Run` 可选开机自启）与命令行工具 `xiaomi-pcbackup-cli.exe`（适合脚本或计划任务调用）。
-- **下载与验签**：从同一版本的伴侣 Release 成对下载便携 ZIP、ZIP 的 `.sig` 签名、更新清单 `companion-release.json` 及其分离签名 `companion-release.json.sig`，统一放入同一目录后，在可信项目源码根目录执行 `python scripts/verify_pcbackup_companion.py --release-dir <下载目录>`。脚本会使用仓库固定的发行公钥验证清单与 ZIP 的签名，并核对清单中的文件大小和 SHA-256 摘要；如需额外比对公钥本身，可附加 `--public-key-sha256 <可信指纹>` 参数。当前伴侣 `0.2.0` 的下载入口仍指向原联合发行版 `v1.1.0`。[项目发行公钥](../.github/release-signing.pub)
+- **下载与验签**：从同一版本的伴侣 Release 下载便携 ZIP 与对应的 `.sig` 分离签名（旧版联合发行包如 `0.2.0` 仍兼容连同 `companion-release.json` 及其 `.sig` 四文件一并校验），放入同一目录后，在可信项目源码根目录执行 `python scripts/verify_pcbackup_companion.py --release-dir <下载目录>`。脚本会使用仓库固定的发行公钥验证签名、检查压缩包成员安全性（以及旧版清单中的大小与 SHA-256 摘要）；如需额外比对公钥本身，可附加 `--public-key-sha256 <可信指纹>` 参数。当前伴侣 `0.2.0` 的下载入口仍指向原联合发行版 `v1.1.0`。[项目发行公钥](../.github/release-signing.pub)
 - **首次启动提示**：清单中的 `"authenticodeSigned": false` 表示 EXE 采用项目分离签名，暂未加签 Windows Authenticode 代码签名，因此首次双击运行可能会触发「Windows 已保护你的电脑」拦截提示；完成上述验签后，可点击「更多信息」核对程序名，自行决定是否继续运行。
 
 ## 5. 常见问题排查

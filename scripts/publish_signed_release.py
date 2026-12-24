@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Verify a prepared GitHub draft, publish it, then advance its signed catalog candidate."""
+"""Shared verification and fast-forward branch promotion helpers for signed releases."""
 
-import argparse
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from hub.manifest import PLUGIN_ID_RE, SEMVER_RE, load_verified_catalog
 from hub.signing import SignatureError, public_key_der_sha256, sha256_digest, sign_detached, verify_detached
 from hub.stable_release import (
     FIELDS as STABLE_CORE_FIELDS,
@@ -28,9 +26,9 @@ from hub.stable_release import (
     parse_stable_release,
 )
 from hub.version import parse_version
-from scripts.prepare_catalog_branch import verify_candidate
-from scripts import build_plugin_sdk as sdk
+from scripts.prepare_catalog_branch import _read_index
 
+REPOSITORY = "zhao0349/xiaomi-nas-plugin-hub"
 BOOTSTRAP = "xmhub-bootstrap.tar.gz"
 PUBLIC_KEY = "repository-public.pem"
 CATALOG_REF = "refs/heads/catalog"
@@ -39,51 +37,33 @@ STABLE_FILES = (MANIFEST_NAME, SIGNATURE_NAME)
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
-def command(*args: str) -> str:
-    return subprocess.check_output(args, text=True, encoding="utf-8").strip()
+def command(*args: str, cwd: Path | None = None) -> str:
+    return subprocess.check_output(args, cwd=cwd, text=True, encoding="utf-8").strip()
 
 
-def fetch_ref(name: str) -> str:
-    command("git", "fetch", "--no-tags", "origin", name)
-    return command("git", "rev-parse", "FETCH_HEAD^{commit}")
+def fetch_ref(name: str, *, cwd: Path | None = None) -> str:
+    command("git", "fetch", "--no-tags", "origin", name, cwd=cwd)
+    return command("git", "rev-parse", "FETCH_HEAD^{commit}", cwd=cwd)
 
 
-def branch_head(ref: str) -> str | None:
-    if not command("git", "ls-remote", "--refs", "origin", ref):
+def branch_head(ref: str, *, cwd: Path | None = None) -> str | None:
+    if not command("git", "ls-remote", "--refs", "origin", ref, cwd=cwd):
         return None
-    return fetch_ref(ref)
+    return fetch_ref(ref, cwd=cwd)
 
 
-def export_index(commit: str, destination: Path) -> Path:
-    destination.mkdir()
-    (destination / "icons").mkdir()
-    for line in command("git", "ls-tree", "-r", commit).splitlines():
+def export_index(commit: str, destination: Path, *, cwd: Path | None = None) -> Path:
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / "icons").mkdir(exist_ok=True)
+    for line in command("git", "ls-tree", "-r", commit, cwd=cwd).splitlines():
         metadata, name = line.split("\t", 1)
         mode, kind, oid = metadata.split()
         if (mode != "100644" or kind != "blob" or
                 name not in ("catalog.json", "catalog.json.sig") and
                 not re.fullmatch(r"icons/[a-z0-9][a-z0-9-]{2,39}\.png", name)):
             raise ValueError(f"Unexpected candidate catalog entry: {name}")
-        (destination / name).write_bytes(subprocess.check_output(["git", "cat-file", "blob", oid]))
+        (destination / name).write_bytes(subprocess.check_output(["git", "cat-file", "blob", oid], cwd=cwd))
     return destination
-
-
-def source_version(tag: str, commit: str) -> tuple[str | None, str, bool]:
-    if tag.startswith("v"):
-        version = tag[1:]
-        parse_version(version)
-        if command("git", "show", f"{commit}:hub/VERSION") != version:
-            raise ValueError("Hub version differs from the tagged source")
-        return None, version, False
-    match = re.fullmatch(r"plugin-(.+)-v(\d+\..+)", tag)
-    if not match or not PLUGIN_ID_RE.fullmatch(match[1]) or not SEMVER_RE.fullmatch(match[2]):
-        raise ValueError("Invalid plugin release tag")
-    plugin_id, version = match.groups()
-    spec = json.loads(command("git", "show", f"{commit}:adapters/{plugin_id}/spec.json"))
-    if (spec["id"], spec["version"]) != (plugin_id, version):
-        raise ValueError("Plugin version differs from the tagged source")
-    channel = spec.get("channel") or ("candidate" if "-rc" in version else "stable")
-    return plugin_id, version, channel != "stable"
 
 
 def retained_hub_assets(release: dict | None) -> tuple[str, ...]:
@@ -194,7 +174,7 @@ def check_hub_publication(repo: str, version: str, key: Path) -> None:
             raise ValueError(f"Hub v{version} must be newer than hub-stable")
 
 
-def promote_stable(directory: Path, key: Path, repo: str, *, legacy_seed: bool = False) -> None:
+def promote_stable(directory: Path, key: Path, repo: str) -> None:
     """Publish the already verified public pair as a single fast-forward-only ref update."""
     payload, sig = (directory / name for name in STABLE_FILES)
     verify_detached(payload, sig, key)
@@ -215,15 +195,13 @@ def promote_stable(directory: Path, key: Path, repo: str, *, legacy_seed: bool =
                 k: proposed[k] for k in STABLE_CORE_FIELDS
             }:
                 raise ValueError("Refusing to change the bootstrap advertised for an existing Hub version")
-            if legacy_seed and valid_signature and previous == proposed:
-                return  # Legacy tags have no canonical manifest signature; avoid re-signing churn.
+            if valid_signature and previous == proposed:
+                return  # Avoid redundant commits when re-signing an already-promoted Hub release.
             if command("git", "rev-parse", f"{head}^{{tree}}") == tree:
                 return
         else:
             newest = newest_public_hub(repo)
             if newest is not None and newest > version:
-                if legacy_seed:
-                    raise ValueError("A newer Hub was published; select it to initialize hub-stable")
                 return  # A later public tag already superseded this retry.
         parent = ["-p", head] if head else []
         tip = command("git", "-c", "user.name=Plugin Hub Releases", "-c", "user.email=release@users.noreply.github.com",
@@ -234,6 +212,63 @@ def promote_stable(directory: Path, key: Path, repo: str, *, legacy_seed: bool =
         if branch_head(STABLE_REF) == head:
             result.check_returncode()
     raise RuntimeError("hub-stable changed during publication; retry the same release")
+
+
+def _write_catalog_tree(repo_dir: Path, directory: Path) -> str:
+    with tempfile.TemporaryDirectory(prefix="xmhub-cat-idx-") as tmp:
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(Path(tmp) / "index")
+        subprocess.run(["git", "-C", str(repo_dir), "read-tree", "--empty"], env=env, check=True)
+        entries = bytearray()
+        for item in sorted(p for p in directory.rglob("*") if p.is_file()):
+            if item.is_symlink():
+                raise ValueError(f"Refusing symlink in catalog candidate: {item}")
+            rel = item.relative_to(directory).as_posix()
+            blob = subprocess.check_output(
+                ["git", "-C", str(repo_dir), "hash-object", "-w", "--stdin"],
+                input=item.read_bytes(),
+                env=env,
+            ).strip()
+            entries.extend(b"100644 blob " + blob + b"\t" + rel.encode("utf-8") + b"\0")
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "update-index", "-z", "--index-info"],
+            input=bytes(entries),
+            env=env,
+            check=True,
+        )
+        return subprocess.check_output(["git", "-C", str(repo_dir), "write-tree"], env=env).decode("ascii").strip()
+
+
+def promote_catalog(
+    candidate_dir: Path,
+    base_head: str | None,
+    public_key: Path,
+    message: str,
+    *,
+    repo_dir: Path = ROOT,
+) -> str | None:
+    """Verify and advance refs/heads/catalog as a single fast-forward-only commit."""
+    _read_index(candidate_dir, public_key)
+    tree = _write_catalog_tree(repo_dir, candidate_dir)
+    if base_head and command("git", "-C", str(repo_dir), "rev-parse", f"{base_head}^{{tree}}") == tree:
+        return None
+    parent = ["-p", base_head] if base_head else []
+    tip = command(
+        "git", "-C", str(repo_dir),
+        "-c", "user.name=Plugin Hub Releases",
+        "-c", "user.email=release@users.noreply.github.com",
+        "-c", "commit.gpgSign=false",
+        "commit-tree", tree, *parent, "-m", message,
+    )
+    lease = f"--force-with-lease={CATALOG_REF}:{base_head or ''}"
+    push = subprocess.run(["git", "-C", str(repo_dir), "push", lease, "origin", f"{tip}:{CATALOG_REF}"])
+    if push.returncode:
+        actual = branch_head(CATALOG_REF, cwd=repo_dir)
+        if actual == base_head:
+            push.check_returncode()
+        if actual != tip:
+            raise RuntimeError("CATALOG_BASE_CHANGED: catalog advanced; re-run Release workflow")
+    return tip
 
 
 def confirm_public_assets(repo: str, tag: str, assets: Path) -> None:
@@ -252,116 +287,3 @@ def confirm_public_assets(repo: str, tag: str, assets: Path) -> None:
                 time.sleep(2 ** attempt)
         if expected != digest:
             raise ValueError(f"Public asset bytes have changed: {path.name}")
-
-
-def prepare_update(tag: str, sha: str, plugin: str, key: Path, asset: Path, work: Path) -> tuple[str | None, bool]:
-    current = branch_head(CATALOG_REF)
-    proposal = branch_head(f"refs/heads/catalog-candidates/{tag}")
-    if proposal != sha:
-        if current and subprocess.run(["git", "cat-file", "-e", sha], stderr=subprocess.DEVNULL).returncode == 0:
-            if subprocess.run(["git", "merge-base", "--is-ancestor", sha, current]).returncode == 0:
-                # An already-published candidate remains reachable after its short-lived ref is deleted.
-                proposal = sha
-        if proposal != sha:
-            if proposal is None and current:
-                deployed = export_index(current, work / "published")
-                verify_candidate(current=deployed, candidate=deployed, asset=asset, tag=tag, public_key=key)
-                return current, False
-            raise ValueError("Candidate branch no longer points at the requested commit")
-    parents = command("git", "show", "-s", "--format=%P", sha).split()
-    if len(parents) > 1:
-        raise ValueError("The catalog candidate must have at most one parent")
-    base = parents[0] if parents else None
-    previous = export_index(base, work / "base") if base else None
-    candidate = export_index(sha, work / "candidate")
-    verify_candidate(current=previous, candidate=candidate, asset=asset, tag=tag, public_key=key)
-    if current == base:
-        return base, True
-    # A retry may follow this publication and several subsequent plugin releases.
-    if current:
-        ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", sha, current])
-        if ancestor.returncode == 0:
-            return current, False
-        if ancestor.returncode != 1:
-            ancestor.check_returncode()
-        published = load_verified_catalog(export_index(current, work / "published"), key)
-        verified = load_verified_catalog(candidate, key)
-        entry = next(pkg for pkg in verified["packages"] if pkg["id"] == plugin)
-        if entry in published["packages"]:
-            return current, False
-    raise ValueError("CATALOG_BASE_CHANGED: rebuild the candidate on the current catalog and retry this tag")
-
-
-def publish(tag: str, sha: str, repo: str, key: Path, work: Path) -> None:
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,127}", tag):
-        raise ValueError("Invalid release tag")
-    commit = fetch_ref(f"refs/tags/{tag}")
-    plugin, version, prerelease = source_version(tag, commit)
-    if (plugin and not SHA_RE.fullmatch(sha)) or (not plugin and sha):
-        raise ValueError("A candidate commit is required only for a plugin release")
-    info = json.loads(command("gh", "release", "view", tag, "--repo", repo, "--json",
-                              "tagName,targetCommitish,isDraft,assets"))
-    if info["tagName"] != tag or (SHA_RE.fullmatch(info["targetCommitish"]) and info["targetCommitish"] != commit):
-        raise ValueError("Release does not match its source tag")
-    names = {asset["name"] for asset in info["assets"]}
-    plugin_name = f"{plugin}-{version}.mihub"
-    expected = {plugin_name} if plugin else {BOOTSTRAP, BOOTSTRAP + ".sig", *STABLE_FILES, *retained_hub_assets(info)}
-    minimum = None
-    if not plugin and command("git", "ls-tree", "--name-only", commit, "--", sdk.MIN_HUB_PATH):
-        minimum = command("git", "show", f"{commit}:{sdk.MIN_HUB_PATH}")
-        expected.update(sdk.release_names(version))
-    if names != expected:
-        if not plugin and not info["isDraft"] and not names.intersection(STABLE_FILES):
-            raise ValueError(f"Published legacy Hub {tag} is immutable; seed its stable index separately")
-        raise ValueError(f"Expected exactly {sorted(expected)} on release {tag}")
-    directory = work / "assets"
-    directory.mkdir()
-    command("gh", "release", "download", tag, "--repo", repo, "--dir", str(directory))
-    if {path.name for path in directory.iterdir()} != expected:
-        raise ValueError("The Release attachments changed during download; retry with the completed draft")
-    if plugin:
-        base, advance = prepare_update(tag, sha, plugin, key, directory / plugin_name, work)
-    else:
-        verify_bootstrap(directory, version, key)
-        verify_stable_files(version, directory / BOOTSTRAP, directory / MANIFEST_NAME, directory / SIGNATURE_NAME, key)
-        if minimum is not None:
-            sdk.verify_release(directory, version, commit, minimum, key)
-        advance = False
-    if info["isDraft"]:
-        if not plugin:
-            check_hub_publication(repo, version, key)
-        command("gh", "release", "edit", tag, "--repo", repo, "--verify-tag", "--draft=false",
-                "--latest=false" if plugin else "--latest=true",
-                "--prerelease=true" if prerelease else "--prerelease=false")
-    confirm_public_assets(repo, tag, directory)
-    if not plugin:
-        promote_stable(directory, key, repo)
-    if advance:
-        refspec = f"{sha}:{CATALOG_REF}"
-        push = subprocess.run(["git", "push", f"--force-with-lease={CATALOG_REF}:{base or ''}", "origin", refspec])
-        if push.returncode:
-            actual = branch_head(CATALOG_REF)
-            if actual == base:
-                push.check_returncode()
-            if actual != sha:
-                raise RuntimeError("CATALOG_BASE_CHANGED: catalog advanced; rebuild the candidate and retry")
-    if plugin:
-        temporary_ref = f"refs/heads/catalog-candidates/{tag}"
-        cleanup = subprocess.run(["git", "push", f"--force-with-lease={temporary_ref}:{sha}", "origin", f":{temporary_ref}"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if cleanup.returncode:
-            print("Candidate ref was already removed, moved, or could not be removed")
-    print(f"RELEASE_READY {tag}")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True)
-    parser.add_argument("--candidate", default="")
-    args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
-        publish(args.tag, args.candidate, os.environ["GITHUB_REPOSITORY"], ROOT / ".github/release-signing.pub", Path(tmp))
-
-
-if __name__ == "__main__":
-    main()

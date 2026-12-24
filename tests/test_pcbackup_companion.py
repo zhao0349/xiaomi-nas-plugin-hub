@@ -524,13 +524,39 @@ class PcBackupCompanionTest(unittest.TestCase):
             res = verify_companion_release(release_dir=rel_dir, expected_public_key_sha256=doc["publicKeySha256"])
             self.assertTrue(res["ok"])
 
-            # The public Release contains only the ZIP, manifest and detached signatures.
+            # The legacy 4-file Release layout contains only the ZIP, manifest and detached signatures.
             verifying_key = rel_dir.joinpath("companion-public.pem").rename(root / "trusted.pub")
             (rel_dir / "companion-public.sha256").unlink()
             (rel_dir / "SHA256SUMS.txt").unlink()
             self.assertTrue(verify_companion_release(release_dir=rel_dir, public_key=verifying_key)["ok"])
             with self.assertRaises(CompanionVerificationError):
                 verify_companion_release(release_dir=rel_dir)  # Project key rejects this temporary signer.
+
+            # Orphaned manifest signature without manifest fails closed.
+            (rel_dir / "companion-release.json").unlink()
+            with self.assertRaises(CompanionVerificationError):
+                verify_companion_release(release_dir=rel_dir, public_key=verifying_key)
+
+            # New 2-file Release layout contains only the ZIP and its detached signature.
+            (rel_dir / "companion-release.json.sig").unlink()
+            minimal = verify_companion_release(release_dir=rel_dir, public_key=verifying_key)
+            self.assertTrue(minimal["ok"])
+            self.assertEqual((minimal["version"], minimal["arch"]), ("0.1.0", "win-x64"))
+            with self.assertRaises(CompanionVerificationError):
+                verify_companion_release(release_dir=rel_dir)  # Project key rejects this temporary signer.
+
+            # Dangling symlink for legacy SHA256SUMS.txt must fail closed in 2-file mode.
+            dangling = rel_dir / "SHA256SUMS.txt"
+            try:
+                os.symlink(root / "nonexistent-sums.txt", dangling)
+            except OSError:
+                pass
+            else:
+                try:
+                    with self.assertRaises(CompanionVerificationError):
+                        verify_companion_release(release_dir=rel_dir, public_key=verifying_key)
+                finally:
+                    dangling.unlink()
 
             # Tamper detection on ZIP
             zip_p = rel_dir / doc["artifact"]["filename"]

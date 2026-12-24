@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从指定 Hub Release 下载插件 SDK，验证发行签名、版本与 SHA-256。"""
+"""从指定 SDK Release（或旧版 Hub 随附 Release）下载插件 SDK，验证发行签名与版本。"""
 
 import argparse
 import hashlib
@@ -9,18 +9,60 @@ import re
 import shutil
 import subprocess
 import tempfile
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
+import zipfile
 
 
 RELEASES = "https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download"
 PUBLIC_KEY_TAG = "v1.1.0"
 PUBLIC_KEY_SHA256 = "b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a"
+SDK_VERSION_MEMBER = "plugin_sdk/VERSION"
+MIN_HUB_MEMBER = "plugin_sdk/MIN_HUB_VERSION"
+
+
+def _is_not_found(exc: BaseException) -> bool:
+    if isinstance(exc, HTTPError):
+        return exc.code == 404
+    return isinstance(exc, URLError) and isinstance(exc.reason, FileNotFoundError)
+
+
+def _fetch(tag: str, name: str, dest: Path) -> None:
+    url = f"{RELEASES}/{tag}/{name}"
+    try:
+        with urlopen(url, timeout=30) as response, dest.open("wb") as target:
+            shutil.copyfileobj(response, target)
+    except (HTTPError, URLError) as exc:
+        if _is_not_found(exc):
+            raise FileNotFoundError(f"{tag} 尚未提供 {name}，请核对发行页中的版本和附件。") from exc
+        raise
+
+
+def _verify_detached(key: Path, signature: Path, payload: Path) -> None:
+    subprocess.run(
+        ["openssl", "dgst", "-sha256", "-verify", key, "-signature", signature, payload],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+
+def _read_sdk_info(archive: Path, expected_version: str) -> str:
+    try:
+        with zipfile.ZipFile(archive, "r") as zf:
+            version = zf.read(SDK_VERSION_MEMBER).decode("ascii").strip()
+            min_hub = zf.read(MIN_HUB_MEMBER).decode("ascii").strip()
+    except (KeyError, UnicodeDecodeError, zipfile.BadZipFile) as exc:
+        raise ValueError("SDK 压缩包缺少有效的版本或最低 Hub 版本声明。") from exc
+    if version != expected_version:
+        raise ValueError(f"SDK 内置版本（{version}）与请求版本（{expected_version}）不符。")
+    if not min_hub:
+        raise ValueError("SDK 内置最低 Hub 版本为空。")
+    return min_hub
 
 
 def download_sdk(version: str, output: Path) -> dict:
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("请输入完整的 Hub 稳定版本号，例如 1.3.2。")
+        raise ValueError("请输入完整的 SDK 稳定版本号，例如 1.6.0。")
     if shutil.which("openssl") is None:
         raise ValueError("找不到 openssl，请先将 OpenSSL 加入 PATH。")
 
@@ -28,42 +70,84 @@ def download_sdk(version: str, output: Path) -> dict:
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         directory = Path(temp)
         archive = directory / f"xmhub-plugin-{version}.pyz"
-        metadata = archive.with_suffix(".json")
-        signature = metadata.with_suffix(".json.sig")
+        archive_sig = directory / f"{archive.name}.sig"
         key = directory / "repository-public.pem"
-        for asset in (metadata, signature, key, archive):
-            tag = PUBLIC_KEY_TAG if asset == key else f"v{version}"
-            url = f"{RELEASES}/{tag}/{asset.name}"
-            try:
-                with urlopen(url, timeout=30) as response, asset.open("wb") as target:
-                    shutil.copyfileobj(response, target)
-            except HTTPError as exc:
-                if exc.code == 404:
-                    raise ValueError(f"{tag} 尚未提供 {asset.name}，请核对发行页中的版本和附件。") from exc
-                raise
+        try:
+            _fetch(PUBLIC_KEY_TAG, key.name, key)
+        except FileNotFoundError as exc:
+            raise ValueError(str(exc)) from exc
 
         der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", key, "-outform", "DER"])
         if hashlib.sha256(der).hexdigest() != PUBLIC_KEY_SHA256:
             raise ValueError("下载的公钥与项目发行指纹不符。")
-        subprocess.run(["openssl", "dgst", "-sha256", "-verify", key, "-signature", signature, metadata],
-                       check=True, stdout=subprocess.DEVNULL)
-        record = json.loads(metadata.read_bytes())
-        if not isinstance(record, dict) or not all(
-            isinstance(record.get(field), str) and record[field].strip()
-            for field in ("sourceCommit", "minHubVersion")
-        ):
-            raise ValueError("SDK 签名清单缺少来源提交或最低 Hub 版本。")
+
+        sdk_tag = f"sdk-v{version}"
+        try:
+            _fetch(sdk_tag, archive_sig.name, archive_sig)
+        except FileNotFoundError:
+            return _download_legacy_sdk(version, directory, key, output, sdk_tag=sdk_tag, sdk_sig_name=archive_sig.name)
+
+        try:
+            _fetch(sdk_tag, archive.name, archive)
+        except FileNotFoundError as exc:
+            raise ValueError(str(exc)) from exc
+
+        _verify_detached(key, archive_sig, archive)
+        min_hub = _read_sdk_info(archive, version)
         with archive.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
-        if (record["file"], record["version"], record["sha256"]) != (archive.name, version, digest):
-            raise ValueError("SDK 文件名、版本或摘要与签名清单不符。")
+        record = {
+            "file": archive.name,
+            "version": version,
+            "releaseTag": sdk_tag,
+            "minHubVersion": min_hub,
+            "sha256": digest,
+        }
         archive.replace(output)
         return record
 
 
+def _download_legacy_sdk(
+    version: str,
+    directory: Path,
+    key: Path,
+    output: Path,
+    *,
+    sdk_tag: str,
+    sdk_sig_name: str,
+) -> dict:
+    archive = directory / f"xmhub-plugin-{version}.pyz"
+    metadata = archive.with_suffix(".json")
+    signature = metadata.with_suffix(".json.sig")
+    tag = f"v{version}"
+    for asset in (metadata, signature, archive):
+        try:
+            _fetch(tag, asset.name, asset)
+        except FileNotFoundError as exc:
+            if asset == metadata:
+                raise ValueError(
+                    f"未找到 SDK {version}：发行页既不存在 {sdk_tag}/{sdk_sig_name}，"
+                    f"也不存在旧版 {tag}/{metadata.name}，请核对版本号与附件。"
+                ) from exc
+            raise ValueError(str(exc)) from exc
+    _verify_detached(key, signature, metadata)
+    record = json.loads(metadata.read_bytes())
+    if not isinstance(record, dict) or not all(
+        isinstance(record.get(field), str) and record[field].strip()
+        for field in ("sourceCommit", "minHubVersion")
+    ):
+        raise ValueError("SDK 签名清单缺少来源提交或最低 Hub 版本。")
+    with archive.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    if (record["file"], record["version"], record["sha256"]) != (archive.name, version, digest):
+        raise ValueError("SDK 文件名、版本或摘要与签名清单不符。")
+    archive.replace(output)
+    return record
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version", help="发行标签去掉 v 后的版本号")
+    parser.add_argument("version", help="SDK 版本号（例如 1.6.0）")
     parser.add_argument("--output", type=Path, help="保存路径，默认使用带版本号的 .pyz 文件名")
     args = parser.parse_args()
     dest = args.output or Path(f"xmhub-plugin-{args.version}.pyz")
@@ -71,7 +155,11 @@ def main() -> None:
         record = download_sdk(args.version, dest)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"获取 SDK 失败：{exc}\n")
-    print(f"已验签并保存到 {dest}。来源提交 {record['sourceCommit']}，最低 Hub {record['minHubVersion']}。")
+    source_commit = record.get("sourceCommit")
+    if source_commit:
+        print(f"已验签并保存到 {dest}。来源提交 {source_commit}，最低 Hub {record['minHubVersion']}。")
+    else:
+        print(f"已验签并保存到 {dest}。标签 {record['releaseTag']}，最低 Hub {record['minHubVersion']}。")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,15 @@ from pathlib import Path
 from hub.manifest import load_verified_catalog
 from hub.signing import SignatureError, ensure_signing_key, sign_detached
 from scripts.build_catalog import build_plugin_bundle
-from scripts.prepare_catalog_branch import make_candidate, make_mirrors_candidate, verify_candidate, verify_mirrors_candidate
+from scripts.prepare_catalog_branch import (
+    PLUGINS_RELEASE_TAG,
+    make_batch_candidate,
+    make_candidate,
+    make_mirrors_candidate,
+    verify_batch_candidate,
+    verify_candidate,
+    verify_mirrors_candidate,
+)
 from tests._helpers import REPO_ROOT, snapshot_tree
 
 
@@ -57,7 +65,7 @@ class CatalogCandidateTest(unittest.TestCase):
             stale = publish(dm2, new, single, "built-before-docker")
             with self.assertRaisesRegex(ValueError, "outside the published plugin"):
                 verify_candidate(**dm2, current=two, candidate=stale)
-            with self.assertRaisesRegex(ValueError, "release tag"):
+            with self.assertRaisesRegex(ValueError, "(?i)release tag"):
                 verify_candidate(**{**dm2, "tag": "plugin-devicemanager-v0.9.0"}, current=two, candidate=updated)
             with self.assertRaisesRegex(ValueError, "signed plugin package"):
                 publish(dm2, {**new, "name": "different signed display name"}, two, "wrong-package")
@@ -112,3 +120,144 @@ class CatalogCandidateTest(unittest.TestCase):
             sign_detached(next_cat / "catalog.json", key, next_cat / "catalog.json.sig")
             with self.assertRaisesRegex(SignatureError, "githubMirrors"):
                 load_verified_catalog(next_cat, pub)
+
+    def test_rolling_plugins_batch_candidate_supports_multiple_plugins_and_guards_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key, pub = work / "private.pem", work / "public.pem"
+            ensure_signing_key(key, pub, create=True)
+
+            def build(pid, version, *, tag=PLUGINS_RELEASE_TAG):
+                adapter = work / f"adapter-{pid}-{version}"
+                shutil.copytree(REPO_ROOT / "adapters" / pid, adapter)
+                spec = json.loads((adapter / "spec.json").read_bytes())
+                spec["version"] = version
+                (adapter / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+                built = work / f"build-{pid}-{version}"
+                entry = build_plugin_bundle(adapter, built, key, release_tag=tag)
+                return entry, built / "bundles" / entry["assetName"]
+
+            dm1, dm1_asset = build("devicemanager", "1.0.0")
+            dk1, dk1_asset = build("dockerctl", "2.0.0")
+            batch1 = work / "batch1"
+            make_batch_candidate(
+                current=None,
+                items=[(dm1, dm1_asset), (dk1, dk1_asset)],
+                tag=PLUGINS_RELEASE_TAG,
+                public_key=pub,
+                signing_key=key,
+                output=batch1,
+            )
+            verify_batch_candidate(
+                current=None,
+                candidate=batch1,
+                assets=[dm1_asset, dk1_asset],
+                tag=PLUGINS_RELEASE_TAG,
+                public_key=pub,
+            )
+            loaded = load_verified_catalog(batch1, pub)
+            self.assertEqual([(p["id"], p["releaseTag"]) for p in loaded["packages"]],
+                             [("devicemanager", "plugins"), ("dockerctl", "plugins")])
+
+            # Idempotent retry preserves exact bytes.
+            retry = work / "retry"
+            make_batch_candidate(
+                current=batch1,
+                items=[(dm1, dm1_asset), (dk1, dk1_asset)],
+                tag=PLUGINS_RELEASE_TAG,
+                public_key=pub,
+                signing_key=key,
+                output=retry,
+            )
+            self.assertEqual(snapshot_tree(retry), snapshot_tree(batch1))
+
+            # Updating one plugin in rolling release preserves the sibling sharing tag="plugins".
+            dm2, dm2_asset = build("devicemanager", "1.1.0")
+            single_update = work / "single-update"
+            make_candidate(
+                current=batch1, entry=dm2, asset=dm2_asset,
+                tag=PLUGINS_RELEASE_TAG, public_key=pub, signing_key=key, output=single_update,
+            )
+            verify_candidate(
+                current=batch1, candidate=single_update, asset=dm2_asset,
+                tag=PLUGINS_RELEASE_TAG, public_key=pub,
+            )
+            self.assertEqual([(p["id"], p["version"]) for p in load_verified_catalog(single_update, pub)["packages"]],
+                             [("devicemanager", "1.1.0"), ("dockerctl", "2.0.0")])
+
+            # Reject downgrade, wrong tag, and unauthorized sibling modification.
+            with self.assertRaisesRegex(ValueError, "newer version"):
+                make_batch_candidate(
+                    current=single_update, items=[(dm1, dm1_asset)],
+                    tag=PLUGINS_RELEASE_TAG, public_key=pub, signing_key=key, output=work / "downgrade",
+                )
+            with self.assertRaisesRegex(ValueError, "Release tag"):
+                verify_batch_candidate(
+                    current=batch1, candidate=single_update, assets=[dm2_asset],
+                    tag="v1.6.0", public_key=pub,
+                )
+            tampered = work / "tampered"
+            shutil.copytree(single_update, tampered)
+            doc = json.loads((tampered / "catalog.json").read_bytes())
+            doc["packages"] = [p for p in doc["packages"] if p["id"] == "devicemanager"]
+            (tampered / "icons" / "dockerctl.png").unlink()
+            (tampered / "catalog.json").write_text(json.dumps(doc), encoding="utf-8")
+            sign_detached(tampered / "catalog.json", key, tampered / "catalog.json.sig")
+            with self.assertRaisesRegex(ValueError, "outside the published plugin"):
+                verify_batch_candidate(
+                    current=batch1, candidate=tampered, assets=[dm2_asset],
+                    tag=PLUGINS_RELEASE_TAG, public_key=pub,
+                )
+
+    def test_batch_candidate_supports_mixed_rolling_and_legacy_policy_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key, pub = work / "private.pem", work / "public.pem"
+            ensure_signing_key(key, pub, create=True)
+
+            def build(pid, version, tag):
+                adapter = work / f"adapter-{pid}-{version}-{tag}"
+                shutil.copytree(REPO_ROOT / "adapters" / pid, adapter)
+                spec = json.loads((adapter / "spec.json").read_bytes())
+                spec["version"] = version
+                (adapter / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+                built = work / f"build-{pid}-{version}-{tag}"
+                entry = build_plugin_bundle(adapter, built, key, release_tag=tag)
+                return entry, built / "bundles" / entry["assetName"]
+
+            legacy_tag = "plugin-dockerctl-v2.0.0"
+            dk_entry, dk_asset = build("dockerctl", "2.0.0", legacy_tag)
+            dm1_entry, dm1_asset = build("devicemanager", "1.0.0", legacy_tag.replace("dockerctl-v2.0.0", "devicemanager-v1.0.0"))
+            initial = work / "initial"
+            make_batch_candidate(
+                current=None,
+                items=[(dk_entry, dk_asset), (dm1_entry, dm1_asset)],
+                tag={"dockerctl": legacy_tag, "devicemanager": "plugin-devicemanager-v1.0.0"},
+                public_key=pub,
+                signing_key=key,
+                output=initial,
+            )
+
+            dm2_entry, dm2_asset = build("devicemanager", "1.1.0", PLUGINS_RELEASE_TAG)
+            dk_policy_entry = {**dk_entry, "suppressUpdate": True}
+            tag_map = {"devicemanager": PLUGINS_RELEASE_TAG, "dockerctl": legacy_tag}
+            mixed = work / "mixed"
+            make_batch_candidate(
+                current=initial,
+                items=[(dm2_entry, dm2_asset), (dk_policy_entry, dk_asset)],
+                tag=tag_map,
+                public_key=pub,
+                signing_key=key,
+                output=mixed,
+            )
+            verify_batch_candidate(
+                current=initial,
+                candidate=mixed,
+                assets=[dm2_asset, dk_asset],
+                tag=tag_map,
+                public_key=pub,
+            )
+            pkgs = {p["id"]: p for p in load_verified_catalog(mixed, pub)["packages"]}
+            self.assertEqual(pkgs["devicemanager"]["releaseTag"], PLUGINS_RELEASE_TAG)
+            self.assertEqual(pkgs["dockerctl"]["releaseTag"], legacy_tag)
+            self.assertIs(pkgs["dockerctl"]["suppressUpdate"], True)

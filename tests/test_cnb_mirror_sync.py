@@ -299,7 +299,7 @@ class CnbMirrorSyncTest(unittest.TestCase):
                         "uiKey": "devicemanager",
                         "bundle": "bundles/devicemanager-1.0.0.bundle.zip",
                         "signature": "bundles/devicemanager-1.0.0.bundle.zip.sig",
-                        "releaseTag": "plugin-devicemanager-v1.0.0",
+                        "releaseTag": "plugins",
                         "assetName": "devicemanager-1.0.0.mihub",
                         "assetSize": len(plugin_mihub.read_bytes()),
                         "sha256": hashlib.sha256(b"bundle").hexdigest(),
@@ -416,12 +416,12 @@ class CnbMirrorSyncTest(unittest.TestCase):
                                 "digest": "sha256:" + hashlib.sha256(asset_blobs[n]).hexdigest(),
                                 "browser_download_url": f"{sync.GITHUB}/releases/download/v1.3.4/{n}",
                             }
-                            for n in ("xmhub-bootstrap.tar.gz", "xmhub-bootstrap.tar.gz.sig", "hub-release.json", "hub-release.json.sig")
+                            for n in ("xmhub-bootstrap.tar.gz", "xmhub-bootstrap.tar.gz.sig")
                         ],
                     },
                     {
-                        "tag_name": "plugin-devicemanager-v1.0.0",
-                        "name": "devicemanager 1.0.0",
+                        "tag_name": "plugins",
+                        "name": "First-Party Plugins",
                         "prerelease": False,
                         "published_at": "2026-06-02T00:00:00Z",
                         "assets": [
@@ -429,7 +429,7 @@ class CnbMirrorSyncTest(unittest.TestCase):
                                 "name": "devicemanager-1.0.0.mihub",
                                 "size": len(plugin_mihub.read_bytes()),
                                 "digest": "sha256:" + hashlib.sha256(plugin_mihub.read_bytes()).hexdigest(),
-                                "browser_download_url": f"{sync.GITHUB}/releases/download/plugin-devicemanager-v1.0.0/devicemanager-1.0.0.mihub",
+                                "browser_download_url": f"{sync.GITHUB}/releases/download/plugins/devicemanager-1.0.0.mihub",
                             }
                         ],
                     },
@@ -471,7 +471,7 @@ class CnbMirrorSyncTest(unittest.TestCase):
             self.assertEqual(summary["stableTag"], "v1.3.4")
             self.assertTrue(all(h is None for h in cnb_server.put_auth_headers), cnb_server.put_auth_headers)
             self.assertTrue(cnb_server.releases_by_tag["v1.3.4"]["is_latest"])
-            self.assertFalse(cnb_server.releases_by_tag["plugin-devicemanager-v1.0.0"]["is_latest"])
+            self.assertFalse(cnb_server.releases_by_tag["plugins"]["is_latest"])
             self.assertIn("cnb-mirror-verified:v1", cnb_server.releases_by_tag["v1.3.4"]["body"])
 
             main_files = set(_git(cnb_bare, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines())

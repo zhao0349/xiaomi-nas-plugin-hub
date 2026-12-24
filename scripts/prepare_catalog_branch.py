@@ -10,7 +10,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -56,6 +56,9 @@ def package_entry(manifest: dict, *, tag: str, asset_size: int, bundle_sha256: s
     }
 
 
+PLUGINS_RELEASE_TAG = "plugins"
+
+
 def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: str | None,
                      *, external: bool = False) -> tuple[dict, bytes]:
     """Recover a signed plugin's catalog entry and icon from its stored Release attachment."""
@@ -88,10 +91,16 @@ def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: st
                 validated_bundle_entries(archive)
             manifest = validate_manifest(json.loads(archive.read("manifest.json")))
             icon = archive.read("icon")
-        expected_tag = f"plugin-{manifest['id']}-v{manifest['version']}"
-        if tag is not None and tag != expected_tag:
-            raise ValueError("Release tag differs from the signed plugin identity")
-        entry = package_entry(manifest, tag=expected_tag, asset_size=size, bundle_sha256=sha256_digest(bundle),
+        legacy_tag = f"plugin-{manifest['id']}-v{manifest['version']}"
+        if external:
+            if tag is not None and tag != legacy_tag:
+                raise ValueError("Release tag differs from the signed plugin identity")
+            resolved_tag = legacy_tag
+        else:
+            if tag is not None and tag not in {PLUGINS_RELEASE_TAG, legacy_tag}:
+                raise ValueError("Release tag differs from the signed plugin identity")
+            resolved_tag = tag or legacy_tag
+        entry = package_entry(manifest, tag=resolved_tag, asset_size=size, bundle_sha256=sha256_digest(bundle),
                               icon_sha256=hashlib.sha256(icon).hexdigest(),
                               channel=channel or ("candidate" if "-" in manifest["version"] else "stable"))
         if asset.name != entry["assetName"]:
@@ -158,15 +167,60 @@ def _with_plugin(previous: dict, entry: dict) -> dict:
     return {**previous, "packages": packages}
 
 
-def verify_candidate(*, current: Path | None, candidate: Path, asset: Path, tag: str, public_key: Path) -> None:
+def verify_batch_assets(
+    *,
+    candidate: Path,
+    assets: Sequence[Path],
+    tag: str | Mapping[str, str],
+    public_key: Path,
+) -> list[dict]:
+    """Verify supplied signed plugin assets against a candidate catalog and return their entries."""
+    if not assets:
+        raise ValueError("Expected at least one plugin asset for candidate verification")
+    proposed = _read_index(candidate, public_key)
+    proposed_by_id = {entry["id"]: entry for entry in proposed["packages"]}
+    seen_ids: set[str] = set()
+    verified_entries: list[dict] = []
+    for asset in assets:
+        if isinstance(tag, Mapping):
+            prelim, _ = entry_from_asset(asset, None, public_key, None)
+            pid = prelim["id"]
+            if pid not in tag:
+                raise ValueError(f"Missing expected release tag for plugin {pid}")
+            expected_tag = tag[pid]
+            entry_from_asset(asset, expected_tag, public_key, None)
+        else:
+            expected_tag = tag
+            recovered, _ = entry_from_asset(asset, expected_tag, public_key, None)
+            pid = recovered["id"]
+        if pid in seen_ids:
+            raise ValueError(f"Duplicate plugin asset in batch candidate: {pid}")
+        seen_ids.add(pid)
+        entry = proposed_by_id.get(pid)
+        if entry is None or entry.get("releaseTag") != expected_tag:
+            raise ValueError("Expected exactly one plugin for the published release tag")
+        _verified_icon(entry, asset, expected_tag, public_key)
+        verified_entries.append(entry)
+    if isinstance(tag, Mapping) and seen_ids != set(tag):
+        raise ValueError("Verified plugin assets do not match the expected plugin set")
+    return verified_entries
+
+
+def verify_batch_candidate(
+    *,
+    current: Path | None,
+    candidate: Path,
+    assets: Sequence[Path],
+    tag: str | Mapping[str, str],
+    public_key: Path,
+) -> None:
+    """Verify that a catalog candidate updates only the supplied signed plugin assets."""
     previous = _read_index(current, public_key)
     proposed = _read_index(candidate, public_key)
-    released = [entry for entry in proposed["packages"] if entry.get("releaseTag") == tag]
-    if len(released) != 1:
-        raise ValueError("Expected exactly one plugin for the published release tag")
-    entry = released[0]
-    _verified_icon(entry, asset, tag, public_key)
-    expected = _with_plugin(previous, entry)
+    verified_entries = verify_batch_assets(candidate=candidate, assets=assets, tag=tag, public_key=public_key)
+    expected = previous
+    for entry in verified_entries:
+        expected = _with_plugin(expected, entry)
     if expected is previous:
         if proposed != previous:
             raise ValueError("An idempotent release must preserve the current catalog")
@@ -176,11 +230,40 @@ def verify_candidate(*, current: Path | None, candidate: Path, asset: Path, tag:
             raise ValueError("Candidate changes entries or catalog metadata outside the published plugin")
 
 
-def make_candidate(*, current: Path | None, entry: dict, asset: Path, tag: str, public_key: Path,
-                   signing_key: Path, output: Path) -> None:
+def make_batch_candidate(
+    *,
+    current: Path | None,
+    items: Sequence[tuple[dict, Path]],
+    tag: str | Mapping[str, str],
+    public_key: Path,
+    signing_key: Path,
+    output: Path,
+) -> None:
+    """Sign a catalog candidate incorporating one or more plugin assets in a single commit."""
+    if not items:
+        raise ValueError("Expected at least one plugin item for candidate generation")
     previous = _read_index(current, public_key)
-    icon = _verified_icon(entry, asset, tag, public_key)
-    proposed = _with_plugin(previous, entry)
+    proposed = previous
+    icons_to_write: list[tuple[str, bytes]] = []
+    seen_ids: set[str] = set()
+    for entry, asset in items:
+        pid = entry["id"]
+        if pid in seen_ids:
+            raise ValueError(f"Duplicate plugin item in batch candidate: {pid}")
+        seen_ids.add(pid)
+        if isinstance(tag, Mapping):
+            if pid not in tag:
+                raise ValueError(f"Missing expected release tag for plugin {pid}")
+            expected_tag = tag[pid]
+        else:
+            expected_tag = tag
+        if entry.get("releaseTag") != expected_tag:
+            raise ValueError(f"Catalog entry releaseTag differs from expected tag for {pid}")
+        icon = _verified_icon(entry, asset, expected_tag, public_key)
+        updated = _with_plugin(proposed, entry)
+        if updated is not proposed:
+            proposed = updated
+            icons_to_write.append((entry["icon"], icon))
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "catalog"
@@ -192,7 +275,8 @@ def make_candidate(*, current: Path | None, entry: dict, asset: Path, tag: str, 
                 shutil.copyfile(current / name, stage / name)
         else:
             proposed["generatedAt"] = max(int(time.time()), previous["generatedAt"] + 1)
-            (stage / entry["icon"]).write_bytes(icon)
+            for rel_icon, icon_bytes in icons_to_write:
+                (stage / rel_icon).write_bytes(icon_bytes)
             payload = stage / "catalog.json"
             payload.write_bytes((json.dumps(proposed, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             sign_detached(payload, signing_key, stage / "catalog.json.sig")
@@ -200,6 +284,22 @@ def make_candidate(*, current: Path | None, entry: dict, asset: Path, tag: str, 
         if output.exists():
             output.rmdir()  # Reuse an empty output directory, preserving any existing files.
         stage.rename(output)
+
+
+def verify_candidate(*, current: Path | None, candidate: Path, asset: Path, tag: str, public_key: Path) -> None:
+    verify_batch_candidate(current=current, candidate=candidate, assets=[asset], tag=tag, public_key=public_key)
+
+
+def make_candidate(*, current: Path | None, entry: dict, asset: Path, tag: str, public_key: Path,
+                   signing_key: Path, output: Path) -> None:
+    make_batch_candidate(
+        current=current,
+        items=[(entry, asset)],
+        tag=tag,
+        public_key=public_key,
+        signing_key=signing_key,
+        output=output,
+    )
 
 
 def verify_mirrors_candidate(
