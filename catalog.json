@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Xiaomi NAS Plugin Hub",
-  "generatedAt": 1797936958,
+  "generatedAt": 1798077936,
   "categories": [
     {
       "id": "monitoring",
@@ -420,6 +420,41 @@
       "navigation": {
         "entryPath": "/plugin/__URL_USER_ID__/songloft/",
         "sortid": 11006,
+        "urls": []
+      },
+      "entry": {
+        "type": "unix-http"
+      },
+      "extension": {
+        "author": "Xiaomi NAS Plugin Hub",
+        "source": "https://github.com/zhao0349/xiaomi-nas-plugin-hub",
+        "license": "GPL-3.0-only",
+        "minHubVersion": "1.3.2",
+        "architecture": "linux-arm64"
+      }
+    },
+    {
+      "id": "micloudbackup",
+      "name": "小米云备份",
+      "version": "0.1.0",
+      "category": "backup",
+      "categoryLabel": "备份与同步",
+      "summary": "直连拉取小米云相册与视频备份到 NAS，支持多账号、端到端加密解锁与私密相册隔离",
+      "pluginId": 11007,
+      "port": 18128,
+      "uiKey": "micloudbackup",
+      "bundle": "bundles/micloudbackup-0.1.0.bundle.zip",
+      "signature": "bundles/micloudbackup-0.1.0.bundle.zip.sig",
+      "releaseTag": "plugin-micloudbackup-v0.1.0",
+      "assetName": "micloudbackup-0.1.0.mihub",
+      "assetSize": 447579,
+      "sha256": "d1881849ded77fb7ffdb584ffc88880314f9843b19309fb3785daa43408e0a1f",
+      "iconSha256": "12d0fac033aeb1c108eae447b35867a7c445a5d68adf9f6c0a0cc59d35af796e",
+      "icon": "icons/micloudbackup.png",
+      "channel": "stable",
+      "navigation": {
+        "entryPath": "/plugin/__URL_USER_ID__/micloudbackup/",
+        "sortid": 11007,
         "urls": []
       },
       "entry": {
