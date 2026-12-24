@@ -29,6 +29,7 @@ from scripts.prepare_catalog_branch import (
     _read_index,
     entry_from_asset,
     make_batch_candidate,
+    verify_batch_assets,
     verify_batch_candidate,
 )
 from scripts.verify_pcbackup_companion import verify_companion_release
@@ -204,6 +205,76 @@ def _apply_spec_policy(entry: dict, spec: dict) -> dict:
     else:
         updated.pop("suppressUpdate", None)
     return updated
+
+
+def _read_nvr_go_version(source: Path) -> str:
+    spec = json.loads((source / "adapters" / "nvr" / "spec.json").read_bytes())
+    raw = str(spec["mibeeNvrBinary"]["sourceBuild"]["goVersion"]).strip()
+    if not raw.startswith("go") or len(raw) <= 2:
+        raise ValueError(f"Invalid NVR Go version: {raw!r}")
+    return raw[2:]
+
+
+def _read_songloft_go_version(source: Path) -> str:
+    lock = json.loads((source / "upstreams.lock.json").read_bytes())
+    raw = str(lock["releaseAssets"]["songloft"]["goToolchain"]).strip()
+    if not raw.startswith("go") or len(raw) <= 2:
+        raise ValueError(f"Invalid Songloft Go version: {raw!r}")
+    return raw[2:]
+
+
+def required_go_version(
+    target: str,
+    current_catalog: dict | None,
+    *,
+    source: Path = ROOT,
+    rehearsal: bool = False,
+) -> str:
+    if target not in {PLUGINS_TARGET, "nvr", "songloft"}:
+        return ""
+    selected = select_plugin_ids(target, current_catalog, source=source)
+    current_by_id = {pkg["id"]: pkg for pkg in (current_catalog or {}).get("packages", [])}
+
+    def _needs_build(pid: str) -> bool:
+        if pid not in selected:
+            return False
+        old = current_by_id.get(pid)
+        if rehearsal or old is None:
+            return True
+        return old["version"] != _load_plugin_spec(source, pid)["version"]
+
+    need_nvr = _needs_build("nvr")
+    need_songloft = _needs_build("songloft")
+    if not need_nvr and not need_songloft:
+        return ""
+    if need_nvr and need_songloft:
+        nvr_go = _read_nvr_go_version(source)
+        songloft_go = _read_songloft_go_version(source)
+        if nvr_go != songloft_go:
+            raise ValueError(
+                f"NVR ({nvr_go}) and Songloft ({songloft_go}) require different exact Go toolchains "
+                "(GOTOOLCHAIN=local); release them separately."
+            )
+        return nvr_go
+    return _read_nvr_go_version(source) if need_nvr else _read_songloft_go_version(source)
+
+
+def _prepare_hub_stable_files(
+    assets: Path,
+    work: Path,
+    stable_out: Path,
+    version: str,
+    key: Path,
+    public_key: Path,
+) -> None:
+    publication.verify_bootstrap(assets, version, public_key)
+    stable_work = work / "stable"
+    stable_work.mkdir()
+    shutil.copyfile(assets / publication.BOOTSTRAP, stable_work / publication.BOOTSTRAP)
+    publication.prepare_stable_files(stable_work, version, key)
+    stable_out.mkdir()
+    for name in publication.STABLE_FILES:
+        shutil.move(stable_work / name, stable_out / name)
 
 
 def select_plugin_ids(target: str, current_catalog: dict | None, *, source: Path = ROOT) -> list[str]:
@@ -459,61 +530,72 @@ def assemble(args, commit: str, work: Path) -> None:
     uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
     if previous and not previous["isDraft"] and uploaded != set(names):
         raise ValueError(f"Published release {tag} is immutable; publish a new version")
+    if previous and previous["isDraft"] and (
+        uploaded - set(names)
+        or any(a["state"].lower() != "uploaded" for a in previous.get("assets", []))
+    ):
+        raise ValueError(f"Draft {tag} has unexpected or unfinished assets; inspect or delete the draft before retrying")
 
     if uploaded == set(names):
         output("gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", assets)
         if args.target == "hub":
-            stable_work = work / "stable"
-            stable_work.mkdir()
-            shutil.copyfile(assets / publication.BOOTSTRAP, stable_work / publication.BOOTSTRAP)
-            publication.prepare_stable_files(stable_work, tag[1:], key)
-            stable_out = args.output / "stable"
-            stable_out.mkdir()
-            for name in publication.STABLE_FILES:
-                shutil.move(stable_work / name, stable_out / name)
+            _prepare_hub_stable_files(assets, work, args.output / "stable", tag[1:], key, public_key)
     elif args.target == "hub":
         build_bootstrap(commit, key, current, assets)
         (assets / publication.PUBLIC_KEY).unlink()
         for name in sorted(uploaded.intersection(names)):
             output("gh", "release", "download", tag, "--repo", REPOSITORY,
                    "--pattern", name, "--dir", assets, "--clobber")
-        publication.verify_bootstrap(assets, tag[1:], public_key)
-        stable_work = work / "stable"
-        stable_work.mkdir()
-        shutil.copyfile(assets / publication.BOOTSTRAP, stable_work / publication.BOOTSTRAP)
-        publication.prepare_stable_files(stable_work, tag[1:], key)
-        stable_out = args.output / "stable"
-        stable_out.mkdir()
-        for name in publication.STABLE_FILES:
-            shutil.move(stable_work / name, stable_out / name)
+        _prepare_hub_stable_files(assets, work, args.output / "stable", tag[1:], key, public_key)
     elif args.target == SDK_TARGET:
         archive_name, sig_name = names
+        sdk_version = tag.removeprefix("sdk-v")
+        source_version = git(ROOT, "show", f"{commit}:{sdk.VERSION_PATH}").strip()
+        if source_version != sdk_version:
+            raise ValueError(f"SDK version in {sdk.VERSION_PATH} ({source_version}) differs from requested version ({sdk_version})")
+        built_archive = assets / archive_name
+        sdk.build(built_archive, source=ROOT, commit=commit)
         if archive_name in uploaded:
+            draft_dir = work / "draft-sdk"
+            draft_dir.mkdir()
             output("gh", "release", "download", tag, "--repo", REPOSITORY,
-                   "--pattern", archive_name, "--dir", assets, "--clobber")
-            sign_detached(assets / archive_name, key, assets / sig_name)
+                   "--pattern", archive_name, "--dir", draft_dir, "--clobber")
+            if sha256_digest(draft_dir / archive_name) != sha256_digest(built_archive):
+                raise ValueError(
+                    f"Draft release {tag} archive {archive_name} differs from commit build; "
+                    "delete the draft release and retry"
+                )
+        if sig_name in uploaded:
+            output("gh", "release", "download", tag, "--repo", REPOSITORY,
+                   "--pattern", sig_name, "--dir", assets, "--clobber")
         else:
-            sdk.build_release(assets, ROOT, tag.removeprefix("sdk-v"), commit, key)
-            if sig_name in uploaded:
-                output("gh", "release", "download", tag, "--repo", REPOSITORY,
-                       "--pattern", sig_name, "--dir", assets, "--clobber")
+            sign_detached(built_archive, key, assets / sig_name)
     elif args.target == COMPANION_TARGET:
         zip_name, sig_name = names
         if zip_name in uploaded:
-            output("gh", "release", "download", tag, "--repo", REPOSITORY,
-                   "--pattern", zip_name, "--dir", work, "--clobber")
-        else:
-            if not args.companion_zip or args.companion_zip.name != zip_name:
-                raise ValueError(f"Expected the Windows-tested {zip_name}")
-            shutil.copyfile(args.companion_zip, work / zip_name)
-        sign_companion_zip(work / zip_name, signing_key=key, signing_mode=mode, download_url=_companion_url(tag))
-        for name in names:
-            shutil.move(work / name, assets / name)
-        shutil.move(work / "companion-release.json", args.output / "companion-release.json")
-        _verify_companion_manifest(args.output / "companion-release.json", tag, mode)
-        if sig_name in uploaded and zip_name not in uploaded:
+            raise ValueError(
+                f"Draft release {tag} has unsigned {zip_name}; delete the draft release and retry"
+            )
+        if not args.companion_zip or args.companion_zip.name != zip_name:
+            raise ValueError(f"Expected the Windows-tested {zip_name}")
+        if sig_name in uploaded:
+            shutil.copyfile(args.companion_zip, assets / zip_name)
             output("gh", "release", "download", tag, "--repo", REPOSITORY,
                    "--pattern", sig_name, "--dir", assets, "--clobber")
+            verify_companion_release(release_dir=assets, public_key=public_key)
+            manifest_work = work / "companion-manifest"
+            manifest_work.mkdir()
+            shutil.copyfile(assets / zip_name, manifest_work / zip_name)
+            sign_companion_zip(manifest_work / zip_name, signing_key=key, signing_mode=mode, download_url=_companion_url(tag))
+            shutil.move(manifest_work / "companion-release.json", args.output / "companion-release.json")
+            _verify_companion_manifest(args.output / "companion-release.json", tag, mode)
+        else:
+            shutil.copyfile(args.companion_zip, work / zip_name)
+            sign_companion_zip(work / zip_name, signing_key=key, signing_mode=mode, download_url=_companion_url(tag))
+            for name in names:
+                shutil.move(work / name, assets / name)
+            shutil.move(work / "companion-release.json", args.output / "companion-release.json")
+            _verify_companion_manifest(args.output / "companion-release.json", tag, mode)
 
     if {p.name for p in assets.iterdir()} != set(names):
         raise ValueError(f"Unexpected assets for {tag}")
@@ -561,6 +643,7 @@ def _publish_plugins(commit: str, staged: Path, work: Path) -> None:
                 already_published = True
         if not already_published:
             raise ValueError("CATALOG_BASE_CHANGED: catalog advanced; re-run Release workflow")
+        verify_batch_assets(candidate=candidate_dir, assets=asset_paths, tag=tag_map, public_key=OFFICIAL)
     else:
         verify_batch_candidate(
             current=current_dir, candidate=candidate_dir, assets=asset_paths, tag=tag_map, public_key=OFFICIAL,
@@ -569,14 +652,15 @@ def _publish_plugins(commit: str, staged: Path, work: Path) -> None:
             already_published = True
 
     rolling_items = [item for item in planned if item.get("releaseTag", PLUGINS_TAG) == PLUGINS_TAG]
-    rolling_asset_paths = [assets / item["assetName"] for item in sorted(rolling_items, key=lambda p: p["id"])]
+    rolling_version_items = [item for item in rolling_items if not item.get("policyOnly")]
+    rolling_asset_paths = [assets / item["assetName"] for item in sorted(rolling_version_items, key=lambda p: p["id"])]
     existing = None
     existing_body = ""
     body = ""
-    if rolling_items:
+    if rolling_version_items:
         existing = existing_release(PLUGINS_TAG)
         existing_body = (existing or {}).get("body") or ""
-        body = render_plugins_release_body(proposed_doc, existing_body, rolling_items, commit, source_root=ROOT)
+        body = render_plugins_release_body(proposed_doc, existing_body, rolling_version_items, commit, source_root=ROOT)
         if existing is None:
             ensure_source_tag(ROOT, PLUGINS_TAG, commit, allow_existing_move=True)
             output(
@@ -616,7 +700,7 @@ def _publish_plugins(commit: str, staged: Path, work: Path) -> None:
         summary = ", ".join(f"{item['id']} {item['version']}" for item in planned)
         publication.promote_catalog(candidate_dir, current_head, OFFICIAL, f"Publish {summary}", repo_dir=ROOT)
 
-    if rolling_items:
+    if rolling_version_items:
         refreshed_head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
         active_doc = _read_index(
             publication.export_index(refreshed_head, work / "catalog-after", cwd=ROOT), OFFICIAL
@@ -631,7 +715,7 @@ def _publish_plugins(commit: str, staged: Path, work: Path) -> None:
                     output("gh", "release", "delete-asset", PLUGINS_TAG, obsolete, "-R", REPOSITORY, "--yes")
                 except RuntimeError as exc:
                     print(f"Warning: failed to prune obsolete asset {obsolete}: {exc}", file=sys.stderr)
-            final_body = render_plugins_release_body(active_doc, existing_body, rolling_items, commit, source_root=ROOT)
+            final_body = render_plugins_release_body(active_doc, existing_body, rolling_version_items, commit, source_root=ROOT)
             if existing is not None or final_body != body:
                 output(
                     "gh", "release", "edit", PLUGINS_TAG, "-R", REPOSITORY,
@@ -702,15 +786,22 @@ def main() -> None:
     prepare.add_argument("--mibee-nvr-bin", type=Path)
     prepare.add_argument("--rehearsal", action="store_true")
     post = commands.add_parser("publish")
+    go_ver = commands.add_parser("go-version")
+    go_ver.add_argument("--rehearsal", action="store_true")
     for cmd in (prepare, post):
-        cmd.add_argument("--target", required=True, choices=ALL_TARGETS)
         cmd.add_argument("--output", type=Path, required=True)
+    for cmd in (prepare, post, go_ver):
+        cmd.add_argument("--target", required=True, choices=ALL_TARGETS)
     args = parser.parse_args()
     commit = os.environ["GITHUB_SHA"]
     if os.environ["GITHUB_REPOSITORY"] != REPOSITORY or git(ROOT, "rev-parse", "HEAD") != commit:
         raise ValueError("The checkout does not match the selected release source")
     with tempfile.TemporaryDirectory() as tmp:
-        if args.command == "assemble":
+        if args.command == "go-version":
+            head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
+            current_doc = _read_index(publication.export_index(head, Path(tmp) / "raw", cwd=ROOT), OFFICIAL) if head else None
+            print(required_go_version(args.target, current_doc, source=ROOT, rehearsal=args.rehearsal))
+        elif args.command == "assemble":
             assemble(args, commit, Path(tmp))
         else:
             publish(args.target, commit, args.output, Path(tmp))

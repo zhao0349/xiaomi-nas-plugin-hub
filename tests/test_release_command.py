@@ -12,8 +12,9 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
-from hub.signing import ensure_signing_key, sha256_digest, sign_detached
+from hub.signing import SignatureError, ensure_signing_key, sha256_digest, sign_detached
 from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import verify_companion_release
@@ -169,6 +170,8 @@ class ReleaseCommandTest(unittest.TestCase):
 
             releases: dict[str, dict] = {}
             deleted_assets: list[tuple[str, str]] = []
+            edit_calls: list[tuple[str, tuple]] = []
+            upload_calls: list[tuple[str, list[str]]] = []
 
             def _record_dir(tag: str) -> Path:
                 d = work / "gh-releases" / tag
@@ -198,6 +201,7 @@ class ReleaseCommandTest(unittest.TestCase):
                         return ""
                     if verb == "upload":
                         files = [a for a in args if isinstance(a, Path)]
+                        upload_calls.append((tag, [f.name for f in files]))
                         for f in files:
                             shutil.copyfile(f, rdir / f.name)
                         existing_names = {a["name"] for a in releases[tag]["assets"]}
@@ -208,6 +212,7 @@ class ReleaseCommandTest(unittest.TestCase):
                                 })
                         return ""
                     if verb == "edit":
+                        edit_calls.append((tag, args))
                         if "--draft=false" in args:
                             releases[tag]["isDraft"] = False
                         if "--notes" in args:
@@ -309,6 +314,10 @@ class ReleaseCommandTest(unittest.TestCase):
                     spec["version"] = next_ver
                     spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                     git_raw(source, "add", str(spec_path))
+                    if next_ver == "9.0.2":
+                        dm_notes = source / "docs/releases/plugin-devicemanager-v9.0.2.md"
+                        dm_notes.write_text("- 改进设备管理状态提示\n", encoding="utf-8")
+                        git_raw(source, "add", str(dm_notes))
                     git_raw(source, "commit", "-qm", f"bump dm {next_ver}")
                     git_raw(source, "push", "-q", "origin", "main")
                     new_commit = git_raw(source, "rev-parse", "HEAD")
@@ -320,7 +329,12 @@ class ReleaseCommandTest(unittest.TestCase):
                 # Prior sibling commit SHA link is preserved in Release body.
                 self.assertIn(f"/tree/{commit1}/adapters/dockerctl", releases["plugins"]["body"])
 
-                # 4b. Policy-only update on a plugin already on rolling `plugins` Release updates catalog without rebuilding.
+                # 4b. Policy-only update on a plugin already on rolling `plugins` Release updates catalog without rebuilding
+                #     and preserves existing `### 本次更新说明` without editing the `plugins` Release body.
+                body_before_policy = releases["plugins"]["body"]
+                self.assertIn("### 本次更新说明", body_before_policy)
+                self.assertIn("改进设备管理状态提示", body_before_policy)
+                edits_before_policy = len(edit_calls)
                 dm_spec_data = json.loads(spec_path.read_text(encoding="utf-8"))
                 dm_spec_data["autoUpdate"] = False
                 dm_spec_data["suppressUpdate"] = True
@@ -330,15 +344,33 @@ class ReleaseCommandTest(unittest.TestCase):
                 git_raw(source, "push", "-q", "origin", "main")
                 policy_commit = git_raw(source, "rev-parse", "HEAD")
                 with patch.object(actions_release, "build_plugin_release", side_effect=AssertionError("must not rebuild")):
-                    run_stage("plugins-changed", policy_commit, label="dm-policy")
+                    dm_policy_stage = run_stage("plugins-changed", policy_commit, label="dm-policy")
                 cat_pol = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
                 dm_pol_entry = next(p for p in cat_pol["packages"] if p["id"] == "devicemanager")
                 self.assertIs(dm_pol_entry["autoUpdate"], False)
                 self.assertIs(dm_pol_entry["suppressUpdate"], True)
                 self.assertEqual(dm_pol_entry["releaseTag"], "plugins")
+                self.assertFalse(any(t == "plugins" for t, _ in edit_calls[edits_before_policy:]))
+                self.assertEqual(releases["plugins"]["body"], body_before_policy)
                 # Policy-only update keeps the plugin's original build commit SHA link.
                 self.assertIn(f"/tree/{new_commit}/adapters/devicemanager", releases["plugins"]["body"])
                 self.assertNotIn(f"/tree/{policy_commit}/adapters/devicemanager", releases["plugins"]["body"])
+
+                # 4b-retry. `already_published` retry after catalog advanced still verifies staged .mihub bytes and signature.
+                tampered_stage = work / "tampered-dm-policy-stage"
+                shutil.copytree(dm_policy_stage, tampered_stage)
+                (tampered_stage / "assets" / "devicemanager-9.0.2.mihub").write_bytes(b"tampered mihub bytes")
+                saved_assets = list(releases["plugins"]["assets"])
+                uploads_before_tamper = len(upload_calls)
+                try:
+                    releases["plugins"]["assets"] = [
+                        a for a in saved_assets if a["name"] != "devicemanager-9.0.2.mihub"
+                    ]
+                    with tempfile.TemporaryDirectory(dir=work) as p_tmp, self.assertRaises((ValueError, SignatureError, zipfile.BadZipFile)):
+                        actions_release.publish("plugins-changed", policy_commit, tampered_stage, Path(p_tmp))
+                finally:
+                    releases["plugins"]["assets"] = saved_assets
+                self.assertEqual(len(upload_calls), uploads_before_tamper)
 
                 # 4c. Legacy-tag policy-only update (alone and mixed with rolling bump) keeps legacy releaseTag
                 #     and does NOT upload the legacy .mihub onto the rolling `plugins` Release.
@@ -489,8 +521,12 @@ class ReleaseCommandTest(unittest.TestCase):
                     if verb == "download":
                         dest = Path(args[args.index("--dir") + 1])
                         dest.mkdir(parents=True, exist_ok=True)
-                        pat = args[args.index("--pattern") + 1]
-                        shutil.copy2(rdir / pat, dest / pat)
+                        if "--pattern" in args:
+                            pat = args[args.index("--pattern") + 1]
+                            shutil.copy2(rdir / pat, dest / pat)
+                        else:
+                            for f in rdir.iterdir():
+                                shutil.copy2(f, dest / f.name)
                         return ""
                     if verb == "upload":
                         for f in (a for a in args if isinstance(a, Path)):
@@ -542,7 +578,7 @@ class ReleaseCommandTest(unittest.TestCase):
                   patch.object(workflow.urllib.request, "urlopen", side_effect=public_url),
                   patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"})):
 
-                # SDK archive-only draft -> reuses archive and uploads missing sig.
+                # SDK archive-only draft matching commit build -> signs and uploads missing sig.
                 rdir = _dir(sdk_tag)
                 shutil.copyfile(orig_sdk / sdk_arch_name, rdir / sdk_arch_name)
                 drafts[sdk_tag] = {
@@ -558,6 +594,25 @@ class ReleaseCommandTest(unittest.TestCase):
                     actions_release.publish("plugin-sdk", commit, st, Path(p_tmp))
                 self.assertFalse(drafts[sdk_tag]["isDraft"])
                 self.assertEqual({a["name"] for a in drafts[sdk_tag]["assets"]}, {sdk_arch_name, sdk_sig_name})
+
+                # SDK tampered archive-only draft -> must fail closed without signing.
+                with zipfile.ZipFile(rdir / sdk_arch_name, "w") as tampered_pyz:
+                    tampered_pyz.writestr(sdk.VERSION_PATH, f"{sdk_ver}\n")
+                    tampered_pyz.writestr(sdk.MIN_HUB_PATH, (source / sdk.MIN_HUB_PATH).read_text(encoding="ascii"))
+                    tampered_pyz.writestr("__main__.py", "print('tampered')\n")
+                drafts[sdk_tag] = {
+                    "tagName": sdk_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [{"name": sdk_arch_name, "state": "uploaded",
+                                "digest": "sha256:" + sha256_digest(rdir / sdk_arch_name)}],
+                }
+                st_sdk_tampered = work / "st-sdk-tampered"
+                ns_sdk_tampered = argparse.Namespace(target="plugin-sdk", output=st_sdk_tampered, signing_key=private,
+                                                     rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
+                with (tempfile.TemporaryDirectory(dir=work) as s_tmp,
+                      patch.object(actions_release, "sign_detached", side_effect=AssertionError("must not sign tampered draft")),
+                      self.assertRaisesRegex(ValueError, "differs from commit build")):
+                    actions_release.assemble(ns_sdk_tampered, commit, Path(s_tmp))
+                self.assertFalse((st_sdk_tampered / "assets" / sdk_sig_name).exists())
 
                 # SDK sig-only draft with matching sig succeeds; mismatched sig fails closed.
                 (rdir / sdk_arch_name).unlink()
@@ -587,7 +642,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory(dir=work) as s_tmp, self.assertRaises(Exception):
                     actions_release.assemble(ns_bad, commit, Path(s_tmp))
 
-                # Companion ZIP-only draft -> reuses ZIP without requiring --companion-zip and uploads missing sig.
+                # Companion unsigned ZIP-only draft -> must fail closed without signing (with or without --companion-zip).
                 cdir = _dir(comp_tag)
                 shutil.copyfile(comp_zip, cdir / comp_zip_name)
                 drafts[comp_tag] = {
@@ -595,16 +650,17 @@ class ReleaseCommandTest(unittest.TestCase):
                     "assets": [{"name": comp_zip_name, "state": "uploaded",
                                 "digest": "sha256:" + sha256_digest(comp_zip)}],
                 }
-                cst = work / "st-comp-zip"
-                cns = argparse.Namespace(target="windows-companion", output=cst, signing_key=private,
-                                         rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
-                with tempfile.TemporaryDirectory(dir=work) as s_tmp, tempfile.TemporaryDirectory(dir=work) as p_tmp:
-                    actions_release.assemble(cns, commit, Path(s_tmp))
-                    actions_release.publish("windows-companion", commit, cst, Path(p_tmp))
-                self.assertFalse(drafts[comp_tag]["isDraft"])
-                self.assertEqual({a["name"] for a in drafts[comp_tag]["assets"]}, {comp_zip_name, comp_sig_name})
+                for suffix, supplied_zip in (("none", None), ("provided", comp_zip)):
+                    cst_unsigned = work / f"st-comp-unsigned-{suffix}"
+                    cns_unsigned = argparse.Namespace(target="windows-companion", output=cst_unsigned, signing_key=private,
+                                                      rehearsal=False, companion_zip=supplied_zip, rclone_bin=None, mibee_nvr_bin=None)
+                    with (tempfile.TemporaryDirectory(dir=work) as s_tmp,
+                          patch.object(actions_release, "sign_companion_zip", side_effect=AssertionError("must not sign draft zip")),
+                          self.assertRaisesRegex(ValueError, "unsigned")):
+                        actions_release.assemble(cns_unsigned, commit, Path(s_tmp))
+                    self.assertFalse((cst_unsigned / "assets" / comp_sig_name).exists())
 
-                # Companion sig-only draft with matching sig succeeds; mismatched sig fails closed.
+                # Companion sig-only draft with matching sig succeeds and preserves the draft signature bytes.
                 (cdir / comp_zip_name).unlink()
                 shutil.copyfile(orig_comp / comp_sig_name, cdir / comp_sig_name)
                 drafts[comp_tag] = {
@@ -617,9 +673,11 @@ class ReleaseCommandTest(unittest.TestCase):
                                           rehearsal=False, companion_zip=comp_zip, rclone_bin=None, mibee_nvr_bin=None)
                 with tempfile.TemporaryDirectory(dir=work) as s_tmp, tempfile.TemporaryDirectory(dir=work) as p_tmp:
                     actions_release.assemble(cns2, commit, Path(s_tmp))
+                    self.assertEqual((cst2 / "assets" / comp_sig_name).read_bytes(), (orig_comp / comp_sig_name).read_bytes())
                     actions_release.publish("windows-companion", commit, cst2, Path(p_tmp))
                 self.assertEqual({a["name"] for a in drafts[comp_tag]["assets"]}, {comp_zip_name, comp_sig_name})
 
+                # Companion sig-only draft with corrupted sig fails closed before calling sign_companion_zip.
                 (cdir / comp_sig_name).write_bytes(b"corrupted-sig")
                 drafts[comp_tag] = {
                     "tagName": comp_tag, "targetCommitish": commit, "isDraft": True, "body": "",
@@ -629,8 +687,86 @@ class ReleaseCommandTest(unittest.TestCase):
                 cst_bad = work / "st-comp-bad"
                 cns_bad = argparse.Namespace(target="windows-companion", output=cst_bad, signing_key=private,
                                              rehearsal=False, companion_zip=comp_zip, rclone_bin=None, mibee_nvr_bin=None)
-                with tempfile.TemporaryDirectory(dir=work) as s_tmp, self.assertRaises(Exception):
+                with (tempfile.TemporaryDirectory(dir=work) as s_tmp,
+                      patch.object(actions_release, "sign_companion_zip", side_effect=AssertionError("must not sign unverified draft")),
+                      self.assertRaises(Exception)):
                     actions_release.assemble(cns_bad, commit, Path(s_tmp))
+
+                # Hub complete draft with tampered bootstrap must fail verify_bootstrap BEFORE prepare_stable_files.
+                hub_ver = (source / "hub/VERSION").read_text(encoding="ascii").strip()
+                hub_tag = f"v{hub_ver}"
+                hdir = _dir(hub_tag)
+                (hdir / actions_release.ARCHIVE_NAME).write_bytes(b"tampered hub bootstrap")
+                (hdir / actions_release.SIGNATURE_NAME).write_bytes(b"invalid sig")
+                drafts[hub_tag] = {
+                    "tagName": hub_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [
+                        {"name": actions_release.ARCHIVE_NAME, "state": "uploaded",
+                         "digest": "sha256:" + sha256_digest(hdir / actions_release.ARCHIVE_NAME)},
+                        {"name": actions_release.SIGNATURE_NAME, "state": "uploaded",
+                         "digest": "sha256:" + sha256_digest(hdir / actions_release.SIGNATURE_NAME)},
+                    ],
+                }
+                hst_bad = work / "st-hub-tampered"
+                hns_bad = argparse.Namespace(target="hub", output=hst_bad, signing_key=private,
+                                             rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None)
+                with (tempfile.TemporaryDirectory(dir=work) as s_tmp,
+                      patch.object(workflow, "prepare_stable_files", side_effect=AssertionError("must not sign unverified bootstrap")),
+                      self.assertRaises(SignatureError)):
+                    actions_release.assemble(hns_bad, commit, Path(s_tmp))
+
+    def test_required_go_version_only_checks_plugins_needing_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            for pid, ver in (("pcbackup", "1.0.0"), ("nvr", "1.0.0"), ("songloft", "1.0.0")):
+                pdir = source / "adapters" / pid
+                pdir.mkdir(parents=True)
+                data: dict = {"id": pid, "name": pid, "version": ver}
+                if pid == "nvr":
+                    data["mibeeNvrBinary"] = {"sourceBuild": {"goVersion": "go1.26.2"}}
+                (pdir / "spec.json").write_text(json.dumps(data), encoding="utf-8")
+            lock_path = source / "upstreams.lock.json"
+            lock_path.write_text(json.dumps({"releaseAssets": {"songloft": {"goToolchain": "go1.26.3"}}}), encoding="utf-8")
+
+            def catalog(pcbackup_ver: str, nvr_ver: str, songloft_ver: str, *, nvr_auto: bool = True) -> dict:
+                return {"packages": [
+                    {"id": "pcbackup", "version": pcbackup_ver},
+                    {"id": "nvr", "version": nvr_ver, "autoUpdate": nvr_auto},
+                    {"id": "songloft", "version": songloft_ver},
+                ]}
+
+            with patch.object(actions_release, "ALL_PLUGIN_IDS", ["pcbackup", "nvr", "songloft"]):
+                # Only pcbackup changed -> skip Go setup even though nvr/songloft Go versions diverge.
+                self.assertEqual(
+                    actions_release.required_go_version("plugins-changed", catalog("0.9.0", "1.0.0", "1.0.0"), source=source),
+                    "",
+                )
+                # Only nvr bumped -> install nvr's exact Go version.
+                self.assertEqual(
+                    actions_release.required_go_version("plugins-changed", catalog("1.0.0", "0.9.0", "1.0.0"), source=source),
+                    "1.26.2",
+                )
+                # Only songloft bumped -> install songloft's exact Go version.
+                self.assertEqual(
+                    actions_release.required_go_version("plugins-changed", catalog("1.0.0", "1.0.0", "0.9.0"), source=source),
+                    "1.26.3",
+                )
+                # nvr policy-only + songloft bumped -> only songloft needs Go.
+                self.assertEqual(
+                    actions_release.required_go_version(
+                        "plugins-changed", catalog("1.0.0", "1.0.0", "0.9.0", nvr_auto=False), source=source,
+                    ),
+                    "1.26.3",
+                )
+                # Both nvr and songloft bumped with divergent Go versions -> fail closed.
+                with self.assertRaisesRegex(ValueError, "release them separately"):
+                    actions_release.required_go_version("plugins-changed", catalog("1.0.0", "0.9.0", "0.9.0"), source=source)
+                # Both bumped when Go versions match -> return the shared version.
+                lock_path.write_text(json.dumps({"releaseAssets": {"songloft": {"goToolchain": "go1.26.2"}}}), encoding="utf-8")
+                self.assertEqual(
+                    actions_release.required_go_version("plugins-changed", catalog("1.0.0", "0.9.0", "0.9.0"), source=source),
+                    "1.26.2",
+                )
 
     def test_release_info_embeds_per_component_release_notes_when_present(self):
         with tempfile.TemporaryDirectory() as tmp:

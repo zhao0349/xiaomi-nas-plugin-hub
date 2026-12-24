@@ -167,22 +167,20 @@ def _with_plugin(previous: dict, entry: dict) -> dict:
     return {**previous, "packages": packages}
 
 
-def verify_batch_candidate(
+def verify_batch_assets(
     *,
-    current: Path | None,
     candidate: Path,
     assets: Sequence[Path],
     tag: str | Mapping[str, str],
     public_key: Path,
-) -> None:
-    """Verify that a catalog candidate updates only the supplied signed plugin assets."""
+) -> list[dict]:
+    """Verify supplied signed plugin assets against a candidate catalog and return their entries."""
     if not assets:
         raise ValueError("Expected at least one plugin asset for candidate verification")
-    previous = _read_index(current, public_key)
     proposed = _read_index(candidate, public_key)
     proposed_by_id = {entry["id"]: entry for entry in proposed["packages"]}
     seen_ids: set[str] = set()
-    expected = previous
+    verified_entries: list[dict] = []
     for asset in assets:
         if isinstance(tag, Mapping):
             prelim, _ = entry_from_asset(asset, None, public_key, None)
@@ -202,6 +200,26 @@ def verify_batch_candidate(
         if entry is None or entry.get("releaseTag") != expected_tag:
             raise ValueError("Expected exactly one plugin for the published release tag")
         _verified_icon(entry, asset, expected_tag, public_key)
+        verified_entries.append(entry)
+    if isinstance(tag, Mapping) and seen_ids != set(tag):
+        raise ValueError("Verified plugin assets do not match the expected plugin set")
+    return verified_entries
+
+
+def verify_batch_candidate(
+    *,
+    current: Path | None,
+    candidate: Path,
+    assets: Sequence[Path],
+    tag: str | Mapping[str, str],
+    public_key: Path,
+) -> None:
+    """Verify that a catalog candidate updates only the supplied signed plugin assets."""
+    previous = _read_index(current, public_key)
+    proposed = _read_index(candidate, public_key)
+    verified_entries = verify_batch_assets(candidate=candidate, assets=assets, tag=tag, public_key=public_key)
+    expected = previous
+    for entry in verified_entries:
         expected = _with_plugin(expected, entry)
     if expected is previous:
         if proposed != previous:

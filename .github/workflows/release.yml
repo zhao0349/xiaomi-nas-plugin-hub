@@ -84,27 +84,23 @@ jobs:
         if: inputs.target != 'hub' && inputs.target != 'windows-companion' && inputs.target != 'plugin-sdk'
         run: |
           python -m pip install --only-binary=:all: "$(grep -i '^pillow==' companion/pcbackup/requirements-build.txt)"
-      - name: Read the Go version for NVR / Songloft builds
+      - name: Determine the required Go version
         if: inputs.target == 'nvr' || inputs.target == 'songloft' || inputs.target == 'plugins-changed'
         id: go
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          nvr_go=$(jq -er '.mibeeNvrBinary.sourceBuild.goVersion | ltrimstr("go")' adapters/nvr/spec.json)
-          songloft_go=$(jq -er '.releaseAssets.songloft.goToolchain | ltrimstr("go")' upstreams.lock.json)
-          if [[ "${{ inputs.target }}" == songloft ]]; then
-            version="$songloft_go"
-          elif [[ "${{ inputs.target }}" == nvr ]]; then
-            version="$nvr_go"
-          else
-            if [[ "$nvr_go" != "$songloft_go" ]]; then
-              echo "Error: NVR ($nvr_go) and Songloft ($songloft_go) require different exact Go toolchains (GOTOOLCHAIN=local); release them separately." >&2
-              exit 1
-            fi
-            version="$nvr_go"
+          options=()
+          if [[ "$PUBLISH" != true ]]; then
+            options+=(--rehearsal)
           fi
+          version=$(python scripts/actions_release.py go-version --target "$TARGET" "${options[@]}")
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: inputs.target == 'nvr' || inputs.target == 'songloft' || inputs.target == 'plugins-changed'
+        if: steps.go.outputs.version != ''
         with:
           go-version: ${{ steps.go.outputs.version }}
           cache: false
