@@ -517,17 +517,33 @@ class ReleaseCommandTest(unittest.TestCase):
                 self.assertFalse(attest_rehearsal.exists())
 
                 # 7. Windows companion release publishes ONLY 2 assets (zip + zip.sig); manifest stays in workflow stage.
-                #    Its provenance attestation is emitted in the Windows build job, not in `sign`.
+                #    Its provenance attestation is emitted from the protected `sign` job after verification.
                 comp_tag = f"companion-v{actions_release.COMPANION_VERSION}"
                 attest_comp = work / "attest-comp.sha256"
                 comp_stage = run_stage("windows-companion", head_commit, attest_checksums=attest_comp)
-                self.assertFalse(attest_comp.exists())
+                self.assertEqual(
+                    attest_comp.read_text(encoding="utf-8"),
+                    f"{sha256_digest(comp_stage / 'assets' / actions_release.COMPANION_ZIP)}  {actions_release.COMPANION_ZIP}\n",
+                )
                 self.assertEqual(
                     {a["name"] for a in releases[comp_tag]["assets"]},
                     {actions_release.COMPANION_ZIP, actions_release.COMPANION_ZIP + ".sig"},
                 )
                 self.assertTrue((comp_stage / "companion-release.json").is_file())
                 self.assertTrue(verify_companion_release(release_dir=comp_stage / "assets", public_key=public)["ok"])
+
+                # Windows companion rehearsal clears stale checksums and does not attest.
+                attest_comp_reh = work / "attest-comp-reh.sha256"
+                attest_comp_reh.write_text("stale\n", encoding="utf-8")
+                run_stage("windows-companion", head_commit, rehearsal=True, label="comp-reh",
+                          attest_checksums=attest_comp_reh)
+                self.assertFalse(attest_comp_reh.exists())
+
+                # Windows companion already-published reuse clears stale checksums and does not re-attest.
+                attest_comp_reuse = work / "attest-comp-reuse.sha256"
+                attest_comp_reuse.write_text("stale\n", encoding="utf-8")
+                run_stage("windows-companion", head_commit, label="comp-reuse", attest_checksums=attest_comp_reuse)
+                self.assertFalse(attest_comp_reuse.exists())
 
     def test_partial_sdk_and_companion_draft_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -726,13 +742,16 @@ class ReleaseCommandTest(unittest.TestCase):
                 }
                 for suffix, supplied_zip in (("none", None), ("provided", comp_zip)):
                     cst_unsigned = work / f"st-comp-unsigned-{suffix}"
+                    attest_unsigned = work / f"attest-comp-unsigned-{suffix}.sha256"
                     cns_unsigned = argparse.Namespace(target="windows-companion", output=cst_unsigned, signing_key=private,
-                                                      rehearsal=False, companion_zip=supplied_zip, rclone_bin=None, mibee_nvr_bin=None)
+                                                      rehearsal=False, companion_zip=supplied_zip, rclone_bin=None,
+                                                      mibee_nvr_bin=None, attest_checksums=attest_unsigned)
                     with (tempfile.TemporaryDirectory(dir=work) as s_tmp,
                           patch.object(actions_release, "sign_companion_zip", side_effect=AssertionError("must not sign draft zip")),
                           self.assertRaisesRegex(ValueError, "unsigned")):
                         actions_release.assemble(cns_unsigned, commit, Path(s_tmp))
                     self.assertFalse((cst_unsigned / "assets" / comp_sig_name).exists())
+                    self.assertFalse(attest_unsigned.exists())
 
                 # Companion sig-only draft with matching sig succeeds and preserves the draft signature bytes.
                 (cdir / comp_zip_name).unlink()

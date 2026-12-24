@@ -630,6 +630,7 @@ def assemble(args, commit: str, work: Path) -> None:
                 shutil.move(work / name, assets / name)
             shutil.move(work / "companion-release.json", args.output / "companion-release.json")
             _verify_companion_manifest(args.output / "companion-release.json", tag, mode)
+        built_subjects.append(assets / zip_name)
 
     if {p.name for p in assets.iterdir()} != set(names):
         raise ValueError(f"Unexpected assets for {tag}")
