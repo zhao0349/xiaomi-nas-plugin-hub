@@ -73,11 +73,12 @@ def _compute_progress_percent(
     *,
     current_file_bytes: int = 0,
     current_file_total: int = 0,
+    allow_complete: bool = True,
 ) -> float | None:
     if total_items is None or total_items <= 0:
         return None
     if processed >= total_items:
-        return 100.0
+        return 100.0 if allow_complete else 99.5
     file_frac = 0.0
     if current_file_total > 0 and current_file_bytes > 0:
         file_frac = min(0.99, current_file_bytes / current_file_total)
@@ -993,6 +994,7 @@ class MiCloudBackupService:
         cancel_event: threading.Event,
         stats: dict[str, int],
         total_items: int | None = None,
+        allow_complete: bool = True,
     ) -> None:
         def _emit_item_progress(
             *,
@@ -1014,6 +1016,7 @@ class MiCloudBackupService:
                     total_items,
                     current_file_bytes=file_bytes,
                     current_file_total=file_total,
+                    allow_complete=allow_complete,
                 ),
             }
             if phase is not None:
@@ -1265,7 +1268,7 @@ class MiCloudBackupService:
                     phase="scanning",
                     processed=0,
                     totalItems=total_items,
-                    percent=_compute_progress_percent(0, total_items) if total_items is not None else None,
+                    percent=_compute_progress_percent(0, total_items, allow_complete=False) if total_items is not None else None,
                 )
                 for t_idx, alb_id in enumerate(personal_targets):
                     is_last_target = (t_idx == len(personal_targets) - 1) and not shared_targets
@@ -1279,13 +1282,18 @@ class MiCloudBackupService:
                     ):
                         eligible = [it for it in batch if it.get("status") in (None, "custom")]
                         processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-                        if is_last_target and last_page:
+                        allow_complete = is_last_target and last_page
+                        if allow_complete:
                             total_items = processed_now + len(eligible)
                         elif total_items is not None:
                             total_items = max(total_items, processed_now + len(eligible))
                         self._update_progress(
                             totalItems=total_items,
-                            percent=_compute_progress_percent(processed_now, total_items),
+                            percent=_compute_progress_percent(
+                                processed_now,
+                                total_items,
+                                allow_complete=allow_complete,
+                            ),
                         )
                         for item in eligible:
                             if cancel_event.is_set():
@@ -1302,6 +1310,7 @@ class MiCloudBackupService:
                                 cancel_event=cancel_event,
                                 stats=stats,
                                 total_items=total_items,
+                                allow_complete=allow_complete,
                             )
                         ledger.set_cursor(task_id, alb_id, next_tag)
 
@@ -1312,7 +1321,11 @@ class MiCloudBackupService:
                             total_items = max(total_items, processed_now + len(batch))
                         self._update_progress(
                             totalItems=total_items,
-                            percent=_compute_progress_percent(processed_now, total_items),
+                            percent=_compute_progress_percent(
+                                processed_now,
+                                total_items,
+                                allow_complete=False,
+                            ),
                         )
                         for item in batch:
                             if cancel_event.is_set():
@@ -1329,7 +1342,17 @@ class MiCloudBackupService:
                                 cancel_event=cancel_event,
                                 stats=stats,
                                 total_items=total_items,
+                                allow_complete=False,
                             )
+
+                if shared_targets and total_items is not None:
+                    processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+                    total_items = processed_now
+                    self._update_progress(
+                        processed=processed_now,
+                        totalItems=total_items,
+                        percent=_compute_progress_percent(processed_now, total_items, allow_complete=True),
+                    )
 
                 if stats["failed"] > 0:
                     status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"

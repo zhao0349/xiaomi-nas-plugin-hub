@@ -154,6 +154,7 @@ def is_allowed_download_https_url(url: str, *, allow_insecure_test: bool = False
     """Validate media block CDN URLs (public HTTP/HTTPS on standard ports in production)."""
     try:
         parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
     except ValueError:
         return False
     host = (parsed.hostname or "").lower().rstrip(".")
@@ -162,10 +163,10 @@ def is_allowed_download_https_url(url: str, *, allow_insecure_test: bool = False
     if allow_insecure_test:
         return parsed.scheme in ("http", "https")
     if parsed.scheme == "https":
-        if parsed.port not in (None, 443):
+        if port not in (None, 443):
             return False
     elif parsed.scheme == "http":
-        if parsed.port not in (None, 80):
+        if port not in (None, 80):
             return False
     else:
         return False

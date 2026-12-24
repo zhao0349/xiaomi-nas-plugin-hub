@@ -2338,6 +2338,7 @@ test('NVR fullscreen window shortcut helper handles Shadow DOM retargeting, comp
 
 test('MiCloudBackup task overlap detection distinguishes same vs different destinations', () => {
   assert.equal(normalizeLogicalPath('/nas/pool0/u10001/data/Mi///'), '/nas/pool0/u10001/data/Mi');
+  assert.equal(normalizeLogicalPath('/nas/pool0//u10001///data/Mi///'), '/nas/pool0/u10001/data/Mi');
   assert.equal(formatOverlapLabelPreview(['相机', '屏幕截图', '下载', '微信'], 2), '相机、屏幕截图 等 4 个相册');
 
   const baseTask: MiCloudTaskSummary = {
@@ -2370,11 +2371,11 @@ test('MiCloudBackup task overlap detection distinguishes same vs different desti
   };
   const otherAcctTask: MiCloudTaskSummary = { ...baseTask, id: 'task_other_acct', accountId: 'acct_2' };
 
-  // Same destination overlap (with trailing slash normalization)
+  // Same destination overlap (with duplicate and trailing slash normalization)
   const same = computeTaskOverlaps(
     {
       accountId: 'acct_1',
-      targetDir: '/nas/pool0/u10001/data/Mi/',
+      targetDir: '/nas/pool0//u10001/data/Mi/',
       dirPreset: 'album_flat',
       selectedAlbumIds: ['1', '3'],
       selectedSharedAlbumIds: ['sh_1'],

@@ -94,6 +94,9 @@ class AccountLedger:
             cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(synced_items)").fetchall()}
             if "disk_sha1" not in cols:
                 cur.execute("ALTER TABLE synced_items ADD COLUMN disk_sha1 TEXT NOT NULL DEFAULT ''")
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
+            )
             self._conn.commit()
         try:
             if os.name == "posix":

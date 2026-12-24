@@ -1266,6 +1266,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             "http://169.254.169.254/latest",
             "http://ali.xmssdn.micloud.mi.com:8080/b0",
             "https://ali.xmssdn.micloud.mi.com:8443/b0",
+            "http://ali.xmssdn.micloud.mi.com:99999/b0",
+            "https://ali.xmssdn.micloud.mi.com:abc/b0",
             "http://nas.local/b0",
             "file:///etc/passwd",
         ):
@@ -1388,6 +1390,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertNotEqual(patched_disk_sha1, exif_cloud_sha1)
 
                 lgr = svc._get_ledger(aid)
+                with lgr._lock:
+                    plan_rows = lgr._conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT sha1, disk_sha1 FROM synced_items WHERE item_id = ?",
+                        ("p_exif",),
+                    ).fetchall()
+                plan_text = " ".join(str(r[3]) for r in plan_rows)
+                self.assertIn("idx_synced_items_item_id", plan_text)
+                self.assertNotIn("SCAN synced_items", plan_text)
                 known_exif_sha1s = lgr.find_known_disk_sha1s("p_exif")
                 self.assertIn(exif_cloud_sha1, known_exif_sha1s)
                 self.assertIn(patched_disk_sha1, known_exif_sha1s)
@@ -1428,6 +1438,84 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIsNotNone(row)
                 self.assertGreater(int(row["size_bytes"]), 0)
                 self.assertEqual(str(row["disk_sha1"]), patched_disk_sha1)
+            finally:
+                svc.close()
+
+    def test_progress_caps_below_100_when_cached_album_count_underestimates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+            p1 = b"page-one-bytes"
+            p2 = b"page-two-bytes"
+            media_store = {
+                "pg1": {
+                    "item": {"id": "pg1", "groupId": "1", "type": "image", "mimeType": "image/jpeg", "fileName": "p1.jpg", "size": len(p1), "sha1": hashlib.sha1(p1).hexdigest(), "dateTaken": 1700000000000},
+                    "wire_blocks": [p1],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p1).hexdigest(), "urls": ["mock://pg1/0"], "size": len(p1)}]}},
+                },
+                "pg2": {
+                    "item": {"id": "pg2", "groupId": "1", "type": "image", "mimeType": "image/jpeg", "fileName": "p2.jpg", "size": len(p2), "sha1": hashlib.sha1(p2).hexdigest(), "dateTaken": 1700000001000},
+                    "wire_blocks": [p2],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p2).hexdigest(), "urls": ["mock://pg2/0"], "size": len(p2)}]}},
+                },
+            }
+
+            class _TwoPageUnderestimatedClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True):
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/gallery/user/album/list" and q.get("isShared", ["false"])[0] != "true":
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "albums": [{"albumId": "1", "name": "相机", "mediaCount": 1}],
+                                "isLastPage": True,
+                            },
+                        }
+                    if parsed.path == "/gallery/allitems":
+                        tag = q.get("tag", ["0"])[0]
+                        if tag == "0":
+                            return 200, {"code": 0, "data": {"content": [media_store["pg1"]["item"]], "syncTag": "10", "lastPage": False}}
+                        return 200, {"code": 0, "data": {"content": [media_store["pg2"]["item"]], "syncTag": "20", "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _TwoPageUnderestimatedClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                tid = svc.save_task({
+                    "name": "underest",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                observed: list[float] = []
+                orig_update = svc._update_progress
+
+                def _spy(**kw: Any) -> None:
+                    if isinstance(kw.get("percent"), (int, float)):
+                        observed.append(float(kw["percent"]))
+                    orig_update(**kw)
+
+                svc._update_progress = _spy  # type: ignore[method-assign]
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["downloadedCount"], 2)
+                self.assertIn(99.5, observed)
+                self.assertEqual(observed[-1], 100.0)
+                first_100 = observed.index(100.0)
+                self.assertTrue(all(p == 100.0 for p in observed[first_100:]), observed)
             finally:
                 svc.close()
 

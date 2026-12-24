@@ -27,9 +27,9 @@ export interface TaskOverlapEntry {
 export function normalizeLogicalPath(path: string): string {
   const trimmed = String(path || '').trim();
   if (!trimmed) return '';
-  if (trimmed === '/') return '/';
-  const stripped = trimmed.replace(/\/+$/, '');
-  return stripped || '/';
+  const collapsed = trimmed.replace(/\/{2,}/g, '/');
+  if (collapsed === '/') return '/';
+  return collapsed.replace(/\/+$/, '') || '/';
 }
 
 function resolveAlbumLabel(albumId: string, albumNameMap?: Record<string, string>): string {
