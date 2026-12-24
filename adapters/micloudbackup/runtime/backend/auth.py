@@ -151,9 +151,10 @@ def _extract_curl_target_host(tokens: list[str], normalized: str) -> str:
 
 
 def is_allowed_download_https_url(url: str, *, allow_insecure_test: bool = False) -> bool:
-    """Validate media block CDN URLs (HTTPS non-private host in production)."""
+    """Validate media block CDN URLs (public HTTP/HTTPS on standard ports in production)."""
     try:
         parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
     except ValueError:
         return False
     host = (parsed.hostname or "").lower().rstrip(".")
@@ -161,9 +162,17 @@ def is_allowed_download_https_url(url: str, *, allow_insecure_test: bool = False
         return False
     if allow_insecure_test:
         return parsed.scheme in ("http", "https")
-    if parsed.scheme != "https":
+    if parsed.scheme == "https":
+        if port not in (None, 443):
+            return False
+    elif parsed.scheme == "http":
+        if port not in (None, 80):
+            return False
+    else:
         return False
-    if host in ("localhost", "localhost.localdomain") or host.endswith((".localhost", ".local", ".internal")):
+    if host in ("localhost", "localhost.localdomain") or host.endswith(
+        (".localhost", ".local", ".internal", ".lan", ".home", ".arpa")
+    ):
         return False
     if _is_ip_non_public(host):
         return False

@@ -342,37 +342,105 @@ def _apply_owner_mode(path: Path, owner_ids: tuple[int, int] | None, *, is_dir: 
         pass
 
 
-def _choose_final_path(dest_dir: Path, desired_name: str, item_id: str, expected_sha1: str) -> tuple[Path, bool]:
-    """Return (target_path, already_identical)."""
-    candidate = dest_dir / desired_name
-    if not candidate.exists():
-        return candidate, False
-    if candidate.is_file() and expected_sha1:
+def _expand_block_download_urls(urls: list[Any]) -> list[str]:
+    """Prefer HTTPS on Xiaomi CDN block URLs while keeping original HTTP as fallback."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw in urls:
+        url = str(raw)
+        if not url:
+            continue
         try:
-            if _file_sha1(candidate) == expected_sha1.lower():
-                return candidate, True
+            parsed = urllib.parse.urlsplit(url)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError:
+            parsed = None
+            host = ""
+            port = None
+        is_xiaomi = (
+            host == "mi.com"
+            or host.endswith(".mi.com")
+            or host == "xiaomi.com"
+            or host.endswith(".xiaomi.com")
+        )
+        if parsed is not None and parsed.scheme == "http" and port is None and is_xiaomi:
+            https_url = urllib.parse.urlunsplit(("https", parsed.netloc, parsed.path, parsed.query, parsed.fragment))
+            if https_url not in seen:
+                seen.add(https_url)
+                expanded.append(https_url)
+        if url not in seen:
+            seen.add(url)
+            expanded.append(url)
+    return expanded
+
+
+def _choose_final_path(
+    dest_dir: Path,
+    desired_name: str,
+    item_id: str,
+    expected_sha1: str,
+    *,
+    extra_accepted_sha1s: set[str] | None = None,
+) -> tuple[Path, bool, str, int]:
+    """Return (target_path, already_identical, matched_sha1, matched_size)."""
+    accepted_sha1s = {
+        s.lower()
+        for s in (({expected_sha1} if expected_sha1 else set()) | set(extra_accepted_sha1s or ()))
+        if s
+    }
+
+    def _match_existing(p: Path) -> tuple[bool, str, int]:
+        if not accepted_sha1s or p.is_symlink() or not p.exists() or not p.is_file():
+            return False, "", 0
+        try:
+            actual = _file_sha1(p)
+            if actual in accepted_sha1s:
+                return True, actual, int(p.stat().st_size)
         except OSError:
             pass
+        return False, "", 0
+
+    candidate = dest_dir / desired_name
+    matched, matched_sha1, matched_size = _match_existing(candidate)
+    if matched:
+        return candidate, True, matched_sha1, matched_size
+
     safe_iid = sanitize_id_segment(item_id, default="item")
     dot = desired_name.rfind(".")
     suffix = f"_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_{safe_iid}"
     if 0 < dot:
-        alt_name = f"{desired_name[:dot]}{suffix}{desired_name[dot:]}"
+        stem = desired_name[:dot]
+        ext = desired_name[dot:]
     else:
-        alt_name = f"{desired_name}{suffix}"
-    alt = dest_dir / alt_name
-    if not alt.exists():
-        return alt, False
+        stem = desired_name
+        ext = ""
+
+    alt = dest_dir / f"{stem}{suffix}{ext}"
+    matched, matched_sha1, matched_size = _match_existing(alt)
+    if matched:
+        return alt, True, matched_sha1, matched_size
+
+    first_free_numbered: Path | None = None
     counter = 1
     while counter < 1000:
-        if 0 < dot:
-            numbered = dest_dir / f"{desired_name[:dot]}{suffix}_{counter}{desired_name[dot:]}"
-        else:
-            numbered = dest_dir / f"{desired_name}{suffix}_{counter}"
-        if not numbered.exists():
-            return numbered, False
-        counter += 1
-    return dest_dir / f"{safe_iid}_{desired_name}", False
+        numbered = dest_dir / f"{stem}{suffix}_{counter}{ext}"
+        if numbered.exists() or numbered.is_symlink():
+            matched, matched_sha1, matched_size = _match_existing(numbered)
+            if matched:
+                return numbered, True, matched_sha1, matched_size
+            counter += 1
+            continue
+        first_free_numbered = numbered
+        break
+
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate, False, "", 0
+    if not alt.exists() and not alt.is_symlink():
+        return alt, False, "", 0
+    if first_free_numbered is not None:
+        return first_free_numbered, False, "", 0
+    return dest_dir / f"{safe_iid}_{desired_name}", False, "", 0
 
 
 def download_and_decrypt_item(
@@ -389,6 +457,7 @@ def download_and_decrypt_item(
     exif_backfill_jpeg: bool = False,
     cancel_event: threading.Event | None = None,
     on_bytes: Callable[[int], None] | None = None,
+    known_disk_sha1s: set[str] | None = None,
 ) -> dict[str, Any]:
     """Stream-download, decrypt (RC4 / E2EE AES-256-CTR), verify SHA-1, and atomically commit."""
     if cancel_event is not None and cancel_event.is_set():
@@ -400,6 +469,31 @@ def download_and_decrypt_item(
     date_taken_raw = item.get("dateTaken")
     date_taken_ms = int(date_taken_raw) if isinstance(date_taken_raw, (int, float)) and date_taken_raw > 0 else 0
     mime_type = str(item.get("mimeType") or "").lower()
+
+    # Local-first dedup before cloud /storage request, space check, or lazy mkdir.
+    accepted_sha1s = {
+        s.lower()
+        for s in (({expected_sha1} if expected_sha1 else set()) | set(known_disk_sha1s or ()))
+        if s
+    }
+    if accepted_sha1s and not dest_dir.is_symlink() and dest_dir.is_dir():
+        matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
+            dest_dir,
+            final_filename,
+            item_id,
+            expected_sha1,
+            extra_accepted_sha1s=known_disk_sha1s,
+        )
+        if already_exists:
+            return {
+                "status": "skipped_duplicate",
+                "path": matched_path,
+                "bytes": 0,
+                "fileSize": matched_size,
+                "sha1": expected_sha1 or matched_sha1,
+                "diskSha1": matched_sha1,
+                "fileName": matched_path.name,
+            }
 
     sandbox.assert_pool_space_available(expected_size)
     meta = _fetch_storage_meta(client, item, is_shared=is_shared)
@@ -424,13 +518,22 @@ def download_and_decrypt_item(
         dest_dir.mkdir(parents=True, exist_ok=True)
         _apply_owner_mode(dest_dir, owner_ids, is_dir=True)
 
-    final_path, already_exists = _choose_final_path(dest_dir, final_filename, item_id, expected_sha1)
+    final_path, already_exists, matched_sha1, matched_size = _choose_final_path(
+        dest_dir,
+        final_filename,
+        item_id,
+        expected_sha1,
+        extra_accepted_sha1s=known_disk_sha1s,
+    )
     if already_exists:
         return {
             "status": "skipped_duplicate",
             "path": final_path,
             "bytes": 0,
-            "sha1": expected_sha1,
+            "fileSize": matched_size,
+            "sha1": expected_sha1 or matched_sha1,
+            "diskSha1": matched_sha1,
+            "fileName": final_path.name,
         }
 
     staging_dir = dest_dir / TEMP_STAGING_DIR_NAME
@@ -449,7 +552,7 @@ def download_and_decrypt_item(
             raise MiCloudError("BLOCK_NO_URL", f"第 {idx} 个分块缺少下载地址", 502)
         blk_expected_sha1 = str(blk.get("sha1") or "").strip().lower()
         last_err: Exception | None = None
-        for url in urls:
+        for url in _expand_block_download_urls(urls):
             if cancel_event is not None and cancel_event.is_set():
                 raise TaskCancelledError("任务已停止")
             if abort_event.is_set():
@@ -548,6 +651,7 @@ def download_and_decrypt_item(
             raise MiCloudError("FILE_SHA1_MISMATCH", "整文件明文 SHA-1 校验失败", 502)
 
         exif_modified = False
+        disk_sha1 = full_sha1
         is_jpeg = mime_type == "image/jpeg" or final_path.suffix.lower() in (".jpg", ".jpeg")
         if exif_backfill_jpeg and is_jpeg and date_taken_ms > 0 and total_bytes <= 64 * 1024 * 1024:
             raw_img = merged_tmp.read_bytes()
@@ -556,6 +660,7 @@ def download_and_decrypt_item(
                 merged_tmp.write_bytes(patched)
                 exif_modified = True
                 total_bytes = len(patched)
+                disk_sha1 = hashlib.sha1(patched).hexdigest().lower()
 
         if date_taken_ms > 0:
             ts = date_taken_ms / 1000.0
@@ -585,7 +690,10 @@ def download_and_decrypt_item(
             "status": "downloaded",
             "path": final_path,
             "bytes": total_bytes,
+            "fileSize": total_bytes,
             "sha1": full_sha1,
+            "diskSha1": disk_sha1,
+            "fileName": final_path.name,
             "exifModified": exif_modified,
         }
     finally:

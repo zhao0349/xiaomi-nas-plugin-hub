@@ -29,33 +29,43 @@
 
 .mcb-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 
 .mcb-card {
   background: var(--surface-glass-1, rgba(255, 255, 255, 0.7));
-  border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.08));
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
   border-radius: var(--radius-lg, 16px);
-  padding: 14px 16px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
 .mcb-card-header {
   display: flex;
-  align-items: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 16px;
   min-width: 0;
 }
 
 .mcb-card-title-wrap {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.mcb-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
   min-width: 0;
 }
 
@@ -63,6 +73,7 @@
   margin: 0;
   font-size: 15px;
   font-weight: 600;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -116,19 +127,39 @@
 
 .mcb-meta-list {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 4px 10px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 16px;
   margin: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
   font-size: 12px;
+}
+
+.mcb-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mcb-meta-item-half {
+  grid-column: span 2;
+}
+
+.mcb-meta-item-full {
+  grid-column: 1 / -1;
 }
 
 .mcb-meta-list dt {
   color: var(--text-muted, #64748b);
+  font-size: 11.5px;
   white-space: nowrap;
 }
 
 .mcb-meta-list dd {
   margin: 0;
+  color: var(--text-primary, #0f172a);
+  font-size: 12.5px;
   overflow-wrap: anywhere;
   min-width: 0;
 }
@@ -136,8 +167,29 @@
 .mcb-card-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  padding-top: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.mcb-account-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  min-width: 0;
+}
+
+.mcb-card-footer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  min-width: 0;
 }
 
 .mcb-empty {
@@ -209,6 +261,12 @@
 }
 
 .mcb-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+}
+
+.mcb-field .hg-time-picker > label {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary, #0f172a);
@@ -333,4 +391,28 @@
 .mcb-grow {
   flex: 1 1 180px;
   min-width: 0;
+}
+
+@media (max-width: 820px) {
+  .mcb-meta-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mcb-meta-item-half {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 640px) {
+  .mcb-card {
+    padding: 14px 16px;
+  }
+
+  .mcb-card-header {
+    align-items: flex-start;
+  }
+
+  .mcb-card-actions {
+    justify-content: flex-start;
+  }
 }

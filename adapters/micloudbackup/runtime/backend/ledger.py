@@ -56,6 +56,7 @@ class AccountLedger:
                     rel_path TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     sha1 TEXT NOT NULL DEFAULT '',
+                    disk_sha1 TEXT NOT NULL DEFAULT '',
                     date_taken_ms INTEGER NOT NULL DEFAULT 0,
                     synced_at INTEGER NOT NULL,
                     PRIMARY KEY (task_id, item_id)
@@ -89,6 +90,12 @@ class AccountLedger:
                     message TEXT NOT NULL DEFAULT ''
                 );
                 """
+            )
+            cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(synced_items)").fetchall()}
+            if "disk_sha1" not in cols:
+                cur.execute("ALTER TABLE synced_items ADD COLUMN disk_sha1 TEXT NOT NULL DEFAULT ''")
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
             self._conn.commit()
         try:
@@ -138,6 +145,21 @@ class AccountLedger:
             ).fetchone()
             return int(row["cnt"]) if row else 0
 
+    def find_known_disk_sha1s(self, item_id: str) -> set[str]:
+        """Return known cloud & on-disk SHA-1 hashes for an item across all tasks of this account."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sha1, disk_sha1 FROM synced_items WHERE item_id = ?",
+                (str(item_id),),
+            ).fetchall()
+        out: set[str] = set()
+        for r in rows:
+            for col in ("sha1", "disk_sha1"):
+                val = str(r[col] or "").strip().lower()
+                if val:
+                    out.add(val)
+        return out
+
     def record_synced_item(
         self,
         *,
@@ -149,19 +171,23 @@ class AccountLedger:
         rel_path: str,
         size_bytes: int,
         sha1: str,
+        disk_sha1: str = "",
         date_taken_ms: int,
     ) -> None:
+        effective_disk_sha1 = (disk_sha1 or sha1).lower()
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO synced_items (
                     task_id, item_id, album_id, is_shared, file_name, rel_path,
-                    size_bytes, sha1, date_taken_ms, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    size_bytes, sha1, disk_sha1, date_taken_ms, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id, item_id) DO UPDATE SET
+                    file_name = excluded.file_name,
                     rel_path = excluded.rel_path,
                     size_bytes = excluded.size_bytes,
                     sha1 = excluded.sha1,
+                    disk_sha1 = excluded.disk_sha1,
                     synced_at = excluded.synced_at
                 """,
                 (
@@ -173,6 +199,7 @@ class AccountLedger:
                     rel_path,
                     int(size_bytes),
                     sha1.lower(),
+                    effective_disk_sha1,
                     int(date_taken_ms or 0),
                     int(time.time()),
                 ),

@@ -67,6 +67,24 @@ _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 
 
+def _compute_progress_percent(
+    processed: int,
+    total_items: int | None,
+    *,
+    current_file_bytes: int = 0,
+    current_file_total: int = 0,
+    allow_complete: bool = True,
+) -> float | None:
+    if total_items is None or total_items <= 0:
+        return None
+    if processed >= total_items:
+        return 100.0 if allow_complete else 99.5
+    file_frac = 0.0
+    if current_file_total > 0 and current_file_bytes > 0:
+        file_frac = min(0.99, current_file_bytes / current_file_total)
+    return round(min(99.5, ((processed + file_frac) / total_items) * 100.0), 1)
+
+
 def _now_ts() -> int:
     return int(time.time())
 
@@ -944,6 +962,9 @@ class MiCloudBackupService:
                     "skipped": 0,
                     "failed": 0,
                     "bytes": 0,
+                    "processed": 0,
+                    "totalItems": None,
+                    "percent": None,
                 },
             }
         try:
@@ -972,14 +993,47 @@ class MiCloudBackupService:
         is_shared: bool,
         cancel_event: threading.Event,
         stats: dict[str, int],
+        total_items: int | None = None,
+        allow_complete: bool = True,
     ) -> None:
+        def _emit_item_progress(
+            *,
+            phase: str | None = None,
+            current_file: str | None = None,
+            bytes_val: int | None = None,
+            file_bytes: int = 0,
+            file_total: int = 0,
+        ) -> None:
+            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+            payload: dict[str, Any] = {
+                "downloaded": stats["downloaded"],
+                "skipped": stats["skipped"],
+                "failed": stats["failed"],
+                "processed": processed_now,
+                "totalItems": total_items,
+                "percent": _compute_progress_percent(
+                    processed_now,
+                    total_items,
+                    current_file_bytes=file_bytes,
+                    current_file_total=file_total,
+                    allow_complete=allow_complete,
+                ),
+            }
+            if phase is not None:
+                payload["phase"] = phase
+            if current_file is not None:
+                payload["currentFile"] = current_file
+            if bytes_val is not None:
+                payload["bytes"] = bytes_val
+            self._update_progress(**payload)
+
         task_id = str(task["id"])
         item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
         if not item_id:
             return
         if ledger.is_item_synced(task_id, item_id):
             stats["skipped"] += 1
-            self._update_progress(skipped=stats["skipped"])
+            _emit_item_progress()
             return
 
         file_name = sanitize_media_filename(
@@ -989,7 +1043,13 @@ class MiCloudBackupService:
         )
         date_taken_raw = item.get("dateTaken")
         date_taken_ms = int(date_taken_raw) if isinstance(date_taken_raw, (int, float)) and date_taken_raw > 0 else 0
-        self._update_progress(phase="downloading", currentFile=file_name)
+        raw_size = item.get("size")
+        item_total_bytes = (
+            int(raw_size)
+            if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and raw_size > 0
+            else 0
+        )
+        _emit_item_progress(phase="downloading", current_file=file_name)
 
         if album_id == PRIVATE_ALBUM_ID:
             priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
@@ -1007,18 +1067,19 @@ class MiCloudBackupService:
                 _, resolved = self.sandbox.ensure_host_dir(target_logical, validate_new_segments=False)
                 return resolved
         else:
-            root_logical, root_host = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
+            root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
             alb_dir = sanitize_album_dir_name(album_names.get(album_id, f"相册_{album_id[-6:]}"), album_id)
             rel_parts = compute_target_rel_path(str(task.get("dirPreset") or "album_flat"), alb_dir, file_name, date_taken_ms)
             dir_parts = rel_parts[:-1]
-            dest_dir = root_host.joinpath(*dir_parts) if dir_parts else root_host
             dest_logical = f"{root_logical.rstrip('/')}/{'/'.join(dir_parts)}" if dir_parts else root_logical
+            _, dest_dir = self.sandbox.normalize_logical_and_host_path(dest_logical)
             rel_path_display = "/".join(rel_parts)
 
             def _ensure_dir() -> Path:
                 _, resolved = self.sandbox.ensure_host_dir(dest_logical, validate_new_segments=True)
                 return resolved
 
+        known_disk_sha1s = ledger.find_known_disk_sha1s(item_id)
         last_exc: Exception | None = None
         for attempt in range(1, MAX_ITEM_ATTEMPTS + 1):
             if cancel_event.is_set():
@@ -1031,7 +1092,11 @@ class MiCloudBackupService:
                 with in_flight_lock:
                     in_flight_bytes += int(delta)
                     cur = in_flight_bytes
-                self._update_progress(bytes=stats["bytes"] + cur)
+                _emit_item_progress(
+                    bytes_val=stats["bytes"] + cur,
+                    file_bytes=cur,
+                    file_total=item_total_bytes,
+                )
 
             try:
                 res = download_and_decrypt_item(
@@ -1047,16 +1112,23 @@ class MiCloudBackupService:
                     exif_backfill_jpeg=bool(task.get("exifBackfillJpeg", False)),
                     cancel_event=cancel_event,
                     on_bytes=_on_chunk_bytes,
+                    known_disk_sha1s=known_disk_sha1s,
                 )
+                actual_name = str(res.get("fileName") or file_name)
+                if actual_name != file_name and "/" in rel_path_display:
+                    actual_rel_path = f"{rel_path_display.rsplit('/', 1)[0]}/{actual_name}"
+                else:
+                    actual_rel_path = actual_name if actual_name != file_name else rel_path_display
                 ledger.record_synced_item(
                     task_id=task_id,
                     item_id=item_id,
                     album_id=album_id,
                     is_shared=is_shared,
-                    file_name=file_name,
-                    rel_path=rel_path_display,
-                    size_bytes=int(res["bytes"]),
+                    file_name=actual_name,
+                    rel_path=actual_rel_path,
+                    size_bytes=int(res.get("fileSize", res["bytes"])),
                     sha1=str(res["sha1"]),
+                    disk_sha1=str(res.get("diskSha1") or res["sha1"]),
                     date_taken_ms=date_taken_ms,
                 )
                 if res["status"] == "downloaded":
@@ -1064,16 +1136,12 @@ class MiCloudBackupService:
                     stats["bytes"] += int(res["bytes"])
                 else:
                     stats["skipped"] += 1
-                self._update_progress(
-                    downloaded=stats["downloaded"],
-                    skipped=stats["skipped"],
-                    bytes=stats["bytes"],
-                )
+                _emit_item_progress(bytes_val=stats["bytes"])
                 return
             except ItemDeletedOnCloudError:
                 ledger.remove_failed_item(task_id, item_id)
                 stats["skipped"] += 1
-                self._update_progress(skipped=stats["skipped"])
+                _emit_item_progress()
                 return
             except (TaskCancelledError, E2eeError) as exc:
                 if isinstance(exc, E2eeError) and exc.code == "E2EE_UNLOCK_REQUIRED":
@@ -1090,12 +1158,12 @@ class MiCloudBackupService:
                 raise
             except Exception as exc:
                 last_exc = exc
-            self._update_progress(bytes=stats["bytes"])
+            _emit_item_progress(bytes_val=stats["bytes"])
             if attempt < MAX_ITEM_ATTEMPTS and self._retry_backoff_sec > 0:
                 cancel_event.wait(self._retry_backoff_sec * attempt)
 
         stats["failed"] += 1
-        self._update_progress(failed=stats["failed"])
+        _emit_item_progress()
         ledger.record_failed_item(
             task_id=task_id,
             item_id=item_id,
@@ -1134,10 +1202,26 @@ class MiCloudBackupService:
             album_info = self.get_albums(account_id, refresh=False)
             album_names = {a["albumId"]: a["name"] for a in album_info["albums"]}
             album_names[PRIVATE_ALBUM_ID] = album_info["privateAlbum"]["name"]
+            album_counts: dict[str, int] = {}
+            for a in album_info["albums"]:
+                aid_key = str(a.get("albumId") or "")
+                cnt = a.get("count")
+                if aid_key and isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 0:
+                    album_counts[aid_key] = cnt
+            priv_cnt = album_info["privateAlbum"].get("count")
+            if isinstance(priv_cnt, int) and not isinstance(priv_cnt, bool) and priv_cnt >= 0:
+                album_counts[PRIVATE_ALBUM_ID] = priv_cnt
             gallery_keys = self._gallery_key_map(account_id)
 
             if mode == "retry_failed":
                 failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500)
+                total_items = len(failed_rows)
+                self._update_progress(
+                    phase="downloading" if total_items > 0 else "preparing",
+                    processed=0,
+                    totalItems=total_items,
+                    percent=0.0 if total_items > 0 else 100.0,
+                )
                 for row in failed_rows:
                     if cancel_event.is_set():
                         raise TaskCancelledError("任务已停止")
@@ -1156,6 +1240,7 @@ class MiCloudBackupService:
                         is_shared=bool(row["isShared"]),
                         cancel_event=cancel_event,
                         stats=stats,
+                        total_items=total_items,
                     )
                 if stats["failed"] > 0:
                     status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
@@ -1165,20 +1250,54 @@ class MiCloudBackupService:
                 selected_personal.discard(PRIVATE_ALBUM_ID)
                 if task.get("includePrivateAlbum"):
                     selected_personal.add(PRIVATE_ALBUM_ID)
-                for alb_id in sorted(selected_personal):
+                personal_targets = sorted(selected_personal)
+                shared_targets = [str(sid) for sid in (task.get("selectedSharedAlbumIds") or [])]
+                total_items: int | None = None
+                if all(ledger.get_cursor(task_id, a) == "0" for a in personal_targets):
+                    est = 0
+                    known = True
+                    for a in personal_targets + shared_targets:
+                        if a in album_counts:
+                            est += album_counts[a]
+                        else:
+                            known = False
+                            break
+                    if known and est >= 0:
+                        total_items = est
+                self._update_progress(
+                    phase="scanning",
+                    processed=0,
+                    totalItems=total_items,
+                    percent=_compute_progress_percent(0, total_items, allow_complete=False) if total_items is not None else None,
+                )
+                for t_idx, alb_id in enumerate(personal_targets):
+                    is_last_target = (t_idx == len(personal_targets) - 1) and not shared_targets
                     sync_tag = ledger.get_cursor(task_id, alb_id)
-                    for batch, next_tag, _last_page in iter_all_items_batches(
+                    for batch, next_tag, last_page in iter_all_items_batches(
                         client,
                         album_id=alb_id,
                         sync_tag=sync_tag,
                         limit=100,
                         cancel_event=cancel_event,
                     ):
-                        for item in batch:
+                        eligible = [it for it in batch if it.get("status") in (None, "custom")]
+                        processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+                        allow_complete = is_last_target and last_page
+                        if allow_complete:
+                            total_items = processed_now + len(eligible)
+                        elif total_items is not None:
+                            total_items = max(total_items, processed_now + len(eligible))
+                        self._update_progress(
+                            totalItems=total_items,
+                            percent=_compute_progress_percent(
+                                processed_now,
+                                total_items,
+                                allow_complete=allow_complete,
+                            ),
+                        )
+                        for item in eligible:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
-                            if item.get("status") not in (None, "custom"):
-                                continue
                             self._process_single_item(
                                 task=task,
                                 client=client,
@@ -1190,11 +1309,24 @@ class MiCloudBackupService:
                                 is_shared=False,
                                 cancel_event=cancel_event,
                                 stats=stats,
+                                total_items=total_items,
+                                allow_complete=allow_complete,
                             )
                         ledger.set_cursor(task_id, alb_id, next_tag)
 
-                for shared_id in task.get("selectedSharedAlbumIds") or []:
-                    for batch in iter_shared_album_items(client, str(shared_id), cancel_event=cancel_event):
+                for shared_id in shared_targets:
+                    for batch in iter_shared_album_items(client, shared_id, cancel_event=cancel_event):
+                        processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+                        if total_items is not None:
+                            total_items = max(total_items, processed_now + len(batch))
+                        self._update_progress(
+                            totalItems=total_items,
+                            percent=_compute_progress_percent(
+                                processed_now,
+                                total_items,
+                                allow_complete=False,
+                            ),
+                        )
                         for item in batch:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
@@ -1205,11 +1337,22 @@ class MiCloudBackupService:
                                 gallery_keys=gallery_keys,
                                 album_names=album_names,
                                 item=item,
-                                album_id=str(shared_id),
+                                album_id=shared_id,
                                 is_shared=True,
                                 cancel_event=cancel_event,
                                 stats=stats,
+                                total_items=total_items,
+                                allow_complete=False,
                             )
+
+                if shared_targets and total_items is not None:
+                    processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+                    total_items = processed_now
+                    self._update_progress(
+                        processed=processed_now,
+                        totalItems=total_items,
+                        percent=_compute_progress_percent(processed_now, total_items, allow_complete=True),
+                    )
 
                 if stats["failed"] > 0:
                     status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"

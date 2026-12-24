@@ -38,6 +38,9 @@ export interface MiCloudTaskProgress {
   skipped: number;
   failed: number;
   bytes: number;
+  processed?: number;
+  totalItems?: number | null;
+  percent?: number | null;
 }
 
 export type MiCloudSchedule = 'manual' | '1h' | '6h' | '12h' | '24h' | 'daily';
