@@ -127,3 +127,10 @@ class BootstrapReleaseTest(unittest.TestCase):
             self.assertEqual({item.name for item in output.iterdir()},
                              {f"devicemanager-{version}.mihub", "package-entry.json"})
             self.assertEqual(json.loads((output / "package-entry.json").read_text(encoding="utf-8")), entry)
+
+            rolling_out = work / "rolling-release"
+            rolling_entry = build_plugin_release("devicemanager", "plugins", key, rolling_out)
+            self.assertEqual(rolling_entry["releaseTag"], "plugins")
+            self.assertEqual({item.name for item in rolling_out.iterdir()},
+                             {f"devicemanager-{version}.mihub", "package-entry.json"})
+            self.assertEqual(json.loads((rolling_out / "package-entry.json").read_text(encoding="utf-8")), rolling_entry)

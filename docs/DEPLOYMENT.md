@@ -41,39 +41,26 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 
 第三方软件源的订阅、停用与自建发布方法见[插件软件源](PLUGIN_SOURCES.md)。
 
-### 维护者发布 Hub 或单个插件
+### 维护者发布 Hub、插件、SDK 或伴侣
 
-早期联合 Release 中的签名附件仍可从对应标签获取；改为独立发布后，市场会根据在线签名清单中各插件记录的标签按需拉取安装。
+早期联合 Release 及历史单插件 Release 中的签名附件仍可从对应标签获取；精简发版流程后，市场会统一根据在线签名清单中各插件记录的标签按需拉取安装。
 
-当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 `v1.4.1.md` 或 `plugin-nvr-v0.1.2.md`），发行流程会自动将其附入对应 Release 的版本说明中。
+当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 `v1.6.1.md`、`sdk-v1.6.0.md` 或 `plugin-nvr-v0.1.2.md`），发行流程会自动将其附入对应 Release 的版本说明中。
 
-在 GitHub 的 **Actions → Release → Run workflow** 选择 `main`，将 `target` 设为 `hub`、某个插件 ID 或 `windows-companion`：默认以演练模式运行，使用临时密钥构建并校验对应产物（可从运行详情页下载试跑产出）；只有勾选 `publish` 时才执行正式发布，调用受保护 `release` 环境内的 `XMHUB_RELEASE_SIGNING_KEY` 完成签名，并在公开附件后立即匿名回读校验。其中 Windows 伴侣使用 `companion-v<版本>` 标签，统一发布便携 ZIP、更新清单及各自的分离签名（共四项附件），而 GitHub 仓库的 `Latest` 标记继续留给 Hub。[Actions 发版工作流](../.github/workflows/release.yml)
+所有正式发行均通过 GitHub 的 **Actions → Release → Run workflow**（选择 `main`）统一完成。默认以演练模式运行，使用临时密钥构建并校验对应产物（可从运行详情页下载试跑产出）；勾选 `publish` 后才执行正式发布，调用受保护 `release` 环境内的 `XMHUB_RELEASE_SIGNING_KEY` 完成签名，并在公开附件后立即匿名回读校验。[Actions 发版工作流](../.github/workflows/release.yml)
 
-若维护者在本地签名机执行发布，须配置 Git 与已登录的 GitHub CLI，且拥有推送标签、更新清单候选分支、上传草稿附件及触发 Actions 的权限。构建环境要求见上文；正式签名时通过环境变量 `XMHUB_SIGNING_KEY` 或 `--signing-key <路径>` 指定仓库外的正式 P-256 私钥，默认分支上的工作流会使用仓库内置的发行公钥进行核验。
-
-```powershell
-# 发布 hub/VERSION 中的稳定版
-python -X utf8 scripts/publish_release.py hub
-
-# 只发布 NVR，版本取自 adapters/nvr/spec.json
-python -X utf8 scripts/publish_release.py plugin nvr
-```
-
-以上命令默认基于当前 `HEAD` 已提交的源码树打包，如需指定历史提交可加 `--ref <提交>`。脚本会自动生成标签、上传已签名草稿并跟踪对应的 Actions 运行；若中途中断，针对同一提交重跑即可安全复用已上传的合法附件（如需修订已公开发布的版本，请先递增版本号）。
-
-- **Hub**：使用 `vX.Y.Z` 标签。手动部署需成对下载 `xmhub-bootstrap.tar.gz` 与 `xmhub-bootstrap.tar.gz.sig`；在线更新器则读取 `hub-release.json` 及其分离签名，获取版本号、精确标签、文件名、字节数和 SHA-256。发布流程验签并匿名核对公开附件无误后，才会把这两份清单更新到 `hub-stable` 分支；GitHub 仍把 Hub 标为 `Latest`，以便 `v1.1.0` 等旧版更新器发现首次升级。若某个已发布版本存在较大兼容变化或临时缺陷，维护者可在签名清单中设置 `autoUpdate: false` 以关闭自动更新（保留手动更新），或设置 `suppressUpdate: true` 完全停止在线推送，此时用户仅能从 GitHub Release 手动下载部署。Hub 安装包随附已签名的市场清单与图标（若远端尚无 `catalog` 分支则附空签名清单，待首个插件发布后即可在线同步），包含开发工具的版本还会同标签发布 SDK 压缩包、元数据与签名。[SDK 下载与验签](EXTENSION_DEVELOPMENT.md#获取-sdk)
-- **插件**：使用 `plugin-<id>-v<version>` 标签，每个 Release 只包含对应插件的已签名 `.mihub` 附件。单插件可独立标为稳定或预发行版本，但不抢占仓库 `Latest`；Actions 验签并确认附件可匿名下载后，才会将该插件条目与图标更新进 `catalog` 分支，供 NAS 从 [raw 插件清单](https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/catalog/catalog.json) 读取版本和下载地址。同样地，插件清单条目支持在发布或紧急重签清单时通过 `autoUpdate: false` 禁止自动更新，或通过 `suppressUpdate: true` 完全停止在线安装与更新推送。
-- **并行发布**：Actions 只接收基于当前最新清单基线的更新。若并行发布了另一款插件导致基线前移，本地脚本会自动读取最新清单、合入自己的条目并重新签名，因此请等待命令执行完毕，或在签名机上以同一命令续跑。[发布工作流](../.github/workflows/publish-catalog.yml)
+- **Hub（`hub`）**：使用 `vX.Y.Z` 标签并保留仓库 `Latest` 标记，Release 页面仅上传 `xmhub-bootstrap.tar.gz` 与 `xmhub-bootstrap.tar.gz.sig` 两个附件。在线更新器读取的 `hub-release.json` 与 `hub-release.json.sig` 仅在工作流内部传递并写入 `hub-stable` 分支，不再重复挂到 Release 附件；若某个已发布版本存在较大兼容变化或临时缺陷，维护者可在签名清单中设置 `autoUpdate: false` 以关闭自动更新（保留手动更新），或设置 `suppressUpdate: true` 完全停止在线推送，此时用户仅能从 GitHub Release 手动下载部署。Hub 安装包随附已签名的市场清单与图标（若远端尚无 `catalog` 分支则附空签名清单）。
+- **第一方插件（`plugins-changed` 或单个插件 ID）**：选择 `plugins-changed` 会自动对比 `adapters/*/spec.json` 与当前 `catalog` 分支，一次批量构建并发布所有版本有更新（或更新策略字段有变化）的插件；也可以直接选择单个插件 ID 独立发版。所有第一方插件统一归集到固定的滚动 Release（标签 `plugins`），不再为每个插件版本新建独立的 `plugin-<id>-v<version>` Git 标签或 Release。Actions 验签并确认附件可匿名下载后，才会将新版条目与图标合并推进 `catalog` 分支，并自动清理第 3 老及更早的 `.mihub` 附件（每款插件始终保留当前上架版及最近 2 个版本）。`plugins` 正文表格会自动维护各插件的当前版本、源码提交链接、许可说明及本次更新说明；同样支持通过 `autoUpdate: false` 禁止自动更新，或通过 `suppressUpdate: true` 完全停止在线安装与更新推送。
+- **开发者 SDK（`plugin-sdk`）**：独立读取 `plugin_sdk/VERSION` 并使用 `sdk-vX.Y.Z` 标签，仅在 SDK 有改动时按需发版，Release 仅包含 `xmhub-plugin-<version>.pyz` 与 `xmhub-plugin-<version>.pyz.sig` 两个附件。[SDK 下载与验签](EXTENSION_DEVELOPMENT.md#获取-sdk)
+- **Windows 伴侣（`windows-companion`）**：使用 `companion-v<版本>` 标签，Release 仅上传便携 ZIP 与对应的 `.sig` 分离签名两个附件，不抢占仓库 `Latest`；用于更新 `adapters/pcbackup/companion-release.json` 的清单文件仍会随 Actions 运行产物（artifact）保留供维护者下载回填。
 
 GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为对应标签生成仓库源码归档；镜像用户也可从发行说明中的源码链接取得对应版本的前端、插件、Windows 伴侣源码、依赖锁文件、构建脚本与补丁。各组件固定上游源码、重建及重链接说明均随附于组件文档中，正式发布前请务必以接收者身份核实链接和匿名下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
-
-启用签名更新清单时，若当前最新的公开稳定版 Hub 属于旧流程发布、且对应 Release 尚未附带稳定版清单或其签名，可在 **Actions → Seed Hub stable manifest** 选择 `main` 并填入该最新稳定版的精确标签：工作流会自动校验既有的公开安装包与原签名，为其补签更新清单并写入 `hub-stable` 分支，原 Release 的附件、标签与发布时间均维持不变；此后发布新版 Hub 时，常规发布流就会自动接续维护该分支。
 
 ### 同步发行产物到 CNB 与动态加速源维护
 
 GitHub 正式发布完成后，[CNB 镜像触发工作流](../.github/workflows/mirror-cnb.yml) 采用**GitHub 轻量触发 → CNB 云原生构建主动拉取 → 腾讯云内网直传附件与分支推进**的全闭环架构：
 
-1. **轻量触发与清单传递**：当 `Release`、`Publish signed release`、`Seed Hub stable manifest` 或加速前缀热更新工作流成功完成时，[CNB 构建触发脚本](../scripts/trigger_cnb_mirror.py) 使用 GitHub `cnb-mirror` 环境中的 `CNB_TRIGGER_TOKEN` 调用 `POST /-/build/start`（事件为 `api_trigger_mirror`）拉起 CNB 流水线，并通过 gzip 压缩环境变量传递精简 Release 元数据清单以避开匿名 API 限流，随后轻轮询构建状态（项目签名私钥始终不离开 GitHub 原发行环境）。
+1. **轻量触发与清单传递**：当 `Release` 或加速前缀热更新工作流 `Update catalog mirrors` 成功完成时，[CNB 构建触发脚本](../scripts/trigger_cnb_mirror.py) 使用 GitHub `cnb-mirror` 环境中的 `CNB_TRIGGER_TOKEN` 调用 `POST /-/build/start`（事件为 `api_trigger_mirror`）拉起 CNB 流水线，并通过 gzip 压缩环境变量传递精简 Release 元数据清单以避开匿名 API 限流，随后轻轮询构建状态（项目签名私钥始终不离开 GitHub 原发行环境）。
 2. **CNB 云原生构建主动拉取与内网直传**：运行在腾讯云内网的 [`.cnb.yml`](../.cnb.yml) 流水线使用 CNB 自动注入的 `CNB_TOKEN`，执行自包含的[CNB 镜像同步脚本](../scripts/cnb_mirror_sync.py)（不依赖 `hub/` 模块）：先按「GitHub 原链直连优先，失败时回退公共 GitHub 加速前缀」的方式并发分片拉取缺失的 Release 附件并核验精确字节数与 SHA-256，再经 CNB OpenAPI 预签名 URL 与腾讯云内网直传并确认永久落库（`ttl=0`）。
 3. **离线验签与精简镜像推送**：同步脚本使用 CNB 仓库内固定的发行公钥 `.github/release-signing.pub`（按指纹校验）离线验证 `catalog` 与 `hub-stable` 分支签名及图标摘要，在确认 CNB Release 附件全部就绪后，按 `catalog` → `hub-stable` → `main` 的顺序推送分支；其中 CNB `main` 为精简镜像，仅保留带下载提示的 `README.md`、一键安装脚本 `install.sh`、许可证文件、`.cnb.yml`、发行公钥与同步脚本，源码浏览与问题反馈仍统一指回 GitHub。
 

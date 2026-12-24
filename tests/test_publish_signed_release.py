@@ -1,4 +1,4 @@
-"""Exercise the release workflow against a local git remote and signed distribution assets."""
+"""Exercise the shared release promotion and verification helpers against a local git remote."""
 
 import contextlib
 import io
@@ -11,56 +11,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, sha256_digest, sign_detached
+from hub.signing import ensure_signing_key, public_key_der_sha256, sha256_digest, sign_detached
 from scripts import publish_signed_release as workflow
-from scripts import seed_hub_stable as seed
-from scripts.build_catalog import build_plugin_bundle
+from scripts.build_catalog import PLUGINS_RELEASE_TAG, build_plugin_bundle
 from scripts.prepare_catalog_branch import make_candidate
 from tests._helpers import REPO_ROOT
 
 
 class PublishWorkflowTest(unittest.TestCase):
-    def test_seed_legacy_release_without_replacing_public_assets(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            key, pem = base / "private.pem", base / workflow.PUBLIC_KEY
-            fingerprint = ensure_signing_key(key, pem, create=True)
-            tag = "v1.1.0"
-            archive = base / workflow.BOOTSTRAP
-            with tarfile.open(archive, "w:gz") as tar:
-                for name, value in (("hub/VERSION", tag[1:]), ("hub/official-release-key.sha256", fingerprint)):
-                    member = tarfile.TarInfo(name)
-                    member.size = len(value)
-                    tar.addfile(member, io.BytesIO(value.encode()))
-            signature = base / (archive.name + ".sig")
-            sign_detached(archive, key, signature)
-            downloads = f"https://github.com/{seed.REPOSITORY}/releases/download/{tag}/"
-            row = {"tag_name": tag, "draft": False, "prerelease": False, "assets": [
-                {"name": p.name, "size": p.stat().st_size, "browser_download_url": downloads + p.name,
-                 "digest": "sha256:" + sha256_digest(p), "state": "uploaded"} for p in (archive, signature, pem)]}
-
-            def public_file(url, **kwargs):
-                if url.startswith(downloads):
-                    return (base / url.rsplit("/", 1)[1]).open("rb")
-                return io.BytesIO(json.dumps(row if "/tags/" in url else [row]).encode())
-
-            out = base / "signed"
-            with patch.object(seed, "OFFICIAL", pem), patch.object(seed.urllib.request, "urlopen", side_effect=public_file):
-                with patch("sys.argv", ["seed", "prepare", "--tag", tag, "--signing-key", str(key), "--output", str(out)]):
-                    seed.main()
-                self.assertEqual({p.name for p in out.iterdir()}, set(workflow.STABLE_FILES))
-                key.unlink()  # The second job receives no private key.
-                with (patch("sys.argv", ["seed", "publish", "--tag", tag, "--input", str(out)]),
-                      patch.object(workflow, "promote_stable") as promote):
-                    seed.main()
-                    promote.assert_called_once_with(out, pem, seed.REPOSITORY, legacy_seed=True)
-                    promote.reset_mock()
-                    (out / workflow.SIGNATURE_NAME).write_bytes(b"broken signature")
-                    with self.assertRaises(SignatureError):
-                        seed.main()
-                    promote.assert_not_called()
-
-    def test_publish_then_advance_catalog_and_retry(self):
+    def test_promote_stable_and_catalog_and_verify_public_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             remote = base / "origin.git"
@@ -73,132 +32,104 @@ class PublishWorkflowTest(unittest.TestCase):
                      "-c", "core.autocrlf=false", *args], text=True,
                 ).strip()
 
-            def init(directory):
-                directory.mkdir(exist_ok=True)
-                git(directory, "init", "-q", "-b", "main")
-                git(directory, "remote", "add", "origin", str(remote))
-
-            init(source)
+            source.mkdir()
+            git(source, "init", "-q", "-b", "main")
+            git(source, "remote", "add", "origin", str(remote))
             private, public = base / "key.pem", base / "public.pem"
-            ensure_signing_key(private, public, create=True)
-            drafts = {}
-            for plugin in ("dockerctl", "pcbackup"):
-                adapter = REPO_ROOT / "adapters" / plugin
-                spec = json.loads((adapter / "spec.json").read_bytes())
-                tag = f"plugin-{plugin}-v{spec['version']}"
-                entry = build_plugin_bundle(adapter, base / plugin, private, release_tag=tag)
-                asset = base / plugin / "bundles" / entry["assetName"]
-                candidate = base / f"index-{plugin}"
-                make_candidate(current=None, entry=entry, asset=asset, tag=tag, public_key=public,
-                               signing_key=private, output=candidate)
-                init(candidate)
-                git(candidate, "add", ".")
-                git(candidate, "commit", "-qm", tag)
-                git(candidate, "push", "-q", "origin", f"HEAD:refs/heads/catalog-candidates/{tag}")
-                target = source / "adapters" / plugin
-                target.mkdir(parents=True)
-                shutil.copyfile(adapter / "spec.json", target / "spec.json")
-                git(source, "add", ".")
-                git(source, "commit", "-qm", plugin)
-                git(source, "tag", tag)
-                git(source, "push", "-q", "origin", f"refs/tags/{tag}")
-                drafts[tag] = {"files": [asset], "draft": True, "sha": git(candidate, "rev-parse", "HEAD")}
+            fp = ensure_signing_key(private, public, create=True)
+
             hub_version = "2.0.0"
             (source / "hub").mkdir()
             (source / "hub/VERSION").write_text(hub_version)
             git(source, "add", ".")
             git(source, "commit", "-qm", "Hub")
-            hub_tag = "v" + hub_version
-            git(source, "tag", hub_tag)
-            git(source, "push", "-q", "origin", f"refs/tags/{hub_tag}")
+            git(source, "push", "-q", "origin", "main")
+
             archive = base / workflow.BOOTSTRAP
             with tarfile.open(archive, "w:gz") as stream:
                 for name, value in (("hub/VERSION", hub_version),
-                                    ("hub/official-release-key.sha256", public_key_der_sha256(public))):
+                                    ("hub/official-release-key.sha256", fp)):
                     item = tarfile.TarInfo(name)
                     item.size = len(value)
                     stream.addfile(item, io.BytesIO(value.encode()))
             sig = base / (archive.name + ".sig")
             sign_detached(archive, private, sig)
-            release_key = base / workflow.PUBLIC_KEY
-            shutil.copyfile(public, release_key)
+            workflow.verify_bootstrap(base, hub_version, public)
             workflow.prepare_stable_files(base, hub_version, private)
-            drafts[hub_tag] = {"files": [archive, sig, *(base / n for n in workflow.STABLE_FILES)],
-                               "draft": True, "sha": ""}
-            first, stale, _ = drafts
-            original_command = workflow.command
+            workflow.verify_stable_files(
+                hub_version, archive, base / workflow.MANIFEST_NAME, base / workflow.SIGNATURE_NAME, public
+            )
 
-            def invoke(*args):
-                if args[0] != "gh":
-                    return original_command(*args)
-                action, tag = args[2:4]
-                release = drafts[tag]
-                if action == "view":
-                    return json.dumps({"tagName": tag, "targetCommitish": "main", "isDraft": release["draft"],
-                                       "assets": [{"name": file.name} for file in release["files"]]})
-                if action == "download":
-                    for file in release["files"]:
-                        shutil.copy2(file, args[args.index("--dir") + 1])
-                elif action == "edit":
-                    self.assertTrue(release["draft"])
-                    self.assertIn("--latest=true" if tag == hub_tag else "--latest=false", args)
-                    self.assertIn("--prerelease=false", args)
-                    release["draft"] = False
-                else:
-                    self.fail(args)
-                return ""
+            # Build two plugin candidates sharing the rolling `plugins` tag.
+            adapter_dm = REPO_ROOT / "adapters" / "devicemanager"
+            adapter_dk = REPO_ROOT / "adapters" / "dockerctl"
+            entry_dm = build_plugin_bundle(adapter_dm, base / "dm", private, release_tag=PLUGINS_RELEASE_TAG)
+            asset_dm = base / "dm" / "bundles" / entry_dm["assetName"]
+            cand_dm = base / "cand-dm"
+            make_candidate(current=None, entry=entry_dm, asset=asset_dm, tag=PLUGINS_RELEASE_TAG,
+                           public_key=public, signing_key=private, output=cand_dm)
 
-            def public_asset(url, **kwargs):
+            entry_dk = build_plugin_bundle(adapter_dk, base / "dk", private, release_tag=PLUGINS_RELEASE_TAG)
+            asset_dk = base / "dk" / "bundles" / entry_dk["assetName"]
+            cand_dk = base / "cand-dk"
+            make_candidate(current=cand_dm, entry=entry_dk, asset=asset_dk, tag=PLUGINS_RELEASE_TAG,
+                           public_key=public, signing_key=private, output=cand_dk)
+            stale_dk = base / "stale-dk"
+            make_candidate(current=None, entry=entry_dk, asset=asset_dk, tag=PLUGINS_RELEASE_TAG,
+                           public_key=public, signing_key=private, output=stale_dk)
+
+            def public_api(url, **kwargs):
                 if url.startswith("https://api.github.com/"):
-                    rows = [{"tag_name": "plugin-foreign-v9.0.0", "draft": False, "prerelease": False},
-                            {"tag_name": "v1.1.0", "draft": False, "prerelease": False},
-                            {"tag_name": hub_tag, "draft": drafts[hub_tag]["draft"], "prerelease": False}]
+                    rows = [{"tag_name": "v1.1.0", "draft": False, "prerelease": False}]
                     return io.BytesIO(json.dumps(rows).encode())
                 tag, name = url.rsplit("/", 2)[1:]
-                self.assertFalse(drafts[tag]["draft"])
-                return next(p for p in drafts[tag]["files"] if p.name == name).open("rb")
+                return (base / "public-assets" / name).open("rb")
 
-            def publish(tag):
-                with tempfile.TemporaryDirectory(dir=base) as directory:
-                    workflow.publish(tag, drafts[tag]["sha"], "owner/repo", public, Path(directory))
-
-            with (contextlib.chdir(source), patch.object(workflow, "command", side_effect=invoke),
-                  patch.object(workflow.urllib.request, "urlopen", side_effect=public_asset)):
-                with patch.object(workflow, "confirm_public_assets", side_effect=TimeoutError):
-                    with self.assertRaises(TimeoutError):
-                        publish(hub_tag)
-                self.assertIsNone(workflow.branch_head(workflow.STABLE_REF))
-                publish(hub_tag)
+            with (contextlib.chdir(source), patch.object(workflow.urllib.request, "urlopen", side_effect=public_api)):
+                workflow.check_hub_publication("owner/repo", hub_version, public)
+                workflow.promote_stable(base, public, "owner/repo")
                 published_hub = workflow.branch_head(workflow.STABLE_REF)
                 self.assertTrue(published_hub)
-                self.assertEqual(set(git(source, "ls-tree", "--name-only", published_hub).splitlines()), set(workflow.STABLE_FILES))
-                # A previously published layout may also carry the pinned public key.
-                drafts[hub_tag]["files"].append(release_key)
-                publish(hub_tag)
-                self.assertEqual(workflow.branch_head(workflow.STABLE_REF), published_hub)
+                self.assertEqual(set(git(source, "ls-tree", "--name-only", published_hub).splitlines()),
+                                 set(workflow.STABLE_FILES))
+                # Reject replacing archive for the same Hub version.
                 other = base / "other-bootstrap"
                 other.mkdir()
                 (other / workflow.BOOTSTRAP).write_bytes(b"different archive at the same version")
                 workflow.prepare_stable_files(other, hub_version, private)
                 with self.assertRaisesRegex(ValueError, "existing Hub version"):
                     workflow.promote_stable(other, public, "owner/repo")
+                # Ignore retry of an older Hub version.
                 for name in workflow.STABLE_FILES:
                     (other / name).unlink()
                 workflow.prepare_stable_files(other, "1.1.0", private)
                 workflow.promote_stable(other, public, "owner/repo")
                 self.assertEqual(workflow.branch_head(workflow.STABLE_REF), published_hub)
-                self.assertIsNone(workflow.branch_head(workflow.CATALOG_REF))
-                with patch.object(workflow, "confirm_public_assets", side_effect=TimeoutError):
-                    with self.assertRaises(TimeoutError):
-                        publish(first)
-                self.assertFalse(drafts[first]["draft"])
-                self.assertIsNone(workflow.branch_head(workflow.CATALOG_REF))
-                publish(first)
-                self.assertEqual(workflow.branch_head(workflow.CATALOG_REF), drafts[first]["sha"])
-                self.assertEqual(workflow.branch_head(workflow.STABLE_REF), published_hub)
-                self.assertIsNone(workflow.branch_head(f"refs/heads/catalog-candidates/{first}"))
-                publish(first)  # No temporary ref and no second release edit.
-                with self.assertRaisesRegex(ValueError, "CATALOG_BASE_CHANGED"):
-                    publish(stale)
-                self.assertTrue(drafts[stale]["draft"])
-                self.assertEqual(workflow.branch_head(workflow.CATALOG_REF), drafts[first]["sha"])
+                # Newer check rejects already published version.
+                with self.assertRaisesRegex(ValueError, "newer than hub-stable"):
+                    workflow.check_hub_publication("owner/repo", hub_version, public)
+
+                # Confirm public assets verifies exact SHA-256 bytes.
+                pub_dir = base / "public-assets"
+                pub_dir.mkdir()
+                shutil.copyfile(archive, pub_dir / archive.name)
+                shutil.copyfile(sig, pub_dir / sig.name)
+                workflow.confirm_public_assets("owner/repo", "v2.0.0", pub_dir)
+
+                # Promote catalog: initial, idempotent skip, second commit, and stale base rejection.
+                tip1 = workflow.promote_catalog(cand_dm, None, public, "Publish devicemanager", repo_dir=source)
+                self.assertTrue(tip1)
+                self.assertEqual(workflow.branch_head(workflow.CATALOG_REF, cwd=source), tip1)
+                self.assertIsNone(workflow.promote_catalog(cand_dm, tip1, public, "No-op", repo_dir=source))
+                tip2 = workflow.promote_catalog(cand_dk, tip1, public, "Publish dockerctl", repo_dir=source)
+                self.assertTrue(tip2)
+                self.assertEqual(git(source, "rev-parse", f"{tip2}^"), tip1)
+                with self.assertRaisesRegex(RuntimeError, "CATALOG_BASE_CHANGED"):
+                    workflow.promote_catalog(stale_dk, None, public, "Stale", repo_dir=source)
+                self.assertEqual(workflow.branch_head(workflow.CATALOG_REF, cwd=source), tip2)
+                # Tree includes icons directory.
+                tree_files = set(git(source, "ls-tree", "-r", "--name-only", tip2).splitlines())
+                self.assertEqual(
+                    tree_files,
+                    {"catalog.json", "catalog.json.sig", "icons/devicemanager.png", "icons/dockerctl.png"},
+                )

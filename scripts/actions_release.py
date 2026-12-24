@@ -1,65 +1,398 @@
 #!/usr/bin/env python3
-"""Prepare and publish one signed artifact set from the protected Actions checkout."""
+"""Prepare and publish signed release artifacts from the protected Actions workflow."""
 
 import argparse
+from functools import cmp_to_key
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
+from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from companion.pcbackup import __version__ as COMPANION_VERSION
-from hub.signing import ensure_signing_key, public_key_der_sha256, sha256_digest
-from scripts import publish_release as maintainer
-from scripts import publish_signed_release as publication
+from hub.manifest import PLUGIN_ID_RE, SEMVER_RE, compare_semver
+from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha256, sha256_digest, verify_detached
+from hub.version import parse_version
 from scripts import build_plugin_sdk as sdk
-from scripts.build_bootstrap import build_bootstrap
-from scripts.build_catalog import ALL_PLUGIN_IDS, build_plugin_release
+from scripts import publish_signed_release as publication
+from scripts.build_bootstrap import ARCHIVE_NAME, SIGNATURE_NAME, build_bootstrap
+from scripts.build_catalog import ALL_PLUGIN_IDS, PLUGINS_RELEASE_TAG, build_plugin_release
 from scripts.build_pcbackup_companion import sign_companion_zip
-from scripts.prepare_catalog_branch import entry_from_asset, make_candidate, verify_candidate
+from scripts.prepare_catalog_branch import (
+    _read_index,
+    entry_from_asset,
+    make_batch_candidate,
+    verify_batch_candidate,
+)
 from scripts.verify_pcbackup_companion import verify_companion_release
 
-
+REPOSITORY = publication.REPOSITORY
 OFFICIAL = ROOT / ".github/release-signing.pub"
-COMPANION = "windows-companion"
-ZIP = f"xiaomi-pcbackup-companion-{COMPANION_VERSION}-win-x64.zip"
+PLUGINS_TARGET = "plugins-changed"
+PLUGINS_TAG = PLUGINS_RELEASE_TAG
+PLUGINS_TITLE = "First-Party Plugins"
+PLUGINS_KEEP_VERSIONS = 2
+SDK_TARGET = "plugin-sdk"
+COMPANION_TARGET = "windows-companion"
+COMPANION_ZIP = f"xiaomi-pcbackup-companion-{COMPANION_VERSION}-win-x64.zip"
+ALL_TARGETS = ["hub", PLUGINS_TARGET, *ALL_PLUGIN_IDS, SDK_TARGET, COMPANION_TARGET]
+
+_PLUGIN_ASSET_RE = re.compile(
+    r"^([a-z0-9][a-z0-9-]*?)-([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?)\.mihub$"
+)
+_PLUGIN_ROW_COMMIT_RE = re.compile(
+    r"\|\s*`([a-z0-9][a-z0-9-]{2,39})`\s*\|[^\n]*?/tree/([0-9a-f]{40})(?:/|\))"
+)
 
 
-def release_info(target: str, commit: str):
-    if target != COMPANION:
-        return maintainer.release_info(ROOT, target, commit)
-    names = [ZIP, ZIP + ".sig", "companion-release.json", "companion-release.json.sig"]
-    tag = "companion-v" + COMPANION_VERSION
-    notes = (
-        f"[Windows 伴侣安装与验签](https://github.com/{maintainer.REPOSITORY}/blob/{commit}/docs/PCBACKUP_COMPANION.md) · "
-        f"[本版源码](https://github.com/{maintainer.REPOSITORY}/tree/{tag})"
+def output(*args: str | Path, cwd: Path = ROOT, stdin: str | None = None) -> str:
+    proc = subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8")
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"{args[0]} exited {proc.returncode}")
+    return proc.stdout.strip()
+
+
+def git(cwd: Path, *args: str | Path) -> str:
+    # Signatures cover the exact JSON bytes, including line endings on Windows.
+    return output("git", "-c", "core.autocrlf=false", *args, cwd=cwd)
+
+
+def remote_head(cwd: Path, ref: str) -> str:
+    result = git(cwd, "ls-remote", "--refs", "origin", ref)
+    return result.split()[0] if result else ""
+
+
+def ensure_source_tag(source: Path, tag: str, commit: str, *, allow_existing_move: bool = False) -> None:
+    ref = "refs/tags/" + tag
+    existing = remote_head(source, ref)
+    if not existing:
+        git(source, "push", "origin", f"{commit}:{ref}")
+    if allow_existing_move:
+        return
+    git(source, "fetch", "--quiet", "--no-tags", "origin", ref)
+    if git(source, "rev-parse", "FETCH_HEAD^{commit}") != commit:
+        raise ValueError(f"Published tag {tag} points to a different source commit")
+
+
+def existing_release(tag: str) -> dict | None:
+    proc = subprocess.run(
+        ["gh", "release", "view", tag, "-R", REPOSITORY, "--json", "tagName,targetCommitish,isDraft,assets,body"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
     )
-    notes_file = ROOT / "docs" / "releases" / (tag + ".md")
+    if not proc.returncode:
+        return json.loads(proc.stdout)
+    if "release not found" in proc.stderr.lower():
+        return None
+    raise RuntimeError(proc.stderr.strip())
+
+
+def plugin_channel(source: Path, pid: str) -> str:
+    spec = json.loads((source / "adapters" / pid / "spec.json").read_bytes())
+    return spec.get("channel") or ("candidate" if "-rc" in spec["version"] else "stable")
+
+
+def _load_plugin_spec(source: Path, pid: str) -> dict:
+    if not PLUGIN_ID_RE.fullmatch(pid):
+        raise ValueError(f"Invalid plugin ID: {pid!r}")
+    spec = json.loads((source / "adapters" / pid / "spec.json").read_bytes())
+    if spec.get("id") != pid or not SEMVER_RE.fullmatch(str(spec.get("version", ""))):
+        raise ValueError(f"Invalid plugin identity or version for {pid!r}")
+    return spec
+
+
+def _sdk_version(source: Path) -> str:
+    version = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+    parse_version(version)
+    return version
+
+
+def release_info(target: str, commit: str, *, source: Path = ROOT) -> tuple[str, list[str], str, str]:
+    source_url = f"https://github.com/{REPOSITORY}/blob/{commit}"
+    if target == "hub":
+        version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
+        parse_version(version)
+        tag = "v" + version
+        names = [ARCHIVE_NAME, SIGNATURE_NAME]
+        title = f"Xiaomi NAS Plugin Hub {version}"
+        notes = (
+            f"首次安装请下载 `{ARCHIVE_NAME}` 和 `{SIGNATURE_NAME}`，"
+            f"再按[本版安装指南]({source_url}/docs/INSTALL.md)获取固定发行公钥并验签。"
+        )
+    elif target == SDK_TARGET:
+        version = _sdk_version(source)
+        tag = f"sdk-v{version}"
+        names = list(sdk.release_names(version))
+        min_hub = (source / sdk.MIN_HUB_PATH).read_text(encoding="ascii").strip()
+        title = f"Xiaomi NAS Plugin SDK {version}"
+        notes = (
+            f"独立插件开发工具（最低兼容 Hub `{min_hub}`）。"
+            f"[下载、验签与开发指南]({source_url}/docs/EXTENSION_DEVELOPMENT.md)"
+        )
+    elif target == COMPANION_TARGET:
+        tag = f"companion-v{COMPANION_VERSION}"
+        names = [COMPANION_ZIP, COMPANION_ZIP + ".sig"]
+        title = f"Windows PC Backup Companion {COMPANION_VERSION}"
+        notes = (
+            f"[Windows 伴侣安装与验签]({source_url}/docs/PCBACKUP_COMPANION.md) · "
+            f"[本版源码](https://github.com/{REPOSITORY}/tree/{tag})"
+        )
+    else:
+        raise ValueError(f"Unsupported immutable release target: {target!r}")
+    notes_file = source / "docs" / "releases" / (tag + ".md")
     if notes_file.is_file():
-        notes = notes_file.read_text(encoding="utf-8").strip() + "\n\n" + notes
-    return tag, names, f"Windows PC Backup Companion {COMPANION_VERSION}", notes
+        notes = notes + "\n\n" + notes_file.read_text(encoding="utf-8").strip()
+    if target != COMPANION_TARGET:
+        notes += f"\n\n[下载本版对应的项目源码（GitHub ZIP）](https://github.com/{REPOSITORY}/archive/refs/tags/{tag}.zip)"
+    return tag, names, title, notes
 
 
-def companion_url(tag: str) -> str:
-    return f"https://github.com/{maintainer.REPOSITORY}/releases/download/{tag}/{ZIP}"
+def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path], title: str, notes: str) -> None:
+    if release is None:
+        output(
+            "gh", "release", "create", tag, "-R", REPOSITORY, "--draft", "--verify-tag", "--target", commit,
+            "--latest=false", "--title", title, "--notes", notes, *assets,
+        )
+        return
+    if not release["isDraft"]:
+        raise ValueError(f"Published release {tag} is missing assets; publish a new version")
+    expected = {path.name: path for path in assets}
+    existing = {a["name"] for a in release["assets"]}
+    if existing - expected.keys() or any(a["state"].lower() != "uploaded" for a in release["assets"]):
+        raise ValueError(f"Draft {tag} has unexpected or unfinished assets; inspect the draft before retrying")
+    missing = [path for path in assets if path.name not in existing]
+    if not missing:
+        return
+    if existing and ARCHIVE_NAME in expected:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in existing:
+                output("gh", "release", "download", tag, "-R", REPOSITORY, "--pattern", name, "--dir", tmp)
+                expected[name] = Path(tmp) / name
+            try:
+                verify_detached(expected[ARCHIVE_NAME], expected[SIGNATURE_NAME], OFFICIAL)
+            except SignatureError as exc:
+                raise ValueError(
+                    f"Draft {tag} contains an archive or signature that does not match the missing assets. "
+                    "Recover the original signed set before retrying."
+                ) from exc
+    output("gh", "release", "upload", tag, "-R", REPOSITORY, *missing)
 
 
-def verify_companion(directory: Path, tag: str, key: Path, mode: str) -> None:
-    verify_companion_release(release_dir=directory, public_key=key)
-    manifest = json.loads((directory / "companion-release.json").read_bytes())
+def select_plugin_ids(target: str, current_catalog: dict | None, *, source: Path = ROOT) -> list[str]:
+    if target != PLUGINS_TARGET:
+        if target not in ALL_PLUGIN_IDS:
+            raise ValueError(f"Unknown plugin target: {target!r}")
+        return [target]
+    current_by_id = {pkg["id"]: pkg for pkg in (current_catalog or {}).get("packages", [])}
+    selected: list[str] = []
+    for pid in ALL_PLUGIN_IDS:
+        spec = _load_plugin_spec(source, pid)
+        old = current_by_id.get(pid)
+        if old is None:
+            selected.append(pid)
+            continue
+        cmp = compare_semver(spec["version"], old["version"])
+        if cmp < 0:
+            raise ValueError(f"Plugin {pid} spec version {spec['version']} is older than catalog {old['version']}")
+        if cmp > 0:
+            selected.append(pid)
+            continue
+        if (
+            bool(spec.get("autoUpdate", True)) != bool(old.get("autoUpdate", True))
+            or bool(spec.get("suppressUpdate", False)) != bool(old.get("suppressUpdate", False))
+        ):
+            selected.append(pid)
+    return selected
+
+
+def select_obsolete_plugin_assets(
+    asset_names: Sequence[str],
+    active_by_id: dict[str, str],
+    *,
+    keep: int = PLUGINS_KEEP_VERSIONS,
+) -> list[str]:
+    """Return older .mihub assets to prune while keeping active and newest `keep` versions per plugin."""
+    keep_count = max(keep, 1)
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for name in asset_names:
+        match = _PLUGIN_ASSET_RE.fullmatch(name)
+        if not match:
+            continue
+        pid, ver = match.group(1), match.group(2)
+        if not PLUGIN_ID_RE.fullmatch(pid) or not SEMVER_RE.fullmatch(ver):
+            continue
+        grouped.setdefault(pid, []).append((name, ver))
+
+    def _cmp_item(a: tuple[str, str], b: tuple[str, str]) -> int:
+        res = compare_semver(a[1], b[1])
+        if res != 0:
+            return -res
+        return -1 if a[0] < b[0] else (1 if a[0] > b[0] else 0)
+
+    obsolete: list[str] = []
+    for pid in sorted(grouped):
+        items = sorted(grouped[pid], key=cmp_to_key(_cmp_item))
+        kept: set[str] = set()
+        active_name = active_by_id.get(pid)
+        if active_name and any(name == active_name for name, _ in items):
+            kept.add(active_name)
+        for name, _ in items:
+            if len(kept) >= keep_count:
+                break
+            kept.add(name)
+        for name, _ in items:
+            if name not in kept:
+                obsolete.append(name)
+    return sorted(obsolete)
+
+
+def render_plugins_release_body(
+    catalog_doc: dict,
+    existing_body: str,
+    updated_plugins: Sequence[dict],
+    commit: str,
+    *,
+    source_root: Path = ROOT,
+) -> str:
+    commits_by_id: dict[str, str] = {}
+    for match in _PLUGIN_ROW_COMMIT_RE.finditer(existing_body or ""):
+        commits_by_id[match.group(1)] = match.group(2)
+    for item in updated_plugins:
+        commits_by_id[item["id"]] = commit
+
+    lines = [
+        "第一方插件统一在此滚动发布，每款插件保留最近 2 个版本的 `.mihub` 附件。",
+        "可在社区市场中直接安装或更新，也可下载对应 `.mihub` 后在市场菜单「自定义安装 → 手动安装」中选择文件。",
+        "",
+        "| 插件 | ID | 当前版本 | 附件 | 源码 | 许可说明 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for pkg in sorted(catalog_doc.get("packages", []), key=lambda p: p["id"]):
+        pid = pkg["id"]
+        ver = pkg["version"]
+        name = str(pkg.get("name", pid)).replace("|", "\\|")
+        asset_name = pkg.get("assetName") or f"{pid}-{ver}.mihub"
+        pkg_commit = commits_by_id.get(pid)
+        if pkg_commit:
+            source_ref = pkg_commit
+            source_link = f"[源码](https://github.com/{REPOSITORY}/tree/{pkg_commit}/adapters/{pid})"
+        elif pkg.get("releaseTag") and pkg["releaseTag"] != PLUGINS_TAG:
+            source_ref = pkg["releaseTag"]
+            source_link = f"[源码](https://github.com/{REPOSITORY}/tree/{source_ref}/adapters/{pid})"
+        else:
+            source_ref = commit
+            source_link = "—"
+        if (source_root / "adapters" / pid / "licenses").is_dir():
+            license_link = f"[许可](https://github.com/{REPOSITORY}/tree/{source_ref}/adapters/{pid}/licenses)"
+        else:
+            license_link = "—"
+        lines.append(f"| {name} | `{pid}` | `{ver}` | `{asset_name}` | {source_link} | {license_link} |")
+
+    if updated_plugins:
+        notes_sections: list[str] = []
+        for item in updated_plugins:
+            pid = item["id"]
+            ver = item["version"]
+            label = item.get("name") or pid
+            notes_file = source_root / "docs" / "releases" / f"plugin-{pid}-v{ver}.md"
+            if notes_file.is_file():
+                notes_sections.append(f"#### {label} (`{pid}` {ver})\n\n{notes_file.read_text(encoding='utf-8').strip()}")
+        if notes_sections:
+            lines.extend(["", "### 本次更新说明", "", *notes_sections])
+    return "\n".join(lines) + "\n"
+
+
+def _companion_url(tag: str) -> str:
+    return f"https://github.com/{REPOSITORY}/releases/download/{tag}/{COMPANION_ZIP}"
+
+
+def _verify_companion_manifest(manifest_path: Path, tag: str, mode: str) -> None:
+    manifest = json.loads(manifest_path.read_bytes())
     if (manifest["version"], manifest["signingMode"], manifest["downloadUrl"]) != (
-            COMPANION_VERSION, mode, companion_url(tag)):
+        COMPANION_VERSION, mode, _companion_url(tag)
+    ):
         raise ValueError("Windows companion version, signing mode or download URL differs from the release")
 
 
-def assemble(args, commit: str, work: Path) -> None:
-    tag, names, _, _ = release_info(args.target, commit)
+def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path) -> None:
+    head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
+    current = publication.export_index(head, work / "raw", cwd=ROOT) if head else None
+    current_doc = _read_index(current, OFFICIAL) if current else None
+    selected_ids = select_plugin_ids(args.target, current_doc, source=ROOT)
+    if not selected_ids:
+        plan = {"tag": PLUGINS_TAG, "baseCatalog": head or "", "commit": commit, "plugins": []}
+        (args.output / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print("No first-party plugins have pending version updates.")
+        return
+
     assets = args.output / "assets"
     assets.mkdir(parents=True)
+    previous = None if args.rehearsal else existing_release(PLUGINS_TAG)
+    uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
+    items: list[tuple[dict, Path]] = []
+    planned: list[dict] = []
+    for pid in selected_ids:
+        spec = _load_plugin_spec(ROOT, pid)
+        version = spec["version"]
+        channel = plugin_channel(ROOT, pid)
+        asset_name = f"{pid}-{version}.mihub"
+        asset_path = assets / asset_name
+        if asset_name in uploaded:
+            output("gh", "release", "download", PLUGINS_TAG, "--repo", REPOSITORY,
+                   "--pattern", asset_name, "--dir", assets, "--clobber")
+        else:
+            built = work / f"plugin-{pid}"
+            build_plugin_release(pid, PLUGINS_TAG, key, built,
+                                 rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
+            shutil.copyfile(built / asset_name, asset_path)
+        entry, _ = entry_from_asset(asset_path, PLUGINS_TAG, public_key, channel)
+        items.append((entry, asset_path))
+        planned.append({
+            "id": pid,
+            "name": spec["name"],
+            "version": version,
+            "assetName": asset_name,
+            "channel": channel,
+        })
+
+    catalog_current = publication.export_index(head, work / "catalog-base", cwd=ROOT) if (head and not args.rehearsal) else None
+    if args.rehearsal and head:
+        # In rehearsal mode, read the official catalog to verify the batch shape,
+        # then sign a standalone rehearsal candidate using the ephemeral key.
+        make_batch_candidate(
+            current=None, items=items, tag=PLUGINS_TAG, public_key=public_key,
+            signing_key=key, output=args.output / "catalog",
+        )
+        verify_batch_candidate(
+            current=None, candidate=args.output / "catalog",
+            assets=[p for _, p in items], tag=PLUGINS_TAG, public_key=public_key,
+        )
+    else:
+        make_batch_candidate(
+            current=catalog_current, items=items, tag=PLUGINS_TAG, public_key=public_key,
+            signing_key=key, output=args.output / "catalog",
+        )
+        verify_batch_candidate(
+            current=catalog_current, candidate=args.output / "catalog",
+            assets=[p for _, p in items], tag=PLUGINS_TAG, public_key=public_key,
+        )
+
+    plan = {"tag": PLUGINS_TAG, "baseCatalog": head or "", "commit": commit, "plugins": planned}
+    (args.output / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    mode = "ci-ephemeral-test-key" if args.rehearsal else "release-key"
+    print(f"Verified {PLUGINS_TAG} ({len(planned)} plugin(s), {mode})")
+
+
+def assemble(args, commit: str, work: Path) -> None:
+    args.output.mkdir(parents=True, exist_ok=True)
     key = args.signing_key.resolve()
     if key.is_relative_to(ROOT) or key.is_relative_to(args.output.resolve()):
         raise ValueError("Keep the signing key outside the checkout and release directory")
@@ -68,88 +401,200 @@ def assemble(args, commit: str, work: Path) -> None:
     if not args.rehearsal and pin != public_key_der_sha256(OFFICIAL):
         raise ValueError("The signing key does not match the release identity")
     mode = "ci-ephemeral-test-key" if args.rehearsal else "release-key"
+
+    if args.target == PLUGINS_TARGET or args.target in ALL_PLUGIN_IDS:
+        _assemble_plugins(args, commit, key, public_key, work)
+        return
+
+    tag, names, _, _ = release_info(args.target, commit)
+    assets = args.output / "assets"
+    assets.mkdir(parents=True)
     current = None
-    if not args.rehearsal and args.target != COMPANION:
-        head = publication.branch_head(maintainer.CATALOG_REF)
+    if not args.rehearsal and args.target == "hub":
+        head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
         if head:
-            current = publication.export_index(head, work / "raw")
-    # Reuse an uploaded signed set on a retry. ECDSA signatures can differ between builds.
-    previous = None if args.rehearsal else maintainer.existing_release(tag)
+            current = publication.export_index(head, work / "raw", cwd=ROOT)
+    previous = None if args.rehearsal else existing_release(tag)
     if args.target == "hub":
         names.extend(publication.retained_hub_assets(previous))
     uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
     if previous and not previous["isDraft"] and uploaded != set(names):
-        raise ValueError(f"Published release {tag} is immutable; seed a legacy Hub index separately or publish a new version")
+        raise ValueError(f"Published release {tag} is immutable; publish a new version")
+
     if uploaded == set(names):
-        maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY, "--dir", assets)
+        output("gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", assets)
+        if args.target == "hub":
+            stable_work = work / "stable"
+            stable_work.mkdir()
+            shutil.copyfile(assets / publication.BOOTSTRAP, stable_work / publication.BOOTSTRAP)
+            publication.prepare_stable_files(stable_work, tag[1:], key)
+            stable_out = args.output / "stable"
+            stable_out.mkdir()
+            for name in publication.STABLE_FILES:
+                shutil.move(stable_work / name, stable_out / name)
     elif args.target == "hub":
         build_bootstrap(commit, key, current, assets)
         (assets / publication.PUBLIC_KEY).unlink()
-        if (ROOT / sdk.MIN_HUB_PATH).is_file():
-            sdk.build_release(assets, ROOT, tag[1:], commit, key)
-        # ECDSA signatures need not be byte-identical. Recheck the retained
-        # files with the missing ones before the publication job resumes a draft.
         for name in sorted(uploaded.intersection(names)):
-            maintainer.output("gh", "release", "download", tag, "--repo", maintainer.REPOSITORY,
-                              "--pattern", name, "--dir", assets, "--clobber")
+            output("gh", "release", "download", tag, "--repo", REPOSITORY,
+                   "--pattern", name, "--dir", assets, "--clobber")
         publication.verify_bootstrap(assets, tag[1:], public_key)
-        publication.prepare_stable_files(assets, tag[1:], key)
-    elif args.target == COMPANION:
-        if not args.companion_zip or args.companion_zip.name != ZIP:
-            raise ValueError(f"Expected the Windows-tested {ZIP}")
-        shutil.copyfile(args.companion_zip, work / ZIP)
-        sign_companion_zip(work / ZIP, signing_key=key, signing_mode=mode, download_url=companion_url(tag))
+        stable_work = work / "stable"
+        stable_work.mkdir()
+        shutil.copyfile(assets / publication.BOOTSTRAP, stable_work / publication.BOOTSTRAP)
+        publication.prepare_stable_files(stable_work, tag[1:], key)
+        stable_out = args.output / "stable"
+        stable_out.mkdir()
+        for name in publication.STABLE_FILES:
+            shutil.move(stable_work / name, stable_out / name)
+    elif args.target == SDK_TARGET:
+        sdk.build_release(assets, ROOT, tag.removeprefix("sdk-v"), commit, key)
+    elif args.target == COMPANION_TARGET:
+        if not args.companion_zip or args.companion_zip.name != COMPANION_ZIP:
+            raise ValueError(f"Expected the Windows-tested {COMPANION_ZIP}")
+        shutil.copyfile(args.companion_zip, work / COMPANION_ZIP)
+        sign_companion_zip(work / COMPANION_ZIP, signing_key=key, signing_mode=mode, download_url=_companion_url(tag))
         for name in names:
             shutil.move(work / name, assets / name)
-    else:
-        built = work / "plugin"
-        build_plugin_release(args.target, tag, key, built, rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
-        shutil.copyfile(built / names[0], assets / names[0])
+        shutil.move(work / "companion-release.json", args.output / "companion-release.json")
+        _verify_companion_manifest(args.output / "companion-release.json", tag, mode)
+
     if {p.name for p in assets.iterdir()} != set(names):
         raise ValueError(f"Unexpected assets for {tag}")
-    if args.target == COMPANION:
-        verify_companion(assets, tag, public_key, mode)
+    if args.target == COMPANION_TARGET:
+        verify_companion_release(release_dir=assets, public_key=public_key)
+    elif args.target == SDK_TARGET:
+        minimum = (ROOT / sdk.MIN_HUB_PATH).read_text(encoding="ascii").strip()
+        sdk.verify_release(assets, tag.removeprefix("sdk-v"), minimum, public_key)
     elif args.target == "hub":
         publication.verify_bootstrap(assets, tag[1:], public_key)
-        publication.verify_stable_files(tag[1:], assets / publication.BOOTSTRAP, assets / publication.MANIFEST_NAME,
-                                        assets / publication.SIGNATURE_NAME, public_key)
-        if (ROOT / sdk.MIN_HUB_PATH).is_file():
-            sdk.verify_release(assets, tag[1:], commit, (ROOT / sdk.MIN_HUB_PATH).read_text().strip(), public_key)
-    else:
-        asset = assets / names[0]
-        entry, _ = entry_from_asset(asset, tag, public_key, maintainer.plugin_channel(ROOT, args.target))
-        make_candidate(current=current, entry=entry, asset=asset, tag=tag, public_key=public_key,
-                       signing_key=key, output=args.output / "catalog")
-        verify_candidate(current=current, candidate=args.output / "catalog", asset=asset, tag=tag, public_key=public_key)
+        stable_out = args.output / "stable"
+        publication.verify_stable_files(
+            tag[1:], assets / publication.BOOTSTRAP,
+            stable_out / publication.MANIFEST_NAME, stable_out / publication.SIGNATURE_NAME, public_key,
+        )
     print(f"Verified {tag} ({mode})")
 
 
+def _publish_plugins(commit: str, staged: Path, work: Path) -> None:
+    plan = json.loads((staged / "plan.json").read_text(encoding="utf-8"))
+    planned = plan.get("plugins", [])
+    if not planned:
+        print("No first-party plugins have pending version updates.")
+        return
+
+    assets = staged / "assets"
+    expected_names = {item["assetName"] for item in planned}
+    if not assets.is_dir() or {p.name for p in assets.iterdir()} != expected_names:
+        raise ValueError(f"Unexpected assets for {PLUGINS_TAG}")
+    asset_paths = [assets / item["assetName"] for item in sorted(planned, key=lambda p: p["id"])]
+
+    current_head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
+    current_dir = publication.export_index(current_head, work / "catalog-current", cwd=ROOT) if current_head else None
+    candidate_dir = staged / "catalog"
+    proposed_doc = _read_index(candidate_dir, OFFICIAL)
+    planned_entries = {item["id"]: next(p for p in proposed_doc["packages"] if p["id"] == item["id"]) for item in planned}
+
+    already_published = False
+    if current_head != (plan.get("baseCatalog") or None):
+        if current_dir is not None:
+            current_doc = _read_index(current_dir, OFFICIAL)
+            current_by_id = {p["id"]: p for p in current_doc["packages"]}
+            if all(current_by_id.get(pid) == entry for pid, entry in planned_entries.items()):
+                already_published = True
+        if not already_published:
+            raise ValueError("CATALOG_BASE_CHANGED: catalog advanced; re-run Release workflow")
+    else:
+        verify_batch_candidate(
+            current=current_dir, candidate=candidate_dir, assets=asset_paths, tag=PLUGINS_TAG, public_key=OFFICIAL,
+        )
+        if current_dir is not None and _read_index(current_dir, OFFICIAL) == proposed_doc:
+            already_published = True
+
+    existing = existing_release(PLUGINS_TAG)
+    existing_body = (existing or {}).get("body") or ""
+    body = render_plugins_release_body(proposed_doc, existing_body, planned, commit, source_root=ROOT)
+    if existing is None:
+        ensure_source_tag(ROOT, PLUGINS_TAG, commit, allow_existing_move=True)
+        output(
+            "gh", "release", "create", PLUGINS_TAG, "-R", REPOSITORY, "--verify-tag", "--target", commit,
+            "--latest=false", "--prerelease=false", "--title", PLUGINS_TITLE, "--notes", body, *asset_paths,
+        )
+    else:
+        existing_by_name = {a["name"]: a for a in existing.get("assets", [])}
+        missing: list[Path] = []
+        for path in asset_paths:
+            item = existing_by_name.get(path.name)
+            if item is None:
+                missing.append(path)
+                continue
+            if item["state"].lower() != "uploaded" or item["digest"] != "sha256:" + sha256_digest(path):
+                raise ValueError(f"Existing {PLUGINS_TAG} attachment differs from the signed run: {path.name}")
+        if missing:
+            output("gh", "release", "upload", PLUGINS_TAG, "-R", REPOSITORY, *missing)
+        if existing.get("isDraft"):
+            output(
+                "gh", "release", "edit", PLUGINS_TAG, "-R", REPOSITORY,
+                "--draft=false", "--latest=false", "--prerelease=false",
+            )
+
+    publication.confirm_public_assets(REPOSITORY, PLUGINS_TAG, assets)
+
+    if not already_published:
+        summary = ", ".join(f"{item['id']} {item['version']}" for item in planned)
+        publication.promote_catalog(candidate_dir, current_head, OFFICIAL, f"Publish {summary}", repo_dir=ROOT)
+
+    refreshed_head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
+    active_doc = _read_index(
+        publication.export_index(refreshed_head, work / "catalog-after", cwd=ROOT), OFFICIAL
+    ) if refreshed_head else proposed_doc
+    active_by_id = {pkg["id"]: pkg.get("assetName") or f"{pkg['id']}-{pkg['version']}.mihub"
+                    for pkg in active_doc.get("packages", [])}
+    latest_release = existing_release(PLUGINS_TAG)
+    if latest_release is not None:
+        asset_names = [a["name"] for a in latest_release.get("assets", []) if a["state"].lower() == "uploaded"]
+        for obsolete in select_obsolete_plugin_assets(asset_names, active_by_id, keep=PLUGINS_KEEP_VERSIONS):
+            try:
+                output("gh", "release", "delete-asset", PLUGINS_TAG, obsolete, "-R", REPOSITORY, "--yes")
+            except RuntimeError as exc:
+                print(f"Warning: failed to prune obsolete asset {obsolete}: {exc}", file=sys.stderr)
+        final_body = render_plugins_release_body(active_doc, existing_body, planned, commit, source_root=ROOT)
+        if existing is not None or final_body != body:
+            output(
+                "gh", "release", "edit", PLUGINS_TAG, "-R", REPOSITORY,
+                "--title", PLUGINS_TITLE, "--notes", final_body,
+            )
+    print(f"Published {PLUGINS_TAG} ({len(planned)} plugin(s))")
+
+
 def publish(target: str, commit: str, staged: Path, work: Path) -> None:
+    if target == PLUGINS_TARGET or target in ALL_PLUGIN_IDS:
+        _publish_plugins(commit, staged, work)
+        return
+
     tag, names, title, notes = release_info(target, commit)
     assets = staged / "assets"
-    release = maintainer.existing_release(tag)
+    release = existing_release(tag)
     if target == "hub":
         names.extend(publication.retained_hub_assets(release))
     if {p.name for p in assets.iterdir()} != set(names):
         raise ValueError(f"Unexpected assets for {tag}")
     public = bool(release and not release["isDraft"])
-    candidate = ""
+
     if target == "hub":
         publication.verify_bootstrap(assets, tag[1:], OFFICIAL)
-        publication.verify_stable_files(tag[1:], assets / publication.BOOTSTRAP, assets / publication.MANIFEST_NAME,
-                                        assets / publication.SIGNATURE_NAME, OFFICIAL)
-        if (ROOT / sdk.MIN_HUB_PATH).is_file():
-            sdk.verify_release(assets, tag[1:], commit, (ROOT / sdk.MIN_HUB_PATH).read_text().strip(), OFFICIAL)
-    elif target == COMPANION:
-        verify_companion(assets, tag, OFFICIAL, "release-key")
-    else:
-        base = work / "catalog-checkout"
-        parent = maintainer.catalog_checkout(maintainer.git(ROOT, "remote", "get-url", "origin"), base)
-        # A competing local release may advance the catalog between jobs. Re-run from signing on the new base.
-        verify_candidate(current=base if parent else None, candidate=staged / "catalog", asset=assets / names[0],
-                         tag=tag, public_key=OFFICIAL)
-        candidate = maintainer.push_candidate(base, staged / "catalog", tag, public)
-    maintainer.ensure_source_tag(ROOT, tag, commit)
+        stable_dir = staged / "stable"
+        publication.verify_stable_files(
+            tag[1:], assets / publication.BOOTSTRAP,
+            stable_dir / publication.MANIFEST_NAME, stable_dir / publication.SIGNATURE_NAME, OFFICIAL,
+        )
+    elif target == SDK_TARGET:
+        minimum = (ROOT / sdk.MIN_HUB_PATH).read_text(encoding="ascii").strip()
+        sdk.verify_release(assets, tag.removeprefix("sdk-v"), minimum, OFFICIAL)
+    elif target == COMPANION_TARGET:
+        verify_companion_release(release_dir=assets, public_key=OFFICIAL)
+
+    ensure_source_tag(ROOT, tag, commit)
     existing_assets = (release or {}).get("assets", [])
     for item in existing_assets:
         name = item["name"]
@@ -157,14 +602,20 @@ def publish(target: str, commit: str, staged: Path, work: Path) -> None:
                 or item["digest"] != "sha256:" + sha256_digest(assets / name)):
             raise ValueError(f"Existing {tag} attachment differs from the signed run: {name}")
     if len(existing_assets) != len(names):
-        maintainer.stage_assets(tag, commit, release, [assets / n for n in names], title, notes)
-    if target == COMPANION:
-        if not public:
-            maintainer.output("gh", "release", "edit", tag, "--repo", maintainer.REPOSITORY, "--verify-tag",
-                              "--draft=false", "--prerelease=false", "--latest=false")
-        publication.confirm_public_assets(maintainer.REPOSITORY, tag, assets)
-    elif candidate is not None:
-        publication.publish(tag, candidate, maintainer.REPOSITORY, OFFICIAL, work)
+        stage_assets(tag, commit, release, [assets / n for n in names], title, notes)
+
+    if not public:
+        if target == "hub":
+            publication.check_hub_publication(REPOSITORY, tag[1:], OFFICIAL)
+        output(
+            "gh", "release", "edit", tag, "-R", REPOSITORY, "--verify-tag",
+            "--draft=false", "--prerelease=false",
+            "--latest=true" if target == "hub" else "--latest=false",
+        )
+
+    publication.confirm_public_assets(REPOSITORY, tag, assets)
+    if target == "hub":
+        publication.promote_stable(staged / "stable", OFFICIAL, REPOSITORY)
     print(f"Published {tag}")
 
 
@@ -179,11 +630,11 @@ def main() -> None:
     prepare.add_argument("--rehearsal", action="store_true")
     post = commands.add_parser("publish")
     for cmd in (prepare, post):
-        cmd.add_argument("--target", required=True, choices=["hub", COMPANION, *ALL_PLUGIN_IDS])
+        cmd.add_argument("--target", required=True, choices=ALL_TARGETS)
         cmd.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     commit = os.environ["GITHUB_SHA"]
-    if os.environ["GITHUB_REPOSITORY"] != maintainer.REPOSITORY or maintainer.git(ROOT, "rev-parse", "HEAD") != commit:
+    if os.environ["GITHUB_REPOSITORY"] != REPOSITORY or git(ROOT, "rev-parse", "HEAD") != commit:
         raise ValueError("The checkout does not match the selected release source")
     with tempfile.TemporaryDirectory() as tmp:
         if args.command == "assemble":

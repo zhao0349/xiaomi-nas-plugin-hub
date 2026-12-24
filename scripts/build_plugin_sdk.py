@@ -8,10 +8,12 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION_PATH = "plugin_sdk/VERSION"
 MIN_HUB_PATH = "plugin_sdk/MIN_HUB_VERSION"
 FILES = (
     "plugin_sdk/__init__.py", "plugin_sdk/cli.py", "plugin_sdk/runtime.py",
-    "plugin_sdk/publisher.py", "plugin_sdk/preview.py", "plugin_sdk/scaffold.py", MIN_HUB_PATH,
+    "plugin_sdk/publisher.py", "plugin_sdk/preview.py", "plugin_sdk/scaffold.py",
+    VERSION_PATH, MIN_HUB_PATH,
     "plugin_sdk/templates/index.html", "plugin_sdk/templates/static.js", "plugin_sdk/templates/wsgi.js",
     "plugin_sdk/templates/app.py", "plugin_sdk/templates/icon.png",
     "plugin_sdk/templates/gitignore.txt", "plugin_sdk/templates/README.md.tmpl",
@@ -43,7 +45,12 @@ def build(output: Path, *, source: Path = ROOT, commit: str | None = None) -> No
         write("plugin_sdk/COPYING.md", read("COPYING.md"))
 
 
-def release_names(version: str) -> tuple[str, str, str]:
+def release_names(version: str) -> tuple[str, str]:
+    stem = f"xmhub-plugin-{version}"
+    return stem + ".pyz", stem + ".pyz.sig"
+
+
+def legacy_release_names(version: str) -> tuple[str, str, str]:
     stem = f"xmhub-plugin-{version}"
     return stem + ".pyz", stem + ".json", stem + ".json.sig"
 
@@ -56,20 +63,23 @@ def release_metadata(archive: Path, version: str, commit: str, minimum: str) -> 
 
 def build_release(output: Path, source: Path, version: str, commit: str, key: Path) -> None:
     from hub.signing import sign_detached
-    archive, metadata, signature = (output / name for name in release_names(version))
+    source_version = subprocess.check_output(["git", "show", f"{commit}:{VERSION_PATH}"], cwd=source, text=True).strip()
+    if source_version != version:
+        raise ValueError(f"SDK version in {VERSION_PATH} ({source_version}) differs from requested version ({version})")
+    archive, signature = (output / name for name in release_names(version))
     build(archive, source=source, commit=commit)
-    minimum = subprocess.check_output(["git", "show", f"{commit}:{MIN_HUB_PATH}"], cwd=source, text=True).strip()
-    record = release_metadata(archive, version, commit, minimum)
-    metadata.write_bytes((json.dumps(record, indent=2) + "\n").encode("utf-8"))
-    sign_detached(metadata, key, signature)
+    sign_detached(archive, key, signature)
 
 
-def verify_release(output: Path, version: str, commit: str, minimum: str, key: Path) -> None:
+def verify_release(output: Path, version: str, minimum: str, key: Path) -> None:
     from hub.signing import verify_detached
-    archive, metadata, signature = (output / name for name in release_names(version))
-    verify_detached(metadata, signature, key)
-    if json.loads(metadata.read_bytes()) != release_metadata(archive, version, commit, minimum):
-        raise ValueError("SDK archive or release metadata differs from the signed source")
+    archive, signature = (output / name for name in release_names(version))
+    verify_detached(archive, signature, key)
+    with zipfile.ZipFile(archive, "r") as zf:
+        actual_version = zf.read(VERSION_PATH).decode("ascii").strip()
+        actual_min = zf.read(MIN_HUB_PATH).decode("ascii").strip()
+    if actual_version != version or actual_min != minimum:
+        raise ValueError("SDK archive version or minHubVersion differs from the release")
 
 
 if __name__ == "__main__":

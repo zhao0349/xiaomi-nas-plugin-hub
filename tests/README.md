@@ -63,9 +63,9 @@
 | `test_docs_hygiene.py` | `scripts/check_docs_hygiene.py` 回归检查，约束长期文档不写入 PR 编号、提交 SHA 与覆盖表越界内容 |
 | `test_plugin_sdk_init.py` | 独立插件 SDK `static` 与 `wsgi` 模板初始化及构建校验 |
 | `test_bootstrap_release.py` | 首次安装离线归档的公钥绑定、空目录启动与单插件精确构建 |
-| `test_catalog_candidate.py` | 单插件候选发布与跨版本签名目录兼容校验 |
-| `test_publish_signed_release.py` | 基于本地裸 Git 仓库的签名发版晋级、冲突重试与稳定版 `seed_hub_stable` 流程 |
-| `test_release_command.py` | 维护者发版 CLI、SDK 下载回退保护、草稿断点续传与并发目录变基 |
+| `test_catalog_candidate.py` | 单插件与滚动 `plugins` 批量候选发布、幂等重试与跨版本签名目录兼容校验 |
+| `test_publish_signed_release.py` | 基于本地裸 Git 仓库的 `hub-stable` / `catalog` 分支晋级、防回退与公开附件摘要校验 |
+| `test_release_command.py` | Actions 统一发版（Hub、SDK、伴侣、滚动 `plugins` 单发与 `plugins-changed` 批发、旧版裁剪）与 SDK 新旧下载格式兼容 |
 | `test_cnb_mirror_sync.py` | CNB 云原生构建自包含同步脚本、腾讯云内网 OpenAPI 直传、Range 分片回退、验签门控与精简 `main` 镜像 |
 | `test_trigger_cnb_mirror.py` | GitHub Actions 轻触发信号、gzip 紧凑清单编解码、`api_trigger_mirror` 触发与构建状态轮询 |
 | `test_update_catalog_mirrors.py` | 签名 `catalog.json` 顶层 `githubMirrors` 动态加速前缀热更新、只改加速源防篡改校验与并发变基保护 |

@@ -9,7 +9,7 @@ on:
         type: choice
         required: true
         default: hub
-        options: [hub, devicemanager, dockerctl, pcbackup, motrix, webdav, qbittorrent, 115sync, aliyundrivesync, nvr, songloft, micloudbackup, windows-companion]
+        options: [hub, plugins-changed, devicemanager, dockerctl, pcbackup, motrix, webdav, qbittorrent, 115sync, aliyundrivesync, nvr, songloft, micloudbackup, plugin-sdk, windows-companion]
       publish:
         description: Publish the signed release (leave unchecked for a rehearsal)
         type: boolean
@@ -81,17 +81,17 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install the pinned PNG verifier
-        if: inputs.target != 'hub' && inputs.target != 'windows-companion'
+        if: inputs.target != 'hub' && inputs.target != 'windows-companion' && inputs.target != 'plugin-sdk'
         run: |
           python -m pip install --only-binary=:all: "$(grep -i '^pillow==' companion/pcbackup/requirements-build.txt)"
-      - name: Read the NVR engine Go version
-        if: inputs.target == 'nvr'
+      - name: Read the Go version for NVR / Songloft builds
+        if: inputs.target == 'nvr' || inputs.target == 'songloft' || inputs.target == 'plugins-changed'
         id: go
         run: |
           version=$(jq -er '.mibeeNvrBinary.sourceBuild.goVersion | ltrimstr("go")' adapters/nvr/spec.json)
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: inputs.target == 'nvr'
+        if: inputs.target == 'nvr' || inputs.target == 'songloft' || inputs.target == 'plugins-changed'
         with:
           go-version: ${{ steps.go.outputs.version }}
           cache: false
@@ -100,11 +100,6 @@ jobs:
         with:
           name: ${{ needs.windows.outputs.artifact }}
           path: ${{ runner.temp }}/windows
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: inputs.target == 'songloft'
-        with:
-          go-version: '1.26.2'
-          cache: false
       - name: Sign and verify the release or rehearsal
         shell: bash
         env:
