@@ -39,6 +39,12 @@ import {
   resolveDockerTabRefreshScope,
 } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
+import {
+  computeTaskOverlaps,
+  formatOverlapLabelPreview,
+  normalizeLogicalPath,
+} from '../workbenches/micloudbackup/overlap.ts';
+import type { MiCloudTaskSummary } from '../workbenches/micloudbackup/types.ts';
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
@@ -2328,4 +2334,91 @@ test('NVR fullscreen window shortcut helper handles Shadow DOM retargeting, comp
     ),
     { kind: 'ignore' },
   );
+});
+
+test('MiCloudBackup task overlap detection distinguishes same vs different destinations', () => {
+  assert.equal(normalizeLogicalPath('/nas/pool0/u10001/data/Mi///'), '/nas/pool0/u10001/data/Mi');
+  assert.equal(formatOverlapLabelPreview(['相机', '屏幕截图', '下载', '微信'], 2), '相机、屏幕截图 等 4 个相册');
+
+  const baseTask: MiCloudTaskSummary = {
+    id: 'task_a',
+    name: '单相册任务',
+    accountId: 'acct_1',
+    accountLabel: '主账号',
+    taskType: 'gallery',
+    targetDir: '/nas/pool0/u10001/data/Mi',
+    selectedAlbumIds: ['1', '2'],
+    selectedSharedAlbumIds: ['sh_1'],
+    includePrivateAlbum: true,
+    privateParentPath: '/nas/pool0/u10001/data/Mi',
+    privateFolderName: '私密',
+    privateHideDot: true,
+    privateEffectivePath: '/nas/pool0/u10001/data/Mi/.私密',
+    dirPreset: 'album_flat',
+    schedule: 'daily',
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    enabled: true,
+    syncedCount: 10,
+    failedCount: 0,
+    lastRunAt: null,
+    lastRunStatus: 'succeeded',
+    lastRunMessage: '',
+    runtimeState: 'idle',
+    progress: null,
+  };
+  const otherAcctTask: MiCloudTaskSummary = { ...baseTask, id: 'task_other_acct', accountId: 'acct_2' };
+
+  // Same destination overlap (with trailing slash normalization)
+  const same = computeTaskOverlaps(
+    {
+      accountId: 'acct_1',
+      targetDir: '/nas/pool0/u10001/data/Mi/',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: ['1', '3'],
+      selectedSharedAlbumIds: ['sh_1'],
+      includePrivateAlbum: true,
+      privateEffectivePath: '/nas/pool0/u10001/data/Mi/.私密/',
+    },
+    [baseTask, otherAcctTask],
+    { sh_1: '家庭共享' },
+  );
+  assert.equal(same.length, 1);
+  assert.equal(same[0].task.id, 'task_a');
+  assert.deepEqual(same[0].sameDestLabels, ['相机', '家庭共享（共享）', '私密相册']);
+  assert.deepEqual(same[0].diffDestLabels, []);
+
+  // Different dirPreset / private path -> diffDestLabels
+  const diff = computeTaskOverlaps(
+    {
+      accountId: 'acct_1',
+      targetDir: '/nas/pool0/u10001/data/Mi',
+      dirPreset: 'album_ym',
+      selectedAlbumIds: ['1'],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: true,
+      privateEffectivePath: '/nas/pool0/u10001/data/Other/.私密',
+    },
+    [baseTask],
+  );
+  assert.equal(diff.length, 1);
+  assert.deepEqual(diff[0].sameDestLabels, []);
+  assert.deepEqual(diff[0].diffDestLabels, ['相机', '私密相册']);
+
+  // Editing self must not trigger overlap warning
+  const selfOnly = computeTaskOverlaps(
+    {
+      id: 'task_a',
+      accountId: 'acct_1',
+      targetDir: '/nas/pool0/u10001/data/Mi',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: ['1', '2'],
+      selectedSharedAlbumIds: ['sh_1'],
+      includePrivateAlbum: true,
+      privateEffectivePath: '/nas/pool0/u10001/data/Mi/.私密',
+    },
+    [baseTask],
+  );
+  assert.equal(selfOnly.length, 0);
 });

@@ -5,7 +5,13 @@ import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { TimePicker } from '../../components/TimePicker';
+import {
+  MAX_SUBFOLDER_NAME_CHARS,
+  MAX_SUBFOLDER_NAME_UTF8_BYTES,
+  validateCreateSubfolderInput,
+} from '../../lib/pluginWorkbenches';
 import { mcbGet, mcbPost } from './client';
+import { computeTaskOverlaps, formatOverlapLabelPreview } from './overlap';
 import type {
   MiCloudAccountSummary,
   MiCloudAlbumItem,
@@ -45,6 +51,8 @@ export interface TaskModalProps {
   editingTask: MiCloudTaskSummary | null;
   accounts: MiCloudAccountSummary[];
   defaultDataRoot: string;
+  existingTasks?: MiCloudTaskSummary[];
+  onSwitchToEditTask?: (task: MiCloudTaskSummary) => void;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -54,6 +62,8 @@ export function TaskModal({
   editingTask,
   accounts,
   defaultDataRoot,
+  existingTasks,
+  onSwitchToEditTask,
   onClose,
   onSaved,
 }: TaskModalProps) {
@@ -252,13 +262,29 @@ export function TaskModal({
   const privateFolderValidationError = useMemo(() => {
     if (!includePrivate) return '';
     if (!privateFolderName) return '请输入私密相册子文件夹名称';
-    if (privateFolderName !== privateFolderName.trim()) return '子文件夹名称首尾不能包含空白字符';
     if (privateFolderName.includes('.')) {
       return '子文件夹名称禁止包含点号（.）；如需隐藏目录，请勾选「存为隐藏目录」由系统自动添加前缀';
     }
-    if (/[\\/<>:"|?*]/.test(privateFolderName)) return '子文件夹名称包含非法字符';
+    const stage1 = validateCreateSubfolderInput(
+      privateParentPath || targetDir || defaultDataRoot,
+      privateFolderName,
+    );
+    if (!stage1.valid && stage1.error) {
+      return stage1.error;
+    }
+    const eff = privateHideDot ? `.${privateFolderName}` : privateFolderName;
+    if (
+      Array.from(eff).length > MAX_SUBFOLDER_NAME_CHARS ||
+      new TextEncoder().encode(eff).length > MAX_SUBFOLDER_NAME_UTF8_BYTES
+    ) {
+      return '生效目录名称过长（最多 120 个字符且 UTF-8 不超过 255 字节）';
+    }
+    const effLow = eff.toLowerCase();
+    if (effLow.startsWith('.xmhub-') || effLow.startsWith('.xiaomi-')) {
+      return '禁止使用受保护的插件内部隐藏目录前缀';
+    }
     return '';
-  }, [includePrivate, privateFolderName]);
+  }, [includePrivate, privateFolderName, privateHideDot, privateParentPath, targetDir, defaultDataRoot]);
 
   const effectivePrivatePreview = useMemo(() => {
     const parent = (privateParentPath || targetDir || defaultDataRoot).replace(/\/+$/, '');
@@ -266,6 +292,49 @@ export function TaskModal({
     const eff = privateHideDot ? `.${privateFolderName}` : privateFolderName;
     return `${parent}/${eff}`;
   }, [privateParentPath, targetDir, defaultDataRoot, privateFolderName, privateHideDot]);
+
+  const albumNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const alb of albums) {
+      map[alb.albumId] = alb.name;
+    }
+    if (privateAlbumInfo?.albumId && privateAlbumInfo.name) {
+      map[privateAlbumInfo.albumId] = privateAlbumInfo.name;
+    }
+    return map;
+  }, [albums, privateAlbumInfo]);
+
+  const overlaps = useMemo(
+    () =>
+      computeTaskOverlaps(
+        {
+          id: editingTask?.id,
+          accountId,
+          targetDir,
+          dirPreset,
+          selectedAlbumIds: selectedAlbums,
+          selectedSharedAlbumIds: selectedShared,
+          includePrivateAlbum: includePrivate,
+          privateEffectivePath: includePrivate ? effectivePrivatePreview : '',
+        },
+        existingTasks ?? [],
+        albumNameMap,
+      ),
+    [
+      editingTask?.id,
+      accountId,
+      targetDir,
+      dirPreset,
+      selectedAlbums,
+      selectedShared,
+      includePrivate,
+      effectivePrivatePreview,
+      existingTasks,
+      albumNameMap,
+    ],
+  );
+  const sameDestOverlaps = overlaps.filter((o) => o.sameDestLabels.length > 0);
+  const diffDestOverlaps = overlaps.filter((o) => o.diffDestLabels.length > 0);
 
   const handleSave = async () => {
     setError('');
@@ -510,24 +579,27 @@ export function TaskModal({
                     </button>
                   </div>
                 </div>
-                <div className="mcb-field-row">
-                  <label className="mcb-field mcb-grow">
-                    <span className="mcb-field-label">子文件夹名称（禁止输入点号 `.`）</span>
+                <div className="mcb-field">
+                  <label className="mcb-field-label" htmlFor="mcb-private-folder-input">
+                    子文件夹名称（禁止输入点号 `.`）
+                  </label>
+                  <div className="mcb-field-row">
                     <input
+                      id="mcb-private-folder-input"
                       type="text"
-                      className="hg-input"
+                      className="hg-input mcb-grow"
                       value={privateFolderName}
                       onChange={(e) => setPrivateFolderName(e.target.value)}
                       placeholder="例如：私密相册"
                       data-testid="mcb-private-folder-input"
                     />
-                  </label>
-                  <HyperGlassCheckbox
-                    checked={privateHideDot}
-                    onChange={setPrivateHideDot}
-                    label="存为隐藏目录（自动加 . 前缀）"
-                    testId="mcb-private-hidedot-checkbox"
-                  />
+                    <HyperGlassCheckbox
+                      checked={privateHideDot}
+                      onChange={setPrivateHideDot}
+                      label="存为隐藏目录（自动加 . 前缀）"
+                      testId="mcb-private-hidedot-checkbox"
+                    />
+                  </div>
                 </div>
                 {privateFolderValidationError ? (
                   <p className="mcb-field-error" role="alert" data-testid="mcb-private-folder-error">
@@ -543,6 +615,43 @@ export function TaskModal({
               </p>
             )}
           </div>
+
+          {overlaps.length > 0 ? (
+            <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-overlap-warn">
+              {sameDestOverlaps.length > 0 ? (
+                <div className="mcb-form-stack" style={{ gap: 6 }}>
+                  <p style={{ margin: 0 }}>
+                    <strong>检测到重叠相册（落盘路径一致）：</strong>
+                    {sameDestOverlaps
+                      .map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.sameDestLabels)}）`)
+                      .join('；')}
+                    。已有文件将按本地 SHA-1 直接跳过，不会重复下载或覆盖；但仍建议直接编辑原任务扩大范围，或在保存新任务后停用/删除旧任务（删除任务不会删除已备份的 NAS 文件）。
+                  </p>
+                  {!editingTask && sameDestOverlaps.length === 1 && onSwitchToEditTask ? (
+                    <div>
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm"
+                        onClick={() => onSwitchToEditTask(sameDestOverlaps[0].task)}
+                        data-testid="mcb-switch-to-edit-overlap"
+                      >
+                        改为编辑原任务「{sameDestOverlaps[0].task.name}」
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {diffDestOverlaps.length > 0 ? (
+                <p style={{ margin: 0 }}>
+                  <strong>检测到重叠相册（落盘路径不同）：</strong>
+                  {diffDestOverlaps
+                    .map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.diffDestLabels)}）`)
+                    .join('；')}
+                  。因目标目录或目录组织方式不同，重叠相册会在各自目录分别保存副本。
+                </p>
+              ) : null}
+            </div>
+          ) : null}
 
           <div className="mcb-field-row">
             <div className="mcb-field mcb-grow">
@@ -576,9 +685,9 @@ export function TaskModal({
             ) : null}
           </div>
 
-          <div className="mcb-field-row">
-            <div className="mcb-field">
-              <span className="mcb-field-label">下载限速（0 为不限速）</span>
+          <div className="mcb-field">
+            <span className="mcb-field-label">下载限速（0 为不限速）</span>
+            <div className="mcb-field-row">
               <HyperGlassNumberInput
                 value={speedLimitKBps}
                 onChange={setSpeedLimitKBps}
@@ -588,12 +697,12 @@ export function TaskModal({
                 unit="KB/s"
                 stepperLabel="下载限速"
               />
+              <HyperGlassCheckbox
+                checked={enabled}
+                onChange={setEnabled}
+                label="启用此任务（定时触发）"
+              />
             </div>
-            <HyperGlassCheckbox
-              checked={enabled}
-              onChange={setEnabled}
-              label="启用此任务（定时触发）"
-            />
           </div>
 
           <div className="mcb-field">

@@ -51,6 +51,9 @@ interface MockTask {
     skipped: number;
     failed: number;
     bytes: number;
+    processed?: number;
+    totalItems?: number | null;
+    percent?: number | null;
   } | null;
 }
 

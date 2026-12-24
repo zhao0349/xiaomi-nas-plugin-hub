@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { mcbGet, mcbPost } from './micloudbackup/client';
+import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskModal } from './micloudbackup/TaskModal';
 import {
   formatBytes,
@@ -25,7 +27,7 @@ export function MiCloudBackupWorkbench() {
   const [state, setState] = useState<MiCloudStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const toast = useToast();
   const [accountFilter, setAccountFilter] = useState('all');
 
   // Modals
@@ -45,7 +47,6 @@ export function MiCloudBackupWorkbench() {
   const [modalError, setModalError] = useState('');
 
   const abortRef = useRef<AbortController | null>(null);
-  const noticeTimerRef = useRef<number | null>(null);
 
   const refreshState = useCallback(async (quiet = false) => {
     abortRef.current?.abort();
@@ -70,10 +71,6 @@ export function MiCloudBackupWorkbench() {
     void refreshState(false);
     return () => {
       abortRef.current?.abort();
-      if (noticeTimerRef.current !== null) {
-        window.clearTimeout(noticeTimerRef.current);
-        noticeTimerRef.current = null;
-      }
     };
   }, [refreshState]);
 
@@ -85,17 +82,6 @@ export function MiCloudBackupWorkbench() {
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [hasActiveQueue, refreshState]);
-
-  const showNotice = (msg: string) => {
-    setNotice(msg);
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      noticeTimerRef.current = null;
-      setNotice((prev) => (prev === msg ? '' : prev));
-    }, 5000);
-  };
 
   const accounts = state?.accounts ?? [];
   const tasks = state?.tasks ?? [];
@@ -132,7 +118,7 @@ export function MiCloudBackupWorkbench() {
     setError('');
     try {
       await mcbPost('accounts/refresh', { accountId: acct.accountId });
-      showNotice(`已刷新账号「${acct.nickname}」状态`);
+      toast(`已刷新账号「${acct.nickname}」状态`);
       await refreshState(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : '刷新账号失败');
@@ -144,7 +130,7 @@ export function MiCloudBackupWorkbench() {
     setError('');
     try {
       await mcbPost(path, { taskId: task.id });
-      showNotice(successMsg);
+      toast(successMsg);
       await refreshState(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : '任务操作失败');
@@ -208,7 +194,6 @@ export function MiCloudBackupWorkbench() {
       </div>
 
       {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
-      {notice ? <p role="status" className="hg-modal-info-box">{notice}</p> : null}
 
       {loading && !state ? (
         <section className="mcb-card mcb-empty" aria-busy="true">
@@ -246,110 +231,167 @@ export function MiCloudBackupWorkbench() {
                   task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
                 );
                 const prog = task.progress;
+                const cardOverlaps = computeTaskOverlaps(
+                  {
+                    id: task.id,
+                    accountId: task.accountId,
+                    targetDir: task.targetDir,
+                    dirPreset: task.dirPreset,
+                    selectedAlbumIds: task.selectedAlbumIds,
+                    selectedSharedAlbumIds: task.selectedSharedAlbumIds,
+                    includePrivateAlbum: task.includePrivateAlbum,
+                    privateEffectivePath: task.includePrivateAlbum ? task.privateEffectivePath : '',
+                  },
+                  tasks,
+                );
+                const sameOverlaps = cardOverlaps.filter((o) => o.sameDestLabels.length > 0);
+                const diffOverlaps = cardOverlaps.filter((o) => o.diffDestLabels.length > 0);
+                const hasPrivatePath = Boolean(task.includePrivateAlbum && task.privateEffectivePath);
                 return (
                   <article key={task.id} className="mcb-card" data-testid={`mcb-task-card-${task.id}`}>
                     <div className="mcb-card-header">
                       <div className="mcb-card-title-wrap">
-                        <h3 className="mcb-card-title">{task.name}</h3>
+                        <div className="mcb-card-title-row">
+                          <h3 className="mcb-card-title">{task.name}</h3>
+                          <div className="mcb-badges">
+                            <span className="mcb-badge mcb-badge-primary">云相册</span>
+                            {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
+                            <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
+                          </div>
+                        </div>
                         <span className="mcb-card-sub">{task.accountLabel}</span>
                       </div>
-                      <div className="mcb-badges">
-                        <span className="mcb-badge mcb-badge-primary">云相册</span>
-                        {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
-                        <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
+                      <div className="mcb-card-actions">
+                        {task.runtimeState === 'idle' ? (
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm hg-btn-primary"
+                            onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入备份队列`)}
+                            data-testid={`mcb-run-task-${task.id}`}
+                          >
+                            立即备份
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            onClick={() => void handleTaskAction('tasks/stop', task, `已请求停止任务「${task.name}」`)}
+                          >
+                            停止
+                          </button>
+                        )}
+                        {task.failedCount > 0 ? (
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            onClick={() => void openFailedModal(task)}
+                            data-testid={`mcb-failed-btn-${task.id}`}
+                          >
+                            失败项 ({task.failedCount})
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => {
+                            setEditingTask(task);
+                            setTaskModalOpen(true);
+                          }}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => {
+                            setModalError('');
+                            setConfirmDeleteTask(task);
+                          }}
+                        >
+                          删除
+                        </button>
                       </div>
                     </div>
 
                     <dl className="mcb-meta-list">
-                      <dt>目标目录</dt>
-                      <dd>{task.targetDir}</dd>
-                      {task.includePrivateAlbum && task.privateEffectivePath ? (
-                        <>
+                      <div className={hasPrivatePath ? 'mcb-meta-item mcb-meta-item-half' : 'mcb-meta-item mcb-meta-item-full'}>
+                        <dt>目标目录</dt>
+                        <dd>{task.targetDir}</dd>
+                      </div>
+                      {hasPrivatePath ? (
+                        <div className="mcb-meta-item mcb-meta-item-half">
                           <dt>私密目录</dt>
                           <dd>{task.privateEffectivePath}</dd>
-                        </>
+                        </div>
                       ) : null}
-                      <dt>相册范围</dt>
-                      <dd>
-                        普通 {task.selectedAlbumIds.length} · 共享 {task.selectedSharedAlbumIds.length}
-                        {task.includePrivateAlbum ? ' · 私密相册' : ''}
-                      </dd>
-                      <dt>同步计划</dt>
-                      <dd>
-                        {task.enabled ? scheduleLabel(task.schedule, task.dailyTime) : '已停用定时'}
-                      </dd>
-                      <dt>已同步/失败</dt>
-                      <dd>
-                        {task.syncedCount} / {task.failedCount}
-                      </dd>
-                      <dt>上次运行</dt>
-                      <dd>{formatTimestamp(task.lastRunAt)}</dd>
+                      <div className="mcb-meta-item">
+                        <dt>相册范围</dt>
+                        <dd>
+                          普通 {task.selectedAlbumIds.length} · 共享 {task.selectedSharedAlbumIds.length}
+                          {task.includePrivateAlbum ? ' · 私密相册' : ''}
+                        </dd>
+                      </div>
+                      <div className="mcb-meta-item">
+                        <dt>同步计划</dt>
+                        <dd>
+                          {task.enabled ? scheduleLabel(task.schedule, task.dailyTime) : '已停用定时'}
+                        </dd>
+                      </div>
+                      <div className="mcb-meta-item">
+                        <dt>已同步 / 失败</dt>
+                        <dd className="hg-tabular-nums">
+                          {task.syncedCount} / {task.failedCount}
+                        </dd>
+                      </div>
+                      <div className="mcb-meta-item">
+                        <dt>上次运行</dt>
+                        <dd className="hg-tabular-nums">{formatTimestamp(task.lastRunAt)}</dd>
+                      </div>
                     </dl>
 
                     {task.runtimeState === 'running' && prog ? (
                       <div className="mcb-form-stack">
-                        <ProgressBar
-                          ariaLabel={`${task.name} 备份进度`}
-                          spec={{ kind: 'task', percent: 50, phase: 'running' }}
-                        />
+                        {typeof prog.percent === 'number' && Number.isFinite(prog.percent) ? (
+                          <ProgressBar
+                            ariaLabel={`${task.name} 备份进度`}
+                            spec={{ kind: 'task', percent: prog.percent, phase: 'running' }}
+                          />
+                        ) : (
+                          <div
+                            className="hg-op-indeterminate-track"
+                            role="progressbar"
+                            aria-label={`${task.name} 备份进度`}
+                            aria-valuetext={prog.phase === 'scanning' ? '正在扫描云端相册' : '执行中'}
+                          >
+                            <div className="hg-op-indeterminate-bar" />
+                          </div>
+                        )}
                         <span className="mcb-card-sub">
-                          正在处理：{prog.currentFile || '准备中…'}（新增 {prog.downloaded} / 跳过 {prog.skipped} / 失败 {prog.failed}）
+                          {prog.phase === 'scanning'
+                            ? '正在扫描云端相册…'
+                            : `正在处理：${prog.currentFile || '准备中…'}`}
+                          {typeof prog.totalItems === 'number' && prog.totalItems > 0
+                            ? `（${prog.processed ?? prog.downloaded + prog.skipped + prog.failed}/${prog.totalItems}）`
+                            : ''}
+                          {` · 新增 ${prog.downloaded} / 跳过 ${prog.skipped} / 失败 ${prog.failed}`}
+                          {prog.bytes > 0 ? ` · 已传输 ${formatBytes(prog.bytes)}` : ''}
                         </span>
                       </div>
                     ) : task.lastRunMessage ? (
                       <span className="mcb-card-sub">{task.lastRunMessage}</span>
                     ) : null}
 
-                    <div className="mcb-card-actions">
-                      {task.runtimeState === 'idle' ? (
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm hg-btn-primary"
-                          onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入备份队列`)}
-                          data-testid={`mcb-run-task-${task.id}`}
-                        >
-                          立即备份
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm"
-                          onClick={() => void handleTaskAction('tasks/stop', task, `已请求停止任务「${task.name}」`)}
-                        >
-                          停止
-                        </button>
-                      )}
-                      {task.failedCount > 0 ? (
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm"
-                          onClick={() => void openFailedModal(task)}
-                          data-testid={`mcb-failed-btn-${task.id}`}
-                        >
-                          失败项 ({task.failedCount})
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => {
-                          setEditingTask(task);
-                          setTaskModalOpen(true);
-                        }}
-                      >
-                        编辑
-                      </button>
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => {
-                          setModalError('');
-                          setConfirmDeleteTask(task);
-                        }}
-                      >
-                        删除
-                      </button>
-                    </div>
+                    {cardOverlaps.length > 0 ? (
+                      <span className="mcb-card-sub" data-testid={`mcb-task-overlap-${task.id}`}>
+                        {sameOverlaps.length > 0
+                          ? `与 ${sameOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.sameDestLabels)}）`).join('、')} 路径重叠：自动 SHA-1 去重，建议合并或停用旧任务`
+                          : ''}
+                        {sameOverlaps.length > 0 && diffOverlaps.length > 0 ? '；' : ''}
+                        {diffOverlaps.length > 0
+                          ? `与 ${diffOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.diffDestLabels)}）`).join('、')} 存在不同目录副本`
+                          : ''}
+                      </span>
+                    ) : null}
                   </article>
                 );
               })}
@@ -370,100 +412,103 @@ export function MiCloudBackupWorkbench() {
               {accounts.map((acct) => {
                 const used = acct.quotaUsedBytes ?? 0;
                 const total = acct.quotaTotalBytes ?? 0;
-                const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+                const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
                 const needUnlock = acct.e2eeStatus === 'open' && !acct.e2eeUnlocked;
                 return (
                   <article key={acct.accountId} className="mcb-card" data-testid={`mcb-account-card-${acct.accountId}`}>
                     <div className="mcb-card-header">
                       <div className="mcb-card-title-wrap">
-                        <h3 className="mcb-card-title">{acct.nickname}</h3>
+                        <div className="mcb-card-title-row">
+                          <h3 className="mcb-card-title">{acct.nickname}</h3>
+                          <div className="mcb-badges">
+                            <span
+                              className={`mcb-badge ${
+                                acct.status === 'ok'
+                                  ? 'mcb-badge-success'
+                                  : acct.status === 'auth_expired'
+                                    ? 'mcb-badge-danger'
+                                    : 'mcb-badge-warning'
+                              }`}
+                            >
+                              {acct.status === 'ok' ? '已连接' : acct.status === 'auth_expired' ? '需重新登录' : '状态异常'}
+                            </span>
+                            <span
+                              className={`mcb-badge ${
+                                acct.e2eeStatus !== 'open'
+                                  ? 'mcb-badge-neutral'
+                                  : acct.e2eeUnlocked
+                                    ? 'mcb-badge-success'
+                                    : 'mcb-badge-warning'
+                              }`}
+                            >
+                              {acct.e2eeStatus !== 'open'
+                                ? '未开启 E2EE'
+                                : acct.e2eeUnlocked
+                                  ? 'E2EE 已解锁'
+                                  : '需 6 位验证码解锁'}
+                            </span>
+                          </div>
+                        </div>
                         <span className="mcb-card-sub">ID：{acct.maskedUserId}</span>
                       </div>
-                      <div className="mcb-badges">
-                        <span
-                          className={`mcb-badge ${
-                            acct.status === 'ok'
-                              ? 'mcb-badge-success'
-                              : acct.status === 'auth_expired'
-                                ? 'mcb-badge-danger'
-                                : 'mcb-badge-warning'
-                          }`}
+                      <div className="mcb-card-actions">
+                        {needUnlock ? (
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm hg-btn-primary"
+                            onClick={() => setE2eeAccount(acct)}
+                            data-testid={`mcb-unlock-e2ee-${acct.accountId}`}
+                          >
+                            解锁 E2EE
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => void handleRefreshAccount(acct)}
                         >
-                          {acct.status === 'ok' ? '已连接' : acct.status === 'auth_expired' ? '需重新登录' : '状态异常'}
-                        </span>
-                        <span
-                          className={`mcb-badge ${
-                            acct.e2eeStatus !== 'open'
-                              ? 'mcb-badge-neutral'
-                              : acct.e2eeUnlocked
-                                ? 'mcb-badge-success'
-                                : 'mcb-badge-warning'
-                          }`}
+                          刷新状态
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => {
+                            setReloginAccount(acct);
+                            setLoginModalOpen(true);
+                          }}
                         >
-                          {acct.e2eeStatus !== 'open'
-                            ? '未开启 E2EE'
-                            : acct.e2eeUnlocked
-                              ? 'E2EE 已解锁'
-                              : '需 6 位验证码解锁'}
-                        </span>
+                          重新登录
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => {
+                            setModalError('');
+                            setConfirmDeleteAccount(acct);
+                          }}
+                        >
+                          移除账号
+                        </button>
                       </div>
                     </div>
 
-                    {total > 0 ? (
-                      <div className="mcb-form-stack">
+                    <div className="mcb-account-body">
+                      {total > 0 ? (
                         <ProgressBar
                           ariaLabel={`${acct.nickname} 云空间配额`}
-                          spec={{ kind: 'capacity', percent: pct }}
+                          spec={{ kind: 'capacity', percent: pct, resourceKind: 'storage' }}
                         />
-                        <span className="mcb-card-sub">
-                          云空间：{formatBytes(used)} / {formatBytes(total)}
-                          {acct.quotaLevel ? ` · ${acct.quotaLevel}` : ''}
-                        </span>
-                      </div>
-                    ) : null}
-
-                    {acct.lastError ? <p className="mcb-field-error">{acct.lastError}</p> : null}
-
-                    <span className="mcb-card-sub">最近检查：{formatTimestamp(acct.lastCheckAt)}</span>
-
-                    <div className="mcb-card-actions">
-                      {needUnlock ? (
-                        <button
-                          type="button"
-                          className="hg-btn hg-btn-sm hg-btn-primary"
-                          onClick={() => setE2eeAccount(acct)}
-                          data-testid={`mcb-unlock-e2ee-${acct.accountId}`}
-                        >
-                          解锁 E2EE
-                        </button>
                       ) : null}
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => void handleRefreshAccount(acct)}
-                      >
-                        刷新状态
-                      </button>
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => {
-                          setReloginAccount(acct);
-                          setLoginModalOpen(true);
-                        }}
-                      >
-                        重新登录
-                      </button>
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => {
-                          setModalError('');
-                          setConfirmDeleteAccount(acct);
-                        }}
-                      >
-                        移除账号
-                      </button>
+                      <div className="mcb-card-footer-meta">
+                        {total > 0 ? (
+                          <span className="mcb-card-sub hg-tabular-nums">
+                            云空间：{formatBytes(used)} / {formatBytes(total)}
+                            {acct.quotaLevel ? ` · ${acct.quotaLevel}` : ''}
+                          </span>
+                        ) : null}
+                        <span className="mcb-card-sub hg-tabular-nums">最近检查：{formatTimestamp(acct.lastCheckAt)}</span>
+                      </div>
+                      {acct.lastError ? <p className="mcb-field-error">{acct.lastError}</p> : null}
                     </div>
                   </article>
                 );
@@ -526,7 +571,7 @@ export function MiCloudBackupWorkbench() {
         onClose={() => setLoginModalOpen(false)}
         onSuccess={(acct) => {
           setLoginModalOpen(false);
-          showNotice(`账号「${acct.nickname}」已连接`);
+          toast(`账号「${acct.nickname}」已连接`);
           void refreshState(true);
         }}
       />
@@ -536,7 +581,7 @@ export function MiCloudBackupWorkbench() {
         onClose={() => setE2eeAccount(null)}
         onUnlocked={(acct) => {
           setE2eeAccount(null);
-          showNotice(`账号「${acct.nickname}」的端到端加密密钥已解锁`);
+          toast(`账号「${acct.nickname}」的端到端加密密钥已解锁`);
           void refreshState(true);
         }}
       />
@@ -546,10 +591,15 @@ export function MiCloudBackupWorkbench() {
         editingTask={editingTask}
         accounts={accounts}
         defaultDataRoot={state?.defaultDataRoot || '/nas/pool0/u10001/data'}
+        existingTasks={tasks}
+        onSwitchToEditTask={(existing) => {
+          setEditingTask(existing);
+          toast(`已切换为编辑「${existing.name}」，直接勾选新增相册并保存即可保留已有同步记录`);
+        }}
         onClose={() => setTaskModalOpen(false)}
         onSaved={() => {
           setTaskModalOpen(false);
-          showNotice('备份任务已保存');
+          toast('备份任务已保存');
           void refreshState(true);
         }}
       />
@@ -576,7 +626,7 @@ export function MiCloudBackupWorkbench() {
                   await mcbPost('tasks/clear-failed', { taskId: failedTask.id });
                   setFailedTask(null);
                   setModalError('');
-                  showNotice('已清空失败项列表');
+                  toast('已清空失败项列表');
                   void refreshState(true);
                 } catch (e) {
                   setModalError(e instanceof Error ? e.message : '清空失败列表失败');
@@ -599,7 +649,7 @@ export function MiCloudBackupWorkbench() {
                   await mcbPost('tasks/retry-failed', { taskId: failedTask.id });
                   setFailedTask(null);
                   setModalError('');
-                  showNotice('已将失败文件加入重试队列');
+                  toast('已将失败文件加入重试队列');
                   void refreshState(true);
                 } catch (e) {
                   setModalError(e instanceof Error ? e.message : '重试失败项失败');
@@ -668,7 +718,7 @@ export function MiCloudBackupWorkbench() {
                   });
                   setConfirmDeleteAccount(null);
                   setModalError('');
-                  showNotice('已移除账号及其凭据（NAS 已备份文件保持不变）');
+                  toast('已移除账号及其凭据（NAS 已备份文件保持不变）');
                   void refreshState(true);
                 } catch (e) {
                   setModalError(e instanceof Error ? e.message : '移除账号失败');
@@ -721,7 +771,7 @@ export function MiCloudBackupWorkbench() {
                   await mcbPost('tasks/delete', { taskId: confirmDeleteTask.id });
                   setConfirmDeleteTask(null);
                   setModalError('');
-                  showNotice('已删除备份任务（NAS 已备份文件保持不变）');
+                  toast('已删除备份任务（NAS 已备份文件保持不变）');
                   void refreshState(true);
                 } catch (e) {
                   setModalError(e instanceof Error ? e.message : '删除任务失败');

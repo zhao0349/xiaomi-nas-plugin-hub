@@ -31,7 +31,7 @@
      - **第一阶段（原始输入）**：复用 `validate_subfolder_name()` 校验非法字符、控制字符、Windows 保留名及长度，并额外拒绝输入中出现**任何点号 `.`**（防止用户输入 `.`、`..`、`.foo` 或拼接后形成路径穿越）。
      - **第二阶段（生效名称）**：按 `privateHideDot` 决定生效目录名（如 `.<folderName>`），再次校验字符长度（`<= 120`）与 UTF-8 字节数（`<= 255`），拒绝 `.`、`..`、受保护暂存目录名（如 `.xiaomi-plugin-hub-staging`、`.xmhub-*`），检查父目录下大小写不敏感重名冲突（`SUBFOLDER_CASE_CONFLICT`），并经 `DataPoolSandbox` 复核最终路径满足 `final_path.parent == parent_host` 且 `final_path.name == effective_name`。
 4. **单机主闪存保护与 SQLite 兼容性**：大文件 4 MiB 分块下载与流式解密直接在目标目录的隐藏暂存子目录（`.xmhub-micloud-tmp/`）中完成，校验通过后通过同目录 `os.replace` 原子晋升并清理暂存（跨边界异常时回退流式复制），不占用 `/data` eMMC 或 `/tmp` `tmpfs`。同步账本使用单进程、单 UID SQLite，强制 `PRAGMA journal_mode=DELETE`（**严禁 WAL**），规避小米 NAS 系统 `libsqlite3` 的 `/dev/shm` `-shm` 权限兼容性问题。
-5. **无损归档与可选 JPEG EXIF 补写**：默认严格保持云端原始字节不变（仅同步文件系统 `mtime = dateTaken`），云端删除文件不会删除 NAS 已备份文件。任务另提供默认关闭的「为缺少拍摄时间的 JPEG 补写 EXIF」开关（仅作用于缺少 `DateTimeOriginal` 的 JPEG 图片，不改视频/HEIC/RAW，且在界面显著提示修改字节会导致本地 SHA-1 与云端不一致）。
+5. **无损归档与可选 JPEG EXIF 补写**：默认严格保持云端原始字节不变（仅同步文件系统 `mtime = dateTaken`），云端删除文件不会删除 NAS 已备份文件。任务另提供默认关闭的「为缺少拍摄时间的 JPEG 补写 EXIF」开关（仅作用于缺少 `DateTimeOriginal` 的 JPEG 图片，不改视频/HEIC/RAW，且在界面显著提示修改字节会导致本地 SHA-1 与云端不一致）。多个任务落盘同一目标目录时，后端会在请求云端下载元数据前优先按本地原名与碰撞后缀校验云端 SHA-1 及跨任务账本记录的落盘 SHA-1（`disk_sha1`），命中即零下载复用。
 
 ## 3. 核心协议与加密约定
 
@@ -43,7 +43,7 @@
 2. **端到端加密（Keybag）解锁与分块解密**：
    - 通过 `GET /mic/keybag/v1/getEncInfo` 获取 `e2eeStatus`、`zone`（覆盖 15 个 HSM 区域公钥）、`serverSignZone`、`nonce` 与 `maxAppkey.appKeyVersion`；处理 `/common/check` 的 `code: 308` 区域重定向。
    - `POST /mic/keybag/v1/keybagCaptchaPush` 向机主小米设备推送 6 位验证码；用户输入后使用临时 RSA-2048 密钥对（OAEP-SHA1 + AES-256-GCM(AAD)）调用 `getAppkeyTokenByCaptcha` 与分页 `getAppkeyByToken`（每页 5 条），同时拉取并持久化 `gallery` 与 `micloud` 两个命名空间的全部历史版本密钥。
-   - 现代分块接口 `/gallery/{image|video}/storage` 与 `/gallery/share/{image|video}/storage` 下，历史未开启 E2EE 的文件携带 `kss.secure_key`（流式 RC4），开启 E2EE 后的文件携带 `encryptInfo`（解包 `recordKey` 并严格校验末尾 4 字节**大端序 CRC32**，按块使用 `calcBlockIv(recordIV, blockIndex)` 执行 AES-256-CTR）。每个 4 MiB 分块和最终整文件均校验明文 SHA-1；私密相册（`1000`）复用同一把 `gallery` `appKey`。
+   - 现代分块接口 `/gallery/{image|video}/storage` 与 `/gallery/share/{image|video}/storage` 下，历史未开启 E2EE 的文件携带 `kss.secure_key`（流式 RC4），开启 E2EE 后的文件携带 `encryptInfo`（解包 `recordKey` 并严格校验末尾 4 字节**大端序 CRC32**，按块使用 `calcBlockIv(recordIV, blockIndex)` 执行 AES-256-CTR）。每个 4 MiB 分块和最终整文件均校验明文 SHA-1；私密相册（`1000`）复用同一把 `gallery` `appKey`。若 KSS 返回小米域隐式端口 `http://` 分块地址，下载器会优先尝试升级为 `https://`，失败时在公网 80 端口安全白名单内回退原始地址。
 
 ## 4. HTTP API 契约
 

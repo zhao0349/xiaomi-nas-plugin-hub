@@ -1,5 +1,6 @@
 import { MiCloudBackupWorkbench } from '../workbenches/MiCloudBackupWorkbench';
 import { mountStandaloneWorkbench } from '../workbenches/WorkbenchShell';
+import '../components/TimePicker.css';
 
 mountStandaloneWorkbench(
   {
