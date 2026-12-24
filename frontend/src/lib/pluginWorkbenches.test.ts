@@ -2422,4 +2422,38 @@ test('MiCloudBackup task overlap detection distinguishes same vs different desti
     [baseTask],
   );
   assert.equal(selfOnly.length, 0);
+
+  // Disjoint mediaFilter (image vs video) must NOT trigger overlap warning
+  const imgOnlyTask: MiCloudTaskSummary = { ...baseTask, id: 'task_img', mediaFilter: 'image' };
+  const disjointVid = computeTaskOverlaps(
+    {
+      accountId: 'acct_1',
+      targetDir: '/nas/pool0/u10001/data/Mi',
+      dirPreset: 'album_flat',
+      mediaFilter: 'video',
+      selectedAlbumIds: ['1'],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [imgOnlyTask],
+  );
+  assert.equal(disjointVid.length, 0);
+
+  // Overlapping mediaFilter (image vs all) and new preset ym_album mismatch
+  const overlapAll = computeTaskOverlaps(
+    {
+      accountId: 'acct_1',
+      targetDir: '/nas/pool0/u10001/data/Mi',
+      dirPreset: 'ym_album',
+      mediaFilter: 'all',
+      selectedAlbumIds: ['1'],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [imgOnlyTask],
+  );
+  assert.equal(overlapAll.length, 1);
+  assert.deepEqual(overlapAll[0].diffDestLabels, ['相机']);
 });

@@ -44,7 +44,45 @@ export interface MiCloudTaskProgress {
 }
 
 export type MiCloudSchedule = 'manual' | '1h' | '6h' | '12h' | '24h' | 'daily';
-export type MiCloudDirPreset = 'album_flat' | 'album_ym';
+export type MiCloudDirPreset = 'album_flat' | 'album_ym' | 'ym_flat' | 'ym_album' | 'album_ym_dash';
+export type MiCloudMediaFilter = 'all' | 'image' | 'video';
+export type MiCloudVerifyMode = 'quick' | 'deep';
+export type MiCloudVerifyStatus = 'missing' | 'size_mismatch' | 'sha1_mismatch' | 'unreadable';
+export type MiCloudRepairAction = 'redownload' | 'overwrite' | 'copy';
+
+export interface MiCloudVerifySummary {
+  taskId: string;
+  mode: MiCloudVerifyMode;
+  status: string;
+  checkedAt: number;
+  totalChecked: number;
+  okCount: number;
+  missingCount: number;
+  mismatchCount: number;
+  suspectedCorruptedCount: number;
+  unreadableCount: number;
+  truncated: boolean;
+}
+
+export interface MiCloudVerifyItem {
+  itemId: string;
+  albumId: string;
+  isShared: boolean;
+  fileName: string;
+  relPath: string;
+  logicalPath: string;
+  status: MiCloudVerifyStatus;
+  expectedSize: number;
+  actualSize: number | null;
+  suspectedCorrupted: boolean;
+  defaultAction: MiCloudRepairAction | 'skip';
+  cloudDeleted?: boolean;
+  error?: string;
+}
+
+export interface MiCloudVerifyReport extends MiCloudVerifySummary {
+  items: MiCloudVerifyItem[];
+}
 
 export interface MiCloudTaskSummary {
   id: string;
@@ -61,6 +99,8 @@ export interface MiCloudTaskSummary {
   privateHideDot: boolean;
   privateEffectivePath: string;
   dirPreset: MiCloudDirPreset;
+  mediaFilter?: MiCloudMediaFilter;
+  xmpSidecar?: boolean;
   schedule: MiCloudSchedule;
   dailyTime: string;
   speedLimitKBps: number;
@@ -68,6 +108,7 @@ export interface MiCloudTaskSummary {
   enabled: boolean;
   syncedCount: number;
   failedCount: number;
+  lastVerifySummary?: MiCloudVerifySummary | null;
   lastRunAt: number | null;
   lastRunStatus: string;
   lastRunMessage: string;
@@ -150,6 +191,50 @@ export function scheduleLabel(schedule: MiCloudSchedule, dailyTime?: string): st
       return `每日 ${dailyTime || '03:00'}`;
     default:
       return schedule;
+  }
+}
+
+export function dirPresetLabel(preset: MiCloudDirPreset | string | undefined): string {
+  switch (preset) {
+    case 'album_ym':
+      return '相册名 / 年 / 月 / 文件名';
+    case 'ym_flat':
+      return '年 / 月 / 文件名';
+    case 'ym_album':
+      return '年 / 月 / 相册名 / 文件名';
+    case 'album_ym_dash':
+      return '相册名 / 年-月 / 文件名';
+    case 'album_flat':
+    default:
+      return '相册名 / 文件名';
+  }
+}
+
+export function mediaFilterLabel(filter: MiCloudMediaFilter | string | undefined): string {
+  switch (filter) {
+    case 'image':
+      return '仅图片';
+    case 'video':
+      return '仅视频';
+    case 'all':
+    default:
+      return '图片和视频';
+  }
+}
+
+export function triggerLabel(triggerType: string): string {
+  switch (triggerType) {
+    case 'schedule':
+      return '定时';
+    case 'retry':
+      return '重试';
+    case 'verify':
+      return '校验';
+    case 'repair':
+      return '补拉';
+    case 'manual':
+    default:
+      return '手动';
   }
 }
 

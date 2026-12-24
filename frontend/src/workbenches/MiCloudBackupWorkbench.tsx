@@ -8,11 +8,15 @@ import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModal
 import { mcbGet, mcbPost } from './micloudbackup/client';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskModal } from './micloudbackup/TaskModal';
+import { VerifyModal } from './micloudbackup/VerifyModal';
 import {
+  dirPresetLabel,
   formatBytes,
   formatTimestamp,
+  mediaFilterLabel,
   runStatusMeta,
   scheduleLabel,
+  triggerLabel,
   type MiCloudAccountSummary,
   type MiCloudFailedItem,
   type MiCloudStateResponse,
@@ -39,10 +43,11 @@ export function MiCloudBackupWorkbench() {
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState<MiCloudAccountSummary | null>(null);
   const [confirmDeleteTask, setConfirmDeleteTask] = useState<MiCloudTaskSummary | null>(null);
 
-  // Failed items modal
+  // Failed items & verify modals
   const [failedTask, setFailedTask] = useState<MiCloudTaskSummary | null>(null);
   const [failedItems, setFailedItems] = useState<MiCloudFailedItem[]>([]);
   const [failedLoading, setFailedLoading] = useState(false);
+  const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState('');
 
@@ -86,6 +91,10 @@ export function MiCloudBackupWorkbench() {
   const accounts = state?.accounts ?? [];
   const tasks = state?.tasks ?? [];
   const recentRuns = state?.recentRuns ?? [];
+  const verifyTask = useMemo(
+    () => (verifyTaskId ? tasks.find((t) => t.id === verifyTaskId) ?? null : null),
+    [verifyTaskId, tasks],
+  );
 
   const filteredTasks = useMemo(() => {
     if (accountFilter === 'all') return tasks;
@@ -237,6 +246,7 @@ export function MiCloudBackupWorkbench() {
                     accountId: task.accountId,
                     targetDir: task.targetDir,
                     dirPreset: task.dirPreset,
+                    mediaFilter: task.mediaFilter,
                     selectedAlbumIds: task.selectedAlbumIds,
                     selectedSharedAlbumIds: task.selectedSharedAlbumIds,
                     includePrivateAlbum: task.includePrivateAlbum,
@@ -247,6 +257,10 @@ export function MiCloudBackupWorkbench() {
                 const sameOverlaps = cardOverlaps.filter((o) => o.sameDestLabels.length > 0);
                 const diffOverlaps = cardOverlaps.filter((o) => o.diffDestLabels.length > 0);
                 const hasPrivatePath = Boolean(task.includePrivateAlbum && task.privateEffectivePath);
+                const verifySum = task.lastVerifySummary;
+                const verifyAnomaly = verifySum
+                  ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount
+                  : 0;
                 return (
                   <article key={task.id} className="mcb-card" data-testid={`mcb-task-card-${task.id}`}>
                     <div className="mcb-card-header">
@@ -255,6 +269,10 @@ export function MiCloudBackupWorkbench() {
                           <h3 className="mcb-card-title">{task.name}</h3>
                           <div className="mcb-badges">
                             <span className="mcb-badge mcb-badge-primary">云相册</span>
+                            {task.mediaFilter && task.mediaFilter !== 'all' ? (
+                              <span className="mcb-badge mcb-badge-neutral">{mediaFilterLabel(task.mediaFilter)}</span>
+                            ) : null}
+                            {task.xmpSidecar ? <span className="mcb-badge mcb-badge-neutral">XMP</span> : null}
                             {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
                           </div>
@@ -280,6 +298,14 @@ export function MiCloudBackupWorkbench() {
                             停止
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => setVerifyTaskId(task.id)}
+                          data-testid={`mcb-verify-btn-${task.id}`}
+                        >
+                          {verifyAnomaly > 0 ? `校验 (${verifyAnomaly})` : '校验'}
+                        </button>
                         {task.failedCount > 0 ? (
                           <button
                             type="button"
@@ -329,11 +355,13 @@ export function MiCloudBackupWorkbench() {
                         <dd>
                           普通 {task.selectedAlbumIds.length} · 共享 {task.selectedSharedAlbumIds.length}
                           {task.includePrivateAlbum ? ' · 私密相册' : ''}
+                          {' · '}{mediaFilterLabel(task.mediaFilter)}
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
-                        <dt>同步计划</dt>
+                        <dt>目录与计划</dt>
                         <dd>
+                          {dirPresetLabel(task.dirPreset)} ·{' '}
                           {task.enabled ? scheduleLabel(task.schedule, task.dailyTime) : '已停用定时'}
                         </dd>
                       </div>
@@ -341,6 +369,9 @@ export function MiCloudBackupWorkbench() {
                         <dt>已同步 / 失败</dt>
                         <dd className="hg-tabular-nums">
                           {task.syncedCount} / {task.failedCount}
+                          {verifySum
+                            ? ` · 校验${verifyAnomaly > 0 ? `异常 ${verifyAnomaly}` : '正常'}`
+                            : ''}
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
@@ -361,7 +392,15 @@ export function MiCloudBackupWorkbench() {
                             className="hg-op-indeterminate-track"
                             role="progressbar"
                             aria-label={`${task.name} 备份进度`}
-                            aria-valuetext={prog.phase === 'scanning' ? '正在扫描云端相册' : '执行中'}
+                            aria-valuetext={
+                              prog.phase === 'scanning'
+                                ? '正在扫描云端相册'
+                                : prog.phase === 'verifying'
+                                  ? '正在校验本地文件'
+                                  : prog.phase === 'repairing'
+                                    ? '正在补拉异常文件'
+                                    : '执行中'
+                            }
                           >
                             <div className="hg-op-indeterminate-bar" />
                           </div>
@@ -369,11 +408,17 @@ export function MiCloudBackupWorkbench() {
                         <span className="mcb-card-sub">
                           {prog.phase === 'scanning'
                             ? '正在扫描云端相册…'
-                            : `正在处理：${prog.currentFile || '准备中…'}`}
+                            : prog.phase === 'verifying'
+                              ? `正在校验：${prog.currentFile || '扫描中…'}`
+                              : prog.phase === 'repairing'
+                                ? `正在补拉：${prog.currentFile || '准备中…'}`
+                                : `正在处理：${prog.currentFile || '准备中…'}`}
                           {typeof prog.totalItems === 'number' && prog.totalItems > 0
                             ? `（${prog.processed ?? prog.downloaded + prog.skipped + prog.failed}/${prog.totalItems}）`
                             : ''}
-                          {` · 新增 ${prog.downloaded} / 跳过 ${prog.skipped} / 失败 ${prog.failed}`}
+                          {prog.phase === 'verifying'
+                            ? ''
+                            : ` · 新增 ${prog.downloaded} / 跳过 ${prog.skipped} / 失败 ${prog.failed}`}
                           {prog.bytes > 0 ? ` · 已传输 ${formatBytes(prog.bytes)}` : ''}
                         </span>
                       </div>
@@ -548,7 +593,7 @@ export function MiCloudBackupWorkbench() {
                           <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.label}</span>
                         </td>
                         <td>{run.taskName}</td>
-                        <td>{run.triggerType === 'schedule' ? '定时' : run.triggerType === 'retry' ? '重试' : '手动'}</td>
+                        <td>{triggerLabel(run.triggerType)}</td>
                         <td>{formatTimestamp(run.startedAt)}</td>
                         <td>
                           {run.downloadedCount} / {run.skippedCount} / {run.failedCount}
@@ -597,9 +642,18 @@ export function MiCloudBackupWorkbench() {
           toast(`已切换为编辑「${existing.name}」，直接勾选新增相册并保存即可保留已有同步记录`);
         }}
         onClose={() => setTaskModalOpen(false)}
-        onSaved={() => {
+        onSaved={(cursorReset) => {
           setTaskModalOpen(false);
-          toast('备份任务已保存');
+          toast(cursorReset ? '备份任务已保存，已重置扫描游标以补拉新增媒体类型' : '备份任务已保存');
+          void refreshState(true);
+        }}
+      />
+
+      <VerifyModal
+        task={verifyTask}
+        onClose={() => setVerifyTaskId(null)}
+        onActionSubmitted={(msg) => {
+          toast(msg);
           void refreshState(true);
         }}
       />

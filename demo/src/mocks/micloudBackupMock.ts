@@ -32,7 +32,9 @@ interface MockTask {
   privateFolderName: string;
   privateHideDot: boolean;
   privateEffectivePath: string;
-  dirPreset: 'album_flat' | 'album_ym';
+  dirPreset: 'album_flat' | 'album_ym' | 'ym_flat' | 'ym_album' | 'album_ym_dash';
+  mediaFilter: 'all' | 'image' | 'video';
+  xmpSidecar: boolean;
   schedule: 'manual' | '1h' | '6h' | '12h' | '24h' | 'daily';
   dailyTime: string;
   speedLimitKBps: number;
@@ -40,6 +42,7 @@ interface MockTask {
   enabled: boolean;
   syncedCount: number;
   failedCount: number;
+  lastVerifySummary: Record<string, unknown> | null;
   lastRunAt: number | null;
   lastRunStatus: string;
   lastRunMessage: string;
@@ -103,6 +106,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private tasks: MockTask[] = [];
   private runs: Array<Record<string, unknown>> = [];
   private failedByTask = new Map<string, Array<Record<string, unknown>>>();
+  private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
   private seq = 1;
@@ -172,6 +176,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         privateHideDot: true,
         privateEffectivePath: `${DEMO_DATA_ROOT}/小米云相册/.私密归档`,
         dirPreset: 'album_flat',
+        mediaFilter: 'all',
+        xmpSidecar: false,
         schedule: 'daily',
         dailyTime: '03:00',
         speedLimitKBps: 0,
@@ -179,6 +185,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         enabled: true,
         syncedCount: 1520,
         failedCount: 1,
+        lastVerifySummary: null,
         lastRunAt: now - 3600 * 5,
         lastRunStatus: 'partial',
         lastRunMessage: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
@@ -203,6 +210,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         ],
       ],
     ]);
+    this.verifyReports.clear();
     this.runs = [
       {
         runId: 'run_demo_1',
@@ -411,6 +419,17 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           errorCode: 'TASK_ACCOUNT_IMMUTABLE',
         });
       }
+      const validPresets = new Set(['album_flat', 'album_ym', 'ym_flat', 'ym_album', 'album_ym_dash']);
+      const dirPreset = validPresets.has(String(body.dirPreset))
+        ? (String(body.dirPreset) as MockTask['dirPreset'])
+        : 'album_flat';
+      const validFilters = new Set(['all', 'image', 'video']);
+      const mediaFilter = validFilters.has(String(body.mediaFilter))
+        ? (String(body.mediaFilter) as MockTask['mediaFilter'])
+        : 'all';
+      const prevTask = idx >= 0 ? this.tasks[idx] : null;
+      const prevFilter = prevTask?.mediaFilter ?? 'all';
+      const cursorReset = Boolean(prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
       const task: MockTask = {
         id,
         name: String(body.name || '未命名任务'),
@@ -425,7 +444,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         privateFolderName: String(body.privateFolderName || ''),
         privateHideDot: Boolean(body.privateHideDot ?? true),
         privateEffectivePath,
-        dirPreset: (body.dirPreset === 'album_ym' ? 'album_ym' : 'album_flat'),
+        dirPreset,
+        mediaFilter,
+        xmpSidecar: Boolean(body.xmpSidecar),
         schedule: (body.schedule as MockTask['schedule']) || 'manual',
         dailyTime: String(body.dailyTime || '03:00'),
         speedLimitKBps: Number(body.speedLimitKBps || 0),
@@ -433,6 +454,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         enabled: Boolean(body.enabled ?? true),
         syncedCount: 0,
         failedCount: 0,
+        lastVerifySummary: prevTask?.lastVerifySummary ?? null,
         lastRunAt: null,
         lastRunStatus: '',
         lastRunMessage: '',
@@ -441,14 +463,157 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       };
       if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
       else this.tasks.push(task);
-      return jsonResponse({ ok: true, task, privateEffectivePath });
+      return jsonResponse({ ok: true, task, privateEffectivePath, cursorReset });
     }
 
     if (m === 'POST' && p === '/api/tasks/delete') {
       const body = req.bodyJson<{ taskId?: string }>();
       this.tasks = this.tasks.filter((t) => t.id !== body.taskId);
-      if (body.taskId) this.failedByTask.delete(body.taskId);
+      if (body.taskId) {
+        this.failedByTask.delete(body.taskId);
+        this.verifyReports.delete(body.taskId);
+      }
       return jsonResponse({ ok: true, deleted: true });
+    }
+
+    if (m === 'POST' && p === '/api/tasks/verify') {
+      const body = req.bodyJson<{ taskId?: string; mode?: string }>();
+      const task = this.tasks.find((t) => t.id === body.taskId);
+      if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
+      const mode = body.mode === 'deep' ? 'deep' : 'quick';
+      const now = Math.floor(Date.now() / 1000);
+      const sampleItems = [
+        {
+          itemId: 'demo_miss_1',
+          albumId: '1',
+          isShared: false,
+          fileName: 'IMG_20261201_101500.jpg',
+          relPath: '相机/IMG_20261201_101500.jpg',
+          logicalPath: `${task.targetDir}/相机/IMG_20261201_101500.jpg`,
+          status: 'missing',
+          expectedSize: 4120000,
+          actualSize: null,
+          suspectedCorrupted: false,
+          defaultAction: 'redownload',
+        },
+        {
+          itemId: 'demo_corrupt_1',
+          albumId: '1',
+          isShared: false,
+          fileName: 'IMG_20261203_184022.jpg',
+          relPath: '相机/IMG_20261203_184022.jpg',
+          logicalPath: `${task.targetDir}/相机/IMG_20261203_184022.jpg`,
+          status: mode === 'deep' ? 'sha1_mismatch' : 'size_mismatch',
+          expectedSize: 5452595,
+          actualSize: 65536,
+          suspectedCorrupted: true,
+          defaultAction: 'overwrite',
+        },
+        {
+          itemId: 'demo_edited_1',
+          albumId: '1',
+          isShared: false,
+          fileName: 'IMG_20261205_091100.jpg',
+          relPath: '相机/IMG_20261205_091100.jpg',
+          logicalPath: `${task.targetDir}/相机/IMG_20261205_091100.jpg`,
+          status: mode === 'deep' ? 'sha1_mismatch' : 'size_mismatch',
+          expectedSize: 3250585,
+          actualSize: 3565158,
+          suspectedCorrupted: false,
+          defaultAction: 'skip',
+        },
+      ];
+      const report = {
+        taskId: task.id,
+        mode,
+        status: 'succeeded',
+        checkedAt: now,
+        totalChecked: task.syncedCount || 3,
+        okCount: Math.max(0, (task.syncedCount || 3) - sampleItems.length),
+        missingCount: 1,
+        mismatchCount: 2,
+        suspectedCorruptedCount: 1,
+        unreadableCount: 0,
+        truncated: false,
+        items: sampleItems,
+      };
+      this.verifyReports.set(task.id, report);
+      const { items: _omit, ...summary } = report;
+      void _omit;
+      task.lastVerifySummary = summary;
+      this.runs.unshift({
+        runId: `run_demo_${this.seq++}`,
+        taskId: task.id,
+        accountId: task.accountId,
+        taskName: task.name,
+        triggerType: 'verify',
+        status: 'partial',
+        startedAt: now - 3,
+        finishedAt: now,
+        downloadedCount: 0,
+        skippedCount: summary.okCount,
+        failedCount: 3,
+        bytesTransferred: 0,
+        message: `${mode === 'deep' ? '深度校验' : '快速校验'}发现 3 项异常：缺失 1，不匹配 2（疑似损坏 1）`,
+      });
+      return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'verify' });
+    }
+
+    if (m === 'GET' && p === '/api/tasks/verify-report') {
+      const taskId = req.searchParams.get('taskId') || '';
+      return jsonResponse({ ok: true, taskId, report: this.verifyReports.get(taskId) ?? null });
+    }
+
+    if (m === 'POST' && p === '/api/tasks/repair') {
+      const body = req.bodyJson<{ taskId?: string; actions?: Array<{ itemId?: string; action?: string }> }>();
+      const task = this.tasks.find((t) => t.id === body.taskId);
+      if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
+      const actions = Array.isArray(body.actions) ? body.actions : [];
+      if (actions.length === 0) {
+        return errorResponse('请至少勾选一项要补拉或处理的文件', 400, { errorCode: 'REPAIR_NO_ACTIONS' });
+      }
+      const actedIds = new Set(actions.map((a) => String(a.itemId || '')).filter(Boolean));
+      const existing = this.verifyReports.get(task.id);
+      if (existing && Array.isArray(existing.items)) {
+        const remaining = (existing.items as Array<Record<string, unknown>>).filter(
+          (it) => !actedIds.has(String(it.itemId || '')),
+        );
+        const missingCount = remaining.filter((it) => it.status === 'missing').length;
+        const mismatchCount = remaining.filter((it) => it.status === 'size_mismatch' || it.status === 'sha1_mismatch').length;
+        const suspectedCorruptedCount = remaining.filter((it) => Boolean(it.suspectedCorrupted)).length;
+        const unreadableCount = remaining.filter((it) => it.status === 'unreadable').length;
+        const totalChecked = Number(existing.totalChecked || 0);
+        const updated = {
+          ...existing,
+          items: remaining,
+          missingCount,
+          mismatchCount,
+          suspectedCorruptedCount,
+          unreadableCount,
+          okCount: Math.max(0, totalChecked - missingCount - mismatchCount - unreadableCount),
+        };
+        this.verifyReports.set(task.id, updated);
+        const { items: _omit2, ...summary } = updated;
+        void _omit2;
+        task.lastVerifySummary = summary;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      this.runs.unshift({
+        runId: `run_demo_${this.seq++}`,
+        taskId: task.id,
+        accountId: task.accountId,
+        taskName: task.name,
+        triggerType: 'repair',
+        status: 'succeeded',
+        startedAt: now - 4,
+        finishedAt: now,
+        downloadedCount: actedIds.size,
+        skippedCount: 0,
+        failedCount: 0,
+        bytesTransferred: actedIds.size * 4 * 1024 * 1024,
+        message: `异常补拉完成：成功 ${actedIds.size}，跳过 0，失败 0`,
+      });
+      return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'repair' });
     }
 
     if (m === 'POST' && (p === '/api/tasks/run' || p === '/api/tasks/retry-failed')) {

@@ -6,6 +6,7 @@ system libsqlite3 `/dev/shm` shared-memory redirection quirk.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -57,9 +58,25 @@ class AccountLedger:
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     sha1 TEXT NOT NULL DEFAULT '',
                     disk_sha1 TEXT NOT NULL DEFAULT '',
+                    media_type TEXT NOT NULL DEFAULT '',
+                    mime_type TEXT NOT NULL DEFAULT '',
                     date_taken_ms INTEGER NOT NULL DEFAULT 0,
                     synced_at INTEGER NOT NULL,
                     PRIMARY KEY (task_id, item_id)
+                );
+                CREATE TABLE IF NOT EXISTS verify_reports (
+                    task_id TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    total_checked INTEGER NOT NULL DEFAULT 0,
+                    ok_count INTEGER NOT NULL DEFAULT 0,
+                    missing_count INTEGER NOT NULL DEFAULT 0,
+                    mismatch_count INTEGER NOT NULL DEFAULT 0,
+                    suspected_corrupted_count INTEGER NOT NULL DEFAULT 0,
+                    unreadable_count INTEGER NOT NULL DEFAULT 0,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    items_json TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE TABLE IF NOT EXISTS failed_items (
                     task_id TEXT NOT NULL,
@@ -94,6 +111,10 @@ class AccountLedger:
             cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(synced_items)").fetchall()}
             if "disk_sha1" not in cols:
                 cur.execute("ALTER TABLE synced_items ADD COLUMN disk_sha1 TEXT NOT NULL DEFAULT ''")
+            if "media_type" not in cols:
+                cur.execute("ALTER TABLE synced_items ADD COLUMN media_type TEXT NOT NULL DEFAULT ''")
+            if "mime_type" not in cols:
+                cur.execute("ALTER TABLE synced_items ADD COLUMN mime_type TEXT NOT NULL DEFAULT ''")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
@@ -127,6 +148,11 @@ class AccountLedger:
                 """,
                 (task_id, str(album_id), str(sync_tag), int(time.time())),
             )
+            self._conn.commit()
+
+    def reset_task_cursors(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def is_item_synced(self, task_id: str, item_id: str) -> bool:
@@ -172,6 +198,8 @@ class AccountLedger:
         size_bytes: int,
         sha1: str,
         disk_sha1: str = "",
+        media_type: str = "",
+        mime_type: str = "",
         date_taken_ms: int,
     ) -> None:
         effective_disk_sha1 = (disk_sha1 or sha1).lower()
@@ -180,14 +208,16 @@ class AccountLedger:
                 """
                 INSERT INTO synced_items (
                     task_id, item_id, album_id, is_shared, file_name, rel_path,
-                    size_bytes, sha1, disk_sha1, date_taken_ms, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    size_bytes, sha1, disk_sha1, media_type, mime_type, date_taken_ms, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id, item_id) DO UPDATE SET
                     file_name = excluded.file_name,
                     rel_path = excluded.rel_path,
                     size_bytes = excluded.size_bytes,
                     sha1 = excluded.sha1,
                     disk_sha1 = excluded.disk_sha1,
+                    media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE synced_items.media_type END,
+                    mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE synced_items.mime_type END,
                     synced_at = excluded.synced_at
                 """,
                 (
@@ -200,6 +230,8 @@ class AccountLedger:
                     int(size_bytes),
                     sha1.lower(),
                     effective_disk_sha1,
+                    str(media_type or "").lower(),
+                    str(mime_type or "").lower(),
                     int(date_taken_ms or 0),
                     int(time.time()),
                 ),
@@ -209,6 +241,39 @@ class AccountLedger:
                 (task_id, str(item_id)),
             )
             self._conn.commit()
+
+    def _synced_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "taskId": str(r["task_id"]),
+            "itemId": str(r["item_id"]),
+            "albumId": str(r["album_id"]),
+            "isShared": bool(r["is_shared"]),
+            "fileName": str(r["file_name"]),
+            "relPath": str(r["rel_path"]),
+            "sizeBytes": int(r["size_bytes"] or 0),
+            "sha1": str(r["sha1"] or ""),
+            "diskSha1": str(r["disk_sha1"] or ""),
+            "mediaType": str(r["media_type"] or ""),
+            "mimeType": str(r["mime_type"] or ""),
+            "dateTakenMs": int(r["date_taken_ms"] or 0),
+            "syncedAt": int(r["synced_at"] or 0),
+        }
+
+    def iter_synced_items(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM synced_items WHERE task_id = ? ORDER BY synced_at ASC, item_id ASC",
+                (task_id,),
+            ).fetchall()
+        return [self._synced_row_to_dict(r) for r in rows]
+
+    def get_synced_item(self, task_id: str, item_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM synced_items WHERE task_id = ? AND item_id = ?",
+                (task_id, str(item_id)),
+            ).fetchone()
+        return self._synced_row_to_dict(row) if row is not None else None
 
     def record_failed_item(
         self,
@@ -290,6 +355,14 @@ class AccountLedger:
             out.append(entry)
         return out
 
+    def list_failed_item_ids(self, task_id: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT item_id FROM failed_items WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+        return {str(r["item_id"]) for r in rows if r["item_id"]}
+
     def remove_failed_item(self, task_id: str, item_id: str) -> None:
         with self._lock:
             self._conn.execute(
@@ -304,12 +377,87 @@ class AccountLedger:
             self._conn.commit()
             return int(cur.rowcount or 0)
 
+    def save_verify_report(self, task_id: str, report: dict[str, Any]) -> None:
+        items_json = json.dumps(list(report.get("items") or []), ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO verify_reports (
+                    task_id, mode, status, checked_at, total_checked, ok_count,
+                    missing_count, mismatch_count, suspected_corrupted_count,
+                    unreadable_count, truncated, items_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    mode = excluded.mode,
+                    status = excluded.status,
+                    checked_at = excluded.checked_at,
+                    total_checked = excluded.total_checked,
+                    ok_count = excluded.ok_count,
+                    missing_count = excluded.missing_count,
+                    mismatch_count = excluded.mismatch_count,
+                    suspected_corrupted_count = excluded.suspected_corrupted_count,
+                    unreadable_count = excluded.unreadable_count,
+                    truncated = excluded.truncated,
+                    items_json = excluded.items_json
+                """,
+                (
+                    task_id,
+                    str(report.get("mode") or "quick"),
+                    str(report.get("status") or "succeeded"),
+                    int(report.get("checkedAt") or int(time.time())),
+                    int(report.get("totalChecked") or 0),
+                    int(report.get("okCount") or 0),
+                    int(report.get("missingCount") or 0),
+                    int(report.get("mismatchCount") or 0),
+                    int(report.get("suspectedCorruptedCount") or 0),
+                    int(report.get("unreadableCount") or 0),
+                    1 if report.get("truncated") else 0,
+                    items_json,
+                ),
+            )
+            self._conn.commit()
+
+    def get_verify_report(self, task_id: str, *, include_items: bool = True) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM verify_reports WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        out: dict[str, Any] = {
+            "taskId": str(row["task_id"]),
+            "mode": str(row["mode"]),
+            "status": str(row["status"]),
+            "checkedAt": int(row["checked_at"]),
+            "totalChecked": int(row["total_checked"]),
+            "okCount": int(row["ok_count"]),
+            "missingCount": int(row["missing_count"]),
+            "mismatchCount": int(row["mismatch_count"]),
+            "suspectedCorruptedCount": int(row["suspected_corrupted_count"]),
+            "unreadableCount": int(row["unreadable_count"]),
+            "truncated": bool(row["truncated"]),
+        }
+        if include_items:
+            try:
+                parsed = json.loads(str(row["items_json"] or "[]"))
+                out["items"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                out["items"] = []
+        return out
+
+    def delete_verify_report(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+
     def delete_task_records(self, task_id: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM sync_runs WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def record_run_start(

@@ -19,6 +19,7 @@ from crypto_openssl import Aes256CtrStream, Rc4Stream
 from e2ee import E2eeError, calc_block_iv, unwrap_record_key
 from exif import ensure_jpeg_datetime_original
 from paths import sanitize_id_segment
+from xmp import write_xmp_sidecar, xmp_sidecar_path_for
 
 SYSTEM_ALBUM_NAMES: dict[str, str] = {
     "1": "相机",
@@ -28,6 +29,10 @@ SYSTEM_ALBUM_NAMES: dict[str, str] = {
 PRIVATE_ALBUM_ID = "1000"
 CHUNK_SIZE = 64 * 1024
 TEMP_STAGING_DIR_NAME = ".xmhub-micloud-tmp"
+RESUME_BLOCK_TTL_SEC = 7 * 24 * 3600
+_RESUMABLE_ERROR_CODES = frozenset(
+    {"BLOCK_DOWNLOAD_FAILED", "BLOCK_HTTP_ERROR", "BLOCK_SHA1_MISMATCH", "BLOCK_NO_URL"}
+)
 
 
 class ItemDeletedOnCloudError(RuntimeError):
@@ -296,39 +301,167 @@ def iter_shared_album_items(
         cur_tag = next_tag
 
 
-def _fetch_storage_meta(client: MiCloudClient, item: dict[str, Any], *, is_shared: bool) -> dict[str, Any]:
+def _fetch_storage_meta(
+    client: MiCloudClient,
+    item: dict[str, Any],
+    *,
+    is_shared: bool,
+    allow_type_fallback: bool = False,
+) -> dict[str, Any]:
     item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
     item_type = str(item.get("type") or "image").lower()
-    kind = "video" if item_type == "video" else "image"
-    if is_shared:
-        q = urllib.parse.urlencode({"sharedGalleryId": item_id, "ts": _millis()})
-        path = f"/gallery/share/{kind}/storage?{q}"
-    else:
-        q = urllib.parse.urlencode({"id": item_id, "ts": _millis()})
-        path = f"/gallery/{kind}/storage?{q}"
-    st, payload = client.get_json(path)
-    if st == 401:
-        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
-    code = payload.get("code")
-    if code == 50050:
-        raise ItemDeletedOnCloudError("云端文件已删除")
-    if st != 200 or (code not in (0, None)):
-        raise MiCloudError("STORAGE_META_FAILED", f"获取媒体分块信息失败（HTTP {st}, code={code}）", 502)
-    data = payload.get("data") if "code" in payload else payload
-    if not isinstance(data, dict) or not isinstance(data.get("kss"), dict):
-        raise MiCloudError("STORAGE_META_INVALID", "云端返回的 KSS 分块结构无效", 502)
-    return data
+    primary_kind = "video" if item_type == "video" else "image"
+    kinds = (primary_kind, "image" if primary_kind == "video" else "video") if allow_type_fallback else (primary_kind,)
+    last_err: MiCloudError | None = None
+    for idx, kind in enumerate(kinds):
+        if is_shared:
+            q = urllib.parse.urlencode({"sharedGalleryId": item_id, "ts": _millis()})
+            path = f"/gallery/share/{kind}/storage?{q}"
+        else:
+            q = urllib.parse.urlencode({"id": item_id, "ts": _millis()})
+            path = f"/gallery/{kind}/storage?{q}"
+        st, payload = client.get_json(path)
+        if st == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        code = payload.get("code")
+        if code == 50050:
+            raise ItemDeletedOnCloudError("云端文件已删除")
+        if st != 200 or (code not in (0, None)):
+            last_err = MiCloudError("STORAGE_META_FAILED", f"获取媒体分块信息失败（HTTP {st}, code={code}）", 502)
+            if idx + 1 < len(kinds):
+                continue
+            raise last_err
+        data = payload.get("data") if "code" in payload else payload
+        if not isinstance(data, dict) or not isinstance(data.get("kss"), dict):
+            raise MiCloudError("STORAGE_META_INVALID", "云端返回的 KSS 分块结构无效", 502)
+        return data
+    raise last_err or MiCloudError("STORAGE_META_FAILED", "获取媒体分块信息失败", 502)
 
 
-def _file_sha1(path: Path) -> str:
+def _file_sha1_cancellable(path: Path, cancel_event: threading.Event | None = None) -> str:
+    """Compute SHA-1 hex digest in chunks, aborting promptly when cancelled."""
     h = hashlib.sha1()
     with path.open("rb") as fh:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
             chunk = fh.read(CHUNK_SIZE)
             if not chunk:
                 break
             h.update(chunk)
     return h.hexdigest().lower()
+
+
+def _file_sha1(path: Path) -> str:
+    return _file_sha1_cancellable(path, None)
+
+
+def _remove_dir_if_empty(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+            path.rmdir()
+    except OSError:
+        pass
+
+
+def cleanup_stale_staging_dirs(
+    root_dir: Path,
+    *,
+    max_age_sec: float = RESUME_BLOCK_TTL_SEC,
+    now_ts: float | None = None,
+) -> int:
+    """Remove stale resume parts (> TTL) and leftover merge/temp files without creating dirs or following symlinks."""
+    if root_dir.is_symlink() or not root_dir.is_dir():
+        return 0
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff = now - max(0.0, float(max_age_sec))
+    removed = 0
+    for dirpath, dirnames, _filenames in os.walk(root_dir, followlinks=False):
+        if TEMP_STAGING_DIR_NAME in dirnames:
+            dirnames.remove(TEMP_STAGING_DIR_NAME)
+            staging = Path(dirpath) / TEMP_STAGING_DIR_NAME
+            if staging.is_symlink() or not staging.is_dir():
+                continue
+            try:
+                entries = list(os.scandir(staging))
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    if name.endswith((".merged.tmp", ".downloading", ".xmp.tmp")):
+                        os.unlink(entry.path)
+                        removed += 1
+                    elif name.endswith(".part"):
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_mtime < cutoff:
+                            os.unlink(entry.path)
+                            removed += 1
+                except OSError:
+                    continue
+            _remove_dir_if_empty(staging)
+        dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+    return removed
+
+
+def purge_staging_parts(root_dir: Path, *, item_ids: set[str] | None = None) -> int:
+    """Delete staging temp/part files (all, or matching specific item_ids) without creating dirs or following symlinks."""
+    if root_dir.is_symlink() or not root_dir.is_dir():
+        return 0
+    prefixes: tuple[str, ...] | None = None
+    if item_ids is not None:
+        cleaned = [f"{sanitize_id_segment(iid, default='item')}." for iid in item_ids if str(iid or "").strip()]
+        if not cleaned:
+            return 0
+        prefixes = tuple(cleaned)
+    removed = 0
+    for dirpath, dirnames, _filenames in os.walk(root_dir, followlinks=False):
+        if TEMP_STAGING_DIR_NAME in dirnames:
+            dirnames.remove(TEMP_STAGING_DIR_NAME)
+            staging = Path(dirpath) / TEMP_STAGING_DIR_NAME
+            if staging.is_symlink() or not staging.is_dir():
+                continue
+            try:
+                entries = list(os.scandir(staging))
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if not name.endswith((".part", ".downloading", ".merged.tmp", ".xmp.tmp")):
+                    continue
+                if prefixes is not None and not name.startswith(prefixes):
+                    continue
+                try:
+                    if not entry.is_symlink() and entry.is_file(follow_symlinks=False):
+                        os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+            _remove_dir_if_empty(staging)
+        dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+    return removed
+
+
+def _choose_copy_path(target_path: Path, item_id: str) -> Path:
+    """Pick a sibling cloud-copy filename without touching `target_path`."""
+    safe_iid = sanitize_id_segment(item_id, default="item")
+    suffix = f"_cloud_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_cloud_{safe_iid}"
+    name = target_path.name
+    dot = name.rfind(".")
+    if 0 < dot:
+        stem, ext = name[:dot], name[dot:]
+    else:
+        stem, ext = name, ""
+    candidate = target_path.parent / f"{stem}{suffix}{ext}"
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate
+    for counter in range(1, 1000):
+        numbered = target_path.parent / f"{stem}{suffix}_{counter}{ext}"
+        if not numbered.exists() and not numbered.is_symlink():
+            return numbered
+    return target_path.parent / f"{safe_iid}_cloud_{name}"
 
 
 def _apply_owner_mode(path: Path, owner_ids: tuple[int, int] | None, *, is_dir: bool = False) -> None:
@@ -458,6 +591,12 @@ def download_and_decrypt_item(
     cancel_event: threading.Event | None = None,
     on_bytes: Callable[[int], None] | None = None,
     known_disk_sha1s: set[str] | None = None,
+    resume_enabled: bool = True,
+    xmp_sidecar: bool = False,
+    album_name: str = "",
+    force_target_path: Path | None = None,
+    repair_mode: str | None = None,
+    allow_type_fallback: bool = False,
 ) -> dict[str, Any]:
     """Stream-download, decrypt (RC4 / E2EE AES-256-CTR), verify SHA-1, and atomically commit."""
     if cancel_event is not None and cancel_event.is_set():
@@ -469,6 +608,26 @@ def download_and_decrypt_item(
     date_taken_raw = item.get("dateTaken")
     date_taken_ms = int(date_taken_raw) if isinstance(date_taken_raw, (int, float)) and date_taken_raw > 0 else 0
     mime_type = str(item.get("mimeType") or "").lower()
+    owner_ids = sandbox.data_owner_ids()
+
+    def _maybe_write_xmp(media_path: Path, *, staging: Path | None = None, only_if_missing: bool = False) -> None:
+        if not xmp_sidecar:
+            return
+        if only_if_missing and (xmp_sidecar_path_for(media_path).exists() or xmp_sidecar_path_for(media_path).is_symlink()):
+            return
+        try:
+            write_xmp_sidecar(
+                media_path,
+                item,
+                album_name=album_name,
+                staging_dir=staging,
+                owner_ids=owner_ids,
+                apply_mode_fn=_apply_owner_mode,
+            )
+        except OSError:
+            pass
+
+    skip_pre_dedup = repair_mode in ("overwrite", "copy") and force_target_path is not None
 
     # Local-first dedup before cloud /storage request, space check, or lazy mkdir.
     accepted_sha1s = {
@@ -476,27 +635,50 @@ def download_and_decrypt_item(
         for s in (({expected_sha1} if expected_sha1 else set()) | set(known_disk_sha1s or ()))
         if s
     }
-    if accepted_sha1s and not dest_dir.is_symlink() and dest_dir.is_dir():
-        matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
-            dest_dir,
-            final_filename,
-            item_id,
-            expected_sha1,
-            extra_accepted_sha1s=known_disk_sha1s,
-        )
-        if already_exists:
-            return {
-                "status": "skipped_duplicate",
-                "path": matched_path,
-                "bytes": 0,
-                "fileSize": matched_size,
-                "sha1": expected_sha1 or matched_sha1,
-                "diskSha1": matched_sha1,
-                "fileName": matched_path.name,
-            }
+    if not skip_pre_dedup and accepted_sha1s and not dest_dir.is_symlink() and dest_dir.is_dir():
+        if repair_mode == "redownload" and force_target_path is not None:
+            if not force_target_path.is_symlink() and force_target_path.is_file():
+                try:
+                    actual = _file_sha1(force_target_path)
+                    if actual in accepted_sha1s:
+                        _maybe_write_xmp(force_target_path, only_if_missing=True)
+                        return {
+                            "status": "skipped_duplicate",
+                            "path": force_target_path,
+                            "bytes": 0,
+                            "networkBytes": 0,
+                            "reusedBlocks": 0,
+                            "fileSize": int(force_target_path.stat().st_size),
+                            "sha1": expected_sha1 or actual,
+                            "diskSha1": actual,
+                            "fileName": force_target_path.name,
+                        }
+                except OSError:
+                    pass
+        else:
+            matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
+                dest_dir,
+                final_filename,
+                item_id,
+                expected_sha1,
+                extra_accepted_sha1s=known_disk_sha1s,
+            )
+            if already_exists:
+                _maybe_write_xmp(matched_path, only_if_missing=True)
+                return {
+                    "status": "skipped_duplicate",
+                    "path": matched_path,
+                    "bytes": 0,
+                    "networkBytes": 0,
+                    "reusedBlocks": 0,
+                    "fileSize": matched_size,
+                    "sha1": expected_sha1 or matched_sha1,
+                    "diskSha1": matched_sha1,
+                    "fileName": matched_path.name,
+                }
 
     sandbox.assert_pool_space_available(expected_size)
-    meta = _fetch_storage_meta(client, item, is_shared=is_shared)
+    meta = _fetch_storage_meta(client, item, is_shared=is_shared, allow_type_fallback=allow_type_fallback)
     kss = meta["kss"]
     blocks = kss.get("blocks") or []
     if not blocks:
@@ -511,30 +693,39 @@ def download_and_decrypt_item(
         record_key, record_iv = unwrap_record_key(encrypt_info, gallery_keys)
 
     # Create destination and hidden staging dir lazily on actual file write via sandbox when provided.
-    owner_ids = sandbox.data_owner_ids()
     if ensure_dest_dir is not None:
         dest_dir = ensure_dest_dir()
     else:
         dest_dir.mkdir(parents=True, exist_ok=True)
         _apply_owner_mode(dest_dir, owner_ids, is_dir=True)
 
-    final_path, already_exists, matched_sha1, matched_size = _choose_final_path(
-        dest_dir,
-        final_filename,
-        item_id,
-        expected_sha1,
-        extra_accepted_sha1s=known_disk_sha1s,
-    )
-    if already_exists:
-        return {
-            "status": "skipped_duplicate",
-            "path": final_path,
-            "bytes": 0,
-            "fileSize": matched_size,
-            "sha1": expected_sha1 or matched_sha1,
-            "diskSha1": matched_sha1,
-            "fileName": final_path.name,
-        }
+    if repair_mode in ("overwrite", "redownload") and force_target_path is not None:
+        if force_target_path.is_symlink() or (force_target_path.exists() and not force_target_path.is_file()):
+            raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝写入", 400)
+        final_path = force_target_path
+    elif repair_mode == "copy" and force_target_path is not None:
+        final_path = _choose_copy_path(force_target_path, item_id)
+    else:
+        final_path, already_exists, matched_sha1, matched_size = _choose_final_path(
+            dest_dir,
+            final_filename,
+            item_id,
+            expected_sha1,
+            extra_accepted_sha1s=known_disk_sha1s,
+        )
+        if already_exists:
+            _maybe_write_xmp(final_path, only_if_missing=True)
+            return {
+                "status": "skipped_duplicate",
+                "path": final_path,
+                "bytes": 0,
+                "networkBytes": 0,
+                "reusedBlocks": 0,
+                "fileSize": matched_size,
+                "sha1": expected_sha1 or matched_sha1,
+                "diskSha1": matched_sha1,
+                "fileName": final_path.name,
+            }
 
     staging_dir = dest_dir / TEMP_STAGING_DIR_NAME
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -542,15 +733,45 @@ def download_and_decrypt_item(
 
     limiter = _RateLimiter(speed_limit_kbps)
     safe_tmp_id = sanitize_id_segment(item_id, default="item")
+    use_block_resume = bool(resume_enabled and len(blocks) >= 2)
     block_paths: list[Path] = [staging_dir / f"{safe_tmp_id}.b{idx}.part" for idx in range(len(blocks))]
+    dl_paths: list[Path] = [staging_dir / f"{safe_tmp_id}.b{idx}.downloading" for idx in range(len(blocks))]
     merged_tmp = staging_dir / f"{safe_tmp_id}.merged.tmp"
     abort_event = threading.Event()
+    reused_blocks_lock = threading.Lock()
+    reused_blocks = 0
+    keep_verified_parts = False
 
-    def _download_one_block(idx: int, blk: dict[str, Any], out_path: Path) -> int:
+    def _download_one_block(idx: int, blk: dict[str, Any], out_path: Path, dl_path: Path) -> tuple[int, int]:
+        nonlocal reused_blocks
         urls = blk.get("urls") or []
         if not urls:
             raise MiCloudError("BLOCK_NO_URL", f"第 {idx} 个分块缺少下载地址", 502)
         blk_expected_sha1 = str(blk.get("sha1") or "").strip().lower()
+
+        # Reuse an already verified multi-block part file when its plaintext SHA-1 still matches.
+        if use_block_resume and blk_expected_sha1 and not out_path.is_symlink() and out_path.is_file():
+            try:
+                if _file_sha1_cancellable(out_path, cancel_event) == blk_expected_sha1:
+                    sz = int(out_path.stat().st_size)
+                    try:
+                        os.utime(out_path, None)
+                    except OSError:
+                        pass
+                    with reused_blocks_lock:
+                        reused_blocks += 1
+                    if on_bytes is not None and sz > 0:
+                        on_bytes(sz)
+                    return sz, 0
+                out_path.unlink(missing_ok=True)
+            except TaskCancelledError:
+                raise
+            except OSError:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         last_err: Exception | None = None
         for url in _expand_block_download_urls(urls):
             if cancel_event is not None and cancel_event.is_set():
@@ -572,7 +793,7 @@ def download_and_decrypt_item(
                         status = getattr(resp, "status", 200)
                         if status < 200 or status >= 300:
                             raise MiCloudError("BLOCK_HTTP_ERROR", f"分块下载 HTTP {status}", 502)
-                        with out_path.open("wb") as wf:
+                        with dl_path.open("wb") as wf:
                             while True:
                                 if cancel_event is not None and cancel_event.is_set():
                                     raise TaskCancelledError("任务已停止")
@@ -607,28 +828,42 @@ def download_and_decrypt_item(
                         aes.close()
                 if blk_expected_sha1 and h_blk.hexdigest().lower() != blk_expected_sha1:
                     raise MiCloudError("BLOCK_SHA1_MISMATCH", f"第 {idx} 个分块明文 SHA-1 校验失败", 502)
-                return written
+                os.replace(dl_path, out_path)
+                return written, written
             except (TaskCancelledError, E2eeError, _BlockAbortedError):
+                try:
+                    if dl_path.exists():
+                        dl_path.unlink()
+                except OSError:
+                    pass
                 raise
             except Exception as exc:
+                try:
+                    if dl_path.exists():
+                        dl_path.unlink()
+                except OSError:
+                    pass
                 last_err = exc
                 continue
         raise MiCloudError("BLOCK_DOWNLOAD_FAILED", f"第 {idx} 个分块下载失败：{last_err}", 502)
 
     try:
         total_bytes = 0
+        network_bytes = 0
         workers = min(2, len(blocks))
         if workers == 1:
-            total_bytes = _download_one_block(0, blocks[0], block_paths[0])
+            total_bytes, network_bytes = _download_one_block(0, blocks[0], block_paths[0], dl_paths[0])
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = [
-                    pool.submit(_download_one_block, idx, blk, block_paths[idx])
+                    pool.submit(_download_one_block, idx, blk, block_paths[idx], dl_paths[idx])
                     for idx, blk in enumerate(blocks)
                 ]
                 try:
                     for fut in concurrent.futures.as_completed(futs):
-                        total_bytes += fut.result()
+                        blk_total, blk_net = fut.result()
+                        total_bytes += blk_total
+                        network_bytes += blk_net
                 except BaseException:
                     abort_event.set()
                     for f in futs:
@@ -648,6 +883,7 @@ def download_and_decrypt_item(
                         wf.write(buf)
         full_sha1 = h_full.hexdigest().lower()
         if expected_sha1 and full_sha1 != expected_sha1:
+            keep_verified_parts = False
             raise MiCloudError("FILE_SHA1_MISMATCH", "整文件明文 SHA-1 校验失败", 502)
 
         exif_modified = False
@@ -686,25 +922,49 @@ def download_and_decrypt_item(
             except OSError:
                 pass
 
+        _maybe_write_xmp(final_path, staging=staging_dir, only_if_missing=False)
+
         return {
             "status": "downloaded",
             "path": final_path,
-            "bytes": total_bytes,
+            "bytes": network_bytes,
+            "networkBytes": network_bytes,
+            "reusedBlocks": reused_blocks,
             "fileSize": total_bytes,
             "sha1": full_sha1,
             "diskSha1": disk_sha1,
             "fileName": final_path.name,
             "exifModified": exif_modified,
         }
+    except TaskCancelledError:
+        if use_block_resume:
+            keep_verified_parts = True
+        raise
+    except OSError:
+        if use_block_resume:
+            keep_verified_parts = True
+        raise
+    except MiCloudError as exc:
+        if use_block_resume and exc.code in _RESUMABLE_ERROR_CODES:
+            keep_verified_parts = True
+        raise
     finally:
-        for tmp_file in (*block_paths, merged_tmp):
+        for dl_file in dl_paths:
             try:
-                if tmp_file.exists():
-                    tmp_file.unlink()
+                if dl_file.exists():
+                    dl_file.unlink()
             except OSError:
                 pass
         try:
-            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
-                staging_dir.rmdir()
+            if merged_tmp.exists():
+                merged_tmp.unlink()
         except OSError:
             pass
+        if not keep_verified_parts:
+            for tmp_file in block_paths:
+                try:
+                    if tmp_file.exists():
+                        tmp_file.unlink()
+                except OSError:
+                    pass
+        _remove_dir_if_empty(staging_dir)

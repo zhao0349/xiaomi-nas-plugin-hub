@@ -388,6 +388,26 @@
   font-size: 18px;
 }
 
+.mcb-verify-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.mcb-verify-table-wrap {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.mcb-verify-file {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .mcb-grow {
   flex: 1 1 180px;
   min-width: 0;

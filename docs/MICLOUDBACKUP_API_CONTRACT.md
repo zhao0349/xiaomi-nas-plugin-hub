@@ -30,8 +30,9 @@
    - 私密相册目标目录由「父目录选择（`privateParentPath`）+ 子文件夹名称（`privateFolderName`）+ 自动加点隐藏开关（`privateHideDot`）」构成，后端执行**严格双阶段校验**：
      - **第一阶段（原始输入）**：复用 `validate_subfolder_name()` 校验非法字符、控制字符、Windows 保留名及长度，并额外拒绝输入中出现**任何点号 `.`**（防止用户输入 `.`、`..`、`.foo` 或拼接后形成路径穿越）。
      - **第二阶段（生效名称）**：按 `privateHideDot` 决定生效目录名（如 `.<folderName>`），再次校验字符长度（`<= 120`）与 UTF-8 字节数（`<= 255`），拒绝 `.`、`..`、受保护暂存目录名（如 `.xiaomi-plugin-hub-staging`、`.xmhub-*`），检查父目录下大小写不敏感重名冲突（`SUBFOLDER_CASE_CONFLICT`），并经 `DataPoolSandbox` 复核最终路径满足 `final_path.parent == parent_host` 且 `final_path.name == effective_name`。
-4. **单机主闪存保护与 SQLite 兼容性**：大文件 4 MiB 分块下载与流式解密直接在目标目录的隐藏暂存子目录（`.xmhub-micloud-tmp/`）中完成，校验通过后通过同目录 `os.replace` 原子晋升并清理暂存（跨边界异常时回退流式复制），不占用 `/data` eMMC 或 `/tmp` `tmpfs`。同步账本使用单进程、单 UID SQLite，强制 `PRAGMA journal_mode=DELETE`（**严禁 WAL**），规避小米 NAS 系统 `libsqlite3` 的 `/dev/shm` `-shm` 权限兼容性问题。
-5. **无损归档与可选 JPEG EXIF 补写**：默认严格保持云端原始字节不变（仅同步文件系统 `mtime = dateTaken`），云端删除文件不会删除 NAS 已备份文件。任务另提供默认关闭的「为缺少拍摄时间的 JPEG 补写 EXIF」开关（仅作用于缺少 `DateTimeOriginal` 的 JPEG 图片，不改视频/HEIC/RAW，且在界面显著提示修改字节会导致本地 SHA-1 与云端不一致）。多个任务落盘同一目标目录时，后端会在请求云端下载元数据前优先按本地原名与碰撞后缀校验云端 SHA-1 及跨任务账本记录的落盘 SHA-1（`disk_sha1`），命中即零下载复用。
+4. **单机主闪存保护、分块续传与 SQLite 兼容性**：大文件 4 MiB 分块下载与流式解密直接在目标目录的隐藏暂存子目录（`.xmhub-micloud-tmp/`）中完成，校验通过后通过同目录 `os.replace` 原子晋升并清理暂存（跨边界异常时回退流式复制），不占用 `/data` eMMC 或 `/tmp` `tmpfs`。对于多块大文件（分块数 >= 2），停止或瞬时网络失败时会保留已通过明文 SHA-1 校验的 `.b<idx>.part` 分块供下次重试复用；超过 7 天的未完成分块、云端已删除（`50050`）项、清空失败列表及删除未共享目录的任务时会安全清理对应暂存（清理流程绝不创建目录、绝不跟随符号链接）。同步账本使用单进程、单 UID SQLite，强制 `PRAGMA journal_mode=DELETE`（**严禁 WAL**），规避小米 NAS 系统 `libsqlite3` 的 `/dev/shm` `-shm` 权限兼容性问题。
+5. **无损归档、可选 XMP 伴随文件与可选 JPEG EXIF 补写**：默认严格保持云端原始字节不变（仅同步文件系统 `mtime = dateTaken`），云端删除文件不会删除 NAS 已备份文件。任务提供两个独立默认关闭的元数据开关：① **无损 XMP 伴随文件（`xmpSidecar`）**：在原媒体旁原子写入 `<原文件名>.xmp`（保留原扩展名），记录拍摄时间、相册名与 `exifInfo` / `geoInfo` 中可用字段，不修改原文件字节；② **JPEG EXIF 补写（`exifBackfillJpeg`）**：仅作用于缺少 `DateTimeOriginal` 的 JPEG 图片，不改视频/HEIC/RAW，且在界面显著提示修改字节会导致本地 SHA-1 与云端不一致。多个任务落盘同一目标目录时，后端会在请求云端下载元数据前优先按本地原名与碰撞后缀校验云端 SHA-1 及跨任务账本记录的落盘 SHA-1（`disk_sha1`），命中即零下载复用。
+6. **Hub 全局通知中心接入**：后端通过 `vendorModules` 随包携带 `hub/notification_reporter.py` 向 `/run/xiaomi-plugin-hub/notifications.sock` 异步上报排队、运行进度及终态。异常终态（失败、部分失败、凭据过期、E2EE 需重解锁）与手动停止保留通知；正常完成在手动触发、校验/补拉完成或定时有新增文件时保留，定时空跑（新增 0 且失败 0）自动静默收起。
 
 ## 3. 核心协议与加密约定
 
@@ -72,12 +73,16 @@
 | :--- | :--- |
 | `GET /api/storage/dirs?parent=...` | 只读浏览 `/nas/pool0/<owner>/data` 下的直接子目录，不自动创建目录。 |
 | `POST /api/storage/mkdir` | 请求 `{"parent": "...", "name": "..."}`。经 `validate_subfolder_name` 与 `DataPoolSandbox` 校验后创建子目录。 |
-| `POST /api/tasks/save` | 新建或更新云相册备份任务。字段：`id?`、`name`、`accountId`、`taskType: "gallery"`、`targetDir`、`selectedAlbumIds`（自动剔除 `"1000"`）、`selectedSharedAlbumIds`、`includePrivateAlbum`、`privateAlbumConfirmed`、`privateParentPath`、`privateFolderName`、`privateHideDot`、`dirPreset`（`"album_flat"` / `"album_ym"`）、`schedule`（`"manual"` / `"1h"` / `"6h"` / `"12h"` / `"24h"` / `"daily"`）、`dailyTime`（`HH:MM`）、`speedLimitKBps`（`0..1048576`）、`exifBackfillJpeg`（默认 `false`）、`enabled`。返回 `task` 与校验后的 `privateEffectivePath`。 |
+| `POST /api/tasks/save` | 新建或更新云相册备份任务。字段：`id?`、`name`、`accountId`、`taskType: "gallery"`、`targetDir`、`selectedAlbumIds`（自动剔除 `"1000"`）、`selectedSharedAlbumIds`、`includePrivateAlbum`、`privateAlbumConfirmed`、`privateParentPath`、`privateFolderName`、`privateHideDot`、`dirPreset`（`"album_flat"` / `"album_ym"` / `"album_ym_dash"` / `"ym_flat"` / `"ym_album"`）、`mediaFilter`（`"all"` / `"image"` / `"video"`）、`xmpSidecar`（默认 `false`）、`schedule`（`"manual"` / `"1h"` / `"6h"` / `"12h"` / `"24h"` / `"daily"`）、`dailyTime`（`HH:MM`）、`speedLimitKBps`（`0..1048576`）、`exifBackfillJpeg`（默认 `false`）、`enabled`。返回 `task`、`privateEffectivePath` 与 `cursorReset`（当编辑已有任务并扩大 `mediaFilter` 范围时自动重置扫描游标并返回 `true`）。 |
 | `POST /api/tasks/delete` | 请求 `{"taskId": "..."}`。若任务正在运行则先停止，再删除任务配置与账本记录（不删除已备份媒体文件）。 |
 | `POST /api/tasks/run` | 请求 `{"taskId": "..."}`。将任务加入全局串行队列（同一时刻仅运行 1 个任务，单文件下载并发 2 个 4 MiB 分块）。 |
 | `POST /api/tasks/stop` | 请求 `{"taskId": "..."}`。取消排队中或通知停止运行中的任务。 |
 | `GET /api/tasks/failed?taskId=...` | 返回该任务当前的失败文件列表（文件名、相册名、错误码/原因、重试次数、时间）。 |
 | `POST /api/tasks/retry-failed` | 请求 `{"taskId": "..."}`。将失败列表中的文件重新入队重试（云端已删除 `50050` 自动标记跳过）。 |
+| `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空失败项列表并同步清理这些失败项残留的暂存分块。 |
+| `POST /api/tasks/verify` | 请求 `{"taskId": "...", "mode": "quick" 或 "deep"}`。将本地完整性校验任务加入全局串行队列（`quick` 检查存在性与文件大小，`deep` 逐文件重算 SHA-1 比对账本 `disk_sha1`）。 |
+| `GET /api/tasks/verify-report?taskId=...` | 返回最近一次校验摘要与异常明细列表 `report`（含 `status`、`expectedSize`、`actualSize`、`suspectedCorrupted`、`defaultAction` 及 `cloudDeleted` 标记；当云端 >= 64 KiB 且本地为 0 B 或小于云端 50% 时标为疑似损坏并预选 `overwrite`）。 |
+| `POST /api/tasks/repair` | 请求 `{"taskId": "...", "actions": [{"itemId": "...", "action": "redownload" / "overwrite" / "copy"}]}`。按用户显式确认逐项执行补拉、覆盖重下或保留原文件并另存副本（绝不静默覆盖），云端已删除（`50050`）项仅标记提示而不改动本地文件。 |
 | `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空任务失败列表，不影响已同步账本与游标。 |
 | `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）。 |
 | `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |
