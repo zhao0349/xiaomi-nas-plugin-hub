@@ -56,6 +56,8 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 
 GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为对应标签生成仓库源码归档；镜像用户也可从发行说明中的源码链接取得对应版本的前端、插件、Windows 伴侣源码、依赖锁文件、构建脚本与补丁。各组件固定上游源码、重建及重链接说明均随附于组件文档中，正式发布前请务必以接收者身份核实链接和匿名下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
+勾选 `publish` 正式构建出的安装包（`xmhub-bootstrap.tar.gz`、第一方插件 `.mihub`、独立 SDK `.pyz` 与 Windows 伴侣便携 ZIP）还会由 GitHub Actions 签发 SLSA Build Provenance Attestation，并托管在仓库的 **Actions → Attestations** 页面中，不会向 Release 增加额外附件（演练运行、纯复用旧附件及纯策略更新不签发新的构建证明）。NAS 端与安装脚本继续离线校验官方 P-256 分离签名；需要额外核验供应链构建出处时，可在装有 GitHub CLI 的电脑上执行 `gh attestation verify <文件> -R zhao0349/xiaomi-nas-plugin-hub`。
+
 ### 同步发行产物到 CNB 与动态加速源维护
 
 GitHub 正式发布完成后，[CNB 镜像触发工作流](../.github/workflows/mirror-cnb.yml) 采用**GitHub 轻量触发 → CNB 云原生构建主动拉取 → 腾讯云内网直传附件与分支推进**的全闭环架构：

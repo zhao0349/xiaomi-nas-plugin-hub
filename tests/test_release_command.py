@@ -262,12 +262,12 @@ class ReleaseCommandTest(unittest.TestCase):
             comp_zip = comp_temp_dir / comp_doc["artifact"]["filename"]
 
             def run_stage(target: str, commit: str, *, rehearsal: bool = False, extra: dict | None = None,
-                          label: str = ""):
+                          label: str = "", attest_checksums: Path | None = None):
                 stage = work / f"stage-{target}-{label or commit[:7]}-{'r' if rehearsal else 'p'}"
                 ns = argparse.Namespace(
                     target=target, output=stage, signing_key=private, rehearsal=rehearsal,
                     companion_zip=comp_zip if target == "windows-companion" else None,
-                    rclone_bin=None, mibee_nvr_bin=None,
+                    rclone_bin=None, mibee_nvr_bin=None, attest_checksums=attest_checksums,
                 )
                 with tempfile.TemporaryDirectory(dir=work) as s_tmp:
                     actions_release.assemble(ns, commit, Path(s_tmp))
@@ -289,23 +289,44 @@ class ReleaseCommandTest(unittest.TestCase):
                   patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"})):
 
                 # 1. Single plugin into rolling `plugins` Release
-                run_stage("devicemanager", commit1, label="dm1")
+                attest_dm1 = work / "attest-dm1.sha256"
+                stage_dm1 = run_stage("devicemanager", commit1, label="dm1", attest_checksums=attest_dm1)
                 self.assertIn("plugins", releases)
                 self.assertEqual(git_raw(remote, "tag", "-l", "plugin-*"), "")
                 self.assertEqual(git_raw(remote, "rev-parse", "refs/tags/plugins^{commit}"), commit1)
                 cat1 = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
                 self.assertEqual([(p["id"], p["releaseTag"]) for p in cat1["packages"]], [("devicemanager", "plugins")])
                 self.assertIn(f"/tree/{commit1}/adapters/devicemanager", releases["plugins"]["body"])
+                dm1_asset = cat1["packages"][0]["assetName"]
+                self.assertEqual(
+                    attest_dm1.read_text(encoding="utf-8"),
+                    f"{sha256_digest(stage_dm1 / 'assets' / dm1_asset)}  {dm1_asset}\n",
+                )
+
+                # Reject attest_checksums path placed inside staged output directory.
+                bad_stage = work / "stage-bad-attest"
+                bad_stage.mkdir()
+                with self.assertRaisesRegex(ValueError, "outside the staged output directory"):
+                    actions_release._write_attest_checksums(bad_stage / "attest.sha256", bad_stage, [], rehearsal=False)
 
                 # 2. Batch `plugins-changed` publishes only the remaining 2 plugins (dockerctl + pcbackup)
-                run_stage("plugins-changed", commit1, label="batch1")
+                attest_batch1 = work / "attest-batch1.sha256"
+                stage_batch1 = run_stage("plugins-changed", commit1, label="batch1", attest_checksums=attest_batch1)
                 cat2 = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
                 self.assertEqual(sorted(p["id"] for p in cat2["packages"]), ["devicemanager", "dockerctl", "pcbackup"])
                 self.assertIn("改进 Compose 提示", releases["plugins"]["body"])
+                batch1_assets = sorted(p["assetName"] for p in cat2["packages"] if p["id"] in {"dockerctl", "pcbackup"})
+                self.assertEqual(
+                    attest_batch1.read_text(encoding="utf-8"),
+                    "".join(f"{sha256_digest(stage_batch1 / 'assets' / name)}  {name}\n" for name in batch1_assets),
+                )
 
                 # 3. `plugins-changed` no-ops cleanly when nothing changed
-                noop_stage = run_stage("plugins-changed", commit1, label="noop")
+                attest_noop = work / "attest-noop.sha256"
+                attest_noop.write_text("stale\n", encoding="utf-8")
+                noop_stage = run_stage("plugins-changed", commit1, label="noop", attest_checksums=attest_noop)
                 self.assertEqual(json.loads((noop_stage / "plan.json").read_text())["plugins"], [])
+                self.assertFalse(attest_noop.exists())
 
                 # 4. Two subsequent devicemanager bumps verify pruning keeps latest 2 versions and preserves commit links.
                 spec_path = source / "adapters/devicemanager/spec.json"
@@ -343,8 +364,11 @@ class ReleaseCommandTest(unittest.TestCase):
                 git_raw(source, "commit", "-qm", "suppress dm 9.0.2")
                 git_raw(source, "push", "-q", "origin", "main")
                 policy_commit = git_raw(source, "rev-parse", "HEAD")
+                attest_dm_policy = work / "attest-dm-policy.sha256"
                 with patch.object(actions_release, "build_plugin_release", side_effect=AssertionError("must not rebuild")):
-                    dm_policy_stage = run_stage("plugins-changed", policy_commit, label="dm-policy")
+                    dm_policy_stage = run_stage("plugins-changed", policy_commit, label="dm-policy",
+                                                attest_checksums=attest_dm_policy)
+                self.assertFalse(attest_dm_policy.exists())
                 cat_pol = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
                 dm_pol_entry = next(p for p in cat_pol["packages"] if p["id"] == "devicemanager")
                 self.assertIs(dm_pol_entry["autoUpdate"], False)
@@ -412,8 +436,11 @@ class ReleaseCommandTest(unittest.TestCase):
                 git_raw(source, "commit", "-qm", "suppress legacy dockerctl")
                 git_raw(source, "push", "-q", "origin", "main")
                 leg_pol_commit = git_raw(source, "rev-parse", "HEAD")
+                attest_dk_policy = work / "attest-dk-policy.sha256"
                 with patch.object(actions_release, "build_plugin_release", side_effect=AssertionError("must not rebuild")):
-                    run_stage("plugins-changed", leg_pol_commit, label="dk-legacy-policy")
+                    run_stage("plugins-changed", leg_pol_commit, label="dk-legacy-policy",
+                              attest_checksums=attest_dk_policy)
+                self.assertFalse(attest_dk_policy.exists())
                 cat_leg = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
                 dk_leg_entry = next(p for p in cat_leg["packages"] if p["id"] == "dockerctl")
                 self.assertEqual(dk_leg_entry["releaseTag"], legacy_tag)
@@ -431,7 +458,13 @@ class ReleaseCommandTest(unittest.TestCase):
                 git_raw(source, "commit", "-qm", "mixed rolling and legacy policy")
                 git_raw(source, "push", "-q", "origin", "main")
                 mixed_commit = git_raw(source, "rev-parse", "HEAD")
-                run_stage("plugins-changed", mixed_commit, label="mixed-batch")
+                attest_mixed = work / "attest-mixed.sha256"
+                mixed_stage = run_stage("plugins-changed", mixed_commit, label="mixed-batch",
+                                        attest_checksums=attest_mixed)
+                self.assertEqual(
+                    attest_mixed.read_text(encoding="utf-8"),
+                    f"{sha256_digest(mixed_stage / 'assets' / 'pcbackup-9.1.0.mihub')}  pcbackup-9.1.0.mihub\n",
+                )
                 cat_mixed = json.loads(git_raw(remote, "show", "refs/heads/catalog:catalog.json"))
                 mixed_by_id = {p["id"]: p for p in cat_mixed["packages"]}
                 self.assertEqual(mixed_by_id["pcbackup"]["version"], "9.1.0")
@@ -444,7 +477,12 @@ class ReleaseCommandTest(unittest.TestCase):
                 # 5. Hub release publishes ONLY 2 assets (bootstrap + sig), pushing hub-release.json* to hub-stable.
                 hub_ver = (source / "hub/VERSION").read_text(encoding="ascii").strip()
                 hub_tag = f"v{hub_ver}"
-                run_stage("hub", head_commit)
+                attest_hub = work / "attest-hub.sha256"
+                hub_stage = run_stage("hub", head_commit, attest_checksums=attest_hub)
+                self.assertEqual(
+                    attest_hub.read_text(encoding="utf-8"),
+                    f"{sha256_digest(hub_stage / 'assets' / actions_release.ARCHIVE_NAME)}  {actions_release.ARCHIVE_NAME}\n",
+                )
                 self.assertEqual(
                     {a["name"] for a in releases[hub_tag]["assets"]},
                     {actions_release.ARCHIVE_NAME, actions_release.SIGNATURE_NAME},
@@ -459,16 +497,31 @@ class ReleaseCommandTest(unittest.TestCase):
                 # 6. Standalone plugin-sdk release publishes ONLY 2 assets (.pyz + .pyz.sig).
                 sdk_ver = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
                 sdk_tag = f"sdk-v{sdk_ver}"
-                run_stage("plugin-sdk", head_commit)
+                attest_sdk = work / "attest-sdk.sha256"
+                sdk_stage = run_stage("plugin-sdk", head_commit, attest_checksums=attest_sdk)
+                sdk_arch = sdk.release_names(sdk_ver)[0]
+                self.assertEqual(
+                    attest_sdk.read_text(encoding="utf-8"),
+                    f"{sha256_digest(sdk_stage / 'assets' / sdk_arch)}  {sdk_arch}\n",
+                )
                 self.assertEqual({a["name"] for a in releases[sdk_tag]["assets"]}, set(sdk.release_names(sdk_ver)))
                 subprocess.run(
-                    [sys.executable, str(work / "gh-releases" / sdk_tag / sdk.release_names(sdk_ver)[0]), "--help"],
+                    [sys.executable, str(work / "gh-releases" / sdk_tag / sdk_arch), "--help"],
                     check=True, cwd=work, stdout=subprocess.DEVNULL,
                 )
 
+                # Rehearsal never emits build provenance checksums and clears any stale file.
+                attest_rehearsal = work / "attest-rehearsal.sha256"
+                attest_rehearsal.write_text("stale\n", encoding="utf-8")
+                run_stage("plugin-sdk", head_commit, rehearsal=True, label="sdk-reh", attest_checksums=attest_rehearsal)
+                self.assertFalse(attest_rehearsal.exists())
+
                 # 7. Windows companion release publishes ONLY 2 assets (zip + zip.sig); manifest stays in workflow stage.
+                #    Its provenance attestation is emitted in the Windows build job, not in `sign`.
                 comp_tag = f"companion-v{actions_release.COMPANION_VERSION}"
-                comp_stage = run_stage("windows-companion", head_commit)
+                attest_comp = work / "attest-comp.sha256"
+                comp_stage = run_stage("windows-companion", head_commit, attest_checksums=attest_comp)
+                self.assertFalse(attest_comp.exists())
                 self.assertEqual(
                     {a["name"] for a in releases[comp_tag]["assets"]},
                     {actions_release.COMPANION_ZIP, actions_release.COMPANION_ZIP + ".sig"},
@@ -594,6 +647,27 @@ class ReleaseCommandTest(unittest.TestCase):
                     actions_release.publish("plugin-sdk", commit, st, Path(p_tmp))
                 self.assertFalse(drafts[sdk_tag]["isDraft"])
                 self.assertEqual({a["name"] for a in drafts[sdk_tag]["assets"]}, {sdk_arch_name, sdk_sig_name})
+
+                # Complete SDK draft reuse must not emit new build provenance checksums.
+                shutil.copyfile(orig_sdk / sdk_arch_name, rdir / sdk_arch_name)
+                shutil.copyfile(orig_sdk / sdk_sig_name, rdir / sdk_sig_name)
+                drafts[sdk_tag] = {
+                    "tagName": sdk_tag, "targetCommitish": commit, "isDraft": True, "body": "",
+                    "assets": [
+                        {"name": sdk_arch_name, "state": "uploaded",
+                         "digest": "sha256:" + sha256_digest(orig_sdk / sdk_arch_name)},
+                        {"name": sdk_sig_name, "state": "uploaded",
+                         "digest": "sha256:" + sha256_digest(orig_sdk / sdk_sig_name)},
+                    ],
+                }
+                attest_full_draft = work / "attest-sdk-full-draft.sha256"
+                st_full = work / "st-sdk-full-draft"
+                ns_full = argparse.Namespace(target="plugin-sdk", output=st_full, signing_key=private,
+                                             rehearsal=False, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None,
+                                             attest_checksums=attest_full_draft)
+                with tempfile.TemporaryDirectory(dir=work) as s_tmp:
+                    actions_release.assemble(ns_full, commit, Path(s_tmp))
+                self.assertFalse(attest_full_draft.exists())
 
                 # SDK tampered archive-only draft -> must fail closed without signing.
                 with zipfile.ZipFile(rdir / sdk_arch_name, "w") as tampered_pyz:

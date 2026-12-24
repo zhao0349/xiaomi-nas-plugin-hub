@@ -417,7 +417,30 @@ def _verify_companion_manifest(manifest_path: Path, tag: str, mode: str) -> None
         raise ValueError("Windows companion version, signing mode or download URL differs from the release")
 
 
+def _write_attest_checksums(
+    checksums_path: Path | None,
+    output_dir: Path,
+    subjects: Sequence[Path],
+    *,
+    rehearsal: bool,
+) -> None:
+    if checksums_path is None:
+        return
+    if checksums_path.resolve().is_relative_to(output_dir.resolve()):
+        raise ValueError("Keep attestation checksums outside the staged output directory")
+    if rehearsal or not subjects:
+        checksums_path.unlink(missing_ok=True)
+        return
+    unique = {path.name: path for path in subjects}
+    lines = [f"{sha256_digest(unique[name])}  {name}\n" for name in sorted(unique)]
+    checksums_path.parent.mkdir(parents=True, exist_ok=True)
+    checksums_path.write_bytes("".join(lines).encode("utf-8"))
+
+
 def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path) -> None:
+    attest_checksums = getattr(args, "attest_checksums", None)
+    if attest_checksums is not None and attest_checksums.resolve().is_relative_to(args.output.resolve()):
+        raise ValueError("Keep attestation checksums outside the staged output directory")
     head = publication.branch_head(publication.CATALOG_REF, cwd=ROOT)
     current = publication.export_index(head, work / "raw", cwd=ROOT) if head else None
     current_doc = _read_index(current, OFFICIAL) if current else None
@@ -425,6 +448,7 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
     if not selected_ids:
         plan = {"tag": PLUGINS_TAG, "baseCatalog": head or "", "commit": commit, "plugins": []}
         (args.output / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _write_attest_checksums(attest_checksums, args.output, [], rehearsal=args.rehearsal)
         print("No first-party plugins have pending version updates.")
         return
 
@@ -435,6 +459,7 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
     uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
     items: list[tuple[dict, Path]] = []
     planned: list[dict] = []
+    built_subjects: list[Path] = []
     for pid in selected_ids:
         spec = _load_plugin_spec(ROOT, pid)
         _validate_spec_policy(spec)
@@ -459,6 +484,7 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
                 build_plugin_release(pid, PLUGINS_TAG, key, built,
                                      rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin)
                 shutil.copyfile(built / asset_name, asset_path)
+                built_subjects.append(asset_path)
             entry, _ = entry_from_asset(asset_path, PLUGINS_TAG, public_key, channel)
         entry = _apply_spec_policy(entry, spec)
         items.append((entry, asset_path))
@@ -497,12 +523,16 @@ def _assemble_plugins(args, commit: str, key: Path, public_key: Path, work: Path
 
     plan = {"tag": PLUGINS_TAG, "baseCatalog": head or "", "commit": commit, "plugins": planned}
     (args.output / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_attest_checksums(attest_checksums, args.output, built_subjects, rehearsal=args.rehearsal)
     mode = "ci-ephemeral-test-key" if args.rehearsal else "release-key"
     print(f"Verified {PLUGINS_TAG} ({len(planned)} plugin(s), {mode})")
 
 
 def assemble(args, commit: str, work: Path) -> None:
     args.output.mkdir(parents=True, exist_ok=True)
+    attest_checksums = getattr(args, "attest_checksums", None)
+    if attest_checksums is not None and attest_checksums.resolve().is_relative_to(args.output.resolve()):
+        raise ValueError("Keep attestation checksums outside the staged output directory")
     key = args.signing_key.resolve()
     if key.is_relative_to(ROOT) or key.is_relative_to(args.output.resolve()):
         raise ValueError("Keep the signing key outside the checkout and release directory")
@@ -536,6 +566,7 @@ def assemble(args, commit: str, work: Path) -> None:
     ):
         raise ValueError(f"Draft {tag} has unexpected or unfinished assets; inspect or delete the draft before retrying")
 
+    built_subjects: list[Path] = []
     if uploaded == set(names):
         output("gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", assets)
         if args.target == "hub":
@@ -547,6 +578,8 @@ def assemble(args, commit: str, work: Path) -> None:
             output("gh", "release", "download", tag, "--repo", REPOSITORY,
                    "--pattern", name, "--dir", assets, "--clobber")
         _prepare_hub_stable_files(assets, work, args.output / "stable", tag[1:], key, public_key)
+        if publication.BOOTSTRAP not in uploaded:
+            built_subjects.append(assets / publication.BOOTSTRAP)
     elif args.target == SDK_TARGET:
         archive_name, sig_name = names
         sdk_version = tag.removeprefix("sdk-v")
@@ -570,6 +603,7 @@ def assemble(args, commit: str, work: Path) -> None:
                    "--pattern", sig_name, "--dir", assets, "--clobber")
         else:
             sign_detached(built_archive, key, assets / sig_name)
+        built_subjects.append(built_archive)
     elif args.target == COMPANION_TARGET:
         zip_name, sig_name = names
         if zip_name in uploaded:
@@ -611,6 +645,7 @@ def assemble(args, commit: str, work: Path) -> None:
             tag[1:], assets / publication.BOOTSTRAP,
             stable_out / publication.MANIFEST_NAME, stable_out / publication.SIGNATURE_NAME, public_key,
         )
+    _write_attest_checksums(attest_checksums, args.output, built_subjects, rehearsal=args.rehearsal)
     print(f"Verified {tag} ({mode})")
 
 
@@ -784,6 +819,7 @@ def main() -> None:
     prepare.add_argument("--companion-zip", type=Path)
     prepare.add_argument("--rclone-bin", type=Path)
     prepare.add_argument("--mibee-nvr-bin", type=Path)
+    prepare.add_argument("--attest-checksums", type=Path)
     prepare.add_argument("--rehearsal", action="store_true")
     post = commands.add_parser("publish")
     go_ver = commands.add_parser("go-version")
