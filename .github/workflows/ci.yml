@@ -26,7 +26,7 @@ jobs:
       force_full: ${{ steps.validation_scope.outputs.force_full }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -238,11 +238,11 @@ jobs:
 
       - name: Checkout repository
         if: ${{ success() && !cancelled() }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
         if: ${{ success() && !cancelled() }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -311,7 +311,7 @@ jobs:
               needs.changes.outputs.ui_smoke_needed != 'false'
             )
           }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ui-smoke-walkthrough-evidence
           path: ${{ runner.temp }}/ui-smoke-evidence
@@ -471,11 +471,11 @@ jobs:
 
       - name: Checkout repository
         if: ${{ success() && !cancelled() }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
         if: ${{ success() && !cancelled() }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -512,7 +512,7 @@ jobs:
 
       - name: Upload Windows companion artifact and E2E report
         if: ${{ !cancelled() && needs.changes.result == 'success' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-pcbackup-companion-e2e
           path: |
