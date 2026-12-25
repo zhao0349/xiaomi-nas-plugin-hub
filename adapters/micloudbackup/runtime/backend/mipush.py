@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as _expat
 import zlib
 from typing import Any, Callable
 
@@ -43,7 +44,7 @@ MIPUSH_CLIENT_VERSION = 106  # 0x6a
 MIPUSH_SDK_VERSION = 33  # 0x21
 MIPUSH_AUTH_METHOD = "XIAOMI-PASS"
 MIPUSH_GSLB_URL = (
-    "http://resolver.msg.xiaomi.net/gslb/"
+    "https://resolver.msg.xiaomi.net/gslb/"
     "?list=app.chat.xiaomi.net&mi=2&os=MI%204LTE%3A1.1.1"
     "&osver=23&protocol=TLS&sdkver=35&type=wifi&uuid=0&ver=4.0"
 )
@@ -108,7 +109,7 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
         if not (b & 0x80):
             return result, pos
         shift += 7
-        if shift > 70:
+        if shift >= 70:
             raise ValueError("protobuf varint overflow")
     raise ValueError("truncated protobuf varint")
 
@@ -309,6 +310,8 @@ def compute_cbind_sig(
 def encode_packet_v7(header_bytes: bytes, payload_bytes: bytes) -> bytes:
     if len(header_bytes) > 0x7FFF:
         raise ValueError("ClientHeader too large for v7 int16 header length")
+    if len(payload_bytes) > MAX_PACKET_LEN:
+        raise ValueError("v7 payload exceeds MAX_PACKET_LEN")
     hdr = struct.pack(
         ">HHHHI",
         MIPUSH_MAGIC,
@@ -431,16 +434,27 @@ def parse_watermark_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, str | None
     """Safely parse a MiPush SECMSG watermark XML payload.
 
     Returns (iq_type, gallery_watermark_or_none, ack_bytes_or_none).
-    Rejects oversized payloads and DTD/ENTITY declarations.
+    Rejects oversized payloads, non-UTF-8 encodings, and DTD/ENTITY/NOTATION declarations.
     """
     if len(xml_bytes) > MAX_XML_BYTES:
         raise ValueError(f"SECMSG XML exceeds limit ({len(xml_bytes)} bytes)")
     clean = xml_bytes.rstrip(b"\x00")
-    upper_head = clean[:512].upper()
-    if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
-        raise ValueError("rejected XML containing DTD/ENTITY declaration")
+    xml_text = clean.decode("utf-8")
 
-    root = ET.fromstring(clean.decode("utf-8", errors="replace"))
+    def _forbid_dtd(*_args: Any) -> None:
+        raise ValueError("rejected XML containing DTD/ENTITY/NOTATION declaration")
+
+    parser = _expat.ParserCreate("utf-8")
+    parser.StartDoctypeDeclHandler = _forbid_dtd
+    parser.EntityDeclHandler = _forbid_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_dtd
+    parser.NotationDeclHandler = _forbid_dtd
+    try:
+        parser.Parse(clean, True)
+    except _expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
+
+    root = ET.fromstring(xml_text)
     iq_type = str(root.attrib.get("type") or "")
     gallery_wm: str | None = None
     for elem in root.iter():
@@ -487,7 +501,15 @@ def _parse_and_validate_endpoint(entry: str) -> tuple[str, int] | None:
     except ValueError:
         return None
     addr = getattr(addr, "ipv4_mapped", None) or addr
-    if (not addr.is_global) or addr.is_multicast:
+    if (
+        not addr.is_global
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+    ):
         return None
     return str(addr), port
 
@@ -515,21 +537,39 @@ def parse_gslb_endpoints_payload(data: dict[str, Any]) -> list[tuple[str, int]]:
     return endpoints
 
 
-def resolve_mipush_endpoints(timeout: float = 10.0) -> list[tuple[str, int]]:
-    """Resolve Xiaomi MiPush endpoints via GSLB, falling back to the official hostname."""
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
+def resolve_mipush_endpoints(
+    timeout: float = 10.0,
+    logger: logging.Logger | None = None,
+) -> list[tuple[str, int]]:
+    """Resolve Xiaomi MiPush endpoints via HTTPS GSLB (no redirects), falling back to the official hostname."""
     try:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
         req = urllib.request.Request(
             MIPUSH_GSLB_URL,
             headers={"Content-Type": "application/json", "User-Agent": _DEFAULT_UA},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(256 * 1024)
-        data = json.loads(raw.decode("utf-8", errors="replace"))
-        endpoints = parse_gslb_endpoints_payload(data)
-        if endpoints:
-            return endpoints
-    except Exception:
-        pass
+        with opener.open(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                raw = resp.read(256 * 1024)
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+                endpoints = parse_gslb_endpoints_payload(data)
+                if endpoints:
+                    return endpoints
+    except Exception as exc:
+        if logger is not None and _mcb_log_utils is not None:
+            _mcb_log_utils.log_event(logger, logging.DEBUG, "mipush_gslb_fallback", exc_type=type(exc).__name__)
     return [(MIPUSH_DEFAULT_HOST, MIPUSH_DEFAULT_PORT)]
 
 
@@ -558,6 +598,12 @@ class MiPushAccountListener:
     ) -> None:
         self.account_id = account_id
         self.user_id = str(user_id)
+        try:
+            self._uuid_int = int(self.user_id)
+        except ValueError as exc:
+            raise ValueError("user_id must be an integer") from exc
+        if self._uuid_int < 0:
+            raise ValueError("user_id must be non-negative")
         self.device_id = str(device_id)
         self._token_getter = token_getter
         self._renew_fn = renew_fn
@@ -571,8 +617,10 @@ class MiPushAccountListener:
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
         self._sock_lock = threading.Lock()
+        self._seq_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._active_sock: socket.socket | None = None
+        self._active_sock_bound = False
 
         self._status = "connecting"
         self._last_event_at: int | None = None
@@ -603,22 +651,44 @@ class MiPushAccountListener:
         t = self._thread
         return t is not None and t.is_alive()
 
+    def _safe_on_gallery_change(self) -> None:
+        try:
+            self._on_gallery_change(self.account_id)
+        except Exception as exc:
+            self._log(logging.WARNING, "mipush_gallery_callback_error", exc_type=type(exc).__name__)
+
+    def _safe_on_auth_expired(self) -> None:
+        try:
+            self._on_auth_expired(self.account_id)
+        except Exception as exc:
+            self._log(logging.WARNING, "mipush_auth_expired_callback_error", exc_type=type(exc).__name__)
+
     def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(
-            target=self._run,
-            daemon=True,
-            name=f"mcb-mipush-{self.account_id[:8]}",
-        )
-        self._thread.start()
+        with self._state_lock:
+            if self._thread is not None:
+                return
+            t = threading.Thread(
+                target=self._run,
+                daemon=True,
+                name=f"mcb-mipush-{self.account_id[:8]}",
+            )
+            self._thread = t
+            t.start()
 
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()
         with self._sock_lock:
             sock = self._active_sock
+            was_bound = self._active_sock_bound
             self._active_sock = None
+            self._active_sock_bound = False
         if sock is not None:
+            if was_bound:
+                try:
+                    sock.settimeout(0.5)
+                    self._send_ubnd(sock)
+                except Exception:
+                    pass
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -627,13 +697,15 @@ class MiPushAccountListener:
                 sock.close()
             except OSError:
                 pass
-        t = self._thread
+        with self._state_lock:
+            t = self._thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout=timeout)
 
     def _next_pkt_id(self) -> str:
-        self._seq += 1
-        return f"{self._rand5}_{self._seq}"
+        with self._seq_lock:
+            self._seq += 1
+            return f"{self._rand5}_{self._seq}"
 
     def _send_frame(self, sock: socket.socket, raw: bytes) -> None:
         with self._send_lock:
@@ -643,7 +715,7 @@ class MiPushAccountListener:
         pkt_id = self._next_pkt_id()
         hdr = encode_client_header(
             chid=MIPUSH_CHID,
-            uuid_int=int(self.user_id),
+            uuid_int=self._uuid_int,
             resource=self.device_id,
             cmd="CBIND",
             pkt_id=pkt_id,
@@ -662,7 +734,7 @@ class MiPushAccountListener:
         pkt_id = self._next_pkt_id()
         hdr = encode_client_header(
             chid=MIPUSH_CHID,
-            uuid_int=int(self.user_id),
+            uuid_int=self._uuid_int,
             resource=self.device_id,
             cmd="SECMSG",
             pkt_id=pkt_id,
@@ -673,7 +745,7 @@ class MiPushAccountListener:
         pkt_id = self._next_pkt_id()
         hdr = encode_client_header(
             chid=MIPUSH_CHID,
-            uuid_int=int(self.user_id),
+            uuid_int=self._uuid_int,
             resource=self.device_id,
             cmd="UBND",
             pkt_id=pkt_id,
@@ -691,19 +763,55 @@ class MiPushAccountListener:
         for host, port in candidates[:3]:
             if self._stop_event.is_set():
                 raise ConnectionAbortedError("stopped")
-            raw_sock: socket.socket | None = None
             try:
-                raw_sock = socket.create_connection((host, port), timeout=10.0)
-                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=MIPUSH_DEFAULT_HOST)
-                tls_sock.settimeout(SOCKET_IDLE_POLL_SEC)
-                return tls_sock
-            except Exception as exc:
+                infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            except OSError as exc:
                 last_exc = exc
-                if raw_sock is not None:
-                    try:
-                        raw_sock.close()
-                    except OSError:
-                        pass
+                continue
+            for family, socktype, proto, _canon, sockaddr in infos:
+                if self._stop_event.is_set():
+                    raise ConnectionAbortedError("stopped")
+                raw_sock: socket.socket | None = None
+                try:
+                    raw_sock = socket.socket(family, socktype, proto)
+                    raw_sock.settimeout(10.0)
+                    with self._sock_lock:
+                        if self._stop_event.is_set():
+                            try:
+                                raw_sock.close()
+                            except OSError:
+                                pass
+                            raise ConnectionAbortedError("stopped")
+                        self._active_sock = raw_sock
+                        self._active_sock_bound = False
+                    raw_sock.connect(sockaddr)
+                    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=MIPUSH_DEFAULT_HOST)
+                    tls_sock.settimeout(SOCKET_IDLE_POLL_SEC)
+                    with self._sock_lock:
+                        if self._stop_event.is_set():
+                            self._active_sock = None
+                            self._active_sock_bound = False
+                            try:
+                                tls_sock.close()
+                            except OSError:
+                                pass
+                            raise ConnectionAbortedError("stopped")
+                        self._active_sock = tls_sock
+                        self._active_sock_bound = False
+                    return tls_sock
+                except ConnectionAbortedError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if raw_sock is not None:
+                        with self._sock_lock:
+                            if self._active_sock is raw_sock:
+                                self._active_sock = None
+                                self._active_sock_bound = False
+                        try:
+                            raw_sock.close()
+                        except OSError:
+                            pass
         raise RuntimeError(f"mipush_connect_failed:{type(last_exc).__name__ if last_exc else 'none'}")
 
     def _handle_gallery_watermark(self, iq_type: str, gallery_wm: str | None) -> bool:
@@ -743,7 +851,7 @@ class MiPushAccountListener:
                         token = str(self._token_getter() or "")
                     elif res.get("kind") == "auth_expired":
                         self._set_status("auth_expired")
-                        self._on_auth_expired(self.account_id)
+                        self._safe_on_auth_expired()
                         return
                     if not token:
                         self._set_status("reconnecting")
@@ -751,7 +859,12 @@ class MiPushAccountListener:
                         backoff = min(backoff * 2.0, MAX_BACKOFF_SEC)
                         continue
 
-                endpoints = self._endpoint_resolver() or [(MIPUSH_DEFAULT_HOST, MIPUSH_DEFAULT_PORT)]
+                if self._endpoint_resolver is resolve_mipush_endpoints:
+                    endpoints = resolve_mipush_endpoints(logger=self._logger) or [
+                        (MIPUSH_DEFAULT_HOST, MIPUSH_DEFAULT_PORT)
+                    ]
+                else:
+                    endpoints = self._endpoint_resolver() or [(MIPUSH_DEFAULT_HOST, MIPUSH_DEFAULT_PORT)]
                 sock = self._open_tls(endpoints)
                 with self._sock_lock:
                     if self._stop_event.is_set():
@@ -761,6 +874,7 @@ class MiPushAccountListener:
                             pass
                         return
                     self._active_sock = sock
+                    self._active_sock_bound = False
 
                 self._send_cbind(sock, token)
                 bound = False
@@ -773,11 +887,11 @@ class MiPushAccountListener:
                     if kind == "stopped":
                         break
                     now = time.monotonic()
+                    if not bound and now >= cbind_deadline:
+                        raise TimeoutError("CBIND response timed out")
+                    if pending_ping_since is not None and (now - pending_ping_since) >= self.pong_timeout_sec:
+                        raise TimeoutError("MiPush PONG timed out")
                     if kind == "idle":
-                        if not bound and now >= cbind_deadline:
-                            raise TimeoutError("CBIND response timed out")
-                        if pending_ping_since is not None and (now - pending_ping_since) >= self.pong_timeout_sec:
-                            raise TimeoutError("MiPush PONG timed out")
                         if bound and pending_ping_since is None and (now - last_activity) >= self.ping_interval_sec:
                             self._send_frame(sock, encode_ping_packet())
                             pending_ping_since = now
@@ -789,41 +903,67 @@ class MiPushAccountListener:
                         pending_ping_since = None
                         continue
 
-                    ch = decode_client_header(hdr_bytes)
+                    try:
+                        ch = decode_client_header(hdr_bytes)
+                    except ValueError:
+                        self._log(logging.WARNING, "mipush_malformed_protobuf", field="ClientHeader")
+                        continue
                     cmd = ch.get("cmd", "")
                     if cmd == "PING":
                         # RP05 probe confirmed server replies cmd='PING' with a 2-byte payload.
                         pending_ping_since = None
                         continue
                     if cmd == "CBIND":
-                        resp = decode_conn_bind_resp(payload_bytes)
-                        err_t = resp["error_type"]
-                        err_r = resp["error_reason"]
-                        if resp["ok"] or (not err_t and not err_r):
+                        try:
+                            resp = decode_conn_bind_resp(payload_bytes)
+                        except ValueError:
+                            self._log(logging.WARNING, "mipush_malformed_protobuf", field="XMMsgConnBindResp")
+                            continue
+                        err_code = int(ch.get("err_code") or 0)
+                        err_t = str(resp.get("error_type") or "").strip()
+                        err_r = str(resp.get("error_reason") or "").strip()
+                        err_d = str(resp.get("error_desc") or "").strip()
+                        if err_code == 0 and (resp["ok"] or (not err_t and not err_r and not err_d)):
                             bound = True
                             backoff = 2.0
                             pending_ping_since = None
+                            with self._sock_lock:
+                                if self._active_sock is sock:
+                                    self._active_sock_bound = True
                             self._set_status("connected")
                             self._log(logging.INFO, "mipush_bound")
                         else:
                             self._log(
                                 logging.WARNING,
                                 "mipush_cbind_error",
+                                err_code=err_code,
                                 error_type=err_t,
                                 error_reason=err_r,
                             )
-                            if err_t == "token-expired" or err_r in ("token-expired", "invalid-token"):
+                            if (
+                                err_t.lower() in ("token-expired", "invalid-token")
+                                or err_r.lower() in ("token-expired", "invalid-token")
+                            ):
                                 token_retry = True
                             break
                     elif cmd == "KICK":
-                        kick = decode_kick(payload_bytes)
+                        try:
+                            kick = decode_kick(payload_bytes)
+                        except ValueError:
+                            self._log(logging.WARNING, "mipush_malformed_protobuf", field="XMMsgKick")
+                            continue
+                        kick_t = str(kick.get("type") or "").strip()
+                        kick_r = str(kick.get("reason") or "").strip()
                         self._log(
                             logging.WARNING,
                             "mipush_kicked",
-                            kick_type=kick["type"],
-                            kick_reason=kick["reason"],
+                            kick_type=kick_t,
+                            kick_reason=kick_r,
                         )
-                        if kick["type"] == "token-expired" or kick["reason"] in ("token-expired", "invalid-token"):
+                        if (
+                            kick_t.lower() in ("token-expired", "invalid-token")
+                            or kick_r.lower() in ("token-expired", "invalid-token")
+                        ):
                             token_retry = True
                         break
                     elif cmd == "SECMSG":
@@ -836,17 +976,13 @@ class MiPushAccountListener:
                         if ack_bytes is not None:
                             self._send_secmsg(sock, ack_bytes)
                         if self._handle_gallery_watermark(iq_type, gallery_wm):
-                            self._on_gallery_change(self.account_id)
+                            self._safe_on_gallery_change()
 
                 if token_retry and not self._stop_event.is_set():
                     res = self._renew_fn()
-                    if res.get("ok"):
-                        backoff = 2.0
-                        self._wait_backoff(2.0)
-                        continue
                     if res.get("kind") == "auth_expired":
                         self._set_status("auth_expired")
-                        self._on_auth_expired(self.account_id)
+                        self._safe_on_auth_expired()
                         return
                     self._set_status("reconnecting")
                     self._wait_backoff(backoff)
@@ -860,12 +996,8 @@ class MiPushAccountListener:
                 with self._sock_lock:
                     if self._active_sock is sock:
                         self._active_sock = None
+                        self._active_sock_bound = False
                 if sock is not None:
-                    if self._stop_event.is_set():
-                        try:
-                            self._send_ubnd(sock)
-                        except Exception:
-                            pass
                     try:
                         sock.close()
                     except OSError:
@@ -925,7 +1057,17 @@ class RealtimePushManager:
 
     def _handle_auth_expired(self, account_id: str) -> None:
         self._cancel_timer(account_id)
-        self._on_auth_expired(account_id)
+        try:
+            self._on_auth_expired(account_id)
+        except Exception as exc:
+            if self._logger is not None and _mcb_log_utils is not None:
+                _mcb_log_utils.log_event(
+                    self._logger,
+                    logging.WARNING,
+                    "mipush_auth_expired_callback_error",
+                    account_id=account_id,
+                    exc_type=type(exc).__name__,
+                )
 
     def _cancel_timer(self, account_id: str) -> None:
         with self._lock:
@@ -966,7 +1108,17 @@ class RealtimePushManager:
             self._first_event_mono.pop(account_id, None)
             if account_id not in self._entries:
                 return
-        self._on_trigger(account_id)
+        try:
+            self._on_trigger(account_id)
+        except Exception as exc:
+            if self._logger is not None and _mcb_log_utils is not None:
+                _mcb_log_utils.log_event(
+                    self._logger,
+                    logging.WARNING,
+                    "mipush_trigger_callback_error",
+                    account_id=account_id,
+                    exc_type=type(exc).__name__,
+                )
 
     def reconcile(self, desired_accounts: dict[str, dict[str, Any]]) -> None:
         """Ensure active listeners match desired_accounts. Stops listeners outside lock."""
@@ -1001,6 +1153,11 @@ class RealtimePushManager:
                         continue
                     to_stop.append(listener)
                     self._entries.pop(aid, None)
+                    t = self._timers.pop(aid, None)
+                    self._first_event_mono.pop(aid, None)
+                    self._timer_gens[aid] = self._timer_gens.get(aid, 0) + 1
+                    if t is not None:
+                        timers_to_cancel.append(t)
                 new_listener = self._create_listener(aid, spec)
                 self._entries[aid] = {"listener": new_listener, "session_gen": want_gen}
                 to_start.append(new_listener)
@@ -1013,6 +1170,9 @@ class RealtimePushManager:
             except Exception:
                 pass
         for listener in to_start:
+            with self._lock:
+                if self._closed:
+                    break
             try:
                 listener.start()
             except Exception:

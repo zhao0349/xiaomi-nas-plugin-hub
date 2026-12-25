@@ -535,11 +535,13 @@ class MiCloudClient:
         allow_download_url: Callable[[str], bool] = is_allowed_download_https_url,
         account_base: str = ACCOUNT_BASE,
     ) -> None:
-        self.session = session
-        self.session.setdefault("origin", DEFAULT_ORIGIN)
-        self.session.setdefault("deviceId", f"wb_{uuid.uuid4()}")
-        self.session.setdefault("accountCookies", {})
-        self.session.setdefault("cloudCookies", {})
+        self._session_lock = threading.RLock()
+        copied = dict(session)
+        copied.setdefault("origin", DEFAULT_ORIGIN)
+        copied.setdefault("deviceId", f"wb_{uuid.uuid4()}")
+        copied["accountCookies"] = dict(copied.get("accountCookies") or {})
+        copied["cloudCookies"] = dict(copied.get("cloudCookies") or {})
+        self.session = copied
         self._on_session_change = on_session_change
         self._http_fn = http_fn
         self._allow_xiaomi_url = allow_xiaomi_url
@@ -549,44 +551,59 @@ class MiCloudClient:
         self._last_renew_fail_at = 0.0
         self._last_renew_fail_kind = ""
 
+    def session_snapshot(self) -> dict[str, Any]:
+        with self._session_lock:
+            snap = dict(self.session)
+            snap["accountCookies"] = dict(self.session.get("accountCookies") or {})
+            snap["cloudCookies"] = dict(self.session.get("cloudCookies") or {})
+            return snap
+
     def _persist(self) -> None:
-        self.session["updatedAt"] = int(time.time())
+        with self._session_lock:
+            self.session["updatedAt"] = int(time.time())
+            snap = self.session_snapshot()
         if self._on_session_change is not None:
-            self._on_session_change(self.session)
+            self._on_session_change(snap)
 
     def _cloud_cookie_header(self) -> str:
-        cc = dict(self.session.get("cloudCookies") or {})
-        if self.session.get("userId") and not cc.get("userId"):
-            cc["userId"] = str(self.session["userId"])
-        if self.session.get("cUserId") and not cc.get("cUserId"):
-            cc["cUserId"] = str(self.session["cUserId"])
+        with self._session_lock:
+            cc = dict(self.session.get("cloudCookies") or {})
+            if self.session.get("userId") and not cc.get("userId"):
+                cc["userId"] = str(self.session["userId"])
+            if self.session.get("cUserId") and not cc.get("cUserId"):
+                cc["cUserId"] = str(self.session["cUserId"])
         return format_cookie_header(cc)
 
     def _harvest_cloud_cookies(self, headers: Any) -> None:
         got = parse_set_cookie_pairs(headers)
         if not got:
             return
-        cc = self.session.setdefault("cloudCookies", {})
         changed = False
-        for k, v in got.items():
-            if cc.get(k) != v:
-                cc[k] = v
+        with self._session_lock:
+            old_cc = dict(self.session.get("cloudCookies") or {})
+            for k, v in got.items():
+                if old_cc.get(k) != v:
+                    old_cc[k] = v
+                    changed = True
+            if changed:
+                self.session["cloudCookies"] = old_cc
+            if got.get("userId") and not self.session.get("userId"):
+                self.session["userId"] = got["userId"]
                 changed = True
-        if got.get("userId") and not self.session.get("userId"):
-            self.session["userId"] = got["userId"]
-            changed = True
         if changed:
             self._persist()
 
     def _resolve_url(self, path_and_query: str) -> str:
-        origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
+        with self._session_lock:
+            origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
         url = path_and_query if path_and_query.startswith("http") else f"{origin}{path_and_query}"
         if not self._allow_xiaomi_url(url):
             raise MiCloudError("UNTRUSTED_ENDPOINT", "目标地址不在小米官方域名白名单内", 502)
         return url
 
     def _raw_get_json(self, path_and_query: str, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
-        origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
+        with self._session_lock:
+            origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
         url = self._resolve_url(path_and_query)
         headers = {
             "Cookie": self._cloud_cookie_header(),
@@ -611,13 +628,13 @@ class MiCloudClient:
         include_service_token: bool = True,
         timeout: float = 30.0,
     ) -> tuple[int, dict[str, Any]]:
-        origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
+        with self._session_lock:
+            origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
+            st_tok = str((self.session.get("cloudCookies") or {}).get("serviceToken") or "")
         url = self._resolve_url(path)
         body_dict = dict(form)
-        if include_service_token:
-            st_tok = (self.session.get("cloudCookies") or {}).get("serviceToken") or ""
-            if st_tok:
-                body_dict["serviceToken"] = st_tok
+        if include_service_token and st_tok:
+            body_dict["serviceToken"] = st_tok
         encoded = urllib.parse.urlencode(body_dict).encode("utf-8")
         headers = {
             "Cookie": self._cloud_cookie_header(),
@@ -710,7 +727,8 @@ class MiCloudClient:
             redir = str(((payload.get("data") or {}).get("redirectUrl")) or "")
             parsed = urllib.parse.urlsplit(redir)
             if parsed.hostname and self._allow_xiaomi_url(f"https://{parsed.hostname}/common/check"):
-                self.session["origin"] = f"https://{parsed.hostname}"
+                with self._session_lock:
+                    self.session["origin"] = f"https://{parsed.hostname}"
                 self._persist()
                 st, payload = self._raw_get_json("/common/check")
         return {
@@ -730,14 +748,15 @@ class MiCloudClient:
             ):
                 return {"ok": False, "kind": self._last_renew_fail_kind or "cooldown", "reason": "cooldown"}
 
-            ac = minimal_account_cookies(self.session)
+            with self._session_lock:
+                ac = minimal_account_cookies(self.session)
+                old_trust = str((self.session.get("cloudCookies") or {}).get("trust_device_auth_token") or "")
+                origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
             if not ac.get("passToken") or not ac.get("userId"):
                 self._last_renew_fail_at = now
                 self._last_renew_fail_kind = "auth_expired"
                 return {"ok": False, "kind": "auth_expired", "reason": "missing_passToken"}
 
-            old_trust = str((self.session.get("cloudCookies") or {}).get("trust_device_auth_token") or "")
-            origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
             saw_network_error = False
 
             for mode in ("pc_silent", "api"):
@@ -780,11 +799,12 @@ class MiCloudClient:
                     if new_cc.get("serviceToken"):
                         if old_trust and not new_cc.get("trust_device_auth_token"):
                             new_cc["trust_device_auth_token"] = old_trust
-                        merged_ac = minimal_account_cookies(self.session)
-                        if new_ac.get("passToken") and new_ac["passToken"].upper() != "EXPIRED":
-                            merged_ac["passToken"] = new_ac["passToken"]
-                        self.session["accountCookies"] = merged_ac
-                        self.session["cloudCookies"] = new_cc
+                        with self._session_lock:
+                            merged_ac = minimal_account_cookies(self.session)
+                            if new_ac.get("passToken") and new_ac["passToken"].upper() != "EXPIRED":
+                                merged_ac["passToken"] = new_ac["passToken"]
+                            self.session["accountCookies"] = merged_ac
+                            self.session["cloudCookies"] = dict(new_cc)
                         self._last_renew_fail_at = 0.0
                         self._last_renew_fail_kind = ""
                         self._persist()

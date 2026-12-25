@@ -234,23 +234,31 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     ];
   }
 
+  private formatAccount(acct: MockAccount): MockAccount {
+    const hasRt = this.tasks.some(
+      (t) => t.accountId === acct.accountId && t.enabled && t.realtimeEnabled,
+    );
+    const rtStatus =
+      acct.status === 'auth_expired' && hasRt
+        ? 'auth_expired'
+        : hasRt
+          ? 'connected'
+          : 'disabled';
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      ...acct,
+      realtimeStatus: rtStatus,
+      realtimeLastEventAt: rtStatus === 'connected' ? now - 120 : null,
+    };
+  }
+
   async handle(req: DemoRequestContext): Promise<Response> {
     const p = req.path;
     const m = req.method;
 
     if (m === 'GET' && p === '/api/state') {
       const active = this.tasks.find((t) => t.runtimeState === 'running');
-      const now = Math.floor(Date.now() / 1000);
-      const accounts = this.accounts.map((acct) => {
-        const hasRt = this.tasks.some(
-          (t) => t.accountId === acct.accountId && t.enabled && t.realtimeEnabled,
-        );
-        return {
-          ...acct,
-          realtimeStatus: hasRt ? 'connected' : 'disabled',
-          realtimeLastEventAt: hasRt ? now - 120 : null,
-        };
-      });
+      const accounts = this.accounts.map((acct) => this.formatAccount(acct));
       return jsonResponse({
         ok: true,
         defaultDataRoot: DEMO_DATA_ROOT,
@@ -334,7 +342,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (!this.accounts.some((a) => a.accountId === acct.accountId)) {
         this.accounts.push(acct);
       }
-      return jsonResponse({ ok: true, flowId, status: 'completed', error: null, account: acct });
+      return jsonResponse({ ok: true, flowId, status: 'completed', error: null, account: this.formatAccount(acct) });
     }
 
     if (m === 'POST' && p === '/api/accounts/login-qr/cancel') {
@@ -362,7 +370,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         lastError: '',
       };
       this.accounts.push(acct);
-      return jsonResponse({ ok: true, status: 'completed', account: acct });
+      return jsonResponse({ ok: true, status: 'completed', account: this.formatAccount(acct) });
     }
 
     if (m === 'POST' && p === '/api/accounts/refresh') {
@@ -370,7 +378,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const acct = this.accounts.find((a) => a.accountId === body.accountId);
       if (!acct) return errorResponse('账号不存在', 404, { errorCode: 'ACCOUNT_NOT_FOUND' });
       acct.lastCheckAt = Math.floor(Date.now() / 1000);
-      return jsonResponse({ ok: true, account: acct });
+      return jsonResponse({ ok: true, account: this.formatAccount(acct) });
     }
 
     if (m === 'POST' && p === '/api/accounts/delete') {
@@ -397,7 +405,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (!acct) return errorResponse('账号不存在', 404, { errorCode: 'ACCOUNT_NOT_FOUND' });
       acct.e2eeUnlocked = true;
       acct.localMaxAppKeyVersion = acct.maxAppKeyVersion;
-      return jsonResponse({ ok: true, account: acct });
+      return jsonResponse({ ok: true, account: this.formatAccount(acct) });
     }
 
     if (m === 'POST' && p === '/api/tasks/save') {

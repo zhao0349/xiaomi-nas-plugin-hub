@@ -23,8 +23,7 @@ export type MiCloudRealtimeStatus =
   | 'connecting'
   | 'connected'
   | 'reconnecting'
-  | 'auth_expired'
-  | 'error';
+  | 'auth_expired';
 
 export interface MiCloudAlbumItem {
   albumId: string;
@@ -180,7 +179,9 @@ export function formatBytes(bytes: number | null | undefined): string {
 export function formatTimestamp(ts: number | null | undefined): string {
   if (!ts || !Number.isFinite(ts)) return '从未';
   try {
-    return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
+    const d = new Date(ts * 1000);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleString('zh-CN', { hour12: false });
   } catch {
     return '—';
   }
@@ -263,8 +264,6 @@ export function realtimeStatusMeta(
       return { label: '实时重连中', tone: 'warning' };
     case 'auth_expired':
       return { label: '实时需重登', tone: 'danger' };
-    case 'error':
-      return { label: '实时异常', tone: 'warning' };
     case 'disabled':
     default:
       return null;

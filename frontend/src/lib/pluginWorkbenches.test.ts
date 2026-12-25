@@ -51,6 +51,7 @@ import {
   shouldReloadVerifyReport,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
+  formatTimestamp,
   realtimeStatusMeta,
   triggerLabel,
   type MiCloudTaskSummary,
@@ -2622,7 +2623,8 @@ test('MiCloudBackup realtime trigger label and account status badges', () => {
   assert.deepEqual(realtimeStatusMeta('connecting'), { label: '实时连接中', tone: 'primary' });
   assert.deepEqual(realtimeStatusMeta('reconnecting'), { label: '实时重连中', tone: 'warning' });
   assert.deepEqual(realtimeStatusMeta('auth_expired'), { label: '实时需重登', tone: 'danger' });
-  assert.deepEqual(realtimeStatusMeta('error'), { label: '实时异常', tone: 'warning' });
+  assert.equal(realtimeStatusMeta('unknown'), null);
   assert.equal(realtimeStatusMeta('disabled'), null);
   assert.equal(realtimeStatusMeta(undefined), null);
+  assert.equal(formatTimestamp(1e20), '—');
 });

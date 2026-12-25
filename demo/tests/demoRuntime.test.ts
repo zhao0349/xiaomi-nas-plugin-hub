@@ -989,9 +989,23 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.equal(mcbSaveRt.ok, true);
   assert.equal(mcbSaveRt.task.realtimeEnabled, true);
   const mcbStateRtOn = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
-    accounts: Array<{ accountId: string; realtimeStatus: string }>;
+    accounts: Array<{ accountId: string; realtimeStatus: string; realtimeLastEventAt: number | null }>;
   };
-  assert.equal(mcbStateRtOn.accounts.find((a) => a.accountId === 'mi_demo_main')?.realtimeStatus, 'connected');
+  const mcbAcctOn = mcbStateRtOn.accounts.find((a) => a.accountId === 'mi_demo_main');
+  assert.equal(mcbAcctOn?.realtimeStatus, 'connected');
+  assert.equal(typeof mcbAcctOn?.realtimeLastEventAt, 'number');
+
+  const mcbRefreshRtOn = (await (
+    await router.handleFetch('/demo/micloudbackup/api/accounts/refresh', {
+      method: 'POST',
+      bodyText: JSON.stringify({ accountId: 'mi_demo_main' }),
+    })
+  ).json()) as { ok: boolean; account: { realtimeStatus: string; realtimeLastEventAt: number | null } };
+  assert.equal(mcbRefreshRtOn.ok, true);
+  assert.equal(mcbRefreshRtOn.account.realtimeStatus, 'connected');
+  assert.equal(typeof mcbRefreshRtOn.account.realtimeLastEventAt, 'number');
+
+  // enabled: false && realtimeEnabled: true -> account realtimeStatus must be disabled
   await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
     method: 'POST',
     bodyText: JSON.stringify({
@@ -1003,15 +1017,45 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
       dirPreset: 'ym_album',
       mediaFilter: 'all',
       xmpSidecar: true,
-      realtimeEnabled: false,
+      realtimeEnabled: true,
+      schedule: 'manual',
+      enabled: false,
+    }),
+  });
+  const mcbStateRtPaused = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; realtimeStatus: string; realtimeLastEventAt: number | null }>;
+  };
+  const mcbAcctPaused = mcbStateRtPaused.accounts.find((a) => a.accountId === 'mi_demo_main');
+  assert.equal(mcbAcctPaused?.realtimeStatus, 'disabled');
+  assert.equal(mcbAcctPaused?.realtimeLastEventAt, null);
+
+  // Re-enable then delete task -> account realtimeStatus must return to disabled
+  await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: mcbSaveFiltered.task.id,
+      name: '仅图片归档',
+      accountId: 'mi_demo_main',
+      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      selectedAlbumIds: ['1'],
+      dirPreset: 'ym_album',
+      mediaFilter: 'all',
+      xmpSidecar: true,
+      realtimeEnabled: true,
       schedule: 'manual',
       enabled: true,
     }),
   });
+  await router.handleFetch('/demo/micloudbackup/api/tasks/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ taskId: mcbSaveFiltered.task.id }),
+  });
   const mcbStateRtOff = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
-    accounts: Array<{ accountId: string; realtimeStatus: string }>;
+    accounts: Array<{ accountId: string; realtimeStatus: string; realtimeLastEventAt: number | null }>;
   };
-  assert.equal(mcbStateRtOff.accounts.find((a) => a.accountId === 'mi_demo_main')?.realtimeStatus, 'disabled');
+  const mcbAcctOff = mcbStateRtOff.accounts.find((a) => a.accountId === 'mi_demo_main');
+  assert.equal(mcbAcctOff?.realtimeStatus, 'disabled');
+  assert.equal(mcbAcctOff?.realtimeLastEventAt, null);
   assert.equal(mcbRetry.queued, true);
 });
 

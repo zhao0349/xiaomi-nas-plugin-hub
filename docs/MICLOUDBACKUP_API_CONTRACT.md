@@ -47,7 +47,7 @@
    - 现代分块接口 `/gallery/{image|video}/storage` 与 `/gallery/share/{image|video}/storage` 下，历史未开启 E2EE 的文件携带 `kss.secure_key`（流式 RC4），开启 E2EE 后的文件携带 `encryptInfo`（解包 `recordKey` 并严格校验末尾 4 字节**大端序 CRC32**，按块使用 `calcBlockIv(recordIV, blockIndex)` 执行 AES-256-CTR）。每个 4 MiB 分块和最终整文件均校验明文 SHA-1；私密相册（`1000`）复用同一把 `gallery` `appKey`。若 KSS 返回小米域隐式端口 `http://` 分块地址，下载器会优先尝试升级为 `https://`，失败时在公网 80 端口安全白名单内回退原始地址。
 3. **原生 MiPush 实时事件触发同步**：
    - 仅当某账号下至少存在 1 个同时满足「已启用（`enabled: true`）」且「开启实时触发（`realtimeEnabled: true`）」的任务时，后端才会为该账号启动 1 条零第三方依赖的 MiPush v7 守护线程；无需求时保持零连接、零线程。
-   - 连接先经公开 GSLB 解析小米推送网关，仅接受公网 IP 且端口属于 `{5170, 5222, 443}` 的节点（否则回退官方域名 `app.chat.xiaomi.net:5170`），并强制开启 TLS 证书与主机名校验。认证采用 `XIAOMI-PASS` 签名（小米线协议要求 SHA-1）绑定 `serviceToken`，空闲期间每 `180 s` 发送 16 字节 `PING` 保活（同时识别空载荷与 `cmd="PING"` 的响应帧为有效 `PONG`）。
+   - 连接先经公开 HTTPS GSLB（`https://resolver.msg.xiaomi.net/gslb/...`，禁止跟随重定向）解析小米推送网关，仅接受公网单播 IP 且端口属于 `{5170, 5222, 443}` 的节点（显式拒绝 NAT64、保留段、内网与回环地址；解析失败时回退官方域名 `app.chat.xiaomi.net:5170`），并强制开启 TLS 1.2+ 证书与主机名校验。认证采用 `XIAOMI-PASS` 签名（小米线协议要求 SHA-1）绑定 `serviceToken`，空闲期间每 `180 s` 发送 16 字节 `PING` 保活（同时识别空载荷与 `cmd="PING"` 的响应帧为有效 `PONG`）。
    - 监听器仅在内存中维护 `micloud.gallery.sync` 水位值：首次连接收到的 `iq type="result"` 快照仅建立基线而不触发同步；断线重连后收到的 `result` 快照或日常 `iq type="set"` 推送（先回发 `SECMSG` ACK）在水位于内存中发生变化时触发 `60 s` 尾缘防抖（连续变动最长等待 `300 s`），随后将对应账号下启用且开启实时触发的任务按 `triggerType: "realtime"` 入队。遇到 `token-expired`、`invalid-token` 或 `KICK` 时直接复用 `MiCloudClient.silent_renew()`；若确认凭据失效，则暂停该账号监听并标记 `auth_expired`，等待重新登录后恢复。
 
 ## 4. HTTP API 契约
@@ -58,7 +58,7 @@
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`、`realtimeStatus`、`realtimeLastEventAt`）、全部任务摘要及最近运行记录。 |
+| `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`、`realtimeStatus`（枚举：`disabled` / `connecting` / `connected` / `reconnecting` / `auth_expired`）、`realtimeLastEventAt`）、全部任务摘要（含 `realtimeEnabled`）及最近运行记录。 |
 | `POST /api/accounts/login-qr/start` | 可选 `{"reloginAccountId"?: "..."}`。启动异步扫码会话，返回 `flowId`、`qrDataUrl`、`timeoutSec` 与 `status: "waiting"`。 |
 | `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error`）；完成后附带 `account` 摘要。 |
 | `POST /api/accounts/login-qr/cancel` | 请求 `{"flowId": "..."}`，立即取消并清理扫码会话。 |

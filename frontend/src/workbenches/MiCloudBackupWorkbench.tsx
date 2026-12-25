@@ -92,6 +92,10 @@ export function MiCloudBackupWorkbench() {
   const accounts = state?.accounts ?? [];
   const tasks = state?.tasks ?? [];
   const recentRuns = state?.recentRuns ?? [];
+  const accountById = useMemo(
+    () => new Map(accounts.map((a) => [a.accountId, a])),
+    [accounts],
+  );
   const verifyTask = useMemo(
     () => (verifyTaskId ? tasks.find((t) => t.id === verifyTaskId) ?? null : null),
     [verifyTaskId, tasks],
@@ -262,6 +266,12 @@ export function MiCloudBackupWorkbench() {
                 const verifyAnomaly = verifySum
                   ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount
                   : 0;
+                const parentAcct = accountById.get(task.accountId);
+                const rtAuthExpired = Boolean(
+                  task.realtimeEnabled &&
+                    task.enabled &&
+                    (parentAcct?.status === 'auth_expired' || parentAcct?.realtimeStatus === 'auth_expired'),
+                );
                 return (
                   <article key={task.id} className="mcb-card" data-testid={`mcb-task-card-${task.id}`}>
                     <div className="mcb-card-header">
@@ -275,8 +285,16 @@ export function MiCloudBackupWorkbench() {
                             ) : null}
                             {task.xmpSidecar ? <span className="mcb-badge mcb-badge-neutral">XMP</span> : null}
                             {task.realtimeEnabled ? (
-                              <span className={`mcb-badge ${task.enabled ? 'mcb-badge-primary' : 'mcb-badge-neutral'}`}>
-                                {task.enabled ? '实时触发' : '实时已暂停'}
+                              <span
+                                className={`mcb-badge ${
+                                  !task.enabled
+                                    ? 'mcb-badge-neutral'
+                                    : rtAuthExpired
+                                      ? 'mcb-badge-danger'
+                                      : 'mcb-badge-primary'
+                                }`}
+                              >
+                                {!task.enabled ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
                               </span>
                             ) : null}
                             {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
@@ -370,11 +388,15 @@ export function MiCloudBackupWorkbench() {
                           {dirPresetLabel(task.dirPreset)} ·{' '}
                           {!task.enabled
                             ? '已停用自动触发'
-                            : task.realtimeEnabled && task.schedule === 'manual'
-                              ? '实时触发（60 秒防抖）'
-                              : task.realtimeEnabled
-                                ? `${scheduleLabel(task.schedule, task.dailyTime)} + 实时触发`
-                                : scheduleLabel(task.schedule, task.dailyTime)}
+                            : rtAuthExpired && task.schedule === 'manual'
+                              ? '实时触发已暂停（需重新登录）'
+                              : rtAuthExpired
+                                ? `${scheduleLabel(task.schedule, task.dailyTime)} · 实时需重登`
+                                : task.realtimeEnabled && task.schedule === 'manual'
+                                  ? '实时触发（60 秒防抖）'
+                                  : task.realtimeEnabled
+                                    ? `${scheduleLabel(task.schedule, task.dailyTime)} + 实时触发`
+                                    : scheduleLabel(task.schedule, task.dailyTime)}
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
