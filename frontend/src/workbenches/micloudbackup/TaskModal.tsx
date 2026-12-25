@@ -16,6 +16,7 @@ import type {
   MiCloudAccountSummary,
   MiCloudAlbumItem,
   MiCloudDirPreset,
+  MiCloudMediaFilter,
   MiCloudPrivateAlbumSummary,
   MiCloudSchedule,
   MiCloudTaskSummary,
@@ -43,8 +44,23 @@ const SCHEDULE_OPTIONS = [
 
 const DIR_PRESET_OPTIONS = [
   { value: 'album_flat' as MiCloudDirPreset, label: '相册名 / 文件名' },
-  { value: 'album_ym' as MiCloudDirPreset, label: '相册名 / YYYY / MM / 文件名' },
+  { value: 'album_ym' as MiCloudDirPreset, label: '相册名 / 年 / 月 / 文件名' },
+  { value: 'album_ym_dash' as MiCloudDirPreset, label: '相册名 / 年-月 / 文件名' },
+  { value: 'ym_flat' as MiCloudDirPreset, label: '年 / 月 / 文件名' },
+  { value: 'ym_album' as MiCloudDirPreset, label: '年 / 月 / 相册名 / 文件名' },
 ];
+
+const MEDIA_FILTER_OPTIONS = [
+  { value: 'all' as MiCloudMediaFilter, label: '图片和视频' },
+  { value: 'image' as MiCloudMediaFilter, label: '仅图片' },
+  { value: 'video' as MiCloudMediaFilter, label: '仅视频' },
+];
+
+function expandsMediaFilter(prev: MiCloudMediaFilter | undefined, next: MiCloudMediaFilter): boolean {
+  const from = prev || 'all';
+  if (from === 'all') return false;
+  return from !== next;
+}
 
 export interface TaskModalProps {
   isOpen: boolean;
@@ -54,7 +70,7 @@ export interface TaskModalProps {
   existingTasks?: MiCloudTaskSummary[];
   onSwitchToEditTask?: (task: MiCloudTaskSummary) => void;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (cursorReset?: boolean) => void;
 }
 
 export function TaskModal({
@@ -73,6 +89,8 @@ export function TaskModal({
   const [selectedAlbums, setSelectedAlbums] = useState<string[]>([]);
   const [selectedShared, setSelectedShared] = useState<string[]>([]);
   const [dirPreset, setDirPreset] = useState<MiCloudDirPreset>('album_flat');
+  const [mediaFilter, setMediaFilter] = useState<MiCloudMediaFilter>('all');
+  const [xmpSidecar, setXmpSidecar] = useState(false);
   const [schedule, setSchedule] = useState<MiCloudSchedule>('manual');
   const [dailyTime, setDailyTime] = useState('03:00');
   const [speedLimitKBps, setSpeedLimitKBps] = useState('0');
@@ -141,6 +159,8 @@ export function TaskModal({
       setSelectedAlbums(editingTask.selectedAlbumIds.filter((id) => id !== '1000'));
       setSelectedShared(editingTask.selectedSharedAlbumIds);
       setDirPreset(editingTask.dirPreset);
+      setMediaFilter(editingTask.mediaFilter || 'all');
+      setXmpSidecar(Boolean(editingTask.xmpSidecar));
       setSchedule(editingTask.schedule);
       setDailyTime(editingTask.dailyTime || '03:00');
       setSpeedLimitKBps(String(editingTask.speedLimitKBps || 0));
@@ -160,6 +180,8 @@ export function TaskModal({
       setSelectedAlbums([]);
       setSelectedShared([]);
       setDirPreset('album_flat');
+      setMediaFilter('all');
+      setXmpSidecar(false);
       setSchedule('daily');
       setDailyTime('03:00');
       setSpeedLimitKBps('0');
@@ -312,6 +334,7 @@ export function TaskModal({
           accountId,
           targetDir,
           dirPreset,
+          mediaFilter,
           selectedAlbumIds: selectedAlbums,
           selectedSharedAlbumIds: selectedShared,
           includePrivateAlbum: includePrivate,
@@ -325,6 +348,7 @@ export function TaskModal({
       accountId,
       targetDir,
       dirPreset,
+      mediaFilter,
       selectedAlbums,
       selectedShared,
       includePrivate,
@@ -344,7 +368,7 @@ export function TaskModal({
     }
     setSaving(true);
     try {
-      await mcbPost('tasks/save', {
+      const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
@@ -358,13 +382,15 @@ export function TaskModal({
         privateFolderName,
         privateHideDot,
         dirPreset,
+        mediaFilter,
+        xmpSidecar,
         schedule,
         dailyTime,
         speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
         exifBackfillJpeg,
         enabled,
       });
-      onSaved();
+      onSaved(Boolean(resp.cursorReset));
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
     } finally {
@@ -665,6 +691,16 @@ export function TaskModal({
               />
             </div>
             <div className="mcb-field mcb-grow">
+              <span className="mcb-field-label">媒体类型筛选</span>
+              <AdaptivePicker
+                sheetTitle="媒体类型筛选"
+                variant="wheel"
+                options={MEDIA_FILTER_OPTIONS}
+                value={mediaFilter}
+                onChange={(v) => setMediaFilter(v)}
+              />
+            </div>
+            <div className="mcb-field mcb-grow">
               <span className="mcb-field-label">定时同步策略</span>
               <AdaptivePicker
                 sheetTitle="定时同步策略"
@@ -684,6 +720,11 @@ export function TaskModal({
               </div>
             ) : null}
           </div>
+          {editingTask && expandsMediaFilter(editingTask.mediaFilter, mediaFilter) ? (
+            <p className="hg-modal-info-box" style={{ margin: 0 }} data-testid="mcb-cursor-reset-hint">
+              保存后将自动重置该任务的相册扫描游标以补拉新增媒体类型；已同步过的文件会命中本地账本零下载跳过。
+            </p>
+          ) : null}
 
           <div className="mcb-field">
             <span className="mcb-field-label">下载限速（0 为不限速）</span>
@@ -703,6 +744,20 @@ export function TaskModal({
                 label="启用此任务（定时触发）"
               />
             </div>
+          </div>
+
+          <div className="mcb-field">
+            <HyperGlassCheckbox
+              checked={xmpSidecar}
+              onChange={setXmpSidecar}
+              label="生成无损 XMP 伴随文件（<原文件名>.xmp，默认关闭）"
+              testId="mcb-xmp-checkbox"
+            />
+            {xmpSidecar ? (
+              <p className="mcb-field-hint">
+                与原始媒体文件并排写入拍摄时间、相册名及可用相机/地理信息，不修改原文件字节（保持 SHA-1 不变）。对已有任务仅作用于后续新同步及校验补拉的文件。
+              </p>
+            ) : null}
           </div>
 
           <div className="mcb-field">

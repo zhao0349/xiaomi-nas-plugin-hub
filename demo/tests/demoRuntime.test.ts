@@ -901,6 +901,72 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     })
   ).json()) as { ok: boolean; queued: boolean };
   assert.equal(mcbRetry.ok, true);
+  // New dirPreset, mediaFilter cursor reset, xmpSidecar, verify & repair flows
+  const mcbSaveFiltered = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: '仅图片归档',
+        accountId: 'mi_demo_main',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1'],
+        dirPreset: 'ym_album',
+        mediaFilter: 'image',
+        xmpSidecar: true,
+        schedule: 'manual',
+      }),
+    })
+  ).json()) as { ok: boolean; task: { id: string; dirPreset: string; mediaFilter: string; xmpSidecar: boolean }; cursorReset: boolean };
+  assert.equal(mcbSaveFiltered.ok, true);
+  assert.equal(mcbSaveFiltered.task.dirPreset, 'ym_album');
+  assert.equal(mcbSaveFiltered.task.mediaFilter, 'image');
+  assert.equal(mcbSaveFiltered.task.xmpSidecar, true);
+  assert.equal(mcbSaveFiltered.cursorReset, false);
+  const mcbExpandFilter = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        id: mcbSaveFiltered.task.id,
+        name: '仅图片归档',
+        accountId: 'mi_demo_main',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1'],
+        dirPreset: 'ym_album',
+        mediaFilter: 'all',
+        xmpSidecar: true,
+        schedule: 'manual',
+      }),
+    })
+  ).json()) as { ok: boolean; cursorReset: boolean };
+  assert.equal(mcbExpandFilter.ok, true);
+  assert.equal(mcbExpandFilter.cursorReset, true);
+  const mcbVerify = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/verify', {
+      method: 'POST',
+      bodyText: JSON.stringify({ taskId: 'task_demo_1', mode: 'deep' }),
+    })
+  ).json()) as { ok: boolean; queued: boolean };
+  assert.equal(mcbVerify.ok, true);
+  const mcbReport = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/verify-report?taskId=task_demo_1')
+  ).json()) as { ok: boolean; report: { missingCount: number; suspectedCorruptedCount: number; items: Array<{ itemId: string; defaultAction: string }> } };
+  assert.equal(mcbReport.ok, true);
+  assert.equal(mcbReport.report.missingCount, 1);
+  assert.equal(mcbReport.report.suspectedCorruptedCount, 1);
+  const mcbRepair = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/repair', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: 'task_demo_1',
+        actions: [{ itemId: 'demo_miss_1', action: 'redownload' }],
+      }),
+    })
+  ).json()) as { ok: boolean; queued: boolean };
+  assert.equal(mcbRepair.ok, true);
+  const mcbReportAfter = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/verify-report?taskId=task_demo_1')
+  ).json()) as { ok: boolean; report: { missingCount: number } };
+  assert.equal(mcbReportAfter.report.missingCount, 0);
   assert.equal(mcbRetry.queued, true);
 });
 

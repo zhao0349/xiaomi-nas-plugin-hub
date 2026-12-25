@@ -1,4 +1,4 @@
-import type { MiCloudDirPreset, MiCloudTaskSummary } from './types';
+import type { MiCloudDirPreset, MiCloudMediaFilter, MiCloudTaskSummary } from './types';
 
 export const SYSTEM_ALBUM_LABELS: Record<string, string> = {
   '1': '相机',
@@ -11,10 +11,18 @@ export interface TaskOverlapDraft {
   accountId: string;
   targetDir: string;
   dirPreset: MiCloudDirPreset;
+  mediaFilter?: MiCloudMediaFilter;
   selectedAlbumIds: string[];
   selectedSharedAlbumIds: string[];
   includePrivateAlbum: boolean;
   privateEffectivePath: string;
+}
+
+function mediaFiltersOverlap(a?: MiCloudMediaFilter, b?: MiCloudMediaFilter): boolean {
+  const fa = a || 'all';
+  const fb = b || 'all';
+  if (fa === 'all' || fb === 'all') return true;
+  return fa === fb;
 }
 
 export interface TaskOverlapEntry {
@@ -62,6 +70,7 @@ export function computeTaskOverlaps(
   for (const other of existingTasks) {
     if (draft.id && other.id === draft.id) continue;
     if (other.accountId !== draft.accountId) continue;
+    if (!mediaFiltersOverlap(draft.mediaFilter, other.mediaFilter)) continue;
 
     const sameDestLabels: string[] = [];
     const diffDestLabels: string[] = [];

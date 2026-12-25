@@ -14,7 +14,7 @@
     "runtime/backend": "backend",
     "ui": "ui"
   },
-  "vendorModules": ["hub/log_utils.py", "hub/security.py"],
+  "vendorModules": ["hub/log_utils.py", "hub/security.py", "hub/notification_reporter.py"],
   "ui": "ui",
   "serviceTemplate": "xmhub-micloudbackup.service",
   "service": "xmhub-micloudbackup.service",

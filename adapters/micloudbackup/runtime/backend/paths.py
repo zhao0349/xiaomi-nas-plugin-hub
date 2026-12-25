@@ -27,6 +27,7 @@ from hub.security import (
 )
 
 RESERVED_HIDDEN_PREFIXES = (".xmhub-", ".xiaomi-")
+VALID_DIR_PRESETS = ("album_flat", "album_ym", "ym_flat", "ym_album", "album_ym_dash")
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _MIME_EXT_MAP = {
     "image/jpeg": ".jpg",
@@ -175,10 +176,20 @@ def sanitize_media_filename(name: str, item_id: str, mime_type: str = "") -> str
 
 def compute_target_rel_path(preset: str, album_dir: str, file_name: str, date_taken_ms: int | None) -> tuple[str, ...]:
     """Return relative path segments below the task root directory."""
+    if preset == "album_flat":
+        return (album_dir, file_name)
+    if date_taken_ms and date_taken_ms > 0:
+        dt = datetime.fromtimestamp(date_taken_ms / 1000.0).astimezone()
+    else:
+        dt = datetime.fromtimestamp(0, tz=timezone.utc)
+    yyyy = f"{dt.year:04d}"
+    mm = f"{dt.month:02d}"
     if preset == "album_ym":
-        if date_taken_ms and date_taken_ms > 0:
-            dt = datetime.fromtimestamp(date_taken_ms / 1000.0).astimezone()
-        else:
-            dt = datetime.fromtimestamp(0, tz=timezone.utc)
-        return (album_dir, f"{dt.year:04d}", f"{dt.month:02d}", file_name)
+        return (album_dir, yyyy, mm, file_name)
+    if preset == "ym_flat":
+        return (yyyy, mm, file_name)
+    if preset == "ym_album":
+        return (yyyy, mm, album_dir, file_name)
+    if preset == "album_ym_dash":
+        return (album_dir, f"{yyyy}-{mm}", file_name)
     return (album_dir, file_name)

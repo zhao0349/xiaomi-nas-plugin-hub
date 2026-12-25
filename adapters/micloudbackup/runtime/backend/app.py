@@ -86,6 +86,8 @@ def _dispatch_get(svc: MiCloudBackupService, path: str, query: dict[str, str]) -
         return svc.list_storage_dirs(query.get("parent", ""))
     if path == "/api/tasks/failed":
         return svc.list_failed_items(query.get("taskId", "").strip())
+    if path == "/api/tasks/verify-report":
+        return svc.get_verify_report(query.get("taskId", "").strip())
     if path == "/api/runs":
         raw_lim = query.get("limit", "50").strip()
         try:
@@ -137,6 +139,17 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
         return svc.enqueue_task(str(body.get("taskId") or "").strip(), mode="retry_failed", trigger_type="retry")
     if path == "/api/tasks/clear-failed":
         return svc.clear_failed_items(str(body.get("taskId") or "").strip())
+    if path == "/api/tasks/verify":
+        return svc.enqueue_verify(
+            str(body.get("taskId") or "").strip(),
+            verify_mode=str(body.get("mode") or "quick").strip(),
+        )
+    if path == "/api/tasks/repair":
+        raw_actions = body.get("actions")
+        return svc.enqueue_repair(
+            str(body.get("taskId") or "").strip(),
+            raw_actions if isinstance(raw_actions, list) else [],
+        )
     raise MiCloudError("NOT_FOUND", "未知的操作接口", 404)
 
 
@@ -213,7 +226,12 @@ if os.environ.get("XMHUB_PLUGIN_ID") == "micloudbackup":
         require_ready=True,
         require_mount=_require_mount,
     )
-    _service = MiCloudBackupService(Path(os.environ["XMHUB_STATE_DIR"]), _sandbox, logger=_logger)
+    _service = MiCloudBackupService(
+        Path(os.environ["XMHUB_STATE_DIR"]),
+        _sandbox,
+        logger=_logger,
+        enable_notifications=True,
+    )
     atexit.register(_service.close)
     application = create_application(_service)
     defer_update = _service.defer_update
