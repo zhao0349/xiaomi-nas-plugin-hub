@@ -837,15 +837,16 @@ class MiCloudBackupService:
             with self._lock:
                 return {"account": self._public_account_view(account_id)}
         except (MiCloudError, E2eeError) as exc:
-            with self._lock:
-                if account_id in self._accounts_meta:
-                    meta = self._accounts_meta[account_id]
-                    meta["status"] = "auth_expired" if exc.code == "AUTH_EXPIRED" else "error"
-                    meta["lastError"] = str(exc)
-                    meta["lastCheckAt"] = _now_ts()
-                    self._save_config_locked()
             if exc.code == "AUTH_EXPIRED":
-                self._reconcile_realtime()
+                self._mark_account_auth_expired(account_id, str(exc))
+            else:
+                with self._lock:
+                    if account_id in self._accounts_meta:
+                        meta = self._accounts_meta[account_id]
+                        meta["status"] = "error"
+                        meta["lastError"] = str(exc)
+                        meta["lastCheckAt"] = _now_ts()
+                        self._save_config_locked()
             raise
 
     def _wait_tasks_idle(
@@ -1792,6 +1793,7 @@ class MiCloudBackupService:
         stats: dict[str, int],
         client_getter: Callable[[], MiCloudClient] | None = None,
         account_auth_expired: bool = False,
+        on_auth_expired: Callable[[str], None] | None = None,
         max_cloud_probes: int = MAX_VERIFY_CLOUD_PROBES,
     ) -> tuple[str, str]:
         task_id = str(task["id"])
@@ -2023,7 +2025,9 @@ class MiCloudBackupService:
             probe_client: MiCloudClient | None = None
             try:
                 probe_client = client_getter()
-            except MiCloudError:
+            except MiCloudError as exc:
+                if exc.code == "AUTH_EXPIRED" and on_auth_expired is not None:
+                    on_auth_expired(str(exc))
                 probe_client = None
             if probe_client is not None:
                 probed_deleted_set: set[str] = set()
@@ -2053,7 +2057,9 @@ class MiCloudBackupService:
                             is_shared=pis_shared,
                             allow_type_fallback=pallow_fallback,
                         )
-                    except MiCloudError:
+                    except MiCloudError as exc:
+                        if exc.code == "AUTH_EXPIRED" and on_auth_expired is not None:
+                            on_auth_expired(str(exc))
                         break
                     if not exists:
                         probed_deleted_set.add(piid)
@@ -2136,13 +2142,13 @@ class MiCloudBackupService:
                     raise TaskCancelledError("任务已停止")
                 item_id = str(entry["itemId"])
                 action = str(entry["action"])
-                row = ledger.get_synced_item(task_id, item_id)
-                if row is None:
-                    stats["skipped"] += 1
-                    continue
                 if action == "forget":
                     ledger.delete_synced_items(task_id, [item_id])
                     pruned_ids.add(item_id)
+                    stats["skipped"] += 1
+                    continue
+                row = ledger.get_synced_item(task_id, item_id)
+                if row is None:
                     stats["skipped"] += 1
                     continue
                 if client is None:
@@ -2384,6 +2390,7 @@ class MiCloudBackupService:
                     stats=stats,
                     client_getter=lambda: self._get_client(account_id),
                     account_auth_expired=acct_expired,
+                    on_auth_expired=lambda msg: self._mark_account_auth_expired(account_id, msg),
                 )
             elif mode == "repair" and all(
                 str(a.get("action") or "") == "forget" for a in (extra_data.get("actions") or [])
@@ -2504,16 +2511,14 @@ class MiCloudBackupService:
                             limit=100,
                             cancel_event=cancel_event,
                         ):
-                            cloud_deleted_ids = [
-                                str(it.get("id") or "").strip()
-                                for it in batch
-                                if it.get("status") not in (None, "custom") and str(it.get("id") or "").strip()
-                            ]
-                            cloud_active_ids = [
-                                str(it.get("id") or "").strip()
-                                for it in batch
-                                if it.get("status") in (None, "custom") and str(it.get("id") or "").strip()
-                            ]
+                            latest_deleted_by_id: dict[str, bool] = {}
+                            for it in batch:
+                                iid = str(it.get("id") or "").strip()
+                                if not iid:
+                                    continue
+                                latest_deleted_by_id[iid] = it.get("status") not in (None, "custom")
+                            cloud_deleted_ids = [iid for iid, is_del in latest_deleted_by_id.items() if is_del]
+                            cloud_active_ids = [iid for iid, is_del in latest_deleted_by_id.items() if not is_del]
                             if cloud_deleted_ids:
                                 ledger.mark_items_cloud_deleted(task_id, cloud_deleted_ids, deleted=True)
                             if cloud_active_ids:
@@ -2521,7 +2526,9 @@ class MiCloudBackupService:
                             eligible = [
                                 it
                                 for it in batch
-                                if it.get("status") in (None, "custom") and _item_matches_media_filter(it, media_filter)
+                                if it.get("status") in (None, "custom")
+                                and not latest_deleted_by_id.get(str(it.get("id") or "").strip(), False)
+                                and _item_matches_media_filter(it, media_filter)
                             ]
                             processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
                             allow_complete = is_last_target and last_page
@@ -2618,12 +2625,7 @@ class MiCloudBackupService:
             status = "auth_expired" if exc.code == "AUTH_EXPIRED" else "failed"
             message = str(exc)
             if exc.code == "AUTH_EXPIRED":
-                with self._lock:
-                    if account_id in self._accounts_meta:
-                        self._accounts_meta[account_id]["status"] = "auth_expired"
-                        self._accounts_meta[account_id]["lastError"] = message
-                        self._save_config_locked()
-                self._reconcile_realtime()
+                self._mark_account_auth_expired(account_id, message)
         except SecurityBoundaryError as exc:
             status = "failed"
             message = str(exc)
@@ -2791,6 +2793,28 @@ class MiCloudBackupService:
                         self.enqueue_task(tid, mode="sync", trigger_type="realtime")
                     except MiCloudError:
                         pass
+
+    def _mark_account_auth_expired(self, account_id: str, message: str) -> None:
+        """Persist auth_expired status, clear pending realtime triggers, and reconcile listeners.
+
+        Caller MUST NOT hold self._lock or self._queue_cond.
+        """
+        acct_tids: list[str] = []
+        with self._lock:
+            meta = self._accounts_meta.get(account_id)
+            if not meta:
+                return
+            meta["status"] = "auth_expired"
+            meta["lastError"] = message
+            meta["lastCheckAt"] = _now_ts()
+            acct_tids = [
+                tid for tid, t in self._tasks.items() if str(t.get("accountId") or "") == account_id
+            ]
+            self._save_config_locked()
+        if acct_tids:
+            with self._queue_cond:
+                self._pending_realtime_tasks.difference_update(acct_tids)
+        self._reconcile_realtime()
 
     def _handle_realtime_auth_expired(self, account_id: str) -> None:
         acct_tids: list[str] = []
