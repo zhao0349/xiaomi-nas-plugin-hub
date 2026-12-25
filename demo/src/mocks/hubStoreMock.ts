@@ -341,8 +341,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'micloudbackup',
       name: '小米云备份',
-      version: '0.1.0',
-      installedVersion: '0.1.0',
+      version: '0.2.0',
+      installedVersion: '0.2.0',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
