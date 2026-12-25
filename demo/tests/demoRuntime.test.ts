@@ -967,6 +967,120 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     await router.handleFetch('/demo/micloudbackup/api/tasks/verify-report?taskId=task_demo_1')
   ).json()) as { ok: boolean; report: { missingCount: number } };
   assert.equal(mcbReportAfter.report.missingCount, 0);
+  // Realtime push toggle dynamically reflects account realtimeStatus
+  const mcbSaveRt = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        id: mcbSaveFiltered.task.id,
+        name: '仅图片归档',
+        accountId: 'mi_demo_main',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1'],
+        dirPreset: 'ym_album',
+        mediaFilter: 'all',
+        xmpSidecar: true,
+        realtimeEnabled: true,
+        schedule: 'manual',
+        enabled: true,
+      }),
+    })
+  ).json()) as { ok: boolean; task: { realtimeEnabled: boolean } };
+  assert.equal(mcbSaveRt.ok, true);
+  assert.equal(mcbSaveRt.task.realtimeEnabled, true);
+  const mcbStateRtOn = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; realtimeStatus: string; realtimeLastEventAt: number | null }>;
+  };
+  const mcbAcctOn = mcbStateRtOn.accounts.find((a) => a.accountId === 'mi_demo_main');
+  assert.equal(mcbAcctOn?.realtimeStatus, 'connected');
+  assert.equal(typeof mcbAcctOn?.realtimeLastEventAt, 'number');
+
+  const mcbRefreshRtOn = (await (
+    await router.handleFetch('/demo/micloudbackup/api/accounts/refresh', {
+      method: 'POST',
+      bodyText: JSON.stringify({ accountId: 'mi_demo_main' }),
+    })
+  ).json()) as { ok: boolean; account: { realtimeStatus: string; realtimeLastEventAt: number | null } };
+  assert.equal(mcbRefreshRtOn.ok, true);
+  assert.equal(mcbRefreshRtOn.account.realtimeStatus, 'connected');
+  assert.equal(typeof mcbRefreshRtOn.account.realtimeLastEventAt, 'number');
+
+  // enabled: false && realtimeEnabled: true -> account realtimeStatus must be disabled
+  await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: mcbSaveFiltered.task.id,
+      name: '仅图片归档',
+      accountId: 'mi_demo_main',
+      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      selectedAlbumIds: ['1'],
+      dirPreset: 'ym_album',
+      mediaFilter: 'all',
+      xmpSidecar: true,
+      realtimeEnabled: true,
+      schedule: 'manual',
+      enabled: false,
+    }),
+  });
+  const mcbStateRtPaused = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; realtimeStatus: string; realtimeLastEventAt: number | null }>;
+  };
+  const mcbAcctPaused = mcbStateRtPaused.accounts.find((a) => a.accountId === 'mi_demo_main');
+  assert.equal(mcbAcctPaused?.realtimeStatus, 'disabled');
+  assert.equal(mcbAcctPaused?.realtimeLastEventAt, null);
+
+  // Re-enable then delete task -> account realtimeStatus must return to disabled
+  await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: mcbSaveFiltered.task.id,
+      name: '仅图片归档',
+      accountId: 'mi_demo_main',
+      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      selectedAlbumIds: ['1'],
+      dirPreset: 'ym_album',
+      mediaFilter: 'all',
+      xmpSidecar: true,
+      realtimeEnabled: true,
+      schedule: 'manual',
+      enabled: true,
+    }),
+  });
+  await router.handleFetch('/demo/micloudbackup/api/tasks/delete', {
+    method: 'POST',
+    bodyText: JSON.stringify({ taskId: mcbSaveFiltered.task.id }),
+  });
+  const mcbStateRtOff = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; realtimeStatus: string; realtimeLastEventAt: number | null }>;
+  };
+  const mcbAcctOff = mcbStateRtOff.accounts.find((a) => a.accountId === 'mi_demo_main');
+  assert.equal(mcbAcctOff?.realtimeStatus, 'disabled');
+  assert.equal(mcbAcctOff?.realtimeLastEventAt, null);
+
+  // QR relogin for an existing account must update it in place without duplicating accounts
+  const qrStartRes = (await (
+    await router.handleFetch('/demo/micloudbackup/api/accounts/login-qr/start', {
+      method: 'POST',
+      bodyText: JSON.stringify({ reloginAccountId: 'mi_demo_main' }),
+    })
+  ).json()) as { ok: boolean; flowId: string };
+  assert.equal(qrStartRes.ok, true);
+  await router.handleFetch(`/demo/micloudbackup/api/accounts/login-qr/status?flowId=${qrStartRes.flowId}`);
+  await router.handleFetch(`/demo/micloudbackup/api/accounts/login-qr/status?flowId=${qrStartRes.flowId}`);
+  const qrDoneRes = (await (
+    await router.handleFetch(`/demo/micloudbackup/api/accounts/login-qr/status?flowId=${qrStartRes.flowId}`)
+  ).json()) as { ok: boolean; status: string; account: { accountId: string; status: string; realtimeStatus: string } };
+  assert.equal(qrDoneRes.ok, true);
+  assert.equal(qrDoneRes.status, 'completed');
+  assert.equal(qrDoneRes.account.accountId, 'mi_demo_main');
+  assert.equal(qrDoneRes.account.status, 'ok');
+  assert.equal(qrDoneRes.account.realtimeStatus, 'disabled');
+  const mcbStateAfterRelogin = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; status: string; loginMethod: string }>;
+  };
+  assert.equal(mcbStateAfterRelogin.accounts.length, 2);
+  assert.equal(mcbStateAfterRelogin.accounts.find((a) => a.accountId === 'mi_demo_main')?.status, 'ok');
+  assert.equal(mcbStateAfterRelogin.accounts.find((a) => a.accountId === 'mi_demo_main')?.loginMethod, 'qr');
   assert.equal(mcbRetry.queued, true);
 });
 

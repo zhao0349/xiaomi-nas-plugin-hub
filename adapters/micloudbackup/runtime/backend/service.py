@@ -8,6 +8,7 @@ FIFO queue, scheduling, retry isolation, and safe 0600 atomic persistence.
 from __future__ import annotations
 
 import collections
+import copy
 import json
 import logging
 import math
@@ -56,6 +57,7 @@ from gallery import (
     purge_staging_parts,
 )
 from ledger import AccountLedger
+from mipush import DEFAULT_DEBOUNCE_SEC, RealtimePushManager
 from paths import (
     VALID_DIR_PRESETS,
     compute_target_rel_path,
@@ -226,6 +228,9 @@ class MiCloudBackupService:
         retry_backoff_sec: float = 1.0,
         notification_reporter: Any = None,
         enable_notifications: bool = False,
+        start_realtime: bool | None = None,
+        realtime_debounce_sec: float = DEFAULT_DEBOUNCE_SEC,
+        realtime_listener_factory: Any = None,
     ) -> None:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -257,12 +262,14 @@ class MiCloudBackupService:
                 pass
 
         self._lock = threading.RLock()
+        self._reconcile_lock = threading.Lock()
         self._client_factory = client_factory or (
             lambda session, cb: MiCloudClient(session, on_session_change=cb)
         )
         self._clients: dict[str, MiCloudClient] = {}
         self._ledgers: dict[str, AccountLedger] = {}
         self._album_cache: dict[str, dict[str, Any]] = {}
+        self._session_gens: dict[str, int] = {}
 
         cfg = _safe_load_json(self._config_path)
         self._accounts_meta: dict[str, dict[str, Any]] = dict(cfg.get("accounts") or {})
@@ -275,9 +282,19 @@ class MiCloudBackupService:
         self._qr_manager = qr_manager or QrLoginManager(on_completed=self._finalize_login)
         self._password_manager = password_manager or PasswordLoginManager(on_completed=self._finalize_login)
 
+        self._start_realtime = bool(start_scheduler if start_realtime is None else start_realtime)
+        self._realtime = RealtimePushManager(
+            on_trigger=self._handle_realtime_trigger,
+            on_auth_expired=self._handle_realtime_auth_expired,
+            debounce_sec=realtime_debounce_sec,
+            listener_factory=realtime_listener_factory,
+            logger=logger,
+        )
+
         # Global single-task FIFO queue
         self._queue_cond = threading.Condition()
         self._queue: collections.deque[dict[str, Any]] = collections.deque()
+        self._pending_realtime_tasks: set[str] = set()
         self._active_job: dict[str, Any] | None = None
         self._stop_event = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
@@ -287,6 +304,8 @@ class MiCloudBackupService:
             self._worker_thread.start()
             self._scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="mcb-scheduler")
             self._scheduler_thread.start()
+        if self._start_realtime:
+            self._reconcile_realtime()
 
     def _log(self, level: int, event: str, **fields: Any) -> None:
         if self.logger is None:
@@ -380,7 +399,7 @@ class MiCloudBackupService:
         title = self._notif_title(task_name, mode)
         try:
             if status == "succeeded":
-                if mode == "sync" and trigger_type == "schedule" and downloaded == 0 and failed == 0:
+                if mode == "sync" and trigger_type in ("schedule", "realtime") and downloaded == 0 and failed == 0:
                     self._notifier.remove(nid)
                     return
                 self._notifier.upsert(
@@ -452,12 +471,17 @@ class MiCloudBackupService:
                 if not session:
                     raise MiCloudError("AUTH_EXPIRED", "账号凭据缺失，请重新登录", 401)
 
+                client_ref: list[MiCloudClient] = []
+
                 def _on_change(updated_session: dict[str, Any], aid: str = account_id) -> None:
                     with self._lock:
-                        self._sessions[aid] = updated_session
+                        if not client_ref or aid not in self._accounts_meta or self._clients.get(aid) is not client_ref[0]:
+                            return
+                        self._sessions[aid] = copy.deepcopy(updated_session)
                         self._save_secrets_locked()
 
-                client = self._client_factory(session, _on_change)
+                client = self._client_factory(copy.deepcopy(session), _on_change)
+                client_ref.append(client)
                 self._clients[account_id] = client
             return client
 
@@ -502,11 +526,23 @@ class MiCloudBackupService:
             unlocked = True
         else:
             unlocked = False
+        has_realtime_task = any(
+            str(t.get("accountId") or "") == account_id
+            and bool(t.get("enabled", True))
+            and bool(t.get("realtimeEnabled", False))
+            for t in self._tasks.values()
+        )
+        acct_status = str(meta.get("status") or "ok")
+        rt_snap = self._realtime.status_for(account_id)
+        if acct_status == "auth_expired" and has_realtime_task:
+            rt_status = "auth_expired"
+        else:
+            rt_status = str(rt_snap.get("status") or "disabled")
         return {
             "accountId": account_id,
             "maskedUserId": mask_user_id(meta.get("userId")),
             "nickname": str(meta.get("nickname") or f"小米账号 {mask_user_id(meta.get('userId'))}"),
-            "status": str(meta.get("status") or "ok"),
+            "status": acct_status,
             "loginMethod": str(meta.get("loginMethod") or "qr"),
             "quotaUsedBytes": meta.get("quotaUsedBytes"),
             "quotaTotalBytes": meta.get("quotaTotalBytes"),
@@ -518,6 +554,8 @@ class MiCloudBackupService:
             "localMaxAppKeyVersion": str(local_max) if local_max is not None else None,
             "lastCheckAt": meta.get("lastCheckAt"),
             "lastError": str(meta.get("lastError") or ""),
+            "realtimeStatus": rt_status,
+            "realtimeLastEventAt": rt_snap.get("lastEventAt"),
         }
 
     def _snapshot_queue(self) -> tuple[str | None, dict[str, Any] | None, list[str]]:
@@ -580,6 +618,7 @@ class MiCloudBackupService:
             "dailyTime": str(t.get("dailyTime") or "03:00"),
             "speedLimitKBps": int(t.get("speedLimitKBps") or 0),
             "exifBackfillJpeg": bool(t.get("exifBackfillJpeg", False)),
+            "realtimeEnabled": bool(t.get("realtimeEnabled", False)),
             "enabled": bool(t.get("enabled", True)),
             "syncedCount": synced_count,
             "failedCount": failed_count,
@@ -656,12 +695,17 @@ class MiCloudBackupService:
                     session.setdefault("cloudCookies", {})
                     session["cloudCookies"].setdefault("trust_device_auth_token", prev_trust)
 
+        client_ref: list[MiCloudClient] = []
+
         def _persist_cb(updated: dict[str, Any], aid: str = account_id) -> None:
             with self._lock:
-                self._sessions[aid] = updated
+                if not client_ref or aid not in self._accounts_meta or self._clients.get(aid) is not client_ref[0]:
+                    return
+                self._sessions[aid] = copy.deepcopy(updated)
                 self._save_secrets_locked()
 
-        client = self._client_factory(session, _persist_cb)
+        client = self._client_factory(copy.deepcopy(session), _persist_cb)
+        client_ref.append(client)
         if not (session.get("cloudCookies") or {}).get("serviceToken"):
             renew = client.silent_renew(force=True)
             if not renew.get("ok"):
@@ -682,9 +726,15 @@ class MiCloudBackupService:
         except Exception:
             pass
 
+        final_session = (
+            client.session_snapshot()
+            if hasattr(client, "session_snapshot")
+            else copy.deepcopy(getattr(client, "session", session))
+        )
         with self._lock:
-            self._sessions[account_id] = session
+            self._sessions[account_id] = final_session
             self._clients[account_id] = client
+            self._session_gens[account_id] = self._session_gens.get(account_id, 0) + 1
             prev_meta = self._accounts_meta.get(account_id) or {}
             self._accounts_meta[account_id] = {
                 "accountId": account_id,
@@ -703,6 +753,8 @@ class MiCloudBackupService:
             }
             self._save_config_locked()
             self._save_secrets_locked()
+        self._reconcile_realtime()
+        with self._lock:
             view = self._public_account_view(account_id)
         self._log(logging.INFO, "account_authenticated", account_id=account_id, method=session.get("loginMethod"))
         return view
@@ -756,6 +808,8 @@ class MiCloudBackupService:
             raw_mv = (enc_info.get("maxAppkey") or {}).get("appKeyVersion")
             with self._lock:
                 meta = self._accounts_meta[account_id]
+                was_expired = str(meta.get("status") or "") == "auth_expired"
+                rt_expired = str(self._realtime.status_for(account_id).get("status") or "") == "auth_expired"
                 meta["nickname"] = info["nickname"] or meta.get("nickname") or ""
                 meta["quotaUsedBytes"] = info["quotaUsedBytes"]
                 meta["quotaTotalBytes"] = info["quotaTotalBytes"]
@@ -766,7 +820,11 @@ class MiCloudBackupService:
                 meta["status"] = "ok"
                 meta["lastCheckAt"] = _now_ts()
                 meta["lastError"] = ""
+                if was_expired or rt_expired:
+                    self._session_gens[account_id] = self._session_gens.get(account_id, 0) + 1
                 self._save_config_locked()
+            self._reconcile_realtime()
+            with self._lock:
                 return {"account": self._public_account_view(account_id)}
         except (MiCloudError, E2eeError) as exc:
             with self._lock:
@@ -776,6 +834,8 @@ class MiCloudBackupService:
                     meta["lastError"] = str(exc)
                     meta["lastCheckAt"] = _now_ts()
                     self._save_config_locked()
+            if exc.code == "AUTH_EXPIRED":
+                self._reconcile_realtime()
             raise
 
     def _wait_tasks_idle(
@@ -815,6 +875,7 @@ class MiCloudBackupService:
         acct_task_set = set(acct_task_ids)
         # Stop queued/active jobs outside self._lock and wait for worker exit.
         with self._queue_cond:
+            self._pending_realtime_tasks.difference_update(acct_task_set)
             self._queue = collections.deque(
                 j
                 for j in self._queue
@@ -837,6 +898,7 @@ class MiCloudBackupService:
                     or str(self._active_job.get("taskId") or "") in current_task_set
                 ):
                     raise MiCloudError("TASK_STOPPING", "该账号仍有正在停止中的备份任务，请稍后重试", 409)
+                self._pending_realtime_tasks.difference_update(current_task_set)
                 self._queue = collections.deque(
                     j
                     for j in self._queue
@@ -857,6 +919,7 @@ class MiCloudBackupService:
             self._e2ee_keys.pop(account_id, None)
             self._clients.pop(account_id, None)
             self._album_cache.pop(account_id, None)
+            self._session_gens.pop(account_id, None)
             ledger = self._ledgers.pop(account_id, None)
             if ledger is not None:
                 ledger.close()
@@ -868,6 +931,7 @@ class MiCloudBackupService:
                     pass
             self._save_config_locked()
             self._save_secrets_locked()
+        self._reconcile_realtime()
         return {"deleted": True, "deletedTaskIds": current_task_ids if delete_tasks else []}
 
     def e2ee_push(self, account_id: str) -> dict[str, Any]:
@@ -1056,6 +1120,7 @@ class MiCloudBackupService:
 
         exif_backfill = bool(payload.get("exifBackfillJpeg", False))
         xmp_sidecar = bool(payload.get("xmpSidecar", False))
+        realtime_enabled = bool(payload.get("realtimeEnabled", False))
         enabled = bool(payload.get("enabled", True))
         cursor_reset = False
 
@@ -1097,6 +1162,7 @@ class MiCloudBackupService:
                 "dailyTime": daily_time,
                 "speedLimitKBps": speed_limit,
                 "exifBackfillJpeg": exif_backfill,
+                "realtimeEnabled": realtime_enabled,
                 "enabled": enabled,
                 "lastRunAt": prev.get("lastRunAt"),
                 "lastRunStatus": prev.get("lastRunStatus", ""),
@@ -1105,6 +1171,11 @@ class MiCloudBackupService:
                 "updatedAt": _now_ts(),
             }
             self._save_config_locked()
+        if not enabled or not realtime_enabled:
+            with self._queue_cond:
+                self._pending_realtime_tasks.discard(task_id)
+        self._reconcile_realtime()
+        with self._lock:
             view = self._public_task_view(task_id)
         return {"task": view, "privateEffectivePath": private_effective_path, "cursorReset": cursor_reset}
 
@@ -1173,6 +1244,7 @@ class MiCloudBackupService:
             with self._queue_cond:
                 if self._active_job is not None and self._active_job["taskId"] == task_id:
                     raise MiCloudError("TASK_STOPPING", "任务正在停止中，请稍后重试", 409)
+                self._pending_realtime_tasks.discard(task_id)
                 self._queue = collections.deque(j for j in self._queue if j["taskId"] != task_id)
                 task = self._tasks.pop(task_id, None)
                 active_dirs = self._active_job_dirs_locked()
@@ -1211,6 +1283,7 @@ class MiCloudBackupService:
         )
         self._notify_remove(task_id, "sync")
         self._notify_remove(task_id, "verify")
+        self._reconcile_realtime()
         return {"deleted": True}
 
     def list_failed_items(self, task_id: str) -> dict[str, Any]:
@@ -1320,8 +1393,14 @@ class MiCloudBackupService:
             with self._queue_cond:
                 if self._active_job is not None and self._active_job["taskId"] == task_id:
                     return {"queued": False, "alreadyRunning": True, "taskId": task_id}
-                if any(j["taskId"] == task_id for j in self._queue):
-                    return {"queued": False, "alreadyQueued": True, "taskId": task_id}
+                for j in self._queue:
+                    if j["taskId"] == task_id:
+                        return {
+                            "queued": False,
+                            "alreadyQueued": True,
+                            "queuedMode": str(j.get("mode") or "sync"),
+                            "taskId": task_id,
+                        }
                 self._queue.append(
                     {
                         "taskId": task_id,
@@ -1340,6 +1419,7 @@ class MiCloudBackupService:
         stopped = False
         removed_modes: list[str] = []
         with self._queue_cond:
+            self._pending_realtime_tasks.discard(task_id)
             kept: collections.deque[dict[str, Any]] = collections.deque()
             for j in self._queue:
                 if j["taskId"] == task_id:
@@ -1389,8 +1469,10 @@ class MiCloudBackupService:
                     "percent": None,
                 },
             }
+        final_status = "failed"
+        followup_tid: str | None = None
         try:
-            self._execute_job(
+            final_status = self._execute_job(
                 job["taskId"],
                 job["mode"],
                 job["triggerType"],
@@ -1400,7 +1482,35 @@ class MiCloudBackupService:
         finally:
             with self._queue_cond:
                 self._active_job = None
+                tid = str(job["taskId"])
+                if tid in self._pending_realtime_tasks:
+                    self._pending_realtime_tasks.discard(tid)
+                    if (
+                        not self._stop_event.is_set()
+                        and not cancel_ev.is_set()
+                        and final_status not in ("cancelled", "auth_expired", "e2ee_required")
+                    ):
+                        followup_tid = tid
                 self._queue_cond.notify_all()
+        if followup_tid:
+            should_enqueue = False
+            with self._lock:
+                t = self._tasks.get(followup_tid)
+                aid = str(t.get("accountId") or "") if t else ""
+                meta = self._accounts_meta.get(aid) if aid else None
+                if (
+                    t is not None
+                    and meta is not None
+                    and str(meta.get("status") or "ok") != "auth_expired"
+                    and bool(t.get("enabled", True))
+                    and bool(t.get("realtimeEnabled", False))
+                ):
+                    should_enqueue = True
+            if should_enqueue:
+                try:
+                    self.enqueue_task(followup_tid, mode="sync", trigger_type="realtime")
+                except MiCloudError:
+                    pass
         return True
 
     def _update_progress(self, **kwargs: Any) -> None:
@@ -2131,13 +2241,13 @@ class MiCloudBackupService:
         cancel_event: threading.Event,
         *,
         extra: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> str:
         with self._lock:
             task = dict(self._tasks.get(task_id) or {})
             account_id = str(task.get("accountId") or "")
             task_name = str(task.get("name") or "")
             if not task or account_id not in self._accounts_meta:
-                return
+                return "skipped"
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         ledger = self._get_ledger(account_id)
         ledger.record_run_start(
@@ -2373,6 +2483,7 @@ class MiCloudBackupService:
                         self._accounts_meta[account_id]["status"] = "auth_expired"
                         self._accounts_meta[account_id]["lastError"] = message
                         self._save_config_locked()
+                self._reconcile_realtime()
         except SecurityBoundaryError as exc:
             status = "failed"
             message = str(exc)
@@ -2410,6 +2521,7 @@ class MiCloudBackupService:
             failed=stats["failed"],
             message=message,
         )
+        return status
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -2452,12 +2564,121 @@ class MiCloudBackupService:
                     except MiCloudError:
                         continue
 
+    def _reconcile_realtime(self) -> None:
+        """Sync on-demand MiPush listeners with enabled realtime tasks.
+
+        Caller MUST NOT hold self._lock.
+        """
+        if not self._start_realtime or self._stop_event.is_set():
+            return
+        with self._reconcile_lock:
+            if not self._start_realtime or self._stop_event.is_set():
+                return
+            desired: dict[str, dict[str, Any]] = {}
+            with self._lock:
+                needed_accounts = {
+                    str(t.get("accountId") or "")
+                    for t in self._tasks.values()
+                    if t.get("enabled", True) and t.get("realtimeEnabled", False)
+                }
+                for aid in sorted(needed_accounts):
+                    meta = self._accounts_meta.get(aid)
+                    sess = self._sessions.get(aid)
+                    if not meta or not sess:
+                        continue
+                    if str(meta.get("status") or "ok") == "auth_expired":
+                        continue
+                    user_id = str(meta.get("userId") or sess.get("userId") or "").strip()
+                    if not user_id.isdigit():
+                        continue
+                    device_id = str(sess.get("deviceId") or f"wb_{aid}").strip()
+
+                    def _make_token_getter(target_aid: str) -> Callable[[], str]:
+                        def _get_token() -> str:
+                            with self._lock:
+                                cur = self._sessions.get(target_aid) or {}
+                                return str((cur.get("cloudCookies") or {}).get("serviceToken") or "")
+
+                        return _get_token
+
+                    def _make_renew_fn(target_aid: str) -> Callable[[], dict[str, Any]]:
+                        def _renew() -> dict[str, Any]:
+                            try:
+                                client = self._get_client(target_aid)
+                            except MiCloudError:
+                                return {"ok": False, "kind": "auth_expired"}
+                            return client.silent_renew()
+
+                        return _renew
+
+                    desired[aid] = {
+                        "user_id": user_id,
+                        "device_id": device_id,
+                        "session_gen": self._session_gens.get(aid, 0),
+                        "token_getter": _make_token_getter(aid),
+                        "renew_fn": _make_renew_fn(aid),
+                    }
+            self._realtime.reconcile(desired)
+
+    def _handle_realtime_trigger(self, account_id: str) -> None:
+        with self._lock:
+            meta = self._accounts_meta.get(account_id)
+            if not meta or str(meta.get("status") or "ok") == "auth_expired":
+                return
+            task_ids = [
+                tid
+                for tid, t in sorted(self._tasks.items())
+                if str(t.get("accountId") or "") == account_id
+                and bool(t.get("enabled", True))
+                and bool(t.get("realtimeEnabled", False))
+            ]
+        for tid in task_ids:
+            try:
+                res = self.enqueue_task(tid, mode="sync", trigger_type="realtime")
+            except MiCloudError:
+                continue
+            if res.get("alreadyRunning") or (res.get("alreadyQueued") and res.get("queuedMode") != "sync"):
+                retry_now = False
+                with self._queue_cond:
+                    is_active = self._active_job is not None and str(self._active_job.get("taskId") or "") == tid
+                    queued_match = next((j for j in self._queue if str(j.get("taskId") or "") == tid), None)
+                    if is_active or (queued_match is not None and str(queued_match.get("mode") or "sync") != "sync"):
+                        self._pending_realtime_tasks.add(tid)
+                    elif queued_match is None:
+                        retry_now = True
+                if retry_now:
+                    try:
+                        self.enqueue_task(tid, mode="sync", trigger_type="realtime")
+                    except MiCloudError:
+                        pass
+
+    def _handle_realtime_auth_expired(self, account_id: str) -> None:
+        acct_tids: list[str] = []
+        with self._lock:
+            meta = self._accounts_meta.get(account_id)
+            if not meta:
+                return
+            meta["status"] = "auth_expired"
+            meta["lastError"] = "小米账号登录凭据已失效，实时监听已暂停，请重新登录"
+            meta["lastCheckAt"] = _now_ts()
+            acct_tids = [
+                tid for tid, t in self._tasks.items() if str(t.get("accountId") or "") == account_id
+            ]
+            self._save_config_locked()
+        if acct_tids:
+            with self._queue_cond:
+                self._pending_realtime_tasks.difference_update(acct_tids)
+
     def close(self) -> None:
         self._stop_event.set()
+        self._realtime.close()
+        with self._reconcile_lock:
+            pass
         self._qr_manager.close()
         with self._queue_cond:
             if self._active_job is not None:
                 self._active_job["cancel"].set()
+            self._pending_realtime_tasks.clear()
             self._queue.clear()
             self._queue_cond.notify_all()
         if self._owns_notifier and self._notifier is not None:

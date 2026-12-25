@@ -16,6 +16,8 @@ interface MockAccount {
   localMaxAppKeyVersion: string | null;
   lastCheckAt: number;
   lastError: string;
+  realtimeStatus?: string;
+  realtimeLastEventAt?: number | null;
 }
 
 interface MockTask {
@@ -39,6 +41,7 @@ interface MockTask {
   dailyTime: string;
   speedLimitKBps: number;
   exifBackfillJpeg: boolean;
+  realtimeEnabled: boolean;
   enabled: boolean;
   syncedCount: number;
   failedCount: number;
@@ -182,6 +185,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         dailyTime: '03:00',
         speedLimitKBps: 0,
         exifBackfillJpeg: false,
+        realtimeEnabled: false,
         enabled: true,
         syncedCount: 1520,
         failedCount: 1,
@@ -230,17 +234,36 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     ];
   }
 
+  private formatAccount(acct: MockAccount): MockAccount {
+    const hasRt = this.tasks.some(
+      (t) => t.accountId === acct.accountId && t.enabled && t.realtimeEnabled,
+    );
+    const rtStatus =
+      acct.status === 'auth_expired' && hasRt
+        ? 'auth_expired'
+        : hasRt
+          ? 'connected'
+          : 'disabled';
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      ...acct,
+      realtimeStatus: rtStatus,
+      realtimeLastEventAt: rtStatus === 'connected' ? now - 120 : null,
+    };
+  }
+
   async handle(req: DemoRequestContext): Promise<Response> {
     const p = req.path;
     const m = req.method;
 
     if (m === 'GET' && p === '/api/state') {
       const active = this.tasks.find((t) => t.runtimeState === 'running');
+      const accounts = this.accounts.map((acct) => this.formatAccount(acct));
       return jsonResponse({
         ok: true,
         defaultDataRoot: DEMO_DATA_ROOT,
         queue: { activeTaskId: active?.id ?? null, queuedTaskIds: [] },
-        accounts: this.accounts,
+        accounts,
         tasks: this.tasks,
         recentRuns: this.runs,
       });
@@ -299,27 +322,41 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (flow.polls === 1) return jsonResponse({ ok: true, flowId, status: 'waiting', error: null, account: null });
       if (flow.polls === 2) return jsonResponse({ ok: true, flowId, status: 'scanned', error: null, account: null });
       this.qrFlows.delete(flowId);
-      const acct: MockAccount = {
-        accountId: flow.reloginId || `mi_demo_${this.seq++}`,
-        maskedUserId: '***8888',
-        nickname: '新扫码账号（演示）',
-        status: 'ok',
-        loginMethod: 'qr',
-        quotaUsedBytes: 5 * 1024 ** 3,
-        quotaTotalBytes: 50 * 1024 ** 3,
-        quotaLevel: 'FirstLevel',
-        quotaStatus: 'none',
-        e2eeStatus: 'open',
-        e2eeUnlocked: false,
-        maxAppKeyVersion: '1000000000000001',
-        localMaxAppKeyVersion: null,
-        lastCheckAt: Math.floor(Date.now() / 1000),
-        lastError: '',
-      };
-      if (!this.accounts.some((a) => a.accountId === acct.accountId)) {
-        this.accounts.push(acct);
+      const now = Math.floor(Date.now() / 1000);
+      const existingIdx = flow.reloginId
+        ? this.accounts.findIndex((a) => a.accountId === flow.reloginId)
+        : -1;
+      let savedAcct: MockAccount;
+      if (existingIdx >= 0) {
+        savedAcct = {
+          ...this.accounts[existingIdx],
+          status: 'ok',
+          loginMethod: 'qr',
+          lastCheckAt: now,
+          lastError: '',
+        };
+        this.accounts[existingIdx] = savedAcct;
+      } else {
+        savedAcct = {
+          accountId: flow.reloginId || `mi_demo_${this.seq++}`,
+          maskedUserId: '***8888',
+          nickname: '新扫码账号（演示）',
+          status: 'ok',
+          loginMethod: 'qr',
+          quotaUsedBytes: 5 * 1024 ** 3,
+          quotaTotalBytes: 50 * 1024 ** 3,
+          quotaLevel: 'FirstLevel',
+          quotaStatus: 'none',
+          e2eeStatus: 'open',
+          e2eeUnlocked: false,
+          maxAppKeyVersion: '1000000000000001',
+          localMaxAppKeyVersion: null,
+          lastCheckAt: now,
+          lastError: '',
+        };
+        this.accounts.push(savedAcct);
       }
-      return jsonResponse({ ok: true, flowId, status: 'completed', error: null, account: acct });
+      return jsonResponse({ ok: true, flowId, status: 'completed', error: null, account: this.formatAccount(savedAcct) });
     }
 
     if (m === 'POST' && p === '/api/accounts/login-qr/cancel') {
@@ -329,25 +366,43 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     }
 
     if (m === 'POST' && (p === '/api/accounts/login-password/start' || p === '/api/accounts/import-credentials')) {
-      const acct: MockAccount = {
-        accountId: `mi_demo_${this.seq++}`,
-        maskedUserId: '***7777',
-        nickname: p.includes('import') ? '导入账号（演示）' : '密码登录账号（演示）',
-        status: 'ok',
-        loginMethod: p.includes('import') ? 'import' : 'password',
-        quotaUsedBytes: 8 * 1024 ** 3,
-        quotaTotalBytes: 50 * 1024 ** 3,
-        quotaLevel: 'FirstLevel',
-        quotaStatus: 'none',
-        e2eeStatus: 'close',
-        e2eeUnlocked: true,
-        maxAppKeyVersion: null,
-        localMaxAppKeyVersion: null,
-        lastCheckAt: Math.floor(Date.now() / 1000),
-        lastError: '',
-      };
-      this.accounts.push(acct);
-      return jsonResponse({ ok: true, status: 'completed', account: acct });
+      const body = req.bodyJson<{ reloginAccountId?: string }>();
+      const loginMethod = p.includes('import') ? 'import' : 'password';
+      const now = Math.floor(Date.now() / 1000);
+      const existingIdx = body.reloginAccountId
+        ? this.accounts.findIndex((a) => a.accountId === body.reloginAccountId)
+        : -1;
+      let savedAcct: MockAccount;
+      if (existingIdx >= 0) {
+        savedAcct = {
+          ...this.accounts[existingIdx],
+          status: 'ok',
+          loginMethod,
+          lastCheckAt: now,
+          lastError: '',
+        };
+        this.accounts[existingIdx] = savedAcct;
+      } else {
+        savedAcct = {
+          accountId: `mi_demo_${this.seq++}`,
+          maskedUserId: '***7777',
+          nickname: p.includes('import') ? '导入账号（演示）' : '密码登录账号（演示）',
+          status: 'ok',
+          loginMethod,
+          quotaUsedBytes: 8 * 1024 ** 3,
+          quotaTotalBytes: 50 * 1024 ** 3,
+          quotaLevel: 'FirstLevel',
+          quotaStatus: 'none',
+          e2eeStatus: 'close',
+          e2eeUnlocked: true,
+          maxAppKeyVersion: null,
+          localMaxAppKeyVersion: null,
+          lastCheckAt: now,
+          lastError: '',
+        };
+        this.accounts.push(savedAcct);
+      }
+      return jsonResponse({ ok: true, status: 'completed', account: this.formatAccount(savedAcct) });
     }
 
     if (m === 'POST' && p === '/api/accounts/refresh') {
@@ -355,7 +410,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const acct = this.accounts.find((a) => a.accountId === body.accountId);
       if (!acct) return errorResponse('账号不存在', 404, { errorCode: 'ACCOUNT_NOT_FOUND' });
       acct.lastCheckAt = Math.floor(Date.now() / 1000);
-      return jsonResponse({ ok: true, account: acct });
+      return jsonResponse({ ok: true, account: this.formatAccount(acct) });
     }
 
     if (m === 'POST' && p === '/api/accounts/delete') {
@@ -382,7 +437,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (!acct) return errorResponse('账号不存在', 404, { errorCode: 'ACCOUNT_NOT_FOUND' });
       acct.e2eeUnlocked = true;
       acct.localMaxAppKeyVersion = acct.maxAppKeyVersion;
-      return jsonResponse({ ok: true, account: acct });
+      return jsonResponse({ ok: true, account: this.formatAccount(acct) });
     }
 
     if (m === 'POST' && p === '/api/tasks/save') {
@@ -451,6 +506,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         dailyTime: String(body.dailyTime || '03:00'),
         speedLimitKBps: Number(body.speedLimitKBps || 0),
         exifBackfillJpeg: Boolean(body.exifBackfillJpeg),
+        realtimeEnabled: Boolean(body.realtimeEnabled),
         enabled: Boolean(body.enabled ?? true),
         syncedCount: 0,
         failedCount: 0,

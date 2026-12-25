@@ -50,7 +50,12 @@ import {
   getVerifySummaryFingerprint,
   shouldReloadVerifyReport,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
-import type { MiCloudTaskSummary } from '../workbenches/micloudbackup/types.ts';
+import {
+  formatTimestamp,
+  realtimeStatusMeta,
+  triggerLabel,
+  type MiCloudTaskSummary,
+} from '../workbenches/micloudbackup/types.ts';
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
@@ -2610,4 +2615,16 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
     formatVerifyEnqueueNotice('相册', '已加入校验队列', { queued: false }),
     '该任务已在运行或排队中，请等待当前操作完成',
   );
+});
+
+test('MiCloudBackup realtime trigger label and account status badges', () => {
+  assert.equal(triggerLabel('realtime'), '实时');
+  assert.deepEqual(realtimeStatusMeta('connected'), { label: '实时监听中', tone: 'success' });
+  assert.deepEqual(realtimeStatusMeta('connecting'), { label: '实时连接中', tone: 'primary' });
+  assert.deepEqual(realtimeStatusMeta('reconnecting'), { label: '实时重连中', tone: 'warning' });
+  assert.deepEqual(realtimeStatusMeta('auth_expired'), { label: '实时需重登', tone: 'danger' });
+  assert.equal(realtimeStatusMeta('unknown'), null);
+  assert.equal(realtimeStatusMeta('disabled'), null);
+  assert.equal(realtimeStatusMeta(undefined), null);
+  assert.equal(formatTimestamp(1e20), '—');
 });

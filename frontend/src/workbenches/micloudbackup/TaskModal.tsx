@@ -95,6 +95,7 @@ export function TaskModal({
   const [dailyTime, setDailyTime] = useState('03:00');
   const [speedLimitKBps, setSpeedLimitKBps] = useState('0');
   const [exifBackfillJpeg, setExifBackfillJpeg] = useState(false);
+  const [realtimeEnabled, setRealtimeEnabled] = useState(false);
   const [enabled, setEnabled] = useState(true);
 
   // Private Album (1000) state
@@ -165,6 +166,7 @@ export function TaskModal({
       setDailyTime(editingTask.dailyTime || '03:00');
       setSpeedLimitKBps(String(editingTask.speedLimitKBps || 0));
       setExifBackfillJpeg(Boolean(editingTask.exifBackfillJpeg));
+      setRealtimeEnabled(Boolean(editingTask.realtimeEnabled));
       setEnabled(Boolean(editingTask.enabled));
       setIncludePrivate(Boolean(editingTask.includePrivateAlbum));
       setPrivateConfirmed(Boolean(editingTask.includePrivateAlbum));
@@ -186,6 +188,7 @@ export function TaskModal({
       setDailyTime('03:00');
       setSpeedLimitKBps('0');
       setExifBackfillJpeg(false);
+      setRealtimeEnabled(false);
       setEnabled(true);
       setIncludePrivate(false);
       setPrivateConfirmed(false);
@@ -388,6 +391,7 @@ export function TaskModal({
         dailyTime,
         speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
         exifBackfillJpeg,
+        realtimeEnabled,
         enabled,
       });
       onSaved(Boolean(resp.cursorReset));
@@ -741,9 +745,24 @@ export function TaskModal({
               <HyperGlassCheckbox
                 checked={enabled}
                 onChange={setEnabled}
-                label="启用此任务（定时触发）"
+                label="启用此任务（自动触发）"
               />
             </div>
+          </div>
+
+          <div className="mcb-field">
+            <HyperGlassCheckbox
+              checked={realtimeEnabled}
+              onChange={setRealtimeEnabled}
+              label="开启实时事件触发（云端相册变化后约 60 秒自动同步，默认关闭）"
+              testId="mcb-realtime-checkbox"
+            />
+            {realtimeEnabled ? (
+              <p className="mcb-field-hint">
+                基于小米云原生推送长连接（MiPush），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
+                {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
+              </p>
+            ) : null}
           </div>
 
           <div className="mcb-field">
