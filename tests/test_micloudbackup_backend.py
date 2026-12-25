@@ -1843,6 +1843,23 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 svc.enqueue_task(tid, trigger_type="manual")
                 svc.stop_task(tid)
                 self.assertEqual(notifier.events[-1][0], "remove")
+
+                # Manual stop terminal state must remove notification instead of reporting `interrupted`.
+                notifier.events.clear()
+                svc._notify_terminal(
+                    tid,
+                    "仅图片XMP",
+                    "sync",
+                    "manual",
+                    status="cancelled",
+                    downloaded=0,
+                    failed=0,
+                    message="任务已停止：已完成 0，跳过 2",
+                )
+                self.assertEqual(notifier.events[-1][0], "remove")
+                self.assertFalse(
+                    any(ev == "upsert" and kw.get("status") == "interrupted" for ev, _, kw in notifier.events)
+                )
             finally:
                 svc.close()
 
