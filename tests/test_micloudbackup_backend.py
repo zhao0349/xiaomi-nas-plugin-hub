@@ -31,7 +31,7 @@ BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
 
 def _load_mcb_modules() -> tuple[Any, ...]:
     """Load micloudbackup flat modules without colliding with sibling plugin `app` modules in sys.modules."""
-    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "ledger", "gallery", "service", "app")
+    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "ledger", "gallery", "mipush", "service", "app")
     saved_path = list(sys.path)
     saved_mods = {name: sys.modules.get(name) for name in names}
     try:
@@ -57,7 +57,7 @@ def _load_mcb_modules() -> tuple[Any, ...]:
                 sys.modules[name] = prev
 
 
-crypto_openssl, e2ee, auth, exif, paths, xmp, ledger, gallery, service, mcb_app = _load_mcb_modules()
+crypto_openssl, e2ee, auth, exif, paths, xmp, ledger, gallery, mipush, service, mcb_app = _load_mcb_modules()
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
@@ -2570,6 +2570,341 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIn("p1", rep_c_by_id)
                 self.assertNotIn("n1", rep_c_by_id)
                 self.assertTrue(rep_c_by_id["p1"].get("error"))
+            finally:
+                svc.close()
+
+    def test_mipush_protocol_framing_xml_and_gslb_guard(self) -> None:
+        # Protobuf round-trip & XIAOMI-PASS deterministic signature
+        hdr = mipush.encode_client_header(2, 1234567890, "wb_dev", "CBIND", "abcde_1")
+        parsed = mipush.decode_client_header(hdr)
+        self.assertEqual(parsed["chid"], 2)
+        self.assertEqual(parsed["uuid"], 1234567890)
+        self.assertEqual(parsed["cmd"], "CBIND")
+        self.assertEqual(parsed["id"], "abcde_1")
+
+        sig1 = mipush.compute_cbind_sig(1234567890, "wb_dev", "abcde_1", "tok_123")
+        sig2 = mipush.compute_cbind_sig(1234567890, "wb_dev", "abcde_1", "tok_123")
+        sig3 = mipush.compute_cbind_sig(1234567890, "wb_dev", "abcde_2", "tok_123")
+        self.assertEqual(sig1, sig2)
+        self.assertNotEqual(sig1, sig3)
+
+        cbind = mipush.encode_xm_msg_conn_bind("tok_123", sig1, "udid123456")
+        self.assertTrue(cbind)
+
+        resp = mipush.decode_conn_bind_resp(
+            mipush._pb_str(1, "ch") + mipush._pb_str(2, "fe") + mipush._pb_varint(4, 1)
+        )
+        self.assertTrue(resp["ok"])
+        kick = mipush.decode_kick(
+            mipush._pb_str(1, "token-expired") + mipush._pb_str(2, "invalid-token")
+        )
+        self.assertEqual(kick["type"], "token-expired")
+
+        # v7 framing + Adler-32 + tampered rejection + 16-byte PING
+        frame = mipush.encode_packet_v7(hdr, cbind)
+        dec_h, dec_p = mipush.decode_packet_v7_bytes(frame)
+        self.assertEqual(dec_h, hdr)
+        self.assertEqual(dec_p, cbind)
+        bad_frame = bytearray(frame)
+        bad_frame[-1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            mipush.decode_packet_v7_bytes(bytes(bad_frame))
+        ping = mipush.encode_ping_packet()
+        self.assertEqual(len(ping), 16)
+        self.assertEqual(mipush.decode_packet_v7_bytes(ping), (b"", b""))
+
+        # Idle wakeup + server PING cmd response handling via fake socket
+        class _TimeoutSock:
+            def recv(self, _n: int) -> bytes:
+                raise TimeoutError("timed out")
+
+        import socket as _sock_mod
+
+        class _SocketTimeoutSock:
+            def recv(self, _n: int) -> bytes:
+                raise _sock_mod.timeout("idle")
+
+        stop_ev = threading.Event()
+        kind, _h, _p = mipush.read_packet_v7(_SocketTimeoutSock(), stop_ev)  # type: ignore[arg-type]
+        self.assertEqual(kind, "idle")
+        stop_ev.set()
+        kind2, _h2, _p2 = mipush.read_packet_v7(_TimeoutSock(), stop_ev)  # type: ignore[arg-type]
+        self.assertEqual(kind2, "stopped")
+
+        # XML watermark parsing, ACK construction & DTD rejection
+        xml_set = (
+            b'<iq type="set" from="wm@xiaomi.com" to="1@xiaomi.com/dev" id="w1">'
+            b'<watermark xmlns="xiaomi:watermark"><item name="micloud.gallery.sync">10002</item></watermark></iq>'
+        )
+        iq_type, wm_val, ack = mipush.parse_watermark_xml_and_build_ack(xml_set)
+        self.assertEqual(iq_type, "set")
+        self.assertEqual(wm_val, "10002")
+        self.assertIsNotNone(ack)
+        assert ack is not None
+        self.assertIn(b'type="ack"', ack)
+        self.assertNotIn(b"from=", ack)
+        with self.assertRaises(ValueError):
+            mipush.parse_watermark_xml_and_build_ack(b'<!DOCTYPE foo><iq type="set"/>')
+
+        # Baseline result snapshot must not trigger; subsequent changed result or set must trigger.
+        events: list[str] = []
+        listener = mipush.MiPushAccountListener(
+            account_id="acct_1",
+            user_id="1234567890",
+            device_id="wb_dev",
+            token_getter=lambda: "tok",
+            renew_fn=lambda: {"ok": False},
+            on_gallery_change=events.append,
+            on_auth_expired=lambda _aid: None,
+        )
+        self.assertFalse(listener._handle_gallery_watermark("result", "100"))
+        self.assertFalse(listener._handle_gallery_watermark("result", "100"))
+        self.assertTrue(listener._handle_gallery_watermark("set", "101"))
+        self.assertFalse(listener._handle_gallery_watermark("set", "101"))
+        self.assertTrue(listener._handle_gallery_watermark("result", "102"))
+
+        # GSLB parser must drop private/loopback/invalid IPs and disallowed ports
+        gslb_payload = {
+            "S": "Ok",
+            "R": {
+                "wifi": {
+                    "app.chat.xiaomi.net": [
+                        "127.0.0.1:5170",
+                        "192.168.1.10:5170",
+                        "10.0.0.5:5170",
+                        "220.181.106.152:9999",
+                        "220.181.106.152:5170",
+                        "not-an-ip:5170",
+                    ]
+                }
+            },
+        }
+        self.assertEqual(
+            mipush.parse_gslb_endpoints_payload(gslb_payload),
+            [("220.181.106.152", 5170)],
+        )
+
+    def test_realtime_push_lifecycle_debounce_dedup_and_notifications(self) -> None:
+        class _FakeListener:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+                self.account_id = kwargs["account_id"]
+                self.started = False
+                self.stopped = False
+                self._status = "connected"
+                self._last_event_at: int | None = None
+
+            def start(self) -> None:
+                self.started = True
+
+            def stop(self, timeout: float = 3.0) -> None:
+                self.stopped = True
+
+            def is_alive(self) -> bool:
+                return self.started and not self.stopped
+
+            def snapshot(self) -> dict[str, Any]:
+                return {"status": self._status, "lastEventAt": self._last_event_at}
+
+            def emit_gallery_change(self) -> None:
+                self._last_event_at = int(time.time())
+                self.kwargs["on_gallery_change"](self.account_id)
+
+            def emit_auth_expired(self) -> None:
+                self._status = "auth_expired"
+                self.stopped = True
+                self.kwargs["on_auth_expired"](self.account_id)
+
+        class _FakeNotifier:
+            def __init__(self) -> None:
+                self.events: list[tuple[str, str, dict[str, Any]]] = []
+
+            def upsert(self, nid: str, **kwargs: Any) -> None:
+                self.events.append(("upsert", nid, kwargs))
+
+            def remove(self, nid: str) -> None:
+                self.events.append(("remove", nid, {}))
+
+            def close(self, timeout: float = 1.5) -> None:
+                pass
+
+        created_listeners: list[_FakeListener] = []
+
+        def _make_listener(**kwargs: Any) -> _FakeListener:
+            inst = _FakeListener(**kwargs)
+            created_listeners.append(inst)
+            return inst
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+
+            img_bytes = b"realtime-image-payload"
+            img_sha = hashlib.sha1(img_bytes).hexdigest()
+            cloud_items: list[dict[str, Any]] = []
+
+            class _FakeClient:
+                def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                    self.session = session
+
+                def common_check(self) -> dict[str, Any]:
+                    return {"http": 200, "code": 0, "result": "ok"}
+
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(
+                    self,
+                    path_and_query: str,
+                    *,
+                    timeout: float = 30.0,
+                    retry_auth: bool = True,
+                ) -> tuple[int, dict[str, Any]]:
+                    if path_and_query.startswith("/status/lite/profile"):
+                        return 200, {"code": 0, "data": {"nickname": "测试账号"}}
+                    if path_and_query.startswith("/status/lite/alldetail"):
+                        return 200, {"code": 0, "data": {"used": 100, "totalQuota": 1000}}
+                    if path_and_query.startswith("/mic/keybag/v1/getEncInfo"):
+                        return 200, {"code": 0, "data": {"e2eeStatus": "close"}}
+                    if path_and_query.startswith("/gallery/user/album/list"):
+                        if "isShared=true" in path_and_query:
+                            return 200, {"code": 0, "data": {"albums": [], "isLastPage": True}}
+                        return 200, {"code": 0, "data": {"albums": [{"albumId": "1", "name": "相机", "mediaCount": len(cloud_items)}], "isLastPage": True}}
+                    if path_and_query.startswith("/gallery/allitems"):
+                        return 200, {"code": 0, "data": {"content": list(cloud_items), "lastPage": True, "syncTag": "10"}}
+                    if path_and_query.startswith("/gallery/image/storage"):
+                        return 200, {
+                            "code": 0,
+                            "data": {"kss": {"blocks": [{"sha1": img_sha, "urls": ["mock://rt/0"], "size": len(img_bytes)}]}},
+                        }
+                    raise AssertionError(f"unexpected GET: {path_and_query}")
+
+                def open_download_stream(self, _url: str, timeout: float = 90.0) -> Any:
+                    return _make_fake_response(img_bytes)
+
+            notifier = _FakeNotifier()
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeClient(s, cb),
+                start_scheduler=False,
+                start_realtime=True,
+                realtime_debounce_sec=0.05,
+                realtime_listener_factory=_make_listener,
+                notification_reporter=notifier,
+            )
+            try:
+                acct = svc.import_credentials({"userId": "100001234", "passToken": "pt", "serviceToken": "st"})["account"]
+                aid = acct["accountId"]
+                # Default: zero listeners when no task enables realtimeEnabled.
+                self.assertEqual(len(created_listeners), 0)
+                self.assertEqual(acct["realtimeStatus"], "disabled")
+
+                # Save task with realtimeEnabled=True -> listener starts on demand.
+                saved = svc.save_task({
+                    "name": "实时相册",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiRT",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "realtimeEnabled": True,
+                    "schedule": "manual",
+                    "enabled": True,
+                })
+                tid = saved["task"]["id"]
+                self.assertTrue(saved["task"]["realtimeEnabled"])
+                self.assertEqual(len(created_listeners), 1)
+                self.assertTrue(created_listeners[0].started)
+                self.assertEqual(svc.get_state()["accounts"][0]["realtimeStatus"], "connected")
+
+                # Burst 3 push events -> debounced into a single realtime queued run.
+                l1 = created_listeners[0]
+                l1.emit_gallery_change()
+                l1.emit_gallery_change()
+                l1.emit_gallery_change()
+                time.sleep(0.18)
+                with svc._queue_cond:
+                    queued_jobs = list(svc._queue)
+                self.assertEqual(len(queued_jobs), 1)
+                self.assertEqual(queued_jobs[0]["triggerType"], "realtime")
+
+                # Realtime no-op run (0 downloaded) removes notification silently.
+                notifier.events.clear()
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(notifier.events[-1][0], "remove")
+
+                # Realtime run with actual new file keeps succeeded notification.
+                cloud_items.append({
+                    "id": "rt_1",
+                    "groupId": "1",
+                    "type": "image",
+                    "mimeType": "image/jpeg",
+                    "fileName": "rt_shot.jpg",
+                    "size": len(img_bytes),
+                    "sha1": img_sha,
+                    "dateTaken": 1700000000000,
+                })
+                notifier.events.clear()
+                l1.emit_gallery_change()
+                time.sleep(0.15)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(any(ev == "upsert" and kw.get("status") == "succeeded" for ev, _, kw in notifier.events))
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["triggerType"], "realtime")
+
+                # Auth expired event pauses realtime listener and marks account auth_expired.
+                l1.emit_auth_expired()
+                acct_after_exp = svc.get_state()["accounts"][0]
+                self.assertEqual(acct_after_exp["status"], "auth_expired")
+                self.assertEqual(acct_after_exp["realtimeStatus"], "auth_expired")
+
+                # Re-login recovers and recreates listener cleanly with bumped session generation.
+                svc.import_credentials({
+                    "userId": "100001234",
+                    "passToken": "pt2",
+                    "serviceToken": "st2",
+                    "reloginAccountId": aid,
+                })
+                self.assertEqual(len(created_listeners), 2)
+                self.assertEqual(svc.get_state()["accounts"][0]["realtimeStatus"], "connected")
+
+                # Disabling task stops listener immediately and cancels pending debounce timer.
+                l2 = created_listeners[1]
+                l2.emit_gallery_change()
+                svc.save_task({
+                    "id": tid,
+                    "name": "实时相册",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiRT",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "realtimeEnabled": True,
+                    "schedule": "manual",
+                    "enabled": False,
+                })
+                self.assertTrue(l2.stopped)
+                self.assertEqual(svc.get_state()["accounts"][0]["realtimeStatus"], "disabled")
+                time.sleep(0.12)
+                with svc._queue_cond:
+                    self.assertEqual(len(svc._queue), 0)
+
+                # Re-enable then delete task -> listener stopped.
+                svc.save_task({
+                    "id": tid,
+                    "name": "实时相册",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiRT",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "realtimeEnabled": True,
+                    "schedule": "manual",
+                    "enabled": True,
+                })
+                self.assertEqual(len(created_listeners), 3)
+                svc.delete_task(tid)
+                self.assertTrue(created_listeners[2].stopped)
+                self.assertEqual(svc.get_state()["accounts"][0]["realtimeStatus"], "disabled")
             finally:
                 svc.close()
 

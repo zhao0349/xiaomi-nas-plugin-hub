@@ -14,6 +14,7 @@ import {
   formatBytes,
   formatTimestamp,
   mediaFilterLabel,
+  realtimeStatusMeta,
   runStatusMeta,
   scheduleLabel,
   triggerLabel,
@@ -273,6 +274,11 @@ export function MiCloudBackupWorkbench() {
                               <span className="mcb-badge mcb-badge-neutral">{mediaFilterLabel(task.mediaFilter)}</span>
                             ) : null}
                             {task.xmpSidecar ? <span className="mcb-badge mcb-badge-neutral">XMP</span> : null}
+                            {task.realtimeEnabled ? (
+                              <span className={`mcb-badge ${task.enabled ? 'mcb-badge-primary' : 'mcb-badge-neutral'}`}>
+                                {task.enabled ? '实时触发' : '实时已暂停'}
+                              </span>
+                            ) : null}
                             {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
                           </div>
@@ -362,7 +368,13 @@ export function MiCloudBackupWorkbench() {
                         <dt>目录与计划</dt>
                         <dd>
                           {dirPresetLabel(task.dirPreset)} ·{' '}
-                          {task.enabled ? scheduleLabel(task.schedule, task.dailyTime) : '已停用定时'}
+                          {!task.enabled
+                            ? '已停用自动触发'
+                            : task.realtimeEnabled && task.schedule === 'manual'
+                              ? '实时触发（60 秒防抖）'
+                              : task.realtimeEnabled
+                                ? `${scheduleLabel(task.schedule, task.dailyTime)} + 实时触发`
+                                : scheduleLabel(task.schedule, task.dailyTime)}
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
@@ -459,6 +471,7 @@ export function MiCloudBackupWorkbench() {
                 const total = acct.quotaTotalBytes ?? 0;
                 const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
                 const needUnlock = acct.e2eeStatus === 'open' && !acct.e2eeUnlocked;
+                const rtMeta = realtimeStatusMeta(acct.realtimeStatus);
                 return (
                   <article key={acct.accountId} className="mcb-card" data-testid={`mcb-account-card-${acct.accountId}`}>
                     <div className="mcb-card-header">
@@ -492,6 +505,7 @@ export function MiCloudBackupWorkbench() {
                                   ? 'E2EE 已解锁'
                                   : '需 6 位验证码解锁'}
                             </span>
+                            {rtMeta ? <span className={`mcb-badge mcb-badge-${rtMeta.tone}`}>{rtMeta.label}</span> : null}
                           </div>
                         </div>
                         <span className="mcb-card-sub">ID：{acct.maskedUserId}</span>
@@ -552,6 +566,11 @@ export function MiCloudBackupWorkbench() {
                           </span>
                         ) : null}
                         <span className="mcb-card-sub hg-tabular-nums">最近检查：{formatTimestamp(acct.lastCheckAt)}</span>
+                        {acct.realtimeLastEventAt ? (
+                          <span className="mcb-card-sub hg-tabular-nums">
+                            最近推送：{formatTimestamp(acct.realtimeLastEventAt)}
+                          </span>
+                        ) : null}
                       </div>
                       {acct.lastError ? <p className="mcb-field-error">{acct.lastError}</p> : null}
                     </div>

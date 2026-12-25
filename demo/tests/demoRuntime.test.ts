@@ -967,6 +967,51 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     await router.handleFetch('/demo/micloudbackup/api/tasks/verify-report?taskId=task_demo_1')
   ).json()) as { ok: boolean; report: { missingCount: number } };
   assert.equal(mcbReportAfter.report.missingCount, 0);
+  // Realtime push toggle dynamically reflects account realtimeStatus
+  const mcbSaveRt = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        id: mcbSaveFiltered.task.id,
+        name: '仅图片归档',
+        accountId: 'mi_demo_main',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1'],
+        dirPreset: 'ym_album',
+        mediaFilter: 'all',
+        xmpSidecar: true,
+        realtimeEnabled: true,
+        schedule: 'manual',
+        enabled: true,
+      }),
+    })
+  ).json()) as { ok: boolean; task: { realtimeEnabled: boolean } };
+  assert.equal(mcbSaveRt.ok, true);
+  assert.equal(mcbSaveRt.task.realtimeEnabled, true);
+  const mcbStateRtOn = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; realtimeStatus: string }>;
+  };
+  assert.equal(mcbStateRtOn.accounts.find((a) => a.accountId === 'mi_demo_main')?.realtimeStatus, 'connected');
+  await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: mcbSaveFiltered.task.id,
+      name: '仅图片归档',
+      accountId: 'mi_demo_main',
+      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      selectedAlbumIds: ['1'],
+      dirPreset: 'ym_album',
+      mediaFilter: 'all',
+      xmpSidecar: true,
+      realtimeEnabled: false,
+      schedule: 'manual',
+      enabled: true,
+    }),
+  });
+  const mcbStateRtOff = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; realtimeStatus: string }>;
+  };
+  assert.equal(mcbStateRtOff.accounts.find((a) => a.accountId === 'mi_demo_main')?.realtimeStatus, 'disabled');
   assert.equal(mcbRetry.queued, true);
 });
 

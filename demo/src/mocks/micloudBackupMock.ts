@@ -16,6 +16,8 @@ interface MockAccount {
   localMaxAppKeyVersion: string | null;
   lastCheckAt: number;
   lastError: string;
+  realtimeStatus?: string;
+  realtimeLastEventAt?: number | null;
 }
 
 interface MockTask {
@@ -39,6 +41,7 @@ interface MockTask {
   dailyTime: string;
   speedLimitKBps: number;
   exifBackfillJpeg: boolean;
+  realtimeEnabled: boolean;
   enabled: boolean;
   syncedCount: number;
   failedCount: number;
@@ -182,6 +185,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         dailyTime: '03:00',
         speedLimitKBps: 0,
         exifBackfillJpeg: false,
+        realtimeEnabled: false,
         enabled: true,
         syncedCount: 1520,
         failedCount: 1,
@@ -236,11 +240,22 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
 
     if (m === 'GET' && p === '/api/state') {
       const active = this.tasks.find((t) => t.runtimeState === 'running');
+      const now = Math.floor(Date.now() / 1000);
+      const accounts = this.accounts.map((acct) => {
+        const hasRt = this.tasks.some(
+          (t) => t.accountId === acct.accountId && t.enabled && t.realtimeEnabled,
+        );
+        return {
+          ...acct,
+          realtimeStatus: hasRt ? 'connected' : 'disabled',
+          realtimeLastEventAt: hasRt ? now - 120 : null,
+        };
+      });
       return jsonResponse({
         ok: true,
         defaultDataRoot: DEMO_DATA_ROOT,
         queue: { activeTaskId: active?.id ?? null, queuedTaskIds: [] },
-        accounts: this.accounts,
+        accounts,
         tasks: this.tasks,
         recentRuns: this.runs,
       });
@@ -451,6 +466,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         dailyTime: String(body.dailyTime || '03:00'),
         speedLimitKBps: Number(body.speedLimitKBps || 0),
         exifBackfillJpeg: Boolean(body.exifBackfillJpeg),
+        realtimeEnabled: Boolean(body.realtimeEnabled),
         enabled: Boolean(body.enabled ?? true),
         syncedCount: 0,
         failedCount: 0,

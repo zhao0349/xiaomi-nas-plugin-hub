@@ -14,7 +14,17 @@ export interface MiCloudAccountSummary {
   localMaxAppKeyVersion: string | null;
   lastCheckAt: number | null;
   lastError: string;
+  realtimeStatus?: MiCloudRealtimeStatus;
+  realtimeLastEventAt?: number | null;
 }
+
+export type MiCloudRealtimeStatus =
+  | 'disabled'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'auth_expired'
+  | 'error';
 
 export interface MiCloudAlbumItem {
   albumId: string;
@@ -105,6 +115,7 @@ export interface MiCloudTaskSummary {
   dailyTime: string;
   speedLimitKBps: number;
   exifBackfillJpeg: boolean;
+  realtimeEnabled?: boolean;
   enabled: boolean;
   syncedCount: number;
   failedCount: number;
@@ -226,6 +237,8 @@ export function triggerLabel(triggerType: string): string {
   switch (triggerType) {
     case 'schedule':
       return '定时';
+    case 'realtime':
+      return '实时';
     case 'retry':
       return '重试';
     case 'verify':
@@ -235,6 +248,26 @@ export function triggerLabel(triggerType: string): string {
     case 'manual':
     default:
       return '手动';
+  }
+}
+
+export function realtimeStatusMeta(
+  status?: string,
+): { label: string; tone: 'success' | 'primary' | 'warning' | 'danger' | 'neutral' } | null {
+  switch (status) {
+    case 'connected':
+      return { label: '实时监听中', tone: 'success' };
+    case 'connecting':
+      return { label: '实时连接中', tone: 'primary' };
+    case 'reconnecting':
+      return { label: '实时重连中', tone: 'warning' };
+    case 'auth_expired':
+      return { label: '实时需重登', tone: 'danger' };
+    case 'error':
+      return { label: '实时异常', tone: 'warning' };
+    case 'disabled':
+    default:
+      return null;
   }
 }
 

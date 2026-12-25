@@ -32,7 +32,7 @@
      - **第二阶段（生效名称）**：按 `privateHideDot` 决定生效目录名（如 `.<folderName>`），再次校验字符长度（`<= 120`）与 UTF-8 字节数（`<= 255`），拒绝 `.`、`..`、受保护暂存目录名（如 `.xiaomi-plugin-hub-staging`、`.xmhub-*`），检查父目录下大小写不敏感重名冲突（`SUBFOLDER_CASE_CONFLICT`），并经 `DataPoolSandbox` 复核最终路径满足 `final_path.parent == parent_host` 且 `final_path.name == effective_name`。
 4. **单机主闪存保护、分块续传与 SQLite 兼容性**：大文件 4 MiB 分块下载与流式解密直接在目标目录的隐藏暂存子目录（`.xmhub-micloud-tmp/`）中完成，校验通过后通过同目录 `os.replace` 原子晋升并清理暂存（跨边界异常时回退流式复制），不占用 `/data` eMMC 或 `/tmp` `tmpfs`。对于多块大文件（分块数 >= 2），停止或瞬时网络失败时会保留已通过明文 SHA-1 校验的 `.b<idx>.part` 分块供下次重试复用；超过 7 天的未完成分块、云端已删除（`50050`）项、清空失败列表及删除未共享目录的任务时会安全清理对应暂存（清理流程绝不创建目录、绝不跟随符号链接）。同步账本使用单进程、单 UID SQLite，强制 `PRAGMA journal_mode=DELETE`（**严禁 WAL**），规避小米 NAS 系统 `libsqlite3` 的 `/dev/shm` `-shm` 权限兼容性问题。
 5. **无损归档、可选 XMP 伴随文件与可选 JPEG EXIF 补写**：默认严格保持云端原始字节不变（仅同步文件系统 `mtime = dateTaken`），云端删除文件不会删除 NAS 已备份文件。任务提供两个独立默认关闭的元数据开关：① **无损 XMP 伴随文件（`xmpSidecar`）**：在原媒体旁原子写入 `<原文件名>.xmp`（保留原扩展名），记录拍摄时间、相册名与 `exifInfo` / `geoInfo` 中可用字段，不修改原文件字节；② **JPEG EXIF 补写（`exifBackfillJpeg`）**：仅作用于缺少 `DateTimeOriginal` 的 JPEG 图片，不改视频/HEIC/RAW，且在界面显著提示修改字节会导致本地 SHA-1 与云端不一致。多个任务落盘同一目标目录时，后端会在请求云端下载元数据前优先按本地原名与碰撞后缀校验云端 SHA-1 及跨任务账本记录的落盘 SHA-1（`disk_sha1`），命中即零下载复用。
-6. **Hub 全局通知中心接入**：后端通过 `vendorModules` 随包携带 `hub/notification_reporter.py` 向 `/run/xiaomi-plugin-hub/notifications.sock` 异步上报排队、运行进度及终态。异常终态（失败、部分失败、凭据过期、E2EE 需重解锁）保留通知；正常完成在手动触发、校验/补拉完成或定时有新增文件时保留；手动停止、取消排队与定时空跑（新增 0 且失败 0）自动静默收起。
+6. **Hub 全局通知中心接入**：后端通过 `vendorModules` 随包携带 `hub/notification_reporter.py` 向 `/run/xiaomi-plugin-hub/notifications.sock` 异步上报排队、运行进度及终态。异常终态（失败、部分失败、凭据过期、E2EE 需重解锁）保留通知；正常完成在手动触发、校验/补拉完成或定时/实时触发且有新增文件时保留；手动停止、取消排队与定时或实时空跑（新增 0 且失败 0）自动静默收起。
 
 ## 3. 核心协议与加密约定
 
@@ -45,6 +45,10 @@
    - 通过 `GET /mic/keybag/v1/getEncInfo` 获取 `e2eeStatus`、`zone`（覆盖 15 个 HSM 区域公钥）、`serverSignZone`、`nonce` 与 `maxAppkey.appKeyVersion`；处理 `/common/check` 的 `code: 308` 区域重定向。
    - `POST /mic/keybag/v1/keybagCaptchaPush` 向机主小米设备推送 6 位验证码；用户输入后使用临时 RSA-2048 密钥对（OAEP-SHA1 + AES-256-GCM(AAD)）调用 `getAppkeyTokenByCaptcha` 与分页 `getAppkeyByToken`（每页 5 条），同时拉取并持久化 `gallery` 与 `micloud` 两个命名空间的全部历史版本密钥。
    - 现代分块接口 `/gallery/{image|video}/storage` 与 `/gallery/share/{image|video}/storage` 下，历史未开启 E2EE 的文件携带 `kss.secure_key`（流式 RC4），开启 E2EE 后的文件携带 `encryptInfo`（解包 `recordKey` 并严格校验末尾 4 字节**大端序 CRC32**，按块使用 `calcBlockIv(recordIV, blockIndex)` 执行 AES-256-CTR）。每个 4 MiB 分块和最终整文件均校验明文 SHA-1；私密相册（`1000`）复用同一把 `gallery` `appKey`。若 KSS 返回小米域隐式端口 `http://` 分块地址，下载器会优先尝试升级为 `https://`，失败时在公网 80 端口安全白名单内回退原始地址。
+3. **原生 MiPush 实时事件触发同步**：
+   - 仅当某账号下至少存在 1 个同时满足「已启用（`enabled: true`）」且「开启实时触发（`realtimeEnabled: true`）」的任务时，后端才会为该账号启动 1 条零第三方依赖的 MiPush v7 守护线程；无需求时保持零连接、零线程。
+   - 连接先经公开 GSLB 解析小米推送网关，仅接受公网 IP 且端口属于 `{5170, 5222, 443}` 的节点（否则回退官方域名 `app.chat.xiaomi.net:5170`），并强制开启 TLS 证书与主机名校验。认证采用 `XIAOMI-PASS` 签名（小米线协议要求 SHA-1）绑定 `serviceToken`，空闲期间每 `180 s` 发送 16 字节 `PING` 保活（同时识别空载荷与 `cmd="PING"` 的响应帧为有效 `PONG`）。
+   - 监听器仅在内存中维护 `micloud.gallery.sync` 水位值：首次连接收到的 `iq type="result"` 快照仅建立基线而不触发同步；断线重连后收到的 `result` 快照或日常 `iq type="set"` 推送（先回发 `SECMSG` ACK）在水位于内存中发生变化时触发 `60 s` 尾缘防抖（连续变动最长等待 `300 s`），随后将对应账号下启用且开启实时触发的任务按 `triggerType: "realtime"` 入队。遇到 `token-expired`、`invalid-token` 或 `KICK` 时直接复用 `MiCloudClient.silent_renew()`；若确认凭据失效，则暂停该账号监听并标记 `auth_expired`，等待重新登录后恢复。
 
 ## 4. HTTP API 契约
 
@@ -54,7 +58,7 @@
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`）、全部任务摘要及最近运行记录。 |
+| `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`、`realtimeStatus`、`realtimeLastEventAt`）、全部任务摘要及最近运行记录。 |
 | `POST /api/accounts/login-qr/start` | 可选 `{"reloginAccountId"?: "..."}`。启动异步扫码会话，返回 `flowId`、`qrDataUrl`、`timeoutSec` 与 `status: "waiting"`。 |
 | `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error`）；完成后附带 `account` 摘要。 |
 | `POST /api/accounts/login-qr/cancel` | 请求 `{"flowId": "..."}`，立即取消并清理扫码会话。 |
@@ -73,7 +77,7 @@
 | :--- | :--- |
 | `GET /api/storage/dirs?parent=...` | 只读浏览 `/nas/pool0/<owner>/data` 下的直接子目录，不自动创建目录。 |
 | `POST /api/storage/mkdir` | 请求 `{"parent": "...", "name": "..."}`。经 `validate_subfolder_name` 与 `DataPoolSandbox` 校验后创建子目录。 |
-| `POST /api/tasks/save` | 新建或更新云相册备份任务。字段：`id?`、`name`、`accountId`、`taskType: "gallery"`、`targetDir`、`selectedAlbumIds`（自动剔除 `"1000"`）、`selectedSharedAlbumIds`、`includePrivateAlbum`、`privateAlbumConfirmed`、`privateParentPath`、`privateFolderName`、`privateHideDot`、`dirPreset`（`"album_flat"` / `"album_ym"` / `"album_ym_dash"` / `"ym_flat"` / `"ym_album"`）、`mediaFilter`（`"all"` / `"image"` / `"video"`）、`xmpSidecar`（默认 `false`）、`schedule`（`"manual"` / `"1h"` / `"6h"` / `"12h"` / `"24h"` / `"daily"`）、`dailyTime`（`HH:MM`）、`speedLimitKBps`（`0..1048576`）、`exifBackfillJpeg`（默认 `false`）、`enabled`。返回 `task`、`privateEffectivePath` 与 `cursorReset`（当编辑已有任务并扩大 `mediaFilter` 范围时自动重置扫描游标并返回 `true`）。 |
+| `POST /api/tasks/save` | 新建或更新云相册备份任务。字段：`id?`、`name`、`accountId`、`taskType: "gallery"`、`targetDir`、`selectedAlbumIds`（自动剔除 `"1000"`）、`selectedSharedAlbumIds`、`includePrivateAlbum`、`privateAlbumConfirmed`、`privateParentPath`、`privateFolderName`、`privateHideDot`、`dirPreset`（`"album_flat"` / `"album_ym"` / `"album_ym_dash"` / `"ym_flat"` / `"ym_album"`）、`mediaFilter`（`"all"` / `"image"` / `"video"`）、`xmpSidecar`（默认 `false`）、`realtimeEnabled`（默认 `false`，按需开启原生 MiPush 实时触发并保留定时兜底）、`schedule`（`"manual"` / `"1h"` / `"6h"` / `"12h"` / `"24h"` / `"daily"`）、`dailyTime`（`HH:MM`）、`speedLimitKBps`（`0..1048576`）、`exifBackfillJpeg`（默认 `false`）、`enabled`。返回 `task`、`privateEffectivePath` 与 `cursorReset`（当编辑已有任务并扩大 `mediaFilter` 范围时自动重置扫描游标并返回 `true`）。 |
 | `POST /api/tasks/delete` | 请求 `{"taskId": "..."}`。若任务正在运行则先停止，再删除任务配置与账本记录（不删除已备份媒体文件）。 |
 | `POST /api/tasks/run` | 请求 `{"taskId": "..."}`。将任务加入全局串行队列（同一时刻仅运行 1 个任务，单文件下载并发 2 个 4 MiB 分块）。 |
 | `POST /api/tasks/stop` | 请求 `{"taskId": "..."}`。取消排队中或通知停止运行中的任务。 |
@@ -83,5 +87,5 @@
 | `POST /api/tasks/verify` | 请求 `{"taskId": "...", "mode": "quick" 或 "deep"}`。将本地完整性校验任务加入全局串行队列（`quick` 检查存在性与文件大小，`deep` 逐文件重算 SHA-1 比对账本 `disk_sha1`）。 |
 | `GET /api/tasks/verify-report?taskId=...` | 返回最近一次校验摘要与异常明细列表 `report`（含 `status`、`expectedSize`、`actualSize`、`suspectedCorrupted`、`defaultAction` 及 `cloudDeleted` 标记；当云端 >= 64 KiB 且本地为 0 B 或小于云端 50% 时标为疑似损坏并预选 `overwrite`）。 |
 | `POST /api/tasks/repair` | 请求 `{"taskId": "...", "actions": [{"itemId": "...", "action": "redownload" / "overwrite" / "copy"}]}`。按用户显式确认逐项执行补拉、覆盖重下或保留原文件并另存副本（绝不静默覆盖），云端已删除（`50050`）项仅标记提示而不改动本地文件。 |
-| `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）。 |
+| `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式 `manual` / `schedule` / `realtime` / `retry` / `verify` / `repair`、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）。 |
 | `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |
