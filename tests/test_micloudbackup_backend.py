@@ -2796,13 +2796,46 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(listener1.snapshot()["status"], "connected")
                 self.assertTrue(listener1.is_alive())
 
-                # stop() on a bound socket sends best-effort UBND before shutdown
+                # stop() closes the connection cleanly without cross-thread TLS writes.
                 listener1.stop(timeout=2.0)
-                ubnd_hdr, _ = _recv_v7(srv1)
-                self.assertEqual(mipush.decode_client_header(ubnd_hdr)["cmd"], "UBND")
+                self.assertEqual(srv1.recv(16), b"")
+                self.assertFalse(listener1.is_alive())
         finally:
             listener1.stop(timeout=2.0)
             for s in (srv1, cli1):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+        # 1b. Empty-payload CBIND error frame (err_code in ClientHeader) must NOT be swallowed as PONG.
+        srv1b, cli1b = _sock_mod.socketpair()
+        srv1b.settimeout(3.0)
+        cli1b.settimeout(0.2)
+        renew_called = threading.Event()
+        listener1b = mipush.MiPushAccountListener(
+            account_id="acct_sp1b",
+            user_id="1234567890",
+            device_id="wb_dev",
+            token_getter=lambda: "tok_ok",
+            renew_fn=lambda: (renew_called.set(), {"ok": False, "kind": "auth_expired"})[1],
+            on_gallery_change=lambda _aid: None,
+            on_auth_expired=lambda _aid: None,
+            endpoint_resolver=lambda: [("220.181.106.152", 5170)],
+        )
+        try:
+            with mock.patch.object(listener1b, "_open_tls", return_value=cli1b):
+                listener1b.start()
+                _recv_v7(srv1b)  # CBIND
+                err_hdr = mipush.encode_client_header(
+                    2, 1234567890, "wb_dev", "CBIND", "cb_err", err_code=100
+                )
+                srv1b.sendall(mipush.encode_packet_v7(err_hdr, b""))
+                self.assertTrue(_wait_until(lambda: listener1b.snapshot()["status"] == "reconnecting"))
+                self.assertNotEqual(listener1b.snapshot()["status"], "connected")
+        finally:
+            listener1b.stop(timeout=2.0)
+            for s in (srv1b, cli1b):
                 try:
                     s.close()
                 except OSError:
@@ -3117,18 +3150,33 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 svc.enqueue_task(tid, mode="sync", trigger_type="manual")
                 run_thread = threading.Thread(target=svc.run_next_job_sync, daemon=True)
                 run_thread.start()
-                self.assertTrue(scan_gate_entered.wait(2.0))
-                svc._handle_realtime_trigger(aid)
-                with svc._queue_cond:
-                    self.assertIn(tid, svc._pending_realtime_tasks)
-                hold_scan = False
-                scan_gate_release.set()
-                run_thread.join(timeout=2.0)
+                try:
+                    self.assertTrue(scan_gate_entered.wait(2.0))
+                    svc._handle_realtime_trigger(aid)
+                    with svc._queue_cond:
+                        self.assertIn(tid, svc._pending_realtime_tasks)
+                finally:
+                    hold_scan = False
+                    scan_gate_release.set()
+                    run_thread.join(timeout=2.0)
                 with svc._queue_cond:
                     self.assertEqual(len(svc._queue), 1)
                     self.assertEqual(svc._queue[0]["triggerType"], "realtime")
                     self.assertNotIn(tid, svc._pending_realtime_tasks)
                 self.assertTrue(svc.run_next_job_sync())
+
+                # Realtime trigger arriving while a non-sync job (verify) is queued must also follow up with sync.
+                svc.enqueue_verify(tid, verify_mode="quick")
+                svc._handle_realtime_trigger(aid)
+                with svc._queue_cond:
+                    self.assertIn(tid, svc._pending_realtime_tasks)
+                self.assertTrue(svc.run_next_job_sync())  # executes verify
+                with svc._queue_cond:
+                    self.assertEqual(len(svc._queue), 1)
+                    self.assertEqual(svc._queue[0]["mode"], "sync")
+                    self.assertEqual(svc._queue[0]["triggerType"], "realtime")
+                    self.assertNotIn(tid, svc._pending_realtime_tasks)
+                self.assertTrue(svc.run_next_job_sync())  # executes follow-up realtime sync
 
                 # Auth expired event pauses realtime listener and marks account auth_expired.
                 l1.emit_auth_expired()

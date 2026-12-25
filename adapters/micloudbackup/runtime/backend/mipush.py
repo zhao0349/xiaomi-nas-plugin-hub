@@ -617,10 +617,7 @@ class MiPushAccountListener:
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
         self._sock_lock = threading.Lock()
-        self._seq_lock = threading.Lock()
-        self._send_lock = threading.Lock()
         self._active_sock: socket.socket | None = None
-        self._active_sock_bound = False
 
         self._status = "connecting"
         self._last_event_at: int | None = None
@@ -648,7 +645,8 @@ class MiPushAccountListener:
             }
 
     def is_alive(self) -> bool:
-        t = self._thread
+        with self._state_lock:
+            t = self._thread
         return t is not None and t.is_alive()
 
     def _safe_on_gallery_change(self) -> None:
@@ -679,16 +677,8 @@ class MiPushAccountListener:
         self._stop_event.set()
         with self._sock_lock:
             sock = self._active_sock
-            was_bound = self._active_sock_bound
             self._active_sock = None
-            self._active_sock_bound = False
         if sock is not None:
-            if was_bound:
-                try:
-                    sock.settimeout(0.5)
-                    self._send_ubnd(sock)
-                except Exception:
-                    pass
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -703,13 +693,11 @@ class MiPushAccountListener:
             t.join(timeout=timeout)
 
     def _next_pkt_id(self) -> str:
-        with self._seq_lock:
-            self._seq += 1
-            return f"{self._rand5}_{self._seq}"
+        self._seq += 1
+        return f"{self._rand5}_{self._seq}"
 
     def _send_frame(self, sock: socket.socket, raw: bytes) -> None:
-        with self._send_lock:
-            sock.sendall(raw)
+        sock.sendall(raw)
 
     def _send_cbind(self, sock: socket.socket, token: str) -> None:
         pkt_id = self._next_pkt_id()
@@ -741,17 +729,6 @@ class MiPushAccountListener:
         )
         self._send_frame(sock, encode_packet_v7(hdr, xml_bytes))
 
-    def _send_ubnd(self, sock: socket.socket) -> None:
-        pkt_id = self._next_pkt_id()
-        hdr = encode_client_header(
-            chid=MIPUSH_CHID,
-            uuid_int=self._uuid_int,
-            resource=self.device_id,
-            cmd="UBND",
-            pkt_id=pkt_id,
-        )
-        self._send_frame(sock, encode_packet_v7(hdr, b""))
-
     def _open_tls(self, endpoints: list[tuple[str, int]]) -> ssl.SSLSocket:
         ctx = ssl.create_default_context()
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -772,6 +749,7 @@ class MiPushAccountListener:
                 if self._stop_event.is_set():
                     raise ConnectionAbortedError("stopped")
                 raw_sock: socket.socket | None = None
+                tls_sock: ssl.SSLSocket | None = None
                 try:
                     raw_sock = socket.socket(family, socktype, proto)
                     raw_sock.settimeout(10.0)
@@ -783,33 +761,30 @@ class MiPushAccountListener:
                                 pass
                             raise ConnectionAbortedError("stopped")
                         self._active_sock = raw_sock
-                        self._active_sock_bound = False
                     raw_sock.connect(sockaddr)
                     tls_sock = ctx.wrap_socket(raw_sock, server_hostname=MIPUSH_DEFAULT_HOST)
                     tls_sock.settimeout(SOCKET_IDLE_POLL_SEC)
                     with self._sock_lock:
                         if self._stop_event.is_set():
                             self._active_sock = None
-                            self._active_sock_bound = False
                             try:
                                 tls_sock.close()
                             except OSError:
                                 pass
                             raise ConnectionAbortedError("stopped")
                         self._active_sock = tls_sock
-                        self._active_sock_bound = False
                     return tls_sock
                 except ConnectionAbortedError:
                     raise
                 except Exception as exc:
                     last_exc = exc
-                    if raw_sock is not None:
-                        with self._sock_lock:
-                            if self._active_sock is raw_sock:
-                                self._active_sock = None
-                                self._active_sock_bound = False
+                    sock_to_close = tls_sock if tls_sock is not None else raw_sock
+                    with self._sock_lock:
+                        if self._active_sock is raw_sock or (tls_sock is not None and self._active_sock is tls_sock):
+                            self._active_sock = None
+                    if sock_to_close is not None:
                         try:
-                            raw_sock.close()
+                            sock_to_close.close()
                         except OSError:
                             pass
         raise RuntimeError(f"mipush_connect_failed:{type(last_exc).__name__ if last_exc else 'none'}")
@@ -868,13 +843,9 @@ class MiPushAccountListener:
                 sock = self._open_tls(endpoints)
                 with self._sock_lock:
                     if self._stop_event.is_set():
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
                         return
-                    self._active_sock = sock
-                    self._active_sock_bound = False
+                    if self._active_sock is None:
+                        self._active_sock = sock
 
                 self._send_cbind(sock, token)
                 bound = False
@@ -897,9 +868,9 @@ class MiPushAccountListener:
                             pending_ping_since = now
                         continue
 
-                    last_activity = now
-                    if not payload_bytes:
-                        # Empty payload frame is a valid heartbeat pong.
+                    if not hdr_bytes and not payload_bytes:
+                        # Bare 16-byte heartbeat frame (empty header + empty payload).
+                        last_activity = now
                         pending_ping_since = None
                         continue
 
@@ -908,7 +879,12 @@ class MiPushAccountListener:
                     except ValueError:
                         self._log(logging.WARNING, "mipush_malformed_protobuf", field="ClientHeader")
                         continue
+
+                    last_activity = now
                     cmd = ch.get("cmd", "")
+                    if not payload_bytes and cmd in ("", "PING"):
+                        pending_ping_since = None
+                        continue
                     if cmd == "PING":
                         # RP05 probe confirmed server replies cmd='PING' with a 2-byte payload.
                         pending_ping_since = None
@@ -927,9 +903,6 @@ class MiPushAccountListener:
                             bound = True
                             backoff = 2.0
                             pending_ping_since = None
-                            with self._sock_lock:
-                                if self._active_sock is sock:
-                                    self._active_sock_bound = True
                             self._set_status("connected")
                             self._log(logging.INFO, "mipush_bound")
                         else:
@@ -993,11 +966,12 @@ class MiPushAccountListener:
                     self._set_status("reconnecting")
                     self._log(logging.WARNING, "mipush_disconnected", exc_type=type(exc).__name__)
             finally:
+                close_sock = False
                 with self._sock_lock:
                     if self._active_sock is sock:
                         self._active_sock = None
-                        self._active_sock_bound = False
-                if sock is not None:
+                        close_sock = True
+                if close_sock and sock is not None:
                     try:
                         sock.close()
                     except OSError:
@@ -1123,7 +1097,6 @@ class RealtimePushManager:
     def reconcile(self, desired_accounts: dict[str, dict[str, Any]]) -> None:
         """Ensure active listeners match desired_accounts. Stops listeners outside lock."""
         to_stop: list[Any] = []
-        to_start: list[Any] = []
         timers_to_cancel: list[threading.Timer] = []
 
         with self._lock:
@@ -1159,22 +1132,25 @@ class RealtimePushManager:
                     if t is not None:
                         timers_to_cancel.append(t)
                 new_listener = self._create_listener(aid, spec)
+                try:
+                    new_listener.start()
+                except Exception as exc:
+                    if self._logger is not None and _mcb_log_utils is not None:
+                        _mcb_log_utils.log_event(
+                            self._logger,
+                            logging.WARNING,
+                            "mipush_listener_start_error",
+                            account_id=aid,
+                            exc_type=type(exc).__name__,
+                        )
+                    continue
                 self._entries[aid] = {"listener": new_listener, "session_gen": want_gen}
-                to_start.append(new_listener)
 
         for t in timers_to_cancel:
             t.cancel()
         for listener in to_stop:
             try:
                 listener.stop()
-            except Exception:
-                pass
-        for listener in to_start:
-            with self._lock:
-                if self._closed:
-                    break
-            try:
-                listener.start()
             except Exception:
                 pass
 

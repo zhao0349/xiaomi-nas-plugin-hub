@@ -1393,8 +1393,14 @@ class MiCloudBackupService:
             with self._queue_cond:
                 if self._active_job is not None and self._active_job["taskId"] == task_id:
                     return {"queued": False, "alreadyRunning": True, "taskId": task_id}
-                if any(j["taskId"] == task_id for j in self._queue):
-                    return {"queued": False, "alreadyQueued": True, "taskId": task_id}
+                for j in self._queue:
+                    if j["taskId"] == task_id:
+                        return {
+                            "queued": False,
+                            "alreadyQueued": True,
+                            "queuedMode": str(j.get("mode") or "sync"),
+                            "taskId": task_id,
+                        }
                 self._queue.append(
                     {
                         "taskId": task_id,
@@ -1482,7 +1488,7 @@ class MiCloudBackupService:
                     if (
                         not self._stop_event.is_set()
                         and not cancel_ev.is_set()
-                        and final_status not in ("cancelled", "auth_expired")
+                        and final_status not in ("cancelled", "auth_expired", "e2ee_required")
                     ):
                         followup_tid = tid
                 self._queue_cond.notify_all()
@@ -2631,12 +2637,14 @@ class MiCloudBackupService:
                 res = self.enqueue_task(tid, mode="sync", trigger_type="realtime")
             except MiCloudError:
                 continue
-            if res.get("alreadyRunning"):
+            if res.get("alreadyRunning") or (res.get("alreadyQueued") and res.get("queuedMode") != "sync"):
                 retry_now = False
                 with self._queue_cond:
-                    if self._active_job is not None and str(self._active_job.get("taskId") or "") == tid:
+                    is_active = self._active_job is not None and str(self._active_job.get("taskId") or "") == tid
+                    queued_match = next((j for j in self._queue if str(j.get("taskId") or "") == tid), None)
+                    if is_active or (queued_match is not None and str(queued_match.get("mode") or "sync") != "sync"):
                         self._pending_realtime_tasks.add(tid)
-                    else:
+                    elif queued_match is None:
                         retry_now = True
                 if retry_now:
                     try:
@@ -2664,6 +2672,8 @@ class MiCloudBackupService:
     def close(self) -> None:
         self._stop_event.set()
         self._realtime.close()
+        with self._reconcile_lock:
+            pass
         self._qr_manager.close()
         with self._queue_cond:
             if self._active_job is not None:

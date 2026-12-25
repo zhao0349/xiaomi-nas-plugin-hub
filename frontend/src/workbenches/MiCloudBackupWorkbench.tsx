@@ -267,9 +267,10 @@ export function MiCloudBackupWorkbench() {
                   ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount
                   : 0;
                 const parentAcct = accountById.get(task.accountId);
+                const rtUnavailable = Boolean(!task.enabled || !parentAcct);
                 const rtAuthExpired = Boolean(
                   task.realtimeEnabled &&
-                    task.enabled &&
+                    !rtUnavailable &&
                     (parentAcct?.status === 'auth_expired' || parentAcct?.realtimeStatus === 'auth_expired'),
                 );
                 return (
@@ -287,14 +288,14 @@ export function MiCloudBackupWorkbench() {
                             {task.realtimeEnabled ? (
                               <span
                                 className={`mcb-badge ${
-                                  !task.enabled
+                                  rtUnavailable
                                     ? 'mcb-badge-neutral'
                                     : rtAuthExpired
                                       ? 'mcb-badge-danger'
                                       : 'mcb-badge-primary'
                                 }`}
                               >
-                                {!task.enabled ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
+                                {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
                               </span>
                             ) : null}
                             {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
@@ -388,15 +389,17 @@ export function MiCloudBackupWorkbench() {
                           {dirPresetLabel(task.dirPreset)} ·{' '}
                           {!task.enabled
                             ? '已停用自动触发'
-                            : rtAuthExpired && task.schedule === 'manual'
-                              ? '实时触发已暂停（需重新登录）'
-                              : rtAuthExpired
-                                ? `${scheduleLabel(task.schedule, task.dailyTime)} · 实时需重登`
-                                : task.realtimeEnabled && task.schedule === 'manual'
-                                  ? '实时触发（60 秒防抖）'
-                                  : task.realtimeEnabled
-                                    ? `${scheduleLabel(task.schedule, task.dailyTime)} + 实时触发`
-                                    : scheduleLabel(task.schedule, task.dailyTime)}
+                            : !parentAcct && task.realtimeEnabled
+                              ? '所属账号已移除（实时已暂停）'
+                              : rtAuthExpired && task.schedule === 'manual'
+                                ? '实时触发已暂停（需重新登录）'
+                                : rtAuthExpired
+                                  ? `${scheduleLabel(task.schedule, task.dailyTime)} · 实时需重登`
+                                  : task.realtimeEnabled && task.schedule === 'manual'
+                                    ? '实时触发（60 秒防抖）'
+                                    : task.realtimeEnabled
+                                      ? `${scheduleLabel(task.schedule, task.dailyTime)} + 实时触发`
+                                      : scheduleLabel(task.schedule, task.dailyTime)}
                         </dd>
                       </div>
                       <div className="mcb-meta-item">

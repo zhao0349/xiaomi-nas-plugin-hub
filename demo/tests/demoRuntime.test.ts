@@ -1056,6 +1056,31 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const mcbAcctOff = mcbStateRtOff.accounts.find((a) => a.accountId === 'mi_demo_main');
   assert.equal(mcbAcctOff?.realtimeStatus, 'disabled');
   assert.equal(mcbAcctOff?.realtimeLastEventAt, null);
+
+  // QR relogin for an existing account must update it in place without duplicating accounts
+  const qrStartRes = (await (
+    await router.handleFetch('/demo/micloudbackup/api/accounts/login-qr/start', {
+      method: 'POST',
+      bodyText: JSON.stringify({ reloginAccountId: 'mi_demo_main' }),
+    })
+  ).json()) as { ok: boolean; flowId: string };
+  assert.equal(qrStartRes.ok, true);
+  await router.handleFetch(`/demo/micloudbackup/api/accounts/login-qr/status?flowId=${qrStartRes.flowId}`);
+  await router.handleFetch(`/demo/micloudbackup/api/accounts/login-qr/status?flowId=${qrStartRes.flowId}`);
+  const qrDoneRes = (await (
+    await router.handleFetch(`/demo/micloudbackup/api/accounts/login-qr/status?flowId=${qrStartRes.flowId}`)
+  ).json()) as { ok: boolean; status: string; account: { accountId: string; status: string; realtimeStatus: string } };
+  assert.equal(qrDoneRes.ok, true);
+  assert.equal(qrDoneRes.status, 'completed');
+  assert.equal(qrDoneRes.account.accountId, 'mi_demo_main');
+  assert.equal(qrDoneRes.account.status, 'ok');
+  assert.equal(qrDoneRes.account.realtimeStatus, 'disabled');
+  const mcbStateAfterRelogin = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    accounts: Array<{ accountId: string; status: string; loginMethod: string }>;
+  };
+  assert.equal(mcbStateAfterRelogin.accounts.length, 2);
+  assert.equal(mcbStateAfterRelogin.accounts.find((a) => a.accountId === 'mi_demo_main')?.status, 'ok');
+  assert.equal(mcbStateAfterRelogin.accounts.find((a) => a.accountId === 'mi_demo_main')?.loginMethod, 'qr');
   assert.equal(mcbRetry.queued, true);
 });
 
