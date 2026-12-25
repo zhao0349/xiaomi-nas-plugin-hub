@@ -682,6 +682,7 @@ class MiPushAccountListener:
 
     def _open_tls(self, endpoints: list[tuple[str, int]]) -> ssl.SSLSocket:
         ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.check_hostname = True
         ctx.verify_mode = ssl.CERT_REQUIRED
         candidates = list(endpoints)
