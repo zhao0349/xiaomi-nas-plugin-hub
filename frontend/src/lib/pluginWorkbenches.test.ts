@@ -2493,8 +2493,10 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
   };
   const keyA = getVerifySummaryFingerprint(summaryA);
   const keyB = getVerifySummaryFingerprint(summaryB);
+  const keyPruned = getVerifySummaryFingerprint({ ...summaryA, prunedDeletedCount: 2 });
   assert.equal(getVerifySummaryFingerprint(null), 'none');
   assert.notEqual(keyA, keyB);
+  assert.notEqual(keyA, keyPruned);
 
   const idleBase = {
     taskId: 'task_1',

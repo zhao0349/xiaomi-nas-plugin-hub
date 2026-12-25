@@ -1942,14 +1942,18 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 (alb_dir / "gone.jpg").unlink()
                 cloud_deleted.add("v_gone")
 
-                # Quick verify detects missing + corrupt, misses same-size bitrot.
+                # Quick verify detects missing + corrupt, and auto-prunes doubly-deleted v_gone via cloud probe.
                 svc.enqueue_verify(tid, verify_mode="quick")
                 self.assertTrue(svc.run_next_job_sync())
                 qrep = svc.get_verify_report(tid)["report"]
-                self.assertEqual(qrep["missingCount"], 2)
+                self.assertEqual(qrep["missingCount"], 1)
+                self.assertEqual(qrep["prunedDeletedCount"], 1)
+                self.assertEqual(qrep["totalChecked"], 4)
                 self.assertEqual(qrep["mismatchCount"], 1)
                 self.assertEqual(qrep["suspectedCorruptedCount"], 1)
                 by_id = {it["itemId"]: it for it in qrep["items"]}
+                self.assertNotIn("v_gone", by_id)
+                self.assertIsNone(svc._get_ledger(aid).get_synced_item(tid, "v_gone"))
                 self.assertEqual(by_id["v_corrupt"]["defaultAction"], "overwrite")
                 self.assertTrue(by_id["v_corrupt"]["suspectedCorrupted"])
                 self.assertEqual(by_id["v_miss"]["defaultAction"], "redownload")
@@ -1964,14 +1968,13 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertFalse(by_id["v_edited"]["suspectedCorrupted"])
                 self.assertEqual(by_id["v_edited"]["defaultAction"], "skip")
 
-                # Repair: redownload miss, overwrite corrupt, copy edited (keeps original!), gone returns 50050.
+                # Repair: redownload miss, overwrite corrupt, copy edited (keeps original!).
                 svc.enqueue_repair(
                     tid,
                     [
                         {"itemId": "v_miss", "action": "redownload"},
                         {"itemId": "v_corrupt", "action": "overwrite"},
                         {"itemId": "v_edited", "action": "copy"},
-                        {"itemId": "v_gone", "action": "redownload"},
                     ],
                 )
                 self.assertTrue(svc.run_next_job_sync())
@@ -1984,10 +1987,73 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(copies[0].read_bytes(), p_edited)
 
                 after = svc.get_verify_report(tid)["report"]
-                self.assertEqual(len(after["items"]), 1)
-                self.assertEqual(after["items"][0]["itemId"], "v_gone")
-                self.assertTrue(after["items"][0]["cloudDeleted"])
-                self.assertFalse((alb_dir / "gone.jpg").exists())
+                self.assertEqual(after["items"], [])
+                self.assertEqual(after["missingCount"], 0)
+                self.assertEqual(after["mismatchCount"], 0)
+
+                # Cloud-deleted file whose local file still exists: keep local, mark cloudDeleted, allow offline forget.
+                ledger = svc._get_ledger(aid)
+                (alb_dir / "corrupt.jpg").write_bytes(b"user-local-modified-bytes")
+                cloud_deleted.add("v_corrupt")
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_repair(tid, [{"itemId": "v_corrupt", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue((alb_dir / "corrupt.jpg").is_file())
+                self.assertEqual((alb_dir / "corrupt.jpg").read_bytes(), b"user-local-modified-bytes")
+                kept_rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(len(kept_rep["items"]), 1)
+                self.assertTrue(kept_rep["items"][0]["cloudDeleted"])
+                self.assertTrue(ledger.get_synced_item(tid, "v_corrupt")["cloudDeleted"])
+                # Forget removes ledger + report entry without touching local file (and runs offline).
+                svc.enqueue_repair(tid, [{"itemId": "v_corrupt", "action": "forget"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIsNone(ledger.get_synced_item(tid, "v_corrupt"))
+                self.assertTrue((alb_dir / "corrupt.jpg").is_file())
+                forget_rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(forget_rep["items"], [])
+                self.assertEqual(forget_rep["prunedDeletedCount"], 1)
+
+                # Offline/capped verify + repair(50050) on missing local file auto-prunes instead of sticking.
+                (alb_dir / "miss.jpg").unlink()
+                cloud_deleted.add("v_miss")
+                stats_off = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+                svc._run_verify_body(
+                    task=dict(svc._tasks[tid]),
+                    ledger=ledger,
+                    verify_mode="quick",
+                    cancel_event=threading.Event(),
+                    stats=stats_off,
+                    client_getter=None,
+                    max_cloud_probes=0,
+                )
+                off_rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(off_rep["missingCount"], 1)
+                svc.enqueue_repair(tid, [{"itemId": "v_miss", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIsNone(ledger.get_synced_item(tid, "v_miss"))
+                self.assertEqual(svc.get_verify_report(tid)["report"]["items"], [])
+                self.assertEqual(svc.get_verify_report(tid)["report"]["prunedDeletedCount"], 1)
+
+                # Sync delta marks cloud_deleted=1 (keeps local file); restore resets to 0; offline verify prunes doubly-deleted.
+                ledger.mark_items_cloud_deleted(tid, ["v_ok"], deleted=True)
+                self.assertTrue(ledger.get_synced_item(tid, "v_ok")["cloudDeleted"])
+                ledger.mark_items_cloud_deleted(tid, ["v_ok"], deleted=False)
+                self.assertFalse(ledger.get_synced_item(tid, "v_ok")["cloudDeleted"])
+                ledger.mark_items_cloud_deleted(tid, ["v_ok"], deleted=True)
+                (alb_dir / "ok.jpg").unlink()
+                svc._run_verify_body(
+                    task=dict(svc._tasks[tid]),
+                    ledger=ledger,
+                    verify_mode="quick",
+                    cancel_event=threading.Event(),
+                    stats={"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0},
+                    client_getter=None,
+                    max_cloud_probes=0,
+                )
+                self.assertIsNone(ledger.get_synced_item(tid, "v_ok"))
+                self.assertEqual(svc.get_verify_report(tid)["report"]["prunedDeletedCount"], 1)
+                self.assertEqual(svc.get_verify_report(tid)["report"]["missingCount"], 0)
             finally:
                 svc.close()
 

@@ -49,6 +49,7 @@ export function getVerifySummaryFingerprint(summary: MiCloudVerifySummary | null
     summary.mismatchCount,
     summary.suspectedCorruptedCount,
     summary.unreadableCount,
+    summary.prunedDeletedCount ?? 0,
     summary.truncated ? 1 : 0,
   ].join(':');
 }
@@ -196,14 +197,16 @@ export function VerifyModal({
     let redownload = 0;
     let overwrite = 0;
     let copy = 0;
+    let forget = 0;
     for (const item of report?.items ?? []) {
-      if (item.cloudDeleted || item.status === 'unreadable') continue;
+      if (item.status === 'unreadable') continue;
       const act = actions[item.itemId] ?? 'skip';
       if (act === 'redownload') redownload += 1;
       else if (act === 'overwrite') overwrite += 1;
       else if (act === 'copy') copy += 1;
+      else if (act === 'forget') forget += 1;
     }
-    return { redownload, overwrite, copy, total: redownload + overwrite + copy };
+    return { redownload, overwrite, copy, forget, total: redownload + overwrite + copy + forget };
   }, [report, actions]);
 
   const handleStartVerify = async () => {
@@ -246,9 +249,12 @@ export function VerifyModal({
   const handleStartRepair = async () => {
     if (!task || busy || counts.total === 0) return;
     const payloadActions = (report?.items ?? [])
-      .filter((item) => !item.cloudDeleted && item.status !== 'unreadable')
+      .filter((item) => item.status !== 'unreadable')
       .map((item) => ({ itemId: item.itemId, action: actions[item.itemId] ?? 'skip' }))
-      .filter((entry): entry is { itemId: string; action: MiCloudRepairAction } => entry.action !== 'skip');
+      .filter((entry): entry is { itemId: string; action: MiCloudRepairAction } => {
+        if (entry.action === 'skip') return false;
+        return true;
+      });
     if (payloadActions.length === 0) return;
     setBusy(true);
     setError('');
@@ -310,7 +316,9 @@ export function VerifyModal({
         <div className="mcb-field-row" style={{ justifyContent: 'space-between', width: '100%' }}>
           <span className="mcb-field-hint hg-tabular-nums">
             {counts.total > 0
-              ? `待执行：补拉 ${counts.redownload} / 覆盖 ${counts.overwrite} / 另存副本 ${counts.copy}`
+              ? `待执行：补拉 ${counts.redownload} / 覆盖 ${counts.overwrite} / 另存副本 ${counts.copy}${
+                  counts.forget > 0 ? ` / 移除记录 ${counts.forget}` : ''
+                }`
               : '未勾选任何补拉项'}
           </span>
           <div className="mcb-field-row">
@@ -406,6 +414,9 @@ export function VerifyModal({
               {report.unreadableCount > 0 ? (
                 <span className="mcb-badge mcb-badge-warning">无法读取 {report.unreadableCount}</span>
               ) : null}
+              {(report.prunedDeletedCount ?? 0) > 0 ? (
+                <span className="mcb-badge mcb-badge-neutral">已清理失效记录 {report.prunedDeletedCount}</span>
+              ) : null}
               <span className="mcb-card-sub hg-tabular-nums">校验时间：{formatTimestamp(report.checkedAt)}</span>
             </div>
 
@@ -417,7 +428,11 @@ export function VerifyModal({
 
             {items.length === 0 ? (
               <p className="hg-modal-info-box" style={{ margin: 0 }}>
-                共检查 {report.totalChecked} 个已同步文件，全部完好无异常。
+                共检查 {report.totalChecked} 个已同步文件，全部完好无异常
+                {(report.prunedDeletedCount ?? 0) > 0
+                  ? `（已自动清理 ${report.prunedDeletedCount} 条云端与本地均已删除的记录）`
+                  : ''}
+                。
               </p>
             ) : (
               <>
@@ -449,13 +464,23 @@ export function VerifyModal({
                     <tbody>
                       {items.map((item) => {
                         const meta = statusLabel(item);
-                        const disabled = Boolean(item.cloudDeleted || item.status === 'unreadable');
                         const curAction = actions[item.itemId] ?? 'skip';
                         return (
                           <tr key={item.itemId} data-testid={`mcb-verify-row-${item.itemId}`}>
                             <td style={{ minWidth: 120 }}>
-                              {disabled ? (
+                              {item.status === 'unreadable' ? (
                                 <span className="mcb-card-sub">不可处理</span>
+                              ) : item.cloudDeleted ? (
+                                <HyperGlassCheckbox
+                                  checked={curAction === 'forget'}
+                                  onChange={(checked) =>
+                                    setActions((prev) => ({
+                                      ...prev,
+                                      [item.itemId]: checked ? 'forget' : 'skip',
+                                    }))
+                                  }
+                                  label="移除记录"
+                                />
                               ) : item.status === 'missing' ? (
                                 <HyperGlassCheckbox
                                   checked={curAction === 'redownload'}

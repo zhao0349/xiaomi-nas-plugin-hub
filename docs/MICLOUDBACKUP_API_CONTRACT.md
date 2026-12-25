@@ -84,8 +84,8 @@
 | `GET /api/tasks/failed?taskId=...` | 返回该任务当前的失败文件列表（文件名、相册名、错误码/原因、重试次数、时间）。 |
 | `POST /api/tasks/retry-failed` | 请求 `{"taskId": "..."}`。将失败列表中的文件重新入队重试（云端已删除 `50050` 自动标记跳过）。 |
 | `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空失败项列表并同步清理这些失败项残留的暂存分块，不影响已同步账本与游标。 |
-| `POST /api/tasks/verify` | 请求 `{"taskId": "...", "mode": "quick" 或 "deep"}`。将本地完整性校验任务加入全局串行队列（`quick` 检查存在性与文件大小，`deep` 逐文件重算 SHA-1 比对账本 `disk_sha1`）。 |
-| `GET /api/tasks/verify-report?taskId=...` | 返回最近一次校验摘要与异常明细列表 `report`（含 `status`、`expectedSize`、`actualSize`、`suspectedCorrupted`、`defaultAction` 及 `cloudDeleted` 标记；当云端 >= 64 KiB 且本地为 0 B 或小于云端 50% 时标为疑似损坏并预选 `overwrite`）。 |
-| `POST /api/tasks/repair` | 请求 `{"taskId": "...", "actions": [{"itemId": "...", "action": "redownload" / "overwrite" / "copy"}]}`。按用户显式确认逐项执行补拉、覆盖重下或保留原文件并另存副本（绝不静默覆盖），云端已删除（`50050`）项仅标记提示而不改动本地文件。 |
+| `POST /api/tasks/verify` | 请求 `{"taskId": "...", "mode": "quick" 或 "deep"}`。将本地完整性校验任务加入全局串行队列（`quick` 检查存在性与文件大小，`deep` 逐文件重算 SHA-1 比对账本 `disk_sha1`）。对于已确认云端与本地均已删除的文件（包括增量同步已标记 `cloud_deleted` 的条目，或校验时在线探测返回 `50050` 的本地缺失条目，单次校验在线探测上限 50 项、网络或认证异常时保持 fail-open），自动清理其账本记录且不计入缺失异常。 |
+| `GET /api/tasks/verify-report?taskId=...` | 返回最近一次校验摘要与异常明细列表 `report`（含 `status`、`expectedSize`、`actualSize`、`suspectedCorrupted`、`defaultAction`、`cloudDeleted` 及自动清理计数 `prunedDeletedCount`；当云端 >= 64 KiB 且本地为 0 B 或小于云端 50% 时标为疑似损坏并预选 `overwrite`）。 |
+| `POST /api/tasks/repair` | 请求 `{"taskId": "...", "actions": [{"itemId": "...", "action": "redownload" / "overwrite" / "copy" / "forget"}]}`。按用户显式确认逐项执行补拉、覆盖重下、保留原文件另存副本或仅移除失效账本记录（`forget`，不触碰本地文件且支持离线执行）；执行中若遇到云端已删除（`50050`），本地文件不存在时自动清理账本与报告记录，本地仍有文件时则保留文件并标记 `cloudDeleted: true` 供用户决定是否移除记录。 |
 | `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式 `manual` / `schedule` / `realtime` / `retry` / `verify` / `repair`、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）。 |
 | `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |

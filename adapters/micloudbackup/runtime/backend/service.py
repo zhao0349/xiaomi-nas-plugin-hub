@@ -48,6 +48,7 @@ from gallery import (
     ItemDeletedOnCloudError,
     TaskCancelledError,
     _file_sha1_cancellable,
+    check_item_exists_on_cloud,
     cleanup_stale_staging_dirs,
     download_and_decrypt_item,
     fetch_profile_and_quota,
@@ -80,11 +81,12 @@ _MEDIA_FILTER_SETS = {
     "video": frozenset({"video"}),
 }
 VALID_VERIFY_MODES = ("quick", "deep")
-VALID_REPAIR_ACTIONS = ("redownload", "overwrite", "copy")
+VALID_REPAIR_ACTIONS = ("redownload", "overwrite", "copy", "forget")
 SUSPECTED_CORRUPT_MIN_EXPECTED_BYTES = 64 * 1024
 SUSPECTED_CORRUPT_RATIO = 0.5
 MAX_VERIFY_REPORT_ITEMS = 2000
 MAX_REPAIR_ACTIONS = 2000
+MAX_VERIFY_CLOUD_PROBES = 50
 _VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".avi", ".3gp", ".webm", ".m4v", ".ts", ".mts"})
 MAX_ITEM_ATTEMPTS = 3
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -149,23 +151,31 @@ def _recompute_verify_counts(
     items: list[dict[str, Any]],
     *,
     resolved_items: list[dict[str, Any]] | None = None,
+    pruned_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    total_checked = int(report.get("totalChecked") or 0)
+    resolved = list(resolved_items or [])
+    pruned = list(pruned_items or [])
+    total_checked = max(0, int(report.get("totalChecked") or 0) - len(pruned))
+    pruned_deleted = int(report.get("prunedDeletedCount") or 0) + len(pruned)
     updated = dict(report)
     updated["items"] = items
+    updated["totalChecked"] = total_checked
+    updated["prunedDeletedCount"] = pruned_deleted
     if report.get("truncated"):
-        removed = list(resolved_items or [])
-        rem_missing = sum(1 for it in removed if it.get("status") == "missing")
-        rem_mismatch = sum(1 for it in removed if it.get("status") in ("size_mismatch", "sha1_mismatch"))
-        rem_suspected = sum(1 for it in removed if it.get("suspectedCorrupted"))
-        rem_unreadable = sum(1 for it in removed if it.get("status") == "unreadable")
+        removed_all = resolved + pruned
+        rem_missing = sum(1 for it in removed_all if it.get("status") == "missing")
+        rem_mismatch = sum(1 for it in removed_all if it.get("status") in ("size_mismatch", "sha1_mismatch"))
+        rem_suspected = sum(1 for it in removed_all if it.get("suspectedCorrupted"))
+        rem_unreadable = sum(1 for it in removed_all if it.get("status") == "unreadable")
         missing = max(0, int(report.get("missingCount") or 0) - rem_missing)
         mismatch = max(0, int(report.get("mismatchCount") or 0) - rem_mismatch)
         suspected = max(0, int(report.get("suspectedCorruptedCount") or 0) - rem_suspected)
         unreadable = max(0, int(report.get("unreadableCount") or 0) - rem_unreadable)
-        ok_count = int(report.get("okCount") or 0) + len(removed)
+        ok_count = int(report.get("okCount") or 0) + len(resolved)
         if total_checked > 0:
             ok_count = min(total_checked, ok_count)
+        else:
+            ok_count = 0
     else:
         missing = sum(1 for it in items if it.get("status") == "missing")
         mismatch = sum(1 for it in items if it.get("status") in ("size_mismatch", "sha1_mismatch"))
@@ -1780,6 +1790,9 @@ class MiCloudBackupService:
         verify_mode: str,
         cancel_event: threading.Event,
         stats: dict[str, int],
+        client_getter: Callable[[], MiCloudClient] | None = None,
+        account_auth_expired: bool = False,
+        max_cloud_probes: int = MAX_VERIFY_CLOUD_PROBES,
     ) -> tuple[str, str]:
         task_id = str(task["id"])
         rows = ledger.iter_synced_items(task_id)
@@ -1797,6 +1810,8 @@ class MiCloudBackupService:
         suspected_count = 0
         unreadable_count = 0
         issues: list[dict[str, Any]] = []
+        pruned_deleted_ids: list[str] = []
+        missing_probe_rows: list[dict[str, Any]] = []
         truncated = False
 
         def _append_issue(entry: dict[str, Any]) -> None:
@@ -1867,6 +1882,9 @@ class MiCloudBackupService:
             try:
                 st = os.lstat(host_path)
             except FileNotFoundError:
+                if row.get("cloudDeleted"):
+                    pruned_deleted_ids.append(str(row["itemId"]))
+                    continue
                 missing_count += 1
                 stats["failed"] += 1
                 _append_issue(
@@ -1884,6 +1902,7 @@ class MiCloudBackupService:
                         "defaultAction": "redownload",
                     }
                 )
+                missing_probe_rows.append(row)
                 continue
             except OSError as exc:
                 unreadable_count += 1
@@ -1976,22 +1995,78 @@ class MiCloudBackupService:
                 if suspected:
                     suspected_count += 1
                 stats["failed"] += 1
-                _append_issue(
-                    {
-                        "itemId": str(row["itemId"]),
-                        "albumId": str(row["albumId"]),
-                        "isShared": bool(row["isShared"]),
-                        "fileName": fname,
-                        "relPath": rel_path,
-                        "logicalPath": logical_path,
-                        "status": issue_status,
-                        "expectedSize": expected_size,
-                        "actualSize": actual_size,
-                        "suspectedCorrupted": suspected,
-                        "defaultAction": "overwrite" if suspected else "skip",
-                    }
-                )
+                issue_entry: dict[str, Any] = {
+                    "itemId": str(row["itemId"]),
+                    "albumId": str(row["albumId"]),
+                    "isShared": bool(row["isShared"]),
+                    "fileName": fname,
+                    "relPath": rel_path,
+                    "logicalPath": logical_path,
+                    "status": issue_status,
+                    "expectedSize": expected_size,
+                    "actualSize": actual_size,
+                    "suspectedCorrupted": suspected,
+                    "defaultAction": "skip" if row.get("cloudDeleted") else ("overwrite" if suspected else "skip"),
+                }
+                if row.get("cloudDeleted"):
+                    issue_entry["cloudDeleted"] = True
+                    issue_entry["error"] = "云端文件已删除，无法补拉；本地文件已保留"
+                _append_issue(issue_entry)
 
+        # Online cloud probe for locally missing items (fail-open on network/auth errors).
+        if (
+            missing_probe_rows
+            and client_getter is not None
+            and not account_auth_expired
+            and max_cloud_probes > 0
+        ):
+            probe_client: MiCloudClient | None = None
+            try:
+                probe_client = client_getter()
+            except MiCloudError:
+                probe_client = None
+            if probe_client is not None:
+                probed_deleted_set: set[str] = set()
+                for prow in missing_probe_rows[:max_cloud_probes]:
+                    if cancel_event.is_set():
+                        raise TaskCancelledError("任务已停止")
+                    pfname = str(prow.get("fileName") or "")
+                    piid = str(prow["itemId"])
+                    pis_shared = bool(prow["isShared"])
+                    pmedia_type, pallow_fallback = _infer_media_type(str(prow.get("mediaType") or ""), pfname)
+                    self._update_progress(
+                        phase="verifying",
+                        currentFile=f"核验云端状态：{pfname}",
+                        processed=total,
+                        totalItems=total,
+                        percent=_compute_progress_percent(total, total, allow_complete=False),
+                    )
+                    item_payload = {
+                        "id": piid,
+                        "sharedGalleryId": piid if pis_shared else None,
+                        "type": pmedia_type,
+                    }
+                    try:
+                        exists = check_item_exists_on_cloud(
+                            probe_client,
+                            item_payload,
+                            is_shared=pis_shared,
+                            allow_type_fallback=pallow_fallback,
+                        )
+                    except MiCloudError:
+                        break
+                    if not exists:
+                        probed_deleted_set.add(piid)
+                if probed_deleted_set:
+                    issues = [it for it in issues if str(it.get("itemId") or "") not in probed_deleted_set]
+                    missing_count = max(0, missing_count - len(probed_deleted_set))
+                    stats["failed"] = max(0, stats["failed"] - len(probed_deleted_set))
+                    pruned_deleted_ids.extend(sorted(probed_deleted_set))
+
+        if pruned_deleted_ids:
+            ledger.delete_synced_items(task_id, pruned_deleted_ids)
+
+        effective_total = max(0, total - len(pruned_deleted_ids))
         self._update_progress(
             phase="verifying",
             currentFile="",
@@ -2004,30 +2079,36 @@ class MiCloudBackupService:
             "mode": verify_mode,
             "status": "succeeded",
             "checkedAt": _now_ts(),
-            "totalChecked": total,
+            "totalChecked": effective_total,
             "okCount": ok_count,
             "missingCount": missing_count,
             "mismatchCount": mismatch_count,
             "suspectedCorruptedCount": suspected_count,
             "unreadableCount": unreadable_count,
+            "prunedDeletedCount": len(pruned_deleted_ids),
             "truncated": truncated,
             "items": issues,
         }
         ledger.save_verify_report(task_id, report)
         mode_label = "深度校验" if verify_mode == "deep" else "快速校验"
         anomaly = missing_count + mismatch_count + unreadable_count
+        pruned_note = (
+            f"（已自动清理 {len(pruned_deleted_ids)} 条云端与本地均已删除的记录）"
+            if pruned_deleted_ids
+            else ""
+        )
         if anomaly == 0:
-            return "succeeded", f"{mode_label}完成：共 {total} 项，全部正常"
+            return "succeeded", f"{mode_label}完成：共 {effective_total} 项，全部正常{pruned_note}"
         return (
             "partial",
-            f"{mode_label}发现 {anomaly} 项异常：缺失 {missing_count}，不匹配 {mismatch_count}（疑似损坏 {suspected_count}），无法读取 {unreadable_count}",
+            f"{mode_label}发现 {anomaly} 项异常：缺失 {missing_count}，不匹配 {mismatch_count}（疑似损坏 {suspected_count}），无法读取 {unreadable_count}{pruned_note}",
         )
 
     def _run_repair_body(
         self,
         *,
         task: dict[str, Any],
-        client: MiCloudClient,
+        client: MiCloudClient | None,
         ledger: AccountLedger,
         gallery_keys: dict[int, str],
         album_names: dict[str, str],
@@ -2045,7 +2126,8 @@ class MiCloudBackupService:
             percent=0.0 if total > 0 else 100.0,
         )
         resolved_ids: set[str] = set()
-        deleted_on_cloud_ids: set[str] = set()
+        pruned_ids: set[str] = set()
+        deleted_local_kept_ids: set[str] = set()
         failed_errors: dict[str, str] = {}
 
         try:
@@ -2057,6 +2139,15 @@ class MiCloudBackupService:
                 row = ledger.get_synced_item(task_id, item_id)
                 if row is None:
                     stats["skipped"] += 1
+                    continue
+                if action == "forget":
+                    ledger.delete_synced_items(task_id, [item_id])
+                    pruned_ids.add(item_id)
+                    stats["skipped"] += 1
+                    continue
+                if client is None:
+                    stats["failed"] += 1
+                    failed_errors[item_id] = "账号客户端不可用，无法执行补拉"
                     continue
                 fname = str(row["fileName"])
                 alb_id = str(row["albumId"])
@@ -2170,7 +2261,13 @@ class MiCloudBackupService:
                         stats["skipped"] += 1
                 except ItemDeletedOnCloudError:
                     purge_staging_parts(host_path.parent, item_ids={item_id})
-                    deleted_on_cloud_ids.add(item_id)
+                    local_exists = host_path.exists() or host_path.is_symlink()
+                    if not local_exists:
+                        ledger.delete_synced_items(task_id, [item_id])
+                        pruned_ids.add(item_id)
+                    else:
+                        ledger.mark_items_cloud_deleted(task_id, [item_id], deleted=True)
+                        deleted_local_kept_ids.add(item_id)
                     stats["skipped"] += 1
                 except (TaskCancelledError, E2eeError, SecurityBoundaryError):
                     raise
@@ -2183,22 +2280,26 @@ class MiCloudBackupService:
                     stats["failed"] += 1
                     failed_errors[item_id] = f"补拉失败：{exc}"[:300]
         finally:
-            if resolved_ids or deleted_on_cloud_ids or failed_errors:
+            if resolved_ids or pruned_ids or deleted_local_kept_ids or failed_errors:
                 try:
                     existing_report = ledger.get_verify_report(task_id, include_items=True)
                     if existing_report is not None:
                         new_items: list[dict[str, Any]] = []
                         resolved_items: list[dict[str, Any]] = []
+                        pruned_items: list[dict[str, Any]] = []
                         for it in existing_report.get("items") or []:
                             iid = str(it.get("itemId") or "")
                             if iid in resolved_ids:
                                 resolved_items.append(it)
                                 continue
-                            if iid in deleted_on_cloud_ids:
+                            if iid in pruned_ids:
+                                pruned_items.append(it)
+                                continue
+                            if iid in deleted_local_kept_ids:
                                 item_copy = dict(it)
                                 item_copy["cloudDeleted"] = True
                                 item_copy["defaultAction"] = "skip"
-                                item_copy["error"] = "云端文件已删除（50050），无法补拉"
+                                item_copy["error"] = "云端文件已删除（50050），无法补拉；本地文件已保留"
                                 new_items.append(item_copy)
                                 continue
                             if iid in failed_errors:
@@ -2213,6 +2314,7 @@ class MiCloudBackupService:
                                 existing_report,
                                 new_items,
                                 resolved_items=resolved_items,
+                                pruned_items=pruned_items,
                             ),
                         )
                 except sqlite3.Error:
@@ -2226,8 +2328,13 @@ class MiCloudBackupService:
             percent=100.0,
         )
         msg = f"异常补拉完成：成功 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
-        if deleted_on_cloud_ids:
-            msg += f"（其中云端已删除 {len(deleted_on_cloud_ids)} 项）"
+        notes: list[str] = []
+        if pruned_ids:
+            notes.append(f"已清理失效记录 {len(pruned_ids)} 项")
+        if deleted_local_kept_ids:
+            notes.append(f"云端已删除但保留本地文件 {len(deleted_local_kept_ids)} 项")
+        if notes:
+            msg += f"（{'，'.join(notes)}）"
         if stats["failed"] > 0:
             st_out = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
             return st_out, msg
@@ -2266,10 +2373,29 @@ class MiCloudBackupService:
             self.sandbox.ensure_pool_ready()
             if mode == "verify":
                 verify_mode = str(extra_data.get("verifyMode") or "quick")
+                with self._lock:
+                    acct_meta = self._accounts_meta.get(account_id) or {}
+                    acct_expired = str(acct_meta.get("status") or "ok") == "auth_expired"
                 status, message = self._run_verify_body(
                     task=task,
                     ledger=ledger,
                     verify_mode=verify_mode,
+                    cancel_event=cancel_event,
+                    stats=stats,
+                    client_getter=lambda: self._get_client(account_id),
+                    account_auth_expired=acct_expired,
+                )
+            elif mode == "repair" and all(
+                str(a.get("action") or "") == "forget" for a in (extra_data.get("actions") or [])
+            ):
+                actions = list(extra_data.get("actions") or [])
+                status, message = self._run_repair_body(
+                    task=task,
+                    client=None,
+                    ledger=ledger,
+                    gallery_keys={},
+                    album_names={},
+                    actions=actions,
                     cancel_event=cancel_event,
                     stats=stats,
                 )
@@ -2378,6 +2504,20 @@ class MiCloudBackupService:
                             limit=100,
                             cancel_event=cancel_event,
                         ):
+                            cloud_deleted_ids = [
+                                str(it.get("id") or "").strip()
+                                for it in batch
+                                if it.get("status") not in (None, "custom") and str(it.get("id") or "").strip()
+                            ]
+                            cloud_active_ids = [
+                                str(it.get("id") or "").strip()
+                                for it in batch
+                                if it.get("status") in (None, "custom") and str(it.get("id") or "").strip()
+                            ]
+                            if cloud_deleted_ids:
+                                ledger.mark_items_cloud_deleted(task_id, cloud_deleted_ids, deleted=True)
+                            if cloud_active_ids:
+                                ledger.mark_items_cloud_deleted(task_id, cloud_active_ids, deleted=False)
                             eligible = [
                                 it
                                 for it in batch

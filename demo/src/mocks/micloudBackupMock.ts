@@ -590,6 +590,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         mismatchCount: 2,
         suspectedCorruptedCount: 1,
         unreadableCount: 0,
+        prunedDeletedCount: 0,
         truncated: false,
         items: sampleItems,
       };
@@ -628,20 +629,30 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (actions.length === 0) {
         return errorResponse('请至少勾选一项要补拉或处理的文件', 400, { errorCode: 'REPAIR_NO_ACTIONS' });
       }
+      const forgetIds = new Set(
+        actions
+          .filter((a) => String(a.action || '') === 'forget')
+          .map((a) => String(a.itemId || ''))
+          .filter(Boolean),
+      );
       const actedIds = new Set(actions.map((a) => String(a.itemId || '')).filter(Boolean));
+      const repairedCount = Math.max(0, actedIds.size - forgetIds.size);
       const existing = this.verifyReports.get(task.id);
       if (existing && Array.isArray(existing.items)) {
-        const remaining = (existing.items as Array<Record<string, unknown>>).filter(
-          (it) => !actedIds.has(String(it.itemId || '')),
-        );
+        const prevItems = existing.items as Array<Record<string, unknown>>;
+        const removedForgetCount = prevItems.filter((it) => forgetIds.has(String(it.itemId || ''))).length;
+        const remaining = prevItems.filter((it) => !actedIds.has(String(it.itemId || '')));
         const missingCount = remaining.filter((it) => it.status === 'missing').length;
         const mismatchCount = remaining.filter((it) => it.status === 'size_mismatch' || it.status === 'sha1_mismatch').length;
         const suspectedCorruptedCount = remaining.filter((it) => Boolean(it.suspectedCorrupted)).length;
         const unreadableCount = remaining.filter((it) => it.status === 'unreadable').length;
-        const totalChecked = Number(existing.totalChecked || 0);
+        const totalChecked = Math.max(0, Number(existing.totalChecked || 0) - removedForgetCount);
+        const prunedDeletedCount = Number(existing.prunedDeletedCount || 0) + removedForgetCount;
         const updated = {
           ...existing,
           items: remaining,
+          totalChecked,
+          prunedDeletedCount,
           missingCount,
           mismatchCount,
           suspectedCorruptedCount,
@@ -663,11 +674,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         status: 'succeeded',
         startedAt: now - 4,
         finishedAt: now,
-        downloadedCount: actedIds.size,
-        skippedCount: 0,
+        downloadedCount: repairedCount,
+        skippedCount: forgetIds.size,
         failedCount: 0,
-        bytesTransferred: actedIds.size * 4 * 1024 * 1024,
-        message: `异常补拉完成：成功 ${actedIds.size}，跳过 0，失败 0`,
+        bytesTransferred: repairedCount * 4 * 1024 * 1024,
+        message:
+          forgetIds.size > 0
+            ? `异常补拉完成：成功 ${repairedCount}，跳过 ${forgetIds.size}，失败 0（已清理失效记录 ${forgetIds.size} 项）`
+            : `异常补拉完成：成功 ${repairedCount}，跳过 0，失败 0`,
       });
       return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'repair' });
     }

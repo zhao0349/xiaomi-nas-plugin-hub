@@ -315,6 +315,7 @@ def _fetch_storage_meta(
     primary_kind = "video" if item_type == "video" else "image"
     kinds = (primary_kind, "image" if primary_kind == "video" else "video") if allow_type_fallback else (primary_kind,)
     last_err: MiCloudError | None = None
+    saw_deleted = False
     for idx, kind in enumerate(kinds):
         if is_shared:
             q = urllib.parse.urlencode({"sharedGalleryId": item_id, "ts": _millis()})
@@ -327,6 +328,11 @@ def _fetch_storage_meta(
             raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
         code = payload.get("code")
         if code == 50050:
+            saw_deleted = True
+            if idx + 1 < len(kinds):
+                continue
+            if last_err is not None:
+                raise last_err
             raise ItemDeletedOnCloudError("云端文件已删除")
         if st != 200 or (code not in (0, None)):
             last_err = MiCloudError("STORAGE_META_FAILED", f"获取媒体分块信息失败（HTTP {st}, code={code}）", 502)
@@ -337,7 +343,26 @@ def _fetch_storage_meta(
         if not isinstance(data, dict) or not isinstance(data.get("kss"), dict):
             raise MiCloudError("STORAGE_META_INVALID", "云端返回的 KSS 分块结构无效", 502)
         return data
-    raise last_err or MiCloudError("STORAGE_META_FAILED", "获取媒体分块信息失败", 502)
+    if last_err is not None:
+        raise last_err
+    if saw_deleted:
+        raise ItemDeletedOnCloudError("云端文件已删除")
+    raise MiCloudError("STORAGE_META_FAILED", "获取媒体分块信息失败", 502)
+
+
+def check_item_exists_on_cloud(
+    client: MiCloudClient,
+    item: dict[str, Any],
+    *,
+    is_shared: bool,
+    allow_type_fallback: bool = False,
+) -> bool:
+    """Return True if item exists on cloud, False on 50050, or propagate MiCloudError."""
+    try:
+        _fetch_storage_meta(client, item, is_shared=is_shared, allow_type_fallback=allow_type_fallback)
+        return True
+    except ItemDeletedOnCloudError:
+        return False
 
 
 def _file_sha1_cancellable(path: Path, cancel_event: threading.Event | None = None) -> str:

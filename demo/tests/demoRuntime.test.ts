@@ -965,8 +965,24 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.equal(mcbRepair.ok, true);
   const mcbReportAfter = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/verify-report?taskId=task_demo_1')
-  ).json()) as { ok: boolean; report: { missingCount: number } };
+  ).json()) as { ok: boolean; report: { missingCount: number; totalChecked: number; prunedDeletedCount: number } };
   assert.equal(mcbReportAfter.report.missingCount, 0);
+  const prevTotalChecked = mcbReportAfter.report.totalChecked;
+  const mcbForget = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/repair', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: 'task_demo_1',
+        actions: [{ itemId: 'demo_edited_1', action: 'forget' }],
+      }),
+    })
+  ).json()) as { ok: boolean; queued: boolean };
+  assert.equal(mcbForget.ok, true);
+  const mcbReportAfterForget = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/verify-report?taskId=task_demo_1')
+  ).json()) as { ok: boolean; report: { totalChecked: number; prunedDeletedCount: number } };
+  assert.equal(mcbReportAfterForget.report.totalChecked, prevTotalChecked - 1);
+  assert.equal(mcbReportAfterForget.report.prunedDeletedCount, 1);
   // Realtime push toggle dynamically reflects account realtimeStatus
   const mcbSaveRt = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
