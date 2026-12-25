@@ -1720,6 +1720,33 @@ class HubInstallerLoggingCleanupTest(unittest.TestCase):
             self.assertFalse((logs_dir / "dockerctl.log.1").exists())
             self.assertTrue((logs_dir / "hub.log").is_file())
 
+    def test_run_cmd_resolves_nginx_and_wraps_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cat_dir = work / "catalog"
+            cat_dir.mkdir()
+            pub_key = work / "pub.pem"
+            pub_key.write_text("", encoding="ascii")
+            root = work / "nas"
+            root.mkdir()
+            inst = HubInstaller(
+                cat_dir,
+                pub_key,
+                "u10001",
+                root=root,
+                execute_system=True,
+            )
+            with patch.object(installer_mod, "_resolve_nginx_bin", return_value="/usr/sbin/nginx"), \
+                    patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess(["/usr/sbin/nginx", "-t"], 0, stdout="", stderr="")) as mock_run:
+                inst._run_cmd(["nginx", "-t"])
+            self.assertEqual(mock_run.call_args.args[0], ["/usr/sbin/nginx", "-t"])
+
+            with patch.object(installer_mod, "_resolve_nginx_bin", return_value="nginx"), \
+                    patch("hub.installer.subprocess.run", side_effect=FileNotFoundError(2, "No such file or directory", "nginx")):
+                with self.assertRaises(HubError) as exc_ctx:
+                    inst._run_cmd(["nginx", "-t"])
+            self.assertIn("nginx failed:", str(exc_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+for _p in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  case ":${PATH:-}:" in
+    *":$_p:"*) ;;
+    *) PATH="${PATH:+$PATH:}$_p" ;;
+  esac
+done
+export PATH
+
 PYTHON_BIN=""
 if [ -x /usr/bin/python3 ]; then
   PYTHON_BIN=/usr/bin/python3
@@ -90,6 +98,14 @@ MANIFEST_NAME = "hub-release.json"
 MANIFEST_SIG_NAME = MANIFEST_NAME + ".sig"
 
 HUB_BASE_POSIX = "/data/plugin/plugin-hub"
+STANDARD_POSIX_PATH_DIRS: tuple[str, ...] = (
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+)
 TRUST_ANCHOR_FILENAME = "trusted-repository-public.pem"
 TRUST_ANCHOR_POSIX = f"{HUB_BASE_POSIX}/{TRUST_ANCHOR_FILENAME}"
 LAN_CERT_POSIX = f"{HUB_BASE_POSIX}/tls/lan-cert.pem"
@@ -1848,6 +1864,14 @@ def _confirm_repair(tty: InteractiveTerminal, version: str) -> bool:
     return ans.strip().lower() in ("y", "yes")
 
 
+def _augmented_posix_path(current_path: str | None) -> str:
+    parts = [p for p in (current_path or "").split(":") if p]
+    for item in STANDARD_POSIX_PATH_DIRS:
+        if item not in parts:
+            parts.append(item)
+    return ":".join(parts)
+
+
 def _invoke_deploy_script(
     deploy_sh: Path,
     args: Sequence[str],
@@ -1856,6 +1880,11 @@ def _invoke_deploy_script(
 ) -> dict[str, Any]:
     sh_bin = find_sh()
     cmd = [sh_bin, str(deploy_sh), *args, "--json"]
+    run_kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        env = os.environ.copy()
+        env["PATH"] = _augmented_posix_path(env.get("PATH"))
+        run_kwargs["env"] = env
     proc = subprocess.run(
         cmd,
         input=f"{password_stdin}\n" if password_stdin is not None else None,
@@ -1864,6 +1893,7 @@ def _invoke_deploy_script(
         encoding="utf-8",
         errors="replace",
         check=False,
+        **run_kwargs,
     )
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()

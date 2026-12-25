@@ -848,6 +848,55 @@ class HubDeployTest(unittest.TestCase):
             self.assertIn("局域网管理面板：", out_text)
             self.assertIn("本机 HTTPS 证书 SHA-256 指纹：", out_text)
 
+    def test_system_tool_resolution_preflight_and_repair_without_sbin_in_path(self) -> None:
+        with patch.object(deploy_mod.os, "name", "posix"), \
+                patch.object(deploy_mod.shutil, "which", return_value=None), \
+                patch.object(deploy_mod.Path, "is_file", autospec=True, side_effect=lambda p: str(p).replace("\\", "/") == "/usr/sbin/nginx"), \
+                patch.object(deploy_mod.os, "access", return_value=True):
+            self.assertEqual(deploy_mod.find_nginx(), "/usr/sbin/nginx")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            with patch.object(deploy_mod, "_validate_root", return_value=(root.resolve(), False)), \
+                    patch.object(deploy_mod.os, "geteuid", return_value=0, create=True), \
+                    patch.object(deploy_mod.shutil, "which", return_value=None), \
+                    patch.object(deploy_mod, "find_systemctl", return_value="/usr/bin/systemctl"), \
+                    patch.object(deploy_mod, "find_nginx", return_value="/usr/sbin/nginx"):
+                res = deploy_mod.run_preflight(root, user_id="u10001")
+            tools_check = next(c for c in res["checks"] if c["id"] == "system_tools")
+            self.assertEqual(tools_check["status"], "pass")
+            self.assertEqual(tools_check["summary"], "systemctl and nginx available")
+
+        with patch.object(deploy_mod.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory", "nginx")):
+            with self.assertRaises(deploy_mod.DeployError) as exc_ctx:
+                deploy_mod._run_sys(["nginx", "-t"], check_label="nginx -t")
+        self.assertEqual(exc_ctx.exception.code, "SYSTEM_COMMAND_FAILED")
+        self.assertIn("nginx -t failed:", str(exc_ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            deploy_mod.deploy_install(
+                user_id="u10001",
+                catalog_dir=self._cat_v1,
+                root=root,
+                public_key_sha256=self._fp_v1,
+                initial_password_reader=lambda: "Initial test password",
+            )
+            recorded_cmds: list[list[str]] = []
+            with patch.object(deploy_mod, "_validate_root", return_value=(root.resolve(), False)), \
+                    patch.object(deploy_mod.os, "geteuid", return_value=0, create=True), \
+                    patch.object(deploy_mod, "find_systemctl", return_value="/usr/bin/systemctl"), \
+                    patch.object(deploy_mod, "find_nginx", return_value="/usr/sbin/nginx"), \
+                    patch.object(deploy_mod.native_entry, "install", return_value=None), \
+                    patch.object(deploy_mod.HubInstaller, "restore_managed", return_value={"ok": True, "restored": [], "failed": []}), \
+                    patch.object(deploy_mod, "_run_sys", side_effect=lambda cmd, *, check_label: recorded_cmds.append(list(cmd))), \
+                    patch.object(deploy_mod, "_probe_hub_health", return_value=None):
+                rep_res = deploy_mod.deploy_repair(user_id="u10001", root=root, execute_system=True)
+            self.assertTrue(rep_res["ok"])
+            self.assertIn(["/usr/sbin/nginx", "-t"], recorded_cmds)
+
 
 if __name__ == "__main__":
     unittest.main()

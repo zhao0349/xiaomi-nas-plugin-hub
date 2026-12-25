@@ -60,6 +60,31 @@ DEPLOY_LOCK_POSIX = "/run/lock/xiaomi-plugin-hub-deploy.lock"
 MIN_DISK_FREE_BYTES = 128 * 1024 * 1024
 RECOMMENDED_DISK_FREE_BYTES = 256 * 1024 * 1024
 
+SYSTEMCTL_BIN_CANDIDATES: tuple[str, ...] = ("/usr/bin/systemctl", "/bin/systemctl")
+NGINX_BIN_CANDIDATES: tuple[str, ...] = (
+    "/usr/sbin/nginx",
+    "/sbin/nginx",
+    "/usr/local/sbin/nginx",
+    "/usr/bin/nginx",
+)
+
+
+def _find_system_tool(name: str, trusted_paths: tuple[str, ...]) -> str | None:
+    if os.name != "nt":
+        for candidate in trusted_paths:
+            path = Path(candidate)
+            if path.is_file() and os.access(path, os.X_OK):
+                return candidate
+    return shutil.which(name)
+
+
+def find_nginx() -> str | None:
+    return _find_system_tool("nginx", NGINX_BIN_CANDIDATES)
+
+
+def find_systemctl() -> str | None:
+    return _find_system_tool("systemctl", SYSTEMCTL_BIN_CANDIDATES)
+
 
 class DeployError(RuntimeError):
     """Structured fail-closed deployment error with stable machine code and exit code."""
@@ -578,7 +603,11 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
         pass
 
     if not isolated_root:
-        missing_tools = [t for t in ("systemctl", "nginx") if not shutil.which(t)]
+        tool_lookups = (
+            ("systemctl", find_systemctl),
+            ("nginx", find_nginx),
+        )
+        missing_tools = [name for name, finder in tool_lookups if not finder()]
         checks.append(
             {
                 "id": "system_tools",
@@ -605,7 +634,10 @@ def run_preflight(root: Path = Path("/"), *, user_id: str | None = None) -> dict
 
 
 def _run_sys(cmd: list[str], *, check_label: str) -> None:
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise DeployError("SYSTEM_COMMAND_FAILED", f"{check_label} failed: {exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
         raise DeployError("SYSTEM_COMMAND_FAILED", f"{check_label} failed: {detail}")
@@ -963,7 +995,7 @@ def _execute_hub_deploy(
             if effective_execute_system:
                 started_system_changes = True
                 _run_sys(["/usr/bin/systemctl", "daemon-reload"], check_label="systemctl daemon-reload")
-                _run_sys(["nginx", "-t"], check_label="nginx -t")
+                _run_sys([find_nginx() or "nginx", "-t"], check_label="nginx -t")
                 _run_sys(["/usr/bin/systemctl", "enable", "xiaomi-plugin-hub-restore.service"], check_label="enable restore service")
                 _run_sys(["/usr/bin/systemctl", "enable", "xiaomi-plugin-hub.service"], check_label="enable hub service")
                 _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
@@ -1228,7 +1260,7 @@ def deploy_repair(
             )
         if effective_execute_system:
             _run_sys(["/usr/bin/systemctl", "daemon-reload"], check_label="systemctl daemon-reload")
-            _run_sys(["nginx", "-t"], check_label="nginx -t")
+            _run_sys([find_nginx() or "nginx", "-t"], check_label="nginx -t")
             _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
             _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
             _probe_hub_health(resolved_root)
@@ -1347,7 +1379,7 @@ def deploy_uninstall(
 
         if effective_execute_system:
             _run_sys(["/usr/bin/systemctl", "daemon-reload"], check_label="systemctl daemon-reload")
-            _run_sys(["nginx", "-t"], check_label="nginx -t")
+            _run_sys([find_nginx() or "nginx", "-t"], check_label="nginx -t")
             _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
 
     # Emit completion to journald only so we do not recreate hub-deploy.log after withdraw() removed it.

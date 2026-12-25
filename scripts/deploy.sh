@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+for _p in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  case ":${PATH:-}:" in
+    *":$_p:"*) ;;
+    *) PATH="${PATH:+$PATH:}$_p" ;;
+  esac
+done
+export PATH
+
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 APP_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
