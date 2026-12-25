@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import errno
 import hashlib
 import math
 import os
@@ -474,7 +475,7 @@ def _choose_copy_path(target_path: Path, item_id: str) -> Path:
 
 
 def _apply_owner_mode(path: Path, owner_ids: tuple[int, int] | None, *, is_dir: bool = False) -> None:
-    if os.name != "posix" or owner_ids is None:
+    if os.name != "posix" or owner_ids is None or path.is_symlink():
         return
     try:
         os.chmod(path, 0o770 if is_dir else 0o660)
@@ -482,6 +483,27 @@ def _apply_owner_mode(path: Path, owner_ids: tuple[int, int] | None, *, is_dir: 
             os.chown(path, owner_ids[0], owner_ids[1])
     except OSError:
         pass
+
+
+def _assert_safe_staging_path(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise MiCloudError("STAGING_DIR_UNSAFE", "暂存文件路径为符号链接或非普通文件，已拒绝写入", 400)
+
+
+def _open_staging_write(path: Path):
+    _assert_safe_staging_path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(os.fspath(path), flags, 0o660)
+    except OSError as exc:
+        if path.is_symlink() or exc.errno == errno.ELOOP:
+            raise MiCloudError("STAGING_DIR_UNSAFE", "暂存文件路径为符号链接，已拒绝写入", 400) from exc
+        raise
+    return os.fdopen(fd, "wb")
 
 
 def _expand_block_download_urls(urls: list[Any]) -> list[str]:
@@ -764,7 +786,11 @@ def download_and_decrypt_item(
             }
 
     staging_dir = dest_dir / TEMP_STAGING_DIR_NAME
+    if staging_dir.is_symlink() or (staging_dir.exists() and not staging_dir.is_dir()):
+        raise MiCloudError("STAGING_DIR_UNSAFE", "暂存目录为符号链接或非目录，已拒绝写入", 400)
     staging_dir.mkdir(parents=True, exist_ok=True)
+    if staging_dir.is_symlink() or not staging_dir.is_dir():
+        raise MiCloudError("STAGING_DIR_UNSAFE", "暂存目录为符号链接或非目录，已拒绝写入", 400)
     _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
 
     limiter = _RateLimiter(speed_limit_kbps)
@@ -780,6 +806,8 @@ def download_and_decrypt_item(
 
     def _download_one_block(idx: int, blk: dict[str, Any], out_path: Path, dl_path: Path) -> tuple[int, int]:
         nonlocal reused_blocks
+        _assert_safe_staging_path(out_path)
+        _assert_safe_staging_path(dl_path)
         urls = blk.get("urls") or []
         if not urls:
             raise MiCloudError("BLOCK_NO_URL", f"第 {idx} 个分块缺少下载地址", 502)
@@ -829,7 +857,7 @@ def download_and_decrypt_item(
                         status = getattr(resp, "status", 200)
                         if status < 200 or status >= 300:
                             raise MiCloudError("BLOCK_HTTP_ERROR", f"分块下载 HTTP {status}", 502)
-                        with dl_path.open("wb") as wf:
+                        with _open_staging_write(dl_path) as wf:
                             while True:
                                 if cancel_event is not None and cancel_event.is_set():
                                     raise TaskCancelledError("任务已停止")
@@ -864,18 +892,30 @@ def download_and_decrypt_item(
                         aes.close()
                 if blk_expected_sha1 and h_blk.hexdigest().lower() != blk_expected_sha1:
                     raise MiCloudError("BLOCK_SHA1_MISMATCH", f"第 {idx} 个分块明文 SHA-1 校验失败", 502)
+                _assert_safe_staging_path(dl_path)
+                _assert_safe_staging_path(out_path)
                 os.replace(dl_path, out_path)
                 return written, written
             except (TaskCancelledError, E2eeError, _BlockAbortedError):
                 try:
-                    if dl_path.exists():
+                    if not dl_path.is_symlink() and dl_path.exists():
                         dl_path.unlink()
                 except OSError:
                     pass
                 raise
+            except MiCloudError as exc:
+                if exc.code == "STAGING_DIR_UNSAFE":
+                    raise
+                try:
+                    if not dl_path.is_symlink() and dl_path.exists():
+                        dl_path.unlink()
+                except OSError:
+                    pass
+                last_err = exc
+                continue
             except Exception as exc:
                 try:
-                    if dl_path.exists():
+                    if not dl_path.is_symlink() and dl_path.exists():
                         dl_path.unlink()
                 except OSError:
                     pass
@@ -908,8 +948,9 @@ def download_and_decrypt_item(
 
         # Merge blocks sequentially and verify full-file plaintext SHA-1
         h_full = hashlib.sha1()
-        with merged_tmp.open("wb") as wf:
+        with _open_staging_write(merged_tmp) as wf:
             for bp in block_paths:
+                _assert_safe_staging_path(bp)
                 with bp.open("rb") as rf:
                     while True:
                         buf = rf.read(CHUNK_SIZE)
@@ -1002,19 +1043,19 @@ def download_and_decrypt_item(
     finally:
         for dl_file in dl_paths:
             try:
-                if dl_file.exists():
+                if not dl_file.is_symlink() and dl_file.exists():
                     dl_file.unlink()
             except OSError:
                 pass
         try:
-            if merged_tmp.exists():
+            if not merged_tmp.is_symlink() and merged_tmp.exists():
                 merged_tmp.unlink()
         except OSError:
             pass
         if not keep_verified_parts:
             for tmp_file in block_paths:
                 try:
-                    if tmp_file.exists():
+                    if not tmp_file.is_symlink() and tmp_file.exists():
                         tmp_file.unlink()
                 except OSError:
                     pass

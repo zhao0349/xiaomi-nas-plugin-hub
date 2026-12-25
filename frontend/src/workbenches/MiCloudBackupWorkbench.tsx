@@ -8,7 +8,7 @@ import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModal
 import { mcbGet, mcbPost } from './micloudbackup/client';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskModal } from './micloudbackup/TaskModal';
-import { VerifyModal } from './micloudbackup/VerifyModal';
+import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
   dirPresetLabel,
   formatBytes,
@@ -651,6 +651,7 @@ export function MiCloudBackupWorkbench() {
 
       <VerifyModal
         task={verifyTask}
+        latestVerifyRunMarker={verifyTask ? computeLatestVerifyRunMarker(recentRuns, verifyTask.id) : ''}
         onClose={() => setVerifyTaskId(null)}
         onActionSubmitted={(msg) => {
           toast(msg);

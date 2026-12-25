@@ -2288,16 +2288,271 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(rich_path.read_bytes(), rich_bytes)
                 self.assertEqual(rich_xmp_path.read_bytes(), orig_xmp)
 
-                # Redownload repair MUST refuse to overwrite an existing different-content file.
+                # Redownload repair MUST refuse to overwrite an existing different-content file,
+                # MUST NOT pollute failed_items, and MUST write error back to verify_reports.
                 user_edit = b"user-local-different-content"
                 weird_path.write_bytes(user_edit)
+                svc.enqueue_verify(tid, verify_mode="deep")
+                self.assertTrue(svc.run_next_job_sync())
                 svc.enqueue_repair(tid, [{"itemId": "x2", "action": "redownload"}])
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(weird_path.read_bytes(), user_edit)
-                failed = svc.list_failed_items(tid)["items"]
-                self.assertEqual(len(failed), 1)
-                self.assertEqual(failed[0]["itemId"], "x2")
-                self.assertEqual(failed[0]["errorCode"], "REPAIR_TARGET_EXISTS")
+                self.assertEqual(svc.list_failed_items(tid)["items"], [])
+                self.assertEqual(svc._get_ledger(aid).count_failed(tid), 0)
+                rep = svc.get_verify_report(tid)["report"]
+                rep_by_id = {it["itemId"]: it for it in rep["items"]}
+                self.assertIn("REPAIR_TARGET_EXISTS", rep_by_id["x2"].get("error", ""))
+
+                # Network 503 during repair MUST also keep failed_items empty and record verify_reports.items[].error.
+                orig_open = svc._get_client(aid).open_download_stream
+                with mock.patch.object(
+                    svc._get_client(aid),
+                    "open_download_stream",
+                    side_effect=lambda url, timeout=90.0: (
+                        _make_fake_response(b"", status=503) if "mock://x2/" in url else orig_open(url, timeout=timeout)
+                    ),
+                ):
+                    svc.enqueue_repair(tid, [{"itemId": "x2", "action": "overwrite"}])
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc._get_ledger(aid).count_failed(tid), 0)
+                rep2 = svc.get_verify_report(tid)["report"]
+                rep2_by_id = {it["itemId"]: it for it in rep2["items"]}
+                self.assertIn("HTTP 503", rep2_by_id["x2"].get("error", ""))
+            finally:
+                svc.close()
+
+    def test_staging_dir_and_temp_file_symlink_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            dest = pool_mount / "u10001" / "data" / "Mi"
+            dest.mkdir(parents=True)
+            external_dir = root / "outside"
+            external_dir.mkdir(parents=True)
+            external_file = external_dir / "victim.txt"
+            external_file.write_bytes(b"do-not-touch")
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+            plain = b"hello-safe-staging"
+            sha = hashlib.sha1(plain).hexdigest()
+            item = {
+                "id": "sym_item_1",
+                "groupId": "1",
+                "type": "image",
+                "mimeType": "image/jpeg",
+                "fileName": "safe.jpg",
+                "size": len(plain),
+                "sha1": sha,
+                "dateTaken": 1700000000000,
+            }
+            media_store = {
+                "sym_item_1": {
+                    "item": item,
+                    "wire_blocks": [plain],
+                    "storage": {"kss": {"blocks": [{"sha1": sha, "urls": ["mock://sym_item_1/0"], "size": len(plain)}]}},
+                }
+            }
+            client = _FakeMiCloudClient({"userId": "123456789"}, lambda _: None, app_key_b64, media_store)
+
+            # Scenario A: `.xmhub-micloud-tmp` is a symlink pointing outside the sandbox.
+            staging = dest / gallery.TEMP_STAGING_DIR_NAME
+            use_real_symlink = False
+            try:
+                os.symlink(external_dir, staging, target_is_directory=True)
+                use_real_symlink = True
+            except OSError:
+                staging.mkdir()
+
+            orig_is_symlink = Path.is_symlink
+
+            def _fake_dir_symlink(self_path: Path) -> bool:
+                if self_path == staging:
+                    return True
+                return orig_is_symlink(self_path)
+
+            if use_real_symlink:
+                with self.assertRaises(auth.MiCloudError) as ctx:
+                    gallery.download_and_decrypt_item(
+                        client, item, is_shared=False, gallery_keys={}, sandbox=sandbox, dest_dir=dest, final_filename="safe.jpg"
+                    )
+                staging.unlink()
+            else:
+                with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=_fake_dir_symlink):
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        gallery.download_and_decrypt_item(
+                            client, item, is_shared=False, gallery_keys={}, sandbox=sandbox, dest_dir=dest, final_filename="safe.jpg"
+                        )
+            self.assertEqual(ctx.exception.code, "STAGING_DIR_UNSAFE")
+            self.assertEqual(list(external_dir.iterdir()), [external_file])
+            self.assertEqual(external_file.read_bytes(), b"do-not-touch")
+
+            # Scenario B: `.downloading` and `.merged.tmp` inside a real staging dir are symlinks.
+            staging.mkdir(exist_ok=True)
+            for tmp_name in ("sym_item_1.b0.downloading", "sym_item_1.merged.tmp"):
+                tmp_path = staging / tmp_name
+                used_real_file_link = False
+                try:
+                    os.symlink(external_file, tmp_path)
+                    used_real_file_link = True
+                except OSError:
+                    tmp_path.write_bytes(b"placeholder")
+                try:
+                    if used_real_file_link:
+                        with self.assertRaises(auth.MiCloudError) as ctx2:
+                            gallery.download_and_decrypt_item(
+                                client, item, is_shared=False, gallery_keys={}, sandbox=sandbox, dest_dir=dest, final_filename="safe.jpg"
+                            )
+                    else:
+                        def _fake_file_symlink(self_path: Path, target: Path = tmp_path) -> bool:
+                            if self_path == target:
+                                return True
+                            return orig_is_symlink(self_path)
+
+                        with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=_fake_file_symlink):
+                            with self.assertRaises(auth.MiCloudError) as ctx2:
+                                gallery.download_and_decrypt_item(
+                                    client, item, is_shared=False, gallery_keys={}, sandbox=sandbox, dest_dir=dest, final_filename="safe.jpg"
+                                )
+                    self.assertEqual(ctx2.exception.code, "STAGING_DIR_UNSAFE")
+                    self.assertEqual(external_file.read_bytes(), b"do-not-touch")
+                finally:
+                    if tmp_path.exists() or tmp_path.is_symlink():
+                        tmp_path.unlink()
+
+    def test_repair_historical_private_album_after_config_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            p_norm = b"normal-album-photo"
+            p_priv = b"private-album-photo"
+            media_store = {
+                "n1": {
+                    "item": {
+                        "id": "n1",
+                        "groupId": "1",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "norm.jpg",
+                        "size": len(p_norm),
+                        "sha1": hashlib.sha1(p_norm).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_norm],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_norm).hexdigest(), "urls": ["mock://n1/0"], "size": len(p_norm)}]}},
+                },
+                "p1": {
+                    "item": {
+                        "id": "p1",
+                        "groupId": "1000",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "secret.jpg",
+                        "size": len(p_priv),
+                        "sha1": hashlib.sha1(p_priv).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_priv],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_priv).hexdigest(), "urls": ["mock://p1/0"], "size": len(p_priv)}]}},
+                },
+            }
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                tid = svc.save_task({
+                    "name": "私密变更补拉",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "OldSecret",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+
+                old_priv_dir = pool_mount / "u10001" / "data" / "Mi" / ".OldSecret"
+                norm_file = pool_mount / "u10001" / "data" / "Mi" / "相机" / "norm.jpg"
+                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
+                self.assertEqual(norm_file.read_bytes(), p_norm)
+
+                # Scenario A: disable includePrivateAlbum, remove both files & .OldSecret dir, then repair both.
+                svc.save_task({
+                    "id": tid,
+                    "name": "私密变更补拉",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": False,
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                (old_priv_dir / "secret.jpg").unlink()
+                old_priv_dir.rmdir()
+                norm_file.unlink()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}, {"itemId": "n1", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
+                self.assertEqual(norm_file.read_bytes(), p_norm)
+
+                # Scenario B: re-enable private album with a new folder name; historical p1 still restores to .OldSecret.
+                svc.save_task({
+                    "id": tid,
+                    "name": "私密变更补拉",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "NewSecret",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                (old_priv_dir / "secret.jpg").unlink()
+                old_priv_dir.rmdir()
+                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
+                self.assertFalse((pool_mount / "u10001" / "data" / "Mi" / ".NewSecret").exists())
+
+                # Scenario C: tampered historical private rel_path fails individually without aborting valid normal item.
+                ledger = svc._get_ledger(aid)
+                with ledger._lock:
+                    ledger._conn.execute(
+                        "UPDATE synced_items SET rel_path = ? WHERE task_id = ? AND item_id = ?",
+                        ("/nas/pool0/u10001/data/.xmhub-micloud-tmp/bad.jpg", tid, "p1"),
+                    )
+                    ledger._conn.commit()
+                norm_file.unlink()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}, {"itemId": "n1", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(norm_file.read_bytes(), p_norm)
+                self.assertEqual(ledger.count_failed(tid), 0)
+                rep_c = svc.get_verify_report(tid)["report"]
+                rep_c_by_id = {it["itemId"]: it for it in rep_c["items"]}
+                self.assertIn("p1", rep_c_by_id)
+                self.assertNotIn("n1", rep_c_by_id)
+                self.assertTrue(rep_c_by_id["p1"].get("error"))
             finally:
                 svc.close()
 

@@ -1636,6 +1636,8 @@ class MiCloudBackupService:
                 if exc.code == "AUTH_EXPIRED":
                     raise
                 last_exc = exc
+                if exc.code == "STAGING_DIR_UNSAFE":
+                    break
             except SecurityBoundaryError:
                 raise
             except Exception as exc:
@@ -1942,6 +1944,7 @@ class MiCloudBackupService:
         )
         resolved_ids: set[str] = set()
         deleted_on_cloud_ids: set[str] = set()
+        failed_errors: dict[str, str] = {}
 
         try:
             for idx, entry in enumerate(actions):
@@ -1978,43 +1981,43 @@ class MiCloudBackupService:
                 )
                 try:
                     logical_path, host_path = self._resolve_synced_item_paths(task, row)
+                    parent_logical = (
+                        logical_path.rsplit("/", 1)[0]
+                        if "/" in logical_path
+                        else self.sandbox.default_logical_root
+                    )
+                    if alb_id == PRIVATE_ALBUM_ID:
+                        if "/" not in parent_logical:
+                            raise SecurityBoundaryError("PRIVATE_PARENT_INVALID", "历史私密相册路径无效", 400)
+                        parent_of_private, leaf_name = parent_logical.rsplit("/", 1)
+                        if not parent_of_private or not leaf_name:
+                            raise SecurityBoundaryError("PRIVATE_PARENT_INVALID", "历史私密相册路径无效", 400)
+                        hide_dot = leaf_name.startswith(".")
+                        raw_name = leaf_name[1:] if hide_dot else leaf_name
+                        priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(parent_of_private)
+                        _, target_logical, _ = validate_private_album_target(
+                            self.sandbox,
+                            priv_parent_logical,
+                            raw_name,
+                            hide_dot,
+                        )
+
+                        def _ensure_dir_priv(pp: str = priv_parent_logical, tl: str = target_logical) -> Path:
+                            self.sandbox.ensure_host_dir(pp, validate_new_segments=True)
+                            _, resolved = self.sandbox.ensure_host_dir(tl, validate_new_segments=False)
+                            return resolved
+
+                        ensure_fn = _ensure_dir_priv
+                    else:
+                        def _ensure_dir_norm(pl: str = parent_logical) -> Path:
+                            _, resolved = self.sandbox.ensure_host_dir(pl, validate_new_segments=True)
+                            return resolved
+
+                        ensure_fn = _ensure_dir_norm
                 except SecurityBoundaryError as exc:
                     stats["failed"] += 1
-                    ledger.record_failed_item(
-                        task_id=task_id,
-                        item_id=item_id,
-                        album_id=alb_id,
-                        is_shared=is_shared,
-                        file_name=fname,
-                        error_code=exc.code,
-                        error_message=str(exc),
-                        attempts=1,
-                        item_json=json.dumps(item_payload, ensure_ascii=False),
-                    )
+                    failed_errors[item_id] = f"{exc}（{exc.code}）"[:300]
                     continue
-
-                parent_logical = logical_path.rsplit("/", 1)[0] if "/" in logical_path else self.sandbox.default_logical_root
-                if alb_id == PRIVATE_ALBUM_ID:
-                    priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
-                    _, target_logical, _ = validate_private_album_target(
-                        self.sandbox,
-                        priv_parent_logical,
-                        str(task["privateFolderName"]),
-                        bool(task.get("privateHideDot", True)),
-                    )
-
-                    def _ensure_dir_priv(pp: str = priv_parent_logical, tl: str = target_logical) -> Path:
-                        self.sandbox.ensure_host_dir(pp, validate_new_segments=True)
-                        _, resolved = self.sandbox.ensure_host_dir(tl, validate_new_segments=False)
-                        return resolved
-
-                    ensure_fn = _ensure_dir_priv
-                else:
-                    def _ensure_dir_norm(pl: str = parent_logical) -> Path:
-                        _, resolved = self.sandbox.ensure_host_dir(pl, validate_new_segments=True)
-                        return resolved
-
-                    ensure_fn = _ensure_dir_norm
 
                 try:
                     res = download_and_decrypt_item(
@@ -2073,32 +2076,12 @@ class MiCloudBackupService:
                     if exc.code == "AUTH_EXPIRED":
                         raise
                     stats["failed"] += 1
-                    ledger.record_failed_item(
-                        task_id=task_id,
-                        item_id=item_id,
-                        album_id=alb_id,
-                        is_shared=is_shared,
-                        file_name=fname,
-                        error_code=exc.code,
-                        error_message=str(exc),
-                        attempts=1,
-                        item_json=json.dumps(item_payload, ensure_ascii=False),
-                    )
+                    failed_errors[item_id] = f"{exc}（{exc.code}）"[:300]
                 except Exception as exc:
                     stats["failed"] += 1
-                    ledger.record_failed_item(
-                        task_id=task_id,
-                        item_id=item_id,
-                        album_id=alb_id,
-                        is_shared=is_shared,
-                        file_name=fname,
-                        error_code="REPAIR_FAILED",
-                        error_message=str(exc),
-                        attempts=1,
-                        item_json=json.dumps(item_payload, ensure_ascii=False),
-                    )
+                    failed_errors[item_id] = f"补拉失败：{exc}"[:300]
         finally:
-            if resolved_ids or deleted_on_cloud_ids:
+            if resolved_ids or deleted_on_cloud_ids or failed_errors:
                 try:
                     existing_report = ledger.get_verify_report(task_id, include_items=True)
                     if existing_report is not None:
@@ -2114,6 +2097,11 @@ class MiCloudBackupService:
                                 item_copy["cloudDeleted"] = True
                                 item_copy["defaultAction"] = "skip"
                                 item_copy["error"] = "云端文件已删除（50050），无法补拉"
+                                new_items.append(item_copy)
+                                continue
+                            if iid in failed_errors:
+                                item_copy = dict(it)
+                                item_copy["error"] = failed_errors[iid][:300]
                                 new_items.append(item_copy)
                                 continue
                             new_items.append(it)

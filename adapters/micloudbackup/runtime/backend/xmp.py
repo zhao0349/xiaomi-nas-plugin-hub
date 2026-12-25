@@ -221,7 +221,7 @@ def render_xmp_sidecar(item: dict[str, Any], *, album_name: str = "") -> bytes:
 
 
 def _default_apply_mode(path: Path, owner_ids: tuple[int, int] | None, *, is_dir: bool = False) -> None:
-    if os.name != "posix" or owner_ids is None:
+    if os.name != "posix" or owner_ids is None or path.is_symlink():
         return
     try:
         os.chmod(path, 0o770 if is_dir else 0o660)

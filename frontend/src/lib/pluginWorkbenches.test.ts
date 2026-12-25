@@ -45,6 +45,7 @@ import {
   normalizeLogicalPath,
 } from '../workbenches/micloudbackup/overlap.ts';
 import {
+  computeLatestVerifyRunMarker,
   formatVerifyEnqueueNotice,
   getVerifySummaryFingerprint,
   shouldReloadVerifyReport,
@@ -2494,8 +2495,58 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
     taskId: 'task_1',
     runtimeState: 'idle',
     summaryKey: 'none',
-    lastRunMarker: '1700000000:同步完成',
+    latestVerifyRunMarker: '',
   };
+  const recentRuns = [
+    {
+      runId: 'run_sync_2',
+      taskId: 'task_1',
+      accountId: 'acct_1',
+      taskName: '相册',
+      triggerType: 'manual',
+      status: 'succeeded',
+      startedAt: 1700000300,
+      finishedAt: 1700000305,
+      downloadedCount: 0,
+      skippedCount: 5,
+      failedCount: 0,
+      bytesTransferred: 0,
+      message: '无新增',
+    },
+    {
+      runId: 'run_repair_1',
+      taskId: 'task_1',
+      accountId: 'acct_1',
+      taskName: '相册',
+      triggerType: 'repair',
+      status: 'failed',
+      startedAt: 1700000210,
+      finishedAt: 1700000212,
+      downloadedCount: 0,
+      skippedCount: 0,
+      failedCount: 1,
+      bytesTransferred: 0,
+      message: '异常补拉完成：成功 0，跳过 0，失败 1',
+    },
+    {
+      runId: 'run_verify_other',
+      taskId: 'task_2',
+      accountId: 'acct_1',
+      taskName: '其他',
+      triggerType: 'verify',
+      status: 'succeeded',
+      startedAt: 1700000400,
+      finishedAt: 1700000401,
+      downloadedCount: 0,
+      skippedCount: 1,
+      failedCount: 0,
+      bytesTransferred: 0,
+      message: 'ok',
+    },
+  ];
+  assert.equal(computeLatestVerifyRunMarker(recentRuns, 'task_1'), 'run_repair_1:failed:1700000212');
+  assert.equal(computeLatestVerifyRunMarker(recentRuns, 'task_missing'), '');
+
   // Demo / fast verify: runtimeState stays idle, summary changes from none -> summaryA or A -> B
   assert.equal(
     shouldReloadVerifyReport(idleBase, { ...idleBase, summaryKey: keyA }),
@@ -2508,21 +2559,19 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
     ),
     true,
   );
-  // Same task, idle, unchanged summary & no pending action -> do not reload and overwrite user selections
+  // Same task, idle, unchanged summary & unchanged latestVerifyRunMarker -> do not reload and overwrite user selections
   assert.equal(
     shouldReloadVerifyReport(
-      { ...idleBase, summaryKey: keyA },
-      { ...idleBase, summaryKey: keyA, lastRunMarker: '1700000150:定时空跑' },
-      false,
+      { ...idleBase, summaryKey: keyA, latestVerifyRunMarker: 'run_verify_0:partial:1700000100' },
+      { ...idleBase, summaryKey: keyA, latestVerifyRunMarker: 'run_verify_0:partial:1700000100' },
     ),
     false,
   );
-  // Pending action fallback (e.g. fast repair hitting only 50050) reloads when lastRunMarker changes
+  // Fast 50050 / failed repair where summary counts do not change but latestVerifyRunMarker advances -> reload
   assert.equal(
     shouldReloadVerifyReport(
-      { ...idleBase, summaryKey: keyA },
-      { ...idleBase, summaryKey: keyA, lastRunMarker: '1700000150:异常补拉完成' },
-      true,
+      { ...idleBase, summaryKey: keyA, latestVerifyRunMarker: 'run_verify_0:partial:1700000100' },
+      { ...idleBase, summaryKey: keyA, latestVerifyRunMarker: 'run_repair_1:failed:1700000212' },
     ),
     true,
   );

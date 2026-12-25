@@ -8,6 +8,7 @@ import {
   formatBytes,
   formatTimestamp,
   type MiCloudRepairAction,
+  type MiCloudRunRecord,
   type MiCloudTaskSummary,
   type MiCloudVerifyItem,
   type MiCloudVerifyMode,
@@ -21,7 +22,19 @@ export interface VerifyReloadTrigger {
   taskId: string;
   runtimeState: string;
   summaryKey: string;
-  lastRunMarker: string;
+  latestVerifyRunMarker: string;
+}
+
+export function computeLatestVerifyRunMarker(
+  recentRuns: readonly MiCloudRunRecord[],
+  taskId: string,
+): string {
+  if (!taskId) return '';
+  const latest = recentRuns.find(
+    (run) => run.taskId === taskId && (run.triggerType === 'verify' || run.triggerType === 'repair'),
+  );
+  if (!latest) return '';
+  return `${latest.runId}:${latest.status}:${latest.finishedAt ?? ''}`;
 }
 
 export function getVerifySummaryFingerprint(summary: MiCloudVerifySummary | null | undefined): string {
@@ -43,13 +56,12 @@ export function getVerifySummaryFingerprint(summary: MiCloudVerifySummary | null
 export function shouldReloadVerifyReport(
   prev: VerifyReloadTrigger,
   next: VerifyReloadTrigger,
-  pendingAction = false,
 ): boolean {
   if (!next.taskId) return false;
   if (prev.taskId !== next.taskId) return true;
   if (prev.runtimeState !== 'idle' && next.runtimeState === 'idle') return true;
   if (prev.summaryKey !== next.summaryKey) return true;
-  if (pendingAction && next.runtimeState === 'idle' && prev.lastRunMarker !== next.lastRunMarker) return true;
+  if (next.runtimeState === 'idle' && prev.latestVerifyRunMarker !== next.latestVerifyRunMarker) return true;
   return false;
 }
 
@@ -97,11 +109,17 @@ function statusLabel(item: MiCloudVerifyItem): { text: string; tone: string } {
 
 export interface VerifyModalProps {
   task: MiCloudTaskSummary | null;
+  latestVerifyRunMarker?: string;
   onClose: () => void;
   onActionSubmitted: (msg: string) => void;
 }
 
-export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalProps) {
+export function VerifyModal({
+  task,
+  latestVerifyRunMarker = '',
+  onClose,
+  onActionSubmitted,
+}: VerifyModalProps) {
   const [mode, setMode] = useState<MiCloudVerifyMode>('quick');
   const [report, setReport] = useState<MiCloudVerifyReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -110,17 +128,15 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
   const [actions, setActions] = useState<Record<string, RowActionChoice>>({});
 
   const requestSeqRef = useRef(0);
-  const pendingActionRef = useRef(false);
   const prevTriggerRef = useRef<VerifyReloadTrigger>({
     taskId: '',
     runtimeState: 'idle',
     summaryKey: 'none',
-    lastRunMarker: '',
+    latestVerifyRunMarker: '',
   });
   const taskId = task?.id ?? '';
   const runtimeState = task?.runtimeState ?? 'idle';
   const summaryKey = getVerifySummaryFingerprint(task?.lastVerifySummary);
-  const lastRunMarker = `${task?.lastRunAt ?? ''}:${task?.lastRunMessage || ''}`;
   const progress = task?.progress ?? null;
   const isBusyPhase =
     runtimeState !== 'idle' && (progress?.phase === 'verifying' || progress?.phase === 'repairing');
@@ -160,28 +176,21 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
   }, [hydrateActions]);
 
   useEffect(() => {
-    const nextTrigger: VerifyReloadTrigger = { taskId, runtimeState, summaryKey, lastRunMarker };
+    const nextTrigger: VerifyReloadTrigger = { taskId, runtimeState, summaryKey, latestVerifyRunMarker };
     const prevTrigger = prevTriggerRef.current;
     prevTriggerRef.current = nextTrigger;
     if (!taskId) {
       requestSeqRef.current += 1;
-      pendingActionRef.current = false;
       setReport(null);
       setActions({});
       setError('');
       setLoading(false);
       return;
     }
-    if (prevTrigger.taskId !== taskId) {
-      pendingActionRef.current = false;
-    }
-    if (shouldReloadVerifyReport(prevTrigger, nextTrigger, pendingActionRef.current)) {
-      if (runtimeState === 'idle') {
-        pendingActionRef.current = false;
-      }
+    if (shouldReloadVerifyReport(prevTrigger, nextTrigger)) {
       void loadReport(taskId);
     }
-  }, [taskId, runtimeState, summaryKey, lastRunMarker, loadReport]);
+  }, [taskId, runtimeState, summaryKey, latestVerifyRunMarker, loadReport]);
 
   const counts = useMemo(() => {
     let redownload = 0;
@@ -206,9 +215,6 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
         'tasks/verify',
         { taskId: task.id, mode },
       );
-      if (resp.queued !== false) {
-        pendingActionRef.current = true;
-      }
       onActionSubmitted(
         formatVerifyEnqueueNotice(
           task.name,
@@ -251,9 +257,6 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
         'tasks/repair',
         { taskId: task.id, actions: payloadActions },
       );
-      if (resp.queued !== false) {
-        pendingActionRef.current = true;
-      }
       onActionSubmitted(
         formatVerifyEnqueueNotice(
           task.name,
