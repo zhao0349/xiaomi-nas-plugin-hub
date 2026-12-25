@@ -393,15 +393,7 @@ class MiCloudBackupService:
                     detail=message,
                 )
             elif status == "cancelled":
-                self._notifier.upsert(
-                    nid,
-                    title=title,
-                    status="interrupted",
-                    stage="已手动停止",
-                    progress_mode="indeterminate",
-                    detail=message,
-                    error=message,
-                )
+                self._notifier.remove(nid)
             else:
                 stage_map = {
                     "partial": "部分失败",
