@@ -450,6 +450,44 @@ class InstallScriptTest(unittest.TestCase):
             self.assertEqual(mod.resolve_owner_id(root, None, None), "u10005")
             self.assertEqual(mod.resolve_owner_id(root, "10099", None), "u10099")
 
+    def test_shell_preamble_and_deploy_env_supplement_sbin_path(self) -> None:
+        mod = self.mod
+        install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        deploy_sh = (REPO_ROOT / "scripts/deploy.sh").read_text(encoding="utf-8")
+        for script_text in (install_sh, deploy_sh):
+            self.assertIn("for _p in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do", script_text)
+            self.assertIn("export PATH", script_text)
+
+        self.assertEqual(
+            mod._augmented_posix_path("/usr/local/bin:/usr/bin:/bin"),
+            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+        )
+        self.assertEqual(
+            mod._augmented_posix_path("/usr/sbin:/usr/local/bin:/usr/bin:/bin"),
+            "/usr/sbin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/sbin",
+        )
+
+        captured: dict[str, object] = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}\n', stderr="")
+
+        with patch.object(mod.os, "name", "posix"), \
+                patch.dict(mod.os.environ, {"PATH": "/usr/local/bin:/usr/bin:/bin"}, clear=False), \
+                patch.object(mod, "find_sh", return_value="/bin/sh"), \
+                patch.object(mod.subprocess, "run", side_effect=fake_run):
+            result = mod._invoke_deploy_script(Path("/data/plugin/plugin-hub/current/scripts/deploy.sh"), ["repair"])
+
+        self.assertTrue(result["ok"])
+        env = captured["env"]
+        assert isinstance(env, dict)
+        path_parts = env["PATH"].split(":")
+        self.assertIn("/usr/sbin", path_parts)
+        self.assertIn("/sbin", path_parts)
+        self.assertIn("/usr/local/sbin", path_parts)
+
 
 if __name__ == "__main__":
     unittest.main()

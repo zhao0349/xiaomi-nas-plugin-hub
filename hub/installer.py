@@ -109,6 +109,21 @@ HUB_POOL_HOTPLUG_FILENAME = "50.xiaomi-plugin-hub"
 HUB_POOL_HOTPLUG_TARGET = f"/etc/syshotplug/pool/{HUB_POOL_HOTPLUG_FILENAME}"
 BRIDGE_NAT_STATE_TARGET = "/data/plugin/xiaomi-docker-bridge-nat.json"
 IPTABLES_BIN = "/usr/sbin/iptables"
+NGINX_BIN_CANDIDATES: tuple[str, ...] = (
+    "/usr/sbin/nginx",
+    "/sbin/nginx",
+    "/usr/local/sbin/nginx",
+    "/usr/bin/nginx",
+)
+
+
+def _resolve_nginx_bin() -> str:
+    if os.name != "nt":
+        for candidate in NGINX_BIN_CANDIDATES:
+            path = Path(candidate)
+            if path.is_file() and os.access(path, os.X_OK):
+                return candidate
+    return shutil.which("nginx") or "nginx"
 STALE_TMP_MIN_AGE_SEC = 3600
 HUB_PACKAGE_DIR = Path(__file__).resolve().parent
 HUB_RESTORE_TEMPLATE_PATH = (
@@ -1060,7 +1075,22 @@ class HubInstaller:
     def _run_cmd(self, cmd: list[str]) -> None:
         if not self.execute_system:
             return
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        exec_cmd = list(cmd)
+        if exec_cmd and exec_cmd[0] == "nginx":
+            exec_cmd[0] = _resolve_nginx_bin()
+        try:
+            res = subprocess.run(exec_cmd, capture_output=True, text=True, check=False)
+        except OSError as exc:
+            log_utils.log_event(
+                self.logger,
+                logging.ERROR,
+                "system_command_failed",
+                cmd=cmd[0] if cmd else "",
+                subcmd=cmd[1] if len(cmd) > 1 else None,
+                exc_type=type(exc).__name__,
+                detail=str(exc),
+            )
+            raise HubError(f"{cmd[0]} failed: {exc}") from exc
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "command failed").strip()
             log_utils.log_event(
