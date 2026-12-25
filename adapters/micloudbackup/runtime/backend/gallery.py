@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import math
 import os
 import shutil
 import threading
@@ -406,10 +407,18 @@ def cleanup_stale_staging_dirs(
     return removed
 
 
-def purge_staging_parts(root_dir: Path, *, item_ids: set[str] | None = None) -> int:
+def purge_staging_parts(
+    root_dir: Path,
+    *,
+    item_ids: set[str] | None = None,
+    include_active_tmp: bool | None = None,
+) -> int:
     """Delete staging temp/part files (all, or matching specific item_ids) without creating dirs or following symlinks."""
     if root_dir.is_symlink() or not root_dir.is_dir():
         return 0
+    if include_active_tmp is None:
+        include_active_tmp = item_ids is None
+    allowed_suffixes = (".part", ".downloading", ".merged.tmp", ".xmp.tmp") if include_active_tmp else (".part",)
     prefixes: tuple[str, ...] | None = None
     if item_ids is not None:
         cleaned = [f"{sanitize_id_segment(iid, default='item')}." for iid in item_ids if str(iid or "").strip()]
@@ -429,7 +438,7 @@ def purge_staging_parts(root_dir: Path, *, item_ids: set[str] | None = None) -> 
                 continue
             for entry in entries:
                 name = entry.name
-                if not name.endswith((".part", ".downloading", ".merged.tmp", ".xmp.tmp")):
+                if not name.endswith(allowed_suffixes):
                     continue
                 if prefixes is not None and not name.startswith(prefixes):
                     continue
@@ -606,7 +615,17 @@ def download_and_decrypt_item(
     expected_sha1 = str(item.get("sha1") or "").strip().lower()
     expected_size = int(item.get("size") or 0)
     date_taken_raw = item.get("dateTaken")
-    date_taken_ms = int(date_taken_raw) if isinstance(date_taken_raw, (int, float)) and date_taken_raw > 0 else 0
+    date_taken_ms = 0
+    if (
+        isinstance(date_taken_raw, (int, float))
+        and not isinstance(date_taken_raw, bool)
+        and math.isfinite(date_taken_raw)
+        and date_taken_raw > 0
+    ):
+        try:
+            date_taken_ms = int(date_taken_raw)
+        except (OverflowError, ValueError):
+            date_taken_ms = 0
     mime_type = str(item.get("mimeType") or "").lower()
     owner_ids = sandbox.data_owner_ids()
 
@@ -624,7 +643,7 @@ def download_and_decrypt_item(
                 owner_ids=owner_ids,
                 apply_mode_fn=_apply_owner_mode,
             )
-        except OSError:
+        except (OSError, ValueError, OverflowError):
             pass
 
     skip_pre_dedup = repair_mode in ("overwrite", "copy") and force_target_path is not None
@@ -635,9 +654,11 @@ def download_and_decrypt_item(
         for s in (({expected_sha1} if expected_sha1 else set()) | set(known_disk_sha1s or ()))
         if s
     }
-    if not skip_pre_dedup and accepted_sha1s and not dest_dir.is_symlink() and dest_dir.is_dir():
-        if repair_mode == "redownload" and force_target_path is not None:
-            if not force_target_path.is_symlink() and force_target_path.is_file():
+    if repair_mode == "redownload" and force_target_path is not None:
+        if force_target_path.is_symlink() or (force_target_path.exists() and not force_target_path.is_file()):
+            raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝写入", 400)
+        if force_target_path.is_file():
+            if accepted_sha1s:
                 try:
                     actual = _file_sha1(force_target_path)
                     if actual in accepted_sha1s:
@@ -655,27 +676,32 @@ def download_and_decrypt_item(
                         }
                 except OSError:
                     pass
-        else:
-            matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
-                dest_dir,
-                final_filename,
-                item_id,
-                expected_sha1,
-                extra_accepted_sha1s=known_disk_sha1s,
+            raise MiCloudError(
+                "REPAIR_TARGET_EXISTS",
+                "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                409,
             )
-            if already_exists:
-                _maybe_write_xmp(matched_path, only_if_missing=True)
-                return {
-                    "status": "skipped_duplicate",
-                    "path": matched_path,
-                    "bytes": 0,
-                    "networkBytes": 0,
-                    "reusedBlocks": 0,
-                    "fileSize": matched_size,
-                    "sha1": expected_sha1 or matched_sha1,
-                    "diskSha1": matched_sha1,
-                    "fileName": matched_path.name,
-                }
+    elif not skip_pre_dedup and accepted_sha1s and not dest_dir.is_symlink() and dest_dir.is_dir():
+        matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
+            dest_dir,
+            final_filename,
+            item_id,
+            expected_sha1,
+            extra_accepted_sha1s=known_disk_sha1s,
+        )
+        if already_exists:
+            _maybe_write_xmp(matched_path, only_if_missing=True)
+            return {
+                "status": "skipped_duplicate",
+                "path": matched_path,
+                "bytes": 0,
+                "networkBytes": 0,
+                "reusedBlocks": 0,
+                "fileSize": matched_size,
+                "sha1": expected_sha1 or matched_sha1,
+                "diskSha1": matched_sha1,
+                "fileName": matched_path.name,
+            }
 
     sandbox.assert_pool_space_available(expected_size)
     meta = _fetch_storage_meta(client, item, is_shared=is_shared, allow_type_fallback=allow_type_fallback)
@@ -699,9 +725,19 @@ def download_and_decrypt_item(
         dest_dir.mkdir(parents=True, exist_ok=True)
         _apply_owner_mode(dest_dir, owner_ids, is_dir=True)
 
-    if repair_mode in ("overwrite", "redownload") and force_target_path is not None:
+    if repair_mode == "overwrite" and force_target_path is not None:
         if force_target_path.is_symlink() or (force_target_path.exists() and not force_target_path.is_file()):
             raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝写入", 400)
+        final_path = force_target_path
+    elif repair_mode == "redownload" and force_target_path is not None:
+        if force_target_path.is_symlink() or (force_target_path.exists() and not force_target_path.is_file()):
+            raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝写入", 400)
+        if force_target_path.exists():
+            raise MiCloudError(
+                "REPAIR_TARGET_EXISTS",
+                "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                409,
+            )
         final_path = force_target_path
     elif repair_mode == "copy" and force_target_path is not None:
         final_path = _choose_copy_path(force_target_path, item_id)
@@ -902,27 +938,42 @@ def download_and_decrypt_item(
             ts = date_taken_ms / 1000.0
             try:
                 os.utime(merged_tmp, (ts, ts))
-            except OSError:
+            except (OSError, OverflowError, ValueError):
                 pass
         _apply_owner_mode(merged_tmp, owner_ids, is_dir=False)
 
+        if repair_mode == "redownload" and (final_path.is_symlink() or final_path.exists()):
+            raise MiCloudError(
+                "REPAIR_TARGET_EXISTS",
+                "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                409,
+            )
         try:
             os.replace(merged_tmp, final_path)
         except OSError:
+            if final_path.is_symlink():
+                raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径为符号链接，已拒绝写入", 400)
+            if repair_mode == "redownload" and final_path.exists():
+                raise MiCloudError(
+                    "REPAIR_TARGET_EXISTS",
+                    "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                    409,
+                )
             shutil.copyfile(merged_tmp, final_path)
             _apply_owner_mode(final_path, owner_ids, is_dir=False)
             if date_taken_ms > 0:
                 ts = date_taken_ms / 1000.0
                 try:
                     os.utime(final_path, (ts, ts))
-                except OSError:
+                except (OSError, OverflowError, ValueError):
                     pass
             try:
                 merged_tmp.unlink()
             except OSError:
                 pass
 
-        _maybe_write_xmp(final_path, staging=staging_dir, only_if_missing=False)
+        preserve_existing_xmp = repair_mode is not None or (not item.get("exifInfo") and not item.get("geoInfo"))
+        _maybe_write_xmp(final_path, staging=staging_dir, only_if_missing=preserve_existing_xmp)
 
         return {
             "status": "downloaded",

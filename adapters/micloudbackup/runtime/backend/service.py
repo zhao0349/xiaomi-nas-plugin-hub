@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -110,15 +111,65 @@ def _infer_media_type(stored_type: str, file_name: str) -> tuple[str, bool]:
     return ("video" if ext in _VIDEO_EXTS else "image"), True
 
 
-def _recompute_verify_counts(report: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
-    missing = sum(1 for it in items if it.get("status") == "missing")
-    mismatch = sum(1 for it in items if it.get("status") in ("size_mismatch", "sha1_mismatch"))
-    suspected = sum(1 for it in items if it.get("suspectedCorrupted"))
-    unreadable = sum(1 for it in items if it.get("status") == "unreadable")
+_MAX_SAFE_INT_MS = 9_007_199_254_740_991  # 2**53 - 1, exact in IEEE-754 and fits SQLite INT64
+
+
+def _safe_date_taken_ms(raw: Any) -> int:
+    if (
+        isinstance(raw, (int, float))
+        and not isinstance(raw, bool)
+        and math.isfinite(raw)
+        and 0 < raw <= _MAX_SAFE_INT_MS
+    ):
+        return int(raw)
+    return 0
+
+
+def _normalize_logical_dir(path: str) -> str:
+    clean = re.sub(r"/+", "/", str(path or "").strip())
+    if not clean:
+        return ""
+    if clean == "/":
+        return "/"
+    return clean.rstrip("/")
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    a = _normalize_logical_dir(path_a)
+    b = _normalize_logical_dir(path_b)
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _recompute_verify_counts(
+    report: dict[str, Any],
+    items: list[dict[str, Any]],
+    *,
+    resolved_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     total_checked = int(report.get("totalChecked") or 0)
-    ok_count = max(0, total_checked - missing - mismatch - unreadable)
     updated = dict(report)
     updated["items"] = items
+    if report.get("truncated"):
+        removed = list(resolved_items or [])
+        rem_missing = sum(1 for it in removed if it.get("status") == "missing")
+        rem_mismatch = sum(1 for it in removed if it.get("status") in ("size_mismatch", "sha1_mismatch"))
+        rem_suspected = sum(1 for it in removed if it.get("suspectedCorrupted"))
+        rem_unreadable = sum(1 for it in removed if it.get("status") == "unreadable")
+        missing = max(0, int(report.get("missingCount") or 0) - rem_missing)
+        mismatch = max(0, int(report.get("mismatchCount") or 0) - rem_mismatch)
+        suspected = max(0, int(report.get("suspectedCorruptedCount") or 0) - rem_suspected)
+        unreadable = max(0, int(report.get("unreadableCount") or 0) - rem_unreadable)
+        ok_count = int(report.get("okCount") or 0) + len(removed)
+        if total_checked > 0:
+            ok_count = min(total_checked, ok_count)
+    else:
+        missing = sum(1 for it in items if it.get("status") == "missing")
+        mismatch = sum(1 for it in items if it.get("status") in ("size_mismatch", "sha1_mismatch"))
+        suspected = sum(1 for it in items if it.get("suspectedCorrupted"))
+        unreadable = sum(1 for it in items if it.get("status") == "unreadable")
+        ok_count = max(0, total_checked - missing - mismatch - unreadable)
     updated["missingCount"] = missing
     updated["mismatchCount"] = mismatch
     updated["suspectedCorruptedCount"] = suspected
@@ -1065,6 +1116,23 @@ class MiCloudBackupService:
             view = self._public_task_view(task_id)
         return {"task": view, "privateEffectivePath": private_effective_path, "cursorReset": cursor_reset}
 
+    def _active_job_dirs_locked(self) -> tuple[str, ...]:
+        """Return logical dirs of the active job. Caller MUST hold self._lock and self._queue_cond."""
+        if self._active_job is None:
+            return ()
+        active_task = self._tasks.get(str(self._active_job.get("taskId") or ""))
+        if not active_task:
+            return ()
+        dirs: list[str] = []
+        t_dir = str(active_task.get("targetDir") or "")
+        if t_dir:
+            dirs.append(t_dir)
+        if active_task.get("includePrivateAlbum"):
+            p_dir = str(active_task.get("privateEffectivePath") or "")
+            if p_dir:
+                dirs.append(p_dir)
+        return tuple(dirs)
+
     def _safe_purge_task_staging(
         self,
         target_dir: str,
@@ -1079,7 +1147,11 @@ class MiCloudBackupService:
                 continue
             try:
                 _, host_dir = self.sandbox.normalize_logical_and_host_path(logical)
-                purge_staging_parts(host_dir, item_ids=(failed_ids if is_shared else None))
+                purge_staging_parts(
+                    host_dir,
+                    item_ids=(failed_ids if is_shared else None),
+                    include_active_tmp=(not is_shared),
+                )
             except (SecurityBoundaryError, OSError):
                 continue
 
@@ -1111,20 +1183,24 @@ class MiCloudBackupService:
                     raise MiCloudError("TASK_STOPPING", "任务正在停止中，请稍后重试", 409)
                 self._queue = collections.deque(j for j in self._queue if j["taskId"] != task_id)
                 task = self._tasks.pop(task_id, None)
+                active_dirs = self._active_job_dirs_locked()
             if task is None:
                 raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
             target_dir = str(task.get("targetDir") or "")
             private_eff = str(task.get("privateEffectivePath") or "") if task.get("includePrivateAlbum") else ""
-            shared_normal = bool(target_dir) and any(
-                str(other.get("targetDir") or "") == target_dir
-                or (other.get("includePrivateAlbum") and str(other.get("privateEffectivePath") or "") == target_dir)
-                for other in self._tasks.values()
-            )
-            shared_private = bool(private_eff) and any(
-                str(other.get("targetDir") or "") == private_eff
-                or (other.get("includePrivateAlbum") and str(other.get("privateEffectivePath") or "") == private_eff)
-                for other in self._tasks.values()
-            )
+            other_dirs: list[str] = []
+            for other in self._tasks.values():
+                ot = str(other.get("targetDir") or "")
+                if ot:
+                    other_dirs.append(ot)
+                if other.get("includePrivateAlbum"):
+                    op = str(other.get("privateEffectivePath") or "")
+                    if op:
+                        other_dirs.append(op)
+            shared_normal = bool(target_dir) and any(_paths_overlap(target_dir, od) for od in other_dirs)
+            shared_private = bool(private_eff) and any(_paths_overlap(private_eff, od) for od in other_dirs)
+            purge_target = "" if (target_dir and any(_paths_overlap(target_dir, ad) for ad in active_dirs)) else target_dir
+            purge_private = "" if (private_eff and any(_paths_overlap(private_eff, ad) for ad in active_dirs)) else private_eff
             account_id = str(task.get("accountId") or "")
             if account_id in self._accounts_meta:
                 try:
@@ -1135,8 +1211,8 @@ class MiCloudBackupService:
                     pass
             self._save_config_locked()
         self._safe_purge_task_staging(
-            target_dir,
-            private_eff,
+            purge_target,
+            purge_private,
             failed_ids=failed_ids,
             shared_normal=shared_normal,
             shared_private=shared_private,
@@ -1162,13 +1238,17 @@ class MiCloudBackupService:
             account_id = str(task["accountId"])
             target_dir = str(task.get("targetDir") or "")
             private_eff = str(task.get("privateEffectivePath") or "") if task.get("includePrivateAlbum") else ""
+            with self._queue_cond:
+                active_dirs = self._active_job_dirs_locked()
+        purge_target = "" if (target_dir and any(_paths_overlap(target_dir, ad) for ad in active_dirs)) else target_dir
+        purge_private = "" if (private_eff and any(_paths_overlap(private_eff, ad) for ad in active_dirs)) else private_eff
         ledger = self._get_ledger(account_id)
         failed_ids = ledger.list_failed_item_ids(task_id)
         removed = ledger.clear_failed_items(task_id)
-        if failed_ids:
+        if failed_ids and (purge_target or purge_private):
             self._safe_purge_task_staging(
-                target_dir,
-                private_eff,
+                purge_target,
+                purge_private,
                 failed_ids=failed_ids,
                 shared_normal=True,
                 shared_private=True,
@@ -1436,8 +1516,7 @@ class MiCloudBackupService:
             item_id,
             str(item.get("mimeType") or ""),
         )
-        date_taken_raw = item.get("dateTaken")
-        date_taken_ms = int(date_taken_raw) if isinstance(date_taken_raw, (int, float)) and date_taken_raw > 0 else 0
+        date_taken_ms = _safe_date_taken_ms(item.get("dateTaken"))
         raw_size = item.get("size")
         item_total_bytes = (
             int(raw_size)
@@ -1864,173 +1943,190 @@ class MiCloudBackupService:
         resolved_ids: set[str] = set()
         deleted_on_cloud_ids: set[str] = set()
 
-        for idx, entry in enumerate(actions):
-            if cancel_event.is_set():
-                raise TaskCancelledError("任务已停止")
-            item_id = str(entry["itemId"])
-            action = str(entry["action"])
-            row = ledger.get_synced_item(task_id, item_id)
-            if row is None:
-                stats["skipped"] += 1
-                continue
-            fname = str(row["fileName"])
-            alb_id = str(row["albumId"])
-            is_shared = bool(row["isShared"])
-            media_type, allow_fallback = _infer_media_type(str(row.get("mediaType") or ""), fname)
-            item_payload = {
-                "id": item_id,
-                "sharedGalleryId": item_id if is_shared else None,
-                "type": media_type,
-                "mimeType": str(row.get("mimeType") or ""),
-                "fileName": fname,
-                "size": int(row.get("sizeBytes") or 0),
-                "sha1": str(row.get("sha1") or ""),
-                "dateTaken": int(row.get("dateTakenMs") or 0),
-            }
-            self._update_progress(
-                phase="repairing",
-                currentFile=fname,
-                processed=idx,
-                totalItems=total,
-                percent=_compute_progress_percent(idx, total, allow_complete=False),
-            )
-            try:
-                logical_path, host_path = self._resolve_synced_item_paths(task, row)
-            except SecurityBoundaryError as exc:
-                stats["failed"] += 1
-                ledger.record_failed_item(
-                    task_id=task_id,
-                    item_id=item_id,
-                    album_id=alb_id,
-                    is_shared=is_shared,
-                    file_name=fname,
-                    error_code=exc.code,
-                    error_message=str(exc),
-                    attempts=1,
-                    item_json=json.dumps(item_payload, ensure_ascii=False),
-                )
-                continue
-
-            parent_logical = logical_path.rsplit("/", 1)[0] if "/" in logical_path else self.sandbox.default_logical_root
-            if alb_id == PRIVATE_ALBUM_ID:
-                priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
-                _, target_logical, _ = validate_private_album_target(
-                    self.sandbox,
-                    priv_parent_logical,
-                    str(task["privateFolderName"]),
-                    bool(task.get("privateHideDot", True)),
-                )
-
-                def _ensure_dir_priv(pp: str = priv_parent_logical, tl: str = target_logical) -> Path:
-                    self.sandbox.ensure_host_dir(pp, validate_new_segments=True)
-                    _, resolved = self.sandbox.ensure_host_dir(tl, validate_new_segments=False)
-                    return resolved
-
-                ensure_fn = _ensure_dir_priv
-            else:
-                def _ensure_dir_norm(pl: str = parent_logical) -> Path:
-                    _, resolved = self.sandbox.ensure_host_dir(pl, validate_new_segments=True)
-                    return resolved
-
-                ensure_fn = _ensure_dir_norm
-
-            try:
-                res = download_and_decrypt_item(
-                    client,
-                    item_payload,
-                    is_shared=is_shared,
-                    gallery_keys=gallery_keys,
-                    sandbox=self.sandbox,
-                    dest_dir=host_path.parent,
-                    final_filename=fname,
-                    ensure_dest_dir=ensure_fn,
-                    speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
-                    exif_backfill_jpeg=bool(task.get("exifBackfillJpeg", False)),
-                    cancel_event=cancel_event,
-                    resume_enabled=True,
-                    xmp_sidecar=bool(task.get("xmpSidecar", False)),
-                    album_name=album_names.get(alb_id, ""),
-                    force_target_path=host_path,
-                    repair_mode=action,
-                    allow_type_fallback=allow_fallback,
-                )
-                actual_name = str(res.get("fileName") or fname)
-                old_rel = str(row.get("relPath") or fname)
-                if actual_name != fname and "/" in old_rel:
-                    new_rel = f"{old_rel.rsplit('/', 1)[0]}/{actual_name}"
-                else:
-                    new_rel = actual_name if actual_name != fname else old_rel
-                ledger.record_synced_item(
-                    task_id=task_id,
-                    item_id=item_id,
-                    album_id=alb_id,
-                    is_shared=is_shared,
-                    file_name=actual_name,
-                    rel_path=new_rel,
-                    size_bytes=int(res.get("fileSize", res["bytes"])),
-                    sha1=str(res["sha1"]),
-                    disk_sha1=str(res.get("diskSha1") or res["sha1"]),
-                    media_type=media_type,
-                    mime_type=str(row.get("mimeType") or ""),
-                    date_taken_ms=int(row.get("dateTakenMs") or 0),
-                )
-                resolved_ids.add(item_id)
-                if res["status"] == "downloaded":
-                    stats["downloaded"] += 1
-                    stats["bytes"] += int(res["bytes"])
-                else:
+        try:
+            for idx, entry in enumerate(actions):
+                if cancel_event.is_set():
+                    raise TaskCancelledError("任务已停止")
+                item_id = str(entry["itemId"])
+                action = str(entry["action"])
+                row = ledger.get_synced_item(task_id, item_id)
+                if row is None:
                     stats["skipped"] += 1
-            except ItemDeletedOnCloudError:
-                purge_staging_parts(host_path.parent, item_ids={item_id})
-                deleted_on_cloud_ids.add(item_id)
-                stats["skipped"] += 1
-            except (TaskCancelledError, E2eeError, SecurityBoundaryError):
-                raise
-            except MiCloudError as exc:
-                if exc.code == "AUTH_EXPIRED":
-                    raise
-                stats["failed"] += 1
-                ledger.record_failed_item(
-                    task_id=task_id,
-                    item_id=item_id,
-                    album_id=alb_id,
-                    is_shared=is_shared,
-                    file_name=fname,
-                    error_code=exc.code,
-                    error_message=str(exc),
-                    attempts=1,
-                    item_json=json.dumps(item_payload, ensure_ascii=False),
+                    continue
+                fname = str(row["fileName"])
+                alb_id = str(row["albumId"])
+                is_shared = bool(row["isShared"])
+                media_type, allow_fallback = _infer_media_type(str(row.get("mediaType") or ""), fname)
+                disk_sha1_stored = str(row.get("diskSha1") or "").strip().lower()
+                known_disk_sha1s = {disk_sha1_stored} if disk_sha1_stored else set()
+                item_payload = {
+                    "id": item_id,
+                    "sharedGalleryId": item_id if is_shared else None,
+                    "type": media_type,
+                    "mimeType": str(row.get("mimeType") or ""),
+                    "fileName": fname,
+                    "size": int(row.get("sizeBytes") or 0),
+                    "sha1": str(row.get("sha1") or ""),
+                    "dateTaken": int(row.get("dateTakenMs") or 0),
+                }
+                self._update_progress(
+                    phase="repairing",
+                    currentFile=fname,
+                    processed=idx,
+                    totalItems=total,
+                    percent=_compute_progress_percent(idx, total, allow_complete=False),
                 )
-            except Exception as exc:
-                stats["failed"] += 1
-                ledger.record_failed_item(
-                    task_id=task_id,
-                    item_id=item_id,
-                    album_id=alb_id,
-                    is_shared=is_shared,
-                    file_name=fname,
-                    error_code="REPAIR_FAILED",
-                    error_message=str(exc),
-                    attempts=1,
-                    item_json=json.dumps(item_payload, ensure_ascii=False),
-                )
+                try:
+                    logical_path, host_path = self._resolve_synced_item_paths(task, row)
+                except SecurityBoundaryError as exc:
+                    stats["failed"] += 1
+                    ledger.record_failed_item(
+                        task_id=task_id,
+                        item_id=item_id,
+                        album_id=alb_id,
+                        is_shared=is_shared,
+                        file_name=fname,
+                        error_code=exc.code,
+                        error_message=str(exc),
+                        attempts=1,
+                        item_json=json.dumps(item_payload, ensure_ascii=False),
+                    )
+                    continue
 
-        existing_report = ledger.get_verify_report(task_id, include_items=True)
-        if existing_report is not None:
-            new_items: list[dict[str, Any]] = []
-            for it in existing_report.get("items") or []:
-                iid = str(it.get("itemId") or "")
-                if iid in resolved_ids:
-                    continue
-                if iid in deleted_on_cloud_ids:
-                    item_copy = dict(it)
-                    item_copy["cloudDeleted"] = True
-                    item_copy["defaultAction"] = "skip"
-                    item_copy["error"] = "云端文件已删除（50050），无法补拉"
-                    new_items.append(item_copy)
-                    continue
-                new_items.append(it)
-            ledger.save_verify_report(task_id, _recompute_verify_counts(existing_report, new_items))
+                parent_logical = logical_path.rsplit("/", 1)[0] if "/" in logical_path else self.sandbox.default_logical_root
+                if alb_id == PRIVATE_ALBUM_ID:
+                    priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
+                    _, target_logical, _ = validate_private_album_target(
+                        self.sandbox,
+                        priv_parent_logical,
+                        str(task["privateFolderName"]),
+                        bool(task.get("privateHideDot", True)),
+                    )
+
+                    def _ensure_dir_priv(pp: str = priv_parent_logical, tl: str = target_logical) -> Path:
+                        self.sandbox.ensure_host_dir(pp, validate_new_segments=True)
+                        _, resolved = self.sandbox.ensure_host_dir(tl, validate_new_segments=False)
+                        return resolved
+
+                    ensure_fn = _ensure_dir_priv
+                else:
+                    def _ensure_dir_norm(pl: str = parent_logical) -> Path:
+                        _, resolved = self.sandbox.ensure_host_dir(pl, validate_new_segments=True)
+                        return resolved
+
+                    ensure_fn = _ensure_dir_norm
+
+                try:
+                    res = download_and_decrypt_item(
+                        client,
+                        item_payload,
+                        is_shared=is_shared,
+                        gallery_keys=gallery_keys,
+                        sandbox=self.sandbox,
+                        dest_dir=host_path.parent,
+                        final_filename=fname,
+                        ensure_dest_dir=ensure_fn,
+                        speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
+                        exif_backfill_jpeg=bool(task.get("exifBackfillJpeg", False)),
+                        cancel_event=cancel_event,
+                        known_disk_sha1s=known_disk_sha1s,
+                        resume_enabled=True,
+                        xmp_sidecar=bool(task.get("xmpSidecar", False)),
+                        album_name=album_names.get(alb_id, ""),
+                        force_target_path=host_path,
+                        repair_mode=action,
+                        allow_type_fallback=allow_fallback,
+                    )
+                    actual_name = str(res.get("fileName") or fname)
+                    old_rel = str(row.get("relPath") or fname)
+                    if actual_name != fname and "/" in old_rel:
+                        new_rel = f"{old_rel.rsplit('/', 1)[0]}/{actual_name}"
+                    else:
+                        new_rel = actual_name if actual_name != fname else old_rel
+                    ledger.record_synced_item(
+                        task_id=task_id,
+                        item_id=item_id,
+                        album_id=alb_id,
+                        is_shared=is_shared,
+                        file_name=actual_name,
+                        rel_path=new_rel,
+                        size_bytes=int(res.get("fileSize", res["bytes"])),
+                        sha1=str(res["sha1"]),
+                        disk_sha1=str(res.get("diskSha1") or res["sha1"]),
+                        media_type=media_type,
+                        mime_type=str(row.get("mimeType") or ""),
+                        date_taken_ms=int(row.get("dateTakenMs") or 0),
+                    )
+                    resolved_ids.add(item_id)
+                    if res["status"] == "downloaded":
+                        stats["downloaded"] += 1
+                        stats["bytes"] += int(res["bytes"])
+                    else:
+                        stats["skipped"] += 1
+                except ItemDeletedOnCloudError:
+                    purge_staging_parts(host_path.parent, item_ids={item_id})
+                    deleted_on_cloud_ids.add(item_id)
+                    stats["skipped"] += 1
+                except (TaskCancelledError, E2eeError, SecurityBoundaryError):
+                    raise
+                except MiCloudError as exc:
+                    if exc.code == "AUTH_EXPIRED":
+                        raise
+                    stats["failed"] += 1
+                    ledger.record_failed_item(
+                        task_id=task_id,
+                        item_id=item_id,
+                        album_id=alb_id,
+                        is_shared=is_shared,
+                        file_name=fname,
+                        error_code=exc.code,
+                        error_message=str(exc),
+                        attempts=1,
+                        item_json=json.dumps(item_payload, ensure_ascii=False),
+                    )
+                except Exception as exc:
+                    stats["failed"] += 1
+                    ledger.record_failed_item(
+                        task_id=task_id,
+                        item_id=item_id,
+                        album_id=alb_id,
+                        is_shared=is_shared,
+                        file_name=fname,
+                        error_code="REPAIR_FAILED",
+                        error_message=str(exc),
+                        attempts=1,
+                        item_json=json.dumps(item_payload, ensure_ascii=False),
+                    )
+        finally:
+            if resolved_ids or deleted_on_cloud_ids:
+                try:
+                    existing_report = ledger.get_verify_report(task_id, include_items=True)
+                    if existing_report is not None:
+                        new_items: list[dict[str, Any]] = []
+                        resolved_items: list[dict[str, Any]] = []
+                        for it in existing_report.get("items") or []:
+                            iid = str(it.get("itemId") or "")
+                            if iid in resolved_ids:
+                                resolved_items.append(it)
+                                continue
+                            if iid in deleted_on_cloud_ids:
+                                item_copy = dict(it)
+                                item_copy["cloudDeleted"] = True
+                                item_copy["defaultAction"] = "skip"
+                                item_copy["error"] = "云端文件已删除（50050），无法补拉"
+                                new_items.append(item_copy)
+                                continue
+                            new_items.append(it)
+                        ledger.save_verify_report(
+                            task_id,
+                            _recompute_verify_counts(
+                                existing_report,
+                                new_items,
+                                resolved_items=resolved_items,
+                            ),
+                        )
+                except sqlite3.Error:
+                    pass
 
         self._update_progress(
             phase="repairing",

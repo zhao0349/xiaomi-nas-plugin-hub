@@ -44,6 +44,11 @@ import {
   formatOverlapLabelPreview,
   normalizeLogicalPath,
 } from '../workbenches/micloudbackup/overlap.ts';
+import {
+  formatVerifyEnqueueNotice,
+  getVerifySummaryFingerprint,
+  shouldReloadVerifyReport,
+} from '../workbenches/micloudbackup/VerifyModal.tsx';
 import type { MiCloudTaskSummary } from '../workbenches/micloudbackup/types.ts';
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
@@ -2456,4 +2461,104 @@ test('MiCloudBackup task overlap detection distinguishes same vs different desti
   );
   assert.equal(overlapAll.length, 1);
   assert.deepEqual(overlapAll[0].diffDestLabels, ['相机']);
+});
+
+test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
+  const summaryA = {
+    taskId: 'task_1',
+    mode: 'quick' as const,
+    status: 'succeeded',
+    checkedAt: 1700000100,
+    totalChecked: 10,
+    okCount: 7,
+    missingCount: 1,
+    mismatchCount: 2,
+    suspectedCorruptedCount: 1,
+    unreadableCount: 0,
+    truncated: false,
+  };
+  const summaryB = {
+    ...summaryA,
+    checkedAt: 1700000200,
+    okCount: 9,
+    missingCount: 0,
+    mismatchCount: 1,
+    suspectedCorruptedCount: 0,
+  };
+  const keyA = getVerifySummaryFingerprint(summaryA);
+  const keyB = getVerifySummaryFingerprint(summaryB);
+  assert.equal(getVerifySummaryFingerprint(null), 'none');
+  assert.notEqual(keyA, keyB);
+
+  const idleBase = {
+    taskId: 'task_1',
+    runtimeState: 'idle',
+    summaryKey: 'none',
+    lastRunMarker: '1700000000:同步完成',
+  };
+  // Demo / fast verify: runtimeState stays idle, summary changes from none -> summaryA or A -> B
+  assert.equal(
+    shouldReloadVerifyReport(idleBase, { ...idleBase, summaryKey: keyA }),
+    true,
+  );
+  assert.equal(
+    shouldReloadVerifyReport(
+      { ...idleBase, summaryKey: keyA },
+      { ...idleBase, summaryKey: keyB },
+    ),
+    true,
+  );
+  // Same task, idle, unchanged summary & no pending action -> do not reload and overwrite user selections
+  assert.equal(
+    shouldReloadVerifyReport(
+      { ...idleBase, summaryKey: keyA },
+      { ...idleBase, summaryKey: keyA, lastRunMarker: '1700000150:定时空跑' },
+      false,
+    ),
+    false,
+  );
+  // Pending action fallback (e.g. fast repair hitting only 50050) reloads when lastRunMarker changes
+  assert.equal(
+    shouldReloadVerifyReport(
+      { ...idleBase, summaryKey: keyA },
+      { ...idleBase, summaryKey: keyA, lastRunMarker: '1700000150:异常补拉完成' },
+      true,
+    ),
+    true,
+  );
+  // Busy -> idle transition reloads
+  assert.equal(
+    shouldReloadVerifyReport(
+      { ...idleBase, runtimeState: 'running', summaryKey: keyA },
+      { ...idleBase, runtimeState: 'idle', summaryKey: keyA },
+    ),
+    true,
+  );
+  // Switching task reloads; empty taskId does not
+  assert.equal(
+    shouldReloadVerifyReport(idleBase, { ...idleBase, taskId: 'task_2' }),
+    true,
+  );
+  assert.equal(
+    shouldReloadVerifyReport(idleBase, { ...idleBase, taskId: '' }),
+    false,
+  );
+
+  // Enqueue notices must handle queued: false accurately
+  assert.equal(
+    formatVerifyEnqueueNotice('相册', '已加入校验队列', { queued: true }),
+    '已加入校验队列',
+  );
+  assert.equal(
+    formatVerifyEnqueueNotice('相册', '已加入校验队列', { queued: false, alreadyRunning: true }),
+    '「相册」正在执行中，请等待当前操作完成',
+  );
+  assert.equal(
+    formatVerifyEnqueueNotice('相册', '已加入校验队列', { queued: false, alreadyQueued: true }),
+    '「相册」已在队列中，请等待当前操作完成',
+  );
+  assert.equal(
+    formatVerifyEnqueueNotice('相册', '已加入校验队列', { queued: false }),
+    '该任务已在运行或排队中，请等待当前操作完成',
+  );
 });

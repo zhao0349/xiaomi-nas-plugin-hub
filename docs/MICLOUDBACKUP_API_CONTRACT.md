@@ -79,10 +79,9 @@
 | `POST /api/tasks/stop` | 请求 `{"taskId": "..."}`。取消排队中或通知停止运行中的任务。 |
 | `GET /api/tasks/failed?taskId=...` | 返回该任务当前的失败文件列表（文件名、相册名、错误码/原因、重试次数、时间）。 |
 | `POST /api/tasks/retry-failed` | 请求 `{"taskId": "..."}`。将失败列表中的文件重新入队重试（云端已删除 `50050` 自动标记跳过）。 |
-| `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空失败项列表并同步清理这些失败项残留的暂存分块。 |
+| `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空失败项列表并同步清理这些失败项残留的暂存分块，不影响已同步账本与游标。 |
 | `POST /api/tasks/verify` | 请求 `{"taskId": "...", "mode": "quick" 或 "deep"}`。将本地完整性校验任务加入全局串行队列（`quick` 检查存在性与文件大小，`deep` 逐文件重算 SHA-1 比对账本 `disk_sha1`）。 |
 | `GET /api/tasks/verify-report?taskId=...` | 返回最近一次校验摘要与异常明细列表 `report`（含 `status`、`expectedSize`、`actualSize`、`suspectedCorrupted`、`defaultAction` 及 `cloudDeleted` 标记；当云端 >= 64 KiB 且本地为 0 B 或小于云端 50% 时标为疑似损坏并预选 `overwrite`）。 |
 | `POST /api/tasks/repair` | 请求 `{"taskId": "...", "actions": [{"itemId": "...", "action": "redownload" / "overwrite" / "copy"}]}`。按用户显式确认逐项执行补拉、覆盖重下或保留原文件并另存副本（绝不静默覆盖），云端已删除（`50050`）项仅标记提示而不改动本地文件。 |
-| `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空任务失败列表，不影响已同步账本与游标。 |
 | `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）。 |
 | `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |

@@ -12,9 +12,63 @@ import {
   type MiCloudVerifyItem,
   type MiCloudVerifyMode,
   type MiCloudVerifyReport,
+  type MiCloudVerifySummary,
 } from './types';
 
 type RowActionChoice = MiCloudRepairAction | 'skip';
+
+export interface VerifyReloadTrigger {
+  taskId: string;
+  runtimeState: string;
+  summaryKey: string;
+  lastRunMarker: string;
+}
+
+export function getVerifySummaryFingerprint(summary: MiCloudVerifySummary | null | undefined): string {
+  if (!summary) return 'none';
+  return [
+    summary.checkedAt,
+    summary.mode,
+    summary.status,
+    summary.totalChecked,
+    summary.okCount,
+    summary.missingCount,
+    summary.mismatchCount,
+    summary.suspectedCorruptedCount,
+    summary.unreadableCount,
+    summary.truncated ? 1 : 0,
+  ].join(':');
+}
+
+export function shouldReloadVerifyReport(
+  prev: VerifyReloadTrigger,
+  next: VerifyReloadTrigger,
+  pendingAction = false,
+): boolean {
+  if (!next.taskId) return false;
+  if (prev.taskId !== next.taskId) return true;
+  if (prev.runtimeState !== 'idle' && next.runtimeState === 'idle') return true;
+  if (prev.summaryKey !== next.summaryKey) return true;
+  if (pendingAction && next.runtimeState === 'idle' && prev.lastRunMarker !== next.lastRunMarker) return true;
+  return false;
+}
+
+export function formatVerifyEnqueueNotice(
+  taskName: string,
+  queuedText: string,
+  resp: { queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean },
+): string {
+  if (resp.queued === false) {
+    if (resp.alreadyRunning) {
+      return `「${taskName}」正在执行中，请等待当前操作完成`;
+    }
+    if (resp.alreadyQueued) {
+      return `「${taskName}」已在队列中，请等待当前操作完成`;
+    }
+    return '该任务已在运行或排队中，请等待当前操作完成';
+  }
+  return queuedText;
+}
 
 const VERIFY_MODE_OPTIONS = [
   { value: 'quick' as MiCloudVerifyMode, label: '快速校验（存在性与大小）' },
@@ -55,9 +109,18 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
   const [error, setError] = useState('');
   const [actions, setActions] = useState<Record<string, RowActionChoice>>({});
 
-  const prevRuntimeRef = useRef<string>('idle');
+  const requestSeqRef = useRef(0);
+  const pendingActionRef = useRef(false);
+  const prevTriggerRef = useRef<VerifyReloadTrigger>({
+    taskId: '',
+    runtimeState: 'idle',
+    summaryKey: 'none',
+    lastRunMarker: '',
+  });
   const taskId = task?.id ?? '';
   const runtimeState = task?.runtimeState ?? 'idle';
+  const summaryKey = getVerifySummaryFingerprint(task?.lastVerifySummary);
+  const lastRunMarker = `${task?.lastRunAt ?? ''}:${task?.lastRunMessage || ''}`;
   const progress = task?.progress ?? null;
   const isBusyPhase =
     runtimeState !== 'idle' && (progress?.phase === 'verifying' || progress?.phase === 'repairing');
@@ -76,38 +139,49 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
 
   const loadReport = useCallback(async (tid: string) => {
     if (!tid) return;
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setError('');
     try {
       const resp = await mcbGet<{ report: MiCloudVerifyReport | null }>(
         `tasks/verify-report?taskId=${encodeURIComponent(tid)}`,
       );
+      if (seq !== requestSeqRef.current) return;
       setReport(resp.report ?? null);
       hydrateActions(resp.report ?? null);
     } catch (e) {
+      if (seq !== requestSeqRef.current) return;
       setError(e instanceof Error ? e.message : '读取校验报告失败');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [hydrateActions]);
 
   useEffect(() => {
+    const nextTrigger: VerifyReloadTrigger = { taskId, runtimeState, summaryKey, lastRunMarker };
+    const prevTrigger = prevTriggerRef.current;
+    prevTriggerRef.current = nextTrigger;
     if (!taskId) {
+      requestSeqRef.current += 1;
+      pendingActionRef.current = false;
       setReport(null);
       setActions({});
       setError('');
-      prevRuntimeRef.current = 'idle';
+      setLoading(false);
       return;
     }
-    void loadReport(taskId);
-  }, [taskId, loadReport]);
-
-  useEffect(() => {
-    if (taskId && prevRuntimeRef.current !== 'idle' && runtimeState === 'idle') {
+    if (prevTrigger.taskId !== taskId) {
+      pendingActionRef.current = false;
+    }
+    if (shouldReloadVerifyReport(prevTrigger, nextTrigger, pendingActionRef.current)) {
+      if (runtimeState === 'idle') {
+        pendingActionRef.current = false;
+      }
       void loadReport(taskId);
     }
-    prevRuntimeRef.current = runtimeState;
-  }, [taskId, runtimeState, loadReport]);
+  }, [taskId, runtimeState, summaryKey, lastRunMarker, loadReport]);
 
   const counts = useMemo(() => {
     let redownload = 0;
@@ -128,8 +202,20 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
     setBusy(true);
     setError('');
     try {
-      await mcbPost('tasks/verify', { taskId: task.id, mode });
-      onActionSubmitted(`已将「${task.name}」加入${mode === 'deep' ? '深度' : '快速'}校验队列`);
+      const resp = await mcbPost<{ queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean }>(
+        'tasks/verify',
+        { taskId: task.id, mode },
+      );
+      if (resp.queued !== false) {
+        pendingActionRef.current = true;
+      }
+      onActionSubmitted(
+        formatVerifyEnqueueNotice(
+          task.name,
+          `已将「${task.name}」加入${mode === 'deep' ? '深度' : '快速'}校验队列`,
+          resp,
+        ),
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : '发起校验失败');
     } finally {
@@ -161,8 +247,20 @@ export function VerifyModal({ task, onClose, onActionSubmitted }: VerifyModalPro
     setBusy(true);
     setError('');
     try {
-      await mcbPost('tasks/repair', { taskId: task.id, actions: payloadActions });
-      onActionSubmitted(`已将 ${payloadActions.length} 项异常文件加入补拉队列`);
+      const resp = await mcbPost<{ queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean }>(
+        'tasks/repair',
+        { taskId: task.id, actions: payloadActions },
+      );
+      if (resp.queued !== false) {
+        pendingActionRef.current = true;
+      }
+      onActionSubmitted(
+        formatVerifyEnqueueNotice(
+          task.name,
+          `已将 ${payloadActions.length} 项异常文件加入补拉队列`,
+          resp,
+        ),
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : '发起补拉失败');
     } finally {

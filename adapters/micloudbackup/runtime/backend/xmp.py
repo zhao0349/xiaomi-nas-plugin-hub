@@ -7,6 +7,7 @@ modifying the original media bytes.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -30,7 +31,8 @@ def _parse_number(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        val = float(raw)
+        return val if math.isfinite(val) else None
     text = str(raw).strip()
     if not text:
         return None
@@ -40,16 +42,18 @@ def _parse_number(raw: Any) -> float | None:
         den = float(m.group(2))
         if den == 0:
             return None
-        return num / den
+        val = num / den
+        return val if math.isfinite(val) else None
     try:
-        return float(text)
+        val = float(text)
+        return val if math.isfinite(val) else None
     except ValueError:
         return None
 
 
 def _parse_positive_int(raw: Any) -> int | None:
     num = _parse_number(raw)
-    if num is None:
+    if num is None or not math.isfinite(num):
         return None
     val = int(round(num))
     return val if val > 0 else None
@@ -84,7 +88,7 @@ def _format_xmp_gps(value: Any, ref: Any, *, is_lat: bool) -> str | None:
     else:
         return None
 
-    if decimal is None or abs(decimal) > max_abs:
+    if decimal is None or not math.isfinite(decimal) or abs(decimal) > max_abs:
         return None
 
     ref_text = _clean_xml_text(ref).upper()
@@ -133,11 +137,19 @@ def render_xmp_sidecar(item: dict[str, Any], *, album_name: str = "") -> bytes:
         lines.append(f"      <{tag}>{escape(val)}</{tag}>")
 
     date_taken_raw = item.get("dateTaken")
-    if isinstance(date_taken_raw, (int, float)) and not isinstance(date_taken_raw, bool) and date_taken_raw > 0:
-        iso_ts = datetime.fromtimestamp(date_taken_raw / 1000.0).astimezone().isoformat(timespec="seconds")
-        _elem("xmp:CreateDate", iso_ts)
-        _elem("photoshop:DateCreated", iso_ts)
-        _elem("exif:DateTimeOriginal", iso_ts)
+    if (
+        isinstance(date_taken_raw, (int, float))
+        and not isinstance(date_taken_raw, bool)
+        and math.isfinite(date_taken_raw)
+        and date_taken_raw > 0
+    ):
+        try:
+            iso_ts = datetime.fromtimestamp(date_taken_raw / 1000.0).astimezone().isoformat(timespec="seconds")
+            _elem("xmp:CreateDate", iso_ts)
+            _elem("photoshop:DateCreated", iso_ts)
+            _elem("exif:DateTimeOriginal", iso_ts)
+        except (OverflowError, OSError, ValueError):
+            pass
 
     exif_raw = item.get("exifInfo")
     exif_info = exif_raw if isinstance(exif_raw, dict) and not exif_raw.get("default") else {}
@@ -230,42 +242,56 @@ def write_xmp_sidecar(
 ) -> Path:
     """Atomically write `<media_path>.xmp` without modifying `media_path`."""
     sidecar_path = xmp_sidecar_path_for(media_path)
+    if sidecar_path.is_symlink() or (sidecar_path.exists() and not sidecar_path.is_file()):
+        raise OSError(f"Refusing to write XMP sidecar to non-regular or symlink path: {sidecar_path.name}")
     data = render_xmp_sidecar(item, album_name=album_name)
     apply_fn = apply_mode_fn or _default_apply_mode
 
     created_staging = False
     eff_staging = staging_dir if staging_dir is not None else (media_path.parent / _TEMP_STAGING_DIR_NAME)
+    if eff_staging.is_symlink() or (eff_staging.exists() and not eff_staging.is_dir()):
+        raise OSError(f"Refusing to use non-directory or symlink staging path: {eff_staging.name}")
     if not eff_staging.exists():
         eff_staging.mkdir(parents=True, exist_ok=True)
         apply_fn(eff_staging, owner_ids, is_dir=True)
         created_staging = True
 
-    tmp_path = eff_staging / f"{sidecar_path.name}.xmp.tmp"
+    tmp_path = eff_staging / f"{media_path.name}.xmp.tmp"
+    if tmp_path.is_symlink():
+        raise OSError(f"Refusing to write XMP temp file through symlink: {tmp_path.name}")
     date_taken_raw = item.get("dateTaken")
-    date_taken_ms = (
-        int(date_taken_raw)
-        if isinstance(date_taken_raw, (int, float)) and not isinstance(date_taken_raw, bool) and date_taken_raw > 0
-        else 0
-    )
+    date_taken_ms = 0
+    if (
+        isinstance(date_taken_raw, (int, float))
+        and not isinstance(date_taken_raw, bool)
+        and math.isfinite(date_taken_raw)
+        and date_taken_raw > 0
+    ):
+        try:
+            date_taken_ms = int(date_taken_raw)
+        except (OverflowError, ValueError):
+            date_taken_ms = 0
     try:
         tmp_path.write_bytes(data)
         if date_taken_ms > 0:
             ts = date_taken_ms / 1000.0
             try:
                 os.utime(tmp_path, (ts, ts))
-            except OSError:
+            except (OSError, OverflowError, ValueError):
                 pass
         apply_fn(tmp_path, owner_ids, is_dir=False)
         try:
             os.replace(tmp_path, sidecar_path)
         except OSError:
+            if sidecar_path.is_symlink() or (sidecar_path.exists() and not sidecar_path.is_file()):
+                raise OSError(f"Refusing to copy XMP sidecar to non-regular or symlink path: {sidecar_path.name}")
             shutil.copyfile(tmp_path, sidecar_path)
             apply_fn(sidecar_path, owner_ids, is_dir=False)
             if date_taken_ms > 0:
                 ts = date_taken_ms / 1000.0
                 try:
                     os.utime(sidecar_path, (ts, ts))
-                except OSError:
+                except (OSError, OverflowError, ValueError):
                     pass
             try:
                 tmp_path.unlink()
