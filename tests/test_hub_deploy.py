@@ -887,7 +887,8 @@ class HubDeployTest(unittest.TestCase):
             recorded_cmds: list[list[str]] = []
             with patch.object(deploy_mod, "_validate_root", return_value=(root.resolve(), False)), \
                     patch.object(deploy_mod.os, "geteuid", return_value=0, create=True), \
-                    patch.object(deploy_mod, "find_systemctl", return_value="/usr/bin/systemctl"), \
+                    patch.object(deploy_mod, "_verify_anchor_permissions", return_value=None), \
+                    patch.object(deploy_mod, "find_systemctl", return_value="/bin/systemctl"), \
                     patch.object(deploy_mod, "find_nginx", return_value="/usr/sbin/nginx"), \
                     patch.object(deploy_mod.native_entry, "install", return_value=None), \
                     patch.object(deploy_mod.HubInstaller, "restore_managed", return_value={"ok": True, "restored": [], "failed": []}), \
@@ -896,6 +897,8 @@ class HubDeployTest(unittest.TestCase):
                 rep_res = deploy_mod.deploy_repair(user_id="u10001", root=root, execute_system=True)
             self.assertTrue(rep_res["ok"])
             self.assertIn(["/usr/sbin/nginx", "-t"], recorded_cmds)
+            self.assertIn(["/bin/systemctl", "daemon-reload"], recorded_cmds)
+            self.assertIn(["/bin/systemctl", "reload", "nginx"], recorded_cmds)
 
 
 if __name__ == "__main__":

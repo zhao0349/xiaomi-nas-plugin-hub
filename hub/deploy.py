@@ -86,6 +86,14 @@ def find_systemctl() -> str | None:
     return _find_system_tool("systemctl", SYSTEMCTL_BIN_CANDIDATES)
 
 
+def _nginx_bin() -> str:
+    return find_nginx() or "nginx"
+
+
+def _systemctl_bin() -> str:
+    return find_systemctl() or "/usr/bin/systemctl"
+
+
 class DeployError(RuntimeError):
     """Structured fail-closed deployment error with stable machine code and exit code."""
 
@@ -890,6 +898,7 @@ def _execute_hub_deploy(
         succeeded = False
         rollback_errors: list[str] = []
         started_system_changes = False
+        systemctl_bin = _systemctl_bin()
 
         try:
             copy_catalog_index(catalog_dir.resolve(), staged_catalog)
@@ -976,7 +985,7 @@ def _execute_hub_deploy(
                 if effective_execute_system and existed_before["hub_service"]:
                     started_system_changes = True
                     _run_sys(
-                        ["/usr/bin/systemctl", "stop", "xiaomi-plugin-hub.service"],
+                        [systemctl_bin, "stop", "xiaomi-plugin-hub.service"],
                         check_label="stop hub before setting LAN password",
                     )
                 # A running Hub may have changed the credential while the owner was typing.
@@ -994,12 +1003,12 @@ def _execute_hub_deploy(
 
             if effective_execute_system:
                 started_system_changes = True
-                _run_sys(["/usr/bin/systemctl", "daemon-reload"], check_label="systemctl daemon-reload")
-                _run_sys([find_nginx() or "nginx", "-t"], check_label="nginx -t")
-                _run_sys(["/usr/bin/systemctl", "enable", "xiaomi-plugin-hub-restore.service"], check_label="enable restore service")
-                _run_sys(["/usr/bin/systemctl", "enable", "xiaomi-plugin-hub.service"], check_label="enable hub service")
-                _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
-                _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
+                _run_sys([systemctl_bin, "daemon-reload"], check_label="systemctl daemon-reload")
+                _run_sys([_nginx_bin(), "-t"], check_label="nginx -t")
+                _run_sys([systemctl_bin, "enable", "xiaomi-plugin-hub-restore.service"], check_label="enable restore service")
+                _run_sys([systemctl_bin, "enable", "xiaomi-plugin-hub.service"], check_label="enable hub service")
+                _run_sys([systemctl_bin, "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
+                _run_sys([systemctl_bin, "reload", "nginx"], check_label="reload nginx")
                 _probe_hub_health(resolved_root)
             # A rollback to the old runtime can still need its credential until this point.
             (hub_base / "admin-token").unlink(missing_ok=True)
@@ -1008,9 +1017,9 @@ def _execute_hub_deploy(
             if backup_ready:
                 if started_system_changes:
                     if not existed_before["hub_service"]:
-                        _run_sys_best_effort(["/usr/bin/systemctl", "disable", "--now", "xiaomi-plugin-hub.service"])
+                        _run_sys_best_effort([systemctl_bin, "disable", "--now", "xiaomi-plugin-hub.service"])
                     if not existed_before["restore_service"]:
-                        _run_sys_best_effort(["/usr/bin/systemctl", "disable", "xiaomi-plugin-hub-restore.service"])
+                        _run_sys_best_effort([systemctl_bin, "disable", "xiaomi-plugin-hub-restore.service"])
                 for k, target in tracked_targets.items():
                     try:
                         if existed_before[k]:
@@ -1020,10 +1029,10 @@ def _execute_hub_deploy(
                     except Exception as restore_error:
                         rollback_errors.append(f"{k}: {restore_error}")
                 if started_system_changes:
-                    _run_sys_best_effort(["/usr/bin/systemctl", "daemon-reload"])
-                    _run_sys_best_effort(["/usr/bin/systemctl", "reload", "nginx"])
+                    _run_sys_best_effort([systemctl_bin, "daemon-reload"])
+                    _run_sys_best_effort([systemctl_bin, "reload", "nginx"])
                     if existed_before.get("hub_service"):
-                        _run_sys_best_effort(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"])
+                        _run_sys_best_effort([systemctl_bin, "restart", "xiaomi-plugin-hub.service"])
                 if rollback_errors:
                     log_utils.log_event(
                         deploy_logger,
@@ -1259,10 +1268,11 @@ def deploy_repair(
                 details={"repair": result},
             )
         if effective_execute_system:
-            _run_sys(["/usr/bin/systemctl", "daemon-reload"], check_label="systemctl daemon-reload")
-            _run_sys([find_nginx() or "nginx", "-t"], check_label="nginx -t")
-            _run_sys(["/usr/bin/systemctl", "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
-            _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
+            systemctl_bin = _systemctl_bin()
+            _run_sys([systemctl_bin, "daemon-reload"], check_label="systemctl daemon-reload")
+            _run_sys([_nginx_bin(), "-t"], check_label="nginx -t")
+            _run_sys([systemctl_bin, "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
+            _run_sys([systemctl_bin, "reload", "nginx"], check_label="reload nginx")
             _probe_hub_health(resolved_root)
 
         cleaned_backups = _cleanup_stale_deploy_backups(_safe_target(resolved_root, HUB_BASE_POSIX))
@@ -1356,9 +1366,10 @@ def deploy_uninstall(
                 installer.uninstall(pkg_id, clean_mode="none")
                 uninstalled.append(pkg_id)
         result["uninstalledPlugins"] = uninstalled
+        systemctl_bin = _systemctl_bin()
 
         if effective_execute_system and _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub.service").is_file():
-            _run_sys(["/usr/bin/systemctl", "disable", "--now", "xiaomi-plugin-hub.service"], check_label="stop and disable hub service")
+            _run_sys([systemctl_bin, "disable", "--now", "xiaomi-plugin-hub.service"], check_label="stop and disable hub service")
 
         try:
             native_entry.withdraw(
@@ -1378,9 +1389,9 @@ def deploy_uninstall(
             raise DeployError("UNINSTALL_FAILED", str(exc)) from exc
 
         if effective_execute_system:
-            _run_sys(["/usr/bin/systemctl", "daemon-reload"], check_label="systemctl daemon-reload")
-            _run_sys([find_nginx() or "nginx", "-t"], check_label="nginx -t")
-            _run_sys(["/usr/bin/systemctl", "reload", "nginx"], check_label="reload nginx")
+            _run_sys([systemctl_bin, "daemon-reload"], check_label="systemctl daemon-reload")
+            _run_sys([_nginx_bin(), "-t"], check_label="nginx -t")
+            _run_sys([systemctl_bin, "reload", "nginx"], check_label="reload nginx")
 
     # Emit completion to journald only so we do not recreate hub-deploy.log after withdraw() removed it.
     log_utils.log_event(
