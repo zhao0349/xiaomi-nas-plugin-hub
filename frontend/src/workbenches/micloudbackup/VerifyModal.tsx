@@ -49,6 +49,7 @@ export function getVerifySummaryFingerprint(summary: MiCloudVerifySummary | null
     summary.mismatchCount,
     summary.suspectedCorruptedCount,
     summary.unreadableCount,
+    summary.prunedDeletedCount ?? 0,
     summary.truncated ? 1 : 0,
   ].join(':');
 }
@@ -63,6 +64,45 @@ export function shouldReloadVerifyReport(
   if (prev.summaryKey !== next.summaryKey) return true;
   if (next.runtimeState === 'idle' && prev.latestVerifyRunMarker !== next.latestVerifyRunMarker) return true;
   return false;
+}
+
+export interface RepairActionCounts {
+  redownload: number;
+  overwrite: number;
+  copy: number;
+  forget: number;
+  total: number;
+}
+
+export function resolveRepairActionCopy(counts: RepairActionCounts): {
+  emptyHint: string;
+  submitLabel: string;
+  queuedNotice: string;
+  errorFallback: string;
+} {
+  const emptyHint = '未勾选任何处理项';
+  if (counts.total > 0 && counts.forget === counts.total) {
+    return {
+      emptyHint,
+      submitLabel: `移除所选记录 (${counts.forget})`,
+      queuedNotice: `已将 ${counts.total} 项失效记录加入清理队列`,
+      errorFallback: '发起清理失败',
+    };
+  }
+  if (counts.forget > 0 && counts.forget < counts.total) {
+    return {
+      emptyHint,
+      submitLabel: `执行所选处理 (${counts.total})`,
+      queuedNotice: `已将 ${counts.total} 项异常处理加入队列`,
+      errorFallback: '发起处理失败',
+    };
+  }
+  return {
+    emptyHint,
+    submitLabel: `开始补拉所选项 (${counts.total})`,
+    queuedNotice: `已将 ${counts.total} 项异常文件加入补拉队列`,
+    errorFallback: '发起补拉失败',
+  };
 }
 
 export function formatVerifyEnqueueNotice(
@@ -192,19 +232,23 @@ export function VerifyModal({
     }
   }, [taskId, runtimeState, summaryKey, latestVerifyRunMarker, loadReport]);
 
-  const counts = useMemo(() => {
+  const counts = useMemo<RepairActionCounts>(() => {
     let redownload = 0;
     let overwrite = 0;
     let copy = 0;
+    let forget = 0;
     for (const item of report?.items ?? []) {
-      if (item.cloudDeleted || item.status === 'unreadable') continue;
+      if (item.status === 'unreadable') continue;
       const act = actions[item.itemId] ?? 'skip';
       if (act === 'redownload') redownload += 1;
       else if (act === 'overwrite') overwrite += 1;
       else if (act === 'copy') copy += 1;
+      else if (act === 'forget') forget += 1;
     }
-    return { redownload, overwrite, copy, total: redownload + overwrite + copy };
+    return { redownload, overwrite, copy, forget, total: redownload + overwrite + copy + forget };
   }, [report, actions]);
+
+  const actionCopy = useMemo(() => resolveRepairActionCopy(counts), [counts]);
 
   const handleStartVerify = async () => {
     if (!task || busy) return;
@@ -246,9 +290,12 @@ export function VerifyModal({
   const handleStartRepair = async () => {
     if (!task || busy || counts.total === 0) return;
     const payloadActions = (report?.items ?? [])
-      .filter((item) => !item.cloudDeleted && item.status !== 'unreadable')
+      .filter((item) => item.status !== 'unreadable')
       .map((item) => ({ itemId: item.itemId, action: actions[item.itemId] ?? 'skip' }))
-      .filter((entry): entry is { itemId: string; action: MiCloudRepairAction } => entry.action !== 'skip');
+      .filter((entry): entry is { itemId: string; action: MiCloudRepairAction } => {
+        if (entry.action === 'skip') return false;
+        return true;
+      });
     if (payloadActions.length === 0) return;
     setBusy(true);
     setError('');
@@ -260,12 +307,12 @@ export function VerifyModal({
       onActionSubmitted(
         formatVerifyEnqueueNotice(
           task.name,
-          `已将 ${payloadActions.length} 项异常文件加入补拉队列`,
+          actionCopy.queuedNotice,
           resp,
         ),
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : '发起补拉失败');
+      setError(e instanceof Error ? e.message : actionCopy.errorFallback);
     } finally {
       setBusy(false);
     }
@@ -277,6 +324,18 @@ export function VerifyModal({
       for (const item of report?.items ?? []) {
         if (item.status === 'missing' && !item.cloudDeleted) {
           next[item.itemId] = checked ? 'redownload' : 'skip';
+        }
+      }
+      return next;
+    });
+  };
+
+  const setBulkForget = (checked: boolean) => {
+    setActions((prev) => {
+      const next = { ...prev };
+      for (const item of report?.items ?? []) {
+        if (item.cloudDeleted && item.status !== 'unreadable') {
+          next[item.itemId] = checked ? 'forget' : 'skip';
         }
       }
       return next;
@@ -296,6 +355,7 @@ export function VerifyModal({
   };
 
   const items = report?.items ?? [];
+  const hasCloudDeleted = items.some((item) => Boolean(item.cloudDeleted) && item.status !== 'unreadable');
 
   return (
     <HyperGlassModal
@@ -309,9 +369,13 @@ export function VerifyModal({
       footer={
         <div className="mcb-field-row" style={{ justifyContent: 'space-between', width: '100%' }}>
           <span className="mcb-field-hint hg-tabular-nums">
-            {counts.total > 0
-              ? `待执行：补拉 ${counts.redownload} / 覆盖 ${counts.overwrite} / 另存副本 ${counts.copy}`
-              : '未勾选任何补拉项'}
+            {counts.total === 0
+              ? actionCopy.emptyHint
+              : counts.forget === counts.total
+                ? `待执行：移除记录 ${counts.forget}`
+                : `待执行：补拉 ${counts.redownload} / 覆盖 ${counts.overwrite} / 另存副本 ${counts.copy}${
+                    counts.forget > 0 ? ` / 移除记录 ${counts.forget}` : ''
+                  }`}
           </span>
           <div className="mcb-field-row">
             <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
@@ -324,7 +388,7 @@ export function VerifyModal({
               onClick={() => void handleStartRepair()}
               data-testid="mcb-repair-submit-btn"
             >
-              开始补拉所选项 ({counts.total})
+              {actionCopy.submitLabel}
             </button>
           </div>
         </div>
@@ -406,6 +470,9 @@ export function VerifyModal({
               {report.unreadableCount > 0 ? (
                 <span className="mcb-badge mcb-badge-warning">无法读取 {report.unreadableCount}</span>
               ) : null}
+              {(report.prunedDeletedCount ?? 0) > 0 ? (
+                <span className="mcb-badge mcb-badge-neutral">已清理失效记录 {report.prunedDeletedCount}</span>
+              ) : null}
               <span className="mcb-card-sub hg-tabular-nums">校验时间：{formatTimestamp(report.checkedAt)}</span>
             </div>
 
@@ -417,7 +484,11 @@ export function VerifyModal({
 
             {items.length === 0 ? (
               <p className="hg-modal-info-box" style={{ margin: 0 }}>
-                共检查 {report.totalChecked} 个已同步文件，全部完好无异常。
+                共检查 {report.totalChecked} 个已同步文件，全部完好无异常
+                {(report.prunedDeletedCount ?? 0) > 0
+                  ? `（已清理 ${report.prunedDeletedCount} 条云端已删除的失效记录）`
+                  : ''}
+                。
               </p>
             ) : (
               <>
@@ -428,6 +499,16 @@ export function VerifyModal({
                   <button type="button" className="hg-btn hg-btn-sm" onClick={() => setBulkMissing(false)}>
                     取消缺失项
                   </button>
+                  {hasCloudDeleted ? (
+                    <>
+                      <button type="button" className="hg-btn hg-btn-sm" onClick={() => setBulkForget(true)}>
+                        全选移除记录
+                      </button>
+                      <button type="button" className="hg-btn hg-btn-sm" onClick={() => setBulkForget(false)}>
+                        取消移除记录
+                      </button>
+                    </>
+                  ) : null}
                   {report.suspectedCorruptedCount > 0 ? (
                     <button type="button" className="hg-btn hg-btn-sm" onClick={setBulkSuspected}>
                       勾选全部疑似损坏（覆盖）
@@ -449,13 +530,23 @@ export function VerifyModal({
                     <tbody>
                       {items.map((item) => {
                         const meta = statusLabel(item);
-                        const disabled = Boolean(item.cloudDeleted || item.status === 'unreadable');
                         const curAction = actions[item.itemId] ?? 'skip';
                         return (
                           <tr key={item.itemId} data-testid={`mcb-verify-row-${item.itemId}`}>
                             <td style={{ minWidth: 120 }}>
-                              {disabled ? (
+                              {item.status === 'unreadable' ? (
                                 <span className="mcb-card-sub">不可处理</span>
+                              ) : item.cloudDeleted ? (
+                                <HyperGlassCheckbox
+                                  checked={curAction === 'forget'}
+                                  onChange={(checked) =>
+                                    setActions((prev) => ({
+                                      ...prev,
+                                      [item.itemId]: checked ? 'forget' : 'skip',
+                                    }))
+                                  }
+                                  label="移除记录"
+                                />
                               ) : item.status === 'missing' ? (
                                 <HyperGlassCheckbox
                                   checked={curAction === 'redownload'}

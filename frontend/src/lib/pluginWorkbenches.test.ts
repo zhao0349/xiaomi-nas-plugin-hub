@@ -48,6 +48,7 @@ import {
   computeLatestVerifyRunMarker,
   formatVerifyEnqueueNotice,
   getVerifySummaryFingerprint,
+  resolveRepairActionCopy,
   shouldReloadVerifyReport,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
@@ -2493,8 +2494,10 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
   };
   const keyA = getVerifySummaryFingerprint(summaryA);
   const keyB = getVerifySummaryFingerprint(summaryB);
+  const keyPruned = getVerifySummaryFingerprint({ ...summaryA, prunedDeletedCount: 2 });
   assert.equal(getVerifySummaryFingerprint(null), 'none');
   assert.notEqual(keyA, keyB);
+  assert.notEqual(keyA, keyPruned);
 
   const idleBase = {
     taskId: 'task_1',
@@ -2615,6 +2618,20 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
     formatVerifyEnqueueNotice('相册', '已加入校验队列', { queued: false }),
     '该任务已在运行或排队中，请等待当前操作完成',
   );
+
+  // Repair/forget action copy must match selected actions accurately
+  const emptyCopy = resolveRepairActionCopy({ redownload: 0, overwrite: 0, copy: 0, forget: 0, total: 0 });
+  assert.equal(emptyCopy.emptyHint, '未勾选任何处理项');
+  assert.equal(emptyCopy.submitLabel, '开始补拉所选项 (0)');
+  const forgetOnlyCopy = resolveRepairActionCopy({ redownload: 0, overwrite: 0, copy: 0, forget: 2, total: 2 });
+  assert.equal(forgetOnlyCopy.submitLabel, '移除所选记录 (2)');
+  assert.equal(forgetOnlyCopy.queuedNotice, '已将 2 项失效记录加入清理队列');
+  const mixedCopy = resolveRepairActionCopy({ redownload: 1, overwrite: 0, copy: 0, forget: 2, total: 3 });
+  assert.equal(mixedCopy.submitLabel, '执行所选处理 (3)');
+  assert.equal(mixedCopy.queuedNotice, '已将 3 项异常处理加入队列');
+  const repairOnlyCopy = resolveRepairActionCopy({ redownload: 1, overwrite: 1, copy: 1, forget: 0, total: 3 });
+  assert.equal(repairOnlyCopy.submitLabel, '开始补拉所选项 (3)');
+  assert.equal(repairOnlyCopy.queuedNotice, '已将 3 项异常文件加入补拉队列');
 });
 
 test('MiCloudBackup realtime trigger label and account status badges', () => {

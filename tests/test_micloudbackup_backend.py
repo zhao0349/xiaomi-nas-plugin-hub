@@ -1942,14 +1942,18 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 (alb_dir / "gone.jpg").unlink()
                 cloud_deleted.add("v_gone")
 
-                # Quick verify detects missing + corrupt, misses same-size bitrot.
+                # Quick verify detects missing + corrupt, and auto-prunes doubly-deleted v_gone via cloud probe.
                 svc.enqueue_verify(tid, verify_mode="quick")
                 self.assertTrue(svc.run_next_job_sync())
                 qrep = svc.get_verify_report(tid)["report"]
-                self.assertEqual(qrep["missingCount"], 2)
+                self.assertEqual(qrep["missingCount"], 1)
+                self.assertEqual(qrep["prunedDeletedCount"], 1)
+                self.assertEqual(qrep["totalChecked"], 4)
                 self.assertEqual(qrep["mismatchCount"], 1)
                 self.assertEqual(qrep["suspectedCorruptedCount"], 1)
                 by_id = {it["itemId"]: it for it in qrep["items"]}
+                self.assertNotIn("v_gone", by_id)
+                self.assertIsNone(svc._get_ledger(aid).get_synced_item(tid, "v_gone"))
                 self.assertEqual(by_id["v_corrupt"]["defaultAction"], "overwrite")
                 self.assertTrue(by_id["v_corrupt"]["suspectedCorrupted"])
                 self.assertEqual(by_id["v_miss"]["defaultAction"], "redownload")
@@ -1964,14 +1968,13 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertFalse(by_id["v_edited"]["suspectedCorrupted"])
                 self.assertEqual(by_id["v_edited"]["defaultAction"], "skip")
 
-                # Repair: redownload miss, overwrite corrupt, copy edited (keeps original!), gone returns 50050.
+                # Repair: redownload miss, overwrite corrupt, copy edited (keeps original!).
                 svc.enqueue_repair(
                     tid,
                     [
                         {"itemId": "v_miss", "action": "redownload"},
                         {"itemId": "v_corrupt", "action": "overwrite"},
                         {"itemId": "v_edited", "action": "copy"},
-                        {"itemId": "v_gone", "action": "redownload"},
                     ],
                 )
                 self.assertTrue(svc.run_next_job_sync())
@@ -1984,10 +1987,73 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(copies[0].read_bytes(), p_edited)
 
                 after = svc.get_verify_report(tid)["report"]
-                self.assertEqual(len(after["items"]), 1)
-                self.assertEqual(after["items"][0]["itemId"], "v_gone")
-                self.assertTrue(after["items"][0]["cloudDeleted"])
-                self.assertFalse((alb_dir / "gone.jpg").exists())
+                self.assertEqual(after["items"], [])
+                self.assertEqual(after["missingCount"], 0)
+                self.assertEqual(after["mismatchCount"], 0)
+
+                # Cloud-deleted file whose local file still exists: keep local, mark cloudDeleted, allow offline forget.
+                ledger = svc._get_ledger(aid)
+                (alb_dir / "corrupt.jpg").write_bytes(b"user-local-modified-bytes")
+                cloud_deleted.add("v_corrupt")
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_repair(tid, [{"itemId": "v_corrupt", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue((alb_dir / "corrupt.jpg").is_file())
+                self.assertEqual((alb_dir / "corrupt.jpg").read_bytes(), b"user-local-modified-bytes")
+                kept_rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(len(kept_rep["items"]), 1)
+                self.assertTrue(kept_rep["items"][0]["cloudDeleted"])
+                self.assertTrue(ledger.get_synced_item(tid, "v_corrupt")["cloudDeleted"])
+                # Forget removes ledger + report entry without touching local file (and runs offline).
+                svc.enqueue_repair(tid, [{"itemId": "v_corrupt", "action": "forget"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIsNone(ledger.get_synced_item(tid, "v_corrupt"))
+                self.assertTrue((alb_dir / "corrupt.jpg").is_file())
+                forget_rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(forget_rep["items"], [])
+                self.assertEqual(forget_rep["prunedDeletedCount"], 1)
+
+                # Offline/capped verify + repair(50050) on missing local file auto-prunes instead of sticking.
+                (alb_dir / "miss.jpg").unlink()
+                cloud_deleted.add("v_miss")
+                stats_off = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+                svc._run_verify_body(
+                    task=dict(svc._tasks[tid]),
+                    ledger=ledger,
+                    verify_mode="quick",
+                    cancel_event=threading.Event(),
+                    stats=stats_off,
+                    client_getter=None,
+                    max_cloud_probes=0,
+                )
+                off_rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(off_rep["missingCount"], 1)
+                svc.enqueue_repair(tid, [{"itemId": "v_miss", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIsNone(ledger.get_synced_item(tid, "v_miss"))
+                self.assertEqual(svc.get_verify_report(tid)["report"]["items"], [])
+                self.assertEqual(svc.get_verify_report(tid)["report"]["prunedDeletedCount"], 1)
+
+                # Sync delta marks cloud_deleted=1 (keeps local file); restore resets to 0; offline verify prunes doubly-deleted.
+                ledger.mark_items_cloud_deleted(tid, ["v_ok"], deleted=True)
+                self.assertTrue(ledger.get_synced_item(tid, "v_ok")["cloudDeleted"])
+                ledger.mark_items_cloud_deleted(tid, ["v_ok"], deleted=False)
+                self.assertFalse(ledger.get_synced_item(tid, "v_ok")["cloudDeleted"])
+                ledger.mark_items_cloud_deleted(tid, ["v_ok"], deleted=True)
+                (alb_dir / "ok.jpg").unlink()
+                svc._run_verify_body(
+                    task=dict(svc._tasks[tid]),
+                    ledger=ledger,
+                    verify_mode="quick",
+                    cancel_event=threading.Event(),
+                    stats={"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0},
+                    client_getter=None,
+                    max_cloud_probes=0,
+                )
+                self.assertIsNone(ledger.get_synced_item(tid, "v_ok"))
+                self.assertEqual(svc.get_verify_report(tid)["report"]["prunedDeletedCount"], 1)
+                self.assertEqual(svc.get_verify_report(tid)["report"]["missingCount"], 0)
             finally:
                 svc.close()
 
@@ -3245,6 +3311,215 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     self.assertNotIn(aid, svc._sessions)
                 sec_data = json.loads((root / "state" / "secrets.json").read_text(encoding="utf-8"))
                 self.assertNotIn(aid, sec_data.get("sessions") or {})
+            finally:
+                svc.close()
+
+    def test_forget_zombie_report_batch_status_order_verify_401_and_cloud_probe_fallback(self) -> None:
+        # 1. gallery.check_item_exists_on_cloud fallback matrix
+        class _ProbeStubClient:
+            def __init__(self, responses: dict[str, tuple[int, dict[str, Any]]]) -> None:
+                self._responses = responses
+
+            def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True):
+                parsed = urllib.parse.urlsplit(path_and_query)
+                return self._responses[parsed.path]
+
+        item = {"id": "p_1", "type": "image"}
+        # primary 50050, fallback 502 -> fail-open STORAGE_META_FAILED
+        with self.assertRaises(auth.MiCloudError) as ctx1:
+            gallery.check_item_exists_on_cloud(
+                _ProbeStubClient({
+                    "/gallery/image/storage": (200, {"code": 50050, "result": "error"}),
+                    "/gallery/video/storage": (502, {"code": 502, "result": "error"}),
+                }),
+                item,
+                is_shared=False,
+                allow_type_fallback=True,
+            )
+        self.assertEqual(ctx1.exception.code, "STORAGE_META_FAILED")
+
+        # primary 502, fallback 50050 -> fail-open STORAGE_META_FAILED
+        with self.assertRaises(auth.MiCloudError) as ctx2:
+            gallery.check_item_exists_on_cloud(
+                _ProbeStubClient({
+                    "/gallery/image/storage": (502, {"code": 502, "result": "error"}),
+                    "/gallery/video/storage": (200, {"code": 50050, "result": "error"}),
+                }),
+                item,
+                is_shared=False,
+                allow_type_fallback=True,
+            )
+        self.assertEqual(ctx2.exception.code, "STORAGE_META_FAILED")
+
+        # both 50050 -> False
+        self.assertFalse(
+            gallery.check_item_exists_on_cloud(
+                _ProbeStubClient({
+                    "/gallery/image/storage": (200, {"code": 50050, "result": "error"}),
+                    "/gallery/video/storage": (200, {"code": 50050, "result": "error"}),
+                }),
+                item,
+                is_shared=False,
+                allow_type_fallback=True,
+            )
+        )
+
+        # primary 50050, fallback valid kss -> True
+        self.assertTrue(
+            gallery.check_item_exists_on_cloud(
+                _ProbeStubClient({
+                    "/gallery/image/storage": (200, {"code": 50050, "result": "error"}),
+                    "/gallery/video/storage": (200, {"code": 0, "data": {"kss": {"blocks": []}}}),
+                }),
+                item,
+                is_shared=False,
+                allow_type_fallback=True,
+            )
+        )
+
+        # 2. Service regressions: P1 zombie forget, P2-1 batch order, P2-2 verify probe 401
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            p_a = b"alpha-bytes-123"
+            p_b = b"beta-bytes-456"
+            media_store = {}
+            for iid, fname, data in (("b_a", "a.jpg", p_a), ("b_b", "b.jpg", p_b)):
+                sha = hashlib.sha1(data).hexdigest()
+                media_store[iid] = {
+                    "item": {
+                        "id": iid,
+                        "groupId": "1",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": fname,
+                        "size": len(data),
+                        "sha1": sha,
+                        "dateTaken": 1700000000000,
+                        "status": "custom",
+                    },
+                    "wire_blocks": [data],
+                    "storage": {"kss": {"blocks": [{"sha1": sha, "urls": [f"mock://{iid}/0"], "size": len(data)}]}},
+                }
+
+            batch_override: list[dict[str, Any]] | None = None
+            storage_return_401 = False
+
+            class _EdgeFakeClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True):
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    if parsed.path == "/gallery/allitems" and batch_override is not None:
+                        return 200, {
+                            "code": 0,
+                            "data": {"content": list(batch_override), "syncTag": "99", "lastPage": True},
+                        }
+                    if parsed.path.endswith("/storage") and storage_return_401:
+                        return 401, {"code": 401, "result": "error"}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _EdgeFakeClient(s, cb, app_key_b64, media_store),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                tid = svc.save_task({
+                    "name": "边界回归",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+
+                ledger = svc._get_ledger(aid)
+                alb_dir = pool_mount / "u10001" / "data" / "Mi" / "相机"
+
+                # P2-1: same batch custom -> deleted ends cloudDeleted=True; deleted -> custom ends False
+                ledger.set_cursor(tid, "1", "0")
+                item_a_custom = dict(media_store["b_a"]["item"], status="custom")
+                item_a_deleted = dict(media_store["b_a"]["item"], status="deleted")
+                item_b_deleted = dict(media_store["b_b"]["item"], status="deleted")
+                item_b_custom = dict(media_store["b_b"]["item"], status="custom")
+                batch_override = [item_a_custom, item_a_deleted, item_b_deleted, item_b_custom]
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(ledger.get_synced_item(tid, "b_a")["cloudDeleted"])
+                self.assertFalse(ledger.get_synced_item(tid, "b_b")["cloudDeleted"])
+                # Even if b_a local file were absent, custom -> deleted must NOT re-download it into active state.
+                batch_override = None
+
+                # P1: zombie verify_report entry whose synced_items row is already gone
+                ledger.save_verify_report(
+                    tid,
+                    {
+                        "taskId": tid,
+                        "mode": "quick",
+                        "status": "succeeded",
+                        "checkedAt": int(time.time()),
+                        "totalChecked": 2,
+                        "okCount": 1,
+                        "missingCount": 1,
+                        "mismatchCount": 0,
+                        "suspectedCorruptedCount": 0,
+                        "unreadableCount": 0,
+                        "prunedDeletedCount": 0,
+                        "truncated": False,
+                        "items": [
+                            {
+                                "itemId": "zombie_gone",
+                                "albumId": "1",
+                                "isShared": False,
+                                "fileName": "zombie.jpg",
+                                "relPath": "相机/zombie.jpg",
+                                "logicalPath": "/nas/pool0/u10001/data/Mi/相机/zombie.jpg",
+                                "status": "missing",
+                                "expectedSize": 100,
+                                "actualSize": None,
+                                "suspectedCorrupted": False,
+                                "cloudDeleted": True,
+                                "defaultAction": "skip",
+                            }
+                        ],
+                    },
+                )
+                self.assertIsNone(ledger.get_synced_item(tid, "zombie_gone"))
+                svc.enqueue_repair(tid, [{"itemId": "zombie_gone", "action": "forget"}])
+                self.assertTrue(svc.run_next_job_sync())
+                zrep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(zrep["items"], [])
+                self.assertEqual(zrep["prunedDeletedCount"], 1)
+                self.assertEqual(zrep["missingCount"], 0)
+
+                # P2-2: verify online probe hitting 401 stays fail-open AND marks account auth_expired
+                (alb_dir / "b.jpg").unlink()
+                storage_return_401 = True
+                reconcile_calls = 0
+                orig_reconcile = svc._reconcile_realtime
+
+                def _spy_reconcile() -> None:
+                    nonlocal reconcile_calls
+                    reconcile_calls += 1
+                    orig_reconcile()
+
+                svc._reconcile_realtime = _spy_reconcile  # type: ignore[method-assign]
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                vrep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(vrep["missingCount"], 1)
+                self.assertEqual([it["itemId"] for it in vrep["items"]], ["b_b"])
+                acct_state = svc.get_state()["accounts"][0]
+                self.assertEqual(acct_state["status"], "auth_expired")
+                self.assertGreaterEqual(reconcile_calls, 1)
             finally:
                 svc.close()
 

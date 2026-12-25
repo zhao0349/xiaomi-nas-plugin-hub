@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 MAX_RUNS_RETAINED = 200
 
@@ -61,6 +61,7 @@ class AccountLedger:
                     media_type TEXT NOT NULL DEFAULT '',
                     mime_type TEXT NOT NULL DEFAULT '',
                     date_taken_ms INTEGER NOT NULL DEFAULT 0,
+                    cloud_deleted INTEGER NOT NULL DEFAULT 0,
                     synced_at INTEGER NOT NULL,
                     PRIMARY KEY (task_id, item_id)
                 );
@@ -75,6 +76,7 @@ class AccountLedger:
                     mismatch_count INTEGER NOT NULL DEFAULT 0,
                     suspected_corrupted_count INTEGER NOT NULL DEFAULT 0,
                     unreadable_count INTEGER NOT NULL DEFAULT 0,
+                    pruned_deleted_count INTEGER NOT NULL DEFAULT 0,
                     truncated INTEGER NOT NULL DEFAULT 0,
                     items_json TEXT NOT NULL DEFAULT '[]'
                 );
@@ -115,6 +117,11 @@ class AccountLedger:
                 cur.execute("ALTER TABLE synced_items ADD COLUMN media_type TEXT NOT NULL DEFAULT ''")
             if "mime_type" not in cols:
                 cur.execute("ALTER TABLE synced_items ADD COLUMN mime_type TEXT NOT NULL DEFAULT ''")
+            if "cloud_deleted" not in cols:
+                cur.execute("ALTER TABLE synced_items ADD COLUMN cloud_deleted INTEGER NOT NULL DEFAULT 0")
+            vcols = {str(r[1]) for r in cur.execute("PRAGMA table_info(verify_reports)").fetchall()}
+            if "pruned_deleted_count" not in vcols:
+                cur.execute("ALTER TABLE verify_reports ADD COLUMN pruned_deleted_count INTEGER NOT NULL DEFAULT 0")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
@@ -208,8 +215,8 @@ class AccountLedger:
                 """
                 INSERT INTO synced_items (
                     task_id, item_id, album_id, is_shared, file_name, rel_path,
-                    size_bytes, sha1, disk_sha1, media_type, mime_type, date_taken_ms, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    size_bytes, sha1, disk_sha1, media_type, mime_type, date_taken_ms, cloud_deleted, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(task_id, item_id) DO UPDATE SET
                     file_name = excluded.file_name,
                     rel_path = excluded.rel_path,
@@ -218,6 +225,7 @@ class AccountLedger:
                     disk_sha1 = excluded.disk_sha1,
                     media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE synced_items.media_type END,
                     mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE synced_items.mime_type END,
+                    cloud_deleted = 0,
                     synced_at = excluded.synced_at
                 """,
                 (
@@ -256,8 +264,48 @@ class AccountLedger:
             "mediaType": str(r["media_type"] or ""),
             "mimeType": str(r["mime_type"] or ""),
             "dateTakenMs": int(r["date_taken_ms"] or 0),
+            "cloudDeleted": bool(r["cloud_deleted"]),
             "syncedAt": int(r["synced_at"] or 0),
         }
+
+    def mark_items_cloud_deleted(self, task_id: str, item_ids: Iterable[str], *, deleted: bool = True) -> int:
+        ids = sorted({str(iid or "").strip() for iid in item_ids if str(iid or "").strip()})
+        if not ids:
+            return 0
+        flag = 1 if deleted else 0
+        total = 0
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"UPDATE synced_items SET cloud_deleted = ? WHERE task_id = ? AND item_id IN ({placeholders})",
+                    [flag, task_id, *chunk],
+                )
+                total += int(cur.rowcount or 0)
+            self._conn.commit()
+        return total
+
+    def delete_synced_items(self, task_id: str, item_ids: Iterable[str]) -> int:
+        ids = sorted({str(iid or "").strip() for iid in item_ids if str(iid or "").strip()})
+        if not ids:
+            return 0
+        total = 0
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"DELETE FROM synced_items WHERE task_id = ? AND item_id IN ({placeholders})",
+                    [task_id, *chunk],
+                )
+                total += int(cur.rowcount or 0)
+                self._conn.execute(
+                    f"DELETE FROM failed_items WHERE task_id = ? AND item_id IN ({placeholders})",
+                    [task_id, *chunk],
+                )
+            self._conn.commit()
+        return total
 
     def iter_synced_items(self, task_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -385,8 +433,8 @@ class AccountLedger:
                 INSERT INTO verify_reports (
                     task_id, mode, status, checked_at, total_checked, ok_count,
                     missing_count, mismatch_count, suspected_corrupted_count,
-                    unreadable_count, truncated, items_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    unreadable_count, pruned_deleted_count, truncated, items_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     mode = excluded.mode,
                     status = excluded.status,
@@ -397,6 +445,7 @@ class AccountLedger:
                     mismatch_count = excluded.mismatch_count,
                     suspected_corrupted_count = excluded.suspected_corrupted_count,
                     unreadable_count = excluded.unreadable_count,
+                    pruned_deleted_count = excluded.pruned_deleted_count,
                     truncated = excluded.truncated,
                     items_json = excluded.items_json
                 """,
@@ -411,6 +460,7 @@ class AccountLedger:
                     int(report.get("mismatchCount") or 0),
                     int(report.get("suspectedCorruptedCount") or 0),
                     int(report.get("unreadableCount") or 0),
+                    int(report.get("prunedDeletedCount") or 0),
                     1 if report.get("truncated") else 0,
                     items_json,
                 ),
@@ -436,6 +486,7 @@ class AccountLedger:
             "mismatchCount": int(row["mismatch_count"]),
             "suspectedCorruptedCount": int(row["suspected_corrupted_count"]),
             "unreadableCount": int(row["unreadable_count"]),
+            "prunedDeletedCount": int(row["pruned_deleted_count"] or 0),
             "truncated": bool(row["truncated"]),
         }
         if include_items:

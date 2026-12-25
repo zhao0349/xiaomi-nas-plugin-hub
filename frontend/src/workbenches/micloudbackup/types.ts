@@ -57,7 +57,7 @@ export type MiCloudDirPreset = 'album_flat' | 'album_ym' | 'ym_flat' | 'ym_album
 export type MiCloudMediaFilter = 'all' | 'image' | 'video';
 export type MiCloudVerifyMode = 'quick' | 'deep';
 export type MiCloudVerifyStatus = 'missing' | 'size_mismatch' | 'sha1_mismatch' | 'unreadable';
-export type MiCloudRepairAction = 'redownload' | 'overwrite' | 'copy';
+export type MiCloudRepairAction = 'redownload' | 'overwrite' | 'copy' | 'forget';
 
 export interface MiCloudVerifySummary {
   taskId: string;
@@ -70,6 +70,7 @@ export interface MiCloudVerifySummary {
   mismatchCount: number;
   suspectedCorruptedCount: number;
   unreadableCount: number;
+  prunedDeletedCount?: number;
   truncated: boolean;
 }
 
