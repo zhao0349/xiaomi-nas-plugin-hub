@@ -379,6 +379,75 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
             service.list_locked_sms(client, {})
         self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
 
+    def test_locked_sms_preserves_omitted_secondary_cursor_and_rejects_explicit_wipe(self) -> None:
+        class _Pages:
+            def __init__(self, pages: list[dict[str, Any]]) -> None:
+                self.pages = list(pages)
+                self.requests: list[tuple[str, str]] = []
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                query = parse_qs(urlsplit(path).query, keep_blank_values=True)
+                pair = (query["syncTag"][0], query["syncSmsTag"][0])
+                self.requests.append(pair)
+                data = self.pages.pop(0)
+                if pair[0] == "2" and pair[1] != "a":
+                    # A valid terminal response to the wrong request still
+                    # cannot prove that the correct cursor was fully read.
+                    data = {"entries": [], "hasMore": False}
+                return 200, {"code": 0, "data": data}
+
+        first = {"entries": [{"id": "l1"}], "watermark": {"syncTag": "1", "syncSmsTag": "a"}}
+        final = {"entries": [{"id": "l2"}], "hasMore": False}
+        for secondary in ({}, {"syncSmsTag": None}):
+            with self.subTest(secondary=secondary, scenario="advance"):
+                client = _Pages([first, {"entries": [], "watermark": {"syncTag": "2", **secondary}}, final])
+                self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1", "l2"])
+                self.assertEqual(client.requests, [("", ""), ("1", "a"), ("2", "a")])
+                self.assertFalse(client.pages)
+            with self.subTest(secondary=secondary, scenario="stable"):
+                client = _Pages([first, {"entries": [], "watermark": {"syncTag": "1", **secondary}}])
+                self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1"])
+                self.assertEqual(client.requests, [("", ""), ("1", "a")])
+                self.assertFalse(client.pages)
+
+        for invalid in (
+            {"entries": [], "watermark": {"syncTag": "2", "syncSmsTag": ""}},
+            {"entries": [], "watermark": {"syncTag": "1", "syncSmsTag": "   "}},
+            {"entries": [], "watermark": {"syncSmsTag": ""}},
+            {"entries": [{"id": "l2"}], "watermark": {"syncTag": "2", "syncSmsTag": ""}},
+            {"entries": [], "watermark": {"syncSmsTag": "b"}},
+            {"entries": [], "watermark": {"syncTag": None, "syncSmsTag": "b"}},
+            {"entries": [], "watermark": {"syncTag": "", "syncSmsTag": "b"}},
+        ):
+            with self.subTest(invalid=invalid):
+                client = _Pages([first, invalid])
+                with self.assertRaises(service.MiCloudError) as exc:
+                    service.list_locked_sms(client, {})
+                self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
+                self.assertEqual(client.requests, [("", ""), ("1", "a")])
+
+        client = _Pages([
+            first,
+            {"entries": [], "watermark": {"syncTag": "2"}},
+            {"entries": [], "watermark": {"syncTag": "1"}},
+        ])
+        with self.assertRaises(service.MiCloudError) as exc:
+            service.list_locked_sms(client, {})
+        self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
+        self.assertEqual(client.requests, [("", ""), ("1", "a"), ("2", "a")])
+
+        # Explicit termination takes precedence over an unusable continuation
+        # cursor, while an empty secondary value is valid before one is held.
+        client = _Pages([first, {"entries": [], "hasMore": False, "watermark": {"syncTag": "2", "syncSmsTag": ""}}])
+        self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1"])
+        self.assertEqual(client.requests, [("", ""), ("1", "a")])
+        client = _Pages([
+            {"entries": [{"id": "l1"}], "watermark": {"syncTag": "1", "syncSmsTag": ""}},
+            {"entries": [{"id": "l2"}], "hasMore": False},
+        ])
+        self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1", "l2"])
+        self.assertEqual(client.requests, [("", ""), ("1", "")])
+
     def test_sms_sync_archives_records_after_advancing_empty_pages(self) -> None:
         class _ProgressingClient(_StructuredClient):
             def __init__(self) -> None:
@@ -403,10 +472,10 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
                     },
                     ("/sms/locked", ""): {
                         "entries": [{"id": "l1", "address": "10086", "body": "first locked"}],
-                        "watermark": {"syncTag": "1", "syncSmsTag": "1"},
+                        "watermark": {"syncTag": "1", "syncSmsTag": "a"},
                     },
                     ("/sms/locked", "1"): {
-                        "entries": [], "watermark": {"syncTag": "2", "syncSmsTag": "2"},
+                        "entries": [], "watermark": {"syncTag": "2"},
                     },
                     ("/sms/locked", "2"): {
                         "entries": [{"id": "l2", "address": "10086", "body": "locked after empty page"}], "hasMore": False,
@@ -415,7 +484,13 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
 
             def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
                 url = urlsplit(path)
-                tag = parse_qs(url.query, keep_blank_values=True)["syncTag"][0]
+                query = parse_qs(url.query, keep_blank_values=True)
+                tag = query["syncTag"][0]
+                if url.path == "/sms/locked" and tag:
+                    if query["syncSmsTag"] != ["a"]:
+                        # Simulate the server returning a valid end response to
+                        # a request that has lost the secondary cursor.
+                        return 200, {"code": 0, "data": {"entries": [], "hasMore": False}}
                 return 200, {"code": 0, "data": self.page_responses.pop((url.path, tag))}
 
         client = _ProgressingClient()

@@ -305,13 +305,20 @@ def list_locked_sms(
 
         wm = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
         next_tag = str(wm.get("syncTag") or "").strip()
-        next_sms_tag = str(wm.get("syncSmsTag") or "").strip()
+        raw_sms_tag = wm.get("syncSmsTag")
+        # A missing/null secondary component is not a new cursor value. Keep
+        # the last observed value instead of sending a truncated cursor.
+        next_sms_tag = sync_sms_tag if raw_sms_tag is None else str(raw_sms_tag).strip()
+        if sync_sms_tag and raw_sms_tag is not None and not next_sms_tag:
+            # A nonterminal response must not clear a component we already
+            # hold. Reject it before considering the empty-page sentinel.
+            raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信分页次游标被清空，未到达末页", 502)
         cursor_pair = (next_tag, next_sms_tag)
         advanced = bool(next_tag) and cursor_pair != (sync_tag, sync_sms_tag)
-        # Keep the existing requirement for a nonempty primary syncTag. A
-        # changed secondary tag alone signals possible continuation but cannot
-        # establish a valid next cursor; fail rather than claim completeness.
-        partial_advance = not next_tag and bool(next_sms_tag) and next_sms_tag != sync_sms_tag
+        # Keep the existing requirement for an explicit, nonempty primary
+        # syncTag. A changed secondary tag alone cannot establish a valid
+        # next cursor; fail rather than claim completeness.
+        partial_advance = not next_tag and next_sms_tag != sync_sms_tag
         if not entries and not explicit_more and not advanced and not partial_advance:
             completed = True
             break
