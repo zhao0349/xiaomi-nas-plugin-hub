@@ -6,6 +6,8 @@ namespace appKeys and performs append-only merges into lossless JSON + optional 
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 import urllib.parse
@@ -19,6 +21,8 @@ from structured_io import (
     format_duration_hms,
     format_local_ts,
     lookup_contact_name,
+    safe_bool,
+    safe_int,
     strip_encrypt_info,
 )
 
@@ -98,7 +102,7 @@ def list_calllogs(
                 item["number"] = decrypt_e2ee_text(str(item["number"]), enc, micloud_keys)
             entries_by_id[eid] = strip_encrypt_info(item)
 
-        last_page = bool(data.get("lastPage", True))
+        last_page = safe_bool(data.get("lastPage"), True)
         next_tag = str(data.get("syncTag") or "").strip()
         if last_page or not entries or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
             break
@@ -106,6 +110,19 @@ def list_calllogs(
         sync_tag = next_tag
 
     return list(entries_by_id.values())
+
+
+def _fallback_calllog_id(row: dict[str, Any]) -> str:
+    sig_raw = json.dumps(
+        [
+            safe_int(row.get("date")),
+            str(row.get("number") or "").strip(),
+            str(row.get("type") or "").strip().lower(),
+            safe_int(row.get("duration")),
+        ],
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return f"anon:{hashlib.sha256(sig_raw).hexdigest()[:16]}"
 
 
 def merge_calllog_records(
@@ -116,12 +133,14 @@ def merge_calllog_records(
     """Append-only merge keyed by calllog entry ID, sorted newest first."""
     merged: dict[str, dict[str, Any]] = {}
     for row in existing_rows:
-        if isinstance(row, dict) and row.get("id") is not None:
-            merged[str(row["id"])] = dict(row)
-    for row in incoming_rows:
-        if not isinstance(row, dict) or row.get("id") is None:
+        if not isinstance(row, dict):
             continue
-        eid = str(row["id"])
+        eid = str(row.get("id") or "").strip() or _fallback_calllog_id(row)
+        merged[eid] = dict(row)
+    for row in incoming_rows:
+        if not isinstance(row, dict):
+            continue
+        eid = str(row.get("id") or "").strip() or _fallback_calllog_id(row)
         combined = dict(merged.get(eid) or {})
         combined.update(strip_encrypt_info(row))
         merged[eid] = combined
@@ -134,7 +153,7 @@ def merge_calllog_records(
         item["contactName"] = lookup_contact_name(num, phone_map) if phone_map else str(item.get("contactName") or "")
         out.append(item)
 
-    out.sort(key=lambda r: (-(int(r.get("date") or 0)), str(r.get("id") or "")))
+    out.sort(key=lambda r: (-safe_int(r.get("date")), str(r.get("id") or "")))
     return out
 
 
@@ -144,7 +163,7 @@ def render_calllog_csv(records: list[dict[str, Any]], phone_map: dict[str, str])
     for item in records:
         num = str(item.get("number") or "").strip()
         ctype = str(item.get("type") or "").strip().lower()
-        dur = max(0, int(item.get("duration") or 0))
+        dur = max(0, safe_int(item.get("duration")))
         cname = lookup_contact_name(num, phone_map) if phone_map else str(item.get("contactName") or "")
         rows.append(
             [

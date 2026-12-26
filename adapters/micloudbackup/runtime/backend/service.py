@@ -111,6 +111,7 @@ from notes import (
     summarize_notes,
 )
 from paths import (
+    DRIVE_HISTORY_DIR_NAME,
     RECORDER_CATEGORY_LABELS,
     VALID_DIR_PRESETS,
     VALID_DRIVE_SCOPES,
@@ -1633,10 +1634,24 @@ class MiCloudBackupService:
             return {"task": view, "privateEffectivePath": private_effective_path, "cursorReset": cursor_reset}
 
         if task_type == "contact":
-            try:
-                retention = int(payload.get("contactSnapshotRetention") or 0)
-            except (TypeError, ValueError) as exc:
-                raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量须为 0 至 365 的整数", 400) from exc
+            raw_ret = payload.get("contactSnapshotRetention")
+            if raw_ret is None or raw_ret == "":
+                retention = 0
+            elif isinstance(raw_ret, bool):
+                raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量须为 0 至 365 的整数", 400)
+            elif isinstance(raw_ret, int):
+                retention = raw_ret
+            elif isinstance(raw_ret, float):
+                if not math.isfinite(raw_ret) or not raw_ret.is_integer():
+                    raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量须为 0 至 365 的整数", 400)
+                retention = int(raw_ret)
+            elif isinstance(raw_ret, str):
+                text_ret = raw_ret.strip()
+                if not re.fullmatch(r"-?\d+", text_ret):
+                    raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量须为 0 至 365 的整数", 400)
+                retention = int(text_ret)
+            else:
+                raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量须为 0 至 365 的整数", 400)
             if retention < 0 or retention > 365:
                 raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量范围为 0 至 365（0 表示无限保留）", 400)
             realtime_enabled = bool(payload.get("realtimeEnabled", False))
@@ -3308,6 +3323,7 @@ class MiCloudBackupService:
             try:
                 detail = fetch_note_detail(client, nid)
             except ItemDeletedOnCloudError:
+                ledger.remove_failed_item(task_id, f"note:{nid}")
                 stats["skipped"] += 1
                 processed += 1
                 continue
@@ -3331,7 +3347,26 @@ class MiCloudBackupService:
                 processed += 1
                 continue
 
-            decrypted = decrypt_note_entry(detail, micloud_keys)
+            try:
+                decrypted = decrypt_note_entry(detail, micloud_keys)
+            except E2eeError as exc:
+                if exc.code == "E2EE_UNLOCK_REQUIRED":
+                    raise
+                stats["failed"] += 1
+                ledger.record_failed_item(
+                    task_id=task_id,
+                    item_id=f"note:{nid}",
+                    album_id=PRIVATE_NOTE_FOLDER_ID if is_private else str(summary_entry.get("folderId") or "0"),
+                    is_shared=False,
+                    file_name=f"note_{nid}",
+                    error_code=exc.code,
+                    error_message=str(exc),
+                    attempts=1,
+                    item_json=json.dumps({"id": nid, "isPrivate": is_private}, ensure_ascii=False),
+                )
+                processed += 1
+                continue
+
             fid = str(decrypted.get("folderId") or summary_entry.get("folderId") or "0").strip() or "0"
             if is_private:
                 folder_name = "私密笔记"
@@ -3340,7 +3375,13 @@ class MiCloudBackupService:
                 rel_prefix = ""
             else:
                 folder_name = folders.get(fid) or NOTE_DEFAULT_FOLDER_LABEL
-                safe_folder = sanitize_structured_name(folder_name, fid, default_prefix="folder", max_chars=50)
+                safe_folder = sanitize_structured_name(
+                    folder_name,
+                    fid,
+                    default_prefix="folder",
+                    max_chars=50,
+                    reserved_names=frozenset({DRIVE_HISTORY_DIR_NAME, "todos"}),
+                )
                 base_logical_dir = f"{target_dir}/{safe_folder}"
                 root_for_history = target_dir
                 rel_prefix = safe_folder
@@ -3434,6 +3475,7 @@ class MiCloudBackupService:
                         else:
                             stats["skipped"] += 1
                     except ItemDeletedOnCloudError:
+                        ledger.remove_failed_item(task_id, att_item_id)
                         stats["skipped"] += 1
                     except (TaskCancelledError, E2eeError):
                         raise
@@ -3648,6 +3690,7 @@ class MiCloudBackupService:
                 cancel_event=cancel_event,
                 overwrite=False,
             )
+        if retention > 0:
             prune_contact_snapshots(snap_dir_host, retention)
 
         avatars = extract_contact_avatars(contacts)
@@ -3698,6 +3741,7 @@ class MiCloudBackupService:
                     else:
                         stats["skipped"] += 1
                 except ItemDeletedOnCloudError:
+                    ledger.remove_failed_item(task_id, f"contact_avatar:{fid}")
                     stats["skipped"] += 1
                 except TaskCancelledError:
                     raise
@@ -3764,11 +3808,16 @@ class MiCloudBackupService:
             incoming.extend(list_locked_sms(client, micloud_keys, cancel_event=cancel_event))
 
         existing_raw = read_existing_json_file(self.sandbox, f"{target_dir}/sms_archive.json")
-        existing_msgs = (
-            existing_raw.get("messages")
-            if isinstance(existing_raw, dict) and isinstance(existing_raw.get("messages"), list)
-            else []
-        )
+        if existing_raw is not None:
+            if not isinstance(existing_raw, dict) or not isinstance(existing_raw.get("messages"), list):
+                raise MiCloudError(
+                    "STRUCTURED_ARCHIVE_CORRUPT",
+                    f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{target_dir}/sms_archive.json",
+                    500,
+                )
+            existing_msgs = existing_raw["messages"]
+        else:
+            existing_msgs = []
         merged = merge_sms_records(existing_msgs, incoming, phone_map)
         json_bytes = json.dumps(
             {"count": len(merged), "messages": merged},
@@ -3854,11 +3903,16 @@ class MiCloudBackupService:
         phone_map = fetch_contact_phone_map(client, cancel_event=cancel_event) if lookup_contacts else {}
         incoming = list_calllogs(client, micloud_keys, cancel_event=cancel_event)
         existing_raw = read_existing_json_file(self.sandbox, f"{target_dir}/calllog_archive.json")
-        existing_rows = (
-            existing_raw.get("records")
-            if isinstance(existing_raw, dict) and isinstance(existing_raw.get("records"), list)
-            else []
-        )
+        if existing_raw is not None:
+            if not isinstance(existing_raw, dict) or not isinstance(existing_raw.get("records"), list):
+                raise MiCloudError(
+                    "STRUCTURED_ARCHIVE_CORRUPT",
+                    f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{target_dir}/calllog_archive.json",
+                    500,
+                )
+            existing_rows = existing_raw["records"]
+        else:
+            existing_rows = []
         merged = merge_calllog_records(existing_rows, incoming, phone_map)
         json_bytes = json.dumps(
             {"count": len(merged), "records": merged},
@@ -4323,14 +4377,68 @@ class MiCloudBackupService:
                         inc.extend(list_thread_messages(client, tid, gallery_keys, cancel_event=cancel_event))
                 if bool(task.get("smsIncludeLocked", True)):
                     inc.extend(list_locked_sms(client, gallery_keys, cancel_event=cancel_event))
-                ex_raw = read_existing_json_file(self.sandbox, f"{target_dir}/sms_archive.json")
-                ex_msgs = ex_raw.get("messages") if isinstance(ex_raw, dict) and isinstance(ex_raw.get("messages"), list) else []
+                sms_json_action = next(
+                    (str(e.get("action") or "") for e in actions if str(e.get("itemId") or "") == "sms:json"),
+                    "",
+                )
+                sms_json_logical = f"{target_dir}/sms_archive.json"
+                ex_msgs: list[dict[str, Any]] = []
+                try:
+                    ex_raw = read_existing_json_file(self.sandbox, sms_json_logical)
+                    if ex_raw is not None:
+                        if not isinstance(ex_raw, dict) or not isinstance(ex_raw.get("messages"), list):
+                            raise MiCloudError(
+                                "STRUCTURED_ARCHIVE_CORRUPT",
+                                f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{sms_json_logical}",
+                                500,
+                            )
+                        ex_msgs = ex_raw["messages"]
+                except MiCloudError as exc:
+                    if exc.code != "STRUCTURED_ARCHIVE_CORRUPT" or sms_json_action not in ("overwrite", "copy"):
+                        raise
+                    if sms_json_action == "overwrite":
+                        _, sms_host = self.sandbox.normalize_logical_and_host_path(sms_json_logical)
+                        if sms_host.exists() and not sms_host.is_symlink() and sms_host.is_file():
+                            archive_drive_file_to_history(
+                                self.sandbox,
+                                target_dir,
+                                sms_host,
+                                "sms_archive.json",
+                                cancel_event=cancel_event,
+                            )
                 cached_sms_bundle = (merge_sms_records(ex_msgs, inc, pmap), pmap)
             elif task_type == "calllog":
                 pmap = fetch_contact_phone_map(client, cancel_event=cancel_event) if bool(task.get("calllogLookupContacts", True)) else {}
                 inc = list_calllogs(client, gallery_keys, cancel_event=cancel_event)
-                ex_raw = read_existing_json_file(self.sandbox, f"{target_dir}/calllog_archive.json")
-                ex_rows = ex_raw.get("records") if isinstance(ex_raw, dict) and isinstance(ex_raw.get("records"), list) else []
+                cl_json_action = next(
+                    (str(e.get("action") or "") for e in actions if str(e.get("itemId") or "") == "calllog:json"),
+                    "",
+                )
+                cl_json_logical = f"{target_dir}/calllog_archive.json"
+                ex_rows: list[dict[str, Any]] = []
+                try:
+                    ex_raw = read_existing_json_file(self.sandbox, cl_json_logical)
+                    if ex_raw is not None:
+                        if not isinstance(ex_raw, dict) or not isinstance(ex_raw.get("records"), list):
+                            raise MiCloudError(
+                                "STRUCTURED_ARCHIVE_CORRUPT",
+                                f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{cl_json_logical}",
+                                500,
+                            )
+                        ex_rows = ex_raw["records"]
+                except MiCloudError as exc:
+                    if exc.code != "STRUCTURED_ARCHIVE_CORRUPT" or cl_json_action not in ("overwrite", "copy"):
+                        raise
+                    if cl_json_action == "overwrite":
+                        _, cl_host = self.sandbox.normalize_logical_and_host_path(cl_json_logical)
+                        if cl_host.exists() and not cl_host.is_symlink() and cl_host.is_file():
+                            archive_drive_file_to_history(
+                                self.sandbox,
+                                target_dir,
+                                cl_host,
+                                "calllog_archive.json",
+                                cancel_event=cancel_event,
+                            )
                 cached_calllog_bundle = (merge_calllog_records(ex_rows, inc, pmap), pmap)
             elif task_type == "note":
                 if any(str(e.get("itemId") or "").startswith("note_md:") for e in actions):
@@ -5070,6 +5178,9 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif task_type == "note":
+                        # Note: `mode == "retry_failed"` intentionally falls through to the
+                        # idempotent content-addressed structured sync, which skips unchanged
+                        # items and cleanly retries failed notes, attachments, or avatars.
                         status, message = self._execute_note_sync(
                             task=task,
                             client=client,

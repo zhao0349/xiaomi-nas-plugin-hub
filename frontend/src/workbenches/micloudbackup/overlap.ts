@@ -45,12 +45,178 @@ export interface TaskOverlapEntry {
   overlapCount: number;
 }
 
+export interface DirectoryConflictEntry {
+  task: MiCloudTaskSummary;
+  reason: 'cross_type' | 'cross_account' | 'nested' | 'private_collision';
+  detail: string;
+}
+
 export function normalizeLogicalPath(path: string): string {
   const trimmed = String(path || '').trim();
   if (!trimmed) return '';
   const collapsed = trimmed.replace(/\/{2,}/g, '/');
   if (collapsed === '/') return '/';
   return collapsed.replace(/\/+$/, '') || '/';
+}
+
+function normalizePathKey(path: string): string {
+  return normalizeLogicalPath(path).toLowerCase();
+}
+
+export function pathsOverlap(a: string, b: string): boolean {
+  const na = normalizePathKey(a);
+  const nb = normalizePathKey(b);
+  if (!na || !nb) return false;
+  if (na === '/' || nb === '/') return true;
+  return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
+
+function isDirectHiddenChild(childPath: string, parentPath: string): boolean {
+  const nc = normalizePathKey(childPath);
+  const np = normalizePathKey(parentPath);
+  if (!nc || !np || nc === np) return false;
+  const prefix = np === '/' ? '/' : `${np}/`;
+  if (!nc.startsWith(prefix)) return false;
+  const rest = nc.slice(prefix.length);
+  return rest.length > 0 && !rest.includes('/') && rest.startsWith('.');
+}
+
+function taskTypeShortLabel(taskType?: MiCloudTaskType | string): string {
+  switch (taskType) {
+    case 'recorder':
+      return '云录音';
+    case 'drive':
+      return '云盘';
+    case 'note':
+      return '云笔记';
+    case 'contact':
+      return '通讯录';
+    case 'sms':
+      return '短信';
+    case 'calllog':
+      return '通话记录';
+    case 'gallery':
+    default:
+      return '云相册';
+  }
+}
+
+export function computeDirectoryConflicts(
+  draft: TaskOverlapDraft,
+  existingTasks: MiCloudTaskSummary[],
+): DirectoryConflictEntry[] {
+  const draftType: MiCloudTaskType = draft.taskType || 'gallery';
+  const draftTarget = normalizeLogicalPath(draft.targetDir);
+  const draftTargetKey = draftTarget.toLowerCase();
+  const draftPriv =
+    (draftType === 'gallery' || draftType === 'note') && draft.includePrivateAlbum
+      ? normalizeLogicalPath(draft.privateEffectivePath)
+      : '';
+  const draftPrivKey = draftPriv.toLowerCase();
+  if (!draftTarget && !draftPriv) return [];
+
+  const results: DirectoryConflictEntry[] = [];
+  for (const other of existingTasks) {
+    if (draft.id && other.id === draft.id) continue;
+    const otherType: MiCloudTaskType = other.taskType || 'gallery';
+    const sameAccount = Boolean(draft.accountId) && other.accountId === draft.accountId;
+    const sameType = otherType === draftType;
+    const otherTarget = normalizeLogicalPath(other.targetDir);
+    const otherTargetKey = otherTarget.toLowerCase();
+    const otherPriv =
+      ((otherType === 'gallery' && other.includePrivateAlbum) ||
+        (otherType === 'note' && other.includePrivateNotes))
+        ? normalizeLogicalPath(other.privateEffectivePath)
+        : '';
+    const otherPrivKey = otherPriv.toLowerCase();
+
+    let hit: DirectoryConflictEntry | null = null;
+
+    if (draftTarget && otherTarget && pathsOverlap(draftTarget, otherTarget)) {
+      const exactSame = draftTargetKey === otherTargetKey;
+      if (!sameType) {
+        hit = {
+          task: other,
+          reason: 'cross_type',
+          detail: exactSame
+            ? `与${taskTypeShortLabel(otherType)}任务目录相同`
+            : `与${taskTypeShortLabel(otherType)}任务目录存在父子嵌套`,
+        };
+      } else if (!sameAccount) {
+        hit = {
+          task: other,
+          reason: 'cross_account',
+          detail: exactSame
+            ? '与其他账号任务目录相同'
+            : '与其他账号任务目录存在父子嵌套',
+        };
+      } else if (!exactSame) {
+        hit = {
+          task: other,
+          reason: 'nested',
+          detail: '与同类型任务目录存在父子嵌套',
+        };
+      }
+    }
+
+    if (!hit && draftPriv && otherPriv && pathsOverlap(draftPriv, otherPriv)) {
+      const exactSame = draftPrivKey === otherPrivKey;
+      if (!sameType) {
+        hit = {
+          task: other,
+          reason: 'cross_type',
+          detail: exactSame
+            ? `私密目录与${taskTypeShortLabel(otherType)}任务私密目录相同`
+            : `私密目录与${taskTypeShortLabel(otherType)}任务私密目录存在父子嵌套`,
+        };
+      } else if (!sameAccount) {
+        hit = {
+          task: other,
+          reason: 'cross_account',
+          detail: exactSame
+            ? '私密目录与其他账号任务私密目录相同'
+            : '私密目录与其他账号任务私密目录存在父子嵌套',
+        };
+      } else if (!exactSame) {
+        hit = {
+          task: other,
+          reason: 'nested',
+          detail: '私密目录与同类型任务私密目录存在父子嵌套',
+        };
+      }
+    }
+
+    if (
+      !hit &&
+      draftTarget &&
+      otherPriv &&
+      pathsOverlap(draftTarget, otherPriv) &&
+      !isDirectHiddenChild(otherPriv, draftTarget)
+    ) {
+      hit = {
+        task: other,
+        reason: 'private_collision',
+        detail: `目标目录与「${other.name}」的私密目录重叠`,
+      };
+    }
+
+    if (
+      !hit &&
+      draftPriv &&
+      otherTarget &&
+      pathsOverlap(draftPriv, otherTarget) &&
+      !isDirectHiddenChild(draftPriv, otherTarget)
+    ) {
+      hit = {
+        task: other,
+        reason: 'private_collision',
+        detail: `私密目录与「${other.name}」的目标目录重叠`,
+      };
+    }
+
+    if (hit) results.push(hit);
+  }
+  return results;
 }
 
 function resolveAlbumLabel(albumId: string, albumNameMap?: Record<string, string>): string {
@@ -76,7 +242,7 @@ export function computeTaskOverlaps(
 ): TaskOverlapEntry[] {
   if (!draft.accountId) return [];
   const draftType: MiCloudTaskType = draft.taskType || 'gallery';
-  const draftTarget = normalizeLogicalPath(draft.targetDir);
+  const draftTargetKey = normalizePathKey(draft.targetDir);
 
   if (
     draftType === 'note' ||
@@ -90,7 +256,10 @@ export function computeTaskOverlaps(
       sms: '短信',
       calllog: '通话记录',
     };
-    const draftPriv = draftType === 'note' && draft.includePrivateAlbum ? normalizeLogicalPath(draft.privateEffectivePath) : '';
+    const draftPrivKey =
+      draftType === 'note' && draft.includePrivateAlbum
+        ? normalizePathKey(draft.privateEffectivePath)
+        : '';
     const results: TaskOverlapEntry[] = [];
     for (const other of existingTasks) {
       if (draft.id && other.id === draft.id) continue;
@@ -99,15 +268,15 @@ export function computeTaskOverlaps(
 
       const sameDestLabels: string[] = [];
       const diffDestLabels: string[] = [];
-      const otherTarget = normalizeLogicalPath(other.targetDir);
-      if (draftTarget !== '' && draftTarget === otherTarget) {
+      const otherTargetKey = normalizePathKey(other.targetDir);
+      if (draftTargetKey !== '' && draftTargetKey === otherTargetKey) {
         sameDestLabels.push(labelMap[draftType]);
       } else {
         diffDestLabels.push(labelMap[draftType]);
       }
       if (draftType === 'note' && draft.includePrivateAlbum && other.includePrivateNotes) {
-        const otherPriv = normalizeLogicalPath(other.privateEffectivePath);
-        if (draftPriv !== '' && draftPriv === otherPriv) {
+        const otherPrivKey = normalizePathKey(other.privateEffectivePath);
+        if (draftPrivKey !== '' && draftPrivKey === otherPrivKey) {
           sameDestLabels.push('私密笔记');
         } else {
           diffDestLabels.push('私密笔记');
@@ -132,8 +301,8 @@ export function computeTaskOverlaps(
       if (other.accountId !== draft.accountId) continue;
       if ((other.taskType || 'gallery') !== 'drive') continue;
 
-      const otherTarget = normalizeLogicalPath(other.targetDir);
-      const sameDest = draftTarget !== '' && draftTarget === otherTarget;
+      const otherTargetKey = normalizePathKey(other.targetDir);
+      const sameDest = draftTargetKey !== '' && draftTargetKey === otherTargetKey;
       const otherScope: MiCloudDriveScope = other.driveScope === 'selected' ? 'selected' : 'all';
       const otherFolders = new Set((other.selectedDriveFolderIds || []).map(String).filter(Boolean));
       const otherRoot = otherScope === 'all' ? true : Boolean(other.includeDriveRootFiles);
@@ -180,8 +349,8 @@ export function computeTaskOverlaps(
       if (other.accountId !== draft.accountId) continue;
       if ((other.taskType || 'gallery') !== 'recorder') continue;
 
-      const otherTarget = normalizeLogicalPath(other.targetDir);
-      const sameDest = draftTarget !== '' && draftTarget === otherTarget && draft.dirPreset === other.dirPreset;
+      const otherTargetKey = normalizePathKey(other.targetDir);
+      const sameDest = draftTargetKey !== '' && draftTargetKey === otherTargetKey && draft.dirPreset === other.dirPreset;
       const otherCats = new Set((other.selectedCategories || []).map(String).filter(Boolean));
       const sameDestLabels: string[] = [];
       const diffDestLabels: string[] = [];
@@ -205,7 +374,7 @@ export function computeTaskOverlaps(
 
   const draftNormal = new Set(draft.selectedAlbumIds.map(String).filter((id) => id && id !== '1000'));
   const draftShared = new Set(draft.selectedSharedAlbumIds.map(String).filter(Boolean));
-  const draftPrivatePath = normalizeLogicalPath(draft.privateEffectivePath);
+  const draftPrivatePathKey = normalizePathKey(draft.privateEffectivePath);
 
   const results: TaskOverlapEntry[] = [];
   for (const other of existingTasks) {
@@ -216,8 +385,8 @@ export function computeTaskOverlaps(
 
     const sameDestLabels: string[] = [];
     const diffDestLabels: string[] = [];
-    const otherTarget = normalizeLogicalPath(other.targetDir);
-    const sameNormalDest = draftTarget !== '' && draftTarget === otherTarget && draft.dirPreset === other.dirPreset;
+    const otherTargetKey = normalizePathKey(other.targetDir);
+    const sameNormalDest = draftTargetKey !== '' && draftTargetKey === otherTargetKey && draft.dirPreset === other.dirPreset;
 
     const otherNormal = new Set((other.selectedAlbumIds || []).map(String).filter((id) => id && id !== '1000'));
     for (const id of draftNormal) {
@@ -244,9 +413,9 @@ export function computeTaskOverlaps(
     }
 
     if (draft.includePrivateAlbum && other.includePrivateAlbum) {
-      const otherPrivatePath = normalizeLogicalPath(other.privateEffectivePath);
+      const otherPrivatePathKey = normalizePathKey(other.privateEffectivePath);
       const privLabel = resolveAlbumLabel('1000', albumNameMap);
-      if (draftPrivatePath !== '' && draftPrivatePath === otherPrivatePath) {
+      if (draftPrivatePathKey !== '' && draftPrivatePathKey === otherPrivatePathKey) {
         sameDestLabels.push(privLabel);
       } else {
         diffDestLabels.push(privLabel);

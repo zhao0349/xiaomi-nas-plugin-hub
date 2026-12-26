@@ -10,8 +10,10 @@ Supports:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
+import quopri
 import re
 import stat as _stat
 import threading
@@ -27,6 +29,7 @@ from structured_io import (
     atomic_write_bytes_file,
     detect_image_extension,
     normalize_phone_keys,
+    safe_bool,
     strip_encrypt_info,
     write_structured_for_repair,
 )
@@ -119,7 +122,7 @@ def fetch_contacts_initdata(
                 continue
             groups_by_id[gid] = strip_encrypt_info(dict(grp))
 
-        last_page = bool(data.get("lastPage", True))
+        last_page = safe_bool(data.get("lastPage"), True)
         next_tag = str(data.get("syncTag") or sync_tag)
         next_ignore = str(data.get("syncIgnoreTag") or sync_ignore_tag)
         cursor_pair = (next_tag, next_ignore)
@@ -162,29 +165,75 @@ def fetch_contacts_vcard(
         resp.close()
 
 
+_VCARD_UNESCAPE_RE = re.compile(r"\\([nN,;\\])")
+_VCARD_GROUP_PREFIX_RE = re.compile(r"^[^.]+\.")
+
+
 def _unfold_vcard_lines(text: str) -> list[str]:
     raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: list[str] = []
     for line in raw_lines:
         if line.startswith((" ", "\t")) and out:
             out[-1] += line[1:]
+        elif (
+            out
+            and ":" in out[-1]
+            and "QUOTED-PRINTABLE" in out[-1].split(":", 1)[0].upper()
+            and out[-1].endswith("=")
+        ):
+            out[-1] = out[-1][:-1] + line
         else:
             out.append(line)
     return out
 
 
 def _unescape_vcard_val(val: str) -> str:
-    return (
-        val.replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    return _VCARD_UNESCAPE_RE.sub(
+        lambda m: "\n" if m.group(1) in ("n", "N") else m.group(1),
+        val,
     )
 
 
+def _split_unescaped_semicolons(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            buf.append(ch)
+            escaped = True
+        elif ch == ";":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _decode_vcard_raw_value(val_part: str, encoding: str, charset: str) -> str:
+    enc = encoding.upper()
+    cs = charset.strip() or "utf-8"
+    if enc == "QUOTED-PRINTABLE":
+        raw_bytes = quopri.decodestring(val_part.encode("ascii", errors="ignore"))
+        try:
+            return raw_bytes.decode(cs, errors="replace")
+        except LookupError:
+            return raw_bytes.decode("utf-8", errors="replace")
+    if enc in ("BASE64", "B"):
+        try:
+            raw_bytes = base64.b64decode(re.sub(r"\s+", "", val_part))
+            return raw_bytes.decode(cs, errors="replace")
+        except Exception:
+            return val_part
+    return val_part
+
+
 def parse_vcard_contacts(vcf_bytes: bytes) -> list[dict[str, Any]]:
-    """Parse standard vCard 3.0 entries into structured contact dicts."""
+    """Parse standard vCard 2.1/3.0 entries into structured contact dicts."""
     text = vcf_bytes.decode("utf-8", errors="replace")
     lines = _unfold_vcard_lines(text)
     contacts: list[dict[str, Any]] = []
@@ -213,34 +262,66 @@ def parse_vcard_contacts(vcf_bytes: bytes) -> list[dict[str, Any]]:
         if cur is None or ":" not in line:
             continue
         key_part, val_part = line.split(":", 1)
-        val = _unescape_vcard_val(val_part.strip())
         key_tokens = [t.strip() for t in key_part.split(";") if t.strip()]
-        prop = key_tokens[0].upper()
-        ptype = ""
+        if not key_tokens:
+            continue
+        prop = _VCARD_GROUP_PREFIX_RE.sub("", key_tokens[0]).upper()
+        types: list[str] = []
+        encoding = ""
+        charset = "utf-8"
         for tok in key_tokens[1:]:
             if "=" in tok:
                 k, v = tok.split("=", 1)
-                if k.upper() == "TYPE":
-                    ptype = v.upper()
+                ku = k.strip().upper()
+                vu = v.strip()
+                if ku == "TYPE":
+                    for item in vu.split(","):
+                        clean_t = item.strip().upper()
+                        if clean_t:
+                            types.append(clean_t)
+                elif ku == "ENCODING":
+                    encoding = vu.upper()
+                elif ku == "CHARSET":
+                    charset = vu
             else:
-                ptype = tok.upper()
+                tu = tok.upper()
+                if tu in ("QUOTED-PRINTABLE", "BASE64", "B"):
+                    encoding = tu
+                else:
+                    types.append(tu)
+        ptype = ",".join(dict.fromkeys(types)) or "OTHER"
+        decoded_raw = _decode_vcard_raw_value(val_part.strip(), encoding, charset)
 
-        if prop == "FN" and val:
-            cur["displayName"] = val
-        elif prop == "N" and not cur["displayName"] and val:
-            parts = [p.strip() for p in val.split(";") if p.strip()]
-            if parts:
-                cur["displayName"] = " ".join(parts[:2])
-        elif prop == "UID" and val:
-            cur["id"] = val
-        elif prop == "TEL" and val:
-            cur["phoneNumbers"].append({"value": val, "type": ptype or "OTHER"})
-        elif prop == "EMAIL" and val:
-            cur["emails"].append({"value": val, "type": ptype or "OTHER"})
-        elif prop == "ORG" and val:
-            cur["organizations"].append({"value": val.replace(";", " / ")})
-        elif prop == "NOTE" and val:
-            cur["note"] = val
+        if prop == "FN":
+            val = _unescape_vcard_val(decoded_raw)
+            if val:
+                cur["displayName"] = val
+        elif prop == "N" and not cur["displayName"]:
+            parts = [_unescape_vcard_val(p).strip() for p in _split_unescaped_semicolons(decoded_raw)]
+            non_empty = [p for p in parts if p]
+            if non_empty:
+                cur["displayName"] = " ".join(non_empty[:2])
+        elif prop == "UID":
+            val = _unescape_vcard_val(decoded_raw)
+            if val:
+                cur["id"] = val
+        elif prop == "TEL":
+            val = _unescape_vcard_val(decoded_raw)
+            if val:
+                cur["phoneNumbers"].append({"value": val, "type": ptype})
+        elif prop == "EMAIL":
+            val = _unescape_vcard_val(decoded_raw)
+            if val:
+                cur["emails"].append({"value": val, "type": ptype})
+        elif prop == "ORG":
+            parts = [_unescape_vcard_val(p).strip() for p in _split_unescaped_semicolons(decoded_raw)]
+            non_empty = [p for p in parts if p]
+            if non_empty:
+                cur["organizations"].append({"value": " / ".join(non_empty)})
+        elif prop == "NOTE":
+            val = _unescape_vcard_val(decoded_raw)
+            if val:
+                cur["note"] = val
     return contacts
 
 
@@ -344,7 +425,10 @@ def download_contact_avatar(
     repair_mode: str | None = None,
 ) -> dict[str, Any]:
     """Download one contact avatar via `GET /file/full?type=ico&fileid=...`."""
-    qs = urllib.parse.urlencode({"type": "ico", "fileid": str(file_id).strip()})
+    clean_id = str(file_id or "").strip()
+    if not clean_id:
+        raise ItemDeletedOnCloudError("联系人头像 ID 为空")
+    qs = urllib.parse.urlencode({"type": "ico", "fileid": clean_id})
     resp = client.open_download_stream(f"{client.origin.rstrip('/')}/file/full?{qs}", timeout=45.0)
     try:
         status = int(getattr(resp, "status", 200))

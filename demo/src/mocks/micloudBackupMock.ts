@@ -664,6 +664,19 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         });
       }
       const prevTask = idx >= 0 ? this.tasks[idx] : null;
+      if (prevTask && prevTask.runtimeState === 'running') {
+        const nextTarget = String(body.targetDir || prevTask.targetDir).trim();
+        const targetChanged = nextTarget !== prevTask.targetDir;
+        const driveScopeChanged =
+          taskType === 'drive' &&
+          ((body.driveScope === 'selected' ? 'selected' : 'all') !== prevTask.driveScope ||
+            Boolean(body.includeDriveRootFiles ?? prevTask.includeDriveRootFiles) !== prevTask.includeDriveRootFiles);
+        if (targetChanged || driveScopeChanged) {
+          return errorResponse('任务正在运行，请先停止后再修改目标目录或备份范围', 409, {
+            errorCode: 'TASK_RUNNING',
+          });
+        }
+      }
       if (taskType === 'recorder') {
         const validCats = ['recorder', 'phonecall', 'fm', 'app'] as const;
         const selectedCats = Array.isArray(body.selectedCategories)
@@ -830,9 +843,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           calllogExportCsv: taskType === 'calllog' ? Boolean(body.calllogExportCsv ?? true) : false,
           calllogLookupContacts: taskType === 'calllog' ? Boolean(body.calllogLookupContacts ?? true) : false,
           includePrivateAlbum: false,
-          privateParentPath: taskType === 'note' ? String(body.privateParentPath || '') : '',
-          privateFolderName: taskType === 'note' ? String(body.privateFolderName || '') : '',
-          privateHideDot: taskType === 'note' ? Boolean(body.privateHideDot ?? true) : true,
+          privateParentPath: taskType === 'note' && Boolean(body.includePrivateNotes) ? String(body.privateParentPath || '') : '',
+          privateFolderName: taskType === 'note' && Boolean(body.includePrivateNotes) ? String(body.privateFolderName || '') : '',
+          privateHideDot: taskType === 'note' && Boolean(body.includePrivateNotes) ? Boolean(body.privateHideDot ?? true) : true,
           privateEffectivePath,
           dirPreset: 'album_flat',
           mediaFilter: 'all',
@@ -918,12 +931,12 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         exifBackfillJpeg: Boolean(body.exifBackfillJpeg),
         realtimeEnabled: Boolean(body.realtimeEnabled),
         enabled: Boolean(body.enabled ?? true),
-        syncedCount: 0,
-        failedCount: 0,
+        syncedCount: prevTask?.syncedCount ?? 0,
+        failedCount: prevTask?.failedCount ?? 0,
         lastVerifySummary: prevTask?.lastVerifySummary ?? null,
-        lastRunAt: null,
-        lastRunStatus: '',
-        lastRunMessage: '',
+        lastRunAt: prevTask?.lastRunAt ?? null,
+        lastRunStatus: prevTask?.lastRunStatus ?? '',
+        lastRunMessage: prevTask?.lastRunMessage ?? '',
         runtimeState: 'idle',
         progress: null,
       };

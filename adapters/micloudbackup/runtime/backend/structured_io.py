@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import stat as _stat
@@ -35,7 +37,46 @@ from paths import (
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _PHONE_CLEAN_RE = re.compile(r"[\s\-().\u00a0]+")
 _NON_DIGIT_PLUS_RE = re.compile(r"[^\d+]")
+_CSV_SAFE_INTL_PHONE_RE = re.compile(r"^\+\d+$")
+_CSV_SAFE_NEG_NUM_RE = re.compile(r"^-\d+(?:\.\d+)?$")
 MAX_STRUCTURED_JSON_BYTES = 64 * 1024 * 1024
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    """Parse ints from int/float/bool/numeric strings without raising."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    text = str(val).strip()
+    if not text:
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            fv = float(text)
+            return int(fv) if math.isfinite(fv) else default
+        except ValueError:
+            return default
+
+
+def safe_bool(val: Any, default: bool = False) -> bool:
+    """Parse booleans safely (e.g., string `"false"` evaluates to `False`)."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val) if (not isinstance(val, float) or math.isfinite(val)) else default
+    text = str(val).strip().lower()
+    if text in ("true", "1", "yes", "y", "on"):
+        return True
+    if text in ("false", "0", "no", "n", "off", ""):
+        return False
+    return default
 
 
 def _assert_regular_or_missing(path: Path) -> bool:
@@ -184,21 +225,57 @@ def read_existing_json_file(
     logical_path: str,
     max_bytes: int = MAX_STRUCTURED_JSON_BYTES,
 ) -> Any | None:
-    """Safely read an existing regular JSON file inside `DataPoolSandbox`, or return None."""
+    """Safely read an existing regular JSON file inside `DataPoolSandbox`.
+
+    Returns `None` ONLY when the file does not exist. Symlinks, non-regular files,
+    oversized files, unreadable files, and malformed JSON raise `MiCloudError` so
+    append-only archives never silently wipe local history.
+    """
+    _, host_path = sandbox.normalize_logical_and_host_path(logical_path)
     try:
-        _, host_path = sandbox.normalize_logical_and_host_path(logical_path)
         st = os.lstat(host_path)
-    except Exception:
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"读取本地归档文件信息失败，已中止覆盖：{logical_path}", 500) from exc
     if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
-        return None
-    if st.st_size <= 0 or st.st_size > max_bytes:
-        return None
+        raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径为符号链接或非普通文件，已中止覆盖：{logical_path}", 400)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        raw = host_path.read_bytes()
-        return json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+        fd = os.open(str(host_path), flags)
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径为符号链接，已中止覆盖：{logical_path}", 400) from exc
+        raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"打开本地归档文件失败，已中止覆盖：{logical_path}", 500) from exc
+
+    fd_owned = False
+    try:
+        fst = os.fstat(fd)
+        if not _stat.S_ISREG(fst.st_mode):
+            raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径非普通文件，已中止覆盖：{logical_path}", 400)
+        if fst.st_size > max_bytes:
+            raise MiCloudError("STRUCTURED_ARCHIVE_TOO_LARGE", f"本地归档文件超过大小上限，已中止覆盖：{logical_path}", 400)
+        if fst.st_size <= 0:
+            raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"本地归档 JSON 为空或已损坏，已中止覆盖以保护历史数据：{logical_path}", 500)
+        fd_owned = True
+        with os.fdopen(fd, "rb") as rf:
+            raw = rf.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise MiCloudError("STRUCTURED_ARCHIVE_TOO_LARGE", f"本地归档文件超过大小上限，已中止覆盖：{logical_path}", 400)
+        return json.loads(raw.decode("utf-8"))
+    except MiCloudError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"本地归档 JSON 损坏，已中止覆盖以保护历史数据：{logical_path}", 500) from exc
+    finally:
+        if not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def format_local_ts(ts_ms: int | float | None) -> str:
@@ -259,12 +336,27 @@ def lookup_contact_name(number: str, phone_map: dict[str, str]) -> str:
     return ""
 
 
+def _neutralize_csv_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    s = str(val)
+    if not s:
+        return ""
+    if s[0] in ("=", "@", "\t", "\r"):
+        return f"'{s}"
+    if s[0] in ("+", "-"):
+        if _CSV_SAFE_INTL_PHONE_RE.fullmatch(s) or _CSV_SAFE_NEG_NUM_RE.fullmatch(s):
+            return s
+        return f"'{s}"
+    return s
+
+
 def build_utf8_bom_csv(headers: list[str], rows: list[list[Any]]) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\r\n")
     writer.writerow(headers)
     for row in rows:
-        writer.writerow(["" if val is None else str(val) for val in row])
+        writer.writerow([_neutralize_csv_cell(val) for val in row])
     return buf.getvalue().encode("utf-8-sig")
 
 
@@ -274,6 +366,7 @@ def sanitize_structured_name(
     *,
     default_prefix: str = "item",
     max_chars: int = 80,
+    reserved_names: frozenset[str] = frozenset(),
 ) -> str:
     """Convert a note title, folder name, or contact display string into one safe path segment."""
     safe_id = sanitize_id_segment(item_id, default=default_prefix)
@@ -287,8 +380,10 @@ def sanitize_structured_name(
     if not cleaned or cleaned in (".", ".."):
         return f"{default_prefix}_{tail}"
     lower = cleaned.lower()
+    reserved_lower = {r.lower() for r in reserved_names}
     if (
         cleaned in RESERVED_INTERNAL_DIR_NAMES
+        or lower in reserved_lower
         or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
         or _is_windows_reserved_name(cleaned)
     ):

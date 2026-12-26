@@ -10,6 +10,8 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 import urllib.parse
@@ -23,6 +25,8 @@ from structured_io import (
     format_contact_display,
     format_local_ts,
     lookup_contact_name,
+    safe_bool,
+    safe_int,
     sanitize_structured_name,
     strip_encrypt_info,
 )
@@ -159,7 +163,7 @@ def list_thread_messages(
             clean_msg.setdefault("threadId", clean_tid)
             msgs_by_id[mid] = clean_msg
 
-        nodata = bool(data.get("nodata", False))
+        nodata = safe_bool(data.get("nodata"), False)
         next_tag = str(data.get("syncTag") or "").strip()
         if nodata or not entries or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
             break
@@ -240,7 +244,25 @@ def _sms_direction(msg: dict[str, Any]) -> tuple[str, str]:
 
 
 def _sms_peer_number(msg: dict[str, Any]) -> str:
-    return str(msg.get("address") or msg.get("recipients") or "").strip()
+    raw = msg.get("address")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = msg.get("recipients")
+    if isinstance(raw, (list, tuple)):
+        parts = [str(item).strip() for item in raw if str(item or "").strip()]
+        return ", ".join(parts)
+    return str(raw or "").strip()
+
+
+def _fallback_sms_id(row: dict[str, Any]) -> str:
+    sig_raw = json.dumps(
+        [
+            safe_int(row.get("localTime") or row.get("serverTime")),
+            _sms_peer_number(row),
+            str(row.get("body") or ""),
+        ],
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return f"anon:{hashlib.sha256(sig_raw).hexdigest()[:16]}"
 
 
 def merge_sms_records(
@@ -251,12 +273,14 @@ def merge_sms_records(
     """Append-only merge keyed by message ID (never drops historical local messages)."""
     merged: dict[str, dict[str, Any]] = {}
     for row in existing_msgs:
-        if isinstance(row, dict) and row.get("id") is not None:
-            merged[str(row["id"])] = dict(row)
-    for row in incoming_msgs:
-        if not isinstance(row, dict) or row.get("id") is None:
+        if not isinstance(row, dict):
             continue
-        mid = str(row["id"])
+        mid = str(row.get("id") or "").strip() or _fallback_sms_id(row)
+        merged[mid] = dict(row)
+    for row in incoming_msgs:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("id") or "").strip() or _fallback_sms_id(row)
         prev = merged.get(mid) or {}
         combined = dict(prev)
         combined.update(strip_encrypt_info(row))
@@ -270,10 +294,10 @@ def merge_sms_records(
         dir_code, dir_label = _sms_direction(item)
         item["direction"] = dir_code
         item["directionLabel"] = dir_label
-        item["contactName"] = lookup_contact_name(peer, phone_map) if phone_map else str(item.get("contactName") or "")
+        item["contactName"] = lookup_contact_name(peer, phone_map) if (phone_map and peer) else str(item.get("contactName") or "")
         out.append(item)
 
-    out.sort(key=lambda m: (int(m.get("localTime") or m.get("serverTime") or 0), str(m.get("id") or "")))
+    out.sort(key=lambda m: (safe_int(m.get("localTime") or m.get("serverTime")), str(m.get("id") or "")))
     return out
 
 
@@ -304,22 +328,30 @@ def build_sms_conversation_markdowns(
     phone_map: dict[str, str],
 ) -> list[tuple[str, str, str]]:
     """Return list of `(conversation_key, filename, markdown_text)` grouped by peer/thread."""
-    grouped: dict[str, list[dict[str, Any]]] = {}
+    grouped: dict[str, tuple[bool, list[dict[str, Any]]]] = {}
     for msg in messages:
         peer = _sms_peer_number(msg)
         tid = str(msg.get("threadId") or "").strip()
-        key = peer or (f"thread_{tid}" if tid else "unknown")
-        grouped.setdefault(key, []).append(msg)
+        if peer:
+            key = peer
+            is_fallback = False
+        else:
+            key = f"thread_{tid}" if tid else "unknown"
+            is_fallback = True
+        if key not in grouped:
+            grouped[key] = (is_fallback, [])
+        grouped[key][1].append(msg)
 
     out: list[tuple[str, str, str]] = []
     used_fnames: set[str] = set()
     for key in sorted(grouped.keys()):
+        is_fallback, raw_items = grouped[key]
         items = sorted(
-            grouped[key],
-            key=lambda m: (int(m.get("localTime") or m.get("serverTime") or 0), str(m.get("id") or "")),
+            raw_items,
+            key=lambda m: (safe_int(m.get("localTime") or m.get("serverTime")), str(m.get("id") or "")),
         )
-        display = format_contact_display(key, phone_map) if phone_map else key
-        cname = lookup_contact_name(key, phone_map) if phone_map else ""
+        display = (format_contact_display(key, phone_map) if phone_map else key) if not is_fallback else key
+        cname = (lookup_contact_name(key, phone_map) if phone_map else "") if not is_fallback else ""
         base_label = f"{cname}_{key}" if cname else key
         stem = sanitize_structured_name(base_label, key, default_prefix="sms", max_chars=70)
         fname = f"{stem}.md"
@@ -333,7 +365,8 @@ def build_sms_conversation_markdowns(
             ts_str = format_local_ts(m.get("localTime") or m.get("serverTime"))
             _, dir_label = _sms_direction(m)
             star = " ★" if m.get("locked") else ""
-            body = str(m.get("body") or "").strip()
+            raw_body = str(m.get("body") or "").strip()
+            body = raw_body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n  ")
             lines.append(f"- **[{ts_str}] {dir_label}{star}**：{body}")
         lines.append("")
         out.append((key, fname, "\n".join(lines)))

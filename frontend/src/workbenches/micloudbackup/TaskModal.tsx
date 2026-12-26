@@ -12,7 +12,7 @@ import {
   validateCreateSubfolderInput,
 } from '../../lib/pluginWorkbenches';
 import { mcbGet, mcbPost } from './client';
-import { computeTaskOverlaps, formatOverlapLabelPreview } from './overlap';
+import { computeDirectoryConflicts, computeTaskOverlaps, formatOverlapLabelPreview } from './overlap';
 import {
   driveSyncModeDesc,
   driveSyncModeLabel,
@@ -221,6 +221,8 @@ export function TaskModal({
   const noteReqSeqRef = useRef(0);
   const nameTouchedRef = useRef(false);
   const dirTouchedRef = useRef(false);
+  const privateParentTouchedRef = useRef(false);
+  const privateFolderTouchedRef = useRef(false);
 
   const editingHasLiveAccount = Boolean(
     editingTask && accounts.some((a) => a.accountId === editingTask.accountId),
@@ -259,6 +261,8 @@ export function TaskModal({
     setAlbumSearch('');
     nameTouchedRef.current = false;
     dirTouchedRef.current = false;
+    privateParentTouchedRef.current = false;
+    privateFolderTouchedRef.current = false;
     if (editingTask) {
       const live = accountsRef.current.some((a) => a.accountId === editingTask.accountId);
       const tType: MiCloudTaskType = editingTask.taskType || 'gallery';
@@ -609,6 +613,11 @@ export function TaskModal({
     if (editingTask || nextType === taskType) return;
     setError('');
     setTaskType(nextType);
+    setRealtimeEnabled(false);
+    setIncludePrivate(false);
+    setPrivateConfirmed(false);
+    setIncludePrivateNotes(false);
+    setPrivateNotesConfirmed(false);
     const baseRoot = defaultDataRoot.replace(/\/+$/, '');
     const meta = DEFAULT_TASK_META[nextType];
     if (!nameTouchedRef.current) {
@@ -617,12 +626,18 @@ export function TaskModal({
     if (!dirTouchedRef.current) {
       const nextDir = `${baseRoot}/${meta.dirName}`;
       setTargetDir(nextDir);
-      setPrivateParentPath(nextDir);
+      if (!privateParentTouchedRef.current) {
+        setPrivateParentPath(nextDir);
+      }
+    } else if (!privateParentTouchedRef.current) {
+      setPrivateParentPath(targetDir);
     }
-    if (nextType === 'note') {
-      setPrivateFolderName('私密笔记');
-    } else if (nextType === 'gallery') {
-      setPrivateFolderName('私密相册');
+    if (!privateFolderTouchedRef.current) {
+      if (nextType === 'note') {
+        setPrivateFolderName('私密笔记');
+      } else if (nextType === 'gallery') {
+        setPrivateFolderName('私密相册');
+      }
     }
     setDirPreset(nextType === 'recorder' ? 'category_ym' : 'album_flat');
   };
@@ -684,6 +699,48 @@ export function TaskModal({
   );
   const sameDestOverlaps = overlaps.filter((o) => o.sameDestLabels.length > 0);
   const diffDestOverlaps = overlaps.filter((o) => o.diffDestLabels.length > 0);
+  const directoryConflicts = useMemo(
+    () =>
+      computeDirectoryConflicts(
+        {
+          id: editingTask?.id,
+          taskType,
+          accountId,
+          targetDir,
+          dirPreset,
+          mediaFilter,
+          selectedAlbumIds: selectedAlbums,
+          selectedSharedAlbumIds: selectedShared,
+          selectedCategories,
+          driveScope,
+          selectedDriveFolderIds,
+          includeDriveRootFiles,
+          includePrivateAlbum: isNote ? includePrivateNotes : includePrivate,
+          privateEffectivePath: anyPrivateEnabled ? effectivePrivatePreview : '',
+        },
+        existingTasks ?? [],
+      ),
+    [
+      editingTask?.id,
+      taskType,
+      accountId,
+      targetDir,
+      dirPreset,
+      mediaFilter,
+      selectedAlbums,
+      selectedShared,
+      selectedCategories,
+      driveScope,
+      selectedDriveFolderIds,
+      includeDriveRootFiles,
+      isNote,
+      includePrivateNotes,
+      includePrivate,
+      anyPrivateEnabled,
+      effectivePrivatePreview,
+      existingTasks,
+    ],
+  );
 
   const handleSave = async () => {
     setError('');
@@ -1281,8 +1338,11 @@ export function TaskModal({
                   onChange={(checked) => {
                     if (checked && !privateNotesConfirmed) {
                       setPrivateConfirmOpen(true);
+                    } else if (!checked) {
+                      setIncludePrivateNotes(false);
+                      setPrivateNotesConfirmed(false);
                     } else {
-                      setIncludePrivateNotes(checked);
+                      setIncludePrivateNotes(true);
                     }
                   }}
                   label={
@@ -1302,7 +1362,10 @@ export function TaskModal({
                           type="text"
                           className="hg-input mcb-grow"
                           value={privateParentPath}
-                          onChange={(e) => setPrivateParentPath(e.target.value)}
+                          onChange={(e) => {
+                            privateParentTouchedRef.current = true;
+                            setPrivateParentPath(e.target.value);
+                          }}
                           data-testid="mcb-private-parent-input"
                         />
                         <button
@@ -1325,7 +1388,10 @@ export function TaskModal({
                           type="text"
                           className="hg-input mcb-grow"
                           value={privateFolderName}
-                          onChange={(e) => setPrivateFolderName(e.target.value)}
+                          onChange={(e) => {
+                            privateFolderTouchedRef.current = true;
+                            setPrivateFolderName(e.target.value);
+                          }}
                           placeholder="例如：私密笔记"
                           data-testid="mcb-private-folder-input"
                         />
@@ -1507,8 +1573,11 @@ export function TaskModal({
               onChange={(checked) => {
                 if (checked && !privateConfirmed) {
                   setPrivateConfirmOpen(true);
+                } else if (!checked) {
+                  setIncludePrivate(false);
+                  setPrivateConfirmed(false);
                 } else {
-                  setIncludePrivate(checked);
+                  setIncludePrivate(true);
                 }
               }}
               label={
@@ -1528,7 +1597,10 @@ export function TaskModal({
                       type="text"
                       className="hg-input mcb-grow"
                       value={privateParentPath}
-                      onChange={(e) => setPrivateParentPath(e.target.value)}
+                      onChange={(e) => {
+                        privateParentTouchedRef.current = true;
+                        setPrivateParentPath(e.target.value);
+                      }}
                       data-testid="mcb-private-parent-input"
                     />
                     <button
@@ -1551,7 +1623,10 @@ export function TaskModal({
                       type="text"
                       className="hg-input mcb-grow"
                       value={privateFolderName}
-                      onChange={(e) => setPrivateFolderName(e.target.value)}
+                      onChange={(e) => {
+                        privateFolderTouchedRef.current = true;
+                        setPrivateFolderName(e.target.value);
+                      }}
                       placeholder="例如：私密相册"
                       data-testid="mcb-private-folder-input"
                     />
@@ -1579,6 +1654,16 @@ export function TaskModal({
           </div>
             </>
           )}
+
+          {directoryConflicts.length > 0 ? (
+            <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-dir-conflict-warn">
+              <p style={{ margin: 0 }}>
+                <strong>检测到目录路径冲突：</strong>
+                {directoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
+                。为避免不同任务或私密目录互相干扰，建议为各任务指定互不嵌套的独立目录。
+              </p>
+            </div>
+          ) : null}
 
           {overlaps.length > 0 ? (
             <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-overlap-warn">
@@ -1888,6 +1973,7 @@ export function TaskModal({
               dirTouchedRef.current = true;
               setTargetDir(selected);
             } else {
+              privateParentTouchedRef.current = true;
               setPrivateParentPath(selected);
             }
             setBrowseTarget(null);

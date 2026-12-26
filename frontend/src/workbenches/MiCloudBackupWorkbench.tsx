@@ -292,9 +292,9 @@ export function MiCloudBackupWorkbench() {
               <h3>{tasks.length === 0 ? '暂无备份任务' : '当前筛选条件下暂无任务'}</h3>
               <p>
                 {accounts.length === 0
-                  ? '请先添加一个小米账号（支持扫码、密码及导入 cURL），随后即可创建云相册、云录音或云盘自动备份任务。'
+                  ? '请先添加一个小米账号（支持扫码、密码及导入 cURL），随后即可创建云相册、云录音、云盘、云笔记、通讯录、短信或通话记录自动备份任务。'
                   : tasks.length === 0
-                    ? '点击右上角「新建备份任务」，选择备份云相册、云录音或云盘以及 NAS 目标目录即可开始。'
+                    ? '点击右上角「新建备份任务」，选择备份数据类型与 NAS 目标目录即可开始。'
                     : '可切换上方类型或账号筛选条件查看全部任务。'}
               </p>
             </div>
@@ -600,7 +600,15 @@ export function MiCloudBackupWorkbench() {
                                   ? '正在扫描云端录音'
                                   : isDrive
                                     ? '正在扫描云盘目录树'
-                                    : '正在扫描云端相册'
+                                    : isNote
+                                      ? '正在扫描云笔记与待办'
+                                      : isContact
+                                        ? '正在拉取云端通讯录'
+                                        : isSms
+                                          ? '正在扫描云端短信'
+                                          : isCalllog
+                                            ? '正在拉取云端通话记录'
+                                            : '正在扫描云端相册'
                                 : prog.phase === 'verifying'
                                   ? '正在校验本地文件'
                                   : prog.phase === 'repairing'
@@ -617,7 +625,15 @@ export function MiCloudBackupWorkbench() {
                               ? '正在扫描云端录音…'
                               : isDrive
                                 ? '正在扫描云盘目录树…'
-                                : '正在扫描云端相册…'
+                                : isNote
+                                  ? '正在扫描云笔记与待办…'
+                                  : isContact
+                                    ? '正在拉取云端通讯录…'
+                                    : isSms
+                                      ? '正在扫描云端短信…'
+                                      : isCalllog
+                                        ? '正在拉取云端通话记录…'
+                                        : '正在扫描云端相册…'
                             : prog.phase === 'verifying'
                               ? `正在校验：${prog.currentFile || '扫描中…'}`
                               : prog.phase === 'repairing'
@@ -660,7 +676,7 @@ export function MiCloudBackupWorkbench() {
           {accounts.length === 0 ? (
             <div className="mcb-card mcb-empty">
               <h3>尚未连接小米账号</h3>
-              <p>点击右上角「添加小米账号」，支持多账号同时常驻并独立管理云相册/云录音/云盘备份与端到端加密密钥。</p>
+              <p>点击右上角「添加小米账号」，支持多账号同时常驻并独立管理全部 7 类云端数据备份与端到端加密密钥。</p>
             </div>
           ) : (
             <div className="mcb-grid">
@@ -856,12 +872,12 @@ export function MiCloudBackupWorkbench() {
         existingTasks={tasks}
         onSwitchToEditTask={(existing) => {
           setEditingTask(existing);
-          toast(`已切换为编辑「${existing.name}」，直接勾选新增相册并保存即可保留已有同步记录`);
+          toast(`已切换为编辑「${existing.name}」，直接调整备份范围并保存即可保留已有同步记录`);
         }}
         onClose={() => setTaskModalOpen(false)}
         onSaved={(cursorReset) => {
           setTaskModalOpen(false);
-          toast(cursorReset ? '备份任务已保存，已重置扫描游标以补拉新增媒体类型' : '备份任务已保存');
+          toast(cursorReset ? '备份任务已保存，已重置扫描游标或同步状态以匹配新配置' : '备份任务已保存');
           void refreshState(true);
         }}
       />
@@ -1006,7 +1022,7 @@ export function MiCloudBackupWorkbench() {
       >
         {modalError ? <p role="alert" className="hg-modal-danger-box">{modalError}</p> : null}
         <p className="hg-modal-warn-box">
-          移除后将清理该账号在 NAS 上保存的登录凭据、端到端加密密钥与关联备份任务。<strong>不会</strong>删除 NAS 存储池中已备份的相册文件。
+          移除后将清理该账号在 NAS 上保存的登录凭据、端到端加密密钥与关联备份任务。<strong>不会</strong>删除 NAS 存储池中已备份的本地文件。
         </p>
       </HyperGlassModal>
 
@@ -1059,7 +1075,7 @@ export function MiCloudBackupWorkbench() {
       >
         {modalError ? <p role="alert" className="hg-modal-danger-box">{modalError}</p> : null}
         <p className="hg-modal-info-box">
-          删除任务仅移除任务配置与同步账本记录，<strong>不会</strong>删除 NAS 中已备份的照片与视频。
+          删除任务仅移除任务配置与同步账本记录，<strong>不会</strong>删除 NAS 中已备份的本地文件。
         </p>
       </HyperGlassModal>
     </div>

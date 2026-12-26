@@ -7,6 +7,7 @@ No raw encryption keys, captcha codes, or encryptTokens are ever logged.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -231,16 +232,26 @@ def unwrap_record_key(encrypt_info: dict[str, Any], app_keys: dict[int, str]) ->
             409,
         )
 
-    raw = b64u_decode(enc_rk_b64)
+    try:
+        raw = b64u_decode(enc_rk_b64)
+    except (binascii.Error, ValueError) as exc:
+        raise E2eeError("E2EE_METADATA_INVALID", "云端返回的 encryptedRecordKey 编码无效", 502) from exc
     if len(raw) <= 20:
         raise E2eeError("E2EE_RECORD_KEY_CORRUPT", "encryptedRecordKey 长度异常", 502)
     ct_with_tag = raw[:-4]
     expected_crc = struct.unpack(">I", raw[-4:])[0]
-    record_iv = b64u_decode(rec_iv_b64)
+    try:
+        record_iv = b64u_decode(rec_iv_b64)
+    except (binascii.Error, ValueError) as exc:
+        raise E2eeError("E2EE_METADATA_INVALID", "云端返回的 recordIV 编码无效", 502) from exc
     if len(record_iv) != 16:
         raise E2eeError("E2EE_INVALID_IV", f"recordIV 长度异常：{len(record_iv)}", 502)
     try:
-        record_key = aes_256_gcm_decrypt(b64u_decode(app_key_b64), record_iv, ct_with_tag, b"")
+        app_key_bytes = b64u_decode(app_key_b64)
+    except (binascii.Error, ValueError) as exc:
+        raise E2eeError("E2EE_METADATA_INVALID", "本地保存的 appKey 编码无效", 502) from exc
+    try:
+        record_key = aes_256_gcm_decrypt(app_key_bytes, record_iv, ct_with_tag, b"")
     except CryptoError as exc:
         raise E2eeError("E2EE_DECRYPT_FAILED", "recordKey AES-GCM 解包失败", 502) from exc
     actual_crc = zlib.crc32(record_key) & 0xFFFFFFFF

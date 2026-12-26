@@ -2666,4 +2666,43 @@ test('MiCloudBackup demo supports note, contact, sms, and calllog tasks with gua
     });
     assert.equal(vRes.status, 200);
   }
+
+  // Disabled includePrivateNotes must clear private path fields in demo mock
+  const noteNoPriv = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        id: noteOk.task.id,
+        name: '笔记与待办归档',
+        accountId: 'mi_demo_main',
+        taskType: 'note',
+        targetDir: '/nas/pool0/u10001/data/小米云笔记',
+        includePrivateNotes: false,
+        privateParentPath: '/nas/pool0/u10001/data/should_clear',
+        privateFolderName: 'should_clear',
+      }),
+    })
+  ).json()) as { ok: boolean; task: { privateParentPath: string; privateFolderName: string; privateEffectivePath: string } };
+  assert.equal(noteNoPriv.ok, true);
+  assert.equal(noteNoPriv.task.privateParentPath, '');
+  assert.equal(noteNoPriv.task.privateFolderName, '');
+  assert.equal(noteNoPriv.task.privateEffectivePath, '');
+
+  // Editing an existing gallery task must preserve syncedCount & lastRunAt
+  const gEdit = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        id: 'task_demo_1',
+        name: '主力相册每日备份-更新',
+        accountId: 'mi_demo_main',
+        taskType: 'gallery',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1', '2'],
+      }),
+    })
+  ).json()) as { ok: boolean; task: { syncedCount: number; lastRunAt: number | null } };
+  assert.equal(gEdit.ok, true);
+  assert.equal(gEdit.task.syncedCount, 1520);
+  assert.ok(gEdit.task.lastRunAt !== null);
 });

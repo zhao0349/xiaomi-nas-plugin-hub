@@ -36,6 +36,8 @@ from paths import sanitize_id_segment
 from structured_io import (
     atomic_write_bytes_file,
     format_local_ts,
+    safe_bool,
+    safe_int,
     sanitize_structured_name,
     strip_encrypt_info,
     write_structured_for_repair,
@@ -44,7 +46,8 @@ from structured_io import (
 PRIVATE_NOTE_FOLDER_ID = "2"
 NOTE_DEFAULT_FOLDER_LABEL = "未分类"
 _NOTE_DELETED_CODES = frozenset({11004, 20001, 50050, 50202, 40400})
-_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_TAG_STRIP_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s[^<>]*)?/?>")
+_NOTE_XML_TRIGGER_RE = re.compile(r"<(?:text|input|bullet|order|quote|img|sound|file|b|i|delete|del|s)\b", re.I)
 _SMILEY_ATT_RE = re.compile(r"☺\s*([A-Za-z0-9_.\-]{8,64})")
 _IMG_MIME_EXT = {
     "image/jpeg": ".jpg",
@@ -143,7 +146,7 @@ def list_notes_and_folders(
                 continue
             entries_by_id[nid] = entry
 
-        last_page = bool(data.get("lastPage", True))
+        last_page = safe_bool(data.get("lastPage"), True)
         next_tag = str(data.get("syncTag") or "").strip()
         if last_page or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
             break
@@ -189,7 +192,7 @@ def list_private_notes(
                 continue
             entries_by_id[nid] = entry
 
-        last_page = bool(data.get("lastPage", True))
+        last_page = safe_bool(data.get("lastPage"), True)
         next_last = str(data.get("lastNoteId") or "").strip()
         if last_page or not next_last or next_last == last_note_id or next_last in seen_ids:
             break
@@ -252,7 +255,7 @@ def list_todos(
                 continue
             records_by_id[rid] = rec
 
-        has_more = bool(data.get("hasMore", False))
+        has_more = safe_bool(data.get("hasMore"), False)
         next_tok = str(data.get("syncToken") or "").strip()
         if not has_more or not recs or not next_tok or next_tok == sync_token or next_tok in seen_tokens:
             break
@@ -274,7 +277,12 @@ def list_todos(
         clean_ent.setdefault("id", rid)
         out.append(clean_ent)
 
-    out.sort(key=lambda x: (int(x.get("isFinish") or 0), -(int(x.get("lastModifiedTime") or x.get("createTime") or 0))))
+    out.sort(
+        key=lambda x: (
+            1 if safe_bool(x.get("isFinish") if x.get("isFinish") is not None else x.get("is_finish"), False) else 0,
+            -safe_int(x.get("lastModifiedTime") or x.get("createTime")),
+        )
+    )
     return out
 
 
@@ -329,7 +337,7 @@ def summarize_notes(
                 if isinstance(r, dict) and str(r.get("status") or "normal").lower() != "deleted":
                     todo_count += 1
             next_tok = str(data.get("syncToken") or "").strip()
-            if not bool(data.get("hasMore")) or not recs or not next_tok or next_tok in seen:
+            if not safe_bool(data.get("hasMore"), False) or not recs or not next_tok or next_tok in seen:
                 break
             seen.add(next_tok)
             sync_token = next_tok
@@ -491,14 +499,20 @@ def _format_inline_xml(elem: ET.Element, attachment_rel_map: dict[str, str], use
 
 
 def _replace_smiley_attachments(text: str, attachment_rel_map: dict[str, str], used_atts: set[str]) -> str:
+    def _fmt_att(rel: str) -> str:
+        if rel.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")):
+            return f"![]({rel})"
+        return f"[附件]({rel})"
+
     def _sub(match: re.Match[str]) -> str:
         fid = match.group(1)
+        if fid in attachment_rel_map:
+            used_atts.add(fid)
+            return _fmt_att(attachment_rel_map[fid])
         for key, rel in attachment_rel_map.items():
-            if key == fid or key.startswith(fid) or fid.startswith(key):
+            if key.startswith(fid) or fid.startswith(key):
                 used_atts.add(key)
-                if rel.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")):
-                    return f"![]({rel})"
-                return f"[附件]({rel})"
+                return _fmt_att(rel)
         return match.group(0)
 
     return _SMILEY_ATT_RE.sub(_sub, text)
@@ -557,7 +571,7 @@ def note_xml_to_markdown(
     raw_body = str(note.get("content") or note.get("snippet") or "")
     if raw_body.strip():
         rendered_lines: list[str] = []
-        if "<text" in raw_body or "<input" in raw_body or "<bullet" in raw_body or "<order" in raw_body or "<img" in raw_body:
+        if _NOTE_XML_TRIGGER_RE.search(raw_body):
             try:
                 root = ET.fromstring(f"<xm_note_root>{raw_body}</xm_note_root>")
                 for child in root:
@@ -614,8 +628,16 @@ def note_xml_to_markdown(
 
 def render_todos_markdown(todos: list[dict[str, Any]]) -> str:
     """Render decrypted Xiaomi Cloud Todos grouped into pending and completed."""
-    pending = [t for t in todos if int(t.get("isFinish") or t.get("is_finish") or 0) == 0]
-    done = [t for t in todos if int(t.get("isFinish") or t.get("is_finish") or 0) != 0]
+    pending = [
+        t
+        for t in todos
+        if not safe_bool(t.get("isFinish") if t.get("isFinish") is not None else t.get("is_finish"), False)
+    ]
+    done = [
+        t
+        for t in todos
+        if safe_bool(t.get("isFinish") if t.get("isFinish") is not None else t.get("is_finish"), False)
+    ]
 
     def _fmt_item(item: dict[str, Any], checked: bool) -> str:
         text = str(item.get("plainText") or item.get("content") or "").strip().replace("\n", " ")
