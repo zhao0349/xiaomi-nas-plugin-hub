@@ -1557,8 +1557,9 @@ def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
         return value
 
     attempts = max(1, int(max_attempts))
+    redirected = from_stdin and not sys.stdin.isatty()
     try:
-        if from_stdin and not sys.stdin.isatty():
+        if redirected:
             line = getattr(sys.stdin, "buffer", sys.stdin).readline()
             return utf8_password(line).rstrip("\r\n")
         with warnings.catch_warnings():
@@ -1593,6 +1594,10 @@ def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
                     )
                 return password
     except UnicodeError as exc:
+        if not redirected and isinstance(exc, UnicodeDecodeError):
+            # getpass restores echo but skips its final newline if reading fails.
+            with contextlib.suppress(OSError):
+                print(file=sys.stderr, flush=True)
         raise DeployError(
             "LAN_PASSWORD_REQUIRED",
             "管理密码不是有效的 UTF-8，本次未保存密码。请将 SSH 客户端或密码输入文件切换为 UTF-8 后重试。",

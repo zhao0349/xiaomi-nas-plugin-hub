@@ -49,7 +49,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, BinaryIO, Callable, Iterator, Sequence
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
@@ -1666,7 +1666,7 @@ def open_interactive_terminal() -> InteractiveTerminal | None:
         stdin_fd = _ORIG_STDIN_FD if _ORIG_STDIN_FD is not None else sys.stdin.fileno()
         if os.isatty(stdin_fd):
             dup_fd = os.dup(stdin_fd)
-            stream = os.fdopen(dup_fd, "r", encoding="utf-8", errors="strict")
+            stream = os.fdopen(dup_fd, "rb", buffering=0)
             return _wrap_tty_stream(dup_fd, stream, sys.stderr)
     except (OSError, ValueError):
         pass
@@ -1677,7 +1677,7 @@ def open_interactive_terminal() -> InteractiveTerminal | None:
         tty_fd = os.open("/dev/tty", os.O_RDWR)
     except OSError:
         return None
-    reader = os.fdopen(tty_fd, "r", encoding="utf-8", errors="strict", closefd=False)
+    reader = os.fdopen(tty_fd, "rb", buffering=0, closefd=False)
     writer = os.fdopen(tty_fd, "w", encoding="utf-8", errors="replace", closefd=False)
 
     def _close() -> None:
@@ -1710,7 +1710,7 @@ def _unwind_on_sigterm() -> Iterator[None]:
 
 def _wrap_tty_stream(
     fd: int,
-    reader: Any,
+    reader: BinaryIO,
     writer: Any,
     *,
     closer: Callable[[], None] | None = None,
@@ -1718,6 +1718,10 @@ def _wrap_tty_stream(
     def _write(msg: str) -> None:
         writer.write(msg)
         writer.flush()
+
+    def _read_line() -> str:
+        # Invalid bytes must count as invalid input, never as an empty/default answer.
+        return reader.readline().decode("utf-8", errors="replace")
 
     def _read_secret(prompt: str) -> str:
         if termios is None or not os.isatty(fd):
@@ -1727,30 +1731,37 @@ def _wrap_tty_stream(
             )
         flags = termios.TCSAFLUSH | getattr(termios, "TCSASOFT", 0)
         with _unwind_on_sigterm():
+            restore = False
             try:
                 old_attrs = termios.tcgetattr(fd)
                 new_attrs = list(old_attrs)
                 new_attrs[3] &= ~termios.ECHO
+                # A signal can arrive as soon as tcsetattr changes the terminal.
+                restore = True
                 termios.tcsetattr(fd, flags, new_attrs)
             except termios.error as exc:
+                restore = False
                 raise InstallerError("LAN_PASSWORD_REQUIRED", "无法关闭终端回显，已取消安装。") from exc
-            try:
+            else:
                 _write(prompt)
                 line = reader.readline()
-            except UnicodeDecodeError as exc:
-                raise InstallerError("LAN_PASSWORD_REQUIRED", PASSWORD_ENCODING_ERROR) from exc
             finally:
-                try:
-                    termios.tcsetattr(fd, flags, old_attrs)
-                except termios.error as exc:
-                    raise InstallerError(
-                        "LAN_PASSWORD_REQUIRED", "无法恢复终端回显，本次未保存密码。请在终端执行 reset 后重试。",
-                    ) from exc
-                finally:
-                    _write("\n")
-        if line == "":
+                if restore:
+                    try:
+                        termios.tcsetattr(fd, flags, old_attrs)
+                    except termios.error as exc:
+                        raise InstallerError(
+                            "LAN_PASSWORD_REQUIRED", "无法恢复终端回显，本次未保存密码。请在终端执行 reset 后重试。",
+                        ) from exc
+                    finally:
+                        with suppress(OSError):
+                            _write("\n")
+        if not line:
             raise EOFError("EOF reading password from terminal")
-        return line.rstrip("\r\n")
+        try:
+            return line.decode("utf-8").rstrip("\r\n")
+        except UnicodeDecodeError as exc:
+            raise InstallerError("LAN_PASSWORD_REQUIRED", PASSWORD_ENCODING_ERROR) from exc
 
     def _close() -> None:
         if closer is not None:
@@ -1760,7 +1771,7 @@ def _wrap_tty_stream(
                 reader.close()
 
     return InteractiveTerminal(
-        read_line=reader.readline,
+        read_line=_read_line,
         read_secret=_read_secret,
         write=_write,
         close=_close,
@@ -1863,14 +1874,17 @@ def prompt_initial_password(tty: InteractiveTerminal, *, max_attempts: int = MAX
 
 def read_password_from_stdin() -> str:
     try:
+        stdin_is_tty = os.isatty(_ORIG_STDIN_FD) if _ORIG_STDIN_FD is not None else sys.stdin.isatty()
+        if stdin_is_tty:
+            raise InstallerError(
+                "LAN_PASSWORD_REQUIRED",
+                "交互终端请去掉 --lan-password-stdin，按提示输入密码。此参数仅用于管道或文件重定向。",
+            )
         if _ORIG_STDIN_FD is not None:
-            if os.isatty(_ORIG_STDIN_FD):
-                line = ""
-            else:
-                with os.fdopen(os.dup(_ORIG_STDIN_FD), "rb") as handle:
-                    line = handle.readline().decode("utf-8")
+            with os.fdopen(os.dup(_ORIG_STDIN_FD), "rb") as handle:
+                line = handle.readline().decode("utf-8")
         else:
-            line = "" if sys.stdin.isatty() else sys.stdin.readline()
+            line = sys.stdin.readline()
             line.encode("utf-8")  # Reject surrogateescaped bytes from Python's stdin.
     except UnicodeError as exc:
         raise InstallerError("LAN_PASSWORD_REQUIRED", PASSWORD_ENCODING_ERROR) from exc
@@ -2219,7 +2233,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repair", action="store_true", help="当本机已是目标版本时直接执行修复")
     parser.add_argument("--dry-run", action="store_true", help="完成下载、验签与预演检查，不实际修改设备")
     parser.add_argument("--public-key-sha256", default=None, help="显式核对官方发行公钥 DER SHA-256 指纹")
-    parser.add_argument("--lan-password-stdin", action="store_true", help="保存脚本后从标准输入读取一行初始管理密码，勿与 curl | sh 同用")
+    parser.add_argument("--lan-password-stdin", action="store_true", help="保存脚本后从管道或文件重定向读取一行初始管理密码，勿与 curl | sh 同用")
     parser.add_argument("--root", type=Path, default=Path("/"), help="指定隔离根目录（仅测试演练使用）")
     parser.add_argument("--no-system", action="store_true", help="跳过 systemctl/nginx 系统命令")
     return parser

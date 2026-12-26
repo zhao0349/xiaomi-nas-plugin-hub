@@ -7,7 +7,9 @@ import importlib.util
 import io
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -449,15 +451,15 @@ class InstallScriptTest(unittest.TestCase):
             self.assertEqual(exc.exception.code, "AMBIGUOUS_USER_ID")
 
             buf = io.StringIO()
-            tty = mod.InteractiveTerminal(
-                read_line=lambda: "2\n",
-                read_secret=lambda _p: "",
-                write=buf.write,
-                close=lambda: None,
-            )
+            # Bad bytes must not select a default owner, cancel the prompt or confirm repair.
+            answers = io.BytesIO(b"\xff\n2\n\xff\nu10001\ny\xff\n")
+            tty = mod._wrap_tty_stream(0, answers, buf)
             self.assertEqual(mod.resolve_owner_id(root, None, tty), "u10002")
+            self.assertIn("输入无效", buf.getvalue())
             self.assertIn("[1] u10001", buf.getvalue())
             self.assertIn("[2] u10002", buf.getvalue())
+            self.assertEqual(mod.resolve_owner_id(root / "empty", None, tty), "u10001")
+            self.assertFalse(mod._confirm_repair(tty, HUB_VERSION))
 
             access = hub_dir / "native-access.json"
             access.write_text('{"user_id": "u10005"}', encoding="utf-8")
@@ -465,7 +467,7 @@ class InstallScriptTest(unittest.TestCase):
             self.assertEqual(mod.resolve_owner_id(root, "10099", None), "u10099")
 
     def test_initial_password_requires_echo_control_or_redirected_input(self) -> None:
-        reader = io.StringIO("unread\n")
+        reader = io.BytesIO(b"unread\n")
         writer = io.StringIO()
         tty = self.mod._wrap_tty_stream(0, reader, writer)
         with patch.object(self.mod, "termios", None), self.assertRaises(self.mod.InstallerError) as error:
@@ -479,6 +481,7 @@ class InstallScriptTest(unittest.TestCase):
             with self.assertRaises(self.mod.InstallerError) as error:
                 self.mod.read_password_from_stdin()
             self.assertEqual(error.exception.code, "LAN_PASSWORD_REQUIRED")
+            self.assertIn("curl | sh", str(error.exception))
             source.write("测试首次部署的非 ASCII 密码\n".encode("utf-8"))
             source.seek(0)
             self.assertEqual(self.mod.read_password_from_stdin(), "测试首次部署的非 ASCII 密码")
@@ -530,14 +533,14 @@ class InstallScriptTest(unittest.TestCase):
     def test_password_prompt_stops_on_echo_errors_and_restores_after_interrupt(self) -> None:
         mod = self.mod
         termios = mod.termios
-        reader, writer = io.StringIO("unread\n"), io.StringIO()
+        reader, writer = io.BytesIO(b"unread\n"), io.StringIO()
         tty = mod._wrap_tty_stream(0, reader, writer)
         original = [0, 0, 0, termios.ECHO]
         with (patch.object(os, "isatty", return_value=True),
               patch.object(mod, "_ORIG_STDIN_FD", 0),
               patch.object(termios, "tcgetattr", return_value=original),
               patch.object(termios, "tcsetattr") as change):
-            with self.assertRaises(mod.InstallerError) as failure:
+            with self.assertRaisesRegex(mod.InstallerError, "去掉 --lan-password-stdin") as failure:
                 mod.read_password_from_stdin()
             self.assertEqual(failure.exception.code, "LAN_PASSWORD_REQUIRED")
 
@@ -559,6 +562,58 @@ class InstallScriptTest(unittest.TestCase):
             with self.assertRaisesRegex(mod.InstallerError, "reset"):
                 tty.read_secret("password: ")
             self.assertTrue(writer.getvalue().endswith("password: \n"))
+
+            change.side_effect = [None, termios.error("cannot restore")]
+            with (patch.object(writer, "flush", side_effect=[None, BrokenPipeError()]),
+                  self.assertRaisesRegex(mod.InstallerError, "reset")):
+                tty.read_secret("password: ")
+
+    @unittest.skipUnless(hasattr(os, "openpty"), "POSIX SSH terminal")
+    def test_tty_invalid_password_bytes_and_sigterm_at_echo_change(self) -> None:
+        mod = self.mod
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        os.set_blocking(slave, False)
+        with patch.object(mod, "_ORIG_STDIN_FD", slave), contextlib.redirect_stderr(io.StringIO()) as writer:
+            tty = mod.open_interactive_terminal()
+        self.addCleanup(tty.close)
+        original = mod.termios.tcgetattr(slave)
+        set_attrs = mod.termios.tcsetattr
+
+        def interrupt_after_change(fd, flags, attrs):
+            set_attrs(fd, flags, attrs)
+            if not attrs[3] & mod.termios.ECHO:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+        # The terminal has changed, but tcsetattr has not returned to the caller yet.
+        previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with (patch.object(mod.termios, "tcsetattr", side_effect=interrupt_after_change),
+              patch.object(writer, "write", side_effect=BrokenPipeError()),
+              self.assertRaises(SystemExit) as exit_signal):
+            tty.read_secret("password: ")
+        self.assertEqual(exit_signal.exception.code, 143)
+        self.assertEqual(mod.termios.tcgetattr(slave), original)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+        def custom_handler(signum, frame):
+            self.fail("unexpected SIGTERM")
+
+        def enter_invalid_bytes(prompt):
+            if prompt.strip():
+                self.assertIs(signal.getsignal(signal.SIGTERM), custom_handler)
+                self.assertFalse(mod.termios.tcgetattr(slave)[3] & mod.termios.ECHO)
+                os.write(master, b"\xb2\xe2" * 12 + b"\n")
+                self.assertTrue(select.select([slave], [], [], 2)[0])
+
+        signal.signal(signal.SIGTERM, custom_handler)
+        with (patch.object(writer, "write", side_effect=enter_invalid_bytes),
+              self.assertRaisesRegex(mod.InstallerError, "UTF-8") as failure):
+            tty.read_secret("password: ")
+        self.assertEqual(failure.exception.code, "LAN_PASSWORD_REQUIRED")
+        self.assertEqual(mod.termios.tcgetattr(slave), original)
+        self.assertIs(signal.getsignal(signal.SIGTERM), custom_handler)
 
     @unittest.skipUnless(os.name == "posix", "POSIX SSH shell")
     def test_shell_entrypoints_ignore_ssh_python_settings(self) -> None:
