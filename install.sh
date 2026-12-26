@@ -21,7 +21,7 @@ fi
 
 exec 3<&0
 export XMHUB_INSTALLER_STDIN_FD=3
-exec "$PYTHON_BIN" -B - "$@" <<'__XMHUB_INSTALL_PY__'
+exec "$PYTHON_BIN" -I -B -X utf8 - "$@" <<'__XMHUB_INSTALL_PY__'
 # --- XMHUB_INSTALLER_PY_BEGIN ---
 """Self-contained verified online installer for Xiaomi NAS Plugin Hub."""
 
@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 from contextlib import suppress
 from dataclasses import dataclass
-import getpass
 import hashlib
 import http.client
 import ipaddress
@@ -1573,7 +1572,7 @@ def inspect_existing_hub(resolved_root: Path, expected_official_fp: str) -> dict
         if installed_version is None:
             with suppress(OSError, ValueError, KeyError, TypeError, InstallerError):
                 entry = json.loads(_read_regular_file(entry_json, max_bytes=256 * 1024).decode("utf-8"))
-                raw_ver = str((entry.get("info") or {}).get("version") or "").strip()
+                raw_ver = str(entry["info"]["version"]).strip()
                 parse_version(raw_ver)
                 installed_version = raw_ver
 
@@ -1634,7 +1633,7 @@ def detect_owner_candidates(resolved_root: Path) -> tuple[str | None, list[str]]
                 obj = json.loads(_read_regular_file(target, max_bytes=256 * 1024).decode("utf-8"))
                 val: Any = obj
                 for k in key_path:
-                    val = val[k] if isinstance(val, dict) else None
+                    val = val.get(k) if isinstance(val, dict) else None
                 if isinstance(val, str) and USER_ID_RE.fullmatch(val.strip()):
                     installed_uid = normalize_user_id(val)
                     break
@@ -1661,24 +1660,14 @@ class InteractiveTerminal:
 
 
 def open_interactive_terminal() -> InteractiveTerminal | None:
-    if _ORIG_STDIN_FD is not None:
-        try:
-            if os.isatty(_ORIG_STDIN_FD):
-                dup_fd = os.dup(_ORIG_STDIN_FD)
-                stream = os.fdopen(dup_fd, "r", encoding="utf-8", errors="replace")
-                return _wrap_tty_stream(dup_fd, stream, sys.stdout)
-        except OSError:
-            pass
-    elif sys.stdin.isatty():
-        def fallback_secret(prompt: str) -> str:
-            return getpass.getpass(prompt)
-
-        return InteractiveTerminal(
-            read_line=sys.stdin.readline,
-            read_secret=fallback_secret,
-            write=lambda msg: (sys.stdout.write(msg), sys.stdout.flush())[1],
-            close=lambda: None,
-        )
+    try:
+        stdin_fd = _ORIG_STDIN_FD if _ORIG_STDIN_FD is not None else sys.stdin.fileno()
+        if os.isatty(stdin_fd):
+            dup_fd = os.dup(stdin_fd)
+            stream = os.fdopen(dup_fd, "r", encoding="utf-8", errors="replace")
+            return _wrap_tty_stream(dup_fd, stream, sys.stdout)
+    except (OSError, ValueError):
+        pass
 
     if os.name == "nt":
         return None
@@ -1712,19 +1701,24 @@ def _wrap_tty_stream(
         writer.flush()
 
     def _read_secret(prompt: str) -> str:
-        _write(prompt)
-        if termios is not None and os.isatty(fd):
+        if termios is None or not os.isatty(fd):
+            raise InstallerError(
+                "LAN_PASSWORD_REQUIRED",
+                "当前终端无法关闭回显。请使用支持隐藏输入的 SSH 终端，或保存脚本后通过 --lan-password-stdin 提供密码。",
+            )
+        try:
             old_attrs = termios.tcgetattr(fd)
             new_attrs = list(old_attrs)
-            new_attrs[3] = new_attrs[3] & ~termios.ECHO
+            new_attrs[3] &= ~termios.ECHO
             try:
                 termios.tcsetattr(fd, termios.TCSADRAIN, new_attrs)
+                _write(prompt)
                 line = reader.readline()
             finally:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
                 _write("\n")
-        else:
-            line = reader.readline()
+        except termios.error as exc:
+            raise InstallerError("LAN_PASSWORD_REQUIRED", "无法控制终端回显，已取消安装。") from exc
         if line == "":
             raise EOFError("EOF reading password from terminal")
         return line.rstrip("\r\n")
@@ -1841,15 +1835,21 @@ def prompt_initial_password(tty: InteractiveTerminal, *, max_attempts: int = MAX
 def read_password_from_stdin() -> str:
     if _ORIG_STDIN_FD is not None:
         try:
-            if not os.isatty(_ORIG_STDIN_FD):
+            if os.isatty(_ORIG_STDIN_FD):
+                line = ""
+            else:
                 with os.fdopen(os.dup(_ORIG_STDIN_FD), "r", encoding="utf-8", errors="replace") as handle:
-                    pw = handle.readline().rstrip("\r\n")
-                    if len(pw.strip()) < MIN_PASSWORD_LENGTH:
-                        raise InstallerError("WEAK_PASSWORD", "从标准输入读取的管理密码少于 12 个字符或为空。")
-                    return pw
+                    line = handle.readline()
         except OSError as exc:
             raise InstallerError("LAN_PASSWORD_REQUIRED", f"无法从标准输入读取密码：{exc}") from exc
-    pw = sys.stdin.readline().rstrip("\r\n")
+    else:
+        line = "" if sys.stdin.isatty() else sys.stdin.readline()
+    if not line:
+        raise InstallerError(
+            "LAN_PASSWORD_REQUIRED",
+            "未从标准输入读到密码。使用 curl | sh 时请直接按提示输入，自动安装请先保存脚本再从标准输入传入密码。",
+        )
+    pw = line.rstrip("\r\n")
     if len(pw.strip()) < MIN_PASSWORD_LENGTH:
         raise InstallerError("WEAK_PASSWORD", "从标准输入读取的管理密码少于 12 个字符或为空。")
     return pw
@@ -1882,7 +1882,10 @@ def _invoke_deploy_script(
     cmd = [sh_bin, str(deploy_sh), *args, "--json"]
     run_kwargs: dict[str, Any] = {}
     if os.name != "nt":
-        env = os.environ.copy()
+        # Older releases start Python without -I. Keep SSH Python settings out of
+        # that interpreter too, and match the UTF-8 password and JSON streams.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env.update(PYTHONNOUSERSITE="1", PYTHONUTF8="1")
         env["PATH"] = _augmented_posix_path(env.get("PATH"))
         run_kwargs["env"] = env
     proc = subprocess.run(

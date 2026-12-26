@@ -33,7 +33,7 @@
 
 ## 使用前提与共存边界
 
-- **设备环境**：已开启 `root` SSH 权限的小米 NAS（目前主要基于 ARM64 架构的 RP05 开发与验证），系统需具备原生的 `python3`（3.10+）、`systemd` 与 `nginx`。
+- **设备环境**：已开启 `root` SSH 权限的小米 NAS（目前主要基于 ARM64 架构的 RP05 开发与验证），系统需具备原生的 `python3`（3.10+）、`openssl`、`systemd` 与 `nginx`。
 - **容器插件要求**：如需使用 `dockerctl`、`qbittorrent` 或 `motrix`，NAS 需已开启 Docker 服务。
 - **原厂共存与数据安全**：不改动或接管小米官方应用市场与原厂应用；程序文件、插件配置和 `/nas/pool0` 用户数据分目录存放，绝不触碰 `/nas/pool0/*/bak`。
 
@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main
 
 引导脚本内嵌了项目官方发行公钥与指纹，会自动优选可用下载源拉取当前稳定版安装包并完成 SHA-256 与 ECDSA 签名核验，随后自动识别机主账号、引导设置局域网登录密码并完成部署与自检；安装完成后会在终端直接打印局域网访问地址与本机 HTTPS 证书指纹。完整交互说明、无 `curl` 备选命令以及离线手工安装流程请见 **[RP05 首次安装指南](docs/INSTALL.md)**；如遇到浏览器自签证书警告、客户端找不到市场入口或固定图标未生效等问题，可先查阅[首次安装常见问题](docs/INSTALL.md#首次安装常见问题)。
 
-从 Hub 1.2.0 起，插件市场与各款业务插件改为独立发版。部署完成后，市场会在线拉取项目签名清单，并从对应插件各自的 Release 自动选源下载及核验 `.mihub` 安装包；如果 NAS 处于离线环境，也可以先在联网电脑上打开对应 `plugin-<插件 ID>-v<版本>` 标签下载 `.mihub` 附件，再到市场右上角的「自定义安装 → 手动安装」上传安装——仓内第一方签名包即使在关闭开发者模式时也能正常安装。[GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) · [CNB 镜像 Releases](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/releases)
+从 Hub 1.2.0 起，插件市场与各款业务插件独立发版。市场会按在线签名清单自动选择下载源并核验 `.mihub` 安装包。如果 NAS 离线，可在联网电脑上从 [`plugins` 滚动发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugins) 下载所需插件的 `.mihub` 附件。较早的版本仍可在 `plugin-<插件 ID>-v<版本>` 标签下找到。回到市场右上角的「自定义安装 → 手动安装」上传即可，安装第一方签名包无需开启开发者模式。[GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) · [CNB 镜像 Releases](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/releases)
 
 如需离线安装 Hub 本体或从源码自行打包，请参阅[首次安装指南（离线步骤）](docs/INSTALL.md#离线安装与手工核验签名)与[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)。若要使用 PC 增量备份，先在需要备份的 Windows 电脑上解压并运行一次伴侣程序，之后即可直接从电脑端的 PC 备份工作台一键唤起。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
 
