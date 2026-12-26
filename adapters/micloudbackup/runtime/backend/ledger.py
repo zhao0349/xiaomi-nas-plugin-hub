@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from paths import drive_smb_name_key
+
 MAX_RUNS_RETAINED = 200
 
 
@@ -111,6 +113,14 @@ class AccountLedger:
                     failed_count INTEGER NOT NULL DEFAULT 0,
                     bytes_transferred INTEGER NOT NULL DEFAULT 0,
                     message TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS drive_path_segments (
+                    task_id TEXT NOT NULL,
+                    parent_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    base_key TEXT NOT NULL,
+                    segment TEXT NOT NULL,
+                    PRIMARY KEY (task_id, parent_id, node_id, base_key)
                 );
                 CREATE TABLE IF NOT EXISTS drive_nodes (
                     task_id TEXT NOT NULL,
@@ -685,6 +695,51 @@ class AccountLedger:
             ).fetchone()
         return self._drive_node_row_to_dict(row) if row is not None else None
 
+    def _drive_path_segments_locked(self, task_id: str) -> list[tuple[str, str, str, str]]:
+        rows = self._conn.execute(
+            "SELECT parent_id, node_id, base_key, segment FROM drive_path_segments WHERE task_id = ? "
+            "ORDER BY parent_id, node_id, base_key",
+            (task_id,),
+        ).fetchall()
+        occupied = {}
+        result = []
+        for row in rows:
+            parent, nid, base, segment = tuple(row)
+            slot = (parent, drive_smb_name_key(segment))
+            if slot in occupied and occupied[slot] != nid:
+                # Return only the deterministic winner. Keep the invalid
+                # assignment on disk until a replacement is written atomically.
+                continue
+            occupied[slot] = nid
+            result.append((parent, nid, base, segment))
+        return result
+
+    def list_drive_path_segments(self, task_id: str) -> list[tuple[str, str, str, str]]:
+        with self._lock:
+            return self._drive_path_segments_locked(task_id)
+
+    def reserve_drive_path_segments(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
+        with self._lock, self._conn:
+            existing = self._drive_path_segments_locked(task_id)
+            occupied = {(parent, drive_smb_name_key(segment)): nid for parent, nid, _, segment in existing}
+            valid_keys = {(parent, nid, base) for parent, nid, base, _ in existing}
+            for parent, nid, base, segment in rows:
+                slot = (parent, drive_smb_name_key(segment))
+                if slot in occupied and occupied[slot] != nid:
+                    raise ValueError("conflicting Drive sibling name reservation")
+                key = (parent, nid, base)
+                if key in valid_keys:
+                    continue
+                # Only invalid/missing keys can be replaced. A conflicting
+                # row's removal and fresh assignment share one transaction.
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO drive_path_segments "
+                    "(task_id, parent_id, node_id, base_key, segment) VALUES (?, ?, ?, ?, ?)",
+                    (task_id, parent, nid, base, segment),
+                )
+                valid_keys.add(key)
+                occupied[slot] = nid
+
     def reset_task_target_state(self, task_id: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
@@ -693,6 +748,7 @@ class AccountLedger:
             self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def delete_drive_nodes(self, task_id: str) -> None:
@@ -709,6 +765,7 @@ class AccountLedger:
             self._conn.execute("DELETE FROM sync_runs WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def record_run_start(
