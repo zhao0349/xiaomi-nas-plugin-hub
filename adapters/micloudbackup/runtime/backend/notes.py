@@ -115,6 +115,18 @@ def _resolve_explicit_last_page(data: dict[str, Any], label: str) -> bool:
     return lp if lp is not None else (not hm)
 
 
+def _list_id(raw: Any) -> str:
+    return str(raw).strip() if isinstance(raw, (str, int)) and not isinstance(raw, bool) else ""
+
+
+def _active_list_id(raw: Any, label: str) -> str:
+    """Reject malformed active rows instead of silently publishing an incomplete list."""
+    value = _list_id(raw)
+    if not value:
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{label}缺少有效 ID，已中止覆盖", 502)
+    return value
+
+
 def _parse_extra_info(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -154,11 +166,11 @@ def list_notes_and_folders(
             raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记文件夹字段格式异常，已中止覆盖", 502)
         for f in raw_folders or []:
             if not isinstance(f, dict):
-                continue
+                raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记文件夹包含无效条目，已中止覆盖", 502)
             if str(f.get("status") or "normal").lower() == "deleted":
                 continue
-            fid = str(f.get("id") if f.get("id") is not None else f.get("folderId") or "").strip()
-            if fid and fid != PRIVATE_NOTE_FOLDER_ID:
+            fid = _active_list_id(f.get("id") if f.get("id") is not None else f.get("folderId"), "云笔记文件夹")
+            if fid != PRIVATE_NOTE_FOLDER_ID:
                 folders[fid] = str(f.get("subject") or f.get("name") or f"文件夹_{fid[-4:]}")
 
         raw_entries = data.get("entries")
@@ -166,15 +178,14 @@ def list_notes_and_folders(
             raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记列表缺少有效 entries 数组，已中止覆盖", 502)
         for entry in raw_entries:
             if not isinstance(entry, dict):
-                continue
-            nid = str(entry.get("id") or "").strip()
-            if not nid:
-                continue
+                raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记列表包含无效条目，已中止覆盖", 502)
+            # Private entries are outside this list's scope, even if they omit ordinary-note fields.
             if str(entry.get("folderId") or "0").strip() == PRIVATE_NOTE_FOLDER_ID:
                 continue
             if str(entry.get("status") or "normal").lower() == "deleted":
-                entries_by_id.pop(nid, None)
+                entries_by_id.pop(_list_id(entry.get("id")), None)
                 continue
+            nid = _active_list_id(entry.get("id"), "云笔记条目")
             entries_by_id[nid] = entry
 
         last_page = _resolve_explicit_last_page(data, "云笔记列表")
@@ -223,13 +234,11 @@ def list_private_notes(
             raise MiCloudError("PAGINATION_INCOMPLETE", "私密笔记列表缺少有效 entries 数组，已中止覆盖", 502)
         for entry in raw_entries:
             if not isinstance(entry, dict):
-                continue
-            nid = str(entry.get("id") or "").strip()
-            if not nid:
-                continue
+                raise MiCloudError("PAGINATION_INCOMPLETE", "私密笔记列表包含无效条目，已中止覆盖", 502)
             if str(entry.get("status") or "normal").lower() == "deleted":
-                entries_by_id.pop(nid, None)
+                entries_by_id.pop(_list_id(entry.get("id")), None)
                 continue
+            nid = _active_list_id(entry.get("id"), "私密笔记条目")
             entries_by_id[nid] = entry
 
         last_page = _resolve_explicit_last_page(data, "私密笔记列表")
@@ -294,13 +303,14 @@ def list_todos(
             raise MiCloudError("PAGINATION_INCOMPLETE", "待办清单缺少有效 records 数组，已中止覆盖", 502)
         for rec in recs:
             if not isinstance(rec, dict):
-                continue
-            rid = str(rec.get("id") or "").strip()
-            if not rid:
-                continue
+                raise MiCloudError("PAGINATION_INCOMPLETE", "待办清单包含无效记录，已中止覆盖", 502)
             if str(rec.get("status") or "normal").lower() == "deleted":
-                records_by_id.pop(rid, None)
+                records_by_id.pop(_list_id(rec.get("id")), None)
                 continue
+            rid = _active_list_id(rec.get("id"), "待办记录")
+            cj = rec.get("contentJson")
+            if not isinstance(cj, dict) or ("entity" in cj and not isinstance(cj["entity"], dict)):
+                raise MiCloudError("PAGINATION_INCOMPLETE", "待办记录缺少有效正文对象，已中止覆盖", 502)
             records_by_id[rid] = rec
 
         last_page = _resolve_explicit_last_page(data, "待办清单")
@@ -319,8 +329,8 @@ def list_todos(
 
     out: list[dict[str, Any]] = []
     for rid, rec in records_by_id.items():
-        cj = rec.get("contentJson") if isinstance(rec.get("contentJson"), dict) else {}
-        ent = dict(cj.get("entity") if isinstance(cj.get("entity"), dict) else cj)
+        cj = rec["contentJson"]
+        ent = dict(cj.get("entity", cj))
         enc = ent.get("encryptInfo") if isinstance(ent.get("encryptInfo"), dict) else None
         if enc is not None and enc.get("encryptedRecordKey"):
             rkey, riv = unwrap_record_key(enc, micloud_keys)
@@ -809,7 +819,11 @@ def download_note_attachment(
     except (TaskCancelledError, ItemDeletedOnCloudError, E2eeError):
         raise
     except MiCloudError as exc:
-        if exc.code in ("AUTH_EXPIRED", "REPAIR_TARGET_EXISTS", "REPAIR_TARGET_UNSAFE", "STAGING_DIR_UNSAFE", "SHARED_LEGACY_PATH_CONFLICT", "TARGET_NAME_CONFLICT"):
+        if exc.code in (
+            "AUTH_EXPIRED", "REPAIR_TARGET_EXISTS", "REPAIR_TARGET_UNSAFE", "STAGING_DIR_UNSAFE",
+            "SHARED_LEGACY_PATH_CONFLICT", "TARGET_NAME_CONFLICT", "TASK_DIR_NOT_EMPTY",
+            "TASK_DIR_UNSAFE", "TASK_DIR_CONFLICT",
+        ):
             raise
 
     # Legacy fallback: GET /file/full?type=note_img&fileid=...
@@ -846,6 +860,8 @@ def download_note_attachment(
     if digest and hashlib.sha1(raw).hexdigest().lower() != str(digest).strip().lower():
         raise MiCloudError("NOTE_ATTACHMENT_SHA1_MISMATCH", "笔记附件 SHA-1 校验失败", 502)
 
+    if ensure_dest_dir is not None:
+        ensure_dest_dir()
     target_logical = f"{dest_logical_dir.rstrip('/')}/{final_filename}"
     if repair_mode in ("redownload", "overwrite", "copy"):
         return write_structured_for_repair(

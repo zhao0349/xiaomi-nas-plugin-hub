@@ -708,7 +708,6 @@ export function TaskModal({
       driveFolderNameMap,
     ],
   );
-  const sameDestOverlaps = overlaps.filter((o) => o.sameDestLabels.length > 0);
   const diffDestOverlaps = overlaps.filter((o) => o.diffDestLabels.length > 0);
   const directoryConflicts = useMemo(
     () =>
@@ -1720,46 +1719,8 @@ export function TaskModal({
             </div>
           ) : null}
 
-          {overlaps.length > 0 ? (
+          {blockingDirectoryConflicts.length === 0 && diffDestOverlaps.length > 0 ? (
             <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-overlap-warn">
-              {sameDestOverlaps.length > 0 ? (
-                <div className="mcb-form-stack" style={{ gap: 6 }}>
-                  <p style={{ margin: 0 }}>
-                    <strong>
-                      {isRecorder
-                        ? '检测到重叠分类（落盘路径一致）：'
-                        : isDrive
-                          ? '检测到重叠云盘范围（落盘路径一致）：'
-                          : isStructured
-                            ? '检测到重叠任务（落盘路径一致）：'
-                            : '检测到重叠相册（落盘路径一致）：'}
-                    </strong>
-                    {sameDestOverlaps
-                      .map(
-                        (o) =>
-                          `「${o.task.name}」（${formatOverlapLabelPreview(
-                            o.sameDestLabels,
-                            3,
-                            isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册',
-                          )}）`,
-                      )
-                      .join('；')}
-                    。已有文件将按本地 SHA-1 直接跳过，不会重复下载或覆盖；但仍建议直接编辑原任务扩大范围，或在保存新任务后停用/删除旧任务（删除任务不会删除已备份的 NAS 文件）。
-                  </p>
-                  {!editingTask && sameDestOverlaps.length === 1 && onSwitchToEditTask ? (
-                    <div>
-                      <button
-                        type="button"
-                        className="hg-btn hg-btn-sm"
-                        onClick={() => onSwitchToEditTask(sameDestOverlaps[0].task)}
-                        data-testid="mcb-switch-to-edit-overlap"
-                      >
-                        改为编辑原任务「{sameDestOverlaps[0].task.name}」
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
               {diffDestOverlaps.length > 0 ? (
                 <p style={{ margin: 0 }}>
                   <strong>

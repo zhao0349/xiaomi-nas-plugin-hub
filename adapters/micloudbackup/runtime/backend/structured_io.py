@@ -117,7 +117,10 @@ def read_stream_bytes_checked(
     incomplete_code: str = "STREAM_INCOMPLETE",
     incomplete_msg: str = "响应传输被截断或不完整，已拒绝覆盖本地备份",
 ) -> bytes:
-    """Read a binary HTTP stream verifying Content-Length (when uncompressed & unchunked) and IncompleteRead."""
+    """Read a complete, non-range HTTP stream and verify its length where known."""
+    if int(getattr(resp, "status", 200)) == 206:
+        raise MiCloudError(incomplete_code, f"{incomplete_msg}（HTTP 206）", 502)
+
     headers = getattr(resp, "headers", None)
     expected_len: int | None = None
     if headers is not None:
@@ -125,15 +128,25 @@ def read_stream_bytes_checked(
         if callable(get_hdr):
             ce = str(get_hdr("Content-Encoding") or get_hdr("content-encoding") or "").strip().lower()
             te = str(get_hdr("Transfer-Encoding") or get_hdr("transfer-encoding") or "").strip().lower()
-            raw_cl = get_hdr("Content-Length") or get_hdr("content-length")
-            if raw_cl is not None and str(raw_cl).strip() != "":
-                if (not ce or ce == "identity") and "chunked" not in te:
-                    cl_text = str(raw_cl).strip()
-                    if not cl_text.isdigit():
-                        raise MiCloudError(incomplete_code, f"{incomplete_msg}（Content-Length 无效）", 502)
+            content_range = get_hdr("Content-Range")
+            if content_range is None:
+                content_range = get_hdr("content-range")
+            if content_range is not None:
+                raise MiCloudError(incomplete_code, f"{incomplete_msg}（意外的 Content-Range）", 502)
+
+            raw_cl = get_hdr("Content-Length")
+            if raw_cl is None:
+                raw_cl = get_hdr("content-length")
+            if raw_cl is not None and (not ce or ce == "identity") and "chunked" not in te:
+                cl_text = str(raw_cl).strip()
+                if not cl_text.isascii() or not cl_text.isdigit():
+                    raise MiCloudError(incomplete_code, f"{incomplete_msg}（Content-Length 无效）", 502)
+                try:
                     expected_len = int(cl_text)
-                    if expected_len > max_bytes:
-                        raise MiCloudError(too_large_code, too_large_msg, 502)
+                except ValueError as exc:
+                    raise MiCloudError(incomplete_code, f"{incomplete_msg}（Content-Length 无效）", 502) from exc
+                if expected_len > max_bytes:
+                    raise MiCloudError(too_large_code, too_large_msg, 502)
 
     chunks: list[bytes] = []
     total = 0
@@ -392,7 +405,12 @@ def read_existing_json_file(
     if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
         raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径为符号链接或非普通文件，已中止覆盖：{logical_path}", 400)
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(str(host_path), flags)
     except FileNotFoundError:

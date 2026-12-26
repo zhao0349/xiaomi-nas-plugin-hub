@@ -1,0 +1,180 @@
+"""Offline regressions for SMS identity, retained paths and master archive recovery."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+if __package__:
+    from .test_micloudbackup_backend import DataPoolSandbox, service
+else:  # unittest discover -s tests
+    from test_micloudbackup_backend import DataPoolSandbox, service
+
+
+class _StructuredClient:
+    def __init__(self) -> None:
+        self.threads: dict[str, list[dict[str, Any]]] = {"t1": []}
+        self.locked: list[dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = [{"id": "cl1", "number": "10086", "type": "incoming"}]
+
+    def send_auto_renewal(self) -> bool:
+        return True
+
+    def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+        url_path = urlsplit(path).path
+        if url_path == "/sms/full/thread":
+            data = {"hasMore": False, "entries": [{"entry": {"threadId": tid}} for tid in self.threads]}
+        elif url_path.endswith("/pagination"):
+            tid = url_path.split("/")[-2]
+            data = {"nodata": True, "entries": self.threads[tid]}
+        elif url_path == "/sms/locked":
+            data = {"hasMore": False, "entries": self.locked}
+        elif url_path == "/phonecall/full":
+            data = {"lastPage": True, "entries": self.calls}
+        else:
+            raise AssertionError(path)
+        return 200, {"code": 0, "data": data}
+
+
+class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
+    @contextlib.contextmanager
+    def _task(self, client: _StructuredClient, *, kind: str = "sms", **options: Any):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data = pool / "u100" / "data"
+            data.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _session, _on_change: client,
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_fixture"
+                svc._accounts_meta[aid] = {"userId": "100", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
+                task_opts = {
+                    "name": "fixture",
+                    "accountId": aid,
+                    "taskType": kind,
+                    "targetDir": "/nas/pool0/u100/data/archive",
+                    "smsIncludeLocked": True,
+                    "smsExportCsv": True,
+                    "smsExportMarkdown": True,
+                    "smsLookupContacts": False,
+                    "calllogExportCsv": True,
+                    "calllogLookupContacts": False,
+                    "schedule": "manual",
+                }
+                task_opts.update(options)
+                task_id = svc.save_task(task_opts)["task"]["id"]
+                yield svc, task_id, data / "archive"
+            finally:
+                svc.close()
+
+    def _run(self, svc, task_id: str, *, status: str = "succeeded") -> None:
+        svc.enqueue_task(task_id, mode="sync", trigger_type="manual")
+        self.assertTrue(svc.run_next_job_sync())
+        self.assertEqual(svc.list_runs(task_id=task_id, limit=1)[0]["status"], status)
+
+    def _repair(self, svc, task_id: str, item_id: str, action: str) -> None:
+        svc.enqueue_repair(task_id, [{"itemId": item_id, "action": action}])
+        self.assertTrue(svc.run_next_job_sync())
+        self.assertEqual(svc.list_runs(task_id=task_id, limit=1)[0]["status"], "succeeded")
+
+    def _verify(self, svc, task_id: str) -> list[dict[str, Any]]:
+        svc.enqueue_verify(task_id, verify_mode="deep")
+        self.assertTrue(svc.run_next_job_sync())
+        return svc.get_verify_report(task_id)["report"]["items"]
+
+    def test_anonymous_sms_thread_identity_and_unambiguous_locked_join(self) -> None:
+        msg = {"id": "", "address": "10086", "body": "same-body", "folder": 0, "localTime": 1700000000000}
+        for threads in (["t1"], ["t1", "t2"]):
+            with self.subTest(threads=threads), self._task(_StructuredClient()) as (svc, task_id, target):
+                client = svc._get_client("acct_fixture")
+                client.threads = {tid: [{**msg, "threadId": None}] for tid in threads}
+                client.locked = [{**msg}]
+                self._run(svc, task_id)
+                path = target / "sms_archive.json"
+                result = json.loads(path.read_text(encoding="utf-8"))["messages"]
+                if len(threads) == 1:
+                    self.assertEqual(len(result), 1)
+                    self.assertEqual(result[0]["threadId"], "t1")
+                    self.assertTrue(result[0]["locked"])
+                    # Previous four-field anonymous IDs must migrate to the
+                    # thread-aware identity without re-importing duplicates.
+                    legacy = json.dumps([1700000000000, "10086", "same-body", 0], ensure_ascii=False).encode("utf-8")
+                    result[0]["id"] = f"anon:{hashlib.sha256(legacy).hexdigest()[:16]}"
+                    path.write_text(json.dumps({"count": 1, "messages": result}), encoding="utf-8")
+                    self._run(svc, task_id)
+                    migrated = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(migrated["count"], 1)
+                    self.assertTrue(migrated["messages"][0]["locked"])
+                    self.assertEqual(migrated["messages"][0]["threadId"], "t1")
+                else:
+                    self.assertEqual(len(result), 3)
+                    self.assertEqual({m["threadId"] for m in result if m.get("threadId")}, {"t1", "t2"})
+                    self.assertTrue(next(m for m in result if not m.get("threadId"))["locked"])
+                    self.assertFalse(any(m.get("locked") for m in result if m.get("threadId")))
+                stable = path.read_bytes()
+                self._run(svc, task_id)
+                self.assertEqual(path.read_bytes(), stable)
+
+    def test_forgotten_sms_conversation_file_keeps_its_physical_path(self) -> None:
+        client = _StructuredClient()
+        client.threads["t1"] = [{"id": "m1", "address": "a:b", "body": "first"}]
+        with self._task(client) as (svc, task_id, target):
+            self._run(svc, task_id)
+            retained = target / "conversations" / "a_b.md"
+            retained.write_bytes(b"locally preserved conversation file")
+            self.assertEqual(self._verify(svc, task_id)[0]["itemId"], "sms_conv:a:b")
+            self._repair(svc, task_id, "sms_conv:a:b", "forget")
+            self.assertEqual(retained.read_bytes(), b"locally preserved conversation file")
+            client.threads["t1"].append({"id": "m2", "address": "a/b", "body": "second"})
+            self._run(svc, task_id)
+            self.assertEqual(retained.read_bytes(), b"locally preserved conversation file")
+            rows = svc._get_ledger("acct_fixture").iter_synced_items(task_id)
+            conversations = {r["itemId"]: r["relPath"] for r in rows if r["itemId"].startswith("sms_conv:")}
+            self.assertEqual(len(conversations), 2)
+            self.assertEqual(len(set(conversations.values())), 2)
+            self.assertNotIn("conversations/a_b.md", conversations.values())
+            self._run(svc, task_id)
+            rows = svc._get_ledger("acct_fixture").iter_synced_items(task_id)
+            self.assertEqual({r["itemId"]: r["relPath"] for r in rows if r["itemId"].startswith("sms_conv:")}, conversations)
+            self.assertEqual(retained.read_bytes(), b"locally preserved conversation file")
+
+    def test_corrupt_master_after_forget_still_allows_explicit_recovery(self) -> None:
+        for kind in ("sms", "calllog"):
+            client = _StructuredClient()
+            client.threads["t1"] = [{"id": "m1", "address": "10086", "body": "first"}]
+            with self.subTest(kind=kind), self._task(
+                client, kind=kind, smsExportCsv=False, smsExportMarkdown=False, calllogExportCsv=False,
+            ) as (svc, task_id, target):
+                self._run(svc, task_id)
+                archive = target / f"{kind}_archive.json"
+                bad_bytes = b"{corrupt-master"
+                archive.write_bytes(bad_bytes)
+                item_id = f"{kind}:json"
+                self.assertEqual(self._verify(svc, task_id)[0]["itemId"], item_id)
+                self._repair(svc, task_id, item_id, "forget")
+                self.assertEqual(svc._get_ledger("acct_fixture").iter_synced_items(task_id), [])
+                self._run(svc, task_id, status="failed")
+                report = self._verify(svc, task_id)
+                self.assertEqual([(r["itemId"], r["status"]) for r in report], [(item_id, "sha1_mismatch")])
+                self._repair(svc, task_id, item_id, "copy")
+                self.assertEqual(archive.read_bytes(), bad_bytes)
+                self.assertEqual(self._verify(svc, task_id)[0]["itemId"], item_id)
+                self._repair(svc, task_id, item_id, "overwrite")
+                self.assertEqual(json.loads(archive.read_text(encoding="utf-8"))["count"], 1)
+                self.assertTrue(any(p.read_bytes() == bad_bytes for p in (target / "_history").rglob("*") if p.is_file()))
+                self.assertEqual(self._verify(svc, task_id), [])
+                self._run(svc, task_id)

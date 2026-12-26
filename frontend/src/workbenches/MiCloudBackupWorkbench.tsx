@@ -333,7 +333,6 @@ export function MiCloudBackupWorkbench() {
                   },
                   tasks,
                 );
-                const sameOverlaps = cardOverlaps.filter((o) => o.sameDestLabels.length > 0);
                 const diffOverlaps = cardOverlaps.filter((o) => o.diffDestLabels.length > 0);
                 const hasPrivatePath = Boolean(
                   ((!isRecorder && !isDrive && !isStructured && task.includePrivateAlbum) ||
@@ -678,15 +677,9 @@ export function MiCloudBackupWorkbench() {
                       <span className="mcb-card-sub">{task.lastRunMessage}</span>
                     ) : null}
 
-                    {cardOverlaps.length > 0 ? (
+                    {!task.blockedCode && diffOverlaps.length > 0 ? (
                       <span className="mcb-card-sub" data-testid={`mcb-task-overlap-${task.id}`}>
-                        {sameOverlaps.length > 0
-                          ? `与 ${sameOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.sameDestLabels, 3, overlapUnit)}）`).join('、')} 路径重叠：自动 SHA-1 去重，建议合并或停用旧任务`
-                          : ''}
-                        {sameOverlaps.length > 0 && diffOverlaps.length > 0 ? '；' : ''}
-                        {diffOverlaps.length > 0
-                          ? `与 ${diffOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.diffDestLabels, 3, overlapUnit)}）`).join('、')} 存在不同目录副本`
-                          : ''}
+                        {diffOverlaps.map((o) => `与「${o.task.name}」（${formatOverlapLabelPreview(o.diffDestLabels, 3, overlapUnit)}）存在不同目录副本`).join('；')}
                       </span>
                     ) : null}
                   </article>

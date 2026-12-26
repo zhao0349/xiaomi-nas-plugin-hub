@@ -100,8 +100,8 @@ def fetch_contacts_initdata(
         raw_content = data.get("content")
         if isinstance(raw_content, dict):
             for cid, item in raw_content.items():
-                if not isinstance(item, dict):
-                    continue
+                if not isinstance(item, dict) or not str(cid).strip():
+                    raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效联系人记录", 502)
                 if str(item.get("status") or "normal").lower() == "deleted":
                     contacts_by_id.pop(str(cid), None)
                     continue
@@ -111,25 +111,44 @@ def fetch_contacts_initdata(
         elif isinstance(raw_content, list):
             for item in raw_content:
                 if not isinstance(item, dict):
-                    continue
-                cid = str(item.get("id") or "").strip()
+                    raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效联系人记录", 502)
+                raw_id = item.get("id")
+                if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+                    raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效联系人 ID", 502)
+                cid = str(raw_id).strip()
                 if not cid:
-                    continue
+                    raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效联系人 ID", 502)
                 if str(item.get("status") or "normal").lower() == "deleted":
                     contacts_by_id.pop(cid, None)
                     continue
                 contacts_by_id[cid] = strip_encrypt_info(dict(item))
 
-        for grp in data.get("group") or data.get("groups") or []:
+        raw_groups = data.get("group")
+        if raw_groups is None or raw_groups == [] or raw_groups == {}:
+            raw_groups = data.get("groups")
+        if raw_groups is None or raw_groups == {}:
+            raw_groups = []
+        if isinstance(raw_groups, dict):
+            group_entries = raw_groups.items()
+        elif isinstance(raw_groups, list):
+            group_entries = ((None, grp) for grp in raw_groups)
+        else:
+            raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效分组集合", 502)
+        for map_gid, grp in group_entries:
             if not isinstance(grp, dict):
-                continue
-            gid = str(grp.get("id") or "").strip()
+                raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效分组记录", 502)
+            raw_gid = map_gid if map_gid is not None else grp.get("id")
+            if isinstance(raw_gid, bool) or not isinstance(raw_gid, (str, int)):
+                raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效分组 ID", 502)
+            gid = str(raw_gid).strip()
             if not gid:
-                continue
+                raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应含无效分组 ID", 502)
             if str(grp.get("status") or "normal").lower() == "deleted":
                 groups_by_id.pop(gid, None)
                 continue
-            groups_by_id[gid] = strip_encrypt_info(dict(grp))
+            clean_group = strip_encrypt_info(dict(grp))
+            clean_group.setdefault("id", gid)
+            groups_by_id[gid] = clean_group
 
         lp = parse_optional_strict_bool(data.get("lastPage"), field_name="通讯录 lastPage")
         hm = parse_optional_strict_bool(data.get("hasMore"), field_name="通讯录 hasMore")

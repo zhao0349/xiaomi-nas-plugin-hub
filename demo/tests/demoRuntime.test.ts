@@ -2833,3 +2833,101 @@ test('MiCloudBackup demo supports note, contact, sms, and calllog tasks with gua
     }
   }
 });
+
+test('MiCloudBackup demo validates running-task scope sets and private-folder input', async () => {
+  const router = new DemoBackendRouter();
+  // The demo executes manual runs immediately; inject the equivalent running
+  // task state to exercise the save endpoint's real validation branch.
+  const mock = router.plugins.micloudbackup as unknown as {
+    tasks: Array<{ id: string; runtimeState: string }>;
+  };
+  const base = '/nas/pool0/u10001/data';
+  const save = async (payload: Record<string, unknown>) => {
+    const response = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({ accountId: 'mi_demo_main', ...payload }),
+    });
+    return {
+      status: response.status,
+      body: await response.json() as { task?: { id: string; runtimeState: string }; errorCode?: string },
+    };
+  };
+  const scenarios = [
+    {
+      config: { taskType: 'drive', name: '运行云盘', targetDir: `${base}/scope-drive`,
+        driveScope: 'selected', selectedDriveFolderIds: ['folder1', 'folder2'], includeDriveRootFiles: false },
+      reordered: { selectedDriveFolderIds: ['folder2', 'folder1', 'folder2'] },
+      changed: [{ selectedDriveFolderIds: ['folder1'] }],
+    },
+    {
+      config: { taskType: 'recorder', name: '运行录音', targetDir: `${base}/scope-rec`,
+        selectedCategories: ['recorder', 'fm'] },
+      reordered: { selectedCategories: ['fm', 'recorder'] },
+      changed: [{ selectedCategories: ['recorder'] }, { dirPreset: 'category_flat' }],
+    },
+    {
+      config: { taskType: 'gallery', name: '运行相册', targetDir: `${base}/scope-gallery`,
+        selectedAlbumIds: ['1', '2'], selectedSharedAlbumIds: ['shared1', 'shared2'] },
+      reordered: { selectedAlbumIds: ['2', '1'], selectedSharedAlbumIds: ['shared2', 'shared1'] },
+      changed: [{ selectedSharedAlbumIds: ['shared1'] }, { dirPreset: 'album_ym' }, { mediaFilter: 'image' }],
+    },
+  ];
+  for (const { config, reordered, changed } of scenarios) {
+    const created = await save(config);
+    assert.equal(created.status, 200);
+    const id = created.body.task!.id;
+    mock.tasks.find((t) => t.id === id)!.runtimeState = 'running';
+    const unchanged = await save({ ...config, id, ...reordered });
+    assert.equal(unchanged.status, 200);
+    assert.equal(unchanged.body.task?.runtimeState, 'running');
+    for (const patch of changed) {
+      const result = await save({ ...config, id, ...patch });
+      assert.equal(result.status, 409);
+      assert.equal(result.body.errorCode, 'TASK_RUNNING');
+    }
+    // The omitted preset meant the default on creation. Explicitly sending
+    // that default when editing must remain allowed (and vice versa).
+    if (config.taskType === 'recorder' || config.taskType === 'gallery') {
+      const defPreset = config.taskType === 'recorder' ? 'category_ym' : 'album_flat';
+      const explicit = await save({ ...config, id, dirPreset: defPreset });
+      assert.equal(explicit.status, 200);
+      assert.equal(explicit.body.task?.runtimeState, 'running');
+      assert.equal((await save({ ...config, id })).status, 200);
+      if (config.taskType === 'gallery') {
+        const noAlbums = await save({ ...config, id, selectedAlbumIds: undefined, selectedSharedAlbumIds: undefined });
+        assert.equal(noAlbums.status, 400);
+        assert.equal(noAlbums.body.errorCode, 'TASK_NO_ALBUMS');
+      } else {
+        // Missing categories default to all, rather than to the old subset.
+        const allCategories = await save({ ...config, id, selectedCategories: undefined });
+        assert.equal(allCategories.status, 409);
+        assert.equal(allCategories.body.errorCode, 'TASK_RUNNING');
+      }
+    }
+  }
+
+  for (const taskType of ['gallery', 'note']) {
+    const config = {
+      name: `运行私密-${taskType}`, taskType, targetDir: `${base}/scope-private-${taskType}`,
+      ...(taskType === 'gallery' ? {
+        selectedAlbumIds: ['1'], includePrivateAlbum: true, privateAlbumConfirmed: true,
+      } : {
+        includePrivateNotes: true, privateNotesConfirmed: true,
+      }),
+      privateFolderName: '私密备份',
+    };
+    const created = await save(config);
+    assert.equal(created.status, 200);
+    const id = created.body.task!.id;
+    mock.tasks.find((t) => t.id === id)!.runtimeState = 'running';
+    const sameEffectiveParent = await save({ ...config, id, privateParentPath: `${config.targetDir}/` });
+    assert.equal(sameEffectiveParent.status, 200);
+    assert.equal(sameEffectiveParent.body.task?.runtimeState, 'running');
+    const invalid = await save({ ...config, id, privateFolderName: undefined });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.errorCode, 'PRIVATE_FOLDER_INVALID');
+    const changed = await save({ ...config, id, privateFolderName: '新私密备份' });
+    assert.equal(changed.status, 409);
+    assert.equal(changed.body.errorCode, 'TASK_RUNNING');
+  }
+});

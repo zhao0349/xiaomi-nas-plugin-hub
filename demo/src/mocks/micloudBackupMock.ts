@@ -805,53 +805,107 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         parsedGalConfPriv = pConfAlb.value;
         parsedGalHideDot = pDotAlb.value;
       }
+      const ids = (value: unknown): string[] =>
+        Array.isArray(value) ? [...new Set(value.map(String).map((x) => x.trim()).filter(Boolean))].sort() : [];
+      const differ = (a: string[], b: string[]) => JSON.stringify(ids(a)) !== JSON.stringify(ids(b));
+      const validCats = ['recorder', 'phonecall', 'fm', 'app'] as const;
+      const selectedCats = body.selectedCategories == null
+        ? [...validCats]
+        : validCats.filter((c) => ids(body.selectedCategories).includes(c));
+      if (taskType === 'recorder' && body.selectedCategories != null &&
+          (!Array.isArray(body.selectedCategories) || ids(body.selectedCategories).some((c) => !selectedCats.includes(c as typeof validCats[number])))) {
+        return errorResponse('包含无效的录音分类', 400, { errorCode: 'TASK_INVALID_CATEGORIES' });
+      }
+      if (taskType === 'recorder' && selectedCats.length === 0) {
+        return errorResponse('请至少选择一个录音分类', 400, { errorCode: 'TASK_NO_CATEGORIES' });
+      }
+      const defaultPreset = taskType === 'recorder' ? 'category_ym' : 'album_flat';
+      const parsedPreset = String(body.dirPreset || defaultPreset).trim() as MockTask['dirPreset'];
+      const validPresets = taskType === 'recorder'
+        ? new Set(['category_ym', 'category_flat', 'ym_category', 'ym_flat', 'flat'])
+        : new Set(['album_flat', 'album_ym', 'ym_flat', 'ym_album', 'album_ym_dash']);
+      if ((taskType === 'recorder' || taskType === 'gallery') && !validPresets.has(parsedPreset)) {
+        return errorResponse('无效的目录结构预设', 400, { errorCode: 'TASK_INVALID_PRESET' });
+      }
+      const parsedMediaFilter = String(body.mediaFilter || 'all').trim() as MockTask['mediaFilter'];
+      if (taskType === 'gallery' && !['all', 'image', 'video'].includes(parsedMediaFilter)) {
+        return errorResponse('无效的媒体类型筛选选项', 400, { errorCode: 'TASK_INVALID_MEDIA_FILTER' });
+      }
+      const selectedAlbums = ids(body.selectedAlbumIds).filter((id) => id !== '1000');
+      const selectedShared = ids(body.selectedSharedAlbumIds);
+      if (taskType === 'gallery' && selectedAlbums.length === 0 && selectedShared.length === 0 && !parsedGalIncPriv) {
+        return errorResponse('请至少选择一个相册或启用私密相册备份', 400, { errorCode: 'TASK_NO_ALBUMS' });
+      }
+      const driveScope = String(body.driveScope || 'all').trim() as MockTask['driveScope'];
+      if (taskType === 'drive' && !['all', 'selected'].includes(driveScope)) {
+        return errorResponse('无效的云盘备份范围选项', 400, { errorCode: 'TASK_INVALID_DRIVE_SCOPE' });
+      }
+      if (taskType === 'drive' && body.selectedDriveFolderIds != null && !Array.isArray(body.selectedDriveFolderIds)) {
+        return errorResponse('云盘文件夹列表格式无效', 400, { errorCode: 'TASK_INVALID_DRIVE_FOLDERS' });
+      }
+      const selectedDriveFolderIds = driveScope === 'selected' ? ids(body.selectedDriveFolderIds) : [];
+      const includeDriveRootFiles = driveScope === 'all' || Boolean(body.includeDriveRootFiles);
+      if (taskType === 'drive' && driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles) {
+        return errorResponse('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件', 400, {
+          errorCode: 'TASK_NO_DRIVE_SCOPE',
+        });
+      }
       if (prevTask && prevTask.runtimeState === 'running') {
         const nextTarget = String(body.targetDir || prevTask.targetDir).trim();
-        const targetChanged = normalizeDemoPathKey(nextTarget) !== normalizeDemoPathKey(prevTask.targetDir);
-        const driveScopeChanged =
-          taskType === 'drive' &&
-          ((body.driveScope === 'selected' ? 'selected' : 'all') !== prevTask.driveScope ||
-            Boolean(body.includeDriveRootFiles ?? prevTask.includeDriveRootFiles) !== prevTask.includeDriveRootFiles);
+        const targetChanged = prevTask.accountId !== String(body.accountId || '') ||
+          normalizeDemoPathKey(nextTarget) !== normalizeDemoPathKey(prevTask.targetDir);
+        let scopeChanged = false;
         let privChanged = false;
-        if (taskType === 'gallery') {
-          const prevOn = Boolean(prevTask.includePrivateAlbum);
-          if (parsedGalIncPriv !== prevOn) {
-            privChanged = true;
-          } else if (parsedGalIncPriv) {
-            const effName = parsedGalHideDot ? `.${String(body.privateFolderName || '')}` : String(body.privateFolderName || '');
-            const nextEff = `${String(body.privateParentPath || nextTarget).replace(/\/+$/, '')}/${effName}`;
-            privChanged = normalizeDemoPathKey(nextEff) !== normalizeDemoPathKey(prevTask.privateEffectivePath);
+        if (taskType === 'drive') {
+          scopeChanged =
+            driveScope !== prevTask.driveScope ||
+            differ(selectedDriveFolderIds, prevTask.driveScope === 'selected' ? prevTask.selectedDriveFolderIds : []) ||
+            includeDriveRootFiles !== (prevTask.driveScope === 'all' || prevTask.includeDriveRootFiles);
+        } else if (taskType === 'recorder') {
+          scopeChanged = differ(selectedCats, prevTask.selectedCategories) ||
+            parsedPreset !== (prevTask.dirPreset || 'category_ym');
+        } else if (taskType === 'gallery' || taskType === 'note') {
+          const isGallery = taskType === 'gallery';
+          const prevOn = Boolean(isGallery ? prevTask.includePrivateAlbum : prevTask.includePrivateNotes);
+          const nextOn = isGallery ? parsedGalIncPriv : parsedNoteIncPriv;
+          const nextConfirmed = isGallery ? parsedGalConfPriv : parsedNoteConfPriv;
+          if (nextOn && !prevOn && !nextConfirmed) {
+            return errorResponse('首次启用私密备份须完成二次确认', 400, { errorCode: 'PRIVATE_CONFIRM_REQUIRED' });
           }
-        } else if (taskType === 'note') {
-          const prevOn = Boolean(prevTask.includePrivateNotes);
-          if (parsedNoteIncPriv !== prevOn || Boolean(body.includeTodo ?? true) !== Boolean(prevTask.includeTodo ?? true)) {
-            privChanged = true;
-          } else if (parsedNoteIncPriv) {
-            const effName = parsedNoteHideDot ? `.${String(body.privateFolderName || '')}` : String(body.privateFolderName || '');
-            const nextEff = `${String(body.privateParentPath || nextTarget).replace(/\/+$/, '')}/${effName}`;
-            privChanged = normalizeDemoPathKey(nextEff) !== normalizeDemoPathKey(prevTask.privateEffectivePath);
+          let nextEff = '';
+          if (nextOn) {
+            const r = validateDemoPrivateFolder(
+              String(body.privateParentPath || nextTarget).trim(),
+              String(body.privateFolderName || ''),
+              isGallery ? parsedGalHideDot : parsedNoteHideDot,
+            );
+            if (!r.ok) return errorResponse(r.error, 400, { errorCode: r.code });
+            const intraErr = checkDemoIntraTaskPrivateConflict(taskType, nextTarget, r.effectivePath);
+            if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
+            nextEff = r.effectivePath;
+          }
+          privChanged = nextOn !== prevOn ||
+            (nextOn && normalizeDemoPathKey(nextEff) !== normalizeDemoPathKey(prevTask.privateEffectivePath));
+          if (isGallery) {
+            scopeChanged =
+              differ(selectedAlbums, prevTask.selectedAlbumIds) ||
+              differ(selectedShared, prevTask.selectedSharedAlbumIds) ||
+              parsedMediaFilter !== (prevTask.mediaFilter || 'all') ||
+              parsedPreset !== (prevTask.dirPreset || 'album_flat');
+          } else {
+            scopeChanged = Boolean(body.includeTodo ?? true) !== Boolean(prevTask.includeTodo ?? true);
           }
         } else if (taskType === 'sms') {
-          privChanged = Boolean(body.smsIncludeLocked ?? true) !== Boolean(prevTask.smsIncludeLocked ?? true);
+          scopeChanged = Boolean(body.smsIncludeLocked ?? true) !== Boolean(prevTask.smsIncludeLocked ?? true);
         }
-        if (targetChanged || driveScopeChanged || privChanged) {
+        if (targetChanged || scopeChanged || privChanged) {
           return errorResponse('任务正在运行，请先停止后再修改目标目录、私密目录或备份范围', 409, {
             errorCode: 'TASK_RUNNING',
           });
         }
       }
       if (taskType === 'recorder') {
-        const validCats = ['recorder', 'phonecall', 'fm', 'app'] as const;
-        const selectedCats = Array.isArray(body.selectedCategories)
-          ? validCats.filter((c) => (body.selectedCategories as unknown[]).map(String).includes(c))
-          : [...validCats];
-        if (selectedCats.length === 0) {
-          return errorResponse('请至少选择一个录音分类', 400, { errorCode: 'TASK_NO_CATEGORIES' });
-        }
-        const validRecPresets = new Set(['category_ym', 'category_flat', 'ym_category', 'ym_flat', 'flat']);
-        const dirPreset = validRecPresets.has(String(body.dirPreset))
-          ? (String(body.dirPreset) as MockTask['dirPreset'])
-          : 'category_ym';
+        const dirPreset = parsedPreset;
         const recTargetDir = String(body.targetDir || `${DEMO_DATA_ROOT}/小米云录音`);
         const recConflict = findDemoDirConflict(this.tasks, idx >= 0 ? id : '', recTargetDir, '');
         if (recConflict) {
@@ -861,7 +915,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
             { errorCode: 'TASK_DIR_CONFLICT' },
           );
         }
-        const recChanged = !prevTask || normalizeDemoPathKey(recTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
+        const recChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
+          normalizeDemoPathKey(recTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
         if (recChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(recTargetDir))) {
           return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
             errorCode: 'TASK_DIR_NOT_EMPTY',
@@ -903,25 +958,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           lastRunAt: prevTask?.lastRunAt ?? null,
           lastRunStatus: prevTask?.lastRunStatus ?? '',
           lastRunMessage: prevTask?.lastRunMessage ?? '',
-          runtimeState: 'idle',
-          progress: null,
+          runtimeState: prevTask?.runtimeState ?? 'idle',
+          progress: prevTask?.progress ?? null,
         };
         if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
         else this.tasks.push(task);
         return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath: '', cursorReset: false });
       }
       if (taskType === 'drive') {
-        const driveScope: MockTask['driveScope'] = body.driveScope === 'selected' ? 'selected' : 'all';
-        const selectedDriveFolderIds = Array.isArray(body.selectedDriveFolderIds)
-          ? Array.from(new Set(body.selectedDriveFolderIds.map(String).filter(Boolean)))
-          : [];
-        const includeDriveRootFiles =
-          driveScope === 'all' ? true : Boolean(body.includeDriveRootFiles);
-        if (driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles) {
-          return errorResponse('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件', 400, {
-            errorCode: 'TASK_NO_DRIVE_SCOPE',
-          });
-        }
         const validModes = new Set(['smart', 'append_only', 'strict']);
         const driveSyncMode = validModes.has(String(body.driveSyncMode))
           ? (String(body.driveSyncMode) as MockTask['driveSyncMode'])
@@ -935,7 +979,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
             { errorCode: 'TASK_DIR_CONFLICT' },
           );
         }
-        const drvChanged = !prevTask || normalizeDemoPathKey(drvTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
+        const drvChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
+          normalizeDemoPathKey(drvTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
         if (drvChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(drvTargetDir))) {
           return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
             errorCode: 'TASK_DIR_NOT_EMPTY',
@@ -977,8 +1022,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           lastRunAt: prevTask?.lastRunAt ?? null,
           lastRunStatus: prevTask?.lastRunStatus ?? '',
           lastRunMessage: prevTask?.lastRunMessage ?? '',
-          runtimeState: 'idle',
-          progress: null,
+          runtimeState: prevTask?.runtimeState ?? 'idle',
+          progress: prevTask?.progress ?? null,
         };
         if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
         else this.tasks.push(task);
@@ -1006,7 +1051,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
               });
             }
             const res = validateDemoPrivateFolder(
-              String(body.privateParentPath || structTargetDir),
+              String(body.privateParentPath || structTargetDir).trim(),
               String(body.privateFolderName || ''),
               privHideDot,
             );
@@ -1029,7 +1074,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
             { errorCode: 'TASK_DIR_CONFLICT' },
           );
         }
-        const structChanged = !prevTask || normalizeDemoPathKey(structTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
+        const structChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
+          normalizeDemoPathKey(structTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
         if (structChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(structTargetDir))) {
           return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
             errorCode: 'TASK_DIR_NOT_EMPTY',
@@ -1079,9 +1125,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           calllogExportCsv: taskType === 'calllog' ? Boolean(body.calllogExportCsv ?? true) : false,
           calllogLookupContacts: taskType === 'calllog' ? Boolean(body.calllogLookupContacts ?? true) : false,
           includePrivateAlbum: false,
-          privateParentPath: taskType === 'note' && Boolean(body.includePrivateNotes) ? String(body.privateParentPath || '') : '',
-          privateFolderName: taskType === 'note' && Boolean(body.includePrivateNotes) ? String(body.privateFolderName || '') : '',
-          privateHideDot: taskType === 'note' && Boolean(body.includePrivateNotes) ? Boolean(body.privateHideDot ?? true) : true,
+          privateParentPath: incPrivNotes ? String(body.privateParentPath || structTargetDir).trim().replace(/\/+$/, '') : '',
+          privateFolderName: incPrivNotes ? String(body.privateFolderName || '') : '',
+          privateHideDot: privHideDot,
           privateEffectivePath,
           dirPreset: 'album_flat',
           mediaFilter: 'all',
@@ -1100,8 +1146,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           lastRunAt: prevTask?.lastRunAt ?? null,
           lastRunStatus: prevTask?.lastRunStatus ?? '',
           lastRunMessage: prevTask?.lastRunMessage ?? '',
-          runtimeState: 'idle',
-          progress: null,
+          runtimeState: prevTask?.runtimeState ?? 'idle',
+          progress: prevTask?.progress ?? null,
         };
         if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
         else this.tasks.push(task);
@@ -1112,7 +1158,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       let privateEffectivePath = '';
       if (includePrivate) {
         const res = validateDemoPrivateFolder(
-          String(body.privateParentPath || galTargetDir),
+          String(body.privateParentPath || galTargetDir).trim(),
           String(body.privateFolderName || ''),
           parsedGalHideDot,
         );
@@ -1134,7 +1180,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           { errorCode: 'TASK_DIR_CONFLICT' },
         );
       }
-      const galChanged = !prevTask || normalizeDemoPathKey(galTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
+      const galChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
+          normalizeDemoPathKey(galTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
       if (galChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(galTargetDir))) {
         return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
@@ -1156,23 +1203,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           errorCode: 'PRIVATE_CONFIRM_REQUIRED',
         });
       }
-      const selectedAlbums = Array.isArray(body.selectedAlbumIds)
-        ? body.selectedAlbumIds.map(String).filter((id) => id !== '1000')
-        : [];
-      const selectedShared = Array.isArray(body.selectedSharedAlbumIds)
-        ? body.selectedSharedAlbumIds.map(String)
-        : [];
-      if (selectedAlbums.length === 0 && selectedShared.length === 0 && !includePrivate) {
-        return errorResponse('请至少选择一个相册或启用私密相册备份', 400, { errorCode: 'TASK_NO_ALBUMS' });
-      }
-      const validPresets = new Set(['album_flat', 'album_ym', 'ym_flat', 'ym_album', 'album_ym_dash']);
-      const dirPreset = validPresets.has(String(body.dirPreset))
-        ? (String(body.dirPreset) as MockTask['dirPreset'])
-        : 'album_flat';
-      const validFilters = new Set(['all', 'image', 'video']);
-      const mediaFilter = validFilters.has(String(body.mediaFilter))
-        ? (String(body.mediaFilter) as MockTask['mediaFilter'])
-        : 'all';
+      const dirPreset = parsedPreset;
+      const mediaFilter = parsedMediaFilter;
       const prevFilter = prevTask?.mediaFilter ?? 'all';
       const cursorReset = Boolean(prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
       const task: MockTask = {
@@ -1190,9 +1222,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         includeDriveRootFiles: false,
         driveSyncMode: 'smart',
         includePrivateAlbum: includePrivate,
-        privateParentPath: String(body.privateParentPath || ''),
-        privateFolderName: String(body.privateFolderName || ''),
-        privateHideDot: Boolean(body.privateHideDot ?? true),
+        privateParentPath: includePrivate ? String(body.privateParentPath || galTargetDir).trim().replace(/\/+$/, '') : '',
+        privateFolderName: includePrivate ? String(body.privateFolderName || '') : '',
+        privateHideDot: parsedGalHideDot,
         privateEffectivePath,
         dirPreset,
         mediaFilter,
@@ -1211,8 +1243,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         lastRunAt: prevTask?.lastRunAt ?? null,
         lastRunStatus: prevTask?.lastRunStatus ?? '',
         lastRunMessage: prevTask?.lastRunMessage ?? '',
-        runtimeState: 'idle',
-        progress: null,
+        runtimeState: prevTask?.runtimeState ?? 'idle',
+        progress: prevTask?.progress ?? null,
       };
       if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
       else this.tasks.push(task);

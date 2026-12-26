@@ -203,7 +203,8 @@ def list_thread_messages(
             if enc is not None and enc.get("encryptedRecordKey") and msg.get("body"):
                 msg["body"] = decrypt_e2ee_text(str(msg["body"]), enc, micloud_keys)
             clean_msg = strip_encrypt_info(msg)
-            clean_msg.setdefault("threadId", clean_tid)
+            if not str(clean_msg.get("threadId") or "").strip():
+                clean_msg["threadId"] = clean_tid
             mid = str(clean_msg.get("id") or "").strip() or _fallback_sms_id(clean_msg)
             clean_msg["id"] = mid
             msgs_by_id[mid] = clean_msg
@@ -323,17 +324,37 @@ def _sms_peer_number(msg: dict[str, Any]) -> str:
     return str(raw or "").strip()
 
 
-def _fallback_sms_id(row: dict[str, Any]) -> str:
-    sig_raw = json.dumps(
-        [
-            safe_int(row.get("localTime") or row.get("serverTime")),
-            _sms_peer_number(row),
-            str(row.get("body") or ""),
-            safe_int(row.get("folder"), -1),
-        ],
-        ensure_ascii=False,
-    ).encode("utf-8")
+def _sms_thread_id(row: dict[str, Any]) -> str:
+    return str(row.get("threadId") or "").strip()
+
+
+def _sms_anon_signature(row: dict[str, Any], thread_id: str | None) -> str:
+    fields = [
+        safe_int(row.get("localTime") or row.get("serverTime")),
+        _sms_peer_number(row),
+        str(row.get("body") or ""),
+        safe_int(row.get("folder"), -1),
+    ]
+    if thread_id is not None:
+        fields.append(thread_id)
+    sig_raw = json.dumps(fields, ensure_ascii=False).encode("utf-8")
     return f"anon:{hashlib.sha256(sig_raw).hexdigest()[:16]}"
+
+
+def _fallback_sms_id(row: dict[str, Any]) -> str:
+    # A known thread is part of a message's identity, not an optional display field.
+    return _sms_anon_signature(row, _sms_thread_id(row))
+
+
+def _is_anonymous_sms(row: dict[str, Any]) -> bool:
+    mid = str(row.get("id") or "").strip()
+    # Earlier archives may have stored an anonymous fingerprint without a thread
+    # (both the former four-field format and an explicitly empty thread ID).
+    return not mid or (mid.startswith("anon:") and mid in (
+        _fallback_sms_id(row),
+        _sms_anon_signature(row, None),
+        _sms_anon_signature(row, ""),
+    ))
 
 
 def merge_sms_records(
@@ -341,23 +362,45 @@ def merge_sms_records(
     incoming_msgs: list[dict[str, Any]],
     phone_map: dict[str, str],
 ) -> list[dict[str, Any]]:
-    """Append-only merge keyed by message ID (never drops historical local messages)."""
+    """Append-only merge keyed by message ID (never drops distinct historical local messages)."""
+    # The locked endpoint may omit threadId. Only associate such an anonymous
+    # record with another thread when the base fingerprint identifies exactly one
+    # known thread across the complete local + incoming archive. An ambiguous
+    # threadless record stays independent rather than overwriting/locking one of
+    # several distinct messages. Re-key old anonymous formats consistently so
+    # reading historical rows and fetching the new format does not duplicate them.
+    known_threads: dict[str, set[str]] = {}
+    for rows in (existing_msgs, incoming_msgs):
+        for row in rows:
+            if isinstance(row, dict) and _is_anonymous_sms(row):
+                tid = _sms_thread_id(row)
+                if tid:
+                    known_threads.setdefault(_sms_anon_signature(row, None), set()).add(tid)
+
     merged: dict[str, dict[str, Any]] = {}
-    for row in existing_msgs:
-        if not isinstance(row, dict):
-            continue
-        mid = str(row.get("id") or "").strip() or _fallback_sms_id(row)
-        merged[mid] = dict(row)
-    for row in incoming_msgs:
-        if not isinstance(row, dict):
-            continue
-        mid = str(row.get("id") or "").strip() or _fallback_sms_id(row)
-        prev = merged.get(mid) or {}
-        combined = dict(prev)
-        combined.update(strip_encrypt_info(row))
-        if prev.get("locked") and not row.get("locked"):
-            combined["locked"] = True
-        merged[mid] = combined
+    for is_incoming, rows in ((False, existing_msgs), (True, incoming_msgs)):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            mid = str(row.get("id") or "").strip()
+            tid = _sms_thread_id(row)
+            anonymous = _is_anonymous_sms(row)
+            if anonymous:
+                if not tid:
+                    candidates = known_threads.get(_sms_anon_signature(row, None), set())
+                    if len(candidates) == 1:
+                        tid = next(iter(candidates))
+                mid = _sms_anon_signature(row, tid)
+            prev = merged.get(mid) or {}
+            combined = dict(prev)
+            combined.update(strip_encrypt_info(row) if is_incoming else row)
+            if anonymous:
+                combined["id"] = mid
+                if tid:
+                    combined["threadId"] = tid
+            if prev.get("locked") and not row.get("locked"):
+                combined["locked"] = True
+            merged[mid] = combined
 
     out: list[dict[str, Any]] = []
     for item in merged.values():
