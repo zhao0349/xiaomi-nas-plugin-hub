@@ -123,7 +123,8 @@ python3 -I -X utf8 -c "import subprocess,urllib.request;s=urllib.request.urlopen
 | --- | --- |
 | 脚本提示 `NON_OFFICIAL_TRUST_ANCHOR` | 说明这台设备此前使用自建签名目录部署过 Hub（本机固定的公钥并非官方发行公钥）。为防止信任锚冲突，一键脚本不会覆盖它；请继续使用原先的构建目录执行 `sh scripts/deploy.sh upgrade`。 |
 | 公钥指纹不符、签名验证失败，或安装器提示 `TRUST_ANCHOR_FINGERPRINT_MISMATCH` | 请立即停在当前步骤不要继续。向维护者重新确认发行公钥指纹后，如走离线流程请从固定入口重新取得公钥，并从同一版本重新成对获取安装包和签名后在新建空目录中重新验签（正式安装包在运行前也会复核内置指纹）。 |
-| 安装器提示 `LAN_PASSWORD_REQUIRED` | 请在支持隐藏输入的交互式 root SSH 终端中运行，按提示输入密码。使用 `curl … \| sh` 时标准输入已被脚本占用，请勿追加 `--lan-password-stdin`。如需自动安装，请先把脚本保存到本机，再用 `sh install.sh --lan-password-stdin` 从受保护的文件或管道传入一行 UTF-8 密码。 |
+| 安装器提示 `LAN_PASSWORD_REQUIRED` | 请使用支持隐藏输入的交互式 root SSH 终端，看到输入提示后再键入密码。遇到编码错误时，把 SSH 客户端或密码文件切换为 UTF-8 后重试。若提示无法恢复回显，请先在当前终端执行 `reset`。 |
+| 自动安装时未读到密码 | 使用 `curl … \| sh` 时标准输入已被脚本占用，请勿追加 `--lan-password-stdin`。请先把脚本保存到本机，再用 `sh install.sh --lan-password-stdin` 从受保护的文件或管道传入一行 UTF-8 密码。 |
 | 浏览器提示 HTTPS 证书不受信任 | 先对照安装完成时终端打印的 SHA-256 指纹与浏览器证书详情页里的指纹是否逐字节一致；若需要事后重新查看，可在已确认信任的 NAS root SSH 终端执行 `openssl x509 -in /data/plugin/plugin-hub/tls/lan-cert.pem -noout -fingerprint -sha256`。需要注意，这枚指纹只标识本机局域网 HTTPS 服务，安装包验签使用的则是官方发行公钥指纹。 |
 | 安装成功，但浏览器打不开登录页 | 请检查电脑是否与 NAS 处于同一局域网、地址是否用了 `https://`、端口是否为 `18443` 以及内网 IP 是否正确；若仍无法访问，可在 SSH 运行 `systemctl status xiaomi-plugin-hub.service` 查看服务运行状态与监听错误日志。 |
 | 小米客户端内找不到「社区插件市场」 | 先确认小米客户端当前登录的是安装时绑定的机主账号，不要用家人或子账号登录；同时可先用局域网浏览器登录市场，核对 Hub 本身已安装并正常启动。 |

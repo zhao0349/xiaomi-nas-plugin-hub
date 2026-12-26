@@ -782,6 +782,12 @@ class HubDeployTest(unittest.TestCase):
                 deploy_mod._read_install_password(from_stdin=False, max_attempts=2)
             self.assertEqual(exc.exception.code, "WEAK_PASSWORD")
 
+        invalid = UnicodeDecodeError("utf-8", b"\xb2", 0, 1, "invalid start byte")
+        with (patch("hub.deploy.getpass.getpass", side_effect=["valid-pass-1234", invalid]),
+              self.assertRaisesRegex(deploy_mod.DeployError, "UTF-8") as exc):
+            deploy_mod._read_install_password(from_stdin=False)
+        self.assertEqual(exc.exception.code, "LAN_PASSWORD_REQUIRED")
+
     def test_cli_auto_detects_user_id_default_catalog_and_cert_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

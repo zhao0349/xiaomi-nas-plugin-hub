@@ -28,7 +28,7 @@ exec "$PYTHON_BIN" -I -B -X utf8 - "$@" <<'__XMHUB_INSTALL_PY__'
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -39,6 +39,7 @@ from pathlib import Path, PurePosixPath
 import queue
 import re
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -48,7 +49,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
@@ -118,6 +119,7 @@ MAX_EXTRACT_FILES = 10000
 MAX_EXTRACT_BYTES = 1024 * 1024 * 1024
 MAX_PASSWORD_ATTEMPTS = 5
 MIN_PASSWORD_LENGTH = 12
+PASSWORD_ENCODING_ERROR = "管理密码不是有效的 UTF-8，本次未保存密码。请将 SSH 客户端或密码输入文件切换为 UTF-8 后重试。"
 
 PROBE_BYTES = 128 * 1024
 PROBE_TIMEOUT_SEC = 8.0
@@ -1664,8 +1666,8 @@ def open_interactive_terminal() -> InteractiveTerminal | None:
         stdin_fd = _ORIG_STDIN_FD if _ORIG_STDIN_FD is not None else sys.stdin.fileno()
         if os.isatty(stdin_fd):
             dup_fd = os.dup(stdin_fd)
-            stream = os.fdopen(dup_fd, "r", encoding="utf-8", errors="replace")
-            return _wrap_tty_stream(dup_fd, stream, sys.stdout)
+            stream = os.fdopen(dup_fd, "r", encoding="utf-8", errors="strict")
+            return _wrap_tty_stream(dup_fd, stream, sys.stderr)
     except (OSError, ValueError):
         pass
 
@@ -1675,7 +1677,7 @@ def open_interactive_terminal() -> InteractiveTerminal | None:
         tty_fd = os.open("/dev/tty", os.O_RDWR)
     except OSError:
         return None
-    reader = os.fdopen(tty_fd, "r", encoding="utf-8", errors="replace", closefd=False)
+    reader = os.fdopen(tty_fd, "r", encoding="utf-8", errors="strict", closefd=False)
     writer = os.fdopen(tty_fd, "w", encoding="utf-8", errors="replace", closefd=False)
 
     def _close() -> None:
@@ -1687,6 +1689,23 @@ def open_interactive_terminal() -> InteractiveTerminal | None:
             os.close(tty_fd)
 
     return _wrap_tty_stream(tty_fd, reader, writer, closer=_close)
+
+
+@contextmanager
+def _unwind_on_sigterm() -> Iterator[None]:
+    """Let the terminal cleanup run on SIGTERM, respecting existing signal handlers."""
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+        yield
+        return
+
+    def terminate(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def _wrap_tty_stream(
@@ -1706,19 +1725,29 @@ def _wrap_tty_stream(
                 "LAN_PASSWORD_REQUIRED",
                 "当前终端无法关闭回显。请使用支持隐藏输入的 SSH 终端，或保存脚本后通过 --lan-password-stdin 提供密码。",
             )
-        try:
-            old_attrs = termios.tcgetattr(fd)
-            new_attrs = list(old_attrs)
-            new_attrs[3] &= ~termios.ECHO
+        flags = termios.TCSAFLUSH | getattr(termios, "TCSASOFT", 0)
+        with _unwind_on_sigterm():
             try:
-                termios.tcsetattr(fd, termios.TCSADRAIN, new_attrs)
+                old_attrs = termios.tcgetattr(fd)
+                new_attrs = list(old_attrs)
+                new_attrs[3] &= ~termios.ECHO
+                termios.tcsetattr(fd, flags, new_attrs)
+            except termios.error as exc:
+                raise InstallerError("LAN_PASSWORD_REQUIRED", "无法关闭终端回显，已取消安装。") from exc
+            try:
                 _write(prompt)
                 line = reader.readline()
+            except UnicodeDecodeError as exc:
+                raise InstallerError("LAN_PASSWORD_REQUIRED", PASSWORD_ENCODING_ERROR) from exc
             finally:
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-                _write("\n")
-        except termios.error as exc:
-            raise InstallerError("LAN_PASSWORD_REQUIRED", "无法控制终端回显，已取消安装。") from exc
+                try:
+                    termios.tcsetattr(fd, flags, old_attrs)
+                except termios.error as exc:
+                    raise InstallerError(
+                        "LAN_PASSWORD_REQUIRED", "无法恢复终端回显，本次未保存密码。请在终端执行 reset 后重试。",
+                    ) from exc
+                finally:
+                    _write("\n")
         if line == "":
             raise EOFError("EOF reading password from terminal")
         return line.rstrip("\r\n")
@@ -1807,16 +1836,16 @@ def resolve_owner_id(
 
 
 def prompt_initial_password(tty: InteractiveTerminal, *, max_attempts: int = MAX_PASSWORD_ATTEMPTS) -> str:
-    tty.write("\n首次安装需设置局域网管理密码（至少 12 个字符，输入时不回显）：\n")
+    intro = "\n首次安装需设置局域网管理密码（至少 12 个字符，输入时不回显）：\n"
     for attempt in range(1, max_attempts + 1):
         remaining = max_attempts - attempt
         try:
-            pw1 = tty.read_secret("请输入局域网管理密码：")
+            pw1 = tty.read_secret(intro + "请输入局域网管理密码：")
         except (EOFError, KeyboardInterrupt) as exc:
             raise InstallerError("PASSWORD_INPUT_CANCELLED", "未能从终端读取管理密码，已取消安装。") from exc
         if len(pw1.strip()) < MIN_PASSWORD_LENGTH:
             if remaining > 0:
-                tty.write(f"密码长度不足 12 个字符，请重新输入（还可重试 {remaining} 次）。\n")
+                intro = f"密码长度不足 12 个字符，请重新输入（还可重试 {remaining} 次）。\n"
                 continue
             raise InstallerError("WEAK_PASSWORD", "连续多次输入的管理密码少于 12 个字符，已取消安装。")
         try:
@@ -1825,7 +1854,7 @@ def prompt_initial_password(tty: InteractiveTerminal, *, max_attempts: int = MAX
             raise InstallerError("PASSWORD_INPUT_CANCELLED", "未能从终端读取确认密码，已取消安装。") from exc
         if pw1 != pw2:
             if remaining > 0:
-                tty.write(f"两次输入的管理密码不一致，请重新输入（还可重试 {remaining} 次）。\n")
+                intro = f"两次输入的管理密码不一致，请重新输入（还可重试 {remaining} 次）。\n"
                 continue
             raise InstallerError("PASSWORD_MISMATCH", "连续多次输入的管理密码不一致，已取消安装。")
         return pw1
@@ -1833,17 +1862,20 @@ def prompt_initial_password(tty: InteractiveTerminal, *, max_attempts: int = MAX
 
 
 def read_password_from_stdin() -> str:
-    if _ORIG_STDIN_FD is not None:
-        try:
+    try:
+        if _ORIG_STDIN_FD is not None:
             if os.isatty(_ORIG_STDIN_FD):
                 line = ""
             else:
-                with os.fdopen(os.dup(_ORIG_STDIN_FD), "r", encoding="utf-8", errors="replace") as handle:
-                    line = handle.readline()
-        except OSError as exc:
-            raise InstallerError("LAN_PASSWORD_REQUIRED", f"无法从标准输入读取密码：{exc}") from exc
-    else:
-        line = "" if sys.stdin.isatty() else sys.stdin.readline()
+                with os.fdopen(os.dup(_ORIG_STDIN_FD), "rb") as handle:
+                    line = handle.readline().decode("utf-8")
+        else:
+            line = "" if sys.stdin.isatty() else sys.stdin.readline()
+            line.encode("utf-8")  # Reject surrogateescaped bytes from Python's stdin.
+    except UnicodeError as exc:
+        raise InstallerError("LAN_PASSWORD_REQUIRED", PASSWORD_ENCODING_ERROR) from exc
+    except OSError as exc:
+        raise InstallerError("LAN_PASSWORD_REQUIRED", f"无法从标准输入读取密码：{exc}") from exc
     if not line:
         raise InstallerError(
             "LAN_PASSWORD_REQUIRED",

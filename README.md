@@ -51,7 +51,9 @@ curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main
 
 引导脚本内嵌了项目官方发行公钥与指纹，会自动优选可用下载源拉取当前稳定版安装包并完成 SHA-256 与 ECDSA 签名核验，随后自动识别机主账号、引导设置局域网登录密码并完成部署与自检；安装完成后会在终端直接打印局域网访问地址与本机 HTTPS 证书指纹。完整交互说明、无 `curl` 备选命令以及离线手工安装流程请见 **[RP05 首次安装指南](docs/INSTALL.md)**；如遇到浏览器自签证书警告、客户端找不到市场入口或固定图标未生效等问题，可先查阅[首次安装常见问题](docs/INSTALL.md#首次安装常见问题)。
 
-从 Hub 1.2.0 起，插件市场与各款业务插件独立发版。市场会按在线签名清单自动选择下载源并核验 `.mihub` 安装包。如果 NAS 离线，请在联网电脑上打开 [`plugins` 滚动发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugins) 下载 `.mihub` 附件。若页面中没有所需插件或版本，请在 [GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 或 [CNB 镜像 Releases](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/releases) 中查找 `plugin-<插件 ID>-v<版本>` 标签。回到市场右上角的「自定义安装 → 手动安装」上传即可，安装第一方签名包无需开启开发者模式。
+从 Hub 1.2.0 起，插件市场与各款业务插件独立发版。市场会按在线签名清单自动选择下载源并核验 `.mihub` 安装包。
+
+如果 NAS 离线，请在联网电脑上到 [GitHub Releases](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases) 或 [CNB 镜像 Releases](https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/releases) 查找 `plugin-<插件 ID>-v<版本>` 标签。部分插件已改在 [`plugins` 滚动发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/tag/plugins) 发布。**请以附件区（Assets）中可点击下载的 `.mihub` 文件为准**，正文表格列出了多个发行页的版本。找不到时可在[插件清单](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/catalog/catalog.json)中按插件 ID 查看 `releaseTag`（所在发行页）和 `assetName`（文件名）。下载后在市场右上角的「自定义安装 → 手动安装」上传，安装第一方签名包无需开启开发者模式。
 
 如需离线安装 Hub 本体或从源码自行打包，请参阅[首次安装指南（离线步骤）](docs/INSTALL.md#离线安装与手工核验签名)与[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)。若要使用 PC 增量备份，先在需要备份的 Windows 电脑上解压并运行一次伴侣程序，之后即可直接从电脑端的 PC 备份工作台一键唤起。[Windows 伴侣指南](docs/PCBACKUP_COMPANION.md)
 
