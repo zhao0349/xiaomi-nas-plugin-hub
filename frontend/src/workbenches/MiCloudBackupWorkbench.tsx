@@ -440,7 +440,7 @@ export function MiCloudBackupWorkbench() {
                       <div className="mcb-meta-item">
                         <dt>目录与计划</dt>
                         <dd>
-                          {dirPresetLabel(task.dirPreset)} ·{' '}
+                          {dirPresetLabel(task.dirPreset, task.taskType)} ·{' '}
                           {!task.enabled
                             ? '已停用自动触发'
                             : isRecorder

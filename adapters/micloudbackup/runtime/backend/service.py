@@ -75,6 +75,7 @@ from recorder import (
     check_recorder_item_exists_on_cloud,
     download_and_decrypt_recording,
     list_recordings,
+    list_recordings_ex,
     summarize_recordings,
 )
 
@@ -2499,6 +2500,20 @@ class MiCloudBackupService:
         deleted_local_kept_ids: set[str] = set()
         failed_errors: dict[str, str] = {}
 
+        cloud_rec_map: dict[str, dict[str, Any]] = {}
+        if task_type == "recorder" and client is not None and any(str(e.get("action") or "") != "forget" for e in actions):
+            try:
+                cloud_recs = list_recordings(client, cancel_event=cancel_event)
+                cloud_rec_map = {str(r["id"]): r for r in cloud_recs if r.get("id")}
+            except TaskCancelledError:
+                raise
+            except MiCloudError as exc:
+                if exc.code == "AUTH_EXPIRED":
+                    raise
+                cloud_rec_map = {}
+            except Exception:
+                cloud_rec_map = {}
+
         try:
             for idx, entry in enumerate(actions):
                 if cancel_event.is_set():
@@ -2582,22 +2597,31 @@ class MiCloudBackupService:
                     continue
 
                 try:
+                    rec_item: dict[str, Any] = {}
                     if task_type == "recorder":
-                        rec_cat = alb_id if alb_id in VALID_RECORDER_CATEGORIES else "recorder"
-                        rec_ext = Path(fname).suffix.lstrip(".").lower()
-                        rec_item = {
-                            "id": item_id,
-                            "category": rec_cat,
-                            "categoryLabel": RECORDER_CATEGORY_LABELS.get(rec_cat, "普通录音"),
-                            "typeCode": {"recorder": 0, "phonecall": 1, "fm": 2, "app": 3}.get(rec_cat, 0),
-                            "title": Path(fname).stem,
-                            "fileName": fname,
-                            "extension": rec_ext,
-                            "mimeType": str(row.get("mimeType") or ""),
-                            "size": int(row.get("sizeBytes") or 0),
-                            "sha1": str(row.get("sha1") or ""),
-                            "recordedAtMs": int(row.get("dateTakenMs") or 0),
-                        }
+                        cloud_rec = cloud_rec_map.get(item_id)
+                        if cloud_rec is not None:
+                            rec_item = dict(cloud_rec)
+                            if not rec_item.get("sha1") and row.get("sha1"):
+                                rec_item["sha1"] = str(row.get("sha1") or "")
+                            if not rec_item.get("recordedAtMs") and row.get("dateTakenMs"):
+                                rec_item["recordedAtMs"] = int(row.get("dateTakenMs") or 0)
+                        else:
+                            rec_cat = alb_id if alb_id in VALID_RECORDER_CATEGORIES else "recorder"
+                            rec_ext = Path(fname).suffix.lstrip(".").lower()
+                            rec_item = {
+                                "id": item_id,
+                                "category": rec_cat,
+                                "categoryLabel": RECORDER_CATEGORY_LABELS.get(rec_cat, "普通录音"),
+                                "typeCode": {"recorder": 0, "phonecall": 1, "fm": 2, "app": 3}.get(rec_cat, 0),
+                                "title": Path(fname).stem,
+                                "fileName": fname,
+                                "extension": rec_ext,
+                                "mimeType": str(row.get("mimeType") or ""),
+                                "size": int(row.get("sizeBytes") or 0),
+                                "sha1": str(row.get("sha1") or ""),
+                                "recordedAtMs": int(row.get("dateTakenMs") or 0),
+                            }
                         res = download_and_decrypt_recording(
                             client,
                             rec_item,
@@ -2653,8 +2677,16 @@ class MiCloudBackupService:
                         sha1=str(res["sha1"]),
                         disk_sha1=str(res.get("diskSha1") or res["sha1"]),
                         media_type="audio" if task_type == "recorder" else media_type,
-                        mime_type=str(row.get("mimeType") or ""),
-                        date_taken_ms=int(row.get("dateTakenMs") or 0),
+                        mime_type=(
+                            str(rec_item.get("mimeType") or row.get("mimeType") or "")
+                            if task_type == "recorder"
+                            else str(row.get("mimeType") or "")
+                        ),
+                        date_taken_ms=(
+                            int(rec_item.get("recordedAtMs") or row.get("dateTakenMs") or 0)
+                            if task_type == "recorder"
+                            else int(row.get("dateTakenMs") or 0)
+                        ),
                     )
                     resolved_ids.add(item_id)
                     if res["status"] == "downloaded":
@@ -2862,17 +2894,18 @@ class MiCloudBackupService:
                             totalItems=None,
                             percent=None,
                         )
-                        all_recordings = list_recordings(client, cancel_event=cancel_event)
+                        all_recordings, list_truncated = list_recordings_ex(client, cancel_event=cancel_event)
                         all_cloud_ids = {str(r.get("id") or "") for r in all_recordings if r.get("id")}
                         existing_rows = ledger.iter_synced_items(task_id)
-                        missing_on_cloud = [
-                            str(r["itemId"]) for r in existing_rows if str(r["itemId"]) not in all_cloud_ids
-                        ]
+                        if not list_truncated:
+                            missing_on_cloud = [
+                                str(r["itemId"]) for r in existing_rows if str(r["itemId"]) not in all_cloud_ids
+                            ]
+                            if missing_on_cloud:
+                                ledger.mark_items_cloud_deleted(task_id, missing_on_cloud, deleted=True)
                         present_on_cloud = [
                             str(r["itemId"]) for r in existing_rows if str(r["itemId"]) in all_cloud_ids
                         ]
-                        if missing_on_cloud:
-                            ledger.mark_items_cloud_deleted(task_id, missing_on_cloud, deleted=True)
                         if present_on_cloud:
                             ledger.mark_items_cloud_deleted(task_id, present_on_cloud, deleted=False)
                         selected_cats = set(task.get("selectedCategories") or VALID_RECORDER_CATEGORIES)

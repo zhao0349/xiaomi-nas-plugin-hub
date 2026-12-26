@@ -14,7 +14,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import struct
 from datetime import datetime
 from pathlib import Path
@@ -159,7 +158,7 @@ def write_recorder_sidecar(
                 raise OSError(
                     f"Refusing to copy recorder sidecar to non-regular or symlink path: {sidecar_path.name}"
                 )
-            shutil.copyfile(tmp_path, sidecar_path)
+            _write_bytes_nofollow(sidecar_path, payload)
             apply_fn(sidecar_path, owner_ids, is_dir=False)
             if recorded_at_ms > 0:
                 ts = recorded_at_ms / 1000.0
@@ -291,6 +290,17 @@ def build_id3v23_tag(item: dict[str, Any]) -> bytes:
     return b"ID3\x03\x00\x00" + _encode_synchsafe_u32(len(blob)) + blob
 
 
+def _file_sha1(path: Path) -> str:
+    h = hashlib.sha1()
+    with path.open("rb") as rf:
+        while True:
+            buf = rf.read(_COPY_CHUNK_SIZE)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest().lower()
+
+
 def backfill_mp3_id3v23_file(
     src_path: Path,
     staging_dir: Path,
@@ -318,7 +328,6 @@ def backfill_mp3_id3v23_file(
     if patched_tmp.is_symlink():
         return False, 0, ""
 
-    h = hashlib.sha1()
     total_size = 0
     try:
         if hasattr(os, "O_NOFOLLOW") and os.name == "posix":
@@ -329,17 +338,15 @@ def backfill_mp3_id3v23_file(
             wf_cm = patched_tmp.open("wb")
         with wf_cm as wf, src_path.open("rb") as rf:
             wf.write(tag_bytes)
-            h.update(tag_bytes)
             total_size += len(tag_bytes)
             while True:
                 buf = rf.read(_COPY_CHUNK_SIZE)
                 if not buf:
                     break
                 wf.write(buf)
-                h.update(buf)
                 total_size += len(buf)
         os.replace(patched_tmp, src_path)
-        return True, total_size, h.hexdigest().lower()
+        return True, total_size, _file_sha1(src_path)
     finally:
         try:
             if patched_tmp.exists():

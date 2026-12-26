@@ -243,18 +243,25 @@ def parse_recorder_item(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_recordings(
+def list_recordings_ex(
     client: MiCloudClient,
     *,
     cancel_event: threading.Event | None = None,
     limit: int = 500,
     max_pages: int = 200,
-) -> list[dict[str, Any]]:
-    """Fetch and normalize all active cloud recordings via offset paging."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch and normalize active cloud recordings via offset paging with deduplication.
+
+    Returns `(items, truncated)` where `truncated` is True when `max_pages` is exhausted
+    with a full page still returned.
+    """
     results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     offset = 0
     page_limit = max(1, min(int(limit), 500))
-    for _ in range(max_pages):
+    pages = max(1, int(max_pages))
+    truncated = False
+    for page_idx in range(pages):
         if cancel_event is not None and cancel_event.is_set():
             raise TaskCancelledError("任务已停止")
         q = urllib.parse.urlencode({"offset": str(offset), "limit": str(page_limit), "_dc": str(_millis())})
@@ -272,12 +279,29 @@ def list_recordings(
             if not isinstance(raw_item, dict):
                 continue
             parsed = parse_recorder_item(raw_item)
-            if parsed["id"]:
+            item_id = parsed["id"]
+            if item_id and item_id not in seen_ids:
+                seen_ids.add(item_id)
                 results.append(parsed)
         if len(batch) < page_limit:
             break
+        if page_idx == pages - 1:
+            truncated = True
+            break
         offset += len(batch)
-    return results
+    return results, truncated
+
+
+def list_recordings(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+    limit: int = 500,
+    max_pages: int = 200,
+) -> list[dict[str, Any]]:
+    """Fetch and normalize all active cloud recordings via offset paging."""
+    items, _ = list_recordings_ex(client, cancel_event=cancel_event, limit=limit, max_pages=max_pages)
+    return items
 
 
 def summarize_recordings(client: MiCloudClient) -> dict[str, Any]:

@@ -252,12 +252,12 @@ export function formatRecorderCategoriesSummary(categories?: MiCloudRecorderCate
   return list.map((c) => recorderCategoryLabel(c)).join('、');
 }
 
-export function dirPresetLabel(preset: MiCloudDirPreset | string | undefined): string {
+export function dirPresetLabel(preset: MiCloudDirPreset | string | undefined, taskType?: MiCloudTaskType): string {
   switch (preset) {
     case 'album_ym':
       return '相册名 / 年 / 月 / 文件名';
     case 'ym_flat':
-      return '年 / 月 / 文件名';
+      return taskType === 'recorder' ? '年-月 / 文件名' : '年 / 月 / 文件名';
     case 'ym_album':
       return '年 / 月 / 相册名 / 文件名';
     case 'album_ym_dash':

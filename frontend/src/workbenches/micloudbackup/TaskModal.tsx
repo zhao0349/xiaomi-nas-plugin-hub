@@ -187,6 +187,8 @@ export function TaskModal({
     setError('');
     setAlbumsError('');
     setRecorderError('');
+    setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
+    setRecorderTotalCount(null);
     setAlbumSearch('');
     nameTouchedRef.current = false;
     dirTouchedRef.current = false;
@@ -290,6 +292,10 @@ export function TaskModal({
       setRecorderLoading(false);
       return;
     }
+    if (!refresh) {
+      setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
+      setRecorderTotalCount(null);
+    }
     setRecorderLoading(true);
     setRecorderError('');
     try {
@@ -303,6 +309,8 @@ export function TaskModal({
       setRecorderTotalCount(typeof resp.totalCount === 'number' ? resp.totalCount : null);
     } catch (e) {
       if (recorderReqSeqRef.current !== seq) return;
+      setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
+      setRecorderTotalCount(null);
       setRecorderError(e instanceof Error ? e.message : '读取云录音分类统计失败');
     } finally {
       if (recorderReqSeqRef.current === seq) {
@@ -641,6 +649,9 @@ export function TaskModal({
                   setAccountId(next);
                   setSelectedAlbums([]);
                   setSelectedShared([]);
+                  setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
+                  setRecorderTotalCount(null);
+                  setRecorderError('');
                 }}
                 disabled={editingHasLiveAccount}
               />

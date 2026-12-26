@@ -4084,6 +4084,162 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_recorder_list_dedup_truncation_and_repair_metadata_restore(self) -> None:
+        # 1. list_recordings_ex deduplicates overlapping offset pages and flags max_pages truncation
+        class _PagingClient:
+            def __init__(self, pages: list[list[dict[str, Any]]]) -> None:
+                self.pages = pages
+                self.calls = 0
+
+            def get_json(self, _path: str, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+                batch = self.pages[self.calls] if self.calls < len(self.pages) else []
+                self.calls += 1
+                return 200, {"code": 0, "data": {"list": batch}}
+
+        p_items = [
+            {"id": "a", "name": "a.mp3_1_0_1000_1000", "size": 10},
+            {"id": "b", "name": "b.mp3_2_0_2000_2000", "size": 20},
+            {"id": "c", "name": "c.mp3_3_0_3000_3000", "size": 30},
+        ]
+        dedup_client = _PagingClient([[p_items[0], p_items[1]], [p_items[1], p_items[2]], []])
+        items, truncated = recorder.list_recordings_ex(dedup_client, limit=2, max_pages=5)
+        self.assertEqual([it["id"] for it in items], ["a", "b", "c"])
+        self.assertFalse(truncated)
+
+        trunc_client = _PagingClient([[p_items[0], p_items[1]], [p_items[1], p_items[2]]])
+        items_trunc, is_trunc = recorder.list_recordings_ex(trunc_client, limit=2, max_pages=1)
+        self.assertEqual([it["id"] for it in items_trunc], ["a", "b"])
+        self.assertTrue(is_trunc)
+
+        # 2. Repair with audioTagBackfillMp3 + metadataSidecar restores full cloud metadata & original sizeBytes
+        #    and truncated sync does NOT mark missing historical items as cloud_deleted.
+        mp3_plain = b"\xff\xfb\x90\x00" + b"R" * 4096
+        mp3_sha = hashlib.sha1(mp3_plain).hexdigest()
+        rc4_key = os.urandom(16)
+        mp3_ct = crypto_openssl.Rc4Stream(rc4_key).update(mp3_plain)
+        raw_cloud_item = {
+            "id": "rec_call_full",
+            "ver": "1",
+            "sha1": mp3_sha,
+            "size": len(mp3_plain),
+            "name": "Bob(13900000000)_20261211120000.mp3_42_1_1796961600000_1796961655000",
+            "extraInfo": json.dumps({"mark": "合同确认", "appType": 0, "encryptInfo": {"leak": "NO"}}),
+        }
+
+        class _FakeRepairClient:
+            def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                self.session = session
+
+            def common_check(self) -> dict[str, Any]:
+                return {"http": 200, "code": 0}
+
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+                if path.startswith("/status/lite/profile"):
+                    return 200, {"code": 0, "data": {"nickname": "补拉测试账号"}}
+                if path.startswith("/status/lite/alldetail"):
+                    return 200, {"code": 0, "data": {"used": 0, "totalQuota": 1000}}
+                if path.startswith("/mic/keybag/v1/getEncInfo"):
+                    return 200, {"code": 0, "data": {"e2eeStatus": "close"}}
+                if path.startswith("/sfs/ns/recorder/dir/0/list"):
+                    return 200, {"code": 0, "data": {"list": [raw_cloud_item]}}
+                if "/sfs/ns/recorder/file/rec_call_full/block/storage" in path:
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {
+                                "secure_key": rc4_key.hex(),
+                                "blocks": [{"sha1": mp3_sha, "size": len(mp3_plain), "urls": ["https://c.xmssdn.micloud.mi.com/call"]}],
+                            }
+                        },
+                    }
+                raise AssertionError(f"unexpected path: {path}")
+
+            def open_download_stream(self, _url: str, **_kwargs: Any) -> Any:
+                return _make_fake_response(mp3_ct)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeRepairClient(s, cb),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+                start_realtime=False,
+            )
+            try:
+                acct = svc._finalize_login(
+                    {"userId": "100010002", "deviceId": "wb_rec2", "accountCookies": {"passToken": "p"}, "cloudCookies": {"serviceToken": "s"}},
+                    None,
+                )
+                aid = acct["accountId"]
+                tid = svc.save_task(
+                    {
+                        "name": "通话补拉测试",
+                        "accountId": aid,
+                        "taskType": "recorder",
+                        "targetDir": "/nas/pool0/u10001/data/通话",
+                        "selectedCategories": ["phonecall"],
+                        "dirPreset": "category_flat",
+                        "metadataSidecar": True,
+                        "audioTagBackfillMp3": True,
+                        "schedule": "manual",
+                        "enabled": True,
+                    }
+                )["task"]["id"]
+
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+
+                mp3_path = pool_mount / "u10001" / "data" / "通话" / "通话录音" / "Bob(13900000000)_20261211120000.mp3"
+                sidecar_path = mp3_path.with_name(f"{mp3_path.name}.json")
+                initial_bytes = mp3_path.read_bytes()
+                initial_sha1 = hashlib.sha1(initial_bytes).hexdigest()
+                initial_json = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                self.assertEqual(initial_json["contactName"], "Bob")
+                self.assertEqual(initial_json["phoneNumber"], "13900000000")
+                self.assertEqual(initial_json["durationSec"], 42)
+                self.assertEqual(initial_json["mark"], "合同确认")
+                self.assertEqual(initial_json["sizeBytes"], len(mp3_plain))
+
+                # Delete both local audio and sidecar, then repair via redownload
+                mp3_path.unlink()
+                sidecar_path.unlink()
+                svc.enqueue_repair(tid, [{"itemId": "rec_call_full", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+
+                repaired_bytes = mp3_path.read_bytes()
+                self.assertEqual(repaired_bytes, initial_bytes)
+                self.assertEqual(hashlib.sha1(repaired_bytes).hexdigest(), initial_sha1)
+                repaired_json = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                self.assertEqual(repaired_json["contactName"], "Bob")
+                self.assertEqual(repaired_json["phoneNumber"], "13900000000")
+                self.assertEqual(repaired_json["durationSec"], 42)
+                self.assertEqual(repaired_json["mark"], "合同确认")
+                self.assertEqual(repaired_json["uploadedAtMs"], 1796961655000)
+                self.assertEqual(repaired_json["sizeBytes"], len(mp3_plain))
+                self.assertNotIn("encryptInfo", json.dumps(repaired_json))
+
+                # Truncated list_recordings_ex must NOT mark existing rows cloud_deleted
+                orig_list_ex = service.list_recordings_ex
+                try:
+                    service.list_recordings_ex = lambda *_a, **_kw: ([], True)  # type: ignore[assignment]
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    service.list_recordings_ex = orig_list_ex  # type: ignore[assignment]
+                row_after = svc._get_ledger(aid).get_synced_item(tid, "rec_call_full")
+                self.assertIsNotNone(row_after)
+                self.assertFalse(bool(row_after.get("cloudDeleted")))
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

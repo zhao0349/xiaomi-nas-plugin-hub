@@ -2469,3 +2469,32 @@ test('Hub developer mode mock enforces PENDING countdown, expiry, demo SSH appro
     unsubscribe();
   }
 });
+
+test('MiCloudBackup demo allocates non-colliding task IDs on first recorder creation', async () => {
+  const router = new DemoBackendRouter();
+  const res = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '首次创建云录音任务',
+      accountId: 'mi_demo_main',
+      taskType: 'recorder',
+      targetDir: '/nas/pool0/u10001/data/小米云录音',
+      selectedCategories: ['phonecall'],
+      dirPreset: 'ym_flat',
+      schedule: 'manual',
+    }),
+  });
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { ok: boolean; task: { id: string; taskType: string } };
+  assert.equal(body.ok, true);
+  assert.equal(body.task.taskType, 'recorder');
+  assert.notEqual(body.task.id, 'task_demo_1');
+  assert.notEqual(body.task.id, 'task_demo_2');
+
+  const state = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    tasks: Array<{ id: string; taskType: string }>;
+  };
+  assert.ok(state.tasks.some((t) => t.id === 'task_demo_1' && t.taskType === 'gallery'));
+  assert.ok(state.tasks.some((t) => t.id === 'task_demo_2' && t.taskType === 'recorder'));
+  assert.ok(state.tasks.some((t) => t.id === body.task.id && t.taskType === 'recorder'));
+});

@@ -124,15 +124,31 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
-  private seq = 1;
+  private seq = 3;
 
   constructor() {
     this.reset();
   }
 
+  private allocateTaskId(): string {
+    let candidate = `task_demo_${this.seq++}`;
+    while (this.tasks.some((t) => t.id === candidate)) {
+      candidate = `task_demo_${this.seq++}`;
+    }
+    return candidate;
+  }
+
+  private allocateRunId(): string {
+    let candidate = `run_demo_${this.seq++}`;
+    while (this.runs.some((r) => r.runId === candidate)) {
+      candidate = `run_demo_${this.seq++}`;
+    }
+    return candidate;
+  }
+
   reset(): void {
     const now = Math.floor(Date.now() / 1000);
-    this.seq = 1;
+    this.seq = 3;
     this.qrFlows.clear();
     this.dirs = new Set<string>([
       `${DEMO_DATA_ROOT}/小米云相册`,
@@ -528,7 +544,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         return errorResponse('不支持的任务类型，仅支持云相册或云录音', 400, { errorCode: 'TASK_TYPE_UNSUPPORTED' });
       }
       const acct = this.accounts.find((a) => a.accountId === body.accountId);
-      const id = String(body.id || `task_demo_${this.seq++}`);
+      const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+      const id = rawId || this.allocateTaskId();
       const idx = this.tasks.findIndex((t) => t.id === id);
       if (idx >= 0 && this.tasks[idx].taskType !== taskType) {
         return errorResponse('编辑已有备份任务时不支持更换任务类型', 400, {
@@ -778,7 +795,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       void _omit;
       task.lastVerifySummary = summary;
       this.runs.unshift({
-        runId: `run_demo_${this.seq++}`,
+        runId: this.allocateRunId(),
         taskId: task.id,
         accountId: task.accountId,
         taskName: task.name,
@@ -845,7 +862,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       const now = Math.floor(Date.now() / 1000);
       this.runs.unshift({
-        runId: `run_demo_${this.seq++}`,
+        runId: this.allocateRunId(),
         taskId: task.id,
         accountId: task.accountId,
         taskName: task.name,
@@ -881,7 +898,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         task.lastRunMessage = '备份完成：新增 3，跳过 12';
       }
       this.runs.unshift({
-        runId: `run_demo_${this.seq++}`,
+        runId: this.allocateRunId(),
         taskId: task.id,
         accountId: task.accountId,
         taskName: task.name,

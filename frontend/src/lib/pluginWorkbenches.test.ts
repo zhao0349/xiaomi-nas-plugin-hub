@@ -2663,6 +2663,8 @@ test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
   assert.equal(dirPresetLabel('category_flat'), '分类 / 文件名');
   assert.equal(dirPresetLabel('ym_category'), '年-月 / 分类 / 文件名');
   assert.equal(dirPresetLabel('ym_flat'), '年 / 月 / 文件名');
+  assert.equal(dirPresetLabel('ym_flat', 'gallery'), '年 / 月 / 文件名');
+  assert.equal(dirPresetLabel('ym_flat', 'recorder'), '年-月 / 文件名');
   assert.equal(dirPresetLabel('flat'), '平铺目录');
 
   const galleryTask: MiCloudTaskSummary = {
