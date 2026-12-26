@@ -119,6 +119,9 @@ class ReleaseCommandTest(unittest.TestCase):
                 legacy_rel.mkdir(parents=True)
                 l_arch, l_meta, l_sig = (legacy_rel / name for name in sdk.legacy_release_names(legacy_ver))
                 sdk.build(l_arch)
+                # The digest in the signed manifest must cover the entire file, across reads.
+                with zipfile.ZipFile(l_arch, "a") as bundle:
+                    bundle.writestr("large-fixture", bytes(1024 * 1024))
                 l_record = sdk.release_metadata(l_arch, legacy_ver, "a" * 40, legacy_ver)
                 l_meta.write_text(json.dumps(l_record), encoding="utf-8")
                 sign_detached(l_meta, private, l_sig)

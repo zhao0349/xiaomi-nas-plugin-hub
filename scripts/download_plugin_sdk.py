@@ -111,6 +111,15 @@ def _verify_detached(openssl: _OpenSSL, key: Path, signature: Path, payload: Pat
     )
 
 
+def _sha256_file(path: Path) -> str:
+    # The standalone downloader also runs on Python 3.10, before hashlib.file_digest.
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _read_sdk_info(archive: Path, expected_version: str) -> str:
     try:
         with zipfile.ZipFile(archive, "r") as zf:
@@ -159,14 +168,12 @@ def download_sdk(version: str, output: Path) -> dict:
 
         _verify_detached(openssl, key, archive_sig, archive)
         min_hub = _read_sdk_info(archive, version)
-        with archive.open("rb") as file:
-            digest = hashlib.file_digest(file, "sha256").hexdigest()
         record = {
             "file": archive.name,
             "version": version,
             "releaseTag": sdk_tag,
             "minHubVersion": min_hub,
-            "sha256": digest,
+            "sha256": _sha256_file(archive),
         }
         archive.replace(output)
         return record
@@ -203,8 +210,7 @@ def _download_legacy_sdk(
         for field in ("sourceCommit", "minHubVersion")
     ):
         raise ValueError("SDK 签名清单缺少来源提交或最低 Hub 版本。")
-    with archive.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    digest = _sha256_file(archive)
     if (record.get("file"), record.get("version"), record.get("sha256")) != (archive.name, version, digest):
         raise ValueError("SDK 文件名、版本或摘要与签名清单不符。")
     archive.replace(output)

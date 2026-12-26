@@ -33,7 +33,7 @@
   python download_plugin_sdk.py 1.6.0 --output xmhub-plugin.pyz
   ```
 
-  下载脚本优先使用 `PATH` 中的 `openssl`。找不到时，Windows 会检查默认安装目录下的 Git for Windows（含 UCRT64）和 OpenSSL-Win64。macOS 会优先查找 Apple Silicon 和 Intel 版 Homebrew 的 OpenSSL 3。
+  单独下载和验签也可以使用 Python 3.10。下载脚本优先使用 `PATH` 中的 `openssl`。找不到时，Windows 会检查默认安装目录下的 Git for Windows（含 UCRT64）和 OpenSSL-Win64。macOS 会优先查找 Apple Silicon 和 Intel 版 Homebrew 的 OpenSSL 3。
 
   Linux 和 macOS 上自动查找的备用程序必须是可执行的普通文件，归当前用户或 root 所有，且组和其他用户均无写权限。脚本使用符号链接的最终目标，在读取公钥和验证签名前分别复查。若下载期间程序被替换或权限不再符合要求，脚本会停止并保留已有 SDK。请核实安装位置和权限后重试。
 
