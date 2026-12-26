@@ -167,16 +167,33 @@ class _DrivePathClaims:
         self.persist_reservations = persist_reservations
         self.reserved: dict[str, dict[str, str]] = collections.defaultdict(dict)
         self.physical: dict[tuple[str, ...], set[str]] = collections.defaultdict(set)
-        for parent, nid, _, segment in ledger.list_drive_path_segments(task_id):
-            self.reserved[parent][drive_smb_name_key(segment)] = nid
+        self.physical_dirs: set[tuple[str, ...]] = set()
+        self.non_actual_slots: set[tuple[str, str]] = set()
+        for parent, nid, base, segment in ledger.list_drive_path_segments(task_id):
+            key = drive_smb_name_key(segment)
+            self.reserved[parent][key] = nid
+            if not base.startswith("\x00actual:"):
+                self.non_actual_slots.add((parent, key))
         for row in rows:
-            self.physical[_drive_rel_key(str(row["relPath"]))].add(str(row["itemId"]))
+            key = _drive_rel_key(str(row["relPath"]))
+            self.physical[key].add(str(row["itemId"]))
+            self.physical_dirs.update(key[:depth] for depth in range(1, len(key)))
 
-    def parent_for_prefix(self, prefix: tuple[str, ...]) -> str | None:
+    def parent_for_prefix(self, prefix: tuple[str, ...], folder_ids: set[str]) -> str | None:
         parent = DRIVE_ROOT_FOLDER_ID
-        for part in prefix:
+        for depth, part in enumerate(prefix, start=1):
             owner = self.reserved.get(parent, {}).get(part)
-            if owner is None:
+            if owner is None or (parent, part) not in self.non_actual_slots:
+                return None
+            # Old untyped tombstones can be either a file or directory.
+            # Only follow one if the ledger confirms a directory prefix
+            # without a competing historical file at that exact SMB path.
+            path_key = prefix[:depth]
+            historical_dir = owner.startswith("\x00legacy:dir:") or (
+                owner.startswith("\x00legacy:") and not owner.startswith("\x00legacy:leaf:")
+                and path_key in self.physical_dirs and path_key not in self.physical
+            )
+            if owner not in folder_ids and not historical_dir:
                 return None
             parent = owner
         return parent
@@ -185,6 +202,7 @@ class _DrivePathClaims:
         name_key = drive_smb_name_key(path.name)
         owner = self.reserved.get(parent, {}).get(name_key) if parent is not None else None
         return ((owner is None or owner == nid)
+                and (*prefix, name_key) not in self.physical_dirs
                 and not (self.physical.get((*prefix, name_key), set()) - {nid})
                 and len(path.name.encode("utf-8")) <= 255)
 
@@ -3188,6 +3206,7 @@ class MiCloudBackupService:
         drive_claims = None
         if task_type == "drive":
             cached_nodes = ledger.list_drive_nodes(task_id)
+            folder_ids = {str(n["id"]) for n in cached_nodes if n.get("type") == "folder"}
             reservations = ledger.list_drive_path_segments(task_id)
             if cached_nodes and not reservations:
                 _drive_segment_map(ledger, task_id, cached_nodes, drive_rows)
@@ -3300,7 +3319,11 @@ class MiCloudBackupService:
                         ensure_fn = _ensure_dir_priv
                     else:
                         def _ensure_dir_norm(pl: str = parent_logical) -> Path:
-                            _, resolved = self.sandbox.ensure_host_dir(pl, validate_new_segments=True)
+                            # Drive's sanitized paths allow ordinary hidden
+                            # directories. Match normal Drive sync, while the
+                            # sandbox still enforces the owner data boundary.
+                            _, resolved = self.sandbox.ensure_host_dir(
+                                pl, validate_new_segments=(task_type != "drive"))
                             return resolved
 
                         ensure_fn = _ensure_dir_norm
@@ -3356,7 +3379,7 @@ class MiCloudBackupService:
                         drive_prefix = _drive_rel_key(str(row["relPath"]))[:-1]
                         # Repair targets the historical ledger path, not the
                         # node's current cloud parent after a rename or move.
-                        drive_parent = drive_claims.parent_for_prefix(drive_prefix) if drive_claims else None
+                        drive_parent = drive_claims.parent_for_prefix(drive_prefix, folder_ids) if drive_claims else None
                         # In a pure legacy batch, earlier repairs can add
                         # transient claims without establishing a directory map.
                         if drive_claims is not None and drive_claims.persist_reservations and drive_parent is None:

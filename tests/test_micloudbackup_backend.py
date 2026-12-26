@@ -4704,6 +4704,121 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_drive_legacy_directory_file_collision_and_hidden_repair(self) -> None:
+        import drive
+
+        def node(nid, parent, name, kind="file"):
+            return {"id": nid, "parentId": parent, "name": name, "type": kind,
+                    "status": "normal", "privacyStatus": "NORMAL", "size": 0, "sha1": drive.EMPTY_SHA1}
+
+        for root_id, child_id in (("a", "z"), ("z", "a")):
+            with self.subTest(root_id=root_id, child_id=child_id), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool = root / "pool0"
+                target = pool / "u100" / "data" / "legacy"
+                (target / "Docs").mkdir(parents=True)
+                (target / "Docs/a.txt").write_bytes(b"")
+                (target / "Docs/local.txt").write_bytes(b"keep unrelated data")
+                # A legacy ledger can claim a root file name that SMB-equates
+                # to a directory containing another backed-up file.
+                nodes = [node("D", "0", "Docs", "folder"),
+                         node(root_id, "0", "docs"), node(child_id, "D", "a.txt"),
+                         node("H", "0", ".config", "folder"), node("hidden", "H", "prefs.txt")]
+
+                class Client:
+                    def send_auto_renewal(self):
+                        return True
+
+                    def get_json(self, path, **_kw):
+                        if "/records/sync" in path:
+                            return 200, {"code": 0, "data": {"list": nodes, "syncToken": "next", "hasMore": False}}
+                        raise AssertionError(path)
+
+                sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+                svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: Client(),
+                                                   start_scheduler=False, start_realtime=False)
+                try:
+                    aid = "acct_legacy"
+                    svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
+                    svc._sessions[aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
+                    tid = svc.save_task({"name": "legacy", "accountId": aid, "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/legacy", "driveScope": "all", "schedule": "manual"})["task"]["id"]
+                    book = svc._get_ledger(aid)
+                    book.replace_drive_nodes(tid, nodes)
+                    book.set_cursor(tid, drive.DRIVE_SYNC_CURSOR_KEY, "old")
+                    for iid, rel in ((root_id, "docs"), (child_id, "Docs/a.txt")):
+                        book.record_synced_item(task_id=tid, item_id=iid, album_id="0", is_shared=False,
+                            file_name=Path(rel).name, rel_path=rel, size_bytes=0, sha1=drive.EMPTY_SHA1,
+                            media_type="file", date_taken_ms=0)
+
+                    # Repair can be the first operation after upgrading.
+                    svc.enqueue_repair(tid, [{"itemId": child_id, "action": "copy"}])
+                    self.assertTrue(svc.run_next_job_sync())
+                    conflicts = book.list_drive_path_segments(tid)
+                    self.assertFalse(any(r[0] == root_id for r in conflicts), conflicts)
+                    self.assertIn(("0", "D", "docs", "Docs"), conflicts)
+                    self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["failedCount"], 0)
+                    self.assertTrue((target / "Docs/a.txt").is_file())
+
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+                    mapped = {r["itemId"]: r["relPath"] for r in book.iter_synced_items(tid)}
+                    self.assertEqual(mapped[child_id], "Docs/a.txt")
+                    self.assertNotEqual(paths.drive_smb_name_key(mapped[root_id]), "docs")
+                    self.assertTrue((target / mapped[root_id]).is_file())
+                    self.assertEqual((target / "Docs/local.txt").read_bytes(), b"keep unrelated data")
+                    self.assertEqual((target / mapped[child_id]).read_bytes(), b"")
+
+                    hidden = target / mapped["hidden"]
+                    self.assertEqual(hidden.parent.name, ".config")
+                    hidden.unlink()
+                    hidden.parent.rmdir()
+                    svc.enqueue_repair(tid, [{"itemId": "hidden", "action": "redownload"}])
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["failedCount"], 0)
+                    self.assertTrue(hidden.is_file())
+                finally:
+                    svc.close()
+
+    def test_drive_repair_prefix_requires_directory_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "test.db")
+            try:
+                book.reserve_drive_path_segments("t", [
+                    ("0", "F", "docs", "Docs"), ("0", "D", "folder", "Folder"),
+                    ("0", "D", "\x00actual:actual", "Actual"),
+                    ("0", "unknown", "unknown", "Unknown"),
+                    ("0", "\x00legacy:dir:1", "historic", "Historic"),
+                    ("0", "\x00legacy:leaf:2", "leaf", "Leaf"),
+                    ("0", "\x00legacy:3", "old", "Old"),
+                    ("0", "\x00legacy:4", "uncertain", "Uncertain"),
+                    ("0", "\x00legacy:5", "ambiguous", "Ambiguous"),
+                ])
+                claims = service._DrivePathClaims(book, "t", [
+                    {"itemId": "child", "relPath": "Docs/a.txt"},
+                    {"itemId": "historic", "relPath": "Historic/b.txt"},
+                    {"itemId": "old", "relPath": "Old/c.txt"},
+                    {"itemId": "leaf", "relPath": "Leaf/d.txt"},
+                    {"itemId": "ambiguous", "relPath": "Ambiguous"},
+                    {"itemId": "ambiguous_child", "relPath": "Ambiguous/e.txt"},
+                    {"itemId": "unknown", "relPath": "Unknown/f.txt"},
+                ])
+                folder_ids = {"D"}
+                self.assertEqual(claims.parent_for_prefix(("folder",), folder_ids), "D")
+                self.assertEqual(claims.parent_for_prefix(("historic",), folder_ids), "\x00legacy:dir:1")
+                self.assertEqual(claims.parent_for_prefix(("old",), folder_ids), "\x00legacy:3")
+                for prefix in ("docs", "actual", "unknown", "leaf", "uncertain", "ambiguous"):
+                    self.assertIsNone(claims.parent_for_prefix((prefix,), folder_ids), prefix)
+                # Even in the absence of directory reservations, an old file
+                # cannot take the name of its historical sibling directory.
+                pure_legacy = service._DrivePathClaims(book, "old_task", [
+                    {"itemId": "child", "relPath": "Docs/a.txt"},
+                    {"itemId": "F", "relPath": "docs"}], persist_reservations=False)
+                self.assertFalse(pure_legacy.allows("0", "F", (), Path("docs")))
+            finally:
+                book.close()
+
     def test_drive_reservation_reconciliation_and_invalid_device_name(self) -> None:
         import drive
         from hub.security import validate_subfolder_name
@@ -4718,6 +4833,26 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                          node("fa", "A", "a.txt"), node("fb", "B", "b.txt")]
                 old = [{"itemId": "fa", "relPath": "Docs/a.txt"}, {"itemId": "fb", "relPath": "Docs/b.txt"}]
                 _, rows = drive.allocate_drive_path_segments(nodes, legacy_rows=old)
+                # Evidence beats a clean-slate allocation: preserve a real
+                # old directory even if a lower-ID sibling has the same name.
+                preserved, _ = drive.allocate_drive_path_segments(nodes, legacy_rows=[old[1]])
+                self.assertEqual(preserved["B"], "Docs")
+                self.assertNotEqual(preserved["A"], "Docs")
+                # Conversely, keep an old exclusive file if the conflicting
+                # directory has no historical descendants.
+                root_file = node("root_file", "0", "docs")
+                preserved, _ = drive.allocate_drive_path_segments(
+                    [*nodes, root_file], legacy_rows=[{"itemId": "root_file", "relPath": "docs"}])
+                self.assertEqual(preserved["root_file"], "docs")
+                self.assertNotEqual(paths.drive_smb_name_key(preserved["A"]), "docs")
+                # An absent historical folder may have no recoverable cloud
+                # ID, but must still reserve a directory slot, not a file slot.
+                preserved, unknown_dir_rows = drive.allocate_drive_path_segments(
+                    [root_file], legacy_rows=[{"itemId": "root_file", "relPath": "docs"},
+                                              {"itemId": "unknown", "relPath": "Docs/old.txt"}])
+                self.assertNotEqual(paths.drive_smb_name_key(preserved["root_file"]), "docs")
+                self.assertTrue(any(r[1].startswith("\x00legacy:dir:") and r[3] == "Docs"
+                                    for r in unknown_dir_rows), unknown_dir_rows)
                 self.assertFalse(any(r[:2] == ("A", "fb") for r in rows), rows)
                 self.assertTrue(any(r[0] == "A" and r[1].startswith("\x00legacy:") and r[3] == "b.txt" for r in rows))
                 moved = [dict(n, parentId="A") if n["id"] == "fb" else n for n in nodes]
@@ -4731,12 +4866,22 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 book._conn.executemany("INSERT INTO drive_path_segments VALUES(?,?,?,?,?)",
                     [("t", "0", "a", "foo.txt", "foo.txt"), ("t", "0", "b", "foo.txt", "FOO.TXT")])
                 book._conn.commit()
+                raw_rows = lambda: [tuple(r) for r in book._conn.execute(
+                    "SELECT parent_id, node_id, base_key, segment FROM drive_path_segments WHERE task_id='t' ORDER BY node_id")]
+                original = raw_rows()
+                self.assertEqual(len(book.list_drive_path_segments("t")), 1)
+                self.assertEqual(raw_rows(), original)
+                with self.assertRaises(ValueError):
+                    book.reserve_drive_path_segments("t", [("0", "b", "foo.txt", "replacement.txt"),
+                                                           ("0", "c", "foo.txt", "FOO.TXT")])
+                self.assertEqual(raw_rows(), original, "rollback must preserve original conflicting rows")
                 files = [node("a", "0", "foo.txt"), node("b", "0", "FOO.TXT")]
                 segments = service._drive_segment_map(book, "t", files, [])
                 self.assertNotEqual(segments["a"].casefold(), segments["b"].casefold())
                 self.assertEqual(service._drive_segment_map(book, "t", files, []), segments)
                 persisted = book.list_drive_path_segments("t")
                 self.assertEqual({r[1]: r[3] for r in persisted}, segments)
+                self.assertEqual(raw_rows(), persisted)
                 with self.assertRaises(ValueError):
                     book.reserve_drive_path_segments("t", [("0", "c", "foo.txt", "FOO.TXT")])
                 self.assertEqual(book.list_drive_path_segments("t"), persisted)

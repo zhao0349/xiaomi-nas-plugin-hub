@@ -707,11 +707,8 @@ class AccountLedger:
             parent, nid, base, segment = tuple(row)
             slot = (parent, drive_smb_name_key(segment))
             if slot in occupied and occupied[slot] != nid:
-                # The winner still reserves the historical physical name.
-                # Drop only the conflicting assignment; the allocator will
-                # persist a new unique mapping for any active loser.
-                self._conn.execute("DELETE FROM drive_path_segments WHERE task_id=? AND parent_id=? "
-                                   "AND node_id=? AND base_key=?", (task_id, parent, nid, base))
+                # Return only the deterministic winner. Keep the invalid
+                # assignment on disk until a replacement is written atomically.
                 continue
             occupied[slot] = nid
             result.append((parent, nid, base, segment))
@@ -719,23 +716,28 @@ class AccountLedger:
 
     def list_drive_path_segments(self, task_id: str) -> list[tuple[str, str, str, str]]:
         with self._lock:
-            rows = self._drive_path_segments_locked(task_id)
-            self._conn.commit()
-            return rows
+            return self._drive_path_segments_locked(task_id)
 
     def reserve_drive_path_segments(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
         with self._lock, self._conn:
             existing = self._drive_path_segments_locked(task_id)
             occupied = {(parent, drive_smb_name_key(segment)): nid for parent, nid, _, segment in existing}
+            valid_keys = {(parent, nid, base) for parent, nid, base, _ in existing}
             for parent, nid, base, segment in rows:
                 slot = (parent, drive_smb_name_key(segment))
                 if slot in occupied and occupied[slot] != nid:
                     raise ValueError("conflicting Drive sibling name reservation")
+                key = (parent, nid, base)
+                if key in valid_keys:
+                    continue
+                # Only invalid/missing keys can be replaced. A conflicting
+                # row's removal and fresh assignment share one transaction.
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO drive_path_segments "
+                    "INSERT OR REPLACE INTO drive_path_segments "
                     "(task_id, parent_id, node_id, base_key, segment) VALUES (?, ?, ?, ?, ?)",
                     (task_id, parent, nid, base, segment),
                 )
+                valid_keys.add(key)
                 occupied[slot] = nid
 
     def reset_task_target_state(self, task_id: str) -> None:

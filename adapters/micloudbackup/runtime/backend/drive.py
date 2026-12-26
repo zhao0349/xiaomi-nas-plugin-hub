@@ -320,6 +320,10 @@ def allocate_drive_path_segments(
         # A deleted or now-private item may still claim the old path in the
         # ledger. Do not let a live item reuse that path during migration.
         legacy_counts = collections.Counter(legacy_key(r) for r in legacy_rows)
+        # A descendant in the old ledger is evidence of a historical
+        # directory, even if a root/sibling file has an SMB-equivalent name.
+        # Preserve that directory before considering historical file leaves.
+        directory_keys = {key[:depth] for key in legacy_counts for depth in range(1, len(key))}
         retained_keys = {legacy_key(r) for r in legacy_rows if legacy_counts[legacy_key(r)] > 1
                          and (str(r["itemId"]) not in active or r.get("cloudDeleted"))}
 
@@ -345,7 +349,7 @@ def allocate_drive_path_segments(
                 # Recognize the old collision suffix, not an arbitrary former
                 # name after an interrupted cloud rename.
                 if entry["type"] == "file":
-                    if legacy_key(row) in retained_keys:
+                    if legacy_key(row) in retained_keys or legacy_key(row) in directory_keys:
                         continue
                     if drive_smb_name_key(segment) != drive_smb_name_key(base) and not (
                         is_drive_disambiguated_name(segment, base, eid)
@@ -353,7 +357,11 @@ def allocate_drive_path_segments(
                     ):
                         continue
                 key = drive_smb_name_key(base)
-                if (parent, eid, key) not in assigned and available(parent, eid, segment):
+                if not available(parent, eid, segment):
+                    # A conflicting ancestor does not establish this branch's
+                    # physical ownership; do not adopt its descendants.
+                    break
+                if (parent, eid, key) not in assigned:
                     reserve(parent, eid, key, segment)
 
         # Deleted nodes may have vanished from the old cache. Keep their
@@ -379,11 +387,11 @@ def allocate_drive_path_segments(
                 key = drive_smb_name_key(segment)
                 owner = occupied.get((parent, key))
                 if idx == len(parts) - 1:
-                    if owner is None:
+                    if owner is None and legacy_key(row) not in directory_keys:
                         retained_id = nid
                         if nid in active and (legacy_key(row) in retained_keys or ambiguous or
                                               parent != drive_parent_id(active[nid])):
-                            retained_id = "\x00legacy:" + hashlib.sha256(str(row["relPath"]).encode("utf-8")).hexdigest()
+                            retained_id = "\x00legacy:leaf:" + hashlib.sha256(str(row["relPath"]).encode("utf-8")).hexdigest()
                         reserve(parent, retained_id, key, segment)
                     break
                 if owner in folders:
@@ -393,7 +401,7 @@ def allocate_drive_path_segments(
                     continue
                 if owner is None:
                     # A missing parent has no reliably recoverable cloud ID.
-                    historical_id = "\x00legacy:" + hashlib.sha256("/".join(parts[:idx + 1]).encode("utf-8")).hexdigest()
+                    historical_id = "\x00legacy:dir:" + hashlib.sha256("/".join(parts[:idx + 1]).encode("utf-8")).hexdigest()
                     reserve(parent, historical_id, key, segment)
                 break
 
