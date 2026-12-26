@@ -112,6 +112,14 @@ class AccountLedger:
                     bytes_transferred INTEGER NOT NULL DEFAULT 0,
                     message TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS drive_path_segments (
+                    task_id TEXT NOT NULL,
+                    parent_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    base_key TEXT NOT NULL,
+                    segment TEXT NOT NULL,
+                    PRIMARY KEY (task_id, parent_id, node_id, base_key)
+                );
                 CREATE TABLE IF NOT EXISTS drive_nodes (
                     task_id TEXT NOT NULL,
                     node_id TEXT NOT NULL,
@@ -685,6 +693,23 @@ class AccountLedger:
             ).fetchone()
         return self._drive_node_row_to_dict(row) if row is not None else None
 
+    def list_drive_path_segments(self, task_id: str) -> list[tuple[str, str, str, str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT parent_id, node_id, base_key, segment FROM drive_path_segments WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+        return [tuple(r) for r in rows]
+
+    def reserve_drive_path_segments(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO drive_path_segments "
+                "(task_id, parent_id, node_id, base_key, segment) VALUES (?, ?, ?, ?, ?)",
+                ((task_id, *row) for row in rows),
+            )
+            self._conn.commit()
+
     def reset_task_target_state(self, task_id: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
@@ -693,6 +718,7 @@ class AccountLedger:
             self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def delete_drive_nodes(self, task_id: str) -> None:
@@ -709,6 +735,7 @@ class AccountLedger:
             self._conn.execute("DELETE FROM sync_runs WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def record_run_start(

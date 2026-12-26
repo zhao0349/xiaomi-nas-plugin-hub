@@ -13,6 +13,8 @@ Cloud read-only guarantee:
 
 from __future__ import annotations
 
+import collections
+import hashlib
 import json
 import math
 import os
@@ -39,6 +41,9 @@ from gallery import (
 from hub.security import DataPoolSandbox
 from paths import (
     build_drive_history_rel_path,
+    drive_disambiguated_segment,
+    drive_smb_name_key,
+    is_drive_disambiguated_name,
     sanitize_drive_filename,
     sanitize_drive_segment,
 )
@@ -250,9 +255,155 @@ def sync_drive_records_ex(
     return list(merged.values()), cur_token, truncated
 
 
+def _drive_parent_id(node: dict[str, Any]) -> str:
+    return str(node.get("parentId") if node.get("parentId") is not None else DRIVE_ROOT_FOLDER_ID).strip() or DRIVE_ROOT_FOLDER_ID
+
+
+def _drive_base_segment(node: dict[str, Any]) -> str:
+    sanitizer = sanitize_drive_segment if node.get("type") == "folder" else sanitize_drive_filename
+    return sanitizer(str(node.get("name") or ""), str(node["id"]),
+                     is_root_child=(_drive_parent_id(node) == DRIVE_ROOT_FOLDER_ID))
+
+
+def allocate_drive_path_segments(
+    nodes: list[dict[str, Any]],
+    reservations: list[tuple[str, str, str, str]] | None = None,
+    legacy_rows: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, str], list[tuple[str, str, str, str]]]:
+    """Assign one readable segment per node in a shared file/folder sibling namespace.
+
+    Reservations survive rename, deletion and full tree refresh: retained backups
+    must never be confused with a different node that later takes the same name.
+    """
+    assigned = {(parent, nid, base): segment for parent, nid, base, segment in (reservations or [])}
+    occupied = {(parent, drive_smb_name_key(segment)): nid for parent, nid, _, segment in (reservations or [])}
+    result: dict[str, str] = {}
+    new_rows: list[tuple[str, str, str, str]] = []
+
+    def available(parent: str, nid: str, segment: str) -> bool:
+        return occupied.get((parent, drive_smb_name_key(segment)), nid) == nid
+
+    def reserve(parent: str, nid: str, base: str, segment: str) -> None:
+        key = (parent, nid, base)
+        if key not in assigned:
+            assigned[key] = segment
+            occupied[(parent, drive_smb_name_key(segment))] = nid
+            new_rows.append((*key, segment))
+
+    active = {str(n["id"]): n for n in nodes if n.get("id") and
+              n.get("type") in ("file", "folder") and _is_normal_active_node(n)}
+    folders = {nid: n for nid, n in active.items() if n["type"] == "folder"}
+    # On upgrade, prefer paths already confirmed in the old synced_items ledger.
+    # A colliding old path can only be claimed once; other nodes get new names.
+    if not reservations and legacy_rows:
+        def legacy_parts(row: dict[str, Any]) -> list[str]:
+            parts = str(row.get("relPath") or "").split("/")
+            if any(not p or p in (".", "..") or "\\" in p for p in parts):
+                return []
+            return parts
+
+        def legacy_key(row: dict[str, Any]) -> tuple[str, ...]:
+            return tuple(drive_smb_name_key(p) for p in legacy_parts(row))
+
+        # A deleted or now-private item may still claim the old path in the
+        # ledger. Do not let a live item reuse that path during migration.
+        legacy_counts = collections.Counter(legacy_key(r) for r in legacy_rows)
+        retained_keys = {legacy_key(r) for r in legacy_rows if legacy_counts[legacy_key(r)] > 1
+                         and (str(r["itemId"]) not in active or r.get("cloudDeleted"))}
+
+        for row in sorted(legacy_rows, key=lambda r: str(r["itemId"])):
+            nid = str(row["itemId"])
+            parts = legacy_parts(row)
+            node = active.get(nid)
+            if node is None or not parts:
+                continue
+            raw, _ = resolve_drive_tree_rel_path(node, folders, {})
+            if raw is None or len(raw) != len(parts) or (
+                tuple(drive_smb_name_key(p) for p in parts[:-1]) !=
+                tuple(drive_smb_name_key(p) for p in raw[:-1])
+            ):
+                continue
+            chain = [node]
+            while _drive_parent_id(chain[-1]) != DRIVE_ROOT_FOLDER_ID:
+                chain.append(folders[_drive_parent_id(chain[-1])])
+            for entry, segment in zip(reversed(chain), parts):
+                parent = _drive_parent_id(entry)
+                eid = str(entry["id"])
+                base = _drive_base_segment(entry)
+                # Recognize the old collision suffix, not an arbitrary former
+                # name after an interrupted cloud rename.
+                if entry["type"] == "file":
+                    if legacy_key(row) in retained_keys:
+                        continue
+                    if drive_smb_name_key(segment) != drive_smb_name_key(base) and not (
+                        is_drive_disambiguated_name(segment, base, eid)
+                        and sanitize_drive_filename(segment, eid, is_root_child=(parent == DRIVE_ROOT_FOLDER_ID)) == segment
+                    ):
+                        continue
+                key = drive_smb_name_key(base)
+                if (parent, eid, key) not in assigned and available(parent, eid, segment):
+                    reserve(parent, eid, key, segment)
+
+        # Deleted nodes may have vanished from the old cache. Keep their
+        # retained paths reserved too, including unknown historical directories.
+        # The first unclaimed directory is sufficient to protect its subtree.
+        for row in sorted(legacy_rows, key=lambda r: (legacy_key(r) not in retained_keys,
+                                                     str(r["itemId"]) in active, str(r["itemId"]))):
+            parent = DRIVE_ROOT_FOLDER_ID
+            parts = legacy_parts(row)
+            nid = str(row["itemId"])
+            for idx, segment in enumerate(parts):
+                key = drive_smb_name_key(segment)
+                owner = occupied.get((parent, key))
+                if idx == len(parts) - 1:
+                    if owner is None:
+                        retained_id = nid
+                        if legacy_key(row) in retained_keys and nid in active:
+                            retained_id = "\x00legacy:" + hashlib.sha256(str(row["relPath"]).encode("utf-8")).hexdigest()
+                        reserve(parent, retained_id, key, segment)
+                    break
+                if owner in folders:
+                    parent = owner
+                    continue
+                if owner is None:
+                    # A missing parent has no reliably recoverable cloud ID.
+                    historical_id = "\x00legacy:" + hashlib.sha256("/".join(parts[:idx + 1]).encode("utf-8")).hexdigest()
+                    reserve(parent, historical_id, key, segment)
+                break
+
+    # First honor persisted mappings, then give every available literal name
+    # precedence over synthesized suffixes (including names that look suffixed).
+    pending = []
+    for nid, node in sorted(active.items(), key=lambda item: (item[1]["type"] != "folder", item[0])):
+        parent = _drive_parent_id(node)
+        base = _drive_base_segment(node)
+        key = drive_smb_name_key(base)
+        existing = assigned.get((parent, nid, key))
+        if existing is not None:
+            result[nid] = existing
+        elif available(parent, nid, base):
+            reserve(parent, nid, key, base)
+            result[nid] = base
+        else:
+            pending.append((nid, node, parent, base, key))
+    for nid, node, parent, base, key in pending:
+        token = hashlib.sha256(nid.encode("utf-8")).hexdigest()[:12]
+        counter = 0
+        while True:
+            suffix = f"_{token}" + (f"_{counter}" if counter else "")
+            segment = drive_disambiguated_segment(base, suffix, is_folder=(node["type"] == "folder"))
+            if available(parent, nid, segment):
+                break
+            counter += 1
+        reserve(parent, nid, key, segment)
+        result[nid] = segment
+    return result, new_rows
+
+
 def resolve_drive_tree_rel_path(
     node: dict[str, Any],
     folder_map: dict[str, dict[str, Any]],
+    segment_map: dict[str, str] | None = None,
 ) -> tuple[tuple[str, ...] | None, str]:
     """Resolve `(rel_segments, top_folder_id)` for an active normal-privacy Drive file.
 
@@ -269,8 +420,11 @@ def resolve_drive_tree_rel_path(
     if not file_id:
         return None, ""
 
+    if segment_map is None:
+        segment_map, _ = allocate_drive_path_segments([*folder_map.values(), node])
+
     if parent_id == DRIVE_ROOT_FOLDER_ID:
-        fname = sanitize_drive_filename(str(node.get("name") or ""), file_id, is_root_child=True)
+        fname = segment_map.get(file_id, _drive_base_segment(node))
         return (fname,), ""
 
     ancestors: list[dict[str, Any]] = []
@@ -295,15 +449,9 @@ def resolve_drive_tree_rel_path(
     ancestors.reverse()
     top_folder_id = str(ancestors[0]["id"])
     segs: list[str] = []
-    for idx, folder in enumerate(ancestors):
-        segs.append(
-            sanitize_drive_segment(
-                str(folder.get("name") or ""),
-                str(folder["id"]),
-                is_root_child=(idx == 0),
-            )
-        )
-    segs.append(sanitize_drive_filename(str(node.get("name") or ""), file_id, is_root_child=False))
+    for folder in ancestors:
+        segs.append(segment_map.get(str(folder["id"]), _drive_base_segment(folder)))
+    segs.append(segment_map.get(file_id, _drive_base_segment(node)))
     return tuple(segs), top_folder_id
 
 
@@ -399,6 +547,7 @@ def _commit_zero_byte_drive_file(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
         raise TaskCancelledError("任务已停止")
@@ -431,6 +580,7 @@ def _commit_zero_byte_drive_file(
             final_filename,
             file_id,
             EMPTY_SHA1,
+            path_allowed=path_allowed,
         )
         if already_exists and matched_size == 0:
             return {
@@ -463,9 +613,9 @@ def _commit_zero_byte_drive_file(
             )
         final_path = force_target_path
     elif repair_mode == "copy" and force_target_path is not None:
-        final_path, _, _, _ = _choose_final_path(dest_dir, force_target_path.name, file_id, "")
+        final_path, _, _, _ = _choose_final_path(dest_dir, force_target_path.name, file_id, "", path_allowed=path_allowed)
     else:
-        final_path, _, _, _ = _choose_final_path(dest_dir, final_filename, file_id, EMPTY_SHA1)
+        final_path, _, _, _ = _choose_final_path(dest_dir, final_filename, file_id, EMPTY_SHA1, path_allowed=path_allowed)
 
     staging_dir = _ensure_staging_dir(dest_dir, owner_ids)
     fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-drive-empty-", suffix=".drive.tmp", dir=staging_dir)
@@ -523,6 +673,7 @@ def download_drive_file(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Download, decrypt (E2EE/RC4), SHA-1 verify, and atomically publish a Drive file."""
     clean_size = max(0, int(expected_size or 0))
@@ -540,6 +691,7 @@ def download_drive_file(
             force_target_path=force_target_path,
             repair_mode=repair_mode,
             before_commit_hook=before_commit_hook,
+            path_allowed=path_allowed,
         )
     return download_and_decrypt_kss_file(
         client,
@@ -561,6 +713,7 @@ def download_drive_file(
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         before_commit_hook=before_commit_hook,
+        path_allowed=path_allowed,
     )
 
 
