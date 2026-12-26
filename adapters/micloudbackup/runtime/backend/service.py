@@ -7,6 +7,7 @@ FIFO queue, scheduling, retry isolation, and safe 0600 atomic persistence.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import copy
 import json
@@ -2031,7 +2032,14 @@ class MiCloudBackupService:
                 probe_client = None
             if probe_client is not None:
                 probed_deleted_set: set[str] = set()
-                for prow in missing_probe_rows[:max_cloud_probes]:
+                # Resume after the last successful probe, including after a service
+                # restart; a failed probe remains eligible at the next check.
+                missing_probe_rows.sort(key=lambda row: str(row["itemId"]))
+                ids = [str(row["itemId"]) for row in missing_probe_rows]
+                start = bisect.bisect_right(ids, ledger.get_verify_probe_cursor(task_id))
+                rotated = missing_probe_rows[start:] + missing_probe_rows[:start]
+                last_probed = ""
+                for prow in rotated[:max_cloud_probes]:
                     if cancel_event.is_set():
                         raise TaskCancelledError("任务已停止")
                     pfname = str(prow.get("fileName") or "")
@@ -2061,8 +2069,11 @@ class MiCloudBackupService:
                         if exc.code == "AUTH_EXPIRED" and on_auth_expired is not None:
                             on_auth_expired(str(exc))
                         break
+                    last_probed = piid
                     if not exists:
                         probed_deleted_set.add(piid)
+                if last_probed:
+                    ledger.set_verify_probe_cursor(task_id, last_probed)
                 if probed_deleted_set:
                     issues = [it for it in issues if str(it.get("itemId") or "") not in probed_deleted_set]
                     missing_count = max(0, missing_count - len(probed_deleted_set))
@@ -2735,18 +2746,25 @@ class MiCloudBackupService:
                         continue
                     device_id = str(sess.get("deviceId") or f"wb_{aid}").strip()
 
-                    def _make_token_getter(target_aid: str) -> Callable[[], str]:
+                    session_gen = self._session_gens.get(aid, 0)
+
+                    def _make_token_getter(target_aid: str, gen: int) -> Callable[[], str]:
                         def _get_token() -> str:
                             with self._lock:
+                                if self._session_gens.get(target_aid, 0) != gen:
+                                    return ""
                                 cur = self._sessions.get(target_aid) or {}
                                 return str((cur.get("cloudCookies") or {}).get("serviceToken") or "")
 
                         return _get_token
 
-                    def _make_renew_fn(target_aid: str) -> Callable[[], dict[str, Any]]:
+                    def _make_renew_fn(target_aid: str, gen: int) -> Callable[[], dict[str, Any]]:
                         def _renew() -> dict[str, Any]:
                             try:
-                                client = self._get_client(target_aid)
+                                with self._lock:
+                                    if self._session_gens.get(target_aid, 0) != gen:
+                                        return {"ok": False, "kind": "auth_expired"}
+                                    client = self._get_client(target_aid)
                             except MiCloudError:
                                 return {"ok": False, "kind": "auth_expired"}
                             return client.silent_renew()
@@ -2756,9 +2774,9 @@ class MiCloudBackupService:
                     desired[aid] = {
                         "user_id": user_id,
                         "device_id": device_id,
-                        "session_gen": self._session_gens.get(aid, 0),
-                        "token_getter": _make_token_getter(aid),
-                        "renew_fn": _make_renew_fn(aid),
+                        "session_gen": session_gen,
+                        "token_getter": _make_token_getter(aid, session_gen),
+                        "renew_fn": _make_renew_fn(aid, session_gen),
                     }
             self._realtime.reconcile(desired)
 
@@ -2816,11 +2834,11 @@ class MiCloudBackupService:
                 self._pending_realtime_tasks.difference_update(acct_tids)
         self._reconcile_realtime()
 
-    def _handle_realtime_auth_expired(self, account_id: str) -> None:
+    def _handle_realtime_auth_expired(self, account_id: str, session_gen: int) -> None:
         acct_tids: list[str] = []
         with self._lock:
             meta = self._accounts_meta.get(account_id)
-            if not meta:
+            if not meta or self._session_gens.get(account_id, 0) != session_gen:
                 return
             meta["status"] = "auth_expired"
             meta["lastError"] = "小米账号登录凭据已失效，实时监听已暂停，请重新登录"
@@ -2829,9 +2847,9 @@ class MiCloudBackupService:
                 tid for tid, t in self._tasks.items() if str(t.get("accountId") or "") == account_id
             ]
             self._save_config_locked()
-        if acct_tids:
-            with self._queue_cond:
-                self._pending_realtime_tasks.difference_update(acct_tids)
+            if acct_tids:
+                with self._queue_cond:
+                    self._pending_realtime_tasks.difference_update(acct_tids)
 
     def close(self) -> None:
         self._stop_event.set()
