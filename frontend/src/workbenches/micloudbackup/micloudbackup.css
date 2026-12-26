@@ -115,6 +115,11 @@
   color: #2563eb;
 }
 
+.mcb-badge-recorder {
+  background: rgba(13, 148, 136, 0.15);
+  color: #0f766e;
+}
+
 .mcb-badge-warning {
   background: rgba(245, 158, 11, 0.16);
   color: #b45309;

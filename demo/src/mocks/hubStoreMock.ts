@@ -354,7 +354,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       statusLabel: '已安装',
       managed: true,
       port: 18128,
-      summary: '直连拉取小米云相册与视频备份到 NAS，支持多账号、端到端加密 6 位验证码解锁与私密相册隔离。',
+      summary: '直连拉取小米云相册、视频与云录音备份到 NAS，支持多账号、端到端加密 6 位验证码解锁与私密相册隔离。',
       icon: 'icons/micloudbackup.png',
       signatureStatus: 'official',
       marketPackageAvailable: true,

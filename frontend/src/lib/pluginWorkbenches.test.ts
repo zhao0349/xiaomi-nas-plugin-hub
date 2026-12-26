@@ -52,8 +52,12 @@ import {
   shouldReloadVerifyReport,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
+  dirPresetLabel,
+  formatRecorderCategoriesSummary,
   formatTimestamp,
   realtimeStatusMeta,
+  recorderCategoryLabel,
+  taskTypeLabel,
   triggerLabel,
   type MiCloudTaskSummary,
 } from '../workbenches/micloudbackup/types.ts';
@@ -2644,4 +2648,103 @@ test('MiCloudBackup realtime trigger label and account status badges', () => {
   assert.equal(realtimeStatusMeta('disabled'), null);
   assert.equal(realtimeStatusMeta(undefined), null);
   assert.equal(formatTimestamp(1e20), '—');
+});
+
+test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
+  assert.equal(taskTypeLabel('gallery'), '云相册');
+  assert.equal(taskTypeLabel('recorder'), '云录音');
+  assert.equal(recorderCategoryLabel('recorder'), '普通录音');
+  assert.equal(recorderCategoryLabel('phonecall'), '通话录音');
+  assert.equal(recorderCategoryLabel('fm'), 'FM 录音');
+  assert.equal(recorderCategoryLabel('app'), '应用录音');
+  assert.equal(formatRecorderCategoriesSummary(['recorder', 'phonecall', 'fm', 'app']), '全部 4 类（普通 / 通话 / FM / 应用）');
+  assert.equal(formatRecorderCategoriesSummary(['phonecall', 'app']), '通话录音、应用录音');
+  assert.equal(dirPresetLabel('category_ym'), '分类 / 年-月 / 文件名');
+  assert.equal(dirPresetLabel('category_flat'), '分类 / 文件名');
+  assert.equal(dirPresetLabel('ym_category'), '年-月 / 分类 / 文件名');
+  assert.equal(dirPresetLabel('ym_flat'), '年 / 月 / 文件名');
+  assert.equal(dirPresetLabel('flat'), '平铺目录');
+
+  const galleryTask: MiCloudTaskSummary = {
+    id: 'g1',
+    name: '相册',
+    accountId: 'a1',
+    accountLabel: '账号1',
+    taskType: 'gallery',
+    targetDir: '/nas/pool0/u10001/data/Mi',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'flat',
+    schedule: 'manual',
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    enabled: true,
+    syncedCount: 0,
+    failedCount: 0,
+    lastRunAt: null,
+    lastRunStatus: '',
+    lastRunMessage: '',
+    runtimeState: 'idle',
+    progress: null,
+  };
+  const recTaskSame: MiCloudTaskSummary = {
+    ...galleryTask,
+    id: 'r1',
+    name: '录音A',
+    taskType: 'recorder',
+    selectedAlbumIds: [],
+    selectedCategories: ['phonecall', 'app'],
+    dirPreset: 'category_ym',
+  };
+  const recTaskDiff: MiCloudTaskSummary = {
+    ...recTaskSame,
+    id: 'r2',
+    name: '录音B',
+    dirPreset: 'flat',
+    selectedCategories: ['phonecall', 'fm'],
+  };
+  assert.equal(
+    computeTaskOverlaps(
+      {
+        taskType: 'recorder',
+        accountId: 'a1',
+        targetDir: '/nas/pool0/u10001/data/Mi',
+        dirPreset: 'category_ym',
+        selectedAlbumIds: [],
+        selectedSharedAlbumIds: [],
+        selectedCategories: ['phonecall'],
+        includePrivateAlbum: false,
+        privateEffectivePath: '',
+      },
+      [galleryTask, recTaskSame, recTaskDiff],
+    ).length,
+    2,
+  );
+  const overlaps = computeTaskOverlaps(
+    {
+      taskType: 'recorder',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Mi',
+      dirPreset: 'category_ym',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      selectedCategories: ['phonecall', 'app'],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [galleryTask, recTaskSame, recTaskDiff],
+  );
+  assert.deepEqual(overlaps.find((o) => o.task.id === 'r1')?.sameDestLabels, ['通话录音', '应用录音']);
+  assert.deepEqual(overlaps.find((o) => o.task.id === 'r2')?.diffDestLabels, ['通话录音']);
+  assert.equal(overlaps.some((o) => o.task.id === 'g1'), false);
+  assert.equal(
+    formatOverlapLabelPreview(['普通录音', '通话录音', 'FM 录音', '应用录音'], 3, '个分类'),
+    '普通录音、通话录音、FM 录音 等 4 个分类',
+  );
 });

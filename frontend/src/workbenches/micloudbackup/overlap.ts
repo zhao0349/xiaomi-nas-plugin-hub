@@ -1,4 +1,11 @@
-import type { MiCloudDirPreset, MiCloudMediaFilter, MiCloudTaskSummary } from './types';
+import {
+  recorderCategoryLabel,
+  type MiCloudDirPreset,
+  type MiCloudMediaFilter,
+  type MiCloudRecorderCategory,
+  type MiCloudTaskSummary,
+  type MiCloudTaskType,
+} from './types';
 
 export const SYSTEM_ALBUM_LABELS: Record<string, string> = {
   '1': '相机',
@@ -8,12 +15,14 @@ export const SYSTEM_ALBUM_LABELS: Record<string, string> = {
 
 export interface TaskOverlapDraft {
   id?: string;
+  taskType?: MiCloudTaskType;
   accountId: string;
   targetDir: string;
   dirPreset: MiCloudDirPreset;
   mediaFilter?: MiCloudMediaFilter;
   selectedAlbumIds: string[];
   selectedSharedAlbumIds: string[];
+  selectedCategories?: MiCloudRecorderCategory[];
   includePrivateAlbum: boolean;
   privateEffectivePath: string;
 }
@@ -47,12 +56,12 @@ function resolveAlbumLabel(albumId: string, albumNameMap?: Record<string, string
   return `相册 ${albumId.slice(-6)}`;
 }
 
-export function formatOverlapLabelPreview(labels: string[], maxShown = 3): string {
+export function formatOverlapLabelPreview(labels: string[], maxShown = 3, unit = '个相册'): string {
   if (labels.length === 0) return '';
   if (labels.length <= maxShown) {
     return labels.join('、');
   }
-  return `${labels.slice(0, maxShown).join('、')} 等 ${labels.length} 个相册`;
+  return `${labels.slice(0, maxShown).join('、')} 等 ${labels.length} ${unit}`;
 }
 
 export function computeTaskOverlaps(
@@ -61,15 +70,50 @@ export function computeTaskOverlaps(
   albumNameMap?: Record<string, string>,
 ): TaskOverlapEntry[] {
   if (!draft.accountId) return [];
+  const draftType: MiCloudTaskType = draft.taskType === 'recorder' ? 'recorder' : 'gallery';
+  const draftTarget = normalizeLogicalPath(draft.targetDir);
+
+  if (draftType === 'recorder') {
+    const draftCats = new Set((draft.selectedCategories || []).map(String).filter(Boolean));
+    if (draftCats.size === 0) return [];
+    const results: TaskOverlapEntry[] = [];
+    for (const other of existingTasks) {
+      if (draft.id && other.id === draft.id) continue;
+      if (other.accountId !== draft.accountId) continue;
+      if ((other.taskType || 'gallery') !== 'recorder') continue;
+
+      const otherTarget = normalizeLogicalPath(other.targetDir);
+      const sameDest = draftTarget !== '' && draftTarget === otherTarget && draft.dirPreset === other.dirPreset;
+      const otherCats = new Set((other.selectedCategories || []).map(String).filter(Boolean));
+      const sameDestLabels: string[] = [];
+      const diffDestLabels: string[] = [];
+      for (const cat of draftCats) {
+        if (otherCats.has(cat)) {
+          const label = recorderCategoryLabel(cat);
+          if (sameDest) {
+            sameDestLabels.push(label);
+          } else {
+            diffDestLabels.push(label);
+          }
+        }
+      }
+      const overlapCount = sameDestLabels.length + diffDestLabels.length;
+      if (overlapCount > 0) {
+        results.push({ task: other, sameDestLabels, diffDestLabels, overlapCount });
+      }
+    }
+    return results;
+  }
+
   const draftNormal = new Set(draft.selectedAlbumIds.map(String).filter((id) => id && id !== '1000'));
   const draftShared = new Set(draft.selectedSharedAlbumIds.map(String).filter(Boolean));
-  const draftTarget = normalizeLogicalPath(draft.targetDir);
   const draftPrivatePath = normalizeLogicalPath(draft.privateEffectivePath);
 
   const results: TaskOverlapEntry[] = [];
   for (const other of existingTasks) {
     if (draft.id && other.id === draft.id) continue;
     if (other.accountId !== draft.accountId) continue;
+    if ((other.taskType || 'gallery') !== 'gallery') continue;
     if (!mediaFiltersOverlap(draft.mediaFilter, other.mediaFilter)) continue;
 
     const sameDestLabels: string[] = [];

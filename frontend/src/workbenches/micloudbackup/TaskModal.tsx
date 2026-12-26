@@ -4,6 +4,7 @@ import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { SegmentedControl } from '../../components/SegmentedControl';
 import { TimePicker } from '../../components/TimePicker';
 import {
   MAX_SUBFOLDER_NAME_CHARS,
@@ -18,8 +19,13 @@ import type {
   MiCloudDirPreset,
   MiCloudMediaFilter,
   MiCloudPrivateAlbumSummary,
+  MiCloudRecorderCategory,
+  MiCloudRecorderCategoryItem,
+  MiCloudRecorderDirPreset,
+  MiCloudRecorderSummaryResp,
   MiCloudSchedule,
   MiCloudTaskSummary,
+  MiCloudTaskType,
 } from './types';
 
 interface AlbumsResp {
@@ -48,6 +54,23 @@ const DIR_PRESET_OPTIONS = [
   { value: 'album_ym_dash' as MiCloudDirPreset, label: '相册名 / 年-月 / 文件名' },
   { value: 'ym_flat' as MiCloudDirPreset, label: '年 / 月 / 文件名' },
   { value: 'ym_album' as MiCloudDirPreset, label: '年 / 月 / 相册名 / 文件名' },
+];
+
+const RECORDER_DIR_PRESET_OPTIONS = [
+  { value: 'category_ym' as MiCloudRecorderDirPreset, label: '分类 / 年-月 / 文件名' },
+  { value: 'category_flat' as MiCloudRecorderDirPreset, label: '分类 / 文件名' },
+  { value: 'ym_category' as MiCloudRecorderDirPreset, label: '年-月 / 分类 / 文件名' },
+  { value: 'ym_flat' as MiCloudRecorderDirPreset, label: '年-月 / 文件名' },
+  { value: 'flat' as MiCloudRecorderDirPreset, label: '平铺目录' },
+];
+
+const DEFAULT_RECORDER_CATEGORIES: MiCloudRecorderCategory[] = ['recorder', 'phonecall', 'fm', 'app'];
+
+const FALLBACK_RECORDER_CATEGORY_ITEMS: MiCloudRecorderCategoryItem[] = [
+  { category: 'recorder', label: '普通录音', count: 0 },
+  { category: 'phonecall', label: '通话录音', count: 0 },
+  { category: 'fm', label: 'FM 录音', count: 0 },
+  { category: 'app', label: '应用录音', count: 0 },
 ];
 
 const MEDIA_FILTER_OPTIONS = [
@@ -83,14 +106,18 @@ export function TaskModal({
   onClose,
   onSaved,
 }: TaskModalProps) {
+  const [taskType, setTaskType] = useState<MiCloudTaskType>('gallery');
   const [name, setName] = useState('');
   const [accountId, setAccountId] = useState('');
   const [targetDir, setTargetDir] = useState('');
   const [selectedAlbums, setSelectedAlbums] = useState<string[]>([]);
   const [selectedShared, setSelectedShared] = useState<string[]>([]);
+  const [selectedCategories, setSelectedCategories] = useState<MiCloudRecorderCategory[]>(DEFAULT_RECORDER_CATEGORIES);
   const [dirPreset, setDirPreset] = useState<MiCloudDirPreset>('album_flat');
   const [mediaFilter, setMediaFilter] = useState<MiCloudMediaFilter>('all');
   const [xmpSidecar, setXmpSidecar] = useState(false);
+  const [metadataSidecar, setMetadataSidecar] = useState(false);
+  const [audioTagBackfillMp3, setAudioTagBackfillMp3] = useState(false);
   const [schedule, setSchedule] = useState<MiCloudSchedule>('manual');
   const [dailyTime, setDailyTime] = useState('03:00');
   const [speedLimitKBps, setSpeedLimitKBps] = useState('0');
@@ -106,13 +133,17 @@ export function TaskModal({
   const [privateFolderName, setPrivateFolderName] = useState('私密相册');
   const [privateHideDot, setPrivateHideDot] = useState(true);
 
-  // Albums loading
+  // Albums & recorder summary loading
   const [albums, setAlbums] = useState<MiCloudAlbumItem[]>([]);
   const [privateAlbumInfo, setPrivateAlbumInfo] = useState<MiCloudPrivateAlbumSummary | null>(null);
   const [albumsLoading, setAlbumsLoading] = useState(false);
   const [albumsError, setAlbumsError] = useState('');
   const [hideEmpty, setHideEmpty] = useState(true);
   const [albumSearch, setAlbumSearch] = useState('');
+  const [recorderCategories, setRecorderCategories] = useState<MiCloudRecorderCategoryItem[]>(FALLBACK_RECORDER_CATEGORY_ITEMS);
+  const [recorderTotalCount, setRecorderTotalCount] = useState<number | null>(null);
+  const [recorderLoading, setRecorderLoading] = useState(false);
+  const [recorderError, setRecorderError] = useState('');
 
   // Nested folder browser state
   const [browseTarget, setBrowseTarget] = useState<'main' | 'private' | null>(null);
@@ -128,6 +159,9 @@ export function TaskModal({
   const wasOpenRef = useRef(false);
   const initializedTaskIdRef = useRef<string | null>(null);
   const albumsReqSeqRef = useRef(0);
+  const recorderReqSeqRef = useRef(0);
+  const nameTouchedRef = useRef(false);
+  const dirTouchedRef = useRef(false);
 
   const editingHasLiveAccount = Boolean(
     editingTask && accounts.some((a) => a.accountId === editingTask.accountId),
@@ -138,6 +172,7 @@ export function TaskModal({
       wasOpenRef.current = false;
       initializedTaskIdRef.current = null;
       albumsReqSeqRef.current += 1;
+      recorderReqSeqRef.current += 1;
       setBrowseTarget(null);
       setPrivateConfirmOpen(false);
       return;
@@ -151,17 +186,29 @@ export function TaskModal({
 
     setError('');
     setAlbumsError('');
+    setRecorderError('');
     setAlbumSearch('');
+    nameTouchedRef.current = false;
+    dirTouchedRef.current = false;
     if (editingTask) {
       const live = accountsRef.current.some((a) => a.accountId === editingTask.accountId);
+      const tType: MiCloudTaskType = editingTask.taskType === 'recorder' ? 'recorder' : 'gallery';
+      setTaskType(tType);
       setName(editingTask.name);
       setAccountId(live ? editingTask.accountId : accountsRef.current[0]?.accountId || '');
       setTargetDir(editingTask.targetDir);
       setSelectedAlbums(editingTask.selectedAlbumIds.filter((id) => id !== '1000'));
       setSelectedShared(editingTask.selectedSharedAlbumIds);
-      setDirPreset(editingTask.dirPreset);
+      setSelectedCategories(
+        editingTask.selectedCategories && editingTask.selectedCategories.length > 0
+          ? editingTask.selectedCategories
+          : DEFAULT_RECORDER_CATEGORIES,
+      );
+      setDirPreset(editingTask.dirPreset || (tType === 'recorder' ? 'category_ym' : 'album_flat'));
       setMediaFilter(editingTask.mediaFilter || 'all');
       setXmpSidecar(Boolean(editingTask.xmpSidecar));
+      setMetadataSidecar(Boolean(editingTask.metadataSidecar));
+      setAudioTagBackfillMp3(Boolean(editingTask.audioTagBackfillMp3));
       setSchedule(editingTask.schedule);
       setDailyTime(editingTask.dailyTime || '03:00');
       setSpeedLimitKBps(String(editingTask.speedLimitKBps || 0));
@@ -176,14 +223,18 @@ export function TaskModal({
     } else {
       const firstAcct = accountsRef.current[0]?.accountId || '';
       const defaultDir = `${defaultDataRoot.replace(/\/+$/, '')}/小米云相册`;
+      setTaskType('gallery');
       setName('小米云相册备份');
       setAccountId(firstAcct);
       setTargetDir(defaultDir);
       setSelectedAlbums([]);
       setSelectedShared([]);
+      setSelectedCategories(DEFAULT_RECORDER_CATEGORIES);
       setDirPreset('album_flat');
       setMediaFilter('all');
       setXmpSidecar(false);
+      setMetadataSidecar(false);
+      setAudioTagBackfillMp3(false);
       setSchedule('daily');
       setDailyTime('03:00');
       setSpeedLimitKBps('0');
@@ -231,11 +282,43 @@ export function TaskModal({
     }
   }, []);
 
+  const loadRecorderSummary = useCallback(async (aid: string, refresh: boolean) => {
+    const seq = ++recorderReqSeqRef.current;
+    if (!aid) {
+      setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
+      setRecorderTotalCount(null);
+      setRecorderLoading(false);
+      return;
+    }
+    setRecorderLoading(true);
+    setRecorderError('');
+    try {
+      const resp = await mcbGet<MiCloudRecorderSummaryResp>(
+        `accounts/recorder-summary?accountId=${encodeURIComponent(aid)}&refresh=${refresh ? '1' : '0'}`,
+      );
+      if (recorderReqSeqRef.current !== seq) return;
+      setRecorderCategories(
+        resp.categories && resp.categories.length > 0 ? resp.categories : FALLBACK_RECORDER_CATEGORY_ITEMS,
+      );
+      setRecorderTotalCount(typeof resp.totalCount === 'number' ? resp.totalCount : null);
+    } catch (e) {
+      if (recorderReqSeqRef.current !== seq) return;
+      setRecorderError(e instanceof Error ? e.message : '读取云录音分类统计失败');
+    } finally {
+      if (recorderReqSeqRef.current === seq) {
+        setRecorderLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
-    if (isOpen && accountId) {
+    if (!isOpen || !accountId) return;
+    if (taskType === 'recorder') {
+      void loadRecorderSummary(accountId, false);
+    } else {
       void loadAlbums(accountId, false);
     }
-  }, [isOpen, accountId, loadAlbums]);
+  }, [isOpen, accountId, taskType, loadAlbums, loadRecorderSummary]);
 
   const handleBrowseDir = useCallback(async (dirPath: string) => {
     setBrowseLoading(true);
@@ -329,17 +412,44 @@ export function TaskModal({
     return map;
   }, [albums, privateAlbumInfo]);
 
+  const isRecorder = taskType === 'recorder';
+
+  const handleTaskTypeChange = (nextType: MiCloudTaskType) => {
+    if (editingTask || nextType === taskType) return;
+    setError('');
+    setTaskType(nextType);
+    const baseRoot = defaultDataRoot.replace(/\/+$/, '');
+    if (!nameTouchedRef.current) {
+      setName(nextType === 'recorder' ? '小米云录音备份' : '小米云相册备份');
+    }
+    if (!dirTouchedRef.current) {
+      setTargetDir(nextType === 'recorder' ? `${baseRoot}/小米云录音` : `${baseRoot}/小米云相册`);
+    }
+    setDirPreset(nextType === 'recorder' ? 'category_ym' : 'album_flat');
+  };
+
+  const toggleRecorderCategory = (cat: MiCloudRecorderCategory, checked: boolean) => {
+    setSelectedCategories((prev) => {
+      if (checked) {
+        return DEFAULT_RECORDER_CATEGORIES.filter((c) => c === cat || prev.includes(c));
+      }
+      return prev.filter((c) => c !== cat);
+    });
+  };
+
   const overlaps = useMemo(
     () =>
       computeTaskOverlaps(
         {
           id: editingTask?.id,
+          taskType,
           accountId,
           targetDir,
           dirPreset,
           mediaFilter,
           selectedAlbumIds: selectedAlbums,
           selectedSharedAlbumIds: selectedShared,
+          selectedCategories,
           includePrivateAlbum: includePrivate,
           privateEffectivePath: includePrivate ? effectivePrivatePreview : '',
         },
@@ -348,12 +458,14 @@ export function TaskModal({
       ),
     [
       editingTask?.id,
+      taskType,
       accountId,
       targetDir,
       dirPreset,
       mediaFilter,
       selectedAlbums,
       selectedShared,
+      selectedCategories,
       includePrivate,
       effectivePrivatePreview,
       existingTasks,
@@ -365,6 +477,36 @@ export function TaskModal({
 
   const handleSave = async () => {
     setError('');
+    if (isRecorder) {
+      if (selectedCategories.length === 0) {
+        setError('请至少选择一个录音分类');
+        return;
+      }
+      setSaving(true);
+      try {
+        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
+          id: editingTask?.id || undefined,
+          name: name.trim(),
+          accountId,
+          taskType: 'recorder',
+          targetDir: targetDir.trim(),
+          selectedCategories,
+          dirPreset,
+          metadataSidecar,
+          audioTagBackfillMp3,
+          schedule,
+          dailyTime,
+          speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+          enabled,
+        });
+        onSaved(Boolean(resp.cursorReset));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     if (includePrivate && privateFolderValidationError) {
       setError(privateFolderValidationError);
       return;
@@ -414,7 +556,13 @@ export function TaskModal({
         modalId="mcb-task-modal"
         size="wide"
         coveredByNestedModal={Boolean(browseTarget || privateConfirmOpen)}
-        title={editingTask ? `编辑备份任务：${editingTask.name}` : '新建云相册备份任务'}
+        title={
+          editingTask
+            ? `编辑${isRecorder ? '云录音' : '云相册'}任务：${editingTask.name}`
+            : isRecorder
+              ? '新建云录音备份任务'
+              : '新建云相册备份任务'
+        }
         subtitle="配置保存时不会在存储池自动创建目录，实际写入文件时才按需创建。"
         onClose={onClose}
         dialogTestId="mcb-task-dialog"
@@ -427,7 +575,13 @@ export function TaskModal({
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => void handleSave()}
-              disabled={saving || !name.trim() || !accountId || !targetDir.trim() || Boolean(privateFolderValidationError)}
+              disabled={
+                saving ||
+                !name.trim() ||
+                !accountId ||
+                !targetDir.trim() ||
+                (isRecorder ? selectedCategories.length === 0 : Boolean(privateFolderValidationError))
+              }
               data-testid="mcb-task-save-btn"
             >
               {saving ? '保存中…' : '保存任务'}
@@ -438,6 +592,29 @@ export function TaskModal({
         <div className="mcb-form-stack">
           {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
 
+          {editingTask ? (
+            <div className="mcb-field-row">
+              <span className="mcb-field-label">任务类型：</span>
+              <span className={`mcb-badge ${isRecorder ? 'mcb-badge-recorder' : 'mcb-badge-primary'}`}>
+                {isRecorder ? '云录音' : '云相册'}
+              </span>
+              <span className="mcb-field-hint">编辑已有任务时不支持切换类型。</span>
+            </div>
+          ) : (
+            <div className="mcb-field" data-testid="mcb-task-type-selector">
+              <span className="mcb-field-label">备份数据类型</span>
+              <SegmentedControl
+                options={[
+                  { id: 'gallery', label: '云相册' },
+                  { id: 'recorder', label: '云录音' },
+                ]}
+                value={taskType}
+                onChange={(next) => handleTaskTypeChange(next as MiCloudTaskType)}
+                ariaLabel="选择备份数据类型"
+              />
+            </div>
+          )}
+
           <div className="mcb-field-row">
             <label className="mcb-field mcb-grow">
               <span className="mcb-field-label">任务名称</span>
@@ -445,8 +622,11 @@ export function TaskModal({
                 type="text"
                 className="hg-input"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="例如：主力手机相册备份"
+                onChange={(e) => {
+                  nameTouchedRef.current = true;
+                  setName(e.target.value);
+                }}
+                placeholder={isRecorder ? '例如：主力手机云录音备份' : '例如：主力手机相册备份'}
                 data-testid="mcb-task-name-input"
               />
             </label>
@@ -465,7 +645,11 @@ export function TaskModal({
                 disabled={editingHasLiveAccount}
               />
               {editingTask && !editingHasLiveAccount ? (
-                <span className="mcb-field-hint">原所属小米账号已移除，请重新选择账号并确认相册后保存。</span>
+                <span className="mcb-field-hint">
+                  {isRecorder
+                    ? '原所属小米账号已移除，请重新选择账号后保存。'
+                    : '原所属小米账号已移除，请重新选择账号并确认相册后保存。'}
+                </span>
               ) : null}
             </div>
           </div>
@@ -477,8 +661,11 @@ export function TaskModal({
                 type="text"
                 className="hg-input mcb-grow"
                 value={targetDir}
-                onChange={(e) => setTargetDir(e.target.value)}
-                placeholder={`${defaultDataRoot}/小米云相册`}
+                onChange={(e) => {
+                  dirTouchedRef.current = true;
+                  setTargetDir(e.target.value);
+                }}
+                placeholder={`${defaultDataRoot}/${isRecorder ? '小米云录音' : '小米云相册'}`}
                 data-testid="mcb-task-dir-input"
               />
               <button
@@ -492,7 +679,59 @@ export function TaskModal({
             </div>
           </div>
 
-          <div className="mcb-album-box">
+          {isRecorder ? (
+            <div className="mcb-album-box" data-testid="mcb-recorder-categories-box">
+              <div className="mcb-field-row" style={{ justifyContent: 'space-between' }}>
+                <span className="mcb-field-label">
+                  选择要备份的录音分类
+                  {recorderTotalCount !== null ? `（云端共 ${recorderTotalCount} 条）` : ''}
+                </span>
+                <div className="mcb-field-row">
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    onClick={() => void loadRecorderSummary(accountId, true)}
+                    disabled={recorderLoading || !accountId}
+                  >
+                    {recorderLoading ? '刷新中…' : '刷新统计'}
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    onClick={() => setSelectedCategories(DEFAULT_RECORDER_CATEGORIES)}
+                  >
+                    全选
+                  </button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    onClick={() => setSelectedCategories([])}
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+              {recorderError ? <p className="mcb-field-error">{recorderError}</p> : null}
+              <div className="mcb-album-list">
+                {recorderCategories.map((item) => (
+                  <div key={item.category} className="mcb-album-item">
+                    <HyperGlassCheckbox
+                      checked={selectedCategories.includes(item.category)}
+                      onChange={(checked) => toggleRecorderCategory(item.category, checked)}
+                      label={item.label}
+                      testId={`mcb-rec-cat-${item.category}`}
+                    />
+                    <span className="mcb-badge">{recorderLoading ? '…' : item.count}</span>
+                  </div>
+                ))}
+              </div>
+              <p className="mcb-field-hint">
+                云端回收站内的录音无法直接只读下载，因此不会纳入备份；云端删除录音不会影响 NAS 已备份文件。
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="mcb-album-box">
             <div className="mcb-field-row" style={{ justifyContent: 'space-between' }}>
               <span className="mcb-field-label">选择要备份的普通/共享相册（已排除私密相册）</span>
               <div className="mcb-field-row">
@@ -645,15 +884,24 @@ export function TaskModal({
               </p>
             )}
           </div>
+            </>
+          )}
 
           {overlaps.length > 0 ? (
             <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-overlap-warn">
               {sameDestOverlaps.length > 0 ? (
                 <div className="mcb-form-stack" style={{ gap: 6 }}>
                   <p style={{ margin: 0 }}>
-                    <strong>检测到重叠相册（落盘路径一致）：</strong>
+                    <strong>{isRecorder ? '检测到重叠分类（落盘路径一致）：' : '检测到重叠相册（落盘路径一致）：'}</strong>
                     {sameDestOverlaps
-                      .map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.sameDestLabels)}）`)
+                      .map(
+                        (o) =>
+                          `「${o.task.name}」（${formatOverlapLabelPreview(
+                            o.sameDestLabels,
+                            3,
+                            isRecorder ? '个分类' : '个相册',
+                          )}）`,
+                      )
                       .join('；')}
                     。已有文件将按本地 SHA-1 直接跳过，不会重复下载或覆盖；但仍建议直接编辑原任务扩大范围，或在保存新任务后停用/删除旧任务（删除任务不会删除已备份的 NAS 文件）。
                   </p>
@@ -673,11 +921,18 @@ export function TaskModal({
               ) : null}
               {diffDestOverlaps.length > 0 ? (
                 <p style={{ margin: 0 }}>
-                  <strong>检测到重叠相册（落盘路径不同）：</strong>
+                  <strong>{isRecorder ? '检测到重叠分类（落盘路径不同）：' : '检测到重叠相册（落盘路径不同）：'}</strong>
                   {diffDestOverlaps
-                    .map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.diffDestLabels)}）`)
+                    .map(
+                      (o) =>
+                        `「${o.task.name}」（${formatOverlapLabelPreview(
+                          o.diffDestLabels,
+                          3,
+                          isRecorder ? '个分类' : '个相册',
+                        )}）`,
+                    )
                     .join('；')}
-                  。因目标目录或目录组织方式不同，重叠相册会在各自目录分别保存副本。
+                  。因目标目录或目录组织方式不同，重叠{isRecorder ? '分类' : '相册'}会在各自目录分别保存副本。
                 </p>
               ) : null}
             </div>
@@ -689,21 +944,23 @@ export function TaskModal({
               <AdaptivePicker
                 sheetTitle="目录组织方式"
                 variant="wheel"
-                options={DIR_PRESET_OPTIONS}
+                options={isRecorder ? RECORDER_DIR_PRESET_OPTIONS : DIR_PRESET_OPTIONS}
                 value={dirPreset}
                 onChange={(v) => setDirPreset(v)}
               />
             </div>
-            <div className="mcb-field mcb-grow">
-              <span className="mcb-field-label">媒体类型筛选</span>
-              <AdaptivePicker
-                sheetTitle="媒体类型筛选"
-                variant="wheel"
-                options={MEDIA_FILTER_OPTIONS}
-                value={mediaFilter}
-                onChange={(v) => setMediaFilter(v)}
-              />
-            </div>
+            {!isRecorder ? (
+              <div className="mcb-field mcb-grow">
+                <span className="mcb-field-label">媒体类型筛选</span>
+                <AdaptivePicker
+                  sheetTitle="媒体类型筛选"
+                  variant="wheel"
+                  options={MEDIA_FILTER_OPTIONS}
+                  value={mediaFilter}
+                  onChange={(v) => setMediaFilter(v)}
+                />
+              </div>
+            ) : null}
             <div className="mcb-field mcb-grow">
               <span className="mcb-field-label">定时同步策略</span>
               <AdaptivePicker
@@ -724,7 +981,7 @@ export function TaskModal({
               </div>
             ) : null}
           </div>
-          {editingTask && expandsMediaFilter(editingTask.mediaFilter, mediaFilter) ? (
+          {!isRecorder && editingTask && expandsMediaFilter(editingTask.mediaFilter, mediaFilter) ? (
             <p className="hg-modal-info-box" style={{ margin: 0 }} data-testid="mcb-cursor-reset-hint">
               保存后将自动重置该任务的相册扫描游标以补拉新增媒体类型；已同步过的文件会命中本地账本零下载跳过。
             </p>
@@ -750,48 +1007,82 @@ export function TaskModal({
             </div>
           </div>
 
-          <div className="mcb-field">
-            <HyperGlassCheckbox
-              checked={realtimeEnabled}
-              onChange={setRealtimeEnabled}
-              label="开启实时事件触发（云端相册变化后约 60 秒自动同步，默认关闭）"
-              testId="mcb-realtime-checkbox"
-            />
-            {realtimeEnabled ? (
-              <p className="mcb-field-hint">
-                基于小米云原生推送长连接（MiPush），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
-                {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
-              </p>
-            ) : null}
-          </div>
+          {isRecorder ? (
+            <>
+              <div className="mcb-field">
+                <HyperGlassCheckbox
+                  checked={metadataSidecar}
+                  onChange={setMetadataSidecar}
+                  label="生成无损 JSON 伴随文件（<原文件名>.json，默认关闭）"
+                  testId="mcb-rec-json-checkbox"
+                />
+                {metadataSidecar ? (
+                  <p className="mcb-field-hint">
+                    在音频文件旁写入录音时间、时长、分类、联系人/号码与备注等白名单元数据，不包含任何加密字段，也不修改原始音频字节。
+                  </p>
+                ) : null}
+              </div>
 
-          <div className="mcb-field">
-            <HyperGlassCheckbox
-              checked={xmpSidecar}
-              onChange={setXmpSidecar}
-              label="生成无损 XMP 伴随文件（<原文件名>.xmp，默认关闭）"
-              testId="mcb-xmp-checkbox"
-            />
-            {xmpSidecar ? (
-              <p className="mcb-field-hint">
-                与原始媒体文件并排写入拍摄时间、相册名及可用相机/地理信息，不修改原文件字节（保持 SHA-1 不变）。对已有任务仅作用于后续新同步及校验补拉的文件。
-              </p>
-            ) : null}
-          </div>
+              <div className="mcb-field">
+                <HyperGlassCheckbox
+                  checked={audioTagBackfillMp3}
+                  onChange={setAudioTagBackfillMp3}
+                  label="为缺少标签的 MP3 补写 ID3v2.3 标签（默认关闭）"
+                  testId="mcb-rec-id3-checkbox"
+                />
+                {audioTagBackfillMp3 ? (
+                  <p className="hg-modal-warn-box" style={{ margin: 0 }}>
+                    仅对不含 ID3v2 头部的有效 MP3 生效（自动跳过 M4A / AAC / AMR / WAV 等非 MP3 格式）。改写文件字节会导致本地 SHA-1 与云端不一致，后续去重与深度校验将使用账本记录的落盘 SHA-1（disk_sha1）。
+                  </p>
+                ) : null}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="mcb-field">
+                <HyperGlassCheckbox
+                  checked={realtimeEnabled}
+                  onChange={setRealtimeEnabled}
+                  label="开启实时事件触发（云端相册变化后约 60 秒自动同步，默认关闭）"
+                  testId="mcb-realtime-checkbox"
+                />
+                {realtimeEnabled ? (
+                  <p className="mcb-field-hint">
+                    基于小米云原生推送长连接（MiPush），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
+                    {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
+                  </p>
+                ) : null}
+              </div>
 
-          <div className="mcb-field">
-            <HyperGlassCheckbox
-              checked={exifBackfillJpeg}
-              onChange={setExifBackfillJpeg}
-              label="为缺少拍摄时间的 JPEG 补写 EXIF DateTimeOriginal（默认关闭）"
-              testId="mcb-exif-checkbox"
-            />
-            {exifBackfillJpeg ? (
-              <p className="hg-modal-warn-box" style={{ margin: 0 }}>
-                仅对缺少 DateTimeOriginal 的 JPEG 生效（不修改视频/HEIC/RAW）。改写文件字节会导致本地文件 SHA-1 与云端不一致，后续去重将仅依赖本地同步账本。
-              </p>
-            ) : null}
-          </div>
+              <div className="mcb-field">
+                <HyperGlassCheckbox
+                  checked={xmpSidecar}
+                  onChange={setXmpSidecar}
+                  label="生成无损 XMP 伴随文件（<原文件名>.xmp，默认关闭）"
+                  testId="mcb-xmp-checkbox"
+                />
+                {xmpSidecar ? (
+                  <p className="mcb-field-hint">
+                    与原始媒体文件并排写入拍摄时间、相册名及可用相机/地理信息，不修改原文件字节（保持 SHA-1 不变）。对已有任务仅作用于后续新同步及校验补拉的文件。
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="mcb-field">
+                <HyperGlassCheckbox
+                  checked={exifBackfillJpeg}
+                  onChange={setExifBackfillJpeg}
+                  label="为缺少拍摄时间的 JPEG 补写 EXIF DateTimeOriginal（默认关闭）"
+                  testId="mcb-exif-checkbox"
+                />
+                {exifBackfillJpeg ? (
+                  <p className="hg-modal-warn-box" style={{ margin: 0 }}>
+                    仅对缺少 DateTimeOriginal 的 JPEG 生效（不修改视频/HEIC/RAW）。改写文件字节会导致本地文件 SHA-1 与云端不一致，后续去重将仅依赖本地同步账本。
+                  </p>
+                ) : null}
+              </div>
+            </>
+          )}
         </div>
       </HyperGlassModal>
 
@@ -842,6 +1133,7 @@ export function TaskModal({
           onCancel={() => setBrowseTarget(null)}
           onConfirm={(selected) => {
             if (browseTarget === 'main') {
+              dirTouchedRef.current = true;
               setTargetDir(selected);
             } else {
               setPrivateParentPath(selected);

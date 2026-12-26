@@ -28,6 +28,14 @@ from hub.security import (
 
 RESERVED_HIDDEN_PREFIXES = (".xmhub-", ".xiaomi-")
 VALID_DIR_PRESETS = ("album_flat", "album_ym", "ym_flat", "ym_album", "album_ym_dash")
+VALID_RECORDER_CATEGORIES = ("recorder", "phonecall", "fm", "app")
+RECORDER_CATEGORY_LABELS = {
+    "recorder": "普通录音",
+    "phonecall": "通话录音",
+    "fm": "FM 录音",
+    "app": "应用录音",
+}
+VALID_RECORDER_DIR_PRESETS = ("category_ym", "category_flat", "ym_category", "ym_flat", "flat")
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _MIME_EXT_MAP = {
     "image/jpeg": ".jpg",
@@ -193,3 +201,27 @@ def compute_target_rel_path(preset: str, album_dir: str, file_name: str, date_ta
     if preset == "album_ym_dash":
         return (album_dir, f"{yyyy}-{mm}", file_name)
     return (album_dir, file_name)
+
+
+def compute_recorder_rel_path(
+    preset: str,
+    category: str,
+    file_name: str,
+    recorded_at_ms: int | None,
+) -> tuple[str, ...]:
+    """Return relative path segments below the recorder task root directory."""
+    cat_dir = RECORDER_CATEGORY_LABELS.get(str(category or "").strip(), "普通录音")
+    if preset == "category_flat":
+        return (cat_dir, file_name)
+    if preset == "flat":
+        return (file_name,)
+    if recorded_at_ms and recorded_at_ms > 0:
+        dt = datetime.fromtimestamp(recorded_at_ms / 1000.0).astimezone()
+    else:
+        dt = datetime.fromtimestamp(0, tz=timezone.utc)
+    ym = f"{dt.year:04d}-{dt.month:02d}"
+    if preset == "ym_category":
+        return (ym, cat_dir, file_name)
+    if preset == "ym_flat":
+        return (ym, file_name)
+    return (cat_dir, ym, file_name)

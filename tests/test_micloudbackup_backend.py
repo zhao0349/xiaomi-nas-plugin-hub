@@ -33,7 +33,7 @@ BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
 
 def _load_mcb_modules() -> tuple[Any, ...]:
     """Load micloudbackup flat modules without colliding with sibling plugin `app` modules in sys.modules."""
-    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "ledger", "gallery", "mipush", "service", "app")
+    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
     saved_path = list(sys.path)
     saved_mods = {name: sys.modules.get(name) for name in names}
     try:
@@ -59,7 +59,7 @@ def _load_mcb_modules() -> tuple[Any, ...]:
                 sys.modules[name] = prev
 
 
-crypto_openssl, e2ee, auth, exif, paths, xmp, ledger, gallery, mipush, service, mcb_app = _load_mcb_modules()
+crypto_openssl, e2ee, auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
@@ -3739,6 +3739,348 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 acct_state = svc.get_state()["accounts"][0]
                 self.assertEqual(acct_state["status"], "auth_expired")
                 self.assertGreaterEqual(reconcile_calls, 1)
+            finally:
+                svc.close()
+
+
+class MiCloudBackupRecorderTest(unittest.TestCase):
+    def test_recorder_parser_paths_sidecar_whitelist_and_id3_guard(self) -> None:
+        # 1. Official right-to-left parsing, xx@ stripping, contact/phone extraction, extraInfo whitelist
+        raw_call = {
+            "id": "90000000000000001",
+            "ver": "90000000000000002",
+            "sha1": "A" * 40,
+            "size": 254496,
+            "name": "01@Alice(13800138000)_20261201101500.mp3_63_1_1796091300000_1796091365000",
+            "extraInfo": json.dumps(
+                {
+                    "mark": "重要沟通",
+                    "time": 12,
+                    "appType": 0,
+                    "appTypeTime": 0,
+                    "encryptInfo": {"encryptedRecordKey": "SECRET_MUST_NOT_LEAK"},
+                }
+            ),
+        }
+        p_call = recorder.parse_recorder_item(raw_call)
+        self.assertEqual(p_call["category"], "phonecall")
+        self.assertEqual(p_call["categoryLabel"], "通话录音")
+        self.assertEqual(p_call["durationSec"], 63)
+        self.assertEqual(p_call["contactName"], "Alice")
+        self.assertEqual(p_call["phoneNumber"], "13800138000")
+        self.assertEqual(p_call["fileName"], "Alice(13800138000)_20261201101500.mp3")
+        self.assertNotIn("encryptInfo", p_call)
+
+        raw_app = {
+            "id": "90000000000000003",
+            "size": 1503808,
+            "name": "微信录音 DemoUser_20261202140000.aac_62_3_1796191200000_1796191265000",
+            "extraInfo": json.dumps({"appType": 1, "appTypeTime": 1796191200000, "mark": ""}),
+        }
+        p_app = recorder.parse_recorder_item(raw_app)
+        self.assertEqual(p_app["category"], "app")
+        self.assertEqual(p_app["appLabel"], "微信")
+        self.assertEqual(p_app["extension"], "aac")
+
+        raw_legacy = {
+            "id": "90000000000000004",
+            "size": 30_000,
+            "name": "memo_a_b.amr_0_1700000000000_1700000010000",
+        }
+        p_legacy = recorder.parse_recorder_item(raw_legacy)
+        self.assertEqual(p_legacy["category"], "recorder")
+        self.assertEqual(p_legacy["durationSec"], 10)
+        self.assertEqual(p_legacy["fileName"], "memo_a_b.amr")
+
+        # 2. All 5 recorder dir presets
+        ts_ms = int(datetime(2026, 12, 15, 10, 0, 0).timestamp() * 1000)
+        self.assertEqual(paths.compute_recorder_rel_path("category_ym", "phonecall", "a.mp3", ts_ms), ("通话录音", "2026-12", "a.mp3"))
+        self.assertEqual(paths.compute_recorder_rel_path("category_flat", "app", "a.aac", ts_ms), ("应用录音", "a.aac"))
+        self.assertEqual(paths.compute_recorder_rel_path("ym_category", "fm", "a.mp3", ts_ms), ("2026-12", "FM 录音", "a.mp3"))
+        self.assertEqual(paths.compute_recorder_rel_path("ym_flat", "recorder", "a.m4a", ts_ms), ("2026-12", "a.m4a"))
+        self.assertEqual(paths.compute_recorder_rel_path("flat", "recorder", "a.m4a", ts_ms), ("a.m4a",))
+
+        # 3. Sidecar whitelist rejects encryptInfo
+        sidecar = audio_meta.build_recorder_sidecar_dict({**p_call, "encryptInfo": {"secret": "x"}})
+        self.assertNotIn("encryptInfo", json.dumps(sidecar))
+        self.assertEqual(sidecar["schema"], "xmhub.micloudbackup.recorder.v1")
+        self.assertEqual(sidecar["mark"], "重要沟通")
+
+        # 4. MP3-only ID3v2.3 detection strictly rejects ADTS AAC, existing ID3v2, M4A, AMR, WAV
+        self.assertTrue(audio_meta.is_raw_mp3_without_id3v2(b"\xff\xfb\x90\x00"))
+        self.assertFalse(audio_meta.is_raw_mp3_without_id3v2(b"\xff\xf1\x50\x80"))  # ADTS AAC
+        self.assertFalse(audio_meta.is_raw_mp3_without_id3v2(b"ID3\x03\x00\x00\x00\x00\x00\x00"))
+        self.assertFalse(audio_meta.is_raw_mp3_without_id3v2(b"\x00\x00\x00\x18ftypM4A "))
+        self.assertFalse(audio_meta.is_raw_mp3_without_id3v2(b"#!AMR\n"))
+        self.assertFalse(audio_meta.is_raw_mp3_without_id3v2(b"RIFF\x24\x00\x00\x00WAVE"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            staging = tdir / ".tmp"
+            staging.mkdir()
+            raw_mp3 = tdir / "call.mp3"
+            raw_payload = b"\xff\xfb\x90\x00" + b"\x11" * 2048
+            raw_mp3.write_bytes(raw_payload)
+            modified, new_size, new_sha1 = audio_meta.backfill_mp3_id3v23_file(raw_mp3, staging, p_call)
+            self.assertTrue(modified)
+            final_bytes = raw_mp3.read_bytes()
+            self.assertTrue(final_bytes.startswith(b"ID3\x03\x00\x00"))
+            self.assertTrue(final_bytes.endswith(raw_payload))
+            self.assertEqual(new_size, len(final_bytes))
+            self.assertEqual(new_sha1, hashlib.sha1(final_bytes).hexdigest())
+            # Second run must skip because ID3v2 header is already present
+            mod2, _, _ = audio_meta.backfill_mp3_id3v23_file(raw_mp3, staging, p_call)
+            self.assertFalse(mod2)
+            # Non-MP3 (even if renamed .mp3) must be untouched
+            fake_adts = tdir / "adts.mp3"
+            adts_bytes = b"\xff\xf1\x50\x80" + b"\x22" * 512
+            fake_adts.write_bytes(adts_bytes)
+            mod3, _, _ = audio_meta.backfill_mp3_id3v23_file(fake_adts, staging, p_app)
+            self.assertFalse(mod3)
+            self.assertEqual(fake_adts.read_bytes(), adts_bytes)
+
+    def test_recorder_service_e2ee_sync_sidecar_id3_verify_50202_and_repair(self) -> None:
+        app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+        app_key_ver = 10002
+
+        mp3_plain = b"\xff\xfb\x90\x00" + b"M" * 4096
+        mp3_sha = hashlib.sha1(mp3_plain).hexdigest()
+        rec_key = os.urandom(32)
+        rec_iv = os.urandom(16)
+        enc_rk_b64 = _encrypt_record_key_be(rec_key, rec_iv, app_key_b64)
+        with crypto_openssl.Aes256CtrStream(rec_key, e2ee.calc_block_iv(rec_iv, 0), encrypt=True) as aes:
+            mp3_ct = aes.update(mp3_plain) + aes.finalize()
+
+        m4a_plain = b"\x00\x00\x00\x18ftypM4A " + b"A" * 2048
+        m4a_sha = hashlib.sha1(m4a_plain).hexdigest()
+        rc4_key = os.urandom(16)
+        m4a_ct = crypto_openssl.Rc4Stream(rc4_key).update(m4a_plain)
+
+        deleted_ids: set[str] = set()
+        raw_cloud_items = [
+            {
+                "id": "rec_mp3_1",
+                "ver": "1",
+                "sha1": mp3_sha,
+                "size": len(mp3_plain),
+                "name": "DemoCaller(13800000000)_20261210093000.mp3_15_1_1796866200000_1796866220000",
+                "extraInfo": json.dumps({"mark": "回访", "appType": 0, "encryptInfo": {"leak": "NEVER"}}),
+            },
+            {
+                "id": "rec_m4a_2",
+                "ver": "1",
+                "sha1": m4a_sha,
+                "size": len(m4a_plain),
+                "name": "语音备忘.m4a_30_0_1796866300000_1796866335000",
+                "extraInfo": json.dumps({"mark": "", "appType": 0}),
+            },
+        ]
+
+        class _FakeNotifier:
+            def __init__(self) -> None:
+                self.titles: list[str] = []
+
+            def upsert(self, _nid: str, **kwargs: Any) -> None:
+                if "title" in kwargs:
+                    self.titles.append(str(kwargs["title"]))
+
+            def remove(self, _nid: str) -> None:
+                pass
+
+            def close(self, timeout: float = 1.5) -> None:
+                pass
+
+        class _FakeClient:
+            def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                self.session = session
+
+            def common_check(self) -> dict[str, Any]:
+                return {"http": 200, "code": 0}
+
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+                if path.startswith("/status/lite/profile"):
+                    return 200, {"code": 0, "data": {"nickname": "测试录音账号"}}
+                if path.startswith("/status/lite/alldetail"):
+                    return 200, {"code": 0, "data": {"used": 0, "totalQuota": 1000}}
+                if path.startswith("/mic/keybag/v1/getEncInfo"):
+                    return 200, {"code": 0, "data": {"e2eeStatus": "open", "maxAppkey": {"appKeyVersion": app_key_ver}}}
+                if path.startswith("/sfs/ns/recorder/dir/0/list"):
+                    active = [it for it in raw_cloud_items if it["id"] not in deleted_ids]
+                    return 200, {"code": 0, "data": {"list": active}}
+                if "/sfs/ns/recorder/file/rec_mp3_1/block/storage" in path:
+                    if "rec_mp3_1" in deleted_ids:
+                        return 200, {"code": 50202, "result": "error", "reason": "file not found"}
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {"blocks": [{"sha1": mp3_sha, "size": len(mp3_plain), "urls": ["https://c.xmssdn.micloud.mi.com/mp3"]}]},
+                            "encryptInfo": {
+                                "appKeyVersion": app_key_ver,
+                                "encryptedRecordKey": enc_rk_b64,
+                                "recordIV": e2ee.b64u_encode(rec_iv),
+                            },
+                        },
+                    }
+                if "/sfs/ns/recorder/file/rec_m4a_2/block/storage" in path:
+                    if "rec_m4a_2" in deleted_ids:
+                        return 200, {"code": 50202, "result": "error", "reason": "file not found"}
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {
+                                "secure_key": rc4_key.hex(),
+                                "blocks": [{"sha1": m4a_sha, "size": len(m4a_plain), "urls": ["https://c.xmssdn.micloud.mi.com/m4a"]}],
+                            }
+                        },
+                    }
+                raise AssertionError(f"unexpected path: {path}")
+
+            def open_download_stream(self, url: str, **_kwargs: Any) -> Any:
+                return _make_fake_response(mp3_ct if url.endswith("/mp3") else m4a_ct)
+
+        notifier = _FakeNotifier()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda s, cb: _FakeClient(s, cb),
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+                notification_reporter=notifier,
+                start_realtime=False,
+            )
+            try:
+                acct = svc._finalize_login(
+                    {"userId": "100010001", "deviceId": "wb_rec", "accountCookies": {"passToken": "p"}, "cloudCookies": {"serviceToken": "s"}},
+                    None,
+                )
+                aid = acct["accountId"]
+                # Populate ONLY micloud key namespace to confirm recorder uses micloud keys (not gallery)
+                svc._e2ee_keys[aid] = {
+                    "maxAppKeyVersion": app_key_ver,
+                    "gallery": [],
+                    "micloud": [{"appKeyVersion": app_key_ver, "appKey": app_key_b64}],
+                }
+
+                # WSGI recorder-summary endpoint
+                wsgi_app = mcb_app.create_application(svc)
+                captured_status: list[str] = []
+                body = b"".join(
+                    wsgi_app(
+                        {
+                            "REQUEST_METHOD": "GET",
+                            "PATH_INFO": "/api/accounts/recorder-summary",
+                            "QUERY_STRING": f"accountId={aid}",
+                            "REMOTE_USER": "u10001",
+                        },
+                        lambda st, _hdrs: captured_status.append(st),
+                    )
+                )
+                self.assertEqual(captured_status[0], "200 OK")
+                sum_json = json.loads(body.decode("utf-8"))
+                self.assertEqual(sum_json["totalCount"], 2)
+                counts = {c["category"]: c["count"] for c in sum_json["categories"]}
+                self.assertEqual(counts, {"recorder": 1, "phonecall": 1, "fm": 0, "app": 0})
+
+                # Validation rejects empty categories and realtimeEnabled is forced False
+                with self.assertRaises(auth.MiCloudError) as cm_empty:
+                    svc.save_task(
+                        {
+                            "name": "bad",
+                            "accountId": aid,
+                            "taskType": "recorder",
+                            "targetDir": "/nas/pool0/u10001/data/录音",
+                            "selectedCategories": [],
+                        }
+                    )
+                self.assertEqual(cm_empty.exception.code, "TASK_NO_CATEGORIES")
+
+                saved = svc.save_task(
+                    {
+                        "name": "云录音全量",
+                        "accountId": aid,
+                        "taskType": "recorder",
+                        "targetDir": "/nas/pool0/u10001/data/录音",
+                        "selectedCategories": ["recorder", "phonecall", "fm", "app"],
+                        "dirPreset": "category_flat",
+                        "metadataSidecar": True,
+                        "audioTagBackfillMp3": True,
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                        "enabled": True,
+                    }
+                )
+                task = saved["task"]
+                tid = task["id"]
+                self.assertEqual(task["taskType"], "recorder")
+                self.assertFalse(task["realtimeEnabled"])
+
+                # taskType is immutable on edit
+                with self.assertRaises(auth.MiCloudError) as cm_imm:
+                    svc.save_task(
+                        {
+                            "id": tid,
+                            "name": "改类型",
+                            "accountId": aid,
+                            "taskType": "gallery",
+                            "targetDir": "/nas/pool0/u10001/data/录音",
+                            "selectedAlbumIds": ["1"],
+                        }
+                    )
+                self.assertEqual(cm_imm.exception.code, "TASK_TYPE_IMMUTABLE")
+
+                # Execute sync: E2EE mp3 gets ID3v2.3 + sidecar JSON; RC4 m4a stays exact bytes + sidecar JSON
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(any(t.startswith("云录音备份：") for t in notifier.titles))
+
+                rec_root = pool_mount / "u10001" / "data" / "录音"
+                mp3_path = rec_root / "通话录音" / "DemoCaller(13800000000)_20261210093000.mp3"
+                m4a_path = rec_root / "普通录音" / "语音备忘.m4a"
+                self.assertTrue(mp3_path.is_file())
+                self.assertTrue(mp3_path.read_bytes().startswith(b"ID3\x03\x00\x00"))
+                self.assertTrue(mp3_path.read_bytes().endswith(mp3_plain))
+                self.assertEqual(m4a_path.read_bytes(), m4a_plain)
+
+                mp3_json = json.loads(mp3_path.with_name(f"{mp3_path.name}.json").read_text(encoding="utf-8"))
+                self.assertEqual(mp3_json["mark"], "回访")
+                self.assertNotIn("NEVER", json.dumps(mp3_json))
+                self.assertNotIn("encryptInfo", json.dumps(mp3_json))
+
+                # Deep verify must pass using disk_sha1 even though ID3v2.3 changed mp3 bytes
+                svc.enqueue_verify(tid, verify_mode="deep")
+                self.assertTrue(svc.run_next_job_sync())
+                vrep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(vrep["okCount"], 2)
+                self.assertEqual(vrep["missingCount"], 0)
+                self.assertEqual(vrep["mismatchCount"], 0)
+
+                # Doubly deleted (local missing + cloud 50202) auto-prunes on verify
+                mp3_path.unlink()
+                deleted_ids.add("rec_mp3_1")
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                vrep2 = svc.get_verify_report(tid)["report"]
+                self.assertEqual(vrep2["prunedDeletedCount"], 1)
+                self.assertEqual(vrep2["missingCount"], 0)
+                self.assertEqual(vrep2["items"], [])
+
+                # Locally deleted while still on cloud -> missing -> repair redownload succeeds
+                m4a_path.unlink()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                vrep3 = svc.get_verify_report(tid)["report"]
+                self.assertEqual(vrep3["missingCount"], 1)
+                svc.enqueue_repair(tid, [{"itemId": "rec_m4a_2", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(m4a_path.read_bytes(), m4a_plain)
             finally:
                 svc.close()
 

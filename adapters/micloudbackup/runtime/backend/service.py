@@ -61,13 +61,24 @@ from gallery import (
 from ledger import AccountLedger
 from mipush import DEFAULT_DEBOUNCE_SEC, RealtimePushManager
 from paths import (
+    RECORDER_CATEGORY_LABELS,
     VALID_DIR_PRESETS,
+    VALID_RECORDER_CATEGORIES,
+    VALID_RECORDER_DIR_PRESETS,
+    compute_recorder_rel_path,
     compute_target_rel_path,
     sanitize_album_dir_name,
     sanitize_media_filename,
     validate_private_album_target,
 )
+from recorder import (
+    check_recorder_item_exists_on_cloud,
+    download_and_decrypt_recording,
+    list_recordings,
+    summarize_recordings,
+)
 
+VALID_TASK_TYPES = ("gallery", "recorder")
 VALID_SCHEDULES = ("manual", "1h", "6h", "12h", "24h", "daily")
 SCHEDULE_SECONDS = {
     "1h": 3600,
@@ -280,6 +291,7 @@ class MiCloudBackupService:
         self._clients: dict[str, MiCloudClient] = {}
         self._ledgers: dict[str, AccountLedger] = {}
         self._album_cache: dict[str, dict[str, Any]] = {}
+        self._recorder_summary_cache: dict[str, dict[str, Any]] = {}
         self._session_gens: dict[str, int] = {}
 
         cfg = _safe_load_json(self._config_path)
@@ -341,7 +353,7 @@ class MiCloudBackupService:
         return f"micloudbackup:task:{safe}"[:96]
 
     @staticmethod
-    def _notif_title(task_name: str, mode: str) -> str:
+    def _notif_title(task_name: str, mode: str, task_type: str = "gallery") -> str:
         clean = str(task_name or "备份任务").strip()
         if mode == "verify":
             return f"完整性校验：{clean}"[:120]
@@ -349,15 +361,16 @@ class MiCloudBackupService:
             return f"异常补拉：{clean}"[:120]
         if mode == "retry_failed":
             return f"失败重试：{clean}"[:120]
-        return f"云相册备份：{clean}"[:120]
+        prefix = "云录音备份" if task_type == "recorder" else "云相册备份"
+        return f"{prefix}：{clean}"[:120]
 
-    def _notify_queued(self, task_id: str, task_name: str, mode: str) -> None:
+    def _notify_queued(self, task_id: str, task_name: str, mode: str, task_type: str = "gallery") -> None:
         if self._notifier is None:
             return
         try:
             self._notifier.upsert(
                 self._notif_id(task_id, mode),
-                title=self._notif_title(task_name, mode),
+                title=self._notif_title(task_name, mode, task_type),
                 status="queued",
                 stage="排队等待执行",
                 progress_mode="indeterminate",
@@ -372,6 +385,7 @@ class MiCloudBackupService:
         task_name: str,
         mode: str,
         *,
+        task_type: str = "gallery",
         stage: str,
         detail: str,
         percent: float | None = None,
@@ -382,7 +396,7 @@ class MiCloudBackupService:
             eff_mode = "determinate" if isinstance(percent, (int, float)) else "indeterminate"
             self._notifier.upsert(
                 self._notif_id(task_id, mode),
-                title=self._notif_title(task_name, mode),
+                title=self._notif_title(task_name, mode, task_type),
                 status="running",
                 stage=stage,
                 progress_mode=eff_mode,
@@ -399,6 +413,7 @@ class MiCloudBackupService:
         mode: str,
         trigger_type: str,
         *,
+        task_type: str = "gallery",
         status: str,
         downloaded: int,
         failed: int,
@@ -407,7 +422,7 @@ class MiCloudBackupService:
         if self._notifier is None:
             return
         nid = self._notif_id(task_id, mode)
-        title = self._notif_title(task_name, mode)
+        title = self._notif_title(task_name, mode, task_type)
         try:
             if status == "succeeded":
                 if mode == "sync" and trigger_type in ("schedule", "realtime") and downloaded == 0 and failed == 0:
@@ -519,6 +534,17 @@ class MiCloudBackupService:
                     continue
             return out
 
+    def _micloud_key_map(self, account_id: str) -> dict[int, str]:
+        with self._lock:
+            bundle = self._e2ee_keys.get(account_id) or {}
+            out: dict[int, str] = {}
+            for entry in bundle.get("micloud") or []:
+                try:
+                    out[int(entry["appKeyVersion"])] = str(entry["appKey"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+            return out
+
     def _local_max_appkey_ver(self, account_id: str) -> int | None:
         keys = self._gallery_key_map(account_id)
         if not keys:
@@ -539,6 +565,7 @@ class MiCloudBackupService:
             unlocked = False
         has_realtime_task = any(
             str(t.get("accountId") or "") == account_id
+            and str(t.get("taskType") or "gallery") == "gallery"
             and bool(t.get("enabled", True))
             and bool(t.get("realtimeEnabled", False))
             for t in self._tasks.values()
@@ -604,6 +631,10 @@ class MiCloudBackupService:
             progress = dict(active_progress) if active_progress is not None else None
         elif task_id in queued_ids:
             runtime_state = "queued"
+        task_type = str(t.get("taskType") or "gallery")
+        if task_type not in VALID_TASK_TYPES:
+            task_type = "gallery"
+        default_preset = "category_ym" if task_type == "recorder" else "album_flat"
         return {
             "id": task_id,
             "name": str(t.get("name") or ""),
@@ -613,23 +644,38 @@ class MiCloudBackupService:
                 if account_id in self._accounts_meta
                 else "已移除账号"
             ),
-            "taskType": "gallery",
+            "taskType": task_type,
             "targetDir": str(t.get("targetDir") or ""),
-            "selectedAlbumIds": [str(a) for a in (t.get("selectedAlbumIds") or []) if str(a) != PRIVATE_ALBUM_ID],
-            "selectedSharedAlbumIds": [str(a) for a in (t.get("selectedSharedAlbumIds") or [])],
-            "includePrivateAlbum": bool(t.get("includePrivateAlbum")),
-            "privateParentPath": str(t.get("privateParentPath") or ""),
-            "privateFolderName": str(t.get("privateFolderName") or ""),
-            "privateHideDot": bool(t.get("privateHideDot", True)),
-            "privateEffectivePath": str(t.get("privateEffectivePath") or ""),
-            "dirPreset": str(t.get("dirPreset") or "album_flat"),
-            "mediaFilter": str(t.get("mediaFilter") or "all"),
-            "xmpSidecar": bool(t.get("xmpSidecar", False)),
+            "selectedAlbumIds": (
+                [str(a) for a in (t.get("selectedAlbumIds") or []) if str(a) != PRIVATE_ALBUM_ID]
+                if task_type == "gallery"
+                else []
+            ),
+            "selectedSharedAlbumIds": (
+                [str(a) for a in (t.get("selectedSharedAlbumIds") or [])]
+                if task_type == "gallery"
+                else []
+            ),
+            "selectedCategories": (
+                [c for c in VALID_RECORDER_CATEGORIES if c in set(t.get("selectedCategories") or [])]
+                if task_type == "recorder"
+                else []
+            ),
+            "includePrivateAlbum": bool(t.get("includePrivateAlbum")) if task_type == "gallery" else False,
+            "privateParentPath": str(t.get("privateParentPath") or "") if task_type == "gallery" else "",
+            "privateFolderName": str(t.get("privateFolderName") or "") if task_type == "gallery" else "",
+            "privateHideDot": bool(t.get("privateHideDot", True)) if task_type == "gallery" else True,
+            "privateEffectivePath": str(t.get("privateEffectivePath") or "") if task_type == "gallery" else "",
+            "dirPreset": str(t.get("dirPreset") or default_preset),
+            "mediaFilter": str(t.get("mediaFilter") or "all") if task_type == "gallery" else "all",
+            "xmpSidecar": bool(t.get("xmpSidecar", False)) if task_type == "gallery" else False,
+            "metadataSidecar": bool(t.get("metadataSidecar", False)) if task_type == "recorder" else False,
+            "audioTagBackfillMp3": bool(t.get("audioTagBackfillMp3", False)) if task_type == "recorder" else False,
             "schedule": str(t.get("schedule") or "manual"),
             "dailyTime": str(t.get("dailyTime") or "03:00"),
             "speedLimitKBps": int(t.get("speedLimitKBps") or 0),
-            "exifBackfillJpeg": bool(t.get("exifBackfillJpeg", False)),
-            "realtimeEnabled": bool(t.get("realtimeEnabled", False)),
+            "exifBackfillJpeg": bool(t.get("exifBackfillJpeg", False)) if task_type == "gallery" else False,
+            "realtimeEnabled": bool(t.get("realtimeEnabled", False)) if task_type == "gallery" else False,
             "enabled": bool(t.get("enabled", True)),
             "syncedCount": synced_count,
             "failedCount": failed_count,
@@ -833,6 +879,8 @@ class MiCloudBackupService:
                 meta["lastError"] = ""
                 if was_expired or rt_expired:
                     self._session_gens[account_id] = self._session_gens.get(account_id, 0) + 1
+                self._album_cache.pop(account_id, None)
+                self._recorder_summary_cache.pop(account_id, None)
                 self._save_config_locked()
             self._reconcile_realtime()
             with self._lock:
@@ -931,6 +979,7 @@ class MiCloudBackupService:
             self._e2ee_keys.pop(account_id, None)
             self._clients.pop(account_id, None)
             self._album_cache.pop(account_id, None)
+            self._recorder_summary_cache.pop(account_id, None)
             self._session_gens.pop(account_id, None)
             ledger = self._ledgers.pop(account_id, None)
             if ledger is not None:
@@ -999,6 +1048,29 @@ class MiCloudBackupService:
             "cached": False,
         }
 
+    def get_recorder_summary(self, account_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            cached = self._recorder_summary_cache.get(account_id)
+        if cached and not refresh and (time.time() - cached["fetchedAt"]) < 300:
+            return {
+                "totalCount": cached["totalCount"],
+                "categories": cached["categories"],
+                "cached": True,
+            }
+        client = self._get_client(account_id)
+        data = summarize_recordings(client)
+        with self._lock:
+            self._recorder_summary_cache[account_id] = {
+                "fetchedAt": time.time(),
+                "totalCount": data["totalCount"],
+                "categories": data["categories"],
+            }
+        return {
+            "totalCount": data["totalCount"],
+            "categories": data["categories"],
+            "cached": False,
+        }
+
     # ------------------------------------------------------------------
     # Storage Browsing (read-only) & Validated mkdir
     # ------------------------------------------------------------------
@@ -1060,14 +1132,114 @@ class MiCloudBackupService:
                 raise MiCloudError("ACCOUNT_NOT_FOUND", "请选择有效的小米账号", 400)
 
         task_type = str(payload.get("taskType") or "gallery").strip()
-        if task_type != "gallery":
-            raise MiCloudError("TASK_TYPE_UNSUPPORTED", "当前版本仅支持云相册备份任务", 400)
+        if task_type not in VALID_TASK_TYPES:
+            raise MiCloudError("TASK_TYPE_UNSUPPORTED", "不支持的任务类型，仅支持云相册或云录音", 400)
 
         target_dir_raw = str(payload.get("targetDir") or "").strip()
         if not target_dir_raw:
             raise MiCloudError("TASK_INVALID_TARGET", "请选择 NAS 备份目标目录", 400)
         # Validate targetDir WITHOUT creating it on disk during save.
         target_dir, _ = self.sandbox.normalize_logical_and_host_path(target_dir_raw)
+
+        schedule = str(payload.get("schedule") or "manual").strip()
+        if schedule not in VALID_SCHEDULES:
+            raise MiCloudError("TASK_INVALID_SCHEDULE", "无效的定时策略", 400)
+
+        daily_time = str(payload.get("dailyTime") or "03:00").strip()
+        if schedule == "daily" and not _HHMM_RE.fullmatch(daily_time):
+            raise MiCloudError("TASK_INVALID_TIME", "每日执行时间格式须为 HH:MM", 400)
+
+        try:
+            speed_limit = int(payload.get("speedLimitKBps") or 0)
+        except (TypeError, ValueError) as exc:
+            raise MiCloudError("TASK_INVALID_SPEED", "限速值须为非负整数（KB/s）", 400) from exc
+        if speed_limit < 0 or speed_limit > 1048576:
+            raise MiCloudError("TASK_INVALID_SPEED", "限速值范围为 0 至 1048576 KB/s", 400)
+
+        enabled = bool(payload.get("enabled", True))
+        cursor_reset = False
+
+        with self._lock:
+            prev_task = self._tasks.get(task_id) if not is_new else None
+            if not is_new and prev_task is None:
+                raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+            if prev_task is not None:
+                prev_type = str(prev_task.get("taskType") or "gallery")
+                if prev_type != task_type:
+                    raise MiCloudError("TASK_TYPE_IMMUTABLE", "编辑已有备份任务时不支持更换任务类型", 400)
+                prev_aid = str(prev_task.get("accountId") or "")
+                if prev_aid != account_id and prev_aid in self._accounts_meta:
+                    raise MiCloudError("TASK_ACCOUNT_IMMUTABLE", "编辑已有备份任务时不支持更换所属小米账号", 400)
+
+        if task_type == "recorder":
+            raw_cats = payload.get("selectedCategories")
+            if raw_cats is None:
+                selected_categories = list(VALID_RECORDER_CATEGORIES)
+            elif isinstance(raw_cats, list):
+                cat_set = {str(c).strip() for c in raw_cats if str(c).strip()}
+                invalid_cats = sorted(cat_set - set(VALID_RECORDER_CATEGORIES))
+                if invalid_cats:
+                    raise MiCloudError("TASK_INVALID_CATEGORIES", "包含无效的录音分类", 400)
+                selected_categories = [c for c in VALID_RECORDER_CATEGORIES if c in cat_set]
+            else:
+                raise MiCloudError("TASK_INVALID_CATEGORIES", "录音分类参数格式无效", 400)
+            if not selected_categories:
+                raise MiCloudError("TASK_NO_CATEGORIES", "请至少选择一个录音分类", 400)
+
+            dir_preset = str(payload.get("dirPreset") or "category_ym").strip()
+            if dir_preset not in VALID_RECORDER_DIR_PRESETS:
+                raise MiCloudError("TASK_INVALID_PRESET", "无效的录音目录结构预设", 400)
+
+            metadata_sidecar = bool(payload.get("metadataSidecar", False))
+            audio_tag_backfill_mp3 = bool(payload.get("audioTagBackfillMp3", False))
+            private_effective_path = ""
+
+            with self._lock:
+                if is_new:
+                    task_id = f"task_{uuid.uuid4().hex[:10]}"
+                    prev: dict[str, Any] = {}
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                self._tasks[task_id] = {
+                    "id": task_id,
+                    "name": name,
+                    "accountId": account_id,
+                    "taskType": "recorder",
+                    "targetDir": target_dir,
+                    "selectedAlbumIds": [],
+                    "selectedSharedAlbumIds": [],
+                    "selectedCategories": selected_categories,
+                    "includePrivateAlbum": False,
+                    "privateParentPath": "",
+                    "privateFolderName": "",
+                    "privateHideDot": True,
+                    "privateEffectivePath": "",
+                    "dirPreset": dir_preset,
+                    "mediaFilter": "all",
+                    "xmpSidecar": False,
+                    "metadataSidecar": metadata_sidecar,
+                    "audioTagBackfillMp3": audio_tag_backfill_mp3,
+                    "schedule": schedule,
+                    "dailyTime": daily_time,
+                    "speedLimitKBps": speed_limit,
+                    "exifBackfillJpeg": False,
+                    "realtimeEnabled": False,
+                    "enabled": enabled,
+                    "lastRunAt": prev.get("lastRunAt"),
+                    "lastRunStatus": prev.get("lastRunStatus", ""),
+                    "lastRunMessage": prev.get("lastRunMessage", ""),
+                    "createdAt": prev.get("createdAt") or _now_ts(),
+                    "updatedAt": _now_ts(),
+                }
+                self._save_config_locked()
+            with self._queue_cond:
+                self._pending_realtime_tasks.discard(task_id)
+            self._reconcile_realtime()
+            with self._lock:
+                view = self._public_task_view(task_id)
+            return {"task": view, "privateEffectivePath": "", "cursorReset": False}
 
         selected_albums = [
             str(a).strip()
@@ -1089,8 +1261,6 @@ class MiCloudBackupService:
         private_hide_dot = bool(payload.get("privateHideDot", True))
         private_effective_path = ""
         if include_private:
-            with self._lock:
-                prev_task = self._tasks.get(task_id) if not is_new else None
             was_enabled = bool(prev_task and prev_task.get("includePrivateAlbum"))
             if not was_enabled and not private_confirmed:
                 raise MiCloudError("PRIVATE_CONFIRM_REQUIRED", "首次启用私密相册备份须完成二次确认", 400)
@@ -1115,38 +1285,18 @@ class MiCloudBackupService:
         if media_filter not in VALID_MEDIA_FILTERS:
             raise MiCloudError("TASK_INVALID_MEDIA_FILTER", "无效的媒体类型筛选选项", 400)
 
-        schedule = str(payload.get("schedule") or "manual").strip()
-        if schedule not in VALID_SCHEDULES:
-            raise MiCloudError("TASK_INVALID_SCHEDULE", "无效的定时策略", 400)
-
-        daily_time = str(payload.get("dailyTime") or "03:00").strip()
-        if schedule == "daily" and not _HHMM_RE.fullmatch(daily_time):
-            raise MiCloudError("TASK_INVALID_TIME", "每日执行时间格式须为 HH:MM", 400)
-
-        try:
-            speed_limit = int(payload.get("speedLimitKBps") or 0)
-        except (TypeError, ValueError) as exc:
-            raise MiCloudError("TASK_INVALID_SPEED", "限速值须为非负整数（KB/s）", 400) from exc
-        if speed_limit < 0 or speed_limit > 1048576:
-            raise MiCloudError("TASK_INVALID_SPEED", "限速值范围为 0 至 1048576 KB/s", 400)
-
         exif_backfill = bool(payload.get("exifBackfillJpeg", False))
         xmp_sidecar = bool(payload.get("xmpSidecar", False))
         realtime_enabled = bool(payload.get("realtimeEnabled", False))
-        enabled = bool(payload.get("enabled", True))
-        cursor_reset = False
 
         with self._lock:
             if is_new:
                 task_id = f"task_{uuid.uuid4().hex[:10]}"
-                prev: dict[str, Any] = {}
+                prev = {}
             else:
                 if task_id not in self._tasks:
                     raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
                 prev = self._tasks[task_id]
-                prev_aid = str(prev.get("accountId") or "")
-                if prev_aid != account_id and prev_aid in self._accounts_meta:
-                    raise MiCloudError("TASK_ACCOUNT_IMMUTABLE", "编辑已有备份任务时不支持更换所属小米账号", 400)
                 prev_filter = str(prev.get("mediaFilter") or "all")
                 if _media_filter_expands(prev_filter, media_filter) and account_id in self._accounts_meta:
                     try:
@@ -1162,6 +1312,7 @@ class MiCloudBackupService:
                 "targetDir": target_dir,
                 "selectedAlbumIds": sorted(set(selected_albums)),
                 "selectedSharedAlbumIds": sorted(set(selected_shared)),
+                "selectedCategories": [],
                 "includePrivateAlbum": include_private,
                 "privateParentPath": private_parent,
                 "privateFolderName": private_folder,
@@ -1170,6 +1321,8 @@ class MiCloudBackupService:
                 "dirPreset": dir_preset,
                 "mediaFilter": media_filter,
                 "xmpSidecar": xmp_sidecar,
+                "metadataSidecar": False,
+                "audioTagBackfillMp3": False,
                 "schedule": schedule,
                 "dailyTime": daily_time,
                 "speedLimitKBps": speed_limit,
@@ -1395,6 +1548,7 @@ class MiCloudBackupService:
             if task is None:
                 raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
             task_name = str(task.get("name") or "")
+            task_type = str(task.get("taskType") or "gallery")
             account_id = str(task.get("accountId") or "")
             if account_id not in self._accounts_meta:
                 raise MiCloudError(
@@ -1417,13 +1571,14 @@ class MiCloudBackupService:
                     {
                         "taskId": task_id,
                         "taskName": task_name,
+                        "taskType": task_type,
                         "accountId": account_id,
                         "mode": mode,
                         "triggerType": trigger_type,
                         "extra": dict(extra or {}),
                     }
                 )
-                self._notify_queued(task_id, task_name, mode)
+                self._notify_queued(task_id, task_name, mode, task_type)
                 self._queue_cond.notify_all()
         return {"queued": True, "taskId": task_id, "mode": mode}
 
@@ -1464,6 +1619,7 @@ class MiCloudBackupService:
             self._active_job = {
                 "taskId": job["taskId"],
                 "taskName": str(job.get("taskName") or ""),
+                "taskType": str(job.get("taskType") or "gallery"),
                 "accountId": str(job.get("accountId") or ""),
                 "mode": job["mode"],
                 "triggerType": job["triggerType"],
@@ -1532,13 +1688,15 @@ class MiCloudBackupService:
                 snap = dict(self._active_job["progress"])
                 tid = str(self._active_job["taskId"])
                 tname = str(self._active_job.get("taskName") or "")
+                ttype = str(self._active_job.get("taskType") or "gallery")
                 mode = str(self._active_job.get("mode") or "sync")
             else:
                 return
         phase = str(snap.get("phase") or "")
+        scan_label = "正在扫描云端录音" if ttype == "recorder" else "正在扫描云端相册"
         stage_map = {
             "preparing": "正在准备",
-            "scanning": "正在扫描云端相册",
+            "scanning": scan_label,
             "downloading": "正在下载备份",
             "verifying": "正在校验本地文件",
             "repairing": "正在补拉异常文件",
@@ -1552,7 +1710,7 @@ class MiCloudBackupService:
         elif phase == "repairing":
             detail = f"正在补拉 {cur_file or '文件'}{count_part}"
         elif phase == "scanning":
-            detail = f"正在扫描云端相册{count_part}"
+            detail = f"{scan_label}{count_part}"
         else:
             detail = (
                 f"{cur_file or '准备中'}{count_part} · "
@@ -1564,6 +1722,7 @@ class MiCloudBackupService:
             tid,
             tname,
             mode,
+            task_type=ttype,
             stage=stage_map.get(phase, "执行中"),
             detail=detail,
             percent=pct,
@@ -1767,6 +1926,195 @@ class MiCloudBackupService:
             item_id=item_id,
             album_id=album_id,
             is_shared=is_shared,
+            file_name=file_name,
+            error_code=getattr(last_exc, "code", "DOWNLOAD_FAILED"),
+            error_message=str(last_exc or "下载失败"),
+            attempts=MAX_ITEM_ATTEMPTS,
+            item_json=json.dumps(item, ensure_ascii=False),
+        )
+
+    def _process_single_recording(
+        self,
+        *,
+        task: dict[str, Any],
+        client: MiCloudClient,
+        ledger: AccountLedger,
+        micloud_keys: dict[int, str],
+        item: dict[str, Any],
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+        total_items: int | None = None,
+        allow_complete: bool = True,
+    ) -> None:
+        def _emit_rec_progress(
+            *,
+            phase: str | None = None,
+            current_file: str | None = None,
+            bytes_val: int | None = None,
+            file_bytes: int = 0,
+            file_total: int = 0,
+        ) -> None:
+            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+            payload: dict[str, Any] = {
+                "downloaded": stats["downloaded"],
+                "skipped": stats["skipped"],
+                "failed": stats["failed"],
+                "processed": processed_now,
+                "totalItems": total_items,
+                "percent": _compute_progress_percent(
+                    processed_now,
+                    total_items,
+                    current_file_bytes=file_bytes,
+                    current_file_total=file_total,
+                    allow_complete=allow_complete,
+                ),
+            }
+            if phase is not None:
+                payload["phase"] = phase
+            if current_file is not None:
+                payload["currentFile"] = current_file
+            if bytes_val is not None:
+                payload["bytes"] = bytes_val
+            self._update_progress(**payload)
+
+        task_id = str(task["id"])
+        item_id = str(item.get("id") or "").strip()
+        if not item_id:
+            return
+        if ledger.is_item_synced(task_id, item_id):
+            stats["skipped"] += 1
+            _emit_rec_progress()
+            return
+
+        category = str(item.get("category") or "recorder")
+        if category not in VALID_RECORDER_CATEGORIES:
+            category = "recorder"
+        file_name = sanitize_media_filename(
+            str(item.get("fileName") or ""),
+            item_id,
+            str(item.get("mimeType") or ""),
+        )
+        recorded_at_ms = _safe_date_taken_ms(item.get("recordedAtMs"))
+        raw_size = item.get("size")
+        item_total_bytes = (
+            int(raw_size)
+            if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and raw_size > 0
+            else 0
+        )
+        _emit_rec_progress(phase="downloading", current_file=file_name)
+
+        root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
+        rel_parts = compute_recorder_rel_path(
+            str(task.get("dirPreset") or "category_ym"),
+            category,
+            file_name,
+            recorded_at_ms,
+        )
+        dir_parts = rel_parts[:-1]
+        dest_logical = f"{root_logical.rstrip('/')}/{'/'.join(dir_parts)}" if dir_parts else root_logical
+        _, dest_dir = self.sandbox.normalize_logical_and_host_path(dest_logical)
+        rel_path_display = "/".join(rel_parts)
+
+        def _ensure_dir() -> Path:
+            _, resolved = self.sandbox.ensure_host_dir(dest_logical, validate_new_segments=True)
+            return resolved
+
+        known_disk_sha1s = ledger.find_known_disk_sha1s(item_id)
+        last_exc: Exception | None = None
+        for attempt in range(1, MAX_ITEM_ATTEMPTS + 1):
+            if cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            in_flight_lock = threading.Lock()
+            in_flight_bytes = 0
+
+            def _on_chunk_bytes(delta: int) -> None:
+                nonlocal in_flight_bytes
+                with in_flight_lock:
+                    in_flight_bytes += int(delta)
+                    cur = in_flight_bytes
+                _emit_rec_progress(
+                    bytes_val=stats["bytes"] + cur,
+                    file_bytes=cur,
+                    file_total=item_total_bytes,
+                )
+
+            try:
+                res = download_and_decrypt_recording(
+                    client,
+                    item,
+                    micloud_keys=micloud_keys,
+                    sandbox=self.sandbox,
+                    dest_dir=dest_dir,
+                    final_filename=file_name,
+                    ensure_dest_dir=_ensure_dir,
+                    speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
+                    audio_tag_backfill_mp3=bool(task.get("audioTagBackfillMp3", False)),
+                    metadata_sidecar=bool(task.get("metadataSidecar", False)),
+                    cancel_event=cancel_event,
+                    on_bytes=_on_chunk_bytes,
+                    known_disk_sha1s=known_disk_sha1s,
+                    resume_enabled=True,
+                )
+                actual_name = str(res.get("fileName") or file_name)
+                if actual_name != file_name and "/" in rel_path_display:
+                    actual_rel_path = f"{rel_path_display.rsplit('/', 1)[0]}/{actual_name}"
+                else:
+                    actual_rel_path = actual_name if actual_name != file_name else rel_path_display
+                ledger.record_synced_item(
+                    task_id=task_id,
+                    item_id=item_id,
+                    album_id=category,
+                    is_shared=False,
+                    file_name=actual_name,
+                    rel_path=actual_rel_path,
+                    size_bytes=int(res.get("fileSize", res["bytes"])),
+                    sha1=str(res["sha1"]),
+                    disk_sha1=str(res.get("diskSha1") or res["sha1"]),
+                    media_type="audio",
+                    mime_type=str(item.get("mimeType") or ""),
+                    date_taken_ms=recorded_at_ms,
+                )
+                if res["status"] == "downloaded":
+                    stats["downloaded"] += 1
+                    stats["bytes"] += int(res["bytes"])
+                else:
+                    stats["skipped"] += 1
+                _emit_rec_progress(bytes_val=stats["bytes"])
+                return
+            except ItemDeletedOnCloudError:
+                purge_staging_parts(dest_dir, item_ids={item_id})
+                ledger.remove_failed_item(task_id, item_id)
+                stats["skipped"] += 1
+                _emit_rec_progress()
+                return
+            except (TaskCancelledError, E2eeError) as exc:
+                if isinstance(exc, E2eeError) and exc.code == "E2EE_UNLOCK_REQUIRED":
+                    raise
+                if isinstance(exc, TaskCancelledError):
+                    raise
+                last_exc = exc
+                break
+            except MiCloudError as exc:
+                if exc.code == "AUTH_EXPIRED":
+                    raise
+                last_exc = exc
+                if exc.code == "STAGING_DIR_UNSAFE":
+                    break
+            except SecurityBoundaryError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+            _emit_rec_progress(bytes_val=stats["bytes"])
+            if attempt < MAX_ITEM_ATTEMPTS and self._retry_backoff_sec > 0:
+                cancel_event.wait(self._retry_backoff_sec * attempt)
+
+        stats["failed"] += 1
+        _emit_rec_progress()
+        ledger.record_failed_item(
+            task_id=task_id,
+            item_id=item_id,
+            album_id=category,
+            is_shared=False,
             file_name=file_name,
             error_code=getattr(last_exc, "code", "DOWNLOAD_FAILED"),
             error_message=str(last_exc or "下载失败"),
@@ -2059,12 +2407,15 @@ class MiCloudBackupService:
                         "type": pmedia_type,
                     }
                     try:
-                        exists = check_item_exists_on_cloud(
-                            probe_client,
-                            item_payload,
-                            is_shared=pis_shared,
-                            allow_type_fallback=pallow_fallback,
-                        )
+                        if str(task.get("taskType") or "gallery") == "recorder":
+                            exists = check_recorder_item_exists_on_cloud(probe_client, piid)
+                        else:
+                            exists = check_item_exists_on_cloud(
+                                probe_client,
+                                item_payload,
+                                is_shared=pis_shared,
+                                allow_type_fallback=pallow_fallback,
+                            )
                     except MiCloudError as exc:
                         if exc.code == "AUTH_EXPIRED" and on_auth_expired is not None:
                             on_auth_expired(str(exc))
@@ -2134,6 +2485,7 @@ class MiCloudBackupService:
         stats: dict[str, int],
     ) -> tuple[str, str]:
         task_id = str(task["id"])
+        task_type = str(task.get("taskType") or "gallery")
         total = len(actions)
         self._update_progress(
             phase="repairing",
@@ -2230,26 +2582,60 @@ class MiCloudBackupService:
                     continue
 
                 try:
-                    res = download_and_decrypt_item(
-                        client,
-                        item_payload,
-                        is_shared=is_shared,
-                        gallery_keys=gallery_keys,
-                        sandbox=self.sandbox,
-                        dest_dir=host_path.parent,
-                        final_filename=fname,
-                        ensure_dest_dir=ensure_fn,
-                        speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
-                        exif_backfill_jpeg=bool(task.get("exifBackfillJpeg", False)),
-                        cancel_event=cancel_event,
-                        known_disk_sha1s=known_disk_sha1s,
-                        resume_enabled=True,
-                        xmp_sidecar=bool(task.get("xmpSidecar", False)),
-                        album_name=album_names.get(alb_id, ""),
-                        force_target_path=host_path,
-                        repair_mode=action,
-                        allow_type_fallback=allow_fallback,
-                    )
+                    if task_type == "recorder":
+                        rec_cat = alb_id if alb_id in VALID_RECORDER_CATEGORIES else "recorder"
+                        rec_ext = Path(fname).suffix.lstrip(".").lower()
+                        rec_item = {
+                            "id": item_id,
+                            "category": rec_cat,
+                            "categoryLabel": RECORDER_CATEGORY_LABELS.get(rec_cat, "普通录音"),
+                            "typeCode": {"recorder": 0, "phonecall": 1, "fm": 2, "app": 3}.get(rec_cat, 0),
+                            "title": Path(fname).stem,
+                            "fileName": fname,
+                            "extension": rec_ext,
+                            "mimeType": str(row.get("mimeType") or ""),
+                            "size": int(row.get("sizeBytes") or 0),
+                            "sha1": str(row.get("sha1") or ""),
+                            "recordedAtMs": int(row.get("dateTakenMs") or 0),
+                        }
+                        res = download_and_decrypt_recording(
+                            client,
+                            rec_item,
+                            micloud_keys=gallery_keys,
+                            sandbox=self.sandbox,
+                            dest_dir=host_path.parent,
+                            final_filename=fname,
+                            ensure_dest_dir=ensure_fn,
+                            speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
+                            audio_tag_backfill_mp3=bool(task.get("audioTagBackfillMp3", False)),
+                            metadata_sidecar=bool(task.get("metadataSidecar", False)),
+                            cancel_event=cancel_event,
+                            known_disk_sha1s=known_disk_sha1s,
+                            resume_enabled=True,
+                            force_target_path=host_path,
+                            repair_mode=action,
+                        )
+                    else:
+                        res = download_and_decrypt_item(
+                            client,
+                            item_payload,
+                            is_shared=is_shared,
+                            gallery_keys=gallery_keys,
+                            sandbox=self.sandbox,
+                            dest_dir=host_path.parent,
+                            final_filename=fname,
+                            ensure_dest_dir=ensure_fn,
+                            speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
+                            exif_backfill_jpeg=bool(task.get("exifBackfillJpeg", False)),
+                            cancel_event=cancel_event,
+                            known_disk_sha1s=known_disk_sha1s,
+                            resume_enabled=True,
+                            xmp_sidecar=bool(task.get("xmpSidecar", False)),
+                            album_name=album_names.get(alb_id, ""),
+                            force_target_path=host_path,
+                            repair_mode=action,
+                            allow_type_fallback=allow_fallback,
+                        )
                     actual_name = str(res.get("fileName") or fname)
                     old_rel = str(row.get("relPath") or fname)
                     if actual_name != fname and "/" in old_rel:
@@ -2266,7 +2652,7 @@ class MiCloudBackupService:
                         size_bytes=int(res.get("fileSize", res["bytes"])),
                         sha1=str(res["sha1"]),
                         disk_sha1=str(res.get("diskSha1") or res["sha1"]),
-                        media_type=media_type,
+                        media_type="audio" if task_type == "recorder" else media_type,
                         mime_type=str(row.get("mimeType") or ""),
                         date_taken_ms=int(row.get("dateTakenMs") or 0),
                     )
@@ -2316,7 +2702,11 @@ class MiCloudBackupService:
                                 item_copy = dict(it)
                                 item_copy["cloudDeleted"] = True
                                 item_copy["defaultAction"] = "skip"
-                                item_copy["error"] = "云端文件已删除（50050），无法补拉；本地文件已保留"
+                                item_copy["error"] = (
+                                    "云端录音已删除（50202），无法补拉；本地文件已保留"
+                                    if task_type == "recorder"
+                                    else "云端文件已删除（50050），无法补拉；本地文件已保留"
+                                )
                                 new_items.append(item_copy)
                                 continue
                             if iid in failed_errors:
@@ -2370,6 +2760,7 @@ class MiCloudBackupService:
             task = dict(self._tasks.get(task_id) or {})
             account_id = str(task.get("accountId") or "")
             task_name = str(task.get("name") or "")
+            task_type = str(task.get("taskType") or "gallery")
             if not task or account_id not in self._accounts_meta:
                 return "skipped"
         run_id = f"run_{uuid.uuid4().hex[:12]}"
@@ -2420,207 +2811,300 @@ class MiCloudBackupService:
             else:
                 client = self._get_client(account_id)
                 client.send_auto_renewal()
-                album_info = self.get_albums(account_id, refresh=False)
-                album_names = {a["albumId"]: a["name"] for a in album_info["albums"]}
-                album_names[PRIVATE_ALBUM_ID] = album_info["privateAlbum"]["name"]
-                album_counts: dict[str, int] = {}
-                for a in album_info["albums"]:
-                    aid_key = str(a.get("albumId") or "")
-                    cnt = a.get("count")
-                    if aid_key and isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 0:
-                        album_counts[aid_key] = cnt
-                priv_cnt = album_info["privateAlbum"].get("count")
-                if isinstance(priv_cnt, int) and not isinstance(priv_cnt, bool) and priv_cnt >= 0:
-                    album_counts[PRIVATE_ALBUM_ID] = priv_cnt
-                gallery_keys = self._gallery_key_map(account_id)
+                if task_type == "recorder":
+                    micloud_keys = self._micloud_key_map(account_id)
+                    if mode == "repair":
+                        actions = list(extra_data.get("actions") or [])
+                        status, message = self._run_repair_body(
+                            task=task,
+                            client=client,
+                            ledger=ledger,
+                            gallery_keys=micloud_keys,
+                            album_names={},
+                            actions=actions,
+                            cancel_event=cancel_event,
+                            stats=stats,
+                        )
+                    elif mode == "retry_failed":
+                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500)
+                        total_items = len(failed_rows)
+                        self._update_progress(
+                            phase="downloading" if total_items > 0 else "preparing",
+                            processed=0,
+                            totalItems=total_items,
+                            percent=0.0 if total_items > 0 else 100.0,
+                        )
+                        for row in failed_rows:
+                            if cancel_event.is_set():
+                                raise TaskCancelledError("任务已停止")
+                            try:
+                                item = json.loads(row["itemJson"])
+                            except ValueError:
+                                continue
+                            self._process_single_recording(
+                                task=task,
+                                client=client,
+                                ledger=ledger,
+                                micloud_keys=micloud_keys,
+                                item=item,
+                                cancel_event=cancel_event,
+                                stats=stats,
+                                total_items=total_items,
+                            )
+                        if stats["failed"] > 0:
+                            status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
+                        message = f"失败项重试完成：成功 {stats['downloaded']}，跳过 {stats['skipped']}，仍失败 {stats['failed']}"
+                    else:
+                        self._safe_cleanup_stale_staging(str(task.get("targetDir") or ""), "")
+                        self._update_progress(
+                            phase="scanning",
+                            processed=0,
+                            totalItems=None,
+                            percent=None,
+                        )
+                        all_recordings = list_recordings(client, cancel_event=cancel_event)
+                        all_cloud_ids = {str(r.get("id") or "") for r in all_recordings if r.get("id")}
+                        existing_rows = ledger.iter_synced_items(task_id)
+                        missing_on_cloud = [
+                            str(r["itemId"]) for r in existing_rows if str(r["itemId"]) not in all_cloud_ids
+                        ]
+                        present_on_cloud = [
+                            str(r["itemId"]) for r in existing_rows if str(r["itemId"]) in all_cloud_ids
+                        ]
+                        if missing_on_cloud:
+                            ledger.mark_items_cloud_deleted(task_id, missing_on_cloud, deleted=True)
+                        if present_on_cloud:
+                            ledger.mark_items_cloud_deleted(task_id, present_on_cloud, deleted=False)
+                        selected_cats = set(task.get("selectedCategories") or VALID_RECORDER_CATEGORIES)
+                        eligible = [r for r in all_recordings if r.get("category") in selected_cats]
+                        total_items = len(eligible)
+                        self._update_progress(
+                            processed=0,
+                            totalItems=total_items,
+                            percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
+                        )
+                        for item in eligible:
+                            if cancel_event.is_set():
+                                raise TaskCancelledError("任务已停止")
+                            self._process_single_recording(
+                                task=task,
+                                client=client,
+                                ledger=ledger,
+                                micloud_keys=micloud_keys,
+                                item=item,
+                                cancel_event=cancel_event,
+                                stats=stats,
+                                total_items=total_items,
+                                allow_complete=True,
+                            )
+                        if stats["failed"] > 0:
+                            status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
+                            label = "备份失败" if status == "failed" else "备份完成（部分失败）"
+                            message = f"{label}：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
+                        else:
+                            message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
+                else:
+                    album_info = self.get_albums(account_id, refresh=False)
+                    album_names = {a["albumId"]: a["name"] for a in album_info["albums"]}
+                    album_names[PRIVATE_ALBUM_ID] = album_info["privateAlbum"]["name"]
+                    album_counts: dict[str, int] = {}
+                    for a in album_info["albums"]:
+                        aid_key = str(a.get("albumId") or "")
+                        cnt = a.get("count")
+                        if aid_key and isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 0:
+                            album_counts[aid_key] = cnt
+                    priv_cnt = album_info["privateAlbum"].get("count")
+                    if isinstance(priv_cnt, int) and not isinstance(priv_cnt, bool) and priv_cnt >= 0:
+                        album_counts[PRIVATE_ALBUM_ID] = priv_cnt
+                    gallery_keys = self._gallery_key_map(account_id)
 
-                if mode == "repair":
-                    actions = list(extra_data.get("actions") or [])
-                    status, message = self._run_repair_body(
-                        task=task,
-                        client=client,
-                        ledger=ledger,
-                        gallery_keys=gallery_keys,
-                        album_names=album_names,
-                        actions=actions,
-                        cancel_event=cancel_event,
-                        stats=stats,
-                    )
-                elif mode == "retry_failed":
-                    failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500)
-                    total_items = len(failed_rows)
-                    self._update_progress(
-                        phase="downloading" if total_items > 0 else "preparing",
-                        processed=0,
-                        totalItems=total_items,
-                        percent=0.0 if total_items > 0 else 100.0,
-                    )
-                    for row in failed_rows:
-                        if cancel_event.is_set():
-                            raise TaskCancelledError("任务已停止")
-                        try:
-                            item = json.loads(row["itemJson"])
-                        except ValueError:
-                            continue
-                        self._process_single_item(
+                    if mode == "repair":
+                        actions = list(extra_data.get("actions") or [])
+                        status, message = self._run_repair_body(
                             task=task,
                             client=client,
                             ledger=ledger,
                             gallery_keys=gallery_keys,
                             album_names=album_names,
-                            item=item,
-                            album_id=row["albumId"],
-                            is_shared=bool(row["isShared"]),
+                            actions=actions,
                             cancel_event=cancel_event,
                             stats=stats,
-                            total_items=total_items,
                         )
-                    if stats["failed"] > 0:
-                        status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
-                    message = f"失败项重试完成：成功 {stats['downloaded']}，跳过 {stats['skipped']}，仍失败 {stats['failed']}"
-                else:
-                    self._safe_cleanup_stale_staging(
-                        str(task.get("targetDir") or ""),
-                        str(task.get("privateEffectivePath") or "") if task.get("includePrivateAlbum") else "",
-                    )
-                    media_filter = str(task.get("mediaFilter") or "all")
-                    selected_personal = set(task.get("selectedAlbumIds") or [])
-                    selected_personal.discard(PRIVATE_ALBUM_ID)
-                    if task.get("includePrivateAlbum"):
-                        selected_personal.add(PRIVATE_ALBUM_ID)
-                    personal_targets = sorted(selected_personal)
-                    shared_targets = [str(sid) for sid in (task.get("selectedSharedAlbumIds") or [])]
-                    total_items: int | None = None
-                    if media_filter == "all" and all(ledger.get_cursor(task_id, a) == "0" for a in personal_targets):
-                        est = 0
-                        known = True
-                        for a in personal_targets + shared_targets:
-                            if a in album_counts:
-                                est += album_counts[a]
-                            else:
-                                known = False
-                                break
-                        if known and est >= 0:
-                            total_items = est
-                    self._update_progress(
-                        phase="scanning",
-                        processed=0,
-                        totalItems=total_items,
-                        percent=(
-                            _compute_progress_percent(0, total_items, allow_complete=False)
-                            if total_items is not None
-                            else None
-                        ),
-                    )
-                    for t_idx, alb_id in enumerate(personal_targets):
-                        is_last_target = (t_idx == len(personal_targets) - 1) and not shared_targets
-                        sync_tag = ledger.get_cursor(task_id, alb_id)
-                        for batch, next_tag, last_page in iter_all_items_batches(
-                            client,
-                            album_id=alb_id,
-                            sync_tag=sync_tag,
-                            limit=100,
-                            cancel_event=cancel_event,
-                        ):
-                            latest_deleted_by_id: dict[str, bool] = {}
-                            for it in batch:
-                                iid = str(it.get("id") or "").strip()
-                                if not iid:
-                                    continue
-                                latest_deleted_by_id[iid] = it.get("status") not in (None, "custom")
-                            cloud_deleted_ids = [iid for iid, is_del in latest_deleted_by_id.items() if is_del]
-                            cloud_active_ids = [iid for iid, is_del in latest_deleted_by_id.items() if not is_del]
-                            if cloud_deleted_ids:
-                                ledger.mark_items_cloud_deleted(task_id, cloud_deleted_ids, deleted=True)
-                            if cloud_active_ids:
-                                ledger.mark_items_cloud_deleted(task_id, cloud_active_ids, deleted=False)
-                            eligible = [
-                                it
-                                for it in batch
-                                if it.get("status") in (None, "custom")
-                                and not latest_deleted_by_id.get(str(it.get("id") or "").strip(), False)
-                                and _item_matches_media_filter(it, media_filter)
-                            ]
-                            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-                            allow_complete = is_last_target and last_page
-                            if allow_complete:
-                                total_items = processed_now + len(eligible)
-                            elif total_items is not None:
-                                total_items = max(total_items, processed_now + len(eligible))
-                            self._update_progress(
-                                totalItems=total_items,
-                                percent=_compute_progress_percent(
-                                    processed_now,
-                                    total_items,
-                                    allow_complete=allow_complete,
-                                ),
-                            )
-                            for item in eligible:
-                                if cancel_event.is_set():
-                                    raise TaskCancelledError("任务已停止")
-                                self._process_single_item(
-                                    task=task,
-                                    client=client,
-                                    ledger=ledger,
-                                    gallery_keys=gallery_keys,
-                                    album_names=album_names,
-                                    item=item,
-                                    album_id=alb_id,
-                                    is_shared=False,
-                                    cancel_event=cancel_event,
-                                    stats=stats,
-                                    total_items=total_items,
-                                    allow_complete=allow_complete,
-                                )
-                            ledger.set_cursor(task_id, alb_id, next_tag)
-
-                    for shared_id in shared_targets:
-                        for batch in iter_shared_album_items(client, shared_id, cancel_event=cancel_event):
-                            eligible = [it for it in batch if _item_matches_media_filter(it, media_filter)]
-                            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-                            if total_items is not None:
-                                total_items = max(total_items, processed_now + len(eligible))
-                            self._update_progress(
-                                totalItems=total_items,
-                                percent=_compute_progress_percent(
-                                    processed_now,
-                                    total_items,
-                                    allow_complete=False,
-                                ),
-                            )
-                            for item in eligible:
-                                if cancel_event.is_set():
-                                    raise TaskCancelledError("任务已停止")
-                                self._process_single_item(
-                                    task=task,
-                                    client=client,
-                                    ledger=ledger,
-                                    gallery_keys=gallery_keys,
-                                    album_names=album_names,
-                                    item=item,
-                                    album_id=shared_id,
-                                    is_shared=True,
-                                    cancel_event=cancel_event,
-                                    stats=stats,
-                                    total_items=total_items,
-                                    allow_complete=False,
-                                )
-
-                    if shared_targets and total_items is not None:
-                        processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-                        total_items = processed_now
+                    elif mode == "retry_failed":
+                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500)
+                        total_items = len(failed_rows)
                         self._update_progress(
-                            processed=processed_now,
+                            phase="downloading" if total_items > 0 else "preparing",
+                            processed=0,
                             totalItems=total_items,
-                            percent=_compute_progress_percent(processed_now, total_items, allow_complete=True),
+                            percent=0.0 if total_items > 0 else 100.0,
                         )
-
-                    if stats["failed"] > 0:
-                        status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
-                        label = "备份失败" if status == "failed" else "备份完成（部分失败）"
-                        message = f"{label}：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
+                        for row in failed_rows:
+                            if cancel_event.is_set():
+                                raise TaskCancelledError("任务已停止")
+                            try:
+                                item = json.loads(row["itemJson"])
+                            except ValueError:
+                                continue
+                            self._process_single_item(
+                                task=task,
+                                client=client,
+                                ledger=ledger,
+                                gallery_keys=gallery_keys,
+                                album_names=album_names,
+                                item=item,
+                                album_id=row["albumId"],
+                                is_shared=bool(row["isShared"]),
+                                cancel_event=cancel_event,
+                                stats=stats,
+                                total_items=total_items,
+                            )
+                        if stats["failed"] > 0:
+                            status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
+                        message = f"失败项重试完成：成功 {stats['downloaded']}，跳过 {stats['skipped']}，仍失败 {stats['failed']}"
                     else:
-                        message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
+                        self._safe_cleanup_stale_staging(
+                            str(task.get("targetDir") or ""),
+                            str(task.get("privateEffectivePath") or "") if task.get("includePrivateAlbum") else "",
+                        )
+                        media_filter = str(task.get("mediaFilter") or "all")
+                        selected_personal = set(task.get("selectedAlbumIds") or [])
+                        selected_personal.discard(PRIVATE_ALBUM_ID)
+                        if task.get("includePrivateAlbum"):
+                            selected_personal.add(PRIVATE_ALBUM_ID)
+                        personal_targets = sorted(selected_personal)
+                        shared_targets = [str(sid) for sid in (task.get("selectedSharedAlbumIds") or [])]
+                        total_items: int | None = None
+                        if media_filter == "all" and all(ledger.get_cursor(task_id, a) == "0" for a in personal_targets):
+                            est = 0
+                            known = True
+                            for a in personal_targets + shared_targets:
+                                if a in album_counts:
+                                    est += album_counts[a]
+                                else:
+                                    known = False
+                                    break
+                            if known and est >= 0:
+                                total_items = est
+                        self._update_progress(
+                            phase="scanning",
+                            processed=0,
+                            totalItems=total_items,
+                            percent=(
+                                _compute_progress_percent(0, total_items, allow_complete=False)
+                                if total_items is not None
+                                else None
+                            ),
+                        )
+                        for t_idx, alb_id in enumerate(personal_targets):
+                            is_last_target = (t_idx == len(personal_targets) - 1) and not shared_targets
+                            sync_tag = ledger.get_cursor(task_id, alb_id)
+                            for batch, next_tag, last_page in iter_all_items_batches(
+                                client,
+                                album_id=alb_id,
+                                sync_tag=sync_tag,
+                                limit=100,
+                                cancel_event=cancel_event,
+                            ):
+                                latest_deleted_by_id: dict[str, bool] = {}
+                                for it in batch:
+                                    iid = str(it.get("id") or "").strip()
+                                    if not iid:
+                                        continue
+                                    latest_deleted_by_id[iid] = it.get("status") not in (None, "custom")
+                                cloud_deleted_ids = [iid for iid, is_del in latest_deleted_by_id.items() if is_del]
+                                cloud_active_ids = [iid for iid, is_del in latest_deleted_by_id.items() if not is_del]
+                                if cloud_deleted_ids:
+                                    ledger.mark_items_cloud_deleted(task_id, cloud_deleted_ids, deleted=True)
+                                if cloud_active_ids:
+                                    ledger.mark_items_cloud_deleted(task_id, cloud_active_ids, deleted=False)
+                                eligible = [
+                                    it
+                                    for it in batch
+                                    if it.get("status") in (None, "custom")
+                                    and not latest_deleted_by_id.get(str(it.get("id") or "").strip(), False)
+                                    and _item_matches_media_filter(it, media_filter)
+                                ]
+                                processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+                                allow_complete = is_last_target and last_page
+                                if allow_complete:
+                                    total_items = processed_now + len(eligible)
+                                elif total_items is not None:
+                                    total_items = max(total_items, processed_now + len(eligible))
+                                self._update_progress(
+                                    totalItems=total_items,
+                                    percent=_compute_progress_percent(
+                                        processed_now,
+                                        total_items,
+                                        allow_complete=allow_complete,
+                                    ),
+                                )
+                                for item in eligible:
+                                    if cancel_event.is_set():
+                                        raise TaskCancelledError("任务已停止")
+                                    self._process_single_item(
+                                        task=task,
+                                        client=client,
+                                        ledger=ledger,
+                                        gallery_keys=gallery_keys,
+                                        album_names=album_names,
+                                        item=item,
+                                        album_id=alb_id,
+                                        is_shared=False,
+                                        cancel_event=cancel_event,
+                                        stats=stats,
+                                        total_items=total_items,
+                                        allow_complete=allow_complete,
+                                    )
+                                ledger.set_cursor(task_id, alb_id, next_tag)
+
+                        for shared_id in shared_targets:
+                            for batch in iter_shared_album_items(client, shared_id, cancel_event=cancel_event):
+                                eligible = [it for it in batch if _item_matches_media_filter(it, media_filter)]
+                                processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+                                if total_items is not None:
+                                    total_items = max(total_items, processed_now + len(eligible))
+                                self._update_progress(
+                                    totalItems=total_items,
+                                    percent=_compute_progress_percent(
+                                        processed_now,
+                                        total_items,
+                                        allow_complete=False,
+                                    ),
+                                )
+                                for item in eligible:
+                                    if cancel_event.is_set():
+                                        raise TaskCancelledError("任务已停止")
+                                    self._process_single_item(
+                                        task=task,
+                                        client=client,
+                                        ledger=ledger,
+                                        gallery_keys=gallery_keys,
+                                        album_names=album_names,
+                                        item=item,
+                                        album_id=shared_id,
+                                        is_shared=True,
+                                        cancel_event=cancel_event,
+                                        stats=stats,
+                                        total_items=total_items,
+                                        allow_complete=False,
+                                    )
+
+                        if shared_targets and total_items is not None:
+                            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+                            total_items = processed_now
+                            self._update_progress(
+                                processed=processed_now,
+                                totalItems=total_items,
+                                percent=_compute_progress_percent(processed_now, total_items, allow_complete=True),
+                            )
+
+                        if stats["failed"] > 0:
+                            status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
+                            label = "备份失败" if status == "failed" else "备份完成（部分失败）"
+                            message = f"{label}：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
+                        else:
+                            message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
         except TaskCancelledError:
             status = "cancelled"
             if mode == "verify":
@@ -2669,6 +3153,7 @@ class MiCloudBackupService:
             task_name,
             mode,
             trigger_type,
+            task_type=task_type,
             status=status,
             downloaded=stats["downloaded"],
             failed=stats["failed"],
@@ -2732,7 +3217,9 @@ class MiCloudBackupService:
                 needed_accounts = {
                     str(t.get("accountId") or "")
                     for t in self._tasks.values()
-                    if t.get("enabled", True) and t.get("realtimeEnabled", False)
+                    if str(t.get("taskType") or "gallery") == "gallery"
+                    and t.get("enabled", True)
+                    and t.get("realtimeEnabled", False)
                 }
                 for aid in sorted(needed_accounts):
                     meta = self._accounts_meta.get(aid)
@@ -2789,6 +3276,7 @@ class MiCloudBackupService:
                 tid
                 for tid, t in sorted(self._tasks.items())
                 if str(t.get("accountId") or "") == account_id
+                and str(t.get("taskType") or "gallery") == "gallery"
                 and bool(t.get("enabled", True))
                 and bool(t.get("realtimeEnabled", False))
             ]

@@ -3,7 +3,7 @@
   "name": "小米云备份",
   "version": "0.2.0",
   "category": "backup",
-  "summary": "直连拉取小米云相册与视频备份到 NAS，支持多账号、端到端加密解锁与私密相册隔离",
+  "summary": "直连拉取小米云相册、视频与云录音备份到 NAS，支持多账号、端到端加密解锁与私密相册隔离",
   "pluginId": 11007,
   "port": 18128,
   "releaseRoot": "/data/plugin/micloudbackup",
@@ -33,7 +33,7 @@
     "icon": "/icon/micloudbackup.icon?v=0.2.0",
     "frontend": {
       "title": "小米云备份",
-      "desc": "直连小米云服务备份相册与视频到 NAS",
+      "desc": "直连小米云服务备份相册、视频与云录音到 NAS",
       "type": "url",
       "permission": ["admin"],
       "dev_type": [1, 2, 3, 4],
