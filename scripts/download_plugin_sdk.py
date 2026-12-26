@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -19,6 +20,23 @@ PUBLIC_KEY_TAG = "v1.1.0"
 PUBLIC_KEY_SHA256 = "b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a"
 SDK_VERSION_MEMBER = "plugin_sdk/VERSION"
 MIN_HUB_MEMBER = "plugin_sdk/MIN_HUB_VERSION"
+
+# This script also runs outside a checkout, before hub.signing is available.
+OPENSSL_CANDIDATES = (
+    (r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe")
+    if os.name == "nt" else
+    ("/usr/bin/openssl", "/usr/local/bin/openssl", "/bin/openssl", "/usr/sbin/openssl")
+)
+
+
+def _find_openssl() -> str:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for candidate in OPENSSL_CANDIDATES:
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise ValueError("找不到 openssl，请安装 OpenSSL 或将其所在目录加入 PATH。")
 
 
 def _is_not_found(exc: BaseException) -> bool:
@@ -38,9 +56,9 @@ def _fetch(tag: str, name: str, dest: Path) -> None:
         raise
 
 
-def _verify_detached(key: Path, signature: Path, payload: Path) -> None:
+def _verify_detached(openssl: str, key: Path, signature: Path, payload: Path) -> None:
     subprocess.run(
-        ["openssl", "dgst", "-sha256", "-verify", key, "-signature", signature, payload],
+        [openssl, "dgst", "-sha256", "-verify", key, "-signature", signature, payload],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -63,8 +81,7 @@ def _read_sdk_info(archive: Path, expected_version: str) -> str:
 def download_sdk(version: str, output: Path) -> dict:
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("请输入完整的 SDK 稳定版本号，例如 1.6.0。")
-    if shutil.which("openssl") is None:
-        raise ValueError("找不到 openssl，请先将 OpenSSL 加入 PATH。")
+    openssl = _find_openssl()
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
@@ -77,7 +94,7 @@ def download_sdk(version: str, output: Path) -> dict:
         except FileNotFoundError as exc:
             raise ValueError(str(exc)) from exc
 
-        der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", key, "-outform", "DER"])
+        der = subprocess.check_output([openssl, "pkey", "-pubin", "-in", key, "-outform", "DER"])
         if hashlib.sha256(der).hexdigest() != PUBLIC_KEY_SHA256:
             raise ValueError("下载的公钥与项目发行指纹不符。")
 
@@ -85,14 +102,15 @@ def download_sdk(version: str, output: Path) -> dict:
         try:
             _fetch(sdk_tag, archive_sig.name, archive_sig)
         except FileNotFoundError:
-            return _download_legacy_sdk(version, directory, key, output, sdk_tag=sdk_tag, sdk_sig_name=archive_sig.name)
+            return _download_legacy_sdk(version, directory, key, output, openssl=openssl,
+                                        sdk_tag=sdk_tag, sdk_sig_name=archive_sig.name)
 
         try:
             _fetch(sdk_tag, archive.name, archive)
         except FileNotFoundError as exc:
             raise ValueError(str(exc)) from exc
 
-        _verify_detached(key, archive_sig, archive)
+        _verify_detached(openssl, key, archive_sig, archive)
         min_hub = _read_sdk_info(archive, version)
         with archive.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
@@ -113,6 +131,7 @@ def _download_legacy_sdk(
     key: Path,
     output: Path,
     *,
+    openssl: str,
     sdk_tag: str,
     sdk_sig_name: str,
 ) -> dict:
@@ -130,7 +149,7 @@ def _download_legacy_sdk(
                     f"也不存在旧版 {tag}/{metadata.name}，请核对版本号与附件。"
                 ) from exc
             raise ValueError(str(exc)) from exc
-    _verify_detached(key, signature, metadata)
+    _verify_detached(openssl, key, signature, metadata)
     record = json.loads(metadata.read_bytes())
     if not isinstance(record, dict) or not all(
         isinstance(record.get(field), str) and record[field].strip()

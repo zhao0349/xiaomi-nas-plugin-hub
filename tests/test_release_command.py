@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from hub.signing import SignatureError, ensure_signing_key, sha256_digest, sign_detached
+from hub.signing import SignatureError, ensure_signing_key, find_openssl, sha256_digest, sign_detached
 from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import verify_companion_release
@@ -39,9 +39,17 @@ class ReleaseCommandTest(unittest.TestCase):
             sdk.build(archive)
             sign_detached(archive, private, archive_sig)
             installed = work / "author-tool.pyz"
+            openssl = str(Path(find_openssl()).resolve())
+
+            def download_without_openssl_on_path(version):
+                # Exercise both the key fingerprint and real signature check via the fallback.
+                with (patch.dict(os.environ, {"PATH": str(work / "empty-bin")}),
+                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (openssl,))):
+                    return download_plugin_sdk.download_sdk(version, installed)
+
             with (patch.object(download_plugin_sdk, "RELEASES", releases.as_uri()),
                   patch.object(download_plugin_sdk, "PUBLIC_KEY_SHA256", pin)):
-                rec = download_plugin_sdk.download_sdk(sdk_ver, installed)
+                rec = download_without_openssl_on_path(sdk_ver)
                 self.assertEqual(rec["releaseTag"], f"sdk-v{sdk_ver}")
                 self.assertEqual(rec["version"], sdk_ver)
                 self.assertEqual(rec["sha256"], sha256_digest(archive))
@@ -51,7 +59,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 installed.write_bytes(b"previous SDK")
                 archive.write_bytes(b"modified archive")
                 with self.assertRaises(subprocess.CalledProcessError):
-                    download_plugin_sdk.download_sdk(sdk_ver, installed)
+                    download_without_openssl_on_path(sdk_ver)
                 self.assertEqual(installed.read_bytes(), b"previous SDK")
                 archive.write_bytes(valid_bytes)
 
@@ -64,7 +72,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 l_record = sdk.release_metadata(l_arch, legacy_ver, "a" * 40, legacy_ver)
                 l_meta.write_text(json.dumps(l_record), encoding="utf-8")
                 sign_detached(l_meta, private, l_sig)
-                self.assertEqual(download_plugin_sdk.download_sdk(legacy_ver, installed), l_record)
+                self.assertEqual(download_without_openssl_on_path(legacy_ver), l_record)
                 self.assertEqual(installed.read_bytes(), l_arch.read_bytes())
                 installed.write_bytes(b"previous SDK")
                 for field in ("sourceCommit", "minHubVersion"):
