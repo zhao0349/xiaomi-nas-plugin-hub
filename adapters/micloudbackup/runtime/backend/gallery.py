@@ -761,6 +761,10 @@ def download_and_decrypt_kss_file(
     if cancel_event is not None and cancel_event.is_set():
         raise TaskCancelledError("任务已停止")
 
+    if repair_mode in ("overwrite", "redownload") and force_target_path is not None and path_allowed is not None:
+        if not path_allowed(force_target_path):
+            raise MiCloudError("TARGET_NAME_CONFLICT", "目标文件名已被其他云盘节点占用，已保留原文件", 409)
+
     clean_item_id = str(item_id or "").strip()
     clean_expected_sha1 = str(expected_sha1 or "").strip().lower()
     clean_expected_size = int(expected_size or 0)

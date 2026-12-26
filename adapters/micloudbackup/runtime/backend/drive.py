@@ -230,13 +230,18 @@ def sync_drive_records_ex(
         code, data = _unwrap_drive_payload(payload)
         _raise_for_drive_error(st, code, "同步云盘变更记录失败")
         raw_list = data.get("list")
+        if not isinstance(raw_list, list):
+            truncated = True
         batch = raw_list if isinstance(raw_list, list) else []
         for raw_item in batch:
             if not isinstance(raw_item, dict):
+                truncated = True
                 continue
             norm = _normalize_drive_record(raw_item)
             if norm["id"]:
                 merged[norm["id"]] = norm
+            else:
+                truncated = True
         next_token = str(data.get("syncToken") or cur_token)
         has_more = bool(data.get("hasMore"))
         if not has_more:
@@ -244,6 +249,7 @@ def sync_drive_records_ex(
             break
         if not next_token or next_token in seen_tokens:
             cur_token = next_token or cur_token
+            truncated = True
             break
         if page_idx == pages - 1:
             cur_token = next_token
@@ -255,14 +261,14 @@ def sync_drive_records_ex(
     return list(merged.values()), cur_token, truncated
 
 
-def _drive_parent_id(node: dict[str, Any]) -> str:
+def drive_parent_id(node: dict[str, Any]) -> str:
     return str(node.get("parentId") if node.get("parentId") is not None else DRIVE_ROOT_FOLDER_ID).strip() or DRIVE_ROOT_FOLDER_ID
 
 
 def _drive_base_segment(node: dict[str, Any]) -> str:
     sanitizer = sanitize_drive_segment if node.get("type") == "folder" else sanitize_drive_filename
     return sanitizer(str(node.get("name") or ""), str(node["id"]),
-                     is_root_child=(_drive_parent_id(node) == DRIVE_ROOT_FOLDER_ID))
+                     is_root_child=(drive_parent_id(node) == DRIVE_ROOT_FOLDER_ID))
 
 
 def allocate_drive_path_segments(
@@ -275,8 +281,14 @@ def allocate_drive_path_segments(
     Reservations survive rename, deletion and full tree refresh: retained backups
     must never be confused with a different node that later takes the same name.
     """
-    assigned = {(parent, nid, base): segment for parent, nid, base, segment in (reservations or [])}
-    occupied = {(parent, drive_smb_name_key(segment)): nid for parent, nid, _, segment in (reservations or [])}
+    assigned = {}
+    occupied = {}
+    for parent, nid, base, segment in sorted(reservations or []):
+        slot = (parent, drive_smb_name_key(segment))
+        if slot in occupied and occupied[slot] != nid:
+            continue
+        occupied[slot] = nid
+        assigned[(parent, nid, base)] = segment
     result: dict[str, str] = {}
     new_rows: list[tuple[str, str, str, str]] = []
 
@@ -285,7 +297,7 @@ def allocate_drive_path_segments(
 
     def reserve(parent: str, nid: str, base: str, segment: str) -> None:
         key = (parent, nid, base)
-        if key not in assigned:
+        if key not in assigned and available(parent, nid, segment):
             assigned[key] = segment
             occupied[(parent, drive_smb_name_key(segment))] = nid
             new_rows.append((*key, segment))
@@ -324,10 +336,10 @@ def allocate_drive_path_segments(
             ):
                 continue
             chain = [node]
-            while _drive_parent_id(chain[-1]) != DRIVE_ROOT_FOLDER_ID:
-                chain.append(folders[_drive_parent_id(chain[-1])])
+            while drive_parent_id(chain[-1]) != DRIVE_ROOT_FOLDER_ID:
+                chain.append(folders[drive_parent_id(chain[-1])])
             for entry, segment in zip(reversed(chain), parts):
-                parent = _drive_parent_id(entry)
+                parent = drive_parent_id(entry)
                 eid = str(entry["id"])
                 base = _drive_base_segment(entry)
                 # Recognize the old collision suffix, not an arbitrary former
@@ -352,17 +364,31 @@ def allocate_drive_path_segments(
             parent = DRIVE_ROOT_FOLDER_ID
             parts = legacy_parts(row)
             nid = str(row["itemId"])
+            expected = []
+            cur = active.get(nid)
+            while cur is not None and drive_parent_id(cur) != DRIVE_ROOT_FOLDER_ID:
+                pid = drive_parent_id(cur)
+                if pid in expected or len(expected) >= MAX_DRIVE_TREE_DEPTH:
+                    expected = []
+                    break
+                expected.append(pid)
+                cur = folders.get(pid)
+            expected.reverse()
+            ambiguous = False
             for idx, segment in enumerate(parts):
                 key = drive_smb_name_key(segment)
                 owner = occupied.get((parent, key))
                 if idx == len(parts) - 1:
                     if owner is None:
                         retained_id = nid
-                        if legacy_key(row) in retained_keys and nid in active:
+                        if nid in active and (legacy_key(row) in retained_keys or ambiguous or
+                                              parent != drive_parent_id(active[nid])):
                             retained_id = "\x00legacy:" + hashlib.sha256(str(row["relPath"]).encode("utf-8")).hexdigest()
                         reserve(parent, retained_id, key, segment)
                     break
                 if owner in folders:
+                    if nid in active and (idx >= len(expected) or expected[idx] != owner):
+                        ambiguous = True
                     parent = owner
                     continue
                 if owner is None:
@@ -375,7 +401,7 @@ def allocate_drive_path_segments(
     # precedence over synthesized suffixes (including names that look suffixed).
     pending = []
     for nid, node in sorted(active.items(), key=lambda item: (item[1]["type"] != "folder", item[0])):
-        parent = _drive_parent_id(node)
+        parent = drive_parent_id(node)
         base = _drive_base_segment(node)
         key = drive_smb_name_key(base)
         existing = assigned.get((parent, nid, key))
@@ -398,6 +424,27 @@ def allocate_drive_path_segments(
         reserve(parent, nid, key, segment)
         result[nid] = segment
     return result, new_rows
+
+
+def drive_node_definitely_unavailable(node: dict[str, Any], node_map: dict[str, dict[str, Any]]) -> bool:
+    """Missing ancestry is inconclusive; explicit invalid or cyclic chains are not."""
+    if node.get("type") != "file" or not _is_normal_active_node(node):
+        return True
+    visited = {str(node["id"])}
+    parent = drive_parent_id(node)
+    for _ in range(MAX_DRIVE_TREE_DEPTH):
+        if parent == DRIVE_ROOT_FOLDER_ID:
+            return False
+        if parent in visited:
+            return True
+        visited.add(parent)
+        ancestor = node_map.get(parent)
+        if ancestor is None:
+            return False
+        if ancestor.get("type") != "folder" or not _is_normal_active_node(ancestor):
+            return True
+        parent = drive_parent_id(ancestor)
+    return True
 
 
 def resolve_drive_tree_rel_path(
@@ -551,6 +598,9 @@ def _commit_zero_byte_drive_file(
 ) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
         raise TaskCancelledError("任务已停止")
+    if repair_mode in ("overwrite", "redownload") and force_target_path is not None and path_allowed is not None:
+        if not path_allowed(force_target_path):
+            raise MiCloudError("TARGET_NAME_CONFLICT", "目标文件名已被其他云盘节点占用，已保留原文件", 409)
     owner_ids = sandbox.data_owner_ids()
     eff_sha1 = expected_sha1.lower() if expected_sha1 else EMPTY_SHA1
 

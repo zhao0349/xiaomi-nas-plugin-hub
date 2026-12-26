@@ -4532,7 +4532,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                  node("old_leaf1", "0", "leaf:a.txt"), node("old_leaf2", "0", "leaf?a.txt"),
                  node("ud1", "0", "Update:A", "folder"), node("ud2", "0", "Update?A", "folder"),
                  node("uf1", "ud1", "old.txt"), node("uf2", "ud2", "old.txt"),
-                 node("live_root", "0", "RetainedAlias.txt")]
+                 node("live_root", "0", "RetainedAlias.txt"), node("batch_nested", "retry_dir", "other.txt")]
         updated_bytes = b"new-version"
         updated_sha = hashlib.sha1(updated_bytes).hexdigest()
         changes = [node("d1", "0", "Renamed", "folder"), node("new_dir", "0", "Retired", "folder"),
@@ -4577,7 +4577,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                              "retired": "Retired", "past": "Past/old.txt", "old_leaf1": "leaf_a.txt",
                              "old_leaf2": "leaf_a__leaf2.txt", "uf1": "Update_A/old.txt",
                              "uf2": "Update_A/old.txt", "live_root": "RetainedAlias.txt",
-                             "dead_alias": "RetainedAlias.txt"}
+                             "dead_alias": "RetainedAlias.txt", "batch_nested": "当前/other.txt"}
                 # The legacy _choose_final_path suffix for old_leaf2 is its last 6 characters.
                 for iid, rel in old_paths.items():
                     path = target / rel
@@ -4601,16 +4601,63 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(len(before), len(old_paths))
                 self.assertEqual(book.get_cursor(tid, drive.DRIVE_SYNC_CURSOR_KEY), "old")
 
+                # Without a cached tree a pure legacy repair may restore its
+                # exclusive path, but must not prematurely create reservations.
+                book.delete_drive_nodes(tid)
+                (target / "普通.txt").unlink()
+                (target / "当前/other.txt").unlink()
+                svc.enqueue_repair(tid, [{"itemId": "normal", "action": "redownload"},
+                                         {"itemId": "batch_nested", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue((target / "普通.txt").is_file())
+                self.assertTrue((target / "当前/other.txt").is_file())
+                self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["failedCount"], 0)
+                self.assertEqual(book.list_drive_path_segments(tid), [])
+                book.replace_drive_nodes(tid, nodes)
+                # A non-shared repair must migrate the old ledger before recording a path.
+                (target / "普通.txt").unlink()
+                svc.enqueue_repair(tid, [{"itemId": "normal", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue((target / "普通.txt").is_file())
+                self.assertTrue(any(r[3] == "Retired" for r in book.list_drive_path_segments(tid)))
+                for nid, status, privacy in (("gone", "deleted", "NORMAL"), ("private", "normal", "PRIVATE"),
+                                             ("unknown", "normal", "NORMAL")):
+                    if nid != "unknown":
+                        book.upsert_drive_nodes(tid, [dict(node(nid, "0", nid), status=status, privacyStatus=privacy)])
+                    book.record_failed_item(task_id=tid, item_id=nid, album_id="0", is_shared=False,
+                        file_name=nid, error_code="DOWNLOAD_FAILED", error_message="fixture", attempts=1,
+                        item_json=json.dumps(node(nid, "0", nid)))
+
+                book.upsert_drive_nodes(tid, [
+                    node("unknown_parent_file", "absent_parent", "orphan"),
+                    dict(node("deleted_parent", "0", "Deleted", "folder"), status="deleted"),
+                    node("deleted_child", "deleted_parent", "file"),
+                ])
+                for nid in ("unknown_parent_file", "deleted_child"):
+                    book.record_failed_item(task_id=tid, item_id=nid, album_id="0", is_shared=False,
+                        file_name=nid, error_code="DOWNLOAD_FAILED", error_message="fixture", attempts=1,
+                        item_json=json.dumps(node(nid, "0", nid)))
+
                 # Destructive repair cannot act on one of two old shared path claims.
                 svc.enqueue_repair(tid, [{"itemId": "f1", "action": "overwrite"}])
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["failedCount"], 1)
                 self.assertTrue((target / "A_B/same.txt").is_file())
 
+                # Old cache may contain whitespace around the parent ID.
+                book.upsert_drive_nodes(tid, [node("retry", " retry_dir ", "retry.txt")])
+                (target / "当前").mkdir(exist_ok=True)
+                (target / "当前/retry.txt").write_bytes(b"unrelated")
                 svc.enqueue_task(tid, mode="retry_failed", trigger_type="manual")
                 self.assertTrue(svc.run_next_job_sync())
-                self.assertTrue((target / "当前/retry.txt").is_file())
+                retry_rel = book.get_synced_item(tid, "retry")["relPath"]
+                self.assertNotEqual(retry_rel, "当前/retry.txt")
+                self.assertEqual((target / retry_rel).read_bytes(), b"")
+                self.assertEqual((target / "当前/retry.txt").read_bytes(), b"unrelated")
+                self.assertIn(("retry_dir", "retry", "\x00actual:" + Path(retry_rel).name, Path(retry_rel).name),
+                              book.list_drive_path_segments(tid))
                 self.assertFalse((target / "过期目录").exists())
+                self.assertEqual({r["itemId"] for r in book.list_failed_items(tid)}, {"unknown", "unknown_parent_file"})
 
                 svc.enqueue_task(tid, mode="sync", trigger_type="manual")
                 self.assertTrue(svc.run_next_job_sync())
@@ -4632,8 +4679,97 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual((target / "Update_A/old.txt").read_bytes(), b"")
                 self.assertNotEqual(mapped["live_root"], mapped["dead_alias"])
                 self.assertTrue((target / "RetainedAlias.txt").is_file())
+
+                # The cached cloud parent changed, but copy-repair still targets
+                # the physical root path recorded in synced_items.
+                book.upsert_drive_nodes(tid, [node("normal", "d1", "普通.txt")])
+                svc.enqueue_repair(tid, [{"itemId": "normal", "action": "copy"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["failedCount"], 0)
+                copy_rel = book.get_synced_item(tid, "normal")["relPath"]
+                self.assertNotIn("/", copy_rel)
+                self.assertNotEqual(copy_rel, "普通.txt")
+                self.assertTrue((target / copy_rel).is_file())
+                self.assertIn(("0", "normal", "\x00actual:" + copy_rel, copy_rel), book.list_drive_path_segments(tid))
+                self.assertFalse(any(r[0] == "d1" and r[1] == "normal" for r in book.list_drive_path_segments(tid)))
+
+                # A full authoritative snapshot (unlike incremental retry)
+                # can prove that a cached failure ID is missing.
+                changes[:] = [n for n in book.list_drive_nodes(tid)
+                              if n["id"] != "unknown_parent_file"]
+                book.reset_task_cursors(tid)
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertFalse({"unknown", "unknown_parent_file"} & book.list_failed_item_ids(tid))
             finally:
                 svc.close()
+
+    def test_drive_reservation_reconciliation_and_invalid_device_name(self) -> None:
+        import drive
+        from hub.security import validate_subfolder_name
+
+        def node(nid, parent, name, kind="file"):
+            return {"id": nid, "parentId": parent, "name": name, "type": kind,
+                    "status": "normal", "privacyStatus": "NORMAL"}
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "test.db")
+            try:
+                nodes = [node("A", "0", "Docs", "folder"), node("B", "0", "Docs", "folder"),
+                         node("fa", "A", "a.txt"), node("fb", "B", "b.txt")]
+                old = [{"itemId": "fa", "relPath": "Docs/a.txt"}, {"itemId": "fb", "relPath": "Docs/b.txt"}]
+                _, rows = drive.allocate_drive_path_segments(nodes, legacy_rows=old)
+                self.assertFalse(any(r[:2] == ("A", "fb") for r in rows), rows)
+                self.assertTrue(any(r[0] == "A" and r[1].startswith("\x00legacy:") and r[3] == "b.txt" for r in rows))
+                moved = [dict(n, parentId="A") if n["id"] == "fb" else n for n in nodes]
+                moved.append(node("fc", "A", "b.txt"))
+                segments_after_move, new_rows = drive.allocate_drive_path_segments(moved, rows)
+                self.assertNotEqual(segments_after_move["fb"], "b.txt")
+                self.assertNotEqual(segments_after_move["fc"], "b.txt")
+                self.assertNotEqual(segments_after_move["fb"], segments_after_move["fc"])
+                self.assertFalse(any(r[0] == "A" and r[1] in ("fb", "fc") and r[3] == "b.txt" for r in new_rows))
+                # Simulate conflicting persisted rows using raw SQLite, not guarded API.
+                book._conn.executemany("INSERT INTO drive_path_segments VALUES(?,?,?,?,?)",
+                    [("t", "0", "a", "foo.txt", "foo.txt"), ("t", "0", "b", "foo.txt", "FOO.TXT")])
+                book._conn.commit()
+                files = [node("a", "0", "foo.txt"), node("b", "0", "FOO.TXT")]
+                segments = service._drive_segment_map(book, "t", files, [])
+                self.assertNotEqual(segments["a"].casefold(), segments["b"].casefold())
+                self.assertEqual(service._drive_segment_map(book, "t", files, []), segments)
+                persisted = book.list_drive_path_segments("t")
+                self.assertEqual({r[1]: r[3] for r in persisted}, segments)
+                with self.assertRaises(ValueError):
+                    book.reserve_drive_path_segments("t", [("0", "c", "foo.txt", "FOO.TXT")])
+                self.assertEqual(book.list_drive_path_segments("t"), persisted)
+            finally:
+                book.close()
+        validate_subfolder_name(paths.sanitize_drive_segment("CON.\u200babc", "d2"))
+        class StalledClient:
+            def get_json(self, *_a, **_kw):
+                return 200, {"code": 0, "data": {"list": [], "syncToken": "stalled", "hasMore": True}}
+        _, _, truncated = drive.sync_drive_records_ex(StalledClient())
+        self.assertTrue(truncated)
+
+    def test_drive_force_repair_checks_reserved_name_before_read_or_write(self) -> None:
+        import drive
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool0"
+            dest = pool / "u100" / "data"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            path = dest / "reserved.txt"
+            for content in (b"", b"original"):
+                path.write_bytes(content)
+                for action in ("redownload", "overwrite"):
+                    with self.subTest(content=content, action=action):
+                        with self.assertRaises(auth.MiCloudError) as caught:
+                            drive.download_drive_file(
+                                object(), file_id="f1", expected_sha1=hashlib.sha1(content).hexdigest(),
+                                expected_size=len(content), modify_time_ms=0, micloud_keys={}, sandbox=sandbox,
+                                dest_dir=dest, final_filename=path.name, force_target_path=path,
+                                repair_mode=action, path_allowed=lambda _: False,
+                            )
+                        self.assertEqual(caught.exception.code, "TARGET_NAME_CONFLICT")
+                        self.assertEqual(path.read_bytes(), content)
 
     def test_drive_service_three_sync_modes_history_relocate_and_no_local_delete(self) -> None:
         import drive

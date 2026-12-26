@@ -313,7 +313,7 @@ def sanitize_drive_segment(name: str, node_id: str, *, is_root_child: bool = Fal
             return f"folder_{safe_nid}"
         return cleaned
     if _is_windows_reserved_name(cleaned):
-        return _drive_device_name(cleaned, short_tail)
+        cleaned = _drive_device_name(cleaned, short_tail)
     try:
         validate_subfolder_name(cleaned)
     except SecurityBoundaryError:
