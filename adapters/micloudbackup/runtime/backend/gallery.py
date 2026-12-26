@@ -419,7 +419,7 @@ def cleanup_stale_staging_dirs(
                 try:
                     if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                         continue
-                    if name.endswith((".merged.tmp", ".downloading", ".xmp.tmp", ".json.tmp", ".id3.tmp")):
+                    if name.endswith((".merged.tmp", ".downloading", ".xmp.tmp", ".json.tmp", ".id3.tmp", ".drive.tmp")):
                         os.unlink(entry.path)
                         removed += 1
                     elif name.endswith(".part"):
@@ -446,7 +446,7 @@ def purge_staging_parts(
     if include_active_tmp is None:
         include_active_tmp = item_ids is None
     allowed_suffixes = (
-        (".part", ".downloading", ".merged.tmp", ".xmp.tmp", ".json.tmp", ".id3.tmp")
+        (".part", ".downloading", ".merged.tmp", ".xmp.tmp", ".json.tmp", ".id3.tmp", ".drive.tmp")
         if include_active_tmp
         else (".part",)
     )

@@ -118,6 +118,10 @@ def _normalize_drive_record(raw: dict[str, Any]) -> dict[str, Any]:
         ntype = "file"
     privacy = str(raw.get("privacyStatus") or "NORMAL").strip().upper() or "NORMAL"
     status = str(raw.get("status") or "normal").strip().lower() or "normal"
+    size = max(0, _safe_int(raw.get("size"), 0))
+    sha1 = str(raw.get("sha1") or "").strip().lower()
+    if ntype == "file" and size == 0 and not sha1:
+        sha1 = EMPTY_SHA1
     return {
         "id": nid,
         "parentId": parent_id,
@@ -125,8 +129,8 @@ def _normalize_drive_record(raw: dict[str, Any]) -> dict[str, Any]:
         "name": str(raw.get("name") or ""),
         "status": status,
         "privacyStatus": privacy,
-        "size": max(0, _safe_int(raw.get("size"), 0)),
-        "sha1": str(raw.get("sha1") or "").strip().lower(),
+        "size": size,
+        "sha1": sha1,
         "createTimeMs": _safe_ms(raw.get("createTime")),
         "modifyTimeMs": _safe_ms(raw.get("modifyTime")),
         "revision": str(raw.get("revision") or ""),
@@ -362,6 +366,17 @@ def _assert_regular_file_if_exists(path: Path) -> bool:
     return True
 
 
+def _ensure_staging_dir(dest_dir: Path, owner_ids: tuple[int, int] | None) -> Path:
+    staging_dir = dest_dir / TEMP_STAGING_DIR_NAME
+    if staging_dir.is_symlink() or (staging_dir.exists() and not staging_dir.is_dir()):
+        raise MiCloudError("STAGING_DIR_UNSAFE", "暂存目录为符号链接或非目录，已拒绝写入", 400)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    if staging_dir.is_symlink() or not staging_dir.is_dir():
+        raise MiCloudError("STAGING_DIR_UNSAFE", "暂存目录为符号链接或非目录，已拒绝写入", 400)
+    _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
+    return staging_dir
+
+
 def _apply_mtime(path: Path, ts_ms: int) -> None:
     if ts_ms > 0:
         try:
@@ -452,10 +467,8 @@ def _commit_zero_byte_drive_file(
     else:
         final_path, _, _, _ = _choose_final_path(dest_dir, final_filename, file_id, EMPTY_SHA1)
 
-    staging_dir = dest_dir / TEMP_STAGING_DIR_NAME
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-drive-empty-", suffix=".tmp", dir=staging_dir)
+    staging_dir = _ensure_staging_dir(dest_dir, owner_ids)
+    fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-drive-empty-", suffix=".drive.tmp", dir=staging_dir)
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
@@ -609,7 +622,8 @@ def relocate_or_copy_drive_file(
     owner_ids = sandbox.data_owner_ids()
 
     if keep_source:
-        fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-drive-copy-", suffix=".tmp", dir=dst_host.parent)
+        staging_dir = _ensure_staging_dir(dst_host.parent, owner_ids)
+        fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-drive-copy-", suffix=".drive.tmp", dir=staging_dir)
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
@@ -623,6 +637,11 @@ def relocate_or_copy_drive_file(
             _publish_verified_file(tmp_path, dst_host, owner_ids, cancel_event, overwrite=overwrite_dst)
         finally:
             tmp_path.unlink(missing_ok=True)
+            try:
+                if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                    staging_dir.rmdir()
+            except OSError:
+                pass
     else:
         _publish_verified_file(src_host_path, dst_host, owner_ids, cancel_event, overwrite=overwrite_dst)
         if src_host_path.exists() and not src_host_path.is_symlink() and dst_host.is_file():

@@ -46,6 +46,7 @@ from auth import (
 from drive import (
     DRIVE_ROOT_FOLDER_ID,
     DRIVE_SYNC_CURSOR_KEY,
+    EMPTY_SHA1,
     archive_drive_file_to_history,
     check_drive_item_exists_on_cloud,
     download_drive_file,
@@ -87,6 +88,7 @@ from paths import (
     compute_recorder_rel_path,
     compute_target_rel_path,
     sanitize_album_dir_name,
+    sanitize_id_segment,
     sanitize_media_filename,
     validate_private_album_target,
 )
@@ -129,6 +131,25 @@ def _media_filter_expands(old_filter: str, new_filter: str) -> bool:
     old_set = _MEDIA_FILTER_SETS.get(old_filter, _MEDIA_FILTER_SETS["all"])
     new_set = _MEDIA_FILTER_SETS.get(new_filter, _MEDIA_FILTER_SETS["all"])
     return bool(new_set - old_set)
+
+
+def _is_disambiguated_name_for(existing_name: str, desired_name: str, item_id: str) -> bool:
+    """Return True if `existing_name` matches gallery._choose_final_path's disambiguated name for `item_id`."""
+    safe_iid = sanitize_id_segment(item_id, default="item")
+    suffix = f"_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_{safe_iid}"
+    dot = desired_name.rfind(".")
+    if 0 < dot:
+        stem, ext = desired_name[:dot], desired_name[dot:]
+    else:
+        stem, ext = desired_name, ""
+    base = f"{stem}{suffix}"
+    if existing_name == f"{base}{ext}":
+        return True
+    if ext and not existing_name.endswith(ext):
+        return False
+    without_ext = existing_name[: -len(ext)] if ext else existing_name
+    prefix = f"{base}_"
+    return without_ext.startswith(prefix) and without_ext[len(prefix) :].isdigit()
 
 
 def _item_matches_media_filter(item: dict[str, Any], media_filter: str) -> bool:
@@ -592,7 +613,7 @@ class MiCloudBackupService:
             unlocked = False
         has_realtime_task = any(
             str(t.get("accountId") or "") == account_id
-            and str(t.get("taskType") or "gallery") == "gallery"
+            and str(t.get("taskType") or "gallery") in TASK_TYPE_WATERMARKS
             and bool(t.get("enabled", True))
             and bool(t.get("realtimeEnabled", False))
             for t in self._tasks.values()
@@ -1327,6 +1348,8 @@ class MiCloudBackupService:
             if drive_sync_mode not in VALID_DRIVE_SYNC_MODES:
                 raise MiCloudError("TASK_INVALID_DRIVE_MODE", "无效的云盘同步模式", 400)
             realtime_enabled = bool(payload.get("realtimeEnabled", False))
+            eff_folders = selected_drive_folders if drive_scope == "selected" else []
+            eff_include_root = True if drive_scope == "all" else include_drive_root
 
             with self._lock:
                 if is_new:
@@ -1337,22 +1360,32 @@ class MiCloudBackupService:
                         raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
                     prev = self._tasks[task_id]
                     prev_scope = str(prev.get("driveScope") or "all")
-                    prev_folders = sorted(
-                        {str(fid).strip() for fid in (prev.get("selectedDriveFolderIds") or []) if str(fid).strip()}
+                    prev_folders = (
+                        sorted({str(fid).strip() for fid in (prev.get("selectedDriveFolderIds") or []) if str(fid).strip()})
+                        if prev_scope == "selected"
+                        else []
                     )
-                    prev_root = bool(prev.get("includeDriveRootFiles", True))
+                    prev_root = True if prev_scope == "all" else bool(prev.get("includeDriveRootFiles", True))
                     prev_target = str(prev.get("targetDir") or "")
-                    if (
+                    target_changed = prev_target != target_dir
+                    scope_changed = (
                         prev_scope != drive_scope
-                        or prev_folders != selected_drive_folders
-                        or prev_root != include_drive_root
-                        or prev_target != target_dir
-                    ) and account_id in self._accounts_meta:
-                        try:
-                            self._get_ledger(account_id).set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, "")
-                            cursor_reset = True
-                        except Exception:
-                            pass
+                        or prev_folders != eff_folders
+                        or prev_root != eff_include_root
+                    )
+                    if account_id in self._accounts_meta:
+                        if target_changed:
+                            try:
+                                self._get_ledger(account_id).reset_task_target_state(task_id)
+                                cursor_reset = True
+                            except Exception:
+                                pass
+                        elif scope_changed:
+                            try:
+                                self._get_ledger(account_id).set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, "")
+                                cursor_reset = True
+                            except Exception:
+                                pass
                 self._tasks[task_id] = {
                     "id": task_id,
                     "name": name,
@@ -1363,8 +1396,8 @@ class MiCloudBackupService:
                     "selectedSharedAlbumIds": [],
                     "selectedCategories": [],
                     "driveScope": drive_scope,
-                    "selectedDriveFolderIds": selected_drive_folders if drive_scope == "selected" else [],
-                    "includeDriveRootFiles": True if drive_scope == "all" else include_drive_root,
+                    "selectedDriveFolderIds": eff_folders,
+                    "includeDriveRootFiles": eff_include_root,
                     "driveSyncMode": drive_sync_mode,
                     "includePrivateAlbum": False,
                     "privateParentPath": "",
@@ -2302,6 +2335,8 @@ class MiCloudBackupService:
             sync_mode = "smart"
         sha1 = str(item.get("sha1") or "").strip().lower()
         size = max(0, int(item.get("size") or 0))
+        if size == 0 and not sha1:
+            sha1 = EMPTY_SHA1
         modify_time_ms = _safe_date_taken_ms(item.get("modifyTimeMs") or item.get("modifyTime"))
         rel_path_display = "/".join(rel_segs)
         file_name = rel_segs[-1]
@@ -2485,56 +2520,64 @@ class MiCloudBackupService:
         force_target: Path | None = None
         repair_mode: str | None = None
         before_commit_hook: Callable[[Path], None] | None = None
-        prev_old_to_cleanup: Path | None = None
+        post_commit_prev_host: Path | None = None
+        post_commit_prev_rel = ""
+        post_commit_prev_accepted: set[str] = set()
         if is_content_update and prev_row is not None:
             prev_rel = str(prev_row.get("relPath") or "").strip()
             prev_sha1 = str(prev_row.get("sha1") or "").strip().lower()
             prev_disk_sha1 = str(prev_row.get("diskSha1") or prev_sha1).strip().lower()
             prev_accepted = {s for s in (prev_sha1, prev_disk_sha1) if s}
-            if sync_mode in ("smart", "append_only"):
-                def _archive_before_commit(
-                    final_path: Path,
-                    *,
-                    _prev_rel: str = prev_rel,
-                    _prev_row: dict[str, Any] = prev_row,
-                    _prev_accepted: set[str] = prev_accepted,
-                ) -> None:
-                    # Archive only AFTER the new cloud version is downloaded and SHA-1 verified.
-                    if final_path.exists() and not final_path.is_symlink() and final_path.is_file():
-                        archive_drive_file_to_history(
-                            self.sandbox,
-                            task_target_dir,
-                            final_path,
-                            rel_path_display,
-                            cancel_event=cancel_event,
-                        )
-                    if sync_mode == "smart" and _prev_rel and _prev_rel != rel_path_display:
-                        try:
-                            _, prev_host_path = self._resolve_synced_item_paths(task, _prev_row)
-                            if prev_host_path != final_path and _regular_sha1_matches(prev_host_path, _prev_accepted):
-                                archive_drive_file_to_history(
-                                    self.sandbox,
-                                    task_target_dir,
-                                    prev_host_path,
-                                    _prev_rel,
-                                    cancel_event=cancel_event,
-                                )
-                        except (SecurityBoundaryError, FileNotFoundError):
-                            pass
+            resolved_prev_host: Path | None = None
+            if prev_rel and prev_rel != rel_path_display:
+                try:
+                    _, resolved_prev_host = self._resolve_synced_item_paths(task, prev_row)
+                except SecurityBoundaryError:
+                    resolved_prev_host = None
+            target_exists = target_host.exists() or target_host.is_symlink()
+            in_place_path: Path | None = None
+            in_place_rel = ""
+            if prev_rel == rel_path_display:
+                in_place_path = target_host
+                in_place_rel = rel_path_display
+            elif (
+                target_exists
+                and resolved_prev_host is not None
+                and resolved_prev_host.parent == target_host.parent
+                and _is_disambiguated_name_for(resolved_prev_host.name, file_name, file_id)
+            ):
+                in_place_path = resolved_prev_host
+                in_place_rel = prev_rel
 
-                before_commit_hook = _archive_before_commit
-                force_target = target_host
-                repair_mode = "redownload"
+            if in_place_path is not None:
+                if sync_mode in ("smart", "append_only"):
+                    def _archive_before_commit(
+                        final_path: Path,
+                        *,
+                        _in_place_rel: str = in_place_rel,
+                    ) -> None:
+                        # Archive only AFTER the new cloud version is downloaded and SHA-1 verified.
+                        if final_path.exists() and not final_path.is_symlink() and final_path.is_file():
+                            archive_drive_file_to_history(
+                                self.sandbox,
+                                task_target_dir,
+                                final_path,
+                                _in_place_rel,
+                                cancel_event=cancel_event,
+                            )
+
+                    before_commit_hook = _archive_before_commit
+                    force_target = in_place_path
+                    repair_mode = "redownload"
+                else:
+                    force_target = in_place_path
+                    repair_mode = "overwrite"
             else:
-                force_target = target_host
-                repair_mode = "overwrite"
-                if prev_rel and prev_rel != rel_path_display:
-                    try:
-                        _, prev_host = self._resolve_synced_item_paths(task, prev_row)
-                        if prev_host != target_host and _regular_sha1_matches(prev_host, prev_accepted):
-                            prev_old_to_cleanup = prev_host
-                    except SecurityBoundaryError:
-                        pass
+                # Path changed (rename/move) with modified content: let _choose_final_path pick
+                # target or a disambiguated path without ever overwriting an unrelated/retained file.
+                post_commit_prev_host = resolved_prev_host
+                post_commit_prev_rel = prev_rel
+                post_commit_prev_accepted = prev_accepted
 
         base_bytes = stats["bytes"]
         file_bytes_acc = 0
@@ -2584,11 +2627,34 @@ class MiCloudBackupService:
                     actual_rel_path = f"{rel_path_display.rsplit('/', 1)[0]}/{actual_name}"
                 else:
                     actual_rel_path = actual_name if actual_name != file_name else rel_path_display
-                if prev_old_to_cleanup is not None and prev_old_to_cleanup.exists() and not prev_old_to_cleanup.is_symlink():
-                    try:
-                        prev_old_to_cleanup.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                actual_host_path = Path(res["path"])
+                if (
+                    post_commit_prev_host is not None
+                    and post_commit_prev_host != actual_host_path
+                    and _regular_sha1_matches(post_commit_prev_host, post_commit_prev_accepted)
+                ):
+                    if sync_mode == "smart":
+                        try:
+                            archive_drive_file_to_history(
+                                self.sandbox,
+                                task_target_dir,
+                                post_commit_prev_host,
+                                post_commit_prev_rel,
+                                cancel_event=cancel_event,
+                            )
+                        except (SecurityBoundaryError, FileNotFoundError, OSError) as exc:
+                            self._log(
+                                logging.WARNING,
+                                "drive_prev_archive_failed",
+                                task_id=task_id,
+                                file_id=file_id,
+                                exc_type=type(exc).__name__,
+                            )
+                    elif sync_mode == "strict":
+                        try:
+                            post_commit_prev_host.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 ledger.record_synced_item(
                     task_id=task_id,
                     item_id=file_id,
@@ -3573,7 +3639,9 @@ class MiCloudBackupService:
                             sync_token=cur_token,
                             cancel_event=cancel_event,
                         )
-                        if changes:
+                        if not cur_token and not truncated:
+                            ledger.replace_drive_nodes(task_id, changes)
+                        elif changes:
                             ledger.upsert_drive_nodes(task_id, changes)
                         all_nodes = ledger.list_drive_nodes(task_id)
                         folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}

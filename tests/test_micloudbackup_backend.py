@@ -4810,6 +4810,324 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     queued = [j["taskId"] for j in svc._queue]
                 self.assertEqual(queued, [t_drv])
                 self.assertNotIn(t_gal, queued)
+
+                # Account with ONLY a drive realtime task must report auth_expired when credentials expire.
+                svc.delete_task(t_gal)
+                svc._mark_account_auth_expired(aid, "expired")
+                acct_views = {a["accountId"]: a for a in svc.get_state()["accounts"]}
+                self.assertEqual(acct_views[aid]["realtimeStatus"], "auth_expired")
+            finally:
+                svc.close()
+
+    def test_drive_content_update_collision_target_dir_switch_and_zero_byte_empty_sha1(self) -> None:
+        import io
+
+        # Item 1A & 1B: content update path collisions in strict and smart modes
+        for sync_mode in ("strict", "smart"):
+            with self.subTest(collision_mode=sync_mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "pool0"
+                data_dir = pool_mount / "u100" / "data"
+                data_dir.mkdir(parents=True)
+                sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+                f1_v1 = b"f1-original-content"
+                f2_v1 = b"f2-original-content"
+                f2_v2 = b"f2-updated-content-v2"
+                d1_v1 = b"deleted-f1-retained-content"
+                d2_v1 = b"draft-f2-v1"
+                d2_v2 = b"draft-f2-v2-modified"
+                blobs = {
+                    hashlib.sha1(b).hexdigest(): b
+                    for b in (f1_v1, f2_v1, f2_v2, d1_v1, d2_v1, d2_v2)
+                }
+                state = {"step": 1}
+
+                class _CollisionClient:
+                    def send_auto_renewal(self) -> bool:
+                        return True
+
+                    def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                        if "/drive/v2/user/records/sync" in path:
+                            if state["step"] == 1:
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "t1",
+                                        "list": [
+                                            {"id": "d_docs", "parentId": "0", "type": "folder", "name": "Docs", "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "f1", "parentId": "d_docs", "type": "file", "name": "a:b.txt", "size": len(f1_v1), "sha1": hashlib.sha1(f1_v1).hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "f2", "parentId": "d_docs", "type": "file", "name": "a?b.txt", "size": len(f2_v1), "sha1": hashlib.sha1(f2_v1).hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "r1", "parentId": "d_docs", "type": "file", "name": "report.txt", "size": len(d1_v1), "sha1": hashlib.sha1(d1_v1).hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "r2", "parentId": "d_docs", "type": "file", "name": "draft.txt", "size": len(d2_v1), "sha1": hashlib.sha1(d2_v1).hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                        ],
+                                    },
+                                }
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "hasMore": False,
+                                    "syncToken": "t2",
+                                    "list": [
+                                        # Item 1A: f2 updates content while f1 still owns Docs/a_b.txt
+                                        {"id": "f2", "parentId": "d_docs", "type": "file", "name": "a?b.txt", "size": len(f2_v2), "sha1": hashlib.sha1(f2_v2).hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                        # Item 1B: r1 deleted on cloud (kept locally), r2 renamed to report.txt + modified
+                                        {"id": "r1", "parentId": "d_docs", "type": "file", "name": "report.txt", "size": len(d1_v1), "sha1": hashlib.sha1(d1_v1).hexdigest(), "status": "deleted", "privacyStatus": "NORMAL"},
+                                        {"id": "r2", "parentId": "d_docs", "type": "file", "name": "report.txt", "size": len(d2_v2), "sha1": hashlib.sha1(d2_v2).hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                    ],
+                                },
+                            }
+                        if "/drive/v2/user/files/download" in path:
+                            unquoted = urllib.parse.unquote(path)
+                            if '"f1"' in unquoted:
+                                sha = hashlib.sha1(f1_v1).hexdigest()
+                            elif '"f2"' in unquoted:
+                                sha = hashlib.sha1(f2_v2 if state["step"] >= 2 else f2_v1).hexdigest()
+                            elif '"r1"' in unquoted:
+                                sha = hashlib.sha1(d1_v1).hexdigest()
+                            else:
+                                sha = hashlib.sha1(d2_v2 if state["step"] >= 2 else d2_v1).hexdigest()
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{sha}"]}]}}]}}
+                        return 404, {"code": 404}
+
+                    def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                        return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
+
+                svc = service.MiCloudBackupService(
+                    root / "state",
+                    sandbox,
+                    client_factory=lambda _s, _cb: _CollisionClient(),  # type: ignore[arg-type,return-value]
+                    start_scheduler=False,
+                    start_realtime=False,
+                )
+                try:
+                    aid = "acct_col"
+                    svc._accounts_meta[aid] = {"userId": "100", "nickname": "Col", "status": "ok"}
+                    svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                    tid = svc.save_task(
+                        {
+                            "name": f"冲突测试-{sync_mode}",
+                            "accountId": aid,
+                            "taskType": "drive",
+                            "targetDir": "/nas/pool0/u100/data/col",
+                            "driveScope": "all",
+                            "driveSyncMode": sync_mode,
+                            "schedule": "manual",
+                        }
+                    )["task"]["id"]
+
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    docs = data_dir / "col" / "Docs"
+                    f1_row = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                    f2_row = svc._get_ledger(aid).get_synced_item(tid, "f2")
+                    self.assertIsNotNone(f1_row)
+                    self.assertIsNotNone(f2_row)
+                    f1_path = data_dir / "col" / f1_row["relPath"]  # type: ignore[index]
+                    f2_path = data_dir / "col" / f2_row["relPath"]  # type: ignore[index]
+                    self.assertNotEqual(f1_path, f2_path)
+                    self.assertEqual(f1_path.read_bytes(), f1_v1)
+                    self.assertEqual(f2_path.read_bytes(), f2_v1)
+                    self.assertEqual((docs / "report.txt").read_bytes(), d1_v1)
+                    self.assertEqual((docs / "draft.txt").read_bytes(), d2_v1)
+
+                    state["step"] = 2
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+
+                    # Item 1A: f1 MUST remain untouched, f2 updated in place at its disambiguated path
+                    self.assertEqual(f1_path.read_bytes(), f1_v1)
+                    self.assertEqual(f2_path.read_bytes(), f2_v2)
+                    self.assertEqual(
+                        svc._get_ledger(aid).get_synced_item(tid, "f2")["relPath"],  # type: ignore[index]
+                        f2_row["relPath"],  # type: ignore[index]
+                    )
+
+                    # Item 1B: retained deleted report.txt MUST remain untouched, r2 disambiguated
+                    self.assertEqual((docs / "report.txt").read_bytes(), d1_v1)
+                    r2_row = svc._get_ledger(aid).get_synced_item(tid, "r2")
+                    self.assertIsNotNone(r2_row)
+                    r2_path = data_dir / "col" / r2_row["relPath"]  # type: ignore[index]
+                    self.assertNotEqual(r2_path, docs / "report.txt")
+                    self.assertEqual(r2_path.read_bytes(), d2_v2)
+
+                    hist_dir = data_dir / "col" / paths.DRIVE_HISTORY_DIR_NAME
+                    if sync_mode == "strict":
+                        self.assertFalse((docs / "draft.txt").exists())
+                        self.assertFalse(hist_dir.exists())
+                    else:
+                        hist_contents = sorted(p.read_bytes() for p in hist_dir.rglob("*.txt"))
+                        self.assertEqual(hist_contents, sorted([f2_v1, d2_v1]))
+                        self.assertFalse((docs / "draft.txt").exists())
+                finally:
+                    svc.close()
+
+        # Item 2 (targetDir switch + scope normalization), Item 4 (size=0, sha1=""), Item 5.1 & 5.2
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+            doc_bytes = b"hello-target-switch"
+            doc_sha = hashlib.sha1(doc_bytes).hexdigest()
+            state = {"step": 1}
+
+            class _MiscClient:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if "/drive/v2/user/records/sync" in path:
+                        if state["step"] == 1:
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "hasMore": False,
+                                    "syncToken": "tok_a",
+                                    "list": [
+                                        {"id": "f_doc", "parentId": "0", "type": "file", "name": "doc.txt", "size": len(doc_bytes), "sha1": doc_sha, "status": "normal", "privacyStatus": "NORMAL"},
+                                        {"id": "f_zero", "parentId": "0", "type": "file", "name": "empty.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
+                                        {"id": "f_zombie", "parentId": "0", "type": "file", "name": "gone.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
+                                    ],
+                                },
+                            }
+                        if state["step"] == 2:
+                            # Same zero-byte file returned again with sha1=""
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "hasMore": False,
+                                    "syncToken": "tok_b",
+                                    "list": [
+                                        {"id": "f_zero", "parentId": "0", "type": "file", "name": "empty.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
+                                    ],
+                                },
+                            }
+                        if state["step"] == 3:
+                            # Full re-pull after targetDir switch; f_zombie vanished from cloud
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "hasMore": False,
+                                    "syncToken": "tok_c",
+                                    "list": [
+                                        {"id": "f_doc", "parentId": "0", "type": "file", "name": "doc.txt", "size": len(doc_bytes), "sha1": doc_sha, "status": "normal", "privacyStatus": "NORMAL"},
+                                        {"id": "f_zero", "parentId": "0", "type": "file", "name": "empty.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
+                                    ],
+                                },
+                            }
+                        # Step 4: rename zero-byte file (with sha1="") in smart mode -> relocate, no _history
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "hasMore": False,
+                                "syncToken": "tok_d",
+                                "list": [
+                                    {"id": "f_zero", "parentId": "0", "type": "file", "name": "empty_renamed.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
+                                ],
+                            },
+                        }
+                    if "/drive/v2/user/files/download" in path:
+                        return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": doc_sha, "urls": [f"https://example.invalid/{doc_sha}"]}]}}]}}
+                    return 404, {"code": 404}
+
+                def open_download_stream(self, _url: str, **_kw: Any) -> Any:
+                    return io.BytesIO(doc_bytes)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _MiscClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_misc"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "Misc", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                tid = svc.save_task(
+                    {
+                        "name": "杂项边界测试",
+                        "accountId": aid,
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/dir_a",
+                        "driveScope": "all",
+                        "driveSyncMode": "strict",
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((data_dir / "dir_a" / "doc.txt").read_bytes(), doc_bytes)
+                self.assertEqual((data_dir / "dir_a" / "empty.txt").read_bytes(), b"")
+
+                # Item 4: strict second sync for size=0, sha1="" must skip (downloaded == 0)
+                state["step"] = 2
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                last_run = svc._get_ledger(aid).list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(last_run["downloadedCount"], 0)
+                self.assertGreaterEqual(last_run["skippedCount"], 1)
+
+                # Item 2: driveScope="all" with includeDriveRootFiles=False must NOT reset cursor
+                no_reset = svc.save_task(
+                    {
+                        "id": tid,
+                        "name": "杂项边界测试",
+                        "accountId": aid,
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/dir_a",
+                        "driveScope": "all",
+                        "includeDriveRootFiles": False,
+                        "driveSyncMode": "strict",
+                        "schedule": "manual",
+                    }
+                )
+                self.assertFalse(no_reset["cursorReset"])
+
+                # Item 2 + 5.1: switching targetDir resets cursor + synced_items and populates dir_b, purging f_zombie
+                state["step"] = 3
+                switched = svc.save_task(
+                    {
+                        "id": tid,
+                        "name": "杂项边界测试",
+                        "accountId": aid,
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/dir_b",
+                        "driveScope": "all",
+                        "driveSyncMode": "smart",
+                        "schedule": "manual",
+                    }
+                )
+                self.assertTrue(switched["cursorReset"])
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((data_dir / "dir_a" / "doc.txt").read_bytes(), doc_bytes)
+                self.assertEqual((data_dir / "dir_b" / "doc.txt").read_bytes(), doc_bytes)
+                self.assertEqual((data_dir / "dir_b" / "empty.txt").read_bytes(), b"")
+                self.assertIsNone(svc._get_ledger(aid).get_drive_node(tid, "f_zombie"))
+
+                # Item 4: renaming zero-byte file with sha1="" in smart mode relocates without _history
+                state["step"] = 4
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertFalse((data_dir / "dir_b" / "empty.txt").exists())
+                self.assertEqual((data_dir / "dir_b" / "empty_renamed.txt").read_bytes(), b"")
+                self.assertFalse((data_dir / "dir_b" / paths.DRIVE_HISTORY_DIR_NAME).exists())
+
+                # Item 5.2: cleanup_stale_staging_dirs removes leftover .drive.tmp files
+                staging = data_dir / "dir_b" / gallery.TEMP_STAGING_DIR_NAME
+                staging.mkdir(parents=True, exist_ok=True)
+                stale_tmp = staging / ".xmhub-drive-copy-stale.drive.tmp"
+                stale_tmp.write_bytes(b"partial")
+                removed = gallery.cleanup_stale_staging_dirs(data_dir / "dir_b")
+                self.assertEqual(removed, 1)
+                self.assertFalse(stale_tmp.exists())
+                self.assertFalse(staging.exists())
             finally:
                 svc.close()
 

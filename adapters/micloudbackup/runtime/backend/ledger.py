@@ -554,7 +554,7 @@ class AccountLedger:
             "updatedAt": int(r["updated_at"] or 0),
         }
 
-    def upsert_drive_nodes(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> int:
+    def _prepare_drive_node_rows(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> list[tuple[Any, ...]]:
         rows_to_write: list[tuple[Any, ...]] = []
         now = int(time.time())
         for n in nodes:
@@ -580,6 +580,10 @@ class AccountLedger:
                     now,
                 )
             )
+        return rows_to_write
+
+    def upsert_drive_nodes(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> int:
+        rows_to_write = self._prepare_drive_node_rows(task_id, nodes)
         if not rows_to_write:
             return 0
         with self._lock:
@@ -607,6 +611,35 @@ class AccountLedger:
             self._conn.commit()
         return len(rows_to_write)
 
+    def replace_drive_nodes(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> int:
+        rows_to_write = self._prepare_drive_node_rows(task_id, nodes)
+        with self._lock:
+            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            if rows_to_write:
+                self._conn.executemany(
+                    """
+                    INSERT INTO drive_nodes (
+                        task_id, node_id, parent_id, node_type, name, status, privacy_status,
+                        size_bytes, sha1, create_time_ms, modify_time_ms, revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(task_id, node_id) DO UPDATE SET
+                        parent_id = excluded.parent_id,
+                        node_type = excluded.node_type,
+                        name = excluded.name,
+                        status = excluded.status,
+                        privacy_status = excluded.privacy_status,
+                        size_bytes = excluded.size_bytes,
+                        sha1 = excluded.sha1,
+                        create_time_ms = excluded.create_time_ms,
+                        modify_time_ms = excluded.modify_time_ms,
+                        revision = excluded.revision,
+                        updated_at = excluded.updated_at
+                    """,
+                    rows_to_write,
+                )
+            self._conn.commit()
+        return len(rows_to_write)
+
     def list_drive_nodes(self, task_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -622,6 +655,16 @@ class AccountLedger:
                 (task_id, str(node_id)),
             ).fetchone()
         return self._drive_node_row_to_dict(row) if row is not None else None
+
+    def reset_task_target_state(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM verify_probe_cursors WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.commit()
 
     def delete_drive_nodes(self, task_id: str) -> None:
         with self._lock:
