@@ -20,12 +20,13 @@ from typing import Any
 from auth import MiCloudClient, MiCloudError
 from e2ee import decrypt_e2ee_text
 from gallery import TaskCancelledError
+from paths import drive_smb_name_key
 from structured_io import (
     build_utf8_bom_csv,
     format_contact_display,
     format_local_ts,
     lookup_contact_name,
-    safe_bool,
+    parse_optional_strict_bool,
     safe_int,
     sanitize_structured_name,
     strip_encrypt_info,
@@ -59,6 +60,31 @@ def _raise_for_sms_error(st: int, code: int | None, msg: str) -> None:
         raise MiCloudError("SMS_API_FAILED", f"{msg}（HTTP {st}, code={code}）", 502)
 
 
+def _require_sms_data(st: int, payload: Any, msg: str) -> dict[str, Any]:
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if not isinstance(payload, dict) or not payload:
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{msg}（响应为空或非有效 JSON 对象）", 502)
+    code, data = _unwrap_payload(payload)
+    if st != 200 or ("code" in payload and code != 0) or not isinstance(data, dict):
+        raise MiCloudError("SMS_API_FAILED", f"{msg}（HTTP {st}, code={code}）", 502)
+    if "code" in payload and not isinstance(payload.get("data"), dict):
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{msg}（缺少 data 对象）", 502)
+    return data
+
+
+def _sms_pagination_signals(data: dict[str, Any], label: str) -> tuple[bool, bool]:
+    """Return `(explicit_end, explicit_more)` from optional pagination flags."""
+    lp = parse_optional_strict_bool(data.get("lastPage"), field_name=f"{label} lastPage")
+    nd = parse_optional_strict_bool(data.get("nodata"), field_name=f"{label} nodata")
+    hm = parse_optional_strict_bool(data.get("hasMore"), field_name=f"{label} hasMore")
+    explicit_end = (lp is True) or (nd is True) or (hm is False)
+    explicit_more = (lp is False) or (nd is False) or (hm is True)
+    if explicit_end and explicit_more:
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{label}分页结束标志相互矛盾，已中止覆盖", 502)
+    return explicit_end, explicit_more
+
+
 def list_sms_threads(
     client: MiCloudClient,
     *,
@@ -86,12 +112,11 @@ def list_sms_threads(
             }
         )
         st, payload = client.get_json(f"/sms/full/thread?{qs}")
-        code, data = _unwrap_payload(payload)
-        _raise_for_sms_error(st, code, "拉取短信会话列表失败")
-        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
-        if not entries:
-            completed = True
-            break
+        data = _require_sms_data(st, payload, "拉取短信会话列表失败")
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话列表缺少有效 entries 数组，已中止覆盖", 502)
+        explicit_end, explicit_more = _sms_pagination_signals(data, "短信会话列表")
 
         for raw_item in entries:
             if not isinstance(raw_item, dict):
@@ -106,19 +131,13 @@ def list_sms_threads(
                 continue
             threads_by_id[tid] = strip_encrypt_info(dict(unwrapped))
 
-        if (
-            (data.get("lastPage") is not None and safe_bool(data.get("lastPage"), False))
-            or safe_bool(data.get("nodata"), False)
-            or (data.get("hasMore") is not None and not safe_bool(data.get("hasMore"), True))
-        ):
+        if explicit_end:
+            completed = True
+            break
+        if not entries and not explicit_more:
             completed = True
             break
 
-        explicit_more = (
-            (data.get("hasMore") is not None and safe_bool(data.get("hasMore"), False))
-            or (data.get("lastPage") is not None and not safe_bool(data.get("lastPage"), True))
-            or (data.get("nodata") is not None and not safe_bool(data.get("nodata"), True))
-        )
         wm = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
         next_tag = str(wm.get("syncTag") or sync_tag)
         next_thread_tag = str(wm.get("syncThreadTag") or sync_thread_tag)
@@ -169,9 +188,11 @@ def list_thread_messages(
             }
         )
         st, payload = client.get_json(f"/sms/full/thread/{safe_tid}/pagination?{qs}")
-        code, data = _unwrap_payload(payload)
-        _raise_for_sms_error(st, code, "拉取短信会话详情失败")
-        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+        data = _require_sms_data(st, payload, "拉取短信会话详情失败")
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话消息缺少有效 entries 数组，已中止覆盖", 502)
+        explicit_end, explicit_more = _sms_pagination_signals(data, "短信会话消息")
         for raw_msg in entries:
             if not isinstance(raw_msg, dict):
                 continue
@@ -187,14 +208,12 @@ def list_thread_messages(
             clean_msg["id"] = mid
             msgs_by_id[mid] = clean_msg
 
-        has_nodata_key = "nodata" in data and data.get("nodata") is not None
-        nodata = safe_bool(data.get("nodata"), False)
-        if nodata or (not has_nodata_key and not entries):
+        if explicit_end or (not explicit_more and not entries):
             completed = True
             break
         next_tag = str(data.get("syncTag") or "").strip()
         if not next_tag or next_tag == sync_tag or next_tag in seen_tags:
-            if has_nodata_key or next_tag in seen_tags or len(entries) >= 50:
+            if explicit_more or next_tag in seen_tags or len(entries) >= 50:
                 raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话消息分页游标停滞或循环，未到达末页", 502)
             completed = True
             break
@@ -234,12 +253,11 @@ def list_locked_sms(
             }
         )
         st, payload = client.get_json(f"/sms/locked?{qs}")
-        code, data = _unwrap_payload(payload)
-        _raise_for_sms_error(st, code, "拉取收藏短信失败")
-        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
-        if not entries:
-            completed = True
-            break
+        data = _require_sms_data(st, payload, "拉取收藏短信失败")
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信缺少有效 entries 数组，已中止覆盖", 502)
+        explicit_end, explicit_more = _sms_pagination_signals(data, "收藏短信")
         for raw_msg in entries:
             if not isinstance(raw_msg, dict):
                 continue
@@ -255,19 +273,13 @@ def list_locked_sms(
             clean_msg["locked"] = True
             msgs_by_id[mid] = clean_msg
 
-        if (
-            (data.get("lastPage") is not None and safe_bool(data.get("lastPage"), False))
-            or safe_bool(data.get("nodata"), False)
-            or (data.get("hasMore") is not None and not safe_bool(data.get("hasMore"), True))
-        ):
+        if explicit_end:
+            completed = True
+            break
+        if not entries and not explicit_more:
             completed = True
             break
 
-        explicit_more = (
-            (data.get("hasMore") is not None and safe_bool(data.get("hasMore"), False))
-            or (data.get("lastPage") is not None and not safe_bool(data.get("lastPage"), True))
-            or (data.get("nodata") is not None and not safe_bool(data.get("nodata"), True))
-        )
         wm = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
         next_tag = str(wm.get("syncTag") or "").strip()
         next_sms_tag = str(wm.get("syncSmsTag") or "").strip()
@@ -318,7 +330,6 @@ def _fallback_sms_id(row: dict[str, Any]) -> str:
             _sms_peer_number(row),
             str(row.get("body") or ""),
             safe_int(row.get("folder"), -1),
-            str(row.get("threadId") or "").strip(),
         ],
         ensure_ascii=False,
     ).encode("utf-8")
@@ -386,8 +397,15 @@ def render_sms_csv(messages: list[dict[str, Any]], phone_map: dict[str, str]) ->
 def build_sms_conversation_markdowns(
     messages: list[dict[str, Any]],
     phone_map: dict[str, str],
+    *,
+    existing_filenames: dict[str, str] | None = None,
+    reserved_smb_keys: set[str] | None = None,
 ) -> list[tuple[str, str, str]]:
-    """Return list of `(conversation_key, filename, markdown_text)` grouped by peer/thread."""
+    """Return list of `(conversation_key, filename, markdown_text)` grouped by peer/thread.
+
+    Preserves existing exclusive ledger filenames and never allows a newly sorted
+    conversation to preempt any previously claimed SMB-equivalent filename.
+    """
     grouped: dict[str, tuple[bool, list[dict[str, Any]]]] = {}
     for msg in messages:
         peer = _sms_peer_number(msg)
@@ -402,8 +420,47 @@ def build_sms_conversation_markdowns(
             grouped[key] = (is_fallback, [])
         grouped[key][1].append(msg)
 
+    # Phase 1: reserve all historical SMB-equivalent filenames (including shared legacy paths)
+    # and pin every exclusive existing conversation key to its prior filename.
+    existing_map = dict(existing_filenames or {})
+    used_smb_keys: set[str] = {drive_smb_name_key(k) for k in (reserved_smb_keys or set()) if k}
+    assigned: dict[str, str] = {}
+    for key in sorted(grouped.keys()):
+        prev_fname = str(existing_map.get(key) or "").strip()
+        if prev_fname:
+            assigned[key] = prev_fname
+            used_smb_keys.add(drive_smb_name_key(prev_fname))
+    for prev_fname in existing_map.values():
+        clean_prev = str(prev_fname or "").strip()
+        if clean_prev:
+            used_smb_keys.add(drive_smb_name_key(clean_prev))
+
+    # Phase 2: deterministically allocate filenames for new conversations without preempting
+    # any reserved/existing SMB key.
+    for key in sorted(grouped.keys()):
+        if key in assigned:
+            continue
+        is_fallback, _ = grouped[key]
+        cname = (lookup_contact_name(key, phone_map) if phone_map else "") if not is_fallback else ""
+        base_label = f"{cname}_{key}" if cname else key
+        stem = sanitize_structured_name(base_label, key, default_prefix="sms", max_chars=70)
+        cand = f"{stem}.md"
+        if drive_smb_name_key(cand) not in used_smb_keys:
+            assigned[key] = cand
+            used_smb_keys.add(drive_smb_name_key(cand))
+            continue
+        token = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+        counter = 0
+        while True:
+            suffix = f"_{token}" if counter == 0 else f"_{token}_{counter}"
+            cand = f"{stem}{suffix}.md"
+            if drive_smb_name_key(cand) not in used_smb_keys:
+                assigned[key] = cand
+                used_smb_keys.add(drive_smb_name_key(cand))
+                break
+            counter += 1
+
     out: list[tuple[str, str, str]] = []
-    used_fnames: set[str] = set()
     for key in sorted(grouped.keys()):
         is_fallback, raw_items = grouped[key]
         items = sorted(
@@ -411,15 +468,7 @@ def build_sms_conversation_markdowns(
             key=lambda m: (safe_int(m.get("localTime") or m.get("serverTime")), str(m.get("id") or "")),
         )
         display = (format_contact_display(key, phone_map) if phone_map else key) if not is_fallback else key
-        cname = (lookup_contact_name(key, phone_map) if phone_map else "") if not is_fallback else ""
-        base_label = f"{cname}_{key}" if cname else key
-        stem = sanitize_structured_name(base_label, key, default_prefix="sms", max_chars=70)
-        fname = f"{stem}.md"
-        counter = 2
-        while fname.lower() in used_fnames:
-            fname = f"{stem}_{counter}.md"
-            counter += 1
-        used_fnames.add(fname.lower())
+        fname = assigned[key]
         lines = [f"# {display}", ""]
         for m in items:
             ts_str = format_local_ts(m.get("localTime") or m.get("serverTime"))

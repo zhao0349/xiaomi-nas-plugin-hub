@@ -684,10 +684,15 @@ class MiCloudClient:
         return st, payload
 
     def _origin_tuple(self, url: str) -> tuple[str, str, int]:
-        parsed = urllib.parse.urlsplit(url)
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            port = parsed.port
+        except ValueError as exc:
+            raise MiCloudError("UNTRUSTED_DOWNLOAD_URL", "重定向地址端口无效", 502) from exc
         scheme = parsed.scheme.lower()
         host = (parsed.hostname or "").lower().rstrip(".")
-        port = parsed.port
+        if not scheme or not host:
+            raise MiCloudError("UNTRUSTED_DOWNLOAD_URL", "重定向地址格式无效", 502)
         if port is None:
             port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
         return (scheme, host, port)
@@ -746,7 +751,7 @@ class MiCloudClient:
                 if status in (301, 302, 303, 307, 308):
                     loc = ""
                     if resp_headers is not None:
-                        loc = resp_headers.get("Location") or resp_headers.get("location") or ""
+                        loc = str(resp_headers.get("Location") or resp_headers.get("location") or "").strip()
                     exc.close()
                     if not loc:
                         raise MiCloudError(
@@ -783,7 +788,7 @@ class MiCloudClient:
             if status in (301, 302, 303, 307, 308):
                 loc = ""
                 if resp_headers is not None:
-                    loc = resp_headers.get("Location") or resp_headers.get("location") or ""
+                    loc = str(resp_headers.get("Location") or resp_headers.get("location") or "").strip()
                 resp.close()
                 if not loc:
                     raise MiCloudError("SESSION_HTTP_ERROR", f"资源重定向缺少 Location（HTTP {status}）", 502)

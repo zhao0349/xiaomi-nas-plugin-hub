@@ -36,6 +36,8 @@ from paths import sanitize_id_segment
 from structured_io import (
     atomic_write_bytes_file,
     format_local_ts,
+    parse_optional_strict_bool,
+    read_stream_bytes_checked,
     safe_bool,
     safe_int,
     sanitize_structured_name,
@@ -90,6 +92,29 @@ def _raise_for_note_error(st: int, code: int | None, msg: str) -> None:
         raise MiCloudError("NOTE_API_FAILED", f"{msg}（HTTP {st}, code={code}）", 502)
 
 
+def _require_envelope_data(st: int, payload: Any, msg: str) -> dict[str, Any]:
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if not isinstance(payload, dict) or not payload:
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{msg}（响应为空或非有效 JSON 对象）", 502)
+    code, data = _unwrap_payload(payload)
+    if st != 200 or ("code" in payload and code != 0) or not isinstance(data, dict):
+        raise MiCloudError("NOTE_API_FAILED", f"{msg}（HTTP {st}, code={code}）", 502)
+    if "code" in payload and not isinstance(payload.get("data"), dict):
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{msg}（缺少 data 对象）", 502)
+    return data
+
+
+def _resolve_explicit_last_page(data: dict[str, Any], label: str) -> bool:
+    lp = parse_optional_strict_bool(data.get("lastPage"), field_name=f"{label} lastPage")
+    hm = parse_optional_strict_bool(data.get("hasMore"), field_name=f"{label} hasMore")
+    if lp is None and hm is None:
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{label}缺少明确分页结束标志，已中止覆盖", 502)
+    if lp is not None and hm is not None and lp == hm:
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"{label}分页结束标志相互矛盾，已中止覆盖", 502)
+    return lp if lp is not None else (not hm)
+
+
 def _parse_extra_info(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -122,10 +147,12 @@ def list_notes_and_folders(
         if sync_tag:
             params["syncTag"] = sync_tag
         st, payload = client.get_json(f"/note/full/page?{urllib.parse.urlencode(params)}")
-        code, data = _unwrap_payload(payload)
-        _raise_for_note_error(st, code, "拉取云笔记列表失败")
+        data = _require_envelope_data(st, payload, "拉取云笔记列表失败")
 
-        for f in data.get("folders") or []:
+        raw_folders = data.get("folders")
+        if raw_folders is not None and not isinstance(raw_folders, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记文件夹字段格式异常，已中止覆盖", 502)
+        for f in raw_folders or []:
             if not isinstance(f, dict):
                 continue
             if str(f.get("status") or "normal").lower() == "deleted":
@@ -134,7 +161,10 @@ def list_notes_and_folders(
             if fid and fid != PRIVATE_NOTE_FOLDER_ID:
                 folders[fid] = str(f.get("subject") or f.get("name") or f"文件夹_{fid[-4:]}")
 
-        for entry in data.get("entries") or []:
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记列表缺少有效 entries 数组，已中止覆盖", 502)
+        for entry in raw_entries:
             if not isinstance(entry, dict):
                 continue
             nid = str(entry.get("id") or "").strip()
@@ -147,7 +177,7 @@ def list_notes_and_folders(
                 continue
             entries_by_id[nid] = entry
 
-        last_page = safe_bool(data.get("lastPage"), True)
+        last_page = _resolve_explicit_last_page(data, "云笔记列表")
         if last_page:
             completed = True
             break
@@ -186,10 +216,12 @@ def list_private_notes(
         if last_note_id:
             params["lastNoteId"] = last_note_id
         st, payload = client.get_json(f"/note/full/folder?{urllib.parse.urlencode(params)}")
-        code, data = _unwrap_payload(payload)
-        _raise_for_note_error(st, code, "拉取私密笔记列表失败")
+        data = _require_envelope_data(st, payload, "拉取私密笔记列表失败")
 
-        for entry in data.get("entries") or []:
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "私密笔记列表缺少有效 entries 数组，已中止覆盖", 502)
+        for entry in raw_entries:
             if not isinstance(entry, dict):
                 continue
             nid = str(entry.get("id") or "").strip()
@@ -200,7 +232,7 @@ def list_private_notes(
                 continue
             entries_by_id[nid] = entry
 
-        last_page = safe_bool(data.get("lastPage"), True)
+        last_page = _resolve_explicit_last_page(data, "私密笔记列表")
         if last_page:
             completed = True
             break
@@ -255,10 +287,11 @@ def list_todos(
             raise TaskCancelledError("任务已停止")
         qs = urllib.parse.urlencode({"syncToken": sync_token, "limit": "200"})
         st, payload = client.get_json(f"/todo/v1/user/records?{qs}")
-        code, data = _unwrap_payload(payload)
-        _raise_for_note_error(st, code, "拉取待办清单失败")
+        data = _require_envelope_data(st, payload, "拉取待办清单失败")
 
-        recs = data.get("records") if isinstance(data.get("records"), list) else []
+        recs = data.get("records")
+        if not isinstance(recs, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "待办清单缺少有效 records 数组，已中止覆盖", 502)
         for rec in recs:
             if not isinstance(rec, dict):
                 continue
@@ -270,8 +303,8 @@ def list_todos(
                 continue
             records_by_id[rid] = rec
 
-        has_more = safe_bool(data.get("hasMore"), False)
-        if not has_more:
+        last_page = _resolve_explicit_last_page(data, "待办清单")
+        if last_page:
             completed = True
             break
         next_tok = str(data.get("syncToken") or "").strip()
@@ -740,11 +773,19 @@ def download_note_attachment(
     cancel_event: threading.Event | None = None,
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Download a note attachment via KSS v2 first, falling back to legacy `/file/full` stream."""
     clean_id = str(file_id or "").strip()
     if not clean_id:
         raise ItemDeletedOnCloudError("笔记附件 ID 为空")
+    if repair_mode in ("redownload", "overwrite") and path_allowed is not None and force_target_path is not None:
+        if not path_allowed(force_target_path):
+            raise MiCloudError(
+                "SHARED_LEGACY_PATH_CONFLICT",
+                "目标附件路径与旧账本中的其他条目共用，已拒绝就地覆盖；请选择另存副本或先运行全量同步分离文件",
+                409,
+            )
     try:
         return download_and_decrypt_kss_file(
             client,
@@ -763,11 +804,12 @@ def download_note_attachment(
             resume_enabled=True,
             force_target_path=force_target_path,
             repair_mode=repair_mode,
+            path_allowed=path_allowed,
         )
     except (TaskCancelledError, ItemDeletedOnCloudError, E2eeError):
         raise
     except MiCloudError as exc:
-        if exc.code in ("AUTH_EXPIRED", "REPAIR_TARGET_EXISTS", "REPAIR_TARGET_UNSAFE", "STAGING_DIR_UNSAFE"):
+        if exc.code in ("AUTH_EXPIRED", "REPAIR_TARGET_EXISTS", "REPAIR_TARGET_UNSAFE", "STAGING_DIR_UNSAFE", "SHARED_LEGACY_PATH_CONFLICT", "TARGET_NAME_CONFLICT"):
             raise
 
     # Legacy fallback: GET /file/full?type=note_img&fileid=...
@@ -789,19 +831,15 @@ def download_note_attachment(
             raise ItemDeletedOnCloudError("云端笔记附件已删除（HTTP 404）")
         if status < 200 or status >= 300:
             raise MiCloudError("NOTE_ATTACHMENT_HTTP", f"下载笔记附件失败（HTTP {status}）", 502)
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise TaskCancelledError("任务已停止")
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > 128 * 1024 * 1024:
-                raise MiCloudError("NOTE_ATTACHMENT_TOO_LARGE", "笔记附件超过 128 MiB 上限", 502)
-            chunks.append(chunk)
-        raw = b"".join(chunks)
+        raw = read_stream_bytes_checked(
+            resp,
+            max_bytes=128 * 1024 * 1024,
+            cancel_event=cancel_event,
+            too_large_code="NOTE_ATTACHMENT_TOO_LARGE",
+            too_large_msg="笔记附件超过 128 MiB 上限",
+            incomplete_code="NOTE_ATTACHMENT_INCOMPLETE",
+            incomplete_msg="笔记附件下载被截断或不完整，已拒绝保存",
+        )
     finally:
         resp.close()
 
@@ -817,6 +855,7 @@ def download_note_attachment(
             item_id=clean_id,
             repair_mode=repair_mode,
             cancel_event=cancel_event,
+            path_allowed=path_allowed,
         )
     raw_sha1 = hashlib.sha1(raw).hexdigest()
     _, target_host = sandbox.normalize_logical_and_host_path(target_logical)

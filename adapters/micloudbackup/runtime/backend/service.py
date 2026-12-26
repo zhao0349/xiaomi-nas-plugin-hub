@@ -155,6 +155,7 @@ from structured_io import (
     atomic_write_bytes_file,
     read_existing_json_file,
     sanitize_structured_name,
+    validate_existing_archive_payload,
     write_structured_for_repair,
 )
 
@@ -540,6 +541,7 @@ class MiCloudBackupService:
         self._queue: collections.deque[dict[str, Any]] = collections.deque()
         self._pending_realtime_tasks: set[str] = set()
         self._active_job: dict[str, Any] | None = None
+        self._blocked_alert_state: dict[str, str] = {}
         self._stop_event = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
         self._worker_thread: threading.Thread | None = None
@@ -854,6 +856,7 @@ class MiCloudBackupService:
             except Exception:
                 pass
         active_tid, active_progress, queued_ids = queue_snapshot or self._snapshot_queue()
+        blocked_code, blocked_reason = self._compute_task_block_locked(task_id)
         runtime_state = "idle"
         progress: dict[str, Any] | None = None
         if active_tid == task_id:
@@ -933,6 +936,8 @@ class MiCloudBackupService:
             "lastRunAt": t.get("lastRunAt"),
             "lastRunStatus": str(t.get("lastRunStatus") or ""),
             "lastRunMessage": str(t.get("lastRunMessage") or ""),
+            "blockedCode": blocked_code,
+            "blockedReason": blocked_reason,
             "runtimeState": runtime_state,
             "progress": progress,
         }
@@ -1503,19 +1508,39 @@ class MiCloudBackupService:
             private_effective_path = ""
 
             with self._lock:
+                if is_new:
+                    prev: dict[str, Any] = {}
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                target_changed = is_new or self._logical_paths_differ(str(prev.get("targetDir") or ""), target_dir)
+                if not is_new:
+                    self._assert_not_running_root_change_locked(
+                        task_id,
+                        target_changed=target_changed,
+                        priv_changed=False,
+                        extra_scope_changed=False,
+                    )
                 self._assert_no_cross_type_dir_conflict_locked(
                     task_id="" if is_new else task_id,
                     task_type="recorder",
                     target_dir=target_dir,
                     private_eff="",
                 )
+                if is_new or target_changed:
+                    self._assert_dir_empty_or_missing(target_dir, "目标目录")
+                    target_pending = True
+                else:
+                    target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
                 if is_new:
                     task_id = f"task_{uuid.uuid4().hex[:10]}"
-                    prev: dict[str, Any] = {}
-                else:
-                    if task_id not in self._tasks:
-                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
-                    prev = self._tasks[task_id]
+                elif target_changed and account_id in self._accounts_meta:
+                    try:
+                        self._get_ledger(account_id).reset_task_target_state(task_id)
+                        cursor_reset = True
+                    except Exception:
+                        pass
                 self._tasks[task_id] = {
                     "id": task_id,
                     "name": name,
@@ -1530,6 +1555,8 @@ class MiCloudBackupService:
                     "privateFolderName": "",
                     "privateHideDot": True,
                     "privateEffectivePath": "",
+                    "targetDirPendingEmptyCheck": target_pending,
+                    "privateDirPendingEmptyCheck": False,
                     "dirPreset": dir_preset,
                     "mediaFilter": "all",
                     "xmpSidecar": False,
@@ -1548,12 +1575,13 @@ class MiCloudBackupService:
                     "updatedAt": _now_ts(),
                 }
                 self._save_config_locked()
+            self._clear_resolved_block_alerts()
             with self._queue_cond:
                 self._pending_realtime_tasks.discard(task_id)
             self._reconcile_realtime()
             with self._lock:
                 view = self._public_task_view(task_id)
-            return {"task": view, "privateEffectivePath": "", "cursorReset": False}
+            return {"task": view, "privateEffectivePath": "", "cursorReset": cursor_reset}
 
         if task_type == "drive":
             drive_scope = str(payload.get("driveScope") or "all").strip()
@@ -1581,15 +1609,10 @@ class MiCloudBackupService:
             eff_include_root = True if drive_scope == "all" else include_drive_root
 
             with self._lock:
-                self._assert_no_cross_type_dir_conflict_locked(
-                    task_id="" if is_new else task_id,
-                    task_type="drive",
-                    target_dir=target_dir,
-                    private_eff="",
-                )
                 if is_new:
-                    task_id = f"task_{uuid.uuid4().hex[:10]}"
                     prev = {}
+                    target_changed = True
+                    scope_changed = False
                 else:
                     if task_id not in self._tasks:
                         raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
@@ -1602,37 +1625,44 @@ class MiCloudBackupService:
                     )
                     prev_root = True if prev_scope == "all" else bool(prev.get("includeDriveRootFiles", True))
                     prev_target = str(prev.get("targetDir") or "")
-                    target_changed = prev_target != target_dir
+                    target_changed = self._logical_paths_differ(prev_target, target_dir)
                     scope_changed = (
                         prev_scope != drive_scope
                         or prev_folders != eff_folders
                         or prev_root != eff_include_root
                     )
-                    if target_changed or scope_changed:
-                        with self._queue_cond:
-                            is_running = (
-                                self._active_job is not None
-                                and str(self._active_job.get("taskId") or "") == task_id
-                            )
-                        if is_running:
-                            raise MiCloudError(
-                                "TASK_RUNNING",
-                                "任务正在运行，请先停止后再修改目标目录或备份范围",
-                                409,
-                            )
-                    if account_id in self._accounts_meta:
-                        if target_changed:
-                            try:
-                                self._get_ledger(account_id).reset_task_target_state(task_id)
-                                cursor_reset = True
-                            except Exception:
-                                pass
-                        elif scope_changed:
-                            try:
-                                self._get_ledger(account_id).set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, "")
-                                cursor_reset = True
-                            except Exception:
-                                pass
+                    self._assert_not_running_root_change_locked(
+                        task_id,
+                        target_changed=target_changed,
+                        priv_changed=False,
+                        extra_scope_changed=scope_changed,
+                    )
+                self._assert_no_cross_type_dir_conflict_locked(
+                    task_id="" if is_new else task_id,
+                    task_type="drive",
+                    target_dir=target_dir,
+                    private_eff="",
+                )
+                if is_new or target_changed:
+                    self._assert_dir_empty_or_missing(target_dir, "目标目录")
+                    target_pending = True
+                else:
+                    target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
+                if is_new:
+                    task_id = f"task_{uuid.uuid4().hex[:10]}"
+                elif account_id in self._accounts_meta:
+                    if target_changed:
+                        try:
+                            self._get_ledger(account_id).reset_task_target_state(task_id)
+                            cursor_reset = True
+                        except Exception:
+                            pass
+                    elif scope_changed:
+                        try:
+                            self._get_ledger(account_id).set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, "")
+                            cursor_reset = True
+                        except Exception:
+                            pass
                 self._tasks[task_id] = {
                     "id": task_id,
                     "name": name,
@@ -1651,6 +1681,8 @@ class MiCloudBackupService:
                     "privateFolderName": "",
                     "privateHideDot": True,
                     "privateEffectivePath": "",
+                    "targetDirPendingEmptyCheck": target_pending,
+                    "privateDirPendingEmptyCheck": False,
                     "dirPreset": "album_flat",
                     "mediaFilter": "all",
                     "xmpSidecar": False,
@@ -1669,6 +1701,7 @@ class MiCloudBackupService:
                     "updatedAt": _now_ts(),
                 }
                 self._save_config_locked()
+            self._clear_resolved_block_alerts()
             if not enabled or not realtime_enabled:
                 with self._queue_cond:
                     self._pending_realtime_tasks.discard(task_id)
@@ -1716,15 +1749,13 @@ class MiCloudBackupService:
                 )
 
             with self._lock:
-                self._assert_no_cross_type_dir_conflict_locked(
-                    task_id="" if is_new else task_id,
-                    task_type="note",
-                    target_dir=target_dir,
-                    private_eff=private_effective_path if include_private_notes else "",
-                )
                 if is_new:
-                    task_id = f"task_{uuid.uuid4().hex[:10]}"
                     prev = {}
+                    target_changed = True
+                    priv_changed = include_private_notes
+                    prev_priv_on = False
+                    prev_priv_eff = ""
+                    hist_priv_roots: list[str] = []
                 else:
                     if task_id not in self._tasks:
                         raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
@@ -1733,28 +1764,74 @@ class MiCloudBackupService:
                     prev_priv_on = bool(prev.get("includePrivateNotes", False))
                     prev_priv_eff = str(prev.get("privateEffectivePath") or "") if prev_priv_on else ""
                     prev_todo = bool(prev.get("includeTodo", True))
-                    target_changed = prev_target != target_dir or (
-                        include_private_notes and bool(prev_priv_eff) and prev_priv_eff != private_effective_path
-                    )
-                    scope_changed = (
+                    next_priv_eff = private_effective_path if include_private_notes else ""
+                    target_changed = self._logical_paths_differ(prev_target, target_dir)
+                    priv_changed = (
                         prev_priv_on != include_private_notes
-                        or prev_todo != include_todo
-                        or prev_priv_eff != (private_effective_path if include_private_notes else "")
+                        or (
+                            include_private_notes
+                            and bool(prev_priv_eff)
+                            and self._logical_paths_differ(prev_priv_eff, next_priv_eff)
+                        )
                     )
-                    if target_changed or scope_changed:
-                        with self._queue_cond:
-                            is_running = (
-                                self._active_job is not None
-                                and str(self._active_job.get("taskId") or "") == task_id
+                    scope_changed = prev_todo != include_todo
+                    self._assert_not_running_root_change_locked(
+                        task_id,
+                        target_changed=target_changed,
+                        priv_changed=priv_changed,
+                        extra_scope_changed=scope_changed,
+                    )
+                    hist_priv_roots = list(prev.get("historicalPrivateRoots") or [])
+                    if prev_priv_on and prev_priv_eff:
+                        prev_key = self._resolve_path_keys(prev_priv_eff)[0]
+                        if not any(self._resolve_path_keys(p)[0] == prev_key for p in hist_priv_roots):
+                            if not include_private_notes or self._logical_paths_differ(prev_priv_eff, next_priv_eff):
+                                hist_priv_roots.append(prev_priv_eff)
+                self._assert_no_cross_type_dir_conflict_locked(
+                    task_id="" if is_new else task_id,
+                    task_type="note",
+                    target_dir=target_dir,
+                    private_eff=private_effective_path if include_private_notes else "",
+                )
+                if is_new or target_changed:
+                    self._assert_dir_empty_or_missing(target_dir, "目标目录")
+                    target_pending = True
+                else:
+                    target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
+                if include_private_notes and private_effective_path:
+                    need_priv_empty = (
+                        is_new
+                        or not prev_priv_on
+                        or not prev_priv_eff
+                        or self._logical_paths_differ(prev_priv_eff, private_effective_path)
+                    )
+                    if need_priv_empty:
+                        has_hist_priv_here = (
+                            not is_new
+                            and self._task_has_synced_private_under(
+                                account_id,
+                                task_id,
+                                private_effective_path,
+                                PRIVATE_NOTE_FOLDER_ID,
                             )
-                        if is_running:
-                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录或备份范围", 409)
-                    if target_changed and account_id in self._accounts_meta:
-                        try:
-                            self._get_ledger(account_id).reset_task_target_state(task_id)
-                            cursor_reset = True
-                        except Exception:
-                            pass
+                        )
+                        if not has_hist_priv_here:
+                            self._assert_dir_empty_or_missing(private_effective_path, "私密笔记目录")
+                            private_pending = True
+                        else:
+                            private_pending = False
+                    else:
+                        private_pending = bool(prev.get("privateDirPendingEmptyCheck", False))
+                else:
+                    private_pending = False
+                if is_new:
+                    task_id = f"task_{uuid.uuid4().hex[:10]}"
+                elif target_changed and account_id in self._accounts_meta:
+                    try:
+                        self._get_ledger(account_id).reset_task_target_state(task_id)
+                        cursor_reset = True
+                    except Exception:
+                        pass
                 self._tasks[task_id] = {
                     "id": task_id,
                     "name": name,
@@ -1769,6 +1846,9 @@ class MiCloudBackupService:
                     "privateFolderName": private_folder,
                     "privateHideDot": private_hide_dot,
                     "privateEffectivePath": private_effective_path,
+                    "historicalPrivateRoots": hist_priv_roots,
+                    "targetDirPendingEmptyCheck": target_pending,
+                    "privateDirPendingEmptyCheck": private_pending,
                     "dirPreset": "album_flat",
                     "mediaFilter": "all",
                     "xmpSidecar": False,
@@ -1790,6 +1870,7 @@ class MiCloudBackupService:
                     "updatedAt": _now_ts(),
                 }
                 self._save_config_locked()
+            self._clear_resolved_block_alerts()
             if not enabled or not realtime_enabled:
                 with self._queue_cond:
                     self._pending_realtime_tasks.discard(task_id)
@@ -1822,33 +1903,39 @@ class MiCloudBackupService:
             realtime_enabled = bool(payload.get("realtimeEnabled", False))
 
             with self._lock:
+                if is_new:
+                    prev = {}
+                    target_changed = True
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                    target_changed = self._logical_paths_differ(str(prev.get("targetDir") or ""), target_dir)
+                    self._assert_not_running_root_change_locked(
+                        task_id,
+                        target_changed=target_changed,
+                        priv_changed=False,
+                        extra_scope_changed=False,
+                    )
                 self._assert_no_cross_type_dir_conflict_locked(
                     task_id="" if is_new else task_id,
                     task_type="contact",
                     target_dir=target_dir,
                     private_eff="",
                 )
+                if is_new or target_changed:
+                    self._assert_dir_empty_or_missing(target_dir, "目标目录")
+                    target_pending = True
+                else:
+                    target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
                 if is_new:
                     task_id = f"task_{uuid.uuid4().hex[:10]}"
-                    prev = {}
-                else:
-                    if task_id not in self._tasks:
-                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
-                    prev = self._tasks[task_id]
-                    if str(prev.get("targetDir") or "") != target_dir:
-                        with self._queue_cond:
-                            is_running = (
-                                self._active_job is not None
-                                and str(self._active_job.get("taskId") or "") == task_id
-                            )
-                        if is_running:
-                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录", 409)
-                        if account_id in self._accounts_meta:
-                            try:
-                                self._get_ledger(account_id).reset_task_target_state(task_id)
-                                cursor_reset = True
-                            except Exception:
-                                pass
+                elif target_changed and account_id in self._accounts_meta:
+                    try:
+                        self._get_ledger(account_id).reset_task_target_state(task_id)
+                        cursor_reset = True
+                    except Exception:
+                        pass
                 self._tasks[task_id] = {
                     "id": task_id,
                     "name": name,
@@ -1863,6 +1950,8 @@ class MiCloudBackupService:
                     "privateFolderName": "",
                     "privateHideDot": True,
                     "privateEffectivePath": "",
+                    "targetDirPendingEmptyCheck": target_pending,
+                    "privateDirPendingEmptyCheck": False,
                     "dirPreset": "album_flat",
                     "mediaFilter": "all",
                     "xmpSidecar": False,
@@ -1882,6 +1971,7 @@ class MiCloudBackupService:
                     "updatedAt": _now_ts(),
                 }
                 self._save_config_locked()
+            self._clear_resolved_block_alerts()
             if not enabled or not realtime_enabled:
                 with self._queue_cond:
                     self._pending_realtime_tasks.discard(task_id)
@@ -1898,35 +1988,40 @@ class MiCloudBackupService:
             realtime_enabled = bool(payload.get("realtimeEnabled", False))
 
             with self._lock:
+                if is_new:
+                    prev = {}
+                    target_changed = True
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                    target_changed = self._logical_paths_differ(str(prev.get("targetDir") or ""), target_dir)
+                    scope_changed = bool(prev.get("smsIncludeLocked", True)) != sms_include_locked
+                    self._assert_not_running_root_change_locked(
+                        task_id,
+                        target_changed=target_changed,
+                        priv_changed=False,
+                        extra_scope_changed=scope_changed,
+                    )
                 self._assert_no_cross_type_dir_conflict_locked(
                     task_id="" if is_new else task_id,
                     task_type="sms",
                     target_dir=target_dir,
                     private_eff="",
                 )
+                if is_new or target_changed:
+                    self._assert_dir_empty_or_missing(target_dir, "目标目录")
+                    target_pending = True
+                else:
+                    target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
                 if is_new:
                     task_id = f"task_{uuid.uuid4().hex[:10]}"
-                    prev = {}
-                else:
-                    if task_id not in self._tasks:
-                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
-                    prev = self._tasks[task_id]
-                    target_changed = str(prev.get("targetDir") or "") != target_dir
-                    scope_changed = bool(prev.get("smsIncludeLocked", True)) != sms_include_locked
-                    if target_changed or scope_changed:
-                        with self._queue_cond:
-                            is_running = (
-                                self._active_job is not None
-                                and str(self._active_job.get("taskId") or "") == task_id
-                            )
-                        if is_running:
-                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录或备份范围", 409)
-                    if target_changed and account_id in self._accounts_meta:
-                        try:
-                            self._get_ledger(account_id).reset_task_target_state(task_id)
-                            cursor_reset = True
-                        except Exception:
-                            pass
+                elif target_changed and account_id in self._accounts_meta:
+                    try:
+                        self._get_ledger(account_id).reset_task_target_state(task_id)
+                        cursor_reset = True
+                    except Exception:
+                        pass
                 self._tasks[task_id] = {
                     "id": task_id,
                     "name": name,
@@ -1941,6 +2036,8 @@ class MiCloudBackupService:
                     "privateFolderName": "",
                     "privateHideDot": True,
                     "privateEffectivePath": "",
+                    "targetDirPendingEmptyCheck": target_pending,
+                    "privateDirPendingEmptyCheck": False,
                     "dirPreset": "album_flat",
                     "mediaFilter": "all",
                     "xmpSidecar": False,
@@ -1963,6 +2060,7 @@ class MiCloudBackupService:
                     "updatedAt": _now_ts(),
                 }
                 self._save_config_locked()
+            self._clear_resolved_block_alerts()
             if not enabled or not realtime_enabled:
                 with self._queue_cond:
                     self._pending_realtime_tasks.discard(task_id)
@@ -1976,33 +2074,39 @@ class MiCloudBackupService:
             calllog_lookup_contacts = bool(payload.get("calllogLookupContacts", True))
 
             with self._lock:
+                if is_new:
+                    prev = {}
+                    target_changed = True
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                    target_changed = self._logical_paths_differ(str(prev.get("targetDir") or ""), target_dir)
+                    self._assert_not_running_root_change_locked(
+                        task_id,
+                        target_changed=target_changed,
+                        priv_changed=False,
+                        extra_scope_changed=False,
+                    )
                 self._assert_no_cross_type_dir_conflict_locked(
                     task_id="" if is_new else task_id,
                     task_type="calllog",
                     target_dir=target_dir,
                     private_eff="",
                 )
+                if is_new or target_changed:
+                    self._assert_dir_empty_or_missing(target_dir, "目标目录")
+                    target_pending = True
+                else:
+                    target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
                 if is_new:
                     task_id = f"task_{uuid.uuid4().hex[:10]}"
-                    prev = {}
-                else:
-                    if task_id not in self._tasks:
-                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
-                    prev = self._tasks[task_id]
-                    if str(prev.get("targetDir") or "") != target_dir:
-                        with self._queue_cond:
-                            is_running = (
-                                self._active_job is not None
-                                and str(self._active_job.get("taskId") or "") == task_id
-                            )
-                        if is_running:
-                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录", 409)
-                        if account_id in self._accounts_meta:
-                            try:
-                                self._get_ledger(account_id).reset_task_target_state(task_id)
-                                cursor_reset = True
-                            except Exception:
-                                pass
+                elif target_changed and account_id in self._accounts_meta:
+                    try:
+                        self._get_ledger(account_id).reset_task_target_state(task_id)
+                        cursor_reset = True
+                    except Exception:
+                        pass
                 self._tasks[task_id] = {
                     "id": task_id,
                     "name": name,
@@ -2017,6 +2121,8 @@ class MiCloudBackupService:
                     "privateFolderName": "",
                     "privateHideDot": True,
                     "privateEffectivePath": "",
+                    "targetDirPendingEmptyCheck": target_pending,
+                    "privateDirPendingEmptyCheck": False,
                     "dirPreset": "album_flat",
                     "mediaFilter": "all",
                     "xmpSidecar": False,
@@ -2037,6 +2143,7 @@ class MiCloudBackupService:
                     "updatedAt": _now_ts(),
                 }
                 self._save_config_locked()
+            self._clear_resolved_block_alerts()
             with self._queue_cond:
                 self._pending_realtime_tasks.discard(task_id)
             self._reconcile_realtime()
@@ -2104,34 +2211,83 @@ class MiCloudBackupService:
         realtime_enabled = bool(payload.get("realtimeEnabled", False))
 
         with self._lock:
-            self._assert_no_cross_type_dir_conflict_locked(
-                task_id="" if is_new else task_id,
-                task_type="gallery",
-                target_dir=target_dir,
-                private_eff=private_effective_path if include_private else "",
-            )
             if is_new:
-                task_id = f"task_{uuid.uuid4().hex[:10]}"
                 prev = {}
+                target_changed = True
+                prev_priv_on = False
+                prev_priv_eff = ""
+                filter_expands = False
             else:
                 if task_id not in self._tasks:
                     raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
                 prev = self._tasks[task_id]
                 prev_filter = str(prev.get("mediaFilter") or "all")
                 filter_expands = _media_filter_expands(prev_filter, media_filter)
-                if filter_expands:
-                    with self._queue_cond:
-                        is_running = (
-                            self._active_job is not None
-                            and str(self._active_job.get("taskId") or "") == task_id
+                prev_priv_on = bool(prev.get("includePrivateAlbum", False))
+                prev_priv_eff = str(prev.get("privateEffectivePath") or "") if prev_priv_on else ""
+                next_priv_eff = private_effective_path if include_private else ""
+                target_changed = self._logical_paths_differ(str(prev.get("targetDir") or ""), target_dir)
+                priv_changed = (
+                    prev_priv_on != include_private
+                    or (
+                        include_private
+                        and bool(prev_priv_eff)
+                        and self._logical_paths_differ(prev_priv_eff, next_priv_eff)
+                    )
+                )
+                self._assert_not_running_root_change_locked(
+                    task_id,
+                    target_changed=target_changed,
+                    priv_changed=priv_changed,
+                    extra_scope_changed=filter_expands,
+                )
+            self._assert_no_cross_type_dir_conflict_locked(
+                task_id="" if is_new else task_id,
+                task_type="gallery",
+                target_dir=target_dir,
+                private_eff=private_effective_path if include_private else "",
+            )
+            if is_new or target_changed:
+                self._assert_dir_empty_or_missing(target_dir, "目标目录")
+                target_pending = True
+            else:
+                target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
+            if include_private and private_effective_path:
+                need_priv_empty = (
+                    is_new
+                    or not prev_priv_on
+                    or not prev_priv_eff
+                    or self._logical_paths_differ(prev_priv_eff, private_effective_path)
+                )
+                if need_priv_empty:
+                    has_hist_priv_here = (
+                        not is_new
+                        and self._task_has_synced_private_under(
+                            account_id,
+                            task_id,
+                            private_effective_path,
+                            PRIVATE_ALBUM_ID,
                         )
-                    if is_running:
-                        raise MiCloudError(
-                            "TASK_RUNNING",
-                            "任务正在运行，请先停止后再调整媒体类型筛选范围",
-                            409,
-                        )
-                if filter_expands and account_id in self._accounts_meta:
+                    )
+                    if not has_hist_priv_here:
+                        self._assert_dir_empty_or_missing(private_effective_path, "私密相册目录")
+                        private_pending = True
+                    else:
+                        private_pending = False
+                else:
+                    private_pending = bool(prev.get("privateDirPendingEmptyCheck", False))
+            else:
+                private_pending = False
+            if is_new:
+                task_id = f"task_{uuid.uuid4().hex[:10]}"
+            elif account_id in self._accounts_meta:
+                if target_changed:
+                    try:
+                        self._get_ledger(account_id).reset_task_target_state(task_id)
+                        cursor_reset = True
+                    except Exception:
+                        pass
+                elif filter_expands:
                     try:
                         self._get_ledger(account_id).reset_task_cursors(task_id)
                         cursor_reset = True
@@ -2151,6 +2307,8 @@ class MiCloudBackupService:
                 "privateFolderName": private_folder,
                 "privateHideDot": private_hide_dot,
                 "privateEffectivePath": private_effective_path,
+                "targetDirPendingEmptyCheck": target_pending,
+                "privateDirPendingEmptyCheck": private_pending,
                 "dirPreset": dir_preset,
                 "mediaFilter": media_filter,
                 "xmpSidecar": xmp_sidecar,
@@ -2169,6 +2327,7 @@ class MiCloudBackupService:
                 "updatedAt": _now_ts(),
             }
             self._save_config_locked()
+        self._clear_resolved_block_alerts()
         if not enabled or not realtime_enabled:
             with self._queue_cond:
                 self._pending_realtime_tasks.discard(task_id)
@@ -2188,6 +2347,99 @@ class MiCloudBackupService:
             real_key = logical_key
         return logical_key, real_key
 
+    def _logical_paths_differ(self, path_a: str, path_b: str) -> bool:
+        a = str(path_a or "").strip()
+        b = str(path_b or "").strip()
+        if not a and not b:
+            return False
+        if not a or not b:
+            return True
+        return self._resolve_path_keys(a) != self._resolve_path_keys(b)
+
+    def _task_has_synced_private_under(
+        self,
+        account_id: str,
+        task_id: str,
+        private_eff: str,
+        private_album_id: str,
+    ) -> bool:
+        if account_id not in self._accounts_meta or not private_eff:
+            return False
+        try:
+            priv_l, priv_h = self._resolve_path_keys(private_eff)
+            ledger = self._get_ledger(account_id)
+            for row in ledger.iter_synced_items(task_id):
+                if str(row.get("albumId") or "") != private_album_id:
+                    continue
+                rel = str(row.get("relPath") or "").strip()
+                if not rel.startswith("/"):
+                    continue
+                rl, rh = self._resolve_path_keys(rel)
+                if _keys_overlap(rl, priv_l) or _keys_overlap(rh, priv_h):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _assert_dir_empty_or_missing(self, logical_path: str, label: str = "目标目录") -> None:
+        """Require that a newly assigned or migrated destination is missing or strictly empty."""
+        _, host_path = self.sandbox.normalize_logical_and_host_path(logical_path)
+        try:
+            st = os.lstat(host_path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise MiCloudError(
+                "TASK_DIR_UNSAFE",
+                f"无法访问{label}，请检查目录状态与权限：{logical_path}",
+                400,
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise MiCloudError(
+                "TASK_DIR_UNSAFE",
+                f"{label}为符号链接或非目录，已拒绝使用：{logical_path}",
+                400,
+            )
+        try:
+            with os.scandir(host_path) as it:
+                for _ in it:
+                    raise MiCloudError(
+                        "TASK_DIR_NOT_EMPTY",
+                        f"{label}非空，新建任务或更改目录时须选择空目录或尚未创建的目录（不会自动删除现有文件）：{logical_path}",
+                        409,
+                    )
+        except MiCloudError:
+            raise
+        except OSError as exc:
+            raise MiCloudError(
+                "TASK_DIR_UNSAFE",
+                f"无法读取{label}内容，请检查目录权限：{logical_path}",
+                400,
+            ) from exc
+
+    def _assert_not_running_root_change_locked(
+        self,
+        task_id: str,
+        *,
+        target_changed: bool,
+        priv_changed: bool,
+        extra_scope_changed: bool,
+    ) -> None:
+        """Caller MUST hold self._lock."""
+        if not (target_changed or priv_changed or extra_scope_changed):
+            return
+        with self._queue_cond:
+            is_running = (
+                self._active_job is not None
+                and str(self._active_job.get("taskId") or "") == task_id
+            )
+        if is_running:
+            raise MiCloudError(
+                "TASK_RUNNING",
+                "任务正在运行，请先停止后再修改目标目录、私密目录或备份范围",
+                409,
+            )
+
     def _find_cross_type_dir_conflict_locked(
         self,
         *,
@@ -2196,6 +2448,8 @@ class MiCloudBackupService:
         target_dir: str,
         private_eff: str,
     ) -> dict[str, Any] | None:
+        """Unified exclusivity check: NO two distinct tasks may share or nest any root."""
+        _ = task_type
         cand_roots = [p for p in (target_dir, private_eff) if str(p or "").strip()]
         if not cand_roots:
             return None
@@ -2203,14 +2457,23 @@ class MiCloudBackupService:
         for other_id, other in self._tasks.items():
             if task_id and other_id == task_id:
                 continue
-            other_type = str(other.get("taskType") or "gallery")
-            if other_type == task_type:
-                continue
             for other_root in _task_root_paths(other):
                 ol, oh = self._resolve_path_keys(other_root)
                 for cl, ch in cand_keys:
                     if _keys_overlap(cl, ol) or _keys_overlap(ch, oh):
                         return other
+        with self._queue_cond:
+            active_job = self._active_job
+            active_tid = str(active_job.get("taskId") or "") if active_job is not None else ""
+            active_roots = tuple(active_job.get("activeRoots") or ()) if active_job is not None else ()
+            active_name = str(active_job.get("taskName") or active_tid) if active_job is not None else ""
+            active_type = str(active_job.get("taskType") or "gallery") if active_job is not None else "gallery"
+        if active_job is not None and (not task_id or active_tid != task_id):
+            for other_root in active_roots:
+                ol, oh = self._resolve_path_keys(other_root)
+                for cl, ch in cand_keys:
+                    if _keys_overlap(cl, ol) or _keys_overlap(ch, oh):
+                        return {"id": active_tid, "name": active_name, "taskType": active_type}
         return None
 
     def _assert_no_cross_type_dir_conflict_locked(
@@ -2230,10 +2493,137 @@ class MiCloudBackupService:
         if conflict is not None:
             raise MiCloudError(
                 "TASK_DIR_CONFLICT",
-                f"目标目录或私密目录与不同类型任务「{conflict.get('name') or conflict.get('id')}」存在路径重叠，"
-                "不同类型任务禁止共用或嵌套目录，请为各任务选择独立目录（不会自动移动或删除历史文件）",
+                f"目标目录或私密目录与任务「{conflict.get('name') or conflict.get('id')}」存在路径重叠，"
+                "所有备份任务均须使用互不嵌套的独立目录（不会自动移动或删除历史文件）",
                 409,
             )
+
+    def _assert_item_path_not_conflicting_locked(
+        self,
+        *,
+        task_id: str,
+        logical_path: str,
+        host_path: Path,
+    ) -> None:
+        """Check one historical ledger item's actual destination against all other task roots."""
+        item_l = _smb_path_segments_key(logical_path)
+        try:
+            real_parts = Path(os.path.realpath(str(host_path))).parts
+            item_h = tuple(drive_smb_name_key(p) for p in real_parts if p and p not in ("/", "\\"))
+        except OSError:
+            item_h = item_l
+        for other_id, other in self._tasks.items():
+            if other_id == task_id:
+                continue
+            for other_root in _task_root_paths(other):
+                ol, oh = self._resolve_path_keys(other_root)
+                if _keys_overlap(item_l, ol) or _keys_overlap(item_h, oh):
+                    raise MiCloudError(
+                        "TASK_DIR_CONFLICT",
+                        f"历史备份路径已被任务「{other.get('name') or other_id}」占用，已拒绝补拉覆盖（请先拆分冲突目录）",
+                        409,
+                    )
+        with self._queue_cond:
+            active_job = self._active_job
+            active_tid = str(active_job.get("taskId") or "") if active_job is not None else ""
+            active_roots = tuple(active_job.get("activeRoots") or ()) if active_job is not None else ()
+            active_name = str(active_job.get("taskName") or active_tid) if active_job is not None else ""
+        if active_job is not None and active_tid != task_id:
+            for other_root in active_roots:
+                ol, oh = self._resolve_path_keys(other_root)
+                if _keys_overlap(item_l, ol) or _keys_overlap(item_h, oh):
+                    raise MiCloudError(
+                        "TASK_DIR_CONFLICT",
+                        f"历史备份路径正被运行中任务「{active_name}」占用，已拒绝补拉覆盖",
+                        409,
+                    )
+
+    def _compute_task_block_locked(self, task_id: str) -> tuple[str, str]:
+        """Derive live blocking state for legacy overlapping configs. Caller MUST hold self._lock."""
+        task = self._tasks.get(task_id)
+        if not task:
+            return "", ""
+        priv_eff = (
+            str(task.get("privateEffectivePath") or "")
+            if (task.get("includePrivateAlbum") or task.get("includePrivateNotes"))
+            else ""
+        )
+        conflict = self._find_cross_type_dir_conflict_locked(
+            task_id=task_id,
+            task_type=str(task.get("taskType") or "gallery"),
+            target_dir=str(task.get("targetDir") or ""),
+            private_eff=priv_eff,
+        )
+        if conflict is not None:
+            return (
+                "TASK_DIR_CONFLICT",
+                f"目录与任务「{conflict.get('name') or conflict.get('id')}」存在重叠，已暂停自动与写入型备份；"
+                "请修改为互不嵌套的独立目录后自动恢复（不会自动移动或删除历史文件）",
+            )
+        return "", ""
+
+    def _clear_resolved_block_alerts(self) -> None:
+        cleared: list[str] = []
+        with self._lock:
+            for tid in list(self._blocked_alert_state.keys()):
+                if tid not in self._tasks:
+                    self._blocked_alert_state.pop(tid, None)
+                    cleared.append(tid)
+                    continue
+                bcode, _ = self._compute_task_block_locked(tid)
+                if not bcode:
+                    self._blocked_alert_state.pop(tid, None)
+                    cleared.append(tid)
+        for tid in cleared:
+            self._notify_remove(tid, "sync")
+
+    def _record_auto_trigger_block(self, task_id: str, trigger_type: str, exc: MiCloudError) -> None:
+        """Record a deduplicated run/notification when schedule/realtime trigger is blocked."""
+        sig = f"{exc.code}:{exc.message}"
+        with self._lock:
+            if self._blocked_alert_state.get(task_id) == sig:
+                return
+            task = self._tasks.get(task_id)
+            if not task:
+                return
+            account_id = str(task.get("accountId") or "")
+            task_name = str(task.get("name") or "")
+            task_type = str(task.get("taskType") or "gallery")
+            if account_id not in self._accounts_meta:
+                return
+            self._blocked_alert_state[task_id] = sig
+        try:
+            ledger = self._get_ledger(account_id)
+            run_id = f"run_{uuid.uuid4().hex[:12]}"
+            ledger.record_run_start(
+                run_id=run_id,
+                task_id=task_id,
+                account_id=account_id,
+                task_name=task_name,
+                trigger_type=trigger_type,
+            )
+            ledger.record_run_finish(
+                run_id=run_id,
+                status="failed",
+                downloaded_count=0,
+                skipped_count=0,
+                failed_count=0,
+                bytes_transferred=0,
+                message=str(exc),
+            )
+        except sqlite3.Error:
+            pass
+        self._notify_terminal(
+            task_id,
+            task_name,
+            "sync",
+            trigger_type,
+            task_type=task_type,
+            status="failed",
+            downloaded=0,
+            failed=1,
+            message=str(exc),
+        )
 
     def _validate_intra_task_private_root(
         self,
@@ -2267,21 +2657,16 @@ class MiCloudBackupService:
                     )
 
     def _active_job_dirs_locked(self) -> tuple[str, ...]:
-        """Return logical dirs of the active job. Caller MUST hold self._lock and self._queue_cond."""
+        """Return immutable logical roots of the active job. Caller MUST hold self._lock and self._queue_cond."""
         if self._active_job is None:
             return ()
+        snap_roots = self._active_job.get("activeRoots")
+        if snap_roots:
+            return tuple(str(p) for p in snap_roots if str(p).strip())
         active_task = self._tasks.get(str(self._active_job.get("taskId") or ""))
         if not active_task:
             return ()
-        dirs: list[str] = []
-        t_dir = str(active_task.get("targetDir") or "")
-        if t_dir:
-            dirs.append(t_dir)
-        if active_task.get("includePrivateAlbum") or active_task.get("includePrivateNotes"):
-            p_dir = str(active_task.get("privateEffectivePath") or "")
-            if p_dir:
-                dirs.append(p_dir)
-        return tuple(dirs)
+        return tuple(_task_root_paths(active_task))
 
     def _safe_purge_task_staging(
         self,
@@ -2374,6 +2759,7 @@ class MiCloudBackupService:
         )
         self._notify_remove(task_id, "sync")
         self._notify_remove(task_id, "verify")
+        self._clear_resolved_block_alerts()
         self._reconcile_realtime()
         return {"deleted": True}
 
@@ -2550,39 +2936,45 @@ class MiCloudBackupService:
 
     def run_next_job_sync(self) -> bool:
         """Execute a single queued job synchronously (used by worker thread and tests)."""
-        with self._queue_cond:
-            if not self._queue or self._active_job is not None:
-                return False
-            job = self._queue.popleft()
-            cancel_ev = threading.Event()
-            init_phase = (
-                "verifying"
-                if job["mode"] == "verify"
-                else "repairing"
-                if job["mode"] == "repair"
-                else "preparing"
-            )
-            self._active_job = {
-                "taskId": job["taskId"],
-                "taskName": str(job.get("taskName") or ""),
-                "taskType": str(job.get("taskType") or "gallery"),
-                "accountId": str(job.get("accountId") or ""),
-                "mode": job["mode"],
-                "triggerType": job["triggerType"],
-                "extra": dict(job.get("extra") or {}),
-                "cancel": cancel_ev,
-                "progress": {
-                    "phase": init_phase,
-                    "currentFile": "",
-                    "downloaded": 0,
-                    "skipped": 0,
-                    "failed": 0,
-                    "bytes": 0,
-                    "processed": 0,
-                    "totalItems": None,
-                    "percent": None,
-                },
-            }
+        with self._lock:
+            with self._queue_cond:
+                if not self._queue or self._active_job is not None:
+                    return False
+                job = self._queue.popleft()
+                cancel_ev = threading.Event()
+                raw_task = self._tasks.get(str(job["taskId"]))
+                task_snapshot = copy.deepcopy(raw_task) if raw_task is not None else None
+                active_roots = tuple(_task_root_paths(task_snapshot)) if task_snapshot is not None else ()
+                init_phase = (
+                    "verifying"
+                    if job["mode"] == "verify"
+                    else "repairing"
+                    if job["mode"] == "repair"
+                    else "preparing"
+                )
+                self._active_job = {
+                    "taskId": job["taskId"],
+                    "taskName": str(job.get("taskName") or ""),
+                    "taskType": str(job.get("taskType") or "gallery"),
+                    "accountId": str(job.get("accountId") or ""),
+                    "mode": job["mode"],
+                    "triggerType": job["triggerType"],
+                    "extra": dict(job.get("extra") or {}),
+                    "taskSnapshot": task_snapshot,
+                    "activeRoots": active_roots,
+                    "cancel": cancel_ev,
+                    "progress": {
+                        "phase": init_phase,
+                        "currentFile": "",
+                        "downloaded": 0,
+                        "skipped": 0,
+                        "failed": 0,
+                        "bytes": 0,
+                        "processed": 0,
+                        "totalItems": None,
+                        "percent": None,
+                    },
+                }
         final_status = "failed"
         followup_tid: str | None = None
         try:
@@ -2592,6 +2984,7 @@ class MiCloudBackupService:
                 job["triggerType"],
                 cancel_ev,
                 extra=job.get("extra") or {},
+                task_snapshot=task_snapshot,
             )
         finally:
             with self._queue_cond:
@@ -2623,8 +3016,8 @@ class MiCloudBackupService:
             if should_enqueue:
                 try:
                     self.enqueue_task(followup_tid, mode="sync", trigger_type="realtime")
-                except MiCloudError:
-                    pass
+                except MiCloudError as exc:
+                    self._record_auto_trigger_block(followup_tid, "realtime", exc)
         return True
 
     def _update_progress(self, **kwargs: Any) -> None:
@@ -3507,6 +3900,53 @@ class MiCloudBackupService:
             logical = f"{str(task['targetDir']).rstrip('/')}/{rel.lstrip('/')}"
         return self.sandbox.normalize_logical_and_host_path(logical)
 
+    def _inspect_existing_structured_file(self, host_path: Path) -> tuple[bool, str | None]:
+        """Distinguish missing file from readable regular file and unreadable/unsafe existing file."""
+        try:
+            st = os.lstat(host_path)
+        except FileNotFoundError:
+            return False, None
+        except OSError as exc:
+            raise MiCloudError(
+                "STRUCTURED_EXISTING_UNREADABLE",
+                f"无法读取现有本地文件信息，已中止覆盖以保护历史版本：{host_path.name}",
+                500,
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise MiCloudError(
+                "STRUCTURED_TARGET_UNSAFE",
+                f"目标路径为符号链接或非普通文件，已中止覆盖：{host_path.name}",
+                400,
+            )
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(host_path), flags)
+        except FileNotFoundError:
+            return False, None
+        except OSError as exc:
+            raise MiCloudError(
+                "STRUCTURED_EXISTING_UNREADABLE",
+                f"打开现有本地文件失败，已中止覆盖以保护历史版本：{host_path.name}",
+                500,
+            ) from exc
+        try:
+            import hashlib as _hl
+
+            h = _hl.sha1()
+            with os.fdopen(fd, "rb") as rf:
+                while True:
+                    buf = rf.read(65536)
+                    if not buf:
+                        break
+                    h.update(buf)
+            return True, h.hexdigest().lower()
+        except OSError as exc:
+            raise MiCloudError(
+                "STRUCTURED_EXISTING_UNREADABLE",
+                f"读取现有本地文件失败，已中止覆盖以保护历史版本：{host_path.name}",
+                500,
+            ) from exc
+
     def _structured_file_sha1(self, host_path: Path) -> str | None:
         if host_path.is_symlink() or not host_path.exists() or not host_path.is_file():
             return None
@@ -3549,8 +3989,8 @@ class MiCloudBackupService:
         new_sha1 = _hl.sha1(data).hexdigest().lower()
         logical_path = rel_path if is_absolute_rel else f"{root_logical.rstrip('/')}/{rel_path.lstrip('/')}"
         _, host_path = self.sandbox.normalize_logical_and_host_path(logical_path)
-        existing_sha1 = self._structured_file_sha1(host_path)
-        if existing_sha1 == new_sha1:
+        exists, existing_sha1 = self._inspect_existing_structured_file(host_path)
+        if exists and existing_sha1 == new_sha1:
             ledger.record_synced_item(
                 task_id=task_id,
                 item_id=item_id,
@@ -3568,7 +4008,7 @@ class MiCloudBackupService:
             stats["skipped"] += 1
             return False
 
-        if archive_history and existing_sha1 is not None:
+        if archive_history and exists:
             hist_rel = rel_path
             if is_absolute_rel and rel_path.startswith(root_logical.rstrip("/") + "/"):
                 hist_rel = rel_path[len(root_logical.rstrip("/")) + 1 :]
@@ -3726,19 +4166,39 @@ class MiCloudBackupService:
                 seen_note_ids.add(nid)
                 work_items.append((e, False))
 
-        # Item 4: Reserve internal names + private child root (when private_eff sits under target_dir)
-        # and deterministically disambiguate colliding regular folder IDs.
+        # Item 4 + Historical Private Root Isolation:
+        # Reserve internal names, active private root, historical configured private roots,
+        # and any existing ledger private-note directory sitting under target_dir.
         reserved_folder_keys = {
             drive_smb_name_key(DRIVE_HISTORY_DIR_NAME),
             drive_smb_name_key("todos"),
         }
+        tgt_l, tgt_h = self._resolve_path_keys(target_dir)
+
+        def _reserve_private_root_if_nested(priv_path: str) -> None:
+            if not priv_path:
+                return
+            pl, ph = self._resolve_path_keys(priv_path)
+            if tgt_l and len(pl) > len(tgt_l) and pl[: len(tgt_l)] == tgt_l:
+                reserved_folder_keys.add(pl[len(tgt_l)])
+            if tgt_h and len(ph) > len(tgt_h) and ph[: len(tgt_h)] == tgt_h:
+                reserved_folder_keys.add(ph[len(tgt_h)])
+
         if include_private and private_eff:
-            tgt_l, tgt_h = self._resolve_path_keys(target_dir)
-            priv_l, priv_h = self._resolve_path_keys(private_eff)
-            if tgt_l and len(priv_l) > len(tgt_l) and priv_l[: len(tgt_l)] == tgt_l:
-                reserved_folder_keys.add(priv_l[len(tgt_l)])
-            if tgt_h and len(priv_h) > len(tgt_h) and priv_h[: len(tgt_h)] == tgt_h:
-                reserved_folder_keys.add(priv_h[len(tgt_h)])
+            _reserve_private_root_if_nested(private_eff)
+        for hist_root in task.get("historicalPrivateRoots") or []:
+            _reserve_private_root_if_nested(str(hist_root or "").strip())
+        for row in ledger.iter_synced_items(task_id):
+            if str(row.get("albumId") or "") != PRIVATE_NOTE_FOLDER_ID:
+                continue
+            try:
+                row_logical, _ = self._resolve_synced_item_paths(task, row)
+            except SecurityBoundaryError:
+                continue
+            parent_dir = row_logical.rsplit("/", 1)[0]
+            if str(row.get("itemId") or "").startswith("note_att:") and parent_dir.endswith("/attachments"):
+                parent_dir = parent_dir.rsplit("/", 1)[0]
+            _reserve_private_root_if_nested(parent_dir)
 
         all_folder_ids = sorted(
             {str(fid).strip() for fid in folders.keys() if str(fid).strip() and str(fid).strip() != PRIVATE_NOTE_FOLDER_ID}
@@ -4020,82 +4480,106 @@ class MiCloudBackupService:
                     if existing_att is not None:
                         try:
                             existing_att_logical, existing_att_host = self._resolve_synced_item_paths(task, existing_att)
-                            st_att = os.lstat(existing_att_host)
                             expected_att_size = int(existing_att.get("sizeBytes") or 0)
                             expected_att_sha1 = str(existing_att.get("sha1") or "").strip().lower()
                             digest_ok = (not att["digest"]) or (expected_att_sha1 == att["digest"])
-                            size_ok = expected_att_size <= 0 or st_att.st_size == expected_att_size
-                            is_regular_ok = (
-                                not stat.S_ISLNK(st_att.st_mode)
-                                and stat.S_ISREG(st_att.st_mode)
-                                and size_ok
-                                and digest_ok
-                            )
-                            in_target_dir = (
-                                _smb_path_segments_key(existing_att_logical.rsplit("/", 1)[0])
-                                == _smb_path_segments_key(att_logical_dir)
-                            )
-                            if is_regular_ok and in_target_dir:
-                                att_rel_map[att_id] = f"attachments/{existing_att['fileName']}"
-                                ledger.remove_failed_item(task_id, att_item_id)
-                                stats["skipped"] += 1
-                                continue
-                            # Item 13: Note moved across folders (or root changed): materialize
-                            # verified attachment into the new folder's attachments/ directory.
-                            if is_regular_ok and not in_target_dir:
-                                actual_old_sha1 = self._structured_file_sha1(existing_att_host)
-                                sha_ok = bool(actual_old_sha1) and (
-                                    (not expected_att_sha1 or actual_old_sha1 == expected_att_sha1)
-                                    and (not att["digest"] or actual_old_sha1 == att["digest"])
-                                )
-                                if sha_ok:
-                                    target_att_name = str(existing_att.get("fileName") or att_fname)
-                                    target_att_logical = f"{att_logical_dir}/{target_att_name}"
-                                    _, target_att_host = self.sandbox.normalize_logical_and_host_path(target_att_logical)
-                                    mat_sha1 = self._structured_file_sha1(target_att_host)
-                                    if mat_sha1 == actual_old_sha1:
-                                        written_name = target_att_name
-                                        written_size = int(st_att.st_size)
-                                        written_sha1 = actual_old_sha1
-                                    else:
-                                        if target_att_host.exists() or target_att_host.is_symlink():
-                                            base_st = Path(target_att_name).stem
-                                            ext_st = Path(target_att_name).suffix
-                                            target_att_name = f"{base_st}_{hashlib.sha256(att_item_id.encode('utf-8')).hexdigest()[:8]}{ext_st}"
-                                            target_att_logical = f"{att_logical_dir}/{target_att_name}"
-                                        src_bytes = existing_att_host.read_bytes()
-                                        _, written_size, written_sha1 = atomic_write_bytes_file(
-                                            self.sandbox,
-                                            target_att_logical,
-                                            src_bytes,
-                                            cancel_event=cancel_event,
-                                            overwrite=False,
-                                            mtime_ms=mtime_ms,
-                                        )
-                                        written_name = target_att_name
-                                    stored_rel = (
-                                        f"{att_logical_dir}/{written_name}"
-                                        if is_private
-                                        else f"{rel_prefix}/attachments/{written_name}"
-                                    )
-                                    ledger.record_synced_item(
-                                        task_id=task_id,
-                                        item_id=att_item_id,
-                                        album_id=PRIVATE_NOTE_FOLDER_ID if is_private else fid,
-                                        is_shared=False,
-                                        file_name=written_name,
-                                        rel_path=stored_rel,
-                                        size_bytes=written_size,
-                                        sha1=str(written_sha1),
-                                        disk_sha1=str(written_sha1),
-                                        media_type="attachment",
-                                        mime_type=att["mimeType"],
-                                        date_taken_ms=mtime_ms,
-                                    )
-                                    att_rel_map[att_id] = f"attachments/{written_name}"
+                            exact_same_dir = existing_att_logical.rsplit("/", 1)[0] == att_logical_dir
+                            if exact_same_dir:
+                                st_att = os.lstat(existing_att_host)
+                                size_ok = expected_att_size <= 0 or st_att.st_size == expected_att_size
+                                if (
+                                    not stat.S_ISLNK(st_att.st_mode)
+                                    and stat.S_ISREG(st_att.st_mode)
+                                    and size_ok
+                                    and digest_ok
+                                ):
+                                    att_rel_map[att_id] = f"attachments/{existing_att['fileName']}"
                                     ledger.remove_failed_item(task_id, att_item_id)
                                     stats["skipped"] += 1
                                     continue
+                            else:
+                                # Single-fd O_NOFOLLOW read to verify & materialize moved/case-renamed attachments.
+                                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                                src_fd = os.open(str(existing_att_host), flags)
+                                fd_owned = False
+                                try:
+                                    st_att = os.fstat(src_fd)
+                                    if not stat.S_ISREG(st_att.st_mode):
+                                        src_bytes = None
+                                    elif expected_att_size > 0 and st_att.st_size != expected_att_size:
+                                        src_bytes = None
+                                    else:
+                                        fd_owned = True
+                                        with os.fdopen(src_fd, "rb") as rf:
+                                            src_bytes = rf.read()
+                                finally:
+                                    if not fd_owned:
+                                        try:
+                                            os.close(src_fd)
+                                        except OSError:
+                                            pass
+                                if src_bytes is not None and digest_ok:
+                                    actual_old_sha1 = hashlib.sha1(src_bytes).hexdigest().lower()
+                                    sha_ok = (
+                                        (not expected_att_sha1 or actual_old_sha1 == expected_att_sha1)
+                                        and (not att["digest"] or actual_old_sha1 == att["digest"])
+                                    )
+                                    if sha_ok:
+                                        target_att_name = str(existing_att.get("fileName") or att_fname)
+                                        target_att_logical = f"{att_logical_dir}/{target_att_name}"
+                                        _, target_att_host = self.sandbox.normalize_logical_and_host_path(target_att_logical)
+                                        already_same_file = False
+                                        try:
+                                            already_same_file = (
+                                                target_att_host.exists()
+                                                and not target_att_host.is_symlink()
+                                                and os.path.samefile(existing_att_host, target_att_host)
+                                            )
+                                        except OSError:
+                                            already_same_file = False
+                                        mat_sha1 = None if already_same_file else self._structured_file_sha1(target_att_host)
+                                        if already_same_file or mat_sha1 == actual_old_sha1:
+                                            written_name = target_att_name
+                                            written_size = len(src_bytes)
+                                            written_sha1 = actual_old_sha1
+                                        else:
+                                            if target_att_host.exists() or target_att_host.is_symlink():
+                                                base_st = Path(target_att_name).stem
+                                                ext_st = Path(target_att_name).suffix
+                                                target_att_name = f"{base_st}_{hashlib.sha256(att_item_id.encode('utf-8')).hexdigest()[:8]}{ext_st}"
+                                                target_att_logical = f"{att_logical_dir}/{target_att_name}"
+                                            _, written_size, written_sha1 = atomic_write_bytes_file(
+                                                self.sandbox,
+                                                target_att_logical,
+                                                src_bytes,
+                                                cancel_event=cancel_event,
+                                                overwrite=False,
+                                                mtime_ms=mtime_ms,
+                                            )
+                                            written_name = target_att_name
+                                        stored_rel = (
+                                            f"{att_logical_dir}/{written_name}"
+                                            if is_private
+                                            else f"{rel_prefix}/attachments/{written_name}"
+                                        )
+                                        ledger.record_synced_item(
+                                            task_id=task_id,
+                                            item_id=att_item_id,
+                                            album_id=PRIVATE_NOTE_FOLDER_ID if is_private else fid,
+                                            is_shared=False,
+                                            file_name=written_name,
+                                            rel_path=stored_rel,
+                                            size_bytes=written_size,
+                                            sha1=str(written_sha1),
+                                            disk_sha1=str(written_sha1),
+                                            media_type="attachment",
+                                            mime_type=att["mimeType"],
+                                            date_taken_ms=mtime_ms,
+                                        )
+                                        att_rel_map[att_id] = f"attachments/{written_name}"
+                                        ledger.remove_failed_item(task_id, att_item_id)
+                                        stats["skipped"] += 1
+                                        continue
                         except (SecurityBoundaryError, MiCloudError, OSError):
                             pass
                     try:
@@ -4364,9 +4848,15 @@ class MiCloudBackupService:
             and self._structured_file_sha1(complete_groups[-1][1]) == vcf_sha1
             and self._structured_file_sha1(complete_groups[-1][2]) == json_sha1
         )
+        latest_complete_key = complete_groups[-1][0] if complete_groups else None
         completed_orphan = False
         if incomplete_groups:
             for (ts_part, seq_part), pair in reversed(incomplete_groups):
+                orphan_key = (ts_part, seq_part)
+                # Never revive an orphan older than the latest complete valid snapshot,
+                # or retention pruning could immediately discard the newly created current pair.
+                if latest_complete_key is not None and orphan_key < latest_complete_key:
+                    continue
                 stem_cand = f"contacts_{ts_part}" if seq_part == 0 else f"contacts_{ts_part}_{seq_part}"
                 vcf_p = pair.get("vcf")
                 json_p = pair.get("json")
@@ -4392,8 +4882,13 @@ class MiCloudBackupService:
                     break
         if (vcf_changed or json_changed or not latest_complete_matches) and not completed_orphan:
             ts_str = datetime.fromtimestamp(_now_ts()).astimezone().strftime("%Y%m%d_%H%M%S")
-            snap_stem = f"contacts_{ts_str}"
-            counter = 1
+            if latest_complete_key is not None and (ts_str, 0) <= latest_complete_key:
+                ts_str = latest_complete_key[0]
+                counter = latest_complete_key[1] + 1
+                snap_stem = f"contacts_{ts_str}_{counter}"
+            else:
+                snap_stem = f"contacts_{ts_str}"
+                counter = 1
             while (snap_dir_host / f"{snap_stem}.vcf").exists() or (snap_dir_host / f"{snap_stem}.json").exists():
                 snap_stem = f"contacts_{ts_str}_{counter}"
                 counter += 1
@@ -4412,7 +4907,13 @@ class MiCloudBackupService:
                 overwrite=False,
             )
         if retention > 0:
-            prune_contact_snapshots(snap_dir_host, retention)
+            after_complete, _ = inspect_contact_snapshots(snap_dir_host)
+            if (
+                after_complete
+                and self._structured_file_sha1(after_complete[-1][1]) == vcf_sha1
+                and self._structured_file_sha1(after_complete[-1][2]) == json_sha1
+            ):
+                prune_contact_snapshots(snap_dir_host, retention)
 
         # Item 14: Collision-free avatar filenames derived from full fileId SHA-256.
         avatars = extract_contact_avatars(contacts)
@@ -4551,13 +5052,11 @@ class MiCloudBackupService:
         sms_json_logical = f"{target_dir}/sms_archive.json"
         existing_raw = read_existing_json_file(self.sandbox, sms_json_logical)
         if existing_raw is not None:
-            if not isinstance(existing_raw, dict) or not isinstance(existing_raw.get("messages"), list):
-                raise MiCloudError(
-                    "STRUCTURED_ARCHIVE_CORRUPT",
-                    f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{sms_json_logical}",
-                    500,
-                )
-            existing_msgs = existing_raw["messages"]
+            existing_msgs = validate_existing_archive_payload(
+                existing_raw,
+                list_key="messages",
+                logical_path=sms_json_logical,
+            )
         else:
             if self._has_prior_archive_evidence(task_id, ledger, target_dir, "sms"):
                 raise MiCloudError(
@@ -4612,7 +5111,32 @@ class MiCloudBackupService:
                 stats=stats,
             )
         if export_md:
-            for conv_key, fname, md_text in build_sms_conversation_markdowns(merged, phone_map):
+            conv_owners: dict[str, set[str]] = collections.defaultdict(set)
+            conv_rows: list[tuple[str, str]] = []
+            reserved_conv_keys: set[str] = set()
+            for r in ledger.iter_synced_items(task_id):
+                iid = str(r.get("itemId") or "")
+                if not iid.startswith("sms_conv:"):
+                    continue
+                ck = iid.split(":", 1)[1]
+                rfname = str(r.get("fileName") or "").strip()
+                if not rfname:
+                    continue
+                rkey = drive_smb_name_key(rfname)
+                reserved_conv_keys.add(rkey)
+                conv_owners[rkey].add(ck)
+                conv_rows.append((ck, rfname))
+            existing_conv_files: dict[str, str] = {}
+            for ck, rfname in conv_rows:
+                if len(conv_owners.get(drive_smb_name_key(rfname), set())) == 1:
+                    existing_conv_files.setdefault(ck, rfname)
+            conv_entries = build_sms_conversation_markdowns(
+                merged,
+                phone_map,
+                existing_filenames=existing_conv_files,
+                reserved_smb_keys=reserved_conv_keys,
+            )
+            for conv_key, fname, md_text in conv_entries:
                 self._write_versioned_structured_file(
                     task_id=task_id,
                     ledger=ledger,
@@ -4655,13 +5179,11 @@ class MiCloudBackupService:
         cl_json_logical = f"{target_dir}/calllog_archive.json"
         existing_raw = read_existing_json_file(self.sandbox, cl_json_logical)
         if existing_raw is not None:
-            if not isinstance(existing_raw, dict) or not isinstance(existing_raw.get("records"), list):
-                raise MiCloudError(
-                    "STRUCTURED_ARCHIVE_CORRUPT",
-                    f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{cl_json_logical}",
-                    500,
-                )
-            existing_rows = existing_raw["records"]
+            existing_rows = validate_existing_archive_payload(
+                existing_raw,
+                list_key="records",
+                logical_path=cl_json_logical,
+            )
         else:
             if self._has_prior_archive_evidence(task_id, ledger, target_dir, "calllog"):
                 raise MiCloudError(
@@ -5023,6 +5545,42 @@ class MiCloudBackupService:
         if pruned_deleted_ids:
             ledger.delete_synced_items(task_id, pruned_deleted_ids)
 
+        # Reviewer A #12: Synthesize missing canonical archive anomaly when prior archive
+        # evidence exists on disk/ledger even after `forget` or CSV-only import.
+        t_type_verify = str(task.get("taskType") or "gallery")
+        if t_type_verify in ("sms", "calllog"):
+            canonical_id = f"{t_type_verify}:json"
+            canonical_file = "sms_archive.json" if t_type_verify == "sms" else "calllog_archive.json"
+            if canonical_id not in {str(r.get("itemId") or "") for r in rows}:
+                target_dir_v = str(task.get("targetDir") or "").rstrip("/")
+                if target_dir_v and self._has_prior_archive_evidence(task_id, ledger, target_dir_v, t_type_verify):
+                    can_logical = f"{target_dir_v}/{canonical_file}"
+                    try:
+                        _, can_host = self.sandbox.normalize_logical_and_host_path(can_logical)
+                        can_absent = not can_host.exists() and not can_host.is_symlink()
+                    except SecurityBoundaryError:
+                        can_absent = False
+                    if can_absent:
+                        total += 1
+                        missing_count += 1
+                        stats["failed"] += 1
+                        _append_issue(
+                            {
+                                "itemId": canonical_id,
+                                "albumId": t_type_verify,
+                                "isShared": False,
+                                "fileName": canonical_file,
+                                "relPath": canonical_file,
+                                "logicalPath": can_logical,
+                                "status": "missing",
+                                "expectedSize": 0,
+                                "actualSize": None,
+                                "suspectedCorrupted": False,
+                                "defaultAction": "redownload",
+                                "error": f"主归档 {canonical_file} 缺失但仍存在历史备份记录或派生产物，请通过「补拉」显式从云端重建",
+                            }
+                        )
+
         effective_total = max(0, total - len(pruned_deleted_ids))
         self._update_progress(
             phase="verifying",
@@ -5114,13 +5672,40 @@ class MiCloudBackupService:
             except Exception:
                 cloud_rec_map = {}
 
+        # Sort canonical SMS/calllog master archive ahead of sibling derived exports
+        # so derived repairs only ever see newly merged cloud records after master commit.
+        if task_type in ("sms", "calllog"):
+            canonical_sort_id = f"{task_type}:json"
+            actions = sorted(actions, key=lambda e: 0 if str(e.get("itemId") or "") == canonical_sort_id else 1)
+
+        # Reviewer A #13: Track legacy shared SMB-equivalent paths across ALL structured items.
+        structured_path_owners: dict[tuple[tuple[str, ...], str], set[str]] = collections.defaultdict(set)
+        if task_type in STRUCTURED_TASK_TYPES:
+            for srow in ledger.iter_synced_items(task_id):
+                siid = str(srow.get("itemId") or "")
+                try:
+                    slog, _ = self._resolve_synced_item_paths(task, srow)
+                except SecurityBoundaryError:
+                    continue
+                if "/" not in slog:
+                    continue
+                sp_key = _smb_path_segments_key(slog.rsplit("/", 1)[0])
+                sf_key = drive_smb_name_key(Path(slog).name)
+                structured_path_owners[(sp_key, sf_key)].add(siid)
+
         # Batch-fetched caches for structured repair tasks (avoid repeated full pulls per item).
         cached_note_folders: dict[str, str] | None = None
         note_detail_cache: dict[str, dict[str, Any]] = {}
         cached_todos: list[dict[str, Any]] | None = None
         cached_contact_bundle: tuple[bytes, bytes] | None = None
-        cached_sms_bundle: tuple[list[dict[str, Any]], dict[str, str]] | None = None
-        cached_calllog_bundle: tuple[list[dict[str, Any]], dict[str, str]] | None = None
+        sms_merged_cand: list[dict[str, Any]] | None = None
+        sms_existing_valid: list[dict[str, Any]] | None = None
+        sms_committed_msgs: list[dict[str, Any]] | None = None
+        sms_pmap: dict[str, str] = {}
+        cl_merged_cand: list[dict[str, Any]] | None = None
+        cl_existing_valid: list[dict[str, Any]] | None = None
+        cl_committed_rows: list[dict[str, Any]] | None = None
+        cl_pmap: dict[str, str] = {}
         sms_archive_corrupt_err: MiCloudError | None = None
         calllog_archive_corrupt_err: MiCloudError | None = None
         sms_archive_missing_err: MiCloudError | None = None
@@ -5132,30 +5717,22 @@ class MiCloudBackupService:
                 vcf_b, j_b, _, _ = self._fetch_validated_contact_bundle(client, cancel_event)
                 cached_contact_bundle = (vcf_b, j_b)
             elif task_type == "sms":
-                pmap = fetch_contact_phone_map(client, cancel_event=cancel_event) if bool(task.get("smsLookupContacts", True)) else {}
-                inc: list[dict[str, Any]] = []
-                for th in list_sms_threads(client, cancel_event=cancel_event):
-                    tid = str(th.get("threadId") or th.get("id") or "").strip()
-                    if tid:
-                        inc.extend(list_thread_messages(client, tid, gallery_keys, cancel_event=cancel_event))
-                if bool(task.get("smsIncludeLocked", True)):
-                    inc.extend(list_locked_sms(client, gallery_keys, cancel_event=cancel_event))
                 sms_json_action = next(
                     (str(e.get("action") or "") for e in actions if str(e.get("itemId") or "") == "sms:json"),
                     "",
                 )
+                repairing_sms_canonical = sms_json_action in ("redownload", "overwrite", "copy")
                 sms_json_logical = f"{target_dir}/sms_archive.json"
                 ex_msgs: list[dict[str, Any]] = []
                 try:
                     ex_raw = read_existing_json_file(self.sandbox, sms_json_logical)
                     if ex_raw is not None:
-                        if not isinstance(ex_raw, dict) or not isinstance(ex_raw.get("messages"), list):
-                            raise MiCloudError(
-                                "STRUCTURED_ARCHIVE_CORRUPT",
-                                f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{sms_json_logical}",
-                                500,
-                            )
-                        ex_msgs = ex_raw["messages"]
+                        ex_msgs = validate_existing_archive_payload(
+                            ex_raw,
+                            list_key="messages",
+                            logical_path=sms_json_logical,
+                        )
+                        sms_existing_valid = ex_msgs
                     elif self._has_prior_archive_evidence(task_id, ledger, target_dir, "sms"):
                         miss_err = MiCloudError(
                             "STRUCTURED_ARCHIVE_MISSING",
@@ -5163,43 +5740,55 @@ class MiCloudBackupService:
                             "请先恢复或单独重建 sms_archive.json",
                             409,
                         )
-                        if sms_json_action not in ("redownload", "overwrite", "copy"):
+                        if not repairing_sms_canonical:
                             raise miss_err
                         sms_archive_missing_err = miss_err
                 except MiCloudError as exc:
                     if exc.code != "STRUCTURED_ARCHIVE_CORRUPT" or sms_json_action not in ("overwrite", "copy"):
                         raise
-                    # Defer non-destructive archival until the actual sms:json overwrite commits,
-                    # and keep this fallback scoped solely to sms:json so sibling CSV/MD exports
-                    # cannot be silently overwritten from cloud-only data.
                     sms_archive_corrupt_err = exc
-                merged_sms_cand = merge_sms_records(ex_msgs, inc, pmap)
-                sms_json_bytes_chk = json.dumps(
-                    {"count": len(merged_sms_cand), "messages": merged_sms_cand},
-                    ensure_ascii=False,
-                    indent=2,
-                ).encode("utf-8")
-                assert_structured_json_within_limit(sms_json_bytes_chk, sms_json_logical)
-                cached_sms_bundle = (merged_sms_cand, pmap)
+                if bool(task.get("smsLookupContacts", True)) and (
+                    repairing_sms_canonical
+                    or any(
+                        str(e.get("itemId") or "") == "sms:csv" or str(e.get("itemId") or "").startswith("sms_conv:")
+                        for e in actions
+                        if str(e.get("action") or "") in ("redownload", "overwrite", "copy")
+                    )
+                ):
+                    sms_pmap = fetch_contact_phone_map(client, cancel_event=cancel_event)
+                # Reviewer A #11: Only pull new cloud messages when explicitly repairing the master JSON.
+                if repairing_sms_canonical:
+                    inc: list[dict[str, Any]] = []
+                    for th in list_sms_threads(client, cancel_event=cancel_event):
+                        tid = str(th.get("threadId") or th.get("id") or "").strip()
+                        if tid:
+                            inc.extend(list_thread_messages(client, tid, gallery_keys, cancel_event=cancel_event))
+                    if bool(task.get("smsIncludeLocked", True)):
+                        inc.extend(list_locked_sms(client, gallery_keys, cancel_event=cancel_event))
+                    sms_merged_cand = merge_sms_records(ex_msgs, inc, sms_pmap)
+                    sms_json_bytes_chk = json.dumps(
+                        {"count": len(sms_merged_cand), "messages": sms_merged_cand},
+                        ensure_ascii=False,
+                        indent=2,
+                    ).encode("utf-8")
+                    assert_structured_json_within_limit(sms_json_bytes_chk, sms_json_logical)
             elif task_type == "calllog":
-                pmap = fetch_contact_phone_map(client, cancel_event=cancel_event) if bool(task.get("calllogLookupContacts", True)) else {}
-                inc = list_calllogs(client, gallery_keys, cancel_event=cancel_event)
                 cl_json_action = next(
                     (str(e.get("action") or "") for e in actions if str(e.get("itemId") or "") == "calllog:json"),
                     "",
                 )
+                repairing_cl_canonical = cl_json_action in ("redownload", "overwrite", "copy")
                 cl_json_logical = f"{target_dir}/calllog_archive.json"
                 ex_rows: list[dict[str, Any]] = []
                 try:
                     ex_raw = read_existing_json_file(self.sandbox, cl_json_logical)
                     if ex_raw is not None:
-                        if not isinstance(ex_raw, dict) or not isinstance(ex_raw.get("records"), list):
-                            raise MiCloudError(
-                                "STRUCTURED_ARCHIVE_CORRUPT",
-                                f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{cl_json_logical}",
-                                500,
-                            )
-                        ex_rows = ex_raw["records"]
+                        ex_rows = validate_existing_archive_payload(
+                            ex_raw,
+                            list_key="records",
+                            logical_path=cl_json_logical,
+                        )
+                        cl_existing_valid = ex_rows
                     elif self._has_prior_archive_evidence(task_id, ledger, target_dir, "calllog"):
                         miss_err = MiCloudError(
                             "STRUCTURED_ARCHIVE_MISSING",
@@ -5207,21 +5796,31 @@ class MiCloudBackupService:
                             "请先恢复或单独重建 calllog_archive.json",
                             409,
                         )
-                        if cl_json_action not in ("redownload", "overwrite", "copy"):
+                        if not repairing_cl_canonical:
                             raise miss_err
                         calllog_archive_missing_err = miss_err
                 except MiCloudError as exc:
                     if exc.code != "STRUCTURED_ARCHIVE_CORRUPT" or cl_json_action not in ("overwrite", "copy"):
                         raise
                     calllog_archive_corrupt_err = exc
-                merged_calls_cand = merge_calllog_records(ex_rows, inc, pmap)
-                cl_json_bytes_chk = json.dumps(
-                    {"count": len(merged_calls_cand), "records": merged_calls_cand},
-                    ensure_ascii=False,
-                    indent=2,
-                ).encode("utf-8")
-                assert_structured_json_within_limit(cl_json_bytes_chk, cl_json_logical)
-                cached_calllog_bundle = (merged_calls_cand, pmap)
+                if bool(task.get("calllogLookupContacts", True)) and (
+                    repairing_cl_canonical
+                    or any(
+                        str(e.get("itemId") or "") == "calllog:csv"
+                        for e in actions
+                        if str(e.get("action") or "") in ("redownload", "overwrite", "copy")
+                    )
+                ):
+                    cl_pmap = fetch_contact_phone_map(client, cancel_event=cancel_event)
+                if repairing_cl_canonical:
+                    inc = list_calllogs(client, gallery_keys, cancel_event=cancel_event)
+                    cl_merged_cand = merge_calllog_records(ex_rows, inc, cl_pmap)
+                    cl_json_bytes_chk = json.dumps(
+                        {"count": len(cl_merged_cand), "records": cl_merged_cand},
+                        ensure_ascii=False,
+                        indent=2,
+                    ).encode("utf-8")
+                    assert_structured_json_within_limit(cl_json_bytes_chk, cl_json_logical)
             elif task_type == "note":
                 if any(str(e.get("itemId") or "").startswith("note_md:") for e in actions):
                     try:
@@ -5245,6 +5844,32 @@ class MiCloudBackupService:
                     stats["skipped"] += 1
                     continue
                 row = ledger.get_synced_item(task_id, item_id)
+                if row is None and task_type in ("sms", "calllog") and item_id == f"{task_type}:json":
+                    # Reviewer A #12: Allow explicit recovery of missing canonical master archive
+                    # even after `forget` or CSV-only import when prior archive evidence exists.
+                    can_file = "sms_archive.json" if task_type == "sms" else "calllog_archive.json"
+                    td_r = str(task.get("targetDir") or "").rstrip("/")
+                    if td_r and (
+                        self._has_prior_archive_evidence(task_id, ledger, td_r, task_type)
+                        or sms_archive_corrupt_err is not None
+                        or calllog_archive_corrupt_err is not None
+                    ):
+                        row = {
+                            "taskId": task_id,
+                            "itemId": item_id,
+                            "albumId": task_type,
+                            "isShared": False,
+                            "fileName": can_file,
+                            "relPath": can_file,
+                            "sizeBytes": 0,
+                            "sha1": "",
+                            "diskSha1": "",
+                            "mediaType": "document",
+                            "mimeType": "application/json",
+                            "dateTakenMs": 0,
+                            "cloudDeleted": False,
+                            "syncedAt": 0,
+                        }
                 if row is None:
                     stats["skipped"] += 1
                     continue
@@ -5281,6 +5906,14 @@ class MiCloudBackupService:
                 )
                 try:
                     logical_path, host_path = self._resolve_synced_item_paths(task, row)
+                    # Reviewer A #1: Verify actual historical destination (e.g. old private root)
+                    # against all other tasks' roots before creating dirs, downloading, or writing.
+                    with self._lock:
+                        self._assert_item_path_not_conflicting_locked(
+                            task_id=task_id,
+                            logical_path=logical_path,
+                            host_path=host_path,
+                        )
                     parent_logical = (
                         logical_path.rsplit("/", 1)[0]
                         if "/" in logical_path
@@ -5332,10 +5965,16 @@ class MiCloudBackupService:
                             return resolved
 
                         ensure_fn = _ensure_dir_norm
-                except SecurityBoundaryError as exc:
+                except (SecurityBoundaryError, MiCloudError) as exc:
                     stats["failed"] += 1
                     failed_errors[item_id] = f"{exc}（{exc.code}）"[:300]
                     continue
+
+                def _struct_path_allowed(cand_path: Path, iid: str = item_id, pl: str = parent_logical) -> bool:
+                    pk = _smb_path_segments_key(pl)
+                    fk = drive_smb_name_key(cand_path.name)
+                    owners = structured_path_owners.get((pk, fk), set())
+                    return not (owners - {iid})
 
                 try:
                     rec_item: dict[str, Any] = {}
@@ -5466,6 +6105,7 @@ class MiCloudBackupService:
                                 cancel_event=cancel_event,
                                 force_target_path=host_path,
                                 repair_mode=action,
+                                path_allowed=_struct_path_allowed,
                             )
                         elif item_id.startswith("todo:") and cached_todos is not None:
                             data = (
@@ -5473,7 +6113,15 @@ class MiCloudBackupService:
                                 if item_id == "todo:json"
                                 else render_todos_markdown(cached_todos).encode("utf-8")
                             )
-                            res = write_structured_for_repair(self.sandbox, logical_path, data, item_id=item_id, repair_mode=action, cancel_event=cancel_event)
+                            res = write_structured_for_repair(
+                                self.sandbox,
+                                logical_path,
+                                data,
+                                item_id=item_id,
+                                repair_mode=action,
+                                cancel_event=cancel_event,
+                                path_allowed=_struct_path_allowed,
+                            )
                         elif item_id.startswith(("note_md:", "note_json:")):
                             nid = item_id.split(":", 1)[1]
                             detail = note_detail_cache[nid]
@@ -5501,6 +6149,7 @@ class MiCloudBackupService:
                                 repair_mode=action,
                                 cancel_event=cancel_event,
                                 mtime_ms=int(row.get("dateTakenMs") or 0),
+                                path_allowed=_struct_path_allowed,
                             )
                         else:
                             raise ItemDeletedOnCloudError("不支持的笔记修复项")
@@ -5516,21 +6165,27 @@ class MiCloudBackupService:
                                 cancel_event=cancel_event,
                                 force_target_path=host_path,
                                 repair_mode=action,
+                                path_allowed=_struct_path_allowed,
                             )
                         elif cached_contact_bundle is not None and item_id in ("contact:vcf", "contact:json"):
                             data = cached_contact_bundle[0] if item_id == "contact:vcf" else cached_contact_bundle[1]
-                            res = write_structured_for_repair(self.sandbox, logical_path, data, item_id=item_id, repair_mode=action, cancel_event=cancel_event)
+                            res = write_structured_for_repair(
+                                self.sandbox,
+                                logical_path,
+                                data,
+                                item_id=item_id,
+                                repair_mode=action,
+                                cancel_event=cancel_event,
+                                path_allowed=_struct_path_allowed,
+                            )
                         else:
                             raise ItemDeletedOnCloudError("未找到可用的通讯录修复数据")
-                    elif task_type == "sms" and cached_sms_bundle is not None:
-                        merged_sms, pmap = cached_sms_bundle
+                    elif task_type == "sms":
                         sms_before_hook: Callable[[Path], None] | None = None
-                        if sms_archive_missing_err is not None and (item_id != "sms:json" or action not in ("redownload", "overwrite", "copy")):
-                            raise sms_archive_missing_err
-                        if sms_archive_corrupt_err is not None:
-                            if item_id != "sms:json" or action not in ("overwrite", "copy"):
-                                raise sms_archive_corrupt_err
-                            if action == "overwrite":
+                        if item_id == "sms:json":
+                            if sms_merged_cand is None:
+                                raise MiCloudError("STRUCTURED_ARCHIVE_MISSING", "未获取可用的短信主档修复数据", 500)
+                            if sms_archive_corrupt_err is not None and action == "overwrite":
                                 def _arch_sms(hp: Path, td: str = str(task["targetDir"]).rstrip("/")) -> None:
                                     if hp.exists() and not hp.is_symlink() and hp.is_file():
                                         archive_drive_file_to_history(
@@ -5542,18 +6197,28 @@ class MiCloudBackupService:
                                             keep_source=True,
                                         )
                                 sms_before_hook = _arch_sms
-                        if item_id == "sms:json":
-                            data = json.dumps({"count": len(merged_sms), "messages": merged_sms}, ensure_ascii=False, indent=2).encode("utf-8")
-                        elif item_id == "sms:csv":
-                            data = render_sms_csv(merged_sms, pmap)
-                        elif item_id.startswith("sms_conv:"):
-                            conv_key = item_id.split(":", 1)[1]
-                            match = next((md for k, _, md in build_sms_conversation_markdowns(merged_sms, pmap) if k == conv_key), None)
-                            if match is None:
-                                raise ItemDeletedOnCloudError("未在云端找到对应短信会话")
-                            data = match.encode("utf-8")
+                            sms_source = sms_merged_cand
+                            data = json.dumps({"count": len(sms_source), "messages": sms_source}, ensure_ascii=False, indent=2).encode("utf-8")
                         else:
-                            raise ItemDeletedOnCloudError("不支持的短信修复项")
+                            # Reviewer A #11: Derived repairs ONLY use committed master data or
+                            # strictly validated existing local master JSON (never unpersisted cloud delta).
+                            sms_source = sms_committed_msgs if sms_committed_msgs is not None else sms_existing_valid
+                            if sms_source is None:
+                                raise (
+                                    sms_archive_missing_err
+                                    or sms_archive_corrupt_err
+                                    or MiCloudError("STRUCTURED_ARCHIVE_MISSING", "本地短信主归档不可用，已拒绝生成派生产物", 409)
+                                )
+                            if item_id == "sms:csv":
+                                data = render_sms_csv(sms_source, sms_pmap)
+                            elif item_id.startswith("sms_conv:"):
+                                conv_key = item_id.split(":", 1)[1]
+                                match = next((md for k, _, md in build_sms_conversation_markdowns(sms_source, sms_pmap) if k == conv_key), None)
+                                if match is None:
+                                    raise ItemDeletedOnCloudError("未在本地主归档中找到对应短信会话")
+                                data = match.encode("utf-8")
+                            else:
+                                raise ItemDeletedOnCloudError("不支持的短信修复项")
                         res = write_structured_for_repair(
                             self.sandbox,
                             logical_path,
@@ -5562,16 +6227,16 @@ class MiCloudBackupService:
                             repair_mode=action,
                             cancel_event=cancel_event,
                             before_commit_hook=sms_before_hook,
+                            path_allowed=_struct_path_allowed,
                         )
-                    elif task_type == "calllog" and cached_calllog_bundle is not None:
-                        merged_calls, pmap = cached_calllog_bundle
+                        if item_id == "sms:json" and action in ("redownload", "overwrite"):
+                            sms_committed_msgs = sms_source
+                    elif task_type == "calllog":
                         cl_before_hook: Callable[[Path], None] | None = None
-                        if calllog_archive_missing_err is not None and (item_id != "calllog:json" or action not in ("redownload", "overwrite", "copy")):
-                            raise calllog_archive_missing_err
-                        if calllog_archive_corrupt_err is not None:
-                            if item_id != "calllog:json" or action not in ("overwrite", "copy"):
-                                raise calllog_archive_corrupt_err
-                            if action == "overwrite":
+                        if item_id == "calllog:json":
+                            if cl_merged_cand is None:
+                                raise MiCloudError("STRUCTURED_ARCHIVE_MISSING", "未获取可用的通话记录主档修复数据", 500)
+                            if calllog_archive_corrupt_err is not None and action == "overwrite":
                                 def _arch_cl(hp: Path, td: str = str(task["targetDir"]).rstrip("/")) -> None:
                                     if hp.exists() and not hp.is_symlink() and hp.is_file():
                                         archive_drive_file_to_history(
@@ -5583,12 +6248,20 @@ class MiCloudBackupService:
                                             keep_source=True,
                                         )
                                 cl_before_hook = _arch_cl
-                        if item_id == "calllog:json":
-                            data = json.dumps({"count": len(merged_calls), "records": merged_calls}, ensure_ascii=False, indent=2).encode("utf-8")
-                        elif item_id == "calllog:csv":
-                            data = render_calllog_csv(merged_calls, pmap)
+                            cl_source = cl_merged_cand
+                            data = json.dumps({"count": len(cl_source), "records": cl_source}, ensure_ascii=False, indent=2).encode("utf-8")
                         else:
-                            raise ItemDeletedOnCloudError("不支持的通话记录修复项")
+                            cl_source = cl_committed_rows if cl_committed_rows is not None else cl_existing_valid
+                            if cl_source is None:
+                                raise (
+                                    calllog_archive_missing_err
+                                    or calllog_archive_corrupt_err
+                                    or MiCloudError("STRUCTURED_ARCHIVE_MISSING", "本地通话记录主归档不可用，已拒绝生成派生产物", 409)
+                                )
+                            if item_id == "calllog:csv":
+                                data = render_calllog_csv(cl_source, cl_pmap)
+                            else:
+                                raise ItemDeletedOnCloudError("不支持的通话记录修复项")
                         res = write_structured_for_repair(
                             self.sandbox,
                             logical_path,
@@ -5597,7 +6270,10 @@ class MiCloudBackupService:
                             repair_mode=action,
                             cancel_event=cancel_event,
                             before_commit_hook=cl_before_hook,
+                            path_allowed=_struct_path_allowed,
                         )
+                        if item_id == "calllog:json" and action in ("redownload", "overwrite"):
+                            cl_committed_rows = cl_source
                     else:
                         res = download_and_decrypt_item(
                             client,
@@ -5619,14 +6295,27 @@ class MiCloudBackupService:
                             repair_mode=action,
                             allow_type_fallback=allow_fallback,
                         )
-                    if task_type in ("sms", "calllog") and action == "copy" and item_id in ("sms:json", "calllog:json"):
-                        # Keep the ledger pointing at the canonical archive path AND keep the
-                        # canonical anomaly visible in verify reports because the original file
+                    keep_canonical_anomaly = (
+                        action == "copy"
+                        and (
+                            (task_type in ("sms", "calllog") and item_id in ("sms:json", "sms:csv", "calllog:json", "calllog:csv"))
+                            or (task_type == "note" and (item_id.startswith("note_att:") or item_id in ("todo:json", "todo:md")))
+                            or (task_type == "contact" and item_id in ("contact:vcf", "contact:json"))
+                        )
+                    )
+                    if keep_canonical_anomaly:
+                        # Keep the ledger pointing at the canonical path AND keep the anomaly
+                        # visible in verify reports because the original file (and any note MD link)
                         # remains untouched.
                         copy_name = str(res.get("fileName") or fname)
-                        copied_canonical_notes[item_id] = (
-                            f"已另存云端副本至 {copy_name}，原主归档仍异常（如需替换请选择覆盖，或选择移除记录）"
-                        )
+                        if task_type == "note" and item_id.startswith("note_att:"):
+                            copied_canonical_notes[item_id] = (
+                                f"已另存云端副本至 {copy_name}，原附件仍异常（正文 Markdown 仍引用原文件；如需替换请选择覆盖）"
+                            )
+                        else:
+                            copied_canonical_notes[item_id] = (
+                                f"已另存云端副本至 {copy_name}，原主归档仍异常（如需替换请选择覆盖，或选择移除记录）"
+                            )
                         if res["status"] == "downloaded":
                             stats["downloaded"] += 1
                             stats["bytes"] += int(res["bytes"])
@@ -5790,9 +6479,10 @@ class MiCloudBackupService:
         cancel_event: threading.Event,
         *,
         extra: dict[str, Any] | None = None,
+        task_snapshot: dict[str, Any] | None = None,
     ) -> str:
         with self._lock:
-            task = dict(self._tasks.get(task_id) or {})
+            task = copy.deepcopy(task_snapshot) if task_snapshot is not None else dict(self._tasks.get(task_id) or {})
             account_id = str(task.get("accountId") or "")
             task_name = str(task.get("name") or "")
             task_type = str(task.get("taskType") or "gallery")
@@ -5830,6 +6520,13 @@ class MiCloudBackupService:
                         target_dir=str(task.get("targetDir") or ""),
                         private_eff=priv_eff,
                     )
+                if mode == "sync":
+                    if task.get("targetDirPendingEmptyCheck") and ledger.count_synced(task_id) == 0:
+                        self._assert_dir_empty_or_missing(str(task.get("targetDir") or ""), "目标目录")
+                    if priv_eff and task.get("privateDirPendingEmptyCheck"):
+                        priv_aid = PRIVATE_NOTE_FOLDER_ID if task_type == "note" else PRIVATE_ALBUM_ID
+                        if not self._task_has_synced_private_under(account_id, task_id, priv_eff, priv_aid):
+                            self._assert_dir_empty_or_missing(priv_eff, "私密目录")
             if mode == "verify":
                 verify_mode = str(extra_data.get("verifyMode") or "quick")
                 with self._lock:
@@ -6404,11 +7101,29 @@ class MiCloudBackupService:
         except sqlite3.Error as exc:
             self._log(logging.WARNING, "run_finish_ledger_error", task_id=task_id, exc_type=type(exc).__name__)
         if mode not in ("verify", "repair"):
+            synced_now = 0
+            try:
+                synced_now = ledger.count_synced(task_id)
+            except Exception:
+                synced_now = 0
+            has_priv_now = False
+            priv_eff_chk = (
+                str(task.get("privateEffectivePath") or "")
+                if (task.get("includePrivateAlbum") or task.get("includePrivateNotes"))
+                else ""
+            )
+            if priv_eff_chk and task.get("privateDirPendingEmptyCheck"):
+                priv_aid = PRIVATE_NOTE_FOLDER_ID if task_type == "note" else PRIVATE_ALBUM_ID
+                has_priv_now = self._task_has_synced_private_under(account_id, task_id, priv_eff_chk, priv_aid)
             with self._lock:
                 if task_id in self._tasks:
                     self._tasks[task_id]["lastRunAt"] = _now_ts()
                     self._tasks[task_id]["lastRunStatus"] = status
                     self._tasks[task_id]["lastRunMessage"] = message
+                    if synced_now > 0 and self._tasks[task_id].get("targetDirPendingEmptyCheck"):
+                        self._tasks[task_id]["targetDirPendingEmptyCheck"] = False
+                    if has_priv_now and self._tasks[task_id].get("privateDirPendingEmptyCheck"):
+                        self._tasks[task_id]["privateDirPendingEmptyCheck"] = False
                     self._save_config_locked()
         self._notify_terminal(
             task_id,
@@ -6461,7 +7176,8 @@ class MiCloudBackupService:
                 if due:
                     try:
                         self.enqueue_task(str(task["id"]), mode="sync", trigger_type="schedule")
-                    except MiCloudError:
+                    except MiCloudError as exc:
+                        self._record_auto_trigger_block(str(task["id"]), "schedule", exc)
                         continue
 
     def _reconcile_realtime(self) -> None:
@@ -6574,7 +7290,8 @@ class MiCloudBackupService:
         for tid in task_ids:
             try:
                 res = self.enqueue_task(tid, mode="sync", trigger_type="realtime")
-            except MiCloudError:
+            except MiCloudError as exc:
+                self._record_auto_trigger_block(tid, "realtime", exc)
                 continue
             if res.get("alreadyRunning") or (res.get("alreadyQueued") and res.get("queuedMode") != "sync"):
                 retry_now = False
@@ -6588,8 +7305,8 @@ class MiCloudBackupService:
                 if retry_now:
                     try:
                         self.enqueue_task(tid, mode="sync", trigger_type="realtime")
-                    except MiCloudError:
-                        pass
+                    except MiCloudError as exc:
+                        self._record_auto_trigger_block(tid, "realtime", exc)
 
     def _mark_account_auth_expired(self, account_id: str, message: str) -> None:
         """Persist auth_expired status, clear pending realtime triggers, and reconcile listeners.

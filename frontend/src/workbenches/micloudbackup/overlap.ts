@@ -47,7 +47,7 @@ export interface TaskOverlapEntry {
 
 export interface DirectoryConflictEntry {
   task: MiCloudTaskSummary;
-  reason: 'cross_type' | 'cross_account' | 'nested' | 'private_collision';
+  reason: 'same_type' | 'cross_type' | 'cross_account' | 'nested' | 'private_collision';
   detail: string;
   blocking: boolean;
 }
@@ -60,8 +60,23 @@ export function normalizeLogicalPath(path: string): string {
   return collapsed.replace(/\/+$/, '') || '/';
 }
 
+function unicodeCasefold(text: string): string {
+  return text
+    .replace(/\u00df/gi, 'ss')
+    .replace(/\u1e9e/g, 'ss')
+    .replace(/\u03c2/g, '\u03c3')
+    .replace(/\ufb00/g, 'ff')
+    .replace(/\ufb01/g, 'fi')
+    .replace(/\ufb02/g, 'fl')
+    .replace(/\ufb03/g, 'ffi')
+    .replace(/\ufb04/g, 'ffl')
+    .replace(/\ufb05/g, 'st')
+    .replace(/\ufb06/g, 'st')
+    .toLowerCase();
+}
+
 function smbSegmentKey(seg: string): string {
-  return seg.normalize('NFC').replace(/[ .]+$/g, '').toLowerCase();
+  return unicodeCasefold(seg.normalize('NFC').replace(/[ .]+$/g, ''));
 }
 
 function normalizePathKey(path: string): string {
@@ -100,16 +115,6 @@ export function pathsOverlap(a: string, b: string): boolean {
   if (!na || !nb) return false;
   if (na === '/' || nb === '/') return true;
   return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
-}
-
-function isDirectHiddenChild(childPath: string, parentPath: string): boolean {
-  const nc = normalizePathKey(childPath);
-  const np = normalizePathKey(parentPath);
-  if (!nc || !np || nc === np) return false;
-  const prefix = np === '/' ? '/' : `${np}/`;
-  if (!nc.startsWith(prefix)) return false;
-  const rest = nc.slice(prefix.length);
-  return rest.length > 0 && !rest.includes('/') && rest.startsWith('.');
 }
 
 function taskTypeShortLabel(taskType?: MiCloudTaskType | string): string {
@@ -178,7 +183,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'cross_account',
-          blocking: false,
+          blocking: true,
           detail: exactSame
             ? '与其他账号任务目录相同'
             : '与其他账号任务目录存在父子嵌套',
@@ -187,8 +192,15 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'nested',
-          blocking: false,
-          detail: '与同类型任务目录存在父子嵌套',
+          blocking: true,
+          detail: '与已有同类型任务目录存在父子嵌套',
+        };
+      } else {
+        hit = {
+          task: other,
+          reason: 'same_type',
+          blocking: true,
+          detail: '与已有同类型任务目录相同',
         };
       }
     }
@@ -208,7 +220,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'cross_account',
-          blocking: false,
+          blocking: true,
           detail: exactSame
             ? '私密目录与其他账号任务私密目录相同'
             : '私密目录与其他账号任务私密目录存在父子嵌套',
@@ -217,41 +229,33 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'nested',
-          blocking: false,
-          detail: '私密目录与同类型任务私密目录存在父子嵌套',
+          blocking: true,
+          detail: '私密目录与已有同类型任务私密目录存在父子嵌套',
+        };
+      } else {
+        hit = {
+          task: other,
+          reason: 'same_type',
+          blocking: true,
+          detail: '私密目录与已有同类型任务私密目录相同',
         };
       }
     }
 
-    const allowHiddenChild =
-      sameType && sameAccount && Boolean(draftTargetKey) && draftTargetKey === otherTargetKey;
-
-    if (
-      !hit &&
-      draftTarget &&
-      otherPriv &&
-      pathsOverlap(draftTarget, otherPriv) &&
-      !(allowHiddenChild && isDirectHiddenChild(otherPriv, draftTarget))
-    ) {
+    if (!hit && draftTarget && otherPriv && pathsOverlap(draftTarget, otherPriv)) {
       hit = {
         task: other,
         reason: 'private_collision',
-        blocking: !sameType,
+        blocking: true,
         detail: `目标目录与「${other.name}」的私密目录重叠`,
       };
     }
 
-    if (
-      !hit &&
-      draftPriv &&
-      otherTarget &&
-      pathsOverlap(draftPriv, otherTarget) &&
-      !(allowHiddenChild && isDirectHiddenChild(draftPriv, otherTarget))
-    ) {
+    if (!hit && draftPriv && otherTarget && pathsOverlap(draftPriv, otherTarget)) {
       hit = {
         task: other,
         reason: 'private_collision',
-        blocking: !sameType,
+        blocking: true,
         detail: `私密目录与「${other.name}」的目标目录重叠`,
       };
     }

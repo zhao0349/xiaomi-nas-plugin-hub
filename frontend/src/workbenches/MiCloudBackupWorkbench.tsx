@@ -427,6 +427,11 @@ export function MiCloudBackupWorkbench() {
                                 {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
                               </span>
                             ) : null}
+                            {task.blockedCode ? (
+                              <span className="mcb-badge mcb-badge-danger" data-testid={`mcb-task-blocked-badge-${task.id}`}>
+                                {task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
+                              </span>
+                            ) : null}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
                           </div>
                         </div>
@@ -581,6 +586,27 @@ export function MiCloudBackupWorkbench() {
                         <dd className="hg-tabular-nums">{formatTimestamp(task.lastRunAt)}</dd>
                       </div>
                     </dl>
+
+                    {task.blockedCode ? (
+                      <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid={`mcb-task-blocked-${task.id}`}>
+                        <p style={{ margin: 0 }}>
+                          <strong>自动备份已阻塞：</strong>
+                          {task.blockedReason || '目标目录存在冲突，请修改为独立目录后自动恢复。'}
+                        </p>
+                        <div>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            onClick={() => {
+                              setEditingTask(task);
+                              setTaskModalOpen(true);
+                            }}
+                          >
+                            修改目录
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
 
                     {task.runtimeState === 'running' && prog ? (
                       <div className="mcb-form-stack">

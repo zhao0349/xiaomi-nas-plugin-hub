@@ -765,7 +765,7 @@ export function TaskModal({
   const handleSave = async () => {
     setError('');
     if (blockingDirectoryConflicts.length > 0) {
-      setError('不同类型任务禁止共用或嵌套目录，请先调整为独立目录后再保存');
+      setError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存');
       return;
     }
     if (isRecorder) {
@@ -989,7 +989,7 @@ export function TaskModal({
             ? `编辑${taskTypeLabel(taskType)}任务：${editingTask.name}`
             : `新建${taskTypeLabel(taskType)}备份任务`
         }
-        subtitle="配置保存时不会在存储池自动创建目录，实际写入文件时才按需创建。"
+        subtitle="新建或更改目标目录时须为空目录或尚未创建的目录，且不可与其他任务重叠；保存配置不会自动创建或删除文件。"
         onClose={onClose}
         dialogTestId="mcb-task-dialog"
         footer={
@@ -1687,10 +1687,26 @@ export function TaskModal({
           {blockingDirectoryConflicts.length > 0 ? (
             <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid="mcb-task-dir-conflict-block">
               <p style={{ margin: 0 }}>
-                <strong>禁止保存（跨类型目录冲突）：</strong>
+                <strong>禁止保存（目录冲突）：</strong>
                 {blockingDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
-                。不同类型任务禁止共用或嵌套目录，请为各任务指定独立目录（不会自动移动或删除历史文件）。
+                。所有备份任务均须使用互不嵌套的独立目录；若只是想在同一目录下追加相册或调整同步范围，请直接编辑原任务，若需不同策略请另选空目录（不会自动移动或删除历史文件）。
               </p>
+              {!editingTask &&
+              blockingDirectoryConflicts.length === 1 &&
+              onSwitchToEditTask &&
+              blockingDirectoryConflicts[0].task.accountId === accountId &&
+              (blockingDirectoryConflicts[0].task.taskType || 'gallery') === taskType ? (
+                <div>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    onClick={() => onSwitchToEditTask(blockingDirectoryConflicts[0].task)}
+                    data-testid="mcb-switch-to-edit-overlap"
+                  >
+                    改为编辑原任务「{blockingDirectoryConflicts[0].task.name}」
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

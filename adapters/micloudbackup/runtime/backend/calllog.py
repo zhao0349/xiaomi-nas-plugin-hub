@@ -21,7 +21,7 @@ from structured_io import (
     format_duration_hms,
     format_local_ts,
     lookup_contact_name,
-    safe_bool,
+    parse_optional_strict_bool,
     safe_int,
     strip_encrypt_info,
 )
@@ -82,13 +82,19 @@ def list_calllogs(
             }
         )
         st, payload = client.get_json(f"/phonecall/full?{qs}")
-        code, data = _unwrap_payload(payload)
         if st == 401:
             raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
-        if st != 200 or code not in (0, None):
+        if not isinstance(payload, dict) or not payload:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "拉取通话记录响应为空或非有效 JSON 对象", 502)
+        code, data = _unwrap_payload(payload)
+        if st != 200 or ("code" in payload and code != 0) or not isinstance(data, dict):
             raise MiCloudError("CALLLOG_API_FAILED", f"拉取通话记录失败（HTTP {st}, code={code}）", 502)
+        if "code" in payload and not isinstance(payload.get("data"), dict):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "拉取通话记录缺少 data 对象", 502)
 
-        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录缺少有效 entries 数组，已中止覆盖", 502)
         for raw_entry in entries:
             if not isinstance(raw_entry, dict):
                 continue
@@ -103,7 +109,13 @@ def list_calllogs(
             clean_item["id"] = eid
             entries_by_id[eid] = clean_item
 
-        last_page = safe_bool(data.get("lastPage"), True)
+        lp = parse_optional_strict_bool(data.get("lastPage"), field_name="通话记录 lastPage")
+        hm = parse_optional_strict_bool(data.get("hasMore"), field_name="通话记录 hasMore")
+        if lp is None and hm is None:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录缺少明确分页结束标志，已中止覆盖", 502)
+        if lp is not None and hm is not None and lp == hm:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录分页结束标志相互矛盾，已中止覆盖", 502)
+        last_page = lp if lp is not None else (not hm)
         if last_page:
             completed = True
             break

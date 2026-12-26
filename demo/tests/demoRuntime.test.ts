@@ -908,7 +908,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
       bodyText: JSON.stringify({
         name: '仅图片归档',
         accountId: 'mi_demo_main',
-        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        targetDir: '/nas/pool0/u10001/data/仅图片归档',
         selectedAlbumIds: ['1'],
         dirPreset: 'ym_album',
         mediaFilter: 'image',
@@ -929,7 +929,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
         id: mcbSaveFiltered.task.id,
         name: '仅图片归档',
         accountId: 'mi_demo_main',
-        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        targetDir: '/nas/pool0/u10001/data/仅图片归档',
         selectedAlbumIds: ['1'],
         dirPreset: 'ym_album',
         mediaFilter: 'all',
@@ -991,7 +991,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
         id: mcbSaveFiltered.task.id,
         name: '仅图片归档',
         accountId: 'mi_demo_main',
-        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        targetDir: '/nas/pool0/u10001/data/仅图片归档',
         selectedAlbumIds: ['1'],
         dirPreset: 'ym_album',
         mediaFilter: 'all',
@@ -1028,7 +1028,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
       id: mcbSaveFiltered.task.id,
       name: '仅图片归档',
       accountId: 'mi_demo_main',
-      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      targetDir: '/nas/pool0/u10001/data/仅图片归档',
       selectedAlbumIds: ['1'],
       dirPreset: 'ym_album',
       mediaFilter: 'all',
@@ -1052,7 +1052,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
       id: mcbSaveFiltered.task.id,
       name: '仅图片归档',
       accountId: 'mi_demo_main',
-      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      targetDir: '/nas/pool0/u10001/data/仅图片归档',
       selectedAlbumIds: ['1'],
       dirPreset: 'ym_album',
       mediaFilter: 'all',
@@ -1135,7 +1135,7 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
         name: '通话录音归档',
         accountId: 'mi_demo_main',
         taskType: 'recorder',
-        targetDir: '/nas/pool0/u10001/data/小米云录音',
+        targetDir: '/nas/pool0/u10001/data/通话录音归档',
         selectedCategories: ['phonecall', 'app'],
         dirPreset: 'category_ym',
         metadataSidecar: true,
@@ -2478,7 +2478,7 @@ test('MiCloudBackup demo allocates non-colliding task IDs on first recorder crea
       name: '首次创建云录音任务',
       accountId: 'mi_demo_main',
       taskType: 'recorder',
-      targetDir: '/nas/pool0/u10001/data/小米云录音',
+      targetDir: '/nas/pool0/u10001/data/首次创建云录音',
       selectedCategories: ['phonecall'],
       dirPreset: 'ym_flat',
       schedule: 'manual',
@@ -2760,4 +2760,76 @@ test('MiCloudBackup demo supports note, contact, sms, and calllog tasks with gua
     }),
   });
   assert.equal(strBool.status, 400);
+
+  // Same-type directory conflict returns 409 TASK_DIR_CONFLICT (unified exclusivity)
+  const sameTypeConflict = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '同类型冲突相册',
+      accountId: 'mi_demo_main',
+      taskType: 'gallery',
+      targetDir: '/nas/pool0/u10001/data/小米云相册',
+      selectedAlbumIds: ['1'],
+    }),
+  });
+  assert.equal(sameTypeConflict.status, 409);
+
+  // Non-empty unowned directory returns 409 TASK_DIR_NOT_EMPTY
+  const nonEmptyRes = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '非空目录新建',
+      accountId: 'mi_demo_main',
+      taskType: 'gallery',
+      targetDir: '/nas/pool0/u10001/data/我的照片',
+      selectedAlbumIds: ['1'],
+    }),
+  });
+  assert.equal(nonEmptyRes.status, 409);
+  const nonEmptyBody = (await nonEmptyRes.json()) as { errorCode?: string };
+  assert.equal(nonEmptyBody.errorCode, 'TASK_DIR_NOT_EMPTY');
+
+  // Running task without private notes accepts harmless name edit & rejects string "false" with 400
+  const runningHandler = (router as unknown as { handlers?: Map<string, unknown> }).handlers?.get('/demo/micloudbackup');
+  const noteTaskList = ((await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    tasks: Array<{ id: string; taskType: string; targetDir: string }>;
+  }).tasks;
+  const noteTask = noteTaskList.find((t) => t.id === noteOk.task.id);
+  if (noteTask && runningHandler) {
+    const internalTasks = (runningHandler as { tasks?: Array<{ id: string; runtimeState: string }> }).tasks;
+    const hit = internalTasks?.find((t) => t.id === noteOk.task.id);
+    if (hit) {
+      hit.runtimeState = 'running';
+      try {
+        const okRename = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+          method: 'POST',
+          bodyText: JSON.stringify({
+            id: noteOk.task.id,
+            name: '笔记运行中改名',
+            accountId: 'mi_demo_main',
+            taskType: 'note',
+            targetDir: noteTask.targetDir,
+            includePrivateNotes: false,
+            privateParentPath: noteTask.targetDir,
+            privateFolderName: '私密笔记',
+          }),
+        });
+        assert.equal(okRename.status, 200);
+        const badStrWhileRunning = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+          method: 'POST',
+          bodyText: JSON.stringify({
+            id: noteOk.task.id,
+            name: '笔记运行中非法布尔',
+            accountId: 'mi_demo_main',
+            taskType: 'note',
+            targetDir: noteTask.targetDir,
+            includePrivateNotes: 'false',
+          }),
+        });
+        assert.equal(badStrWhileRunning.status, 400);
+      } finally {
+        hit.runtimeState = 'idle';
+      }
+    }
+  }
 });

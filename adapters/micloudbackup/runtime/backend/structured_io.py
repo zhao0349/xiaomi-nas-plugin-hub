@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import errno
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -85,6 +86,115 @@ def safe_bool(val: Any, default: bool = False) -> bool:
     return default
 
 
+def parse_optional_strict_bool(val: Any, *, field_name: str = "分页标志") -> bool | None:
+    """Parse an optional pagination boolean strictly; raise PAGINATION_INCOMPLETE on malformed values."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val == 0:
+            return False
+        if val == 1:
+            return True
+        raise MiCloudError("PAGINATION_INCOMPLETE", f"云端响应的{field_name}字段值无效，已中止覆盖", 502)
+    if isinstance(val, str):
+        text = val.strip().lower()
+        if text in ("true", "1"):
+            return True
+        if text in ("false", "0"):
+            return False
+    raise MiCloudError("PAGINATION_INCOMPLETE", f"云端响应的{field_name}字段类型无效，已中止覆盖", 502)
+
+
+def read_stream_bytes_checked(
+    resp: Any,
+    *,
+    max_bytes: int,
+    cancel_event: threading.Event | None = None,
+    too_large_code: str = "STREAM_TOO_LARGE",
+    too_large_msg: str = "响应内容超过允许的大小上限",
+    incomplete_code: str = "STREAM_INCOMPLETE",
+    incomplete_msg: str = "响应传输被截断或不完整，已拒绝覆盖本地备份",
+) -> bytes:
+    """Read a binary HTTP stream verifying Content-Length (when uncompressed & unchunked) and IncompleteRead."""
+    headers = getattr(resp, "headers", None)
+    expected_len: int | None = None
+    if headers is not None:
+        get_hdr = getattr(headers, "get", None)
+        if callable(get_hdr):
+            ce = str(get_hdr("Content-Encoding") or get_hdr("content-encoding") or "").strip().lower()
+            te = str(get_hdr("Transfer-Encoding") or get_hdr("transfer-encoding") or "").strip().lower()
+            raw_cl = get_hdr("Content-Length") or get_hdr("content-length")
+            if raw_cl is not None and str(raw_cl).strip() != "":
+                if (not ce or ce == "identity") and "chunked" not in te:
+                    cl_text = str(raw_cl).strip()
+                    if not cl_text.isdigit():
+                        raise MiCloudError(incomplete_code, f"{incomplete_msg}（Content-Length 无效）", 502)
+                    expected_len = int(cl_text)
+                    if expected_len > max_bytes:
+                        raise MiCloudError(too_large_code, too_large_msg, 502)
+
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise MiCloudError(too_large_code, too_large_msg, 502)
+            chunks.append(chunk)
+    except TaskCancelledError:
+        raise
+    except (http.client.IncompleteRead, OSError) as exc:
+        raise MiCloudError(incomplete_code, incomplete_msg, 502) from exc
+
+    raw = b"".join(chunks)
+    if expected_len is not None and len(raw) != expected_len:
+        raise MiCloudError(
+            incomplete_code,
+            f"{incomplete_msg}（期望 {expected_len} 字节，实际接收 {len(raw)} 字节）",
+            502,
+        )
+    return raw
+
+
+def validate_existing_archive_payload(
+    existing_raw: Any,
+    *,
+    list_key: str,
+    logical_path: str,
+) -> list[dict[str, Any]]:
+    """Validate an existing structured master archive JSON payload before merging."""
+    if not isinstance(existing_raw, dict) or not isinstance(existing_raw.get(list_key), list):
+        raise MiCloudError(
+            "STRUCTURED_ARCHIVE_CORRUPT",
+            f"本地归档 JSON 结构异常，已中止覆盖以保护历史数据：{logical_path}",
+            500,
+        )
+    items = existing_raw[list_key]
+    for elem in items:
+        if not isinstance(elem, dict):
+            raise MiCloudError(
+                "STRUCTURED_ARCHIVE_CORRUPT",
+                f"本地归档 JSON 含非对象记录元素，已中止覆盖以保护历史数据：{logical_path}",
+                500,
+            )
+    if "count" in existing_raw:
+        cnt = existing_raw.get("count")
+        if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt < 0 or cnt != len(items):
+            raise MiCloudError(
+                "STRUCTURED_ARCHIVE_CORRUPT",
+                f"本地归档 JSON 计数与实际记录数不一致，已中止覆盖以保护历史数据：{logical_path}",
+                500,
+            )
+    return items
+
+
 def _assert_regular_or_missing(path: Path) -> bool:
     """Return True if path exists and is a regular non-symlink file; raise if symlink/dir."""
     try:
@@ -107,7 +217,7 @@ def assert_structured_json_within_limit(
         raise MiCloudError(
             "STRUCTURED_ARCHIVE_TOO_LARGE",
             f"归档 JSON 大小（{len(data)} 字节）超过单文件容量上限（{limit} 字节），已中止发布以保留原有备份；"
-            f"请先手工备份并移走旧归档文件后再执行同步：{logical_path}",
+            f"请先手工完整备份原任务目录后新建或切换至独立空目标目录（若云端当前数据本身已超过上限，仅移走旧文件无法解决）：{logical_path}",
             400,
         )
 
@@ -186,12 +296,20 @@ def write_structured_for_repair(
     cancel_event: threading.Event | None = None,
     mtime_ms: int = 0,
     before_commit_hook: Callable[[Path], None] | None = None,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Commit regenerated structured archive bytes honoring redownload/overwrite/copy rules."""
     if cancel_event is not None and cancel_event.is_set():
         raise TaskCancelledError("任务已停止")
     norm_logical, target_host = sandbox.normalize_logical_and_host_path(target_logical)
     data_sha1 = hashlib.sha1(data).hexdigest()
+
+    if repair_mode in ("redownload", "overwrite") and path_allowed is not None and not path_allowed(target_host):
+        raise MiCloudError(
+            "SHARED_LEGACY_PATH_CONFLICT",
+            "目标路径与旧账本中的其他备份条目共用，已拒绝就地覆盖；请选择另存副本或先运行一次全量同步分离文件",
+            409,
+        )
 
     if repair_mode == "redownload":
         if _assert_regular_or_missing(target_host):
@@ -219,7 +337,7 @@ def write_structured_for_repair(
             mtime_ms=mtime_ms,
         )
     elif repair_mode == "copy":
-        copy_host = _choose_copy_path(target_host, item_id)
+        copy_host = _choose_copy_path(target_host, item_id, path_allowed=path_allowed)
         parent_logical = norm_logical.rsplit("/", 1)[0]
         copy_logical = f"{parent_logical}/{copy_host.name}"
         written_path, size, sha = atomic_write_bytes_file(
@@ -293,7 +411,7 @@ def read_existing_json_file(
             raise MiCloudError(
                 "STRUCTURED_ARCHIVE_TOO_LARGE",
                 f"本地归档文件超过单文件大小上限（{limit} 字节），已原样保留未覆盖；"
-                f"请先手工备份并移走旧归档文件后再执行同步：{logical_path}",
+                f"请先手工完整备份原任务目录后新建或切换至独立空目标目录（若云端当前数据本身已超过上限，仅移走旧文件无法解决）：{logical_path}",
                 400,
             )
         if fst.st_size <= 0:
@@ -305,7 +423,7 @@ def read_existing_json_file(
             raise MiCloudError(
                 "STRUCTURED_ARCHIVE_TOO_LARGE",
                 f"本地归档文件超过单文件大小上限（{limit} 字节），已原样保留未覆盖；"
-                f"请先手工备份并移走旧归档文件后再执行同步：{logical_path}",
+                f"请先手工完整备份原任务目录后新建或切换至独立空目标目录（若云端当前数据本身已超过上限，仅移走旧文件无法解决）：{logical_path}",
                 400,
             )
         parsed = json.loads(raw.decode("utf-8"))
@@ -475,4 +593,24 @@ def detect_image_extension(data: bytes, default_ext: str = ".jpg") -> str:
         return ".webp"
     if data.startswith((b"GIF87a", b"GIF89a")):
         return ".gif"
+    if len(data) >= 26 and data[:2] == b"BM":
+        return ".bmp"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"):
+            return ".heic"
+        if brand in (b"avif", b"avis"):
+            return ".avif"
     return default_ext
+
+
+def validate_image_bytes(data: bytes) -> str:
+    """Validate supported image magic bytes and return canonical extension; reject HTML/JSON/text errors."""
+    ext = detect_image_extension(data, "")
+    if not ext:
+        raise MiCloudError(
+            "CONTACT_AVATAR_INVALID",
+            "联系人头像响应内容不是有效图片格式（可能为错误页或维护页），已拒绝覆盖本地文件",
+            502,
+        )
+    return ext

@@ -190,6 +190,8 @@ export interface MiCloudTaskSummary {
   lastRunAt: number | null;
   lastRunStatus: string;
   lastRunMessage: string;
+  blockedCode?: string;
+  blockedReason?: string;
   runtimeState: 'idle' | 'queued' | 'running';
   progress: MiCloudTaskProgress | null;
 }

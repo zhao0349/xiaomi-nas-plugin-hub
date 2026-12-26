@@ -2910,7 +2910,7 @@ test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-in
   assert.equal(cross[0].blocking, true);
   assert.equal(privCollide[0].blocking, true);
 
-  // Same-type nested conflict is warning-only (blocking: false)
+  // Same-type nested & exact-same conflicts are now blocking under unified exclusivity
   const sameNested = computeDirectoryConflicts(
     {
       taskType: 'note',
@@ -2925,10 +2925,28 @@ test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-in
     [noteTask],
   );
   assert.equal(sameNested.length, 1);
-  assert.equal(sameNested[0].blocking, false);
+  assert.equal(sameNested[0].blocking, true);
 
-  // NFC & trailing dot/space SMB path equivalence + intra-task private checks
+  const sameExact = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Notes',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [noteTask],
+  );
+  assert.equal(sameExact.length, 1);
+  assert.equal(sameExact[0].reason, 'same_type');
+  assert.equal(sameExact[0].blocking, true);
+
+  // NFC, casefold (ß/SS), & trailing dot/space SMB path equivalence + intra-task private checks
   assert.equal(pathsOverlap('/nas/pool0/u10001/data/Café ', '/nas/pool0/u10001/data/Cafe\u0301/sub'), true);
+  assert.equal(pathsOverlap('/nas/pool0/u10001/data/Straße', '/nas/pool0/u10001/data/STRASSE/sub'), true);
   assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes'));
   assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/todos'));
   assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/_history'));

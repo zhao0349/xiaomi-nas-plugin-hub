@@ -28,10 +28,11 @@ from gallery import ItemDeletedOnCloudError, TaskCancelledError
 from hub.security import DataPoolSandbox
 from structured_io import (
     atomic_write_bytes_file,
-    detect_image_extension,
     normalize_phone_keys,
-    safe_bool,
+    parse_optional_strict_bool,
+    read_stream_bytes_checked,
     strip_encrypt_info,
+    validate_image_bytes,
     write_structured_for_repair,
 )
 
@@ -84,12 +85,18 @@ def fetch_contacts_initdata(
             }
         )
         st, payload = client.get_json(f"/contacts/initdata?{qs}")
-        code, data = _unwrap_payload(payload)
         if st == 401:
             raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
-        if st != 200 or code not in (0, None):
+        if not isinstance(payload, dict) or not payload:
+            raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应为空或非有效 JSON", 502)
+        code, data = _unwrap_payload(payload)
+        if st != 200 or ("code" in payload and code != 0) or not isinstance(data, dict):
             raise MiCloudError("CONTACT_INITDATA_FAILED", f"拉取通讯录结构化数据失败（HTTP {st}, code={code}）", 502)
+        if "code" in payload and not isinstance(payload.get("data"), dict):
+            raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应缺少 data 对象", 502)
 
+        if "content" not in data or not isinstance(data.get("content"), (dict, list)):
+            raise MiCloudError("CONTACT_INITDATA_FAILED", "通讯录结构化响应缺少有效 content 集合", 502)
         raw_content = data.get("content")
         if isinstance(raw_content, dict):
             for cid, item in raw_content.items():
@@ -124,7 +131,13 @@ def fetch_contacts_initdata(
                 continue
             groups_by_id[gid] = strip_encrypt_info(dict(grp))
 
-        last_page = safe_bool(data.get("lastPage"), True)
+        lp = parse_optional_strict_bool(data.get("lastPage"), field_name="通讯录 lastPage")
+        hm = parse_optional_strict_bool(data.get("hasMore"), field_name="通讯录 hasMore")
+        if lp is None and hm is None:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "通讯录结构化响应缺少明确分页结束标志", 502)
+        if lp is not None and hm is not None and lp == hm:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "通讯录结构化响应分页标志相互矛盾", 502)
+        last_page = lp if lp is not None else (not hm)
         if last_page:
             completed = True
             break
@@ -159,19 +172,15 @@ def fetch_contacts_vcard(
             raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
         if status < 200 or status >= 300:
             raise MiCloudError("CONTACT_EXPORT_FAILED", f"导出通讯录 vCard 失败（HTTP {status}）", 502)
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise TaskCancelledError("任务已停止")
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > 32 * 1024 * 1024:
-                raise MiCloudError("CONTACT_EXPORT_TOO_LARGE", "通讯录导出文件超过 32 MiB 上限", 502)
-            chunks.append(chunk)
-        return b"".join(chunks)
+        return read_stream_bytes_checked(
+            resp,
+            max_bytes=32 * 1024 * 1024,
+            cancel_event=cancel_event,
+            too_large_code="CONTACT_EXPORT_TOO_LARGE",
+            too_large_msg="通讯录导出文件超过 32 MiB 上限",
+            incomplete_code="CONTACT_EXPORT_INCOMPLETE",
+            incomplete_msg="通讯录 vCard 传输被截断或不完整，已拒绝覆盖本地备份",
+        )
     finally:
         resp.close()
 
@@ -293,18 +302,24 @@ def validate_vcard_export(vcf_bytes: bytes, *, allow_empty: bool = False) -> lis
         if allow_empty:
             return []
         raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录导出未包含有效联系人卡片，已拒绝覆盖本地备份", 502)
-    return parse_vcard_contacts(raw)
+    parsed = parse_vcard_contacts(raw)
+    if len(parsed) != card_count:
+        raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录 vCard 卡片解析计数不一致，已拒绝覆盖本地备份", 502)
+    return parsed
 
 
 def parse_vcard_contacts(vcf_bytes: bytes) -> list[dict[str, Any]]:
     """Parse standard vCard 2.1/3.0 entries into structured contact dicts."""
-    text = vcf_bytes.decode("utf-8", errors="replace")
+    raw = bytes(vcf_bytes)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    text = raw.decode("utf-8", errors="replace")
     lines = _unfold_vcard_lines(text)
     contacts: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
     idx = 0
     for line in lines:
-        upper = line.upper()
+        upper = line.strip().upper()
         if upper == "BEGIN:VCARD":
             idx += 1
             cur = {
@@ -510,25 +525,21 @@ def download_contact_avatar(
             raise ItemDeletedOnCloudError("联系人头像在云端已不存在")
         if status < 200 or status >= 300:
             raise MiCloudError("CONTACT_AVATAR_FAILED", f"下载联系人头像失败（HTTP {status}）", 502)
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise TaskCancelledError("任务已停止")
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > 16 * 1024 * 1024:
-                raise MiCloudError("CONTACT_AVATAR_TOO_LARGE", "联系人头像超过 16 MiB 上限", 502)
-            chunks.append(chunk)
-        raw = b"".join(chunks)
+        raw = read_stream_bytes_checked(
+            resp,
+            max_bytes=16 * 1024 * 1024,
+            cancel_event=cancel_event,
+            too_large_code="CONTACT_AVATAR_TOO_LARGE",
+            too_large_msg="联系人头像超过 16 MiB 上限",
+            incomplete_code="CONTACT_AVATAR_INCOMPLETE",
+            incomplete_msg="联系人头像下载被截断或不完整，已拒绝覆盖本地文件",
+        )
     finally:
         resp.close()
 
     if not raw:
         raise ItemDeletedOnCloudError("联系人头像内容为空")
-    ext = detect_image_extension(raw, ".jpg")
+    ext = validate_image_bytes(raw)
     filename = force_target_path.name if force_target_path is not None else f"{stem}{ext}"
     target_logical = f"{dest_logical_dir.rstrip('/')}/{filename}"
     if repair_mode in ("redownload", "overwrite", "copy"):
@@ -539,6 +550,7 @@ def download_contact_avatar(
             item_id=file_id,
             repair_mode=repair_mode,
             cancel_event=cancel_event,
+            path_allowed=path_allowed,
         )
     raw_sha1 = hashlib.sha1(raw).hexdigest()
     chosen_logical = target_logical
