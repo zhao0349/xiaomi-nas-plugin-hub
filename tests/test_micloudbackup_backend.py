@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import email.message
 import errno
 import hashlib
@@ -1716,17 +1717,61 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     raise OSError(errno.EXDEV, "simulated cross-directory rename")
                 return real_replace(src, dst)
 
-            def interrupted_copy(src, dst):
+            def interrupted_copy(src, dst, _cancel):
                 Path(dst).write_bytes(Path(src).read_bytes()[:4])
                 raise OSError(errno.ENOSPC, "simulated incomplete copy")
 
             with mock.patch.object(gallery.os, "replace", side_effect=cross_dir_replace):
-                with mock.patch.object(gallery.shutil, "copyfile", side_effect=interrupted_copy):
+                with mock.patch.object(gallery, "_copy_file_cancellable", side_effect=interrupted_copy):
                     with self.assertRaises(OSError):
                         download(force_target_path=target, repair_mode="overwrite")
                 self.assertEqual(target.read_bytes(), local)
                 self.assertEqual(list(dest.glob(".xmhub-micloud-*.tmp")), [])
-                download(force_target_path=target, repair_mode="overwrite")
+
+                # Trigger stop after the first read of the real EXDEV copy, before
+                # it can read a second chunk or publish the replacement.
+                cancel_copy = threading.Event()
+                read_sizes: list[int] = []
+                real_path_open = Path.open
+
+                def cancel_copy_open(path, *args, **kwargs):
+                    file = real_path_open(path, *args, **kwargs)
+                    if not path.name.endswith(".merged.tmp") or args != ("rb",):
+                        return file
+
+                    @contextlib.contextmanager
+                    def wrapped():
+                        with file:
+                            reader = mock.Mock(wraps=file)
+
+                            def read(size):
+                                data = file.read(size)
+                                read_sizes.append(len(data))
+                                cancel_copy.set()
+                                return data
+
+                            reader.read.side_effect = read
+                            yield reader
+
+                    return wrapped()
+
+                with mock.patch.object(Path, "open", cancel_copy_open), mock.patch.object(gallery, "CHUNK_SIZE", 8):
+                    with self.assertRaises(gallery.TaskCancelledError):
+                        download(force_target_path=target, repair_mode="overwrite", cancel_event=cancel_copy)
+                self.assertEqual(read_sizes, [8])
+                self.assertEqual(target.read_bytes(), local)
+                self.assertEqual(list(dest.glob(".xmhub-micloud-*.tmp")), [])
+
+                # Timestamp preservation is best-effort, including the EXDEV sibling.
+                real_utime = gallery.os.utime
+
+                def unsupported_timestamp(path, *args, **kwargs):
+                    if Path(path).name.startswith(".xmhub-micloud-"):
+                        raise OSError(errno.EPERM, "simulated unsupported timestamp")
+                    return real_utime(path, *args, **kwargs)
+
+                with mock.patch.object(gallery.os, "utime", side_effect=unsupported_timestamp):
+                    download(force_target_path=target, repair_mode="overwrite")
                 self.assertEqual(target.read_bytes(), full)
 
             # EXDEV on no-overwrite publication also uses an atomic sibling commit.
@@ -1741,6 +1786,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             with mock.patch.object(gallery, "_rename_noreplace", side_effect=cross_dir_publish):
                 self.assertEqual(download()["path"].read_bytes(), full)
             target.unlink()
+
+            if os.name == "posix":
+                # Force the hard-link branch instead of relying on renameat2 support.
+                with mock.patch.object(gallery.ctypes, "CDLL", return_value=object()), \
+                        mock.patch.object(gallery.os, "link", wraps=os.link) as link:
+                    self.assertEqual(download()["path"].read_bytes(), full)
+                    self.assertFalse(link.call_args.kwargs["follow_symlinks"])
+                target.unlink()
 
             cancel = threading.Event()
             real_open = gallery._open_staging_write
@@ -1767,11 +1820,15 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             sandbox = DataPoolSandbox(pool, "u10001", require_mount=False)
             svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False)
             probes: list[str] = []
+            fail_at = ""
+            error_code = "NETWORK_ERROR"
 
             class Cloud:
                 def get_json(self, path, **_kwargs):
                     iid = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["id"][0]
                     probes.append(iid)
+                    if iid == fail_at:
+                        raise auth.MiCloudError(error_code, "simulated unavailable cloud", 502)
                     if iid == "item050":
                         return 200, {"code": 50050}
                     return 200, {"code": 0, "data": {"kss": {}}}
@@ -1793,12 +1850,36 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual(acc.get_verify_report("synthetic")["prunedDeletedCount"], 0)
                 acc.close()
                 acc = ledger.AccountLedger(db)
+                # Fail immediately after reopening the ledger. No successful probe
+                # means the cursor must not advance, regardless of failure type.
+                for code in ("NETWORK_ERROR", "AUTH_EXPIRED"):
+                    error_code = code
+                    fail_at = "item050"
+                    verify()
+                    self.assertEqual(probes[-1], "item050")
+                    self.assertEqual(acc.get_verify_probe_cursor("synthetic"), "item049")
+                    self.assertEqual(acc.get_verify_report("synthetic")["prunedDeletedCount"], 0)
+                fail_at = ""
                 verify()
-                self.assertEqual(len(probes), 100)
+                self.assertEqual(len(probes), 102)
+                self.assertEqual(probes[52], "item050")
                 self.assertEqual(len(set(probes)), 51)
                 self.assertIsNone(acc.get_synced_item("synthetic", "item050"))
                 self.assertEqual(acc.get_verify_report("synthetic")["prunedDeletedCount"], 1)
                 self.assertEqual(acc.count_synced("synthetic"), 50)
+                acc.set_verify_probe_cursor("synthetic", "")
+                error_code = "NETWORK_ERROR"
+                fail_at = "item002"
+                probes.clear()
+                verify()
+                self.assertEqual(probes, ["item000", "item001", "item002"])
+                self.assertEqual(acc.get_verify_probe_cursor("synthetic"), "item001")
+                self.assertEqual(acc.get_verify_report("synthetic")["prunedDeletedCount"], 0)
+                fail_at = ""
+                probes.clear()
+                verify()
+                self.assertEqual(probes[0], "item002")
+                self.assertEqual(len(probes), 50)
             finally:
                 acc.close()
                 svc.close()

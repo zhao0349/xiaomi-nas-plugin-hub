@@ -8,7 +8,6 @@ import errno
 import hashlib
 import math
 import os
-import shutil
 import tempfile
 import threading
 import time
@@ -656,7 +655,22 @@ def _rename_noreplace(source: Path, target: Path) -> None:
             raise OSError(err, os.strerror(err), target)
     # Hard-link creation is also atomic and refuses an occupied name. If the
     # filesystem supports neither operation, fail rather than expose a partial file.
-    os.link(source, target)
+    os.link(source, target, follow_symlinks=False)
+
+
+def _copy_file_cancellable(
+    source: Path, target: Path, cancel_event: threading.Event | None,
+) -> None:
+    """Copy into the caller's temporary file, checking stop requests per chunk."""
+    _check_cancelled(cancel_event)
+    with source.open("rb") as reader, _open_staging_write(target) as writer:
+        while True:
+            _check_cancelled(cancel_event)
+            chunk = reader.read(CHUNK_SIZE)
+            _check_cancelled(cancel_event)
+            if not chunk:
+                break
+            writer.write(chunk)
 
 
 def _publish_verified_file(
@@ -684,10 +698,14 @@ def _publish_verified_file(
     os.close(fd)
     tmp = Path(tmp_name)
     try:
-        shutil.copyfile(source, tmp)
+        _copy_file_cancellable(source, tmp, cancel_event)
         _check_cancelled(cancel_event)
-        st = source.stat()
-        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        try:
+            st = source.stat()
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except (OSError, OverflowError, ValueError):
+            # Preserve timestamps when supported; verified media remains usable otherwise.
+            pass
         _apply_owner_mode(tmp, owner_ids, is_dir=False)
         publish(tmp)
     finally:

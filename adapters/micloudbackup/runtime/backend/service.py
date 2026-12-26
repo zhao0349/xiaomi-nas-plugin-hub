@@ -2032,13 +2032,13 @@ class MiCloudBackupService:
                 probe_client = None
             if probe_client is not None:
                 probed_deleted_set: set[str] = set()
-                # Stable item-ID order and a persisted cursor ensure repeated checks
-                # eventually reach every missing entry, even after a service restart.
+                # Resume after the last successful probe, including after a service
+                # restart; a failed probe remains eligible at the next check.
                 missing_probe_rows.sort(key=lambda row: str(row["itemId"]))
                 ids = [str(row["itemId"]) for row in missing_probe_rows]
                 start = bisect.bisect_right(ids, ledger.get_verify_probe_cursor(task_id))
                 rotated = missing_probe_rows[start:] + missing_probe_rows[:start]
-                last_attempted = ""
+                last_probed = ""
                 for prow in rotated[:max_cloud_probes]:
                     if cancel_event.is_set():
                         raise TaskCancelledError("任务已停止")
@@ -2058,7 +2058,6 @@ class MiCloudBackupService:
                         "sharedGalleryId": piid if pis_shared else None,
                         "type": pmedia_type,
                     }
-                    last_attempted = piid
                     try:
                         exists = check_item_exists_on_cloud(
                             probe_client,
@@ -2070,10 +2069,11 @@ class MiCloudBackupService:
                         if exc.code == "AUTH_EXPIRED" and on_auth_expired is not None:
                             on_auth_expired(str(exc))
                         break
+                    last_probed = piid
                     if not exists:
                         probed_deleted_set.add(piid)
-                if last_attempted:
-                    ledger.set_verify_probe_cursor(task_id, last_attempted)
+                if last_probed:
+                    ledger.set_verify_probe_cursor(task_id, last_probed)
                 if probed_deleted_set:
                     issues = [it for it in issues if str(it.get("itemId") or "") not in probed_deleted_set]
                     missing_count = max(0, missing_count - len(probed_deleted_set))
