@@ -38,7 +38,7 @@
 
 1. **登录与无感冷换签**：
    - **扫码登录（主路径）**：直接请求 `account.xiaomi.com/pass/serviceLogin?sid=i.mi.com&_json=true&_locale=zh_CN` 与 `longPolling/loginUrl` 获取可复用 `passToken`，轮询确认后跳过未签名跳转链，立即通过 `pc_silent`（携带 `trust_device_auth_token`）与 `i.mi.com/api/user/login` 冷换签获取 `serviceToken`。
-   - **账号密码登录**：支持图形验证码与短信/邮箱二次验证（优先 `trust=true`），同样经冷换签获取 `serviceToken`。
+   - **账号密码登录**：支持手工输入、主动刷新图形验证码与短信/邮箱二次验证（优先 `trust=true`），同样经冷换签获取 `serviceToken`。
    - **导入 cURL / `passToken`（兜底）**：兼容 bash、PowerShell 与 cmd 风格的 DevTools cURL 或手动填写 `userId` + `passToken`，通过实时校验后才会落盘。
    - **Cookie 保护**：解析 `Set-Cookie` 时过滤空值、`EXPIRED` 与 `Max-Age=0`，防止异常回包覆盖有效 `passToken`；冷换签具备单账号互斥锁与失败冷却，严格区分瞬时网络故障与凭据失效。
 2. **端到端加密（Keybag）解锁与分块解密**：
@@ -77,7 +77,8 @@
 | `POST /api/accounts/login-qr/start` | 可选 `{"reloginAccountId"?: "..."}`。启动异步扫码会话，返回 `flowId`、`qrDataUrl`、`timeoutSec` 与 `status: "waiting"`。 |
 | `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error`）；完成后附带 `account` 摘要。 |
 | `POST /api/accounts/login-qr/cancel` | 请求 `{"flowId": "..."}`，立即取消并清理扫码会话。 |
-| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status`（`"completed"` / `"captcha_required"` / `"twofa_required"`）；如需图形验证码返回 `captchaDataUrl`，如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。 |
+| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status`（`"completed"` / `"captcha_required"` / `"twofa_required"`）；如需图形验证码返回 `flowId` 与 `captchaDataUrl`，由用户手工输入图片中的字符；如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。验证码会话失效时返回 `404 LOGIN_FLOW_NOT_FOUND`，须使用账号密码重新发起登录。 |
+| `POST /api/accounts/login-password/captcha-refresh` | 请求 `{"flowId": "..."}`，主动刷新当前密码登录的图形验证码，成功返回 `flowId` 与新的 `captchaDataUrl`；保留当前会话并由用户重新输入图片中的字符。会话过期或已失效返回 `404 LOGIN_FLOW_NOT_FOUND`（重新发起账号密码登录），同一会话正在处理其他请求返回 `409 LOGIN_FLOW_BUSY`（稍后重试）。 |
 | `POST /api/accounts/login-password/verify` | 请求 `{"flowId": "...", "code": "..."}`，提交短信或邮箱二次验证码完成登录。 |
 | `POST /api/accounts/import-credentials` | 请求 `{"curlText"?: "...", "userId"?: "...", "passToken"?: "...", "deviceId"?: "...", "trustDeviceAuthToken"?: "...", "serviceToken"?: "...", "reloginAccountId"?: "..."}`。实时验证通过后保存或更新账号。 |
 | `POST /api/accounts/refresh` | 请求 `{"accountId": "..."}`。刷新账号资料、配额与 E2EE 状态（必要时触发冷换签）。 |

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { LoginRequestGate } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -2749,4 +2750,27 @@ test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
     formatOverlapLabelPreview(['普通录音', '通话录音', 'FM 录音', '应用录音'], 3, '个分类'),
     '普通录音、通话录音、FM 录音 等 4 个分类',
   );
+});
+
+
+test('MiCloud login requests reject duplicates and ignore responses from a cancelled opening', () => {
+  const gate = new LoginRequestGate();
+  const first = gate.begin();
+  assert.ok(first);
+  assert.equal(gate.begin(), null);
+  assert.equal(gate.isCurrent(first), true);
+  // Changing the login method, closing the dialog or discarding a flow aborts
+  // the pending request; a late result/finally must not affect the new one.
+  gate.cancel();
+  assert.equal(first.signal.aborted, true);
+  const second = gate.begin();
+  assert.ok(second);
+  assert.equal(gate.isCurrent(first), false);
+  assert.equal(gate.finish(first), false);
+  assert.equal(gate.begin(), null);
+  assert.equal(gate.isCurrent(second), true);
+  assert.equal(gate.finish(second), true);
+  assert.equal(gate.isCurrent(second), false);
+  assert.ok(gate.begin());
+  gate.cancel();
 });

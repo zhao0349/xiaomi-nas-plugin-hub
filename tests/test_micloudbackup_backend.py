@@ -254,6 +254,169 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
         self.assertEqual(cc_jar["passToken"], "hijack")
         self.assertIn("passToken=orig_pt", seen_cookies["https://cn.account.xiaomi.com/pass"])
 
+    def test_response_date_cookie_expiration_and_max_age_precedence(self) -> None:
+        server_ts = 1735689600.0  # 2025-01-01T00:00:00Z
+        date = "Wed, 01 Jan 2025 00:00:00 GMT"
+        future = "Wed, 01 Jan 2025 00:01:00 GMT"
+        past = "Tue, 31 Dec 2024 23:59:00 GMT"
+        epoch = "Thu, 01 Jan 1970 00:00:00 GMT"
+        headers = email.message.Message()
+        headers.add_header("dAtE", date)
+        for cookie in (
+            f"ick=fixture; Expires={future}",
+            "naive=fixture; Expires=Wed, 01 Jan 2025 00:01:00",
+            f"past=fixture; Expires={past}",
+            f"equal=fixture; Expires={date}",
+            f"renew=fixture; Expires={epoch}; Max-Age=60",
+            f"old=fixture; Max-Age=0; Expires={future}",
+            f"negative=fixture; Max-Age=-10; Expires={future}",
+            f"malformed_age=fixture; Max-Age=+60; Expires={past}",
+            "explicit=EXPIRED; Max-Age=60",
+            "empty=; Max-Age=60",
+            f"legacy_clear=fixture; Expires={epoch}",
+        ):
+            headers.add_header("Set-Cookie", cookie)
+        valid = {"ick": "fixture", "naive": "fixture", "renew": "fixture"}
+        clears = ["past", "equal", "old", "negative", "malformed_age", "explicit", "empty", "legacy_clear"]
+
+        # A fast local clock must not discard a short-lived valid server cookie;
+        # a slow one must not revive a cookie the server has already expired.
+        for offset in (600, -600):
+            with self.subTest(offset=offset), mock.patch.object(auth.time, "time", return_value=server_ts + offset):
+                self.assertEqual(auth.parse_set_cookie_pairs(headers), valid)
+                self.assertEqual(auth.find_expired_set_cookies(headers), clears)
+
+        # Without an unambiguous server Date, retain the previous conservative
+        # local-clock filtering instead of accepting every non-epoch Expires.
+        for missing_or_bad_date in ({}, {"DaTe": "invalid"}, {"Date": date, "date": future}):
+            fallback = {**missing_or_bad_date, "set-cookie": [f"ick=fixture; Expires={future}"]}
+            with mock.patch.object(auth.time, "time", return_value=server_ts + 600):
+                self.assertEqual(auth.parse_set_cookie_pairs(fallback), {})
+                self.assertEqual(auth.find_expired_set_cookies(fallback), ["ick"])
+        with mock.patch.object(auth.time, "time", return_value=server_ts + 600):
+            self.assertEqual(
+                auth.parse_set_cookie_pairs({"DaTe": date, "set-cookie": f"ick=fixture; Expires={future}"}),
+                {"ick": "fixture"},
+            )
+        with mock.patch.object(auth.time, "time", return_value=-1):
+            self.assertEqual(auth.parse_set_cookie_pairs({"Set-Cookie": f"clear=fixture; Expires={epoch}"}), {})
+
+        # On a UTC+8 local clock, timezone-less HTTP/cookie date text is still UTC.
+        if hasattr(time, "tzset"):
+            try:
+                with mock.patch.dict(os.environ, {"TZ": "UTC-8"}):
+                    time.tzset()
+                    self.assertEqual(auth._http_date_timestamp("Wed, 01 Jan 2025 00:01:00"), server_ts + 60)
+                    self.assertEqual(auth._response_date_timestamp({"Date": "Wed, 01 Jan 2025 00:00:00"}), server_ts)
+                    self.assertEqual(auth.parse_set_cookie_pairs(headers), valid)
+            finally:
+                time.tzset()
+
+    def test_password_captcha_cookie_with_server_date_and_fast_local_clock(self) -> None:
+        server_ts = 1735689600.0
+        submitted_cookies: list[str] = []
+
+        def fake_http(url: str, *, headers: dict[str, str] | None = None, **_kw: Any):
+            msg = email.message.Message()
+            msg.add_header("Date", "Wed, 01 Jan 2025 00:00:00 GMT")
+            if "/pass/serviceLogin?" in url:
+                msg.add_header("Set-Cookie", "login_ctx=fixture; Expires=Wed, 01 Jan 2025 00:01:00 GMT")
+                return 200, msg, json.dumps({"sid": "i.mi.com", "callback": "https://i.mi.com/sts", "_sign": "fixture", "qs": "fixture"}).encode("utf-8")
+            if "/pass/serviceLoginAuth2" in url:
+                cookie = (headers or {}).get("Cookie", "")
+                submitted_cookies.append(cookie)
+                if "ick=fixture_ick" not in cookie:
+                    return 200, msg, b'{"captchaUrl":"/pass/getCode?t=1"}'
+                return 200, msg, b'{"code":0,"userId":"1","passToken":"fixture"}'
+            if "/pass/getCode" in url:
+                msg.add_header("Content-Type", "image/png")
+                msg.add_header("Set-Cookie", "ick=fixture_ick; Expires=Wed, 01 Jan 2025 00:01:00 GMT")
+                return 200, msg, b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+            raise AssertionError(url)
+
+        manager = auth.PasswordLoginManager(on_completed=lambda session, _rid: {"userId": session["userId"]}, http_fn=fake_http)
+        with mock.patch.object(auth.time, "time", return_value=server_ts + 600):
+            first = manager.start("fixture", "fixture-password")
+            self.assertEqual(first["status"], "captcha_required")
+            second = manager.start("fixture", "fixture-password", captcha_code="ABCD", flow_id=first["flowId"])
+        self.assertEqual(second["status"], "completed")
+        self.assertIn("login_ctx=fixture", submitted_cookies[0])
+        self.assertIn("ick=fixture_ick", submitted_cookies[1])
+
+
+    def test_cold_renew_rejects_error_after_intermediate_credential(self) -> None:
+        session = {
+            "userId": "100", "deviceId": "fixture",
+            "accountCookies": {"userId": "100", "passToken": "fixture-old-pass"},
+            "cloudCookies": {"serviceToken": "fixture-old-cloud"},
+        }
+        for terminal in (401, 403, 500, 302, 200, 204):
+            with self.subTest(terminal=terminal):
+                calls: list[str] = []
+                persisted: list[dict[str, Any]] = []
+
+                def _http(url: str, **_kw: Any):
+                    calls.append(url)
+                    h = email.message.Message()
+                    if "serviceLogin" in url:
+                        h.add_header("Location", "https://i.mi.com/sts?ticket=fixture")
+                        return 302, h, b""
+                    if "/sts" in url:
+                        h.add_header("Set-Cookie", "serviceToken=fixture-new-cloud; Path=/")
+                        h.add_header("Location", "https://i.mi.com/silentLogin")
+                        return 302, h, b""
+                    self.assertIn("/silentLogin", url)
+                    return terminal, h, b"{}"
+
+                client = auth.MiCloudClient(session, http_fn=_http, on_session_change=persisted.append)
+                result = client.silent_renew(force=True)
+                self.assertEqual(len(calls), 3)  # Never try an alternate route after failure with a partial credential.
+                snap = client.session_snapshot()
+                if terminal in (200, 204):
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(snap["cloudCookies"]["serviceToken"], "fixture-new-cloud")
+                    self.assertEqual(len(persisted), 1)
+                else:
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(snap["cloudCookies"]["serviceToken"], "fixture-old-cloud")
+                    self.assertEqual(persisted, [])
+                    self.assertEqual(result["kind"], "network_error" if terminal == 500 else "auth_expired")
+                    self.assertEqual(client.silent_renew()["reason"], "cooldown")
+                    self.assertEqual(len(calls), 3)
+
+    def test_cold_renew_preserves_existing_fallback_but_stops_on_api_denial(self) -> None:
+        session = {
+            "userId": "100",
+            "accountCookies": {"userId": "100", "passToken": "fixture-pass"},
+            "cloudCookies": {},
+        }
+        for terminal in (401, 403, 200):
+            with self.subTest(terminal=terminal):
+                calls: list[str] = []
+
+                def _http(url: str, **_kw: Any):
+                    calls.append(url)
+                    h = email.message.Message()
+                    if "serviceLogin" in url:
+                        return 200, h, b"{}"  # Prior PC strategy did not mint a credential.
+                    if "/api/user/login" in url:
+                        return terminal, h, b'{"data":{"loginUrl":"https://i.mi.com/sts"}}'
+                    self.assertIn("/sts", url)
+                    h.add_header("Set-Cookie", "serviceToken=fixture-new-cloud; Path=/")
+                    return 200, h, b"{}"
+
+                client = auth.MiCloudClient(session, http_fn=_http)
+                result = client.silent_renew(force=True)
+                if terminal == 200:
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(result["mode"], "api")
+                    self.assertEqual(len(calls), 3)
+                else:
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["kind"], "auth_expired")
+                    self.assertEqual(len(calls), 2)
+                    self.assertNotIn("serviceToken", client.session_snapshot()["cloudCookies"])
+
     def test_cold_silent_renew_and_network_vs_auth_distinction(self) -> None:
         calls: list[str] = []
 

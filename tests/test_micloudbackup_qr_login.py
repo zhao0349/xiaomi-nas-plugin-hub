@@ -1,0 +1,175 @@
+"""Offline QR and common-check regressions; no live credentials or transport."""
+from __future__ import annotations
+
+import email.message
+import json
+import threading
+import unittest
+from unittest import mock
+
+from tests import test_micloudbackup_backend as fixture
+
+
+auth = fixture.auth
+ACCOUNT = "https://account.xiaomi.com"
+ORIGIN = "https://i.mi.com"
+REGION = "https://us.i.mi.com"
+
+
+def response(status: int, payload=None, *, content_type: str | None = None, body: bytes | None = None):
+    headers = email.message.Message()
+    if content_type:
+        headers["Content-Type"] = content_type
+    raw = body if body is not None else json.dumps(payload or {}).encode()
+    return status, headers, raw
+
+
+class QrLoginTest(unittest.TestCase):
+    def test_init_http_refusal_and_missing_or_invalid_image_never_start_poll(self):
+        for failure in ("init401", "qr403", "image401", "image_invalid", "image_empty"):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def http(url, **_kwargs):
+                    calls.append(url)
+                    if "/pass/serviceLogin" in url:
+                        return response(401 if failure == "init401" else 200,
+                                        {"qs": "fixture", "callback": "fixture", "_sign": "fixture"})
+                    if "/longPolling/loginUrl" in url:
+                        return response(403 if failure == "qr403" else 200,
+                                        {"code": 0, "qr": ACCOUNT + "/image", "lp": ACCOUNT + "/poll"})
+                    if url.endswith("/image"):
+                        return response(401 if failure == "image401" else 200, content_type="image/png",
+                                        body={"image_invalid": b"html", "image_empty": b""}.get(failure, b"\x89PNG\r\n\x1a\nfixture"))
+                    self.fail("an unsuccessful initialization must not start a poll")
+
+                manager = auth.QrLoginManager(on_completed=lambda *_: self.fail("unexpected login"), http_fn=http)
+                with mock.patch.object(threading.Thread, "start") as start:
+                    with self.assertRaises(auth.MiCloudError) as exc:
+                        manager.start()
+                self.assertEqual(exc.exception.code, "QR_INIT_FAILED")
+                self.assertFalse(manager._flows)
+                start.assert_not_called()
+                self.assertFalse(any(url.endswith("/poll") for url in calls))
+
+    def poll(self, events, *, timepoints=None):
+        results = []
+        calls = []
+        events = iter(events)
+
+        def http(url, **_kwargs):
+            calls.append(url)
+            event = next(events)
+            if isinstance(event, Exception):
+                raise event
+            status, payload = event
+            return response(status, payload)
+
+        manager = auth.QrLoginManager(
+            on_completed=lambda session, _: (results.append(session) or {"accountId": "fixture"}),
+            http_fn=http, poll_interval_sec=0.05,
+        )
+        cancelled = threading.Event()
+        flow = {"flowId": "fixture", "status": "waiting", "error": None, "account": None, "cancel": cancelled}
+        manager._flows["fixture"] = flow
+        if timepoints is None:
+            manager._poll_loop("fixture", ACCOUNT + "/poll", {}, "fixture_device", 300, cancelled, None)
+        else:
+            with mock.patch.object(auth.time, "monotonic", side_effect=timepoints):
+                manager._poll_loop("fixture", ACCOUNT + "/poll", {}, "fixture_device", 1, cancelled, None)
+        return manager.status("fixture"), results, calls
+
+    def test_refused_poll_is_terminal_and_never_accepts_body_credentials(self):
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                flow, completed, calls = self.poll([(status, {"userId": "100", "passToken": "fixture"})])
+                self.assertEqual(flow["status"], "error")
+                self.assertIn(f"HTTP {status}", flow["error"])
+                self.assertFalse(completed)
+                self.assertEqual(len(calls), 1)
+
+    def test_waiting_scanned_and_expired_are_distinct(self):
+        flow, completed, calls = self.poll([(200, {"code": 70016}), (200, {"code": 70002}),
+                                           (200, {"code": 70008})])
+        self.assertEqual(flow["status"], "expired")
+        self.assertFalse(completed)
+        self.assertEqual(len(calls), 3)
+        flow, completed, _ = self.poll([(503, {})], timepoints=[0, 0, 12])
+        self.assertEqual(flow["status"], "error")
+        self.assertIn("HTTP 503", flow["error"])
+        self.assertFalse(completed)
+        flow, completed, _ = self.poll([TimeoutError()], timepoints=[0, 0, 12])
+        self.assertEqual(flow["status"], "expired")
+        self.assertIn("超时", flow["error"])
+        self.assertFalse(completed)
+
+    def test_confirmation_uses_only_existing_explicit_accepted_flow(self):
+        flow, completed, calls = self.poll([(200, {"code": 70002}), (200, {"code": 0, "userId": "100",
+                                                                        "passToken": "fixture", "location": ORIGIN + "/fixture"})])
+        self.assertEqual(flow["status"], "completed")
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(url.endswith("/poll") for url in calls))
+        for payload in (
+            {"code": 90001, "userId": "100", "passToken": "fixture"},
+            {"code": 0, "userId": "100", "passToken": "fixture", "notificationUrl": ACCOUNT + "/fixture"},
+            {"code": "invalid"},
+        ):
+            flow, completed, calls = self.poll([(200, payload)])
+            self.assertEqual(flow["status"], "error")
+            self.assertFalse(completed)
+            self.assertEqual(len(calls), 1)
+
+
+class CommonCheckTest(unittest.TestCase):
+    def check(self, responses, *, renewal_ok=True):
+        calls = []
+        events = iter(responses)
+
+        def http(url, **_kwargs):
+            calls.append(url)
+            status, payload = next(events)
+            return response(status, payload)
+
+        client = auth.MiCloudClient(
+            {"origin": ORIGIN, "userId": "100", "accountCookies": {"passToken": "fixture"},
+             "cloudCookies": {"serviceToken": "fixture"}}, http_fn=http,
+        )
+        with mock.patch.object(client, "silent_renew", return_value={"ok": renewal_ok}) as renewal:
+            result = client.common_check()
+        return result, calls, renewal.call_count, client.session_snapshot()["origin"]
+
+    def test_regional_check_applies_existing_single_renewal(self):
+        redirect = {"code": 308, "data": {"redirectUrl": REGION + "/"}}
+        result, calls, renews, origin = self.check([(200, redirect), (401, {}), (200, {"code": 0})])
+        self.assertEqual(result["code"], 0)
+        self.assertEqual(calls, [ORIGIN + "/common/check", REGION + "/common/check", REGION + "/common/check"])
+        self.assertEqual(renews, 1)
+        self.assertEqual(origin, REGION)
+        result, calls, renews, _ = self.check([(401, {}), (200, redirect), (401, {})])
+        self.assertEqual(result["http"], 401)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(renews, 1)
+
+    def test_region_refusals_and_untrusted_redirects_stop(self):
+        redirect = {"code": 308, "data": {"redirectUrl": REGION + "/"}}
+        result, calls, renews, _ = self.check([(200, redirect), (403, {})])
+        self.assertEqual(result["http"], 403)
+        self.assertEqual(renews, 0)
+        self.assertEqual(len(calls), 2)
+        result, calls, renews, origin = self.check([(403, redirect)])
+        self.assertEqual(result["http"], 403)
+        self.assertEqual(calls, [ORIGIN + "/common/check"])
+        self.assertEqual(renews, 0)
+        self.assertEqual(origin, ORIGIN)
+        for url in ("http://us.i.mi.com/", "https://example.invalid/", "https://us.i.mi.com:8443/"):
+            with self.subTest(url=url):
+                result, calls, renews, origin = self.check([(200, {"code": 308, "data": {"redirectUrl": url}})])
+                self.assertEqual(result["code"], 308)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(renews, 0)
+                self.assertEqual(origin, ORIGIN)
+
+
+if __name__ == "__main__":
+    unittest.main()

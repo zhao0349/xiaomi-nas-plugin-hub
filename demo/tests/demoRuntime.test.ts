@@ -2572,3 +2572,62 @@ test('MiCloudBackup demo supports drive folders, 3 sync modes, verify, and valid
   assert.equal(repBody.ok, true);
   assert.equal(repBody.report.missingCount, 1);
 });
+
+
+test('MiCloudBackup password CAPTCHA supports manual refresh and rejects stale or expired challenges', async () => {
+  const router = new DemoBackendRouter();
+  // This map contains only local, generated demo challenges. No real Xiaomi
+  // account or external CAPTCHA is involved in the regression.
+  const mock = router.plugins.micloudbackup as unknown as {
+    passwordFlows: Map<string, { code: string; updatedAt: number }>;
+  };
+  const credentials = { account: 'synthetic-demo', password: 'demo-only' };
+  const submit = async (path: string, body: Record<string, unknown>) => {
+    const response = await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/${path}`, {
+      method: 'POST',
+      bodyText: JSON.stringify(body),
+    });
+    return {
+      status: response.status,
+      data: await response.json() as {
+        status?: string; flowId?: string; captchaDataUrl?: string; errorCode?: string;
+        account?: { accountId: string };
+      },
+    };
+  };
+  const first = await submit('start', credentials);
+  assert.equal(first.status, 200);
+  assert.equal(first.data.status, 'captcha_required');
+  assert.ok(first.data.flowId);
+  assert.match(first.data.captchaDataUrl || '', /^data:image\/svg\+xml;base64,/);
+  const flowId = first.data.flowId!;
+  const oldCode = mock.passwordFlows.get(flowId)!.code;
+  const refreshed = await submit('captcha-refresh', { flowId });
+  assert.equal(refreshed.status, 200);
+  assert.equal(refreshed.data.flowId, flowId);
+  assert.notEqual(refreshed.data.captchaDataUrl, first.data.captchaDataUrl);
+  assert.notEqual(mock.passwordFlows.get(flowId)!.code, oldCode);
+
+  const stale = await submit('start', { ...credentials, flowId, captchaCode: oldCode });
+  assert.equal(stale.status, 200);
+  assert.equal(stale.data.status, 'captcha_required');
+  assert.equal(stale.data.account, undefined);
+  const currentCode = mock.passwordFlows.get(flowId)!.code;
+  const done = await submit('start', { ...credentials, flowId, captchaCode: currentCode });
+  assert.equal(done.status, 200);
+  assert.equal(done.data.status, 'completed');
+  assert.ok(done.data.account?.accountId);
+  assert.equal((await submit('captcha-refresh', { flowId })).data.errorCode, 'LOGIN_FLOW_NOT_FOUND');
+
+  const second = await submit('start', credentials);
+  const expiredId = second.data.flowId!;
+  mock.passwordFlows.get(expiredId)!.updatedAt -= 601000;
+  const expired = await submit('captcha-refresh', { flowId: expiredId });
+  assert.equal(expired.status, 404);
+  assert.equal(expired.data.errorCode, 'LOGIN_FLOW_NOT_FOUND');
+  assert.equal((await submit('start', { ...credentials, flowId: expiredId })).status, 404);
+  const restarted = await submit('start', credentials);
+  assert.equal(restarted.status, 200);
+  assert.equal(restarted.data.status, 'captcha_required');
+  assert.notEqual(restarted.data.flowId, expiredId);
+});
