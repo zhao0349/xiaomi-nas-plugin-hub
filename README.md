@@ -25,7 +25,7 @@
 | Motrix | Motrix 下载管理与网关代理适配 | `motrix` | [直链、磁力链与下载引擎](docs/MOTRIX_API_CONTRACT.md) |
 | 115 网盘同步 | 115 网盘文件同步任务管理 | `115sync` | [115 授权与同步](docs/115SYNC_API_CONTRACT.md) |
 | 阿里云盘同步 | 阿里云盘文件同步任务管理 | `aliyundrivesync` | [阿里云盘授权与同步](docs/ALIYUNDRIVESYNC_API_CONTRACT.md) |
-| 小米云备份 | 直连小米云备份相册与视频，支持多账号、端到端加密解锁与私密相册隔离 | `micloudbackup` | [云相册接口与加密契约](docs/MICLOUDBACKUP_API_CONTRACT.md) |
+| 小米云备份 | 直连小米云备份相册、视频与云录音，支持多账号、端到端加密解锁与私密相册隔离 | `micloudbackup` | [云相册与录音接口与加密契约](docs/MICLOUDBACKUP_API_CONTRACT.md) |
 | WebDAV 文件桥 | 将 NAS 目录通过 HTTPS 共享给播放器和电脑，支持 DDNS、frp、网盘下载与定时复制 | `webdav` | [共享、远程访问与文件传输](docs/WEBDAV_API_CONTRACT.md) |
 | 摄像头录像 | 管理 RTSP 摄像头和录像目录，查看直播、按日期回放和下载录像 | `nvr` | [录像、播放与下载](docs/NVR_API_CONTRACT.md) · [电脑端运动检测评测](scripts/nvr-motion-eval/README.md) |
 | 小爱点歌台 | 在小爱音箱上连续播放 NAS 歌单，支持小米云点歌和 DLNA 局域网播放 | `songloft` | [绑定音箱与点歌](adapters/songloft/README.md) |
