@@ -942,6 +942,135 @@ class HubDiagnosticsTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_micloud_login_diagnostics_keep_only_safe_stage_facts(self) -> None:
+        import email.message
+        import email.utils
+        import io
+        import logging
+        import time
+
+        from hub import log_utils
+        from tests.test_micloudbackup_backend import auth, mcb_app, service, DataPoolSandbox
+
+        private_marker = "SYNTHETIC_NEVER_LOG_VALUE"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            self._prepare_nas_with_secrets(root, plant_corrupt_lan_auth=False)
+            hub_base = root / "data/plugin/plugin-hub"
+            stream = io.StringIO()
+            logger = log_utils.configure_service_logger(
+                "micloudbackup", root=root, log_dir=hub_base / "logs",
+                stream=stream, level=logging.INFO, dedup_window_sec=0.0,
+            )
+            self.addCleanup(log_utils._close_handlers, logger)
+            date_headers = email.message.Message()
+            date_headers["Date"] = email.utils.formatdate(time.time() + 120, usegmt=True)
+            date_headers["Set-Cookie"] = f"fixture={private_marker}"
+            auth.log_login_stage(
+                logger, mode="qr", stage="poll", outcome="waiting", http=401,
+                mi_code="70016", headers=date_headers, identity_present=False,
+                challenge_present=True, raw_response=private_marker, flow_id=private_marker,
+                qr_present=private_marker,  # non-boolean values are never logged
+            )
+            auth.log_login_stage(
+                logger, mode="password", stage="submit", outcome="failed",
+                mi_code=private_marker, err_code=private_marker, http=private_marker,
+                state_header_present=False,
+            )
+            # Exercise a real MiCloudClient's forced login renewal with only offline responses.
+            def _http(url: str, **_kw):
+                if "/api/user/login" in url:
+                    return 200, date_headers, b'{"code":70016,"data":{}}'
+                return 401, date_headers, b"{}"
+
+            mc = auth.MiCloudClient(
+                {"loginMethod": "qr", "userId": "100", "deviceId": "fixture-device",
+                 "accountCookies": {"passToken": private_marker}},
+                http_fn=_http, logger=logger,
+            )
+            self.assertFalse(mc.silent_renew(force=True)["ok"])
+
+            # The service/WSGI paths should retain fixed failure stages while excluding
+            # both the request data and even a hostile unexpected exception message.
+            class _FailingClient:
+                def silent_renew(self, *, force=False):
+                    return {"ok": False, "reason": private_marker}
+
+            pool = root / "nas" / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            svc = service.MiCloudBackupService(
+                root / "fixture-state",
+                DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False),
+                logger=logger,
+                qr_manager=SimpleNamespace(close=lambda: None),
+                password_manager=SimpleNamespace(close=lambda: None),
+                client_factory=lambda *_a: _FailingClient(),
+                start_scheduler=False, start_realtime=False,
+            )
+            try:
+                with self.assertRaises(auth.MiCloudError) as err:
+                    svc._finalize_login(
+                        {"loginMethod": "qr", "userId": "100",
+                         "accountCookies": {"passToken": private_marker}}, None,
+                    )
+                self.assertEqual(err.exception.code, "AUTH_RENEW_FAILED")
+
+                def _bad_login(_payload):
+                    raise RuntimeError(private_marker + " https://example.invalid/?ticket=fixture")
+
+                def _known_failure(_payload):
+                    raise auth.MiCloudError("LOGIN_FAILED", private_marker, 401)
+
+                for func, status in ((_bad_login, "500"), (_known_failure, "401")):
+                    svc.password_login_start = func
+                    body = json.dumps({"account": private_marker, "password": private_marker,
+                                       "flowId": private_marker}).encode("utf-8")
+                    response = []
+                    app = mcb_app.create_application(svc)
+                    app({
+                        "REMOTE_USER": svc.sandbox.owner_id,
+                        "PATH_INFO": "/api/accounts/login-password/start",
+                        "REQUEST_METHOD": "POST", "QUERY_STRING": f"secret={private_marker}",
+                        "CONTENT_TYPE": "application/json", "CONTENT_LENGTH": str(len(body)),
+                        "wsgi.input": io.BytesIO(body),
+                    }, lambda stat, _hdrs: response.append(stat))
+                    self.assertTrue(response[0].startswith(status))
+            finally:
+                svc.close()
+
+            # Both real output handlers apply redaction. Diagnostics performs its own
+            # second pass; verify the non-secret labels survive it unchanged.
+            journal = stream.getvalue()
+            self.assertNotIn(private_marker, journal)
+            self.assertNotIn("fixture-device", journal)
+            self.assertNotIn("https://", journal)
+            self.assertNotIn("Traceback", journal)
+            self.assertRegex(journal, r"server_clock_delta_sec=11[89]|server_clock_delta_sec=12[01]")
+            for line in journal.splitlines():
+                cleaned, reason = diag_mod.sanitize_log_message(line)
+                self.assertIsNone(reason)
+                self.assertIsNotNone(cleaned)
+            report = diag_mod.collect_diagnostics(
+                root=root, catalog_dir=hub_base / "catalog",
+                public_key=hub_base / "trusted-repository-public.pem",
+                user_id="u10001", include_logs=True,
+                log_runner=lambda *_a: SimpleNamespace(returncode=0, stdout="", stderr=""),
+            )
+            entries = [e["message"] for e in report["logs"]["persistentEntries"] if e["service"] == "micloudbackup"]
+            exported = "\n".join(entries)
+            self.assertIn("mode=qr stage=poll outcome=waiting http_status=401 mi_code=70016", exported)
+            self.assertIn("identity_present=false challenge_present=true", exported)
+            self.assertIn("mode=qr stage=renew_pc outcome=failed http_status=401", exported)
+            self.assertIn("mode=qr stage=cloud_renew outcome=failed err_code=AUTH_RENEW_FAILED", exported)
+            self.assertIn("mode=password stage=api_start outcome=failed http_status=401 err_code=LOGIN_FAILED", exported)
+            self.assertIn("mode=password stage=api_start outcome=failed http_status=500 err_code=INTERNAL_ERROR", exported)
+            self.assertIn("err_code=OTHER_ERROR", exported)
+            self.assertNotIn(private_marker, exported)
+            self.assertNotIn("https://", exported)
+            self.assertNotIn("flowId", exported)
+            self.assertNotIn("[REDACTED]", exported)
+
     def test_persistent_logs_collection_redaction_symlinks_and_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

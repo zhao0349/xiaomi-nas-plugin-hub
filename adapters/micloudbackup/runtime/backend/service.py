@@ -40,6 +40,7 @@ from auth import (
     MiCloudError,
     PasswordLoginManager,
     QrLoginManager,
+    log_login_stage,
     mask_user_id,
     parse_curl_or_manual_credentials,
 )
@@ -395,7 +396,7 @@ class MiCloudBackupService:
         self._lock = threading.RLock()
         self._reconcile_lock = threading.Lock()
         self._client_factory = client_factory or (
-            lambda session, cb: MiCloudClient(session, on_session_change=cb)
+            lambda session, cb: MiCloudClient(session, on_session_change=cb, logger=logger)
         )
         self._clients: dict[str, MiCloudClient] = {}
         self._ledgers: dict[str, AccountLedger] = {}
@@ -412,8 +413,8 @@ class MiCloudBackupService:
         self._sessions: dict[str, dict[str, Any]] = dict(sec.get("sessions") or {})
         self._e2ee_keys: dict[str, dict[str, Any]] = dict(sec.get("e2eeKeys") or {})
 
-        self._qr_manager = qr_manager or QrLoginManager(on_completed=self._finalize_login)
-        self._password_manager = password_manager or PasswordLoginManager(on_completed=self._finalize_login)
+        self._qr_manager = qr_manager or QrLoginManager(on_completed=self._finalize_login, logger=logger)
+        self._password_manager = password_manager or PasswordLoginManager(on_completed=self._finalize_login, logger=logger)
 
         self._start_realtime = bool(start_scheduler if start_realtime is None else start_realtime)
         self._realtime = RealtimePushManager(
@@ -847,7 +848,14 @@ class MiCloudBackupService:
     # ------------------------------------------------------------------
 
     def _finalize_login(self, session: dict[str, Any], relogin_account_id: str | None) -> dict[str, Any]:
+        mode = session.get("loginMethod") or "unknown"
         user_id = str(session.get("userId") or "").strip()
+        log_login_stage(
+            self.logger, mode=mode, stage="finalize_begin", outcome="started",
+            identity_present=bool(user_id), relogin_requested=bool(relogin_account_id),
+            pass_credential_present=bool((session.get("accountCookies") or {}).get("passToken")),
+            cloud_credential_present=bool((session.get("cloudCookies") or {}).get("serviceToken")),
+        )
         if not user_id:
             raise MiCloudError("AUTH_MISSING_USER", "登录响应缺少 userId", 502)
 
@@ -891,10 +899,21 @@ class MiCloudBackupService:
         client_ref.append(client)
         if not (session.get("cloudCookies") or {}).get("serviceToken"):
             renew = client.silent_renew(force=True)
-            if not renew.get("ok"):
+            renew_ok = bool(renew.get("ok"))
+            log_login_stage(
+                self.logger, mode=mode, stage="cloud_renew", outcome="ok" if renew_ok else "failed",
+                renew_required=True, cloud_credential_present=renew_ok,
+                err_code=None if renew_ok else "AUTH_RENEW_FAILED",
+            )
+            if not renew_ok:
                 raise MiCloudError("AUTH_RENEW_FAILED", "无法使用 passToken 换取小米云访问凭据，请检查网络或重新登录", 401)
         chk = client.common_check()
-        if chk.get("http") != 200 or chk.get("code") != 0:
+        check_ok = chk.get("http") == 200 and chk.get("code") == 0
+        log_login_stage(
+            self.logger, mode=mode, stage="cloud_check", outcome="ok" if check_ok else "failed",
+            http=chk.get("http"), mi_code=chk.get("code"), err_code=None if check_ok else "AUTH_CHECK_FAILED",
+        )
+        if not check_ok:
             raise MiCloudError("AUTH_CHECK_FAILED", f"小米云会话校验失败（HTTP {chk.get('http')}, code={chk.get('code')}）", 401)
 
         info = fetch_profile_and_quota(client)
@@ -939,7 +958,7 @@ class MiCloudBackupService:
         self._reconcile_realtime()
         with self._lock:
             view = self._public_account_view(account_id)
-        self._log(logging.INFO, "account_authenticated", account_id=account_id, method=session.get("loginMethod"))
+        log_login_stage(self.logger, mode=mode, stage="finalize_done", outcome="ok")
         return view
 
     def qr_login_start(self, relogin_account_id: str | None = None) -> dict[str, Any]:
@@ -968,6 +987,9 @@ class MiCloudBackupService:
             relogin_account_id=relogin_id,
             device_id=dev_id,
         )
+
+    def password_login_captcha_refresh(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._password_manager.refresh_captcha(str(payload.get("flowId") or "").strip())
 
     def password_login_verify(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._password_manager.verify_2fa(

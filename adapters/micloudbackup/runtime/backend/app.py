@@ -29,7 +29,7 @@ try:
 except ImportError:  # pragma: no cover - isolated unit tests
     _mcb_log_utils = None  # type: ignore[assignment]
 
-from auth import MiCloudError
+from auth import MiCloudError, log_login_stage
 from e2ee import E2eeError
 from service import MiCloudBackupService
 
@@ -117,6 +117,8 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
         return svc.qr_login_cancel(str(body.get("flowId") or "").strip())
     if path == "/api/accounts/login-password/start":
         return svc.password_login_start(body)
+    if path == "/api/accounts/login-password/captcha-refresh":
+        return svc.password_login_captcha_refresh(body)
     if path == "/api/accounts/login-password/verify":
         return svc.password_login_verify(body)
     if path == "/api/accounts/import-credentials":
@@ -163,9 +165,22 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
     raise MiCloudError("NOT_FOUND", "未知的操作接口", 404)
 
 
+# Map login endpoints to fixed diagnostic labels. Never log the route/query itself.
+_LOGIN_API_STAGES = {
+    "/api/accounts/login-qr/start": ("qr", "api_start"),
+    "/api/accounts/login-qr/status": ("qr", "api_status"),
+    "/api/accounts/login-qr/cancel": ("qr", "api_cancel"),
+    "/api/accounts/login-password/start": ("password", "api_start"),
+    "/api/accounts/login-password/verify": ("password", "api_verify"),
+    "/api/accounts/login-password/captcha-refresh": ("password", "api_refresh"),
+    "/api/accounts/import-credentials": ("import", "api_import"),
+}
+
+
 def create_application(svc: MiCloudBackupService):
     def application(environ: dict[str, Any], start_response):
         status = 200
+        login_api_stage = _LOGIN_API_STAGES.get(str(environ.get("PATH_INFO") or ""))
         try:
             if environ.get("REMOTE_USER") != svc.sandbox.owner_id:
                 raise MiCloudError("FORBIDDEN", "请从机主的插件市场打开小米云备份", 403)
@@ -182,33 +197,49 @@ def create_application(svc: MiCloudBackupService):
         except (MiCloudError, E2eeError) as exc:
             status = exc.status
             payload = {"ok": False, "error": exc.message, "errorCode": exc.code}
-            _mcb_log(
-                logging.ERROR if status >= 500 else logging.WARNING,
-                "http_api_error",
-                method=environ.get("REQUEST_METHOD", "GET"),
-                status=status,
-                error_code=exc.code,
-            )
+            if login_api_stage is not None:
+                mode, stage = login_api_stage
+                log_login_stage(getattr(svc, "logger", None) or _mcb_logger(), mode=mode, stage=stage,
+                                http=status, err_code=exc.code, outcome="failed")
+            else:
+                _mcb_log(
+                    logging.ERROR if status >= 500 else logging.WARNING,
+                    "http_api_error",
+                    method=environ.get("REQUEST_METHOD", "GET"),
+                    status=status,
+                    error_code=exc.code,
+                )
         except SecurityBoundaryError as exc:
             status = exc.status
             payload = {"ok": False, "error": str(exc), "errorCode": exc.code}
-            _mcb_log(
-                logging.ERROR if status >= 500 else logging.WARNING,
-                "security_boundary_rejected",
-                method=environ.get("REQUEST_METHOD", "GET"),
-                status=status,
-                error_code=exc.code,
-            )
+            if login_api_stage is not None:
+                mode, stage = login_api_stage
+                log_login_stage(getattr(svc, "logger", None) or _mcb_logger(), mode=mode, stage=stage,
+                                http=status, err_code=exc.code, outcome="failed")
+            else:
+                _mcb_log(
+                    logging.ERROR if status >= 500 else logging.WARNING,
+                    "security_boundary_rejected",
+                    method=environ.get("REQUEST_METHOD", "GET"),
+                    status=status,
+                    error_code=exc.code,
+                )
         except Exception as exc:
             status = 500
             payload = {"ok": False, "error": "内部服务处理异常，请稍后重试", "errorCode": "INTERNAL_ERROR"}
-            _mcb_log(
-                logging.ERROR,
-                "http_unhandled_exception",
-                method=environ.get("REQUEST_METHOD", "GET"),
-                exc_type=type(exc).__name__,
-                exc_info=True,
-            )
+            if login_api_stage is not None:
+                mode, stage = login_api_stage
+                # A login exception or its traceback may carry upstream credentials.
+                log_login_stage(getattr(svc, "logger", None) or _mcb_logger(), mode=mode, stage=stage,
+                                http=status, err_code="INTERNAL_ERROR", outcome="failed")
+            else:
+                _mcb_log(
+                    logging.ERROR,
+                    "http_unhandled_exception",
+                    method=environ.get("REQUEST_METHOD", "GET"),
+                    exc_type=type(exc).__name__,
+                    exc_info=True,
+                )
 
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         start_response(

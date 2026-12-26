@@ -1,11 +1,38 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../../components/HyperGlassTextarea';
 import { SegmentedControl } from '../../components/SegmentedControl';
-import { mcbGet, mcbPost } from './client';
+import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import type { MiCloudAccountSummary } from './types';
 
 type LoginTab = 'qr' | 'password' | 'import';
+
+/** One in-flight credential request; aborted/older requests cannot publish UI state. */
+export class LoginRequestGate {
+  private active: AbortController | null = null;
+
+  begin(): AbortController | null {
+    if (this.active) return null;
+    this.active = new AbortController();
+    return this.active;
+  }
+
+  isCurrent(request: AbortController): boolean {
+    return this.active === request && !request.signal.aborted;
+  }
+
+  finish(request: AbortController): boolean {
+    if (!this.isCurrent(request)) return false;
+    this.active = null;
+    return true;
+  }
+
+  cancel(): void {
+    const request = this.active;
+    this.active = null;
+    request?.abort();
+  }
+}
 
 interface QrStartResp {
   flowId: string;
@@ -60,6 +87,8 @@ export function AccountLoginModal({
   const [passwordInput, setPasswordInput] = useState('');
   const [captchaUrl, setCaptchaUrl] = useState('');
   const [captchaCode, setCaptchaCode] = useState('');
+  const [captchaRefreshing, setCaptchaRefreshing] = useState(false);
+  const credentialRequests = useRef(new LoginRequestGate());
   const [pwFlowId, setPwFlowId] = useState('');
   const [twofaChannel, setTwofaChannel] = useState<'phone' | 'email' | null>(null);
   const [twofaTarget, setTwofaTarget] = useState('');
@@ -84,8 +113,19 @@ export function AccountLoginModal({
     }
   }, []);
 
+  const clearPasswordChallenge = useCallback(() => {
+    setCaptchaUrl('');
+    setCaptchaCode('');
+    setCaptchaRefreshing(false);
+    setPwFlowId('');
+    setTwofaChannel(null);
+    setTwofaTarget('');
+    setTwofaCode('');
+  }, []);
+
   const resetAll = useCallback(() => {
     stopQrPolling(true);
+    credentialRequests.current.cancel();
     setError('');
     setBusy(false);
     setQrFlowId('');
@@ -93,28 +133,28 @@ export function AccountLoginModal({
     setQrStatus('');
     setAccountInput('');
     setPasswordInput('');
-    setCaptchaUrl('');
-    setCaptchaCode('');
-    setPwFlowId('');
-    setTwofaChannel(null);
-    setTwofaTarget('');
-    setTwofaCode('');
+    clearPasswordChallenge();
     setCurlText('');
     setManualUid('');
     setManualPassToken('');
     setManualDeviceId('');
-  }, [stopQrPolling]);
+  }, [stopQrPolling, clearPasswordChallenge]);
+
+  // Invalidate on the commit that closes or retargets the dialog, before any
+  // queued credential response can publish state into a subsequent opening.
+  useLayoutEffect(() => () => {
+    credentialRequests.current.cancel();
+  }, [isOpen, reloginAccount?.accountId]);
 
   useEffect(() => {
-    if (!isOpen) {
-      resetAll();
-      return;
-    }
+    resetAll();
+    if (!isOpen) return;
     setTab('qr');
     return () => {
       stopQrPolling(true);
+      credentialRequests.current.cancel();
     };
-  }, [isOpen, resetAll, stopQrPolling]);
+  }, [isOpen, reloginAccount?.accountId, resetAll, stopQrPolling]);
 
   const startQr = useCallback(async () => {
     stopQrPolling(true);
@@ -171,17 +211,39 @@ export function AccountLoginModal({
 
   const handleTabChange = (next: string) => {
     const nextTab = next as LoginTab;
+    if (nextTab === tab) return;
+    credentialRequests.current.cancel();
+    setBusy(false);
+    if (tab === 'password') clearPasswordChallenge();
     if (nextTab !== 'qr') {
       stopQrPolling(true);
       setQrFlowId('');
       setQrStatus('');
-      setBusy(false);
     }
     setError('');
     setTab(nextTab);
   };
 
+  const handleClose = () => {
+    credentialRequests.current.cancel();
+    stopQrPolling(true);
+    onClose();
+  };
+
+  const handlePasswordError = (error: unknown, fallback: string): boolean => {
+    if (error instanceof MiCloudApiError && error.code === 'LOGIN_FLOW_NOT_FOUND') {
+      clearPasswordChallenge();
+      setError('登录验证会话已失效，请重新点击「登录」开始验证。');
+      return true;
+    }
+    setError(error instanceof Error ? error.message : fallback);
+    return false;
+  };
+
   const handlePasswordSubmit = async () => {
+    if (!accountInput.trim() || !passwordInput || (pwFlowId && (!captchaUrl || !captchaCode.trim()))) return;
+    const request = credentialRequests.current.begin();
+    if (!request) return;
     setError('');
     setBusy(true);
     try {
@@ -191,43 +253,96 @@ export function AccountLoginModal({
         captchaCode: captchaCode.trim(),
         flowId: pwFlowId || undefined,
         reloginAccountId: reloginAccount?.accountId,
-      });
+      }, request.signal);
+      if (!credentialRequests.current.isCurrent(request)) return;
       if (resp.status === 'completed' && resp.account) {
         onSuccess(resp.account);
-      } else if (resp.status === 'captcha_required') {
-        setPwFlowId(resp.flowId || '');
+      } else if (resp.status === 'captcha_required' && resp.flowId) {
+        setPwFlowId(resp.flowId);
         setCaptchaUrl(resp.captchaDataUrl || '');
         setCaptchaCode('');
-      } else if (resp.status === 'twofa_required') {
-        setPwFlowId(resp.flowId || '');
+      } else if (resp.status === 'twofa_required' && resp.flowId) {
+        setPwFlowId(resp.flowId);
+        setCaptchaUrl('');
+        setCaptchaCode('');
         setTwofaChannel(resp.channel || 'phone');
         setTwofaTarget(resp.maskedTarget || '');
         setTwofaCode('');
+      } else {
+        clearPasswordChallenge();
+        setError('登录验证响应不完整，请重新点击「登录」。');
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '登录失败，请检查账号和密码');
+      if (credentialRequests.current.isCurrent(request)) {
+        handlePasswordError(e, '登录失败，请检查账号和密码');
+      }
     } finally {
-      setBusy(false);
+      if (credentialRequests.current.finish(request)) setBusy(false);
+    }
+  };
+
+  const handleCaptchaRefresh = async () => {
+    if (!pwFlowId || twofaChannel) return;
+    const request = credentialRequests.current.begin();
+    if (!request) return;
+    setError('');
+    setBusy(true);
+    setCaptchaRefreshing(true);
+    try {
+      const resp = await mcbPost<{ flowId: string; captchaDataUrl: string }>(
+        'accounts/login-password/captcha-refresh',
+        { flowId: pwFlowId },
+        request.signal,
+      );
+      if (!credentialRequests.current.isCurrent(request)) return;
+      if (!resp.flowId || !resp.captchaDataUrl) {
+        clearPasswordChallenge();
+        setError('刷新验证码响应不完整，请重新点击「登录」。');
+        return;
+      }
+      setPwFlowId(resp.flowId);
+      setCaptchaUrl(resp.captchaDataUrl);
+      setCaptchaCode('');
+    } catch (e) {
+      if (!credentialRequests.current.isCurrent(request)) return;
+      if (handlePasswordError(e, '验证码刷新失败，请重试')) return;
+      // A transport failure could have arrived after the server changed the
+      // challenge. Do not allow the old image/code to be submitted, but allow
+      // another explicit refresh. A definite flow-busy response did not refresh.
+      if (!(e instanceof MiCloudApiError && e.code === 'LOGIN_FLOW_BUSY')) {
+        setCaptchaUrl('');
+        setCaptchaCode('');
+      }
+    } finally {
+      if (credentialRequests.current.finish(request)) {
+        setBusy(false);
+        setCaptchaRefreshing(false);
+      }
     }
   };
 
   const handleTwofaVerify = async () => {
+    if (!pwFlowId || !twofaCode.trim()) return;
+    const request = credentialRequests.current.begin();
+    if (!request) return;
     setError('');
     setBusy(true);
     try {
       const resp = await mcbPost<{ account: MiCloudAccountSummary }>('accounts/login-password/verify', {
         flowId: pwFlowId,
         code: twofaCode.trim(),
-      });
-      onSuccess(resp.account);
+      }, request.signal);
+      if (credentialRequests.current.isCurrent(request)) onSuccess(resp.account);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '二次验证失败，请重试');
+      if (credentialRequests.current.isCurrent(request)) handlePasswordError(e, '二次验证失败，请重试');
     } finally {
-      setBusy(false);
+      if (credentialRequests.current.finish(request)) setBusy(false);
     }
   };
 
   const handleImportSubmit = async () => {
+    const request = credentialRequests.current.begin();
+    if (!request) return;
     setError('');
     setBusy(true);
     try {
@@ -237,18 +352,20 @@ export function AccountLoginModal({
         passToken: manualPassToken.trim() || undefined,
         deviceId: manualDeviceId.trim() || undefined,
         reloginAccountId: reloginAccount?.accountId,
-      });
-      onSuccess(resp.account);
+      }, request.signal);
+      if (credentialRequests.current.isCurrent(request)) onSuccess(resp.account);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '导入凭据验证失败');
+      if (credentialRequests.current.isCurrent(request)) {
+        setError(e instanceof Error ? e.message : '导入凭据验证失败');
+      }
     } finally {
-      setBusy(false);
+      if (credentialRequests.current.finish(request)) setBusy(false);
     }
   };
 
   const footer = (
     <div className="mcb-field-row">
-      <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
+      <button type="button" className="hg-btn" onClick={handleClose} disabled={busy && tab === 'qr'}>
         取消
       </button>
       {tab === 'qr' ? (
@@ -277,10 +394,10 @@ export function AccountLoginModal({
             type="button"
             className="hg-btn hg-btn-primary"
             onClick={() => void handlePasswordSubmit()}
-            disabled={busy || !accountInput.trim() || !passwordInput}
+            disabled={busy || !accountInput.trim() || !passwordInput || Boolean(pwFlowId && (!captchaUrl || !captchaCode.trim()))}
             data-testid="mcb-pw-submit-btn"
           >
-            {busy ? '登录中…' : '登录'}
+            {captchaRefreshing ? '刷新中…' : busy ? '登录中…' : '登录'}
           </button>
         )
       ) : (
@@ -303,7 +420,7 @@ export function AccountLoginModal({
       modalId="mcb-login-modal"
       title={reloginAccount ? `重新登录：${reloginAccount.nickname}` : '添加小米账号'}
       subtitle="凭据仅存储在 NAS 本地 0600 文件中，支持多账号独立隔离。"
-      onClose={onClose}
+      onClose={handleClose}
       footer={footer}
       dialogTestId="mcb-login-dialog"
     >
@@ -351,6 +468,7 @@ export function AccountLoginModal({
                   className="hg-input mcb-code-input"
                   value={twofaCode}
                   onChange={(e) => setTwofaCode(e.target.value)}
+                disabled={busy}
                   placeholder="请输入验证码"
                   autoComplete="one-time-code"
                   data-testid="mcb-2fa-input"
@@ -365,7 +483,14 @@ export function AccountLoginModal({
                   type="text"
                   className="hg-input"
                   value={accountInput}
-                  onChange={(e) => setAccountInput(e.target.value)}
+                  onChange={(e) => {
+                    if (e.target.value !== accountInput && pwFlowId) {
+                      clearPasswordChallenge();
+                      setError('');
+                    }
+                    setAccountInput(e.target.value);
+                  }}
+                  disabled={busy}
                   placeholder="手机号 / 邮箱 / 小米 ID"
                   autoComplete="username"
                   data-testid="mcb-pw-account-input"
@@ -377,25 +502,49 @@ export function AccountLoginModal({
                   type="password"
                   className="hg-input"
                   value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
+                  onChange={(e) => {
+                    if (e.target.value !== passwordInput && pwFlowId) {
+                      clearPasswordChallenge();
+                      setError('');
+                    }
+                    setPasswordInput(e.target.value);
+                  }}
+                  disabled={busy}
                   placeholder="输入小米账号密码"
                   autoComplete="current-password"
                   data-testid="mcb-pw-password-input"
                 />
               </label>
-              {captchaUrl ? (
+              {pwFlowId ? (
                 <div className="mcb-field">
                   <span className="mcb-field-label">图形验证码</span>
                   <div className="mcb-field-row">
-                    <img className="mcb-captcha-img" src={captchaUrl} alt="图形验证码" />
-                    <input
-                      type="text"
-                      className="hg-input mcb-grow"
-                      value={captchaCode}
-                      onChange={(e) => setCaptchaCode(e.target.value)}
-                      placeholder="输入图中字符"
-                    />
+                    <button
+                      type="button"
+                      className="hg-btn mcb-field-row"
+                      onClick={() => void handleCaptchaRefresh()}
+                      disabled={busy}
+                      aria-label="刷新图形验证码"
+                      data-testid="mcb-captcha-refresh-btn"
+                    >
+                      {captchaUrl ? <img className="mcb-captcha-img" src={captchaUrl} alt="图形验证码" /> : null}
+                      <span>{captchaRefreshing ? '刷新中…' : '刷新验证码'}</span>
+                    </button>
                   </div>
+                  <input
+                    type="text"
+                    className="hg-input"
+                    value={captchaCode}
+                    onChange={(e) => setCaptchaCode(e.target.value)}
+                    placeholder="输入图中字符"
+                    aria-label="图形验证码"
+                    autoComplete="off"
+                    disabled={busy || !captchaUrl}
+                    data-testid="mcb-captcha-input"
+                  />
+                  <p className="mcb-field-hint" role="status">
+                    {captchaRefreshing ? '正在获取新的图形验证码…' : '看不清或验证码已经过期？请点击「刷新验证码」，再输入新图片中的字符。'}
+                  </p>
                 </div>
               ) : null}
               <p className="mcb-field-hint">

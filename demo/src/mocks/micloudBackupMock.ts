@@ -97,6 +97,17 @@ const DEMO_QR_SVG =
       '</svg>',
   );
 
+// Synthetic demo challenge only: never requests or solves Xiaomi's real CAPTCHA.
+function demoCaptchaImage(code: string): string {
+  return 'data:image/svg+xml;base64,' + btoa(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="44" viewBox="0 0 128 44">' +
+    '<rect width="128" height="44" rx="6" fill="#eef2f5"/>' +
+    '<path d="M5 35L123 9M5 13L123 29" stroke="#b7c4cf"/>' +
+    '<text x="64" y="30" font-size="23" font-family="monospace" text-anchor="middle" fill="#203040">' +
+    code + '</text></svg>',
+  );
+}
+
 function validateDemoPrivateFolder(parent: string, folderName: string, hideDot: boolean): { ok: true; effectivePath: string } | { ok: false; error: string; code: string } {
   if (!folderName) return { ok: false, code: 'PRIVATE_FOLDER_INVALID', error: '私密相册子文件夹名称不能为空' };
   if (folderName !== folderName.trim()) return { ok: false, code: 'PRIVATE_FOLDER_INVALID', error: '子文件夹名称首尾不能包含空白字符' };
@@ -128,6 +139,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
+  private passwordFlows = new Map<string, { account: string; code: string; updatedAt: number; reloginId?: string }>();
   private seq = 4;
 
   constructor() {
@@ -154,6 +166,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     const now = Math.floor(Date.now() / 1000);
     this.seq = 4;
     this.qrFlows.clear();
+    this.passwordFlows.clear();
     this.dirs = new Set<string>([
       `${DEMO_DATA_ROOT}/小米云相册`,
       `${DEMO_DATA_ROOT}/小米云相册/备用`,
@@ -528,12 +541,65 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       return jsonResponse({ ok: true, cancelled: true });
     }
 
+    if (m === 'POST' && p === '/api/accounts/login-password/captcha-refresh') {
+      const body = req.bodyJson<{ flowId?: string }>();
+      const flowId = String(body.flowId || '').trim();
+      const flow = this.passwordFlows.get(flowId);
+      if (!flow || Date.now() - flow.updatedAt > 600000) {
+        this.passwordFlows.delete(flowId);
+        return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      }
+      flow.code = `D${String(this.seq++).padStart(3, '0')}`;
+      flow.updatedAt = Date.now();
+      return jsonResponse({ ok: true, flowId, captchaDataUrl: demoCaptchaImage(flow.code) });
+    }
+
     if (m === 'POST' && (p === '/api/accounts/login-password/start' || p === '/api/accounts/import-credentials')) {
-      const body = req.bodyJson<{ reloginAccountId?: string }>();
+      const body = req.bodyJson<{
+        reloginAccountId?: string;
+        account?: string;
+        password?: string;
+        flowId?: string;
+        captchaCode?: string;
+      }>();
       const loginMethod = p.includes('import') ? 'import' : 'password';
+      let reloginId = body.reloginAccountId;
+      if (loginMethod === 'password') {
+        const account = String(body.account || '').trim();
+        if (!account || !body.password) {
+          return errorResponse('请输入小米账号和密码', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
+        }
+        for (const [fid, candidate] of this.passwordFlows) {
+          if (Date.now() - candidate.updatedAt > 600000) this.passwordFlows.delete(fid);
+        }
+        const suppliedFlowId = String(body.flowId || '').trim();
+        if (!suppliedFlowId) {
+          // Demo always exposes the optional CAPTCHA UI; no actual credentials
+          // are sent or saved and the password need not be a real password.
+          const flowId = `demo_pw_${this.seq++}`;
+          const code = `D${String(this.seq++).padStart(3, '0')}`;
+          if (this.passwordFlows.size >= 32) {
+            const oldest = this.passwordFlows.keys().next().value;
+            if (oldest) this.passwordFlows.delete(oldest);
+          }
+          this.passwordFlows.set(flowId, { account, code, updatedAt: Date.now(), reloginId });
+          return jsonResponse({ ok: true, status: 'captcha_required', flowId, captchaDataUrl: demoCaptchaImage(code) });
+        }
+        const flow = this.passwordFlows.get(suppliedFlowId);
+        if (!flow || flow.account !== account || flow.reloginId !== reloginId) {
+          return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+        }
+        if (String(body.captchaCode || '').trim() !== flow.code) {
+          flow.code = `D${String(this.seq++).padStart(3, '0')}`;
+          flow.updatedAt = Date.now();
+          return jsonResponse({ ok: true, status: 'captcha_required', flowId: suppliedFlowId, captchaDataUrl: demoCaptchaImage(flow.code) });
+        }
+        reloginId = flow.reloginId;
+        this.passwordFlows.delete(suppliedFlowId);
+      }
       const now = Math.floor(Date.now() / 1000);
-      const existingIdx = body.reloginAccountId
-        ? this.accounts.findIndex((a) => a.accountId === body.reloginAccountId)
+      const existingIdx = reloginId
+        ? this.accounts.findIndex((a) => a.accountId === reloginId)
         : -1;
       let savedAcct: MockAccount;
       if (existingIdx >= 0) {
