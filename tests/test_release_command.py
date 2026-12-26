@@ -22,6 +22,35 @@ from tests._helpers import REPO_ROOT
 
 
 class ReleaseCommandTest(unittest.TestCase):
+    def test_sdk_openssl_fallback_rejects_unusable_or_untrusted_targets(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=""):
+            work = Path(tmp)
+            for candidates in ((), (str(work), str(work / "missing"))):
+                with (self.subTest(candidates=candidates),
+                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", candidates),
+                      self.assertRaisesRegex(ValueError, "找不到 openssl")):
+                    download_plugin_sdk._find_openssl()
+
+            if os.name != "posix":
+                return
+            target = work / "tool"
+            target.touch()
+            link = work / "openssl"
+            link.symlink_to(target)
+            with patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (str(link),)):
+                # Group/other write should be rejected even when the file is executable.
+                for mode in (0o644, 0o775, 0o757):
+                    target.chmod(mode)
+                    with self.subTest(mode=oct(mode)), self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
+                target.chmod(0o755)
+                self.assertEqual(download_plugin_sdk._find_openssl(), str(target.resolve()))
+                with patch.object(Path, "stat") as stat_target:
+                    stat_target.return_value.st_mode = 0o100755
+                    stat_target.return_value.st_uid = os.getuid() + 1
+                    with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
+
     def test_download_sdk_supports_standalone_two_asset_and_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
@@ -39,12 +68,16 @@ class ReleaseCommandTest(unittest.TestCase):
             sdk.build(archive)
             sign_detached(archive, private, archive_sig)
             installed = work / "author-tool.pyz"
-            openssl = str(Path(find_openssl()).resolve())
+            openssl = Path(find_openssl()).resolve()
+            if os.name == "posix":
+                # Keep the fixture independent of the host's package owner and umask.
+                openssl = shutil.copyfile(openssl, work / "trusted-openssl")
+                openssl.chmod(0o700)
 
             def download_without_openssl_on_path(version):
                 # Exercise both the key fingerprint and real signature check via the fallback.
                 with (patch.dict(os.environ, {"PATH": str(work / "empty-bin")}),
-                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (openssl,))):
+                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (str(work), str(openssl)))):
                     return download_plugin_sdk.download_sdk(version, installed)
 
             with (patch.object(download_plugin_sdk, "RELEASES", releases.as_uri()),
@@ -81,12 +114,12 @@ class ReleaseCommandTest(unittest.TestCase):
                     l_meta.write_text(json.dumps(incomplete), encoding="utf-8")
                     sign_detached(l_meta, private, l_sig)
                     with self.subTest(missing=field), self.assertRaises(ValueError):
-                        download_plugin_sdk.download_sdk(legacy_ver, installed)
+                        download_without_openssl_on_path(legacy_ver)
                     self.assertEqual(installed.read_bytes(), b"previous SDK")
 
                 # 3. Missing version error mentions both sdk-vX.Y.Z and legacy vX.Y.Z paths.
                 with self.assertRaises(ValueError) as missing_ctx:
-                    download_plugin_sdk.download_sdk("9.9.9", installed)
+                    download_without_openssl_on_path("9.9.9")
                 self.assertIn("sdk-v9.9.9", str(missing_ctx.exception))
                 self.assertIn("v9.9.9", str(missing_ctx.exception))
                 self.assertEqual(installed.read_bytes(), b"previous SDK")

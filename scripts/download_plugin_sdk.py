@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -22,21 +24,44 @@ SDK_VERSION_MEMBER = "plugin_sdk/VERSION"
 MIN_HUB_MEMBER = "plugin_sdk/MIN_HUB_VERSION"
 
 # This script also runs outside a checkout, before hub.signing is available.
-OPENSSL_CANDIDATES = (
-    (r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe")
-    if os.name == "nt" else
-    ("/usr/bin/openssl", "/usr/local/bin/openssl", "/bin/openssl", "/usr/sbin/openssl")
-)
+if os.name == "nt":
+    OPENSSL_CANDIDATES = (
+        r"C:\Program Files\Git\usr\bin\openssl.exe",
+        r"C:\Program Files\Git\ucrt64\bin\openssl.exe",
+        r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+    )
+elif sys.platform == "darwin":
+    # Prefer Homebrew OpenSSL over the system's LibreSSL when PATH is incomplete.
+    OPENSSL_CANDIDATES = (
+        "/opt/homebrew/bin/openssl",
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+        "/usr/local/bin/openssl",
+        "/usr/bin/openssl",
+    )
+else:
+    OPENSSL_CANDIDATES = ("/usr/bin/openssl", "/usr/local/bin/openssl", "/bin/openssl", "/usr/sbin/openssl")
 
 
 def _find_openssl() -> str:
-    found = shutil.which("openssl")
+    found = shutil.which("openssl", path=os.environ.get("PATH", ""))
     if found:
         return found
     for candidate in OPENSSL_CANDIDATES:
-        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    raise ValueError("找不到 openssl，请安装 OpenSSL 或将其所在目录加入 PATH。")
+        try:
+            # Check and use the same target even for alternatives and Homebrew links.
+            path = Path(candidate).resolve(strict=True)
+            info = path.stat()
+        except (OSError, RuntimeError):  # Missing, inaccessible or cyclic link.
+            continue
+        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
+            continue
+        if os.name == "posix" and (
+            info.st_uid not in (0, os.getuid()) or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            continue
+        return str(path)
+    raise ValueError("找不到 openssl，请检查安装位置和权限，或将可信的 OpenSSL 所在目录加入 PATH。")
 
 
 def _is_not_found(exc: BaseException) -> bool:
