@@ -12,9 +12,8 @@
 # 1. 构建机需安装 Pillow 校验图标尺寸与格式
 python -m pip install Pillow
 
-# 2. 构建含 NVR 的目录前，准备 Git 与 Go 1.26.2（或用 --mibee-nvr-bin 传入已校验的补丁构建）
-# NVR_GO_BINARY 可指定 Go 可执行文件；否则使用 PATH 中的 go
-# 从仓内适配器打包并签名，下载官方 rclone，并从固定源码和补丁构建 NVR ARM64 引擎
+# 2. 完整构建需要 Git 和 Go 1.26.2，请将两者加入 PATH
+# 默认下载 WebDAV 外部程序，构建 NVR 与 Songloft ARM64 引擎并适配 MIoT 包
 python -X utf8 scripts/build_catalog.py --output artifacts/catalog
 
 # 3. 校验完整性、分离签名、SHA256SUMS.txt 与隐私边界，生成 verification.json
@@ -23,6 +22,7 @@ python -X utf8 scripts/verify_release.py --catalog-dir artifacts/catalog
 
 - **构建密钥**：优先使用 `--signing-key <path>`，其次使用环境变量 `XMHUB_SIGNING_KEY`。指定的文件必须已存在，除非同时加 `--create-key`。两者均省略时，首次构建会在 `~/.config/xiaomi-nas-plugin-hub/signing-key.pem` 创建 P-256 开发私钥，后续构建沿用该密钥。私钥须位于仓库和输出目录之外。构建结果会显示所用私钥路径及公钥的 DER SHA-256 指纹。
 - **离线构建与测试**：离线构建正式 WebDAV 包时，通过 `--rclone-bin <path>` 传入 Linux ARM64 的 `rclone` 可执行文件，并将环境变量 `WEBDAV_FRP_ARCHIVE` 指向官方 `frp_0.67.0_linux_arm64.tar.gz`。构建器会校验两个程序及 frp 压缩包的 SHA-256。离线契约测试可使用 `--allow-missing-rclone` 跳过这些外部程序，产物仅供测试。
+- **小爱点歌台**：从源码构建 [Songloft](../adapters/songloft/licenses/BUILD.md) 时使用 `PATH` 中的 `go`，`NVR_GO_BINARY` 仅对 NVR 生效。离线正式构建可用 `--songloft-assets <目录>` 提供已锁定的 `songloft-hub-arm64` 和上游原包 `miot.jsplugin.zip`。仅做离线契约测试时，构建和校验都要加 `--allow-missing-songloft`，完整命令见[贡献指南](../CONTRIBUTING.md#常用开发与检查命令)。
 - **随包 `rclone` 分发合规要求**：正式发布含 `rclone` 的 WebDAV 包时，二进制内置在插件的 `bin/rclone`，许可与源码声明文件随包置于插件 `licenses/` 目录下，发布方须在下载页旁一并提供 [`RCLONE-NOTICE.txt`](../adapters/webdav/licenses/RCLONE-NOTICE.txt)、[`RCLONE-DEPENDENCIES.txt`](../adapters/webdav/licenses/RCLONE-DEPENDENCIES.txt) 与 [`RCLONE-SOURCE-NOTICES.txt`](../adapters/webdav/licenses/RCLONE-SOURCE-NOTICES.txt)，确保持续提供对应源码及镜像下载途径。
 
 NVR 默认使用 [`scripts/build_nvr_engine.py`](../scripts/build_nvr_engine.py) 从固定官方源码与仓内补丁构建 `v0.15.0-hub.11`，要求精确 Go 1.26.2；编译结果必须匹配发行清单中的 SHA-256，也可复用已核对摘要的构建缓存。完整命令和源码范围见[引擎重建说明](../adapters/nvr/patches/README.md)。使用预先构建的 Linux ARM64 成品时传入 `--mibee-nvr-bin <path>`，仍会校验同一摘要；未修改的官方发行二进制不满足当前 pin。

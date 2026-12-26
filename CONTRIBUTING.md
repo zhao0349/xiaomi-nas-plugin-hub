@@ -4,8 +4,8 @@
 
 ## 本地开发环境
 
-- **后端与构建脚本**：Python 3.12+ 与 `openssl`；运行目录打包或图标校验前需安装 `Pillow`（`python -m pip install Pillow`）。
-- **前端开发**：Node.js 22（与根目录 `.nvmrc` 一致）与 npm。
+- **后端与构建脚本**：准备 Python 3.12+、Git 与 OpenSSL。完整测试、目录打包和图标校验还需要 Pillow，可在虚拟环境中运行 `python -m pip install Pillow` 安装。
+- **前端开发与完整测试**：使用 Node.js 22（与根目录 `.nvmrc` 一致）和 npm。首次运行前在仓库根目录执行 `npm ci --no-audit --no-fund` 安装锁定的依赖。
 - **Windows 伴侣端（仅修改 `companion/pcbackup/` 时需要）**：安装 `companion/pcbackup/requirements-build.txt` 中的打包依赖。
 - **Shell 建议**：在 Windows 开发机上优先使用 PowerShell 7（`pwsh`）。
 
@@ -24,12 +24,11 @@ python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v
 npm run typecheck:demo && npm run build:demo && npm run test:demo
 ```
 
-需要验证目录打包和发布签名链路时，可在本地生成测试目录并运行发布扫描：
+需要验证目录打包和签名链路时，可按 CI 的离线方式生成测试目录。以下命令跳过 WebDAV 外部程序、NVR 引擎及小爱点歌台的 Songloft 引擎与 MIoT 包，无需下载这些组件或安装 Go。产物仅供测试，正式打包请按[部署手册](docs/DEPLOYMENT.md#打包与离线构建目录)准备完整依赖。
 
 ```bash
-# 离线开发校验可跳过 rclone 和 NVR 媒体引擎；正式构建须包含两者
-python -X utf8 scripts/build_catalog.py --allow-missing-rclone --allow-missing-mibee-nvr --output /tmp/dev-catalog
-python -X utf8 scripts/verify_release.py --allow-missing-mibee-nvr --catalog-dir /tmp/dev-catalog
+python -X utf8 scripts/build_catalog.py --allow-missing-rclone --allow-missing-mibee-nvr --allow-missing-songloft --output artifacts/dev-catalog
+python -X utf8 scripts/verify_release.py --allow-missing-mibee-nvr --allow-missing-songloft --catalog-dir artifacts/dev-catalog
 ```
 
 省略 `--signing-key` 且未设置 `XMHUB_SIGNING_KEY` 时，首次构建自动创建本机开发私钥，后续复用。隔离测试或 CI 可用 `--signing-key <临时私钥路径> --create-key` 在仓库与输出目录之外创建独立密钥。

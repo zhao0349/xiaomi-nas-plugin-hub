@@ -4,7 +4,7 @@
 
 ## 创建、预览和首次安装
 
-开发机只需准备好 Python 3.11+（用于签名/验签时另需 OpenSSL），并按[获取 SDK](#获取-sdk) 的方式把开发工具下载到本地工作目录、命名为 `xmhub-plugin.pyz`。下面命令在 Windows PowerShell、Linux 与 macOS 上均通用：
+在开发机准备好 Python 3.11+，按[获取 SDK](#获取-sdk) 的说明把开发工具保存为工作目录下的 `xmhub-plugin.pyz`。下载发行版 SDK 时需要 OpenSSL 验签，从源码打包 SDK、预览模板和生成未签名开发包只需 Python 标准库。下面命令适用于 Windows PowerShell、Linux 与 macOS，若系统只提供 `python3` 命令，请用它替换示例中的 `python`。
 
 1. **初始化模板并本地检查**：下面的示例创建一个带后端查询接口的 Python 插件项目，实际使用时请将作者名、源码仓库地址、插件 ID、固件数字 ID 与端口替换成自己的值；如果是纯静态网页插件，把 `--template wsgi` 换成 `--template static` 即可。
 
@@ -33,7 +33,15 @@
   python download_plugin_sdk.py 1.6.0 --output xmhub-plugin.pyz
   ```
 
-  发行流程会直接读取标签对应提交的 Git 对象，把 SDK 源码与模板打包封入该工具并直接生成分离签名。运行下载脚本时，它会从固定地址取得项目发行公钥，依次核对公钥指纹、压缩包分离签名、内置版本号与最低 Hub 版本声明，全部校验通过后才写入目标文件。首次信任取决于你获取下载脚本的渠道；若希望手工逐项核验，可从同一 Release 下载 `.pyz` 与 `.pyz.sig`，配合已核对过指纹的 `repository-public.pem` 执行 `openssl dgst -sha256 -verify` 检验。[发行公钥下载与指纹核对](INSTALL.md#离线安装与手工核验签名)
+  下载脚本优先使用 `PATH` 中的 `openssl`。找不到时，Windows 会检查默认安装目录下的 Git for Windows（含 UCRT64）和 OpenSSL-Win64。macOS 会优先查找 Apple Silicon 和 Intel 版 Homebrew 的 OpenSSL 3。
+
+  Linux 和 macOS 上自动查找的备用程序必须是可执行的普通文件，归当前用户或 root 所有，且组和其他用户均无写权限。脚本使用符号链接的最终目标，在读取公钥和验证签名前分别复查。若下载期间程序被替换或权限不再符合要求，脚本会停止并保留已有 SDK。请核实安装位置和权限后重试。
+
+  若 Homebrew 的 OpenSSL 归另一位管理员所有，自动查找会跳过它。若系统自带的 LibreSSL 不支持所需命令，或需要通过特定符号链接启动程序，请先确认程序来源可信，再把对应入口所在的目录（如 Homebrew 的 `openssl@3/bin`）放在 `PATH` 最前面。
+
+  下载脚本从固定地址取得项目发行公钥，核对指纹后按附件格式验签。独立发行版用 `.pyz.sig` 验证 `.pyz`，再检查内置版本号与最低 Hub 版本声明。旧版用 `.json.sig` 验证 `.json` 清单，再按已签名的清单核对 `.pyz` 的文件名、版本与 SHA-256。全部校验通过后才写入目标文件。
+
+  首次信任取决于你获取下载脚本的渠道。手工核验时，请从同一 Release 取得对应格式的所有附件，按[发行公钥下载与指纹核对](INSTALL.md#离线安装与手工核验签名)取得 `repository-public.pem` 并确认指纹，用 `openssl dgst -sha256 -verify` 验证相应文件。旧版还需用 `openssl dgst -sha256` 计算 `.pyz` 摘要，与清单中的 `sha256` 比对。
 
 - **从源码构建**：不方便使用发行附件时，也可以克隆本仓库并检出到对应提交（建议使用完整 SHA 固定版本），再用仓库脚本直接打包生成工具，这一步无需任何维护者签名密钥：
 

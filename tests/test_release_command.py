@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from hub.signing import SignatureError, ensure_signing_key, sha256_digest, sign_detached
+from hub.signing import SignatureError, ensure_signing_key, find_openssl, sha256_digest, sign_detached
 from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import verify_companion_release
@@ -22,6 +23,49 @@ from tests._helpers import REPO_ROOT
 
 
 class ReleaseCommandTest(unittest.TestCase):
+    def test_sdk_openssl_fallback_rejects_unusable_or_untrusted_targets(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=""):
+            work = Path(tmp)
+            for candidates in ((), (str(work), str(work / "missing"))):
+                with (self.subTest(candidates=candidates),
+                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", candidates),
+                      self.assertRaisesRegex(ValueError, "找不到 openssl")):
+                    download_plugin_sdk._find_openssl()
+
+            if os.name != "posix":
+                return
+            target = work / "tool"
+            target.touch()
+            link = work / "openssl"
+            link.symlink_to(target)
+            with patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (str(link),)):
+                # Group/other write should be rejected even when the file is executable.
+                for mode in (0o644, 0o775, 0o757):
+                    target.chmod(mode)
+                    with self.subTest(mode=oct(mode)), self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
+                target.chmod(0o755)
+                selected = download_plugin_sdk._find_openssl()
+                self.assertEqual(selected.checked_path(), str(target.resolve()))
+                # An explicit PATH retains the user's chosen invocation name.
+                with patch.dict(os.environ, PATH=str(work)):
+                    self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), str(link))
+                target.chmod(0o775)
+                with self.assertRaisesRegex(ValueError, "权限已变化"):
+                    selected.checked_path()
+                target.chmod(0o755)
+                with patch.object(Path, "lstat") as stat_target, patch.object(os, "getuid", return_value=1000):
+                    stat_target.return_value.st_mode = 0o100755
+                    stat_target.return_value.st_uid = 0
+                    self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), str(target.resolve()))
+                    stat_target.return_value.st_uid = 1001
+                    with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
+                moved = target.rename(work / "moved")
+                target.symlink_to(moved)
+                with self.assertRaisesRegex(ValueError, "备用 OpenSSL"):
+                    selected.checked_path()
+
     def test_download_sdk_supports_standalone_two_asset_and_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
@@ -39,9 +83,23 @@ class ReleaseCommandTest(unittest.TestCase):
             sdk.build(archive)
             sign_detached(archive, private, archive_sig)
             installed = work / "author-tool.pyz"
+            openssl = Path(find_openssl()).absolute()
+            if os.name == "posix":
+                # Run in place so portable builds can find their $ORIGIN-relative libraries.
+                launcher = work / "trusted-openssl"
+                launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(str(openssl))} "$@"\n', encoding="utf-8")
+                launcher.chmod(0o700)
+                openssl = launcher
+
+            def download_without_openssl_on_path(version):
+                # Exercise both the key fingerprint and real signature check via the fallback.
+                with (patch.dict(os.environ, {"PATH": str(work / "empty-bin")}),
+                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (str(work), str(openssl)))):
+                    return download_plugin_sdk.download_sdk(version, installed)
+
             with (patch.object(download_plugin_sdk, "RELEASES", releases.as_uri()),
                   patch.object(download_plugin_sdk, "PUBLIC_KEY_SHA256", pin)):
-                rec = download_plugin_sdk.download_sdk(sdk_ver, installed)
+                rec = download_without_openssl_on_path(sdk_ver)
                 self.assertEqual(rec["releaseTag"], f"sdk-v{sdk_ver}")
                 self.assertEqual(rec["version"], sdk_ver)
                 self.assertEqual(rec["sha256"], sha256_digest(archive))
@@ -51,7 +109,7 @@ class ReleaseCommandTest(unittest.TestCase):
                 installed.write_bytes(b"previous SDK")
                 archive.write_bytes(b"modified archive")
                 with self.assertRaises(subprocess.CalledProcessError):
-                    download_plugin_sdk.download_sdk(sdk_ver, installed)
+                    download_without_openssl_on_path(sdk_ver)
                 self.assertEqual(installed.read_bytes(), b"previous SDK")
                 archive.write_bytes(valid_bytes)
 
@@ -64,21 +122,42 @@ class ReleaseCommandTest(unittest.TestCase):
                 l_record = sdk.release_metadata(l_arch, legacy_ver, "a" * 40, legacy_ver)
                 l_meta.write_text(json.dumps(l_record), encoding="utf-8")
                 sign_detached(l_meta, private, l_sig)
-                self.assertEqual(download_plugin_sdk.download_sdk(legacy_ver, installed), l_record)
+                self.assertEqual(download_without_openssl_on_path(legacy_ver), l_record)
                 self.assertEqual(installed.read_bytes(), l_arch.read_bytes())
                 installed.write_bytes(b"previous SDK")
-                for field in ("sourceCommit", "minHubVersion"):
+
+                if os.name == "posix":
+                    fetch = download_plugin_sdk._fetch
+
+                    def replace_after_fetch(tag, name, dest):
+                        fetch(tag, name, dest)
+                        if name == asset:
+                            # Same owner, mode and contents, different file.
+                            replacement = work / "replacement"
+                            replacement.write_bytes(launcher.read_bytes())
+                            replacement.chmod(0o700)
+                            replacement.replace(launcher)
+
+                    for version, asset in ((sdk_ver, "repository-public.pem"), (sdk_ver, archive.name),
+                                           (legacy_ver, l_arch.name)):
+                        with (self.subTest(replaced_after=asset),
+                              patch.object(download_plugin_sdk, "_fetch", side_effect=replace_after_fetch),
+                              self.assertRaisesRegex(ValueError, "备用 OpenSSL")):
+                            download_without_openssl_on_path(version)
+                        self.assertEqual(installed.read_bytes(), b"previous SDK")
+
+                for field in ("sourceCommit", "minHubVersion", "file", "version", "sha256"):
                     incomplete = l_record.copy()
                     del incomplete[field]
                     l_meta.write_text(json.dumps(incomplete), encoding="utf-8")
                     sign_detached(l_meta, private, l_sig)
-                    with self.subTest(missing=field), self.assertRaises(ValueError):
-                        download_plugin_sdk.download_sdk(legacy_ver, installed)
+                    with self.subTest(missing=field), self.assertRaisesRegex(ValueError, "签名清单"):
+                        download_without_openssl_on_path(legacy_ver)
                     self.assertEqual(installed.read_bytes(), b"previous SDK")
 
                 # 3. Missing version error mentions both sdk-vX.Y.Z and legacy vX.Y.Z paths.
                 with self.assertRaises(ValueError) as missing_ctx:
-                    download_plugin_sdk.download_sdk("9.9.9", installed)
+                    download_without_openssl_on_path("9.9.9")
                 self.assertIn("sdk-v9.9.9", str(missing_ctx.exception))
                 self.assertIn("v9.9.9", str(missing_ctx.exception))
                 self.assertEqual(installed.read_bytes(), b"previous SDK")
