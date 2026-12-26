@@ -113,6 +113,7 @@ def list_notes_and_folders(
     folders: dict[str, str] = {"0": NOTE_DEFAULT_FOLDER_LABEL}
     sync_tag = ""
     seen_tags: set[str] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -147,12 +148,18 @@ def list_notes_and_folders(
             entries_by_id[nid] = entry
 
         last_page = safe_bool(data.get("lastPage"), True)
-        next_tag = str(data.get("syncTag") or "").strip()
-        if last_page or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+        if last_page:
+            completed = True
             break
-        seen_tags.add(next_tag)
+        next_tag = str(data.get("syncTag") or "").strip()
+        if not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记列表分页游标停滞或循环，未到达末页", 502)
+        if sync_tag:
+            seen_tags.add(sync_tag)
         sync_tag = next_tag
 
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "云笔记列表超出分页上限，未完整拉取", 502)
     return list(entries_by_id.values()), folders
 
 
@@ -166,6 +173,7 @@ def list_private_notes(
     entries_by_id: dict[str, dict[str, Any]] = {}
     last_note_id = ""
     seen_ids: set[str] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -193,12 +201,18 @@ def list_private_notes(
             entries_by_id[nid] = entry
 
         last_page = safe_bool(data.get("lastPage"), True)
-        next_last = str(data.get("lastNoteId") or "").strip()
-        if last_page or not next_last or next_last == last_note_id or next_last in seen_ids:
+        if last_page:
+            completed = True
             break
-        seen_ids.add(next_last)
+        next_last = str(data.get("lastNoteId") or "").strip()
+        if not next_last or next_last == last_note_id or next_last in seen_ids:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "私密笔记列表分页游标停滞或循环，未到达末页", 502)
+        if last_note_id:
+            seen_ids.add(last_note_id)
         last_note_id = next_last
 
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "私密笔记列表超出分页上限，未完整拉取", 502)
     return list(entries_by_id.values())
 
 
@@ -234,6 +248,7 @@ def list_todos(
     records_by_id: dict[str, dict[str, Any]] = {}
     sync_token = ""
     seen_tokens: set[str] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -256,11 +271,18 @@ def list_todos(
             records_by_id[rid] = rec
 
         has_more = safe_bool(data.get("hasMore"), False)
-        next_tok = str(data.get("syncToken") or "").strip()
-        if not has_more or not recs or not next_tok or next_tok == sync_token or next_tok in seen_tokens:
+        if not has_more:
+            completed = True
             break
-        seen_tokens.add(next_tok)
+        next_tok = str(data.get("syncToken") or "").strip()
+        if not next_tok or next_tok == sync_token or next_tok in seen_tokens:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "待办清单分页游标停滞或循环，未到达末页", 502)
+        if sync_token:
+            seen_tokens.add(sync_token)
         sync_token = next_tok
+
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "待办清单超出分页上限，未完整拉取", 502)
 
     out: list[dict[str, Any]] = []
     for rid, rec in records_by_id.items():
@@ -292,7 +314,7 @@ def summarize_notes(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Return lightweight note, folder, private note, and todo counts."""
-    entries, folders = list_notes_and_folders(client, cancel_event=cancel_event, max_pages=50)
+    entries, folders = list_notes_and_folders(client, cancel_event=cancel_event, max_pages=200)
     counts_by_folder: dict[str, int] = {}
     for entry in entries:
         fid = str(entry.get("folderId") or "0").strip() or "0"
@@ -432,6 +454,16 @@ def build_note_stem(note: dict[str, Any]) -> str:
     title = derive_note_title(note)
     base = sanitize_structured_name(title, nid, default_prefix="note", max_chars=56)
     return f"{base}_{tail}"
+
+
+def build_disambiguated_note_stem(note: dict[str, Any], counter: int = 0) -> str:
+    """Return a collision-resistant note stem derived from the full note ID SHA-256."""
+    nid = str(note.get("id") or "note").strip()
+    digest = hashlib.sha256(nid.encode("utf-8")).hexdigest()[:10]
+    suffix = f"_{digest}" + (f"_{counter}" if counter > 0 else "")
+    title = derive_note_title(note)
+    base = sanitize_structured_name(title, nid, default_prefix="note", max_chars=48)
+    return f"{base}{suffix}"
 
 
 def _render_mind_node(node: Any, lines: list[str], depth: int = 0) -> None:
@@ -741,7 +773,14 @@ def download_note_attachment(
     # Legacy fallback: GET /file/full?type=note_img&fileid=...
     qs = urllib.parse.urlencode({"type": "note_img", "fileid": clean_id})
     rel_url = f"/file/full?{qs}"
-    resp = client.open_download_stream(f"{client.origin.rstrip('/')}{rel_url}", timeout=60.0)
+    try:
+        resp = client.open_session_stream(rel_url, timeout=60.0, referer_path="/note/h5")
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+        if exc.code == "HTTP_NOT_FOUND":
+            raise ItemDeletedOnCloudError("云端笔记附件已删除（HTTP 404）") from exc
+        raise MiCloudError("NOTE_ATTACHMENT_HTTP", f"下载笔记附件失败：{exc}", 502) from exc
     try:
         status = int(getattr(resp, "status", 200))
         if status == 401:

@@ -2718,4 +2718,46 @@ test('MiCloudBackup demo supports note, contact, sms, and calllog tasks with gua
     }),
   });
   assert.equal(boolRet.status, 400);
+
+  // Cross-type directory conflict returns 409 TASK_DIR_CONFLICT
+  const crossConflict = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '跨类型冲突',
+      accountId: 'mi_demo_main',
+      taskType: 'contact',
+      targetDir: '/nas/pool0/u10001/data/小米云相册',
+    }),
+  });
+  assert.equal(crossConflict.status, 409);
+
+  // Intra-task private root conflict returns 400 PRIVATE_DIR_CONFLICT
+  const intraConflict = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '私密与待办冲突',
+      accountId: 'mi_demo_main',
+      taskType: 'note',
+      targetDir: '/nas/pool0/u10001/data/note_intra',
+      includePrivateNotes: true,
+      privateNotesConfirmed: true,
+      privateParentPath: '/nas/pool0/u10001/data/note_intra',
+      privateFolderName: 'todos',
+      privateHideDot: false,
+    }),
+  });
+  assert.equal(intraConflict.status, 400);
+
+  // String "false" private flag returns 400 TASK_INVALID_PARAM
+  const strBool = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '字符串布尔',
+      accountId: 'mi_demo_main',
+      taskType: 'note',
+      targetDir: '/nas/pool0/u10001/data/note_strbool',
+      includePrivateNotes: 'false',
+    }),
+  });
+  assert.equal(strBool.status, 400);
 });

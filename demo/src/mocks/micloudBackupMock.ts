@@ -107,6 +107,85 @@ const DEMO_QR_SVG =
       '</svg>',
   );
 
+function normalizeDemoPathKey(p: string): string {
+  const collapsed = String(p || '').trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  if (!collapsed) return '';
+  if (collapsed === '/') return '/';
+  const parts = collapsed
+    .replace(/\/+$/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((s) => s.normalize('NFC').replace(/[ .]+$/g, '').toLowerCase());
+  return `/${parts.join('/')}`;
+}
+
+function demoPathsOverlap(a: string, b: string): boolean {
+  const na = normalizeDemoPathKey(a);
+  const nb = normalizeDemoPathKey(b);
+  if (!na || !nb) return false;
+  if (na === '/' || nb === '/') return true;
+  return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
+
+function checkDemoIntraTaskPrivateConflict(
+  taskType: string,
+  targetDir: string,
+  privEff: string,
+): string | null {
+  const tgt = normalizeDemoPathKey(targetDir);
+  const priv = normalizeDemoPathKey(privEff);
+  if (!tgt || !priv) return null;
+  if (priv === tgt || (priv === '/' && tgt !== '/') || tgt.startsWith(`${priv}/`)) {
+    return '私密目录不能与主备份目录相同或位于其上级目录，请更换目录位置或名称';
+  }
+  if (taskType === 'note') {
+    for (const reserved of ['_history', 'todos']) {
+      if (demoPathsOverlap(priv, `${targetDir.replace(/\/+$/, '')}/${reserved}`)) {
+        return `私密笔记目录不能与主目录内的保留目录（${reserved}）重叠，请更换目录位置或名称`;
+      }
+    }
+  }
+  return null;
+}
+
+function findDemoCrossTypeConflict(
+  tasks: MockTask[],
+  excludeId: string,
+  taskType: string,
+  targetDir: string,
+  privEff: string,
+): MockTask | null {
+  const candRoots = [targetDir, privEff].filter(Boolean);
+  for (const other of tasks) {
+    if (excludeId && other.id === excludeId) continue;
+    if (other.taskType === taskType) continue;
+    const otherRoots = [
+      other.targetDir,
+      other.includePrivateAlbum || other.includePrivateNotes ? other.privateEffectivePath : '',
+    ].filter(Boolean);
+    for (const cr of candRoots) {
+      for (const oroot of otherRoots) {
+        if (demoPathsOverlap(cr, oroot)) return other;
+      }
+    }
+  }
+  return null;
+}
+
+function parseDemoStrictBool(
+  body: Record<string, unknown>,
+  key: string,
+  defaultVal: boolean,
+): { ok: true; value: boolean } | { ok: false; error: string } {
+  if (!(key in body) || body[key] === undefined || body[key] === null) {
+    return { ok: true, value: defaultVal };
+  }
+  if (typeof body[key] === 'boolean') {
+    return { ok: true, value: body[key] as boolean };
+  }
+  return { ok: false, error: `${key} 必须为布尔值（true/false）` };
+}
+
 function validateDemoPrivateFolder(parent: string, folderName: string, hideDot: boolean): { ok: true; effectivePath: string } | { ok: false; error: string; code: string } {
   if (!folderName) return { ok: false, code: 'PRIVATE_FOLDER_INVALID', error: '私密相册子文件夹名称不能为空' };
   if (folderName !== folderName.trim()) return { ok: false, code: 'PRIVATE_FOLDER_INVALID', error: '子文件夹名称首尾不能包含空白字符' };
@@ -679,9 +758,12 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
               Boolean(body.privateHideDot ?? true) !== prevTask.privateHideDot)) ||
           (taskType === 'note' &&
             (Boolean(body.includePrivateNotes) !== Boolean(prevTask.includePrivateNotes) ||
+              Boolean(body.includeTodo ?? true) !== Boolean(prevTask.includeTodo ?? true) ||
               String(body.privateParentPath || '') !== prevTask.privateParentPath ||
               String(body.privateFolderName || '') !== prevTask.privateFolderName ||
-              Boolean(body.privateHideDot ?? true) !== prevTask.privateHideDot));
+              Boolean(body.privateHideDot ?? true) !== prevTask.privateHideDot)) ||
+          (taskType === 'sms' &&
+            Boolean(body.smsIncludeLocked ?? true) !== Boolean(prevTask.smsIncludeLocked ?? true));
         if (targetChanged || driveScopeChanged || privChanged) {
           return errorResponse('任务正在运行，请先停止后再修改目标目录或备份范围', 409, {
             errorCode: 'TASK_RUNNING',
@@ -700,6 +782,15 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         const dirPreset = validRecPresets.has(String(body.dirPreset))
           ? (String(body.dirPreset) as MockTask['dirPreset'])
           : 'category_ym';
+        const recTargetDir = String(body.targetDir || `${DEMO_DATA_ROOT}/小米云录音`);
+        const recConflict = findDemoCrossTypeConflict(this.tasks, idx >= 0 ? id : '', 'recorder', recTargetDir, '');
+        if (recConflict) {
+          return errorResponse(
+            `目标目录与不同类型任务「${recConflict.name}」存在路径重叠，不同类型任务禁止共用或嵌套目录`,
+            409,
+            { errorCode: 'TASK_DIR_CONFLICT' },
+          );
+        }
         const task: MockTask = {
           id,
           name: String(body.name || '未命名录音任务'),
@@ -759,6 +850,15 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         const driveSyncMode = validModes.has(String(body.driveSyncMode))
           ? (String(body.driveSyncMode) as MockTask['driveSyncMode'])
           : 'smart';
+        const drvTargetDir = String(body.targetDir || `${DEMO_DATA_ROOT}/小米云盘`);
+        const drvConflict = findDemoCrossTypeConflict(this.tasks, idx >= 0 ? id : '', 'drive', drvTargetDir, '');
+        if (drvConflict) {
+          return errorResponse(
+            `目标目录与不同类型任务「${drvConflict.name}」存在路径重叠，不同类型任务禁止共用或嵌套目录`,
+            409,
+            { errorCode: 'TASK_DIR_CONFLICT' },
+          );
+        }
         const task: MockTask = {
           id,
           name: String(body.name || '未命名云盘任务'),
@@ -803,28 +903,57 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         return jsonResponse({ ok: true, task, privateEffectivePath: '', cursorReset: false });
       }
       if (taskType === 'note' || taskType === 'contact' || taskType === 'sms' || taskType === 'calllog') {
-        let privateEffectivePath = '';
-        if (taskType === 'note' && Boolean(body.includePrivateNotes)) {
-          const wasEnabled = Boolean(prevTask?.includePrivateNotes);
-          if (!wasEnabled && !Boolean(body.privateNotesConfirmed)) {
-            return errorResponse('首次启用私密笔记备份须完成二次确认', 400, {
-              errorCode: 'PRIVATE_CONFIRM_REQUIRED',
-            });
-          }
-          const res = validateDemoPrivateFolder(
-            String(body.privateParentPath || body.targetDir || DEMO_DATA_ROOT),
-            String(body.privateFolderName || ''),
-            Boolean(body.privateHideDot ?? true),
-          );
-          if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
-          privateEffectivePath = res.effectivePath;
-        }
         const defaultDirs: Record<string, string> = {
           note: `${DEMO_DATA_ROOT}/小米云笔记`,
           contact: `${DEMO_DATA_ROOT}/小米云通讯录`,
           sms: `${DEMO_DATA_ROOT}/小米云短信`,
           calllog: `${DEMO_DATA_ROOT}/小米云通话记录`,
         };
+        const structTargetDir = String(body.targetDir || defaultDirs[taskType]);
+        let privateEffectivePath = '';
+        let incPrivNotes = false;
+        let privHideDot = true;
+        if (taskType === 'note') {
+          const pInc = parseDemoStrictBool(body, 'includePrivateNotes', false);
+          if (!pInc.ok) return errorResponse(pInc.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+          const pConf = parseDemoStrictBool(body, 'privateNotesConfirmed', false);
+          if (!pConf.ok) return errorResponse(pConf.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+          const pDot = parseDemoStrictBool(body, 'privateHideDot', true);
+          if (!pDot.ok) return errorResponse(pDot.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+          incPrivNotes = pInc.value;
+          privHideDot = pDot.value;
+          if (incPrivNotes) {
+            const wasEnabled = Boolean(prevTask?.includePrivateNotes);
+            if (!wasEnabled && !pConf.value) {
+              return errorResponse('首次启用私密笔记备份须完成二次确认', 400, {
+                errorCode: 'PRIVATE_CONFIRM_REQUIRED',
+              });
+            }
+            const res = validateDemoPrivateFolder(
+              String(body.privateParentPath || structTargetDir),
+              String(body.privateFolderName || ''),
+              privHideDot,
+            );
+            if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
+            const intraErr = checkDemoIntraTaskPrivateConflict('note', structTargetDir, res.effectivePath);
+            if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
+            privateEffectivePath = res.effectivePath;
+          }
+        }
+        const structConflict = findDemoCrossTypeConflict(
+          this.tasks,
+          idx >= 0 ? id : '',
+          taskType,
+          structTargetDir,
+          incPrivNotes ? privateEffectivePath : '',
+        );
+        if (structConflict) {
+          return errorResponse(
+            `目标目录或私密目录与不同类型任务「${structConflict.name}」存在路径重叠，不同类型任务禁止共用或嵌套目录`,
+            409,
+            { errorCode: 'TASK_DIR_CONFLICT' },
+          );
+        }
         const rawRet = body.contactSnapshotRetention;
         const retentionRaw = rawRet === undefined || rawRet === null || rawRet === '' ? 0 : Number(rawRet);
         if (
@@ -886,16 +1015,39 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         else this.tasks.push(task);
         return jsonResponse({ ok: true, task, privateEffectivePath, cursorReset: false });
       }
-      const includePrivate = Boolean(body.includePrivateAlbum);
+      const pIncAlb = parseDemoStrictBool(body, 'includePrivateAlbum', false);
+      if (!pIncAlb.ok) return errorResponse(pIncAlb.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+      const pConfAlb = parseDemoStrictBool(body, 'privateAlbumConfirmed', false);
+      if (!pConfAlb.ok) return errorResponse(pConfAlb.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+      const pDotAlb = parseDemoStrictBool(body, 'privateHideDot', true);
+      if (!pDotAlb.ok) return errorResponse(pDotAlb.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+      const includePrivate = pIncAlb.value;
+      const galTargetDir = String(body.targetDir || `${DEMO_DATA_ROOT}/小米云相册`);
       let privateEffectivePath = '';
       if (includePrivate) {
         const res = validateDemoPrivateFolder(
-          String(body.privateParentPath || body.targetDir || DEMO_DATA_ROOT),
+          String(body.privateParentPath || galTargetDir),
           String(body.privateFolderName || ''),
-          Boolean(body.privateHideDot ?? true),
+          pDotAlb.value,
         );
         if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
+        const intraErr = checkDemoIntraTaskPrivateConflict('gallery', galTargetDir, res.effectivePath);
+        if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
         privateEffectivePath = res.effectivePath;
+      }
+      const galConflict = findDemoCrossTypeConflict(
+        this.tasks,
+        idx >= 0 ? id : '',
+        'gallery',
+        galTargetDir,
+        includePrivate ? privateEffectivePath : '',
+      );
+      if (galConflict) {
+        return errorResponse(
+          `目标目录或私密目录与不同类型任务「${galConflict.name}」存在路径重叠，不同类型任务禁止共用或嵌套目录`,
+          409,
+          { errorCode: 'TASK_DIR_CONFLICT' },
+        );
       }
       const selectedAlbums = Array.isArray(body.selectedAlbumIds)
         ? body.selectedAlbumIds.map(String).filter((id) => id !== '1000')
@@ -1159,6 +1311,23 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (actions.length === 0) {
         return errorResponse('请至少勾选一项要补拉或处理的文件', 400, { errorCode: 'REPAIR_NO_ACTIONS' });
       }
+      const allForget = actions.every((a) => String(a.action || '') === 'forget');
+      if (!allForget) {
+        const rConflict = findDemoCrossTypeConflict(
+          this.tasks,
+          task.id,
+          task.taskType,
+          task.targetDir,
+          task.includePrivateAlbum || task.includePrivateNotes ? task.privateEffectivePath : '',
+        );
+        if (rConflict) {
+          return errorResponse(
+            `目标目录或私密目录与不同类型任务「${rConflict.name}」存在路径重叠，请先调整为独立目录后再补拉`,
+            409,
+            { errorCode: 'TASK_DIR_CONFLICT' },
+          );
+        }
+      }
       const forgetIds = new Set(
         actions
           .filter((a) => String(a.action || '') === 'forget')
@@ -1220,6 +1389,20 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ taskId?: string }>();
       const task = this.tasks.find((t) => t.id === body.taskId);
       if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
+      const runConflict = findDemoCrossTypeConflict(
+        this.tasks,
+        task.id,
+        task.taskType,
+        task.targetDir,
+        task.includePrivateAlbum || task.includePrivateNotes ? task.privateEffectivePath : '',
+      );
+      if (runConflict) {
+        return errorResponse(
+          `目标目录或私密目录与不同类型任务「${runConflict.name}」存在路径重叠，请先调整为独立目录后再运行`,
+          409,
+          { errorCode: 'TASK_DIR_CONFLICT' },
+        );
+      }
       const now = Math.floor(Date.now() / 1000);
       task.lastRunAt = now;
       task.lastRunStatus = 'succeeded';

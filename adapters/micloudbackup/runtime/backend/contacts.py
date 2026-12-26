@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import quopri
 import re
@@ -20,7 +21,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from auth import MiCloudClient, MiCloudError
 from gallery import ItemDeletedOnCloudError, TaskCancelledError
@@ -69,6 +70,7 @@ def fetch_contacts_initdata(
     sync_tag = "0"
     sync_ignore_tag = "0"
     seen_cursors: set[tuple[str, str]] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -123,14 +125,19 @@ def fetch_contacts_initdata(
             groups_by_id[gid] = strip_encrypt_info(dict(grp))
 
         last_page = safe_bool(data.get("lastPage"), True)
+        if last_page:
+            completed = True
+            break
         next_tag = str(data.get("syncTag") or sync_tag)
         next_ignore = str(data.get("syncIgnoreTag") or sync_ignore_tag)
         cursor_pair = (next_tag, next_ignore)
-        if last_page or cursor_pair == (sync_tag, sync_ignore_tag) or cursor_pair in seen_cursors:
-            break
-        seen_cursors.add(cursor_pair)
+        if cursor_pair == (sync_tag, sync_ignore_tag) or cursor_pair in seen_cursors:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "通讯录分页游标停滞或循环，未到达末页", 502)
+        seen_cursors.add((sync_tag, sync_ignore_tag))
         sync_tag, sync_ignore_tag = cursor_pair
 
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "通讯录分页超过上限，未完整拉取", 502)
     return list(contacts_by_id.values()), list(groups_by_id.values())
 
 
@@ -140,8 +147,12 @@ def fetch_contacts_vcard(
     cancel_event: threading.Event | None = None,
 ) -> bytes:
     """Download standard vCard 3.0 bytes from `GET /contacts/export`."""
-    url = f"{client.origin.rstrip('/')}/contacts/export"
-    resp = client.open_download_stream(url, timeout=60.0)
+    try:
+        resp = client.open_session_stream("/contacts/export", timeout=60.0, referer_path="/contact/h5")
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+        raise MiCloudError("CONTACT_EXPORT_FAILED", f"导出通讯录 vCard 失败：{exc}", 502) from exc
     try:
         status = int(getattr(resp, "status", 200))
         if status == 401:
@@ -235,6 +246,54 @@ def _decode_vcard_raw_value(val_part: str, encoding: str, charset: str) -> str:
         except Exception:
             return val_part
     return val_part
+
+
+def validate_vcard_export(vcf_bytes: bytes, *, allow_empty: bool = False) -> list[dict[str, Any]]:
+    """Validate that exported bytes are well-formed vCard data (never HTML/error/truncated)."""
+    if not isinstance(vcf_bytes, (bytes, bytearray)):
+        raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录 vCard 响应格式无效，已拒绝覆盖本地备份", 502)
+    raw = bytes(vcf_bytes)
+    if b"\x00" in raw:
+        raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录 vCard 内容包含非法二进制字节，已拒绝覆盖本地备份", 502)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    if not raw.strip():
+        if allow_empty:
+            return []
+        raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录导出为空且未经结构化接口确认，已拒绝覆盖本地备份", 502)
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录 vCard UTF-8 编码异常，已拒绝覆盖本地备份", 502) from exc
+
+    lines = _unfold_vcard_lines(text)
+    in_card = False
+    card_count = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        upper = stripped.upper()
+        if upper == "BEGIN:VCARD":
+            if in_card:
+                raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录 vCard 卡片边界异常（嵌套 BEGIN），已拒绝覆盖本地备份", 502)
+            in_card = True
+            continue
+        if upper == "END:VCARD":
+            if not in_card:
+                raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录 vCard 卡片边界异常（缺少 BEGIN），已拒绝覆盖本地备份", 502)
+            in_card = False
+            card_count += 1
+            continue
+        if not in_card:
+            raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录导出返回了非 vCard 内容（可能为错误页或维护页），已拒绝覆盖本地备份", 502)
+    if in_card:
+        raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录 vCard 导出被截断（缺少 END:VCARD），已拒绝覆盖本地备份", 502)
+    if card_count == 0:
+        if allow_empty:
+            return []
+        raise MiCloudError("CONTACT_VCARD_INVALID", "通讯录导出未包含有效联系人卡片，已拒绝覆盖本地备份", 502)
+    return parse_vcard_contacts(raw)
 
 
 def parse_vcard_contacts(vcf_bytes: bytes) -> list[dict[str, Any]]:
@@ -407,7 +466,7 @@ def fetch_contact_phone_map(
     try:
         vcf = fetch_contacts_vcard(client, cancel_event=cancel_event)
         if vcf:
-            return build_phone_name_map(parse_vcard_contacts(vcf))
+            return build_phone_name_map(validate_vcard_export(vcf, allow_empty=False))
     except TaskCancelledError:
         raise
     except MiCloudError as exc:
@@ -428,13 +487,21 @@ def download_contact_avatar(
     cancel_event: threading.Event | None = None,
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Download one contact avatar via `GET /file/full?type=ico&fileid=...`."""
     clean_id = str(file_id or "").strip()
     if not clean_id:
         raise ItemDeletedOnCloudError("联系人头像 ID 为空")
     qs = urllib.parse.urlencode({"type": "ico", "fileid": clean_id})
-    resp = client.open_download_stream(f"{client.origin.rstrip('/')}/file/full?{qs}", timeout=45.0)
+    try:
+        resp = client.open_session_stream(f"/file/full?{qs}", timeout=45.0, referer_path="/contact/h5")
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+        if exc.code == "HTTP_NOT_FOUND":
+            raise ItemDeletedOnCloudError("联系人头像在云端已不存在") from exc
+        raise MiCloudError("CONTACT_AVATAR_FAILED", f"下载联系人头像失败：{exc}", 502) from exc
     try:
         status = int(getattr(resp, "status", 200))
         if status == 401:
@@ -474,8 +541,38 @@ def download_contact_avatar(
             cancel_event=cancel_event,
         )
     raw_sha1 = hashlib.sha1(raw).hexdigest()
-    _, target_host = sandbox.normalize_logical_and_host_path(target_logical)
-    if target_host.exists() and not target_host.is_symlink() and target_host.is_file():
+    chosen_logical = target_logical
+    chosen_name = filename
+    _, target_host = sandbox.normalize_logical_and_host_path(chosen_logical)
+    if path_allowed is not None:
+        counter = 0
+        while True:
+            cand_name = filename if counter == 0 else f"{Path(filename).stem}_{counter}{Path(filename).suffix}"
+            cand_logical = f"{dest_logical_dir.rstrip('/')}/{cand_name}"
+            _, cand_host = sandbox.normalize_logical_and_host_path(cand_logical)
+            if path_allowed(cand_host):
+                if cand_host.exists() and not cand_host.is_symlink() and cand_host.is_file():
+                    try:
+                        if hashlib.sha1(cand_host.read_bytes()).hexdigest() == raw_sha1:
+                            return {
+                                "status": "skipped_duplicate",
+                                "path": cand_host,
+                                "bytes": 0,
+                                "fileSize": len(raw),
+                                "sha1": raw_sha1,
+                                "diskSha1": raw_sha1,
+                                "fileName": cand_host.name,
+                            }
+                    except OSError:
+                        pass
+                chosen_logical = cand_logical
+                chosen_name = cand_name
+                target_host = cand_host
+                break
+            counter += 1
+            if counter > 1000:
+                raise MiCloudError("CONTACT_AVATAR_CONFLICT", "联系人头像文件名冲突过多", 409)
+    elif target_host.exists() and not target_host.is_symlink() and target_host.is_file():
         try:
             if hashlib.sha1(target_host.read_bytes()).hexdigest() == raw_sha1:
                 return {
@@ -489,9 +586,10 @@ def download_contact_avatar(
                 }
         except OSError:
             pass
+    _ = chosen_name
     written_path, size, sha = atomic_write_bytes_file(
         sandbox,
-        target_logical,
+        chosen_logical,
         raw,
         cancel_event=cancel_event,
         overwrite=True,
@@ -507,18 +605,32 @@ def download_contact_avatar(
     }
 
 
-def prune_contact_snapshots(snapshots_dir: Path, retention: int) -> int:
-    """Keep at most `retention` timestamped snapshot groups (`0` means unlimited)."""
-    keep = int(retention or 0)
-    if keep <= 0:
-        return 0
+def _is_valid_snapshot_pair(vcf_path: Path, json_path: Path) -> bool:
+    try:
+        j_obj = json.loads(json_path.read_bytes().decode("utf-8"))
+        if not isinstance(j_obj, dict) or not isinstance(j_obj.get("contacts"), list):
+            return False
+        vcf_bytes = vcf_path.read_bytes()
+        validate_vcard_export(vcf_bytes, allow_empty=(len(j_obj["contacts"]) == 0))
+        return True
+    except (OSError, UnicodeDecodeError, ValueError, MiCloudError):
+        return False
+
+
+def inspect_contact_snapshots(
+    snapshots_dir: Path,
+) -> tuple[
+    list[tuple[tuple[str, int], Path, Path]],
+    list[tuple[tuple[str, int], dict[str, Path]]],
+]:
+    """Return `(complete_valid_groups, incomplete_or_invalid_groups)` sorted ascending by `(ts, seq)`."""
     if snapshots_dir.is_symlink() or not snapshots_dir.is_dir():
-        return 0
-    groups: dict[tuple[str, int], list[Path]] = {}
+        return [], []
+    groups: dict[tuple[str, int], dict[str, Path]] = {}
     try:
         entries = list(os.scandir(snapshots_dir))
     except OSError:
-        return 0
+        return [], []
     for entry in entries:
         m = _SNAPSHOT_NAME_RE.match(entry.name)
         if not m:
@@ -530,18 +642,45 @@ def prune_contact_snapshots(snapshots_dir: Path, retention: int) -> int:
         except OSError:
             continue
         group_key = (m.group(1), int(m.group(2) or 0))
-        groups.setdefault(group_key, []).append(Path(entry.path))
+        groups.setdefault(group_key, {})[m.group(3)] = Path(entry.path)
 
-    if len(groups) <= keep:
+    complete: list[tuple[tuple[str, int], Path, Path]] = []
+    incomplete: list[tuple[tuple[str, int], dict[str, Path]]] = []
+    for key in sorted(groups.keys()):
+        pair = groups[key]
+        vcf_p = pair.get("vcf")
+        json_p = pair.get("json")
+        if vcf_p is not None and json_p is not None and _is_valid_snapshot_pair(vcf_p, json_p):
+            complete.append((key, vcf_p, json_p))
+        else:
+            incomplete.append((key, pair))
+    return complete, incomplete
+
+
+def prune_contact_snapshots(snapshots_dir: Path, retention: int) -> int:
+    """Keep at most `retention` complete valid snapshot pairs (`0` means unlimited)."""
+    keep = int(retention or 0)
+    if keep <= 0:
         return 0
-    sorted_keys = sorted(groups.keys())
-    to_remove = sorted_keys[: len(sorted_keys) - keep]
+    complete, incomplete = inspect_contact_snapshots(snapshots_dir)
+    if len(complete) <= keep:
+        return 0
+    to_remove_complete = complete[: len(complete) - keep]
+    oldest_kept_key = complete[len(complete) - keep][0]
     removed = 0
-    for key in to_remove:
-        for p in groups[key]:
+    for _, vcf_p, json_p in to_remove_complete:
+        for p in (vcf_p, json_p):
             try:
                 p.unlink(missing_ok=True)
                 removed += 1
             except OSError:
                 continue
+    for key, pair in incomplete:
+        if key < oldest_kept_key:
+            for p in pair.values():
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    continue
     return removed

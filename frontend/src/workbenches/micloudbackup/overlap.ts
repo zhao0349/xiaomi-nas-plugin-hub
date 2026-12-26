@@ -49,6 +49,7 @@ export interface DirectoryConflictEntry {
   task: MiCloudTaskSummary;
   reason: 'cross_type' | 'cross_account' | 'nested' | 'private_collision';
   detail: string;
+  blocking: boolean;
 }
 
 export function normalizeLogicalPath(path: string): string {
@@ -59,8 +60,38 @@ export function normalizeLogicalPath(path: string): string {
   return collapsed.replace(/\/+$/, '') || '/';
 }
 
+function smbSegmentKey(seg: string): string {
+  return seg.normalize('NFC').replace(/[ .]+$/g, '').toLowerCase();
+}
+
 function normalizePathKey(path: string): string {
-  return normalizeLogicalPath(path).toLowerCase();
+  const norm = normalizeLogicalPath(path).replace(/\\/g, '/');
+  if (!norm) return '';
+  if (norm === '/') return '/';
+  const parts = norm.split('/').filter(Boolean).map(smbSegmentKey);
+  return `/${parts.join('/')}`;
+}
+
+export function computeIntraTaskPrivateConflict(
+  taskType: MiCloudTaskType,
+  targetDir: string,
+  privateEffectivePath: string,
+): string | null {
+  const tgt = normalizePathKey(targetDir);
+  const priv = normalizePathKey(privateEffectivePath);
+  if (!tgt || !priv) return null;
+  if (priv === tgt || (priv === '/' && tgt !== '/') || tgt.startsWith(`${priv}/`)) {
+    return '私密目录不能与主备份目录相同或位于其上级目录，请更换目录位置或名称';
+  }
+  if (taskType === 'note') {
+    for (const reserved of ['_history', 'todos']) {
+      const resPath = normalizePathKey(`${targetDir.replace(/\/+$/, '')}/${reserved}`);
+      if (pathsOverlap(priv, resPath)) {
+        return `私密笔记目录不能与主目录内的保留目录（${reserved}）重叠，请更换目录位置或名称`;
+      }
+    }
+  }
+  return null;
 }
 
 export function pathsOverlap(a: string, b: string): boolean {
@@ -107,12 +138,12 @@ export function computeDirectoryConflicts(
 ): DirectoryConflictEntry[] {
   const draftType: MiCloudTaskType = draft.taskType || 'gallery';
   const draftTarget = normalizeLogicalPath(draft.targetDir);
-  const draftTargetKey = draftTarget.toLowerCase();
+  const draftTargetKey = normalizePathKey(draftTarget);
   const draftPriv =
     (draftType === 'gallery' || draftType === 'note') && draft.includePrivateAlbum
       ? normalizeLogicalPath(draft.privateEffectivePath)
       : '';
-  const draftPrivKey = draftPriv.toLowerCase();
+  const draftPrivKey = normalizePathKey(draftPriv);
   if (!draftTarget && !draftPriv) return [];
 
   const results: DirectoryConflictEntry[] = [];
@@ -122,13 +153,13 @@ export function computeDirectoryConflicts(
     const sameAccount = Boolean(draft.accountId) && other.accountId === draft.accountId;
     const sameType = otherType === draftType;
     const otherTarget = normalizeLogicalPath(other.targetDir);
-    const otherTargetKey = otherTarget.toLowerCase();
+    const otherTargetKey = normalizePathKey(otherTarget);
     const otherPriv =
       ((otherType === 'gallery' && other.includePrivateAlbum) ||
         (otherType === 'note' && other.includePrivateNotes))
         ? normalizeLogicalPath(other.privateEffectivePath)
         : '';
-    const otherPrivKey = otherPriv.toLowerCase();
+    const otherPrivKey = normalizePathKey(otherPriv);
 
     let hit: DirectoryConflictEntry | null = null;
 
@@ -138,6 +169,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'cross_type',
+          blocking: true,
           detail: exactSame
             ? `与${taskTypeShortLabel(otherType)}任务目录相同`
             : `与${taskTypeShortLabel(otherType)}任务目录存在父子嵌套`,
@@ -146,6 +178,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'cross_account',
+          blocking: false,
           detail: exactSame
             ? '与其他账号任务目录相同'
             : '与其他账号任务目录存在父子嵌套',
@@ -154,6 +187,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'nested',
+          blocking: false,
           detail: '与同类型任务目录存在父子嵌套',
         };
       }
@@ -165,6 +199,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'cross_type',
+          blocking: true,
           detail: exactSame
             ? `私密目录与${taskTypeShortLabel(otherType)}任务私密目录相同`
             : `私密目录与${taskTypeShortLabel(otherType)}任务私密目录存在父子嵌套`,
@@ -173,6 +208,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'cross_account',
+          blocking: false,
           detail: exactSame
             ? '私密目录与其他账号任务私密目录相同'
             : '私密目录与其他账号任务私密目录存在父子嵌套',
@@ -181,6 +217,7 @@ export function computeDirectoryConflicts(
         hit = {
           task: other,
           reason: 'nested',
+          blocking: false,
           detail: '私密目录与同类型任务私密目录存在父子嵌套',
         };
       }
@@ -199,6 +236,7 @@ export function computeDirectoryConflicts(
       hit = {
         task: other,
         reason: 'private_collision',
+        blocking: !sameType,
         detail: `目标目录与「${other.name}」的私密目录重叠`,
       };
     }
@@ -213,6 +251,7 @@ export function computeDirectoryConflicts(
       hit = {
         task: other,
         reason: 'private_collision',
+        blocking: !sameType,
         detail: `私密目录与「${other.name}」的目标目录重叠`,
       };
     }

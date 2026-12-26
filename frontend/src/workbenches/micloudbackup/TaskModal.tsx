@@ -12,7 +12,12 @@ import {
   validateCreateSubfolderInput,
 } from '../../lib/pluginWorkbenches';
 import { mcbGet, mcbPost } from './client';
-import { computeDirectoryConflicts, computeTaskOverlaps, formatOverlapLabelPreview } from './overlap';
+import {
+  computeDirectoryConflicts,
+  computeIntraTaskPrivateConflict,
+  computeTaskOverlaps,
+  formatOverlapLabelPreview,
+} from './overlap';
 import {
   driveSyncModeDesc,
   driveSyncModeLabel,
@@ -578,8 +583,11 @@ export function TaskModal({
     if (effLow.startsWith('.xmhub-') || effLow.startsWith('.xiaomi-')) {
       return '禁止使用受保护的插件内部隐藏目录前缀';
     }
+    const parent = (privateParentPath || targetDir || defaultDataRoot).replace(/\/+$/, '');
+    const intraErr = computeIntraTaskPrivateConflict(taskType, targetDir, `${parent}/${eff}`);
+    if (intraErr) return intraErr;
     return '';
-  }, [anyPrivateEnabled, isNote, privateFolderName, privateHideDot, privateParentPath, targetDir, defaultDataRoot]);
+  }, [anyPrivateEnabled, isNote, taskType, privateFolderName, privateHideDot, privateParentPath, targetDir, defaultDataRoot]);
 
   const effectivePrivatePreview = useMemo(() => {
     const parent = (privateParentPath || targetDir || defaultDataRoot).replace(/\/+$/, '');
@@ -745,8 +753,21 @@ export function TaskModal({
     ],
   );
 
+  const blockingDirectoryConflicts = useMemo(
+    () => directoryConflicts.filter((c) => c.blocking),
+    [directoryConflicts],
+  );
+  const warningDirectoryConflicts = useMemo(
+    () => directoryConflicts.filter((c) => !c.blocking),
+    [directoryConflicts],
+  );
+
   const handleSave = async () => {
     setError('');
+    if (blockingDirectoryConflicts.length > 0) {
+      setError('不同类型任务禁止共用或嵌套目录，请先调整为独立目录后再保存');
+      return;
+    }
     if (isRecorder) {
       if (selectedCategories.length === 0) {
         setError('请至少选择一个录音分类');
@@ -985,6 +1006,7 @@ export function TaskModal({
                 !name.trim() ||
                 !accountId ||
                 !targetDir.trim() ||
+                blockingDirectoryConflicts.length > 0 ||
                 (isRecorder
                   ? selectedCategories.length === 0
                   : isDrive
@@ -1662,11 +1684,21 @@ export function TaskModal({
             </>
           )}
 
-          {directoryConflicts.length > 0 ? (
+          {blockingDirectoryConflicts.length > 0 ? (
+            <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid="mcb-task-dir-conflict-block">
+              <p style={{ margin: 0 }}>
+                <strong>禁止保存（跨类型目录冲突）：</strong>
+                {blockingDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
+                。不同类型任务禁止共用或嵌套目录，请为各任务指定独立目录（不会自动移动或删除历史文件）。
+              </p>
+            </div>
+          ) : null}
+
+          {warningDirectoryConflicts.length > 0 ? (
             <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-dir-conflict-warn">
               <p style={{ margin: 0 }}>
                 <strong>检测到目录路径冲突：</strong>
-                {directoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
+                {warningDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
                 。为避免不同任务或私密目录互相干扰，建议为各任务指定互不嵌套的独立目录。
               </p>
             </div>

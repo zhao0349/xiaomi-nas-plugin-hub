@@ -67,6 +67,7 @@ def list_calllogs(
     entries_by_id: dict[str, dict[str, Any]] = {}
     sync_tag = ""
     seen_tags: set[str] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -91,24 +92,30 @@ def list_calllogs(
         for raw_entry in entries:
             if not isinstance(raw_entry, dict):
                 continue
-            eid = str(raw_entry.get("id") or "").strip()
-            if not eid:
-                continue
             if str(raw_entry.get("status") or "normal").lower() == "deleted":
                 continue
             item = dict(raw_entry)
             enc = item.get("encryptInfo") if isinstance(item.get("encryptInfo"), dict) else None
             if enc is not None and enc.get("encryptedRecordKey") and item.get("number"):
                 item["number"] = decrypt_e2ee_text(str(item["number"]), enc, micloud_keys)
-            entries_by_id[eid] = strip_encrypt_info(item)
+            clean_item = strip_encrypt_info(item)
+            eid = str(clean_item.get("id") or "").strip() or _fallback_calllog_id(clean_item)
+            clean_item["id"] = eid
+            entries_by_id[eid] = clean_item
 
         last_page = safe_bool(data.get("lastPage"), True)
-        next_tag = str(data.get("syncTag") or "").strip()
-        if last_page or not entries or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+        if last_page:
+            completed = True
             break
-        seen_tags.add(next_tag)
+        next_tag = str(data.get("syncTag") or "").strip()
+        if not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录分页游标停滞或循环，未到达末页", 502)
+        if sync_tag:
+            seen_tags.add(sync_tag)
         sync_tag = next_tag
 
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录超出分页上限，未完整拉取", 502)
     return list(entries_by_id.values())
 
 

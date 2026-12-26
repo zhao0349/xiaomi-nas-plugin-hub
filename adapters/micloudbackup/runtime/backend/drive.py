@@ -783,13 +783,20 @@ def archive_drive_file_to_history(
     cancel_event: threading.Event | None = None,
     *,
     ts_sec: int | None = None,
+    keep_source: bool = False,
 ) -> Path:
-    """Safely move an older local Drive file into `<targetDir>/_history/...` without overwriting."""
+    """Safely archive an older local file into `<targetDir>/_history/...` without overwriting.
+
+    When `keep_source=True`, copies `src_host_path` into a staging temp file inside the
+    history directory and publishes it non-destructively so the original file remains
+    intact until the caller atomically replaces it.
+    """
     if not _assert_regular_file_if_exists(src_host_path):
         raise FileNotFoundError(str(src_host_path))
     base_segs = build_drive_history_rel_path(orig_rel_path, ts_sec=ts_sec)
     parent_logical = f"{task_target_dir.rstrip('/')}/{'/'.join(base_segs[:-1])}"
     parent_norm_logical, parent_host = sandbox.normalize_logical_and_host_path(parent_logical)
+    sandbox.ensure_host_dir(parent_norm_logical, validate_new_segments=False)
     fname = base_segs[-1]
     dot = fname.rfind(".")
     stem, ext = (fname[:dot], fname[dot:]) if dot > 0 else (fname, "")
@@ -805,8 +812,24 @@ def archive_drive_file_to_history(
         if counter > 1000:
             raise MiCloudError("DRIVE_HISTORY_COLLISION", "历史归档目录同名文件过多", 500)
 
-    sandbox.ensure_host_dir(parent_norm_logical, validate_new_segments=False)
     owner_ids = sandbox.data_owner_ids()
+    if keep_source:
+        fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-hist-", suffix=".drive.tmp", dir=parent_host)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            _copy_file_cancellable(src_host_path, tmp_path, cancel_event)
+            try:
+                st = src_host_path.stat()
+                os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except (OSError, OverflowError, ValueError):
+                pass
+            _apply_owner_mode(tmp_path, owner_ids, is_dir=False)
+            _publish_verified_file(tmp_path, dst_host, owner_ids, cancel_event, overwrite=False)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return dst_host
+
     _publish_verified_file(src_host_path, dst_host, owner_ids, cancel_event, overwrite=False)
     if src_host_path.exists() and not src_host_path.is_symlink() and dst_host.is_file():
         src_host_path.unlink(missing_ok=True)

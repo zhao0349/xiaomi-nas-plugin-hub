@@ -248,6 +248,7 @@ class AccountLedger:
                     size_bytes, sha1, disk_sha1, media_type, mime_type, date_taken_ms, cloud_deleted, synced_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(task_id, item_id) DO UPDATE SET
+                    album_id = excluded.album_id,
                     file_name = excluded.file_name,
                     rel_path = excluded.rel_path,
                     size_bytes = excluded.size_bytes,

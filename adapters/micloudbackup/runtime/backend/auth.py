@@ -534,6 +534,7 @@ class MiCloudClient:
         allow_xiaomi_url: Callable[[str], bool] = is_allowed_xiaomi_https_url,
         allow_download_url: Callable[[str], bool] = is_allowed_download_https_url,
         account_base: str = ACCOUNT_BASE,
+        stream_open_fn: Callable[[urllib.request.Request, float], Any] | None = None,
     ) -> None:
         self._session_lock = threading.RLock()
         copied = dict(session)
@@ -547,9 +548,15 @@ class MiCloudClient:
         self._allow_xiaomi_url = allow_xiaomi_url
         self._allow_download_url = allow_download_url
         self._account_base = account_base.rstrip("/")
+        self._stream_open_fn = stream_open_fn
         self._renew_lock = threading.Lock()
         self._last_renew_fail_at = 0.0
         self._last_renew_fail_kind = ""
+
+    @property
+    def origin(self) -> str:
+        with self._session_lock:
+            return str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
 
     def session_snapshot(self) -> dict[str, Any]:
         with self._session_lock:
@@ -676,15 +683,143 @@ class MiCloudClient:
                 return self._raw_post_form_json(path, form, include_service_token=include_service_token, timeout=timeout)
         return st, payload
 
-    def open_download_stream(self, url: str, timeout: float = 90.0) -> Any:
+    def _origin_tuple(self, url: str) -> tuple[str, str, int]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+        if port is None:
+            port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+        return (scheme, host, port)
+
+    def _open_stream_request(self, req: urllib.request.Request, timeout: float) -> Any:
+        if self._stream_open_fn is not None:
+            return self._stream_open_fn(req, timeout)
         opener = urllib.request.build_opener(_NoRedirectHandler())
+        return opener.open(req, timeout=timeout)
+
+    def open_session_stream(
+        self,
+        path_and_query: str,
+        *,
+        timeout: float = 60.0,
+        retry_auth: bool = True,
+        referer_path: str = "/gallery/h5",
+    ) -> Any:
+        """Open a binary GET stream authenticated to the trusted session origin.
+
+        Credentials (Cookie/Referer) are sent ONLY to the session origin on the
+        initial hop chain. Once a redirect leaves the trusted origin, all further
+        hops are treated as untrusted CDN redirects: credentials are stripped and
+        never re-attached even if redirected back.
+        """
+        trusted_base = self.origin
+        trusted_origin = self._origin_tuple(trusted_base)
+        cur_url = self._resolve_url(path_and_query)
+        left_trusted_origin = False
+
+        for _ in range(MAX_REDIRECTS + 1):
+            cur_origin = self._origin_tuple(cur_url)
+            is_same_origin = (not left_trusted_origin) and (cur_origin == trusted_origin)
+            if is_same_origin:
+                if not self._allow_xiaomi_url(cur_url):
+                    raise MiCloudError("UNTRUSTED_ENDPOINT", "目标地址不在小米官方域名白名单内", 502)
+                headers = {
+                    "User-Agent": DEFAULT_UA,
+                    "Cookie": self._cloud_cookie_header(),
+                    "Referer": f"{trusted_base}{referer_path}",
+                }
+            else:
+                left_trusted_origin = True
+                if not self._allow_download_url(cur_url):
+                    raise MiCloudError("UNTRUSTED_DOWNLOAD_URL", "下载地址不在安全允许范围", 502)
+                headers = {"User-Agent": DEFAULT_UA}
+
+            req = urllib.request.Request(cur_url, headers=headers)
+            try:
+                resp = self._open_stream_request(req, timeout)
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                resp_headers = exc.headers
+                if is_same_origin and resp_headers is not None:
+                    self._harvest_cloud_cookies(resp_headers)
+                if status in (301, 302, 303, 307, 308):
+                    loc = ""
+                    if resp_headers is not None:
+                        loc = resp_headers.get("Location") or resp_headers.get("location") or ""
+                    exc.close()
+                    if not loc:
+                        raise MiCloudError(
+                            "SESSION_HTTP_ERROR",
+                            f"资源重定向缺少 Location（HTTP {status}）",
+                            502,
+                        ) from exc
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    continue
+                exc.close()
+                if status == 401:
+                    if is_same_origin:
+                        if retry_auth:
+                            renew = self.silent_renew()
+                            if renew.get("ok"):
+                                return self.open_session_stream(
+                                    path_and_query,
+                                    timeout=timeout,
+                                    retry_auth=False,
+                                    referer_path=referer_path,
+                                )
+                        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401) from exc
+                    raise MiCloudError("SESSION_HTTP_ERROR", "下载资源 HTTP 401", 502) from exc
+                if status == 404:
+                    raise MiCloudError("HTTP_NOT_FOUND", "云端资源不存在（HTTP 404）", 404) from exc
+                raise MiCloudError("SESSION_HTTP_ERROR", f"请求云端资源失败（HTTP {status}）", 502) from exc
+            except (OSError, urllib.error.URLError, TimeoutError) as exc:
+                raise MiCloudError("NETWORK_ERROR", f"连接小米云服务失败：{type(exc).__name__}", 502) from exc
+
+            status = int(getattr(resp, "status", 200))
+            resp_headers = getattr(resp, "headers", None)
+            if is_same_origin and resp_headers is not None:
+                self._harvest_cloud_cookies(resp_headers)
+            if status in (301, 302, 303, 307, 308):
+                loc = ""
+                if resp_headers is not None:
+                    loc = resp_headers.get("Location") or resp_headers.get("location") or ""
+                resp.close()
+                if not loc:
+                    raise MiCloudError("SESSION_HTTP_ERROR", f"资源重定向缺少 Location（HTTP {status}）", 502)
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                continue
+            if status == 401:
+                resp.close()
+                if is_same_origin:
+                    if retry_auth:
+                        renew = self.silent_renew()
+                        if renew.get("ok"):
+                            return self.open_session_stream(
+                                path_and_query,
+                                timeout=timeout,
+                                retry_auth=False,
+                                referer_path=referer_path,
+                            )
+                    raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+                raise MiCloudError("SESSION_HTTP_ERROR", "下载资源 HTTP 401", 502)
+            if status == 404:
+                resp.close()
+                raise MiCloudError("HTTP_NOT_FOUND", "云端资源不存在（HTTP 404）", 404)
+            if status < 200 or status >= 300:
+                resp.close()
+                raise MiCloudError("SESSION_HTTP_ERROR", f"请求云端资源失败（HTTP {status}）", 502)
+            return resp
+        raise MiCloudError("TOO_MANY_REDIRECTS", "下载重定向次数过多", 502)
+
+    def open_download_stream(self, url: str, timeout: float = 90.0) -> Any:
         cur_url = url
         for _ in range(MAX_REDIRECTS + 1):
             if not self._allow_download_url(cur_url):
                 raise MiCloudError("UNTRUSTED_DOWNLOAD_URL", "媒体分块下载地址不在安全允许范围", 502)
             req = urllib.request.Request(cur_url, headers={"User-Agent": DEFAULT_UA})
             try:
-                resp = opener.open(req, timeout=timeout)
+                resp = self._open_stream_request(req, timeout)
             except urllib.error.HTTPError as exc:
                 if exc.code in (301, 302, 303, 307, 308):
                     loc = ""

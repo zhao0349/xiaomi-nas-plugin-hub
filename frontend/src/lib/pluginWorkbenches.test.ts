@@ -41,6 +41,7 @@ import {
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import {
   computeDirectoryConflicts,
+  computeIntraTaskPrivateConflict,
   computeTaskOverlaps,
   formatOverlapLabelPreview,
   normalizeLogicalPath,
@@ -2904,4 +2905,32 @@ test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-in
   );
   assert.equal(crossHidden2.length, 1);
   assert.equal(crossHidden2[0].reason, 'private_collision');
+  assert.equal(crossHidden2[0].blocking, true);
+  assert.equal(crossHidden1[0].blocking, true);
+  assert.equal(cross[0].blocking, true);
+  assert.equal(privCollide[0].blocking, true);
+
+  // Same-type nested conflict is warning-only (blocking: false)
+  const sameNested = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Notes/sub',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [noteTask],
+  );
+  assert.equal(sameNested.length, 1);
+  assert.equal(sameNested[0].blocking, false);
+
+  // NFC & trailing dot/space SMB path equivalence + intra-task private checks
+  assert.equal(pathsOverlap('/nas/pool0/u10001/data/Café ', '/nas/pool0/u10001/data/Cafe\u0301/sub'), true);
+  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes'));
+  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/todos'));
+  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/_history'));
+  assert.equal(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/.私密'), null);
 });

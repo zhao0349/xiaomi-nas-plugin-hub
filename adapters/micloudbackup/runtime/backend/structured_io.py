@@ -14,7 +14,7 @@ import stat as _stat
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from auth import MiCloudError
 from drive import _apply_mtime, _ensure_staging_dir
@@ -25,10 +25,16 @@ from gallery import (
     _file_sha1,
     _publish_verified_file,
 )
-from hub.security import DataPoolSandbox
+from hub.security import (
+    FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE,
+    DataPoolSandbox,
+    SecurityBoundaryError,
+    validate_subfolder_name,
+)
 from paths import (
     RESERVED_HIDDEN_PREFIXES,
     RESERVED_INTERNAL_DIR_NAMES,
+    _drive_device_name,
     _is_windows_reserved_name,
     _safe_local_datetime_from_ms,
     sanitize_id_segment,
@@ -90,6 +96,22 @@ def _assert_regular_or_missing(path: Path) -> bool:
     return True
 
 
+def assert_structured_json_within_limit(
+    data: bytes,
+    logical_path: str,
+    max_bytes: int | None = None,
+) -> None:
+    """Enforce symmetric read/write capacity limit for structured JSON archives."""
+    limit = MAX_STRUCTURED_JSON_BYTES if max_bytes is None else int(max_bytes)
+    if len(data) > limit:
+        raise MiCloudError(
+            "STRUCTURED_ARCHIVE_TOO_LARGE",
+            f"归档 JSON 大小（{len(data)} 字节）超过单文件容量上限（{limit} 字节），已中止发布以保留原有备份；"
+            f"请先手工备份并移走旧归档文件后再执行同步：{logical_path}",
+            400,
+        )
+
+
 def atomic_write_bytes_file(
     sandbox: DataPoolSandbox,
     logical_path: str,
@@ -98,6 +120,7 @@ def atomic_write_bytes_file(
     cancel_event: threading.Event | None = None,
     overwrite: bool = True,
     mtime_ms: int = 0,
+    before_commit_hook: Callable[[Path], None] | None = None,
 ) -> tuple[Path, int, str]:
     """Atomically write bytes via `.xmhub-staging` inside `DataPoolSandbox`."""
     if cancel_event is not None and cancel_event.is_set():
@@ -113,8 +136,15 @@ def atomic_write_bytes_file(
     try:
         with os.fdopen(fd, "wb") as wf:
             wf.write(data)
+            wf.flush()
+        if os.lstat(tmp_path).st_size != len(data):
+            raise MiCloudError("STRUCTURED_WRITE_INCOMPLETE", "暂存文件写入长度校验失败，已中止覆盖", 500)
         _apply_mtime(tmp_path, int(mtime_ms or 0))
         _apply_owner_mode(tmp_path, owner_ids, is_dir=False)
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        if before_commit_hook is not None:
+            before_commit_hook(host_path)
         _publish_verified_file(tmp_path, host_path, owner_ids, cancel_event, overwrite=overwrite)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -155,6 +185,7 @@ def write_structured_for_repair(
     repair_mode: str,
     cancel_event: threading.Event | None = None,
     mtime_ms: int = 0,
+    before_commit_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Commit regenerated structured archive bytes honoring redownload/overwrite/copy rules."""
     if cancel_event is not None and cancel_event.is_set():
@@ -207,6 +238,7 @@ def write_structured_for_repair(
             cancel_event=cancel_event,
             overwrite=True,
             mtime_ms=mtime_ms,
+            before_commit_hook=before_commit_hook,
         )
 
     return {
@@ -223,14 +255,15 @@ def write_structured_for_repair(
 def read_existing_json_file(
     sandbox: DataPoolSandbox,
     logical_path: str,
-    max_bytes: int = MAX_STRUCTURED_JSON_BYTES,
+    max_bytes: int | None = None,
 ) -> Any | None:
     """Safely read an existing regular JSON file inside `DataPoolSandbox`.
 
     Returns `None` ONLY when the file does not exist. Symlinks, non-regular files,
-    oversized files, unreadable files, and malformed JSON raise `MiCloudError` so
-    append-only archives never silently wipe local history.
+    oversized files, unreadable files, JSON `null`, and malformed JSON raise
+    `MiCloudError` so append-only archives never silently wipe local history.
     """
+    limit = MAX_STRUCTURED_JSON_BYTES if max_bytes is None else int(max_bytes)
     _, host_path = sandbox.normalize_logical_and_host_path(logical_path)
     try:
         st = os.lstat(host_path)
@@ -256,16 +289,33 @@ def read_existing_json_file(
         fst = os.fstat(fd)
         if not _stat.S_ISREG(fst.st_mode):
             raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径非普通文件，已中止覆盖：{logical_path}", 400)
-        if fst.st_size > max_bytes:
-            raise MiCloudError("STRUCTURED_ARCHIVE_TOO_LARGE", f"本地归档文件超过大小上限，已中止覆盖：{logical_path}", 400)
+        if fst.st_size > limit:
+            raise MiCloudError(
+                "STRUCTURED_ARCHIVE_TOO_LARGE",
+                f"本地归档文件超过单文件大小上限（{limit} 字节），已原样保留未覆盖；"
+                f"请先手工备份并移走旧归档文件后再执行同步：{logical_path}",
+                400,
+            )
         if fst.st_size <= 0:
             raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"本地归档 JSON 为空或已损坏，已中止覆盖以保护历史数据：{logical_path}", 500)
         fd_owned = True
         with os.fdopen(fd, "rb") as rf:
-            raw = rf.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise MiCloudError("STRUCTURED_ARCHIVE_TOO_LARGE", f"本地归档文件超过大小上限，已中止覆盖：{logical_path}", 400)
-        return json.loads(raw.decode("utf-8"))
+            raw = rf.read(limit + 1)
+        if len(raw) > limit:
+            raise MiCloudError(
+                "STRUCTURED_ARCHIVE_TOO_LARGE",
+                f"本地归档文件超过单文件大小上限（{limit} 字节），已原样保留未覆盖；"
+                f"请先手工备份并移走旧归档文件后再执行同步：{logical_path}",
+                400,
+            )
+        parsed = json.loads(raw.decode("utf-8"))
+        if parsed is None:
+            raise MiCloudError(
+                "STRUCTURED_ARCHIVE_CORRUPT",
+                f"本地归档 JSON 根节点为空（null），已中止覆盖以保护历史数据：{logical_path}",
+                500,
+            )
+        return parsed
     except MiCloudError:
         raise
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -377,8 +427,11 @@ def sanitize_structured_name(
     """Convert a note title, folder name, or contact display string into one safe path segment."""
     safe_id = sanitize_id_segment(item_id, default=default_prefix)
     tail = safe_id[-6:] if len(safe_id) >= 6 else safe_id
-    cleaned = _WINDOWS_ILLEGAL_RE.sub("_", str(raw_name or "")).replace("\r", " ").replace("\n", " ")
+    cleaned = FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE.sub("", str(raw_name or ""))
+    cleaned = _WINDOWS_ILLEGAL_RE.sub("_", cleaned).replace("\r", " ").replace("\n", " ")
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if cleaned.startswith("."):
+        cleaned = cleaned.lstrip(".").strip(" .")
     if not cleaned or cleaned in (".", ".."):
         return f"{default_prefix}_{tail}"
     while len(cleaned) > max_chars or len(cleaned.encode("utf-8")) > 180:
@@ -391,11 +444,16 @@ def sanitize_structured_name(
         cleaned in RESERVED_INTERNAL_DIR_NAMES
         or lower in reserved_lower
         or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
-        or _is_windows_reserved_name(cleaned)
     ):
-        return f"{cleaned}_{tail}"
-    if cleaned.startswith("."):
-        cleaned = cleaned.lstrip(".").strip() or f"{default_prefix}_{tail}"
+        cleaned = f"{cleaned}_{tail}"
+    elif _is_windows_reserved_name(cleaned):
+        cleaned = _drive_device_name(cleaned, tail)
+    if len(cleaned) > 120 or len(cleaned.encode("utf-8")) > 255:
+        cleaned = f"{default_prefix}_{tail}"
+    try:
+        validate_subfolder_name(cleaned)
+    except SecurityBoundaryError:
+        return f"{default_prefix}_{tail}"
     return cleaned
 
 

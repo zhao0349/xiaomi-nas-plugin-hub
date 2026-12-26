@@ -70,6 +70,7 @@ def list_sms_threads(
     sync_tag = "0"
     sync_thread_tag = "0"
     seen_cursors: set[tuple[str, str]] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -89,6 +90,7 @@ def list_sms_threads(
         _raise_for_sms_error(st, code, "拉取短信会话列表失败")
         entries = data.get("entries") if isinstance(data.get("entries"), list) else []
         if not entries:
+            completed = True
             break
 
         for raw_item in entries:
@@ -104,15 +106,35 @@ def list_sms_threads(
                 continue
             threads_by_id[tid] = strip_encrypt_info(dict(unwrapped))
 
+        if (
+            (data.get("lastPage") is not None and safe_bool(data.get("lastPage"), False))
+            or safe_bool(data.get("nodata"), False)
+            or (data.get("hasMore") is not None and not safe_bool(data.get("hasMore"), True))
+        ):
+            completed = True
+            break
+
+        explicit_more = (
+            (data.get("hasMore") is not None and safe_bool(data.get("hasMore"), False))
+            or (data.get("lastPage") is not None and not safe_bool(data.get("lastPage"), True))
+            or (data.get("nodata") is not None and not safe_bool(data.get("nodata"), True))
+        )
         wm = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
         next_tag = str(wm.get("syncTag") or sync_tag)
         next_thread_tag = str(wm.get("syncThreadTag") or sync_thread_tag)
         cursor_pair = (next_tag, next_thread_tag)
-        if cursor_pair == (sync_tag, sync_thread_tag) or cursor_pair in seen_cursors:
+        if cursor_pair in seen_cursors:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话列表分页游标循环，未到达末页", 502)
+        if cursor_pair == (sync_tag, sync_thread_tag) or not wm:
+            if explicit_more or len(entries) >= 50:
+                raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话列表分页游标停滞，未到达末页", 502)
+            completed = True
             break
-        seen_cursors.add(cursor_pair)
+        seen_cursors.add((sync_tag, sync_thread_tag))
         sync_tag, sync_thread_tag = cursor_pair
 
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话列表超出分页上限，未完整拉取", 502)
     return list(threads_by_id.values())
 
 
@@ -132,6 +154,7 @@ def list_thread_messages(
     msgs_by_id: dict[str, dict[str, Any]] = {}
     sync_tag = ""
     seen_tags: set[str] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -152,8 +175,7 @@ def list_thread_messages(
         for raw_msg in entries:
             if not isinstance(raw_msg, dict):
                 continue
-            mid = str(raw_msg.get("id") or "").strip()
-            if not mid or raw_msg.get("deleted") or raw_msg.get("purged"):
+            if raw_msg.get("deleted") or raw_msg.get("purged"):
                 continue
             msg = dict(raw_msg)
             enc = msg.get("encryptInfo") if isinstance(msg.get("encryptInfo"), dict) else None
@@ -161,15 +183,27 @@ def list_thread_messages(
                 msg["body"] = decrypt_e2ee_text(str(msg["body"]), enc, micloud_keys)
             clean_msg = strip_encrypt_info(msg)
             clean_msg.setdefault("threadId", clean_tid)
+            mid = str(clean_msg.get("id") or "").strip() or _fallback_sms_id(clean_msg)
+            clean_msg["id"] = mid
             msgs_by_id[mid] = clean_msg
 
+        has_nodata_key = "nodata" in data and data.get("nodata") is not None
         nodata = safe_bool(data.get("nodata"), False)
-        next_tag = str(data.get("syncTag") or "").strip()
-        if nodata or not entries or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+        if nodata or (not has_nodata_key and not entries):
+            completed = True
             break
-        seen_tags.add(next_tag)
+        next_tag = str(data.get("syncTag") or "").strip()
+        if not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+            if has_nodata_key or next_tag in seen_tags or len(entries) >= 50:
+                raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话消息分页游标停滞或循环，未到达末页", 502)
+            completed = True
+            break
+        if sync_tag:
+            seen_tags.add(sync_tag)
         sync_tag = next_tag
 
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话消息超出分页上限，未完整拉取", 502)
     return list(msgs_by_id.values())
 
 
@@ -185,6 +219,7 @@ def list_locked_sms(
     sync_tag = ""
     sync_sms_tag = ""
     seen_cursors: set[tuple[str, str]] = set()
+    completed = False
 
     for _ in range(max(1, int(max_pages))):
         if cancel_event is not None and cancel_event.is_set():
@@ -203,30 +238,53 @@ def list_locked_sms(
         _raise_for_sms_error(st, code, "拉取收藏短信失败")
         entries = data.get("entries") if isinstance(data.get("entries"), list) else []
         if not entries:
+            completed = True
             break
         for raw_msg in entries:
             if not isinstance(raw_msg, dict):
                 continue
-            mid = str(raw_msg.get("id") or "").strip()
-            if not mid or raw_msg.get("deleted") or raw_msg.get("purged"):
+            if raw_msg.get("deleted") or raw_msg.get("purged"):
                 continue
             msg = dict(raw_msg)
             enc = msg.get("encryptInfo") if isinstance(msg.get("encryptInfo"), dict) else None
             if enc is not None and enc.get("encryptedRecordKey") and msg.get("body"):
                 msg["body"] = decrypt_e2ee_text(str(msg["body"]), enc, micloud_keys)
             clean_msg = strip_encrypt_info(msg)
+            mid = str(clean_msg.get("id") or "").strip() or _fallback_sms_id(clean_msg)
+            clean_msg["id"] = mid
             clean_msg["locked"] = True
             msgs_by_id[mid] = clean_msg
 
+        if (
+            (data.get("lastPage") is not None and safe_bool(data.get("lastPage"), False))
+            or safe_bool(data.get("nodata"), False)
+            or (data.get("hasMore") is not None and not safe_bool(data.get("hasMore"), True))
+        ):
+            completed = True
+            break
+
+        explicit_more = (
+            (data.get("hasMore") is not None and safe_bool(data.get("hasMore"), False))
+            or (data.get("lastPage") is not None and not safe_bool(data.get("lastPage"), True))
+            or (data.get("nodata") is not None and not safe_bool(data.get("nodata"), True))
+        )
         wm = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
         next_tag = str(wm.get("syncTag") or "").strip()
         next_sms_tag = str(wm.get("syncSmsTag") or "").strip()
         cursor_pair = (next_tag, next_sms_tag)
-        if not next_tag or cursor_pair == (sync_tag, sync_sms_tag) or cursor_pair in seen_cursors:
+        if not next_tag or cursor_pair == (sync_tag, sync_sms_tag):
+            if explicit_more or len(entries) >= 50:
+                raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信分页游标停滞，未到达末页", 502)
+            completed = True
             break
-        seen_cursors.add(cursor_pair)
+        if cursor_pair in seen_cursors:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信分页游标循环，未到达末页", 502)
+        if sync_tag or sync_sms_tag:
+            seen_cursors.add((sync_tag, sync_sms_tag))
         sync_tag, sync_sms_tag = cursor_pair
 
+    if not completed:
+        raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信超出分页上限，未完整拉取", 502)
     return list(msgs_by_id.values())
 
 
