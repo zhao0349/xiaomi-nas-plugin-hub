@@ -124,12 +124,12 @@ def detect_owner_user_ids(resolved_root: Path) -> tuple[str | None, list[str]]:
         except DeployError:
             target = None
         if target is not None and target.is_file() and not target.is_symlink():
-            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, SecurityBoundaryError, DeployError):
+            with contextlib.suppress(OSError, ValueError, TypeError, SecurityBoundaryError, DeployError):
                 raw = read_regular_file_bytes(target, max_bytes=256 * 1024)
                 obj = json.loads(raw.decode("utf-8"))
                 val: Any = obj
                 for key in key_path:
-                    val = val[key] if isinstance(val, dict) else None
+                    val = val.get(key) if isinstance(val, dict) else None
                 if isinstance(val, str):
                     installed_uid = _normalize_user_id(val)[0]
                     break
@@ -1549,15 +1549,24 @@ def _resolve_cli_catalog(explicit_catalog: Path | None) -> Path:
 
 
 def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
-    if from_stdin and not sys.stdin.isatty():
-        return sys.stdin.readline().rstrip("\r\n")
+    def utf8_password(value: str | bytes) -> str:
+        if isinstance(value, bytes):
+            return value.decode("utf-8")
+        # getpass can fall back to sys.stdin, whose default is surrogateescape.
+        value.encode("utf-8")
+        return value
+
     attempts = max(1, int(max_attempts))
+    redirected = from_stdin and not sys.stdin.isatty()
     try:
+        if redirected:
+            line = getattr(sys.stdin, "buffer", sys.stdin).readline()
+            return utf8_password(line).rstrip("\r\n")
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             for attempt in range(1, attempts + 1):
                 remaining = attempts - attempt
-                password = getpass.getpass("设置局域网管理密码（至少 12 个字符，输入不回显）：")
+                password = utf8_password(getpass.getpass("设置局域网管理密码（至少 12 个字符，输入不回显）："))
                 try:
                     LanAuthManager.validate_new_password(password)
                 except SecurityBoundaryError:
@@ -1571,7 +1580,7 @@ def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
                         "WEAK_PASSWORD",
                         "连续多次输入的管理密码少于 12 个字符，已取消安装。",
                     )
-                confirm = getpass.getpass("再次输入局域网管理密码：")
+                confirm = utf8_password(getpass.getpass("再次输入局域网管理密码："))
                 if password != confirm:
                     if remaining > 0:
                         print(
@@ -1584,6 +1593,15 @@ def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
                         "连续多次输入的管理密码不一致，已取消安装。",
                     )
                 return password
+    except UnicodeError as exc:
+        if not redirected and isinstance(exc, UnicodeDecodeError):
+            # getpass restores echo but skips its final newline if reading fails.
+            with contextlib.suppress(OSError):
+                print(file=sys.stderr, flush=True)
+        raise DeployError(
+            "LAN_PASSWORD_REQUIRED",
+            "管理密码不是有效的 UTF-8，本次未保存密码。请将 SSH 客户端或密码输入文件切换为 UTF-8 后重试。",
+        ) from exc
     except (EOFError, KeyboardInterrupt, getpass.GetPassWarning) as exc:
         raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理密码，已取消安装。") from exc
     raise DeployError("PASSWORD_INPUT_CANCELLED", "未能从终端安全读取管理密码，已取消安装。")

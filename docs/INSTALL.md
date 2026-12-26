@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main
 
 1. **多源测速与官方签名核验**：脚本内嵌项目长期发行公钥及指纹 `b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a`，会并发探测 CNB 镜像、公共 GitHub 加速前缀和 GitHub 原链，拉取稳定版清单 `hub-release.json` 与 `xmhub-bootstrap.tar.gz`，核对字节数、SHA-256 摘要与 ECDSA 分离签名无误后才安全解压到 `/data` 临时目录。
 2. **识别机主账号**：当 `/data/plugin/` 下只有一个 `u*.list` 账号文件时会自动选用；若存在多个用户文件，终端会列出编号菜单供选择；对于已装过官方原版且配置一致的设备，已装低于目标版本时会自动平滑升级（保留原有插件与配置），已在最新稳定版时可按需选择是否执行修复。
-3. **设置局域网管理密码**：首次安装会通过 `/dev/tty` 提示连续输入两次至少 12 个字符的密码（输入不回显）。若长度不足或两次输入不一致，当场提示重试而不会中断整次安装。
+3. **设置局域网管理密码**：首次安装会通过 `/dev/tty` 提示连续输入两次至少 12 个字符的密码（输入不回显）。若长度不足或两次输入不一致，会提示重试。请使用 UTF-8 终端，尤其是密码含中文时。
 4. **清理与收尾摘要**：部署并通过 `/healthz` 健康检查后自动清理临时文件，在终端打印本机局域网面板地址 `https://<NAS-IP>:18443` 以及本机自签 HTTPS 证书（`lan-cert.pem`）的 SHA-256 指纹，供浏览器首次访问时直接比对。
 
 如果需要传入额外参数（例如显式指定账号、安装指定版本、强制只走某一线路或直接执行修复），可以采用 `curl -fsSL <脚本地址> | sh -s -- [参数]` 的写法：
@@ -50,10 +50,10 @@ RP05 原生自带 Python 3.12 且包含标准 TLS 证书库，遇到精简环境
 
 ```sh
 # 国内网络推荐（CNB 镜像直连）
-python3 -c "import subprocess,urllib.request;s=urllib.request.urlopen('https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/git/raw/main/install.sh').read();subprocess.run(['/bin/sh','-s'],input=s,check=True)"
+python3 -I -X utf8 -c "import subprocess,urllib.request;s=urllib.request.urlopen('https://cnb.cool/zhao0349/xiaomi-nas-plugin-hub/-/git/raw/main/install.sh').read();subprocess.run(['/bin/sh','-s'],input=s,check=True)"
 
 # GitHub 原链备选
-python3 -c "import subprocess,urllib.request;s=urllib.request.urlopen('https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main/install.sh').read();subprocess.run(['/bin/sh','-s'],input=s,check=True)"
+python3 -I -X utf8 -c "import subprocess,urllib.request;s=urllib.request.urlopen('https://raw.githubusercontent.com/zhao0349/xiaomi-nas-plugin-hub/main/install.sh').read();subprocess.run(['/bin/sh','-s'],input=s,check=True)"
 ```
 
 如需附加参数，只需把列表里的 `['/bin/sh','-s']` 改为 `['/bin/sh','-s','--','--user-id','u10001']` 即可。
@@ -99,12 +99,18 @@ python3 -c "import subprocess,urllib.request;s=urllib.request.urlopen('https://r
    )
    ```
 
-3. **执行部署**：进入解包后的 `xmhub-deploy` 目录执行安装。当前版本的 `scripts/deploy.sh` 已支持自动识别机主账号并默认使用同级 `./catalog` 目录，如果需要使用较早期版本安装包或希望明确指定账号，也可额外带上 `--user-id u10001 --catalog ./catalog`：
+3. **执行部署**：在刚才的 SSH 终端运行下方命令。括号内的环境设置只对本次部署生效，兼容 v1.6.0 等尚未自行补齐 `sbin` 目录的离线包，避免找不到 `/usr/sbin/nginx`。安装器会自动识别机主账号并使用同级 `./catalog` 目录，如需明确指定可在 `install` 后加 `--user-id u10001 --catalog ./catalog`。
 
    ```sh
-   cd "$RELEASE_DIR/xmhub-deploy"
-   sh scripts/deploy.sh preflight
-   sh scripts/deploy.sh install
+   (
+     set -eu
+     cd "${RELEASE_DIR:?请先创建上传目录}/xmhub-deploy"
+     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+     unset PYTHONHOME PYTHONPATH PYTHONIOENCODING
+     export PYTHONUTF8=1 PYTHONNOUSERSITE=1
+     sh scripts/deploy.sh preflight
+     sh scripts/deploy.sh install
+   )
    ```
 
    首次安装时终端会提示连续输入两次至少 12 个字符的局域网管理密码（输错可当场重试）。看到 `[install] ok=True dryRun=False` 后即可执行 `rm -rf "$RELEASE_DIR"` 释放临时空间，再回到上方第 2 步打开市场。
@@ -117,7 +123,8 @@ python3 -c "import subprocess,urllib.request;s=urllib.request.urlopen('https://r
 | --- | --- |
 | 脚本提示 `NON_OFFICIAL_TRUST_ANCHOR` | 说明这台设备此前使用自建签名目录部署过 Hub（本机固定的公钥并非官方发行公钥）。为防止信任锚冲突，一键脚本不会覆盖它；请继续使用原先的构建目录执行 `sh scripts/deploy.sh upgrade`。 |
 | 公钥指纹不符、签名验证失败，或安装器提示 `TRUST_ANCHOR_FINGERPRINT_MISMATCH` | 请立即停在当前步骤不要继续。向维护者重新确认发行公钥指纹后，如走离线流程请从固定入口重新取得公钥，并从同一版本重新成对获取安装包和签名后在新建空目录中重新验签（正式安装包在运行前也会复核内置指纹）。 |
-| 安装器提示 `LAN_PASSWORD_REQUIRED` | 说明是在没有交互终端的非 TTY 环境中触发了首次安装（`install.sh` 会自动接管 `/dev/tty`，仅在完全无交互终端或流水线场景下才会出现此错误）。请改用交互式 root SSH 登录 NAS 重新运行，或通过 `--lan-password-stdin` 从标准输入提供密码。 |
+| 安装器提示 `LAN_PASSWORD_REQUIRED` | 请使用支持隐藏输入的交互式 root SSH 终端，看到输入提示后再键入密码。遇到编码错误时，把 SSH 客户端或密码文件切换为 UTF-8 后重试。若提示无法恢复回显，请先在当前终端执行 `reset`。 |
+| 使用 `--lan-password-stdin` 时未读到密码 | 在交互终端请去掉该参数，按提示输入密码。使用 `curl … \| sh` 时标准输入已被脚本占用，也不要加该参数。自动安装请先把脚本保存到本机，再用 `sh install.sh --lan-password-stdin` 从受保护的文件或管道传入一行 UTF-8 密码。 |
 | 浏览器提示 HTTPS 证书不受信任 | 先对照安装完成时终端打印的 SHA-256 指纹与浏览器证书详情页里的指纹是否逐字节一致；若需要事后重新查看，可在已确认信任的 NAS root SSH 终端执行 `openssl x509 -in /data/plugin/plugin-hub/tls/lan-cert.pem -noout -fingerprint -sha256`。需要注意，这枚指纹只标识本机局域网 HTTPS 服务，安装包验签使用的则是官方发行公钥指纹。 |
 | 安装成功，但浏览器打不开登录页 | 请检查电脑是否与 NAS 处于同一局域网、地址是否用了 `https://`、端口是否为 `18443` 以及内网 IP 是否正确；若仍无法访问，可在 SSH 运行 `systemctl status xiaomi-plugin-hub.service` 查看服务运行状态与监听错误日志。 |
 | 小米客户端内找不到「社区插件市场」 | 先确认小米客户端当前登录的是安装时绑定的机主账号，不要用家人或子账号登录；同时可先用局域网浏览器登录市场，核对 Hub 本身已安装并正常启动。 |
