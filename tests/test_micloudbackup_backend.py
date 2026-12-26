@@ -4973,7 +4973,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
             doc_bytes = b"hello-target-switch"
             doc_sha = hashlib.sha1(doc_bytes).hexdigest()
-            state = {"step": 1}
+            state = {"step": 1, "hold": False}
+            sync_entered = threading.Event()
+            sync_release = threading.Event()
 
             class _MiscClient:
                 def send_auto_renewal(self) -> bool:
@@ -4981,6 +4983,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
                     if "/drive/v2/user/records/sync" in path:
+                        if state["hold"]:
+                            sync_entered.set()
+                            sync_release.wait(timeout=3.0)
                         if state["step"] == 1:
                             return 200, {
                                 "code": 0,
@@ -4988,6 +4993,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                                     "hasMore": False,
                                     "syncToken": "tok_a",
                                     "list": [
+                                        {"id": "d_skip", "parentId": "0", "type": "folder", "name": "Other", "status": "normal", "privacyStatus": "NORMAL"},
+                                        {"id": "f_unselected", "parentId": "d_skip", "type": "file", "name": "other.txt", "size": len(doc_bytes), "sha1": doc_sha, "status": "normal", "privacyStatus": "NORMAL"},
                                         {"id": "f_doc", "parentId": "0", "type": "file", "name": "doc.txt", "size": len(doc_bytes), "sha1": doc_sha, "status": "normal", "privacyStatus": "NORMAL"},
                                         {"id": "f_zero", "parentId": "0", "type": "file", "name": "empty.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
                                         {"id": "f_zombie", "parentId": "0", "type": "file", "name": "gone.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
@@ -5007,13 +5014,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                                 },
                             }
                         if state["step"] == 3:
-                            # Full re-pull after targetDir switch; f_zombie vanished from cloud
+                            # Full re-pull after scope change / targetDir switch; f_zombie vanished from cloud
                             return 200, {
                                 "code": 0,
                                 "data": {
                                     "hasMore": False,
                                     "syncToken": "tok_c",
                                     "list": [
+                                        {"id": "d_skip", "parentId": "0", "type": "folder", "name": "Other", "status": "normal", "privacyStatus": "NORMAL"},
+                                        {"id": "f_unselected", "parentId": "d_skip", "type": "file", "name": "other.txt", "size": len(doc_bytes), "sha1": doc_sha, "status": "normal", "privacyStatus": "NORMAL"},
                                         {"id": "f_doc", "parentId": "0", "type": "file", "name": "doc.txt", "size": len(doc_bytes), "sha1": doc_sha, "status": "normal", "privacyStatus": "NORMAL"},
                                         {"id": "f_zero", "parentId": "0", "type": "file", "name": "empty.txt", "size": 0, "sha1": "", "status": "normal", "privacyStatus": "NORMAL"},
                                     ],
@@ -5064,6 +5073,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual((data_dir / "dir_a" / "doc.txt").read_bytes(), doc_bytes)
                 self.assertEqual((data_dir / "dir_a" / "empty.txt").read_bytes(), b"")
+                self.assertEqual((data_dir / "dir_a" / "Other" / "other.txt").read_bytes(), doc_bytes)
 
                 # Item 4: strict second sync for size=0, sha1="" must skip (downloaded == 0)
                 state["step"] = 2
@@ -5089,8 +5099,82 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 )
                 self.assertFalse(no_reset["cursorReset"])
 
-                # Item 2 + 5.1: switching targetDir resets cursor + synced_items and populates dir_b, purging f_zombie
+                # Round 2 Item 1: while running, changing targetDir or driveScope must return 409 TASK_RUNNING
+                state["hold"] = True
+                sync_entered.clear()
+                sync_release.clear()
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                runner = threading.Thread(target=svc.run_next_job_sync, daemon=True)
+                runner.start()
+                self.assertTrue(sync_entered.wait(timeout=3.0))
+                try:
+                    with self.assertRaises(service.MiCloudError) as ctx_dir:
+                        svc.save_task(
+                            {
+                                "id": tid,
+                                "name": "杂项边界测试",
+                                "accountId": aid,
+                                "taskType": "drive",
+                                "targetDir": "/nas/pool0/u100/data/dir_b",
+                                "driveScope": "all",
+                                "driveSyncMode": "strict",
+                                "schedule": "manual",
+                            }
+                        )
+                    self.assertEqual(ctx_dir.exception.code, "TASK_RUNNING")
+                    self.assertEqual(ctx_dir.exception.status, 409)
+                    with self.assertRaises(service.MiCloudError) as ctx_scope:
+                        svc.save_task(
+                            {
+                                "id": tid,
+                                "name": "杂项边界测试",
+                                "accountId": aid,
+                                "taskType": "drive",
+                                "targetDir": "/nas/pool0/u100/data/dir_a",
+                                "driveScope": "selected",
+                                "selectedDriveFolderIds": [],
+                                "includeDriveRootFiles": True,
+                                "driveSyncMode": "strict",
+                                "schedule": "manual",
+                            }
+                        )
+                    self.assertEqual(ctx_scope.exception.code, "TASK_RUNNING")
+                    self.assertEqual(ctx_scope.exception.status, 409)
+                    self.assertEqual(svc._get_ledger(aid).get_cursor(tid, "__drive_sync__"), "tok_b")
+                    self.assertIsNotNone(svc._get_ledger(aid).get_synced_item(tid, "f_doc"))
+                finally:
+                    state["hold"] = False
+                    sync_release.set()
+                    runner.join(timeout=3.0)
+                self.assertFalse(runner.is_alive())
+
+                # Round 2 Item 2: scope reset keeps dir_a synced_items; full re-pull marks vanished f_zombie
+                # cloudDeleted=True and removes it from drive_nodes without mis-marking unselected f_unselected
                 state["step"] = 3
+                scoped = svc.save_task(
+                    {
+                        "id": tid,
+                        "name": "杂项边界测试",
+                        "accountId": aid,
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/dir_a",
+                        "driveScope": "selected",
+                        "selectedDriveFolderIds": [],
+                        "includeDriveRootFiles": True,
+                        "driveSyncMode": "strict",
+                        "schedule": "manual",
+                    }
+                )
+                self.assertTrue(scoped["cursorReset"])
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                ledger = svc._get_ledger(aid)
+                self.assertIsNone(ledger.get_drive_node(tid, "f_zombie"))
+                self.assertTrue(ledger.get_synced_item(tid, "f_zombie")["cloudDeleted"])  # type: ignore[index]
+                self.assertFalse(ledger.get_synced_item(tid, "f_doc")["cloudDeleted"])  # type: ignore[index]
+                self.assertFalse(ledger.get_synced_item(tid, "f_unselected")["cloudDeleted"])  # type: ignore[index]
+
+                # Item 2 + 5.1: switching targetDir resets cursor + synced_items and populates dir_b, purging f_zombie
                 switched = svc.save_task(
                     {
                         "id": tid,
@@ -5109,7 +5193,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual((data_dir / "dir_a" / "doc.txt").read_bytes(), doc_bytes)
                 self.assertEqual((data_dir / "dir_b" / "doc.txt").read_bytes(), doc_bytes)
                 self.assertEqual((data_dir / "dir_b" / "empty.txt").read_bytes(), b"")
-                self.assertIsNone(svc._get_ledger(aid).get_drive_node(tid, "f_zombie"))
+                self.assertIsNone(ledger.get_drive_node(tid, "f_zombie"))
 
                 # Item 4: renaming zero-byte file with sha1="" in smart mode relocates without _history
                 state["step"] = 4
@@ -5118,6 +5202,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertFalse((data_dir / "dir_b" / "empty.txt").exists())
                 self.assertEqual((data_dir / "dir_b" / "empty_renamed.txt").read_bytes(), b"")
                 self.assertFalse((data_dir / "dir_b" / paths.DRIVE_HISTORY_DIR_NAME).exists())
+
+                # Round 2 Item 3.2: quick verify catches size bloat on a 0-byte file
+                (data_dir / "dir_b" / "empty_renamed.txt").write_bytes(b"bloated")
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(rep["mismatchCount"], 1)
+                self.assertEqual(rep["items"][0]["itemId"], "f_zero")
+                self.assertEqual(rep["items"][0]["status"], "size_mismatch")
 
                 # Item 5.2: cleanup_stale_staging_dirs removes leftover .drive.tmp files
                 staging = data_dir / "dir_b" / gallery.TEMP_STAGING_DIR_NAME

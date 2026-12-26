@@ -306,6 +306,35 @@ class AccountLedger:
             self._conn.commit()
         return total
 
+    def mark_unlisted_items_cloud_deleted(self, task_id: str, active_ids: Iterable[str]) -> int:
+        active_set = {str(iid or "").strip() for iid in active_ids if str(iid or "").strip()}
+        with self._lock:
+            if not active_set:
+                cur = self._conn.execute(
+                    "UPDATE synced_items SET cloud_deleted = 1 WHERE task_id = ? AND cloud_deleted = 0",
+                    (task_id,),
+                )
+                self._conn.commit()
+                return int(cur.rowcount or 0)
+            rows = self._conn.execute(
+                "SELECT item_id FROM synced_items WHERE task_id = ? AND cloud_deleted = 0",
+                (task_id,),
+            ).fetchall()
+            to_mark = [str(r["item_id"]) for r in rows if str(r["item_id"]) not in active_set]
+            if not to_mark:
+                return 0
+            total = 0
+            for i in range(0, len(to_mark), 500):
+                chunk = to_mark[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"UPDATE synced_items SET cloud_deleted = 1 WHERE task_id = ? AND item_id IN ({placeholders})",
+                    [task_id, *chunk],
+                )
+                total += int(cur.rowcount or 0)
+            self._conn.commit()
+        return total
+
     def delete_synced_items(self, task_id: str, item_ids: Iterable[str]) -> int:
         ids = sorted({str(iid or "").strip() for iid in item_ids if str(iid or "").strip()})
         if not ids:

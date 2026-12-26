@@ -1373,6 +1373,18 @@ class MiCloudBackupService:
                         or prev_folders != eff_folders
                         or prev_root != eff_include_root
                     )
+                    if target_changed or scope_changed:
+                        with self._queue_cond:
+                            is_running = (
+                                self._active_job is not None
+                                and str(self._active_job.get("taskId") or "") == task_id
+                            )
+                        if is_running:
+                            raise MiCloudError(
+                                "TASK_RUNNING",
+                                "任务正在运行，请先停止后再修改目标目录或备份范围",
+                                409,
+                            )
                     if account_id in self._accounts_meta:
                         if target_changed:
                             try:
@@ -1487,7 +1499,20 @@ class MiCloudBackupService:
                     raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
                 prev = self._tasks[task_id]
                 prev_filter = str(prev.get("mediaFilter") or "all")
-                if _media_filter_expands(prev_filter, media_filter) and account_id in self._accounts_meta:
+                filter_expands = _media_filter_expands(prev_filter, media_filter)
+                if filter_expands:
+                    with self._queue_cond:
+                        is_running = (
+                            self._active_job is not None
+                            and str(self._active_job.get("taskId") or "") == task_id
+                        )
+                    if is_running:
+                        raise MiCloudError(
+                            "TASK_RUNNING",
+                            "任务正在运行，请先停止后再调整媒体类型筛选范围",
+                            409,
+                        )
+                if filter_expands and account_id in self._accounts_meta:
                     try:
                         self._get_ledger(account_id).reset_task_cursors(task_id)
                         cursor_reset = True
@@ -2642,7 +2667,7 @@ class MiCloudBackupService:
                                 post_commit_prev_rel,
                                 cancel_event=cancel_event,
                             )
-                        except (SecurityBoundaryError, FileNotFoundError, OSError) as exc:
+                        except (MiCloudError, SecurityBoundaryError, FileNotFoundError, OSError) as exc:
                             self._log(
                                 logging.WARNING,
                                 "drive_prev_archive_failed",
@@ -2926,10 +2951,10 @@ class MiCloudBackupService:
                     continue
                 if actual_sha1 != expected_sha1:
                     issue_status = "sha1_mismatch"
-                elif expected_size > 0 and actual_size != expected_size:
+                elif (expected_size > 0 or expected_sha1 == EMPTY_SHA1) and actual_size != expected_size:
                     issue_status = "size_mismatch"
             else:
-                if expected_size > 0 and actual_size != expected_size:
+                if (expected_size > 0 or expected_sha1 == EMPTY_SHA1) and actual_size != expected_size:
                     issue_status = "size_mismatch"
 
             if issue_status == "ok":
@@ -3671,7 +3696,9 @@ class MiCloudBackupService:
                                     continue
                             eligible_files.append((node, rel_segs, top_fid))
 
-                        if deleted_ids:
+                        if not cur_token and not truncated:
+                            ledger.mark_unlisted_items_cloud_deleted(task_id, active_ids)
+                        elif deleted_ids:
                             ledger.mark_items_cloud_deleted(task_id, deleted_ids, deleted=True)
                         if active_ids:
                             ledger.mark_items_cloud_deleted(task_id, active_ids, deleted=False)
