@@ -484,7 +484,9 @@ def purge_staging_parts(
     return removed
 
 
-def _choose_copy_path(target_path: Path, item_id: str) -> Path:
+def _choose_copy_path(
+    target_path: Path, item_id: str, *, path_allowed: Callable[[Path], bool] | None = None,
+) -> Path:
     """Pick a sibling cloud-copy filename without touching `target_path`."""
     safe_iid = sanitize_id_segment(item_id, default="item")
     suffix = f"_cloud_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_cloud_{safe_iid}"
@@ -495,13 +497,16 @@ def _choose_copy_path(target_path: Path, item_id: str) -> Path:
     else:
         stem, ext = name, ""
     candidate = target_path.parent / f"{stem}{suffix}{ext}"
-    if not candidate.exists() and not candidate.is_symlink():
+    if (path_allowed is None or path_allowed(candidate)) and not candidate.exists() and not candidate.is_symlink():
         return candidate
     for counter in range(1, 1000):
         numbered = target_path.parent / f"{stem}{suffix}_{counter}{ext}"
-        if not numbered.exists() and not numbered.is_symlink():
+        if (path_allowed is None or path_allowed(numbered)) and not numbered.exists() and not numbered.is_symlink():
             return numbered
-    return target_path.parent / f"{safe_iid}_cloud_{name}"
+    fallback = target_path.parent / f"{safe_iid}_cloud_{name}"
+    if path_allowed is not None and not path_allowed(fallback):
+        raise MiCloudError("TARGET_NAME_CONFLICT", "没有可用的文件名，已保留原文件", 409)
+    return fallback
 
 
 def _apply_owner_mode(path: Path, owner_ids: tuple[int, int] | None, *, is_dir: bool = False) -> None:
@@ -576,6 +581,7 @@ def _choose_final_path(
     expected_sha1: str,
     *,
     extra_accepted_sha1s: set[str] | None = None,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> tuple[Path, bool, str, int]:
     """Return (target_path, already_identical, matched_sha1, matched_size)."""
     accepted_sha1s = {
@@ -584,8 +590,11 @@ def _choose_final_path(
         if s
     }
 
+    def _allowed(p: Path) -> bool:
+        return path_allowed is None or path_allowed(p)
+
     def _match_existing(p: Path) -> tuple[bool, str, int]:
-        if not accepted_sha1s or p.is_symlink() or not p.exists() or not p.is_file():
+        if not _allowed(p) or not accepted_sha1s or p.is_symlink() or not p.exists() or not p.is_file():
             return False, "", 0
         try:
             actual = _file_sha1(p)
@@ -619,6 +628,9 @@ def _choose_final_path(
     counter = 1
     while counter < 1000:
         numbered = dest_dir / f"{stem}{suffix}_{counter}{ext}"
+        if not _allowed(numbered):
+            counter += 1
+            continue
         if numbered.exists() or numbered.is_symlink():
             matched, matched_sha1, matched_size = _match_existing(numbered)
             if matched:
@@ -628,13 +640,16 @@ def _choose_final_path(
         first_free_numbered = numbered
         break
 
-    if not candidate.exists() and not candidate.is_symlink():
+    if _allowed(candidate) and not candidate.exists() and not candidate.is_symlink():
         return candidate, False, "", 0
-    if not alt.exists() and not alt.is_symlink():
+    if _allowed(alt) and not alt.exists() and not alt.is_symlink():
         return alt, False, "", 0
     if first_free_numbered is not None:
         return first_free_numbered, False, "", 0
-    return dest_dir / f"{safe_iid}_{desired_name}", False, "", 0
+    fallback = dest_dir / f"{safe_iid}_{desired_name}"
+    if not _allowed(fallback):
+        raise MiCloudError("TARGET_NAME_CONFLICT", "没有可用的文件名，已保留原文件", 409)
+    return fallback, False, "", 0
 
 
 
@@ -740,10 +755,15 @@ def download_and_decrypt_kss_file(
     before_commit_hook: Callable[[Path], None] | None = None,
     after_commit_hook: Callable[[Path, Path | None, bool], None] | None = None,
     preserve_sidecar_on_commit: bool = False,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Shared KSS block downloader: resume, RC4/E2EE decrypt, SHA-1 verify, atomic no-overwrite commit."""
     if cancel_event is not None and cancel_event.is_set():
         raise TaskCancelledError("任务已停止")
+
+    if repair_mode in ("overwrite", "redownload") and force_target_path is not None and path_allowed is not None:
+        if not path_allowed(force_target_path):
+            raise MiCloudError("TARGET_NAME_CONFLICT", "目标文件名已被其他云盘节点占用，已保留原文件", 409)
 
     clean_item_id = str(item_id or "").strip()
     clean_expected_sha1 = str(expected_sha1 or "").strip().lower()
@@ -798,6 +818,7 @@ def download_and_decrypt_kss_file(
             clean_item_id,
             clean_expected_sha1,
             extra_accepted_sha1s=known_disk_sha1s,
+            path_allowed=path_allowed,
         )
         if already_exists:
             _run_sidecar(matched_path, only_if_missing=True)
@@ -850,7 +871,7 @@ def download_and_decrypt_kss_file(
             )
         final_path = force_target_path
     elif repair_mode == "copy" and force_target_path is not None:
-        final_path = _choose_copy_path(force_target_path, clean_item_id)
+        final_path = _choose_copy_path(force_target_path, clean_item_id, path_allowed=path_allowed)
     else:
         final_path, already_exists, matched_sha1, matched_size = _choose_final_path(
             dest_dir,
@@ -858,6 +879,7 @@ def download_and_decrypt_kss_file(
             clean_item_id,
             clean_expected_sha1,
             extra_accepted_sha1s=known_disk_sha1s,
+            path_allowed=path_allowed,
         )
         if already_exists:
             _run_sidecar(final_path, only_if_missing=True)
@@ -1090,10 +1112,10 @@ def download_and_decrypt_kss_file(
                             409,
                         )
                     if repair_mode == "copy" and force_target_path is not None:
-                        alternate = _choose_copy_path(force_target_path, clean_item_id)
+                        alternate = _choose_copy_path(force_target_path, clean_item_id, path_allowed=path_allowed)
                     else:
                         alternate, identical, _, _ = _choose_final_path(
-                            dest_dir, final_filename, clean_item_id, disk_sha1,
+                            dest_dir, final_filename, clean_item_id, disk_sha1, path_allowed=path_allowed,
                         )
                         if identical:
                             final_path = alternate
