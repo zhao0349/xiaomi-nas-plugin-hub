@@ -574,7 +574,9 @@ def note_xml_to_markdown(
         if _NOTE_XML_TRIGGER_RE.search(raw_body):
             try:
                 root = ET.fromstring(f"<xm_note_root>{raw_body}</xm_note_root>")
-                for child in root:
+                if root.text and root.text.strip():
+                    rendered_lines.append(root.text.strip())
+                for child in list(root):
                     tag = child.tag.lower().split("}")[-1]
                     indent_raw = child.attrib.get("indent") or "0"
                     indent = int(indent_raw) if str(indent_raw).isdigit() else 0
@@ -599,7 +601,9 @@ def note_xml_to_markdown(
                         txt = _format_inline_xml(child, att_map, used_atts).strip()
                         rendered_lines.append(f"> {txt}")
                     else:
-                        rendered_lines.append(_format_inline_xml(child, att_map, used_atts))
+                        wrapper = ET.Element("xm_inline_wrap")
+                        wrapper.append(child)
+                        rendered_lines.append(_format_inline_xml(wrapper, att_map, used_atts))
                 if not rendered_lines:
                     rendered_lines.append(html.unescape(_TAG_STRIP_RE.sub("", raw_body)))
             except ET.ParseError:

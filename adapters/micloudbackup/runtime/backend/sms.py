@@ -259,6 +259,8 @@ def _fallback_sms_id(row: dict[str, Any]) -> str:
             safe_int(row.get("localTime") or row.get("serverTime")),
             _sms_peer_number(row),
             str(row.get("body") or ""),
+            safe_int(row.get("folder"), -1),
+            str(row.get("threadId") or "").strip(),
         ],
         ensure_ascii=False,
     ).encode("utf-8")

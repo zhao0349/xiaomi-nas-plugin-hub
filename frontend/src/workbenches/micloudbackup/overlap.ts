@@ -186,12 +186,15 @@ export function computeDirectoryConflicts(
       }
     }
 
+    const allowHiddenChild =
+      sameType && sameAccount && Boolean(draftTargetKey) && draftTargetKey === otherTargetKey;
+
     if (
       !hit &&
       draftTarget &&
       otherPriv &&
       pathsOverlap(draftTarget, otherPriv) &&
-      !isDirectHiddenChild(otherPriv, draftTarget)
+      !(allowHiddenChild && isDirectHiddenChild(otherPriv, draftTarget))
     ) {
       hit = {
         task: other,
@@ -205,7 +208,7 @@ export function computeDirectoryConflicts(
       draftPriv &&
       otherTarget &&
       pathsOverlap(draftPriv, otherTarget) &&
-      !isDirectHiddenChild(draftPriv, otherTarget)
+      !(allowHiddenChild && isDirectHiddenChild(draftPriv, otherTarget))
     ) {
       hit = {
         task: other,

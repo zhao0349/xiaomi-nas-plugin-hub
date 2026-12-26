@@ -5564,6 +5564,11 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     "未分类",
                 )
                 self.assertIn("> 引用文本", quote_md)
+                bold_md = _notes_mod.note_xml_to_markdown(
+                    {"id": "b1", "content": "<b>Bold text</b>"},
+                    "未分类",
+                )
+                self.assertIn("**Bold text**", bold_md)
                 cmp_md = _notes_mod.note_xml_to_markdown(
                     {"id": "c1", "content": "<text>if x < 5 then ok\nand y > 3"},
                     "未分类",
@@ -5595,6 +5600,18 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 try:
                     svc.enqueue_task(tid, mode="sync", trigger_type="manual")
                     self.assertTrue(svc.run_next_job_sync())
+                    # Repair batch containing corrupt note + healthy todo must isolate corrupt note
+                    (notes_root / "todos" / "todos.md").unlink()
+                    svc.enqueue_repair(
+                        tid,
+                        [
+                            {"itemId": "note_md:n1", "action": "overwrite"},
+                            {"itemId": "todo:md", "action": "redownload"},
+                        ],
+                    )
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "partial")
+                    self.assertTrue((notes_root / "todos" / "todos.md").is_file())
                 finally:
                     _FakeNoteClient.get_json = orig_get_json  # type: ignore[method-assign]
                 self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "partial")
@@ -5785,6 +5802,20 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(parsed_qp[0]["phoneNumbers"], [{"value": "13800009999", "type": "CELL,PREF"}])
                 self.assertEqual(parsed_qp[0]["organizations"][0]["value"], "研发;一部 / 二组")
                 self.assertEqual(parsed_qp[0]["note"], "C:\\notes")
+
+                # QP trailing '=' before END:VCARD must NOT swallow END:VCARD; mixed UTF-8 preserved
+                edge_vcf = (
+                    "BEGIN:VCARD\r\n"
+                    "VERSION:2.1\r\n"
+                    "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Alice=\r\n"
+                    "END:VCARD\r\n"
+                    "BEGIN:VCARD\r\n"
+                    "VERSION:2.1\r\n"
+                    "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:张=E4=B8=89\r\n"
+                    "END:VCARD\r\n"
+                ).encode("utf-8")
+                parsed_edge = _contacts_mod.parse_vcard_contacts(edge_vcf)
+                self.assertEqual([c["displayName"] for c in parsed_edge], ["Alice", "张三"])
             finally:
                 svc.close()
 
@@ -6062,6 +6093,19 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertIn("'@SUM(A1)", csv_text)
                 self.assertIn("+8613800001111", csv_text)
                 self.assertNotIn("'+8613800001111", csv_text)
+                self.assertEqual(_sio_mod._neutralize_csv_cell("\n=SUM(1,2)"), "'\n=SUM(1,2)")
+                self.assertEqual(_sio_mod._neutralize_csv_cell(" =SUM(1,2)"), "' =SUM(1,2)")
+
+                # Anonymous SMS with same timestamp/peer/body but different folder must not collide
+                merged_anon_dir = _sms_mod.merge_sms_records(
+                    [],
+                    [
+                        {"id": "", "address": "10086", "body": "same", "folder": 0, "localTime": 1700000000000},
+                        {"id": "", "address": "10086", "body": "same", "folder": 1, "localTime": 1700000000000},
+                    ],
+                    {},
+                )
+                self.assertEqual(len(merged_anon_dir), 2)
 
                 merged_calls_empty = _calllog_mod.merge_calllog_records(
                     [],
@@ -6077,11 +6121,26 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 # Corrupt sms_archive.json must abort sync rather than silently wiping local history
                 sms_archive_path = sms_dir / "sms_archive.json"
+                sms_csv_path = sms_dir / "sms_archive.csv"
+                orig_csv_bytes = sms_csv_path.read_bytes()
                 sms_archive_path.write_bytes(b'{"count": 2, "messages": [')
                 svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
                 self.assertTrue(svc.run_next_job_sync())
                 self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "failed")
                 self.assertEqual(sms_archive_path.read_bytes(), b'{"count": 2, "messages": [')
+                # Batch repair with sms:json(copy) + sms:csv(overwrite) must NOT overwrite existing CSV
+                # and must keep the original corrupt sms_archive.json intact
+                svc.enqueue_repair(
+                    t_sms,
+                    [
+                        {"itemId": "sms:json", "action": "copy"},
+                        {"itemId": "sms:csv", "action": "overwrite"},
+                    ],
+                )
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "partial")
+                self.assertEqual(sms_archive_path.read_bytes(), b'{"count": 2, "messages": [')
+                self.assertEqual(sms_csv_path.read_bytes(), orig_csv_bytes)
                 # Explicit repair(overwrite) backs up corrupt file to _history/ before writing
                 svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "overwrite"}])
                 self.assertTrue(svc.run_next_job_sync())

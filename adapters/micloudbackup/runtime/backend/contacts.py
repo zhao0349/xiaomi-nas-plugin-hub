@@ -180,6 +180,7 @@ def _unfold_vcard_lines(text: str) -> list[str]:
             and ":" in out[-1]
             and "QUOTED-PRINTABLE" in out[-1].split(":", 1)[0].upper()
             and out[-1].endswith("=")
+            and not line.strip().upper().startswith(("END:VCARD", "BEGIN:VCARD"))
         ):
             out[-1] = out[-1][:-1] + line
         else:
@@ -218,7 +219,11 @@ def _decode_vcard_raw_value(val_part: str, encoding: str, charset: str) -> str:
     enc = encoding.upper()
     cs = charset.strip() or "utf-8"
     if enc == "QUOTED-PRINTABLE":
-        raw_bytes = quopri.decodestring(val_part.encode("ascii", errors="ignore"))
+        try:
+            encoded_src = val_part.encode(cs, errors="ignore")
+        except LookupError:
+            encoded_src = val_part.encode("utf-8", errors="ignore")
+        raw_bytes = quopri.decodestring(encoded_src)
         try:
             return raw_bytes.decode(cs, errors="replace")
         except LookupError:

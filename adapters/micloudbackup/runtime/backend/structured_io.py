@@ -342,8 +342,14 @@ def _neutralize_csv_cell(val: Any) -> str:
     s = str(val)
     if not s:
         return ""
-    if s[0] in ("=", "@", "\t", "\r"):
+    if s[0] in ("=", "@", "\t", "\r", "\n"):
         return f"'{s}"
+    if s[0].isspace():
+        stripped = s.lstrip(" \t\r\n")
+        if stripped and stripped[0] in ("=", "@", "+", "-"):
+            if _CSV_SAFE_INTL_PHONE_RE.fullmatch(stripped) or _CSV_SAFE_NEG_NUM_RE.fullmatch(stripped):
+                return s
+            return f"'{s}"
     if s[0] in ("+", "-"):
         if _CSV_SAFE_INTL_PHONE_RE.fullmatch(s) or _CSV_SAFE_NEG_NUM_RE.fullmatch(s):
             return s

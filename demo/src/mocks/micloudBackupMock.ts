@@ -671,7 +671,18 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           taskType === 'drive' &&
           ((body.driveScope === 'selected' ? 'selected' : 'all') !== prevTask.driveScope ||
             Boolean(body.includeDriveRootFiles ?? prevTask.includeDriveRootFiles) !== prevTask.includeDriveRootFiles);
-        if (targetChanged || driveScopeChanged) {
+        const privChanged =
+          (taskType === 'gallery' &&
+            (Boolean(body.includePrivateAlbum) !== prevTask.includePrivateAlbum ||
+              String(body.privateParentPath || '') !== prevTask.privateParentPath ||
+              String(body.privateFolderName || '') !== prevTask.privateFolderName ||
+              Boolean(body.privateHideDot ?? true) !== prevTask.privateHideDot)) ||
+          (taskType === 'note' &&
+            (Boolean(body.includePrivateNotes) !== Boolean(prevTask.includePrivateNotes) ||
+              String(body.privateParentPath || '') !== prevTask.privateParentPath ||
+              String(body.privateFolderName || '') !== prevTask.privateFolderName ||
+              Boolean(body.privateHideDot ?? true) !== prevTask.privateHideDot));
+        if (targetChanged || driveScopeChanged || privChanged) {
           return errorResponse('任务正在运行，请先停止后再修改目标目录或备份范围', 409, {
             errorCode: 'TASK_RUNNING',
           });
@@ -814,8 +825,12 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           sms: `${DEMO_DATA_ROOT}/小米云短信`,
           calllog: `${DEMO_DATA_ROOT}/小米云通话记录`,
         };
-        const retentionRaw = Number(body.contactSnapshotRetention ?? 0);
-        if (taskType === 'contact' && (!Number.isInteger(retentionRaw) || retentionRaw < 0 || retentionRaw > 365)) {
+        const rawRet = body.contactSnapshotRetention;
+        const retentionRaw = rawRet === undefined || rawRet === null || rawRet === '' ? 0 : Number(rawRet);
+        if (
+          taskType === 'contact' &&
+          (typeof rawRet === 'boolean' || !Number.isInteger(retentionRaw) || retentionRaw < 0 || retentionRaw > 365)
+        ) {
           return errorResponse('历史快照保留数量范围为 0 至 365', 400, { errorCode: 'TASK_INVALID_RETENTION' });
         }
         const task: MockTask = {

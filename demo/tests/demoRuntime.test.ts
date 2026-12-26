@@ -2705,4 +2705,17 @@ test('MiCloudBackup demo supports note, contact, sms, and calllog tasks with gua
   assert.equal(gEdit.ok, true);
   assert.equal(gEdit.task.syncedCount, 1520);
   assert.ok(gEdit.task.lastRunAt !== null);
+
+  // Boolean contactSnapshotRetention must be rejected in demo mock just like backend
+  const boolRet = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '通讯录非法保留数',
+      accountId: 'mi_demo_main',
+      taskType: 'contact',
+      targetDir: '/nas/pool0/u10001/data/contact_bad',
+      contactSnapshotRetention: true,
+    }),
+  });
+  assert.equal(boolRet.status, 400);
 });

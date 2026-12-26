@@ -264,6 +264,9 @@ export function TaskModal({
     privateParentTouchedRef.current = false;
     privateFolderTouchedRef.current = false;
     if (editingTask) {
+      privateParentTouchedRef.current = Boolean(
+        editingTask.privateParentPath && editingTask.privateParentPath !== editingTask.targetDir,
+      );
       const live = accountsRef.current.some((a) => a.accountId === editingTask.accountId);
       const tType: MiCloudTaskType = editingTask.taskType || 'gallery';
       setTaskType(tType);
@@ -1107,8 +1110,12 @@ export function TaskModal({
                 className="hg-input mcb-grow"
                 value={targetDir}
                 onChange={(e) => {
+                  const nextVal = e.target.value;
                   dirTouchedRef.current = true;
-                  setTargetDir(e.target.value);
+                  setTargetDir(nextVal);
+                  if (!privateParentTouchedRef.current) {
+                    setPrivateParentPath(nextVal);
+                  }
                 }}
                 placeholder={`${defaultDataRoot}/${DEFAULT_TASK_META[taskType].dirName}`}
                 data-testid="mcb-task-dir-input"
@@ -1972,6 +1979,9 @@ export function TaskModal({
             if (browseTarget === 'main') {
               dirTouchedRef.current = true;
               setTargetDir(selected);
+              if (!privateParentTouchedRef.current) {
+                setPrivateParentPath(selected);
+              }
             } else {
               privateParentTouchedRef.current = true;
               setPrivateParentPath(selected);

@@ -2866,4 +2866,42 @@ test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-in
     [noteTask],
   );
   assert.deepEqual(caseSame[0]?.sameDestLabels, ['云笔记']);
+
+  // Cross-type direct hidden child of another task's targetDir must NOT be exempted
+  const gSharedPriv: MiCloudTaskSummary = {
+    ...galleryTask,
+    id: 'g_shared',
+    privateEffectivePath: '/nas/pool0/u10001/data/Shared/.私密相册',
+  };
+  const crossHidden1 = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Shared',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [gSharedPriv],
+  );
+  assert.equal(crossHidden1.length, 1);
+  assert.equal(crossHidden1[0].reason, 'private_collision');
+
+  const crossHidden2 = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/OtherNotes',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: true,
+      privateEffectivePath: '/nas/pool0/u10001/data/Photos/.私密笔记',
+    },
+    [galleryTask],
+  );
+  assert.equal(crossHidden2.length, 1);
+  assert.equal(crossHidden2[0].reason, 'private_collision');
 });

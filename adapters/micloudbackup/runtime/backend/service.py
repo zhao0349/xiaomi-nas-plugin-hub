@@ -4350,6 +4350,8 @@ class MiCloudBackupService:
         cached_contact_bundle: tuple[bytes, bytes] | None = None
         cached_sms_bundle: tuple[list[dict[str, Any]], dict[str, str]] | None = None
         cached_calllog_bundle: tuple[list[dict[str, Any]], dict[str, str]] | None = None
+        sms_archive_corrupt_err: MiCloudError | None = None
+        calllog_archive_corrupt_err: MiCloudError | None = None
         if task_type in STRUCTURED_TASK_TYPES and client is not None and repair_needed:
             target_dir = str(task["targetDir"]).rstrip("/")
             if task_type == "contact" and any(str(e.get("itemId") or "") in ("contact:vcf", "contact:json") for e in actions):
@@ -4396,16 +4398,10 @@ class MiCloudBackupService:
                 except MiCloudError as exc:
                     if exc.code != "STRUCTURED_ARCHIVE_CORRUPT" or sms_json_action not in ("overwrite", "copy"):
                         raise
-                    if sms_json_action == "overwrite":
-                        _, sms_host = self.sandbox.normalize_logical_and_host_path(sms_json_logical)
-                        if sms_host.exists() and not sms_host.is_symlink() and sms_host.is_file():
-                            archive_drive_file_to_history(
-                                self.sandbox,
-                                target_dir,
-                                sms_host,
-                                "sms_archive.json",
-                                cancel_event=cancel_event,
-                            )
+                    # Defer archival until the actual sms:json overwrite runs inside the loop,
+                    # and keep this fallback scoped solely to sms:json so sibling CSV/MD exports
+                    # cannot be silently overwritten from cloud-only data.
+                    sms_archive_corrupt_err = exc
                 cached_sms_bundle = (merge_sms_records(ex_msgs, inc, pmap), pmap)
             elif task_type == "calllog":
                 pmap = fetch_contact_phone_map(client, cancel_event=cancel_event) if bool(task.get("calllogLookupContacts", True)) else {}
@@ -4429,16 +4425,7 @@ class MiCloudBackupService:
                 except MiCloudError as exc:
                     if exc.code != "STRUCTURED_ARCHIVE_CORRUPT" or cl_json_action not in ("overwrite", "copy"):
                         raise
-                    if cl_json_action == "overwrite":
-                        _, cl_host = self.sandbox.normalize_logical_and_host_path(cl_json_logical)
-                        if cl_host.exists() and not cl_host.is_symlink() and cl_host.is_file():
-                            archive_drive_file_to_history(
-                                self.sandbox,
-                                target_dir,
-                                cl_host,
-                                "calllog_archive.json",
-                                cancel_event=cancel_event,
-                            )
+                    calllog_archive_corrupt_err = exc
                 cached_calllog_bundle = (merge_calllog_records(ex_rows, inc, pmap), pmap)
             elif task_type == "note":
                 if any(str(e.get("itemId") or "").startswith("note_md:") for e in actions):
@@ -4685,6 +4672,17 @@ class MiCloudBackupService:
                             raise ItemDeletedOnCloudError("未找到可用的通讯录修复数据")
                     elif task_type == "sms" and cached_sms_bundle is not None:
                         merged_sms, pmap = cached_sms_bundle
+                        if sms_archive_corrupt_err is not None:
+                            if item_id != "sms:json" or action not in ("overwrite", "copy"):
+                                raise sms_archive_corrupt_err
+                            if action == "overwrite" and host_path.exists() and not host_path.is_symlink() and host_path.is_file():
+                                archive_drive_file_to_history(
+                                    self.sandbox,
+                                    str(task["targetDir"]).rstrip("/"),
+                                    host_path,
+                                    "sms_archive.json",
+                                    cancel_event=cancel_event,
+                                )
                         if item_id == "sms:json":
                             data = json.dumps({"count": len(merged_sms), "messages": merged_sms}, ensure_ascii=False, indent=2).encode("utf-8")
                         elif item_id == "sms:csv":
@@ -4700,6 +4698,17 @@ class MiCloudBackupService:
                         res = write_structured_for_repair(self.sandbox, logical_path, data, item_id=item_id, repair_mode=action, cancel_event=cancel_event)
                     elif task_type == "calllog" and cached_calllog_bundle is not None:
                         merged_calls, pmap = cached_calllog_bundle
+                        if calllog_archive_corrupt_err is not None:
+                            if item_id != "calllog:json" or action not in ("overwrite", "copy"):
+                                raise calllog_archive_corrupt_err
+                            if action == "overwrite" and host_path.exists() and not host_path.is_symlink() and host_path.is_file():
+                                archive_drive_file_to_history(
+                                    self.sandbox,
+                                    str(task["targetDir"]).rstrip("/"),
+                                    host_path,
+                                    "calllog_archive.json",
+                                    cancel_event=cancel_event,
+                                )
                         if item_id == "calllog:json":
                             data = json.dumps({"count": len(merged_calls), "records": merged_calls}, ensure_ascii=False, indent=2).encode("utf-8")
                         elif item_id == "calllog:csv":
@@ -4728,6 +4737,16 @@ class MiCloudBackupService:
                             repair_mode=action,
                             allow_type_fallback=allow_fallback,
                         )
+                    if action == "copy" and item_id in ("sms:json", "calllog:json"):
+                        # Keep the ledger pointing at the canonical archive path (`sms_archive.json` /
+                        # `calllog_archive.json`) so a subsequent overwrite repair still targets it.
+                        resolved_ids.add(item_id)
+                        if res["status"] == "downloaded":
+                            stats["downloaded"] += 1
+                            stats["bytes"] += int(res["bytes"])
+                        else:
+                            stats["skipped"] += 1
+                        continue
                     actual_name = str(res.get("fileName") or fname)
                     old_rel = str(row.get("relPath") or fname)
                     if actual_name != fname and "/" in old_rel:
@@ -4784,8 +4803,13 @@ class MiCloudBackupService:
                         ledger.mark_items_cloud_deleted(task_id, [item_id], deleted=True)
                         deleted_local_kept_ids.add(item_id)
                     stats["skipped"] += 1
-                except (TaskCancelledError, E2eeError, SecurityBoundaryError):
+                except (TaskCancelledError, SecurityBoundaryError):
                     raise
+                except E2eeError as exc:
+                    if exc.code == "E2EE_UNLOCK_REQUIRED":
+                        raise
+                    stats["failed"] += 1
+                    failed_errors[item_id] = f"{exc}（{exc.code}）"[:300]
                 except MiCloudError as exc:
                     if exc.code == "AUTH_EXPIRED":
                         raise
