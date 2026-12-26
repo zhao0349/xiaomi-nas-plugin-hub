@@ -2131,7 +2131,8 @@ def run_installer(
                     else:
                         raise InstallerError(
                             "LAN_PASSWORD_REQUIRED",
-                            "非交互终端无法输入局域网管理密码。请在交互式 root SSH 终端执行，或通过 --lan-password-stdin 提供密码。",
+                            "当前没有交互终端，无法设置局域网管理密码。请在交互式 root SSH 终端执行，"
+                            "或先保存脚本，再用 sh install.sh --lan-password-stdin 从文件或管道读取密码。",
                         )
 
                 deploy_args = [action, "--user-id", owner_id]
@@ -2186,7 +2187,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repair", action="store_true", help="当本机已是目标版本时直接执行修复")
     parser.add_argument("--dry-run", action="store_true", help="完成下载、验签与预演检查，不实际修改设备")
     parser.add_argument("--public-key-sha256", default=None, help="显式核对官方发行公钥 DER SHA-256 指纹")
-    parser.add_argument("--lan-password-stdin", action="store_true", help="从标准输入读取单行初始局域网管理密码")
+    parser.add_argument("--lan-password-stdin", action="store_true", help="保存脚本后从标准输入读取一行初始管理密码，勿与 curl | sh 同用")
     parser.add_argument("--root", type=Path, default=Path("/"), help="指定隔离根目录（仅测试演练使用）")
     parser.add_argument("--no-system", action="store_true", help="跳过 systemctl/nginx 系统命令")
     return parser
