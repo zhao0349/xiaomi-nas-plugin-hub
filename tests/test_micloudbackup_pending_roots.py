@@ -198,6 +198,38 @@ class MiCloudBackupPendingRootsTest(unittest.TestCase):
         self.assertTrue(self.svc._tasks[tid]["targetDirPendingEmptyCheck"])
         self.assertTrue(task["targetDirPendingEmptyCheck"])
 
+    def test_historical_root_samefile_handles_nondirectory_race_but_not_io_error(self) -> None:
+        tid = self._task("note", "new-root", includeTodo=False)
+        old_parent = self.data / "former"
+        old_parent.mkdir()
+        task = dict(self.svc._tasks[tid])
+        dest = self._logical("former/child/old.json")
+        normalize = self.sandbox.normalize_logical_and_host_path
+
+        def replace_parent_after_path_resolution(logical_path):
+            result = normalize(logical_path)
+            if logical_path == task["targetDir"] and old_parent.is_dir():
+                old_parent.rmdir()
+                old_parent.write_bytes(b"not a directory anymore")
+            return result
+
+        # Simulate the parent being replaced after sandbox normalization but
+        # before samefile. Failure to stat the unrelated historical path is
+        # not evidence that it belongs to the pending new root.
+        with mock.patch.object(self.sandbox, "normalize_logical_and_host_path", side_effect=replace_parent_after_path_resolution):
+            self.svc._prepare_pending_root_for_write(task, dest)
+        self.assertTrue(self.svc._tasks[tid]["targetDirPendingEmptyCheck"])
+        self.assertTrue(task["targetDirPendingEmptyCheck"])
+
+        # Genuine filesystem errors must not be hidden by the alias probe.
+        old_parent.unlink()
+        old_parent.mkdir()
+        with mock.patch.object(service.os.path, "samefile", side_effect=OSError(errno.EIO, "fixture I/O error")):
+            with self.assertRaises(OSError) as exc:
+                self.svc._prepare_pending_root_for_write(task, dest)
+        self.assertEqual(exc.exception.errno, errno.EIO)
+        self.assertTrue(self.svc._tasks[tid]["targetDirPendingEmptyCheck"])
+
     def test_pending_root_staging_files_are_not_claimed_or_purged(self) -> None:
         tid = self._task("contact", "unaccepted")
         dest = self.data / "unaccepted" / gallery.TEMP_STAGING_DIR_NAME

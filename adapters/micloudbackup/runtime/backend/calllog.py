@@ -97,15 +97,22 @@ def list_calllogs(
             raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录缺少有效 entries 数组，已中止覆盖", 502)
         for raw_entry in entries:
             if not isinstance(raw_entry, dict):
-                continue
+                raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录包含无效条目，已中止覆盖", 502)
+            raw_id = raw_entry.get("id")
+            valid_id = isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
+            eid = str(raw_id).strip() if valid_id else ""
             if str(raw_entry.get("status") or "normal").lower() == "deleted":
+                if eid:
+                    entries_by_id.pop(eid, None)
                 continue
+            if raw_id is not None and not valid_id:
+                raise MiCloudError("PAGINATION_INCOMPLETE", "通话记录包含无效 ID，已中止覆盖", 502)
             item = dict(raw_entry)
             enc = item.get("encryptInfo") if isinstance(item.get("encryptInfo"), dict) else None
             if enc is not None and enc.get("encryptedRecordKey") and item.get("number"):
                 item["number"] = decrypt_e2ee_text(str(item["number"]), enc, micloud_keys)
             clean_item = strip_encrypt_info(item)
-            eid = str(clean_item.get("id") or "").strip() or _fallback_calllog_id(clean_item)
+            eid = eid or _fallback_calllog_id(clean_item)
             clean_item["id"] = eid
             entries_by_id[eid] = clean_item
 

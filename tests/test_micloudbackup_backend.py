@@ -6617,13 +6617,15 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     if path.startswith("/contacts/initdata"):
                         return 200, {"code": 10016}
                     if path.startswith("/sms/full/thread?"):
+                        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                        entries = [] if query.get("syncTag") == ["1"] else [
+                            {"operation": "add", "entry": {"threadId": "th1", "snippet": sms_body_1}}
+                        ]
                         return 200, {
                             "code": 0,
                             "data": {
                                 "watermark": {"syncTag": "1", "syncThreadTag": "1"},
-                                "entries": [
-                                    {"operation": "add", "entry": {"threadId": "th1", "snippet": sms_body_1}}
-                                ],
+                                "entries": entries,
                             },
                         }
                     if "/pagination?" in path:
@@ -6647,6 +6649,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                             "code": 0,
                             "data": {
                                 "watermark": {"syncTag": "", "syncSmsTag": ""},
+                                "hasMore": False,
                                 "entries": [
                                     {
                                         "id": "m_lock",
@@ -7974,7 +7977,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
                     if path.startswith("/sms/full/thread?"):
-                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "1", "syncThreadTag": "1"}, "entries": [{"operation": "add", "entry": {"threadId": "th1"}}]}}
+                        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                        es = [] if query.get("syncTag") == ["1"] else [{"operation": "add", "entry": {"threadId": "th1"}}]
+                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "1", "syncThreadTag": "1"}, "entries": es}}
                     if "/pagination?" in path:
                         es = [{"id": "m_live", "threadId": "th1", "address": "10086", "body": state["cloud_body"], "folder": 0, "localTime": 1700000001000}]
                         if state["include_anon"]:
@@ -7983,7 +7988,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         return 200, {"code": 0, "data": {"nodata": True, "syncTag": "p1", "entries": es}}
                     if path.startswith("/sms/locked?"):
                         es = [{"id": "", "threadId": "th1", "address": "10086", "body": "anon-same", "folder": 0, "localTime": 1700000002000}] if state["include_anon"] else []
-                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "entries": es}}
+                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "hasMore": False, "entries": es}}
                     if path.startswith("/phonecall/full?"):
                         es = [
                             {"id": "", "number": "10086", "type": "incoming", "duration": 5, "date": 1700000001000},
@@ -8568,7 +8573,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
                     if path.startswith("/sms/full/thread?"):
-                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "1", "syncThreadTag": "1"}, "entries": [{"operation": "add", "entry": {"threadId": "th1"}}]}}
+                        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                        es = [] if query.get("syncTag") == ["1"] else [{"operation": "add", "entry": {"threadId": "th1"}}]
+                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "1", "syncThreadTag": "1"}, "entries": es}}
                     if "/pagination?" in path:
                         return 200, {"code": 0, "data": {"nodata": True, "syncTag": "p1", "entries": list(state["msgs"])}}
                     if path.startswith("/sms/locked?"):

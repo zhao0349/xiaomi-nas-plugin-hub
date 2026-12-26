@@ -2550,7 +2550,7 @@ class MiCloudBackupService:
                             if os.path.samefile(ancestor, root_host):
                                 belongs = True
                                 break
-                        except FileNotFoundError:
+                        except (FileNotFoundError, NotADirectoryError):
                             continue
                 if belongs:
                     relevant.append((flag, root, label))

@@ -69,6 +69,7 @@
    - **云笔记与待办（`note`）**：通过 `GET /note/full/page` 拉取普通笔记与文件夹，启用私密笔记时额外请求 `GET /note/full/folder?folderId=2`（与普通笔记彻底隔离，复用私密相册的二次确认与禁点号双阶段路径校验）；笔记正文支持 XML 转 Markdown、思维导图大纲渲染与 `GET /file/full/v2?type=note_img` 附件下载（回退 `/file/full`）；同时可选同步 `GET /todo/v1/user/records` 至 `todos/todos.md` 与 `todos/todos.json`，并支持 `noteArchiveHistory` 控制修改时是否将旧版归档至 `_history/`。
    - **通讯录（`contact`）**：双轨拉取标准 vCard 3.0（`GET /contacts/export`）与结构化 JSON（`GET /contacts/initdata?syncTag=0&syncIgnoreTag=0&limit=400`，失败时自动回退解析 vCard），同时按需下载联系人头像（`GET /file/full?type=ico`）；仅在内容变更时于 `snapshots/` 写入时间戳快照，支持 `contactSnapshotRetention`（`0` 为无限保留，范围 `0..365`）。
    - **短信（`sms`）与通话记录（`calllog`）**：两者接口完全独立。短信拉取 `GET /sms/full/thread`、`/sms/full/thread/{tid}/pagination` 及可选收藏短信 `GET /sms/locked`；通话记录拉取 `GET /phonecall/full`。两者均以只增不减方式按记录 ID 合并入无损 JSON，可选导出 UTF-8 BOM CSV 与（短信）按联系人归档的 Markdown 对话，并支持自动关联云端通讯录显示「姓名 (号码)」。读写统一受 `64 MiB` 单文件容量上限约束：超限时返回 `STRUCTURED_ARCHIVE_TOO_LARGE` 并原样保留旧归档而不覆盖；若主归档 JSON 缺失但仍存在账本记录或派生产物，普通同步会拒绝覆盖并报 `STRUCTURED_ARCHIVE_MISSING`，须先恢复主归档或通过校验补拉显式重建。
+   - 短信三个列表以明确的分页结束标志或无续页信号的空数组结束；非空页无结束标志且游标缺失、停滞或循环，以及短信或通话记录含无效条目时，中止同步而不覆盖历史归档。无显式结束标志的空页哨兵及其余多页边界仍待 RP05 与真实账号只读验证。
    - **校验与补拉**：结构化任务的快速/深度校验覆盖已落盘的 Markdown、JSON、vCard、CSV、附件与头像的存在性、非符号链接、大小与 SHA-1（跳过音视频/云盘在线删除探活）；补拉时对 `contact`、`sms`、`calllog`、`todo` 等集合文件按批次单次拉取云端数据后逐项执行 `redownload` / `overwrite` / `copy` / `forget`。
 
 ## 4. HTTP API 契约
@@ -93,7 +94,7 @@
 | `GET /api/accounts/albums?accountId=...&refresh={0,1}` | 返回普通与共享相册列表 `albums`（**不含 `1000`**）以及独立的 `privateAlbum: {present, albumId: "1000", name, count}`；`refresh=0` 优先返回缓存，`refresh=1` 强制向云端重新拉取。 |
 | `GET /api/accounts/recorder-summary?accountId=...&refresh={0,1}` | 返回云端活跃录音总数 `totalCount` 与官方 4 类计数列表 `categories`（`recorder`、`phonecall`、`fm`、`app`）；`refresh=0` 优先返回缓存（300 秒），`refresh=1` 强制向云端重新拉取。 |
 | `GET /api/accounts/drive-folders?accountId=...&refresh={0,1}` | 返回云盘根目录下的普通活跃顶层文件夹列表 `folders`（`folderId`、`name`、`modifyTime`）、散落文件数 `rootFileCount` 与总条目数 `totalRootCount`；`refresh=0` 优先返回缓存（300 秒），`refresh=1` 强制向云端重新拉取。 |
-| `GET /api/accounts/note-summary?accountId=...&refresh={0,1}` | 返回普通云笔记数量 `noteCount`、文件夹数 `folderCount`、私密笔记数量 `privateNoteCount`、待办数量 `todoCount` 与文件夹计数列表 `folders`；`refresh=0` 优先返回缓存（300 秒），`refresh=1` 强制向云端重新拉取。 |
+| `GET /api/accounts/note-summary?accountId=...&refresh={0,1}` | 返回普通云笔记数量 `noteCount`、文件夹数 `folderCount`、私密笔记数量 `privateNoteCount`、待办数量 `todoCount` 与文件夹计数列表 `folders`；`refresh=0` 优先返回缓存（300 秒），`refresh=1` 强制向云端重新拉取。统计仅使用完整分页的列表元数据，不拉取笔记详情或解密正文；无法读取私密列表或任一列表不完整时返回错误，不以 0 代替未知计数，也不缓存失败结果。 |
 
 ### 4.2 存储目录与备份任务
 

@@ -2931,3 +2931,50 @@ test('MiCloudBackup demo validates running-task scope sets and private-folder in
     assert.equal(changed.body.errorCode, 'TASK_RUNNING');
   }
 });
+
+test('MiCloudBackup demo requires targetDir for every new and existing task', async () => {
+  const router = new DemoBackendRouter();
+  const mock = router.plugins.micloudbackup as unknown as {
+    tasks: Array<{ id: string; targetDir: string; runtimeState: string }>;
+  };
+  const save = async (payload: Record<string, unknown>) => {
+    const response = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({ accountId: 'mi_demo_main', ...payload }),
+    });
+    return {
+      status: response.status,
+      body: await response.json() as { task?: { id: string; targetDir: string }; errorCode?: string },
+    };
+  };
+  for (const taskType of ['gallery', 'recorder', 'drive', 'note', 'contact', 'sms', 'calllog']) {
+    const config = {
+      taskType,
+      name: `目录必填-${taskType}`,
+      selectedAlbumIds: ['1'],
+    };
+    const targetDir = `/nas/pool0/u10001/data/required-${taskType}`;
+    for (const missing of [undefined, '', ' \t ']) {
+      const rejected = await save({ ...config, targetDir: missing });
+      assert.equal(rejected.status, 400);
+      assert.equal(rejected.body.errorCode, 'TASK_INVALID_TARGET');
+    }
+
+    const created = await save({ ...config, targetDir: `  ${targetDir}  ` });
+    assert.equal(created.status, 200);
+    assert.equal(created.body.task?.targetDir, targetDir);
+    const id = created.body.task!.id;
+    const task = mock.tasks.find((t) => t.id === id)!;
+
+    for (const state of ['idle', 'running']) {
+      task.runtimeState = state;
+      for (const missing of [undefined, '', ' \t ']) {
+        const rejected = await save({ ...config, id, targetDir: missing });
+        assert.equal(rejected.status, 400);
+        assert.equal(rejected.body.errorCode, 'TASK_INVALID_TARGET');
+        assert.equal(mock.tasks.find((t) => t.id === id)?.targetDir, targetDir);
+        assert.equal(mock.tasks.find((t) => t.id === id)?.runtimeState, state);
+      }
+    }
+  }
+});

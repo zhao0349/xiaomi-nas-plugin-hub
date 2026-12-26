@@ -22,12 +22,15 @@ class _StructuredClient:
         self.threads: dict[str, list[dict[str, Any]]] = {"t1": []}
         self.locked: list[dict[str, Any]] = []
         self.calls: list[dict[str, Any]] = [{"id": "cl1", "number": "10086", "type": "incoming"}]
+        self.overrides: dict[str, dict[str, Any]] = {}
 
     def send_auto_renewal(self) -> bool:
         return True
 
     def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
         url_path = urlsplit(path).path
+        if url_path in self.overrides:
+            return 200, {"code": 0, "data": self.overrides[url_path]}
         if url_path == "/sms/full/thread":
             data = {"hasMore": False, "entries": [{"entry": {"threadId": tid}} for tid in self.threads]}
         elif url_path.endswith("/pagination"):
@@ -178,3 +181,134 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
                 self.assertTrue(any(p.read_bytes() == bad_bytes for p in (target / "_history").rglob("*") if p.is_file()))
                 self.assertEqual(self._verify(svc, task_id), [])
                 self._run(svc, task_id)
+
+    def test_sms_and_calllog_incomplete_lists_preserve_published_archives(self) -> None:
+        client = _StructuredClient()
+        client.threads["t1"] = [{"id": "m1", "address": "10086", "body": "first"}]
+        msg = {"id": "new", "address": "10010", "body": "new"}
+        faults = [
+            ("/sms/full/thread", {"entries": [{"threadId": "t1"}]}),
+            ("/sms/full/thread", {"watermark": {"syncTag": "0", "syncThreadTag": "0"}, "entries": [{"threadId": "t1"}]}),
+            ("/sms/full/thread", {"lastPage": True, "entries": [{"threadId": "t1"}, None]}),
+            ("/sms/full/thread", {"lastPage": True, "entries": [{"entry": {"snippet": "missing id"}}]}),
+            ("/sms/full/thread/t1/pagination", {"entries": [msg]}),
+            ("/sms/full/thread/t1/pagination", {"nodata": True, "entries": [msg, None]}),
+            ("/sms/full/thread/t1/pagination", {"nodata": True, "entries": [{"id": [], "body": "bad id"}]}),
+            ("/sms/locked", {"entries": [msg]}),
+            ("/sms/locked", {"hasMore": False, "entries": [msg, None]}),
+        ]
+        with self._task(client) as (svc, task_id, target):
+            self._run(svc, task_id)
+            original = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+            for path, data in faults:
+                with self.subTest(path=path, data=data):
+                    client.overrides = {path: data}
+                    self._run(svc, task_id, status="failed")
+                    self.assertEqual(
+                        {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()},
+                        original,
+                    )
+        client = _StructuredClient()
+        with self._task(client, kind="calllog") as (svc, task_id, target):
+            self._run(svc, task_id)
+            original = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+            client.overrides = {"/phonecall/full": {"lastPage": True, "entries": [client.calls[0], None]}}
+            self._run(svc, task_id, status="failed")
+            self.assertEqual(
+                {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()},
+                original,
+            )
+
+    def test_sms_valid_empty_sentinel_and_tombstones_preserve_local_history(self) -> None:
+        class _TwoPages:
+            def __init__(self, first: dict[str, Any]) -> None:
+                self.pages = [first, {"entries": []}]
+
+            def get_json(self, _path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                return 200, {"code": 0, "data": self.pages.pop(0)}
+
+        for function, first, args in (
+            (service.list_sms_threads, {"watermark": {"syncTag": "1", "syncThreadTag": "1"}, "entries": [{"threadId": "t1"}]}, ()),
+            (service.list_thread_messages, {"syncTag": "p1", "entries": [{"id": "m1", "body": "message"}]}, ("t1", {})),
+            (service.list_locked_sms, {"watermark": {"syncTag": "1", "syncSmsTag": "1"}, "entries": [{"id": "m2", "body": "locked"}]}, ({},)),
+        ):
+            with self.subTest(function=function.__name__):
+                fake = _TwoPages(first)
+                self.assertEqual(len(function(fake, *args)), 1)
+                self.assertFalse(fake.pages)
+
+        client = _StructuredClient()
+        client.threads["t1"] = [{"id": "m1", "address": "10086", "body": "historical"}]
+        client.locked = [{"id": "l1", "address": "10010", "body": "locked historical"}]
+        with self._task(client) as (svc, task_id, target):
+            self._run(svc, task_id)
+            client.overrides = {
+                "/sms/full/thread": {"hasMore": False, "entries": [
+                    {"threadId": "t1"}, {"threadId": "transient"}, {"operation": "delete", "threadId": "transient"},
+                ]},
+                "/sms/full/thread/t1/pagination": {"nodata": True, "entries": [
+                    {"id": "m1", "deleted": True}, {"id": "m2", "body": "temporary"}, {"id": "m2", "purged": True},
+                ]},
+                "/sms/locked": {"hasMore": False, "entries": [
+                    {"id": "l1", "deleted": True}, {"id": "l2", "body": "temporary"}, {"id": "l2", "purged": True},
+                ]},
+            }
+            self._run(svc, task_id)
+            archive = json.loads((target / "sms_archive.json").read_text(encoding="utf-8"))
+            self.assertEqual({r["id"] for r in archive["messages"]}, {"m1", "l1"})
+        client = _StructuredClient()
+        with self._task(client, kind="calllog") as (svc, task_id, target):
+            self._run(svc, task_id)
+            client.calls = [
+                {"id": "cl1", "status": "deleted"},
+                {"id": "cl2", "number": "10010"}, {"id": "cl2", "status": "deleted"},
+            ]
+            self._run(svc, task_id)
+            archive = json.loads((target / "calllog_archive.json").read_text(encoding="utf-8"))
+            self.assertEqual({r["id"] for r in archive["records"]}, {"cl1"})
+
+    def test_sms_collision_namespaces_preserve_legacy_files_and_repair_distinct_groups(self) -> None:
+        client = _StructuredClient()
+        client.threads["t1"] = [
+            {"id": "m1", "address": "thread_9", "body": "original peer message"},
+            {"id": "m2", "address": "10010", "body": "unrelated message"},
+        ]
+        with self._task(client) as (svc, task_id, target):
+            def rows():
+                return {r["itemId"]: r["relPath"] for r in svc._get_ledger("acct_fixture").iter_synced_items(task_id)}
+            self._run(svc, task_id)
+            original = rows()
+            old_file = target / original["sms_conv:thread_9"]
+            old_bytes = old_file.read_bytes()
+            client.threads["9"] = [{"id": "m3", "body": "numberless message"}]
+            # An actual peer spelling similar to the internal alias must not
+            # steal either collision group's new identity.
+            client.threads["t1"].append({"id": "m4", "address": "peer:thread_9", "body": "literal alias message"})
+            self._run(svc, task_id)
+            paths = rows()
+            self.assertEqual(paths["sms_conv:thread_9"], original["sms_conv:thread_9"])
+            self.assertEqual(paths["sms_conv:10010"], original["sms_conv:10010"])
+            self.assertEqual(old_file.read_bytes(), old_bytes)
+            colliding = {
+                "sms_conv: peer:thread_9": "original peer message",
+                "sms_conv: fallback:thread_9": "numberless message",
+                "sms_conv:peer:thread_9": "literal alias message",
+            }
+            self.assertEqual(len({paths[k] for k in colliding}), 3)
+            self.assertNotIn(original["sms_conv:thread_9"], {paths[k] for k in colliding})
+            for key, body in colliding.items():
+                text = (target / paths[key]).read_text(encoding="utf-8")
+                self.assertIn(body, text)
+                self.assertFalse(any(other in text for other in colliding.values() if other != body))
+            self.assertEqual(self._verify(svc, task_id), [])
+            expected = {key: (target / paths[key]).read_bytes() for key in colliding}
+            for key in colliding:
+                (target / paths[key]).unlink()
+            self.assertEqual({r["itemId"] for r in self._verify(svc, task_id)}, set(colliding))
+            svc.enqueue_repair(task_id, [{"itemId": key, "action": "redownload"} for key in colliding])
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=task_id, limit=1)[0]["status"], "succeeded")
+            self.assertEqual({key: (target / paths[key]).read_bytes() for key in colliding}, expected)
+            self._run(svc, task_id)
+            self.assertEqual(rows(), paths)
+            self.assertEqual(old_file.read_bytes(), old_bytes)

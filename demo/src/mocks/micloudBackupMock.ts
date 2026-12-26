@@ -757,6 +757,12 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         });
       }
       const taskType = rawType as MockTask['taskType'];
+      // tasks/save is a full configuration replacement, not a partial patch.
+      // Like the service, require a target for both new and existing tasks.
+      const targetDir = String(body.targetDir || '').trim();
+      if (!targetDir) {
+        return errorResponse('请选择 NAS 备份目标目录', 400, { errorCode: 'TASK_INVALID_TARGET' });
+      }
       const acct = this.accounts.find((a) => a.accountId === body.accountId);
       const rawId = typeof body.id === 'string' ? body.id.trim() : '';
       const id = rawId || this.allocateTaskId();
@@ -851,7 +857,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         });
       }
       if (prevTask && prevTask.runtimeState === 'running') {
-        const nextTarget = String(body.targetDir || prevTask.targetDir).trim();
+        const nextTarget = targetDir;
         const targetChanged = prevTask.accountId !== String(body.accountId || '') ||
           normalizeDemoPathKey(nextTarget) !== normalizeDemoPathKey(prevTask.targetDir);
         let scopeChanged = false;
@@ -906,7 +912,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       if (taskType === 'recorder') {
         const dirPreset = parsedPreset;
-        const recTargetDir = String(body.targetDir || `${DEMO_DATA_ROOT}/小米云录音`);
+        const recTargetDir = targetDir;
         const recConflict = findDemoDirConflict(this.tasks, idx >= 0 ? id : '', recTargetDir, '');
         if (recConflict) {
           return errorResponse(
@@ -928,7 +934,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           accountId: String(body.accountId || ''),
           accountLabel: acct?.nickname || '演示账号',
           taskType: 'recorder',
-          targetDir: String(body.targetDir || `${DEMO_DATA_ROOT}/小米云录音`),
+          targetDir,
           selectedAlbumIds: [],
           selectedSharedAlbumIds: [],
           selectedCategories: selectedCats,
@@ -970,7 +976,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         const driveSyncMode = validModes.has(String(body.driveSyncMode))
           ? (String(body.driveSyncMode) as MockTask['driveSyncMode'])
           : 'smart';
-        const drvTargetDir = String(body.targetDir || `${DEMO_DATA_ROOT}/小米云盘`);
+        const drvTargetDir = targetDir;
         const drvConflict = findDemoDirConflict(this.tasks, idx >= 0 ? id : '', drvTargetDir, '');
         if (drvConflict) {
           return errorResponse(
@@ -992,7 +998,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           accountId: String(body.accountId || ''),
           accountLabel: acct?.nickname || '演示账号',
           taskType: 'drive',
-          targetDir: String(body.targetDir || `${DEMO_DATA_ROOT}/小米云盘`),
+          targetDir,
           selectedAlbumIds: [],
           selectedSharedAlbumIds: [],
           selectedCategories: [],
@@ -1030,13 +1036,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath: '', cursorReset: false });
       }
       if (taskType === 'note' || taskType === 'contact' || taskType === 'sms' || taskType === 'calllog') {
-        const defaultDirs: Record<string, string> = {
-          note: `${DEMO_DATA_ROOT}/小米云笔记`,
-          contact: `${DEMO_DATA_ROOT}/小米云通讯录`,
-          sms: `${DEMO_DATA_ROOT}/小米云短信`,
-          calllog: `${DEMO_DATA_ROOT}/小米云通话记录`,
-        };
-        const structTargetDir = String(body.targetDir || defaultDirs[taskType]);
+        const structTargetDir = targetDir;
         let privateEffectivePath = '';
         let incPrivNotes = false;
         let privHideDot = true;
@@ -1106,7 +1106,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           accountId: String(body.accountId || ''),
           accountLabel: acct?.nickname || '演示账号',
           taskType,
-          targetDir: String(body.targetDir || defaultDirs[taskType]),
+          targetDir,
           selectedAlbumIds: [],
           selectedSharedAlbumIds: [],
           selectedCategories: [],
@@ -1154,7 +1154,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath, cursorReset: false });
       }
       const includePrivate = parsedGalIncPriv;
-      const galTargetDir = String(body.targetDir || `${DEMO_DATA_ROOT}/小米云相册`);
+      const galTargetDir = targetDir;
       let privateEffectivePath = '';
       if (includePrivate) {
         const res = validateDemoPrivateFolder(
@@ -1213,7 +1213,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         accountId: String(body.accountId || ''),
         accountLabel: acct?.nickname || '演示账号',
         taskType: 'gallery',
-        targetDir: String(body.targetDir || `${DEMO_DATA_ROOT}/小米云相册`),
+        targetDir,
         selectedAlbumIds: selectedAlbums,
         selectedSharedAlbumIds: selectedShared,
         selectedCategories: [],

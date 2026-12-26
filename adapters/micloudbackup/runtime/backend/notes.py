@@ -144,6 +144,7 @@ def list_notes_and_folders(
     *,
     cancel_event: threading.Event | None = None,
     max_pages: int = 200,
+    metadata_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Fetch all active regular notes and folders from `/note/full/page`."""
     entries_by_id: dict[str, dict[str, Any]] = {}
@@ -186,7 +187,9 @@ def list_notes_and_folders(
                 entries_by_id.pop(_list_id(entry.get("id")), None)
                 continue
             nid = _active_list_id(entry.get("id"), "云笔记条目")
-            entries_by_id[nid] = entry
+            entries_by_id[nid] = (
+                {"id": nid, "folderId": entry.get("folderId")} if metadata_only else entry
+            )
 
         last_page = _resolve_explicit_last_page(data, "云笔记列表")
         if last_page:
@@ -209,6 +212,7 @@ def list_private_notes(
     *,
     cancel_event: threading.Event | None = None,
     max_pages: int = 200,
+    metadata_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch all active private notes from `/note/full/folder?folderId=2`."""
     entries_by_id: dict[str, dict[str, Any]] = {}
@@ -239,7 +243,7 @@ def list_private_notes(
                 entries_by_id.pop(_list_id(entry.get("id")), None)
                 continue
             nid = _active_list_id(entry.get("id"), "私密笔记条目")
-            entries_by_id[nid] = entry
+            entries_by_id[nid] = {"id": nid} if metadata_only else entry
 
         last_page = _resolve_explicit_last_page(data, "私密笔记列表")
         if last_page:
@@ -278,14 +282,14 @@ def fetch_note_detail(client: MiCloudClient, note_id: str) -> dict[str, Any]:
     return entry
 
 
-def list_todos(
+def _collect_todo_records(
     client: MiCloudClient,
-    micloud_keys: dict[int, str],
     *,
     cancel_event: threading.Event | None = None,
     max_pages: int = 200,
-) -> list[dict[str, Any]]:
-    """Fetch and decrypt all active Todo records from `/todo/v1/user/records`."""
+    metadata_only: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Use the same strict paging and ID deduplication for sync and statistics."""
     records_by_id: dict[str, dict[str, Any]] = {}
     sync_token = ""
     seen_tokens: set[str] = set()
@@ -308,6 +312,9 @@ def list_todos(
                 records_by_id.pop(_list_id(rec.get("id")), None)
                 continue
             rid = _active_list_id(rec.get("id"), "待办记录")
+            if metadata_only:
+                records_by_id[rid] = {}
+                continue
             cj = rec.get("contentJson")
             if not isinstance(cj, dict) or ("entity" in cj and not isinstance(cj["entity"], dict)):
                 raise MiCloudError("PAGINATION_INCOMPLETE", "待办记录缺少有效正文对象，已中止覆盖", 502)
@@ -327,6 +334,18 @@ def list_todos(
     if not completed:
         raise MiCloudError("PAGINATION_INCOMPLETE", "待办清单超出分页上限，未完整拉取", 502)
 
+    return records_by_id
+
+
+def list_todos(
+    client: MiCloudClient,
+    micloud_keys: dict[int, str],
+    *,
+    cancel_event: threading.Event | None = None,
+    max_pages: int = 200,
+) -> list[dict[str, Any]]:
+    """Fetch and decrypt all active Todo records from `/todo/v1/user/records`."""
+    records_by_id = _collect_todo_records(client, cancel_event=cancel_event, max_pages=max_pages)
     out: list[dict[str, Any]] = []
     for rid, rec in records_by_id.items():
         cj = rec["contentJson"]
@@ -357,7 +376,7 @@ def summarize_notes(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Return lightweight note, folder, private note, and todo counts."""
-    entries, folders = list_notes_and_folders(client, cancel_event=cancel_event, max_pages=200)
+    entries, folders = list_notes_and_folders(client, cancel_event=cancel_event, metadata_only=True)
     counts_by_folder: dict[str, int] = {}
     for entry in entries:
         fid = str(entry.get("folderId") or "0").strip() or "0"
@@ -372,46 +391,11 @@ def summarize_notes(
         for fid, name in sorted(folders.items(), key=lambda kv: (kv[0] != "0", kv[1]))
     ]
 
-    private_count = 0
-    try:
-        priv = list_private_notes(client, cancel_event=cancel_event, max_pages=20)
-        private_count = len(priv)
-    except MiCloudError as exc:
-        if exc.code == "AUTH_EXPIRED":
-            raise
-        private_count = 0
-    except Exception:
-        private_count = 0
-
-    todo_count = 0
-    try:
-        sync_token = ""
-        seen: set[str] = set()
-        for _ in range(20):
-            if cancel_event is not None and cancel_event.is_set():
-                raise TaskCancelledError("任务已停止")
-            qs = urllib.parse.urlencode({"syncToken": sync_token, "limit": "200"})
-            st, payload = client.get_json(f"/todo/v1/user/records?{qs}")
-            code, data = _unwrap_payload(payload)
-            if st == 401:
-                raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
-            if st != 200 or code not in (0, None):
-                break
-            recs = data.get("records") if isinstance(data.get("records"), list) else []
-            for r in recs:
-                if isinstance(r, dict) and str(r.get("status") or "normal").lower() != "deleted":
-                    todo_count += 1
-            next_tok = str(data.get("syncToken") or "").strip()
-            if not safe_bool(data.get("hasMore"), False) or not recs or not next_tok or next_tok in seen:
-                break
-            seen.add(next_tok)
-            sync_token = next_tok
-    except MiCloudError as exc:
-        if exc.code == "AUTH_EXPIRED":
-            raise
-        todo_count = 0
-    except Exception:
-        todo_count = 0
+    # A failed, denied, or incomplete listing is not evidence of an empty
+    # collection. Let the summary API report the error instead of caching a
+    # guessed zero. These list requests never fetch note details or decrypt data.
+    private_count = len(list_private_notes(client, cancel_event=cancel_event, metadata_only=True))
+    todo_count = len(_collect_todo_records(client, cancel_event=cancel_event, metadata_only=True))
 
     return {
         "noteCount": len(entries),
