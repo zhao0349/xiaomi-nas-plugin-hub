@@ -14,6 +14,7 @@ import hashlib
 import mimetypes
 import re
 import time
+import unicodedata
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -22,6 +23,7 @@ from hub.security import (
     MAX_SUBFOLDER_NAME_CHARS,
     MAX_SUBFOLDER_NAME_UTF8_BYTES,
     RESERVED_INTERNAL_DIR_NAMES,
+    WINDOWS_RESERVED_DEVICE_NAMES,
     DataPoolSandbox,
     SecurityBoundaryError,
     validate_subfolder_name,
@@ -41,9 +43,7 @@ DRIVE_HISTORY_DIR_NAME = "_history"
 VALID_DRIVE_SYNC_MODES = ("smart", "append_only", "strict")
 VALID_DRIVE_SCOPES = ("all", "selected")
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
-_WINDOWS_RESERVED_STEMS = frozenset(
-    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
-)
+_WINDOWS_RESERVED_STEMS = frozenset(name.lower() for name in WINDOWS_RESERVED_DEVICE_NAMES)
 _MIME_EXT_MAP = {
     "image/jpeg": ".jpg",
     "image/heic": ".heic",
@@ -242,6 +242,49 @@ def _is_windows_reserved_name(name: str) -> bool:
     return stem in _WINDOWS_RESERVED_STEMS
 
 
+def drive_smb_name_key(name: str) -> str:
+    """Conservative sibling comparison for case-insensitive SMB clients."""
+    return unicodedata.normalize("NFC", name).rstrip(" .").casefold()
+
+
+def is_drive_disambiguated_name(existing_name: str, desired_name: str, item_id: str) -> bool:
+    """Return True if `existing_name` matches gallery._choose_final_path's disambiguated name for `item_id`."""
+    safe_iid = sanitize_id_segment(item_id, default="item")
+    suffix = f"_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_{safe_iid}"
+    dot = desired_name.rfind(".")
+    if 0 < dot:
+        stem, ext = desired_name[:dot], desired_name[dot:]
+    else:
+        stem, ext = desired_name, ""
+    base = f"{stem}{suffix}"
+    if existing_name == f"{base}{ext}":
+        return True
+    if ext and not existing_name.endswith(ext):
+        return False
+    without_ext = existing_name[: -len(ext)] if ext else existing_name
+    prefix = f"{base}_"
+    return without_ext.startswith(prefix) and without_ext[len(prefix) :].isdigit()
+
+
+def drive_disambiguated_segment(base: str, suffix: str, *, is_folder: bool) -> str:
+    """Append an ID-derived suffix while keeping a usable name and file extension."""
+    dot = base.rfind(".") if not is_folder else -1
+    stem, ext = (base[:dot], base[dot:]) if 0 < dot and len(base) - dot <= 16 else (base, "")
+    max_chars, max_bytes = (100, 180) if is_folder else (180, 220)
+    while stem and (len(stem + suffix + ext) > max_chars or
+                    len((stem + suffix + ext).encode("utf-8")) > max_bytes):
+        stem = stem[:-1]
+    return (stem.rstrip(" .") or ("folder" if is_folder else "file")) + suffix + ext
+
+
+def _drive_device_name(name: str, short_tail: str) -> str:
+    # The Windows device restriction applies to the stem BEFORE the first dot.
+    if name.startswith("."):
+        return f"_{short_tail}{name}"
+    stem, sep, rest = name.partition(".")
+    return f"{stem.rstrip()}_{short_tail}{sep}{rest}"
+
+
 def sanitize_drive_segment(name: str, node_id: str, *, is_root_child: bool = False) -> str:
     """Normalize a cloud Drive folder name into a single safe SMB/Linux segment."""
     safe_nid = sanitize_id_segment(node_id, default="folder")
@@ -270,7 +313,7 @@ def sanitize_drive_segment(name: str, node_id: str, *, is_root_child: bool = Fal
             return f"folder_{safe_nid}"
         return cleaned
     if _is_windows_reserved_name(cleaned):
-        return f"{cleaned}_{short_tail}"
+        cleaned = _drive_device_name(cleaned, short_tail)
     try:
         validate_subfolder_name(cleaned)
     except SecurityBoundaryError:
@@ -304,11 +347,7 @@ def sanitize_drive_filename(name: str, file_id: str, *, is_root_child: bool = Fa
     ):
         return f"{cleaned}_{short_tail}"
     if _is_windows_reserved_name(cleaned.lstrip(".") if cleaned.startswith(".") else cleaned):
-        dot = cleaned.find(".")
-        if dot > 0:
-            cleaned = f"{cleaned[:dot]}_{short_tail}{cleaned[dot:]}"
-        else:
-            cleaned = f"{cleaned}_{short_tail}"
+        cleaned = _drive_device_name(cleaned, short_tail)
     return cleaned
 
 
