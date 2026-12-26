@@ -1548,6 +1548,17 @@ def _resolve_cli_catalog(explicit_catalog: Path | None) -> Path:
     )
 
 
+def _finish_getpass_line() -> None:
+    # Match unix_getpass's prompt destination even when stderr goes to a log.
+    if os.name == "posix":
+        with contextlib.suppress(OSError), open("/dev/tty", "r+b", buffering=0) as tty:
+            if tty.isatty():
+                tty.write(b"\n")
+                return
+    with contextlib.suppress(OSError):
+        print(file=sys.stderr, flush=True)
+
+
 def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
     def utf8_password(value: str | bytes) -> str:
         if isinstance(value, bytes):
@@ -1596,8 +1607,7 @@ def _read_install_password(*, from_stdin: bool, max_attempts: int = 5) -> str:
     except UnicodeError as exc:
         if not redirected and isinstance(exc, UnicodeDecodeError):
             # getpass restores echo but skips its final newline if reading fails.
-            with contextlib.suppress(OSError):
-                print(file=sys.stderr, flush=True)
+            _finish_getpass_line()
         raise DeployError(
             "LAN_PASSWORD_REQUIRED",
             "管理密码不是有效的 UTF-8，本次未保存密码。请将 SSH 客户端或密码输入文件切换为 UTF-8 后重试。",
