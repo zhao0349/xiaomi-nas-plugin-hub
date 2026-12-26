@@ -14,8 +14,9 @@ import re
 import stat as _stat
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable, Iterator
 
 from auth import MiCloudError
 from drive import _apply_mtime, _ensure_staging_dir
@@ -208,15 +209,46 @@ def validate_existing_archive_payload(
     return items
 
 
-def _assert_regular_or_missing(path: Path) -> bool:
+def _assert_regular_or_missing(path: Path, *, unsafe_error: MiCloudError | None = None) -> bool:
     """Return True if path exists and is a regular non-symlink file; raise if symlink/dir."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return False
-    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
-        raise MiCloudError("STRUCTURED_TARGET_UNSAFE", "目标路径为符号链接或非普通文件，已拒绝写入", 400)
+    if not _stat.S_ISREG(st.st_mode):
+        raise (unsafe_error or MiCloudError("STRUCTURED_TARGET_UNSAFE", "目标路径为符号链接或非普通文件，已拒绝写入", 400))
     return True
+
+
+@contextmanager
+def open_regular_read(
+    path: Path, *, unsafe_error: MiCloudError
+) -> Iterator[tuple[BinaryIO, os.stat_result] | None]:
+    """Read an existing regular file without following symlinks or blocking on a FIFO.
+
+    Only absence before opening yields None; errors during inspection or reading
+    remain errors. One descriptor is owned and closed here, even on failure.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags) if _assert_regular_or_missing(path, unsafe_error=unsafe_error) else None
+    except FileNotFoundError:
+        fd = None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise unsafe_error from exc
+        raise
+    if fd is None:
+        yield None
+        return
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise unsafe_error
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream, st
+    finally:
+        os.close(fd)
 
 
 def assert_structured_json_within_limit(
@@ -396,54 +428,27 @@ def read_existing_json_file(
     """
     limit = MAX_STRUCTURED_JSON_BYTES if max_bytes is None else int(max_bytes)
     _, host_path = sandbox.normalize_logical_and_host_path(logical_path)
-    try:
-        st = os.lstat(host_path)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"读取本地归档文件信息失败，已中止覆盖：{logical_path}", 500) from exc
-    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
-        raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径为符号链接或非普通文件，已中止覆盖：{logical_path}", 400)
-
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NONBLOCK", 0)
+    unsafe = MiCloudError(
+        "STRUCTURED_ARCHIVE_INVALID", f"本地归档路径为符号链接或非普通文件，已中止覆盖：{logical_path}", 400
+    )
+    too_large = MiCloudError(
+        "STRUCTURED_ARCHIVE_TOO_LARGE",
+        f"本地归档文件超过单文件大小上限（{limit} 字节），已原样保留未覆盖；"
+        f"请先手工完整备份原任务目录后新建或切换至独立空目标目录（若云端当前数据本身已超过上限，仅移走旧文件无法解决）：{logical_path}",
+        400,
     )
     try:
-        fd = os.open(str(host_path), flags)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径为符号链接，已中止覆盖：{logical_path}", 400) from exc
-        raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"打开本地归档文件失败，已中止覆盖：{logical_path}", 500) from exc
-
-    fd_owned = False
-    try:
-        fst = os.fstat(fd)
-        if not _stat.S_ISREG(fst.st_mode):
-            raise MiCloudError("STRUCTURED_ARCHIVE_INVALID", f"本地归档路径非普通文件，已中止覆盖：{logical_path}", 400)
-        if fst.st_size > limit:
-            raise MiCloudError(
-                "STRUCTURED_ARCHIVE_TOO_LARGE",
-                f"本地归档文件超过单文件大小上限（{limit} 字节），已原样保留未覆盖；"
-                f"请先手工完整备份原任务目录后新建或切换至独立空目标目录（若云端当前数据本身已超过上限，仅移走旧文件无法解决）：{logical_path}",
-                400,
-            )
-        if fst.st_size <= 0:
-            raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"本地归档 JSON 为空或已损坏，已中止覆盖以保护历史数据：{logical_path}", 500)
-        fd_owned = True
-        with os.fdopen(fd, "rb") as rf:
+        with open_regular_read(host_path, unsafe_error=unsafe) as opened:
+            if opened is None:
+                return None
+            rf, st = opened
+            if st.st_size > limit:
+                raise too_large
+            if st.st_size <= 0:
+                raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"本地归档 JSON 为空或已损坏，已中止覆盖以保护历史数据：{logical_path}", 500)
             raw = rf.read(limit + 1)
         if len(raw) > limit:
-            raise MiCloudError(
-                "STRUCTURED_ARCHIVE_TOO_LARGE",
-                f"本地归档文件超过单文件大小上限（{limit} 字节），已原样保留未覆盖；"
-                f"请先手工完整备份原任务目录后新建或切换至独立空目标目录（若云端当前数据本身已超过上限，仅移走旧文件无法解决）：{logical_path}",
-                400,
-            )
+            raise too_large
         parsed = json.loads(raw.decode("utf-8"))
         if parsed is None:
             raise MiCloudError(
@@ -452,16 +457,11 @@ def read_existing_json_file(
                 500,
             )
         return parsed
-    except MiCloudError:
-        raise
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except OSError as exc:
+        raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"读取本地归档文件失败，已中止覆盖以保护历史数据：{logical_path}", 500) from exc
+    except ValueError as exc:
         raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"本地归档 JSON 损坏，已中止覆盖以保护历史数据：{logical_path}", 500) from exc
-    finally:
-        if not fd_owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+
 
 
 def format_local_ts(ts_ms: int | float | None) -> str:

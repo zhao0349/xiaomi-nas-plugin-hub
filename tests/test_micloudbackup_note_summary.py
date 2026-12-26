@@ -1,9 +1,7 @@
 """Offline note statistics: complete metadata listings, no detail or decryption."""
 from __future__ import annotations
 
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 if __package__:
@@ -60,63 +58,49 @@ class NoteSummaryTest(unittest.TestCase):
         self.assertEqual(len(calls), 24)
 
     def test_incomplete_private_or_todo_summary_is_not_cached_as_zero(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool = root / "pool0"
-            (pool / "u100" / "data").mkdir(parents=True)
-            sandbox = fixture.DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
-            phase = {"fault": "private_partial"}
-            private_calls = 0
+        phase = {"fault": "private_partial"}
+        private_calls = 0
 
-            class Client:
-                def get_json(self, path, **_kwargs):
-                    nonlocal private_calls
-                    if path.startswith("/note/full/page"):
-                        return page(entries=[], folders=[], lastPage=True)
-                    if path.startswith("/note/full/folder"):
-                        private_calls += 1
-                        if phase["fault"] == "private_partial":
-                            return page(entries=[{"id": f"private-{private_calls}"}], lastPage=False,
-                                        lastNoteId=f"private-{private_calls}")
-                        if phase["fault"] == "private_denied":
-                            return 403, {"code": 403}
-                        return page(entries=[], lastPage=True)
-                    if path.startswith("/todo/v1/user/records"):
-                        if phase["fault"] == "todo_missing_end":
-                            return page(records=[{"id": "todo-a"}])
-                        if phase["fault"] == "todo_bad_row":
-                            return page(records=[None], lastPage=True)
-                        return page(records=[], lastPage=True)
-                    raise AssertionError("unexpected summary request")
+        class Client:
+            def get_json(self, path, **_kwargs):
+                nonlocal private_calls
+                if path.startswith("/note/full/page"):
+                    return page(entries=[], folders=[], lastPage=True)
+                if path.startswith("/note/full/folder"):
+                    private_calls += 1
+                    if phase["fault"] == "private_partial":
+                        return page(entries=[{"id": f"private-{private_calls}"}], lastPage=False,
+                                    lastNoteId=f"private-{private_calls}")
+                    if phase["fault"] == "private_denied":
+                        return 403, {"code": 403}
+                    return page(entries=[], lastPage=True)
+                if path.startswith("/todo/v1/user/records"):
+                    if phase["fault"] == "todo_missing_end":
+                        return page(records=[{"id": "todo-a"}])
+                    if phase["fault"] == "todo_bad_row":
+                        return page(records=[None], lastPage=True)
+                    return page(records=[], lastPage=True)
+                raise AssertionError("unexpected summary request")
 
-            svc = fixture.service.MiCloudBackupService(
-                root / "state", sandbox, client_factory=lambda *_: Client(),
-                start_scheduler=False, start_realtime=False,
-            )
-            try:
-                aid = "fixture"
-                svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
-                svc._sessions[aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
-                for fault, expected in (
-                    ("private_partial", "PAGINATION_INCOMPLETE"),
-                    ("private_denied", "NOTE_API_FAILED"),
-                    ("todo_missing_end", "PAGINATION_INCOMPLETE"),
-                    ("todo_bad_row", "PAGINATION_INCOMPLETE"),
-                ):
-                    with self.subTest(fault=fault):
-                        phase["fault"] = fault
-                        with self.assertRaises(fixture.auth.MiCloudError) as exc:
-                            svc.get_note_summary(aid, refresh=False)
-                        self.assertEqual(exc.exception.code, expected)
-                        self.assertNotIn(aid, svc._note_summary_cache)
-                phase["fault"] = ""
-                summary = svc.get_note_summary(aid)
-                self.assertEqual(summary["privateNoteCount"], 0)
-                self.assertEqual(summary["todoCount"], 0)
-                self.assertFalse(summary["cached"])
-                self.assertTrue(svc.get_note_summary(aid)["cached"])
-            finally:
-                svc.close()
+        with fixture._isolated_micloud_fixture(lambda *_: Client()) as (svc, _, _, aid):
+            for fault, expected in (
+                ("private_partial", "PAGINATION_INCOMPLETE"),
+                ("private_denied", "NOTE_API_FAILED"),
+                ("todo_missing_end", "PAGINATION_INCOMPLETE"),
+                ("todo_bad_row", "PAGINATION_INCOMPLETE"),
+            ):
+                with self.subTest(fault=fault):
+                    phase["fault"] = fault
+                    with self.assertRaises(fixture.auth.MiCloudError) as exc:
+                        svc.get_note_summary(aid, refresh=False)
+                    self.assertEqual(exc.exception.code, expected)
+                    self.assertNotIn(aid, svc._note_summary_cache)
+            phase["fault"] = ""
+            summary = svc.get_note_summary(aid)
+            self.assertEqual(summary["privateNoteCount"], 0)
+            self.assertEqual(summary["todoCount"], 0)
+            self.assertFalse(summary["cached"])
+            self.assertTrue(svc.get_note_summary(aid)["cached"])
 
 
 if __name__ == "__main__":

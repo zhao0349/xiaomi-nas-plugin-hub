@@ -2573,285 +2573,133 @@ test('MiCloudBackup demo supports drive folders, 3 sync modes, verify, and valid
   assert.equal(repBody.report.missingCount, 1);
 });
 
+const MICLOUD_DEMO_ROOT = '/nas/pool0/u10001/data';
+
+async function saveMiCloudDemoTask(router: DemoBackendRouter, payload: Record<string, unknown>) {
+  const response = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({ accountId: 'mi_demo_main', ...payload }),
+  });
+  return {
+    status: response.status,
+    body: await response.json() as {
+      ok: boolean; errorCode?: string; privateEffectivePath?: string;
+      task?: {
+        id: string; targetDir: string; runtimeState: string; realtimeEnabled: boolean;
+        privateParentPath: string; privateFolderName: string; privateEffectivePath: string;
+        syncedCount: number; lastRunAt: number | null;
+      };
+    },
+  };
+}
+
+// Demo manual runs finish synchronously. Inject a running state only for tests
+// of the asynchronous backend API's configuration-write contract.
+function runningDemoTask(router: DemoBackendRouter, id: string) {
+  const mock = router.plugins.micloudbackup as unknown as {
+    tasks: Array<{ id: string; runtimeState: string; targetDir: string }>;
+  };
+  const task = mock.tasks.find((t) => t.id === id);
+  assert.ok(task);
+  task.runtimeState = 'running';
+  return task;
+}
+
 test('MiCloudBackup demo supports note, contact, sms, and calllog tasks with guards', async () => {
   const router = new DemoBackendRouter();
+  const save = (payload: Record<string, unknown>) => saveMiCloudDemoTask(router, payload);
+  const base = MICLOUD_DEMO_ROOT;
 
-  const noteSummaryRes = await router.handleFetch('/demo/micloudbackup/api/accounts/note-summary?accountId=mi_demo_main');
-  assert.equal(noteSummaryRes.status, 200);
-  const noteSummaryBody = (await noteSummaryRes.json()) as {
-    ok: boolean;
-    noteCount: number;
-    privateNoteCount: number;
-    todoCount: number;
+  const summary = await router.handleFetch('/demo/micloudbackup/api/accounts/note-summary?accountId=mi_demo_main');
+  assert.equal(summary.status, 200);
+  const counts = (await summary.json()) as { ok: boolean; noteCount: number; todoCount: number };
+  assert.equal(counts.ok, true);
+  assert.ok(counts.noteCount > 0);
+  assert.ok(counts.todoCount > 0);
+
+  const noteConfig = {
+    name: '笔记与待办归档', taskType: 'note', targetDir: `${base}/小米云笔记`,
+    includeTodo: true, noteArchiveHistory: true, includePrivateNotes: true,
+    privateNotesConfirmed: true, privateFolderName: '私密笔记', privateHideDot: true,
+    realtimeEnabled: true,
   };
-  assert.equal(noteSummaryBody.ok, true);
-  assert.ok(noteSummaryBody.noteCount > 0);
-  assert.ok(noteSummaryBody.todoCount > 0);
+  const noConfirm = await save({ ...noteConfig, privateNotesConfirmed: false });
+  assert.equal(noConfirm.status, 400);
+  assert.equal(noConfirm.body.errorCode, 'PRIVATE_CONFIRM_REQUIRED');
+  const dotBad = await save({ ...noteConfig, privateFolderName: '.bad' });
+  assert.equal(dotBad.status, 400);
+  assert.equal(dotBad.body.errorCode, 'PRIVATE_FOLDER_DOT_FORBIDDEN');
 
-  // Private notes require confirmation & forbid dots in folder name
-  const noteNoConfirm = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '笔记备份',
-      accountId: 'mi_demo_main',
-      taskType: 'note',
-      targetDir: '/nas/pool0/u10001/data/小米云笔记',
-      includePrivateNotes: true,
-      privateNotesConfirmed: false,
-      privateFolderName: '私密笔记',
-    }),
-  });
-  assert.equal(noteNoConfirm.status, 400);
-
-  const noteDotBad = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '笔记备份',
-      accountId: 'mi_demo_main',
-      taskType: 'note',
-      targetDir: '/nas/pool0/u10001/data/小米云笔记',
-      includePrivateNotes: true,
-      privateNotesConfirmed: true,
-      privateFolderName: '.bad',
-    }),
-  });
-  assert.equal(noteDotBad.status, 400);
-
-  const noteOk = (await (
-    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-      method: 'POST',
-      bodyText: JSON.stringify({
-        name: '笔记与待办归档',
-        accountId: 'mi_demo_main',
-        taskType: 'note',
-        targetDir: '/nas/pool0/u10001/data/小米云笔记',
-        includeTodo: true,
-        noteArchiveHistory: true,
-        includePrivateNotes: true,
-        privateNotesConfirmed: true,
-        privateParentPath: '/nas/pool0/u10001/data/小米云笔记',
-        privateFolderName: '私密笔记',
-        privateHideDot: true,
-        realtimeEnabled: true,
-      }),
-    })
-  ).json()) as { ok: boolean; privateEffectivePath: string; task: { id: string; realtimeEnabled: boolean } };
+  const { body: noteOk, status: noteStatus } = await save({ ...noteConfig, privateParentPath: noteConfig.targetDir });
+  assert.equal(noteStatus, 200);
   assert.equal(noteOk.ok, true);
-  assert.equal(noteOk.privateEffectivePath, '/nas/pool0/u10001/data/小米云笔记/.私密笔记');
-  assert.equal(noteOk.task.realtimeEnabled, true);
+  assert.equal(noteOk.privateEffectivePath, `${noteConfig.targetDir}/.私密笔记`);
+  assert.equal(noteOk.task?.realtimeEnabled, true);
 
   for (const [taskType, extra] of [
     ['contact', { contactSnapshotRetention: 10, realtimeEnabled: true }],
     ['sms', { smsIncludeLocked: true, smsExportMarkdown: true, smsExportCsv: true, smsLookupContacts: true, realtimeEnabled: true }],
     ['calllog', { calllogExportCsv: true, calllogLookupContacts: true, realtimeEnabled: true }],
   ] as const) {
-    const res = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-      method: 'POST',
-      bodyText: JSON.stringify({
-        name: `${taskType}备份`,
-        accountId: 'mi_demo_main',
-        taskType,
-        targetDir: `/nas/pool0/u10001/data/${taskType}`,
-        ...extra,
-      }),
-    });
-    assert.equal(res.status, 200);
-    const body = (await res.json()) as { ok: boolean; task: { id: string; realtimeEnabled: boolean } };
+    const { status, body } = await save({ name: `${taskType}备份`, taskType, targetDir: `${base}/${taskType}`, ...extra });
+    assert.equal(status, 200);
     assert.equal(body.ok, true);
-    assert.equal(body.task.realtimeEnabled, taskType !== 'calllog');
-
-    const vRes = await router.handleFetch('/demo/micloudbackup/api/tasks/verify', {
-      method: 'POST',
-      bodyText: JSON.stringify({ taskId: body.task.id, mode: 'quick' }),
+    assert.equal(body.task?.realtimeEnabled, taskType !== 'calllog');
+    const verify = await router.handleFetch('/demo/micloudbackup/api/tasks/verify', {
+      method: 'POST', bodyText: JSON.stringify({ taskId: body.task!.id, mode: 'quick' }),
     });
-    assert.equal(vRes.status, 200);
+    assert.equal(verify.status, 200);
   }
 
-  // Disabled includePrivateNotes must clear private path fields in demo mock
-  const noteNoPriv = (await (
-    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-      method: 'POST',
-      bodyText: JSON.stringify({
-        id: noteOk.task.id,
-        name: '笔记与待办归档',
-        accountId: 'mi_demo_main',
-        taskType: 'note',
-        targetDir: '/nas/pool0/u10001/data/小米云笔记',
-        includePrivateNotes: false,
-        privateParentPath: '/nas/pool0/u10001/data/should_clear',
-        privateFolderName: 'should_clear',
-      }),
-    })
-  ).json()) as { ok: boolean; task: { privateParentPath: string; privateFolderName: string; privateEffectivePath: string } };
+  const publicNote = {
+    id: noteOk.task!.id, name: noteConfig.name, taskType: 'note', targetDir: noteConfig.targetDir,
+    includePrivateNotes: false, privateParentPath: `${base}/should_clear`, privateFolderName: 'should_clear',
+  };
+  const { body: noteNoPriv } = await save(publicNote);
   assert.equal(noteNoPriv.ok, true);
-  assert.equal(noteNoPriv.task.privateParentPath, '');
-  assert.equal(noteNoPriv.task.privateFolderName, '');
-  assert.equal(noteNoPriv.task.privateEffectivePath, '');
-
-  // Editing an existing gallery task must preserve syncedCount & lastRunAt
-  const gEdit = (await (
-    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-      method: 'POST',
-      bodyText: JSON.stringify({
-        id: 'task_demo_1',
-        name: '主力相册每日备份-更新',
-        accountId: 'mi_demo_main',
-        taskType: 'gallery',
-        targetDir: '/nas/pool0/u10001/data/小米云相册',
-        selectedAlbumIds: ['1', '2'],
-      }),
-    })
-  ).json()) as { ok: boolean; task: { syncedCount: number; lastRunAt: number | null } };
-  assert.equal(gEdit.ok, true);
-  assert.equal(gEdit.task.syncedCount, 1520);
-  assert.ok(gEdit.task.lastRunAt !== null);
-
-  // Boolean contactSnapshotRetention must be rejected in demo mock just like backend
-  const boolRet = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '通讯录非法保留数',
-      accountId: 'mi_demo_main',
-      taskType: 'contact',
-      targetDir: '/nas/pool0/u10001/data/contact_bad',
-      contactSnapshotRetention: true,
-    }),
-  });
-  assert.equal(boolRet.status, 400);
-
-  // Cross-type directory conflict returns 409 TASK_DIR_CONFLICT
-  const crossConflict = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '跨类型冲突',
-      accountId: 'mi_demo_main',
-      taskType: 'contact',
-      targetDir: '/nas/pool0/u10001/data/小米云相册',
-    }),
-  });
-  assert.equal(crossConflict.status, 409);
-
-  // Intra-task private root conflict returns 400 PRIVATE_DIR_CONFLICT
-  const intraConflict = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '私密与待办冲突',
-      accountId: 'mi_demo_main',
-      taskType: 'note',
-      targetDir: '/nas/pool0/u10001/data/note_intra',
-      includePrivateNotes: true,
-      privateNotesConfirmed: true,
-      privateParentPath: '/nas/pool0/u10001/data/note_intra',
-      privateFolderName: 'todos',
-      privateHideDot: false,
-    }),
-  });
-  assert.equal(intraConflict.status, 400);
-
-  // String "false" private flag returns 400 TASK_INVALID_PARAM
-  const strBool = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '字符串布尔',
-      accountId: 'mi_demo_main',
-      taskType: 'note',
-      targetDir: '/nas/pool0/u10001/data/note_strbool',
-      includePrivateNotes: 'false',
-    }),
-  });
-  assert.equal(strBool.status, 400);
-
-  // Same-type directory conflict returns 409 TASK_DIR_CONFLICT (unified exclusivity)
-  const sameTypeConflict = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '同类型冲突相册',
-      accountId: 'mi_demo_main',
-      taskType: 'gallery',
-      targetDir: '/nas/pool0/u10001/data/小米云相册',
-      selectedAlbumIds: ['1'],
-    }),
-  });
-  assert.equal(sameTypeConflict.status, 409);
-
-  // Non-empty unowned directory returns 409 TASK_DIR_NOT_EMPTY
-  const nonEmptyRes = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-    method: 'POST',
-    bodyText: JSON.stringify({
-      name: '非空目录新建',
-      accountId: 'mi_demo_main',
-      taskType: 'gallery',
-      targetDir: '/nas/pool0/u10001/data/我的照片',
-      selectedAlbumIds: ['1'],
-    }),
-  });
-  assert.equal(nonEmptyRes.status, 409);
-  const nonEmptyBody = (await nonEmptyRes.json()) as { errorCode?: string };
-  assert.equal(nonEmptyBody.errorCode, 'TASK_DIR_NOT_EMPTY');
-
-  // Running task without private notes accepts harmless name edit & rejects string "false" with 400
-  const runningHandler = (router as unknown as { handlers?: Map<string, unknown> }).handlers?.get('/demo/micloudbackup');
-  const noteTaskList = ((await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
-    tasks: Array<{ id: string; taskType: string; targetDir: string }>;
-  }).tasks;
-  const noteTask = noteTaskList.find((t) => t.id === noteOk.task.id);
-  if (noteTask && runningHandler) {
-    const internalTasks = (runningHandler as { tasks?: Array<{ id: string; runtimeState: string }> }).tasks;
-    const hit = internalTasks?.find((t) => t.id === noteOk.task.id);
-    if (hit) {
-      hit.runtimeState = 'running';
-      try {
-        const okRename = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-          method: 'POST',
-          bodyText: JSON.stringify({
-            id: noteOk.task.id,
-            name: '笔记运行中改名',
-            accountId: 'mi_demo_main',
-            taskType: 'note',
-            targetDir: noteTask.targetDir,
-            includePrivateNotes: false,
-            privateParentPath: noteTask.targetDir,
-            privateFolderName: '私密笔记',
-          }),
-        });
-        assert.equal(okRename.status, 200);
-        const badStrWhileRunning = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-          method: 'POST',
-          bodyText: JSON.stringify({
-            id: noteOk.task.id,
-            name: '笔记运行中非法布尔',
-            accountId: 'mi_demo_main',
-            taskType: 'note',
-            targetDir: noteTask.targetDir,
-            includePrivateNotes: 'false',
-          }),
-        });
-        assert.equal(badStrWhileRunning.status, 400);
-      } finally {
-        hit.runtimeState = 'idle';
-      }
-    }
+  for (const key of ['privateParentPath', 'privateFolderName', 'privateEffectivePath'] as const) {
+    assert.equal(noteNoPriv.task?.[key], '');
   }
+
+  // Editing the seeded task preserves the runtime and existing backup metadata.
+  const { body: galleryEdit } = await save({
+    id: 'task_demo_1', name: '主力相册每日备份-更新', taskType: 'gallery',
+    targetDir: `${base}/小米云相册`, selectedAlbumIds: ['1', '2'],
+  });
+  assert.equal(galleryEdit.ok, true);
+  assert.equal(galleryEdit.task?.syncedCount, 1520);
+  assert.ok(galleryEdit.task?.lastRunAt != null);
+
+  // These are public API outcomes, not references to the mock's helper functions.
+  const rejected = [
+    { task: { name: '通讯录非法保留数', taskType: 'contact', targetDir: `${base}/contact_bad`, contactSnapshotRetention: true }, status: 400, code: 'TASK_INVALID_RETENTION' },
+    { task: { name: '跨类型冲突', taskType: 'contact', targetDir: `${base}/小米云相册` }, status: 409, code: 'TASK_DIR_CONFLICT' },
+    { task: { ...noteConfig, name: '私密与待办冲突', targetDir: `${base}/note_intra`, privateParentPath: `${base}/note_intra`, privateFolderName: 'todos', privateHideDot: false }, status: 400, code: 'PRIVATE_DIR_CONFLICT' },
+    { task: { ...noteConfig, name: '字符串布尔', targetDir: `${base}/note_strbool`, includePrivateNotes: 'false' }, status: 400, code: 'TASK_INVALID_PARAM' },
+    { task: { name: '同类型冲突相册', taskType: 'gallery', targetDir: `${base}/小米云相册`, selectedAlbumIds: ['1'] }, status: 409, code: 'TASK_DIR_CONFLICT' },
+    { task: { name: '非空目录新建', taskType: 'gallery', targetDir: `${base}/我的照片`, selectedAlbumIds: ['1'] }, status: 409, code: 'TASK_DIR_NOT_EMPTY' },
+  ];
+  for (const { task, status, code } of rejected) {
+    const result = await save(task);
+    assert.equal(result.status, status);
+    assert.equal(result.body.errorCode, code);
+  }
+
+  // A running note task without private notes accepts a harmless name edit,
+  // but malformed private flags must still return 400 rather than TASK_RUNNING.
+  runningDemoTask(router, publicNote.id);
+  const rename = await save({ ...publicNote, name: '笔记运行中改名' });
+  assert.equal(rename.status, 200);
+  assert.equal(rename.body.task?.runtimeState, 'running');
+  const invalid = await save({ ...publicNote, includePrivateNotes: 'false' });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.errorCode, 'TASK_INVALID_PARAM');
 });
 
 test('MiCloudBackup demo validates running-task scope sets and private-folder input', async () => {
   const router = new DemoBackendRouter();
-  // The demo executes manual runs immediately; inject the equivalent running
-  // task state to exercise the save endpoint's real validation branch.
-  const mock = router.plugins.micloudbackup as unknown as {
-    tasks: Array<{ id: string; runtimeState: string }>;
-  };
-  const base = '/nas/pool0/u10001/data';
-  const save = async (payload: Record<string, unknown>) => {
-    const response = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-      method: 'POST',
-      bodyText: JSON.stringify({ accountId: 'mi_demo_main', ...payload }),
-    });
-    return {
-      status: response.status,
-      body: await response.json() as { task?: { id: string; runtimeState: string }; errorCode?: string },
-    };
-  };
+  const base = MICLOUD_DEMO_ROOT;
+  const save = (payload: Record<string, unknown>) => saveMiCloudDemoTask(router, payload);
   const scenarios = [
     {
       config: { taskType: 'drive', name: '运行云盘', targetDir: `${base}/scope-drive`,
@@ -2876,7 +2724,7 @@ test('MiCloudBackup demo validates running-task scope sets and private-folder in
     const created = await save(config);
     assert.equal(created.status, 200);
     const id = created.body.task!.id;
-    mock.tasks.find((t) => t.id === id)!.runtimeState = 'running';
+    runningDemoTask(router, id);
     const unchanged = await save({ ...config, id, ...reordered });
     assert.equal(unchanged.status, 200);
     assert.equal(unchanged.body.task?.runtimeState, 'running');
@@ -2919,7 +2767,7 @@ test('MiCloudBackup demo validates running-task scope sets and private-folder in
     const created = await save(config);
     assert.equal(created.status, 200);
     const id = created.body.task!.id;
-    mock.tasks.find((t) => t.id === id)!.runtimeState = 'running';
+    runningDemoTask(router, id);
     const sameEffectiveParent = await save({ ...config, id, privateParentPath: `${config.targetDir}/` });
     assert.equal(sameEffectiveParent.status, 200);
     assert.equal(sameEffectiveParent.body.task?.runtimeState, 'running');
@@ -2934,26 +2782,14 @@ test('MiCloudBackup demo validates running-task scope sets and private-folder in
 
 test('MiCloudBackup demo requires targetDir for every new and existing task', async () => {
   const router = new DemoBackendRouter();
-  const mock = router.plugins.micloudbackup as unknown as {
-    tasks: Array<{ id: string; targetDir: string; runtimeState: string }>;
-  };
-  const save = async (payload: Record<string, unknown>) => {
-    const response = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
-      method: 'POST',
-      bodyText: JSON.stringify({ accountId: 'mi_demo_main', ...payload }),
-    });
-    return {
-      status: response.status,
-      body: await response.json() as { task?: { id: string; targetDir: string }; errorCode?: string },
-    };
-  };
+  const save = (payload: Record<string, unknown>) => saveMiCloudDemoTask(router, payload);
   for (const taskType of ['gallery', 'recorder', 'drive', 'note', 'contact', 'sms', 'calllog']) {
     const config = {
       taskType,
       name: `目录必填-${taskType}`,
       selectedAlbumIds: ['1'],
     };
-    const targetDir = `/nas/pool0/u10001/data/required-${taskType}`;
+    const targetDir = `${MICLOUD_DEMO_ROOT}/required-${taskType}`;
     for (const missing of [undefined, '', ' \t ']) {
       const rejected = await save({ ...config, targetDir: missing });
       assert.equal(rejected.status, 400);
@@ -2964,16 +2800,19 @@ test('MiCloudBackup demo requires targetDir for every new and existing task', as
     assert.equal(created.status, 200);
     assert.equal(created.body.task?.targetDir, targetDir);
     const id = created.body.task!.id;
-    const task = mock.tasks.find((t) => t.id === id)!;
-
+    const task = runningDemoTask(router, id);
     for (const state of ['idle', 'running']) {
       task.runtimeState = state;
       for (const missing of [undefined, '', ' \t ']) {
         const rejected = await save({ ...config, id, targetDir: missing });
         assert.equal(rejected.status, 400);
         assert.equal(rejected.body.errorCode, 'TASK_INVALID_TARGET');
-        assert.equal(mock.tasks.find((t) => t.id === id)?.targetDir, targetDir);
-        assert.equal(mock.tasks.find((t) => t.id === id)?.runtimeState, state);
+        // Check the public state, not just the stale task object used to inject activity.
+        const response = await router.handleFetch('/demo/micloudbackup/api/state');
+        const snapshot = await response.json() as { tasks: Array<{ id: string; targetDir: string; runtimeState: string }> };
+        const current = snapshot.tasks.find((t) => t.id === id);
+        assert.equal(current?.targetDir, targetDir);
+        assert.equal(current?.runtimeState, state);
       }
     }
   }

@@ -6,14 +6,13 @@ import errno
 import hashlib
 import json
 import os
-import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests.test_micloudbackup_backend import DataPoolSandbox, gallery, recorder, service
+from tests.test_micloudbackup_backend import _isolated_micloud_fixture, gallery, recorder, service
 import structured_io
 
 
@@ -24,24 +23,12 @@ class _Client:
 
 class MiCloudBackupPendingRootsTest(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.data = self.root / "pool0" / "u100" / "data"
-        self.data.mkdir(parents=True)
-        self.sandbox = DataPoolSandbox(self.root / "pool0", "u100", require_ready=True, require_mount=False)
-        self.svc = service.MiCloudBackupService(
-            self.root / "state",
-            self.sandbox,
-            client_factory=lambda *_: _Client(),
-            start_scheduler=False,
-            start_realtime=False,
-            retry_backoff_sec=0,
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.svc, self.root, self.data, self.aid = stack.enter_context(
+            _isolated_micloud_fixture(lambda *_: _Client(), retry_backoff_sec=0)
         )
-        self.addCleanup(self.svc.close)
-        self.aid = "fixture"
-        self.svc._accounts_meta[self.aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
-        self.svc._sessions[self.aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
+        self.sandbox = self.svc.sandbox
         self.ledger = self.svc._get_ledger(self.aid)
 
     def _logical(self, relative: str) -> str:

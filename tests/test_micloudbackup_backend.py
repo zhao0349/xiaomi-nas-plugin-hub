@@ -64,6 +64,26 @@ crypto_openssl, e2ee, auth, exif, paths, xmp, audio_meta, ledger, gallery, recor
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
+@contextlib.contextmanager
+def _isolated_micloud_fixture(client_factory, *, aid="fixture", user_id="100", **service_options):
+    """Offline service, synthetic account, and data pool with deterministic cleanup."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pool = root / "pool0"
+        data = pool / "u100" / "data"
+        data.mkdir(parents=True)
+        svc = service.MiCloudBackupService(
+            root / "state", DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False),
+            client_factory=client_factory, start_scheduler=False, start_realtime=False, **service_options,
+        )
+        try:
+            svc._accounts_meta[aid] = {"userId": user_id, "nickname": "fixture", "status": "ok"}
+            svc._sessions[aid] = {"userId": user_id, "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
+            yield svc, root, data, aid
+        finally:
+            svc.close()
+
+
 def _make_fake_response(data: bytes, status: int = 200):
     class _Resp:
         def __init__(self, payload: bytes, code: int) -> None:
@@ -7617,13 +7637,14 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
         good_vcf = vcf1 + vcf2
         good_avatar = b"\xff\xd8\xff\xe0synthetic-avatar"
         good_content = {
-            "c1": {"content": {"displayName": "One", "photo": [{"type": "photo", "value": "photo1"}]}},
+            "c1": {"content": {"displayName": "One", "photo": [{"type": "photo", "value": "avatar1abcdefgh"}]}},
             "c2": {"content": {"displayName": "Two"}},
         }
         state: dict[str, Any] = {
             "content": good_content,
             "groups": {"g1": {"name": "Family"}},
             "init_status": 200,
+            "init_body": None,
             "vcf": good_vcf,
             "vcf_status": 200,
             "vcf_headers": {},
@@ -7633,6 +7654,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
         def _http(url: str, **_kw: Any) -> tuple[int, dict[str, str], bytes]:
             if "/contacts/initdata" in url:
+                if state["init_body"] is not None:
+                    return state["init_status"], {}, state["init_body"]
                 return state["init_status"], {}, json.dumps({
                     "code": 0, "data": {"lastPage": True, "content": state["content"], "group": state["groups"]},
                 }).encode("utf-8")
@@ -7663,250 +7686,160 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 return _response(state["avatar"], state["avatar_status"], {})
             raise AssertionError(req.full_url)
 
+        padded_vcf = b"BEGIN:VCARD  \r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD  \r\n"
+        self.assertEqual(len(_contacts_mod.validate_vcard_export(padded_vcf)), 1)
         real_client = auth.MiCloudClient(
             {"origin": "https://i.mi.com", "userId": "1"},
             http_fn=_http, stream_open_fn=_open,
         )
         real_client.send_auto_renewal = lambda: True  # type: ignore[method-assign]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool = root / "pool0"
-            data_dir = pool / "u100" / "data"
-            data_dir.mkdir(parents=True)
-            svc = service.MiCloudBackupService(
-                root / "state",
-                DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False),
-                client_factory=lambda *_a: real_client,
-                start_scheduler=False,
-                start_realtime=False,
-            )
-            try:
-                aid = "acct_synthetic"
-                svc._accounts_meta[aid] = {"userId": "1", "status": "ok"}
-                svc._sessions[aid] = {"userId": "1", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
-                tid = svc.save_task({
-                    "name": "通讯录完整性",
-                    "accountId": aid,
-                    "taskType": "contact",
-                    "targetDir": "/nas/pool0/u100/data/contacts",
-                    "contactSnapshotRetention": 1,
-                    "schedule": "manual",
-                })["task"]["id"]
-                dest = data_dir / "contacts"
+        with _isolated_micloud_fixture(lambda *_: real_client, aid="acct_synthetic", user_id="1") as (svc, _, data_dir, aid):
+            tid = svc.save_task({
+                "name": "通讯录完整性",
+                "accountId": aid,
+                "taskType": "contact",
+                "targetDir": "/nas/pool0/u100/data/contacts",
+                "contactSnapshotRetention": 1,
+                "schedule": "manual",
+            })["task"]["id"]
+            dest = data_dir / "contacts"
 
-                def _sync() -> str:
-                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                    self.assertTrue(svc.run_next_job_sync())
-                    return svc.list_runs(task_id=tid, limit=1)[0]["status"]
+            def _sync() -> str:
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                return svc.list_runs(task_id=tid, limit=1)[0]["status"]
 
-                def _disk_state() -> dict[str, bytes]:
-                    return {str(p.relative_to(dest)): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+            def _disk_state() -> dict[str, bytes]:
+                return {str(p.relative_to(dest)): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
 
-                def _ledger_state() -> dict[str, tuple[Any, ...]]:
-                    return {
-                        row["itemId"]: (row["relPath"], row["sha1"], row["diskSha1"], row["sizeBytes"])
-                        for row in svc._get_ledger(aid).iter_synced_items(tid)
-                    }
+            def _ledger_state() -> dict[str, tuple[Any, ...]]:
+                return {
+                    row["itemId"]: (row["relPath"], row["sha1"], row["diskSha1"], row["sizeBytes"])
+                    for row in svc._get_ledger(aid).iter_synced_items(tid)
+                }
 
-                self.assertEqual(_sync(), "succeeded")
-                initial_json = json.loads((dest / "contacts_latest.json").read_text(encoding="utf-8"))
-                self.assertEqual(initial_json["source"], "initdata")
-                self.assertEqual(initial_json["groups"], [{"id": "g1", "name": "Family"}])
-                self.assertTrue(any(p.suffix == ".jpg" for p in (dest / "avatars").iterdir()))
-                old_disk = _disk_state()
-                old_ledger = _ledger_state()
+            self.assertEqual(_sync(), "succeeded")
+            initial_json = json.loads((dest / "contacts_latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(initial_json["source"], "initdata")
+            self.assertEqual(initial_json["groups"], [{"id": "g1", "name": "Family"}])
+            self.assertTrue(any(p.suffix == ".jpg" for p in (dest / "avatars").iterdir()))
+            old_disk = _disk_state()
+            old_ledger = _ledger_state()
 
-                # A terminal page with a malformed nonempty collection must not confirm an empty export.
-                for bad_content in ({"c1": None}, ["bad"], [{}], [{"id": False}]):
-                    with self.subTest(content=bad_content):
-                        state.update(content=bad_content, vcf=b"")
-                        with self.assertRaises(auth.MiCloudError) as ctx:
-                            _contacts_mod.fetch_contacts_initdata(real_client)
-                        self.assertEqual(ctx.exception.code, "CONTACT_INITDATA_FAILED")
-                        self.assertEqual(_sync(), "failed")
-                        self.assertEqual(_disk_state(), old_disk)
-                        self.assertEqual(_ledger_state(), old_ledger)
-
-                for bad_groups in ([None], {"g1": None}):
-                    state.update(content=good_content, groups=bad_groups, vcf=b"")
+            # A terminal page with a malformed nonempty collection must not confirm an empty export.
+            for bad_content in ({"c1": None}, ["bad"], [{}], [{"id": False}]):
+                with self.subTest(content=bad_content):
+                    state.update(content=bad_content, vcf=b"")
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        _contacts_mod.fetch_contacts_initdata(real_client)
+                    self.assertEqual(ctx.exception.code, "CONTACT_INITDATA_FAILED")
                     self.assertEqual(_sync(), "failed")
                     self.assertEqual(_disk_state(), old_disk)
                     self.assertEqual(_ledger_state(), old_ledger)
-                state.update(groups={"g1": {"name": "Family"}})
 
-                # Real HTTP response reader: a complete-looking card can still be just a slice.
-                content_range = f"bytes 0-{len(vcf1) - 1}/{len(good_vcf)}"
-                for status, headers in (
-                    (206, {}),
-                    (206, {"Content-Range": content_range}),
-                    (200, {"content-range": content_range}),
-                    (200, {"Content-Length": "²"}),
-                    (200, {"Content-Length": ""}),
-                ):
-                    with self.subTest(status=status, headers=headers):
-                        state.update(init_status=503, vcf=vcf1, vcf_status=status, vcf_headers=headers)
-                        with self.assertRaises(auth.MiCloudError) as ctx:
-                            _contacts_mod.fetch_contacts_vcard(real_client)
-                        self.assertEqual(ctx.exception.code, "CONTACT_EXPORT_INCOMPLETE")
-                        self.assertEqual(_sync(), "failed")
-                        self.assertEqual(_disk_state(), old_disk)
-                        self.assertEqual(_ledger_state(), old_ledger)
+            for bad_groups in ([None], {"g1": None}):
+                state.update(content=good_content, groups=bad_groups, vcf=b"")
+                self.assertEqual(_sync(), "failed")
+                self.assertEqual(_disk_state(), old_disk)
+                self.assertEqual(_ledger_state(), old_ledger)
+            state.update(groups={"g1": {"name": "Family"}})
 
-                # Avatar beginning with valid image magic is still not complete when the status is 206.
+            # Invalid initdata or an invalid export cannot confirm a valid archive replacement.
+            for init_body, init_status, vcf in (
+                (b"<html>maintenance</html>", 200, b""),
+                (None, 503, b"<html>maintenance</html>"),
+                (None, 503, b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Cut"),
+            ):
+                state.update(init_body=init_body, init_status=init_status, vcf=vcf)
+                self.assertEqual(_sync(), "failed")
+                self.assertEqual(_disk_state(), old_disk)
+                self.assertEqual(_ledger_state(), old_ledger)
+            state.update(init_body=None)
+
+            # Real HTTP response reader: a complete-looking card can still be just a slice.
+            content_range = f"bytes 0-{len(vcf1) - 1}/{len(good_vcf)}"
+            for status, headers, body in (
+                (206, {}, vcf1),
+                (206, {"Content-Range": content_range}, vcf1),
+                (200, {"content-range": content_range}, vcf1),
+                (200, {"Content-Length": "²"}, vcf1),
+                (200, {"Content-Length": ""}, vcf1),
+                (200, {"Content-Length": str(len(good_vcf))}, vcf1),
+                # A truncated chunk produces an actual HTTPResponse IncompleteRead.
+                (200, {"Transfer-Encoding": "chunked"}, b"5\r\nab"),
+            ):
+                with self.subTest(status=status, headers=headers):
+                    state.update(init_status=503, vcf=body, vcf_status=status, vcf_headers=headers)
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        _contacts_mod.fetch_contacts_vcard(real_client)
+                    self.assertEqual(ctx.exception.code, "CONTACT_EXPORT_INCOMPLETE")
+                    self.assertEqual(_sync(), "failed")
+                    self.assertEqual(_disk_state(), old_disk)
+                    self.assertEqual(_ledger_state(), old_ledger)
+
+            # Neither an HTML error page nor a partial image may replace the valid avatar.
+            for avatar, status in ((b"<html>error page</html>", 200), (good_avatar[:8], 206)):
                 state.update(content=good_content, init_status=200, vcf=good_vcf, vcf_status=200, vcf_headers={},
-                             avatar=good_avatar[:8], avatar_status=206)
+                             avatar=avatar, avatar_status=status)
                 self.assertEqual(_sync(), "partial")
                 self.assertEqual(_disk_state(), old_disk)
                 self.assertEqual(_ledger_state(), old_ledger)
 
-                # The note legacy full-file fallback shares the same integrity check, not KSS range downloads.
-                note_dir = data_dir / "notes_fixture"
-                note_dir.mkdir()
-                with self.assertRaises(auth.MiCloudError) as ctx:
-                    _notes_mod.download_note_attachment(
-                        real_client, file_id="legacy", mime_type="image/jpeg", digest="",
-                        micloud_keys={}, sandbox=svc.sandbox, dest_dir=note_dir,
-                        dest_logical_dir="/nas/pool0/u100/data/notes_fixture", final_filename="legacy.jpg",
-                    )
-                self.assertEqual(ctx.exception.code, "NOTE_ATTACHMENT_INCOMPLETE")
-                self.assertFalse((note_dir / "legacy.jpg").exists())
+            # The note legacy full-file fallback shares the same integrity check, not KSS range downloads.
+            note_dir = data_dir / "notes_fixture"
+            note_dir.mkdir()
+            with self.assertRaises(auth.MiCloudError) as ctx:
+                _notes_mod.download_note_attachment(
+                    real_client, file_id="legacy", mime_type="image/jpeg", digest="",
+                    micloud_keys={}, sandbox=svc.sandbox, dest_dir=note_dir,
+                    dest_logical_dir="/nas/pool0/u100/data/notes_fixture", final_filename="legacy.jpg",
+                )
+            self.assertEqual(ctx.exception.code, "NOTE_ATTACHMENT_INCOMPLETE")
+            self.assertFalse((note_dir / "legacy.jpg").exists())
 
-                # Explicit empty collections and explicit deletion records remain valid empty address books.
-                for empty_content in ({}, [], {"c1": {"status": "deleted"}}, [{"id": "c1", "status": "deleted"}]):
-                    with self.subTest(content=empty_content):
-                        state.update(content=empty_content, groups={"g1": {"status": "deleted"}}, vcf=b"",
-                                     avatar=good_avatar, avatar_status=200)
-                        self.assertEqual(_sync(), "succeeded")
-                        self.assertEqual((dest / "contacts_latest.vcf").read_bytes(), b"")
-                        current_json = json.loads((dest / "contacts_latest.json").read_text(encoding="utf-8"))
-                        self.assertEqual(current_json["contactCount"], 0)
-                        self.assertEqual(current_json["groups"], [])
-            finally:
-                svc.close()
+            # An older orphan must not be revived and immediately pruned instead of saving the current version.
+            snap_dir = dest / "snapshots"
+            (snap_dir / "contacts_20000101_000000.vcf").write_bytes(vcf1)
+            state.update(content={"c1": good_content["c1"]}, vcf=vcf1, avatar=good_avatar, avatar_status=200)
+            self.assertEqual(_sync(), "succeeded")
+            complete, _ = _contacts_mod.inspect_contact_snapshots(snap_dir)
+            self.assertEqual(len(complete), 1)
+            self.assertEqual(complete[0][1].read_bytes(), vcf1)
+            self.assertNotEqual(complete[0][0][0], "20000101_000000")
 
-    def test_contacts_validation_incomplete_snapshots_and_avatar_collision(self) -> None:
-        import contacts as _contacts_mod
+            # A newer matching incomplete snapshot can be completed without evicting the previous good pair too early.
+            (snap_dir / "contacts_20990101_000000.vcf").write_bytes(vcf2)
+            self.assertEqual(_contacts_mod.prune_contact_snapshots(snap_dir, 1), 0)
+            self.assertEqual(len(_contacts_mod.inspect_contact_snapshots(snap_dir)[0]), 1)
+            second_avatar = b"\xff\xd8\xff\xe0second-avatar"
+            state.update(content={"c1": {"content": {"displayName": "Two", "photo": [
+                {"type": "photo", "value": "avatar2abcdefgh"},
+            ]}}}, vcf=vcf2, avatar=second_avatar)
+            self.assertEqual(_sync(), "succeeded")
+            complete, incomplete = _contacts_mod.inspect_contact_snapshots(snap_dir)
+            self.assertEqual(len(complete), 1)
+            self.assertFalse(incomplete)
+            self.assertEqual(complete[0][1].read_bytes(), vcf2)
+            # Distinct avatar IDs sharing their last eight characters remain verifiable.
+            self.assertEqual(sorted(p.read_bytes() for p in (dest / "avatars").glob("*.jpg")),
+                             sorted([good_avatar, second_avatar]))
+            svc.enqueue_verify(tid, verify_mode="deep")
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.get_verify_report(tid)["report"]["mismatchCount"], 0)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool = root / "pool0"
-            data_dir = pool / "u100" / "data"
-            data_dir.mkdir(parents=True)
-            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            # Explicit empty collections and explicit deletion records remain valid empty address books.
+            for empty_content in ({}, [], {"c1": {"status": "deleted"}}, [{"id": "c1", "status": "deleted"}]):
+                with self.subTest(content=empty_content):
+                    state.update(content=empty_content, groups={"g1": {"status": "deleted"}}, vcf=b"",
+                                 avatar=good_avatar, avatar_status=200)
+                    self.assertEqual(_sync(), "succeeded")
+                    self.assertEqual((dest / "contacts_latest.vcf").read_bytes(), b"")
+                    current_json = json.loads((dest / "contacts_latest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(current_json["contactCount"], 0)
+                    self.assertEqual(current_json["groups"], [])
 
-            vcf_v1 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:V1\r\nEND:VCARD\r\n"
-            vcf_v2 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:V2\r\nEND:VCARD\r\n"
-            av1 = b"\xff\xd8\xff\xe0avatar-one"
-            av2 = b"\xff\xd8\xff\xe0avatar-two-different"
-            state = {"mode": "v1", "av_id": "avatar1abcdefgh"}
 
-            class _Client:
-                def send_auto_renewal(self) -> bool:
-                    return True
 
-                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
-                    if path.startswith("/contacts/initdata"):
-                        if state["mode"] in ("html", "trunc"):
-                            return 503, {"code": 503}
-                        if state["mode"] == "empty":
-                            return 200, {"code": 0, "data": {"lastPage": True, "content": {}}}
-                        return 200, {
-                            "code": 0,
-                            "data": {
-                                "lastPage": True,
-                                "content": {
-                                    "c1": {
-                                        "id": "c1",
-                                        "content": {
-                                            "displayName": "Alice",
-                                            "photo": [{"type": "photo", "value": state["av_id"]}],
-                                        },
-                                    }
-                                },
-                            },
-                        }
-                    return 404, {"code": 404}
-
-                def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
-                    if "/contacts/export" in path_and_query:
-                        if state["mode"] == "html":
-                            return io.BytesIO(b"<html>503 maintenance</html>")
-                        if state["mode"] == "trunc":
-                            return io.BytesIO(b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Cut")
-                        if state["mode"] == "empty":
-                            return io.BytesIO(b"")
-                        return io.BytesIO(vcf_v2 if state["mode"] == "v2" else vcf_v1)
-                    if "avatar1abcdefgh" in path_and_query:
-                        return io.BytesIO(av1)
-                    if "avatar2abcdefgh" in path_and_query:
-                        return io.BytesIO(av2)
-                    raise auth.MiCloudError("HTTP_NOT_FOUND", "gone", 404)
-
-            svc = service.MiCloudBackupService(
-                root / "state",
-                sandbox,
-                client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
-                start_scheduler=False,
-                start_realtime=False,
-            )
-            try:
-                aid = "acct_ct2"
-                svc._accounts_meta[aid] = {"userId": "100", "nickname": "Ct2", "status": "ok"}
-                svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
-                tid = svc.save_task(
-                    {
-                        "name": "通讯录守护",
-                        "accountId": aid,
-                        "taskType": "contact",
-                        "targetDir": "/nas/pool0/u100/data/ct_guard",
-                        "contactSnapshotRetention": 1,
-                        "schedule": "manual",
-                    }
-                )["task"]["id"]
-
-                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                self.assertTrue(svc.run_next_job_sync())
-                cdir = data_dir / "ct_guard"
-                self.assertEqual((cdir / "contacts_latest.vcf").read_bytes(), vcf_v1)
-
-                # Item 8: HTML maintenance page & truncated vCard must fail without clobbering valid backup
-                for bad_mode in ("html", "trunc"):
-                    state["mode"] = bad_mode
-                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                    self.assertTrue(svc.run_next_job_sync())
-                    self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
-                    self.assertEqual((cdir / "contacts_latest.vcf").read_bytes(), vcf_v1)
-
-                # Item 10: orphan incomplete snapshot v2.vcf must not evict complete v1 pair;
-                # subsequent v2 sync completes v2 pair and retains complete v2 pair
-                snap_dir = cdir / "snapshots"
-                (snap_dir / "contacts_20990101_000000.vcf").write_bytes(vcf_v2)
-                self.assertEqual(_contacts_mod.prune_contact_snapshots(snap_dir, 1), 0)
-                complete_before, _ = _contacts_mod.inspect_contact_snapshots(snap_dir)
-                self.assertEqual(len(complete_before), 1)
-                state["mode"] = "v2"
-                state["av_id"] = "avatar2abcdefgh"
-                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                self.assertTrue(svc.run_next_job_sync())
-                complete_after, incomplete_after = _contacts_mod.inspect_contact_snapshots(snap_dir)
-                self.assertEqual(len(complete_after), 1)
-                self.assertEqual(len(incomplete_after), 0)
-                self.assertEqual(complete_after[0][1].read_bytes(), vcf_v2)
-
-                # Item 14: avatars sharing last 8 chars get distinct filenames and pass deep verify
-                svc.enqueue_verify(tid, verify_mode="deep")
-                self.assertTrue(svc.run_next_job_sync())
-                rep = svc.get_verify_report(tid)["report"]
-                self.assertEqual(rep["mismatchCount"], 0)
-                self.assertEqual(len(list((cdir / "avatars").glob("*.jpg"))), 2)
-
-                # Genuine empty address book confirmed by initdata succeeds
-                state["mode"] = "empty"
-                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                self.assertTrue(svc.run_next_job_sync())
-                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
-            finally:
-                svc.close()
 
     def test_pagination_completeness_across_all_eight_list_apis(self) -> None:
         import calllog as _calllog_mod
@@ -8386,8 +8319,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
-    def test_round4_pagination_malformed_ports_vcard_integrity_and_avatar_magic(self) -> None:
-        import http.client as _hc
+    def test_pagination_empty_envelopes_and_malformed_session_redirects(self) -> None:
         import calllog as _calllog_mod
         import contacts as _contacts_mod
         import notes as _notes_mod
@@ -8427,121 +8359,6 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             with self.assertRaises(auth.MiCloudError) as ctx_p:
                 fn(_EmptyEnvClient())
             self.assertIn(ctx_p.exception.code, ("PAGINATION_INCOMPLETE", "CONTACT_INITDATA_FAILED"))
-
-        # Reviewer A #5: empty page with hasMore=True continues to page 2 for SMS thread & locked
-        class _EmptyFirstPageSms:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
-                self.calls += 1
-                if self.calls == 1:
-                    if path.startswith("/sms/full/thread"):
-                        return 200, {"code": 0, "data": {"hasMore": True, "watermark": {"syncTag": "w1", "syncThreadTag": "tw1"}, "entries": []}}
-                    return 200, {"code": 0, "data": {"hasMore": True, "watermark": {"syncTag": "l1", "syncSmsTag": "ls1"}, "entries": []}}
-                if path.startswith("/sms/full/thread"):
-                    return 200, {"code": 0, "data": {"hasMore": False, "watermark": {"syncTag": "w2", "syncThreadTag": "tw2"}, "entries": [{"operation": "add", "entry": {"threadId": "th_p2"}}]}}
-                return 200, {"code": 0, "data": {"hasMore": False, "watermark": {"syncTag": "l2", "syncSmsTag": "ls2"}, "entries": [{"id": "lk_p2", "address": "10086", "body": "ok"}]}}
-
-        self.assertEqual(len(_sms_mod.list_sms_threads(_EmptyFirstPageSms())), 1)
-        self.assertEqual(len(_sms_mod.list_locked_sms(_EmptyFirstPageSms(), {})), 1)
-
-        # Reviewer A #6: Content-Length truncation & IncompleteRead rejected by read_stream_bytes_checked
-        class _TruncStream:
-            def __init__(self, body: bytes, headers: dict[str, str], incomplete: bool = False) -> None:
-                self.status = 200
-                self.headers = headers
-                self._buf = io.BytesIO(body)
-                self._incomplete = incomplete
-
-            def read(self, n: int = -1) -> bytes:
-                chunk = self._buf.read(n)
-                if not chunk and self._incomplete:
-                    raise _hc.IncompleteRead(b"", 10)
-                return chunk
-
-            def close(self) -> None:
-                pass
-
-        half_card = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alice\r\nEND:VCARD\r\n"
-        with self.assertRaises(auth.MiCloudError) as ctx_cl:
-            _contacts_mod.fetch_contacts_vcard(
-                type("C", (), {"open_session_stream": lambda *_a, **_kw: _TruncStream(half_card, {"Content-Length": str(len(half_card) * 2)})})()  # type: ignore[arg-type]
-            )
-        self.assertEqual(ctx_cl.exception.code, "CONTACT_EXPORT_INCOMPLETE")
-        with self.assertRaises(auth.MiCloudError) as ctx_ir:
-            _contacts_mod.fetch_contacts_vcard(
-                type("C", (), {"open_session_stream": lambda *_a, **_kw: _TruncStream(half_card, {}, incomplete=True)})()  # type: ignore[arg-type]
-            )
-        self.assertEqual(ctx_ir.exception.code, "CONTACT_EXPORT_INCOMPLETE")
-        # Trailing whitespace on BEGIN/END matches parser & validator count
-        padded_vcf = b"BEGIN:VCARD  \r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD  \r\n"
-        self.assertEqual(len(_contacts_mod.validate_vcard_export(padded_vcf)), 1)
-
-        # Reviewer A #6, #7, #8: HTML initdata+empty export rejected; old orphan not revived; HTML avatar rejected
-        vcf_v1 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:V1\r\nEND:VCARD\r\n"
-        vcf_v2 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:V2\r\nEND:VCARD\r\n"
-        av_good = b"\xff\xd8\xff\xe0good-jpeg"
-        st_ct = {"mode": "v1", "av": av_good}
-
-        class _CtClient:
-            def send_auto_renewal(self) -> bool:
-                return True
-
-            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
-                if path.startswith("/contacts/initdata"):
-                    if st_ct["mode"] == "html":
-                        return 200, {}
-                    name = "V2" if st_ct["mode"] == "v2" else "V1"
-                    return 200, {"code": 0, "data": {"lastPage": True, "content": {"c1": {"id": "c1", "content": {"displayName": name, "photo": [{"type": "photo", "value": "av1"}]}}}}}
-                return 404, {"code": 404}
-
-            def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
-                if "/contacts/export" in path_and_query:
-                    if st_ct["mode"] == "html":
-                        return _TruncStream(b"", {})
-                    return _TruncStream(vcf_v2 if st_ct["mode"] == "v2" else vcf_v1, {})
-                if "av1" in path_and_query:
-                    return _TruncStream(st_ct["av"], {})  # type: ignore[arg-type]
-                raise auth.MiCloudError("HTTP_NOT_FOUND", "404", 404)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool = root / "pool0"
-            data_dir = pool / "u100" / "data"
-            data_dir.mkdir(parents=True)
-            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _CtClient(), start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
-            try:
-                aid = "acct_ct4"
-                svc._accounts_meta[aid] = {"userId": "100", "nickname": "ct4", "status": "ok"}
-                svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
-                tid = svc.save_task({"name": "ct4", "accountId": aid, "taskType": "contact", "targetDir": "/nas/pool0/u100/data/ct4", "contactSnapshotRetention": 1, "schedule": "manual"})["task"]["id"]
-                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                self.assertTrue(svc.run_next_job_sync())
-                # HTML initdata + empty export must fail and keep V1 intact
-                st_ct["mode"] = "html"
-                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                self.assertTrue(svc.run_next_job_sync())
-                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
-                self.assertEqual((data_dir / "ct4" / "contacts_latest.vcf").read_bytes(), vcf_v1)
-                # Old-dated orphan vcf must NOT be completed and immediately pruned when syncing V2
-                snap_dir = data_dir / "ct4" / "snapshots"
-                (snap_dir / "contacts_20000101_000000.vcf").write_bytes(vcf_v2)
-                st_ct["mode"] = "v2"
-                st_ct["av"] = b"<html>error page</html>"
-                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                self.assertTrue(svc.run_next_job_sync())
-                complete, _ = _contacts_mod.inspect_contact_snapshots(snap_dir)
-                self.assertEqual(len(complete), 1)
-                self.assertEqual(complete[0][1].read_bytes(), vcf_v2)
-                self.assertNotEqual(complete[0][0][0], "20000101_000000")
-                # HTML avatar rejected without overwriting existing avatar or passing deep verify
-                av_files = list((data_dir / "ct4" / "avatars").glob("*"))
-                self.assertEqual(len(av_files), 1)
-                self.assertEqual(av_files[0].read_bytes(), av_good)
-            finally:
-                svc.close()
 
     def test_round4_history_eio_corrupt_archive_derived_repair_and_forget_cycle(self) -> None:
         import sms as _sms_mod
@@ -8700,24 +8517,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
-    def test_round4_shared_legacy_repair_note_case_rename_att_copy_and_sms_conv_stability(self) -> None:
-        import sms as _sms_mod
-
-        # Reviewer A #16: newly sorted conversation does NOT preempt existing ledger filename
-        existing = {"a:b": "a_b.md"}
-        convs = _sms_mod.build_sms_conversation_markdowns(
-            [
-                {"id": "1", "address": "a/b", "body": "new-msg", "folder": 0, "localTime": 1700000001000},
-                {"id": "2", "address": "a:b", "body": "old-msg", "folder": 0, "localTime": 1700000002000},
-            ],
-            {},
-            existing_filenames=existing,
-            reserved_smb_keys={"a_b.md"},
-        )
-        fname_by_key = {k: fn for k, fn, _ in convs}
-        self.assertEqual(fname_by_key["a:b"], "a_b.md")
-        self.assertNotEqual(fname_by_key["a/b"].lower(), "a_b.md")
-
+    def test_shared_legacy_repair_and_note_case_rename(self) -> None:
         # Reviewer A #13 & #15: shared legacy note path refuses overwrite/redownload; note_att copy keeps verify anomaly
         # Reviewer A #14: folder A -> a rename materializes attachment via single-fd read and updates ledger
         att_bytes = b"\x89PNG\r\n\x1a\natt-round4"

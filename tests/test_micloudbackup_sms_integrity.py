@@ -5,16 +5,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import tempfile
 import unittest
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 if __package__:
-    from .test_micloudbackup_backend import DataPoolSandbox, service
+    from .test_micloudbackup_backend import _isolated_micloud_fixture, service
 else:  # unittest discover -s tests
-    from test_micloudbackup_backend import DataPoolSandbox, service
+    from test_micloudbackup_backend import _isolated_micloud_fixture, service
 
 
 class _StructuredClient:
@@ -45,44 +43,38 @@ class _StructuredClient:
         return 200, {"code": 0, "data": data}
 
 
+class _Pages:
+    def __init__(self, pages: list[dict[str, Any]]) -> None:
+        self.pages = list(pages)
+        self.requests: list[dict[str, list[str]]] = []
+
+    def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+        self.requests.append(parse_qs(urlsplit(path).query, keep_blank_values=True))
+        return 200, {"code": 0, "data": self.pages.pop(0)}
+
+    def locked_cursors(self) -> list[tuple[str, str]]:
+        return [(q["syncTag"][0], q["syncSmsTag"][0]) for q in self.requests]
+
+
 class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
     @contextlib.contextmanager
     def _task(self, client: _StructuredClient, *, kind: str = "sms", **options: Any):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool = root / "pool0"
-            data = pool / "u100" / "data"
-            data.mkdir(parents=True)
-            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
-            svc = service.MiCloudBackupService(
-                root / "state",
-                sandbox,
-                client_factory=lambda _session, _on_change: client,
-                start_scheduler=False,
-                start_realtime=False,
-            )
-            try:
-                aid = "acct_fixture"
-                svc._accounts_meta[aid] = {"userId": "100", "status": "ok"}
-                svc._sessions[aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
-                task_opts = {
-                    "name": "fixture",
-                    "accountId": aid,
-                    "taskType": kind,
-                    "targetDir": "/nas/pool0/u100/data/archive",
-                    "smsIncludeLocked": True,
-                    "smsExportCsv": True,
-                    "smsExportMarkdown": True,
-                    "smsLookupContacts": False,
-                    "calllogExportCsv": True,
-                    "calllogLookupContacts": False,
-                    "schedule": "manual",
-                }
-                task_opts.update(options)
-                task_id = svc.save_task(task_opts)["task"]["id"]
-                yield svc, task_id, data / "archive"
-            finally:
-                svc.close()
+        with _isolated_micloud_fixture(lambda *_: client, aid="acct_fixture") as (svc, _, data, aid):
+            task_opts = {
+                "name": "fixture",
+                "accountId": aid,
+                "taskType": kind,
+                "targetDir": "/nas/pool0/u100/data/archive",
+                "smsIncludeLocked": True,
+                "smsExportCsv": True,
+                "smsExportMarkdown": True,
+                "smsLookupContacts": False,
+                "calllogExportCsv": True,
+                "calllogLookupContacts": False,
+                "schedule": "manual",
+                **options,
+            }
+            yield svc, svc.save_task(task_opts)["task"]["id"], data / "archive"
 
     def _run(self, svc, task_id: str, *, status: str = "succeeded") -> None:
         svc.enqueue_task(task_id, mode="sync", trigger_type="manual")
@@ -132,27 +124,40 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
                 self._run(svc, task_id)
                 self.assertEqual(path.read_bytes(), stable)
 
-    def test_forgotten_sms_conversation_file_keeps_its_physical_path(self) -> None:
+    def test_existing_and_forgotten_sms_conversations_keep_their_physical_paths(self) -> None:
         client = _StructuredClient()
         client.threads["t1"] = [{"id": "m1", "address": "a:b", "body": "first"}]
         with self._task(client) as (svc, task_id, target):
+            def paths():
+                return {r["itemId"]: r["relPath"] for r in svc._get_ledger("acct_fixture").iter_synced_items(task_id)
+                        if r["itemId"].startswith("sms_conv:")}
+
             self._run(svc, task_id)
             retained = target / "conversations" / "a_b.md"
+            original = retained.read_bytes()
+            # An alphabetically earlier, colliding name cannot preempt the recorded file.
+            client.threads["t1"].append({"id": "m2", "address": "a/b", "body": "second"})
+            self._run(svc, task_id)
+            self.assertEqual(paths()["sms_conv:a:b"], "conversations/a_b.md")
+            self.assertNotEqual(paths()["sms_conv:a/b"].lower(), "conversations/a_b.md")
+            self.assertEqual(retained.read_bytes(), original)
+            pinned_second = paths()["sms_conv:a/b"]
+
+            # The same reservation also holds for a file left behind by an explicit forget.
             retained.write_bytes(b"locally preserved conversation file")
             self.assertEqual(self._verify(svc, task_id)[0]["itemId"], "sms_conv:a:b")
             self._repair(svc, task_id, "sms_conv:a:b", "forget")
             self.assertEqual(retained.read_bytes(), b"locally preserved conversation file")
-            client.threads["t1"].append({"id": "m2", "address": "a/b", "body": "second"})
+            client.threads["t1"].append({"id": "m3", "address": "a?b", "body": "third"})
             self._run(svc, task_id)
             self.assertEqual(retained.read_bytes(), b"locally preserved conversation file")
-            rows = svc._get_ledger("acct_fixture").iter_synced_items(task_id)
-            conversations = {r["itemId"]: r["relPath"] for r in rows if r["itemId"].startswith("sms_conv:")}
-            self.assertEqual(len(conversations), 2)
-            self.assertEqual(len(set(conversations.values())), 2)
+            conversations = paths()
+            self.assertEqual(len(conversations), 3)
+            self.assertEqual(len(set(conversations.values())), 3)
+            self.assertEqual(conversations["sms_conv:a/b"], pinned_second)
             self.assertNotIn("conversations/a_b.md", conversations.values())
             self._run(svc, task_id)
-            rows = svc._get_ledger("acct_fixture").iter_synced_items(task_id)
-            self.assertEqual({r["itemId"]: r["relPath"] for r in rows if r["itemId"].startswith("sms_conv:")}, conversations)
+            self.assertEqual(paths(), conversations)
             self.assertEqual(retained.read_bytes(), b"locally preserved conversation file")
 
     def test_corrupt_master_after_forget_still_allows_explicit_recovery(self) -> None:
@@ -314,15 +319,6 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
             self.assertEqual(old_file.read_bytes(), old_bytes)
 
     def test_sms_empty_page_cursor_signals_and_cycles(self) -> None:
-        class _Pages:
-            def __init__(self, pages: list[dict[str, Any]]) -> None:
-                self.pages = list(pages)
-                self.requests: list[dict[str, list[str]]] = []
-
-            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
-                self.requests.append(parse_qs(urlsplit(path).query, keep_blank_values=True))
-                return 200, {"code": 0, "data": self.pages.pop(0)}
-
         for fn, args, cursor_fields, first_row, final_row, terminal in (
             (service.list_sms_threads, (), ("syncTag", "syncThreadTag"),
              {"threadId": "t1"}, {"threadId": "t2"}, {"lastPage": True}),
@@ -347,6 +343,13 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
                     self.assertEqual(client.requests[1][field], ["page1"])
                     self.assertEqual(client.requests[2][field], ["page2"])
                 self.assertFalse(client.pages)
+            with self.subTest(endpoint=fn.__name__, scenario="explicit more on first empty page"):
+                client = _Pages([{"entries": [], **cursor("page1"), "hasMore": True}, last])
+                self.assertEqual([row[id_field] for row in fn(client, *args)], [final_row[id_field]])
+                self.assertEqual(len(client.requests), 2)
+                for field in cursor_fields:
+                    self.assertEqual(client.requests[1][field], ["page1"])
+                self.assertFalse(client.pages)
             for end_page in (
                 {"entries": [], **cursor("page1")},
                 {"entries": []},
@@ -369,45 +372,19 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
                     self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
                     self.assertFalse(client.pages)
 
-        # A secondary-only change is evidence against termination but does not
-        # establish the primary cursor required by the existing locked-SMS API.
-        client = _Pages([
-            {"entries": [{"id": "l1"}], "watermark": {"syncTag": "page1", "syncSmsTag": "page1"}},
-            {"entries": [], "watermark": {"syncSmsTag": "page2"}},
-        ])
-        with self.assertRaises(service.MiCloudError) as exc:
-            service.list_locked_sms(client, {})
-        self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
-
     def test_locked_sms_preserves_omitted_secondary_cursor_and_rejects_explicit_wipe(self) -> None:
-        class _Pages:
-            def __init__(self, pages: list[dict[str, Any]]) -> None:
-                self.pages = list(pages)
-                self.requests: list[tuple[str, str]] = []
-
-            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
-                query = parse_qs(urlsplit(path).query, keep_blank_values=True)
-                pair = (query["syncTag"][0], query["syncSmsTag"][0])
-                self.requests.append(pair)
-                data = self.pages.pop(0)
-                if pair[0] == "2" and pair[1] != "a":
-                    # A valid terminal response to the wrong request still
-                    # cannot prove that the correct cursor was fully read.
-                    data = {"entries": [], "hasMore": False}
-                return 200, {"code": 0, "data": data}
-
         first = {"entries": [{"id": "l1"}], "watermark": {"syncTag": "1", "syncSmsTag": "a"}}
         final = {"entries": [{"id": "l2"}], "hasMore": False}
         for secondary in ({}, {"syncSmsTag": None}):
             with self.subTest(secondary=secondary, scenario="advance"):
                 client = _Pages([first, {"entries": [], "watermark": {"syncTag": "2", **secondary}}, final])
                 self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1", "l2"])
-                self.assertEqual(client.requests, [("", ""), ("1", "a"), ("2", "a")])
+                self.assertEqual(client.locked_cursors(), [("", ""), ("1", "a"), ("2", "a")])
                 self.assertFalse(client.pages)
             with self.subTest(secondary=secondary, scenario="stable"):
                 client = _Pages([first, {"entries": [], "watermark": {"syncTag": "1", **secondary}}])
                 self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1"])
-                self.assertEqual(client.requests, [("", ""), ("1", "a")])
+                self.assertEqual(client.locked_cursors(), [("", ""), ("1", "a")])
                 self.assertFalse(client.pages)
 
         for invalid in (
@@ -424,7 +401,7 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
                 with self.assertRaises(service.MiCloudError) as exc:
                     service.list_locked_sms(client, {})
                 self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
-                self.assertEqual(client.requests, [("", ""), ("1", "a")])
+                self.assertEqual(client.locked_cursors(), [("", ""), ("1", "a")])
 
         client = _Pages([
             first,
@@ -434,19 +411,19 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
         with self.assertRaises(service.MiCloudError) as exc:
             service.list_locked_sms(client, {})
         self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
-        self.assertEqual(client.requests, [("", ""), ("1", "a"), ("2", "a")])
+        self.assertEqual(client.locked_cursors(), [("", ""), ("1", "a"), ("2", "a")])
 
         # Explicit termination takes precedence over an unusable continuation
         # cursor, while an empty secondary value is valid before one is held.
         client = _Pages([first, {"entries": [], "hasMore": False, "watermark": {"syncTag": "2", "syncSmsTag": ""}}])
         self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1"])
-        self.assertEqual(client.requests, [("", ""), ("1", "a")])
+        self.assertEqual(client.locked_cursors(), [("", ""), ("1", "a")])
         client = _Pages([
             {"entries": [{"id": "l1"}], "watermark": {"syncTag": "1", "syncSmsTag": ""}},
             {"entries": [{"id": "l2"}], "hasMore": False},
         ])
         self.assertEqual([row["id"] for row in service.list_locked_sms(client, {})], ["l1", "l2"])
-        self.assertEqual(client.requests, [("", ""), ("1", "")])
+        self.assertEqual(client.locked_cursors(), [("", ""), ("1", "")])
 
     def test_sms_sync_archives_records_after_advancing_empty_pages(self) -> None:
         class _ProgressingClient(_StructuredClient):

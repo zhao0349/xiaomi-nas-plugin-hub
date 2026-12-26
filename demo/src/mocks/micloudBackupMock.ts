@@ -742,75 +742,37 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
 
     if (m === 'POST' && p === '/api/tasks/save') {
       const body = req.bodyJson<Record<string, unknown>>();
-      const rawType = String(body.taskType || 'gallery');
-      if (
-        rawType !== 'gallery' &&
-        rawType !== 'recorder' &&
-        rawType !== 'drive' &&
-        rawType !== 'note' &&
-        rawType !== 'contact' &&
-        rawType !== 'sms' &&
-        rawType !== 'calllog'
-      ) {
-        return errorResponse('不支持的任务类型', 400, {
-          errorCode: 'TASK_TYPE_UNSUPPORTED',
-        });
+      const taskType = String(body.taskType || 'gallery') as MockTask['taskType'];
+      if (!['gallery', 'recorder', 'drive', 'note', 'contact', 'sms', 'calllog'].includes(taskType)) {
+        return errorResponse('不支持的任务类型', 400, { errorCode: 'TASK_TYPE_UNSUPPORTED' });
       }
-      const taskType = rawType as MockTask['taskType'];
-      // tasks/save is a full configuration replacement, not a partial patch.
-      // Like the service, require a target for both new and existing tasks.
+      const isGallery = taskType === 'gallery';
+      const isRecorder = taskType === 'recorder';
+      const isDrive = taskType === 'drive';
+      const isNote = taskType === 'note';
+      const isContact = taskType === 'contact';
+      const isSms = taskType === 'sms';
+      const isCalllog = taskType === 'calllog';
+
+      // tasks/save replaces the configuration, so existing tasks also need a target.
       const targetDir = String(body.targetDir || '').trim();
       if (!targetDir) {
         return errorResponse('请选择 NAS 备份目标目录', 400, { errorCode: 'TASK_INVALID_TARGET' });
       }
-      const acct = this.accounts.find((a) => a.accountId === body.accountId);
-      const rawId = typeof body.id === 'string' ? body.id.trim() : '';
-      const id = rawId || this.allocateTaskId();
+      const accountId = String(body.accountId || '');
+      const acct = this.accounts.find((a) => a.accountId === accountId);
+      const id = (typeof body.id === 'string' ? body.id.trim() : '') || this.allocateTaskId();
       const idx = this.tasks.findIndex((t) => t.id === id);
-      if (idx >= 0 && this.tasks[idx].taskType !== taskType) {
-        return errorResponse('编辑已有备份任务时不支持更换任务类型', 400, {
-          errorCode: 'TASK_TYPE_IMMUTABLE',
-        });
-      }
-      if (
-        idx >= 0 &&
-        this.tasks[idx].accountId !== String(body.accountId || '') &&
-        this.accounts.some((a) => a.accountId === this.tasks[idx].accountId)
-      ) {
-        return errorResponse('编辑已有备份任务时不支持更换所属小米账号', 400, {
-          errorCode: 'TASK_ACCOUNT_IMMUTABLE',
-        });
-      }
       const prevTask = idx >= 0 ? this.tasks[idx] : null;
-      // Validate strict boolean private flags BEFORE running-state checks so `"false"`
-      // always returns 400 TASK_INVALID_PARAM instead of being shadowed by 409 TASK_RUNNING.
-      let parsedNoteIncPriv = false;
-      let parsedNoteConfPriv = false;
-      let parsedNoteHideDot = true;
-      let parsedGalIncPriv = false;
-      let parsedGalConfPriv = false;
-      let parsedGalHideDot = true;
-      if (taskType === 'note') {
-        const pInc = parseDemoStrictBool(body, 'includePrivateNotes', false);
-        if (!pInc.ok) return errorResponse(pInc.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
-        const pConf = parseDemoStrictBool(body, 'privateNotesConfirmed', false);
-        if (!pConf.ok) return errorResponse(pConf.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
-        const pDot = parseDemoStrictBool(body, 'privateHideDot', true);
-        if (!pDot.ok) return errorResponse(pDot.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
-        parsedNoteIncPriv = pInc.value;
-        parsedNoteConfPriv = pConf.value;
-        parsedNoteHideDot = pDot.value;
-      } else if (taskType === 'gallery') {
-        const pIncAlb = parseDemoStrictBool(body, 'includePrivateAlbum', false);
-        if (!pIncAlb.ok) return errorResponse(pIncAlb.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
-        const pConfAlb = parseDemoStrictBool(body, 'privateAlbumConfirmed', false);
-        if (!pConfAlb.ok) return errorResponse(pConfAlb.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
-        const pDotAlb = parseDemoStrictBool(body, 'privateHideDot', true);
-        if (!pDotAlb.ok) return errorResponse(pDotAlb.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
-        parsedGalIncPriv = pIncAlb.value;
-        parsedGalConfPriv = pConfAlb.value;
-        parsedGalHideDot = pDotAlb.value;
+      if (prevTask && prevTask.taskType !== taskType) {
+        return errorResponse('编辑已有备份任务时不支持更换任务类型', 400, { errorCode: 'TASK_TYPE_IMMUTABLE' });
       }
+      if (prevTask && prevTask.accountId !== accountId && this.accounts.some((a) => a.accountId === prevTask.accountId)) {
+        return errorResponse('编辑已有备份任务时不支持更换所属小米账号', 400, { errorCode: 'TASK_ACCOUNT_IMMUTABLE' });
+      }
+
+      // Parse each scope once. Both the running-state guard and the saved task
+      // below consume these effective values, including the default scope.
       const ids = (value: unknown): string[] =>
         Array.isArray(value) ? [...new Set(value.map(String).map((x) => x.trim()).filter(Boolean))].sort() : [];
       const differ = (a: string[], b: string[]) => JSON.stringify(ids(a)) !== JSON.stringify(ids(b));
@@ -818,91 +780,105 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const selectedCats = body.selectedCategories == null
         ? [...validCats]
         : validCats.filter((c) => ids(body.selectedCategories).includes(c));
-      if (taskType === 'recorder' && body.selectedCategories != null &&
+      if (isRecorder && body.selectedCategories != null &&
           (!Array.isArray(body.selectedCategories) || ids(body.selectedCategories).some((c) => !selectedCats.includes(c as typeof validCats[number])))) {
         return errorResponse('包含无效的录音分类', 400, { errorCode: 'TASK_INVALID_CATEGORIES' });
       }
-      if (taskType === 'recorder' && selectedCats.length === 0) {
+      if (isRecorder && selectedCats.length === 0) {
         return errorResponse('请至少选择一个录音分类', 400, { errorCode: 'TASK_NO_CATEGORIES' });
       }
-      const defaultPreset = taskType === 'recorder' ? 'category_ym' : 'album_flat';
-      const parsedPreset = String(body.dirPreset || defaultPreset).trim() as MockTask['dirPreset'];
-      const validPresets = taskType === 'recorder'
-        ? new Set(['category_ym', 'category_flat', 'ym_category', 'ym_flat', 'flat'])
-        : new Set(['album_flat', 'album_ym', 'ym_flat', 'ym_album', 'album_ym_dash']);
-      if ((taskType === 'recorder' || taskType === 'gallery') && !validPresets.has(parsedPreset)) {
+      const preset = String(body.dirPreset || (isRecorder ? 'category_ym' : 'album_flat')).trim() as MockTask['dirPreset'];
+      const validPresets = isRecorder
+        ? ['category_ym', 'category_flat', 'ym_category', 'ym_flat', 'flat']
+        : ['album_flat', 'album_ym', 'ym_flat', 'ym_album', 'album_ym_dash'];
+      if ((isRecorder || isGallery) && !validPresets.includes(preset)) {
         return errorResponse('无效的目录结构预设', 400, { errorCode: 'TASK_INVALID_PRESET' });
       }
-      const parsedMediaFilter = String(body.mediaFilter || 'all').trim() as MockTask['mediaFilter'];
-      if (taskType === 'gallery' && !['all', 'image', 'video'].includes(parsedMediaFilter)) {
+      const mediaFilter = String(body.mediaFilter || 'all').trim() as MockTask['mediaFilter'];
+      if (isGallery && !['all', 'image', 'video'].includes(mediaFilter)) {
         return errorResponse('无效的媒体类型筛选选项', 400, { errorCode: 'TASK_INVALID_MEDIA_FILTER' });
       }
       const selectedAlbums = ids(body.selectedAlbumIds).filter((id) => id !== '1000');
       const selectedShared = ids(body.selectedSharedAlbumIds);
-      if (taskType === 'gallery' && selectedAlbums.length === 0 && selectedShared.length === 0 && !parsedGalIncPriv) {
-        return errorResponse('请至少选择一个相册或启用私密相册备份', 400, { errorCode: 'TASK_NO_ALBUMS' });
-      }
       const driveScope = String(body.driveScope || 'all').trim() as MockTask['driveScope'];
-      if (taskType === 'drive' && !['all', 'selected'].includes(driveScope)) {
+      if (isDrive && !['all', 'selected'].includes(driveScope)) {
         return errorResponse('无效的云盘备份范围选项', 400, { errorCode: 'TASK_INVALID_DRIVE_SCOPE' });
       }
-      if (taskType === 'drive' && body.selectedDriveFolderIds != null && !Array.isArray(body.selectedDriveFolderIds)) {
+      if (isDrive && body.selectedDriveFolderIds != null && !Array.isArray(body.selectedDriveFolderIds)) {
         return errorResponse('云盘文件夹列表格式无效', 400, { errorCode: 'TASK_INVALID_DRIVE_FOLDERS' });
       }
       const selectedDriveFolderIds = driveScope === 'selected' ? ids(body.selectedDriveFolderIds) : [];
       const includeDriveRootFiles = driveScope === 'all' || Boolean(body.includeDriveRootFiles);
-      if (taskType === 'drive' && driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles) {
+      if (isDrive && driveScope === 'selected' && !selectedDriveFolderIds.length && !includeDriveRootFiles) {
         return errorResponse('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件', 400, {
           errorCode: 'TASK_NO_DRIVE_SCOPE',
         });
       }
-      if (prevTask && prevTask.runtimeState === 'running') {
-        const nextTarget = targetDir;
-        const targetChanged = prevTask.accountId !== String(body.accountId || '') ||
-          normalizeDemoPathKey(nextTarget) !== normalizeDemoPathKey(prevTask.targetDir);
+      const driveSyncMode = ['smart', 'append_only', 'strict'].includes(String(body.driveSyncMode))
+        ? String(body.driveSyncMode) as MockTask['driveSyncMode']
+        : 'smart';
+      const rawRet = body.contactSnapshotRetention;
+      const retention = rawRet === undefined || rawRet === null || rawRet === '' ? 0 : Number(rawRet);
+      if (isContact && (typeof rawRet === 'boolean' || !Number.isInteger(retention) || retention < 0 || retention > 365)) {
+        return errorResponse('历史快照保留数量范围为 0 至 365', 400, { errorCode: 'TASK_INVALID_RETENTION' });
+      }
+
+      const wasPrivate = Boolean(isGallery ? prevTask?.includePrivateAlbum : isNote && prevTask?.includePrivateNotes);
+      let includePrivate = false;
+      let privateHideDot = true;
+      let privateParentPath = '';
+      let privateFolderName = '';
+      let privateEffectivePath = '';
+      if (isNote || isGallery) {
+        const enabled = parseDemoStrictBool(body, isNote ? 'includePrivateNotes' : 'includePrivateAlbum', false);
+        if (!enabled.ok) return errorResponse(enabled.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+        const confirmed = parseDemoStrictBool(body, isNote ? 'privateNotesConfirmed' : 'privateAlbumConfirmed', false);
+        if (!confirmed.ok) return errorResponse(confirmed.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+        const hidden = parseDemoStrictBool(body, 'privateHideDot', true);
+        if (!hidden.ok) return errorResponse(hidden.error, 400, { errorCode: 'TASK_INVALID_PARAM' });
+        includePrivate = enabled.value;
+        privateHideDot = hidden.value;
+        if (includePrivate) {
+          if (!wasPrivate && !confirmed.value) {
+            return errorResponse(`首次启用私密${isNote ? '笔记' : '相册'}备份须完成二次确认`, 400, {
+              errorCode: 'PRIVATE_CONFIRM_REQUIRED',
+            });
+          }
+          privateParentPath = String(body.privateParentPath || targetDir).trim().replace(/\/+$/, '');
+          privateFolderName = String(body.privateFolderName || '');
+          const res = validateDemoPrivateFolder(privateParentPath, privateFolderName, privateHideDot);
+          if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
+          const intraErr = checkDemoIntraTaskPrivateConflict(taskType, targetDir, res.effectivePath);
+          if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
+          privateEffectivePath = res.effectivePath;
+        }
+      }
+      if (isGallery && !selectedAlbums.length && !selectedShared.length && !includePrivate) {
+        return errorResponse('请至少选择一个相册或启用私密相册备份', 400, { errorCode: 'TASK_NO_ALBUMS' });
+      }
+
+      const samePath = (a: string, b: string) => normalizeDemoPathKey(a) === normalizeDemoPathKey(b);
+      const targetChanged = !prevTask || prevTask.accountId !== accountId || !samePath(targetDir, prevTask.targetDir);
+      const privChanged = includePrivate !== wasPrivate ||
+        (includePrivate && !samePath(privateEffectivePath, prevTask?.privateEffectivePath || ''));
+      const includeTodo = isNote && Boolean(body.includeTodo ?? true);
+      const smsIncludeLocked = isSms && Boolean(body.smsIncludeLocked ?? true);
+      if (prevTask?.runtimeState === 'running') {
         let scopeChanged = false;
-        let privChanged = false;
-        if (taskType === 'drive') {
-          scopeChanged =
-            driveScope !== prevTask.driveScope ||
+        if (isDrive) {
+          scopeChanged = driveScope !== prevTask.driveScope ||
             differ(selectedDriveFolderIds, prevTask.driveScope === 'selected' ? prevTask.selectedDriveFolderIds : []) ||
             includeDriveRootFiles !== (prevTask.driveScope === 'all' || prevTask.includeDriveRootFiles);
-        } else if (taskType === 'recorder') {
-          scopeChanged = differ(selectedCats, prevTask.selectedCategories) ||
-            parsedPreset !== (prevTask.dirPreset || 'category_ym');
-        } else if (taskType === 'gallery' || taskType === 'note') {
-          const isGallery = taskType === 'gallery';
-          const prevOn = Boolean(isGallery ? prevTask.includePrivateAlbum : prevTask.includePrivateNotes);
-          const nextOn = isGallery ? parsedGalIncPriv : parsedNoteIncPriv;
-          const nextConfirmed = isGallery ? parsedGalConfPriv : parsedNoteConfPriv;
-          if (nextOn && !prevOn && !nextConfirmed) {
-            return errorResponse('首次启用私密备份须完成二次确认', 400, { errorCode: 'PRIVATE_CONFIRM_REQUIRED' });
-          }
-          let nextEff = '';
-          if (nextOn) {
-            const r = validateDemoPrivateFolder(
-              String(body.privateParentPath || nextTarget).trim(),
-              String(body.privateFolderName || ''),
-              isGallery ? parsedGalHideDot : parsedNoteHideDot,
-            );
-            if (!r.ok) return errorResponse(r.error, 400, { errorCode: r.code });
-            const intraErr = checkDemoIntraTaskPrivateConflict(taskType, nextTarget, r.effectivePath);
-            if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
-            nextEff = r.effectivePath;
-          }
-          privChanged = nextOn !== prevOn ||
-            (nextOn && normalizeDemoPathKey(nextEff) !== normalizeDemoPathKey(prevTask.privateEffectivePath));
-          if (isGallery) {
-            scopeChanged =
-              differ(selectedAlbums, prevTask.selectedAlbumIds) ||
-              differ(selectedShared, prevTask.selectedSharedAlbumIds) ||
-              parsedMediaFilter !== (prevTask.mediaFilter || 'all') ||
-              parsedPreset !== (prevTask.dirPreset || 'album_flat');
-          } else {
-            scopeChanged = Boolean(body.includeTodo ?? true) !== Boolean(prevTask.includeTodo ?? true);
-          }
-        } else if (taskType === 'sms') {
-          scopeChanged = Boolean(body.smsIncludeLocked ?? true) !== Boolean(prevTask.smsIncludeLocked ?? true);
+        } else if (isRecorder) {
+          scopeChanged = differ(selectedCats, prevTask.selectedCategories) || preset !== (prevTask.dirPreset || 'category_ym');
+        } else if (isGallery) {
+          scopeChanged = differ(selectedAlbums, prevTask.selectedAlbumIds) ||
+            differ(selectedShared, prevTask.selectedSharedAlbumIds) ||
+            mediaFilter !== (prevTask.mediaFilter || 'all') || preset !== (prevTask.dirPreset || 'album_flat');
+        } else if (isNote) {
+          scopeChanged = includeTodo !== Boolean(prevTask.includeTodo ?? true);
+        } else if (isSms) {
+          scopeChanged = smsIncludeLocked !== Boolean(prevTask.smsIncludeLocked ?? true);
         }
         if (targetChanged || scopeChanged || privChanged) {
           return errorResponse('任务正在运行，请先停止后再修改目标目录、私密目录或备份范围', 409, {
@@ -910,332 +886,68 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           });
         }
       }
-      if (taskType === 'recorder') {
-        const dirPreset = parsedPreset;
-        const recTargetDir = targetDir;
-        const recConflict = findDemoDirConflict(this.tasks, idx >= 0 ? id : '', recTargetDir, '');
-        if (recConflict) {
-          return errorResponse(
-            `目标目录与任务「${recConflict.name}」存在路径重叠，所有备份任务均须使用互不嵌套的独立目录`,
-            409,
-            { errorCode: 'TASK_DIR_CONFLICT' },
-          );
-        }
-        const recChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
-          normalizeDemoPathKey(recTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
-        if (recChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(recTargetDir))) {
-          return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
-            errorCode: 'TASK_DIR_NOT_EMPTY',
-          });
-        }
-        const task: MockTask = {
-          id,
-          name: String(body.name || '未命名录音任务'),
-          accountId: String(body.accountId || ''),
-          accountLabel: acct?.nickname || '演示账号',
-          taskType: 'recorder',
-          targetDir,
-          selectedAlbumIds: [],
-          selectedSharedAlbumIds: [],
-          selectedCategories: selectedCats,
-          driveScope: 'all',
-          selectedDriveFolderIds: [],
-          includeDriveRootFiles: false,
-          driveSyncMode: 'smart',
-          includePrivateAlbum: false,
-          privateParentPath: '',
-          privateFolderName: '',
-          privateHideDot: true,
-          privateEffectivePath: '',
-          dirPreset,
-          mediaFilter: 'all',
-          xmpSidecar: false,
-          metadataSidecar: Boolean(body.metadataSidecar),
-          audioTagBackfillMp3: Boolean(body.audioTagBackfillMp3),
-          schedule: (body.schedule as MockTask['schedule']) || 'manual',
-          dailyTime: String(body.dailyTime || '04:00'),
-          speedLimitKBps: Number(body.speedLimitKBps || 0),
-          exifBackfillJpeg: false,
-          realtimeEnabled: false,
-          enabled: Boolean(body.enabled ?? true),
-          syncedCount: prevTask?.syncedCount ?? 0,
-          failedCount: prevTask?.failedCount ?? 0,
-          lastVerifySummary: prevTask?.lastVerifySummary ?? null,
-          lastRunAt: prevTask?.lastRunAt ?? null,
-          lastRunStatus: prevTask?.lastRunStatus ?? '',
-          lastRunMessage: prevTask?.lastRunMessage ?? '',
-          runtimeState: prevTask?.runtimeState ?? 'idle',
-          progress: prevTask?.progress ?? null,
-        };
-        if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
-        else this.tasks.push(task);
-        return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath: '', cursorReset: false });
-      }
-      if (taskType === 'drive') {
-        const validModes = new Set(['smart', 'append_only', 'strict']);
-        const driveSyncMode = validModes.has(String(body.driveSyncMode))
-          ? (String(body.driveSyncMode) as MockTask['driveSyncMode'])
-          : 'smart';
-        const drvTargetDir = targetDir;
-        const drvConflict = findDemoDirConflict(this.tasks, idx >= 0 ? id : '', drvTargetDir, '');
-        if (drvConflict) {
-          return errorResponse(
-            `目标目录与任务「${drvConflict.name}」存在路径重叠，所有备份任务均须使用互不嵌套的独立目录`,
-            409,
-            { errorCode: 'TASK_DIR_CONFLICT' },
-          );
-        }
-        const drvChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
-          normalizeDemoPathKey(drvTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
-        if (drvChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(drvTargetDir))) {
-          return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
-            errorCode: 'TASK_DIR_NOT_EMPTY',
-          });
-        }
-        const task: MockTask = {
-          id,
-          name: String(body.name || '未命名云盘任务'),
-          accountId: String(body.accountId || ''),
-          accountLabel: acct?.nickname || '演示账号',
-          taskType: 'drive',
-          targetDir,
-          selectedAlbumIds: [],
-          selectedSharedAlbumIds: [],
-          selectedCategories: [],
-          driveScope,
-          selectedDriveFolderIds: driveScope === 'selected' ? selectedDriveFolderIds : [],
-          includeDriveRootFiles,
-          driveSyncMode,
-          includePrivateAlbum: false,
-          privateParentPath: '',
-          privateFolderName: '',
-          privateHideDot: true,
-          privateEffectivePath: '',
-          dirPreset: 'album_flat',
-          mediaFilter: 'all',
-          xmpSidecar: false,
-          metadataSidecar: false,
-          audioTagBackfillMp3: false,
-          schedule: (body.schedule as MockTask['schedule']) || 'manual',
-          dailyTime: String(body.dailyTime || '05:00'),
-          speedLimitKBps: Number(body.speedLimitKBps || 0),
-          exifBackfillJpeg: false,
-          realtimeEnabled: Boolean(body.realtimeEnabled),
-          enabled: Boolean(body.enabled ?? true),
-          syncedCount: prevTask?.syncedCount ?? 0,
-          failedCount: prevTask?.failedCount ?? 0,
-          lastVerifySummary: prevTask?.lastVerifySummary ?? null,
-          lastRunAt: prevTask?.lastRunAt ?? null,
-          lastRunStatus: prevTask?.lastRunStatus ?? '',
-          lastRunMessage: prevTask?.lastRunMessage ?? '',
-          runtimeState: prevTask?.runtimeState ?? 'idle',
-          progress: prevTask?.progress ?? null,
-        };
-        if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
-        else this.tasks.push(task);
-        return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath: '', cursorReset: false });
-      }
-      if (taskType === 'note' || taskType === 'contact' || taskType === 'sms' || taskType === 'calllog') {
-        const structTargetDir = targetDir;
-        let privateEffectivePath = '';
-        let incPrivNotes = false;
-        let privHideDot = true;
-        if (taskType === 'note') {
-          incPrivNotes = parsedNoteIncPriv;
-          privHideDot = parsedNoteHideDot;
-          if (incPrivNotes) {
-            const wasEnabled = Boolean(prevTask?.includePrivateNotes);
-            if (!wasEnabled && !parsedNoteConfPriv) {
-              return errorResponse('首次启用私密笔记备份须完成二次确认', 400, {
-                errorCode: 'PRIVATE_CONFIRM_REQUIRED',
-              });
-            }
-            const res = validateDemoPrivateFolder(
-              String(body.privateParentPath || structTargetDir).trim(),
-              String(body.privateFolderName || ''),
-              privHideDot,
-            );
-            if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
-            const intraErr = checkDemoIntraTaskPrivateConflict('note', structTargetDir, res.effectivePath);
-            if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
-            privateEffectivePath = res.effectivePath;
-          }
-        }
-        const structConflict = findDemoDirConflict(
-          this.tasks,
-          idx >= 0 ? id : '',
-          structTargetDir,
-          incPrivNotes ? privateEffectivePath : '',
-        );
-        if (structConflict) {
-          return errorResponse(
-            `目标目录或私密目录与任务「${structConflict.name}」存在路径重叠，所有备份任务均须使用互不嵌套的独立目录`,
-            409,
-            { errorCode: 'TASK_DIR_CONFLICT' },
-          );
-        }
-        const structChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
-          normalizeDemoPathKey(structTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
-        if (structChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(structTargetDir))) {
-          return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
-            errorCode: 'TASK_DIR_NOT_EMPTY',
-          });
-        }
-        if (
-          incPrivNotes &&
-          privateEffectivePath &&
-          (!prevTask?.includePrivateNotes ||
-            normalizeDemoPathKey(privateEffectivePath) !== normalizeDemoPathKey(prevTask.privateEffectivePath)) &&
-          this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))
-        ) {
-          return errorResponse('私密笔记目录非空，须选择空目录或尚未创建的目录', 409, {
-            errorCode: 'TASK_DIR_NOT_EMPTY',
-          });
-        }
-        const rawRet = body.contactSnapshotRetention;
-        const retentionRaw = rawRet === undefined || rawRet === null || rawRet === '' ? 0 : Number(rawRet);
-        if (
-          taskType === 'contact' &&
-          (typeof rawRet === 'boolean' || !Number.isInteger(retentionRaw) || retentionRaw < 0 || retentionRaw > 365)
-        ) {
-          return errorResponse('历史快照保留数量范围为 0 至 365', 400, { errorCode: 'TASK_INVALID_RETENTION' });
-        }
-        const task: MockTask = {
-          id,
-          name: String(body.name || `未命名${taskType}任务`),
-          accountId: String(body.accountId || ''),
-          accountLabel: acct?.nickname || '演示账号',
-          taskType,
-          targetDir,
-          selectedAlbumIds: [],
-          selectedSharedAlbumIds: [],
-          selectedCategories: [],
-          driveScope: 'all',
-          selectedDriveFolderIds: [],
-          includeDriveRootFiles: false,
-          driveSyncMode: 'smart',
-          includeTodo: taskType === 'note' ? Boolean(body.includeTodo ?? true) : false,
-          noteArchiveHistory: taskType === 'note' ? Boolean(body.noteArchiveHistory ?? true) : false,
-          includePrivateNotes: taskType === 'note' ? Boolean(body.includePrivateNotes) : false,
-          contactSnapshotRetention: taskType === 'contact' ? retentionRaw : 0,
-          smsIncludeLocked: taskType === 'sms' ? Boolean(body.smsIncludeLocked ?? true) : false,
-          smsExportMarkdown: taskType === 'sms' ? Boolean(body.smsExportMarkdown ?? true) : false,
-          smsExportCsv: taskType === 'sms' ? Boolean(body.smsExportCsv ?? true) : false,
-          smsLookupContacts: taskType === 'sms' ? Boolean(body.smsLookupContacts ?? true) : false,
-          calllogExportCsv: taskType === 'calllog' ? Boolean(body.calllogExportCsv ?? true) : false,
-          calllogLookupContacts: taskType === 'calllog' ? Boolean(body.calllogLookupContacts ?? true) : false,
-          includePrivateAlbum: false,
-          privateParentPath: incPrivNotes ? String(body.privateParentPath || structTargetDir).trim().replace(/\/+$/, '') : '',
-          privateFolderName: incPrivNotes ? String(body.privateFolderName || '') : '',
-          privateHideDot: privHideDot,
-          privateEffectivePath,
-          dirPreset: 'album_flat',
-          mediaFilter: 'all',
-          xmpSidecar: false,
-          metadataSidecar: false,
-          audioTagBackfillMp3: false,
-          schedule: (body.schedule as MockTask['schedule']) || 'manual',
-          dailyTime: String(body.dailyTime || '03:00'),
-          speedLimitKBps: taskType === 'note' ? Number(body.speedLimitKBps || 0) : 0,
-          exifBackfillJpeg: false,
-          realtimeEnabled: taskType === 'calllog' ? false : Boolean(body.realtimeEnabled),
-          enabled: Boolean(body.enabled ?? true),
-          syncedCount: prevTask?.syncedCount ?? 0,
-          failedCount: prevTask?.failedCount ?? 0,
-          lastVerifySummary: prevTask?.lastVerifySummary ?? null,
-          lastRunAt: prevTask?.lastRunAt ?? null,
-          lastRunStatus: prevTask?.lastRunStatus ?? '',
-          lastRunMessage: prevTask?.lastRunMessage ?? '',
-          runtimeState: prevTask?.runtimeState ?? 'idle',
-          progress: prevTask?.progress ?? null,
-        };
-        if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
-        else this.tasks.push(task);
-        return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath, cursorReset: false });
-      }
-      const includePrivate = parsedGalIncPriv;
-      const galTargetDir = targetDir;
-      let privateEffectivePath = '';
-      if (includePrivate) {
-        const res = validateDemoPrivateFolder(
-          String(body.privateParentPath || galTargetDir).trim(),
-          String(body.privateFolderName || ''),
-          parsedGalHideDot,
-        );
-        if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
-        const intraErr = checkDemoIntraTaskPrivateConflict('gallery', galTargetDir, res.effectivePath);
-        if (intraErr) return errorResponse(intraErr, 400, { errorCode: 'PRIVATE_DIR_CONFLICT' });
-        privateEffectivePath = res.effectivePath;
-      }
-      const galConflict = findDemoDirConflict(
-        this.tasks,
-        idx >= 0 ? id : '',
-        galTargetDir,
-        includePrivate ? privateEffectivePath : '',
-      );
-      if (galConflict) {
+
+      // Every task type shares the same independent-directory policy.
+      const conflict = findDemoDirConflict(this.tasks, idx >= 0 ? id : '', targetDir, privateEffectivePath);
+      if (conflict) {
         return errorResponse(
-          `目标目录或私密目录与任务「${galConflict.name}」存在路径重叠，所有备份任务均须使用互不嵌套的独立目录`,
+          `目标目录或私密目录与任务「${conflict.name}」存在路径重叠，所有备份任务均须使用互不嵌套的独立目录`,
           409,
           { errorCode: 'TASK_DIR_CONFLICT' },
         );
       }
-      const galChanged = !prevTask || prevTask.accountId !== String(body.accountId || '') ||
-          normalizeDemoPathKey(galTargetDir) !== normalizeDemoPathKey(prevTask.targetDir);
-      if (galChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(galTargetDir))) {
+      if (targetChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(targetDir))) {
         return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
-      if (
-        includePrivate &&
-        privateEffectivePath &&
-        (!prevTask?.includePrivateAlbum ||
-          normalizeDemoPathKey(privateEffectivePath) !== normalizeDemoPathKey(prevTask.privateEffectivePath)) &&
-        this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))
-      ) {
-        return errorResponse('私密相册目录非空，须选择空目录或尚未创建的目录', 409, {
+      if (includePrivate && privChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))) {
+        return errorResponse(`私密${isNote ? '笔记' : '相册'}目录非空，须选择空目录或尚未创建的目录`, 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
-      if (includePrivate && !prevTask?.includePrivateAlbum && !parsedGalConfPriv) {
-        return errorResponse('首次启用私密相册备份须完成二次确认', 400, {
-          errorCode: 'PRIVATE_CONFIRM_REQUIRED',
-        });
-      }
-      const dirPreset = parsedPreset;
-      const mediaFilter = parsedMediaFilter;
-      const prevFilter = prevTask?.mediaFilter ?? 'all';
-      const cursorReset = Boolean(prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
+
+      const prevFilter = prevTask?.mediaFilter || 'all';
+      const cursorReset = Boolean(isGallery && prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
       const task: MockTask = {
         id,
-        name: String(body.name || '未命名任务'),
-        accountId: String(body.accountId || ''),
+        name: String(body.name || (isGallery ? '未命名任务' : isRecorder ? '未命名录音任务' : isDrive ? '未命名云盘任务' : `未命名${taskType}任务`)),
+        accountId,
         accountLabel: acct?.nickname || '演示账号',
-        taskType: 'gallery',
+        taskType,
         targetDir,
-        selectedAlbumIds: selectedAlbums,
-        selectedSharedAlbumIds: selectedShared,
-        selectedCategories: [],
-        driveScope: 'all',
-        selectedDriveFolderIds: [],
-        includeDriveRootFiles: false,
-        driveSyncMode: 'smart',
-        includePrivateAlbum: includePrivate,
-        privateParentPath: includePrivate ? String(body.privateParentPath || galTargetDir).trim().replace(/\/+$/, '') : '',
-        privateFolderName: includePrivate ? String(body.privateFolderName || '') : '',
-        privateHideDot: parsedGalHideDot,
+        selectedAlbumIds: isGallery ? selectedAlbums : [],
+        selectedSharedAlbumIds: isGallery ? selectedShared : [],
+        selectedCategories: isRecorder ? selectedCats : [],
+        driveScope: isDrive ? driveScope : 'all',
+        selectedDriveFolderIds: isDrive ? selectedDriveFolderIds : [],
+        includeDriveRootFiles: isDrive && includeDriveRootFiles,
+        driveSyncMode: isDrive ? driveSyncMode : 'smart',
+        includeTodo,
+        noteArchiveHistory: isNote && Boolean(body.noteArchiveHistory ?? true),
+        includePrivateNotes: isNote && includePrivate,
+        contactSnapshotRetention: isContact ? retention : 0,
+        smsIncludeLocked,
+        smsExportMarkdown: isSms && Boolean(body.smsExportMarkdown ?? true),
+        smsExportCsv: isSms && Boolean(body.smsExportCsv ?? true),
+        smsLookupContacts: isSms && Boolean(body.smsLookupContacts ?? true),
+        calllogExportCsv: isCalllog && Boolean(body.calllogExportCsv ?? true),
+        calllogLookupContacts: isCalllog && Boolean(body.calllogLookupContacts ?? true),
+        includePrivateAlbum: isGallery && includePrivate,
+        privateParentPath,
+        privateFolderName,
+        privateHideDot,
         privateEffectivePath,
-        dirPreset,
-        mediaFilter,
-        xmpSidecar: Boolean(body.xmpSidecar),
-        metadataSidecar: false,
-        audioTagBackfillMp3: false,
+        dirPreset: isGallery || isRecorder ? preset : 'album_flat',
+        mediaFilter: isGallery ? mediaFilter : 'all',
+        xmpSidecar: isGallery && Boolean(body.xmpSidecar),
+        metadataSidecar: isRecorder && Boolean(body.metadataSidecar),
+        audioTagBackfillMp3: isRecorder && Boolean(body.audioTagBackfillMp3),
         schedule: (body.schedule as MockTask['schedule']) || 'manual',
-        dailyTime: String(body.dailyTime || '03:00'),
-        speedLimitKBps: Number(body.speedLimitKBps || 0),
-        exifBackfillJpeg: Boolean(body.exifBackfillJpeg),
-        realtimeEnabled: Boolean(body.realtimeEnabled),
+        dailyTime: String(body.dailyTime || (isRecorder ? '04:00' : isDrive ? '05:00' : '03:00')),
+        speedLimitKBps: isGallery || isRecorder || isDrive || isNote ? Number(body.speedLimitKBps || 0) : 0,
+        exifBackfillJpeg: isGallery && Boolean(body.exifBackfillJpeg),
+        realtimeEnabled: !isRecorder && !isCalllog && Boolean(body.realtimeEnabled),
         enabled: Boolean(body.enabled ?? true),
         syncedCount: prevTask?.syncedCount ?? 0,
         failedCount: prevTask?.failedCount ?? 0,

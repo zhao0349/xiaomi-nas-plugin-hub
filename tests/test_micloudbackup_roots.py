@@ -4,9 +4,9 @@ from __future__ import annotations
 import errno
 import hashlib
 import sqlite3
-import tempfile
 import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -15,7 +15,6 @@ from tests import test_micloudbackup_backend as fixture
 
 service = fixture.service
 auth = fixture.auth
-DataPoolSandbox = fixture.DataPoolSandbox
 
 ROOT = "/nas/pool0/u100/data"
 TASK_TYPES = {
@@ -31,21 +30,11 @@ TASK_TYPES = {
 
 class DirectoryOwnershipTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
-        pool = root / "pool0"
-        self.data = pool / "u100" / "data"
-        self.data.mkdir(parents=True)
-        self.svc = service.MiCloudBackupService(
-            root / "state", DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False),
-            client_factory=lambda *_: self.fail("no live client expected"),
-            start_scheduler=False, start_realtime=False,
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.svc, _, self.data, self.aid = stack.enter_context(
+            fixture._isolated_micloud_fixture(lambda *_: self.fail("no live client expected"), aid="fixture_account")
         )
-        self.addCleanup(self.svc.close)
-        self.aid = "fixture_account"
-        self.svc._accounts_meta[self.aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
-        self.svc._sessions[self.aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
         self.book = self.svc._get_ledger(self.aid)
 
     def save(self, kind: str, directory: str, *, tid: str = "", **extra):
@@ -210,6 +199,7 @@ class DirectoryOwnershipTest(unittest.TestCase):
         for kind, extra in (
             ("gallery", {"selectedAlbumIds": ["2"]}),
             ("recorder", {"selectedCategories": ["app"]}),
+            ("sms", {"smsIncludeLocked": False}),
         ):
             with self.subTest(kind=kind):
                 tid = self.save(kind, kind + "_running")["id"]
