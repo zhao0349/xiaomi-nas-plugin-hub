@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from .test_micloudbackup_backend import DataPoolSandbox, service
@@ -312,3 +312,121 @@ class MiCloudBackupSmsIntegrityTest(unittest.TestCase):
             self._run(svc, task_id)
             self.assertEqual(rows(), paths)
             self.assertEqual(old_file.read_bytes(), old_bytes)
+
+    def test_sms_empty_page_cursor_signals_and_cycles(self) -> None:
+        class _Pages:
+            def __init__(self, pages: list[dict[str, Any]]) -> None:
+                self.pages = list(pages)
+                self.requests: list[dict[str, list[str]]] = []
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                self.requests.append(parse_qs(urlsplit(path).query, keep_blank_values=True))
+                return 200, {"code": 0, "data": self.pages.pop(0)}
+
+        for fn, args, cursor_fields, first_row, final_row, terminal in (
+            (service.list_sms_threads, (), ("syncTag", "syncThreadTag"),
+             {"threadId": "t1"}, {"threadId": "t2"}, {"lastPage": True}),
+            (service.list_thread_messages, ("t1", {}), ("syncTag",),
+             {"id": "m1"}, {"id": "m2"}, {"nodata": True}),
+            (service.list_locked_sms, ({},), ("syncTag", "syncSmsTag"),
+             {"id": "l1"}, {"id": "l2"}, {"hasMore": False}),
+        ):
+            def cursor(tag: str) -> dict[str, Any]:
+                fields = {field: tag for field in cursor_fields}
+                return {"watermark": fields} if len(cursor_fields) == 2 else fields
+
+            first = {"entries": [first_row], **cursor("page1")}
+            advanced_empty = {"entries": [], **cursor("page2")}
+            last = {"entries": [final_row], **terminal}
+            id_field = "threadId" if fn is service.list_sms_threads else "id"
+            with self.subTest(endpoint=fn.__name__, scenario="advancing empty page"):
+                client = _Pages([first, advanced_empty, last])
+                self.assertEqual([row[id_field] for row in fn(client, *args)], [first_row[id_field], final_row[id_field]])
+                self.assertEqual(len(client.requests), 3)
+                for field in cursor_fields:
+                    self.assertEqual(client.requests[1][field], ["page1"])
+                    self.assertEqual(client.requests[2][field], ["page2"])
+                self.assertFalse(client.pages)
+            for end_page in (
+                {"entries": [], **cursor("page1")},
+                {"entries": []},
+                {"entries": [], **cursor("page2"), **terminal},
+            ):
+                with self.subTest(endpoint=fn.__name__, terminal=end_page):
+                    client = _Pages([first, end_page])
+                    self.assertEqual([row[id_field] for row in fn(client, *args)], [first_row[id_field]])
+                    self.assertEqual(len(client.requests), 2)
+                    self.assertFalse(client.pages)
+            for incomplete_pages in (
+                [first, {"entries": [], **cursor("page1"), "hasMore": True}],
+                [first, {"entries": [], "hasMore": True}],
+                [first, advanced_empty, {"entries": [], **cursor("page1")}],
+            ):
+                with self.subTest(endpoint=fn.__name__, incomplete=incomplete_pages):
+                    client = _Pages(incomplete_pages)
+                    with self.assertRaises(service.MiCloudError) as exc:
+                        fn(client, *args)
+                    self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
+                    self.assertFalse(client.pages)
+
+        # A secondary-only change is evidence against termination but does not
+        # establish the primary cursor required by the existing locked-SMS API.
+        client = _Pages([
+            {"entries": [{"id": "l1"}], "watermark": {"syncTag": "page1", "syncSmsTag": "page1"}},
+            {"entries": [], "watermark": {"syncSmsTag": "page2"}},
+        ])
+        with self.assertRaises(service.MiCloudError) as exc:
+            service.list_locked_sms(client, {})
+        self.assertEqual(exc.exception.code, "PAGINATION_INCOMPLETE")
+
+    def test_sms_sync_archives_records_after_advancing_empty_pages(self) -> None:
+        class _ProgressingClient(_StructuredClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.page_responses = {
+                    ("/sms/full/thread", "0"): {
+                        "entries": [{"threadId": "t1"}], "watermark": {"syncTag": "1", "syncThreadTag": "1"},
+                    },
+                    ("/sms/full/thread", "1"): {
+                        "entries": [], "watermark": {"syncTag": "2", "syncThreadTag": "2"},
+                    },
+                    ("/sms/full/thread", "2"): {"entries": [{"threadId": "t2"}], "lastPage": True},
+                    ("/sms/full/thread/t1/pagination", ""): {
+                        "entries": [{"id": "m1", "address": "10086", "body": "first message"}], "syncTag": "p1",
+                    },
+                    ("/sms/full/thread/t1/pagination", "p1"): {"entries": [], "syncTag": "p2"},
+                    ("/sms/full/thread/t1/pagination", "p2"): {
+                        "entries": [{"id": "m2", "address": "10086", "body": "message after empty page"}], "nodata": True,
+                    },
+                    ("/sms/full/thread/t2/pagination", ""): {
+                        "entries": [{"id": "m3", "address": "10010", "body": "thread after empty page"}], "nodata": True,
+                    },
+                    ("/sms/locked", ""): {
+                        "entries": [{"id": "l1", "address": "10086", "body": "first locked"}],
+                        "watermark": {"syncTag": "1", "syncSmsTag": "1"},
+                    },
+                    ("/sms/locked", "1"): {
+                        "entries": [], "watermark": {"syncTag": "2", "syncSmsTag": "2"},
+                    },
+                    ("/sms/locked", "2"): {
+                        "entries": [{"id": "l2", "address": "10086", "body": "locked after empty page"}], "hasMore": False,
+                    },
+                }
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                url = urlsplit(path)
+                tag = parse_qs(url.query, keep_blank_values=True)["syncTag"][0]
+                return 200, {"code": 0, "data": self.page_responses.pop((url.path, tag))}
+
+        client = _ProgressingClient()
+        with self._task(client) as (svc, task_id, target):
+            self._run(svc, task_id)
+            self.assertFalse(client.page_responses)
+            archive = json.loads((target / "sms_archive.json").read_text(encoding="utf-8"))
+            self.assertEqual(archive["count"], 5)
+            self.assertEqual({row["id"] for row in archive["messages"]}, {"m1", "m2", "m3", "l1", "l2"})
+            self.assertEqual({row["id"] for row in archive["messages"] if row.get("locked")}, {"l1", "l2"})
+            csv_text = (target / "sms_archive.csv").read_text(encoding="utf-8-sig")
+            self.assertIn("message after empty page", csv_text)
+            self.assertIn("thread after empty page", csv_text)
+            self.assertIn("locked after empty page", csv_text)

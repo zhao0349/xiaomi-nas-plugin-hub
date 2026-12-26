@@ -150,17 +150,20 @@ def list_sms_threads(
         if explicit_end:
             completed = True
             break
-        if not entries and not explicit_more:
-            completed = True
-            break
 
         wm = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
         next_tag = str(wm.get("syncTag") or sync_tag)
         next_thread_tag = str(wm.get("syncThreadTag") or sync_thread_tag)
         cursor_pair = (next_tag, next_thread_tag)
+        advanced = bool(wm) and cursor_pair != (sync_tag, sync_thread_tag)
+        # A progressing watermark itself is a continuation signal, even when
+        # the server has returned no entries and omitted the explicit flags.
+        if not entries and not explicit_more and not advanced:
+            completed = True
+            break
         if cursor_pair in seen_cursors:
             raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话列表分页游标循环，未到达末页", 502)
-        if cursor_pair == (sync_tag, sync_thread_tag) or not wm:
+        if not advanced:
             raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话列表分页游标停滞，未到达末页", 502)
         seen_cursors.add((sync_tag, sync_thread_tag))
         sync_tag, sync_thread_tag = cursor_pair
@@ -226,11 +229,15 @@ def list_thread_messages(
             clean_msg["id"] = mid
             msgs_by_id[mid] = clean_msg
 
-        if explicit_end or (not explicit_more and not entries):
+        if explicit_end:
             completed = True
             break
         next_tag = str(data.get("syncTag") or "").strip()
-        if not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+        advanced = bool(next_tag) and next_tag != sync_tag
+        if not entries and not explicit_more and not advanced:
+            completed = True
+            break
+        if not advanced or next_tag in seen_tags:
             raise MiCloudError("PAGINATION_INCOMPLETE", "短信会话消息分页游标停滞或循环，未到达末页", 502)
         if sync_tag:
             seen_tags.add(sync_tag)
@@ -295,16 +302,21 @@ def list_locked_sms(
         if explicit_end:
             completed = True
             break
-        if not entries and not explicit_more:
-            completed = True
-            break
 
         wm = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
         next_tag = str(wm.get("syncTag") or "").strip()
         next_sms_tag = str(wm.get("syncSmsTag") or "").strip()
         cursor_pair = (next_tag, next_sms_tag)
-        if not next_tag or cursor_pair == (sync_tag, sync_sms_tag):
-            raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信分页游标停滞，未到达末页", 502)
+        advanced = bool(next_tag) and cursor_pair != (sync_tag, sync_sms_tag)
+        # Keep the existing requirement for a nonempty primary syncTag. A
+        # changed secondary tag alone signals possible continuation but cannot
+        # establish a valid next cursor; fail rather than claim completeness.
+        partial_advance = not next_tag and bool(next_sms_tag) and next_sms_tag != sync_sms_tag
+        if not entries and not explicit_more and not advanced and not partial_advance:
+            completed = True
+            break
+        if not advanced:
+            raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信分页游标停滞或无效，未到达末页", 502)
         if cursor_pair in seen_cursors:
             raise MiCloudError("PAGINATION_INCOMPLETE", "收藏短信分页游标循环，未到达末页", 502)
         seen_cursors.add((sync_tag, sync_sms_tag))
