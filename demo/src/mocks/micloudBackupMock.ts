@@ -25,7 +25,7 @@ interface MockTask {
   name: string;
   accountId: string;
   accountLabel: string;
-  taskType: 'gallery' | 'recorder' | 'drive';
+  taskType: 'gallery' | 'recorder' | 'drive' | 'note' | 'contact' | 'sms' | 'calllog';
   targetDir: string;
   selectedAlbumIds: string[];
   selectedSharedAlbumIds: string[];
@@ -34,6 +34,16 @@ interface MockTask {
   selectedDriveFolderIds: string[];
   includeDriveRootFiles: boolean;
   driveSyncMode: 'smart' | 'append_only' | 'strict';
+  includeTodo?: boolean;
+  noteArchiveHistory?: boolean;
+  includePrivateNotes?: boolean;
+  contactSnapshotRetention?: number;
+  smsIncludeLocked?: boolean;
+  smsExportMarkdown?: boolean;
+  smsExportCsv?: boolean;
+  smsLookupContacts?: boolean;
+  calllogExportCsv?: boolean;
+  calllogLookupContacts?: boolean;
   includePrivateAlbum: boolean;
   privateParentPath: string;
   privateFolderName: string;
@@ -447,6 +457,21 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       });
     }
 
+    if (m === 'GET' && p === '/api/accounts/note-summary') {
+      return jsonResponse({
+        ok: true,
+        cached: false,
+        noteCount: 28,
+        folderCount: 2,
+        privateNoteCount: 6,
+        todoCount: 15,
+        folders: [
+          { folderId: '0', name: '未分类', count: 23 },
+          { folderId: '4', name: '工作', count: 5 },
+        ],
+      });
+    }
+
     if (m === 'GET' && p === '/api/storage/dirs') {
       const parent = (req.searchParams.get('parent') || DEMO_DATA_ROOT).replace(/\/+$/, '');
       const prefix = `${parent}/`;
@@ -606,8 +631,16 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     if (m === 'POST' && p === '/api/tasks/save') {
       const body = req.bodyJson<Record<string, unknown>>();
       const rawType = String(body.taskType || 'gallery');
-      if (rawType !== 'gallery' && rawType !== 'recorder' && rawType !== 'drive') {
-        return errorResponse('不支持的任务类型，仅支持云相册、云录音或云盘', 400, {
+      if (
+        rawType !== 'gallery' &&
+        rawType !== 'recorder' &&
+        rawType !== 'drive' &&
+        rawType !== 'note' &&
+        rawType !== 'contact' &&
+        rawType !== 'sms' &&
+        rawType !== 'calllog'
+      ) {
+        return errorResponse('不支持的任务类型', 400, {
           errorCode: 'TASK_TYPE_UNSUPPORTED',
         });
       }
@@ -744,6 +777,86 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
         else this.tasks.push(task);
         return jsonResponse({ ok: true, task, privateEffectivePath: '', cursorReset: false });
+      }
+      if (taskType === 'note' || taskType === 'contact' || taskType === 'sms' || taskType === 'calllog') {
+        let privateEffectivePath = '';
+        if (taskType === 'note' && Boolean(body.includePrivateNotes)) {
+          const wasEnabled = Boolean(prevTask?.includePrivateNotes);
+          if (!wasEnabled && !Boolean(body.privateNotesConfirmed)) {
+            return errorResponse('首次启用私密笔记备份须完成二次确认', 400, {
+              errorCode: 'PRIVATE_CONFIRM_REQUIRED',
+            });
+          }
+          const res = validateDemoPrivateFolder(
+            String(body.privateParentPath || body.targetDir || DEMO_DATA_ROOT),
+            String(body.privateFolderName || ''),
+            Boolean(body.privateHideDot ?? true),
+          );
+          if (!res.ok) return errorResponse(res.error, 400, { errorCode: res.code });
+          privateEffectivePath = res.effectivePath;
+        }
+        const defaultDirs: Record<string, string> = {
+          note: `${DEMO_DATA_ROOT}/小米云笔记`,
+          contact: `${DEMO_DATA_ROOT}/小米云通讯录`,
+          sms: `${DEMO_DATA_ROOT}/小米云短信`,
+          calllog: `${DEMO_DATA_ROOT}/小米云通话记录`,
+        };
+        const retentionRaw = Number(body.contactSnapshotRetention ?? 0);
+        if (taskType === 'contact' && (!Number.isInteger(retentionRaw) || retentionRaw < 0 || retentionRaw > 365)) {
+          return errorResponse('历史快照保留数量范围为 0 至 365', 400, { errorCode: 'TASK_INVALID_RETENTION' });
+        }
+        const task: MockTask = {
+          id,
+          name: String(body.name || `未命名${taskType}任务`),
+          accountId: String(body.accountId || ''),
+          accountLabel: acct?.nickname || '演示账号',
+          taskType,
+          targetDir: String(body.targetDir || defaultDirs[taskType]),
+          selectedAlbumIds: [],
+          selectedSharedAlbumIds: [],
+          selectedCategories: [],
+          driveScope: 'all',
+          selectedDriveFolderIds: [],
+          includeDriveRootFiles: false,
+          driveSyncMode: 'smart',
+          includeTodo: taskType === 'note' ? Boolean(body.includeTodo ?? true) : false,
+          noteArchiveHistory: taskType === 'note' ? Boolean(body.noteArchiveHistory ?? true) : false,
+          includePrivateNotes: taskType === 'note' ? Boolean(body.includePrivateNotes) : false,
+          contactSnapshotRetention: taskType === 'contact' ? retentionRaw : 0,
+          smsIncludeLocked: taskType === 'sms' ? Boolean(body.smsIncludeLocked ?? true) : false,
+          smsExportMarkdown: taskType === 'sms' ? Boolean(body.smsExportMarkdown ?? true) : false,
+          smsExportCsv: taskType === 'sms' ? Boolean(body.smsExportCsv ?? true) : false,
+          smsLookupContacts: taskType === 'sms' ? Boolean(body.smsLookupContacts ?? true) : false,
+          calllogExportCsv: taskType === 'calllog' ? Boolean(body.calllogExportCsv ?? true) : false,
+          calllogLookupContacts: taskType === 'calllog' ? Boolean(body.calllogLookupContacts ?? true) : false,
+          includePrivateAlbum: false,
+          privateParentPath: taskType === 'note' ? String(body.privateParentPath || '') : '',
+          privateFolderName: taskType === 'note' ? String(body.privateFolderName || '') : '',
+          privateHideDot: taskType === 'note' ? Boolean(body.privateHideDot ?? true) : true,
+          privateEffectivePath,
+          dirPreset: 'album_flat',
+          mediaFilter: 'all',
+          xmpSidecar: false,
+          metadataSidecar: false,
+          audioTagBackfillMp3: false,
+          schedule: (body.schedule as MockTask['schedule']) || 'manual',
+          dailyTime: String(body.dailyTime || '03:00'),
+          speedLimitKBps: taskType === 'note' ? Number(body.speedLimitKBps || 0) : 0,
+          exifBackfillJpeg: false,
+          realtimeEnabled: taskType === 'calllog' ? false : Boolean(body.realtimeEnabled),
+          enabled: Boolean(body.enabled ?? true),
+          syncedCount: prevTask?.syncedCount ?? 0,
+          failedCount: prevTask?.failedCount ?? 0,
+          lastVerifySummary: prevTask?.lastVerifySummary ?? null,
+          lastRunAt: prevTask?.lastRunAt ?? null,
+          lastRunStatus: prevTask?.lastRunStatus ?? '',
+          lastRunMessage: prevTask?.lastRunMessage ?? '',
+          runtimeState: 'idle',
+          progress: null,
+        };
+        if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
+        else this.tasks.push(task);
+        return jsonResponse({ ok: true, task, privateEffectivePath, cursorReset: false });
       }
       const includePrivate = Boolean(body.includePrivateAlbum);
       let privateEffectivePath = '';
@@ -883,6 +996,47 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
                   defaultAction: 'redownload',
                 },
               ]
+            : task.taskType === 'note' ||
+                task.taskType === 'contact' ||
+                task.taskType === 'sms' ||
+                task.taskType === 'calllog'
+              ? [
+                  {
+                    itemId: `demo_${task.taskType}_miss_1`,
+                    albumId: task.taskType,
+                    isShared: false,
+                    fileName:
+                      task.taskType === 'note'
+                        ? 'todos.md'
+                        : task.taskType === 'contact'
+                          ? 'contacts_latest.vcf'
+                          : task.taskType === 'sms'
+                            ? 'sms_archive.json'
+                            : 'calllog_archive.json',
+                    relPath:
+                      task.taskType === 'note'
+                        ? 'todos/todos.md'
+                        : task.taskType === 'contact'
+                          ? 'contacts_latest.vcf'
+                          : task.taskType === 'sms'
+                            ? 'sms_archive.json'
+                            : 'calllog_archive.json',
+                    logicalPath: `${task.targetDir}/${
+                      task.taskType === 'note'
+                        ? 'todos/todos.md'
+                        : task.taskType === 'contact'
+                          ? 'contacts_latest.vcf'
+                          : task.taskType === 'sms'
+                            ? 'sms_archive.json'
+                            : 'calllog_archive.json'
+                    }`,
+                    status: 'missing',
+                    expectedSize: 4096,
+                    actualSize: null,
+                    suspectedCorrupted: false,
+                    defaultAction: 'redownload',
+                  },
+                ]
             : [
               {
                 itemId: 'demo_miss_1',

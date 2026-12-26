@@ -16,6 +16,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -42,6 +43,17 @@ from auth import (
     QrLoginManager,
     mask_user_id,
     parse_curl_or_manual_credentials,
+)
+from calllog import list_calllogs, merge_calllog_records, render_calllog_csv
+from contacts import (
+    build_phone_name_map,
+    download_contact_avatar,
+    extract_contact_avatars,
+    fetch_contact_phone_map,
+    fetch_contacts_initdata,
+    fetch_contacts_vcard,
+    parse_vcard_contacts,
+    prune_contact_snapshots,
 )
 from drive import (
     DRIVE_ROOT_FOLDER_ID,
@@ -73,10 +85,30 @@ from gallery import (
 )
 from ledger import AccountLedger
 from mipush import (
+    CONTACT_WATERMARK_NAME,
     DEFAULT_DEBOUNCE_SEC,
+    NOTE_WATERMARK_NAME,
+    SMS_WATERMARK_NAME,
     TASK_TYPE_WATERMARKS,
+    TODO_WATERMARK_NAME,
     WATERMARK_TO_TASK_TYPES,
     RealtimePushManager,
+)
+from notes import (
+    NOTE_DEFAULT_FOLDER_LABEL,
+    PRIVATE_NOTE_FOLDER_ID,
+    build_note_stem,
+    decrypt_note_entry,
+    download_note_attachment,
+    extract_note_attachments,
+    fetch_note_detail,
+    infer_attachment_extension,
+    list_notes_and_folders,
+    list_private_notes,
+    list_todos,
+    note_xml_to_markdown,
+    render_todos_markdown,
+    summarize_notes,
 )
 from paths import (
     RECORDER_CATEGORY_LABELS,
@@ -99,8 +131,23 @@ from recorder import (
     list_recordings_ex,
     summarize_recordings,
 )
+from sms import (
+    build_sms_conversation_markdowns,
+    list_locked_sms,
+    list_sms_threads,
+    list_thread_messages,
+    merge_sms_records,
+    render_sms_csv,
+)
+from structured_io import (
+    atomic_write_bytes_file,
+    read_existing_json_file,
+    sanitize_structured_name,
+    write_structured_for_repair,
+)
 
-VALID_TASK_TYPES = ("gallery", "recorder", "drive")
+VALID_TASK_TYPES = ("gallery", "recorder", "drive", "note", "contact", "sms", "calllog")
+STRUCTURED_TASK_TYPES = frozenset({"note", "contact", "sms", "calllog"})
 VALID_SCHEDULES = ("manual", "1h", "6h", "12h", "24h", "daily")
 SCHEDULE_SECONDS = {
     "1h": 3600,
@@ -334,6 +381,7 @@ class MiCloudBackupService:
         self._album_cache: dict[str, dict[str, Any]] = {}
         self._recorder_summary_cache: dict[str, dict[str, Any]] = {}
         self._drive_folders_cache: dict[str, dict[str, Any]] = {}
+        self._note_summary_cache: dict[str, dict[str, Any]] = {}
         self._session_gens: dict[str, int] = {}
 
         cfg = _safe_load_json(self._config_path)
@@ -408,6 +456,10 @@ class MiCloudBackupService:
             "gallery": "云相册备份",
             "recorder": "云录音备份",
             "drive": "云盘备份",
+            "note": "云笔记备份",
+            "contact": "通讯录备份",
+            "sms": "短信备份",
+            "calllog": "通话记录备份",
         }
         prefix = prefix_map.get(task_type, "云相册备份")
         return f"{prefix}：{clean}"[:120]
@@ -710,10 +762,10 @@ class MiCloudBackupService:
                 else []
             ),
             "includePrivateAlbum": bool(t.get("includePrivateAlbum")) if task_type == "gallery" else False,
-            "privateParentPath": str(t.get("privateParentPath") or "") if task_type == "gallery" else "",
-            "privateFolderName": str(t.get("privateFolderName") or "") if task_type == "gallery" else "",
-            "privateHideDot": bool(t.get("privateHideDot", True)) if task_type == "gallery" else True,
-            "privateEffectivePath": str(t.get("privateEffectivePath") or "") if task_type == "gallery" else "",
+            "privateParentPath": str(t.get("privateParentPath") or "") if task_type in ("gallery", "note") else "",
+            "privateFolderName": str(t.get("privateFolderName") or "") if task_type in ("gallery", "note") else "",
+            "privateHideDot": bool(t.get("privateHideDot", True)) if task_type in ("gallery", "note") else True,
+            "privateEffectivePath": str(t.get("privateEffectivePath") or "") if task_type in ("gallery", "note") else "",
             "dirPreset": str(t.get("dirPreset") or default_preset),
             "mediaFilter": str(t.get("mediaFilter") or "all") if task_type == "gallery" else "all",
             "xmpSidecar": bool(t.get("xmpSidecar", False)) if task_type == "gallery" else False,
@@ -734,6 +786,16 @@ class MiCloudBackupService:
             ),
             "includeDriveRootFiles": bool(t.get("includeDriveRootFiles", True)) if task_type == "drive" else False,
             "driveSyncMode": str(t.get("driveSyncMode") or "smart") if task_type == "drive" else "smart",
+            "includeTodo": bool(t.get("includeTodo", True)) if task_type == "note" else False,
+            "noteArchiveHistory": bool(t.get("noteArchiveHistory", True)) if task_type == "note" else False,
+            "includePrivateNotes": bool(t.get("includePrivateNotes", False)) if task_type == "note" else False,
+            "contactSnapshotRetention": int(t.get("contactSnapshotRetention") or 0) if task_type == "contact" else 0,
+            "smsIncludeLocked": bool(t.get("smsIncludeLocked", True)) if task_type == "sms" else False,
+            "smsExportMarkdown": bool(t.get("smsExportMarkdown", True)) if task_type == "sms" else False,
+            "smsExportCsv": bool(t.get("smsExportCsv", True)) if task_type == "sms" else False,
+            "smsLookupContacts": bool(t.get("smsLookupContacts", True)) if task_type == "sms" else False,
+            "calllogExportCsv": bool(t.get("calllogExportCsv", True)) if task_type == "calllog" else False,
+            "calllogLookupContacts": bool(t.get("calllogLookupContacts", True)) if task_type == "calllog" else False,
             "enabled": bool(t.get("enabled", True)),
             "syncedCount": synced_count,
             "failedCount": failed_count,
@@ -939,6 +1001,8 @@ class MiCloudBackupService:
                     self._session_gens[account_id] = self._session_gens.get(account_id, 0) + 1
                 self._album_cache.pop(account_id, None)
                 self._recorder_summary_cache.pop(account_id, None)
+                self._drive_folders_cache.pop(account_id, None)
+                self._note_summary_cache.pop(account_id, None)
                 self._save_config_locked()
             self._reconcile_realtime()
             with self._lock:
@@ -1039,6 +1103,7 @@ class MiCloudBackupService:
             self._album_cache.pop(account_id, None)
             self._recorder_summary_cache.pop(account_id, None)
             self._drive_folders_cache.pop(account_id, None)
+            self._note_summary_cache.pop(account_id, None)
             self._session_gens.pop(account_id, None)
             ledger = self._ledgers.pop(account_id, None)
             if ledger is not None:
@@ -1156,6 +1221,34 @@ class MiCloudBackupService:
             "cached": False,
         }
 
+    def get_note_summary(self, account_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            cached = self._note_summary_cache.get(account_id)
+        if cached and not refresh and (time.time() - cached["fetchedAt"]) < 300:
+            return {
+                "noteCount": cached["noteCount"],
+                "folderCount": cached["folderCount"],
+                "privateNoteCount": cached["privateNoteCount"],
+                "todoCount": cached["todoCount"],
+                "folders": cached["folders"],
+                "cached": True,
+            }
+        client = self._get_client(account_id)
+        data = summarize_notes(client)
+        with self._lock:
+            self._note_summary_cache[account_id] = {
+                "fetchedAt": time.time(),
+                "noteCount": data["noteCount"],
+                "folderCount": data["folderCount"],
+                "privateNoteCount": data["privateNoteCount"],
+                "todoCount": data["todoCount"],
+                "folders": data["folders"],
+            }
+        return {
+            **data,
+            "cached": False,
+        }
+
     # ------------------------------------------------------------------
     # Storage Browsing (read-only) & Validated mkdir
     # ------------------------------------------------------------------
@@ -1218,7 +1311,7 @@ class MiCloudBackupService:
 
         task_type = str(payload.get("taskType") or "gallery").strip()
         if task_type not in VALID_TASK_TYPES:
-            raise MiCloudError("TASK_TYPE_UNSUPPORTED", "不支持的任务类型，仅支持云相册、云录音或云盘", 400)
+            raise MiCloudError("TASK_TYPE_UNSUPPORTED", "不支持的任务类型", 400)
 
         target_dir_raw = str(payload.get("targetDir") or "").strip()
         if not target_dir_raw:
@@ -1442,6 +1535,315 @@ class MiCloudBackupService:
                 view = self._public_task_view(task_id)
             return {"task": view, "privateEffectivePath": "", "cursorReset": cursor_reset}
 
+        if task_type == "note":
+            include_todo = bool(payload.get("includeTodo", True))
+            note_archive_history = bool(payload.get("noteArchiveHistory", True))
+            include_private_notes = bool(payload.get("includePrivateNotes", False))
+            private_notes_confirmed = bool(payload.get("privateNotesConfirmed", False))
+            realtime_enabled = bool(payload.get("realtimeEnabled", False))
+
+            private_parent = ""
+            private_folder = ""
+            private_hide_dot = bool(payload.get("privateHideDot", True))
+            private_effective_path = ""
+            if include_private_notes:
+                was_enabled = bool(prev_task and prev_task.get("includePrivateNotes"))
+                if not was_enabled and not private_notes_confirmed:
+                    raise MiCloudError("PRIVATE_CONFIRM_REQUIRED", "首次启用私密笔记备份须完成二次确认", 400)
+                private_parent_raw = str(payload.get("privateParentPath") or target_dir).strip()
+                private_folder_raw = str(payload.get("privateFolderName") or "")
+                _, eff_logical, _ = validate_private_album_target(
+                    self.sandbox,
+                    private_parent_raw,
+                    private_folder_raw,
+                    private_hide_dot,
+                )
+                private_parent, _ = self.sandbox.normalize_logical_and_host_path(private_parent_raw)
+                private_folder = private_folder_raw
+                private_effective_path = eff_logical
+
+            with self._lock:
+                if is_new:
+                    task_id = f"task_{uuid.uuid4().hex[:10]}"
+                    prev = {}
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                    prev_target = str(prev.get("targetDir") or "")
+                    prev_priv_eff = str(prev.get("privateEffectivePath") or "") if prev.get("includePrivateNotes") else ""
+                    target_changed = prev_target != target_dir or (
+                        include_private_notes and prev_priv_eff and prev_priv_eff != private_effective_path
+                    )
+                    if target_changed:
+                        with self._queue_cond:
+                            is_running = (
+                                self._active_job is not None
+                                and str(self._active_job.get("taskId") or "") == task_id
+                            )
+                        if is_running:
+                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录", 409)
+                        if account_id in self._accounts_meta:
+                            try:
+                                self._get_ledger(account_id).reset_task_target_state(task_id)
+                                cursor_reset = True
+                            except Exception:
+                                pass
+                self._tasks[task_id] = {
+                    "id": task_id,
+                    "name": name,
+                    "accountId": account_id,
+                    "taskType": "note",
+                    "targetDir": target_dir,
+                    "selectedAlbumIds": [],
+                    "selectedSharedAlbumIds": [],
+                    "selectedCategories": [],
+                    "includePrivateAlbum": False,
+                    "privateParentPath": private_parent,
+                    "privateFolderName": private_folder,
+                    "privateHideDot": private_hide_dot,
+                    "privateEffectivePath": private_effective_path,
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "all",
+                    "xmpSidecar": False,
+                    "metadataSidecar": False,
+                    "audioTagBackfillMp3": False,
+                    "includeTodo": include_todo,
+                    "noteArchiveHistory": note_archive_history,
+                    "includePrivateNotes": include_private_notes,
+                    "schedule": schedule,
+                    "dailyTime": daily_time,
+                    "speedLimitKBps": speed_limit,
+                    "exifBackfillJpeg": False,
+                    "realtimeEnabled": realtime_enabled,
+                    "enabled": enabled,
+                    "lastRunAt": prev.get("lastRunAt"),
+                    "lastRunStatus": prev.get("lastRunStatus", ""),
+                    "lastRunMessage": prev.get("lastRunMessage", ""),
+                    "createdAt": prev.get("createdAt") or _now_ts(),
+                    "updatedAt": _now_ts(),
+                }
+                self._save_config_locked()
+            if not enabled or not realtime_enabled:
+                with self._queue_cond:
+                    self._pending_realtime_tasks.discard(task_id)
+            self._reconcile_realtime()
+            with self._lock:
+                view = self._public_task_view(task_id)
+            return {"task": view, "privateEffectivePath": private_effective_path, "cursorReset": cursor_reset}
+
+        if task_type == "contact":
+            try:
+                retention = int(payload.get("contactSnapshotRetention") or 0)
+            except (TypeError, ValueError) as exc:
+                raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量须为 0 至 365 的整数", 400) from exc
+            if retention < 0 or retention > 365:
+                raise MiCloudError("TASK_INVALID_RETENTION", "历史快照保留数量范围为 0 至 365（0 表示无限保留）", 400)
+            realtime_enabled = bool(payload.get("realtimeEnabled", False))
+
+            with self._lock:
+                if is_new:
+                    task_id = f"task_{uuid.uuid4().hex[:10]}"
+                    prev = {}
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                    if str(prev.get("targetDir") or "") != target_dir:
+                        with self._queue_cond:
+                            is_running = (
+                                self._active_job is not None
+                                and str(self._active_job.get("taskId") or "") == task_id
+                            )
+                        if is_running:
+                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录", 409)
+                        if account_id in self._accounts_meta:
+                            try:
+                                self._get_ledger(account_id).reset_task_target_state(task_id)
+                                cursor_reset = True
+                            except Exception:
+                                pass
+                self._tasks[task_id] = {
+                    "id": task_id,
+                    "name": name,
+                    "accountId": account_id,
+                    "taskType": "contact",
+                    "targetDir": target_dir,
+                    "selectedAlbumIds": [],
+                    "selectedSharedAlbumIds": [],
+                    "selectedCategories": [],
+                    "includePrivateAlbum": False,
+                    "privateParentPath": "",
+                    "privateFolderName": "",
+                    "privateHideDot": True,
+                    "privateEffectivePath": "",
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "all",
+                    "xmpSidecar": False,
+                    "metadataSidecar": False,
+                    "audioTagBackfillMp3": False,
+                    "contactSnapshotRetention": retention,
+                    "schedule": schedule,
+                    "dailyTime": daily_time,
+                    "speedLimitKBps": 0,
+                    "exifBackfillJpeg": False,
+                    "realtimeEnabled": realtime_enabled,
+                    "enabled": enabled,
+                    "lastRunAt": prev.get("lastRunAt"),
+                    "lastRunStatus": prev.get("lastRunStatus", ""),
+                    "lastRunMessage": prev.get("lastRunMessage", ""),
+                    "createdAt": prev.get("createdAt") or _now_ts(),
+                    "updatedAt": _now_ts(),
+                }
+                self._save_config_locked()
+            if not enabled or not realtime_enabled:
+                with self._queue_cond:
+                    self._pending_realtime_tasks.discard(task_id)
+            self._reconcile_realtime()
+            with self._lock:
+                view = self._public_task_view(task_id)
+            return {"task": view, "privateEffectivePath": "", "cursorReset": cursor_reset}
+
+        if task_type == "sms":
+            sms_include_locked = bool(payload.get("smsIncludeLocked", True))
+            sms_export_md = bool(payload.get("smsExportMarkdown", True))
+            sms_export_csv = bool(payload.get("smsExportCsv", True))
+            sms_lookup_contacts = bool(payload.get("smsLookupContacts", True))
+            realtime_enabled = bool(payload.get("realtimeEnabled", False))
+
+            with self._lock:
+                if is_new:
+                    task_id = f"task_{uuid.uuid4().hex[:10]}"
+                    prev = {}
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                    if str(prev.get("targetDir") or "") != target_dir:
+                        with self._queue_cond:
+                            is_running = (
+                                self._active_job is not None
+                                and str(self._active_job.get("taskId") or "") == task_id
+                            )
+                        if is_running:
+                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录", 409)
+                        if account_id in self._accounts_meta:
+                            try:
+                                self._get_ledger(account_id).reset_task_target_state(task_id)
+                                cursor_reset = True
+                            except Exception:
+                                pass
+                self._tasks[task_id] = {
+                    "id": task_id,
+                    "name": name,
+                    "accountId": account_id,
+                    "taskType": "sms",
+                    "targetDir": target_dir,
+                    "selectedAlbumIds": [],
+                    "selectedSharedAlbumIds": [],
+                    "selectedCategories": [],
+                    "includePrivateAlbum": False,
+                    "privateParentPath": "",
+                    "privateFolderName": "",
+                    "privateHideDot": True,
+                    "privateEffectivePath": "",
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "all",
+                    "xmpSidecar": False,
+                    "metadataSidecar": False,
+                    "audioTagBackfillMp3": False,
+                    "smsIncludeLocked": sms_include_locked,
+                    "smsExportMarkdown": sms_export_md,
+                    "smsExportCsv": sms_export_csv,
+                    "smsLookupContacts": sms_lookup_contacts,
+                    "schedule": schedule,
+                    "dailyTime": daily_time,
+                    "speedLimitKBps": 0,
+                    "exifBackfillJpeg": False,
+                    "realtimeEnabled": realtime_enabled,
+                    "enabled": enabled,
+                    "lastRunAt": prev.get("lastRunAt"),
+                    "lastRunStatus": prev.get("lastRunStatus", ""),
+                    "lastRunMessage": prev.get("lastRunMessage", ""),
+                    "createdAt": prev.get("createdAt") or _now_ts(),
+                    "updatedAt": _now_ts(),
+                }
+                self._save_config_locked()
+            if not enabled or not realtime_enabled:
+                with self._queue_cond:
+                    self._pending_realtime_tasks.discard(task_id)
+            self._reconcile_realtime()
+            with self._lock:
+                view = self._public_task_view(task_id)
+            return {"task": view, "privateEffectivePath": "", "cursorReset": cursor_reset}
+
+        if task_type == "calllog":
+            calllog_export_csv = bool(payload.get("calllogExportCsv", True))
+            calllog_lookup_contacts = bool(payload.get("calllogLookupContacts", True))
+
+            with self._lock:
+                if is_new:
+                    task_id = f"task_{uuid.uuid4().hex[:10]}"
+                    prev = {}
+                else:
+                    if task_id not in self._tasks:
+                        raise MiCloudError("TASK_NOT_FOUND", "要更新的备份任务不存在", 404)
+                    prev = self._tasks[task_id]
+                    if str(prev.get("targetDir") or "") != target_dir:
+                        with self._queue_cond:
+                            is_running = (
+                                self._active_job is not None
+                                and str(self._active_job.get("taskId") or "") == task_id
+                            )
+                        if is_running:
+                            raise MiCloudError("TASK_RUNNING", "任务正在运行，请先停止后再修改目标目录", 409)
+                        if account_id in self._accounts_meta:
+                            try:
+                                self._get_ledger(account_id).reset_task_target_state(task_id)
+                                cursor_reset = True
+                            except Exception:
+                                pass
+                self._tasks[task_id] = {
+                    "id": task_id,
+                    "name": name,
+                    "accountId": account_id,
+                    "taskType": "calllog",
+                    "targetDir": target_dir,
+                    "selectedAlbumIds": [],
+                    "selectedSharedAlbumIds": [],
+                    "selectedCategories": [],
+                    "includePrivateAlbum": False,
+                    "privateParentPath": "",
+                    "privateFolderName": "",
+                    "privateHideDot": True,
+                    "privateEffectivePath": "",
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "all",
+                    "xmpSidecar": False,
+                    "metadataSidecar": False,
+                    "audioTagBackfillMp3": False,
+                    "calllogExportCsv": calllog_export_csv,
+                    "calllogLookupContacts": calllog_lookup_contacts,
+                    "schedule": schedule,
+                    "dailyTime": daily_time,
+                    "speedLimitKBps": 0,
+                    "exifBackfillJpeg": False,
+                    "realtimeEnabled": False,
+                    "enabled": enabled,
+                    "lastRunAt": prev.get("lastRunAt"),
+                    "lastRunStatus": prev.get("lastRunStatus", ""),
+                    "lastRunMessage": prev.get("lastRunMessage", ""),
+                    "createdAt": prev.get("createdAt") or _now_ts(),
+                    "updatedAt": _now_ts(),
+                }
+                self._save_config_locked()
+            with self._queue_cond:
+                self._pending_realtime_tasks.discard(task_id)
+            self._reconcile_realtime()
+            with self._lock:
+                view = self._public_task_view(task_id)
+            return {"task": view, "privateEffectivePath": "", "cursorReset": cursor_reset}
+
         selected_albums = [
             str(a).strip()
             for a in (payload.get("selectedAlbumIds") or [])
@@ -1569,7 +1971,7 @@ class MiCloudBackupService:
         t_dir = str(active_task.get("targetDir") or "")
         if t_dir:
             dirs.append(t_dir)
-        if active_task.get("includePrivateAlbum"):
+        if active_task.get("includePrivateAlbum") or active_task.get("includePrivateNotes"):
             p_dir = str(active_task.get("privateEffectivePath") or "")
             if p_dir:
                 dirs.append(p_dir)
@@ -1630,13 +2032,17 @@ class MiCloudBackupService:
             if task is None:
                 raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
             target_dir = str(task.get("targetDir") or "")
-            private_eff = str(task.get("privateEffectivePath") or "") if task.get("includePrivateAlbum") else ""
+            private_eff = (
+                str(task.get("privateEffectivePath") or "")
+                if (task.get("includePrivateAlbum") or task.get("includePrivateNotes"))
+                else ""
+            )
             other_dirs: list[str] = []
             for other in self._tasks.values():
                 ot = str(other.get("targetDir") or "")
                 if ot:
                     other_dirs.append(ot)
-                if other.get("includePrivateAlbum"):
+                if other.get("includePrivateAlbum") or other.get("includePrivateNotes"):
                     op = str(other.get("privateEffectivePath") or "")
                     if op:
                         other_dirs.append(op)
@@ -2747,13 +3153,756 @@ class MiCloudBackupService:
 
     def _resolve_synced_item_paths(self, task: dict[str, Any], row: dict[str, Any]) -> tuple[str, Path]:
         rel = str(row.get("relPath") or "").strip()
-        if str(row.get("albumId") or "") == PRIVATE_ALBUM_ID and rel.startswith("/"):
+        if str(row.get("albumId") or "") in (PRIVATE_ALBUM_ID, PRIVATE_NOTE_FOLDER_ID) and rel.startswith("/"):
             logical = rel
         elif rel.startswith("/"):
             logical = rel
         else:
             logical = f"{str(task['targetDir']).rstrip('/')}/{rel.lstrip('/')}"
         return self.sandbox.normalize_logical_and_host_path(logical)
+
+    def _structured_file_sha1(self, host_path: Path) -> str | None:
+        if host_path.is_symlink() or not host_path.exists() or not host_path.is_file():
+            return None
+        try:
+            import hashlib as _hl
+
+            h = _hl.sha1()
+            with host_path.open("rb") as rf:
+                while True:
+                    buf = rf.read(65536)
+                    if not buf:
+                        break
+                    h.update(buf)
+            return h.hexdigest().lower()
+        except OSError:
+            return None
+
+    def _write_versioned_structured_file(
+        self,
+        *,
+        task_id: str,
+        ledger: AccountLedger,
+        item_id: str,
+        album_id: str,
+        root_logical: str,
+        rel_path: str,
+        is_absolute_rel: bool,
+        file_name: str,
+        data: bytes,
+        media_type: str,
+        mime_type: str,
+        mtime_ms: int,
+        archive_history: bool,
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+    ) -> bool:
+        """Write a structured archive file only if changed or missing; optionally archive previous version."""
+        import hashlib as _hl
+
+        new_sha1 = _hl.sha1(data).hexdigest().lower()
+        logical_path = rel_path if is_absolute_rel else f"{root_logical.rstrip('/')}/{rel_path.lstrip('/')}"
+        _, host_path = self.sandbox.normalize_logical_and_host_path(logical_path)
+        existing_sha1 = self._structured_file_sha1(host_path)
+        if existing_sha1 == new_sha1:
+            ledger.record_synced_item(
+                task_id=task_id,
+                item_id=item_id,
+                album_id=album_id,
+                is_shared=False,
+                file_name=file_name,
+                rel_path=rel_path,
+                size_bytes=len(data),
+                sha1=new_sha1,
+                disk_sha1=new_sha1,
+                media_type=media_type,
+                mime_type=mime_type,
+                date_taken_ms=mtime_ms,
+            )
+            stats["skipped"] += 1
+            return False
+
+        if archive_history and existing_sha1 is not None:
+            hist_rel = rel_path
+            if is_absolute_rel and rel_path.startswith(root_logical.rstrip("/") + "/"):
+                hist_rel = rel_path[len(root_logical.rstrip("/")) + 1 :]
+            try:
+                archive_drive_file_to_history(
+                    self.sandbox,
+                    root_logical,
+                    host_path,
+                    hist_rel,
+                    cancel_event=cancel_event,
+                )
+            except (MiCloudError, SecurityBoundaryError, FileNotFoundError, OSError):
+                pass
+
+        _, written_len, written_sha1 = atomic_write_bytes_file(
+            self.sandbox,
+            logical_path,
+            data,
+            cancel_event=cancel_event,
+            overwrite=True,
+            mtime_ms=mtime_ms,
+        )
+        ledger.record_synced_item(
+            task_id=task_id,
+            item_id=item_id,
+            album_id=album_id,
+            is_shared=False,
+            file_name=file_name,
+            rel_path=rel_path,
+            size_bytes=written_len,
+            sha1=written_sha1,
+            disk_sha1=written_sha1,
+            media_type=media_type,
+            mime_type=mime_type,
+            date_taken_ms=mtime_ms,
+        )
+        stats["downloaded"] += 1
+        stats["bytes"] += written_len
+        return True
+
+    def _execute_note_sync(
+        self,
+        *,
+        task: dict[str, Any],
+        client: MiCloudClient,
+        ledger: AccountLedger,
+        micloud_keys: dict[int, str],
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+    ) -> tuple[str, str]:
+        task_id = str(task["id"])
+        target_dir = str(task["targetDir"]).rstrip("/")
+        include_todo = bool(task.get("includeTodo", True))
+        archive_history = bool(task.get("noteArchiveHistory", True))
+        include_private = bool(task.get("includePrivateNotes", False))
+        private_eff = str(task.get("privateEffectivePath") or "").rstrip("/") if include_private else ""
+
+        self._safe_cleanup_stale_staging(target_dir, private_eff)
+        self._update_progress(phase="scanning", processed=0, totalItems=None, percent=None)
+
+        reg_entries, folders = list_notes_and_folders(client, cancel_event=cancel_event)
+        work_items: list[tuple[dict[str, Any], bool]] = [(e, False) for e in reg_entries]
+        if include_private and private_eff:
+            priv_entries = list_private_notes(client, cancel_event=cancel_event)
+            work_items.extend((e, True) for e in priv_entries)
+
+        total_items = len(work_items) + (1 if include_todo else 0)
+        self._update_progress(
+            phase="downloading",
+            processed=0,
+            totalItems=total_items,
+            percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
+        )
+
+        processed = 0
+        for summary_entry, is_private in work_items:
+            if cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            nid = str(summary_entry.get("id") or "").strip()
+            if not nid:
+                processed += 1
+                continue
+            try:
+                detail = fetch_note_detail(client, nid)
+            except ItemDeletedOnCloudError:
+                stats["skipped"] += 1
+                processed += 1
+                continue
+            except (TaskCancelledError, E2eeError):
+                raise
+            except MiCloudError as exc:
+                if exc.code == "AUTH_EXPIRED":
+                    raise
+                stats["failed"] += 1
+                ledger.record_failed_item(
+                    task_id=task_id,
+                    item_id=f"note:{nid}",
+                    album_id=PRIVATE_NOTE_FOLDER_ID if is_private else str(summary_entry.get("folderId") or "0"),
+                    is_shared=False,
+                    file_name=f"note_{nid}",
+                    error_code=exc.code,
+                    error_message=str(exc),
+                    attempts=1,
+                    item_json=json.dumps({"id": nid, "isPrivate": is_private}, ensure_ascii=False),
+                )
+                processed += 1
+                continue
+
+            decrypted = decrypt_note_entry(detail, micloud_keys)
+            fid = str(decrypted.get("folderId") or summary_entry.get("folderId") or "0").strip() or "0"
+            if is_private:
+                folder_name = "私密笔记"
+                base_logical_dir = private_eff
+                root_for_history = private_eff
+                rel_prefix = ""
+            else:
+                folder_name = folders.get(fid) or NOTE_DEFAULT_FOLDER_LABEL
+                safe_folder = sanitize_structured_name(folder_name, fid, default_prefix="folder", max_chars=50)
+                base_logical_dir = f"{target_dir}/{safe_folder}"
+                root_for_history = target_dir
+                rel_prefix = safe_folder
+
+            stem = build_note_stem(decrypted)
+            mtime_ms = _safe_date_taken_ms(decrypted.get("modifyDate") or decrypted.get("createDate"))
+            self._update_progress(
+                phase="downloading",
+                currentFile=f"{stem}.md",
+                processed=processed,
+                totalItems=total_items,
+                percent=_compute_progress_percent(processed, total_items, allow_complete=False),
+            )
+
+            attachments = extract_note_attachments(decrypted)
+            att_rel_map: dict[str, str] = {}
+            if attachments:
+                att_logical_dir = f"{base_logical_dir}/attachments"
+                _, att_host_dir = self.sandbox.normalize_logical_and_host_path(att_logical_dir)
+
+                def _ensure_att_dir(pl: str = att_logical_dir) -> Path:
+                    _, resolved = self.sandbox.ensure_host_dir(pl, validate_new_segments=False)
+                    return resolved
+
+                for att in attachments:
+                    att_id = att["fileId"]
+                    ext = infer_attachment_extension(att["mimeType"], ".bin")
+                    att_fname = f"{sanitize_id_segment(att_id, default='att')}{ext}"
+                    att_item_id = f"note_att:{nid}:{att_id}"
+                    existing_att = ledger.get_synced_item(task_id, att_item_id)
+                    if existing_att is not None:
+                        try:
+                            _, existing_att_host = self._resolve_synced_item_paths(task, existing_att)
+                            st_att = os.lstat(existing_att_host)
+                            expected_att_size = int(existing_att.get("sizeBytes") or 0)
+                            expected_att_sha1 = str(existing_att.get("sha1") or "").strip().lower()
+                            digest_ok = (not att["digest"]) or (expected_att_sha1 == att["digest"])
+                            size_ok = expected_att_size <= 0 or st_att.st_size == expected_att_size
+                            if (
+                                not stat.S_ISLNK(st_att.st_mode)
+                                and stat.S_ISREG(st_att.st_mode)
+                                and size_ok
+                                and digest_ok
+                            ):
+                                att_rel_map[att_id] = f"attachments/{existing_att['fileName']}"
+                                ledger.remove_failed_item(task_id, att_item_id)
+                                stats["skipped"] += 1
+                                continue
+                        except (SecurityBoundaryError, OSError):
+                            pass
+                    try:
+                        dl_res = download_note_attachment(
+                            client,
+                            file_id=att_id,
+                            mime_type=att["mimeType"],
+                            digest=att["digest"],
+                            micloud_keys=micloud_keys,
+                            sandbox=self.sandbox,
+                            dest_dir=att_host_dir,
+                            dest_logical_dir=att_logical_dir,
+                            final_filename=att_fname,
+                            ensure_dest_dir=_ensure_att_dir,
+                            speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
+                            cancel_event=cancel_event,
+                        )
+                        actual_att_name = str(dl_res.get("fileName") or att_fname)
+                        att_rel_map[att_id] = f"attachments/{actual_att_name}"
+                        stored_att_rel = (
+                            f"{att_logical_dir}/{actual_att_name}"
+                            if is_private
+                            else f"{rel_prefix}/attachments/{actual_att_name}"
+                        )
+                        ledger.record_synced_item(
+                            task_id=task_id,
+                            item_id=att_item_id,
+                            album_id=PRIVATE_NOTE_FOLDER_ID if is_private else fid,
+                            is_shared=False,
+                            file_name=actual_att_name,
+                            rel_path=stored_att_rel,
+                            size_bytes=int(dl_res.get("fileSize", dl_res["bytes"])),
+                            sha1=str(dl_res["sha1"]),
+                            disk_sha1=str(dl_res.get("diskSha1") or dl_res["sha1"]),
+                            media_type="attachment",
+                            mime_type=att["mimeType"],
+                            date_taken_ms=mtime_ms,
+                        )
+                        ledger.remove_failed_item(task_id, att_item_id)
+                        if dl_res["status"] == "downloaded":
+                            stats["downloaded"] += 1
+                            stats["bytes"] += int(dl_res["bytes"])
+                        else:
+                            stats["skipped"] += 1
+                    except ItemDeletedOnCloudError:
+                        stats["skipped"] += 1
+                    except (TaskCancelledError, E2eeError):
+                        raise
+                    except MiCloudError as exc:
+                        if exc.code == "AUTH_EXPIRED":
+                            raise
+                        stats["failed"] += 1
+                        ledger.record_failed_item(
+                            task_id=task_id,
+                            item_id=att_item_id,
+                            album_id=PRIVATE_NOTE_FOLDER_ID if is_private else fid,
+                            is_shared=False,
+                            file_name=att_fname,
+                            error_code=exc.code,
+                            error_message=str(exc),
+                            attempts=1,
+                            item_json=json.dumps({"noteId": nid, "fileId": att_id, "isPrivate": is_private}, ensure_ascii=False),
+                        )
+
+            md_text = note_xml_to_markdown(decrypted, folder_name, att_rel_map, is_private=is_private)
+            json_bytes = json.dumps(decrypted, ensure_ascii=False, indent=2).encode("utf-8")
+            md_bytes = md_text.encode("utf-8")
+            md_rel = f"{base_logical_dir}/{stem}.md" if is_private else f"{rel_prefix}/{stem}.md"
+            json_rel = f"{base_logical_dir}/{stem}.json" if is_private else f"{rel_prefix}/{stem}.json"
+
+            self._write_versioned_structured_file(
+                task_id=task_id,
+                ledger=ledger,
+                item_id=f"note_md:{nid}",
+                album_id=PRIVATE_NOTE_FOLDER_ID if is_private else fid,
+                root_logical=root_for_history,
+                rel_path=md_rel,
+                is_absolute_rel=is_private,
+                file_name=f"{stem}.md",
+                data=md_bytes,
+                media_type="document",
+                mime_type="text/markdown",
+                mtime_ms=mtime_ms,
+                archive_history=archive_history,
+                cancel_event=cancel_event,
+                stats=stats,
+            )
+            self._write_versioned_structured_file(
+                task_id=task_id,
+                ledger=ledger,
+                item_id=f"note_json:{nid}",
+                album_id=PRIVATE_NOTE_FOLDER_ID if is_private else fid,
+                root_logical=root_for_history,
+                rel_path=json_rel,
+                is_absolute_rel=is_private,
+                file_name=f"{stem}.json",
+                data=json_bytes,
+                media_type="document",
+                mime_type="application/json",
+                mtime_ms=mtime_ms,
+                archive_history=archive_history,
+                cancel_event=cancel_event,
+                stats=stats,
+            )
+            ledger.remove_failed_item(task_id, f"note:{nid}")
+            processed += 1
+
+        if include_todo:
+            if cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            self._update_progress(
+                phase="downloading",
+                currentFile="todos.md",
+                processed=processed,
+                totalItems=total_items,
+                percent=_compute_progress_percent(processed, total_items, allow_complete=False),
+            )
+            todos = list_todos(client, micloud_keys, cancel_event=cancel_event)
+            todo_json = json.dumps({"count": len(todos), "todos": todos}, ensure_ascii=False, indent=2).encode("utf-8")
+            todo_md = render_todos_markdown(todos).encode("utf-8")
+            self._write_versioned_structured_file(
+                task_id=task_id,
+                ledger=ledger,
+                item_id="todo:json",
+                album_id="todo",
+                root_logical=target_dir,
+                rel_path="todos/todos.json",
+                is_absolute_rel=False,
+                file_name="todos.json",
+                data=todo_json,
+                media_type="document",
+                mime_type="application/json",
+                mtime_ms=0,
+                archive_history=archive_history,
+                cancel_event=cancel_event,
+                stats=stats,
+            )
+            self._write_versioned_structured_file(
+                task_id=task_id,
+                ledger=ledger,
+                item_id="todo:md",
+                album_id="todo",
+                root_logical=target_dir,
+                rel_path="todos/todos.md",
+                is_absolute_rel=False,
+                file_name="todos.md",
+                data=todo_md,
+                media_type="document",
+                mime_type="text/markdown",
+                mtime_ms=0,
+                archive_history=archive_history,
+                cancel_event=cancel_event,
+                stats=stats,
+            )
+
+        if stats["failed"] > 0:
+            st = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
+            label = "备份失败" if st == "failed" else "备份完成（部分失败）"
+            return st, f"{label}：更新 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
+        return "succeeded", f"备份完成：更新 {stats['downloaded']}，跳过 {stats['skipped']}"
+
+    def _execute_contact_sync(
+        self,
+        *,
+        task: dict[str, Any],
+        client: MiCloudClient,
+        ledger: AccountLedger,
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+    ) -> tuple[str, str]:
+        task_id = str(task["id"])
+        target_dir = str(task["targetDir"]).rstrip("/")
+        retention = max(0, int(task.get("contactSnapshotRetention") or 0))
+        self._safe_cleanup_stale_staging(target_dir, "")
+        self._update_progress(phase="scanning", processed=0, totalItems=None, percent=None)
+
+        vcf_bytes = fetch_contacts_vcard(client, cancel_event=cancel_event)
+        groups: list[dict[str, Any]] = []
+        source = "initdata"
+        try:
+            contacts, groups = fetch_contacts_initdata(client, cancel_event=cancel_event)
+            if not contacts and vcf_bytes:
+                contacts = parse_vcard_contacts(vcf_bytes)
+                source = "vcard_fallback"
+        except TaskCancelledError:
+            raise
+        except MiCloudError as exc:
+            if exc.code == "AUTH_EXPIRED":
+                raise
+            contacts = parse_vcard_contacts(vcf_bytes) if vcf_bytes else []
+            source = "vcard_fallback"
+
+        payload_obj = {
+            "source": source,
+            "contactCount": len(contacts),
+            "groups": groups,
+            "contacts": contacts,
+        }
+        json_bytes = json.dumps(payload_obj, ensure_ascii=False, indent=2).encode("utf-8")
+
+        vcf_changed = self._write_versioned_structured_file(
+            task_id=task_id,
+            ledger=ledger,
+            item_id="contact:vcf",
+            album_id="contact",
+            root_logical=target_dir,
+            rel_path="contacts_latest.vcf",
+            is_absolute_rel=False,
+            file_name="contacts_latest.vcf",
+            data=vcf_bytes,
+            media_type="document",
+            mime_type="text/vcard",
+            mtime_ms=0,
+            archive_history=False,
+            cancel_event=cancel_event,
+            stats=stats,
+        )
+        json_changed = self._write_versioned_structured_file(
+            task_id=task_id,
+            ledger=ledger,
+            item_id="contact:json",
+            album_id="contact",
+            root_logical=target_dir,
+            rel_path="contacts_latest.json",
+            is_absolute_rel=False,
+            file_name="contacts_latest.json",
+            data=json_bytes,
+            media_type="document",
+            mime_type="application/json",
+            mtime_ms=0,
+            archive_history=False,
+            cancel_event=cancel_event,
+            stats=stats,
+        )
+
+        snap_dir_logical = f"{target_dir}/snapshots"
+        _, snap_dir_host = self.sandbox.normalize_logical_and_host_path(snap_dir_logical)
+        has_existing_snap = snap_dir_host.is_dir() and any(snap_dir_host.glob("contacts_*.vcf"))
+        if vcf_changed or json_changed or not has_existing_snap:
+            ts_str = datetime.fromtimestamp(_now_ts()).astimezone().strftime("%Y%m%d_%H%M%S")
+            snap_stem = f"contacts_{ts_str}"
+            counter = 1
+            while (snap_dir_host / f"{snap_stem}.vcf").exists() or (snap_dir_host / f"{snap_stem}.json").exists():
+                snap_stem = f"contacts_{ts_str}_{counter}"
+                counter += 1
+            atomic_write_bytes_file(
+                self.sandbox,
+                f"{snap_dir_logical}/{snap_stem}.vcf",
+                vcf_bytes,
+                cancel_event=cancel_event,
+                overwrite=False,
+            )
+            atomic_write_bytes_file(
+                self.sandbox,
+                f"{snap_dir_logical}/{snap_stem}.json",
+                json_bytes,
+                cancel_event=cancel_event,
+                overwrite=False,
+            )
+            prune_contact_snapshots(snap_dir_host, retention)
+
+        avatars = extract_contact_avatars(contacts)
+        if avatars:
+            avatar_logical_dir = f"{target_dir}/avatars"
+            for idx, av in enumerate(avatars):
+                if cancel_event.is_set():
+                    raise TaskCancelledError("任务已停止")
+                cid = av["contactId"]
+                fid = av["fileId"]
+                stem = f"{sanitize_id_segment(cid, default='c')}_{sanitize_id_segment(fid, default='av')[-8:]}"
+                self._update_progress(
+                    phase="downloading",
+                    currentFile=f"avatars/{stem}",
+                    processed=idx,
+                    totalItems=len(avatars),
+                    percent=_compute_progress_percent(idx, len(avatars), allow_complete=False),
+                )
+                try:
+                    dl_res = download_contact_avatar(
+                        client,
+                        file_id=fid,
+                        sandbox=self.sandbox,
+                        dest_logical_dir=avatar_logical_dir,
+                        stem=stem,
+                        cancel_event=cancel_event,
+                    )
+                    actual_name = str(dl_res["fileName"])
+                    av_item_id = f"contact_avatar:{fid}"
+                    ledger.record_synced_item(
+                        task_id=task_id,
+                        item_id=av_item_id,
+                        album_id="contact",
+                        is_shared=False,
+                        file_name=actual_name,
+                        rel_path=f"avatars/{actual_name}",
+                        size_bytes=int(dl_res["fileSize"]),
+                        sha1=str(dl_res["sha1"]),
+                        disk_sha1=str(dl_res["diskSha1"]),
+                        media_type="image",
+                        mime_type="",
+                        date_taken_ms=0,
+                    )
+                    ledger.remove_failed_item(task_id, av_item_id)
+                    if dl_res["status"] == "downloaded":
+                        stats["downloaded"] += 1
+                        stats["bytes"] += int(dl_res["bytes"])
+                    else:
+                        stats["skipped"] += 1
+                except ItemDeletedOnCloudError:
+                    stats["skipped"] += 1
+                except TaskCancelledError:
+                    raise
+                except MiCloudError as exc:
+                    if exc.code == "AUTH_EXPIRED":
+                        raise
+                    stats["failed"] += 1
+                    ledger.record_failed_item(
+                        task_id=task_id,
+                        item_id=f"contact_avatar:{fid}",
+                        album_id="contact",
+                        is_shared=False,
+                        file_name=stem,
+                        error_code=exc.code,
+                        error_message=str(exc),
+                        attempts=1,
+                        item_json=json.dumps({"contactId": cid, "fileId": fid}, ensure_ascii=False),
+                    )
+
+        if stats["failed"] > 0:
+            return "partial", f"通讯录备份完成（部分头像失败）：共 {len(contacts)} 位联系人，更新 {stats['downloaded']}，失败 {stats['failed']}"
+        return "succeeded", f"通讯录备份完成：共 {len(contacts)} 位联系人，更新 {stats['downloaded']}，跳过 {stats['skipped']}"
+
+    def _execute_sms_sync(
+        self,
+        *,
+        task: dict[str, Any],
+        client: MiCloudClient,
+        ledger: AccountLedger,
+        micloud_keys: dict[int, str],
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+    ) -> tuple[str, str]:
+        task_id = str(task["id"])
+        target_dir = str(task["targetDir"]).rstrip("/")
+        include_locked = bool(task.get("smsIncludeLocked", True))
+        export_md = bool(task.get("smsExportMarkdown", True))
+        export_csv = bool(task.get("smsExportCsv", True))
+        lookup_contacts = bool(task.get("smsLookupContacts", True))
+
+        self._safe_cleanup_stale_staging(target_dir, "")
+        self._update_progress(phase="scanning", processed=0, totalItems=None, percent=None)
+
+        phone_map = fetch_contact_phone_map(client, cancel_event=cancel_event) if lookup_contacts else {}
+        threads = list_sms_threads(client, cancel_event=cancel_event)
+        incoming: list[dict[str, Any]] = []
+        total_steps = len(threads) + (1 if include_locked else 0)
+        for idx, th in enumerate(threads):
+            if cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            tid = str(th.get("threadId") or th.get("id") or "").strip()
+            if not tid:
+                continue
+            self._update_progress(
+                phase="downloading",
+                currentFile=f"会话 {tid[-6:]}",
+                processed=idx,
+                totalItems=max(1, total_steps),
+                percent=_compute_progress_percent(idx, max(1, total_steps), allow_complete=False),
+            )
+            incoming.extend(list_thread_messages(client, tid, micloud_keys, cancel_event=cancel_event))
+
+        if include_locked:
+            incoming.extend(list_locked_sms(client, micloud_keys, cancel_event=cancel_event))
+
+        existing_raw = read_existing_json_file(self.sandbox, f"{target_dir}/sms_archive.json")
+        existing_msgs = (
+            existing_raw.get("messages")
+            if isinstance(existing_raw, dict) and isinstance(existing_raw.get("messages"), list)
+            else []
+        )
+        merged = merge_sms_records(existing_msgs, incoming, phone_map)
+        json_bytes = json.dumps(
+            {"count": len(merged), "messages": merged},
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+
+        self._write_versioned_structured_file(
+            task_id=task_id,
+            ledger=ledger,
+            item_id="sms:json",
+            album_id="sms",
+            root_logical=target_dir,
+            rel_path="sms_archive.json",
+            is_absolute_rel=False,
+            file_name="sms_archive.json",
+            data=json_bytes,
+            media_type="document",
+            mime_type="application/json",
+            mtime_ms=0,
+            archive_history=False,
+            cancel_event=cancel_event,
+            stats=stats,
+        )
+        if export_csv:
+            csv_bytes = render_sms_csv(merged, phone_map)
+            self._write_versioned_structured_file(
+                task_id=task_id,
+                ledger=ledger,
+                item_id="sms:csv",
+                album_id="sms",
+                root_logical=target_dir,
+                rel_path="sms_archive.csv",
+                is_absolute_rel=False,
+                file_name="sms_archive.csv",
+                data=csv_bytes,
+                media_type="document",
+                mime_type="text/csv",
+                mtime_ms=0,
+                archive_history=False,
+                cancel_event=cancel_event,
+                stats=stats,
+            )
+        if export_md:
+            for conv_key, fname, md_text in build_sms_conversation_markdowns(merged, phone_map):
+                self._write_versioned_structured_file(
+                    task_id=task_id,
+                    ledger=ledger,
+                    item_id=f"sms_conv:{conv_key}",
+                    album_id="sms",
+                    root_logical=target_dir,
+                    rel_path=f"conversations/{fname}",
+                    is_absolute_rel=False,
+                    file_name=fname,
+                    data=md_text.encode("utf-8"),
+                    media_type="document",
+                    mime_type="text/markdown",
+                    mtime_ms=0,
+                    archive_history=False,
+                    cancel_event=cancel_event,
+                    stats=stats,
+                )
+        return "succeeded", f"短信备份完成：共归档 {len(merged)} 条短信（更新 {stats['downloaded']}，跳过 {stats['skipped']}）"
+
+    def _execute_calllog_sync(
+        self,
+        *,
+        task: dict[str, Any],
+        client: MiCloudClient,
+        ledger: AccountLedger,
+        micloud_keys: dict[int, str],
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+    ) -> tuple[str, str]:
+        task_id = str(task["id"])
+        target_dir = str(task["targetDir"]).rstrip("/")
+        export_csv = bool(task.get("calllogExportCsv", True))
+        lookup_contacts = bool(task.get("calllogLookupContacts", True))
+
+        self._safe_cleanup_stale_staging(target_dir, "")
+        self._update_progress(phase="scanning", processed=0, totalItems=None, percent=None)
+
+        phone_map = fetch_contact_phone_map(client, cancel_event=cancel_event) if lookup_contacts else {}
+        incoming = list_calllogs(client, micloud_keys, cancel_event=cancel_event)
+        existing_raw = read_existing_json_file(self.sandbox, f"{target_dir}/calllog_archive.json")
+        existing_rows = (
+            existing_raw.get("records")
+            if isinstance(existing_raw, dict) and isinstance(existing_raw.get("records"), list)
+            else []
+        )
+        merged = merge_calllog_records(existing_rows, incoming, phone_map)
+        json_bytes = json.dumps(
+            {"count": len(merged), "records": merged},
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+
+        self._write_versioned_structured_file(
+            task_id=task_id,
+            ledger=ledger,
+            item_id="calllog:json",
+            album_id="calllog",
+            root_logical=target_dir,
+            rel_path="calllog_archive.json",
+            is_absolute_rel=False,
+            file_name="calllog_archive.json",
+            data=json_bytes,
+            media_type="document",
+            mime_type="application/json",
+            mtime_ms=0,
+            archive_history=False,
+            cancel_event=cancel_event,
+            stats=stats,
+        )
+        if export_csv:
+            csv_bytes = render_calllog_csv(merged, phone_map)
+            self._write_versioned_structured_file(
+                task_id=task_id,
+                ledger=ledger,
+                item_id="calllog:csv",
+                album_id="calllog",
+                root_logical=target_dir,
+                rel_path="calllog_archive.csv",
+                is_absolute_rel=False,
+                file_name="calllog_archive.csv",
+                data=csv_bytes,
+                media_type="document",
+                mime_type="text/csv",
+                mtime_ms=0,
+                archive_history=False,
+                cancel_event=cancel_event,
+                stats=stats,
+            )
+        return "succeeded", f"通话记录备份完成：共归档 {len(merged)} 条记录（更新 {stats['downloaded']}，跳过 {stats['skipped']}）"
 
     def _run_verify_body(
         self,
@@ -2993,6 +4142,7 @@ class MiCloudBackupService:
             and client_getter is not None
             and not account_auth_expired
             and max_cloud_probes > 0
+            and str(task.get("taskType") or "gallery") not in STRUCTURED_TASK_TYPES
         ):
             probe_client: MiCloudClient | None = None
             try:
@@ -3126,11 +4276,8 @@ class MiCloudBackupService:
         failed_errors: dict[str, str] = {}
 
         cloud_rec_map: dict[str, dict[str, Any]] = {}
-        if (
-            task_type == "recorder"
-            and client is not None
-            and any(str(e.get("action") or "") in ("redownload", "overwrite", "copy") for e in actions)
-        ):
+        repair_needed = any(str(e.get("action") or "") in ("redownload", "overwrite", "copy") for e in actions)
+        if task_type == "recorder" and client is not None and repair_needed:
             try:
                 cloud_recs = list_recordings(client, cancel_event=cancel_event)
                 cloud_rec_map = {str(r["id"]): r for r in cloud_recs if r.get("id")}
@@ -3142,6 +4289,59 @@ class MiCloudBackupService:
                 cloud_rec_map = {}
             except Exception:
                 cloud_rec_map = {}
+
+        # Batch-fetched caches for structured repair tasks (avoid repeated full pulls per item).
+        cached_note_folders: dict[str, str] | None = None
+        cached_todos: list[dict[str, Any]] | None = None
+        cached_contact_bundle: tuple[bytes, bytes] | None = None
+        cached_sms_bundle: tuple[list[dict[str, Any]], dict[str, str]] | None = None
+        cached_calllog_bundle: tuple[list[dict[str, Any]], dict[str, str]] | None = None
+        if task_type in STRUCTURED_TASK_TYPES and client is not None and repair_needed:
+            target_dir = str(task["targetDir"]).rstrip("/")
+            if task_type == "contact" and any(str(e.get("itemId") or "") in ("contact:vcf", "contact:json") for e in actions):
+                vcf_b = fetch_contacts_vcard(client, cancel_event=cancel_event)
+                groups: list[dict[str, Any]] = []
+                source = "initdata"
+                try:
+                    c_list, groups = fetch_contacts_initdata(client, cancel_event=cancel_event)
+                    if not c_list and vcf_b:
+                        c_list = parse_vcard_contacts(vcf_b)
+                        source = "vcard_fallback"
+                except MiCloudError as exc:
+                    if exc.code == "AUTH_EXPIRED":
+                        raise
+                    c_list = parse_vcard_contacts(vcf_b) if vcf_b else []
+                    source = "vcard_fallback"
+                j_b = json.dumps({"source": source, "contactCount": len(c_list), "groups": groups, "contacts": c_list}, ensure_ascii=False, indent=2).encode("utf-8")
+                cached_contact_bundle = (vcf_b, j_b)
+            elif task_type == "sms":
+                pmap = fetch_contact_phone_map(client, cancel_event=cancel_event) if bool(task.get("smsLookupContacts", True)) else {}
+                inc: list[dict[str, Any]] = []
+                for th in list_sms_threads(client, cancel_event=cancel_event):
+                    tid = str(th.get("threadId") or th.get("id") or "").strip()
+                    if tid:
+                        inc.extend(list_thread_messages(client, tid, gallery_keys, cancel_event=cancel_event))
+                if bool(task.get("smsIncludeLocked", True)):
+                    inc.extend(list_locked_sms(client, gallery_keys, cancel_event=cancel_event))
+                ex_raw = read_existing_json_file(self.sandbox, f"{target_dir}/sms_archive.json")
+                ex_msgs = ex_raw.get("messages") if isinstance(ex_raw, dict) and isinstance(ex_raw.get("messages"), list) else []
+                cached_sms_bundle = (merge_sms_records(ex_msgs, inc, pmap), pmap)
+            elif task_type == "calllog":
+                pmap = fetch_contact_phone_map(client, cancel_event=cancel_event) if bool(task.get("calllogLookupContacts", True)) else {}
+                inc = list_calllogs(client, gallery_keys, cancel_event=cancel_event)
+                ex_raw = read_existing_json_file(self.sandbox, f"{target_dir}/calllog_archive.json")
+                ex_rows = ex_raw.get("records") if isinstance(ex_raw, dict) and isinstance(ex_raw.get("records"), list) else []
+                cached_calllog_bundle = (merge_calllog_records(ex_rows, inc, pmap), pmap)
+            elif task_type == "note":
+                if any(str(e.get("itemId") or "").startswith("note_md:") for e in actions):
+                    try:
+                        _, cached_note_folders = list_notes_and_folders(client, cancel_event=cancel_event)
+                    except MiCloudError as exc:
+                        if exc.code == "AUTH_EXPIRED":
+                            raise
+                        cached_note_folders = {"0": NOTE_DEFAULT_FOLDER_LABEL}
+                if any(str(e.get("itemId") or "").startswith("todo:") for e in actions):
+                    cached_todos = list_todos(client, gallery_keys, cancel_event=cancel_event)
 
         try:
             for idx, entry in enumerate(actions):
@@ -3192,10 +4392,17 @@ class MiCloudBackupService:
                         if "/" in logical_path
                         else self.sandbox.default_logical_root
                     )
-                    if alb_id == PRIVATE_ALBUM_ID:
-                        if "/" not in parent_logical:
+                    if alb_id == PRIVATE_ALBUM_ID or (task_type == "note" and alb_id == PRIVATE_NOTE_FOLDER_ID):
+                        is_priv_note_att = (
+                            task_type == "note"
+                            and alb_id == PRIVATE_NOTE_FOLDER_ID
+                            and item_id.startswith("note_att:")
+                            and parent_logical.endswith("/attachments")
+                        )
+                        private_root = parent_logical.rsplit("/", 1)[0] if is_priv_note_att else parent_logical
+                        if "/" not in private_root:
                             raise SecurityBoundaryError("PRIVATE_PARENT_INVALID", "历史私密相册路径无效", 400)
-                        parent_of_private, leaf_name = parent_logical.rsplit("/", 1)
+                        parent_of_private, leaf_name = private_root.rsplit("/", 1)
                         if not parent_of_private or not leaf_name:
                             raise SecurityBoundaryError("PRIVATE_PARENT_INVALID", "历史私密相册路径无效", 400)
                         hide_dot = leaf_name.startswith(".")
@@ -3208,9 +4415,16 @@ class MiCloudBackupService:
                             hide_dot,
                         )
 
-                        def _ensure_dir_priv(pp: str = priv_parent_logical, tl: str = target_logical) -> Path:
+                        def _ensure_dir_priv(
+                            pp: str = priv_parent_logical,
+                            tl: str = target_logical,
+                            pl: str = parent_logical,
+                            is_att: bool = is_priv_note_att,
+                        ) -> Path:
                             self.sandbox.ensure_host_dir(pp, validate_new_segments=True)
                             _, resolved = self.sandbox.ensure_host_dir(tl, validate_new_segments=False)
+                            if is_att:
+                                _, resolved = self.sandbox.ensure_host_dir(pl, validate_new_segments=False)
                             return resolved
 
                         ensure_fn = _ensure_dir_priv
@@ -3286,6 +4500,105 @@ class MiCloudBackupService:
                             force_target_path=host_path,
                             repair_mode=action,
                         )
+                    elif task_type == "note":
+                        if item_id.startswith("note_att:"):
+                            parts = item_id.split(":", 2)
+                            att_fid = parts[2] if len(parts) == 3 else ""
+                            res = download_note_attachment(
+                                client,
+                                file_id=att_fid,
+                                mime_type=str(row.get("mimeType") or ""),
+                                digest=str(row.get("sha1") or ""),
+                                micloud_keys=gallery_keys,
+                                sandbox=self.sandbox,
+                                dest_dir=host_path.parent,
+                                dest_logical_dir=parent_logical,
+                                final_filename=fname,
+                                ensure_dest_dir=ensure_fn,
+                                speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
+                                cancel_event=cancel_event,
+                                force_target_path=host_path,
+                                repair_mode=action,
+                            )
+                        elif item_id.startswith("todo:") and cached_todos is not None:
+                            data = (
+                                json.dumps({"count": len(cached_todos), "todos": cached_todos}, ensure_ascii=False, indent=2).encode("utf-8")
+                                if item_id == "todo:json"
+                                else render_todos_markdown(cached_todos).encode("utf-8")
+                            )
+                            res = write_structured_for_repair(self.sandbox, logical_path, data, item_id=item_id, repair_mode=action, cancel_event=cancel_event)
+                        elif item_id.startswith(("note_md:", "note_json:")):
+                            nid = item_id.split(":", 1)[1]
+                            detail = fetch_note_detail(client, nid)
+                            decrypted = decrypt_note_entry(detail, gallery_keys)
+                            if item_id.startswith("note_json:"):
+                                data = json.dumps(decrypted, ensure_ascii=False, indent=2).encode("utf-8")
+                            else:
+                                is_priv = alb_id == PRIVATE_NOTE_FOLDER_ID
+                                f_name = "私密笔记" if is_priv else ((cached_note_folders or {}).get(alb_id) or NOTE_DEFAULT_FOLDER_LABEL)
+                                att_map: dict[str, str] = {}
+                                for a in extract_note_attachments(decrypted):
+                                    att_row = ledger.get_synced_item(task_id, f"note_att:{nid}:{a['fileId']}")
+                                    att_name = (
+                                        str(att_row["fileName"])
+                                        if att_row is not None and att_row.get("fileName")
+                                        else f"{sanitize_id_segment(a['fileId'], default='att')}{infer_attachment_extension(a['mimeType'], '.bin')}"
+                                    )
+                                    att_map[a["fileId"]] = f"attachments/{att_name}"
+                                data = note_xml_to_markdown(decrypted, f_name, att_map, is_private=is_priv).encode("utf-8")
+                            res = write_structured_for_repair(
+                                self.sandbox,
+                                logical_path,
+                                data,
+                                item_id=item_id,
+                                repair_mode=action,
+                                cancel_event=cancel_event,
+                                mtime_ms=int(row.get("dateTakenMs") or 0),
+                            )
+                        else:
+                            raise ItemDeletedOnCloudError("不支持的笔记修复项")
+                    elif task_type == "contact":
+                        if item_id.startswith("contact_avatar:"):
+                            av_fid = item_id.split(":", 1)[1]
+                            res = download_contact_avatar(
+                                client,
+                                file_id=av_fid,
+                                sandbox=self.sandbox,
+                                dest_logical_dir=parent_logical,
+                                stem=Path(fname).stem,
+                                cancel_event=cancel_event,
+                                force_target_path=host_path,
+                                repair_mode=action,
+                            )
+                        elif cached_contact_bundle is not None and item_id in ("contact:vcf", "contact:json"):
+                            data = cached_contact_bundle[0] if item_id == "contact:vcf" else cached_contact_bundle[1]
+                            res = write_structured_for_repair(self.sandbox, logical_path, data, item_id=item_id, repair_mode=action, cancel_event=cancel_event)
+                        else:
+                            raise ItemDeletedOnCloudError("未找到可用的通讯录修复数据")
+                    elif task_type == "sms" and cached_sms_bundle is not None:
+                        merged_sms, pmap = cached_sms_bundle
+                        if item_id == "sms:json":
+                            data = json.dumps({"count": len(merged_sms), "messages": merged_sms}, ensure_ascii=False, indent=2).encode("utf-8")
+                        elif item_id == "sms:csv":
+                            data = render_sms_csv(merged_sms, pmap)
+                        elif item_id.startswith("sms_conv:"):
+                            conv_key = item_id.split(":", 1)[1]
+                            match = next((md for k, _, md in build_sms_conversation_markdowns(merged_sms, pmap) if k == conv_key), None)
+                            if match is None:
+                                raise ItemDeletedOnCloudError("未在云端找到对应短信会话")
+                            data = match.encode("utf-8")
+                        else:
+                            raise ItemDeletedOnCloudError("不支持的短信修复项")
+                        res = write_structured_for_repair(self.sandbox, logical_path, data, item_id=item_id, repair_mode=action, cancel_event=cancel_event)
+                    elif task_type == "calllog" and cached_calllog_bundle is not None:
+                        merged_calls, pmap = cached_calllog_bundle
+                        if item_id == "calllog:json":
+                            data = json.dumps({"count": len(merged_calls), "records": merged_calls}, ensure_ascii=False, indent=2).encode("utf-8")
+                        elif item_id == "calllog:csv":
+                            data = render_calllog_csv(merged_calls, pmap)
+                        else:
+                            raise ItemDeletedOnCloudError("不支持的通话记录修复项")
+                        res = write_structured_for_repair(self.sandbox, logical_path, data, item_id=item_id, repair_mode=action, cancel_event=cancel_event)
                     else:
                         res = download_and_decrypt_item(
                             client,
@@ -3326,7 +4639,15 @@ class MiCloudBackupService:
                         media_type=(
                             "audio"
                             if task_type == "recorder"
-                            else ("file" if task_type == "drive" else media_type)
+                            else (
+                                "file"
+                                if task_type == "drive"
+                                else (
+                                    str(row.get("mediaType") or "document")
+                                    if task_type in STRUCTURED_TASK_TYPES
+                                    else media_type
+                                )
+                            )
                         ),
                         mime_type=(
                             str(rec_item.get("mimeType") or row.get("mimeType") or "")
@@ -3734,6 +5055,55 @@ class MiCloudBackupService:
                             message = f"{label}：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
                         else:
                             message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
+                elif task_type in STRUCTURED_TASK_TYPES:
+                    micloud_keys = self._micloud_key_map(account_id) if task_type != "contact" else {}
+                    if mode == "repair":
+                        actions = list(extra_data.get("actions") or [])
+                        status, message = self._run_repair_body(
+                            task=task,
+                            client=client,
+                            ledger=ledger,
+                            gallery_keys=micloud_keys,
+                            album_names={},
+                            actions=actions,
+                            cancel_event=cancel_event,
+                            stats=stats,
+                        )
+                    elif task_type == "note":
+                        status, message = self._execute_note_sync(
+                            task=task,
+                            client=client,
+                            ledger=ledger,
+                            micloud_keys=micloud_keys,
+                            cancel_event=cancel_event,
+                            stats=stats,
+                        )
+                    elif task_type == "contact":
+                        status, message = self._execute_contact_sync(
+                            task=task,
+                            client=client,
+                            ledger=ledger,
+                            cancel_event=cancel_event,
+                            stats=stats,
+                        )
+                    elif task_type == "sms":
+                        status, message = self._execute_sms_sync(
+                            task=task,
+                            client=client,
+                            ledger=ledger,
+                            micloud_keys=micloud_keys,
+                            cancel_event=cancel_event,
+                            stats=stats,
+                        )
+                    else:
+                        status, message = self._execute_calllog_sync(
+                            task=task,
+                            client=client,
+                            ledger=ledger,
+                            micloud_keys=micloud_keys,
+                            cancel_event=cancel_event,
+                            stats=stats,
+                        )
                 else:
                     album_info = self.get_albums(account_id, refresh=False)
                     album_names = {a["albumId"]: a["name"] for a in album_info["albums"]}
@@ -4054,7 +5424,10 @@ class MiCloudBackupService:
                         continue
                     aid_key = str(t.get("accountId") or "")
                     if aid_key:
-                        needed_accounts.setdefault(aid_key, set()).update(TASK_TYPE_WATERMARKS[t_type])
+                        if t_type == "note" and not bool(t.get("includeTodo", True)):
+                            needed_accounts.setdefault(aid_key, set()).add(NOTE_WATERMARK_NAME)
+                        else:
+                            needed_accounts.setdefault(aid_key, set()).update(TASK_TYPE_WATERMARKS[t_type])
                 for aid in sorted(needed_accounts):
                     meta = self._accounts_meta.get(aid)
                     sess = self._sessions.get(aid)
@@ -4119,6 +5492,11 @@ class MiCloudBackupService:
             meta = self._accounts_meta.get(account_id)
             if not meta or str(meta.get("status") or "ok") == "auth_expired":
                 return
+            only_todo_wm = (
+                changed_watermarks is not None
+                and TODO_WATERMARK_NAME in changed_watermarks
+                and NOTE_WATERMARK_NAME not in changed_watermarks
+            )
             task_ids = [
                 tid
                 for tid, t in sorted(self._tasks.items())
@@ -4126,6 +5504,11 @@ class MiCloudBackupService:
                 and str(t.get("taskType") or "gallery") in target_types
                 and bool(t.get("enabled", True))
                 and bool(t.get("realtimeEnabled", False))
+                and not (
+                    only_todo_wm
+                    and str(t.get("taskType") or "") == "note"
+                    and not bool(t.get("includeTodo", True))
+                )
             ]
         for tid in task_ids:
             try:

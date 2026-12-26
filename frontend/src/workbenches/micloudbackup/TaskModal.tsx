@@ -16,6 +16,7 @@ import { computeTaskOverlaps, formatOverlapLabelPreview } from './overlap';
 import {
   driveSyncModeDesc,
   driveSyncModeLabel,
+  taskTypeLabel,
   type MiCloudAccountSummary,
   type MiCloudAlbumItem,
   type MiCloudDirPreset,
@@ -24,6 +25,7 @@ import {
   type MiCloudDriveScope,
   type MiCloudDriveSyncMode,
   type MiCloudMediaFilter,
+  type MiCloudNoteSummaryResp,
   type MiCloudPrivateAlbumSummary,
   type MiCloudRecorderCategory,
   type MiCloudRecorderCategoryItem,
@@ -95,7 +97,21 @@ const TASK_TYPE_CARD_OPTIONS: Array<{ id: MiCloudTaskType; label: string; desc: 
   { id: 'gallery', label: '云相册', desc: '照片、视频与可选私密相册隔离备份' },
   { id: 'recorder', label: '云录音', desc: '普通、通话、FM 与应用录音归档' },
   { id: 'drive', label: '云盘', desc: '按原目录树无损备份，支持三种同步模式' },
+  { id: 'note', label: '云笔记', desc: 'Markdown + JSON + 附件，可选待办与私密笔记' },
+  { id: 'contact', label: '通讯录', desc: '标准 vCard 3.0 + JSON + 头像与历史快照' },
+  { id: 'sms', label: '短信', desc: '无损 JSON、CSV 与按联系人对话 Markdown' },
+  { id: 'calllog', label: '通话记录', desc: '独立拉取并输出无损 JSON 与 CSV 表格' },
 ];
+
+const DEFAULT_TASK_META: Record<MiCloudTaskType, { name: string; dirName: string; placeholder: string }> = {
+  gallery: { name: '小米云相册备份', dirName: '小米云相册', placeholder: '例如：主力手机相册备份' },
+  recorder: { name: '小米云录音备份', dirName: '小米云录音', placeholder: '例如：主力手机云录音备份' },
+  drive: { name: '小米云盘备份', dirName: '小米云盘', placeholder: '例如：小米云盘智能备份' },
+  note: { name: '小米云笔记备份', dirName: '小米云笔记', placeholder: '例如：云笔记与待办归档' },
+  contact: { name: '小米云通讯录备份', dirName: '小米云通讯录', placeholder: '例如：通讯录快照备份' },
+  sms: { name: '小米云短信备份', dirName: '小米云短信', placeholder: '例如：短信对话归档' },
+  calllog: { name: '小米云通话记录备份', dirName: '小米云通话记录', placeholder: '例如：通话记录归档' },
+};
 
 function expandsMediaFilter(prev: MiCloudMediaFilter | undefined, next: MiCloudMediaFilter): boolean {
   const from = prev || 'all';
@@ -135,6 +151,17 @@ export function TaskModal({
   const [selectedDriveFolderIds, setSelectedDriveFolderIds] = useState<string[]>([]);
   const [includeDriveRootFiles, setIncludeDriveRootFiles] = useState(true);
   const [driveSyncMode, setDriveSyncMode] = useState<MiCloudDriveSyncMode>('smart');
+  const [includeTodo, setIncludeTodo] = useState(true);
+  const [noteArchiveHistory, setNoteArchiveHistory] = useState(true);
+  const [includePrivateNotes, setIncludePrivateNotes] = useState(false);
+  const [privateNotesConfirmed, setPrivateNotesConfirmed] = useState(false);
+  const [contactSnapshotRetention, setContactSnapshotRetention] = useState('0');
+  const [smsIncludeLocked, setSmsIncludeLocked] = useState(true);
+  const [smsExportMarkdown, setSmsExportMarkdown] = useState(true);
+  const [smsExportCsv, setSmsExportCsv] = useState(true);
+  const [smsLookupContacts, setSmsLookupContacts] = useState(true);
+  const [calllogExportCsv, setCalllogExportCsv] = useState(true);
+  const [calllogLookupContacts, setCalllogLookupContacts] = useState(true);
   const [dirPreset, setDirPreset] = useState<MiCloudDirPreset>('album_flat');
   const [mediaFilter, setMediaFilter] = useState<MiCloudMediaFilter>('all');
   const [xmpSidecar, setXmpSidecar] = useState(false);
@@ -171,6 +198,9 @@ export function TaskModal({
   const [driveFoldersLoading, setDriveFoldersLoading] = useState(false);
   const [driveFoldersError, setDriveFoldersError] = useState('');
   const [driveFolderSearch, setDriveFolderSearch] = useState('');
+  const [noteSummary, setNoteSummary] = useState<MiCloudNoteSummaryResp | null>(null);
+  const [noteSummaryLoading, setNoteSummaryLoading] = useState(false);
+  const [noteSummaryError, setNoteSummaryError] = useState('');
 
   // Nested folder browser state
   const [browseTarget, setBrowseTarget] = useState<'main' | 'private' | null>(null);
@@ -188,6 +218,7 @@ export function TaskModal({
   const albumsReqSeqRef = useRef(0);
   const recorderReqSeqRef = useRef(0);
   const driveReqSeqRef = useRef(0);
+  const noteReqSeqRef = useRef(0);
   const nameTouchedRef = useRef(false);
   const dirTouchedRef = useRef(false);
 
@@ -202,6 +233,7 @@ export function TaskModal({
       albumsReqSeqRef.current += 1;
       recorderReqSeqRef.current += 1;
       driveReqSeqRef.current += 1;
+      noteReqSeqRef.current += 1;
       setBrowseTarget(null);
       setPrivateConfirmOpen(false);
       return;
@@ -222,17 +254,14 @@ export function TaskModal({
     setDriveRootFileCount(null);
     setDriveFoldersError('');
     setDriveFolderSearch('');
+    setNoteSummary(null);
+    setNoteSummaryError('');
     setAlbumSearch('');
     nameTouchedRef.current = false;
     dirTouchedRef.current = false;
     if (editingTask) {
       const live = accountsRef.current.some((a) => a.accountId === editingTask.accountId);
-      const tType: MiCloudTaskType =
-        editingTask.taskType === 'recorder'
-          ? 'recorder'
-          : editingTask.taskType === 'drive'
-            ? 'drive'
-            : 'gallery';
+      const tType: MiCloudTaskType = editingTask.taskType || 'gallery';
       setTaskType(tType);
       setName(editingTask.name);
       setAccountId(live ? editingTask.accountId : accountsRef.current[0]?.accountId || '');
@@ -248,6 +277,17 @@ export function TaskModal({
       setSelectedDriveFolderIds(editingTask.selectedDriveFolderIds || []);
       setIncludeDriveRootFiles(editingTask.includeDriveRootFiles ?? true);
       setDriveSyncMode(editingTask.driveSyncMode || 'smart');
+      setIncludeTodo(editingTask.includeTodo ?? true);
+      setNoteArchiveHistory(editingTask.noteArchiveHistory ?? true);
+      setIncludePrivateNotes(Boolean(editingTask.includePrivateNotes));
+      setPrivateNotesConfirmed(Boolean(editingTask.includePrivateNotes));
+      setContactSnapshotRetention(String(editingTask.contactSnapshotRetention ?? 0));
+      setSmsIncludeLocked(editingTask.smsIncludeLocked ?? true);
+      setSmsExportMarkdown(editingTask.smsExportMarkdown ?? true);
+      setSmsExportCsv(editingTask.smsExportCsv ?? true);
+      setSmsLookupContacts(editingTask.smsLookupContacts ?? true);
+      setCalllogExportCsv(editingTask.calllogExportCsv ?? true);
+      setCalllogLookupContacts(editingTask.calllogLookupContacts ?? true);
       setDirPreset(editingTask.dirPreset || (tType === 'recorder' ? 'category_ym' : 'album_flat'));
       setMediaFilter(editingTask.mediaFilter || 'all');
       setXmpSidecar(Boolean(editingTask.xmpSidecar));
@@ -262,7 +302,9 @@ export function TaskModal({
       setIncludePrivate(Boolean(editingTask.includePrivateAlbum));
       setPrivateConfirmed(Boolean(editingTask.includePrivateAlbum));
       setPrivateParentPath(editingTask.privateParentPath || editingTask.targetDir);
-      setPrivateFolderName(editingTask.privateFolderName || '私密相册');
+      setPrivateFolderName(
+        editingTask.privateFolderName || (tType === 'note' ? '私密笔记' : '私密相册'),
+      );
       setPrivateHideDot(Boolean(editingTask.privateHideDot));
     } else {
       const firstAcct = accountsRef.current[0]?.accountId || '';
@@ -278,6 +320,17 @@ export function TaskModal({
       setSelectedDriveFolderIds([]);
       setIncludeDriveRootFiles(true);
       setDriveSyncMode('smart');
+      setIncludeTodo(true);
+      setNoteArchiveHistory(true);
+      setIncludePrivateNotes(false);
+      setPrivateNotesConfirmed(false);
+      setContactSnapshotRetention('0');
+      setSmsIncludeLocked(true);
+      setSmsExportMarkdown(true);
+      setSmsExportCsv(true);
+      setSmsLookupContacts(true);
+      setCalllogExportCsv(true);
+      setCalllogLookupContacts(true);
       setDirPreset('album_flat');
       setMediaFilter('all');
       setXmpSidecar(false);
@@ -398,16 +451,45 @@ export function TaskModal({
     }
   }, []);
 
+  const loadNoteSummary = useCallback(async (aid: string, refresh: boolean) => {
+    const seq = ++noteReqSeqRef.current;
+    if (!aid) {
+      setNoteSummary(null);
+      setNoteSummaryLoading(false);
+      return;
+    }
+    if (!refresh) setNoteSummary(null);
+    setNoteSummaryLoading(true);
+    setNoteSummaryError('');
+    try {
+      const resp = await mcbGet<MiCloudNoteSummaryResp>(
+        `accounts/note-summary?accountId=${encodeURIComponent(aid)}&refresh=${refresh ? '1' : '0'}`,
+      );
+      if (noteReqSeqRef.current !== seq) return;
+      setNoteSummary(resp);
+    } catch (e) {
+      if (noteReqSeqRef.current !== seq) return;
+      setNoteSummary(null);
+      setNoteSummaryError(e instanceof Error ? e.message : '读取云笔记统计失败');
+    } finally {
+      if (noteReqSeqRef.current === seq) {
+        setNoteSummaryLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!isOpen || !accountId) return;
     if (taskType === 'recorder') {
       void loadRecorderSummary(accountId, false);
     } else if (taskType === 'drive') {
       void loadDriveFolders(accountId, false);
-    } else {
+    } else if (taskType === 'note') {
+      void loadNoteSummary(accountId, false);
+    } else if (taskType === 'gallery') {
       void loadAlbums(accountId, false);
     }
-  }, [isOpen, accountId, taskType, loadAlbums, loadRecorderSummary, loadDriveFolders]);
+  }, [isOpen, accountId, taskType, loadAlbums, loadRecorderSummary, loadDriveFolders, loadNoteSummary]);
 
   const handleBrowseDir = useCallback(async (dirPath: string) => {
     setBrowseLoading(true);
@@ -456,9 +538,18 @@ export function TaskModal({
     }
   };
 
+  const isRecorder = taskType === 'recorder';
+  const isDrive = taskType === 'drive';
+  const isNote = taskType === 'note';
+  const isContact = taskType === 'contact';
+  const isSms = taskType === 'sms';
+  const isCalllog = taskType === 'calllog';
+  const isStructured = isNote || isContact || isSms || isCalllog;
+  const anyPrivateEnabled = isNote ? includePrivateNotes : (!isRecorder && !isDrive && !isStructured && includePrivate);
+
   const privateFolderValidationError = useMemo(() => {
-    if (!includePrivate) return '';
-    if (!privateFolderName) return '请输入私密相册子文件夹名称';
+    if (!anyPrivateEnabled) return '';
+    if (!privateFolderName) return isNote ? '请输入私密笔记子文件夹名称' : '请输入私密相册子文件夹名称';
     if (privateFolderName.includes('.')) {
       return '子文件夹名称禁止包含点号（.）；如需隐藏目录，请勾选「存为隐藏目录」由系统自动添加前缀';
     }
@@ -481,7 +572,7 @@ export function TaskModal({
       return '禁止使用受保护的插件内部隐藏目录前缀';
     }
     return '';
-  }, [includePrivate, privateFolderName, privateHideDot, privateParentPath, targetDir, defaultDataRoot]);
+  }, [anyPrivateEnabled, isNote, privateFolderName, privateHideDot, privateParentPath, targetDir, defaultDataRoot]);
 
   const effectivePrivatePreview = useMemo(() => {
     const parent = (privateParentPath || targetDir || defaultDataRoot).replace(/\/+$/, '');
@@ -514,31 +605,24 @@ export function TaskModal({
     return map;
   }, [driveFolders]);
 
-  const isRecorder = taskType === 'recorder';
-  const isDrive = taskType === 'drive';
-
   const handleTaskTypeChange = (nextType: MiCloudTaskType) => {
     if (editingTask || nextType === taskType) return;
     setError('');
     setTaskType(nextType);
     const baseRoot = defaultDataRoot.replace(/\/+$/, '');
+    const meta = DEFAULT_TASK_META[nextType];
     if (!nameTouchedRef.current) {
-      setName(
-        nextType === 'recorder'
-          ? '小米云录音备份'
-          : nextType === 'drive'
-            ? '小米云盘备份'
-            : '小米云相册备份',
-      );
+      setName(meta.name);
     }
     if (!dirTouchedRef.current) {
-      setTargetDir(
-        nextType === 'recorder'
-          ? `${baseRoot}/小米云录音`
-          : nextType === 'drive'
-            ? `${baseRoot}/小米云盘`
-            : `${baseRoot}/小米云相册`,
-      );
+      const nextDir = `${baseRoot}/${meta.dirName}`;
+      setTargetDir(nextDir);
+      setPrivateParentPath(nextDir);
+    }
+    if (nextType === 'note') {
+      setPrivateFolderName('私密笔记');
+    } else if (nextType === 'gallery') {
+      setPrivateFolderName('私密相册');
     }
     setDirPreset(nextType === 'recorder' ? 'category_ym' : 'album_flat');
   };
@@ -568,8 +652,8 @@ export function TaskModal({
           driveScope,
           selectedDriveFolderIds,
           includeDriveRootFiles,
-          includePrivateAlbum: includePrivate,
-          privateEffectivePath: includePrivate ? effectivePrivatePreview : '',
+          includePrivateAlbum: isNote ? includePrivateNotes : includePrivate,
+          privateEffectivePath: anyPrivateEnabled ? effectivePrivatePreview : '',
         },
         existingTasks ?? [],
         albumNameMap,
@@ -588,7 +672,10 @@ export function TaskModal({
       driveScope,
       selectedDriveFolderIds,
       includeDriveRootFiles,
+      isNote,
+      includePrivateNotes,
       includePrivate,
+      anyPrivateEnabled,
       effectivePrivatePreview,
       existingTasks,
       albumNameMap,
@@ -661,6 +748,112 @@ export function TaskModal({
       }
       return;
     }
+    if (isNote) {
+      if (includePrivateNotes && privateFolderValidationError) {
+        setError(privateFolderValidationError);
+        return;
+      }
+      setSaving(true);
+      try {
+        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
+          id: editingTask?.id || undefined,
+          name: name.trim(),
+          accountId,
+          taskType: 'note',
+          targetDir: targetDir.trim(),
+          includeTodo,
+          noteArchiveHistory,
+          includePrivateNotes,
+          privateNotesConfirmed,
+          privateParentPath: (privateParentPath || targetDir).trim(),
+          privateFolderName,
+          privateHideDot,
+          schedule,
+          dailyTime,
+          speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+          realtimeEnabled,
+          enabled,
+        });
+        onSaved(Boolean(resp.cursorReset));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+    if (isContact) {
+      setSaving(true);
+      try {
+        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
+          id: editingTask?.id || undefined,
+          name: name.trim(),
+          accountId,
+          taskType: 'contact',
+          targetDir: targetDir.trim(),
+          contactSnapshotRetention: Math.max(0, Math.min(365, Math.floor(Number(contactSnapshotRetention) || 0))),
+          schedule,
+          dailyTime,
+          realtimeEnabled,
+          enabled,
+        });
+        onSaved(Boolean(resp.cursorReset));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+    if (isSms) {
+      setSaving(true);
+      try {
+        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
+          id: editingTask?.id || undefined,
+          name: name.trim(),
+          accountId,
+          taskType: 'sms',
+          targetDir: targetDir.trim(),
+          smsIncludeLocked,
+          smsExportMarkdown,
+          smsExportCsv,
+          smsLookupContacts,
+          schedule,
+          dailyTime,
+          realtimeEnabled,
+          enabled,
+        });
+        onSaved(Boolean(resp.cursorReset));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+    if (isCalllog) {
+      setSaving(true);
+      try {
+        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
+          id: editingTask?.id || undefined,
+          name: name.trim(),
+          accountId,
+          taskType: 'calllog',
+          targetDir: targetDir.trim(),
+          calllogExportCsv,
+          calllogLookupContacts,
+          schedule,
+          dailyTime,
+          enabled,
+        });
+        onSaved(Boolean(resp.cursorReset));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     if (includePrivate && privateFolderValidationError) {
       setError(privateFolderValidationError);
       return;
@@ -712,12 +905,8 @@ export function TaskModal({
         coveredByNestedModal={Boolean(browseTarget || privateConfirmOpen)}
         title={
           editingTask
-            ? `编辑${isRecorder ? '云录音' : isDrive ? '云盘' : '云相册'}任务：${editingTask.name}`
-            : isRecorder
-              ? '新建云录音备份任务'
-              : isDrive
-                ? '新建云盘备份任务'
-                : '新建云相册备份任务'
+            ? `编辑${taskTypeLabel(taskType)}任务：${editingTask.name}`
+            : `新建${taskTypeLabel(taskType)}备份任务`
         }
         subtitle="配置保存时不会在存储池自动创建目录，实际写入文件时才按需创建。"
         onClose={onClose}
@@ -757,10 +946,22 @@ export function TaskModal({
               <span className="mcb-field-label">任务类型：</span>
               <span
                 className={`mcb-badge ${
-                  isRecorder ? 'mcb-badge-recorder' : isDrive ? 'mcb-badge-drive' : 'mcb-badge-primary'
+                  isRecorder
+                    ? 'mcb-badge-recorder'
+                    : isDrive
+                      ? 'mcb-badge-drive'
+                      : isNote
+                        ? 'mcb-badge-note'
+                        : isContact
+                          ? 'mcb-badge-contact'
+                          : isSms
+                            ? 'mcb-badge-sms'
+                            : isCalllog
+                              ? 'mcb-badge-calllog'
+                              : 'mcb-badge-primary'
                 }`}
               >
-                {isRecorder ? '云录音' : isDrive ? '云盘' : '云相册'}
+                {taskTypeLabel(taskType)}
               </span>
               <span className="mcb-field-hint">编辑已有任务时不支持切换类型。</span>
             </div>
@@ -800,13 +1001,7 @@ export function TaskModal({
                   nameTouchedRef.current = true;
                   setName(e.target.value);
                 }}
-                placeholder={
-                  isRecorder
-                    ? '例如：主力手机云录音备份'
-                    : isDrive
-                      ? '例如：小米云盘智能备份'
-                      : '例如：主力手机相册备份'
-                }
+                placeholder={DEFAULT_TASK_META[taskType].placeholder}
                 data-testid="mcb-task-name-input"
               />
             </label>
@@ -828,6 +1023,8 @@ export function TaskModal({
                   setDriveRootFileCount(null);
                   setSelectedDriveFolderIds([]);
                   setDriveFoldersError('');
+                  setNoteSummary(null);
+                  setNoteSummaryError('');
                 }}
                 disabled={editingHasLiveAccount}
               />
@@ -837,7 +1034,9 @@ export function TaskModal({
                     ? '原所属小米账号已移除，请重新选择账号后保存。'
                     : isDrive
                       ? '原所属小米账号已移除，请重新选择账号并确认范围后保存。'
-                      : '原所属小米账号已移除，请重新选择账号并确认相册后保存。'}
+                      : isStructured
+                        ? '原所属小米账号已移除，请重新选择账号后保存。'
+                        : '原所属小米账号已移除，请重新选择账号并确认相册后保存。'}
                 </span>
               ) : null}
             </div>
@@ -854,7 +1053,7 @@ export function TaskModal({
                   dirTouchedRef.current = true;
                   setTargetDir(e.target.value);
                 }}
-                placeholder={`${defaultDataRoot}/${isRecorder ? '小米云录音' : isDrive ? '小米云盘' : '小米云相册'}`}
+                placeholder={`${defaultDataRoot}/${DEFAULT_TASK_META[taskType].dirName}`}
                 data-testid="mcb-task-dir-input"
               />
               <button
@@ -1037,6 +1236,192 @@ export function TaskModal({
                 </div>
               </div>
             </>
+          ) : isNote ? (
+            <>
+              <div className="mcb-album-box" data-testid="mcb-note-summary-box">
+                <div className="mcb-field-row" style={{ justifyContent: 'space-between' }}>
+                  <span className="mcb-field-label">
+                    云笔记与待办归档
+                    {noteSummary
+                      ? `（普通 ${noteSummary.noteCount} 条 · 私密 ${noteSummary.privateNoteCount} 条 · 待办 ${noteSummary.todoCount} 条）`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    onClick={() => void loadNoteSummary(accountId, true)}
+                    disabled={noteSummaryLoading || !accountId}
+                  >
+                    {noteSummaryLoading ? '刷新中…' : '刷新统计'}
+                  </button>
+                </div>
+                {noteSummaryError ? <p className="mcb-field-error">{noteSummaryError}</p> : null}
+                <p className="mcb-field-hint">
+                  按云端文件夹输出可读 Markdown、原始附件（attachments/）与去密后的无损 JSON（完整保留思维导图结构与元数据）。
+                </p>
+                <div className="mcb-form-stack" style={{ gap: 8 }}>
+                  <HyperGlassCheckbox
+                    checked={includeTodo}
+                    onChange={setIncludeTodo}
+                    label="同时备份待办清单（Todo，输出 todos/todos.md 与 todos.json）"
+                    testId="mcb-note-todo-checkbox"
+                  />
+                  <HyperGlassCheckbox
+                    checked={noteArchiveHistory}
+                    onChange={setNoteArchiveHistory}
+                    label="笔记修改时将旧版本归档至 _history/（默认开启）"
+                    testId="mcb-note-history-checkbox"
+                  />
+                </div>
+              </div>
+
+              <div className="mcb-private-card">
+                <HyperGlassCheckbox
+                  checked={includePrivateNotes}
+                  onChange={(checked) => {
+                    if (checked && !privateNotesConfirmed) {
+                      setPrivateConfirmOpen(true);
+                    } else {
+                      setIncludePrivateNotes(checked);
+                    }
+                  }}
+                  label={
+                    <span>
+                      包含私密笔记（folderId: 2
+                      {noteSummary ? `，约 ${noteSummary.privateNoteCount} 条` : ''}）
+                    </span>
+                  }
+                  testId="mcb-private-note-checkbox"
+                />
+                {includePrivateNotes ? (
+                  <div className="mcb-form-stack">
+                    <div className="mcb-field">
+                      <span className="mcb-field-label">私密笔记父目录</span>
+                      <div className="mcb-field-row">
+                        <input
+                          type="text"
+                          className="hg-input mcb-grow"
+                          value={privateParentPath}
+                          onChange={(e) => setPrivateParentPath(e.target.value)}
+                          data-testid="mcb-private-parent-input"
+                        />
+                        <button
+                          type="button"
+                          className="hg-btn"
+                          id="mcb-browse-private"
+                          onClick={() => setBrowseTarget('private')}
+                        >
+                          选择父目录
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mcb-field">
+                      <label className="mcb-field-label" htmlFor="mcb-private-folder-input">
+                        子文件夹名称（禁止输入点号 `.`）
+                      </label>
+                      <div className="mcb-field-row">
+                        <input
+                          id="mcb-private-folder-input"
+                          type="text"
+                          className="hg-input mcb-grow"
+                          value={privateFolderName}
+                          onChange={(e) => setPrivateFolderName(e.target.value)}
+                          placeholder="例如：私密笔记"
+                          data-testid="mcb-private-folder-input"
+                        />
+                        <HyperGlassCheckbox
+                          checked={privateHideDot}
+                          onChange={setPrivateHideDot}
+                          label="存为隐藏目录（自动加 . 前缀）"
+                          testId="mcb-private-hidedot-checkbox"
+                        />
+                      </div>
+                    </div>
+                    {privateFolderValidationError ? (
+                      <p className="mcb-field-error" role="alert" data-testid="mcb-private-folder-error">
+                        {privateFolderValidationError}
+                      </p>
+                    ) : effectivePrivatePreview ? (
+                      <div className="mcb-preview-path">生效路径预览：{effectivePrivatePreview}</div>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p className="mcb-field-hint">
+                    私密笔记默认不勾选；启用后须单独指定父目录与隐藏文件夹名，与普通笔记完全隔离。
+                  </p>
+                )}
+              </div>
+            </>
+          ) : isContact ? (
+            <div className="mcb-album-box" data-testid="mcb-contact-box">
+              <span className="mcb-field-label">通讯录双轨备份与历史快照</span>
+              <p className="mcb-field-hint">
+                每次同步输出可直接恢复至小米云/手机/Outlook 的标准 vCard 3.0（contacts_latest.vcf）、完整结构化 JSON（contacts_latest.json）与联系人头像（avatars/）；仅在内容变更时于 snapshots/ 保存时间戳快照。
+              </p>
+              <div className="mcb-field">
+                <span className="mcb-field-label">历史快照保留上限（0 为无限保留）</span>
+                <HyperGlassNumberInput
+                  value={contactSnapshotRetention}
+                  onChange={setContactSnapshotRetention}
+                  min={0}
+                  max={365}
+                  step={1}
+                  unit="份"
+                  stepperLabel="历史快照保留数量"
+                />
+              </div>
+            </div>
+          ) : isSms ? (
+            <div className="mcb-album-box" data-testid="mcb-sms-box">
+              <span className="mcb-field-label">短信归档选项（只增不减合并，绝不删除历史短信）</span>
+              <div className="mcb-form-stack" style={{ gap: 8 }}>
+                <HyperGlassCheckbox
+                  checked={smsIncludeLocked}
+                  onChange={setSmsIncludeLocked}
+                  label="包含收藏/锁定短信（/sms/locked）"
+                  testId="mcb-sms-locked-checkbox"
+                />
+                <HyperGlassCheckbox
+                  checked={smsExportMarkdown}
+                  onChange={setSmsExportMarkdown}
+                  label="导出按联系人归档的可读 Markdown 对话（conversations/*.md）"
+                  testId="mcb-sms-md-checkbox"
+                />
+                <HyperGlassCheckbox
+                  checked={smsExportCsv}
+                  onChange={setSmsExportCsv}
+                  label="导出 Excel 可直接打开的 UTF-8 CSV 表格（sms_archive.csv）"
+                  testId="mcb-sms-csv-checkbox"
+                />
+                <HyperGlassCheckbox
+                  checked={smsLookupContacts}
+                  onChange={setSmsLookupContacts}
+                  label="自动关联云端通讯录，在可读导出中显示「姓名 (号码)」"
+                  testId="mcb-sms-contacts-checkbox"
+                />
+              </div>
+            </div>
+          ) : isCalllog ? (
+            <div className="mcb-album-box" data-testid="mcb-calllog-box">
+              <span className="mcb-field-label">通话记录归档选项（与短信接口完全独立，只增不减合并）</span>
+              <div className="mcb-form-stack" style={{ gap: 8 }}>
+                <HyperGlassCheckbox
+                  checked={calllogExportCsv}
+                  onChange={setCalllogExportCsv}
+                  label="导出 Excel 可直接打开的 UTF-8 CSV 表格（calllog_archive.csv）"
+                  testId="mcb-calllog-csv-checkbox"
+                />
+                <HyperGlassCheckbox
+                  checked={calllogLookupContacts}
+                  onChange={setCalllogLookupContacts}
+                  label="自动关联云端通讯录，在 CSV 与 JSON 中附加联系人姓名"
+                  testId="mcb-calllog-contacts-checkbox"
+                />
+              </div>
+              <p className="mcb-field-hint">
+                实测小米推送通道不含独立的通话记录水位，因此本模块使用手动触发与定时计划同步。
+              </p>
+            </div>
           ) : (
             <>
               <div className="mcb-album-box">
@@ -1205,7 +1590,9 @@ export function TaskModal({
                         ? '检测到重叠分类（落盘路径一致）：'
                         : isDrive
                           ? '检测到重叠云盘范围（落盘路径一致）：'
-                          : '检测到重叠相册（落盘路径一致）：'}
+                          : isStructured
+                            ? '检测到重叠任务（落盘路径一致）：'
+                            : '检测到重叠相册（落盘路径一致）：'}
                     </strong>
                     {sameDestOverlaps
                       .map(
@@ -1213,7 +1600,7 @@ export function TaskModal({
                           `「${o.task.name}」（${formatOverlapLabelPreview(
                             o.sameDestLabels,
                             3,
-                            isRecorder ? '个分类' : isDrive ? '项范围' : '个相册',
+                            isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册',
                           )}）`,
                       )
                       .join('；')}
@@ -1240,7 +1627,9 @@ export function TaskModal({
                       ? '检测到重叠分类（落盘路径不同）：'
                       : isDrive
                         ? '检测到重叠云盘范围（落盘路径不同）：'
-                        : '检测到重叠相册（落盘路径不同）：'}
+                        : isStructured
+                          ? '检测到重叠任务（落盘路径不同）：'
+                          : '检测到重叠相册（落盘路径不同）：'}
                   </strong>
                   {diffDestOverlaps
                     .map(
@@ -1248,18 +1637,18 @@ export function TaskModal({
                         `「${o.task.name}」（${formatOverlapLabelPreview(
                           o.diffDestLabels,
                           3,
-                          isRecorder ? '个分类' : isDrive ? '项范围' : '个相册',
+                          isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册',
                         )}）`,
                     )
                     .join('；')}
-                  。因目标目录{isDrive ? '' : '或目录组织方式'}不同，重叠{isRecorder ? '分类' : isDrive ? '范围' : '相册'}会在各自目录分别保存副本。
+                  。因目标目录{isDrive || isStructured ? '' : '或目录组织方式'}不同，重叠{isRecorder ? '分类' : isDrive ? '范围' : isStructured ? '任务' : '相册'}会在各自目录分别保存副本。
                 </p>
               ) : null}
             </div>
           ) : null}
 
           <div className="mcb-field-row">
-            {!isDrive ? (
+            {!isDrive && !isStructured ? (
               <div className="mcb-field mcb-grow">
                 <span className="mcb-field-label">目录组织方式</span>
                 <AdaptivePicker
@@ -1271,7 +1660,7 @@ export function TaskModal({
                 />
               </div>
             ) : null}
-            {!isRecorder && !isDrive ? (
+            {!isRecorder && !isDrive && !isStructured ? (
               <div className="mcb-field mcb-grow">
                 <span className="mcb-field-label">媒体类型筛选</span>
                 <AdaptivePicker
@@ -1303,24 +1692,28 @@ export function TaskModal({
               </div>
             ) : null}
           </div>
-          {!isRecorder && !isDrive && editingTask && expandsMediaFilter(editingTask.mediaFilter, mediaFilter) ? (
+          {!isRecorder && !isDrive && !isStructured && editingTask && expandsMediaFilter(editingTask.mediaFilter, mediaFilter) ? (
             <p className="hg-modal-info-box" style={{ margin: 0 }} data-testid="mcb-cursor-reset-hint">
               保存后将自动重置该任务的相册扫描游标以补拉新增媒体类型；已同步过的文件会命中本地账本零下载跳过。
             </p>
           ) : null}
 
           <div className="mcb-field">
-            <span className="mcb-field-label">下载限速（0 为不限速）</span>
+            {!isContact && !isSms && !isCalllog ? (
+              <span className="mcb-field-label">下载限速（0 为不限速）</span>
+            ) : null}
             <div className="mcb-field-row">
-              <HyperGlassNumberInput
-                value={speedLimitKBps}
-                onChange={setSpeedLimitKBps}
-                min={0}
-                max={1048576}
-                step={512}
-                unit="KB/s"
-                stepperLabel="下载限速"
-              />
+              {!isContact && !isSms && !isCalllog ? (
+                <HyperGlassNumberInput
+                  value={speedLimitKBps}
+                  onChange={setSpeedLimitKBps}
+                  min={0}
+                  max={1048576}
+                  step={512}
+                  unit="KB/s"
+                  stepperLabel="下载限速"
+                />
+              ) : null}
               <HyperGlassCheckbox
                 checked={enabled}
                 onChange={setEnabled}
@@ -1359,7 +1752,22 @@ export function TaskModal({
                 ) : null}
               </div>
             </>
-          ) : isDrive ? (
+          ) : isNote || isContact || isSms ? (
+            <div className="mcb-field">
+              <HyperGlassCheckbox
+                checked={realtimeEnabled}
+                onChange={setRealtimeEnabled}
+                label={`开启实时事件触发（云端${taskTypeLabel(taskType)}变化后约 60 秒自动同步，默认关闭）`}
+                testId={`mcb-${taskType}-realtime-checkbox`}
+              />
+              {realtimeEnabled ? (
+                <p className="mcb-field-hint">
+                  与云相册/云盘共用单账号小米推送长连接（MiPush），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
+                  {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
+                </p>
+              ) : null}
+            </div>
+          ) : isCalllog ? null : isDrive ? (
             <div className="mcb-field">
               <HyperGlassCheckbox
                 checked={realtimeEnabled}
@@ -1427,7 +1835,7 @@ export function TaskModal({
         isOpen={privateConfirmOpen}
         nested
         modalId="mcb-private-confirm"
-        title="确认启用私密相册备份"
+        title={isNote ? '确认启用私密笔记备份' : '确认启用私密相册备份'}
         onClose={() => setPrivateConfirmOpen(false)}
         footer={
           <div className="mcb-field-row">
@@ -1438,8 +1846,13 @@ export function TaskModal({
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => {
-                setPrivateConfirmed(true);
-                setIncludePrivate(true);
+                if (isNote) {
+                  setPrivateNotesConfirmed(true);
+                  setIncludePrivateNotes(true);
+                } else {
+                  setPrivateConfirmed(true);
+                  setIncludePrivate(true);
+                }
                 setPrivateConfirmOpen(false);
               }}
               data-testid="mcb-private-confirm-btn"
@@ -1450,14 +1863,16 @@ export function TaskModal({
         }
       >
         <p className="hg-modal-warn-box">
-          私密相册中的媒体文件解密后将以明文形式备份到您指定的 NAS 目录。请确认该目录访问权限符合您的预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。
+          {isNote
+            ? '私密笔记（folderId: 2）解密后将以明文 Markdown 与 JSON 形式备份到您指定的 NAS 目录。请确认该目录访问权限符合预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。'
+            : '私密相册中的媒体文件解密后将以明文形式备份到您指定的 NAS 目录。请确认该目录访问权限符合您的预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。'}
         </p>
       </HyperGlassModal>
 
       {browseTarget ? (
         <FolderBrowserModal
           modalId="mcb-folder-browser"
-          title={browseTarget === 'main' ? '选择备份目标目录' : '选择私密相册父目录'}
+          title={browseTarget === 'main' ? '选择备份目标目录' : isNote ? '选择私密笔记父目录' : '选择私密相册父目录'}
           storageLabel="机主数据池"
           directories={browseDirs}
           initialPath={browseTarget === 'main' ? targetDir || defaultDataRoot : privateParentPath || targetDir || defaultDataRoot}

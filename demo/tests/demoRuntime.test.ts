@@ -2572,3 +2572,98 @@ test('MiCloudBackup demo supports drive folders, 3 sync modes, verify, and valid
   assert.equal(repBody.ok, true);
   assert.equal(repBody.report.missingCount, 1);
 });
+
+test('MiCloudBackup demo supports note, contact, sms, and calllog tasks with guards', async () => {
+  const router = new DemoBackendRouter();
+
+  const noteSummaryRes = await router.handleFetch('/demo/micloudbackup/api/accounts/note-summary?accountId=mi_demo_main');
+  assert.equal(noteSummaryRes.status, 200);
+  const noteSummaryBody = (await noteSummaryRes.json()) as {
+    ok: boolean;
+    noteCount: number;
+    privateNoteCount: number;
+    todoCount: number;
+  };
+  assert.equal(noteSummaryBody.ok, true);
+  assert.ok(noteSummaryBody.noteCount > 0);
+  assert.ok(noteSummaryBody.todoCount > 0);
+
+  // Private notes require confirmation & forbid dots in folder name
+  const noteNoConfirm = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '笔记备份',
+      accountId: 'mi_demo_main',
+      taskType: 'note',
+      targetDir: '/nas/pool0/u10001/data/小米云笔记',
+      includePrivateNotes: true,
+      privateNotesConfirmed: false,
+      privateFolderName: '私密笔记',
+    }),
+  });
+  assert.equal(noteNoConfirm.status, 400);
+
+  const noteDotBad = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '笔记备份',
+      accountId: 'mi_demo_main',
+      taskType: 'note',
+      targetDir: '/nas/pool0/u10001/data/小米云笔记',
+      includePrivateNotes: true,
+      privateNotesConfirmed: true,
+      privateFolderName: '.bad',
+    }),
+  });
+  assert.equal(noteDotBad.status, 400);
+
+  const noteOk = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: '笔记与待办归档',
+        accountId: 'mi_demo_main',
+        taskType: 'note',
+        targetDir: '/nas/pool0/u10001/data/小米云笔记',
+        includeTodo: true,
+        noteArchiveHistory: true,
+        includePrivateNotes: true,
+        privateNotesConfirmed: true,
+        privateParentPath: '/nas/pool0/u10001/data/小米云笔记',
+        privateFolderName: '私密笔记',
+        privateHideDot: true,
+        realtimeEnabled: true,
+      }),
+    })
+  ).json()) as { ok: boolean; privateEffectivePath: string; task: { id: string; realtimeEnabled: boolean } };
+  assert.equal(noteOk.ok, true);
+  assert.equal(noteOk.privateEffectivePath, '/nas/pool0/u10001/data/小米云笔记/.私密笔记');
+  assert.equal(noteOk.task.realtimeEnabled, true);
+
+  for (const [taskType, extra] of [
+    ['contact', { contactSnapshotRetention: 10, realtimeEnabled: true }],
+    ['sms', { smsIncludeLocked: true, smsExportMarkdown: true, smsExportCsv: true, smsLookupContacts: true, realtimeEnabled: true }],
+    ['calllog', { calllogExportCsv: true, calllogLookupContacts: true, realtimeEnabled: true }],
+  ] as const) {
+    const res = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: `${taskType}备份`,
+        accountId: 'mi_demo_main',
+        taskType,
+        targetDir: `/nas/pool0/u10001/data/${taskType}`,
+        ...extra,
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { ok: boolean; task: { id: string; realtimeEnabled: boolean } };
+    assert.equal(body.ok, true);
+    assert.equal(body.task.realtimeEnabled, taskType !== 'calllog');
+
+    const vRes = await router.handleFetch('/demo/micloudbackup/api/tasks/verify', {
+      method: 'POST',
+      bodyText: JSON.stringify({ taskId: body.task.id, mode: 'quick' }),
+    });
+    assert.equal(vRes.status, 200);
+  }
+});

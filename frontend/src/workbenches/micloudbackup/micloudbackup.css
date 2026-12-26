@@ -125,9 +125,29 @@
   color: #4f46e5;
 }
 
+.mcb-badge-note {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
+.mcb-badge-contact {
+  background: rgba(14, 165, 233, 0.15);
+  color: #0369a1;
+}
+
+.mcb-badge-sms {
+  background: rgba(16, 185, 129, 0.15);
+  color: #047857;
+}
+
+.mcb-badge-calllog {
+  background: rgba(168, 85, 247, 0.15);
+  color: #7e22ce;
+}
+
 .mcb-type-cards {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 168px), 1fr));
   gap: 8px;
 }
 
@@ -474,6 +494,11 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.mcb-filter-bar .hg-segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .mcb-code-input {

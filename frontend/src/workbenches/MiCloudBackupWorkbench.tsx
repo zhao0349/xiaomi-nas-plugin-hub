@@ -16,6 +16,7 @@ import {
   formatDriveScopeSummary,
   formatRecorderCategoriesSummary,
   formatTimestamp,
+  isRealtimeSupportedTaskType,
   mediaFilterLabel,
   realtimeStatusMeta,
   runStatusMeta,
@@ -125,6 +126,22 @@ export function MiCloudBackupWorkbench() {
   );
   const driveTaskCount = useMemo(
     () => tasks.filter((t) => t.taskType === 'drive').length,
+    [tasks],
+  );
+  const noteTaskCount = useMemo(
+    () => tasks.filter((t) => t.taskType === 'note').length,
+    [tasks],
+  );
+  const contactTaskCount = useMemo(
+    () => tasks.filter((t) => t.taskType === 'contact').length,
+    [tasks],
+  );
+  const smsTaskCount = useMemo(
+    () => tasks.filter((t) => t.taskType === 'sms').length,
+    [tasks],
+  );
+  const calllogTaskCount = useMemo(
+    () => tasks.filter((t) => t.taskType === 'calllog').length,
     [tasks],
   );
 
@@ -244,10 +261,14 @@ export function MiCloudBackupWorkbench() {
               {tasks.length > 0 ? (
                 <SegmentedControl
                   options={[
-                    { id: 'all', label: '全部任务', count: tasks.length },
+                    { id: 'all', label: '全部', count: tasks.length },
                     { id: 'gallery', label: '云相册', count: galleryTaskCount },
                     { id: 'recorder', label: '云录音', count: recorderTaskCount },
                     { id: 'drive', label: '云盘', count: driveTaskCount },
+                    { id: 'note', label: '云笔记', count: noteTaskCount },
+                    { id: 'contact', label: '通讯录', count: contactTaskCount },
+                    { id: 'sms', label: '短信', count: smsTaskCount },
+                    { id: 'calllog', label: '通话记录', count: calllogTaskCount },
                   ]}
                   value={taskTypeFilter}
                   onChange={(next) => setTaskTypeFilter(next as 'all' | MiCloudTaskType)}
@@ -282,7 +303,13 @@ export function MiCloudBackupWorkbench() {
               {filteredTasks.map((task) => {
                 const isRecorder = task.taskType === 'recorder';
                 const isDrive = task.taskType === 'drive';
-                const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : '个相册';
+                const isNote = task.taskType === 'note';
+                const isContact = task.taskType === 'contact';
+                const isSms = task.taskType === 'sms';
+                const isCalllog = task.taskType === 'calllog';
+                const isStructured = isNote || isContact || isSms || isCalllog;
+                const rtSupported = isRealtimeSupportedTaskType(task.taskType);
+                const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册';
                 const stMeta = runStatusMeta(
                   task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
                 );
@@ -301,14 +328,18 @@ export function MiCloudBackupWorkbench() {
                     driveScope: task.driveScope,
                     selectedDriveFolderIds: task.selectedDriveFolderIds,
                     includeDriveRootFiles: task.includeDriveRootFiles,
-                    includePrivateAlbum: task.includePrivateAlbum,
-                    privateEffectivePath: task.includePrivateAlbum ? task.privateEffectivePath : '',
+                    includePrivateAlbum: isNote ? Boolean(task.includePrivateNotes) : task.includePrivateAlbum,
+                    privateEffectivePath: (isNote ? task.includePrivateNotes : task.includePrivateAlbum) ? task.privateEffectivePath : '',
                   },
                   tasks,
                 );
                 const sameOverlaps = cardOverlaps.filter((o) => o.sameDestLabels.length > 0);
                 const diffOverlaps = cardOverlaps.filter((o) => o.diffDestLabels.length > 0);
-                const hasPrivatePath = Boolean(!isRecorder && !isDrive && task.includePrivateAlbum && task.privateEffectivePath);
+                const hasPrivatePath = Boolean(
+                  ((!isRecorder && !isDrive && !isStructured && task.includePrivateAlbum) ||
+                    (isNote && task.includePrivateNotes)) &&
+                    task.privateEffectivePath,
+                );
                 const verifySum = task.lastVerifySummary;
                 const verifyAnomaly = verifySum
                   ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount
@@ -316,11 +347,24 @@ export function MiCloudBackupWorkbench() {
                 const parentAcct = accountById.get(task.accountId);
                 const rtUnavailable = Boolean(!task.enabled || !parentAcct);
                 const rtAuthExpired = Boolean(
-                  !isRecorder &&
+                  rtSupported &&
                     task.realtimeEnabled &&
                     !rtUnavailable &&
                     (parentAcct?.status === 'auth_expired' || parentAcct?.realtimeStatus === 'auth_expired'),
                 );
+                const typeBadgeClass = isRecorder
+                  ? 'mcb-badge-recorder'
+                  : isDrive
+                    ? 'mcb-badge-drive'
+                    : isNote
+                      ? 'mcb-badge-note'
+                      : isContact
+                        ? 'mcb-badge-contact'
+                        : isSms
+                          ? 'mcb-badge-sms'
+                          : isCalllog
+                            ? 'mcb-badge-calllog'
+                            : 'mcb-badge-primary';
                 return (
                   <article key={task.id} className="mcb-card" data-testid={`mcb-task-card-${task.id}`}>
                     <div className="mcb-card-header">
@@ -328,11 +372,7 @@ export function MiCloudBackupWorkbench() {
                         <div className="mcb-card-title-row">
                           <h3 className="mcb-card-title">{task.name}</h3>
                           <div className="mcb-badges">
-                            <span
-                              className={`mcb-badge ${
-                                isRecorder ? 'mcb-badge-recorder' : isDrive ? 'mcb-badge-drive' : 'mcb-badge-primary'
-                              }`}
-                            >
+                            <span className={`mcb-badge ${typeBadgeClass}`}>
                               {taskTypeLabel(task.taskType)}
                             </span>
                             {isRecorder ? (
@@ -341,21 +381,29 @@ export function MiCloudBackupWorkbench() {
                                 {task.audioTagBackfillMp3 ? <span className="mcb-badge mcb-badge-neutral">ID3</span> : null}
                               </>
                             ) : isDrive ? (
+                              <span className="mcb-badge mcb-badge-neutral">{driveSyncModeLabel(task.driveSyncMode)}</span>
+                            ) : isNote ? (
                               <>
-                                <span className="mcb-badge mcb-badge-neutral">{driveSyncModeLabel(task.driveSyncMode)}</span>
-                                {task.realtimeEnabled ? (
-                                  <span
-                                    className={`mcb-badge ${
-                                      rtUnavailable
-                                        ? 'mcb-badge-neutral'
-                                        : rtAuthExpired
-                                          ? 'mcb-badge-danger'
-                                          : 'mcb-badge-primary'
-                                    }`}
-                                  >
-                                    {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
-                                  </span>
-                                ) : null}
+                                {task.includeTodo !== false ? <span className="mcb-badge mcb-badge-neutral">含待办</span> : null}
+                                {task.noteArchiveHistory !== false ? <span className="mcb-badge mcb-badge-neutral">保留历史</span> : null}
+                                {task.includePrivateNotes ? <span className="mcb-badge mcb-badge-warning">含私密笔记</span> : null}
+                              </>
+                            ) : isContact ? (
+                              <span className="mcb-badge mcb-badge-neutral">
+                                {Number(task.contactSnapshotRetention || 0) > 0
+                                  ? `保留 ${task.contactSnapshotRetention} 份快照`
+                                  : '无限快照'}
+                              </span>
+                            ) : isSms ? (
+                              <>
+                                {task.smsIncludeLocked !== false ? <span className="mcb-badge mcb-badge-neutral">含收藏</span> : null}
+                                {task.smsExportMarkdown !== false ? <span className="mcb-badge mcb-badge-neutral">MD</span> : null}
+                                {task.smsExportCsv !== false ? <span className="mcb-badge mcb-badge-neutral">CSV</span> : null}
+                              </>
+                            ) : isCalllog ? (
+                              <>
+                                {task.calllogExportCsv !== false ? <span className="mcb-badge mcb-badge-neutral">CSV</span> : null}
+                                {task.calllogLookupContacts !== false ? <span className="mcb-badge mcb-badge-neutral">关联联系人</span> : null}
                               </>
                             ) : (
                               <>
@@ -363,22 +411,22 @@ export function MiCloudBackupWorkbench() {
                                   <span className="mcb-badge mcb-badge-neutral">{mediaFilterLabel(task.mediaFilter)}</span>
                                 ) : null}
                                 {task.xmpSidecar ? <span className="mcb-badge mcb-badge-neutral">XMP</span> : null}
-                                {task.realtimeEnabled ? (
-                                  <span
-                                    className={`mcb-badge ${
-                                      rtUnavailable
-                                        ? 'mcb-badge-neutral'
-                                        : rtAuthExpired
-                                          ? 'mcb-badge-danger'
-                                          : 'mcb-badge-primary'
-                                    }`}
-                                  >
-                                    {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
-                                  </span>
-                                ) : null}
                                 {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
                               </>
                             )}
+                            {rtSupported && task.realtimeEnabled ? (
+                              <span
+                                className={`mcb-badge ${
+                                  rtUnavailable
+                                    ? 'mcb-badge-neutral'
+                                    : rtAuthExpired
+                                      ? 'mcb-badge-danger'
+                                      : 'mcb-badge-primary'
+                                }`}
+                              >
+                                {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
+                              </span>
+                            ) : null}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
                           </div>
                         </div>
@@ -451,17 +499,44 @@ export function MiCloudBackupWorkbench() {
                       </div>
                       {hasPrivatePath ? (
                         <div className="mcb-meta-item mcb-meta-item-half">
-                          <dt>私密目录</dt>
+                          <dt>{isNote ? '私密笔记目录' : '私密目录'}</dt>
                           <dd>{task.privateEffectivePath}</dd>
                         </div>
                       ) : null}
                       <div className="mcb-meta-item">
-                        <dt>{isRecorder ? '录音分类' : isDrive ? '云盘范围' : '相册范围'}</dt>
+                        <dt>
+                          {isRecorder
+                            ? '录音分类'
+                            : isDrive
+                              ? '云盘范围'
+                              : isStructured
+                                ? '归档内容'
+                                : '相册范围'}
+                        </dt>
                         <dd>
                           {isRecorder ? (
                             formatRecorderCategoriesSummary(task.selectedCategories)
                           ) : isDrive ? (
                             formatDriveScopeSummary(task)
+                          ) : isNote ? (
+                            <>
+                              Markdown + JSON + 附件
+                              {task.includeTodo !== false ? ' · 待办' : ''}
+                              {task.includePrivateNotes ? ' · 私密笔记' : ''}
+                            </>
+                          ) : isContact ? (
+                            'vCard 3.0 + JSON + 头像'
+                          ) : isSms ? (
+                            <>
+                              JSON{task.smsExportCsv !== false ? ' + CSV' : ''}
+                              {task.smsExportMarkdown !== false ? ' + 对话 MD' : ''}
+                              {task.smsIncludeLocked !== false ? '（含收藏）' : ''}
+                            </>
+                          ) : isCalllog ? (
+                            <>
+                              JSON{task.calllogExportCsv !== false ? ' + CSV' : ''}
+                              {task.calllogLookupContacts !== false ? '（关联联系人）' : ''}
+                            </>
                           ) : (
                             <>
                               普通 {task.selectedAlbumIds.length} · 共享 {task.selectedSharedAlbumIds.length}
@@ -472,12 +547,12 @@ export function MiCloudBackupWorkbench() {
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
-                        <dt>{isDrive ? '模式与计划' : '目录与计划'}</dt>
+                        <dt>{isDrive ? '模式与计划' : isStructured ? '同步计划' : '目录与计划'}</dt>
                         <dd>
-                          {isDrive ? driveSyncModeLabel(task.driveSyncMode) : dirPresetLabel(task.dirPreset, task.taskType)} ·{' '}
+                          {isDrive ? `${driveSyncModeLabel(task.driveSyncMode)} · ` : isStructured ? '' : `${dirPresetLabel(task.dirPreset, task.taskType)} · `}
                           {!task.enabled
                             ? '已停用自动触发'
-                            : isRecorder
+                            : !rtSupported
                               ? scheduleLabel(task.schedule, task.dailyTime)
                               : !parentAcct && task.realtimeEnabled
                                 ? '所属账号已移除（实时已暂停）'

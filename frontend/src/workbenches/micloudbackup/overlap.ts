@@ -75,9 +75,51 @@ export function computeTaskOverlaps(
   driveFolderNameMap?: Record<string, string>,
 ): TaskOverlapEntry[] {
   if (!draft.accountId) return [];
-  const draftType: MiCloudTaskType =
-    draft.taskType === 'recorder' ? 'recorder' : draft.taskType === 'drive' ? 'drive' : 'gallery';
+  const draftType: MiCloudTaskType = draft.taskType || 'gallery';
   const draftTarget = normalizeLogicalPath(draft.targetDir);
+
+  if (
+    draftType === 'note' ||
+    draftType === 'contact' ||
+    draftType === 'sms' ||
+    draftType === 'calllog'
+  ) {
+    const labelMap: Record<string, string> = {
+      note: '云笔记',
+      contact: '通讯录',
+      sms: '短信',
+      calllog: '通话记录',
+    };
+    const draftPriv = draftType === 'note' && draft.includePrivateAlbum ? normalizeLogicalPath(draft.privateEffectivePath) : '';
+    const results: TaskOverlapEntry[] = [];
+    for (const other of existingTasks) {
+      if (draft.id && other.id === draft.id) continue;
+      if (other.accountId !== draft.accountId) continue;
+      if ((other.taskType || 'gallery') !== draftType) continue;
+
+      const sameDestLabels: string[] = [];
+      const diffDestLabels: string[] = [];
+      const otherTarget = normalizeLogicalPath(other.targetDir);
+      if (draftTarget !== '' && draftTarget === otherTarget) {
+        sameDestLabels.push(labelMap[draftType]);
+      } else {
+        diffDestLabels.push(labelMap[draftType]);
+      }
+      if (draftType === 'note' && draft.includePrivateAlbum && other.includePrivateNotes) {
+        const otherPriv = normalizeLogicalPath(other.privateEffectivePath);
+        if (draftPriv !== '' && draftPriv === otherPriv) {
+          sameDestLabels.push('私密笔记');
+        } else {
+          diffDestLabels.push('私密笔记');
+        }
+      }
+      const overlapCount = sameDestLabels.length + diffDestLabels.length;
+      if (overlapCount > 0) {
+        results.push({ task: other, sameDestLabels, diffDestLabels, overlapCount });
+      }
+    }
+    return results;
+  }
 
   if (draftType === 'drive') {
     const draftScope: MiCloudDriveScope = draft.driveScope === 'selected' ? 'selected' : 'all';

@@ -1,0 +1,161 @@
+"""Xiaomi Cloud Call Logs (`GET /phonecall/full`) read-only API client and exporter.
+
+Completely decoupled from SMS REST APIs. Decrypts phone numbers via `micloud`
+namespace appKeys and performs append-only merges into lossless JSON + optional CSV.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import urllib.parse
+from typing import Any
+
+from auth import MiCloudClient, MiCloudError
+from e2ee import decrypt_e2ee_text
+from gallery import TaskCancelledError
+from structured_io import (
+    build_utf8_bom_csv,
+    format_duration_hms,
+    format_local_ts,
+    lookup_contact_name,
+    strip_encrypt_info,
+)
+
+CALL_TYPE_LABELS: dict[str, str] = {
+    "incoming": "来电",
+    "outgoing": "去电",
+    "missed": "未接",
+    "rejected": "拒接",
+    "blocked": "拦截",
+    "voicemail": "语音信箱",
+}
+
+
+def _millis() -> int:
+    return int(time.time() * 1000)
+
+
+def _unwrap_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+    raw_code = payload.get("code")
+    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
+        code: int | None = int(raw_code)
+    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        code = raw_code
+    else:
+        code = None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return code, data
+    if "code" not in payload:
+        return code, payload
+    return code, {}
+
+
+def list_calllogs(
+    client: MiCloudClient,
+    micloud_keys: dict[int, str],
+    *,
+    cancel_event: threading.Event | None = None,
+    max_pages: int = 500,
+) -> list[dict[str, Any]]:
+    """Fetch and decrypt all active call log entries from `/phonecall/full`."""
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    sync_tag = ""
+    seen_tags: set[str] = set()
+
+    for _ in range(max(1, int(max_pages))):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        qs = urllib.parse.urlencode(
+            {
+                "_dc": str(_millis()),
+                "isDeletedView": "false",
+                "readMode": "older",
+                "limit": "0",
+                "syncTag": sync_tag,
+            }
+        )
+        st, payload = client.get_json(f"/phonecall/full?{qs}")
+        code, data = _unwrap_payload(payload)
+        if st == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if st != 200 or code not in (0, None):
+            raise MiCloudError("CALLLOG_API_FAILED", f"拉取通话记录失败（HTTP {st}, code={code}）", 502)
+
+        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+        for raw_entry in entries:
+            if not isinstance(raw_entry, dict):
+                continue
+            eid = str(raw_entry.get("id") or "").strip()
+            if not eid:
+                continue
+            if str(raw_entry.get("status") or "normal").lower() == "deleted":
+                continue
+            item = dict(raw_entry)
+            enc = item.get("encryptInfo") if isinstance(item.get("encryptInfo"), dict) else None
+            if enc is not None and enc.get("encryptedRecordKey") and item.get("number"):
+                item["number"] = decrypt_e2ee_text(str(item["number"]), enc, micloud_keys)
+            entries_by_id[eid] = strip_encrypt_info(item)
+
+        last_page = bool(data.get("lastPage", True))
+        next_tag = str(data.get("syncTag") or "").strip()
+        if last_page or not entries or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+            break
+        seen_tags.add(next_tag)
+        sync_tag = next_tag
+
+    return list(entries_by_id.values())
+
+
+def merge_calllog_records(
+    existing_rows: list[dict[str, Any]],
+    incoming_rows: list[dict[str, Any]],
+    phone_map: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Append-only merge keyed by calllog entry ID, sorted newest first."""
+    merged: dict[str, dict[str, Any]] = {}
+    for row in existing_rows:
+        if isinstance(row, dict) and row.get("id") is not None:
+            merged[str(row["id"])] = dict(row)
+    for row in incoming_rows:
+        if not isinstance(row, dict) or row.get("id") is None:
+            continue
+        eid = str(row["id"])
+        combined = dict(merged.get(eid) or {})
+        combined.update(strip_encrypt_info(row))
+        merged[eid] = combined
+
+    out: list[dict[str, Any]] = []
+    for item in merged.values():
+        num = str(item.get("number") or "").strip()
+        ctype = str(item.get("type") or "").strip().lower()
+        item["typeLabel"] = CALL_TYPE_LABELS.get(ctype, ctype or "未知")
+        item["contactName"] = lookup_contact_name(num, phone_map) if phone_map else str(item.get("contactName") or "")
+        out.append(item)
+
+    out.sort(key=lambda r: (-(int(r.get("date") or 0)), str(r.get("id") or "")))
+    return out
+
+
+def render_calllog_csv(records: list[dict[str, Any]], phone_map: dict[str, str]) -> bytes:
+    headers = ["通话时间", "类型", "号码", "联系人", "时长(秒)", "格式化时长", "卡槽/通道", "标记"]
+    rows: list[list[Any]] = []
+    for item in records:
+        num = str(item.get("number") or "").strip()
+        ctype = str(item.get("type") or "").strip().lower()
+        dur = max(0, int(item.get("duration") or 0))
+        cname = lookup_contact_name(num, phone_map) if phone_map else str(item.get("contactName") or "")
+        rows.append(
+            [
+                format_local_ts(item.get("date")),
+                CALL_TYPE_LABELS.get(ctype, ctype or "未知"),
+                num,
+                cname,
+                dur,
+                format_duration_hms(dur),
+                str(item.get("channel") if item.get("channel") is not None else ""),
+                str(item.get("tag") or ""),
+            ]
+        )
+    return build_utf8_bom_csv(headers, rows)

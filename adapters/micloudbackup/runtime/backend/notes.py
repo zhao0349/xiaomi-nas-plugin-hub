@@ -1,0 +1,789 @@
+"""Xiaomi Cloud Notes & Todo (`i.mi.com/note/h5`) read-only API client and Markdown renderer.
+
+Supports:
+  - Regular notes & folders via `GET /note/full/page`
+  - Private notes (`folderId == "2"`) via separate `GET /note/full/folder?folderId=2`
+  - Note detail via `GET /note/note/{id}/`
+  - Note attachments via `GET /file/full/v2?type=note_img&fileid=...` (KSS RC4/E2EE)
+    with fallback to `GET /file/full?type=note_img&fileid=...`
+  - Todos via `GET /todo/v1/user/records`
+  - Text E2EE decryption using `micloud` namespace appKeys
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import mimetypes
+import re
+import threading
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Callable
+
+from auth import MiCloudClient, MiCloudError
+from e2ee import E2eeError, decrypt_e2ee_text, decrypt_e2ee_text_with_key, unwrap_record_key
+from gallery import (
+    ItemDeletedOnCloudError,
+    TaskCancelledError,
+    download_and_decrypt_kss_file,
+)
+from hub.security import DataPoolSandbox
+from paths import sanitize_id_segment
+from structured_io import (
+    atomic_write_bytes_file,
+    format_local_ts,
+    sanitize_structured_name,
+    strip_encrypt_info,
+    write_structured_for_repair,
+)
+
+PRIVATE_NOTE_FOLDER_ID = "2"
+NOTE_DEFAULT_FOLDER_LABEL = "未分类"
+_NOTE_DELETED_CODES = frozenset({11004, 20001, 50050, 50202, 40400})
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_SMILEY_ATT_RE = re.compile(r"☺\s*([A-Za-z0-9_.\-]{8,64})")
+_IMG_MIME_EXT = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/heic": ".heic",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/aac": ".aac",
+    "audio/amr": ".amr",
+    "audio/wav": ".wav",
+}
+
+
+def _millis() -> int:
+    return int(time.time() * 1000)
+
+
+def _unwrap_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+    raw_code = payload.get("code")
+    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
+        code: int | None = int(raw_code)
+    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        code = raw_code
+    else:
+        code = None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return code, data
+    if "code" not in payload:
+        return code, payload
+    return code, {}
+
+
+def _raise_for_note_error(st: int, code: int | None, msg: str) -> None:
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if st != 200 or code not in (0, None):
+        raise MiCloudError("NOTE_API_FAILED", f"{msg}（HTTP {st}, code={code}）", 502)
+
+
+def _parse_extra_info(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def list_notes_and_folders(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_pages: int = 200,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Fetch all active regular notes and folders from `/note/full/page`."""
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    folders: dict[str, str] = {"0": NOTE_DEFAULT_FOLDER_LABEL}
+    sync_tag = ""
+    seen_tags: set[str] = set()
+
+    for _ in range(max(1, int(max_pages))):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        params: dict[str, str] = {"limit": "200", "ts": str(_millis())}
+        if sync_tag:
+            params["syncTag"] = sync_tag
+        st, payload = client.get_json(f"/note/full/page?{urllib.parse.urlencode(params)}")
+        code, data = _unwrap_payload(payload)
+        _raise_for_note_error(st, code, "拉取云笔记列表失败")
+
+        for f in data.get("folders") or []:
+            if not isinstance(f, dict):
+                continue
+            if str(f.get("status") or "normal").lower() == "deleted":
+                continue
+            fid = str(f.get("id") if f.get("id") is not None else f.get("folderId") or "").strip()
+            if fid and fid != PRIVATE_NOTE_FOLDER_ID:
+                folders[fid] = str(f.get("subject") or f.get("name") or f"文件夹_{fid[-4:]}")
+
+        for entry in data.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            nid = str(entry.get("id") or "").strip()
+            if not nid:
+                continue
+            if str(entry.get("folderId") or "0").strip() == PRIVATE_NOTE_FOLDER_ID:
+                continue
+            if str(entry.get("status") or "normal").lower() == "deleted":
+                entries_by_id.pop(nid, None)
+                continue
+            entries_by_id[nid] = entry
+
+        last_page = bool(data.get("lastPage", True))
+        next_tag = str(data.get("syncTag") or "").strip()
+        if last_page or not next_tag or next_tag == sync_tag or next_tag in seen_tags:
+            break
+        seen_tags.add(next_tag)
+        sync_tag = next_tag
+
+    return list(entries_by_id.values()), folders
+
+
+def list_private_notes(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_pages: int = 200,
+) -> list[dict[str, Any]]:
+    """Fetch all active private notes from `/note/full/folder?folderId=2`."""
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    last_note_id = ""
+    seen_ids: set[str] = set()
+
+    for _ in range(max(1, int(max_pages))):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        params: dict[str, str] = {
+            "folderId": PRIVATE_NOTE_FOLDER_ID,
+            "limit": "50",
+            "ts": str(_millis()),
+        }
+        if last_note_id:
+            params["lastNoteId"] = last_note_id
+        st, payload = client.get_json(f"/note/full/folder?{urllib.parse.urlencode(params)}")
+        code, data = _unwrap_payload(payload)
+        _raise_for_note_error(st, code, "拉取私密笔记列表失败")
+
+        for entry in data.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            nid = str(entry.get("id") or "").strip()
+            if not nid:
+                continue
+            if str(entry.get("status") or "normal").lower() == "deleted":
+                entries_by_id.pop(nid, None)
+                continue
+            entries_by_id[nid] = entry
+
+        last_page = bool(data.get("lastPage", True))
+        next_last = str(data.get("lastNoteId") or "").strip()
+        if last_page or not next_last or next_last == last_note_id or next_last in seen_ids:
+            break
+        seen_ids.add(next_last)
+        last_note_id = next_last
+
+    return list(entries_by_id.values())
+
+
+def fetch_note_detail(client: MiCloudClient, note_id: str) -> dict[str, Any]:
+    """Fetch full entry details for one note via `GET /note/note/{id}/`."""
+    clean_id = str(note_id or "").strip()
+    if not clean_id:
+        raise ItemDeletedOnCloudError("笔记 ID 为空")
+    safe_id = urllib.parse.quote(clean_id, safe="")
+    st, payload = client.get_json(f"/note/note/{safe_id}/?ts={_millis()}")
+    code, data = _unwrap_payload(payload)
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if code in _NOTE_DELETED_CODES:
+        raise ItemDeletedOnCloudError(f"云端笔记已删除（code={code}）")
+    _raise_for_note_error(st, code, "获取云笔记详情失败")
+    entry = data.get("entry") if isinstance(data.get("entry"), dict) else None
+    if entry is None:
+        raise ItemDeletedOnCloudError("云端未返回笔记详情（可能已删除）")
+    if str(entry.get("status") or "normal").lower() == "deleted":
+        raise ItemDeletedOnCloudError("云端笔记已删除")
+    return entry
+
+
+def list_todos(
+    client: MiCloudClient,
+    micloud_keys: dict[int, str],
+    *,
+    cancel_event: threading.Event | None = None,
+    max_pages: int = 200,
+) -> list[dict[str, Any]]:
+    """Fetch and decrypt all active Todo records from `/todo/v1/user/records`."""
+    records_by_id: dict[str, dict[str, Any]] = {}
+    sync_token = ""
+    seen_tokens: set[str] = set()
+
+    for _ in range(max(1, int(max_pages))):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        qs = urllib.parse.urlencode({"syncToken": sync_token, "limit": "200"})
+        st, payload = client.get_json(f"/todo/v1/user/records?{qs}")
+        code, data = _unwrap_payload(payload)
+        _raise_for_note_error(st, code, "拉取待办清单失败")
+
+        recs = data.get("records") if isinstance(data.get("records"), list) else []
+        for rec in recs:
+            if not isinstance(rec, dict):
+                continue
+            rid = str(rec.get("id") or "").strip()
+            if not rid:
+                continue
+            if str(rec.get("status") or "normal").lower() == "deleted":
+                records_by_id.pop(rid, None)
+                continue
+            records_by_id[rid] = rec
+
+        has_more = bool(data.get("hasMore", False))
+        next_tok = str(data.get("syncToken") or "").strip()
+        if not has_more or not recs or not next_tok or next_tok == sync_token or next_tok in seen_tokens:
+            break
+        seen_tokens.add(next_tok)
+        sync_token = next_tok
+
+    out: list[dict[str, Any]] = []
+    for rid, rec in records_by_id.items():
+        cj = rec.get("contentJson") if isinstance(rec.get("contentJson"), dict) else {}
+        ent = dict(cj.get("entity") if isinstance(cj.get("entity"), dict) else cj)
+        enc = ent.get("encryptInfo") if isinstance(ent.get("encryptInfo"), dict) else None
+        if enc is not None and enc.get("encryptedRecordKey"):
+            rkey, riv = unwrap_record_key(enc, micloud_keys)
+            if ent.get("content"):
+                ent["content"] = decrypt_e2ee_text_with_key(str(ent["content"]), rkey, riv)
+            if ent.get("plainText"):
+                ent["plainText"] = decrypt_e2ee_text_with_key(str(ent["plainText"]), rkey, riv)
+        clean_ent = strip_encrypt_info(ent)
+        clean_ent.setdefault("id", rid)
+        out.append(clean_ent)
+
+    out.sort(key=lambda x: (int(x.get("isFinish") or 0), -(int(x.get("lastModifiedTime") or x.get("createTime") or 0))))
+    return out
+
+
+def summarize_notes(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Return lightweight note, folder, private note, and todo counts."""
+    entries, folders = list_notes_and_folders(client, cancel_event=cancel_event, max_pages=50)
+    counts_by_folder: dict[str, int] = {}
+    for entry in entries:
+        fid = str(entry.get("folderId") or "0").strip() or "0"
+        counts_by_folder[fid] = counts_by_folder.get(fid, 0) + 1
+
+    folder_items = [
+        {
+            "folderId": fid,
+            "name": name,
+            "count": counts_by_folder.get(fid, 0),
+        }
+        for fid, name in sorted(folders.items(), key=lambda kv: (kv[0] != "0", kv[1]))
+    ]
+
+    private_count = 0
+    try:
+        priv = list_private_notes(client, cancel_event=cancel_event, max_pages=20)
+        private_count = len(priv)
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+        private_count = 0
+    except Exception:
+        private_count = 0
+
+    todo_count = 0
+    try:
+        sync_token = ""
+        seen: set[str] = set()
+        for _ in range(20):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            qs = urllib.parse.urlencode({"syncToken": sync_token, "limit": "200"})
+            st, payload = client.get_json(f"/todo/v1/user/records?{qs}")
+            code, data = _unwrap_payload(payload)
+            if st == 401:
+                raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+            if st != 200 or code not in (0, None):
+                break
+            recs = data.get("records") if isinstance(data.get("records"), list) else []
+            for r in recs:
+                if isinstance(r, dict) and str(r.get("status") or "normal").lower() != "deleted":
+                    todo_count += 1
+            next_tok = str(data.get("syncToken") or "").strip()
+            if not bool(data.get("hasMore")) or not recs or not next_tok or next_tok in seen:
+                break
+            seen.add(next_tok)
+            sync_token = next_tok
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+        todo_count = 0
+    except Exception:
+        todo_count = 0
+
+    return {
+        "noteCount": len(entries),
+        "folderCount": len(folder_items),
+        "privateNoteCount": private_count,
+        "todoCount": todo_count,
+        "folders": folder_items,
+    }
+
+
+def decrypt_note_entry(entry: dict[str, Any], micloud_keys: dict[int, str]) -> dict[str, Any]:
+    """Decrypt encrypted note content/snippet/subject and return a clean lossless dict."""
+    out = dict(entry)
+    enc = out.get("encryptInfo") if isinstance(out.get("encryptInfo"), dict) else None
+    if enc is not None and enc.get("encryptedRecordKey"):
+        rkey, riv = unwrap_record_key(enc, micloud_keys)
+        for field in ("content", "snippet", "subject"):
+            raw_val = out.get(field)
+            if isinstance(raw_val, str) and raw_val:
+                out[field] = decrypt_e2ee_text_with_key(raw_val, rkey, riv)
+    extra_parsed = _parse_extra_info(out.get("extraInfo"))
+    if extra_parsed:
+        out["extraInfo"] = extra_parsed
+    return strip_encrypt_info(out)
+
+
+def extract_note_attachments(note: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract normalized attachment descriptors (`fileId`, `mimeType`, `digest`) from a note."""
+    setting = note.get("setting")
+    data = setting.get("data") if isinstance(setting, dict) else None
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("fileId") or item.get("fileid") or "").strip()
+        if not fid or fid in seen:
+            continue
+        seen.add(fid)
+        out.append(
+            {
+                "fileId": fid,
+                "mimeType": str(item.get("mimeType") or "").strip().lower(),
+                "digest": str(item.get("digest") or "").strip().lower(),
+            }
+        )
+    return out
+
+
+def infer_attachment_extension(mime_type: str, default_ext: str = ".bin") -> str:
+    clean = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if clean in _IMG_MIME_EXT:
+        return _IMG_MIME_EXT[clean]
+    if clean:
+        guessed = mimetypes.guess_extension(clean)
+        if guessed:
+            return guessed
+    return default_ext
+
+
+def derive_note_title(note: dict[str, Any]) -> str:
+    extra = _parse_extra_info(note.get("extraInfo"))
+    for candidate in (
+        extra.get("title"),
+        note.get("subject"),
+        extra.get("mind_title"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip().splitlines()[0][:80]
+    snippet = str(note.get("snippet") or note.get("content") or "").strip()
+    plain = html.unescape(_TAG_STRIP_RE.sub("", snippet)).strip()
+    if plain:
+        return plain.splitlines()[0][:60]
+    return f"笔记_{str(note.get('id') or 'note')[-6:]}"
+
+
+def build_note_stem(note: dict[str, Any]) -> str:
+    nid = str(note.get("id") or "note").strip()
+    safe_nid = sanitize_id_segment(nid, default="note")
+    tail = safe_nid[-6:] if len(safe_nid) >= 6 else safe_nid
+    title = derive_note_title(note)
+    base = sanitize_structured_name(title, nid, default_prefix="note", max_chars=56)
+    return f"{base}_{tail}"
+
+
+def _render_mind_node(node: Any, lines: list[str], depth: int = 0) -> None:
+    if isinstance(node, dict):
+        label = str(
+            node.get("text")
+            or node.get("title")
+            or node.get("name")
+            or node.get("label")
+            or ""
+        ).strip()
+        if label:
+            if depth == 0:
+                lines.append(f"## {label}")
+            else:
+                lines.append(f"{'  ' * (depth - 1)}- {label}")
+        children = node.get("children") or node.get("child") or node.get("subNodes") or []
+        if isinstance(children, list):
+            for child in children:
+                _render_mind_node(child, lines, depth + 1 if label else depth)
+    elif isinstance(node, list):
+        for item in node:
+            _render_mind_node(item, lines, depth)
+    elif isinstance(node, str) and node.strip():
+        lines.append(f"{'  ' * max(0, depth - 1)}- {node.strip()}")
+
+
+def _format_inline_xml(elem: ET.Element, attachment_rel_map: dict[str, str], used_atts: set[str]) -> str:
+    parts: list[str] = []
+    if elem.text:
+        parts.append(elem.text)
+    for child in elem:
+        tag = child.tag.lower().split("}")[-1]
+        inner = _format_inline_xml(child, attachment_rel_map, used_atts)
+        if tag == "b":
+            parts.append(f"**{inner}**" if inner else "")
+        elif tag == "i":
+            parts.append(f"*{inner}*" if inner else "")
+        elif tag in ("delete", "del", "s"):
+            parts.append(f"~~{inner}~~" if inner else "")
+        elif tag in ("img", "sound", "file"):
+            fid = str(child.attrib.get("fileid") or child.attrib.get("fileId") or "").strip()
+            rel = attachment_rel_map.get(fid, "")
+            if rel:
+                used_atts.add(fid)
+                if tag == "img" or rel.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")):
+                    parts.append(f"![]({rel})")
+                else:
+                    parts.append(f"[附件]({rel})")
+            elif inner:
+                parts.append(inner)
+        elif tag == "input":
+            checked = str(child.attrib.get("checked") or "").lower() in ("true", "1")
+            parts.append("[x] " if checked else "[ ] ")
+        elif tag == "bullet":
+            parts.append("- ")
+        elif tag == "order":
+            num = str(child.attrib.get("inputNumber") or "1").strip()
+            parts.append(f"{num}. ")
+        else:
+            parts.append(inner)
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
+
+
+def _replace_smiley_attachments(text: str, attachment_rel_map: dict[str, str], used_atts: set[str]) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        fid = match.group(1)
+        for key, rel in attachment_rel_map.items():
+            if key == fid or key.startswith(fid) or fid.startswith(key):
+                used_atts.add(key)
+                if rel.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")):
+                    return f"![]({rel})"
+                return f"[附件]({rel})"
+        return match.group(0)
+
+    return _SMILEY_ATT_RE.sub(_sub, text)
+
+
+def _escape_yaml_scalar(value: Any) -> str:
+    return json.dumps(str(value or ""), ensure_ascii=False)
+
+
+def note_xml_to_markdown(
+    note: dict[str, Any],
+    folder_name: str,
+    attachment_rel_map: dict[str, str] | None = None,
+    *,
+    is_private: bool = False,
+) -> str:
+    """Render a decrypted Xiaomi Cloud Note into Markdown with YAML frontmatter."""
+    att_map = dict(attachment_rel_map or {})
+    used_atts: set[str] = set()
+    nid = str(note.get("id") or "")
+    title = derive_note_title(note)
+    extra = _parse_extra_info(note.get("extraInfo"))
+    note_type = str(extra.get("note_content_type") or "common")
+    created_str = format_local_ts(note.get("createDate"))
+    modified_str = format_local_ts(note.get("modifyDate"))
+
+    lines = [
+        "---",
+        f"id: {_escape_yaml_scalar(nid)}",
+        f"title: {_escape_yaml_scalar(title)}",
+        f"folder: {_escape_yaml_scalar(folder_name or NOTE_DEFAULT_FOLDER_LABEL)}",
+        f"created: {_escape_yaml_scalar(created_str)}",
+        f"modified: {_escape_yaml_scalar(modified_str)}",
+        f"type: {_escape_yaml_scalar(note_type)}",
+        f"private: {'true' if is_private else 'false'}",
+        "---",
+        "",
+        f"# {title}",
+        "",
+    ]
+
+    if note_type == "mind" and extra.get("mind_content"):
+        mind_raw = extra.get("mind_content")
+        mind_obj: Any = None
+        if isinstance(mind_raw, (dict, list)):
+            mind_obj = mind_raw
+        elif isinstance(mind_raw, str) and mind_raw.strip():
+            try:
+                mind_obj = json.loads(mind_raw)
+            except ValueError:
+                mind_obj = None
+        if mind_obj is not None:
+            _render_mind_node(mind_obj, lines, depth=0)
+            lines.append("")
+
+    raw_body = str(note.get("content") or note.get("snippet") or "")
+    if raw_body.strip():
+        rendered_lines: list[str] = []
+        if "<text" in raw_body or "<input" in raw_body or "<bullet" in raw_body or "<order" in raw_body or "<img" in raw_body:
+            try:
+                root = ET.fromstring(f"<xm_note_root>{raw_body}</xm_note_root>")
+                for child in root:
+                    tag = child.tag.lower().split("}")[-1]
+                    indent_raw = child.attrib.get("indent") or "0"
+                    indent = int(indent_raw) if str(indent_raw).isdigit() else 0
+                    pad = "  " * min(indent, 6)
+                    if tag == "text":
+                        txt = _format_inline_xml(child, att_map, used_atts)
+                        rendered_lines.append(f"{pad}{txt}")
+                    elif tag == "input":
+                        checked = str(child.attrib.get("checked") or "").lower() in ("true", "1")
+                        txt = _format_inline_xml(child, att_map, used_atts)
+                        tail = (child.tail or "").strip()
+                        merged = f"{txt}{tail}".strip()
+                        rendered_lines.append(f"{pad}- [{'x' if checked else ' '}] {merged}".rstrip())
+                    elif tag == "bullet":
+                        txt = (_format_inline_xml(child, att_map, used_atts) + (child.tail or "")).strip()
+                        rendered_lines.append(f"{pad}- {txt}".rstrip())
+                    elif tag == "order":
+                        num = str(child.attrib.get("inputNumber") or "1").strip()
+                        txt = (_format_inline_xml(child, att_map, used_atts) + (child.tail or "")).strip()
+                        rendered_lines.append(f"{pad}{num}. {txt}".rstrip())
+                    elif tag == "quote":
+                        txt = _format_inline_xml(child, att_map, used_atts).strip()
+                        rendered_lines.append(f"> {txt}")
+                    else:
+                        rendered_lines.append(_format_inline_xml(child, att_map, used_atts))
+                if not rendered_lines:
+                    rendered_lines.append(html.unescape(_TAG_STRIP_RE.sub("", raw_body)))
+            except ET.ParseError:
+                cleaned = html.unescape(_TAG_STRIP_RE.sub("", raw_body))
+                rendered_lines.extend(cleaned.splitlines())
+        else:
+            rendered_lines.extend(raw_body.splitlines())
+
+        for line in rendered_lines:
+            lines.append(_replace_smiley_attachments(line, att_map, used_atts))
+        lines.append("")
+
+    unused = [(fid, rel) for fid, rel in att_map.items() if fid not in used_atts]
+    if unused:
+        lines.append("## 附件")
+        lines.append("")
+        for fid, rel in unused:
+            if rel.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")):
+                lines.append(f"![]({rel})")
+            else:
+                lines.append(f"- [附件 {fid}]({rel})")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_todos_markdown(todos: list[dict[str, Any]]) -> str:
+    """Render decrypted Xiaomi Cloud Todos grouped into pending and completed."""
+    pending = [t for t in todos if int(t.get("isFinish") or t.get("is_finish") or 0) == 0]
+    done = [t for t in todos if int(t.get("isFinish") or t.get("is_finish") or 0) != 0]
+
+    def _fmt_item(item: dict[str, Any], checked: bool) -> str:
+        text = str(item.get("plainText") or item.get("content") or "").strip().replace("\n", " ")
+        meta: list[str] = []
+        created = format_local_ts(item.get("createTime"))
+        if created:
+            meta.append(f"创建 {created}")
+        remind = format_local_ts(item.get("remindTime"))
+        if remind:
+            meta.append(f"提醒 {remind}")
+        finished = format_local_ts(item.get("markFinishTime"))
+        if checked and finished:
+            meta.append(f"完成 {finished}")
+        suffix = f"（{'，'.join(meta)}）" if meta else ""
+        return f"- [{'x' if checked else ' '}] {text or '（无内容）'}{suffix}"
+
+    lines = ["# 小米云待办清单", ""]
+    lines.append(f"## 未完成（{len(pending)}）")
+    lines.append("")
+    if pending:
+        lines.extend(_fmt_item(t, False) for t in pending)
+    else:
+        lines.append("暂无未完成待办。")
+    lines.append("")
+    lines.append(f"## 已完成（{len(done)}）")
+    lines.append("")
+    if done:
+        lines.extend(_fmt_item(t, True) for t in done)
+    else:
+        lines.append("暂无已完成待办。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _fetch_note_attachment_kss(client: MiCloudClient, file_id: str) -> dict[str, Any]:
+    qs = urllib.parse.urlencode({"type": "note_img", "fileid": file_id})
+    st, payload = client.get_json(f"/file/full/v2?{qs}")
+    code, data = _unwrap_payload(payload)
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if code in _NOTE_DELETED_CODES:
+        raise ItemDeletedOnCloudError(f"云端笔记附件已删除（code={code}）")
+    if st != 200 or code not in (0, None) or not isinstance(data.get("kss"), dict):
+        raise MiCloudError("NOTE_ATTACHMENT_NO_KSS", "笔记附件未返回 KSS 下载信息", 502)
+    return {
+        "kss": data["kss"],
+        "encryptInfo": data.get("encryptInfo") if isinstance(data.get("encryptInfo"), dict) else None,
+    }
+
+
+def download_note_attachment(
+    client: MiCloudClient,
+    *,
+    file_id: str,
+    mime_type: str,
+    digest: str,
+    micloud_keys: dict[int, str],
+    sandbox: DataPoolSandbox,
+    dest_dir: Path,
+    dest_logical_dir: str,
+    final_filename: str,
+    ensure_dest_dir: Callable[[], Path] | None = None,
+    speed_limit_kbps: int = 0,
+    cancel_event: threading.Event | None = None,
+    force_target_path: Path | None = None,
+    repair_mode: str | None = None,
+) -> dict[str, Any]:
+    """Download a note attachment via KSS v2 first, falling back to legacy `/file/full` stream."""
+    clean_id = str(file_id or "").strip()
+    if not clean_id:
+        raise ItemDeletedOnCloudError("笔记附件 ID 为空")
+    try:
+        return download_and_decrypt_kss_file(
+            client,
+            item_id=clean_id,
+            expected_sha1=str(digest or "").strip().lower(),
+            expected_size=0,
+            date_taken_ms=0,
+            app_keys=micloud_keys,
+            fetch_meta_fn=lambda: _fetch_note_attachment_kss(client, clean_id),
+            sandbox=sandbox,
+            dest_dir=dest_dir,
+            final_filename=final_filename,
+            ensure_dest_dir=ensure_dest_dir,
+            speed_limit_kbps=speed_limit_kbps,
+            cancel_event=cancel_event,
+            resume_enabled=True,
+            force_target_path=force_target_path,
+            repair_mode=repair_mode,
+        )
+    except (TaskCancelledError, ItemDeletedOnCloudError, E2eeError):
+        raise
+    except MiCloudError as exc:
+        if exc.code in ("AUTH_EXPIRED", "REPAIR_TARGET_EXISTS", "REPAIR_TARGET_UNSAFE", "STAGING_DIR_UNSAFE"):
+            raise
+
+    # Legacy fallback: GET /file/full?type=note_img&fileid=...
+    qs = urllib.parse.urlencode({"type": "note_img", "fileid": clean_id})
+    rel_url = f"/file/full?{qs}"
+    resp = client.open_download_stream(f"{client.origin.rstrip('/')}{rel_url}", timeout=60.0)
+    try:
+        status = int(getattr(resp, "status", 200))
+        if status == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if status == 404:
+            raise ItemDeletedOnCloudError("云端笔记附件已删除（HTTP 404）")
+        if status < 200 or status >= 300:
+            raise MiCloudError("NOTE_ATTACHMENT_HTTP", f"下载笔记附件失败（HTTP {status}）", 502)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 128 * 1024 * 1024:
+                raise MiCloudError("NOTE_ATTACHMENT_TOO_LARGE", "笔记附件超过 128 MiB 上限", 502)
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        resp.close()
+
+    if digest and hashlib.sha1(raw).hexdigest().lower() != str(digest).strip().lower():
+        raise MiCloudError("NOTE_ATTACHMENT_SHA1_MISMATCH", "笔记附件 SHA-1 校验失败", 502)
+
+    target_logical = f"{dest_logical_dir.rstrip('/')}/{final_filename}"
+    if repair_mode in ("redownload", "overwrite", "copy"):
+        return write_structured_for_repair(
+            sandbox,
+            target_logical,
+            raw,
+            item_id=clean_id,
+            repair_mode=repair_mode,
+            cancel_event=cancel_event,
+        )
+    raw_sha1 = hashlib.sha1(raw).hexdigest()
+    _, target_host = sandbox.normalize_logical_and_host_path(target_logical)
+    if target_host.exists() and not target_host.is_symlink() and target_host.is_file():
+        try:
+            if hashlib.sha1(target_host.read_bytes()).hexdigest() == raw_sha1:
+                return {
+                    "status": "skipped_duplicate",
+                    "path": target_host,
+                    "bytes": 0,
+                    "networkBytes": len(raw),
+                    "fileSize": len(raw),
+                    "sha1": raw_sha1,
+                    "diskSha1": raw_sha1,
+                    "fileName": target_host.name,
+                }
+        except OSError:
+            pass
+    written_path, size, sha = atomic_write_bytes_file(
+        sandbox,
+        target_logical,
+        raw,
+        cancel_event=cancel_event,
+        overwrite=False,
+    )
+    return {
+        "status": "downloaded",
+        "path": written_path,
+        "bytes": size,
+        "networkBytes": size,
+        "fileSize": size,
+        "sha1": sha,
+        "diskSha1": sha,
+        "fileName": written_path.name,
+    }

@@ -1,0 +1,458 @@
+"""Xiaomi Cloud Contacts (`i.mi.com/contact/h5`) read-only API client and snapshot helpers.
+
+Supports:
+  - Structured JSON sync via `GET /contacts/initdata?syncTag=0&syncIgnoreTag=0&limit=400`
+  - Standard vCard 3.0 export via `GET /contacts/export`
+  - Pure-stdlib vCard line-unfolding parser (fallback when initdata is unavailable)
+  - Avatar download via `GET /file/full?type=ico&fileid=...`
+  - Versioned snapshots with configurable retention (`0` = unlimited)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat as _stat
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from auth import MiCloudClient, MiCloudError
+from gallery import ItemDeletedOnCloudError, TaskCancelledError
+from hub.security import DataPoolSandbox
+from structured_io import (
+    atomic_write_bytes_file,
+    detect_image_extension,
+    normalize_phone_keys,
+    strip_encrypt_info,
+    write_structured_for_repair,
+)
+
+_SNAPSHOT_NAME_RE = re.compile(r"^contacts_(\d{8}_\d{6})(?:_(\d+))?\.(vcf|json)$")
+
+
+def _millis() -> int:
+    return int(time.time() * 1000)
+
+
+def _unwrap_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+    raw_code = payload.get("code")
+    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
+        code: int | None = int(raw_code)
+    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        code = raw_code
+    else:
+        code = None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return code, data
+    if "code" not in payload:
+        return code, payload
+    return code, {}
+
+
+def fetch_contacts_initdata(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_pages: int = 100,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fetch structured contacts & groups using official initial `syncTag=0&syncIgnoreTag=0`."""
+    contacts_by_id: dict[str, dict[str, Any]] = {}
+    groups_by_id: dict[str, dict[str, Any]] = {}
+    sync_tag = "0"
+    sync_ignore_tag = "0"
+    seen_cursors: set[tuple[str, str]] = set()
+
+    for _ in range(max(1, int(max_pages))):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        qs = urllib.parse.urlencode(
+            {
+                "syncTag": sync_tag,
+                "limit": "400",
+                "syncIgnoreTag": sync_ignore_tag,
+                "_dc": str(_millis()),
+            }
+        )
+        st, payload = client.get_json(f"/contacts/initdata?{qs}")
+        code, data = _unwrap_payload(payload)
+        if st == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if st != 200 or code not in (0, None):
+            raise MiCloudError("CONTACT_INITDATA_FAILED", f"拉取通讯录结构化数据失败（HTTP {st}, code={code}）", 502)
+
+        raw_content = data.get("content")
+        if isinstance(raw_content, dict):
+            for cid, item in raw_content.items():
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("status") or "normal").lower() == "deleted":
+                    contacts_by_id.pop(str(cid), None)
+                    continue
+                clean = strip_encrypt_info(dict(item))
+                clean.setdefault("id", str(cid))
+                contacts_by_id[str(cid)] = clean
+        elif isinstance(raw_content, list):
+            for item in raw_content:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("id") or "").strip()
+                if not cid:
+                    continue
+                if str(item.get("status") or "normal").lower() == "deleted":
+                    contacts_by_id.pop(cid, None)
+                    continue
+                contacts_by_id[cid] = strip_encrypt_info(dict(item))
+
+        for grp in data.get("group") or data.get("groups") or []:
+            if not isinstance(grp, dict):
+                continue
+            gid = str(grp.get("id") or "").strip()
+            if not gid:
+                continue
+            if str(grp.get("status") or "normal").lower() == "deleted":
+                groups_by_id.pop(gid, None)
+                continue
+            groups_by_id[gid] = strip_encrypt_info(dict(grp))
+
+        last_page = bool(data.get("lastPage", True))
+        next_tag = str(data.get("syncTag") or sync_tag)
+        next_ignore = str(data.get("syncIgnoreTag") or sync_ignore_tag)
+        cursor_pair = (next_tag, next_ignore)
+        if last_page or cursor_pair == (sync_tag, sync_ignore_tag) or cursor_pair in seen_cursors:
+            break
+        seen_cursors.add(cursor_pair)
+        sync_tag, sync_ignore_tag = cursor_pair
+
+    return list(contacts_by_id.values()), list(groups_by_id.values())
+
+
+def fetch_contacts_vcard(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bytes:
+    """Download standard vCard 3.0 bytes from `GET /contacts/export`."""
+    url = f"{client.origin.rstrip('/')}/contacts/export"
+    resp = client.open_download_stream(url, timeout=60.0)
+    try:
+        status = int(getattr(resp, "status", 200))
+        if status == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if status < 200 or status >= 300:
+            raise MiCloudError("CONTACT_EXPORT_FAILED", f"导出通讯录 vCard 失败（HTTP {status}）", 502)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 32 * 1024 * 1024:
+                raise MiCloudError("CONTACT_EXPORT_TOO_LARGE", "通讯录导出文件超过 32 MiB 上限", 502)
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        resp.close()
+
+
+def _unfold_vcard_lines(text: str) -> list[str]:
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    for line in raw_lines:
+        if line.startswith((" ", "\t")) and out:
+            out[-1] += line[1:]
+        else:
+            out.append(line)
+    return out
+
+
+def _unescape_vcard_val(val: str) -> str:
+    return (
+        val.replace("\\n", "\n")
+        .replace("\\N", "\n")
+        .replace("\\,", ",")
+        .replace("\\;", ";")
+        .replace("\\\\", "\\")
+    )
+
+
+def parse_vcard_contacts(vcf_bytes: bytes) -> list[dict[str, Any]]:
+    """Parse standard vCard 3.0 entries into structured contact dicts."""
+    text = vcf_bytes.decode("utf-8", errors="replace")
+    lines = _unfold_vcard_lines(text)
+    contacts: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    idx = 0
+    for line in lines:
+        upper = line.upper()
+        if upper == "BEGIN:VCARD":
+            idx += 1
+            cur = {
+                "id": f"vcard_{idx}",
+                "displayName": "",
+                "phoneNumbers": [],
+                "emails": [],
+                "organizations": [],
+                "note": "",
+            }
+            continue
+        if upper == "END:VCARD":
+            if cur is not None:
+                if not cur["displayName"] and cur["phoneNumbers"]:
+                    cur["displayName"] = cur["phoneNumbers"][0]["value"]
+                contacts.append(cur)
+                cur = None
+            continue
+        if cur is None or ":" not in line:
+            continue
+        key_part, val_part = line.split(":", 1)
+        val = _unescape_vcard_val(val_part.strip())
+        key_tokens = [t.strip() for t in key_part.split(";") if t.strip()]
+        prop = key_tokens[0].upper()
+        ptype = ""
+        for tok in key_tokens[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                if k.upper() == "TYPE":
+                    ptype = v.upper()
+            else:
+                ptype = tok.upper()
+
+        if prop == "FN" and val:
+            cur["displayName"] = val
+        elif prop == "N" and not cur["displayName"] and val:
+            parts = [p.strip() for p in val.split(";") if p.strip()]
+            if parts:
+                cur["displayName"] = " ".join(parts[:2])
+        elif prop == "UID" and val:
+            cur["id"] = val
+        elif prop == "TEL" and val:
+            cur["phoneNumbers"].append({"value": val, "type": ptype or "OTHER"})
+        elif prop == "EMAIL" and val:
+            cur["emails"].append({"value": val, "type": ptype or "OTHER"})
+        elif prop == "ORG" and val:
+            cur["organizations"].append({"value": val.replace(";", " / ")})
+        elif prop == "NOTE" and val:
+            cur["note"] = val
+    return contacts
+
+
+def build_phone_name_map(contacts: list[dict[str, Any]]) -> dict[str, str]:
+    """Build normalized phone-number -> displayName lookup map from structured contacts."""
+    phone_map: dict[str, str] = {}
+    for item in contacts:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content") if isinstance(item.get("content"), dict) else item
+        name = str(
+            content.get("displayName")
+            or content.get("name")
+            or ""
+        ).strip()
+        if not name:
+            names = content.get("names")
+            if isinstance(names, list) and names and isinstance(names[0], dict):
+                name = str(names[0].get("displayName") or "").strip()
+        if not name:
+            continue
+        phones = content.get("phoneNumbers") or content.get("phones") or []
+        if not isinstance(phones, list):
+            continue
+        for p in phones:
+            raw_num = str(p.get("value") or p.get("number") or "") if isinstance(p, dict) else str(p or "")
+            for key in normalize_phone_keys(raw_num):
+                phone_map.setdefault(key, name)
+    return phone_map
+
+
+def extract_contact_avatars(contacts: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Extract `(contactId, fileId)` avatar entries from initdata contacts."""
+    avatars: list[dict[str, str]] = []
+    seen_fids: set[str] = set()
+    for item in contacts:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "contact").strip()
+        content = item.get("content") if isinstance(item.get("content"), dict) else item
+        photos = content.get("photo") or content.get("photos") or content.get("images") or []
+        if not isinstance(photos, list):
+            continue
+        chosen_fid = ""
+        for p in photos:
+            if isinstance(p, dict) and str(p.get("type") or "").lower() == "photo" and p.get("value"):
+                chosen_fid = str(p["value"]).strip()
+                break
+        if not chosen_fid:
+            for p in photos:
+                if isinstance(p, dict) and p.get("value"):
+                    chosen_fid = str(p["value"]).strip()
+                    break
+        if chosen_fid and chosen_fid not in seen_fids:
+            seen_fids.add(chosen_fid)
+            avatars.append({"contactId": cid, "fileId": chosen_fid})
+    return avatars
+
+
+def fetch_contact_phone_map(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, str]:
+    """Fail-open helper returning `{normalized_phone: name}` for SMS/CallLog exports."""
+    try:
+        contacts, _ = fetch_contacts_initdata(client, cancel_event=cancel_event, max_pages=30)
+        if contacts:
+            return build_phone_name_map(contacts)
+    except TaskCancelledError:
+        raise
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+    except Exception:
+        pass
+
+    try:
+        vcf = fetch_contacts_vcard(client, cancel_event=cancel_event)
+        if vcf:
+            return build_phone_name_map(parse_vcard_contacts(vcf))
+    except TaskCancelledError:
+        raise
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+    except Exception:
+        pass
+    return {}
+
+
+def download_contact_avatar(
+    client: MiCloudClient,
+    *,
+    file_id: str,
+    sandbox: DataPoolSandbox,
+    dest_logical_dir: str,
+    stem: str,
+    cancel_event: threading.Event | None = None,
+    force_target_path: Path | None = None,
+    repair_mode: str | None = None,
+) -> dict[str, Any]:
+    """Download one contact avatar via `GET /file/full?type=ico&fileid=...`."""
+    qs = urllib.parse.urlencode({"type": "ico", "fileid": str(file_id).strip()})
+    resp = client.open_download_stream(f"{client.origin.rstrip('/')}/file/full?{qs}", timeout=45.0)
+    try:
+        status = int(getattr(resp, "status", 200))
+        if status == 401:
+            raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+        if status == 404:
+            raise ItemDeletedOnCloudError("联系人头像在云端已不存在")
+        if status < 200 or status >= 300:
+            raise MiCloudError("CONTACT_AVATAR_FAILED", f"下载联系人头像失败（HTTP {status}）", 502)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 16 * 1024 * 1024:
+                raise MiCloudError("CONTACT_AVATAR_TOO_LARGE", "联系人头像超过 16 MiB 上限", 502)
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        resp.close()
+
+    if not raw:
+        raise ItemDeletedOnCloudError("联系人头像内容为空")
+    ext = detect_image_extension(raw, ".jpg")
+    filename = force_target_path.name if force_target_path is not None else f"{stem}{ext}"
+    target_logical = f"{dest_logical_dir.rstrip('/')}/{filename}"
+    if repair_mode in ("redownload", "overwrite", "copy"):
+        return write_structured_for_repair(
+            sandbox,
+            target_logical,
+            raw,
+            item_id=file_id,
+            repair_mode=repair_mode,
+            cancel_event=cancel_event,
+        )
+    raw_sha1 = hashlib.sha1(raw).hexdigest()
+    _, target_host = sandbox.normalize_logical_and_host_path(target_logical)
+    if target_host.exists() and not target_host.is_symlink() and target_host.is_file():
+        try:
+            if hashlib.sha1(target_host.read_bytes()).hexdigest() == raw_sha1:
+                return {
+                    "status": "skipped_duplicate",
+                    "path": target_host,
+                    "bytes": 0,
+                    "fileSize": len(raw),
+                    "sha1": raw_sha1,
+                    "diskSha1": raw_sha1,
+                    "fileName": target_host.name,
+                }
+        except OSError:
+            pass
+    written_path, size, sha = atomic_write_bytes_file(
+        sandbox,
+        target_logical,
+        raw,
+        cancel_event=cancel_event,
+        overwrite=True,
+    )
+    return {
+        "status": "downloaded",
+        "path": written_path,
+        "bytes": size,
+        "fileSize": size,
+        "sha1": sha,
+        "diskSha1": sha,
+        "fileName": written_path.name,
+    }
+
+
+def prune_contact_snapshots(snapshots_dir: Path, retention: int) -> int:
+    """Keep at most `retention` timestamped snapshot groups (`0` means unlimited)."""
+    keep = int(retention or 0)
+    if keep <= 0:
+        return 0
+    if snapshots_dir.is_symlink() or not snapshots_dir.is_dir():
+        return 0
+    groups: dict[tuple[str, int], list[Path]] = {}
+    try:
+        entries = list(os.scandir(snapshots_dir))
+    except OSError:
+        return 0
+    for entry in entries:
+        m = _SNAPSHOT_NAME_RE.match(entry.name)
+        if not m:
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+                continue
+        except OSError:
+            continue
+        group_key = (m.group(1), int(m.group(2) or 0))
+        groups.setdefault(group_key, []).append(Path(entry.path))
+
+    if len(groups) <= keep:
+        return 0
+    sorted_keys = sorted(groups.keys())
+    to_remove = sorted_keys[: len(sorted_keys) - keep]
+    removed = 0
+    for key in to_remove:
+        for p in groups[key]:
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+    return removed
